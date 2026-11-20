@@ -1,0 +1,239 @@
+//! Document graph (G-3, X-3): every window is a node with a parent and an operation record.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Signal, SignalParams};
+
+/// Identifier of a document node; unique within a [`DocGraph`] and never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DocId(pub u64);
+
+impl std::fmt::Display for DocId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Record of the operation that produced a node (`op + params`), for history and replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpRecord {
+    /// Operation name, e.g. `"open_file"`, `"filter"`, `"shift"`.
+    pub name: String,
+    /// Operation parameters.
+    pub params: serde_json::Value,
+}
+
+impl OpRecord {
+    /// Construct an operation record.
+    pub fn new(name: impl Into<String>, params: serde_json::Value) -> Self {
+        OpRecord {
+            name: name.into(),
+            params,
+        }
+    }
+}
+
+/// A document: one signal window.
+#[derive(Debug, Clone)]
+pub struct DocNode {
+    /// Node id.
+    pub id: DocId,
+    /// Node this one was derived from; `None` for files opened from disk or generated signals.
+    ///
+    /// This is a historical reference (provenance, X-3): it is kept when the parent window is
+    /// closed, so it may name a node that is no longer in the graph. Use
+    /// [`DocGraph::live_parent`] to get only a parent that still exists.
+    pub parent: Option<DocId>,
+    /// Operation that produced this node.
+    pub op: OpRecord,
+    /// The signal.
+    pub signal: Signal,
+    /// Shared parameters (G-5).
+    pub params: SignalParams,
+    /// Window title.
+    pub title: String,
+}
+
+/// The set of open documents and their derivation relationships.
+#[derive(Debug, Default)]
+pub struct DocGraph {
+    nodes: BTreeMap<DocId, DocNode>,
+    next_id: u64,
+}
+
+impl DocGraph {
+    /// Empty graph.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a new node and return its id.
+    ///
+    /// Parameters are not inherited from the parent automatically; the caller decides what to
+    /// propagate (usually a copy of the parent's `params`).
+    pub fn insert(
+        &mut self,
+        parent: Option<DocId>,
+        op: OpRecord,
+        signal: Signal,
+        params: SignalParams,
+        title: impl Into<String>,
+    ) -> DocId {
+        let id = DocId(self.next_id);
+        self.next_id += 1;
+        self.nodes.insert(
+            id,
+            DocNode {
+                id,
+                parent,
+                op,
+                signal,
+                params,
+                title: title.into(),
+            },
+        );
+        id
+    }
+
+    /// Node by id.
+    pub fn get(&self, id: DocId) -> Option<&DocNode> {
+        self.nodes.get(&id)
+    }
+
+    /// Mutable node by id.
+    pub fn get_mut(&mut self, id: DocId) -> Option<&mut DocNode> {
+        self.nodes.get_mut(&id)
+    }
+
+    /// Direct children of `id`, in creation order. Works for a removed `id` too (its former
+    /// children keep their parent reference).
+    pub fn children(&self, id: DocId) -> Vec<DocId> {
+        self.nodes
+            .values()
+            .filter(|n| n.parent == Some(id))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Remove a single node (closing one window).
+    ///
+    /// Derived windows stay open and keep their `parent` id as a historical reference; they
+    /// become roots for [`DocGraph::roots`] / [`DocGraph::live_parent`].
+    pub fn remove(&mut self, id: DocId) -> Option<DocNode> {
+        self.nodes.remove(&id)
+    }
+
+    /// The parent of `id` if it is still in the graph.
+    pub fn live_parent(&self, id: DocId) -> Option<DocId> {
+        self.get(id)?.parent.filter(|p| self.nodes.contains_key(p))
+    }
+
+    /// Nodes without a live parent (opened files, generated signals, and nodes whose parent
+    /// was closed), in creation order.
+    pub fn roots(&self) -> Vec<DocId> {
+        self.nodes
+            .values()
+            .filter(|n| n.parent.is_none_or(|p| !self.nodes.contains_key(&p)))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Remove all nodes ("Close all windows"). Ids are not reused afterwards.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    /// All node ids in creation order.
+    pub fn ids(&self) -> Vec<DocId> {
+        self.nodes.keys().copied().collect()
+    }
+
+    /// Iterate over nodes in creation order.
+    pub fn iter(&self) -> impl Iterator<Item = &DocNode> {
+        self.nodes.values()
+    }
+
+    /// Number of nodes.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// `true` if there are no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Signal;
+    use serde_json::json;
+
+    fn sig() -> Signal {
+        Signal::new(vec![0.0f32; 4].into(), 8000.0, "test")
+    }
+
+    #[test]
+    fn insert_get_children_remove() {
+        let mut g = DocGraph::new();
+        let root = g.insert(
+            None,
+            OpRecord::new("open_file", json!({"path": "a.wav"})),
+            sig(),
+            SignalParams::default(),
+            "a.wav",
+        );
+        let c1 = g.insert(
+            Some(root),
+            OpRecord::new("shift", json!({"hz": 100.0})),
+            sig(),
+            SignalParams::default(),
+            "shift",
+        );
+        let c2 = g.insert(
+            Some(root),
+            OpRecord::new("filter", json!({})),
+            sig(),
+            SignalParams::default(),
+            "filter",
+        );
+        assert_ne!(root, c1);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g.children(root), vec![c1, c2]);
+        assert_eq!(g.get(c1).unwrap().op.name, "shift");
+        assert!(g.children(c1).is_empty());
+        assert_eq!(g.roots(), vec![root]);
+        assert_eq!(g.live_parent(c1), Some(root));
+
+        let removed = g.remove(root).unwrap();
+        assert_eq!(removed.title, "a.wav");
+        assert!(g.get(root).is_none());
+        // Provenance is kept, but the orphans now count as roots.
+        assert_eq!(g.get(c1).unwrap().parent, Some(root));
+        assert_eq!(g.live_parent(c1), None);
+        assert_eq!(g.roots(), vec![c1, c2]);
+        assert!(g.remove(root).is_none());
+
+        g.clear();
+        assert!(g.is_empty());
+        let new = g.insert(
+            None,
+            OpRecord::new("x", json!(null)),
+            sig(),
+            SignalParams::default(),
+            "x",
+        );
+        assert!(new > c2, "ids are never reused");
+    }
+
+    #[test]
+    fn op_record_serde() {
+        let op = OpRecord::new("resample", json!({"sr": 9600.0, "mode": "farrow"}));
+        let s = serde_json::to_string(&op).unwrap();
+        let back: OpRecord = serde_json::from_str(&s).unwrap();
+        assert_eq!(op, back);
+    }
+}

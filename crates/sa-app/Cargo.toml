@@ -1,0 +1,24 @@
+[package]
+name = "sa-app"
+description = "Signals Analyzer desktop application (egui/eframe + wgpu)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "signals-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+sa-core.workspace = true
+sa-io.workspace = true
+sa-jobs.workspace = true
+eframe.workspace = true
+egui_plot.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

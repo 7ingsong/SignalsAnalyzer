@@ -1,0 +1,283 @@
+//! "Open As Data" (F-3): any file as a headerless stream of samples.
+
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+use sa_core::{Complex32, Samples, Signal, SignalInfo};
+
+use crate::error::{Error, Result};
+use crate::sample::{Endianness, SampleType};
+use crate::source::SourceBytes;
+use crate::wav::collect_frames;
+
+/// Interpretation of a headerless sample stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawFormat {
+    /// Encoding of each sample value.
+    pub sample_type: SampleType,
+    /// Byte order of multi-byte samples.
+    pub endianness: Endianness,
+    /// `true` if values are interleaved I, Q, I, Q... (complex signal).
+    pub interleaved_iq: bool,
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+}
+
+impl Default for RawFormat {
+    /// SA's classic "Open as data": int16 little-endian, real, 8000 Hz.
+    fn default() -> Self {
+        RawFormat {
+            sample_type: SampleType::I16,
+            endianness: Endianness::Little,
+            interleaved_iq: false,
+            sample_rate: 8000.0,
+        }
+    }
+}
+
+impl RawFormat {
+    /// Bytes per frame (one real sample or one I/Q pair).
+    pub fn frame_bytes(&self) -> usize {
+        self.sample_type.bytes() * if self.interleaved_iq { 2 } else { 1 }
+    }
+
+    /// Short description, e.g. `"RAW i16 LE I/Q"`.
+    pub fn short_description(&self) -> String {
+        let mut parts = vec!["RAW".to_string(), self.sample_type.to_string()];
+        if self.sample_type.bytes() > 1 {
+            parts.push(match self.endianness {
+                Endianness::Little => "LE".into(),
+                Endianness::Big => "BE".into(),
+            });
+        }
+        if self.interleaved_iq {
+            parts.push("I/Q".into());
+        }
+        parts.join(" ")
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(self.sample_rate.is_finite() && self.sample_rate > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "sample rate must be a positive number, got {}",
+                self.sample_rate
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a whole buffer with the given format. A trailing partial frame is ignored.
+pub fn decode_raw(bytes: &[u8], fmt: &RawFormat) -> Result<Samples> {
+    decode_raw_with_progress(bytes, fmt, &mut |_| ControlFlow::Continue(()))
+}
+
+/// [`decode_raw`] with block-wise progress, decoding in one pass into a single allocation.
+fn decode_raw_with_progress(
+    bytes: &[u8],
+    fmt: &RawFormat,
+    progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+) -> Result<Samples> {
+    fmt.validate()?;
+    let n = fmt.sample_type.bytes();
+    let dec = fmt.sample_type.decoder(fmt.endianness);
+    let fb = fmt.frame_bytes();
+    let range = (0, bytes.len() / fb);
+    Ok(if fmt.interleaved_iq {
+        Samples::Complex(collect_frames(bytes, fb, range, progress, |f| {
+            Complex32::new(dec(&f[..n]), dec(&f[n..]))
+        })?)
+    } else {
+        Samples::Real(collect_frames(bytes, fb, range, progress, dec)?)
+    })
+}
+
+/// A file opened read-only for "Open As Data".
+#[derive(Debug)]
+pub struct RawFile {
+    bytes: SourceBytes,
+    format: RawFormat,
+    path: PathBuf,
+}
+
+impl RawFile {
+    /// Map `path` read-only and interpret it with `format`.
+    pub fn open(path: impl AsRef<Path>, format: RawFormat) -> Result<RawFile> {
+        format.validate()?;
+        let path = path.as_ref();
+        Ok(RawFile {
+            bytes: SourceBytes::open(path)?,
+            format,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The format in use.
+    pub fn format(&self) -> &RawFormat {
+        &self.format
+    }
+
+    /// File size in bytes.
+    pub fn file_len(&self) -> usize {
+        self.bytes.bytes().len()
+    }
+
+    /// Number of complete frames.
+    pub fn frames(&self) -> u64 {
+        (self.file_len() / self.format.frame_bytes()) as u64
+    }
+
+    /// Decode frames `[start, start + len)` (clamped to the file).
+    pub fn read_range(&self, start: u64, len: u64) -> Result<Samples> {
+        let frames = self.frames();
+        let s = start.min(frames);
+        let e = s.saturating_add(len).min(frames);
+        let fb = self.format.frame_bytes();
+        decode_raw(
+            &self.bytes.bytes()[s as usize * fb..e as usize * fb],
+            &self.format,
+        )
+    }
+
+    /// Decode the whole file.
+    ///
+    /// TODO(F-8): lazy/tiled decoding for multi-gigabyte files (build on `read_range`).
+    pub fn read(&self) -> Result<Samples> {
+        decode_raw(self.bytes.bytes(), &self.format)
+    }
+
+    /// Decode into a [`Signal`] with metadata filled in.
+    pub fn read_signal(&self) -> Result<Signal> {
+        self.read_signal_with_progress(&mut |_| ControlFlow::Continue(()))
+    }
+
+    /// Like [`RawFile::read_signal`] with block-wise progress; `Break` aborts with
+    /// [`Error::Cancelled`].
+    pub fn read_signal_with_progress(
+        &self,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<Signal> {
+        let samples = decode_raw_with_progress(self.bytes.bytes(), &self.format, progress)?;
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Signal {
+            info: SignalInfo {
+                sample_rate: self.format.sample_rate,
+                len: samples.len(),
+                kind: samples.kind(),
+                source: name,
+                source_path: Some(self.path.clone()),
+                source_format: Some(self.format.short_description()),
+            },
+            samples,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_i16_be() {
+        let fmt = RawFormat {
+            endianness: Endianness::Big,
+            ..RawFormat::default()
+        };
+        let s = decode_raw(&[0x40, 0x00, 0xC0, 0x00, 0x7F], &fmt).unwrap();
+        assert_eq!(s.as_real().unwrap(), &[0.5, -0.5]);
+        assert_eq!(fmt.short_description(), "RAW i16 BE");
+    }
+
+    #[test]
+    fn iq_u8_like_rtl_sdr() {
+        let fmt = RawFormat {
+            sample_type: SampleType::U8,
+            interleaved_iq: true,
+            sample_rate: 2.4e6,
+            ..RawFormat::default()
+        };
+        let s = decode_raw(&[128, 0, 192, 64, 1], &fmt).unwrap();
+        assert_eq!(
+            s.as_complex().unwrap(),
+            &[Complex32::new(0.0, -1.0), Complex32::new(0.5, -0.5)]
+        );
+        assert_eq!(fmt.short_description(), "RAW u8 I/Q");
+    }
+
+    #[test]
+    fn all_types_decode() {
+        for t in SampleType::ALL {
+            let fmt = RawFormat {
+                sample_type: t,
+                ..RawFormat::default()
+            };
+            let mut bytes = Vec::new();
+            t.encode(0.5, Endianness::Little, &mut bytes);
+            let s = decode_raw(&bytes, &fmt).unwrap();
+            assert!((s.as_real().unwrap()[0] - 0.5).abs() < 0.01, "{t}");
+        }
+    }
+
+    #[test]
+    fn invalid_sample_rate() {
+        for sr in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let fmt = RawFormat {
+                sample_rate: sr,
+                ..RawFormat::default()
+            };
+            assert!(decode_raw(&[0, 0], &fmt).is_err());
+        }
+    }
+
+    #[test]
+    fn open_file_read_only() {
+        let dir = std::env::temp_dir().join(format!("sa-io-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.cf32");
+        let mut bytes = Vec::new();
+        for v in [0.1f32, 0.2, 0.3, 0.4] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&p, perms).unwrap();
+        let fmt = RawFormat {
+            sample_type: SampleType::F32,
+            interleaved_iq: true,
+            sample_rate: 1e6,
+            ..RawFormat::default()
+        };
+        let f = RawFile::open(&p, fmt).unwrap();
+        assert_eq!(f.frames(), 2);
+        assert_eq!(
+            f.read_range(1, 5).unwrap().as_complex().unwrap(),
+            &[Complex32::new(0.3, 0.4)]
+        );
+        assert!(f.read_range(9, 1).unwrap().is_empty());
+        let sig = f.read_signal().unwrap();
+        assert_eq!(sig.info.len, 2);
+        assert_eq!(sig.info.source, "x.cf32");
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), bytes, "source unchanged");
+
+        let empty = dir.join("empty.raw");
+        std::fs::write(&empty, []).unwrap();
+        assert!(
+            RawFile::open(&empty, RawFormat::default())
+                .unwrap()
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&p, perms).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

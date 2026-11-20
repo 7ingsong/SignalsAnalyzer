@@ -1,0 +1,22 @@
+[package]
+name = "sa-cli"
+description = "Signals Analyzer headless command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "sa"
+path = "src/main.rs"
+
+[dependencies]
+sa-core.workspace = true
+sa-io.workspace = true
+sa-gen.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

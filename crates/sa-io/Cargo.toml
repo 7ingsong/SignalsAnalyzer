@@ -1,0 +1,20 @@
+[package]
+name = "sa-io"
+description = "Signals Analyzer I/O: WAV/RAW readers and WAV writer over read-only memory maps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sa-core.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hound = "3.5"
+proptest = "1"

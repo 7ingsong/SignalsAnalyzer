@@ -1,0 +1,282 @@
+//! WAV and RAW writers (Save As, E-1; `sa-gen` output).
+//!
+//! Real signals are written mono, complex signals as stereo (L = I, R = Q).
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use sa_core::Samples;
+
+use crate::error::{Error, Result};
+use crate::sample::{Endianness, SampleType};
+use crate::wav::{TAG_IEEE_FLOAT, TAG_PCM};
+
+/// Sample format of a written WAV file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WavSampleFormat {
+    /// 16-bit signed PCM (values clamped to `[-1, 1)`).
+    #[default]
+    Pcm16,
+    /// 32-bit IEEE float (lossless for `f32` samples).
+    Float32,
+}
+
+fn interleaved(samples: &Samples) -> Box<dyn Iterator<Item = f32> + '_> {
+    match samples {
+        Samples::Real(s) => Box::new(s.iter().copied()),
+        Samples::Complex(s) => Box::new(s.iter().flat_map(|c| [c.re, c.im])),
+    }
+}
+
+/// Write `samples` as WAV to `w`.
+///
+/// The WAV header stores an integer sample rate, so `sample_rate` is rounded; a fractional
+/// SR is therefore not preserved (use RAW + sidecar or the session format for that).
+///
+/// # Errors
+/// [`Error::InvalidParameter`] if the rounded SR is < 1 or > `u32::MAX`, if the byte rate
+/// (SR × channels × bytes per sample) does not fit the 32-bit header field, or if the data
+/// exceeds 4 GiB.
+pub fn write_wav<W: Write>(
+    w: &mut W,
+    samples: &Samples,
+    sample_rate: f64,
+    format: WavSampleFormat,
+) -> Result<()> {
+    let sr = sample_rate.round();
+    if !(sr >= 1.0 && sr <= f64::from(u32::MAX)) {
+        return Err(Error::InvalidParameter(format!(
+            "sample rate {sample_rate} cannot be stored in a WAV header"
+        )));
+    }
+    let sr = sr as u32;
+    let channels: u16 = match samples {
+        Samples::Real(_) => 1,
+        Samples::Complex(_) => 2,
+    };
+    let (tag, t) = match format {
+        WavSampleFormat::Pcm16 => (TAG_PCM, SampleType::I16),
+        WavSampleFormat::Float32 => (TAG_IEEE_FLOAT, SampleType::F32),
+    };
+    let bytes_per_sample = t.bytes() as u16;
+    let block_align = channels * bytes_per_sample;
+    // The `fmt ` byte-rate field is a u32: SR × block_align must fit (e.g. stereo f32 limits
+    // the SR to ~536 MS/s). Larger rates are rejected rather than written with a wrong field.
+    let byte_rate = u32::try_from(u64::from(sr) * u64::from(block_align)).map_err(|_| {
+        Error::InvalidParameter(format!(
+            "sample rate {sr} Hz is too high for a WAV header with {channels} channel(s) of \
+             {bytes_per_sample} bytes (byte rate exceeds 4 GiB/s)"
+        ))
+    })?;
+    let data_len = samples.len() as u64 * u64::from(block_align);
+    // fmt (16 + 8) + data header (8) + "WAVE" (4)
+    let riff_len = 4 + 24 + 8 + data_len + (data_len & 1);
+    if riff_len > u64::from(u32::MAX) {
+        return Err(Error::InvalidParameter(
+            "signal too large for a WAV file (> 4 GiB)".into(),
+        ));
+    }
+
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(riff_len as u32).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&tag.to_le_bytes());
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sr.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&(data_len as u32).to_le_bytes());
+    w.write_all(&header)?;
+    write_raw(w, samples, t, Endianness::Little)?;
+    if data_len & 1 == 1 {
+        w.write_all(&[0])?;
+    }
+    Ok(())
+}
+
+/// Write `samples` as WAV to a new file at `path` (created or truncated).
+///
+/// The file is written to a temporary sibling first and renamed into place, so a failed write
+/// never leaves a half-written file at `path`.
+pub fn write_wav_file(
+    path: impl AsRef<Path>,
+    samples: &Samples,
+    sample_rate: f64,
+    format: WavSampleFormat,
+) -> Result<()> {
+    let path = path.as_ref();
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".partial");
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut w = BufWriter::new(File::create(&tmp)?);
+        write_wav(&mut w, samples, sample_rate, format)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Write `samples` as a headerless stream (complex: interleaved I, Q).
+pub fn write_raw<W: Write>(
+    w: &mut W,
+    samples: &Samples,
+    sample_type: SampleType,
+    endianness: Endianness,
+) -> Result<()> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    for v in interleaved(samples) {
+        sample_type.encode(v, endianness, &mut buf);
+        if buf.len() >= 60 * 1024 {
+            w.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    w.write_all(&buf)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raw::{RawFormat, decode_raw};
+    use crate::wav::{ChannelSelection, WavFile};
+    use sa_core::Complex32;
+
+    fn ramp() -> Vec<f32> {
+        (0..101).map(|i| (i as f32 / 50.0) - 1.0).collect()
+    }
+
+    #[test]
+    fn round_trip_real_float32_exact() {
+        let s: Samples = ramp().into();
+        let mut buf = Vec::new();
+        write_wav(&mut buf, &s, 44100.0, WavSampleFormat::Float32).unwrap();
+        let w = WavFile::from_bytes(buf).unwrap();
+        assert_eq!(w.format().sample_rate, 44100);
+        assert_eq!(w.format().channels, 1);
+        assert_eq!(w.read(ChannelSelection::LEFT).unwrap(), s);
+    }
+
+    #[test]
+    fn round_trip_real_pcm16() {
+        let s: Samples = ramp().into();
+        let mut buf = Vec::new();
+        write_wav(&mut buf, &s, 8000.0, WavSampleFormat::Pcm16).unwrap();
+        // 101 samples * 2 bytes: even, no pad.
+        assert_eq!(buf.len(), 44 + 202);
+        let w = WavFile::from_bytes(buf).unwrap();
+        assert_eq!(w.format().short_description(), "PCM 16-bit");
+        let back = w.read(ChannelSelection::LEFT).unwrap();
+        for (a, b) in ramp().iter().zip(back.as_real().unwrap()) {
+            assert!((a - b).abs() <= 1.0 / 32768.0 + 1e-7, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn round_trip_complex_stereo() {
+        let v: Vec<Complex32> = (0..10)
+            .map(|i| Complex32::new(i as f32 * 0.1, -0.05 * i as f32))
+            .collect();
+        let s: Samples = v.clone().into();
+        for fmt in [WavSampleFormat::Pcm16, WavSampleFormat::Float32] {
+            let mut buf = Vec::new();
+            write_wav(&mut buf, &s, 48000.0, fmt).unwrap();
+            let w = WavFile::from_bytes(buf).unwrap();
+            assert_eq!(w.format().channels, 2);
+            let back = w.read(ChannelSelection::IQ).unwrap();
+            for (a, b) in v.iter().zip(back.as_complex().unwrap()) {
+                assert!((a - b).norm() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn odd_data_is_padded_and_readable() {
+        // Not reachable with 16/32-bit samples, but the pad logic must not break parsing:
+        // an empty signal produces a valid empty file.
+        let mut buf = Vec::new();
+        write_wav(
+            &mut buf,
+            &Samples::from(Vec::<f32>::new()),
+            8000.0,
+            WavSampleFormat::Pcm16,
+        )
+        .unwrap();
+        let w = WavFile::from_bytes(buf).unwrap();
+        assert_eq!(w.format().frames, 0);
+    }
+
+    #[test]
+    fn invalid_sample_rates() {
+        let s: Samples = vec![0.0f32].into();
+        for sr in [0.0, -5.0, f64::NAN, 1e12] {
+            assert!(write_wav(&mut Vec::new(), &s, sr, WavSampleFormat::Pcm16).is_err());
+        }
+    }
+
+    #[test]
+    fn byte_rate_overflow_is_an_error() {
+        let iq: Samples = vec![Complex32::new(0.1, 0.2); 2].into();
+        // Stereo f32: block align 8 → max SR = u32::MAX / 8.
+        let max = f64::from(u32::MAX / 8);
+        assert!(write_wav(&mut Vec::new(), &iq, max, WavSampleFormat::Float32).is_ok());
+        let err = write_wav(&mut Vec::new(), &iq, max + 1.0, WavSampleFormat::Float32).unwrap_err();
+        assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
+        // Mono PCM16 at u32::MAX also overflows (block align 2).
+        let re: Samples = vec![0.0f32].into();
+        assert!(
+            write_wav(
+                &mut Vec::new(),
+                &re,
+                f64::from(u32::MAX),
+                WavSampleFormat::Pcm16
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_round_trip() {
+        let v: Vec<Complex32> = (0..5)
+            .map(|i| Complex32::new(0.1 * i as f32, -0.1))
+            .collect();
+        let s: Samples = v.into();
+        let mut buf = Vec::new();
+        write_raw(&mut buf, &s, SampleType::F32, Endianness::Big).unwrap();
+        let fmt = RawFormat {
+            sample_type: SampleType::F32,
+            endianness: Endianness::Big,
+            interleaved_iq: true,
+            sample_rate: 1.0,
+        };
+        assert_eq!(decode_raw(&buf, &fmt).unwrap(), s);
+    }
+
+    #[test]
+    fn write_file_atomically() {
+        let dir = std::env::temp_dir().join(format!("sa-io-writer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.wav");
+        let s: Samples = ramp().into();
+        write_wav_file(&p, &s, 8000.0, WavSampleFormat::Float32).unwrap();
+        assert!(!dir.join("out.wav.partial").exists());
+        let w = WavFile::open(&p).unwrap();
+        assert_eq!(w.read(ChannelSelection::LEFT).unwrap(), s);
+        assert_eq!(w.path(), Some(p.as_path()));
+        drop(w);
+        // Failure leaves no partial file behind.
+        assert!(write_wav_file(&p, &s, 0.0, WavSampleFormat::Pcm16).is_err());
+        assert!(!dir.join("out.wav.partial").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

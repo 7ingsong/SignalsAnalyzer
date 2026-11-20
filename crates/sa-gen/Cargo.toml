@@ -1,0 +1,14 @@
+[package]
+name = "sa-gen"
+description = "Signals Analyzer test signal generator: tones, noise, BPSK/QPSK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sa-core.workspace = true
+
+[lints]
+workspace = true

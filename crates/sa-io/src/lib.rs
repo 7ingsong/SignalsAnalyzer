@@ -1,0 +1,22 @@
+//! `sa-io` — loading and saving signals for Signals Analyzer.
+//!
+//! * [`wav`]: WAV reader with its own RIFF chunk parser (PCM 8u/16/24/32, IEEE float 32/64,
+//!   `WAVE_FORMAT_EXTENSIBLE`), robust to unknown chunks, odd-size padding and malformed input
+//!   (F-1, F-2 info only).
+//! * [`raw`]: "Open As Data" reader for headerless sample streams (F-3).
+//! * [`writer`]: WAV/RAW writers used by Save As (E-1) and `sa-gen`.
+//!
+//! Source files are opened **read-only** through a memory map and never written (G-2).
+
+pub mod error;
+pub mod raw;
+pub mod sample;
+mod source;
+pub mod wav;
+pub mod writer;
+
+pub use error::{Error, Result};
+pub use raw::{RawFile, RawFormat, decode_raw};
+pub use sample::{Endianness, SampleType};
+pub use wav::{ChannelSelection, WavFile, WavFormat};
+pub use writer::{WavSampleFormat, write_raw, write_wav, write_wav_file};
