@@ -1,6 +1,6 @@
 [package]
 name = "sa-analysis"
-description = "SA analysis modules: Involution, PhasePlane+ISD, AOF, FSK/MFSK, Count freqs, OFDM"
+description = "SA analysis modules: sonogram model, Involution, PhasePlane+ISD, AOF, FSK/MFSK, Count freqs, OFDM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,16 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+sa-core.workspace = true
+sa-dsp.workspace = true
+
+[dev-dependencies]
+sa-gen.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "first_screen"
+harness = false
 
 [lints]
 workspace = true

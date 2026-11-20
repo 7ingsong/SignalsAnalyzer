@@ -5,13 +5,27 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Id, RichText};
-use egui_plot::{FilledArea, Legend, Plot};
 use sa_core::{DocGraph, DocId, SignalKind, SignalParams};
 use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded};
 use crate::overview::Overview;
+use crate::screenshot::{Screenshot, ScreenshotOptions};
+use crate::sonogram_view::{SonogramView, StartupView};
+
+/// Command-line options of the app.
+#[derive(Debug, Default)]
+pub struct StartupOptions {
+    /// Files to open.
+    pub files: Vec<PathBuf>,
+    /// Screenshot mode.
+    pub screenshot: Option<ScreenshotOptions>,
+    /// Initial sonogram settings for every opened document.
+    pub view: StartupView,
+    /// Load stereo files from the command line as I/Q without asking.
+    pub iq: bool,
+}
 
 /// A running background job with a label for the status bar.
 struct PendingJob {
@@ -23,7 +37,10 @@ struct PendingJob {
 struct DocView {
     overview: Overview,
     details: Vec<(String, String)>,
+    sono: SonogramView,
     open: bool,
+    /// Index used to cascade new windows.
+    order: usize,
 }
 
 /// State of the stereo / multi-channel question (F-4).
@@ -49,10 +66,23 @@ pub struct SaApp {
     raw_dialog: Option<RawDialog>,
     errors: Vec<String>,
     show_about: bool,
+    ctx: egui::Context,
+    render_state: Option<egui_wgpu::RenderState>,
+    /// Area available for document windows (central panel), from the last frame.
+    doc_area: egui::Rect,
+    opened: usize,
+    screenshot: Option<Screenshot>,
+    startup_view: StartupView,
+    /// Stereo files are loaded as I/Q without asking (`--iq`).
+    auto_iq: bool,
 }
 
 impl SaApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: StartupOptions) -> Self {
+        let render_state = cc.wgpu_render_state.clone();
+        if let Some(rs) = &render_state {
+            sa_render::gpu::SonogramRenderer::install(rs);
+        }
         let mut app = SaApp {
             graph: DocGraph::new(),
             views: HashMap::new(),
@@ -62,10 +92,19 @@ impl SaApp {
             raw_dialog: None,
             errors: Vec::new(),
             show_about: false,
+            ctx: cc.egui_ctx.clone(),
+            render_state,
+            doc_area: cc.egui_ctx.content_rect(),
+            opened: 0,
+            screenshot: opts
+                .screenshot
+                .map(|o| Screenshot::new(o, opts.files.len())),
+            startup_view: opts.view,
+            auto_iq: opts.iq,
         };
         // Files given on the command line are opened like dropped files.
-        for arg in std::env::args_os().skip(1) {
-            app.open_wav(PathBuf::from(arg));
+        for p in opts.files {
+            app.open_wav(p);
         }
         app
     }
@@ -97,17 +136,29 @@ impl SaApp {
             title,
             details,
         } = l;
+        let samples = signal.samples.clone();
+        let info = signal.info.clone();
         let id = self
             .graph
             .insert(None, op, signal, SignalParams::default(), title);
+        let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
+        sono.apply_startup(&self.startup_view);
+        if let Some(shot) = &self.screenshot
+            && let Some(node) = self.graph.get_mut(id)
+        {
+            node.selection = shot.initial_selection(info.sample_rate);
+        }
         self.views.insert(
             id,
             DocView {
                 overview,
                 details,
+                sono,
                 open: true,
+                order: self.opened,
             },
         );
+        self.opened += 1;
         self.active = Some(id);
     }
 
@@ -126,7 +177,10 @@ impl SaApp {
         for (label, outcome) in finished {
             match outcome {
                 JobOutcome::Done(Ok(JobResult::Probed { path, format })) => {
-                    if format.channels == 1 {
+                    if format.channels >= 2 && self.auto_iq {
+                        self.start_load(path, LoadSource::Wav(ChannelSelection::IQ));
+                    } else if format.channels == 1 || self.screenshot.is_some() {
+                        // Screenshot mode never asks: channel L.
                         self.start_load(path, LoadSource::Wav(ChannelSelection::LEFT));
                     } else {
                         self.channel_prompt = Some(ChannelPrompt {
@@ -147,9 +201,19 @@ impl SaApp {
     }
 
     fn close_all(&mut self) {
+        for id in self.graph.ids() {
+            self.forget_gpu(id);
+        }
         self.graph.clear();
         self.views.clear();
         self.active = None;
+    }
+
+    /// Release the GPU tiles of a closed document.
+    fn forget_gpu(&self, id: DocId) {
+        if let Some(rs) = &self.render_state {
+            sa_render::gpu::SonogramRenderer::remove_model(rs, id.0);
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -237,59 +301,40 @@ impl SaApp {
     fn doc_windows(&mut self, ctx: &egui::Context) {
         let top = ctx.top_layer_id();
         let mut new_active = None;
+        let area = self.doc_area;
+        let render_ok = self.render_state.is_some();
         for id in self.graph.ids() {
-            let (Some(node), Some(view)) = (self.graph.get(id), self.views.get_mut(&id)) else {
+            let (Some(node), Some(view)) = (self.graph.get_mut(id), self.views.get_mut(&id)) else {
                 continue;
             };
-            let info = &node.signal.info;
+            let info = node.signal.info.clone();
             let is_active = self.active == Some(id);
             let title = RichText::new(format!("{}  {}", node.title, id));
             let title = if is_active { title.strong() } else { title };
+            // Cascade new windows over the central area.
+            let off = 24.0 * (view.order % 8) as f32;
+            let rect = egui::Rect::from_min_max(
+                area.min + egui::vec2(6.0 + off, 6.0 + off),
+                area.max - egui::vec2(6.0, 6.0),
+            );
             // TODO(G-3, G-8): native OS windows via egui multi-viewport instead of internal
             // egui::Window.
             let resp = egui::Window::new(title)
                 .id(Id::unique(("doc", id.0)))
                 .open(&mut view.open)
-                .default_size([720.0, 420.0])
+                .default_rect(rect)
+                .min_size([480.0, 320.0])
                 .resizable(true)
+                .collapsible(true)
                 .show(ctx, |ui| {
                     egui::CollapsingHeader::new("Info")
                         .id_salt(("info", id.0))
-                        .default_open(true)
+                        .default_open(false)
                         .show(ui, |ui| {
-                            egui::Grid::new(("grid", id.0))
-                                .num_columns(2)
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    let mut row = |k: &str, v: String| {
-                                        ui.label(k);
-                                        ui.label(v);
-                                        ui.end_row();
-                                    };
-                                    row("Source", info.source.clone());
-                                    if let Some(p) = &info.source_path {
-                                        row("Path", p.display().to_string());
-                                    }
-                                    row(
-                                        "Format",
-                                        info.source_format.clone().unwrap_or_else(|| "-".into()),
-                                    );
-                                    row("Sample rate", format!("{} Hz", info.sample_rate));
-                                    row("Samples", info.len.to_string());
-                                    row("Duration", format!("{:.6} s", info.duration_secs()));
-                                    row(
-                                        "Type",
-                                        match info.kind {
-                                            SignalKind::Real => "REAL".into(),
-                                            SignalKind::Complex => "I/Q (complex)".into(),
-                                        },
-                                    );
-                                    for (k, v) in &view.details {
-                                        row(k, v.clone());
-                                    }
-                                });
+                            info_grid(ui, id, &info, &view.details);
                         });
-                    overview_plots(ui, id, &view.overview);
+                    view.sono
+                        .ui(ui, &mut node.selection, &view.overview, render_ok);
                 });
             if let Some(r) = resp
                 && Some(r.response.layer_id) == top
@@ -310,6 +355,7 @@ impl SaApp {
         for id in closed {
             self.views.remove(&id);
             self.graph.remove(id);
+            self.forget_gpu(id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
             }
@@ -485,30 +531,43 @@ fn sample_type_label(t: SampleType) -> &'static str {
     }
 }
 
-fn overview_plots(ui: &mut egui::Ui, id: DocId, ov: &Overview) {
-    const COLORS: [Color32; 2] = [
-        Color32::from_rgb(80, 170, 255),
-        Color32::from_rgb(255, 160, 60),
-    ];
-    let n = ov.traces.len().max(1) as f32;
-    let h = ((ui.available_height() - 8.0) / n).max(80.0);
-    let link = Id::unique(("link", id.0));
-    for (k, t) in ov.traces.iter().enumerate() {
-        let color = COLORS[k % COLORS.len()];
-        Plot::new(("overview", id.0, k))
-            .height(h)
-            .legend(Legend::default())
-            .link_axis(link, [true, false])
-            .link_cursor(link, [true, false])
-            .x_axis_label("Time, s")
-            .show(ui, |pu| {
-                pu.add(
-                    FilledArea::new(t.name, &ov.xs, &t.mins, &t.maxs)
-                        .fill_color(color.gamma_multiply(0.6))
-                        .stroke(egui::Stroke::new(1.0, color)),
-                );
-            });
-    }
+fn info_grid(
+    ui: &mut egui::Ui,
+    id: DocId,
+    info: &sa_core::SignalInfo,
+    details: &[(String, String)],
+) {
+    egui::Grid::new(("grid", id.0))
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            let mut row = |k: &str, v: String| {
+                ui.label(k);
+                ui.label(v);
+                ui.end_row();
+            };
+            row("Source", info.source.clone());
+            if let Some(p) = &info.source_path {
+                row("Path", p.display().to_string());
+            }
+            row(
+                "Format",
+                info.source_format.clone().unwrap_or_else(|| "-".into()),
+            );
+            row("Sample rate", format!("{} Hz", info.sample_rate));
+            row("Samples", info.len.to_string());
+            row("Duration", format!("{:.6} s", info.duration_secs()));
+            row(
+                "Type",
+                match info.kind {
+                    SignalKind::Real => "REAL".into(),
+                    SignalKind::Complex => "I/Q (complex)".into(),
+                },
+            );
+            for (k, v) in details {
+                row(k, v.clone());
+            }
+        });
 }
 
 impl eframe::App for SaApp {
@@ -520,6 +579,7 @@ impl eframe::App for SaApp {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| {
+            self.doc_area = ui.max_rect();
             if self.graph.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -546,8 +606,15 @@ impl eframe::App for SaApp {
         self.raw_modal(&ctx);
         self.message_modals(&ctx);
 
-        if !self.jobs.is_empty() {
+        let computing = self.views.values().any(|v| v.sono.is_computing());
+        if !self.jobs.is_empty() || computing {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(shot) = &mut self.screenshot {
+            let settled =
+                !self.views.is_empty() && self.views.values().all(|v| v.sono.is_settled());
+            let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
+            shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }
     }
 }

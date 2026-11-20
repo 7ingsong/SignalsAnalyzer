@@ -7,8 +7,10 @@
 //!   between modules (G-5).
 //! * [`DocGraph`]: every window is a document node with a parent and an [`OpRecord`]
 //!   describing the operation that produced it (G-3).
+//! * [`format`]: info fields A–G (M-2), `MM:SS.mmm.uuu` times, axis ticks and labels.
 
 pub mod doc;
+pub mod format;
 pub mod params;
 pub mod samples;
 pub mod selection;

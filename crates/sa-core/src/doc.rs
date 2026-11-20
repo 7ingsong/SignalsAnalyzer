@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Signal, SignalParams};
+use crate::{Selection, Signal, SignalParams};
 
 /// Identifier of a document node; unique within a [`DocGraph`] and never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -52,6 +52,8 @@ pub struct DocNode {
     pub signal: Signal,
     /// Shared parameters (G-5).
     pub params: SignalParams,
+    /// V/H-marker selection of this window (G-4, M-1); empty for a new node.
+    pub selection: Selection,
     /// Window title.
     pub title: String,
 }
@@ -91,6 +93,7 @@ impl DocGraph {
                 op,
                 signal,
                 params,
+                selection: Selection::default(),
                 title: title.into(),
             },
         );

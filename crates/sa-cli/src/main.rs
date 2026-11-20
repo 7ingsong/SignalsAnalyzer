@@ -24,6 +24,52 @@ enum Command {
     Info(InfoArgs),
     /// Generate a test signal into a WAV file.
     Gen(GenArgs),
+    /// Render a sonogram PNG (same STFT and palettes as the app).
+    Sonogram(SonogramArgs),
+}
+
+#[derive(Debug, Args)]
+struct SonogramArgs {
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// SizeFFT (power of two, 16..65536).
+    #[arg(long, default_value_t = 1024)]
+    fft: usize,
+    /// Shear (step between FFT blocks in samples); default = SizeFFT.
+    #[arg(long)]
+    hop: Option<usize>,
+    /// WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, rect.
+    #[arg(long, default_value = "kaiser")]
+    win: String,
+    /// Kaiser β.
+    #[arg(long, default_value_t = 8.0)]
+    beta: f64,
+    /// Image: dynamic range in dB.
+    #[arg(long, default_value_t = 50.0)]
+    image: f32,
+    /// Level at the top of the palette, dBFS.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    top: f32,
+    /// ALC: normalize every FFT block by its strongest component.
+    #[arg(long)]
+    alc: bool,
+    /// Palette: sa, gray, viridis, inferno.
+    #[arg(long, default_value = "sa")]
+    palette: String,
+    /// Maximum image width; FFT columns are max-pooled to fit.
+    #[arg(long, default_value_t = 2048)]
+    max_width: usize,
+    /// Maximum image height; bins are max-pooled to fit.
+    #[arg(long, default_value_t = 2048)]
+    max_height: usize,
+    /// Output PNG.
+    #[arg(short, long)]
+    output: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -116,6 +162,9 @@ struct GenArgs {
     /// Generate complex I/Q (written as stereo L = I, R = Q).
     #[arg(long)]
     complex: bool,
+    /// Add a real (or, with --complex, complex) tone FREQ:AMP on top of the signal; repeatable.
+    #[arg(long = "add-tone", value_name = "FREQ:AMP", value_parser = parse_tone, allow_hyphen_values = true)]
+    add_tone: Vec<(f64, f64)>,
     /// Random seed (noise, symbols).
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -127,13 +176,126 @@ struct GenArgs {
     output: PathBuf,
 }
 
+fn parse_tone(s: &str) -> Result<(f64, f64), String> {
+    let (f, a) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected FREQ:AMP, got '{s}'"))?;
+    let f: f64 = f
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad frequency '{f}'"))?;
+    let a: f64 = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad amplitude '{a}'"))?;
+    if !(f.is_finite() && a.is_finite()) {
+        return Err(format!("bad tone '{s}'"));
+    }
+    Ok((f, a))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut out = std::io::stdout().lock();
-    match cli.command {
-        Command::Info(a) => info(&a, &mut out),
-        Command::Gen(a) => gen_signal(&a, &mut out),
+    run_command(cli.command, &mut out)
+}
+
+fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        Command::Info(a) => info(&a, out),
+        Command::Gen(a) => gen_signal(&a, out),
+        Command::Sonogram(a) => sonogram(&a, out),
     }
+}
+
+fn raw_format(r: &RawArgs) -> RawFormat {
+    RawFormat {
+        sample_type: r.sample_type.unwrap_or(SampleType::I16),
+        endianness: match r.endian {
+            Endian::Little => Endianness::Little,
+            Endian::Big => Endianness::Big,
+        },
+        interleaved_iq: r.iq,
+        sample_rate: r.raw_sr,
+    }
+}
+
+/// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq).
+fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
+    if r.raw || r.sample_type.is_some() {
+        let f = RawFile::open(file, raw_format(r))
+            .with_context(|| format!("opening {}", file.display()))?;
+        return Ok(f.read_signal()?);
+    }
+    let w = WavFile::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let sel = if r.iq {
+        ChannelSelection::IQ
+    } else {
+        ChannelSelection::Single(channel)
+    };
+    Ok(w.read_signal(sel)?)
+}
+
+/// Max-pool groups of `factor` bins in every column (keeps narrow lines visible).
+fn pool_bins(data: &[f32], bins: usize, factor: usize) -> (Vec<f32>, usize) {
+    let out_bins = bins.div_ceil(factor);
+    let cols = data.len() / bins.max(1);
+    let mut out = Vec::with_capacity(cols * out_bins);
+    for c in 0..cols {
+        let col = &data[c * bins..(c + 1) * bins];
+        out.extend(
+            col.chunks(factor)
+                .map(|g| g.iter().copied().fold(f32::NEG_INFINITY, f32::max)),
+        );
+    }
+    (out, out_bins)
+}
+
+fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
+    let window = sa_dsp::WindowKind::parse(&a.win, a.beta)
+        .with_context(|| format!("unknown window '{}'", a.win))?;
+    let palette = sa_render::Palette::parse(&a.palette)
+        .with_context(|| format!("unknown palette '{}'", a.palette))?;
+    let params = sa_dsp::StftParams {
+        fft_size: a.fft,
+        hop: a.hop.unwrap_or(a.fft),
+        window,
+    };
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let stft = sa_dsp::Stft::new(params, sig.samples.kind())?;
+    let cols = stft.n_columns(sig.samples.len());
+    if cols == 0 {
+        bail!("the signal is empty");
+    }
+    let pool = cols.div_ceil(a.max_width.max(1)).max(1);
+    let spec = stft.compute_all(&sig.samples, pool);
+    let factor = spec.bins.div_ceil(a.max_height.max(1)).max(1);
+    let (data, bins) = if factor > 1 {
+        pool_bins(&spec.data, spec.bins, factor)
+    } else {
+        (spec.data, spec.bins)
+    };
+    let map = sa_render::LevelMap {
+        top_db: a.top,
+        range_db: a.image,
+        alc: a.alc,
+    };
+    let img = sa_render::render_columns(&data, &spec.peaks, bins, &map, palette);
+    img.save_png(&a.output)
+        .with_context(|| format!("writing {}", a.output.display()))?;
+    writeln!(
+        out,
+        "Wrote {}x{} sonogram ({} FFT columns, {} per pixel; {} bins, {} per pixel; {} Hz/bin) to {}",
+        img.width,
+        img.height,
+        cols,
+        pool,
+        spec.bins,
+        factor,
+        sig.info.sample_rate / a.fft as f64,
+        a.output.display()
+    )?;
+    Ok(())
 }
 
 fn dbfs(v: f32) -> String {
@@ -264,6 +426,25 @@ fn pcm16_clip_count(s: &Samples) -> usize {
     }
 }
 
+/// Element-wise sum of two signals of the same kind and length.
+fn add_samples(a: &Samples, b: &Samples) -> Samples {
+    match (a, b) {
+        (Samples::Real(x), Samples::Real(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|(p, q)| p + q)
+            .collect::<Vec<f32>>()
+            .into(),
+        (Samples::Complex(x), Samples::Complex(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|(p, q)| p + q)
+            .collect::<Vec<_>>()
+            .into(),
+        _ => a.clone(),
+    }
+}
+
 fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
     if !(a.sr.is_finite() && a.sr > 0.0) {
         bail!("--sr must be positive");
@@ -296,6 +477,14 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
             })
         }
     };
+    for &(f, amp) in &a.add_tone {
+        let t = if a.complex {
+            sa_gen::complex_tone(a.sr, n, f, amp)
+        } else {
+            sa_gen::tone(a.sr, n, f, amp, 0.0)
+        };
+        s = add_samples(&s, &t);
+    }
     if let Some(snr) = a.snr {
         s = sa_gen::add_awgn(&s, snr, a.seed.wrapping_add(0x5EED));
     }
@@ -331,10 +520,7 @@ mod tests {
     fn run(args: &[&str]) -> Result<String> {
         let cli = Cli::try_parse_from(std::iter::once("sa").chain(args.iter().copied()))?;
         let mut out = Vec::new();
-        match cli.command {
-            Command::Info(a) => info(&a, &mut out)?,
-            Command::Gen(a) => gen_signal(&a, &mut out)?,
-        }
+        run_command(cli.command, &mut out)?;
         Ok(String::from_utf8(out)?)
     }
 
@@ -392,5 +578,72 @@ mod tests {
         assert!(run(&["info", dir.join("missing.wav").to_str().unwrap()]).is_err());
         assert!(run(&["gen", "tone", "--sr", "0", "-o", ps]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gen_with_tones_then_sonogram() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-sono-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("qpsk_tone.wav");
+        let ws = wav.to_str().unwrap();
+        run(&[
+            "gen",
+            "qpsk",
+            "--sr",
+            "8000",
+            "--freq",
+            "1800",
+            "--baud",
+            "600",
+            "--dur",
+            "2",
+            "--amp",
+            "0.3",
+            "--add-tone",
+            "3000:0.2",
+            "--snr",
+            "30",
+            "-o",
+            ws,
+        ])
+        .unwrap();
+        let png = dir.join("s.png");
+        let ps = png.to_str().unwrap();
+        let text = run(&[
+            "sonogram",
+            ws,
+            "-o",
+            ps,
+            "--fft",
+            "256",
+            "--hop",
+            "128",
+            "--win",
+            "hann",
+            "--palette",
+            "viridis",
+            "--max-width",
+            "50",
+        ])
+        .unwrap();
+        // 1 + ceil((16000 − 256) / 128) = 124 columns → 3 per pixel → 42 px wide; 129 bins.
+        assert!(
+            text.contains("Wrote 42x129 sonogram (124 FFT columns, 3 per pixel"),
+            "{text}"
+        );
+        let bytes = std::fs::read(&png).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        let text = run(&["sonogram", ws, "-o", ps, "--max-height", "64", "--alc"]).unwrap();
+        assert!(text.contains("x57 sonogram"), "{text}"); // 513 bins / 9 per pixel
+        assert!(run(&["sonogram", ws, "-o", ps, "--win", "nope"]).is_err());
+        assert!(run(&["sonogram", ws, "-o", ps, "--fft", "1000"]).is_err());
+        assert!(run(&["gen", "tone", "--add-tone", "abc", "-o", ws]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bin_pooling() {
+        let (d, b) = pool_bins(&[1.0, 5.0, 2.0, 0.0, 3.0, 4.0], 3, 2);
+        assert_eq!((d, b), (vec![5.0, 2.0, 3.0, 4.0], 2));
     }
 }

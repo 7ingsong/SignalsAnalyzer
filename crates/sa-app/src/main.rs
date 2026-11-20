@@ -3,12 +3,144 @@
 mod app;
 mod loader;
 mod overview;
+mod screenshot;
+mod sonogram_view;
+mod view_state;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+
+/// Signals Analyzer: offline analysis of recorded radio signals.
+#[derive(Debug, Parser)]
+#[command(name = "signals-analyzer", version)]
+struct Args {
+    /// Files to open.
+    files: Vec<PathBuf>,
+    /// Screenshot mode: open the files, wait for the sonograms, save a PNG and exit.
+    #[arg(long, value_name = "PNG")]
+    screenshot: Option<PathBuf>,
+    /// Window size (logical points) as WIDTHxHEIGHT.
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    size: Option<(f32, f32)>,
+    /// Place V markers at A:B seconds (screenshot mode).
+    #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    select_time: Option<(f64, f64)>,
+    /// Place H markers at LO:HI Hz (screenshot mode).
+    #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    select_freq: Option<(f64, f64)>,
+    /// Initial SizeFFT.
+    #[arg(long)]
+    fft: Option<usize>,
+    /// Initial Shear (samples).
+    #[arg(long)]
+    hop: Option<usize>,
+    /// Initial WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, rect.
+    #[arg(long)]
+    win: Option<String>,
+    /// Kaiser β for --win kaiser.
+    #[arg(long, default_value_t = 8.0)]
+    beta: f64,
+    /// Initial palette: sa, gray, viridis, inferno.
+    #[arg(long)]
+    palette: Option<String>,
+    /// Initial Image (dynamic range, dB).
+    #[arg(long)]
+    image: Option<f32>,
+    /// Load stereo files given on the command line as I/Q without asking.
+    #[arg(long)]
+    iq: bool,
+    /// Show the waveform strip.
+    #[arg(long)]
+    waveform: bool,
+    /// Turn ALC on.
+    #[arg(long)]
+    alc: bool,
+    /// Initial time zoom A:B seconds.
+    #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    view_time: Option<(f64, f64)>,
+    /// Initial frequency zoom LO:HI Hz.
+    #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    view_freq: Option<(f64, f64)>,
+    /// Screenshot timeout in seconds.
+    #[arg(long, default_value_t = 30.0)]
+    timeout: f64,
+}
+
+fn parse_size(s: &str) -> Result<(f32, f32), String> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("expected WxH, got '{s}'"))?;
+    let w: f32 = w.parse().map_err(|_| format!("bad width '{w}'"))?;
+    let h: f32 = h.parse().map_err(|_| format!("bad height '{h}'"))?;
+    if !(w >= 320.0 && h >= 240.0 && w.is_finite() && h.is_finite()) {
+        return Err("size must be at least 320x240".into());
+    }
+    Ok((w, h))
+}
+
+fn parse_pair(s: &str) -> Result<(f64, f64), String> {
+    let (a, b) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected A:B, got '{s}'"))?;
+    let a: f64 = a.trim().parse().map_err(|_| format!("bad number '{a}'"))?;
+    let b: f64 = b.trim().parse().map_err(|_| format!("bad number '{b}'"))?;
+    if !(a.is_finite() && b.is_finite()) {
+        return Err(format!("bad range '{s}'"));
+    }
+    Ok((a, b))
+}
 
 fn main() -> eframe::Result {
+    let args = Args::parse();
+    let window = match &args.win {
+        Some(w) => match sa_dsp::WindowKind::parse(w, args.beta) {
+            Some(k) => Some(k),
+            None => {
+                eprintln!("unknown window '{w}'");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let palette = match &args.palette {
+        Some(p) => match sa_render::Palette::parse(p) {
+            Some(k) => Some(k),
+            None => {
+                eprintln!("unknown palette '{p}'");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let view = sonogram_view::StartupView {
+        fft_size: args.fft,
+        hop: args.hop,
+        window,
+        palette,
+        alc: args.alc,
+        show_waveform: args.waveform,
+        image_db: args.image,
+        view_time: args.view_time,
+        view_freq: args.view_freq,
+    };
+    let (w, h) = args.size.unwrap_or((1280.0, 800.0));
+    let opts = app::StartupOptions {
+        files: args.files,
+        screenshot: args.screenshot.map(|path| screenshot::ScreenshotOptions {
+            path,
+            select_time: args.select_time,
+            select_freq: args.select_freq,
+            timeout: Duration::from_secs_f64(args.timeout.max(1.0)),
+        }),
+        view,
+        iq: args.iq,
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Signals Analyzer")
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([w, h])
             .with_min_inner_size([640.0, 400.0])
             .with_drag_and_drop(true),
         ..Default::default()
@@ -16,6 +148,32 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Signals Analyzer",
         options,
-        Box::new(|cc| Ok(Box::new(app::SaApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::SaApp::new(cc, opts)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arg_parsers() {
+        assert_eq!(parse_size("1400x900"), Ok((1400.0, 900.0)));
+        assert!(parse_size("10x10").is_err());
+        assert!(parse_size("abc").is_err());
+        assert_eq!(parse_pair("1.5:2"), Ok((1.5, 2.0)));
+        assert_eq!(parse_pair("-100:100"), Ok((-100.0, 100.0)));
+        assert!(parse_pair("1").is_err());
+        let a = Args::try_parse_from([
+            "signals-analyzer",
+            "--screenshot",
+            "o.png",
+            "--select-freq",
+            "-500:500",
+            "a.wav",
+        ])
+        .unwrap();
+        assert_eq!(a.select_freq, Some((-500.0, 500.0)));
+        assert_eq!(a.files, vec![PathBuf::from("a.wav")]);
+    }
 }

@@ -1,0 +1,902 @@
+//! The sonogram window body: upper toolbar (S-1..S-6, S-8), GPU sonogram with axes and
+//! V/H markers (S-7, M-1), time scroll bar, info fields A–G (M-2), cursor readout (M-3) and
+//! the lower toolbar with zoom buttons (T-1) and the process indicator + Stop (G-6).
+//!
+//! Mouse scheme (documented in README):
+//! * left-drag in the plot → V markers (time); Shift+left-drag → H markers (frequency);
+//!   left-drag on the frequency axis → H markers; left-drag on the time axis → V markers;
+//! * dragging a marker line (or its handle) moves that marker;
+//! * double-click → markers off / back on;
+//! * wheel / two-finger scroll → pan time; Cmd/Ctrl+wheel or pinch → zoom time;
+//!   Alt/Option+wheel or Alt+pinch → zoom frequency; right- or middle-drag → pan time.
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, RichText, Sense,
+    Stroke, pos2, vec2,
+};
+use sa_analysis::SonogramModel;
+use sa_core::format::{
+    InfoFields, format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
+};
+use sa_core::{Selection, SignalInfo};
+use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
+use sa_render::{BACKGROUND, LevelMap, Palette};
+
+use crate::overview::Overview;
+use crate::view_state::ViewState;
+
+/// Width of the frequency axis gutter.
+const AXIS_W: f32 = 70.0;
+/// Height of the time axis gutter.
+const AXIS_H: f32 = 18.0;
+/// Pick distance for marker lines (points).
+const PICK: f32 = 5.0;
+/// Height of the waveform strip.
+const WAVE_H: f32 = 70.0;
+
+const V_COLOR: Color32 = Color32::from_rgb(255, 255, 255);
+const H_COLOR: Color32 = Color32::from_rgb(255, 110, 255);
+
+#[derive(Debug, Clone, Copy)]
+enum Drag {
+    /// V markers: fixed end in samples.
+    V(usize),
+    /// H markers: fixed end in Hz.
+    H(f64),
+    /// Panning with the right/middle button.
+    Pan,
+    /// Dragging the scroll-bar thumb; offset of the grab point from `t0` in seconds.
+    Thumb(f64),
+}
+
+/// Initial sonogram settings from the command line (mainly for `--screenshot`).
+#[derive(Debug, Clone, Default)]
+pub struct StartupView {
+    pub fft_size: Option<usize>,
+    pub hop: Option<usize>,
+    pub window: Option<WindowKind>,
+    pub palette: Option<Palette>,
+    pub alc: bool,
+    pub show_waveform: bool,
+    pub image_db: Option<f32>,
+    /// Zoom to this time range (s).
+    pub view_time: Option<(f64, f64)>,
+    /// Zoom to this frequency range (Hz).
+    pub view_freq: Option<(f64, f64)>,
+}
+
+/// Sonogram state of one document window.
+pub struct SonogramView {
+    model: SonogramModel,
+    model_id: u64,
+    info: SignalInfo,
+    // Upper toolbar.
+    fft_size: usize,
+    hop: usize,
+    /// `Some(k)`: Shear follows SizeFFT / k ("Size", "Size/2", "Size/4").
+    hop_ratio: Option<usize>,
+    window: WindowKind,
+    beta: f64,
+    pub map: LevelMap,
+    pub palette: Palette,
+    pub view: ViewState,
+    show_waveform: bool,
+    /// Markers hidden by a double-click.
+    stash: Option<Selection>,
+    drag: Option<Drag>,
+    /// Exact tiles missing in the last frame (0 = the image is complete).
+    missing: usize,
+    total: usize,
+    /// Cursor readout text.
+    readout: Option<String>,
+}
+
+impl std::fmt::Debug for SonogramView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SonogramView")
+            .field("model_id", &self.model_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SonogramView {
+    /// Create the view and its model for a signal.
+    pub fn new(
+        model_id: u64,
+        samples: sa_core::Samples,
+        info: SignalInfo,
+        ctx: &egui::Context,
+    ) -> Self {
+        let params = StftParams::default();
+        let model = SonogramModel::new(samples, info.sample_rate, params)
+            .expect("default STFT parameters are valid");
+        let ctx = ctx.clone();
+        model.set_notify(move || ctx.request_repaint());
+        let layout = model.layout();
+        let view = ViewState::new(
+            info.duration_secs(),
+            info.sample_rate,
+            layout.full_freq_range(),
+        );
+        SonogramView {
+            model,
+            model_id,
+            info,
+            fft_size: params.fft_size,
+            hop: params.hop,
+            hop_ratio: Some(1),
+            window: params.window,
+            beta: 8.0,
+            map: LevelMap::default(),
+            palette: Palette::default(),
+            view,
+            show_waveform: false,
+            stash: None,
+            drag: None,
+            missing: 0,
+            total: 0,
+            readout: None,
+        }
+    }
+
+    /// `true` once every visible tile of the current parameters is computed (screenshot mode).
+    pub fn is_settled(&self) -> bool {
+        self.missing == 0 && self.total > 0 && !self.model.is_busy()
+    }
+
+    /// `true` while tiles for the visible range are being computed.
+    pub fn is_computing(&self) -> bool {
+        self.missing > 0 && !self.model.is_stopped()
+    }
+
+    fn sr(&self) -> f64 {
+        self.info.sample_rate
+    }
+
+    /// Apply initial settings (screenshot / command-line mode).
+    pub fn apply_startup(&mut self, st: &StartupView) {
+        if let Some(n) = st.fft_size {
+            self.fft_size = n;
+        }
+        if let Some(h) = st.hop {
+            self.hop = h;
+            self.hop_ratio = None;
+        }
+        if let Some(w) = st.window {
+            if let WindowKind::Kaiser { beta } = w {
+                self.beta = beta;
+            }
+            self.window = w;
+        }
+        if let Some(p) = st.palette {
+            self.palette = p;
+        }
+        self.map.alc |= st.alc;
+        self.show_waveform |= st.show_waveform;
+        if let Some(i) = st.image_db {
+            self.map.range_db = i;
+        }
+        if let Some((a, b)) = st.view_time {
+            self.view.zoom_to_selection(
+                &Selection::default().with_time(
+                    (a.max(0.0) * self.sr()) as usize,
+                    (b.max(0.0) * self.sr()) as usize,
+                ),
+                self.sr(),
+            );
+        }
+        if let Some((lo, hi)) = st.view_freq {
+            self.view.set_freq(lo, hi);
+        }
+        if let Err(e) = self.model.set_params(self.params()) {
+            eprintln!("invalid sonogram parameters ({e}); using the defaults");
+            let d = StftParams::default();
+            self.fft_size = d.fft_size;
+            self.hop = d.hop;
+            self.hop_ratio = Some(1);
+            // Keep the toolbar and the model in sync (defaults are always valid).
+            let _ = self.model.set_params(self.params());
+        }
+    }
+
+    fn params(&self) -> StftParams {
+        StftParams {
+            fft_size: self.fft_size,
+            hop: self.hop.max(1),
+            window: match self.window {
+                WindowKind::Kaiser { .. } => WindowKind::Kaiser { beta: self.beta },
+                w => w,
+            },
+        }
+    }
+
+    /// Draw the whole window body.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &mut Selection,
+        overview: &Overview,
+        render_ok: bool,
+    ) {
+        let before = (self.view.r, self.params());
+        self.upper_toolbar(ui);
+        ui.add_space(2.0);
+
+        let lower_h = 14.0 + 26.0 + 30.0 + if self.show_waveform { WAVE_H } else { 0.0 };
+        let avail = ui.available_size();
+        let plot_h = (avail.y - lower_h).max(120.0);
+        let (outer, _) = ui.allocate_exact_size(vec2(avail.x.max(200.0), plot_h), Sense::hover());
+        let plot = Rect::from_min_max(
+            pos2(outer.left() + AXIS_W, outer.top()),
+            pos2(outer.right(), outer.bottom() - AXIS_H),
+        );
+        let faxis = Rect::from_min_max(outer.left_top(), pos2(plot.left(), plot.bottom()));
+        let taxis = Rect::from_min_max(pos2(plot.left(), plot.bottom()), outer.right_bottom());
+
+        self.handle_input(ui, plot, faxis, taxis, sel);
+        self.paint_plot(ui, plot, render_ok);
+        self.paint_markers(ui, plot, sel);
+        self.paint_axes(ui, plot, faxis, taxis);
+        if self.show_waveform {
+            ui.add_space(2.0);
+            let (r, _) = ui.allocate_exact_size(vec2(avail.x, WAVE_H - 2.0), Sense::hover());
+            let r = Rect::from_min_max(pos2(plot.left(), r.top()), r.right_bottom());
+            self.paint_waveform(ui, r, overview);
+        }
+        self.scrollbar(ui, plot);
+        self.info_row(ui, sel);
+        self.lower_toolbar(ui, sel);
+
+        // Parameter changes start a new generation; any change resumes a stopped computation.
+        let params = self.params();
+        if params != before.1 {
+            if let Err(e) = self.model.set_params(params) {
+                // Should not happen: the toolbar only offers valid values.
+                eprintln!("invalid sonogram parameters: {e}");
+            }
+            self.model.resume();
+        } else if self.view.r != before.0 {
+            self.model.resume();
+        }
+    }
+
+    fn upper_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("SizeFFT");
+            egui::ComboBox::from_id_salt(("fft", self.model_id))
+                .width(70.0)
+                .selected_text(self.fft_size.to_string())
+                .show_ui(ui, |ui| {
+                    let mut n = MIN_FFT_SIZE;
+                    while n <= MAX_FFT_SIZE {
+                        ui.selectable_value(&mut self.fft_size, n, n.to_string());
+                        n *= 2;
+                    }
+                });
+            if let Some(k) = self.hop_ratio {
+                self.hop = (self.fft_size / k).max(1);
+            }
+            ui.separator();
+            ui.label("Shear");
+            let r = ui.add(
+                egui::DragValue::new(&mut self.hop)
+                    .range(1..=MAX_FFT_SIZE * 4)
+                    .speed(4.0),
+            );
+            if r.changed() {
+                self.hop_ratio = None;
+            }
+            for (k, label) in [(1, "Size"), (2, "Size/2"), (4, "Size/4")] {
+                if ui
+                    .selectable_label(self.hop_ratio == Some(k), label)
+                    .clicked()
+                {
+                    self.hop_ratio = Some(k);
+                    self.hop = (self.fft_size / k).max(1);
+                }
+            }
+            ui.separator();
+            ui.label("Image");
+            ui.add(
+                egui::DragValue::new(&mut self.map.range_db)
+                    .range(5.0..=200.0)
+                    .speed(0.5)
+                    .suffix(" dB"),
+            )
+            .on_hover_text(
+                "Dynamic range: levels below Top − Image are drawn with the lowest colour",
+            );
+            ui.label("Top");
+            ui.add_enabled(
+                !self.map.alc,
+                egui::DragValue::new(&mut self.map.top_db)
+                    .range(-200.0..=50.0)
+                    .speed(0.5)
+                    .suffix(" dB"),
+            );
+            ui.separator();
+            ui.label("WinF");
+            egui::ComboBox::from_id_salt(("win", self.model_id))
+                .width(110.0)
+                .selected_text(self.window.name())
+                .show_ui(ui, |ui| {
+                    for w in WindowKind::ALL {
+                        if ui
+                            .selectable_label(self.window.same_kind(w), w.name())
+                            .clicked()
+                        {
+                            self.window = w;
+                        }
+                    }
+                });
+            if matches!(self.window, WindowKind::Kaiser { .. }) {
+                ui.label("β");
+                ui.add(
+                    egui::DragValue::new(&mut self.beta)
+                        .range(0.0..=30.0)
+                        .speed(0.05)
+                        .max_decimals(2),
+                );
+            }
+            ui.separator();
+            let (full_lo, full_hi) = self.view.full_freq();
+            let (lo_changed, hi_changed) = self.view.freq_changed();
+            let mut lo = self.view.r.f_lo;
+            let mut hi = self.view.r.f_hi;
+            let speed = (full_hi - full_lo) / 1000.0;
+            ui.label("Fmin");
+            let r1 = highlighted(ui, lo_changed, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut lo)
+                        .range(full_lo..=full_hi)
+                        .speed(speed)
+                        .max_decimals(1)
+                        .suffix(" Hz"),
+                )
+            });
+            ui.label("Fmax");
+            let r2 = highlighted(ui, hi_changed, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut hi)
+                        .range(full_lo..=full_hi)
+                        .speed(speed)
+                        .max_decimals(1)
+                        .suffix(" Hz"),
+                )
+            });
+            if r1.changed() || r2.changed() {
+                self.view.set_freq(lo, hi);
+            }
+            ui.separator();
+            ui.toggle_value(&mut self.map.alc, "ALC")
+                .on_hover_text("Normalize every FFT block by its strongest component");
+            egui::ComboBox::from_id_salt(("pal", self.model_id))
+                .width(80.0)
+                .selected_text(self.palette.name())
+                .show_ui(ui, |ui| {
+                    for p in Palette::ALL {
+                        ui.selectable_value(&mut self.palette, p, p.name());
+                    }
+                });
+        });
+    }
+
+    fn x_to_t(&self, plot: Rect, x: f32) -> f64 {
+        let r = &self.view.r;
+        r.t0 + f64::from((x - plot.left()) / plot.width().max(1.0)) * (r.t1 - r.t0)
+    }
+
+    fn t_to_x(&self, plot: Rect, t: f64) -> f32 {
+        let r = &self.view.r;
+        plot.left() + ((t - r.t0) / (r.t1 - r.t0)) as f32 * plot.width()
+    }
+
+    fn y_to_f(&self, plot: Rect, y: f32) -> f64 {
+        let r = &self.view.r;
+        r.f_hi - f64::from((y - plot.top()) / plot.height().max(1.0)) * (r.f_hi - r.f_lo)
+    }
+
+    fn f_to_y(&self, plot: Rect, f: f64) -> f32 {
+        let r = &self.view.r;
+        plot.top() + ((r.f_hi - f) / (r.f_hi - r.f_lo)) as f32 * plot.height()
+    }
+
+    fn t_to_sample(&self, t: f64) -> usize {
+        (t * self.sr()).round().clamp(0.0, self.info.len as f64) as usize
+    }
+
+    fn clamp_f(&self, f: f64) -> f64 {
+        let (lo, hi) = self.view.full_freq();
+        f.clamp(lo, hi)
+    }
+
+    fn handle_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        plot: Rect,
+        faxis: Rect,
+        taxis: Rect,
+        sel: &mut Selection,
+    ) {
+        let id = Id::unique(("sonogram", self.model_id));
+        let resp = ui.interact(plot, id.with("plot"), Sense::click_and_drag());
+        let fresp = ui.interact(faxis, id.with("faxis"), Sense::drag());
+        let tresp = ui.interact(taxis, id.with("taxis"), Sense::drag());
+
+        // Hover: cursor readout and marker pick cursor.
+        self.readout = None;
+        let hover = resp.hover_pos();
+        let near_v = |me: &Self, p: Pos2| -> Option<usize> {
+            let (s, e) = sel.time?;
+            let xs = me.t_to_x(plot, s as f64 / me.sr());
+            let xe = me.t_to_x(plot, e as f64 / me.sr());
+            if (p.x - xs).abs() <= PICK {
+                Some(e)
+            } else if (p.x - xe).abs() <= PICK {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        let near_h = |me: &Self, p: Pos2| -> Option<f64> {
+            let (lo, hi) = sel.freq?;
+            if (p.y - me.f_to_y(plot, lo)).abs() <= PICK {
+                Some(hi)
+            } else if (p.y - me.f_to_y(plot, hi)).abs() <= PICK {
+                Some(lo)
+            } else {
+                None
+            }
+        };
+        if let Some(p) = hover {
+            let t = self.x_to_t(plot, p.x);
+            let f = self.y_to_f(plot, p.y);
+            let level = self
+                .model
+                .level_at(t, f)
+                .map(|l| format!("{l:.1} dB"))
+                .unwrap_or_else(|| "-".into());
+            self.readout = Some(format!(
+                "t {}   f {}   level {}",
+                format_mmss(t),
+                format_hz(f, 1),
+                level
+            ));
+            if self.drag.is_none() {
+                if near_v(self, p).is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                } else if near_h(self, p).is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                } else {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                }
+            }
+        }
+
+        // Wheel / trackpad / pinch.
+        if resp.hovered()
+            && let Some(p) = hover
+        {
+            let (scroll, zoom, alt) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.alt));
+            if alt {
+                let factor = f64::from(zoom) * (f64::from(scroll.y + scroll.x) * 0.003).exp();
+                if (factor - 1.0).abs() > 1e-6 {
+                    let f = self.y_to_f(plot, p.y);
+                    self.view.zoom_freq(factor, f);
+                }
+            } else {
+                if (zoom - 1.0).abs() > 1e-6 {
+                    let t = self.x_to_t(plot, p.x);
+                    self.view.zoom_time(f64::from(zoom), t);
+                }
+                let d = scroll.x + scroll.y;
+                if d.abs() > 0.0 {
+                    let dt = -f64::from(d / plot.width().max(1.0)) * self.view.span_t();
+                    self.view.pan_time(dt);
+                }
+            }
+        }
+
+        // Drag start.
+        let shift = ui.input(|i| i.modifiers.shift);
+        if resp.drag_started_by(PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.drag = Some(if let Some(fixed) = near_v(self, p) {
+                Drag::V(fixed)
+            } else if let Some(fixed) = near_h(self, p) {
+                Drag::H(fixed)
+            } else if shift {
+                Drag::H(self.clamp_f(self.y_to_f(plot, p.y)))
+            } else {
+                Drag::V(self.t_to_sample(self.x_to_t(plot, p.x)))
+            });
+            self.stash = None;
+        } else if resp.drag_started_by(PointerButton::Secondary)
+            || resp.drag_started_by(PointerButton::Middle)
+        {
+            self.drag = Some(Drag::Pan);
+        } else if fresp.drag_started()
+            && let Some(p) = fresp.interact_pointer_pos()
+        {
+            self.drag = Some(Drag::H(self.clamp_f(self.y_to_f(plot, p.y))));
+            self.stash = None;
+        } else if tresp.drag_started()
+            && let Some(p) = tresp.interact_pointer_pos()
+        {
+            self.drag = Some(Drag::V(self.t_to_sample(self.x_to_t(plot, p.x))));
+            self.stash = None;
+        }
+
+        // Drag update.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let delta = ui.input(|i| i.pointer.delta());
+        let dragging = resp.dragged() || fresp.dragged() || tresp.dragged();
+        if let (Some(d), Some(p), true) = (self.drag, pointer, dragging) {
+            match d {
+                Drag::V(fixed) => {
+                    let s = self.t_to_sample(self.x_to_t(plot, p.x));
+                    *sel = sel.with_time(fixed, s);
+                }
+                Drag::H(fixed) => {
+                    let f = self.clamp_f(self.y_to_f(plot, p.y));
+                    *sel = sel.with_freq(fixed, f);
+                }
+                Drag::Pan => {
+                    let dt = -f64::from(delta.x / plot.width().max(1.0)) * self.view.span_t();
+                    self.view.pan_time(dt);
+                }
+                Drag::Thumb(_) => {}
+            }
+        }
+        if resp.drag_stopped() || fresp.drag_stopped() || tresp.drag_stopped() {
+            self.drag = None;
+        }
+
+        // Double-click: markers off / back on (M-1).
+        if resp.double_clicked() {
+            if sel.time.is_some() || sel.freq.is_some() {
+                self.stash = Some(*sel);
+                *sel = Selection::default();
+            } else if let Some(s) = self.stash.take() {
+                *sel = s;
+            }
+        }
+    }
+
+    fn paint_plot(&mut self, ui: &egui::Ui, plot: Rect, render_ok: bool) {
+        let painter = ui.painter_at(plot);
+        let [r, g, b, _] = BACKGROUND;
+        painter.rect_filled(plot, 0.0, Color32::from_rgb(r, g, b));
+        let ppp = ui.ctx().pixels_per_point();
+        let width_px = plot.width() * ppp;
+        let v = self.view.r;
+        let height_px = plot.height() * ppp;
+        let tiles = self
+            .model
+            .tiles_for_view_2d(v.t0, v.t1, width_px, v.f_lo, v.f_hi, height_px);
+        self.missing = tiles.missing;
+        self.total = tiles.total;
+        if render_ok && !tiles.tiles.is_empty() {
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                plot,
+                sa_render::gpu::SonogramCallback {
+                    model_id: self.model_id,
+                    tiles: tiles.tiles,
+                    t0: v.t0,
+                    t1: v.t1,
+                    f_lo: v.f_lo,
+                    f_hi: v.f_hi,
+                    size_px: [plot.width() * ppp, plot.height() * ppp],
+                    map: self.map,
+                    palette: self.palette,
+                    frame: ui.ctx().cumulative_frame_nr(),
+                },
+            ));
+        }
+        if !render_ok {
+            painter.text(
+                plot.center(),
+                Align2::CENTER_CENTER,
+                "GPU rendering is not available",
+                FontId::proportional(16.0),
+                Color32::LIGHT_RED,
+            );
+        }
+        // File bounds.
+        for t in [0.0, self.view.duration()] {
+            let x = self.t_to_x(plot, t);
+            if x > plot.left() + 1.0 && x < plot.right() - 1.0 {
+                painter.line_segment(
+                    [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                    Stroke::new(1.0, Color32::from_rgb(70, 90, 160)),
+                );
+            }
+        }
+    }
+
+    fn paint_markers(&self, ui: &egui::Ui, plot: Rect, sel: &Selection) {
+        let painter = ui.painter_at(plot);
+        let stroke_v = Stroke::new(1.0, V_COLOR);
+        let stroke_h = Stroke::new(1.5, H_COLOR);
+        if let Some((s, e)) = sel.time {
+            let xs = self.t_to_x(plot, s as f64 / self.sr());
+            let xe = self.t_to_x(plot, e as f64 / self.sr());
+            let band = Rect::from_x_y_ranges(xs.min(xe)..=xs.max(xe), plot.y_range());
+            painter.rect_filled(band, 0.0, Color32::from_white_alpha(18));
+            for x in [xs, xe] {
+                painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], stroke_v);
+                // Handle: small triangle at the top.
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(x - 5.0, plot.top()),
+                        pos2(x + 5.0, plot.top()),
+                        pos2(x, plot.top() + 8.0),
+                    ],
+                    V_COLOR,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        if let Some((lo, hi)) = sel.freq {
+            let ylo = self.f_to_y(plot, lo);
+            let yhi = self.f_to_y(plot, hi);
+            if sel.time.is_none() {
+                let band = Rect::from_x_y_ranges(plot.x_range(), yhi.min(ylo)..=yhi.max(ylo));
+                painter.rect_filled(band, 0.0, Color32::from_white_alpha(14));
+            }
+            for y in [ylo, yhi] {
+                painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke_h);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(plot.left(), y - 5.0),
+                        pos2(plot.left(), y + 5.0),
+                        pos2(plot.left() + 8.0, y),
+                    ],
+                    H_COLOR,
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+
+    fn paint_axes(&self, ui: &egui::Ui, plot: Rect, faxis: Rect, taxis: Rect) {
+        let painter = ui.painter();
+        let text_color = ui.visuals().text_color();
+        let tick = Stroke::new(1.0, ui.visuals().weak_text_color());
+        let font = FontId::proportional(11.0);
+        let r = self.view.r;
+        // Frequency axis.
+        let n = ((plot.height() / 40.0) as usize).max(2);
+        let (ticks, step) = nice_ticks(r.f_lo, r.f_hi, n);
+        for f in ticks {
+            let y = self.f_to_y(plot, f);
+            painter.line_segment([pos2(plot.left() - 4.0, y), pos2(plot.left(), y)], tick);
+            painter.text(
+                pos2(faxis.right() - 6.0, y),
+                Align2::RIGHT_CENTER,
+                freq_tick_label(f, step, r.f_hi - r.f_lo),
+                font.clone(),
+                text_color,
+            );
+        }
+        // Time axis.
+        let n = ((plot.width() / 90.0) as usize).max(2);
+        let (ticks, step) = time_ticks(r.t0, r.t1, n);
+        for t in ticks {
+            let x = self.t_to_x(plot, t);
+            painter.line_segment([pos2(x, plot.bottom()), pos2(x, plot.bottom() + 4.0)], tick);
+            // Keep edge labels inside the axis area.
+            let label = time_tick_label(t, step);
+            let half = 3.2 * label.len() as f32;
+            let lx = x.clamp(taxis.left() + half, taxis.right() - half);
+            painter.text(
+                pos2(lx, taxis.top() + 4.0),
+                Align2::CENTER_TOP,
+                label,
+                font.clone(),
+                text_color,
+            );
+        }
+        painter.rect_stroke(plot, 0.0, tick, egui::StrokeKind::Outside);
+    }
+
+    fn paint_waveform(&self, ui: &egui::Ui, rect: Rect, ov: &Overview) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::from_gray(16));
+        let colors = [
+            Color32::from_rgb(80, 170, 255),
+            Color32::from_rgb(255, 160, 60),
+        ];
+        let n = ov.xs.len();
+        if n == 0 {
+            return;
+        }
+        let peak = ov
+            .traces
+            .iter()
+            .flat_map(|t| t.mins.iter().chain(&t.maxs))
+            .fold(1e-9f64, |a, &v| a.max(v.abs()));
+        let rows = ov.traces.len().max(1) as f32;
+        for (k, tr) in ov.traces.iter().enumerate() {
+            let h = rect.height() / rows;
+            let mid = rect.top() + h * (k as f32 + 0.5);
+            let scale = f64::from(h / 2.0 - 1.0) / peak;
+            let width = rect.width().max(1.0) as usize;
+            for px in 0..width {
+                let t0 = self.x_to_t(rect, rect.left() + px as f32);
+                let t1 = self.x_to_t(rect, rect.left() + px as f32 + 1.0);
+                let dur = self.view.duration();
+                if t1 < 0.0 || t0 > dur {
+                    continue;
+                }
+                let b0 = ((t0 / dur * n as f64).floor().max(0.0) as usize).min(n - 1);
+                let b1 = ((t1 / dur * n as f64).ceil().max(0.0) as usize).clamp(b0 + 1, n);
+                let lo = tr.mins[b0..b1]
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                let hi = tr.maxs[b0..b1]
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let x = rect.left() + px as f32 + 0.5;
+                painter.line_segment(
+                    [
+                        pos2(x, mid - (hi * scale) as f32),
+                        pos2(x, mid - (lo * scale) as f32 + 0.5),
+                    ],
+                    Stroke::new(1.0, colors[k % 2]),
+                );
+            }
+        }
+    }
+
+    fn scrollbar(&mut self, ui: &mut egui::Ui, plot: Rect) {
+        let (r, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::click_and_drag());
+        let track = Rect::from_min_max(
+            pos2(plot.left(), r.top() + 1.0),
+            pos2(plot.right(), r.bottom() - 1.0),
+        );
+        let dur = self.view.duration();
+        let v = self.view.r;
+        let lo = v.t0.min(0.0);
+        let hi = v.t1.max(dur);
+        let to_x = |t: f64| track.left() + ((t - lo) / (hi - lo)) as f32 * track.width();
+        let painter = ui.painter();
+        painter.rect_filled(track, 3.0, ui.visuals().extreme_bg_color);
+        let thumb = Rect::from_min_max(
+            pos2(to_x(v.t0), track.top()),
+            pos2(to_x(v.t1).max(to_x(v.t0) + 6.0), track.bottom()),
+        );
+        let hot = resp.hovered() || matches!(self.drag, Some(Drag::Thumb(_)));
+        painter.rect_filled(
+            thumb,
+            3.0,
+            if hot {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            },
+        );
+        let x_to_t =
+            |x: f32| lo + f64::from((x - track.left()) / track.width().max(1.0)) * (hi - lo);
+        if resp.drag_started()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let t = x_to_t(p.x);
+            let off = if thumb.contains(p) {
+                t - v.t0
+            } else {
+                self.view.span_t() / 2.0
+            };
+            self.drag = Some(Drag::Thumb(off));
+        }
+        if let (Some(Drag::Thumb(off)), Some(p)) = (self.drag, resp.interact_pointer_pos())
+            && resp.dragged()
+        {
+            self.view.set_t0(x_to_t(p.x) - off);
+        }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.view.set_t0(x_to_t(p.x) - self.view.span_t() / 2.0);
+        }
+        if resp.drag_stopped() {
+            self.drag = None;
+        }
+    }
+
+    fn info_row(&self, ui: &mut egui::Ui, sel: &Selection) {
+        let fields = InfoFields::from_selection(sel, self.sr());
+        ui.horizontal(|ui| {
+            for (label, value) in fields.rows() {
+                ui.label(RichText::new(label).strong());
+                egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .inner_margin(egui::Margin::symmetric(4, 1))
+                    .corner_radius(2.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(value).monospace());
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn lower_toolbar(&mut self, ui: &mut egui::Ui, sel: &Selection) {
+        ui.horizontal(|ui| {
+            let has_markers = sel.freq.is_some() || sel.time.is_some();
+            if ui
+                .add_enabled(has_markers, egui::Button::new("Zoom to H band"))
+                .on_hover_text(
+                    "Zoom frequency to the H markers (and time to the V markers, if set)",
+                )
+                .clicked()
+            {
+                self.view.zoom_to_selection(sel, self.sr());
+            }
+            if ui
+                .add_enabled(self.view.can_go_back(), egui::Button::new("Zoom back"))
+                .clicked()
+            {
+                self.view.back();
+            }
+            if ui.button("Zoom reset").clicked() {
+                self.view.reset();
+            }
+            ui.separator();
+            ui.toggle_value(&mut self.show_waveform, "Waveform");
+            ui.separator();
+            ui.label(
+                RichText::new(self.readout.as_deref().unwrap_or(""))
+                    .monospace()
+                    .size(12.0),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.is_computing() {
+                    if ui.button("Stop").clicked() {
+                        self.model.stop();
+                    }
+                    let p = if self.total > 0 {
+                        1.0 - self.missing as f32 / self.total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(p)
+                            .desired_width(120.0)
+                            .text("Sonogram"),
+                    );
+                } else if self.model.is_stopped() && self.missing > 0 {
+                    ui.label(RichText::new("Stopped").weak());
+                } else {
+                    ui.label(
+                        RichText::new(format!("{:.2} Hz/bin", self.sr() / self.fft_size as f64))
+                            .weak(),
+                    );
+                }
+            });
+        });
+    }
+}
+
+/// Wrap a widget in a highlighted frame when `on` (changed Fmin/Fmax, S-5).
+fn highlighted(
+    ui: &mut egui::Ui,
+    on: bool,
+    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    if on {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(120, 90, 0))
+            .corner_radius(3.0)
+            .inner_margin(egui::Margin::same(1))
+            .show(ui, add)
+            .inner
+    } else {
+        add(ui)
+    }
+}

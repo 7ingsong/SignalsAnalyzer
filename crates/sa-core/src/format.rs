@@ -1,0 +1,328 @@
+//! Formatting for the sonogram info fields A–G (M-2), the cursor readout (M-3) and axis labels.
+
+use crate::Selection;
+
+/// Format a time in seconds as `MM:SS.mmm.uuu` (minutes, seconds, milliseconds, microseconds),
+/// the SA info-field format. Rounded to the nearest microsecond; minutes grow past two digits
+/// for long recordings; negative values get a leading `-`.
+///
+/// ```
+/// assert_eq!(sa_core::format::format_mmss(61.234_567), "01:01.234.567");
+/// ```
+pub fn format_mmss(seconds: f64) -> String {
+    if !seconds.is_finite() {
+        return "--:--.---.---".into();
+    }
+    let us_total = (seconds.abs() * 1e6).round() as u64;
+    // Sign after rounding: a tiny negative value that rounds to zero prints without "-".
+    let neg = seconds < 0.0 && us_total > 0;
+    let us = us_total % 1000;
+    let ms = (us_total / 1000) % 1000;
+    let s = (us_total / 1_000_000) % 60;
+    let m = us_total / 60_000_000;
+    format!(
+        "{}{m:02}:{s:02}.{ms:03}.{us:03}",
+        if neg { "-" } else { "" }
+    )
+}
+
+/// Format a frequency with auto-selected units (Hz, kHz, MHz, GHz) and `decimals` digits after
+/// the point *in Hz resolution terms*: the value keeps at least that absolute precision.
+///
+/// ```
+/// use sa_core::format::format_freq;
+/// assert_eq!(format_freq(1800.0, 2), "1.80000 kHz");
+/// assert_eq!(format_freq(12.5, 1), "12.5 Hz");
+/// ```
+pub fn format_freq(hz: f64, decimals: usize) -> String {
+    if !hz.is_finite() {
+        return "-".into();
+    }
+    let a = hz.abs();
+    let (scale, unit, extra) = if a >= 1e9 {
+        (1e9, "GHz", 9)
+    } else if a >= 1e6 {
+        (1e6, "MHz", 6)
+    } else if a >= 1e3 {
+        (1e3, "kHz", 3)
+    } else {
+        (1.0, "Hz", 0)
+    };
+    format!("{:.*} {unit}", decimals + extra, hz / scale)
+}
+
+/// Format a frequency in Hz with fixed decimals (info fields A, B, C, E): `"1800.00 Hz"`.
+pub fn format_hz(hz: f64, decimals: usize) -> String {
+    if hz.is_finite() {
+        format!("{hz:.decimals$} Hz")
+    } else {
+        "-".into()
+    }
+}
+
+/// The seven SA info fields (M-2). `None` where the needed markers are not set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InfoFields {
+    /// A: lower H-marker frequency.
+    pub a: Option<String>,
+    /// B: upper H-marker frequency.
+    pub b: Option<String>,
+    /// C: |B − A| (bandwidth).
+    pub c: Option<String>,
+    /// D: Δt between the V markers, `MM:SS.mmm.uuu`.
+    pub d: Option<String>,
+    /// E: "speed" 1/Δt in Hz.
+    pub e: Option<String>,
+    /// F: absolute time of the left V marker.
+    pub f: Option<String>,
+    /// G: absolute time of the right V marker.
+    pub g: Option<String>,
+}
+
+impl InfoFields {
+    /// Compute the fields from a selection of a signal sampled at `sample_rate`.
+    pub fn from_selection(sel: &Selection, sample_rate: f64) -> InfoFields {
+        let mut out = InfoFields::default();
+        if let Some((lo, hi)) = sel.freq {
+            out.a = Some(format_hz(lo, 2));
+            out.b = Some(format_hz(hi, 2));
+            out.c = Some(format_hz((hi - lo).abs(), 2));
+        }
+        if let Some((s, e)) = sel.time
+            && sample_rate > 0.0
+        {
+            let t0 = s as f64 / sample_rate;
+            let t1 = e as f64 / sample_rate;
+            let dt = (t1 - t0).abs();
+            out.d = Some(format_mmss(dt));
+            out.e = Some(if dt > 0.0 {
+                format_hz(1.0 / dt, 4)
+            } else {
+                "-".into()
+            });
+            out.f = Some(format_mmss(t0.min(t1)));
+            out.g = Some(format_mmss(t0.max(t1)));
+        }
+        out
+    }
+
+    /// `(label, value)` pairs in display order A..G, with `"-"` for unset fields.
+    pub fn rows(&self) -> [(&'static str, &str); 7] {
+        fn v(o: &Option<String>) -> &str {
+            o.as_deref().unwrap_or("-")
+        }
+        [
+            ("A", v(&self.a)),
+            ("B", v(&self.b)),
+            ("C", v(&self.c)),
+            ("D", v(&self.d)),
+            ("E", v(&self.e)),
+            ("F", v(&self.f)),
+            ("G", v(&self.g)),
+        ]
+    }
+}
+
+/// "Nice" axis tick positions (steps of 1, 2 or 5 × 10^k) inside `[lo, hi]`, aiming for about
+/// `target` ticks. Returns the ticks and the step.
+pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0) || target == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let raw = span / target as f64;
+    let mag = 10f64.powf(raw.log10().floor());
+    let norm = raw / mag;
+    let step = mag
+        * if norm < 1.5 {
+            1.0
+        } else if norm < 3.5 {
+            2.0
+        } else if norm < 7.5 {
+            5.0
+        } else {
+            10.0
+        };
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    let ticks = (first..=last)
+        .map(|i| {
+            let v = i as f64 * step;
+            if v.abs() < step * 1e-9 { 0.0 } else { v }
+        })
+        .collect();
+    (ticks, step)
+}
+
+/// Time-axis ticks (seconds): like [`nice_ticks`], but steps of 5 s and more snap to
+/// clock-friendly values (5, 10, 15, 20, 30 s, 1, 2, 5, 10, 15, 20, 30 min, 1 h, ...).
+pub fn time_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0) || target == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let raw = span / target as f64;
+    if raw < 4.0 {
+        return nice_ticks(lo, hi, target);
+    }
+    const STEPS: [f64; 13] = [
+        5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 3600.0,
+    ];
+    let step = STEPS
+        .iter()
+        .copied()
+        .find(|&s| s >= raw * 0.75)
+        .unwrap_or_else(|| (raw / 3600.0).ceil() * 3600.0);
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    ((first..=last).map(|i| i as f64 * step).collect(), step)
+}
+
+/// Number of decimals needed to show values on a grid of `step` in units of `unit`.
+fn decimals_for(step: f64, unit: f64) -> usize {
+    let s = (step / unit).abs();
+    if !(s.is_finite() && s > 0.0) {
+        return 0;
+    }
+    (0..9)
+        .find(|&d| {
+            let v = s * 10f64.powi(d as i32);
+            (v - v.round()).abs() < 1e-6 * v.max(1.0)
+        })
+        .unwrap_or(9)
+}
+
+/// Frequency axis label for a tick at `hz` on a grid of `step` Hz; units chosen from the
+/// visible span `span_hz` so all labels on an axis share the same unit.
+pub fn freq_tick_label(hz: f64, step: f64, span_hz: f64) -> String {
+    let m = span_hz.abs().max(hz.abs());
+    let (unit, name) = if m >= 1e9 {
+        (1e9, "GHz")
+    } else if m >= 1e6 {
+        (1e6, "MHz")
+    } else if m >= 1e4 {
+        (1e3, "kHz")
+    } else {
+        (1.0, "Hz")
+    };
+    format!("{:.*} {name}", decimals_for(step, unit), hz / unit)
+}
+
+/// Time axis label (seconds) for a tick at `t` on a grid of `step` seconds:
+/// `"12.5 s"` below a minute, `"1:02.5"` above.
+pub fn time_tick_label(t: f64, step: f64) -> String {
+    let d = decimals_for(step, 1.0);
+    if t.abs() < 60.0 {
+        format!("{t:.d$} s")
+    } else {
+        // Round to the label precision first so 119.9999 → "2:00.0", never "1:60.0".
+        let scale = 10f64.powi(d as i32);
+        let a = (t.abs() * scale).round() / scale;
+        let neg = t < 0.0 && a > 0.0;
+        let m = (a / 60.0 + 1e-12).floor();
+        let s = (a - m * 60.0).max(0.0);
+        let width = if d > 0 { d + 3 } else { 2 };
+        format!("{}{m:.0}:{s:0width$.d$}", if neg { "-" } else { "" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmss() {
+        assert_eq!(format_mmss(0.0), "00:00.000.000");
+        assert_eq!(format_mmss(0.000_001), "00:00.000.001");
+        assert_eq!(format_mmss(1.5), "00:01.500.000");
+        assert_eq!(format_mmss(59.999_999_6), "01:00.000.000"); // rounding carries
+        assert_eq!(format_mmss(3725.25), "62:05.250.000");
+        assert_eq!(format_mmss(-0.25), "-00:00.250.000");
+        assert_eq!(format_mmss(f64::NAN), "--:--.---.---");
+    }
+
+    #[test]
+    fn freq_formats() {
+        assert_eq!(format_freq(999.0, 1), "999.0 Hz");
+        assert_eq!(format_freq(-2500.0, 0), "-2.500 kHz");
+        assert_eq!(format_freq(14_123_456.0, 0), "14.123456 MHz");
+        assert_eq!(format_freq(2.4e9, 0), "2.400000000 GHz");
+        assert_eq!(format_hz(1800.0, 2), "1800.00 Hz");
+        assert_eq!(format_hz(f64::INFINITY, 2), "-");
+    }
+
+    #[test]
+    fn info_fields_a_to_g() {
+        let sr = 8000.0;
+        let sel = Selection::default()
+            .with_time(8000, 8000 + 2400)
+            .with_freq(1500.0, 2100.0);
+        let f = InfoFields::from_selection(&sel, sr);
+        assert_eq!(f.a.as_deref(), Some("1500.00 Hz"));
+        assert_eq!(f.b.as_deref(), Some("2100.00 Hz"));
+        assert_eq!(f.c.as_deref(), Some("600.00 Hz"));
+        assert_eq!(f.d.as_deref(), Some("00:00.300.000"));
+        assert_eq!(f.e.as_deref(), Some("3.3333 Hz"));
+        assert_eq!(f.f.as_deref(), Some("00:01.000.000"));
+        assert_eq!(f.g.as_deref(), Some("00:01.300.000"));
+        assert_eq!(f.rows()[4], ("E", "3.3333 Hz"));
+
+        // One symbol of 1200 Bd at 9600 Hz → E = 1200 Hz.
+        let sel = Selection::default().with_time(0, 8);
+        let f = InfoFields::from_selection(&sel, 9600.0);
+        assert_eq!(f.e.as_deref(), Some("1200.0000 Hz"));
+        assert_eq!(f.a, None);
+        assert_eq!(f.rows()[0], ("A", "-"));
+
+        // Zero-length V selection: Δt 0, E undefined.
+        let sel = Selection::default().with_time(5, 5);
+        let f = InfoFields::from_selection(&sel, 1000.0);
+        assert_eq!(f.d.as_deref(), Some("00:00.000.000"));
+        assert_eq!(f.e.as_deref(), Some("-"));
+        assert_eq!(
+            InfoFields::from_selection(&Selection::default(), 1000.0),
+            InfoFields::default()
+        );
+    }
+
+    #[test]
+    fn ticks() {
+        let (t, step) = nice_ticks(0.0, 4000.0, 8);
+        assert_eq!(step, 500.0);
+        assert_eq!(t.first(), Some(&0.0));
+        assert_eq!(t.last(), Some(&4000.0));
+        let (t, step) = nice_ticks(0.13, 0.91, 4);
+        assert_eq!(step, 0.2);
+        assert_eq!(t.len(), 4);
+        assert!((t[0] - 0.2).abs() < 1e-12);
+        let (t, _) = nice_ticks(-1000.0, 1000.0, 4);
+        assert!(t.contains(&0.0));
+        assert!(nice_ticks(1.0, 1.0, 5).0.is_empty());
+        assert!(nice_ticks(0.0, f64::NAN, 5).0.is_empty());
+    }
+
+    #[test]
+    fn clock_friendly_time_ticks() {
+        let (t, step) = time_ticks(0.0, 600.0, 12);
+        assert_eq!(step, 60.0);
+        assert_eq!(t.len(), 11);
+        let (_, step) = time_ticks(0.0, 10.0, 20);
+        assert_eq!(step, 0.5);
+        let (_, step) = time_ticks(0.0, 100.0, 10);
+        assert_eq!(step, 10.0);
+        assert!(time_ticks(1.0, 1.0, 3).0.is_empty());
+    }
+
+    #[test]
+    fn tick_labels() {
+        assert_eq!(freq_tick_label(1500.0, 500.0, 4000.0), "1500 Hz");
+        assert_eq!(freq_tick_label(12_500.0, 2500.0, 24_000.0), "12.5 kHz");
+        assert_eq!(freq_tick_label(-200_000.0, 100_000.0, 1.2e6), "-0.2 MHz");
+        assert_eq!(time_tick_label(2.5, 0.5), "2.5 s");
+        assert_eq!(time_tick_label(10.0, 5.0), "10 s");
+        assert_eq!(time_tick_label(62.5, 0.5), "1:02.5");
+        assert_eq!(time_tick_label(120.0, 30.0), "2:00");
+    }
+}

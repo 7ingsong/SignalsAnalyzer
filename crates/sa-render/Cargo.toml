@@ -1,13 +1,28 @@
 [package]
 name = "sa-render"
-description = "wgpu rendering for Signals Analyzer: sonogram tiles, constellation density, VMW raster"
+description = "Rendering for Signals Analyzer: palettes/colormaps (CPU) and wgpu sonogram tiles"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = ["gpu"]
+# wgpu renderer (egui_wgpu paint callback). Without it only the CPU colormap code is built,
+# which is what `sa-cli` uses.
+gpu = ["dep:egui", "dep:egui-wgpu", "dep:bytemuck", "dep:sa-analysis"]
+
 [dependencies]
+serde.workspace = true
+png.workspace = true
+sa-analysis = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
