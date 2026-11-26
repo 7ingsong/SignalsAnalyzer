@@ -1,5 +1,11 @@
 //! `sa-gen` — synthetic test signals with known parameters (the OCG equivalent).
 //!
+//! * Tones, Gaussian noise at a given SNR.
+//! * [`psk`]: BPSK/QPSK with rectangular pulses (the original M0 generator).
+//! * [`shaped`]: BPSK/QPSK/PSK-8/QAM-16 with rectangular, root-raised-cosine (α) or Gaussian
+//!   (B·T) pulses.
+//! * [`msk`]: MSK and GMSK (B·T); [`fsk`]: continuous-phase FSK-2/MFSK (shift, levels).
+//!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
 
@@ -185,6 +191,387 @@ pub fn psk(p: &PskParams) -> Samples {
             sym_index = sym_index.wrapping_add(1);
         }
         let th = cycle_phase(i, p.carrier, p.sample_rate) + phase;
+        if p.complex {
+            out_c.push(Complex32::new(
+                (p.amp * th.cos()) as f32,
+                (p.amp * th.sin()) as f32,
+            ));
+        } else {
+            out_re.push((p.amp * th.cos()) as f32);
+        }
+    }
+    if p.complex {
+        out_c.into()
+    } else {
+        out_re.into()
+    }
+}
+
+/// Error function, |error| < 1.2e-7 (Numerical Recipes `erfcc`, Chebyshev fit).
+pub fn erf(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let r = t
+        * (-z * z - 1.265_512_23
+            + t * (1.000_023_68
+                + t * (0.374_091_96
+                    + t * (0.096_784_18
+                        + t * (-0.186_288_06
+                            + t * (0.278_868_07
+                                + t * (-1.135_203_98
+                                    + t * (1.488_515_87
+                                        + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
+            .exp();
+    if x >= 0.0 { 1.0 - r } else { r - 1.0 }
+}
+
+/// Constellation of a linearly modulated test signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Constellation {
+    /// Phases {0, π}.
+    Bpsk,
+    /// Phases {π/4, 3π/4, 5π/4, 7π/4}.
+    Qpsk,
+    /// Phases {k·π/4}.
+    Psk8,
+    /// Square 16-QAM, I and Q in {±1, ±3}/(3√2) (peak magnitude 1).
+    Qam16,
+}
+
+impl Constellation {
+    /// Number of points.
+    pub fn order(self) -> u32 {
+        match self {
+            Constellation::Bpsk => 2,
+            Constellation::Qpsk => 4,
+            Constellation::Psk8 => 8,
+            Constellation::Qam16 => 16,
+        }
+    }
+
+    /// Point `symbol` as `(re, im)`.
+    pub fn point(self, symbol: u32) -> (f64, f64) {
+        let polar = |ph: f64| (ph.cos(), ph.sin());
+        match self {
+            Constellation::Bpsk => polar(PI * f64::from(symbol % 2)),
+            Constellation::Qpsk => polar(PI / 4.0 + PI / 2.0 * f64::from(symbol % 4)),
+            Constellation::Psk8 => polar(PI / 4.0 * f64::from(symbol % 8)),
+            Constellation::Qam16 => {
+                let lv = |b: u32| f64::from(2 * (b % 4)) - 3.0;
+                let s = 1.0 / (3.0 * 2f64.sqrt());
+                (lv(symbol) * s, lv(symbol / 4) * s)
+            }
+        }
+    }
+}
+
+impl From<Psk> for Constellation {
+    fn from(p: Psk) -> Self {
+        match p {
+            Psk::Bpsk => Constellation::Bpsk,
+            Psk::Qpsk => Constellation::Qpsk,
+        }
+    }
+}
+
+/// Symbol pulse shape of [`shaped`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Pulse {
+    /// Rectangular, one symbol long (symbol `k` occupies `[k/Br, (k+1)/Br)` exactly).
+    #[default]
+    Rect,
+    /// Root-raised cosine with roll-off `alpha` (0 < α ≤ 1), truncated to `span` symbols.
+    Rrc {
+        /// Roll-off factor α.
+        alpha: f64,
+        /// Total length in symbols.
+        span: usize,
+    },
+    /// Rectangular pulse through a Gaussian filter with bandwidth-time product `bt`,
+    /// truncated to `span` symbols.
+    Gaussian {
+        /// B·T.
+        bt: f64,
+        /// Total length in symbols.
+        span: usize,
+    },
+}
+
+impl Pulse {
+    /// Root-raised cosine with roll-off `alpha` over 16 symbols.
+    pub fn rrc(alpha: f64) -> Pulse {
+        Pulse::Rrc { alpha, span: 16 }
+    }
+
+    /// Gaussian-filtered rectangle with B·T = `bt` over 6 symbols.
+    pub fn gaussian(bt: f64) -> Pulse {
+        Pulse::Gaussian { bt, span: 6 }
+    }
+
+    /// Value at `tau` symbol periods from the pulse centre.
+    pub fn value(self, tau: f64) -> f64 {
+        match self {
+            Pulse::Rect => {
+                if (-0.5..0.5).contains(&tau) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Pulse::Rrc { alpha, span } => {
+                if tau.abs() > span as f64 / 2.0 {
+                    0.0
+                } else {
+                    rrc(tau, alpha)
+                }
+            }
+            Pulse::Gaussian { bt, span } => {
+                if tau.abs() > span as f64 / 2.0 {
+                    0.0
+                } else {
+                    gauss_rect(tau, bt)
+                }
+            }
+        }
+    }
+
+    fn half_span(self) -> f64 {
+        match self {
+            Pulse::Rect => 0.5,
+            Pulse::Rrc { span, .. } | Pulse::Gaussian { span, .. } => span as f64 / 2.0,
+        }
+    }
+}
+
+/// Root-raised-cosine impulse response at `t` symbol periods (unit energy per symbol:
+/// `∫ p² dt = T`; RRC ⊛ RRC is a raised cosine with zero ISI).
+pub fn rrc(t: f64, alpha: f64) -> f64 {
+    let a = alpha.clamp(1e-6, 1.0);
+    if t.abs() < 1e-12 {
+        return 1.0 - a + 4.0 * a / PI;
+    }
+    let q = 4.0 * a * t;
+    if (q.abs() - 1.0).abs() < 1e-9 {
+        let x = PI / (4.0 * a);
+        return a / 2f64.sqrt() * ((1.0 + 2.0 / PI) * x.sin() + (1.0 - 2.0 / PI) * x.cos());
+    }
+    ((PI * t * (1.0 - a)).sin() + q * (PI * t * (1.0 + a)).cos()) / (PI * t * (1.0 - q * q))
+}
+
+/// σ of the Gaussian filter with bandwidth-time product `bt`, in symbol periods.
+fn gauss_sigma(bt: f64) -> f64 {
+    2f64.ln().sqrt() / (TAU * bt.max(1e-6))
+}
+
+/// One-symbol rectangle convolved with a Gaussian of B·T = `bt` (unit area in symbol units).
+pub fn gauss_rect(t: f64, bt: f64) -> f64 {
+    let c = gauss_sigma(bt) * 2f64.sqrt();
+    0.5 * (erf((t + 0.5) / c) - erf((t - 0.5) / c))
+}
+
+/// Integral of [`gauss_rect`] from −∞ to `t` (0 → 1 across the symbol).
+fn gauss_rect_integral(t: f64, bt: f64) -> f64 {
+    let c = gauss_sigma(bt) * 2f64.sqrt();
+    // ∫₀ᵘ erf(v/c) dv = u·erf(u/c) + c/√π·(e^{−u²/c²} − 1)
+    let g = |u: f64| u * erf(u / c) + c / PI.sqrt() * ((-(u * u) / (c * c)).exp() - 1.0);
+    0.5 * (g(t + 0.5) - g(t - 0.5)) + 0.5
+}
+
+/// Parameters of a linearly modulated (PSK/QAM) test signal with pulse shaping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapedParams {
+    /// Constellation.
+    pub constellation: Constellation,
+    /// Pulse shape.
+    pub pulse: Pulse,
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Carrier in Hz (complex output: offset from DC).
+    pub carrier: f64,
+    /// Symbol rate Br in Bd.
+    pub baud: f64,
+    /// Number of output samples.
+    pub len: usize,
+    /// Amplitude (a constellation point of magnitude 1 with an unshaped pulse → `amp`).
+    pub amp: f64,
+    /// Complex I/Q output instead of real.
+    pub complex: bool,
+    /// Seed of the random symbols.
+    pub seed: u64,
+}
+
+/// Linear modulation with pulse shaping: `amp · Σ a_k p(t·Br − k − ½)` on the carrier, with
+/// random symbols `a_k` from the constellation. Symbol `k` is centred at `(k + ½)/Br`
+/// (rectangular pulses: exactly `[k/Br, (k+1)/Br)`, as [`psk`]).
+pub fn shaped(p: &ShapedParams) -> Samples {
+    let mut rng = Rng::new(p.seed);
+    let order = p.constellation.order();
+    let half = p.pulse.half_span();
+    let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
+    let syms: Vec<(f64, f64)> = (0..n_sym)
+        .map(|_| {
+            p.constellation
+                .point((rng.next_u64() % u64::from(order)) as u32)
+        })
+        .collect();
+    let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
+    let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
+    for i in 0..p.len {
+        let (bi, bq) = if p.pulse == Pulse::Rect {
+            syms[symbol_index(i, p.sample_rate, p.baud) as usize]
+        } else {
+            let tau = i as f64 * p.baud / p.sample_rate;
+            let k0 = (tau - 0.5 - half).ceil().max(0.0) as usize;
+            let k1 = ((tau - 0.5 + half).floor().max(-1.0) + 1.0) as usize;
+            let (mut a, mut b) = (0.0, 0.0);
+            for (k, s) in syms.iter().enumerate().take(k1.min(n_sym)).skip(k0) {
+                let w = p.pulse.value(tau - k as f64 - 0.5);
+                a += w * s.0;
+                b += w * s.1;
+            }
+            (a, b)
+        };
+        let th = cycle_phase(i, p.carrier, p.sample_rate);
+        let (c, sn) = (th.cos(), th.sin());
+        let re = bi * c - bq * sn;
+        if p.complex {
+            let im = bi * sn + bq * c;
+            out_c.push(Complex32::new((p.amp * re) as f32, (p.amp * im) as f32));
+        } else {
+            out_re.push((p.amp * re) as f32);
+        }
+    }
+    if p.complex {
+        out_c.into()
+    } else {
+        out_re.into()
+    }
+}
+
+/// Parameters of a continuous-phase binary signal (MSK / GMSK).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MskParams {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Carrier in Hz (complex output: offset from DC).
+    pub carrier: f64,
+    /// Symbol rate Br in Bd.
+    pub baud: f64,
+    /// Number of output samples.
+    pub len: usize,
+    /// Amplitude.
+    pub amp: f64,
+    /// Gaussian B·T (`None` → MSK, rectangular frequency pulse).
+    pub bt: Option<f64>,
+    /// Complex I/Q output instead of real.
+    pub complex: bool,
+    /// Seed of the random bits.
+    pub seed: u64,
+}
+
+/// MSK (`bt = None`) or GMSK (`bt = Some(B·T)`): modulation index ½, frequency deviation
+/// `±Br/4`, phase `π/2 · Σ a_k q(t·Br − k − ½)` with the exact integral `q` of the frequency
+/// pulse (no accumulation error), `a_k ∈ {±1}` random.
+pub fn msk(p: &MskParams) -> Samples {
+    let mut rng = Rng::new(p.seed);
+    let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
+    let bits: Vec<f64> = (0..n_sym)
+        .map(|_| if rng.next_u64() & 1 == 1 { 1.0 } else { -1.0 })
+        .collect();
+    // cum[k] = Σ_{j<k} a_j
+    let mut cum = vec![0.0f64; n_sym + 1];
+    for k in 0..n_sym {
+        cum[k + 1] = cum[k] + bits[k];
+    }
+    let half = match p.bt {
+        None => 0.5,
+        Some(bt) => (0.5 + 7.0 * gauss_sigma(bt)).ceil(),
+    };
+    let q = |t: f64| match p.bt {
+        None => (t + 0.5).clamp(0.0, 1.0),
+        Some(bt) => gauss_rect_integral(t, bt),
+    };
+    let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
+    let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
+    for i in 0..p.len {
+        let tau = i as f64 * p.baud / p.sample_rate;
+        // Symbols fully in the past contribute a_k each; those in reach contribute a_k·q.
+        let k0 = ((tau - 0.5 - half).ceil().max(0.0) as usize).min(n_sym);
+        let k1 = (((tau - 0.5 + half).floor() + 1.0).max(0.0) as usize).min(n_sym);
+        let mut acc = cum[k0];
+        for (k, &a) in bits.iter().enumerate().take(k1).skip(k0) {
+            acc += a * q(tau - k as f64 - 0.5);
+        }
+        // Phase in cycles: ¼·acc (π/2 per symbol), plus the carrier.
+        let cycles = (0.25 * acc).fract() + (i as f64 * p.carrier / p.sample_rate).fract();
+        let th = TAU * cycles;
+        if p.complex {
+            out_c.push(Complex32::new(
+                (p.amp * th.cos()) as f32,
+                (p.amp * th.sin()) as f32,
+            ));
+        } else {
+            out_re.push((p.amp * th.cos()) as f32);
+        }
+    }
+    if p.complex {
+        out_c.into()
+    } else {
+        out_re.into()
+    }
+}
+
+/// Parameters of a continuous-phase FSK / MFSK signal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FskParams {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Centre frequency in Hz (complex output: offset from DC).
+    pub carrier: f64,
+    /// Spacing between adjacent tones ("Shift") in Hz.
+    pub shift: f64,
+    /// Number of tones M (2 = FSK-2).
+    pub levels: u32,
+    /// Symbol rate Br in Bd.
+    pub baud: f64,
+    /// Number of output samples.
+    pub len: usize,
+    /// Amplitude.
+    pub amp: f64,
+    /// Complex I/Q output instead of real.
+    pub complex: bool,
+    /// Seed of the random symbols.
+    pub seed: u64,
+}
+
+/// Frequency of tone `s` (`0 ≤ s < M`): `carrier + (s − (M−1)/2)·shift`.
+pub fn fsk_tone(p: &FskParams, s: u32) -> f64 {
+    p.carrier + (f64::from(s) - f64::from(p.levels.max(1) - 1) / 2.0) * p.shift
+}
+
+/// Continuous-phase FSK/MFSK with rectangular keying and random symbols: during symbol `k`
+/// (exactly `[k/Br, (k+1)/Br)`) the frequency is [`fsk_tone`]; the phase is continuous at
+/// symbol boundaries and computed in closed form from the symbol history (no drift).
+pub fn fsk(p: &FskParams) -> Samples {
+    let m = p.levels.max(1);
+    let mut rng = Rng::new(p.seed);
+    let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
+    let dev: Vec<f64> = (0..n_sym)
+        .map(|_| (rng.next_u64() % u64::from(m)) as f64 - f64::from(m - 1) / 2.0)
+        .collect();
+    // cum[k] = Σ_{j<k} d_j (deviation cycles per symbol / shift)
+    let mut cum = vec![0.0f64; n_sym + 1];
+    for k in 0..n_sym {
+        cum[k + 1] = cum[k] + dev[k];
+    }
+    let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
+    let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
+    for i in 0..p.len {
+        let k = symbol_index(i, p.sample_rate, p.baud) as usize;
+        let into = i as f64 / p.sample_rate - k as f64 / p.baud;
+        let dev_cycles = p.shift * (cum[k] / p.baud + dev[k] * into);
+        let cycles = dev_cycles.fract() + (i as f64 * p.carrier / p.sample_rate).fract();
+        let th = TAU * cycles;
         if p.complex {
             out_c.push(Complex32::new(
                 (p.amp * th.cos()) as f32,
@@ -432,5 +819,234 @@ mod tests {
     fn awgn_zero_power_signal_unchanged() {
         let z: Samples = vec![0.0f32; 100].into();
         assert_eq!(add_awgn(&z, 10.0, 1), z);
+    }
+
+    /// Instantaneous frequency (Hz) between complex samples `i−1` and `i`.
+    fn inst_freq(v: &[Complex32], i: usize, sr: f64) -> f64 {
+        let d = v[i] * v[i - 1].conj();
+        f64::from(d.im).atan2(f64::from(d.re)) * sr / TAU
+    }
+
+    /// Power of a direct DFT at `f` Hz.
+    fn dft_pow(v: &[Complex32], sr: f64, f: f64) -> f64 {
+        let w = -TAU * f / sr;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, c) in v.iter().enumerate() {
+            let (s, co) = (w * n as f64).sin_cos();
+            re += f64::from(c.re) * co - f64::from(c.im) * s;
+            im += f64::from(c.re) * s + f64::from(c.im) * co;
+        }
+        re * re + im * im
+    }
+
+    #[test]
+    fn erf_values() {
+        assert!(erf(0.0).abs() < 1e-7);
+        assert!((erf(1.0) - 0.842_700_792_9).abs() < 2e-7);
+        assert!((erf(-0.5) + 0.520_499_877_8).abs() < 2e-7);
+        assert!((erf(4.0) - 1.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn rrc_squared_has_no_isi() {
+        // ∫ p(t) p(t − n) dt = δ_n for a root-raised cosine (truncated at ±8 symbols).
+        for alpha in [0.2, 0.35, 0.5] {
+            let step = 1.0 / 256.0;
+            for n in 0..4 {
+                let mut acc = 0.0;
+                let mut t = -12.0;
+                while t < 12.0 {
+                    acc += rrc(t, alpha) * rrc(t - n as f64, alpha) * step;
+                    t += step;
+                }
+                let want = if n == 0 { 1.0 } else { 0.0 };
+                assert!((acc - want).abs() < 2e-3, "α {alpha} lag {n}: {acc}");
+            }
+        }
+        // Special points are continuous.
+        let a = 0.25;
+        let x = 1.0 / (4.0 * a);
+        assert!((rrc(x, a) - rrc(x + 1e-6, a)).abs() < 1e-4);
+        assert!((rrc(0.0, a) - rrc(1e-7, a)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gaussian_pulse_area_and_integral() {
+        for bt in [0.25, 0.3, 0.5, 1.0] {
+            let step = 1.0 / 512.0;
+            let mut area = 0.0;
+            let mut t = -6.0;
+            while t < 6.0 {
+                area += gauss_rect(t, bt) * step;
+                t += step;
+            }
+            assert!((area - 1.0).abs() < 1e-4, "bt {bt}: {area}");
+            assert!(gauss_rect_integral(-6.0, bt).abs() < 1e-6);
+            assert!((gauss_rect_integral(6.0, bt) - 1.0).abs() < 1e-6);
+            assert!((gauss_rect_integral(0.0, bt) - 0.5).abs() < 1e-6);
+            let h = 1e-4;
+            for t in [-1.0, -0.3, 0.2, 0.9] {
+                let d =
+                    (gauss_rect_integral(t + h, bt) - gauss_rect_integral(t - h, bt)) / (2.0 * h);
+                assert!((d - gauss_rect(t, bt)).abs() < 1e-4, "bt {bt} t {t}");
+            }
+        }
+    }
+
+    fn base(c: Constellation, pulse: Pulse) -> ShapedParams {
+        ShapedParams {
+            constellation: c,
+            pulse,
+            sample_rate: 8000.0,
+            carrier: 0.0,
+            baud: 500.0,
+            len: 8192,
+            amp: 1.0,
+            complex: true,
+            seed: 7,
+        }
+    }
+
+    #[test]
+    fn qam16_points_at_symbol_centres() {
+        let s = shaped(&base(Constellation::Qam16, Pulse::Rect));
+        let v = s.as_complex().unwrap();
+        let k = 3.0 * 2f64.sqrt();
+        let pts: std::collections::BTreeSet<(i32, i32)> = (0..v.len() / 16)
+            .map(|j| {
+                let c = v[j * 16 + 8];
+                (
+                    (f64::from(c.re) * k).round() as i32,
+                    (f64::from(c.im) * k).round() as i32,
+                )
+            })
+            .collect();
+        assert_eq!(pts.len(), 16);
+        assert!(
+            pts.iter()
+                .all(|&(a, b)| [-3, -1, 1, 3].contains(&a) && [-3, -1, 1, 3].contains(&b))
+        );
+        assert_eq!(Constellation::from(Psk::Qpsk), Constellation::Qpsk);
+        assert_eq!(Constellation::Psk8.order(), 8);
+    }
+
+    #[test]
+    fn rrc_shaping_limits_the_band() {
+        // Br 500, α 0.35: occupied band ±337.5 Hz. Rectangular pulses leak far outside.
+        let alpha = 0.35;
+        let edge = (1.0 + alpha) * 500.0 / 2.0;
+        let ratio = |pulse: Pulse| {
+            let s = shaped(&base(Constellation::Qpsk, pulse));
+            let v = s.as_complex().unwrap();
+            let inside: f64 = (-6..=6).map(|k| dft_pow(v, 8000.0, k as f64 * 50.0)).sum();
+            let outside: f64 = (0..20)
+                .map(|k| dft_pow(v, 8000.0, edge * 1.3 + k as f64 * 97.0))
+                .sum();
+            10.0 * (outside / inside).log10()
+        };
+        let r_rrc = ratio(Pulse::rrc(alpha));
+        let r_rect = ratio(Pulse::Rect);
+        assert!(r_rrc < -40.0, "rrc {r_rrc}");
+        assert!(r_rect > -25.0, "rect {r_rect}");
+        // Gaussian pulses are also narrower than rectangular ones.
+        assert!(ratio(Pulse::gaussian(0.5)) < r_rect - 10.0);
+    }
+
+    fn msk_p(bt: Option<f64>) -> MskParams {
+        MskParams {
+            sample_rate: 8000.0,
+            carrier: 0.0,
+            baud: 1000.0,
+            len: 16_000,
+            amp: 1.0,
+            bt,
+            complex: true,
+            seed: 3,
+        }
+    }
+
+    #[test]
+    fn msk_phase_steps_by_quarter_cycle() {
+        let s = msk(&msk_p(None));
+        let v = s.as_complex().unwrap();
+        // 8 samples per bit: the phase changes by exactly ±π/2 per bit with constant slope.
+        for k in 1..1000 {
+            let mut d = 0.0;
+            for i in k * 8 + 1..=(k + 1) * 8 {
+                d += inst_freq(v, i, 8000.0);
+            }
+            let dphi = d / 8000.0 * TAU;
+            assert!((dphi.abs() - PI / 2.0).abs() < 1e-5, "bit {k}: {dphi}");
+        }
+        // MSK² has lines at ±Br/2.
+        let sq = map(&s, |c| c * c);
+        let f = dft_peak(&sq, 8000.0, 100.0, 3000.0, 10.0);
+        assert_eq!(f, 500.0);
+    }
+
+    #[test]
+    fn gmsk_is_continuous_and_narrower() {
+        let g = msk(&msk_p(Some(0.3)));
+        let v = g.as_complex().unwrap();
+        let max_f = (1..v.len())
+            .map(|i| inst_freq(v, i, 8000.0).abs())
+            .fold(0.0, f64::max);
+        assert!(max_f <= 250.0 + 1e-3, "{max_f}");
+        assert!(max_f > 200.0);
+        let m = msk(&msk_p(None));
+        let out = |s: &Samples| {
+            // Hann-windowed so that window leakage does not mask the far-out spectrum.
+            let v: Vec<Complex32> = s.as_complex().unwrap()[..4000]
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c * (0.5 - 0.5 * (TAU * i as f64 / 4000.0).cos()) as f32)
+                .collect();
+            let total: f64 = (-20..=20)
+                .map(|k| dft_pow(&v, 8000.0, k as f64 * 50.0))
+                .sum();
+            let far: f64 = (0..10)
+                .map(|k| dft_pow(&v, 8000.0, 1200.0 + k as f64 * 100.0))
+                .sum();
+            far / total
+        };
+        assert!(out(&g) < out(&m) / 100.0);
+        // Real output is the real part of the complex one.
+        let mut p = msk_p(Some(0.3));
+        p.complex = false;
+        let r = msk(&p);
+        assert!((r.as_real().unwrap()[100] - v[100].re).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mfsk_tones_and_continuity() {
+        let p = FskParams {
+            sample_rate: 8000.0,
+            carrier: 1500.0,
+            shift: 200.0,
+            levels: 4,
+            baud: 100.0,
+            len: 40_000,
+            amp: 0.5,
+            complex: true,
+            seed: 5,
+        };
+        let s = fsk(&p);
+        let v = s.as_complex().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for k in 0..(v.len() / 80) {
+            let f = inst_freq(v, k * 80 + 40, 8000.0);
+            let s = ((f - fsk_tone(&p, 0)) / 200.0).round();
+            assert!((f - fsk_tone(&p, s as u32)).abs() < 1e-3, "{f}");
+            seen.insert(s as i32);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(fsk_tone(&p, 0), 1200.0);
+        assert_eq!(fsk_tone(&p, 3), 1800.0);
+        // Continuous phase: no jumps larger than the highest tone's step.
+        let max_step = TAU * 1800.0 / 8000.0 * 0.5 * 1.0001;
+        for i in 1..v.len() {
+            let d = f64::from((v[i] - v[i - 1]).norm());
+            assert!(d <= max_step, "jump at {i}: {d}");
+        }
     }
 }

@@ -62,9 +62,11 @@ impl CancelToken {
 struct Progress(Arc<AtomicU32>);
 
 impl Progress {
+    /// Progress never goes back: the stored value is the maximum ever set (for non-negative
+    /// `f32` the bit patterns order like the values, so `fetch_max` on the bits is exact).
     fn set(&self, v: f32) {
         let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-        self.0.store(v.to_bits(), Ordering::Relaxed);
+        self.0.fetch_max(v.to_bits(), Ordering::Relaxed);
     }
 
     fn get(&self) -> f32 {
@@ -80,7 +82,7 @@ pub struct JobContext {
 }
 
 impl JobContext {
-    /// Report progress in `[0, 1]` (values are clamped).
+    /// Report progress in `[0, 1]` (values are clamped; progress never decreases).
     pub fn set_progress(&self, fraction: f32) {
         self.progress.set(fraction);
     }
@@ -299,6 +301,16 @@ mod tests {
             Ok((a, ctx.progress.get()))
         });
         assert!(matches!(h.join(), Some(JobOutcome::Done((0.0, 1.0)))));
+    }
+
+    #[test]
+    fn progress_never_goes_back() {
+        let h = spawn("m", |ctx| {
+            ctx.set_progress(0.5);
+            ctx.set_progress(0.3);
+            Ok(ctx.progress.get())
+        });
+        assert!(matches!(h.join(), Some(JobOutcome::Done(0.5))));
     }
 
     #[test]

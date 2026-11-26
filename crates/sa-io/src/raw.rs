@@ -281,3 +281,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Path of the sidecar that describes a RAW file: `<file>.json` (e.g. `rec.raw.json`).
+pub fn sidecar_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".json");
+    path.with_file_name(name)
+}
+
+/// Text of a sidecar for `fmt`: `{"sample_rate": …, "sample_type": "f32", "iq": …,
+/// "endianness": "little"}` — the exact `f64` sample rate is kept.
+pub fn sidecar_json(fmt: &RawFormat) -> String {
+    format!(
+        "{{\n  \"sample_rate\": {:?},\n  \"sample_type\": \"{}\",\n  \"iq\": {},\n  \"endianness\": \"{}\"\n}}\n",
+        fmt.sample_rate,
+        fmt.sample_type.name(),
+        fmt.interleaved_iq,
+        match fmt.endianness {
+            Endianness::Little => "little",
+            Endianness::Big => "big",
+        }
+    )
+}
+
+/// Write the sidecar of the RAW file at `path` (Save As, E-1).
+pub fn write_sidecar(path: &Path, fmt: &RawFormat) -> Result<()> {
+    std::fs::write(sidecar_path(path), sidecar_json(fmt))?;
+    Ok(())
+}
+
+/// Read the sidecar of the RAW file at `path`, if it exists and is valid (Open As Data
+/// prefills its dialog from it).
+pub fn read_sidecar(path: &Path) -> Option<RawFormat> {
+    let text = std::fs::read_to_string(sidecar_path(path)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let sample_rate = v.get("sample_rate")?.as_f64()?;
+    let sample_type = SampleType::parse(v.get("sample_type")?.as_str()?)?;
+    let interleaved_iq = v.get("iq").and_then(|b| b.as_bool()).unwrap_or(false);
+    let endianness = match v.get("endianness").and_then(|e| e.as_str()) {
+        Some("big") => Endianness::Big,
+        _ => Endianness::Little,
+    };
+    let fmt = RawFormat {
+        sample_type,
+        endianness,
+        interleaved_iq,
+        sample_rate,
+    };
+    (sample_rate.is_finite() && sample_rate > 0.0).then_some(fmt)
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sa-io-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.raw");
+        let fmt = RawFormat {
+            sample_type: SampleType::F32,
+            endianness: Endianness::Little,
+            interleaved_iq: true,
+            sample_rate: 7014.32,
+        };
+        assert!(read_sidecar(&p).is_none());
+        write_sidecar(&p, &fmt).unwrap();
+        assert_eq!(sidecar_path(&p), dir.join("x.raw.json"));
+        assert_eq!(read_sidecar(&p), Some(fmt));
+        std::fs::write(sidecar_path(&p), "{bad").unwrap();
+        assert!(read_sidecar(&p).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

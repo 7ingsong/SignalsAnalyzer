@@ -1,6 +1,7 @@
 //! The sonogram window body: upper toolbar (S-1..S-6, S-8), GPU sonogram with axes and
 //! V/H markers (S-7, M-1), time scroll bar, info fields A–G (M-2), cursor readout (M-3) and
-//! the lower toolbar with zoom buttons (T-1) and the process indicator + Stop (G-6).
+//! the lower toolbar with zoom buttons (T-1) and the process indicator + Stop (G-6), the
+//! operations toolbar (T-2..T-5, T-13..T-21) and the context menu (C-1, C-2).
 //!
 //! Mouse scheme (documented in README):
 //! * left-drag in the plot → V markers (time); Shift+left-drag → H markers (frequency);
@@ -14,11 +15,11 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, RichText, Sense,
     Stroke, pos2, vec2,
 };
-use sa_analysis::SonogramModel;
+use sa_analysis::{OpKind, Operation, SonogramModel};
 use sa_core::format::{
     InfoFields, format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
-use sa_core::{Selection, SignalInfo};
+use sa_core::{Selection, Signal, SignalInfo};
 use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
@@ -47,6 +48,19 @@ enum Drag {
     Pan,
     /// Dragging the scroll-bar thumb; offset of the grab point from `t0` in seconds.
     Thumb(f64),
+}
+
+/// Something the user asked for that the app has to carry out (jobs, dialogs, audio).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewAction {
+    /// Run a signal-preparation operation on this window (result in a new window).
+    Op(Operation),
+    /// Save the signal (E-1, C-1).
+    SaveAs,
+    /// Play the V fragment or the whole signal (T-2).
+    Play,
+    /// Stop playback.
+    StopPlay,
 }
 
 /// Initial sonogram settings from the command line (mainly for `--screenshot`).
@@ -89,6 +103,15 @@ pub struct SonogramView {
     total: usize,
     /// Cursor readout text.
     readout: Option<String>,
+    /// Resample: target SR field (T-19).
+    resample_sr: f64,
+    /// Shift spectrum: Δf field (T-20).
+    shift_hz: f64,
+    /// Edge (transition width) of the band operations in Hz; `None` → automatic,
+    /// 2 × the current sonogram bin width (`2·sr/SizeFFT`).
+    edge_hz: Option<f64>,
+    /// Set by the app: this window's signal is playing.
+    pub playing: bool,
 }
 
 impl std::fmt::Debug for SonogramView {
@@ -121,7 +144,6 @@ impl SonogramView {
         SonogramView {
             model,
             model_id,
-            info,
             fft_size: params.fft_size,
             hop: params.hop,
             hop_ratio: Some(1),
@@ -136,6 +158,11 @@ impl SonogramView {
             missing: 0,
             total: 0,
             readout: None,
+            resample_sr: info.sample_rate,
+            shift_hz: 0.0,
+            edge_hz: None,
+            playing: false,
+            info,
         }
     }
 
@@ -210,19 +237,26 @@ impl SonogramView {
         }
     }
 
-    /// Draw the whole window body.
+    /// Draw the whole window body; returns the actions the user triggered.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         sel: &mut Selection,
+        signal: &Signal,
         overview: &Overview,
         render_ok: bool,
-    ) {
+    ) -> Vec<ViewAction> {
+        let mut actions = Vec::new();
         let before = (self.view.r, self.params());
         self.upper_toolbar(ui);
         ui.add_space(2.0);
 
-        let lower_h = 14.0 + 26.0 + 30.0 + if self.show_waveform { WAVE_H } else { 0.0 };
+        let ops_h = if ui.available_width() < 1750.0 {
+            56.0
+        } else {
+            30.0
+        };
+        let lower_h = 14.0 + 26.0 + 30.0 + ops_h + if self.show_waveform { WAVE_H } else { 0.0 };
         let avail = ui.available_size();
         let plot_h = (avail.y - lower_h).max(120.0);
         let (outer, _) = ui.allocate_exact_size(vec2(avail.x.max(200.0), plot_h), Sense::hover());
@@ -233,7 +267,7 @@ impl SonogramView {
         let faxis = Rect::from_min_max(outer.left_top(), pos2(plot.left(), plot.bottom()));
         let taxis = Rect::from_min_max(pos2(plot.left(), plot.bottom()), outer.right_bottom());
 
-        self.handle_input(ui, plot, faxis, taxis, sel);
+        self.handle_input(ui, plot, faxis, taxis, sel, &mut actions);
         self.paint_plot(ui, plot, render_ok);
         self.paint_markers(ui, plot, sel);
         self.paint_axes(ui, plot, faxis, taxis);
@@ -246,6 +280,7 @@ impl SonogramView {
         self.scrollbar(ui, plot);
         self.info_row(ui, sel);
         self.lower_toolbar(ui, sel);
+        self.ops_toolbar(ui, sel, signal, &mut actions);
 
         // Parameter changes start a new generation; any change resumes a stopped computation.
         let params = self.params();
@@ -258,6 +293,7 @@ impl SonogramView {
         } else if self.view.r != before.0 {
             self.model.resume();
         }
+        actions
     }
 
     fn upper_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -417,9 +453,42 @@ impl SonogramView {
         faxis: Rect,
         taxis: Rect,
         sel: &mut Selection,
+        actions: &mut Vec<ViewAction>,
     ) {
         let id = Id::unique(("sonogram", self.model_id));
         let resp = ui.interact(plot, id.with("plot"), Sense::click_and_drag());
+        // Context menu (C-1, C-2): right click without dragging.
+        resp.context_menu(|ui| {
+            if ui.button("Save As…").clicked() {
+                actions.push(ViewAction::SaveAs);
+                ui.close();
+            }
+            ui.add_enabled(false, egui::Button::new("WaveForm"))
+                .on_disabled_hover_text("WaveForm (WF) of the selection: coming in M3");
+            ui.separator();
+            let copy = Operation::new(OpKind::Copy);
+            if ui
+                .add_enabled(sel.time.is_some(), egui::Button::new("Copy fragment"))
+                .on_disabled_hover_text("Set the V markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::Op(copy));
+                ui.close();
+            }
+            let play = if self.playing {
+                "Stop playback"
+            } else {
+                "Play"
+            };
+            if ui.button(play).clicked() {
+                actions.push(if self.playing {
+                    ViewAction::StopPlay
+                } else {
+                    ViewAction::Play
+                });
+                ui.close();
+            }
+        });
         let fresp = ui.interact(faxis, id.with("faxis"), Sense::drag());
         let tresp = ui.interact(taxis, id.with("taxis"), Sense::drag());
 
@@ -879,6 +948,150 @@ impl SonogramView {
                     );
                 }
             });
+        });
+    }
+}
+
+impl SonogramView {
+    /// Operations toolbar (SA's lower-panel functions). Buttons are disabled with an
+    /// explanation when the required selection or signal kind is missing.
+    fn ops_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &Selection,
+        signal: &Signal,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let sr = self.sr();
+        let auto_edge = 2.0 * sr / self.fft_size as f64;
+        let edge = self.edge_hz.unwrap_or(auto_edge);
+        let spec = sa_dsp::spectral::BandSpec {
+            transition_hz: Some(edge),
+            ..Default::default()
+        };
+        let taps = spec.taps(sr);
+        let edge_tip = format!(
+            "Edge: transition width of Filter, Remove band/rectangle, Shift band down, Invert \
+             and (real signals) Shift spectrum. The band between the H markers stays flat; \
+             everything farther than the edge from it is ≥ 90 dB down.\n\
+             Now {edge:.2} Hz{}: {taps} taps, impulse response {:.3} s (a narrower edge \
+             means a longer filter and longer ringing).",
+            if self.edge_hz.is_none() {
+                " (auto: 2 × sonogram bin)"
+            } else {
+                ""
+            },
+            taps as f64 / sr
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Edge").on_hover_text(&edge_tip);
+            let mut e = edge;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut e)
+                        .range(sr * 1e-6..=sr / 4.0)
+                        .speed(0.1)
+                        .max_decimals(3)
+                        .suffix(" Hz"),
+                )
+                .on_hover_text(&edge_tip)
+                .changed()
+            {
+                self.edge_hz = Some(e);
+            }
+            if ui
+                .selectable_label(self.edge_hz.is_none(), "auto")
+                .on_hover_text("Edge = 2 × the sonogram bin width (follows SizeFFT)")
+                .clicked()
+            {
+                self.edge_hz = None;
+            }
+            ui.separator();
+            for kind in OpKind::ALL {
+                let mut op = Operation::new(kind);
+                match kind {
+                    OpKind::Resample => op.params.sr = Some(self.resample_sr),
+                    OpKind::Shift => op.params.hz = Some(self.shift_hz),
+                    _ => {}
+                }
+                if matches!(
+                    kind,
+                    OpKind::Filter
+                        | OpKind::RemoveBand
+                        | OpKind::RemoveRect
+                        | OpKind::ShiftDown
+                        | OpKind::ShiftDownInverted
+                        | OpKind::Invert
+                        | OpKind::Shift
+                ) {
+                    op.params.transition_hz = Some(edge);
+                }
+                let check = op.check(signal, sel);
+                let mut tip = kind.tooltip().to_string();
+                if kind == OpKind::Invert {
+                    tip.push_str(if sel.freq.is_some() {
+                        "\n\nNow: inside the H band."
+                    } else {
+                        "\n\nNow: whole spectrum."
+                    });
+                }
+                let r = ui
+                    .add_enabled(check.is_ok(), egui::Button::new(kind.label()).small())
+                    .on_hover_text(&tip);
+                let r = match &check {
+                    Err(m) => r.on_disabled_hover_text(format!("{tip}\n\nUnavailable: {m}")),
+                    Ok(()) => r,
+                };
+                if r.clicked() {
+                    actions.push(ViewAction::Op(op));
+                }
+                match kind {
+                    OpKind::Resample => {
+                        // Up to 64 × the current SR (the result size is checked as well).
+                        ui.add(
+                            egui::DragValue::new(&mut self.resample_sr)
+                                .range(1.0..=64.0 * sr)
+                                .speed(1.0)
+                                .max_decimals(6)
+                                .suffix(" Hz"),
+                        )
+                        .on_hover_text("Target sample rate (fractional values allowed)");
+                    }
+                    OpKind::Shift => {
+                        ui.add(
+                            egui::DragValue::new(&mut self.shift_hz)
+                                .range(-1.0e9..=1.0e9)
+                                .speed(1.0)
+                                .max_decimals(6)
+                                .prefix("Δf ")
+                                .suffix(" Hz"),
+                        )
+                        .on_hover_text("Shift Δf in Hz (fractional, may be negative)");
+                    }
+                    OpKind::IqToReal | OpKind::Derivative => {
+                        ui.separator();
+                    }
+                    _ => {}
+                }
+            }
+            ui.separator();
+            let (label, action, tip) = if self.playing {
+                ("■ Stop", ViewAction::StopPlay, "Stop playback")
+            } else {
+                (
+                    "▶ Play",
+                    ViewAction::Play,
+                    "Play the V fragment (or the whole signal) through the default audio \
+                     device; complex signals play their real part. Any other function stops it.",
+                )
+            };
+            if ui
+                .add(egui::Button::new(label).small())
+                .on_hover_text(tip)
+                .clicked()
+            {
+                actions.push(action);
+            }
         });
     }
 }

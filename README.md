@@ -9,7 +9,9 @@ receiver or protocol decoder.
 Written in Rust with egui/eframe and wgpu. See [REQUIREMENTS.md](REQUIREMENTS.md)
 for the feature list and [ARCHITECTURE.md](ARCHITECTURE.md) for the design and milestones.
 
-Status: **M1**: GPU sonogram window (tiles + LOD), V/H markers, info fields A–G, zoom.
+Status: **M2**: signal preparation — Filter, Remove band/rectangle, Shift band down (direct /
+inverted), Invert spectrum, I/Q → Real, Limiter, Derivative, Copy fragment, fractional Resample,
+Shift spectrum, Save As, History, Playback (on top of M1: GPU sonogram, V/H markers, A–G, zoom).
 
 ## Build and run
 
@@ -23,6 +25,8 @@ cargo run --release -p sa-cli -- info rec.cs16 --type i16 --iq --raw-sr 2400000
 cargo run --release -p sa-cli -- gen bpsk --sr 8000 --freq 1800 --baud 300 --dur 5 --snr 20 -o bpsk.wav
 cargo run --release -p sa-cli -- gen qpsk --freq 1800 --baud 600 --dur 10 --amp 0.3 --add-tone 3000:0.1 --snr 25 -o q.wav
 cargo run --release -p sa-cli -- sonogram q.wav -o q.png --fft 1024 --hop 256 --win kaiser --image 50 --palette sa
+cargo run --release -p sa-cli -- op filter q.wav --f 1500:2100 -o filtered.wav
+cargo run --release -p sa-cli -- op resample q.wav --sr 8061.58 -o r.wav   # also: shift --hz, shift_down, ...
 cargo test --workspace
 cargo bench -p sa-dsp      # STFT throughput;  cargo bench -p sa-analysis: first-screen time
 ```
@@ -58,6 +62,36 @@ Lower toolbar: **Zoom to H band** (frequency to the H markers, time to the V mar
 progress indicator with **Stop**. Info fields: A/B H-marker frequencies, C = |B−A|,
 D = Δt between the V markers (`MM:SS.mmm.uuu`), E = 1/Δt, F/G = times of the V markers.
 
+### Operations (lower toolbar, SA's T-functions)
+
+Every operation runs in the background (progress + **Stop** in the status bar) and opens its
+result in a **new window** titled with its provenance (`q.wav ▸ Filter 1500–2100 Hz`); the
+source window is never changed. Buttons are disabled, with a tooltip saying why, when the
+required markers are missing.
+
+| Button | SA function | Needs |
+|---|---|---|
+| Filter / Remove band | T-3 / T-4: keep / cut the H band (steep zero-phase FIR, edges outside the band, ≥ 90 dB) | H |
+| Remove rectangle | T-5: cut the H band between the V markers only (5 ms crossfades) | V + H |
+| Shift band down / (inv.) | T-15 / T-16: move the H band to just above 0 Hz, without / with inversion (guard 5 % of the bandwidth) | H |
+| Invert spectrum | T-17: mirror inside the H band, or the whole spectrum without H markers | – |
+| I/Q → Real | T-14: complex at SR → real at 2·SR, f → f + SR/2 | I/Q |
+| Limiter, Derivative | T-13, T-21 | – |
+| Copy fragment | T-18: the V fragment, sample-exact | V |
+| Resample [SR] | T-19: fractional target SR (e.g. 8061.58), polyphase windowed sinc, ≥ 90 dB | – |
+| Shift spectrum [Δf] | T-20: by a fractional Δf (real signals via the analytic signal) | – |
+| ▶ Play | T-2: V fragment or whole file on the default audio device; any other action stops it | – |
+
+**Edge** sets the transition width of the band operations (default *auto* = 2 × the sonogram bin
+width, `2·SR/SizeFFT`; the tooltip shows the resulting filter length). Results larger than
+2³¹ samples or half of the physical memory are refused with a message.
+
+Right-click the sonogram for **Save As…** (WAV float32/PCM16 or RAW float32/int16; I/Q as stereo
+WAV or interleaved RAW). A fractional sample rate is kept exactly: WAV files get an extra `saSR`
+chunk (read back by this program; the header holds the rounded rate), RAW files a `<file>.json`
+sidecar that **Open As Data** uses to prefill its dialog. Saving over a source file is refused. **Window → History** shows the document graph; click to focus a window.
+The same operations are available as `sa op <name> <file> [--t A:B] [--f LO:HI] ...`.
+
 ### Screenshot mode
 
 For visual checks and documentation the app can render a window and exit:
@@ -65,10 +99,10 @@ For visual checks and documentation the app can render a window and exit:
 ```sh
 signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 256 --win hann \
     --palette viridis --image 60 --alc --waveform --view-time 2:4 --view-freq 1000:3000 \
-    --select-time 2.5:3.0 --select-freq 1500:2100 --timeout 30] files...
+    --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30] files...
 ```
 
-It waits until the files are loaded and the visible sonogram tiles are computed (or the
+`--op` applies an operation to the first file (with the `--select-*` markers). It waits until the files are loaded and the visible sonogram tiles are computed (or the
 timeout), saves the PNG (physical pixels) and quits. Stereo files load channel L, or I/Q with
 `--iq`.
 
@@ -80,9 +114,9 @@ Source files are always opened read-only and never modified.
 |---|---|
 | `sa-core` | Data model: samples (`f32` / `Complex<f32>`), V/H selection, signal parameters (Br, carrier), document graph |
 | `sa-io` | WAV reader (own RIFF parser: PCM 8/16/24/32, float 32/64, extensible), RAW reader, WAV/RAW writers, read-only mmap |
-| `sa-dsp` | Pure DSP math with no UI dependencies: window functions, STFT (realfft/rustfft + rayon) |
-| `sa-analysis` | SA analysis modules, no UI dependencies: tiled LOD sonogram model with background worker and LRU cache |
-| `sa-gen` | Deterministic test signals: tones, Gaussian noise at a given SNR, BPSK/QPSK |
+| `sa-dsp` | Pure DSP math with no UI dependencies: window functions, STFT, FIR design + zero-phase overlap-save, band/shift/inversion ops, fractional resampler, tone measurement |
+| `sa-analysis` | SA analysis modules, no UI dependencies: tiled LOD sonogram model; operation registry (M2) shared by app and CLI |
+| `sa-gen` | Deterministic test signals: tones, noise at a given SNR, PSK/QAM-16 with RRC/Gaussian pulses, MSK/GMSK, FSK/MFSK |
 | `sa-jobs` | Background jobs with progress and cancellation |
 | `sa-render` | Palettes and dB→colour mapping (CPU, shared with the shader); wgpu sonogram renderer (feature `gpu`) |
 | `sa-app` | Desktop application, binary `signals-analyzer` |

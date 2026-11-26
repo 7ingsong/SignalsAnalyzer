@@ -106,8 +106,11 @@ pub struct WavFormat {
     pub extensible: bool,
     /// Number of interleaved channels.
     pub channels: u16,
-    /// Sample rate in Hz.
+    /// Sample rate in Hz (the integer header field).
     pub sample_rate: u32,
+    /// Exact (fractional) sample rate from a Signals Analyzer `saSR` chunk, if present and
+    /// consistent with the header (rounds to within 1 Hz of `sample_rate`).
+    pub exact_sample_rate: Option<f64>,
     /// Bits per sample (container size) from the header.
     pub bits_per_sample: u16,
     /// Valid bits per sample (extensible only).
@@ -216,6 +219,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
     }
 
     let mut fmt: Option<&[u8]> = None;
+    let mut exact_sr: Option<f64> = None;
     let mut data: Option<(usize, usize, bool)> = None;
     let mut chunks = Vec::new();
     let mut data_size_unknown = false;
@@ -230,6 +234,10 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         chunks.push(chunk_id(id));
         match id {
             b"fmt " if fmt.is_none() => fmt = Some(&bytes[body..body + len]),
+            b"saSR" if len >= 8 => {
+                let v = f64::from_le_bytes(bytes[body..body + 8].try_into().expect("8 bytes"));
+                exact_sr = Some(v);
+            }
             b"data" if data.is_none() => {
                 if declared == 0 && available > 0 && !looks_like_chunk(&bytes[body..]) {
                     // Size never filled in (recording still in progress or the recorder
@@ -318,6 +326,8 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
     }
 
     let frames = (data_len / usize::from(block_align)) as u64;
+    let exact_sample_rate =
+        exact_sr.filter(|v| v.is_finite() && *v > 0.0 && (v - f64::from(sample_rate)).abs() <= 1.0);
     Ok(WavFormat {
         raw_format_tag,
         format_tag,
@@ -325,6 +335,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         extensible,
         channels,
         sample_rate,
+        exact_sample_rate,
         bits_per_sample,
         valid_bits,
         channel_mask,
@@ -525,7 +536,10 @@ impl WavFile {
         };
         Ok(Signal {
             info: SignalInfo {
-                sample_rate: f64::from(self.format.sample_rate),
+                sample_rate: self
+                    .format
+                    .exact_sample_rate
+                    .unwrap_or(f64::from(self.format.sample_rate)),
                 len: samples.len(),
                 kind: samples.kind(),
                 source,

@@ -1,6 +1,7 @@
 //! Signals Analyzer desktop application.
 
 mod app;
+mod audio;
 mod loader;
 mod overview;
 mod screenshot;
@@ -63,6 +64,13 @@ struct Args {
     /// Initial frequency zoom LO:HI Hz.
     #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
     view_freq: Option<(f64, f64)>,
+    /// Apply an operation to the first file after loading (e.g. `filter`, `resample`); the
+    /// result opens in a new window. Uses --select-time / --select-freq as the markers.
+    #[arg(long, value_name = "NAME")]
+    op: Option<String>,
+    /// Operation parameter KEY=VALUE (e.g. `sr=8061.58`, `hz=-100`); repeatable.
+    #[arg(long = "op-arg", value_name = "KEY=VALUE")]
+    op_args: Vec<String>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -114,6 +122,26 @@ fn main() -> eframe::Result {
         },
         None => None,
     };
+    let op = match &args.op {
+        Some(name) => {
+            let mut kv = Vec::new();
+            for a in &args.op_args {
+                let Some((k, v)) = a.split_once('=') else {
+                    eprintln!("expected KEY=VALUE, got '{a}'");
+                    std::process::exit(2);
+                };
+                kv.push((k.to_string(), v.to_string()));
+            }
+            match sa_analysis::Operation::parse(name, &kv) {
+                Ok(op) => Some(op),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        None => None,
+    };
     let view = sonogram_view::StartupView {
         fft_size: args.fft,
         hop: args.hop,
@@ -136,6 +164,7 @@ fn main() -> eframe::Result {
         }),
         view,
         iq: args.iq,
+        op,
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

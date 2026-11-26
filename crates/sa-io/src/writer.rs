@@ -31,8 +31,10 @@ fn interleaved(samples: &Samples) -> Box<dyn Iterator<Item = f32> + '_> {
 
 /// Write `samples` as WAV to `w`.
 ///
-/// The WAV header stores an integer sample rate, so `sample_rate` is rounded; a fractional
-/// SR is therefore not preserved (use RAW + sidecar or the session format for that).
+/// The WAV header stores an integer sample rate, so `sample_rate` is rounded. A fractional SR
+/// (e.g. 8061.58 Hz after Resample) is additionally written exactly as an `saSR` chunk
+/// (8-byte little-endian `f64`) after `fmt `; [`crate::WavFile`] prefers it when present, other
+/// programs ignore the unknown chunk. Integer rates give the plain 44-byte header.
 ///
 /// # Errors
 /// [`Error::InvalidParameter`] if the rounded SR is < 1 or > `u32::MAX`, if the byte rate
@@ -70,8 +72,10 @@ pub fn write_wav<W: Write>(
         ))
     })?;
     let data_len = samples.len() as u64 * u64::from(block_align);
-    // fmt (16 + 8) + data header (8) + "WAVE" (4)
-    let riff_len = 4 + 24 + 8 + data_len + (data_len & 1);
+    let exact = sample_rate.fract() != 0.0;
+    let sr_chunk: u64 = if exact { 16 } else { 0 };
+    // fmt (16 + 8) + [saSR (8 + 8)] + data header (8) + "WAVE" (4)
+    let riff_len = 4 + 24 + sr_chunk + 8 + data_len + (data_len & 1);
     if riff_len > u64::from(u32::MAX) {
         return Err(Error::InvalidParameter(
             "signal too large for a WAV file (> 4 GiB)".into(),
@@ -89,6 +93,11 @@ pub fn write_wav<W: Write>(
     header.extend_from_slice(&byte_rate.to_le_bytes());
     header.extend_from_slice(&block_align.to_le_bytes());
     header.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
+    if exact {
+        header.extend_from_slice(b"saSR");
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.extend_from_slice(&sample_rate.to_le_bytes());
+    }
     header.extend_from_slice(b"data");
     header.extend_from_slice(&(data_len as u32).to_le_bytes());
     w.write_all(&header)?;
@@ -124,6 +133,39 @@ pub fn write_wav_file(
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Absolute, symlink-resolved form of `p`; for a file that does not exist yet, its parent
+/// directory is resolved and the file name appended.
+fn resolved(p: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let name = p.file_name()?;
+    let parent = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::env::current_dir().ok()?,
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+/// `true` if `a` and `b` name the same file. Used to refuse overwriting a source file (G-2).
+///
+/// When both exist, file identity is compared (device + inode on Unix, volume serial + file
+/// index on Windows, via the `same-file` crate), so hard links and different spellings on
+/// case-insensitive file systems are detected. Otherwise the resolved paths (`..`, symlinks,
+/// relative paths) are compared.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if a.exists()
+        && b.exists()
+        && let Ok(same) = same_file::is_same_file(a, b)
+    {
+        return same;
+    }
+    match (resolved(a), resolved(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 /// Write `samples` as a headerless stream (complex: interleaved I, Q).
@@ -165,6 +207,49 @@ mod tests {
         assert_eq!(w.format().sample_rate, 44100);
         assert_eq!(w.format().channels, 1);
         assert_eq!(w.read(ChannelSelection::LEFT).unwrap(), s);
+    }
+
+    #[test]
+    fn same_file_detection() {
+        let dir = std::env::temp_dir().join(format!("sa-io-same-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let a = dir.join("a.wav");
+        std::fs::write(&a, b"x").unwrap();
+        assert!(same_file(&a, &dir.join("sub/../a.wav")));
+        assert!(!same_file(&a, &dir.join("b.wav")));
+        assert!(same_file(&dir.join("new.wav"), &dir.join("sub/../new.wav")));
+        // Hard link: different path, same file.
+        let link = dir.join("sub/link.wav");
+        std::fs::hard_link(&a, &link).unwrap();
+        assert!(same_file(&a, &link));
+        // Different case: the same file only on a case-insensitive file system.
+        let upper = dir.join("A.WAV");
+        if upper.exists() {
+            assert!(same_file(&a, &upper), "case-insensitive FS");
+        } else {
+            assert!(!same_file(&a, &upper), "case-sensitive FS");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fractional_sample_rate_survives() {
+        let s: Samples = ramp().into();
+        let mut buf = Vec::new();
+        write_wav(&mut buf, &s, 7014.32, WavSampleFormat::Float32).unwrap();
+        let w = WavFile::from_bytes(buf).unwrap();
+        assert_eq!(w.format().sample_rate, 7014);
+        assert_eq!(w.format().exact_sample_rate, Some(7014.32));
+        assert_eq!(w.format().chunks, vec!["fmt ", "saSR", "data"]);
+        let sig = w.read_signal(ChannelSelection::LEFT).unwrap();
+        assert_eq!(sig.info.sample_rate, 7014.32);
+        assert_eq!(sig.samples, s);
+        // Integer rates: no extra chunk.
+        let mut buf = Vec::new();
+        write_wav(&mut buf, &s, 8000.0, WavSampleFormat::Float32).unwrap();
+        let w = WavFile::from_bytes(buf).unwrap();
+        assert_eq!(w.format().exact_sample_rate, None);
+        assert_eq!(w.format().chunks, vec!["fmt ", "data"]);
     }
 
     #[test]

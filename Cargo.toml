@@ -34,6 +34,8 @@ rustfft = "6.4"
 realfft = "3.5"
 rayon = "1.10"
 png = "0.18"
+cpal = "0.18"
+same-file = "1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [workspace.lints.rust]

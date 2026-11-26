@@ -17,7 +17,11 @@
 //! Tiles are computed lazily for the visible region only, on a dedicated background worker
 //! thread (parallel over columns on the rayon pool; the bands of one time tile are computed in
 //! one pass) and cached in an LRU cache with a memory cap. Tiles used by the latest view are
-//! never evicted; prefetch is skipped when it would exceed the cap, so the cache cannot thrash.
+//! never evicted; fallback tiles shown in place of missing ones are protected only until all
+//! the slots they cover have their exact tile. Prefetch is budgeted against the protected set
+//! (old, evictable tiles make room for it) and skipped when the protected set plus the missing
+//! and prefetched tiles would exceed the cap, so the cache cannot thrash. The cache can exceed
+//! the cap only by the protected set of one view (visible tiles + up to 256 needed fallbacks).
 //! The UI thread only looks up cached tiles ([`SonogramModel::tiles_for_view_2d`]) and never
 //! waits for computation; dropping the model never joins the worker.
 //!
@@ -308,6 +312,26 @@ impl Layout {
         ((f - self.f0()) / self.df() + 0.5) / p - 0.5
     }
 
+    /// Display time range `(t0, t1)` (clipped to the file) and frequency edges `(f_lo, f_hi)`
+    /// of the tile slot `(level, blevel, index, band)`.
+    fn slot_ranges(
+        &self,
+        level: u8,
+        blevel: u8,
+        index: u64,
+        band: u32,
+    ) -> ((f64, f64), (f64, f64)) {
+        let span = self.tile_span(level);
+        let c0 = index as usize * span;
+        let c1 = (c0 + span).min(self.n_cols);
+        let t0 = self.col_to_time(c0 as f64).max(0.0);
+        let t1 = self.col_to_time(c1 as f64).min(self.duration());
+        let (b0, n) = self.band_range(blevel, band);
+        let w = self.df() * f64::from(1u32 << blevel);
+        let base = self.f0() - self.df() / 2.0;
+        ((t0, t1), (base + b0 as f64 * w, base + (b0 + n) as f64 * w))
+    }
+
     /// Estimated size in bytes of one tile at `blevel`.
     fn tile_bytes(&self, blevel: u8) -> usize {
         (self.tile_cols * (self.band_size(blevel) + 1)) * std::mem::size_of::<f32>()
@@ -359,6 +383,11 @@ struct State {
     /// Clock at the start of the latest view request: tiles used since then (the visible set,
     /// tiles computed for it) are never evicted, so a view larger than the cap cannot thrash.
     protect_from: u64,
+    /// Fallback tiles of the latest view → the missing exact slots they stand in for. A
+    /// fallback is protected like the visible set, but becomes evictable as soon as all of
+    /// its slots have their exact tile (so fallbacks cannot keep the cache above the cap once
+    /// the view is complete).
+    fallbacks: HashMap<TileKey, Vec<TileKey>>,
     queue: VecDeque<TileKey>,
     /// Keys being computed (one time tile, possibly several bands).
     in_flight: Vec<TileKey>,
@@ -393,7 +422,7 @@ impl State {
             let Some(victim) = self
                 .cache
                 .iter()
-                .filter(|(k, e)| **k != key && e.last_used < self.protect_from)
+                .filter(|(k, e)| **k != key && self.evictable(k, e))
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
             else {
@@ -402,7 +431,29 @@ impl State {
             if let Some(e) = self.cache.remove(&victim) {
                 self.cache_bytes -= e.tile.bytes();
             }
+            self.fallbacks.remove(&victim);
         }
+    }
+
+    /// A fallback of the latest view whose exact replacements are all cached.
+    fn replaced_fallback(&self, key: &TileKey) -> bool {
+        self.fallbacks
+            .get(key)
+            .is_some_and(|slots| slots.iter().all(|s| self.cache.contains_key(s)))
+    }
+
+    /// Not used since the latest view request, or a fallback that is no longer needed.
+    fn evictable(&self, key: &TileKey, e: &CacheEntry) -> bool {
+        e.last_used < self.protect_from || self.replaced_fallback(key)
+    }
+
+    /// Bytes of tiles that cannot be evicted now (visible set, needed fallbacks, prefetch).
+    fn protected_bytes(&self) -> usize {
+        self.cache
+            .iter()
+            .filter(|(k, e)| !self.evictable(k, e))
+            .map(|(_, e)| e.tile.bytes())
+            .sum()
     }
 }
 
@@ -453,6 +504,7 @@ impl SonogramModel {
                 cap_bytes: DEFAULT_CACHE_BYTES,
                 clock: 0,
                 protect_from: 0,
+                fallbacks: HashMap::new(),
                 queue: VecDeque::new(),
                 in_flight: Vec::new(),
                 stopped: false,
@@ -662,6 +714,27 @@ impl SonogramModel {
                 fallback.drain(..fallback.len() - MAX_FALLBACK);
             }
         }
+        type SlotRange = (TileKey, (f64, f64), (f64, f64));
+        let slot_ranges: Vec<SlotRange> = missing
+            .iter()
+            .map(|k| {
+                let (t, f) = layout.slot_ranges(k.level, k.blevel, k.index, k.band);
+                (*k, t, f)
+            })
+            .collect();
+        st.fallbacks = fallback
+            .iter()
+            .map(|(k, t)| {
+                let (ts, te) = t.time_range();
+                let (fs, fe) = t.freq_range();
+                let covers = slot_ranges
+                    .iter()
+                    .filter(|(_, (a, b), (lo, hi))| te > *a && ts < *b && fe > *lo && fs < *hi)
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                (*k, covers)
+            })
+            .collect();
 
         let total = ((i1 - i0 + 1) * (b1 - b0 + 1)) as usize;
         let n_missing = missing.len();
@@ -674,9 +747,11 @@ impl SonogramModel {
                     .abs()
                     .total_cmp(&(b.index as f64 - mid).abs())
             });
-            // Prefetch neighbours only while they fit under the cap.
+            // Prefetch neighbours only while they fit under the cap next to the protected set
+            // (visible tiles, the fallbacks still needed, the missing tiles to come). Old
+            // evictable tiles do not count: they make room for the prefetch.
             let tile_bytes = layout.tile_bytes(blevel);
-            let mut budget = st.cap_bytes.saturating_sub(st.cache_bytes);
+            let mut budget = st.cap_bytes.saturating_sub(st.protected_bytes());
             budget = budget.saturating_sub(n_missing * tile_bytes);
             for i in [i0 - 1, i1 + 1] {
                 if !(0..=last).contains(&i) {
@@ -1160,6 +1235,72 @@ mod tests {
             notified.load(Ordering::Relaxed),
             before,
             "tiles keep being recomputed"
+        );
+    }
+
+    #[test]
+    fn full_cache_still_prefetches_neighbours() {
+        // Browse until the cache is full of old (evictable) tiles, then pan: the neighbours of
+        // the new view must still be prefetched (M1 review: the budget used to count old tiles).
+        let sr = 8000.0;
+        let x = sa_gen::white_noise(8000 * 120, 0.1, false, 21);
+        let m = SonogramModel::new(x, sr, params(256, 16)).unwrap();
+        let tile = 512 * 129 * 4 + 512 * 4;
+        m.set_cache_cap(8 * tile);
+        for k in 0..10 {
+            let t0 = 5.0 + k as f64 * 10.0;
+            settle(&m, t0, t0 + 0.5, 500.0);
+            assert!(m.wait_idle(Duration::from_secs(10)));
+        }
+        let (_, bytes) = m.cache_usage();
+        assert!(bytes >= 6 * tile, "cache should be full: {bytes}");
+        let v = settle(&m, 60.0, 60.5, 500.0);
+        assert!(m.wait_idle(Duration::from_secs(10)));
+        let keys: Vec<TileKey> = v.tiles.iter().map(|t| t.key).collect();
+        let lo = keys.iter().map(|k| k.index).min().unwrap();
+        let hi = keys.iter().map(|k| k.index).max().unwrap();
+        let st = m.shared.lock();
+        for i in [lo - 1, hi + 1] {
+            let k = TileKey {
+                index: i,
+                ..keys[0]
+            };
+            assert!(st.cache.contains_key(&k), "neighbour {i} not prefetched");
+        }
+        assert!(st.cache_bytes <= 8 * tile + tile, "{}", st.cache_bytes);
+    }
+
+    #[test]
+    fn replaced_fallbacks_become_evictable() {
+        // Tiles of several coarser levels serve as fallbacks while zooming in; once the exact
+        // tiles exist the fallbacks must not hold the cache above the cap.
+        let sr = 8000.0;
+        let x = sa_gen::white_noise(8000 * 60, 0.1, false, 22);
+        let m = SonogramModel::new(x, sr, params(256, 16)).unwrap();
+        let tile = 512 * 129 * 4 + 512 * 4;
+        for (a, b) in [
+            (0.0, 60.0),
+            (20.0, 40.0),
+            (26.0, 34.0),
+            (28.0, 32.0),
+            (29.0, 31.0),
+        ] {
+            settle(&m, a, b, 400.0);
+            assert!(m.wait_idle(Duration::from_secs(10)));
+        }
+        m.set_cache_cap(3 * tile);
+        // Zoom in: the exact level-0 tile is missing at first, coarse tiles are fallbacks.
+        let v = m.tiles_for_view(30.05, 30.15, 400.0);
+        assert_eq!(v.level, 0);
+        assert!(v.missing > 0 && v.tiles.len() >= 4, "{}", v.tiles.len());
+        // Let the worker finish without a new view request (no new protect_from).
+        assert!(m.wait_idle(Duration::from_secs(10)));
+        let st = m.shared.lock();
+        assert!(
+            st.cache_bytes <= 3 * tile,
+            "fallbacks kept the cache over the cap: {} > {}",
+            st.cache_bytes,
+            3 * tile
         );
     }
 

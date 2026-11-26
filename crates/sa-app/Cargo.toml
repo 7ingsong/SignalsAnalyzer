@@ -23,6 +23,10 @@ egui-wgpu.workspace = true
 clap.workspace = true
 rfd.workspace = true
 serde_json.workspace = true
+cpal.workspace = true
+
+[dev-dependencies]
+sa-gen.workspace = true
 
 [lints]
 workspace = true

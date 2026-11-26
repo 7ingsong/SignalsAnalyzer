@@ -26,6 +26,78 @@ enum Command {
     Gen(GenArgs),
     /// Render a sonogram PNG (same STFT and palettes as the app).
     Sonogram(SonogramArgs),
+    /// Apply a signal-preparation operation (same as the app's lower toolbar) and save the
+    /// result. Operations: filter, remove_band, remove_rect, shift_down, shift_down_inv,
+    /// invert, iq_to_real, limiter, derivative, copy, resample, shift.
+    Op(OpArgs),
+}
+
+#[derive(Debug, Args)]
+struct OpArgs {
+    /// Operation name.
+    name: String,
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
+    /// Resample: target sample rate in Hz (fractional allowed).
+    #[arg(long, allow_negative_numbers = true)]
+    sr: Option<f64>,
+    /// Shift spectrum: Δf in Hz (fractional, may be negative).
+    #[arg(long, allow_negative_numbers = true)]
+    hz: Option<f64>,
+    /// Shift band down: guard between 0 Hz and the band, Hz.
+    #[arg(long)]
+    guard: Option<f64>,
+    /// Band filters: transition (edge) width in Hz.
+    #[arg(long)]
+    transition: Option<f64>,
+    /// Limiter: clip threshold (omit for the ideal limiter).
+    #[arg(long)]
+    threshold: Option<f64>,
+    /// Further parameters as KEY=VALUE (atten, cutoff, fade, scale_by_sr, ...).
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    params: Vec<String>,
+    /// Output format: wav-f32 (default, lossless), wav-pcm16, raw-f32, raw-i16
+    /// (I/Q → stereo WAV or interleaved RAW).
+    #[arg(long, value_enum, default_value_t = SaveFormat::WavF32)]
+    format: SaveFormat,
+    /// Output file.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SaveFormat {
+    /// WAV, 32-bit float.
+    WavF32,
+    /// WAV, 16-bit PCM.
+    WavPcm16,
+    /// Headerless little-endian float32.
+    RawF32,
+    /// Headerless little-endian int16.
+    RawI16,
+}
+
+fn parse_pair(s: &str) -> Result<(f64, f64), String> {
+    let (a, b) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected A:B, got '{s}'"))?;
+    let a: f64 = a.trim().parse().map_err(|_| format!("bad number '{a}'"))?;
+    let b: f64 = b.trim().parse().map_err(|_| format!("bad number '{b}'"))?;
+    if !(a.is_finite() && b.is_finite()) {
+        return Err(format!("bad range '{s}'"));
+    }
+    Ok((a, b))
 }
 
 #[derive(Debug, Args)]
@@ -125,6 +197,26 @@ enum GenKind {
     Bpsk,
     /// QPSK at carrier --freq and symbol rate --baud.
     Qpsk,
+    /// 8-PSK (pulse shape --pulse).
+    Psk8,
+    /// 16-QAM (pulse shape --pulse).
+    Qam16,
+    /// MSK at carrier --freq and bit rate --baud.
+    Msk,
+    /// GMSK with B·T --bt.
+    Gmsk,
+    /// Continuous-phase FSK/MFSK centred at --freq: --levels tones spaced by --shift Hz.
+    Fsk,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PulseKind {
+    /// Rectangular pulses.
+    Rect,
+    /// Root-raised cosine (roll-off --alpha).
+    Rrc,
+    /// Gaussian-filtered rectangle (--bt).
+    Gauss,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -165,6 +257,21 @@ struct GenArgs {
     /// Add a real (or, with --complex, complex) tone FREQ:AMP on top of the signal; repeatable.
     #[arg(long = "add-tone", value_name = "FREQ:AMP", value_parser = parse_tone, allow_hyphen_values = true)]
     add_tone: Vec<(f64, f64)>,
+    /// Pulse shape for bpsk/qpsk/psk8/qam16.
+    #[arg(long, value_enum, default_value_t = PulseKind::Rect)]
+    pulse: PulseKind,
+    /// RRC roll-off α.
+    #[arg(long, default_value_t = 0.35)]
+    alpha: f64,
+    /// Gaussian B·T (gmsk, --pulse gauss).
+    #[arg(long, default_value_t = 0.3)]
+    bt: f64,
+    /// FSK tone spacing in Hz.
+    #[arg(long, default_value_t = 200.0)]
+    shift: f64,
+    /// FSK number of tones.
+    #[arg(long, default_value_t = 2)]
+    levels: u32,
     /// Random seed (noise, symbols).
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -205,6 +312,120 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Info(a) => info(&a, out),
         Command::Gen(a) => gen_signal(&a, out),
         Command::Sonogram(a) => sonogram(&a, out),
+        Command::Op(a) => run_op(&a, out),
+    }
+}
+
+fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::{OpError, Operation};
+    let mut kv: Vec<(String, String)> = Vec::new();
+    for (k, v) in [
+        ("sr", a.sr),
+        ("hz", a.hz),
+        ("guard", a.guard),
+        ("transition", a.transition),
+        ("threshold", a.threshold),
+    ] {
+        if let Some(v) = v {
+            kv.push((k.into(), v.to_string()));
+        }
+    }
+    for p in &a.params {
+        let (k, v) = p
+            .split_once('=')
+            .with_context(|| format!("expected KEY=VALUE, got '{p}'"))?;
+        kv.push((k.into(), v.into()));
+    }
+    let op = Operation::parse(&a.name, &kv).map_err(anyhow::Error::msg)?;
+    if sa_io::same_file(&a.output, &a.file) {
+        bail!(
+            "refusing to overwrite the source file {} (sources are never modified)",
+            a.file.display()
+        );
+    }
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let sr = sig.info.sample_rate;
+    let mut sel = sa_core::Selection::default();
+    if let Some((t0, t1)) = a.time {
+        let s = |t: f64| (t.max(0.0) * sr).round() as usize;
+        sel = sel.with_time(s(t0), s(t1));
+    }
+    if let Some((lo, hi)) = a.freq {
+        sel = sel.with_freq(lo, hi);
+    }
+    let d = op
+        .apply(
+            &sig,
+            &sel,
+            &sa_core::SignalParams::default(),
+            &sa_dsp::no_progress,
+        )
+        .map_err(|e| match e {
+            OpError::Cancelled => anyhow::anyhow!("cancelled"),
+            OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", op.kind.name()),
+        })?;
+    let y = &d.signal;
+    save_signal(&a.output, &y.samples, y.info.sample_rate, a.format)?;
+    writeln!(out, "{}", d.label)?;
+    writeln!(
+        out,
+        "Wrote {} {} samples at {} Hz ({:.6} s) to {}",
+        y.info.len,
+        match y.info.kind {
+            sa_core::SignalKind::Real => "real",
+            sa_core::SignalKind::Complex => "I/Q",
+        },
+        y.info.sample_rate,
+        y.info.duration_secs(),
+        a.output.display()
+    )?;
+    let rate = y.info.sample_rate;
+    if matches!(a.format, SaveFormat::WavF32 | SaveFormat::WavPcm16) && rate.fract() != 0.0 {
+        writeln!(
+            out,
+            "Note: the WAV header stores {} Hz; the exact sample rate is {rate} Hz \
+             (kept in the file's saSR chunk)",
+            rate.round()
+        )?;
+    }
+    writeln!(
+        out,
+        "Op: {}",
+        serde_json::json!({"name": d.record.name, "params": d.record.params})
+    )?;
+    Ok(())
+}
+
+/// Save As (E-1): WAV (float32 / PCM16) or RAW (float32 / int16, little-endian);
+/// complex signals as stereo WAV (L = I, R = Q) or interleaved I/Q RAW.
+fn save_signal(path: &PathBuf, s: &Samples, sr: f64, f: SaveFormat) -> Result<()> {
+    let ctx = || format!("writing {}", path.display());
+    match f {
+        SaveFormat::WavF32 => {
+            sa_io::write_wav_file(path, s, sr, WavSampleFormat::Float32).with_context(ctx)
+        }
+        SaveFormat::WavPcm16 => {
+            sa_io::write_wav_file(path, s, sr, WavSampleFormat::Pcm16).with_context(ctx)
+        }
+        SaveFormat::RawF32 | SaveFormat::RawI16 => {
+            let t = if matches!(f, SaveFormat::RawF32) {
+                SampleType::F32
+            } else {
+                SampleType::I16
+            };
+            let mut w = std::io::BufWriter::new(std::fs::File::create(path).with_context(ctx)?);
+            sa_io::write_raw(&mut w, s, t, Endianness::Little).with_context(ctx)?;
+            w.flush().with_context(ctx)?;
+            // Sidecar with the exact SR and format, used by Open As Data.
+            let fmt = RawFormat {
+                sample_type: t,
+                endianness: Endianness::Little,
+                interleaved_iq: matches!(s, Samples::Complex(_)),
+                sample_rate: sr,
+            };
+            sa_io::write_sidecar(path, &fmt).with_context(ctx)?;
+            Ok(())
+        }
     }
 }
 
@@ -457,15 +678,22 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
         GenKind::Tone if a.complex => sa_gen::complex_tone(a.sr, n, a.freq, a.amp),
         GenKind::Tone => sa_gen::tone(a.sr, n, a.freq, a.amp, 0.0),
         GenKind::Noise => sa_gen::white_noise(n, a.amp, a.complex, a.seed),
-        GenKind::Bpsk | GenKind::Qpsk => {
-            if !(a.baud.is_finite() && a.baud > 0.0) {
-                bail!("--baud must be positive");
-            }
-            sa_gen::psk(&PskParams {
-                modulation: if matches!(a.kind, GenKind::Bpsk) {
-                    Psk::Bpsk
-                } else {
-                    Psk::Qpsk
+        _ if !(a.baud.is_finite() && a.baud > 0.0) => bail!("--baud must be positive"),
+        GenKind::Psk8 | GenKind::Qam16 | GenKind::Bpsk | GenKind::Qpsk
+            if !matches!(a.pulse, PulseKind::Rect)
+                || matches!(a.kind, GenKind::Psk8 | GenKind::Qam16) =>
+        {
+            sa_gen::shaped(&sa_gen::ShapedParams {
+                constellation: match a.kind {
+                    GenKind::Bpsk => sa_gen::Constellation::Bpsk,
+                    GenKind::Qpsk => sa_gen::Constellation::Qpsk,
+                    GenKind::Psk8 => sa_gen::Constellation::Psk8,
+                    _ => sa_gen::Constellation::Qam16,
+                },
+                pulse: match a.pulse {
+                    PulseKind::Rect => sa_gen::Pulse::Rect,
+                    PulseKind::Rrc => sa_gen::Pulse::rrc(a.alpha),
+                    PulseKind::Gauss => sa_gen::Pulse::gaussian(a.bt),
                 },
                 sample_rate: a.sr,
                 carrier: a.freq,
@@ -476,6 +704,41 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
                 seed: a.seed,
             })
         }
+        GenKind::Msk | GenKind::Gmsk => sa_gen::msk(&sa_gen::MskParams {
+            sample_rate: a.sr,
+            carrier: a.freq,
+            baud: a.baud,
+            len: n,
+            amp: a.amp,
+            bt: matches!(a.kind, GenKind::Gmsk).then_some(a.bt),
+            complex: a.complex,
+            seed: a.seed,
+        }),
+        GenKind::Fsk => sa_gen::fsk(&sa_gen::FskParams {
+            sample_rate: a.sr,
+            carrier: a.freq,
+            shift: a.shift,
+            levels: a.levels.max(2),
+            baud: a.baud,
+            len: n,
+            amp: a.amp,
+            complex: a.complex,
+            seed: a.seed,
+        }),
+        GenKind::Bpsk | GenKind::Qpsk | GenKind::Psk8 | GenKind::Qam16 => sa_gen::psk(&PskParams {
+            modulation: if matches!(a.kind, GenKind::Bpsk) {
+                Psk::Bpsk
+            } else {
+                Psk::Qpsk
+            },
+            sample_rate: a.sr,
+            carrier: a.freq,
+            baud: a.baud,
+            len: n,
+            amp: a.amp,
+            complex: a.complex,
+            seed: a.seed,
+        }),
     };
     for &(f, amp) in &a.add_tone {
         let t = if a.complex {
@@ -638,6 +901,122 @@ mod tests {
         assert!(run(&["sonogram", ws, "-o", ps, "--win", "nope"]).is_err());
         assert!(run(&["sonogram", ws, "-o", ps, "--fft", "1000"]).is_err());
         assert!(run(&["gen", "tone", "--add-tone", "abc", "-o", ws]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn op_command() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-op-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("in.wav");
+        let ws = wav.to_str().unwrap();
+        run(&[
+            "gen",
+            "tone",
+            "--sr",
+            "8000",
+            "--freq",
+            "1800",
+            "--dur",
+            "1",
+            "--add-tone",
+            "3000:0.2",
+            "--format",
+            "f32",
+            "-o",
+            ws,
+        ])
+        .unwrap();
+        let before = std::fs::read(&wav).unwrap();
+        let o = dir.join("f.wav");
+        let os = o.to_str().unwrap();
+        let text = run(&["op", "filter", ws, "--f", "1500:2100", "-o", os]).unwrap();
+        assert!(text.contains("Filter 1500–2100 Hz"), "{text}");
+        assert!(text.contains(r#""band":[1500.0,2100.0]"#), "{text}");
+        let y = WavFile::open(&o)
+            .unwrap()
+            .read(ChannelSelection::LEFT)
+            .unwrap();
+        assert_eq!(y.len(), 8000);
+        let t = sa_dsp::measure::tone(&y, 8000.0, 2900.0, 3100.0).unwrap();
+        assert!(t.amp < 1e-4, "{}", t.amp);
+        assert_eq!(std::fs::read(&wav).unwrap(), before, "source changed");
+
+        let text = run(&["op", "resample", ws, "--sr", "8061.58", "-o", os]).unwrap();
+        assert!(text.contains("at 8061.58 Hz"), "{text}");
+        assert!(text.contains("header stores 8062 Hz"), "{text}");
+        let raw = dir.join("c.raw");
+        let rs = raw.to_str().unwrap();
+        let text = run(&[
+            "op", "copy", ws, "--t", "0.25:0.5", "--format", "raw-i16", "-o", rs,
+        ])
+        .unwrap();
+        assert!(text.contains("Wrote 2000 real samples"), "{text}");
+        assert_eq!(std::fs::metadata(&raw).unwrap().len(), 4000);
+        assert_eq!(sa_io::read_sidecar(&raw).unwrap().sample_rate, 8000.0);
+        let e = run(&["op", "limiter", ws, "-o", ws])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        assert_eq!(std::fs::read(&wav).unwrap(), before, "source changed");
+        let text = run(&["op", "shift", ws, "--hz", "-100.5", "-o", os]).unwrap();
+        assert!(text.contains("Shift -100.5 Hz"), "{text}");
+        let text = run(&["op", "limiter", ws, "--param", "threshold=0.1", "-o", os]).unwrap();
+        assert!(text.contains("Limiter 0.1"), "{text}");
+        // Errors: missing selection, unknown op / parameter, I/Q op on a real signal.
+        let e = run(&["op", "filter", ws, "-o", os])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("H markers"), "{e}");
+        assert!(run(&["op", "bogus", ws, "-o", os]).is_err());
+        assert!(run(&["op", "shift", ws, "--param", "x=1", "-o", os]).is_err());
+        assert!(run(&["op", "iq_to_real", ws, "-o", os]).is_err());
+        // I/Q → Real on a stereo file loaded as I/Q: twice the SR, same amount of data.
+        let iq = dir.join("iq.wav");
+        let is = iq.to_str().unwrap();
+        run(&[
+            "gen",
+            "tone",
+            "--complex",
+            "--sr",
+            "1000",
+            "--freq",
+            "100",
+            "--format",
+            "f32",
+            "-o",
+            is,
+        ])
+        .unwrap();
+        let text = run(&["op", "iq_to_real", is, "--iq", "-o", os]).unwrap();
+        assert!(
+            text.contains("Wrote 2000 real samples at 2000 Hz"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gen_shaped_and_cpm_kinds() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-gen2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.wav");
+        let ps = p.to_str().unwrap();
+        for args in [
+            &["qpsk", "--pulse", "rrc", "--alpha", "0.25"][..],
+            &["qam16"],
+            &["psk8", "--pulse", "gauss"],
+            &["msk"],
+            &["gmsk", "--bt", "0.25"],
+            &["fsk", "--levels", "8", "--shift", "100"],
+        ] {
+            let mut v = vec!["gen"];
+            v.extend_from_slice(args);
+            v.extend_from_slice(&["--baud", "250", "--dur", "0.25", "-o", ps]);
+            let text = run(&v).unwrap();
+            assert!(text.contains("Wrote 2000 samples"), "{args:?}: {text}");
+        }
+        assert!(run(&["gen", "msk", "--baud", "0", "-o", ps]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -325,7 +325,8 @@ fn gen_edge_parameters() {
         vec!["gen", "tone", "--dur", "-1", "-o", s(&out)],
         vec!["gen", "bpsk", "--baud", "0", "-o", s(&out)],
         vec!["gen", "qpsk", "--baud", "-5", "-o", s(&out)],
-        vec!["gen", "fsk", "-o", s(&out)],
+        vec!["gen", "bogus", "-o", s(&out)],
+        vec!["gen", "fsk", "--baud", "0", "-o", s(&out)],
         vec!["gen", "tone"],
         vec!["gen", "tone", "-o", "/nonexistent-dir-sa/x.wav"],
     ] {

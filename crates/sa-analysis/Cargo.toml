@@ -10,6 +10,8 @@ authors.workspace = true
 [dependencies]
 sa-core.workspace = true
 sa-dsp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 sa-gen.workspace = true

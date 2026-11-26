@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Id, RichText};
-use sa_core::{DocGraph, DocId, SignalKind, SignalParams};
+use sa_analysis::Operation;
+use sa_analysis::ops::TITLE_SEP;
+use sa_core::{DocGraph, DocId, Selection, SignalKind};
 use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
-use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded};
+use crate::audio::{self, Player};
+use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded, OpInput, SaveFormat};
 use crate::overview::Overview;
 use crate::screenshot::{Screenshot, ScreenshotOptions};
-use crate::sonogram_view::{SonogramView, StartupView};
+use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
 
 /// Command-line options of the app.
 #[derive(Debug, Default)]
@@ -25,12 +28,16 @@ pub struct StartupOptions {
     pub view: StartupView,
     /// Load stereo files from the command line as I/Q without asking.
     pub iq: bool,
+    /// Apply this operation to the first opened document (screenshot mode).
+    pub op: Option<Operation>,
 }
 
 /// A running background job with a label for the status bar.
 struct PendingJob {
     label: String,
     handle: JobHandle<JobValue>,
+    /// Playback preparation (cancelled by any other action).
+    audio: bool,
 }
 
 /// Per-document view state (not part of the document model).
@@ -48,6 +55,12 @@ struct ChannelPrompt {
     path: PathBuf,
     format: WavFormat,
     channel: u16,
+}
+
+/// State of the Save As dialog (E-1, C-1).
+struct SaveDialog {
+    doc: DocId,
+    format: SaveFormat,
 }
 
 /// State of the "Open As Data" dialog (F-3).
@@ -75,6 +88,20 @@ pub struct SaApp {
     startup_view: StartupView,
     /// Stereo files are loaded as I/Q without asking (`--iq`).
     auto_iq: bool,
+    save_dialog: Option<SaveDialog>,
+    show_history: bool,
+    /// Window to bring to the front in the next frame.
+    focus: Option<DocId>,
+    /// Playing document and its stream (T-2).
+    player: Option<(DocId, Player)>,
+    /// Operation to apply to the first opened document (screenshot mode).
+    startup_op: Option<Operation>,
+    /// Last informational message for the status bar (e.g. "Saved …").
+    status_msg: Option<String>,
+    /// Playback request counter: results of older requests are dropped.
+    audio_gen: u64,
+    /// Document and selection being played (or prepared); a selection change stops it.
+    play_req: Option<(DocId, Selection)>,
 }
 
 impl SaApp {
@@ -98,9 +125,17 @@ impl SaApp {
             opened: 0,
             screenshot: opts
                 .screenshot
-                .map(|o| Screenshot::new(o, opts.files.len())),
+                .map(|o| Screenshot::new(o, opts.files.len() + usize::from(opts.op.is_some()))),
             startup_view: opts.view,
             auto_iq: opts.iq,
+            save_dialog: None,
+            show_history: false,
+            focus: None,
+            player: None,
+            startup_op: opts.op,
+            status_msg: None,
+            audio_gen: 0,
+            play_req: None,
         };
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
@@ -119,13 +154,21 @@ impl SaApp {
     fn open_wav(&mut self, path: PathBuf) {
         let label = format!("Reading header of {}", Self::file_name(&path));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::probe(path, ctx));
-        self.jobs.push(PendingJob { label, handle });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+        });
     }
 
     fn start_load(&mut self, path: PathBuf, source: LoadSource) {
         let label = format!("Loading {}", Self::file_name(&path));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::load(path, source, ctx));
-        self.jobs.push(PendingJob { label, handle });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+        });
     }
 
     fn add_document(&mut self, l: Loaded) {
@@ -135,15 +178,16 @@ impl SaApp {
             op,
             title,
             details,
+            parent,
+            params,
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
-        let id = self
-            .graph
-            .insert(None, op, signal, SignalParams::default(), title);
+        let id = self.graph.insert(parent, op, signal, params, title);
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
         sono.apply_startup(&self.startup_view);
-        if let Some(shot) = &self.screenshot
+        if parent.is_none()
+            && let Some(shot) = &self.screenshot
             && let Some(node) = self.graph.get_mut(id)
         {
             node.selection = shot.initial_selection(info.sample_rate);
@@ -160,6 +204,132 @@ impl SaApp {
         );
         self.opened += 1;
         self.active = Some(id);
+        self.focus = Some(id);
+        if parent.is_none()
+            && let Some(op) = self.startup_op.take()
+        {
+            self.start_op(id, op);
+        }
+    }
+
+    /// Run `op` on document `id` as a background job; the result opens in a new window.
+    fn start_op(&mut self, id: DocId, op: Operation) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        if let Err(m) = op.check(&node.signal, &node.selection) {
+            self.errors.push(format!("{}: {m}", op.kind.label()));
+            return;
+        }
+        let input = OpInput {
+            parent: id,
+            parent_title: node.title.clone(),
+            signal: node.signal.clone(),
+            selection: node.selection,
+            params: node.params,
+        };
+        let label = format!("{} ({})", op.kind.label(), short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::run_op(op, input, ctx));
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+        });
+    }
+
+    /// Stop playback and cancel a playback preparation in progress (T-2).
+    fn stop_playback(&mut self) {
+        self.player = None;
+        self.play_req = None;
+        self.audio_gen += 1;
+        for j in self.jobs.iter().filter(|j| j.audio) {
+            j.handle.cancel();
+        }
+    }
+
+    /// Carry out a window's action. Any action stops playback first (T-2).
+    fn handle_action(&mut self, id: DocId, action: ViewAction) {
+        self.stop_playback();
+        match action {
+            ViewAction::Op(op) => self.start_op(id, op),
+            ViewAction::SaveAs => {
+                self.save_dialog = Some(SaveDialog {
+                    doc: id,
+                    format: SaveFormat::default(),
+                })
+            }
+            ViewAction::Play => self.start_play(id),
+            ViewAction::StopPlay => {}
+        }
+    }
+
+    fn start_play(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let range = node
+            .selection
+            .time_clamped(node.signal.info.len)
+            .unwrap_or((0, node.signal.info.len));
+        let samples = node.signal.samples.clone();
+        let sr = node.signal.info.sample_rate;
+        let generation = self.audio_gen;
+        self.play_req = Some((id, node.selection));
+        let label = format!("Preparing playback ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::prepare_audio(id, generation, samples, range, sr, ctx)
+        });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: true,
+        });
+    }
+
+    fn start_save(&mut self, doc: DocId, format: SaveFormat) {
+        let Some(node) = self.graph.get(doc) else {
+            return;
+        };
+        let name = format!(
+            "{}.{}",
+            sanitize(short_title(&node.title)),
+            format.extension()
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save As")
+            .set_file_name(name)
+            .save_file()
+        else {
+            return;
+        };
+        // G-2: never overwrite an original recording (of this or any open window).
+        let sources: Vec<std::path::PathBuf> = self
+            .graph
+            .iter()
+            .filter_map(|n| n.signal.info.source_path.clone())
+            .collect();
+        if let Some(src) = sources.iter().find(|s| sa_io::same_file(&path, s)) {
+            self.errors.push(format!(
+                "Refusing to overwrite the source file {} — source files are never modified. \
+                 Choose another name.",
+                src.display()
+            ));
+            return;
+        }
+        let Some(node) = self.graph.get(doc) else {
+            return;
+        };
+        let samples = node.signal.samples.clone();
+        let sr = node.signal.info.sample_rate;
+        let label = format!("Saving {}", Self::file_name(&path));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::save(path, samples, sr, format, ctx)
+        });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+        });
     }
 
     fn poll_jobs(&mut self) {
@@ -191,6 +361,40 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Loaded(l))) => self.add_document(*l),
+                JobOutcome::Done(Ok(JobResult::Saved(p))) => {
+                    self.status_msg = Some(format!("Saved {}", p.display()));
+                }
+                JobOutcome::Done(Ok(JobResult::Audio {
+                    doc,
+                    generation,
+                    buf,
+                    truncated,
+                    device,
+                })) => {
+                    let current = generation == self.audio_gen
+                        && self.play_req.is_some_and(|(d, _)| d == doc)
+                        && self.graph.get(doc).is_some();
+                    if current {
+                        match Player::start(buf, &device) {
+                            Ok(p) => self.player = Some((doc, p)),
+                            Err(audio::StartError::RateChanged) => {
+                                // The output device changed while preparing: prepare again.
+                                self.stop_playback();
+                                self.start_play(doc);
+                            }
+                            Err(audio::StartError::Audio(e)) => {
+                                self.play_req = None;
+                                self.errors.push(format!("Play: {e}"));
+                            }
+                        }
+                        if truncated {
+                            self.status_msg = Some(format!(
+                                "Playing the first {} minutes of the selection",
+                                audio::MAX_PLAY_SECS / 60.0
+                            ));
+                        }
+                    }
+                }
                 JobOutcome::Done(Err(msg)) => self.errors.push(msg),
                 JobOutcome::Cancelled => {}
                 JobOutcome::Panicked(msg) => {
@@ -201,6 +405,7 @@ impl SaApp {
     }
 
     fn close_all(&mut self) {
+        self.stop_playback();
         for id in self.graph.ids() {
             self.forget_gpu(id);
         }
@@ -231,11 +436,18 @@ impl SaApp {
                 }
                 if ui.button("Open As Data…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().set_title("Open As Data").pick_file() {
-                        self.raw_dialog = Some(RawDialog {
-                            path: p,
-                            format: RawFormat::default(),
-                        });
+                        // Prefill from a sidecar written by Save As, if any (E-1).
+                        let format = sa_io::read_sidecar(&p).unwrap_or_default();
+                        self.raw_dialog = Some(RawDialog { path: p, format });
                     }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(self.active.is_some(), egui::Button::new("Save As…"))
+                    .clicked()
+                    && let Some(id) = self.active
+                {
+                    self.handle_action(id, ViewAction::SaveAs);
                 }
                 ui.separator();
                 if ui
@@ -251,6 +463,9 @@ impl SaApp {
                 if ui.button("Quit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            });
+            ui.menu_button("Window", |ui| {
+                ui.checkbox(&mut self.show_history, "History");
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("About").clicked() {
@@ -282,7 +497,23 @@ impl SaApp {
             } else {
                 ui.label("No signal window");
             }
+            if let Some(m) = &self.status_msg {
+                ui.separator();
+                ui.label(RichText::new(m).weak());
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut stop = false;
+                if let Some((_, p)) = &self.player {
+                    stop = ui.small_button("Stop").clicked();
+                    ui.add(
+                        egui::ProgressBar::new(p.progress())
+                            .desired_width(120.0)
+                            .text("Playing"),
+                    );
+                }
+                if stop {
+                    self.stop_playback();
+                }
                 for j in &self.jobs {
                     if ui.small_button("Stop").clicked() {
                         j.handle.cancel();
@@ -299,10 +530,16 @@ impl SaApp {
     }
 
     fn doc_windows(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.focus.take() {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, doc_window_id(id)));
+            self.active = Some(id);
+        }
         let top = ctx.top_layer_id();
         let mut new_active = None;
+        let mut actions = Vec::new();
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
+        let playing = self.play_req.map(|(d, _)| d);
         for id in self.graph.ids() {
             let (Some(node), Some(view)) = (self.graph.get_mut(id), self.views.get_mut(&id)) else {
                 continue;
@@ -319,8 +556,9 @@ impl SaApp {
             );
             // TODO(G-3, G-8): native OS windows via egui multi-viewport instead of internal
             // egui::Window.
+            view.sono.playing = playing == Some(id);
             let resp = egui::Window::new(title)
-                .id(Id::unique(("doc", id.0)))
+                .id(doc_window_id(id))
                 .open(&mut view.open)
                 .default_rect(rect)
                 .min_size([480.0, 320.0])
@@ -333,8 +571,14 @@ impl SaApp {
                         .show(ui, |ui| {
                             info_grid(ui, id, &info, &view.details);
                         });
-                    view.sono
-                        .ui(ui, &mut node.selection, &view.overview, render_ok);
+                    let a = view.sono.ui(
+                        ui,
+                        &mut node.selection,
+                        &node.signal,
+                        &view.overview,
+                        render_ok,
+                    );
+                    actions.extend(a.into_iter().map(|a| (id, a)));
                 });
             if let Some(r) = resp
                 && Some(r.response.layer_id) == top
@@ -345,6 +589,9 @@ impl SaApp {
         if new_active.is_some() {
             self.active = new_active;
         }
+        for (id, a) in actions {
+            self.handle_action(id, a);
+        }
         // Remove windows closed via their close button.
         let closed: Vec<DocId> = self
             .views
@@ -353,11 +600,122 @@ impl SaApp {
             .map(|(&id, _)| id)
             .collect();
         for id in closed {
+            if self.play_req.is_some_and(|(d, _)| d == id) {
+                self.stop_playback();
+            }
             self.views.remove(&id);
             self.graph.remove(id);
             self.forget_gpu(id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
+            }
+        }
+    }
+
+    /// History panel (X-3 groundwork): the document graph, parent → children.
+    fn history_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("History");
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.graph.is_empty() {
+                ui.label(RichText::new("No windows").weak());
+            }
+            let mut clicked = None;
+            for root in self.graph.roots() {
+                self.history_node(ui, root, 0, &mut clicked);
+            }
+            if let Some(id) = clicked {
+                self.focus = Some(id);
+            }
+        });
+    }
+
+    fn history_node(
+        &self,
+        ui: &mut egui::Ui,
+        id: DocId,
+        depth: usize,
+        clicked: &mut Option<DocId>,
+    ) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let text = if depth == 0 {
+            node.title.clone()
+        } else {
+            short_title(&node.title).to_string()
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(14.0 * depth as f32);
+            if depth > 0 {
+                ui.label(RichText::new("└").weak());
+            }
+            let r = ui
+                .selectable_label(self.active == Some(id), format!("{text}  {id}"))
+                .on_hover_text(format!(
+                    "{}\nop: {}\nparams: {}",
+                    node.title, node.op.name, node.op.params
+                ));
+            if r.clicked() {
+                *clicked = Some(id);
+            }
+        });
+        for child in self.graph.children(id) {
+            if self.graph.live_parent(child) == Some(id) {
+                self.history_node(ui, child, depth + 1, clicked);
+            }
+        }
+    }
+
+    fn save_modal(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.save_dialog else {
+            return;
+        };
+        let Some(node) = self.graph.get(d.doc) else {
+            self.save_dialog = None;
+            return;
+        };
+        let mut done: Option<bool> = None;
+        egui::Modal::new(Id::unique("save_dialog")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Save As");
+            ui.label(&node.title);
+            ui.add_space(6.0);
+            for f in SaveFormat::ALL {
+                ui.radio_value(&mut d.format, f, f.label());
+            }
+            let info = &node.signal.info;
+            if info.kind == SignalKind::Complex {
+                ui.label(
+                    RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW").weak(),
+                );
+            }
+            if info.sample_rate.fract() != 0.0
+                && matches!(d.format, SaveFormat::WavF32 | SaveFormat::WavPcm16)
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "The WAV header stores an integer rate: {} Hz (exact: {} Hz)",
+                        info.sample_rate.round(),
+                        info.sample_rate
+                    ))
+                    .color(Color32::from_rgb(230, 180, 60)),
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Save…").clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if let Some(ok) = done {
+            let d = self.save_dialog.take().expect("dialog is open");
+            if ok {
+                self.start_save(d.doc, d.format);
             }
         }
     }
@@ -531,6 +889,35 @@ fn sample_type_label(t: SampleType) -> &'static str {
     }
 }
 
+/// Egui id of a document window.
+fn doc_window_id(id: DocId) -> Id {
+    Id::unique(("doc", id.0))
+}
+
+/// Last part of a derived title (`"a.wav ▸ Filter … ▸ Shift +10 Hz"` → `"Shift +10 Hz"`).
+fn short_title(title: &str) -> &str {
+    title.rsplit(TITLE_SEP).next().unwrap_or(title)
+}
+
+/// File-name-safe version of a title.
+fn sanitize(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let t = t
+        .trim_end_matches(".wav")
+        .trim_end_matches(".WAV")
+        .to_string();
+    if t.is_empty() { "signal".into() } else { t }
+}
+
 fn info_grid(
     ui: &mut egui::Ui,
     id: DocId,
@@ -578,6 +965,22 @@ impl eframe::App for SaApp {
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+        if self.show_history {
+            egui::Panel::left("history")
+                .resizable(true)
+                .default_size(260.0)
+                .show(ui, |ui| self.history_panel(ui));
+        }
+        if self.player.as_ref().is_some_and(|(_, p)| p.is_finished()) {
+            self.player = None;
+            self.play_req = None;
+        }
+        // Moving the markers of the playing window stops playback (T-2).
+        if let Some((d, sel)) = self.play_req
+            && self.graph.get(d).map(|n| n.selection) != Some(sel)
+        {
+            self.stop_playback();
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             self.doc_area = ui.max_rect();
             if self.graph.is_empty() {
@@ -604,10 +1007,11 @@ impl eframe::App for SaApp {
         self.doc_windows(&ctx);
         self.channel_modal(&ctx);
         self.raw_modal(&ctx);
+        self.save_modal(&ctx);
         self.message_modals(&ctx);
 
         let computing = self.views.values().any(|v| v.sono.is_computing());
-        if !self.jobs.is_empty() || computing {
+        if !self.jobs.is_empty() || computing || self.player.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if let Some(shot) = &mut self.screenshot {

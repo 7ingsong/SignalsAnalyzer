@@ -16,7 +16,9 @@ sa-core.workspace = true
 sa-io.workspace = true
 sa-gen.workspace = true
 sa-dsp.workspace = true
+sa-analysis.workspace = true
 sa-render.workspace = true
+serde_json.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 
