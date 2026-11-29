@@ -26,10 +26,78 @@ enum Command {
     Gen(GenArgs),
     /// Render a sonogram PNG (same STFT and palettes as the app).
     Sonogram(SonogramArgs),
-    /// Apply a signal-preparation operation (same as the app's lower toolbar) and save the
-    /// result. Operations: filter, remove_band, remove_rect, shift_down, shift_down_inv,
-    /// invert, iq_to_real, limiter, derivative, copy, resample, shift.
+    /// Apply an operation (same as the app's toolbars) and save the result. Operations:
+    /// filter, remove_band, remove_rect, shift_down, shift_down_inv, invert, iq_to_real,
+    /// limiter, derivative, copy, resample, shift; envelope, mfsk_clock, acf, ccf,
+    /// correct_br (--param measured=… --param nominal=…), lowpass / highpass
+    /// (--param fc=… [--param cycles=…]).
     Op(OpArgs),
+    /// Measurements on the selection: Measurement of Freq (freq), ADP baud rate (adp), averaged
+    /// spectrum with peak list (spectrum).
+    Measure(MeasureArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MeasureKind {
+    /// Precise frequency of the strongest line in the H band (C-3).
+    Freq,
+    /// Automatic definition of the symbol rate Br (B-2).
+    Adp,
+    /// Averaged power spectrum and its peaks (SP-1, SP-2).
+    Spectrum,
+}
+
+#[derive(Debug, Args)]
+struct MeasureArgs {
+    /// What to measure.
+    #[arg(value_enum)]
+    what: MeasureKind,
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
+    /// Spectrum: segment (FFT) size, a power of two up to 1048576.
+    #[arg(long, default_value_t = 16384)]
+    fft: usize,
+    /// Spectrum: zero-padding factor (power of two).
+    #[arg(long, default_value_t = 1)]
+    zero_pad: usize,
+    /// Spectrum: window (kaiser, hann, hamming, blackman, blackman-harris, flattop, rect).
+    #[arg(long, default_value = "blackman-harris")]
+    win: String,
+    /// Kaiser β.
+    #[arg(long, default_value_t = 8.0)]
+    beta: f64,
+    /// Spectrum: overlap of the segments (0…0.95).
+    #[arg(long, default_value_t = 0.5)]
+    overlap: f64,
+    /// Spectrum: averaging, mean or max (max-hold).
+    #[arg(long, default_value = "mean")]
+    avg: String,
+    /// Spectrum: number of peaks to list (in the H band if given).
+    #[arg(long, default_value_t = 10)]
+    peaks: usize,
+    /// Spectrum: rank the peaks by prominence (lines first, ≥ 6 dB) or by level.
+    #[arg(long, default_value = "prominence")]
+    rank: String,
+    /// Spectrum: also write the spectrum as CSV (freq_hz,level_db).
+    #[arg(long, value_name = "CSV")]
+    csv: Option<PathBuf>,
+    /// ADP: lowest / highest Br to consider, LO:HI Bd.
+    #[arg(long, value_name = "LO:HI", value_parser = parse_pair)]
+    br_range: Option<(f64, f64)>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -313,7 +381,205 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Gen(a) => gen_signal(&a, out),
         Command::Sonogram(a) => sonogram(&a, out),
         Command::Op(a) => run_op(&a, out),
+        Command::Measure(a) => run_measure(&a, out),
     }
+}
+
+/// Selection from `--t` / `--f`.
+fn cli_selection(
+    sr: f64,
+    time: Option<(f64, f64)>,
+    freq: Option<(f64, f64)>,
+) -> sa_core::Selection {
+    let mut sel = sa_core::Selection::default();
+    if let Some((t0, t1)) = time {
+        let s = |t: f64| (t.max(0.0) * sr).round() as usize;
+        sel = sel.with_time(s(t0), s(t1));
+    }
+    if let Some((lo, hi)) = freq {
+        sel = sel.with_freq(lo, hi);
+    }
+    sel
+}
+
+fn op_error(what: &str, e: sa_analysis::OpError) -> anyhow::Error {
+    match e {
+        sa_analysis::OpError::Cancelled => anyhow::anyhow!("cancelled"),
+        sa_analysis::OpError::Invalid(m) => anyhow::anyhow!("{what}: {m}"),
+    }
+}
+
+fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::measure;
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let sr = sig.info.sample_rate;
+    let sel = cli_selection(sr, a.time, a.freq);
+    let (r0, r1) = measure::selection_range(&sig, &sel);
+    let span = format!(
+        "{:.6}–{:.6} s ({} samples)",
+        r0 as f64 / sr,
+        r1 as f64 / sr,
+        r1 - r0
+    );
+    match a.what {
+        MeasureKind::Freq => {
+            let m = measure::measure_freq(&sig, &sel, &sa_dsp::no_progress)
+                .map_err(|e| op_error("Measurement of Freq", e))?;
+            if a.json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&m)?)?;
+                return Ok(());
+            }
+            let l = &m.line;
+            writeln!(
+                out,
+                "Measurement of Freq: {:.6} Hz ± {:.6} Hz",
+                l.freq, l.uncertainty_hz
+            )?;
+            writeln!(
+                out,
+                "  amplitude {:.6} ({:.2} dBFS), SNR {:.1} dB in {:.4} Hz",
+                l.amp,
+                20.0 * l.amp.max(1e-300).log10(),
+                l.snr_db,
+                l.noise_bw_hz
+            )?;
+            writeln!(
+                out,
+                "  band {:.3}–{:.3} Hz, {span}; analysed {:.6} s ({} samples, decimation {}, {:?} window)",
+                m.band.0, m.band.1, l.duration_s, l.samples_used, l.decimation, l.window
+            )?;
+            if !l.status.is_ok() {
+                writeln!(out, "  WARNING: {}", l.status.warning())?;
+            }
+        }
+        MeasureKind::Adp => {
+            let p = measure::AdpParams {
+                min_br: a.br_range.map(|r| r.0.min(r.1)),
+                max_br: a.br_range.map(|r| r.0.max(r.1)),
+            };
+            let r = measure::adp(&sig, &sel, &p, &sa_dsp::no_progress)
+                .map_err(|e| op_error("ADP", e))?;
+            if a.json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
+                return Ok(());
+            }
+            match r.best {
+                Some(b) => writeln!(
+                    out,
+                    "ADP: Br = {:.6} Bd{}, confidence {:.2} ({}{})",
+                    b.br,
+                    b.uncertainty
+                        .map(|u| format!(" ± {u:.6}"))
+                        .unwrap_or_default(),
+                    r.confidence,
+                    b.detector.name(),
+                    if b.both { ", both detectors" } else { "" }
+                )?,
+                None => writeln!(out, "ADP: no clock line found (enter Br manually)")?,
+            }
+            writeln!(out, "  band {:.3}–{:.3} Hz, {span}", r.band.0, r.band.1)?;
+            if !r.candidates.is_empty() {
+                writeln!(out, "Candidates:")?;
+            }
+            for (i, c) in r.candidates.iter().enumerate() {
+                writeln!(
+                    out,
+                    "  {}. {:.6} Bd  score {:.1} dB  prominence {:.1} dB  SNR {}  {}{}",
+                    i + 1,
+                    c.br,
+                    c.score_db,
+                    c.prominence_db,
+                    c.snr_db
+                        .map(|s| format!("{s:.1} dB"))
+                        .unwrap_or_else(|| "-".into()),
+                    c.detector.name(),
+                    if c.both { " (both)" } else { "" }
+                )?;
+            }
+        }
+        MeasureKind::Spectrum => {
+            let window = sa_dsp::WindowKind::parse(&a.win, a.beta)
+                .with_context(|| format!("unknown window '{}'", a.win))?;
+            let averaging = sa_dsp::spectrum::Averaging::parse(&a.avg)
+                .with_context(|| format!("unknown averaging '{}' (mean, max)", a.avg))?;
+            let p = sa_dsp::spectrum::WelchParams {
+                fft_size: a.fft,
+                zero_pad: a.zero_pad,
+                window,
+                overlap: a.overlap,
+                averaging,
+            };
+            let s = measure::spectrum(&sig, &sel, &p, &sa_dsp::no_progress)
+                .map_err(|e| op_error("Spectrum", e))?;
+            let band = measure::selection_band(&sig, &sel).map_err(anyhow::Error::msg)?;
+            let ranking = match a.rank.to_ascii_lowercase().as_str() {
+                "prominence" | "prom" => sa_dsp::spectrum::PeakRanking::Prominence,
+                "level" => sa_dsp::spectrum::PeakRanking::Level,
+                r => bail!("unknown ranking '{r}' (prominence, level)"),
+            };
+            let peaks = match ranking {
+                sa_dsp::spectrum::PeakRanking::Prominence => s.peaks(a.peaks, band, None),
+                sa_dsp::spectrum::PeakRanking::Level => s.peaks_by(
+                    a.peaks,
+                    band,
+                    None,
+                    sa_dsp::spectrum::PeakRanking::Level,
+                    f64::NEG_INFINITY,
+                ),
+            };
+            if a.json {
+                let v = serde_json::json!({
+                    "fft_len": s.fft_len,
+                    "seg_len": s.seg_len,
+                    "segments": s.segments,
+                    "df_hz": s.df,
+                    "enbw_hz": s.enbw_hz,
+                    "averaging": s.averaging.name(),
+                    "ranking": ranking.name(),
+                    "peaks": peaks.iter().map(|p| serde_json::json!({
+                        "freq_hz": p.freq, "level_db": p.level_db, "prominence_db": p.prominence_db
+                    })).collect::<Vec<_>>(),
+                });
+                writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            } else {
+                writeln!(
+                    out,
+                    "Spectrum ({}): {} segments of {} samples, FFT {}, {} window, {:.6} Hz/bin, \
+                     ENBW {:.6} Hz; {span}",
+                    s.averaging.name(),
+                    s.segments,
+                    s.seg_len,
+                    s.fft_len,
+                    window.name(),
+                    s.df,
+                    s.enbw_hz
+                )?;
+                writeln!(out, "Peaks:")?;
+                for (i, p) in peaks.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  {}. {:.4} Hz  {:.2} dB  (prominence {:.1} dB)",
+                        i + 1,
+                        p.freq,
+                        p.level_db,
+                        p.prominence_db
+                    )?;
+                }
+            }
+            if let Some(csv) = &a.csv {
+                let mut w = std::io::BufWriter::new(
+                    std::fs::File::create(csv)
+                        .with_context(|| format!("writing {}", csv.display()))?,
+                );
+                writeln!(w, "freq_hz,level_db")?;
+                for (k, v) in s.db.iter().enumerate() {
+                    writeln!(w, "{},{}", s.freq(k), v)?;
+                }
+                w.flush()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
@@ -344,15 +610,7 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
         );
     }
     let sig = load_signal(&a.file, &a.raw, a.channel)?;
-    let sr = sig.info.sample_rate;
-    let mut sel = sa_core::Selection::default();
-    if let Some((t0, t1)) = a.time {
-        let s = |t: f64| (t.max(0.0) * sr).round() as usize;
-        sel = sel.with_time(s(t0), s(t1));
-    }
-    if let Some((lo, hi)) = a.freq {
-        sel = sel.with_freq(lo, hi);
-    }
+    let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
     let d = op
         .apply(
             &sig,

@@ -8,19 +8,27 @@
 //!   down without/with inversion (T-15, T-16), spectrum inversion (T-17).
 //! * [`resample`]: fractional-ratio resampler (T-19) and I/Q → REAL (T-14, F-5).
 //! * [`pointwise`]: limiter (T-13), derivative (T-21), fragment copy (T-18).
-//! * [`measure`]: precise tone frequency/amplitude estimation.
+//! * [`measure`]: precise tone frequency/amplitude estimation; C-3 Measurement of Freq with
+//!   SNR and uncertainty ([`measure::line`]); quick frequency of a short fragment (W-5).
+//! * [`detect`]: analytic signal, T-6 quadrature amplitude detector (envelope), T-7 modified
+//!   amplitude detector for the MFSK clock.
+//! * [`spectrum`]: averaged (Welch / max-hold) power spectrum with a peak list (SP-1, SP-2).
+//! * [`correlate`]: FFT-based ACF (T-10) and normalized CCF (T-22).
+//! * [`iir`]: soft zero-phase low-pass "cycles" (W-3) and the DC-block high-pass (W-4).
 //! * [`progress`]: progress callbacks and cancellation for long operations (G-6).
-//!
-//! Planned (M3): envelope and frequency detectors, FFT-based ACF/CCF, RRC filters.
 //!
 //! This crate must never depend on UI crates; every algorithm is callable from `sa-cli`.
 
+pub mod correlate;
+pub mod detect;
 pub mod fir;
+pub mod iir;
 pub mod measure;
 pub mod pointwise;
 pub mod progress;
 pub mod resample;
 pub mod spectral;
+pub mod spectrum;
 pub mod stft;
 pub mod window;
 

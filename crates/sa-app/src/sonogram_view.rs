@@ -1,7 +1,8 @@
 //! The sonogram window body: upper toolbar (S-1..S-6, S-8), GPU sonogram with axes and
 //! V/H markers (S-7, M-1), time scroll bar, info fields A–G (M-2), cursor readout (M-3) and
 //! the lower toolbar with zoom buttons (T-1) and the process indicator + Stop (G-6), the
-//! operations toolbar (T-2..T-5, T-13..T-21) and the context menu (C-1, C-2).
+//! operations toolbar (T-2..T-5, T-13..T-21), the Br/carrier toolbar (T-6, T-7, T-10, T-22,
+//! SP-1, B-2, C-3, C-4) and the context menu (C-1..C-4).
 //!
 //! Mouse scheme (documented in README):
 //! * left-drag in the plot → V markers (time); Shift+left-drag → H markers (frequency);
@@ -19,7 +20,7 @@ use sa_analysis::{OpKind, Operation, SonogramModel};
 use sa_core::format::{
     InfoFields, format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
-use sa_core::{Selection, Signal, SignalInfo};
+use sa_core::{Selection, Signal, SignalInfo, SignalParams};
 use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
@@ -61,6 +62,20 @@ pub enum ViewAction {
     Play,
     /// Stop playback.
     StopPlay,
+    /// Run an operation from the WaveForm window: the result opens as a WF window.
+    OpWave(Operation),
+    /// Open the WaveForm window of this document (C-2).
+    OpenWave,
+    /// Open a Spectrum window of the V fragment (SP-1).
+    Spectrum,
+    /// Measurement of Freq on the V × H selection (C-3).
+    MeasureFreq,
+    /// ADP: estimate Br from the V × H selection (B-2).
+    Adp,
+    /// CCF of the V fragment drawn over the signal in the WF window (T-22, W-7).
+    Ccf,
+    /// Show the sonogram of a document whose window shows the WaveForm.
+    ShowSonogram,
 }
 
 /// Initial sonogram settings from the command line (mainly for `--screenshot`).
@@ -112,6 +127,8 @@ pub struct SonogramView {
     edge_hz: Option<f64>,
     /// Set by the app: this window's signal is playing.
     pub playing: bool,
+    /// Correct Br: nominal rate; `None` → the standard rate nearest to the document's Br.
+    nominal_br: Option<f64>,
 }
 
 impl std::fmt::Debug for SonogramView {
@@ -162,6 +179,7 @@ impl SonogramView {
             shift_hz: 0.0,
             edge_hz: None,
             playing: false,
+            nominal_br: None,
             info,
         }
     }
@@ -243,6 +261,7 @@ impl SonogramView {
         ui: &mut egui::Ui,
         sel: &mut Selection,
         signal: &Signal,
+        params: &SignalParams,
         overview: &Overview,
         render_ok: bool,
     ) -> Vec<ViewAction> {
@@ -256,7 +275,8 @@ impl SonogramView {
         } else {
             30.0
         };
-        let lower_h = 14.0 + 26.0 + 30.0 + ops_h + if self.show_waveform { WAVE_H } else { 0.0 };
+        let lower_h =
+            14.0 + 26.0 + 30.0 + ops_h + 30.0 + if self.show_waveform { WAVE_H } else { 0.0 };
         let avail = ui.available_size();
         let plot_h = (avail.y - lower_h).max(120.0);
         let (outer, _) = ui.allocate_exact_size(vec2(avail.x.max(200.0), plot_h), Sense::hover());
@@ -281,6 +301,7 @@ impl SonogramView {
         self.info_row(ui, sel);
         self.lower_toolbar(ui, sel);
         self.ops_toolbar(ui, sel, signal, &mut actions);
+        self.measure_toolbar(ui, sel, signal, params, &mut actions);
 
         // Parameter changes start a new generation; any change resumes a stopped computation.
         let params = self.params();
@@ -463,8 +484,26 @@ impl SonogramView {
                 actions.push(ViewAction::SaveAs);
                 ui.close();
             }
-            ui.add_enabled(false, egui::Button::new("WaveForm"))
-                .on_disabled_hover_text("WaveForm (WF) of the selection: coming in M3");
+            if ui
+                .button("WaveForm")
+                .on_hover_text("Open the WaveForm (WF) window, zoomed to the V fragment if set")
+                .clicked()
+            {
+                actions.push(ViewAction::OpenWave);
+                ui.close();
+            }
+            if ui.button("Spectrum").clicked() {
+                actions.push(ViewAction::Spectrum);
+                ui.close();
+            }
+            if ui
+                .button("Measurement of Freq")
+                .on_hover_text("Precise frequency of the strongest line in the V × H selection")
+                .clicked()
+            {
+                actions.push(ViewAction::MeasureFreq);
+                ui.close();
+            }
             ui.separator();
             let copy = Operation::new(OpKind::Copy);
             if ui
@@ -1091,6 +1130,135 @@ impl SonogramView {
                 .clicked()
             {
                 actions.push(action);
+            }
+        });
+    }
+}
+
+impl SonogramView {
+    /// Br / carrier toolbar: detectors, correlations, spectrum, ADP, Measurement of Freq and
+    /// Correction of BR. Disabled buttons explain what is missing.
+    fn measure_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &Selection,
+        signal: &Signal,
+        params: &SignalParams,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let button = |ui: &mut egui::Ui, label: &str, tip: &str, check: Result<(), String>| {
+            let r = ui
+                .add_enabled(check.is_ok(), egui::Button::new(label).small())
+                .on_hover_text(tip);
+            let r = match &check {
+                Err(m) => r.on_disabled_hover_text(format!("{tip}\n\nUnavailable: {m}")),
+                Ok(()) => r,
+            };
+            r.clicked()
+        };
+        let sr = self.sr();
+        let sel_check = |need_v: bool| -> Result<(), String> {
+            if need_v && sel.time.is_none() {
+                return Err("set the V markers (time interval) first".into());
+            }
+            if let Some((lo, hi)) = sel.freq {
+                let (min, max) = match signal.info.kind {
+                    sa_core::SignalKind::Real => (0.0, sr / 2.0),
+                    sa_core::SignalKind::Complex => (-sr / 2.0, sr / 2.0),
+                };
+                if lo.max(min) >= hi.min(max) {
+                    return Err("the H band is empty".into());
+                }
+            }
+            Ok(())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Br / Fc").strong());
+            for kind in [
+                OpKind::Envelope,
+                OpKind::MfskClock,
+                OpKind::Acf,
+                OpKind::Ccf,
+            ] {
+                let op = Operation::new(kind);
+                if button(ui, kind.label(), kind.tooltip(), op.check(signal, sel)) {
+                    if kind == OpKind::Ccf {
+                        actions.push(ViewAction::Ccf);
+                    } else {
+                        actions.push(ViewAction::Op(op));
+                    }
+                }
+            }
+            ui.separator();
+            if button(
+                ui,
+                "Spectrum",
+                "Averaged high-resolution spectrum of the V fragment (whole signal without V \
+                 markers), zoomed to the H band",
+                sel_check(false),
+            ) {
+                actions.push(ViewAction::Spectrum);
+            }
+            if button(
+                ui,
+                "ADP",
+                "Auto Define Parameters: estimate Br from the V × H selection (1–20 s \
+                 recommended) with both clock detectors. Not guaranteed — check it, or enter \
+                 Br by hand in the Params bar.",
+                sel_check(false),
+            ) {
+                actions.push(ViewAction::Adp);
+            }
+            if button(
+                ui,
+                "Measure Freq",
+                "Measurement of Freq: precise frequency of the strongest spectral line in the \
+                 H band over the V fragment (≤ 0.01 Hz on clean tones), with SNR and accuracy",
+                sel_check(false),
+            ) {
+                actions.push(ViewAction::MeasureFreq);
+            }
+            ui.separator();
+            let measured = params.baud_rate.map(|b| b.value);
+            let nominal = self.nominal_br.unwrap_or_else(|| {
+                measured.map_or(2400.0, sa_analysis::measure::nearest_standard_br)
+            });
+            let mut op = Operation::new(OpKind::CorrectBr);
+            op.params.br_measured = measured;
+            op.params.br_nominal = Some(nominal);
+            let check = if measured.is_none() {
+                Err(
+                    "set the measured Br first (ADP or Measurement of Freq → Set as Br, or \
+                     type it in the Params bar)"
+                        .to_string(),
+                )
+            } else {
+                op.check(signal, sel)
+            };
+            let tip = format!(
+                "{}\n\nMeasured (document Br): {}; nominal: {nominal} Bd.",
+                OpKind::CorrectBr.tooltip(),
+                measured.map_or("not set".into(), |m| format!("{m} Bd"))
+            );
+            if button(ui, "Correct Br", &tip, check) {
+                actions.push(ViewAction::Op(op));
+            }
+            let mut n = nominal;
+            // The suggestion only makes sense once the document has a Br.
+            if measured.is_some()
+                && ui
+                    .add(
+                        egui::DragValue::new(&mut n)
+                            .range(0.01..=1.0e9)
+                            .speed(1.0)
+                            .max_decimals(6)
+                            .prefix("→ ")
+                            .suffix(" Bd"),
+                    )
+                    .on_hover_text("Nominal Br of Correct Br (default: nearest standard rate)")
+                    .changed()
+            {
+                self.nominal_br = Some(n);
             }
         });
     }

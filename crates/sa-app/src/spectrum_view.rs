@@ -1,0 +1,470 @@
+//! Spectrum window (SP-1, SP-2): averaged high-resolution power spectrum of the V fragment
+//! of a document, with SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean / max-hold,
+//! dB or linear scale, two frequency markers Fl/Fu with dF, cursor readout, a peak list, and
+//! "Measurement of Freq" on the marker range (C-3). Recomputed as a background job whenever a
+//! parameter changes; the old curve stays visible meanwhile.
+
+use std::sync::Arc;
+
+use crate::loader::SpectrumPeaks;
+use eframe::egui::{self, Color32, PointerButton, RichText};
+use egui_plot::{Line, Plot, PlotPoint, Span, VLine};
+use sa_core::format::format_hz;
+use sa_core::{DocId, Selection};
+use sa_dsp::WindowKind;
+use sa_dsp::spectrum::{
+    Averaging, MAX_FFT_LEN, MAX_SEGMENT, PeakRanking, PowerSpectrum, SpectralPeak, WelchParams,
+};
+
+use crate::plot_util::max_pool;
+
+/// What the spectrum window asks the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpectrumAction {
+    /// Compute (again) with the current parameters.
+    Recompute,
+    /// Measurement of Freq on the source document in this selection (V range + band).
+    Measure(Selection),
+}
+
+/// State of one Spectrum window.
+#[derive(Debug)]
+pub struct SpectrumWin {
+    /// Unique window id.
+    pub id: u64,
+    /// Source document.
+    pub doc: DocId,
+    /// Window title.
+    pub title: String,
+    /// V range (and H band, used for the initial zoom and the peak list) of the source.
+    pub sel: Selection,
+    /// Parameters.
+    pub params: WelchParams,
+    /// Last result.
+    pub result: Option<Arc<PowerSpectrum>>,
+    /// A job is running.
+    pub computing: bool,
+    /// Last error.
+    pub error: Option<String>,
+    /// Parameters changed since the last computation.
+    pub dirty: bool,
+    /// Window open.
+    pub open: bool,
+    /// Number of the latest computation request (older results are dropped).
+    pub request: u64,
+    all_peaks: SpectrumPeaks,
+    ranking: PeakRanking,
+    markers: Option<(f64, f64)>,
+    drag: Option<f64>,
+    npeaks: usize,
+    peaks: Vec<SpectralPeak>,
+    linear: bool,
+    beta: f64,
+    pending_x: Option<(f64, f64)>,
+    readout: String,
+    zoomed_once: bool,
+}
+
+impl SpectrumWin {
+    /// New window for the selection `sel` of document `doc`.
+    pub fn new(id: u64, doc: DocId, title: String, sel: Selection) -> SpectrumWin {
+        SpectrumWin {
+            id,
+            doc,
+            title,
+            sel,
+            params: WelchParams::default(),
+            result: None,
+            computing: false,
+            error: None,
+            dirty: true,
+            open: true,
+            request: 0,
+            all_peaks: SpectrumPeaks::default(),
+            ranking: PeakRanking::Prominence,
+            markers: None,
+            drag: None,
+            npeaks: 10,
+            peaks: Vec::new(),
+            linear: false,
+            beta: 8.0,
+            pending_x: None,
+            readout: String::new(),
+            zoomed_once: false,
+        }
+    }
+
+    /// A new result arrived.
+    pub fn set_result(&mut self, r: PowerSpectrum, peaks: SpectrumPeaks) {
+        self.all_peaks = peaks;
+        self.computing = false;
+        self.error = None;
+        if !self.zoomed_once {
+            self.zoomed_once = true;
+            let (lo, hi) = match self.sel.freq {
+                Some((a, b)) => {
+                    let pad = (b - a) * 0.05;
+                    (a - pad, b + pad)
+                }
+                None => (r.f0, r.f0 + r.df * (r.db.len() - 1) as f64),
+            };
+            self.pending_x = Some((lo, hi));
+        }
+        self.result = Some(Arc::new(r));
+        self.update_peaks();
+    }
+
+    fn update_peaks(&mut self) {
+        let list = match self.ranking {
+            PeakRanking::Prominence => &self.all_peaks.prominence,
+            PeakRanking::Level => &self.all_peaks.level,
+        };
+        self.peaks = list.iter().take(self.npeaks).copied().collect();
+    }
+
+    /// `true` when nothing is pending (screenshot mode).
+    pub fn is_settled(&self) -> bool {
+        !self.computing && !self.dirty
+    }
+
+    /// Draw the window body.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<SpectrumAction> {
+        let mut actions = Vec::new();
+        self.toolbar(ui);
+        if self.dirty && !self.computing {
+            self.dirty = false;
+            self.computing = true;
+            actions.push(SpectrumAction::Recompute);
+        }
+        let h = (ui.available_height() - 28.0).max(140.0);
+        let side = 250.0;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - side).max(240.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| self.plot(ui, h, &mut actions),
+            );
+            ui.vertical(|ui| {
+                ui.set_width(side - 10.0);
+                self.peak_list(ui, &mut actions);
+            });
+        });
+        self.info_row(ui);
+        actions
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let before = self.params;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("SizeFFT");
+            egui::ComboBox::from_id_salt(("sp_fft", self.id))
+                .width(80.0)
+                .selected_text(self.params.fft_size.to_string())
+                .show_ui(ui, |ui| {
+                    let mut n = 256;
+                    while n <= MAX_SEGMENT {
+                        ui.selectable_value(&mut self.params.fft_size, n, n.to_string());
+                        n *= 2;
+                    }
+                });
+            ui.label("Zero-pad");
+            egui::ComboBox::from_id_salt(("sp_zp", self.id))
+                .width(40.0)
+                .selected_text(format!("×{}", self.params.zero_pad))
+                .show_ui(ui, |ui| {
+                    for z in [1, 2, 4, 8, 16] {
+                        ui.selectable_value(&mut self.params.zero_pad, z, format!("×{z}"));
+                    }
+                });
+            while self.params.fft_size * self.params.zero_pad > MAX_FFT_LEN {
+                self.params.zero_pad /= 2;
+            }
+            ui.label("WinF");
+            egui::ComboBox::from_id_salt(("sp_win", self.id))
+                .width(110.0)
+                .selected_text(self.params.window.name())
+                .show_ui(ui, |ui| {
+                    for w in WindowKind::ALL {
+                        if ui
+                            .selectable_label(self.params.window.same_kind(w), w.name())
+                            .clicked()
+                        {
+                            self.params.window = match w {
+                                WindowKind::Kaiser { .. } => WindowKind::Kaiser { beta: self.beta },
+                                w => w,
+                            };
+                        }
+                    }
+                });
+            if let WindowKind::Kaiser { beta } = &mut self.params.window {
+                ui.label("β");
+                ui.add(egui::DragValue::new(beta).range(0.0..=30.0).speed(0.05));
+                self.beta = *beta;
+            }
+            ui.label("Overlap");
+            ui.add(
+                egui::DragValue::new(&mut self.params.overlap)
+                    .range(0.0..=0.95)
+                    .speed(0.01)
+                    .max_decimals(2),
+            );
+            ui.separator();
+            for a in [Averaging::Mean, Averaging::MaxHold] {
+                ui.selectable_value(&mut self.params.averaging, a, a.name())
+                    .on_hover_text(match a {
+                        Averaging::Mean => "Average power over the segments (Welch)",
+                        Averaging::MaxHold => "Maximum power of every bin over the segments",
+                    });
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.linear, false, "dB");
+            ui.selectable_value(&mut self.linear, true, "Linear");
+            ui.separator();
+            if ui
+                .add_enabled(self.sel.freq.is_some(), egui::Button::new("Zoom to H"))
+                .on_disabled_hover_text("The source had no H markers")
+                .clicked()
+                && let Some((a, b)) = self.sel.freq
+            {
+                self.pending_x = Some((a, b));
+            }
+            if ui
+                .add_enabled(self.markers.is_some(), egui::Button::new("Zoom to markers"))
+                .clicked()
+                && let Some((a, b)) = self.markers
+            {
+                self.pending_x = Some((a, b));
+            }
+            if ui.button("Full").clicked()
+                && let Some(r) = &self.result
+            {
+                self.pending_x = Some((r.f0, r.f0 + r.df * (r.db.len() - 1) as f64));
+            }
+            if self.computing {
+                ui.spinner();
+                ui.label(RichText::new("computing…").weak());
+            }
+        });
+        if self.params != before {
+            self.dirty = true;
+        }
+    }
+
+    fn plot(&mut self, ui: &mut egui::Ui, height: f32, actions: &mut Vec<SpectrumAction>) {
+        let linear = self.linear;
+        let y_map = move |db: f64| if linear { 10f64.powf(db / 20.0) } else { db };
+        let unit = if linear { "" } else { " dB" };
+        let plot = Plot::new(("sp_plot", self.id))
+            .height(height)
+            .allow_boxed_zoom(false)
+            .pan_pointer_button(PointerButton::Middle)
+            .allow_scroll(egui::Vec2b::new(true, false))
+            .x_axis_label("frequency, Hz")
+            .y_axis_label(if linear { "amplitude" } else { "level, dB" })
+            .label_formatter(move |h| {
+                let p = match h {
+                    egui_plot::HoverPosition::NearDataPoint { position, .. }
+                    | egui_plot::HoverPosition::Elsewhere { position } => position,
+                };
+                Some(format!("{}\n{:.2}{unit}", format_hz(p.x, 3), p.y))
+            });
+        let pending = self.pending_x.take();
+        let result = self.result.clone();
+        let mut markers = self.markers;
+        let mut drag = self.drag;
+        let mut readout = String::new();
+        let peaks = self.peaks.clone();
+        let resp = plot.show(ui, |pu| {
+            if let Some((a, b)) = pending {
+                pu.set_plot_bounds_x(a..=b);
+                pu.set_auto_bounds(egui::Vec2b::new(false, true));
+            }
+            let b = pu.plot_bounds();
+            let px = (pu.transform().frame().width() as usize).max(16);
+            if let Some(r) = &result {
+                let pts = max_pool(&r.db, r.f0, r.df, (b.min()[0], b.max()[0]), px, &y_map);
+                pu.line(
+                    Line::new(r.averaging.name(), pts)
+                        .color(Color32::from_rgb(90, 200, 255))
+                        .width(1.0),
+                );
+                for (i, p) in peaks.iter().enumerate().take(5) {
+                    pu.text(
+                        egui_plot::Text::new(
+                            "",
+                            PlotPoint::new(p.freq, y_map(p.level_db)),
+                            RichText::new(format!("{}", i + 1)).color(Color32::YELLOW),
+                        )
+                        .anchor(egui::Align2::CENTER_BOTTOM),
+                    );
+                }
+            }
+            if let Some((a, c)) = markers {
+                pu.span(
+                    Span::new("Fl–Fu", a..=c)
+                        .fill(Color32::from_rgba_unmultiplied(255, 110, 255, 24)),
+                );
+                pu.vline(VLine::new("Fl", a).color(Color32::from_rgb(255, 110, 255)));
+                pu.vline(VLine::new("Fu", c).color(Color32::from_rgb(255, 110, 255)));
+            }
+            let r = pu.response().clone();
+            let tr = *pu.transform();
+            let pointer = pu.pointer_coordinate();
+            if let (Some(p), Some(res)) = (pointer, &result) {
+                let lvl = res
+                    .level_at(p.x)
+                    .map(|l| format!("{l:.2} dB"))
+                    .unwrap_or_else(|| "-".into());
+                readout = format!("f {}   level {lvl}", format_hz(p.x, 3));
+            }
+            if r.drag_started_by(PointerButton::Primary)
+                && let Some(p) = pointer
+            {
+                let near = |f: f64| {
+                    (tr.position_from_point_x(f) - tr.position_from_point_x(p.x)).abs() <= 5.0
+                };
+                drag = Some(match markers {
+                    Some((a, c)) if near(a) => c,
+                    Some((a, c)) if near(c) => a,
+                    _ => p.x,
+                });
+            }
+            if r.dragged_by(PointerButton::Primary)
+                && let (Some(fixed), Some(p)) = (drag, pointer)
+            {
+                markers = Some((fixed.min(p.x), fixed.max(p.x)));
+            }
+            if r.drag_stopped() {
+                drag = None;
+            }
+        });
+        self.markers = markers;
+        self.drag = drag;
+        self.readout = readout;
+        let sel = self.sel;
+        resp.response.context_menu(|ui| {
+            let r = ui
+                .add_enabled(markers.is_some(), egui::Button::new("Measurement of Freq"))
+                .on_hover_text("Precise frequency of the strongest line between Fl and Fu")
+                .on_disabled_hover_text("Left-drag in the plot to set the Fl/Fu markers first");
+            if r.clicked()
+                && let Some((a, c)) = markers
+            {
+                let mut s = Selection { freq: None, ..sel };
+                s = s.with_freq(a, c);
+                actions.push(SpectrumAction::Measure(s));
+                ui.close();
+            }
+            if ui
+                .add_enabled(markers.is_some(), egui::Button::new("Clear markers"))
+                .clicked()
+            {
+                self.markers = None;
+                ui.close();
+            }
+            if ui.button("Copy peak list").clicked() {
+                let text: String = self
+                    .peaks
+                    .iter()
+                    .map(|p| format!("{:.6}\t{:.2}\n", p.freq, p.level_db))
+                    .collect();
+                ui.ctx().copy_text(text);
+                ui.close();
+            }
+        });
+    }
+
+    fn peak_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SpectrumAction>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Peaks").strong());
+            let before = (self.npeaks, self.ranking);
+            ui.add(egui::DragValue::new(&mut self.npeaks).range(1..=crate::loader::MAX_PEAKS));
+            for r in [PeakRanking::Prominence, PeakRanking::Level] {
+                ui.selectable_value(&mut self.ranking, r, r.name())
+                    .on_hover_text(match r {
+                        PeakRanking::Prominence => {
+                            "Rank by how far a peak stands out of its surroundings (lines first; \
+                             at least 6 dB)"
+                        }
+                        PeakRanking::Level => "Rank by absolute level (all local maxima)",
+                    });
+            }
+            if before != (self.npeaks, self.ranking) {
+                self.update_peaks();
+            }
+            if self.sel.freq.is_some() {
+                ui.label(RichText::new("H").weak())
+                    .on_hover_text("Peaks are listed inside the H band of the source");
+            }
+        });
+        let bin = self
+            .result
+            .as_ref()
+            .map_or(1.0, |r| r.sample_rate / r.seg_len.max(1) as f64);
+        egui::ScrollArea::vertical()
+            .id_salt(("sp_peaks", self.id))
+            .show(ui, |ui| {
+                egui::Grid::new(("sp_peak_grid", self.id))
+                    .num_columns(4)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("#");
+                        ui.label("Hz");
+                        ui.label("dB");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, p) in self.peaks.iter().enumerate() {
+                            ui.label(format!("{}", i + 1));
+                            ui.label(RichText::new(format!("{:.3}", p.freq)).monospace());
+                            ui.label(RichText::new(format!("{:.1}", p.level_db)).monospace());
+                            if ui
+                                .small_button("Measure")
+                                .on_hover_text(
+                                    "Measurement of Freq of this line (±4 bins around it)",
+                                )
+                                .clicked()
+                            {
+                                let s = Selection {
+                                    freq: None,
+                                    ..self.sel
+                                }
+                                .with_freq(p.freq - 4.0 * bin, p.freq + 4.0 * bin);
+                                actions.push(SpectrumAction::Measure(s));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn info_row(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some((a, c)) = self.markers {
+                for (k, v) in [
+                    ("Fl", format_hz(a, 3)),
+                    ("Fu", format_hz(c, 3)),
+                    ("dF", format_hz(c - a, 3)),
+                ] {
+                    ui.label(RichText::new(k).strong());
+                    ui.label(RichText::new(v).monospace());
+                }
+                ui.separator();
+            }
+            if let Some(r) = &self.result {
+                ui.label(
+                    RichText::new(format!(
+                        "{} segment(s) × {} samples, FFT {}, {:.4} Hz/bin, ENBW {:.4} Hz",
+                        r.segments, r.seg_len, r.fft_len, r.df, r.enbw_hz
+                    ))
+                    .weak(),
+                );
+                ui.separator();
+            }
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(e).color(Color32::LIGHT_RED));
+            }
+            ui.label(RichText::new(&self.readout).monospace().size(12.0));
+        });
+    }
+}

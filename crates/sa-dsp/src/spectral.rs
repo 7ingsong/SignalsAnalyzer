@@ -88,7 +88,7 @@ impl BandSpec {
     }
 
     /// Design a filter for the gain `mask(f_hz)`, `f` in `[−sr/2, sr/2)`.
-    fn design(&self, sr: f64, mask: impl Fn(f64) -> f64) -> Fir {
+    pub(crate) fn design(&self, sr: f64, mask: impl Fn(f64) -> f64) -> Fir {
         let n = self.taps(sr);
         Fir::new(fir::from_mask(
             |f| mask(f * sr),
@@ -153,11 +153,11 @@ pub fn phasor(n: usize, hz: f64, sr: f64) -> C64 {
     C64::from_polar(1.0, TAU * (n as f64 * hz / sr).fract())
 }
 
-fn to_c32(v: C64) -> Complex32 {
+pub(crate) fn to_c32(v: C64) -> Complex32 {
     Complex32::new(v.re as f32, v.im as f32)
 }
 
-fn c64(v: Complex32) -> C64 {
+pub(crate) fn c64(v: Complex32) -> C64 {
     C64::new(f64::from(v.re), f64::from(v.im))
 }
 

@@ -5,17 +5,42 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Id, RichText};
-use sa_analysis::Operation;
 use sa_analysis::ops::TITLE_SEP;
+use sa_analysis::{OpKind, Operation};
 use sa_core::{DocGraph, DocId, Selection, SignalKind};
 use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::audio::{self, Player};
-use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded, OpInput, SaveFormat};
+use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded, OpInput, OpenAs, SaveFormat};
 use crate::overview::Overview;
+use crate::results::{ResultAction, ResultKind, ResultWin};
 use crate::screenshot::{Screenshot, ScreenshotOptions};
 use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
+use crate::spectrum_view::{SpectrumAction, SpectrumWin};
+use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
+
+/// A window to open on the target document in screenshot mode (`--open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupOpen {
+    /// Spectrum window of the selection.
+    Spectrum,
+    /// WaveForm window.
+    Wave,
+    /// ACF of the selection (opens the ACF window).
+    Acf,
+    /// CCF of the V fragment over the WaveForm.
+    Ccf,
+}
+
+/// A measurement to run on the target document in screenshot mode (`--measure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupMeasure {
+    /// Measurement of Freq.
+    Freq,
+    /// ADP.
+    Adp,
+}
 
 /// Command-line options of the app.
 #[derive(Debug, Default)]
@@ -30,7 +55,19 @@ pub struct StartupOptions {
     pub iq: bool,
     /// Apply this operation to the first opened document (screenshot mode).
     pub op: Option<Operation>,
+    /// Windows to open on the target document (the `op` result, or the first document).
+    pub open: Vec<StartupOpen>,
+    /// Measurements to run on the target document.
+    pub measure: Vec<StartupMeasure>,
+    /// V markers (seconds) to place on the `op` result (screenshot mode).
+    pub derived_time: Option<(f64, f64)>,
+    /// H markers (Hz) to place on the `op` result (screenshot mode).
+    pub derived_freq: Option<(f64, f64)>,
 }
+
+/// Rate mismatches of one playback request before giving up (the request is prepared again
+/// after each of the first `MAX_PLAY_RETRIES − 1`).
+const MAX_PLAY_RETRIES: u32 = 3;
 
 /// A running background job with a label for the status bar.
 struct PendingJob {
@@ -38,6 +75,8 @@ struct PendingJob {
     handle: JobHandle<JobValue>,
     /// Playback preparation (cancelled by any other action).
     audio: bool,
+    /// Spectrum job of this Spectrum window.
+    spectrum: Option<(u64, u64)>,
 }
 
 /// Per-document view state (not part of the document model).
@@ -48,6 +87,12 @@ struct DocView {
     open: bool,
     /// Index used to cascade new windows.
     order: usize,
+    /// What the document window shows.
+    body: OpenAs,
+    /// WaveForm view: the body for `OpenAs::Wave` / `Lag`, otherwise the separate WF window.
+    wave: Option<WaveView>,
+    /// The separate WF window is open (sonogram documents).
+    wave_open: bool,
 }
 
 /// State of the stereo / multi-channel question (F-4).
@@ -102,6 +147,22 @@ pub struct SaApp {
     audio_gen: u64,
     /// Document and selection being played (or prepared); a selection change stops it.
     play_req: Option<(DocId, Selection)>,
+    /// Consecutive "the device changed its sample rate" restarts of the current request.
+    play_retries: u32,
+    /// Spectrum windows (SP-1).
+    spectra: Vec<SpectrumWin>,
+    /// Measurement / ADP result windows (C-3, B-2).
+    results: Vec<ResultWin>,
+    /// Id source of the auxiliary windows.
+    next_win: u64,
+    /// Windows to bring to the front after the document focus of this frame.
+    raise: Vec<Id>,
+    /// Screenshot mode: windows / measurements for the target document.
+    startup_open: Vec<StartupOpen>,
+    startup_measure: Vec<StartupMeasure>,
+    startup_target_pending: bool,
+    derived_time: Option<(f64, f64)>,
+    derived_freq: Option<(f64, f64)>,
 }
 
 impl SaApp {
@@ -110,6 +171,7 @@ impl SaApp {
         if let Some(rs) = &render_state {
             sa_render::gpu::SonogramRenderer::install(rs);
         }
+        let extra = opts.open.iter().filter(|o| **o == StartupOpen::Acf).count();
         let mut app = SaApp {
             graph: DocGraph::new(),
             views: HashMap::new(),
@@ -123,9 +185,9 @@ impl SaApp {
             render_state,
             doc_area: cc.egui_ctx.content_rect(),
             opened: 0,
-            screenshot: opts
-                .screenshot
-                .map(|o| Screenshot::new(o, opts.files.len() + usize::from(opts.op.is_some()))),
+            screenshot: opts.screenshot.map(|o| {
+                Screenshot::new(o, opts.files.len() + usize::from(opts.op.is_some()) + extra)
+            }),
             startup_view: opts.view,
             auto_iq: opts.iq,
             save_dialog: None,
@@ -136,6 +198,16 @@ impl SaApp {
             status_msg: None,
             audio_gen: 0,
             play_req: None,
+            play_retries: 0,
+            spectra: Vec::new(),
+            results: Vec::new(),
+            next_win: 1,
+            raise: Vec::new(),
+            startup_target_pending: !opts.open.is_empty() || !opts.measure.is_empty(),
+            startup_open: opts.open,
+            startup_measure: opts.measure,
+            derived_time: opts.derived_time,
+            derived_freq: opts.derived_freq,
         };
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
@@ -158,6 +230,7 @@ impl SaApp {
             label,
             handle,
             audio: false,
+            spectrum: None,
         });
     }
 
@@ -168,6 +241,7 @@ impl SaApp {
             label,
             handle,
             audio: false,
+            spectrum: None,
         });
     }
 
@@ -180,6 +254,7 @@ impl SaApp {
             details,
             parent,
             params,
+            open_as,
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
@@ -192,6 +267,37 @@ impl SaApp {
         {
             node.selection = shot.initial_selection(info.sample_rate);
         }
+        // Screenshot mode: markers on the result of `--op`.
+        if parent.is_some()
+            && self.screenshot.is_some()
+            && self.startup_target_pending
+            && let Some(node) = self.graph.get_mut(id)
+        {
+            let sr = info.sample_rate;
+            let mut sel = Selection::default();
+            if let Some((a, b)) = self.derived_time {
+                let s = |t: f64| (t.max(0.0) * sr).round() as usize;
+                sel = sel.with_time(s(a), s(b));
+            }
+            if let Some((lo, hi)) = self.derived_freq {
+                sel = sel.with_freq(lo, hi);
+            }
+            node.selection = sel;
+        }
+        let wave = match open_as {
+            OpenAs::Sonogram => None,
+            OpenAs::Wave | OpenAs::Lag => {
+                let node = self.graph.get(id).expect("just inserted");
+                let mode = if open_as == OpenAs::Lag {
+                    WaveMode::Lag
+                } else {
+                    WaveMode::Signal
+                };
+                let mut w = WaveView::new(id.0, &node.signal, mode);
+                w.is_main = true;
+                Some(w)
+            }
+        };
         self.views.insert(
             id,
             DocView {
@@ -200,6 +306,9 @@ impl SaApp {
                 sono,
                 open: true,
                 order: self.opened,
+                body: open_as,
+                wave,
+                wave_open: false,
             },
         );
         self.opened += 1;
@@ -208,12 +317,152 @@ impl SaApp {
         if parent.is_none()
             && let Some(op) = self.startup_op.take()
         {
-            self.start_op(id, op);
+            self.start_op(id, op, OpenAs::Sonogram);
+        } else if self.startup_target_pending {
+            self.startup_target_pending = false;
+            for o in std::mem::take(&mut self.startup_open) {
+                match o {
+                    StartupOpen::Spectrum => self.handle_action(id, ViewAction::Spectrum),
+                    StartupOpen::Wave => self.handle_action(id, ViewAction::OpenWave),
+                    StartupOpen::Acf => {
+                        self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)))
+                    }
+                    StartupOpen::Ccf => self.handle_action(id, ViewAction::Ccf),
+                }
+            }
+            for m in std::mem::take(&mut self.startup_measure) {
+                match m {
+                    StartupMeasure::Freq => self.handle_action(id, ViewAction::MeasureFreq),
+                    StartupMeasure::Adp => self.handle_action(id, ViewAction::Adp),
+                }
+            }
         }
     }
 
+    fn win_id(&mut self) -> u64 {
+        self.next_win += 1;
+        self.next_win
+    }
+
+    fn push_job(&mut self, label: String, handle: sa_jobs::JobHandle<JobValue>) {
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+            spectrum: None,
+        });
+    }
+
+    /// Open the WaveForm window of `id` (C-2), zoomed to the V fragment.
+    fn open_wave(&mut self, id: DocId) {
+        let (Some(node), Some(view)) = (self.graph.get(id), self.views.get_mut(&id)) else {
+            return;
+        };
+        let w = view
+            .wave
+            .get_or_insert_with(|| WaveView::new(id.0, &node.signal, WaveMode::Signal));
+        w.zoom_to(&node.selection);
+        if view.body == OpenAs::Sonogram {
+            view.wave_open = true;
+        }
+        self.raise.push(wave_window_id(id));
+    }
+
+    fn open_spectrum(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let sel = node.selection;
+        let info = &node.signal.info;
+        let mut title = format!("Spectrum: {}", short_title(&node.title));
+        if let Some((a, b)) = sel.time_clamped(info.len) {
+            title.push_str(&format!(
+                " ({:.3}–{:.3} s)",
+                a as f64 / info.sample_rate,
+                b as f64 / info.sample_rate
+            ));
+        }
+        let w = self.win_id();
+        self.spectra.push(SpectrumWin::new(w, id, title, sel));
+    }
+
+    /// Cancel the computations of a Spectrum window (closed, or superseded).
+    fn cancel_spectrum_jobs(&self, win: u64) {
+        for j in self
+            .jobs
+            .iter()
+            .filter(|j| j.spectrum.is_some_and(|(w, _)| w == win))
+        {
+            j.handle.cancel();
+        }
+    }
+
+    fn start_spectrum(&mut self, win: u64) {
+        self.cancel_spectrum_jobs(win);
+        let Some(sp) = self.spectra.iter_mut().find(|s| s.id == win) else {
+            return;
+        };
+        sp.request += 1;
+        let request = sp.request;
+        let Some(node) = self.graph.get(sp.doc) else {
+            return;
+        };
+        let (signal, sel, params) = (node.signal.clone(), sp.sel, sp.params);
+        let label = format!("Spectrum ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_spectrum(win, request, signal, sel, params, ctx)
+        });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+            spectrum: Some((win, request)),
+        });
+    }
+
+    fn start_measure(&mut self, id: DocId, sel: Selection) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let signal = node.signal.clone();
+        let label = format!("Measurement of Freq ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_measure(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
+    }
+
+    fn start_adp(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let (signal, sel) = (node.signal.clone(), node.selection);
+        let label = format!("ADP ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_adp(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
+    }
+
+    fn start_ccf(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        if let Err(m) = Operation::new(OpKind::Ccf).check(&node.signal, &node.selection) {
+            self.errors.push(format!("CCF: {m}"));
+            return;
+        }
+        let (signal, sel) = (node.signal.clone(), node.selection);
+        let label = format!("CCF ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_ccf(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
+        self.open_wave(id);
+    }
+
     /// Run `op` on document `id` as a background job; the result opens in a new window.
-    fn start_op(&mut self, id: DocId, op: Operation) {
+    fn start_op(&mut self, id: DocId, op: Operation, open_as: OpenAs) {
         let Some(node) = self.graph.get(id) else {
             return;
         };
@@ -227,6 +476,7 @@ impl SaApp {
             signal: node.signal.clone(),
             selection: node.selection,
             params: node.params,
+            open_as,
         };
         let label = format!("{} ({})", op.kind.label(), short_title(&node.title));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::run_op(op, input, ctx));
@@ -234,6 +484,7 @@ impl SaApp {
             label,
             handle,
             audio: false,
+            spectrum: None,
         });
     }
 
@@ -251,14 +502,38 @@ impl SaApp {
     fn handle_action(&mut self, id: DocId, action: ViewAction) {
         self.stop_playback();
         match action {
-            ViewAction::Op(op) => self.start_op(id, op),
+            ViewAction::Op(op) => self.start_op(id, op, OpenAs::Sonogram),
+            ViewAction::OpWave(op) => self.start_op(id, op, OpenAs::Wave),
+            ViewAction::OpenWave => self.open_wave(id),
+            ViewAction::Spectrum => self.open_spectrum(id),
+            ViewAction::MeasureFreq => {
+                if let Some(sel) = self.graph.get(id).map(|n| n.selection) {
+                    self.start_measure(id, sel);
+                }
+            }
+            ViewAction::Adp => self.start_adp(id),
+            ViewAction::Ccf => self.start_ccf(id),
+            ViewAction::ShowSonogram => {
+                if let Some(v) = self.views.get_mut(&id)
+                    && v.body == OpenAs::Wave
+                {
+                    v.body = OpenAs::Sonogram;
+                    if let Some(w) = &mut v.wave {
+                        w.is_main = false;
+                    }
+                    v.wave_open = true;
+                }
+            }
             ViewAction::SaveAs => {
                 self.save_dialog = Some(SaveDialog {
                     doc: id,
                     format: SaveFormat::default(),
                 })
             }
-            ViewAction::Play => self.start_play(id),
+            ViewAction::Play => {
+                self.play_retries = 0;
+                self.start_play(id);
+            }
             ViewAction::StopPlay => {}
         }
     }
@@ -283,6 +558,7 @@ impl SaApp {
             label,
             handle,
             audio: true,
+            spectrum: None,
         });
     }
 
@@ -329,6 +605,7 @@ impl SaApp {
             label,
             handle,
             audio: false,
+            spectrum: None,
         });
     }
 
@@ -338,14 +615,62 @@ impl SaApp {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), outcome));
+                finished.push((j.label.clone(), j.spectrum, outcome));
                 false
             } else {
                 true
             }
         });
-        for (label, outcome) in finished {
+        for (label, spectrum, outcome) in finished {
+            // A Spectrum window whose *current* request ended without a result stops waiting
+            // (errors or cancellations of superseded requests are ignored).
+            if let Some((w, req)) = spectrum
+                && !matches!(outcome, JobOutcome::Done(Ok(_)))
+                && let Some(sp) = self.spectra.iter_mut().find(|s| s.id == w)
+                && req == sp.request
+            {
+                sp.computing = false;
+                if let JobOutcome::Done(Err(m)) = &outcome {
+                    sp.error = Some(m.clone());
+                }
+            }
             match outcome {
+                JobOutcome::Done(Ok(JobResult::Spectrum {
+                    win,
+                    request,
+                    spec,
+                    peaks,
+                })) => {
+                    if let Some(sp) = self.spectra.iter_mut().find(|s| s.id == win)
+                        && request == sp.request
+                    {
+                        sp.set_result(spec, peaks);
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::Measured { doc, m })) => {
+                    self.add_result(doc, ResultKind::Freq(m));
+                }
+                JobOutcome::Done(Ok(JobResult::Adp { doc, r })) => {
+                    self.add_result(doc, ResultKind::Adp(r));
+                }
+                JobOutcome::Done(Ok(JobResult::Ccf {
+                    doc,
+                    frag,
+                    values,
+                    pyr,
+                })) => {
+                    if self.graph.get(doc).is_some() {
+                        self.open_wave(doc);
+                        if let Some(w) = self.views.get_mut(&doc).and_then(|v| v.wave.as_mut()) {
+                            w.show_all();
+                            w.ccf = Some(CcfOverlay {
+                                values,
+                                pyr: std::sync::Arc::new(pyr),
+                                frag,
+                            });
+                        }
+                    }
+                }
                 JobOutcome::Done(Ok(JobResult::Probed { path, format })) => {
                     if format.channels >= 2 && self.auto_iq {
                         self.start_load(path, LoadSource::Wav(ChannelSelection::IQ));
@@ -376,22 +701,37 @@ impl SaApp {
                         && self.graph.get(doc).is_some();
                     if current {
                         match Player::start(buf, &device) {
-                            Ok(p) => self.player = Some((doc, p)),
-                            Err(audio::StartError::RateChanged) => {
+                            Ok(p) => {
+                                self.player = Some((doc, p));
+                                self.play_retries = 0;
+                                if truncated {
+                                    self.status_msg = Some(format!(
+                                        "Playing the first {} minutes of the selection",
+                                        audio::MAX_PLAY_SECS / 60.0
+                                    ));
+                                }
+                            }
+                            Err(audio::StartError::RateChanged)
+                                if self.play_retries + 1 < MAX_PLAY_RETRIES =>
+                            {
                                 // The output device changed while preparing: prepare again.
+                                self.play_retries += 1;
+                                let retries = self.play_retries;
                                 self.stop_playback();
+                                self.play_retries = retries;
                                 self.start_play(doc);
+                            }
+                            Err(audio::StartError::RateChanged) => {
+                                self.play_req = None;
+                                self.play_retries = 0;
+                                self.errors.push(
+                                    "Play: the audio device keeps changing its sample rate".into(),
+                                );
                             }
                             Err(audio::StartError::Audio(e)) => {
                                 self.play_req = None;
                                 self.errors.push(format!("Play: {e}"));
                             }
-                        }
-                        if truncated {
-                            self.status_msg = Some(format!(
-                                "Playing the first {} minutes of the selection",
-                                audio::MAX_PLAY_SECS / 60.0
-                            ));
                         }
                     }
                 }
@@ -404,8 +744,34 @@ impl SaApp {
         }
     }
 
+    fn add_result(&mut self, doc: DocId, kind: ResultKind) {
+        let Some(node) = self.graph.get(doc) else {
+            return;
+        };
+        let (title, sr) = (node.title.clone(), node.signal.info.sample_rate);
+        let id = self.win_id();
+        self.results.push(ResultWin::new(id, doc, title, sr, kind));
+    }
+
+    fn apply_result(&mut self, a: ResultAction) {
+        match a {
+            ResultAction::SetBr(doc, v, src) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    n.params.set_baud_rate(Some(v), src);
+                }
+            }
+            ResultAction::SetCarrier(doc, v, src) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    n.params.set_carrier(Some(v), src);
+                }
+            }
+        }
+    }
+
     fn close_all(&mut self) {
         self.stop_playback();
+        self.spectra.clear();
+        self.results.clear();
         for id in self.graph.ids() {
             self.forget_gpu(id);
         }
@@ -534,6 +900,9 @@ impl SaApp {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, doc_window_id(id)));
             self.active = Some(id);
         }
+        for w in std::mem::take(&mut self.raise) {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, w));
+        }
         let top = ctx.top_layer_id();
         let mut new_active = None;
         let mut actions = Vec::new();
@@ -557,33 +926,83 @@ impl SaApp {
             // TODO(G-3, G-8): native OS windows via egui multi-viewport instead of internal
             // egui::Window.
             view.sono.playing = playing == Some(id);
-            let resp = egui::Window::new(title)
+            let full =
+                view.body != OpenAs::Sonogram && view.wave.as_ref().is_some_and(|w| w.fullscreen);
+            let mut win = egui::Window::new(title)
                 .id(doc_window_id(id))
                 .open(&mut view.open)
                 .default_rect(rect)
                 .min_size([480.0, 320.0])
                 .resizable(true)
-                .collapsible(true)
-                .show(ctx, |ui| {
+                .collapsible(true);
+            if full {
+                win = win.fixed_rect(area.shrink(2.0));
+            }
+            let resp = win.show(ctx, |ui| {
+                ui.horizontal(|ui| {
                     egui::CollapsingHeader::new("Info")
                         .id_salt(("info", id.0))
                         .default_open(false)
                         .show(ui, |ui| {
                             info_grid(ui, id, &info, &view.details);
                         });
-                    let a = view.sono.ui(
+                });
+                crate::params_bar::params_bar(ui, ("doc", id.0), &mut node.params);
+                ui.separator();
+                let a = match (view.body, view.wave.as_mut()) {
+                    (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
+                        w.ui(ui, &mut node.selection, &node.signal)
+                    }
+                    _ => view.sono.ui(
                         ui,
                         &mut node.selection,
                         &node.signal,
+                        &node.params,
                         &view.overview,
                         render_ok,
-                    );
-                    actions.extend(a.into_iter().map(|a| (id, a)));
-                });
+                    ),
+                };
+                actions.extend(a.into_iter().map(|a| (id, a)));
+            });
             if let Some(r) = resp
                 && Some(r.response.layer_id) == top
             {
                 new_active = Some(id);
+            }
+            // Separate WaveForm window of a sonogram document (C-2).
+            if view.body == OpenAs::Sonogram
+                && view.wave_open
+                && let Some(w) = view.wave.as_mut()
+            {
+                let mut open = true;
+                let mut win = egui::Window::new(format!("WF: {}  {}", node.title, id))
+                    .id(wave_window_id(id))
+                    .open(&mut open)
+                    .default_rect(egui::Rect::from_center_size(
+                        area.center(),
+                        egui::vec2(area.width() * 0.8, area.height() * 0.6),
+                    ))
+                    .min_size([420.0, 260.0])
+                    .resizable(true);
+                if w.fullscreen {
+                    win = win.fixed_rect(area.shrink(2.0));
+                }
+                let r = win.show(ctx, |ui| {
+                    crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
+                    ui.separator();
+                    w.ui(ui, &mut node.selection, &node.signal)
+                });
+                if let Some(r) = r {
+                    if let Some(a) = r.inner {
+                        actions.extend(a.into_iter().map(|a| (id, a)));
+                    }
+                    if Some(r.response.layer_id) == top {
+                        new_active = Some(id);
+                    }
+                }
+                if !open {
+                    view.wave_open = false;
+                }
             }
         }
         if new_active.is_some() {
@@ -592,6 +1011,7 @@ impl SaApp {
         for (id, a) in actions {
             self.handle_action(id, a);
         }
+        self.aux_windows(ctx, area);
         // Remove windows closed via their close button.
         let closed: Vec<DocId> = self
             .views
@@ -606,9 +1026,78 @@ impl SaApp {
             self.views.remove(&id);
             self.graph.remove(id);
             self.forget_gpu(id);
+            let gone: Vec<u64> = self
+                .spectra
+                .iter()
+                .filter(|s| s.doc == id)
+                .map(|s| s.id)
+                .collect();
+            for w in gone {
+                self.cancel_spectrum_jobs(w);
+            }
+            self.spectra.retain(|s| s.doc != id);
+            self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
             }
+        }
+    }
+
+    /// Spectrum and result windows.
+    fn aux_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let mut sp_actions = Vec::new();
+        for (k, sp) in self.spectra.iter_mut().enumerate() {
+            let off = 20.0 * (k % 6) as f32;
+            let mut open = sp.open;
+            egui::Window::new(&sp.title)
+                .id(Id::unique(("spectrum", sp.id)))
+                .open(&mut open)
+                .default_rect(egui::Rect::from_min_size(
+                    area.min + egui::vec2(area.width() * 0.12 + off, area.height() * 0.18 + off),
+                    egui::vec2(area.width() * 0.82, area.height() * 0.72),
+                ))
+                .min_size([520.0, 280.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    for a in sp.ui(ui) {
+                        sp_actions.push((sp.id, sp.doc, a));
+                    }
+                });
+            sp.open = open;
+        }
+        let closed: Vec<u64> = self
+            .spectra
+            .iter()
+            .filter(|s| !s.open)
+            .map(|s| s.id)
+            .collect();
+        for w in closed {
+            self.cancel_spectrum_jobs(w);
+        }
+        self.spectra.retain(|s| s.open);
+        for (win, doc, a) in sp_actions {
+            match a {
+                SpectrumAction::Recompute => self.start_spectrum(win),
+                SpectrumAction::Measure(sel) => self.start_measure(doc, sel),
+            }
+        }
+        let mut res_actions = Vec::new();
+        for (k, r) in self.results.iter_mut().enumerate() {
+            let off = 48.0 * (k % 6) as f32;
+            let mut open = r.open;
+            egui::Window::new(r.title())
+                .id(Id::unique(("result", r.id)))
+                .open(&mut open)
+                .default_pos(area.right_top() + egui::vec2(-470.0 - 2.0 * off, 40.0 + off))
+                .default_width(420.0)
+                .resizable(false)
+                .collapsible(true)
+                .show(ctx, |ui| res_actions.extend(r.ui(ui)));
+            r.open = open;
+        }
+        self.results.retain(|r| r.open);
+        for a in res_actions {
+            self.apply_result(a);
         }
     }
 
@@ -650,11 +1139,24 @@ impl SaApp {
             if depth > 0 {
                 ui.label(RichText::new("└").weak());
             }
+            let summary = node.params.summary();
+            let label = if summary.is_empty() {
+                format!("{text}  {id}")
+            } else {
+                format!("{text}  {id}\n    {summary}")
+            };
             let r = ui
-                .selectable_label(self.active == Some(id), format!("{text}  {id}"))
+                .selectable_label(self.active == Some(id), label)
                 .on_hover_text(format!(
-                    "{}\nop: {}\nparams: {}",
-                    node.title, node.op.name, node.op.params
+                    "{}\nop: {}\nparams: {}{}",
+                    node.title,
+                    node.op.name,
+                    node.op.params,
+                    if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nsignal parameters: {summary}")
+                    }
                 ));
             if r.clicked() {
                 *clicked = Some(id);
@@ -894,6 +1396,11 @@ fn doc_window_id(id: DocId) -> Id {
     Id::unique(("doc", id.0))
 }
 
+/// Egui id of the separate WaveForm window of a document.
+fn wave_window_id(id: DocId) -> Id {
+    Id::unique(("wave", id.0))
+}
+
 /// Last part of a derived title (`"a.wav ▸ Filter … ▸ Shift +10 Hz"` → `"Shift +10 Hz"`).
 fn short_title(title: &str) -> &str {
     title.rsplit(TITLE_SEP).next().unwrap_or(title)
@@ -1010,13 +1517,26 @@ impl eframe::App for SaApp {
         self.save_modal(&ctx);
         self.message_modals(&ctx);
 
-        let computing = self.views.values().any(|v| v.sono.is_computing());
-        if !self.jobs.is_empty() || computing || self.player.is_some() {
+        let computing = self.views.values().any(|v| v.sono.is_computing())
+            || self.spectra.iter().any(|s| s.computing);
+        let waves_busy = self
+            .views
+            .values_mut()
+            .any(|v| v.wave.as_mut().is_some_and(|w| !w.is_settled()));
+        if !self.jobs.is_empty() || computing || waves_busy || self.player.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if let Some(shot) = &mut self.screenshot {
-            let settled =
-                !self.views.is_empty() && self.views.values().all(|v| v.sono.is_settled());
+            let settled = !self.views.is_empty()
+                && self.views.values_mut().all(|v| {
+                    let sono_ok = v.body != OpenAs::Sonogram || v.sono.is_settled();
+                    let wave_ok = v.wave.as_mut().is_none_or(|w| w.is_settled());
+                    sono_ok && wave_ok
+                })
+                && self
+                    .spectra
+                    .iter()
+                    .all(|s| s.is_settled() && s.result.is_some());
             let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }

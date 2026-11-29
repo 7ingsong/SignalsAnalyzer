@@ -4,9 +4,14 @@ mod app;
 mod audio;
 mod loader;
 mod overview;
+mod params_bar;
+mod plot_util;
+mod results;
 mod screenshot;
 mod sonogram_view;
+mod spectrum_view;
 mod view_state;
+mod wave_view;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -71,6 +76,20 @@ struct Args {
     /// Operation parameter KEY=VALUE (e.g. `sr=8061.58`, `hz=-100`); repeatable.
     #[arg(long = "op-arg", value_name = "KEY=VALUE")]
     op_args: Vec<String>,
+    /// Screenshot mode: open a window on the target document (the --op result, or the first
+    /// file): spectrum, wf, acf, ccf. Repeatable.
+    #[arg(long = "open", value_name = "WINDOW")]
+    open: Vec<String>,
+    /// Screenshot mode: run a measurement on the target document: freq (Measurement of
+    /// Freq), adp. Repeatable.
+    #[arg(long = "measure", value_name = "WHAT")]
+    measure: Vec<String>,
+    /// V markers A:B seconds on the --op result.
+    #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    derived_select_time: Option<(f64, f64)>,
+    /// H markers LO:HI Hz on the --op result.
+    #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    derived_select_freq: Option<(f64, f64)>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -142,6 +161,30 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    let mut open = Vec::new();
+    for o in &args.open {
+        open.push(match o.to_ascii_lowercase().as_str() {
+            "spectrum" => app::StartupOpen::Spectrum,
+            "wf" | "wave" | "waveform" => app::StartupOpen::Wave,
+            "acf" => app::StartupOpen::Acf,
+            "ccf" => app::StartupOpen::Ccf,
+            _ => {
+                eprintln!("unknown window '{o}' (spectrum, wf, acf, ccf)");
+                std::process::exit(2);
+            }
+        });
+    }
+    let mut measure = Vec::new();
+    for m in &args.measure {
+        measure.push(match m.to_ascii_lowercase().as_str() {
+            "freq" => app::StartupMeasure::Freq,
+            "adp" => app::StartupMeasure::Adp,
+            _ => {
+                eprintln!("unknown measurement '{m}' (freq, adp)");
+                std::process::exit(2);
+            }
+        });
+    }
     let view = sonogram_view::StartupView {
         fft_size: args.fft,
         hop: args.hop,
@@ -165,6 +208,10 @@ fn main() -> eframe::Result {
         view,
         iq: args.iq,
         op,
+        open,
+        measure,
+        derived_time: args.derived_select_time,
+        derived_freq: args.derived_select_freq,
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

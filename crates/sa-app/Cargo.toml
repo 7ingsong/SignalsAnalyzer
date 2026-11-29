@@ -20,6 +20,7 @@ sa-analysis.workspace = true
 sa-render = { workspace = true, features = ["gpu"] }
 eframe.workspace = true
 egui-wgpu.workspace = true
+egui_plot.workspace = true
 clap.workspace = true
 rfd.workspace = true
 serde_json.workspace = true

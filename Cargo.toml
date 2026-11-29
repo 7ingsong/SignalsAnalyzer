@@ -29,6 +29,7 @@ eframe = "0.37"
 rfd = "0.18"
 egui = { version = "0.37", default-features = false }
 egui-wgpu = { version = "0.37", default-features = false }
+egui_plot = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 rustfft = "6.4"
 realfft = "3.5"

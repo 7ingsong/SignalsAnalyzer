@@ -7,10 +7,21 @@ use serde::{Deserialize, Serialize};
 pub enum ParamSource {
     /// Measured by an analysis function (e.g. Measurement of Freq, envelope detector + ACF).
     Measured,
-    /// Determined by OFDM ADP.
+    /// Determined automatically by ADP (B-2 for Br; OFDM ADP in M6).
     Adp,
     /// Entered by the user.
     Manual,
+}
+
+impl ParamSource {
+    /// Short badge text for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            ParamSource::Measured => "measured",
+            ParamSource::Adp => "ADP",
+            ParamSource::Manual => "manual",
+        }
+    }
 }
 
 /// A parameter value with its provenance.
@@ -40,6 +51,44 @@ pub struct SignalParams {
     pub n_ary: Option<u32>,
 }
 
+impl SignalParams {
+    /// Set (or clear with `None`) the symbol rate; non-finite or non-positive values clear it.
+    pub fn set_baud_rate(&mut self, value: Option<f64>, source: ParamSource) {
+        self.baud_rate = value
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| Param::new(v, source));
+    }
+
+    /// Set (or clear with `None`) the carrier; non-finite values clear it.
+    pub fn set_carrier(&mut self, value: Option<f64>, source: ParamSource) {
+        self.carrier = value
+            .filter(|v| v.is_finite())
+            .map(|v| Param::new(v, source));
+    }
+
+    /// One-line summary, e.g. `"Br 1200 Bd (ADP), Fc 1800.25 Hz (manual)"`; empty if nothing
+    /// is set.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(b) = self.baud_rate {
+            parts.push(format!("Br {} Bd ({})", trim(b.value), b.source.label()));
+        }
+        if let Some(c) = self.carrier {
+            parts.push(format!("Fc {} Hz ({})", trim(c.value), c.source.label()));
+        }
+        if let Some(n) = self.n_ary {
+            parts.push(format!("n-Ary {n}"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Up to 6 decimals without trailing zeros.
+fn trim(v: f64) -> String {
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +104,22 @@ mod tests {
         let back: SignalParams = serde_json::from_str(&json).unwrap();
         assert_eq!(p, back);
         assert_eq!(SignalParams::default().baud_rate, None);
+    }
+
+    #[test]
+    fn setters_and_summary() {
+        let mut p = SignalParams::default();
+        assert_eq!(p.summary(), "");
+        p.set_baud_rate(Some(1200.5), ParamSource::Adp);
+        p.set_carrier(Some(1800.0), ParamSource::Measured);
+        assert_eq!(p.summary(), "Br 1200.5 Bd (ADP), Fc 1800 Hz (measured)");
+        // Manual entry overrides whatever was there.
+        p.set_baud_rate(Some(1200.0), ParamSource::Manual);
+        assert_eq!(p.baud_rate, Some(Param::new(1200.0, ParamSource::Manual)));
+        p.set_baud_rate(Some(-1.0), ParamSource::Manual);
+        assert_eq!(p.baud_rate, None);
+        p.set_carrier(Some(f64::NAN), ParamSource::Manual);
+        assert_eq!(p.carrier, None);
+        assert_eq!(ParamSource::Manual.label(), "manual");
     }
 }

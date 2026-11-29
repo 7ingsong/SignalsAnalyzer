@@ -1,5 +1,7 @@
-//! Signal-preparation operations of the sonogram's lower toolbar (M2: T-3..T-5, T-13..T-21),
-//! as a registry shared by the app and `sa-cli`.
+//! Signal-preparation operations of the sonogram's lower toolbar (M2: T-3..T-5, T-13..T-21)
+//! and the derived-signal operations of the Br/carrier measurement (M3: T-6 envelope, T-7
+//! MFSK clock, T-10 ACF, T-22 CCF, C-4 Correction of BR, W-3/W-4 low-/high-pass of the
+//! WaveForm window), as a registry shared by the app and `sa-cli`.
 //!
 //! An [`Operation`] is an [`OpKind`] plus [`OpParams`] (serde). [`Operation::apply`] takes the
 //! parent signal, its V/H selection (G-4) and its [`SignalParams`], and returns a [`Derived`]
@@ -17,7 +19,7 @@ use sa_core::{DocGraph, DocId, OpRecord, Param, Selection, Signal, SignalKind, S
 use sa_dsp::progress::Progress;
 use sa_dsp::resample::{IQ_TO_REAL_CUTOFF, ResampleParams};
 use sa_dsp::spectral::{self, BandSpec};
-use sa_dsp::{Cancelled, pointwise, resample};
+use sa_dsp::{Cancelled, correlate, detect, iir, pointwise, resample};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -50,6 +52,10 @@ pub fn physical_memory() -> Option<u64> {
             None
         }
     })
+}
+
+fn rayon_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
 /// Memory an operation's result may use: half of the physical memory (16 GiB if unknown).
@@ -86,6 +92,20 @@ pub enum OpKind {
     Resample,
     /// T-20 Shift the spectrum by ±Δf.
     Shift,
+    /// T-6 Quadrature amplitude detector (envelope) of the record or the V fragment.
+    Envelope,
+    /// T-7 Modified amplitude detector for the MFSK clock.
+    MfskClock,
+    /// T-10 ACF of the V fragment (or the whole record): a lag-domain series.
+    Acf,
+    /// T-22 CCF of the V fragment against the whole record.
+    Ccf,
+    /// C-4 Correction of BR: resample so that a measured clock becomes the nominal one.
+    CorrectBr,
+    /// W-3 Low-pass with repeated soft passes (cycles).
+    Lowpass,
+    /// W-4 High-pass / DC-block.
+    Highpass,
 }
 
 /// What an operation needs from the window.
@@ -100,7 +120,9 @@ pub struct Needs {
 }
 
 impl OpKind {
-    /// All operations in toolbar order.
+    /// The M2 signal-preparation operations (T-*) of the sonogram's lower toolbar, in toolbar
+    /// order. The M3 measurement operations are in [`OpKind::ANALYSIS`]; [`OpKind::every`]
+    /// iterates over both.
     pub const ALL: [OpKind; 12] = [
         OpKind::Filter,
         OpKind::RemoveBand,
@@ -115,6 +137,23 @@ impl OpKind {
         OpKind::Resample,
         OpKind::Shift,
     ];
+
+    /// The M3 operations that derive analysis signals (detectors, correlations, Br
+    /// correction, WF filters).
+    pub const ANALYSIS: [OpKind; 7] = [
+        OpKind::Envelope,
+        OpKind::MfskClock,
+        OpKind::Acf,
+        OpKind::Ccf,
+        OpKind::CorrectBr,
+        OpKind::Lowpass,
+        OpKind::Highpass,
+    ];
+
+    /// Every operation: [`OpKind::ALL`] then [`OpKind::ANALYSIS`].
+    pub fn every() -> impl Iterator<Item = OpKind> {
+        OpKind::ALL.into_iter().chain(OpKind::ANALYSIS)
+    }
 
     /// Stable name (CLI, `OpRecord::name`).
     pub fn name(self) -> &'static str {
@@ -131,13 +170,25 @@ impl OpKind {
             OpKind::Copy => "copy",
             OpKind::Resample => "resample",
             OpKind::Shift => "shift",
+            OpKind::Envelope => "envelope",
+            OpKind::MfskClock => "mfsk_clock",
+            OpKind::Acf => "acf",
+            OpKind::Ccf => "ccf",
+            OpKind::CorrectBr => "correct_br",
+            OpKind::Lowpass => "lowpass",
+            OpKind::Highpass => "highpass",
         }
     }
 
-    /// Parse a [`OpKind::name`] (also accepts `-` for `_`).
+    /// Parse a [`OpKind::name`] (also accepts `-` for `_`, and `lpf` / `hpf`).
     pub fn parse(s: &str) -> Option<OpKind> {
         let s = s.trim().to_ascii_lowercase().replace('-', "_");
-        OpKind::ALL.into_iter().find(|k| k.name() == s)
+        match s.as_str() {
+            "lpf" => return Some(OpKind::Lowpass),
+            "hpf" | "dc_block" => return Some(OpKind::Highpass),
+            _ => {}
+        }
+        OpKind::every().find(|k| k.name() == s)
     }
 
     /// Button label.
@@ -155,6 +206,13 @@ impl OpKind {
             OpKind::Copy => "Copy fragment",
             OpKind::Resample => "Resample",
             OpKind::Shift => "Shift spectrum",
+            OpKind::Envelope => "Envelope",
+            OpKind::MfskClock => "MFSK clock",
+            OpKind::Acf => "ACF",
+            OpKind::Ccf => "CCF",
+            OpKind::CorrectBr => "Correct Br",
+            OpKind::Lowpass => "LPF",
+            OpKind::Highpass => "HPF",
         }
     }
 
@@ -194,6 +252,38 @@ impl OpKind {
                  high-quality polyphase resampler."
             }
             OpKind::Shift => "Shift the spectrum by ±Δf Hz (fractional values allowed).",
+            OpKind::Envelope => {
+                "Quadrature amplitude detector: envelope |z| of the analytic signal of the H band \
+                 (or the whole band), for the V fragment or the whole record, mean removed. The \
+                 symbol clock of PSK/QAM shows up as a spectral line at Br."
+            }
+            OpKind::MfskClock => {
+                "Modified amplitude detector for MFSK: magnitude of the derivative of the \
+                 smoothed instantaneous frequency of the H band. Pulses at the symbol \
+                 transitions give a spectral line at Br also for constant-envelope signals \
+                 (FSK, MFSK, MSK, GMSK)."
+            }
+            OpKind::Acf => {
+                "ACF: normalized autocorrelation of the V fragment (or the whole record), as a \
+                 function of the lag. Peaks show periods (1/lag)."
+            }
+            OpKind::Ccf => {
+                "CCF: normalized cross-correlation of the V fragment with the whole record; \
+                 peaks (up to 1) show where the fragment repeats."
+            }
+            OpKind::CorrectBr => {
+                "Correction of BR: resample the record so that the measured clock becomes the \
+                 nominal one (e.g. 2373 → 2400 Bd after a sound-card SR error). The sample \
+                 rate stays the same; all frequencies scale by nominal / measured."
+            }
+            OpKind::Lowpass => {
+                "Low-pass filter: zero-phase 2nd-order Butterworth, −6 dB at the cut-off per \
+                 cycle; repeat for softer, steeper filtering."
+            }
+            OpKind::Highpass => {
+                "High-pass / DC-block: causal 1st-order high-pass (−3 dB at the cut-off), \
+                 models the AC coupling of a hardware discriminator."
+            }
         }
     }
 
@@ -203,7 +293,7 @@ impl OpKind {
             OpKind::Filter | OpKind::RemoveBand => (false, true, false),
             OpKind::RemoveRect => (true, true, false),
             OpKind::ShiftDown | OpKind::ShiftDownInverted => (false, true, false),
-            OpKind::Copy => (true, false, false),
+            OpKind::Copy | OpKind::Ccf => (true, false, false),
             OpKind::IqToReal => (false, false, true),
             _ => (false, false, false),
         };
@@ -246,6 +336,28 @@ pub struct OpParams {
     /// Remove rectangle: crossfade at the time edges, ms (default 5).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fade_ms: Option<f64>,
+    /// Envelope: subtract the mean (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_dc: Option<bool>,
+    /// MFSK clock: −6 dB cut-off of the instantaneous-frequency smoothing, Hz (default half
+    /// the H bandwidth, or sr/8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth_hz: Option<f64>,
+    /// LPF / HPF: cut-off frequency in Hz (required).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutoff_hz: Option<f64>,
+    /// LPF: number of passes ("cycles"), default 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passes: Option<u32>,
+    /// ACF: largest lag in seconds (default half the fragment).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lag_s: Option<f64>,
+    /// Correct Br: measured clock in Bd (default: the document's Br).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub br_measured: Option<f64>,
+    /// Correct Br: nominal clock in Bd (required).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub br_nominal: Option<f64>,
 }
 
 impl OpParams {
@@ -259,6 +371,13 @@ impl OpParams {
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| format!("bad value '{value}' for '{key}'"))
         };
+        let flag = || -> Result<bool, String> {
+            match value.trim() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "0" | "false" | "no" | "off" => Ok(false),
+                _ => Err(format!("bad value '{value}' for '{key}'")),
+            }
+        };
         match key.trim().replace('-', "_").as_str() {
             "transition" | "transition_hz" => self.transition_hz = Some(num()?),
             "atten" | "atten_db" => self.atten_db = Some(num()?),
@@ -268,13 +387,23 @@ impl OpParams {
             "threshold" => self.threshold = Some(num()?),
             "cutoff" => self.cutoff = Some(num()?),
             "fade" | "fade_ms" => self.fade_ms = Some(num()?),
-            "scale_by_sr" | "scale" => {
-                self.scale_by_sr = Some(match value.trim() {
-                    "1" | "true" | "yes" => true,
-                    "0" | "false" | "no" => false,
-                    _ => return Err(format!("bad value '{value}' for '{key}'")),
-                })
+            "scale_by_sr" | "scale" => self.scale_by_sr = Some(flag()?),
+            "remove_dc" | "dc" => self.remove_dc = Some(flag()?),
+            "smooth" | "smooth_hz" => self.smooth_hz = Some(num()?),
+            "cutoff_hz" | "fc" => self.cutoff_hz = Some(num()?),
+            "passes" | "cycles" => {
+                let v = num()?;
+                if !(v >= 1.0 && v <= f64::from(iir::MAX_CYCLES) && v.fract() == 0.0) {
+                    return Err(format!(
+                        "'{key}' must be a whole number from 1 to {}",
+                        iir::MAX_CYCLES
+                    ));
+                }
+                self.passes = Some(v as u32);
             }
+            "max_lag" | "max_lag_s" => self.max_lag_s = Some(num()?),
+            "measured" | "br_measured" => self.br_measured = Some(num()?),
+            "nominal" | "br_nominal" => self.br_nominal = Some(num()?),
             _ => return Err(format!("unknown parameter '{key}'")),
         }
         Ok(())
@@ -365,7 +494,7 @@ impl Operation {
     /// Build from a name and `key=value` pairs.
     pub fn parse(name: &str, args: &[(String, String)]) -> Result<Operation, String> {
         let kind = OpKind::parse(name).ok_or_else(|| {
-            let names: Vec<_> = OpKind::ALL.iter().map(|k| k.name()).collect();
+            let names: Vec<_> = OpKind::every().map(|k| k.name()).collect();
             format!("unknown operation '{name}' (one of: {})", names.join(", "))
         })?;
         let mut op = Operation::new(kind);
@@ -390,6 +519,46 @@ impl Operation {
             return Err("the H band is empty".into());
         }
         Ok((lo, hi))
+    }
+
+    /// The H band if the H markers are set (clamped as in [`Operation::band`]).
+    fn opt_band(&self, sig: &Signal, sel: &Selection) -> Result<Option<(f64, f64)>, String> {
+        if sel.freq.is_none() {
+            Ok(None)
+        } else {
+            self.band(sig, sel).map(Some)
+        }
+    }
+
+    /// The V interval, or the whole signal without V markers.
+    fn range_or_all(&self, sig: &Signal, sel: &Selection) -> (usize, usize) {
+        sel.time_clamped(sig.info.len).unwrap_or((0, sig.info.len))
+    }
+
+    /// ACF: largest lag in samples for a fragment of `len` samples.
+    fn max_lag(&self, len: usize, sr: f64) -> usize {
+        self.params
+            .max_lag_s
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(len / 2, |s| {
+                (s * sr).round().min(usize::MAX as f64) as usize
+            })
+            .min(len.saturating_sub(1))
+    }
+
+    /// Correct Br: `(measured, nominal)`.
+    fn br_pair(&self) -> Result<(f64, f64), String> {
+        let ok = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+        let m = ok(self.params.br_measured)
+            .ok_or("enter the measured Br (or set the document's Br first)")?;
+        let n = ok(self.params.br_nominal).ok_or("enter the nominal Br")?;
+        if !(0.25..=4.0).contains(&(n / m)) {
+            return Err(format!(
+                "nominal / measured = {:.4} is outside 0.25…4; check the values",
+                n / m
+            ));
+        }
+        Ok((m, n))
     }
 
     fn time(&self, sig: &Signal, sel: &Selection) -> Result<(usize, usize), String> {
@@ -427,6 +596,48 @@ impl Operation {
                 let n = sel.time_clamped(len).map_or(0, |(a, b)| b - a);
                 (n, n as u64 * width)
             }
+            // Analytic signal (complex f32), output, and (MFSK) two f32 intermediates.
+            OpKind::Envelope | OpKind::MfskClock => {
+                let (a, b) = self.range_or_all(sig, sel);
+                let n = b - a;
+                (n, (n as u64).checked_mul(20)?)
+            }
+            OpKind::Acf => {
+                let (a, b) = self.range_or_all(sig, sel);
+                let n = b - a;
+                let l = self.max_lag(n, sr);
+                let threads = rayon_threads() as u64;
+                let fft = correlate::acf_fft_len(n, l) as u64;
+                let out = l as u64 + 1;
+                (
+                    l + 1,
+                    out.checked_mul(20)?
+                        .checked_add(threads.checked_mul(fft)?.checked_mul(32)?)?,
+                )
+            }
+            OpKind::Ccf => {
+                let m = sel.time_clamped(len).map_or(0, |(a, b)| b - a);
+                let n = len.saturating_sub(m) + 1;
+                let threads = rayon_threads() as u64;
+                let fft = correlate::ccf_fft_len(m) as u64;
+                (
+                    n,
+                    (n as u64)
+                        .checked_mul(4)?
+                        .checked_add(threads.checked_mul(fft)?.checked_mul(24)?)?,
+                )
+            }
+            OpKind::CorrectBr => {
+                let (m, nom) = self.br_pair().ok()?;
+                let n = resample::resampled_len(len, sr * nom / m, sr);
+                (n, (n as u64).checked_mul(width)?)
+            }
+            OpKind::Lowpass => (
+                len,
+                iir::lowpass_memory(len, sig.info.kind == SignalKind::Complex)?,
+            ),
+            // Component copies, per-component results and the output.
+            OpKind::Highpass => (len, (len as u64).checked_mul(3 * width)?),
             _ => (len, len as u64 * width),
         })
     }
@@ -457,6 +668,42 @@ impl Operation {
                 Some(h) if h.is_finite() => {}
                 _ => return Err("enter the shift Δf in Hz".into()),
             },
+            OpKind::CorrectBr => {
+                self.br_pair()?;
+            }
+            OpKind::Lowpass | OpKind::Highpass => match self.params.cutoff_hz {
+                Some(f) if f.is_finite() && f > 0.0 && f < sr / 2.0 => {}
+                _ => {
+                    return Err(format!(
+                        "enter a cut-off frequency between 0 and {} Hz",
+                        num(sr / 2.0, 3)
+                    ));
+                }
+            },
+            OpKind::MfskClock => {
+                if let Some(f) = self.params.smooth_hz
+                    && !(f.is_finite() && f > 0.0)
+                {
+                    return Err("the smoothing cut-off must be > 0 Hz".into());
+                }
+            }
+            OpKind::Acf => {
+                let (a, b) = self.range_or_all(sig, sel);
+                if b - a < 2 {
+                    return Err("the fragment is too short for an ACF".into());
+                }
+            }
+            OpKind::Ccf => {
+                let (a, b) = self.time(sig, sel)?;
+                if b - a < 2 {
+                    return Err("the V fragment is too short for a CCF".into());
+                }
+                if b - a >= sig.info.len {
+                    return Err(
+                        "the V fragment covers the whole record; select a shorter fragment".into(),
+                    );
+                }
+            }
             OpKind::Invert if sel.freq.is_some() => {
                 let (lo, hi) = self.band(sig, sel)?;
                 let min = spectral::min_invert_band(sr, &self.params.band_spec());
@@ -504,8 +751,9 @@ impl Operation {
             Ok(Value::Object(m)) => m.into_iter().collect(),
             _ => BTreeMap::new(),
         };
-        // Carrier mapping of the operation (None → the carrier is removed).
+        // Carrier and Br mappings of the operation (None → the parameter is removed).
         let mut carrier: Box<dyn Fn(f64) -> Option<f64>> = Box::new(Some);
+        let mut br_map: Box<dyn Fn(f64) -> Option<f64>> = Box::new(Some);
         let mut out_sr = sr;
         let (samples, label) = match self.kind {
             OpKind::Filter | OpKind::RemoveBand => {
@@ -671,11 +919,128 @@ impl Operation {
                     ),
                 )
             }
+            OpKind::Envelope | OpKind::MfskClock => {
+                let band = self.opt_band(sig, sel).map_err(OpError::Invalid)?;
+                let (a, b) = self.range_or_all(sig, sel);
+                rec.insert("time".into(), json!([a, b]));
+                rec.insert("band".into(), json!(band.map(|(lo, hi)| [lo, hi])));
+                let frag = if (a, b) == (0, x.len()) {
+                    x.clone()
+                } else {
+                    pointwise::copy_range(x, (a, b))
+                };
+                let y = if self.kind == OpKind::Envelope {
+                    let dc = p.remove_dc.unwrap_or(true);
+                    rec.insert("remove_dc".into(), json!(dc));
+                    detect::envelope(&frag, sr, band, dc, p.transition_hz, progress)?
+                } else {
+                    let smooth = p
+                        .smooth_hz
+                        .unwrap_or_else(|| detect::default_smooth_hz(sr, band));
+                    rec.insert("smooth_hz".into(), json!(smooth));
+                    detect::mfsk_clock(&frag, sr, band, Some(smooth), p.transition_hz, progress)?
+                };
+                carrier = Box::new(|_| None);
+                let mut label = self.kind.label().to_string();
+                if let Some((lo, hi)) = band {
+                    label.push(' ');
+                    label.push_str(&band_text(lo, hi));
+                }
+                if (a, b) != (0, x.len()) {
+                    label.push_str(&format!(
+                        ", {}–{} s",
+                        num(a as f64 / sr, 3),
+                        num(b as f64 / sr, 3)
+                    ));
+                }
+                (y.into(), label)
+            }
+            OpKind::Acf => {
+                let (a, b) = self.range_or_all(sig, sel);
+                let l = self.max_lag(b - a, sr);
+                rec.insert("time".into(), json!([a, b]));
+                rec.insert("max_lag".into(), json!(l));
+                let frag = pointwise::copy_range(x, (a, b));
+                let y = correlate::acf(&frag, l, true, progress)?;
+                carrier = Box::new(|_| None);
+                let label = if (a, b) == (0, x.len()) {
+                    "ACF".to_string()
+                } else {
+                    format!("ACF {}–{} s", num(a as f64 / sr, 3), num(b as f64 / sr, 3))
+                };
+                (y.into(), label)
+            }
+            OpKind::Ccf => {
+                let t = self.time(sig, sel).map_err(OpError::Invalid)?;
+                rec.insert("time".into(), json!([t.0, t.1]));
+                let y = correlate::ccf(x, t, progress)?;
+                carrier = Box::new(|_| None);
+                (
+                    y.into(),
+                    format!(
+                        "CCF of {}–{} s",
+                        num(t.0 as f64 / sr, 3),
+                        num(t.1 as f64 / sr, 3)
+                    ),
+                )
+            }
+            OpKind::CorrectBr => {
+                let (m, nom) = self.br_pair().map_err(OpError::Invalid)?;
+                let ratio = nom / m;
+                // The samples are re-read as if taken at sr·nominal/measured and resampled
+                // back to sr: the sample rate is unchanged, every frequency (clock, carrier)
+                // is multiplied by `ratio`, and the duration by 1/ratio.
+                let assumed = sr * ratio;
+                let rp = ResampleParams {
+                    cutoff: p.cutoff.unwrap_or(ResampleParams::default().cutoff),
+                    atten_db: p.atten_db.unwrap_or(ResampleParams::default().atten_db),
+                };
+                let y =
+                    resample::try_resample(x, assumed, sr, &rp, progress).map_err(|e| match e {
+                        resample::ResampleError::Cancelled => OpError::Cancelled,
+                        e => OpError::Invalid(e.to_string()),
+                    })?;
+                rec.insert("ratio".into(), json!(ratio));
+                rec.insert("sr_assumed".into(), json!(assumed));
+                rec.insert("sr_out".into(), json!(sr));
+                let nyq = sr.min(assumed) / 2.0;
+                carrier = Box::new(move |c| Some(c * ratio).filter(|v| v.abs() < nyq));
+                // A Br equal to the measured one becomes exactly the nominal one.
+                br_map = Box::new(move |b| {
+                    Some(if (b - m).abs() <= 1e-9 * m {
+                        nom
+                    } else {
+                        b * ratio
+                    })
+                });
+                (y, format!("Correct Br {} → {} Bd", num(m, 6), num(nom, 6)))
+            }
+            OpKind::Lowpass => {
+                let fc = p.cutoff_hz.unwrap_or(sr / 4.0);
+                let passes = p.passes.unwrap_or(1).clamp(1, iir::MAX_CYCLES);
+                rec.insert("passes".into(), json!(passes));
+                let y = iir::lowpass_cycles_with(x, sr, fc, passes, progress)?;
+                carrier = Box::new(move |c| (c.abs() < fc).then_some(c));
+                let label = if passes > 1 {
+                    format!("LPF {} Hz ×{passes}", num(fc, 3))
+                } else {
+                    format!("LPF {} Hz", num(fc, 3))
+                };
+                (y, label)
+            }
+            OpKind::Highpass => {
+                let fc = p.cutoff_hz.unwrap_or(1.0);
+                let y = iir::highpass_with(x, sr, fc, progress)?;
+                carrier = Box::new(move |c| (c.abs() > fc).then_some(c));
+                (y, format!("HPF {} Hz", num(fc, 3)))
+            }
         };
         let mut signal = Signal::new(samples, out_sr, label.clone());
         signal.info.source_path = sig.info.source_path.clone();
         let params = SignalParams {
-            baud_rate: parent.baud_rate,
+            baud_rate: parent
+                .baud_rate
+                .and_then(|b| br_map(b.value).map(|v| Param::new(v, b.source))),
             carrier: parent
                 .carrier
                 .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
@@ -723,7 +1088,7 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for k in OpKind::ALL {
+        for k in OpKind::every() {
             assert_eq!(OpKind::parse(k.name()), Some(k));
             assert!(!k.label().is_empty() && !k.tooltip().is_empty());
         }

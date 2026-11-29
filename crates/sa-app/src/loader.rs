@@ -3,9 +3,13 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
+use sa_analysis::measure::{self, AdpParams, AdpResult, FreqMeasurement};
 use sa_analysis::ops::TITLE_SEP;
-use sa_analysis::{OpError, Operation};
+use sa_analysis::{OpError, OpKind, Operation};
 use sa_core::{DocId, OpRecord, Samples, Selection, Signal, SignalParams};
+use sa_dsp::spectrum::{
+    DEFAULT_MIN_PROMINENCE_DB, PeakRanking, PowerSpectrum, SpectralPeak, WelchParams,
+};
 use sa_io::{
     ChannelSelection, Endianness, RawFile, RawFormat, SampleType, WavFile, WavFormat,
     WavSampleFormat,
@@ -14,6 +18,19 @@ use sa_jobs::{Cancelled, JobContext};
 use serde_json::json;
 
 use crate::overview::{self, Overview};
+use crate::plot_util::Pyramid;
+
+/// Which view a new document window opens with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenAs {
+    /// The sonogram (default).
+    #[default]
+    Sonogram,
+    /// The WaveForm view (results of WF functions, G-3).
+    Wave,
+    /// The ACF (lag) view.
+    Lag,
+}
 
 /// How to decode a file.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,6 +59,25 @@ pub enum JobResult {
         truncated: bool,
         device: crate::audio::DeviceConfig,
     },
+    /// A spectrum for the Spectrum window `win` (request number `request`) with its peak lists
+    /// ranked by prominence and by level.
+    Spectrum {
+        win: u64,
+        request: u64,
+        spec: PowerSpectrum,
+        peaks: SpectrumPeaks,
+    },
+    /// Measurement of Freq of document `doc`.
+    Measured { doc: DocId, m: FreqMeasurement },
+    /// ADP of document `doc`.
+    Adp { doc: DocId, r: AdpResult },
+    /// CCF of the fragment `frag` of document `doc` (overlay of its WF window).
+    Ccf {
+        doc: DocId,
+        frag: (usize, usize),
+        values: std::sync::Arc<[f32]>,
+        pyr: Pyramid,
+    },
 }
 
 /// A decoded signal ready to become a document.
@@ -57,6 +93,8 @@ pub struct Loaded {
     pub parent: Option<DocId>,
     /// Signal parameters (G-5), propagated from the parent.
     pub params: SignalParams,
+    /// Initial view of the window.
+    pub open_as: OpenAs,
 }
 
 /// Value of a finished job; `Err` is a user-facing error message.
@@ -151,6 +189,7 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         details,
         parent: None,
         params: SignalParams::default(),
+        open_as: OpenAs::Sonogram,
     }))))
 }
 
@@ -176,6 +215,8 @@ pub struct OpInput {
     pub signal: Signal,
     pub selection: Selection,
     pub params: SignalParams,
+    /// View of the result window (ACF results always open as the lag view).
+    pub open_as: OpenAs,
 }
 
 /// Run a signal-preparation operation in the background (G-3, G-6).
@@ -205,7 +246,114 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         details,
         parent: Some(input.parent),
         params: d.params,
+        open_as: if op.kind == OpKind::Acf {
+            OpenAs::Lag
+        } else {
+            input.open_as
+        },
     }))))
+}
+
+fn op_err(what: &str, e: OpError) -> Result<JobValue, Cancelled> {
+    match e {
+        OpError::Cancelled => Err(Cancelled),
+        OpError::Invalid(m) => Ok(Err(format!("{what}: {m}"))),
+    }
+}
+
+/// Peak lists of a spectrum, computed in the job (they scan the whole spectrum).
+#[derive(Debug, Clone, Default)]
+pub struct SpectrumPeaks {
+    /// By prominence (at least the default minimum prominence).
+    pub prominence: Vec<SpectralPeak>,
+    /// By level (all local maxima).
+    pub level: Vec<SpectralPeak>,
+}
+
+/// Longest peak list kept per ranking.
+pub const MAX_PEAKS: usize = 50;
+
+/// SP-1 spectrum of a selection for a Spectrum window, with its peak lists in the H band.
+pub fn run_spectrum(
+    win: u64,
+    request: u64,
+    signal: Signal,
+    sel: Selection,
+    params: WelchParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 0.9);
+    let spec = match measure::spectrum(&signal, &sel, &params, &progress) {
+        Ok(s) => s,
+        Err(e) => return op_err("Spectrum", e),
+    };
+    ctx.check()?;
+    let peaks = SpectrumPeaks {
+        prominence: spec.peaks_by(
+            MAX_PEAKS,
+            sel.freq,
+            None,
+            PeakRanking::Prominence,
+            DEFAULT_MIN_PROMINENCE_DB,
+        ),
+        level: spec.peaks_by(
+            MAX_PEAKS,
+            sel.freq,
+            None,
+            PeakRanking::Level,
+            f64::NEG_INFINITY,
+        ),
+    };
+    Ok(Ok(JobResult::Spectrum {
+        win,
+        request,
+        spec,
+        peaks,
+    }))
+}
+
+/// C-3 Measurement of Freq.
+pub fn run_measure(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match measure::measure_freq(&signal, &sel, &progress) {
+        Ok(m) => Ok(Ok(JobResult::Measured { doc, m })),
+        Err(e) => op_err("Measurement of Freq", e),
+    }
+}
+
+/// B-2 ADP.
+pub fn run_adp(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match measure::adp(&signal, &sel, &AdpParams::default(), &progress) {
+        Ok(r) => Ok(Ok(JobResult::Adp { doc, r })),
+        Err(e) => op_err("ADP", e),
+    }
+}
+
+/// T-22 CCF for the WF overlay (W-7): the registry operation, plus a min/max pyramid.
+pub fn run_ccf(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 0.95);
+    let op = Operation::new(OpKind::Ccf);
+    let d = match op.apply(&signal, &sel, &SignalParams::default(), &progress) {
+        Ok(d) => d,
+        Err(e) => return op_err("CCF", e),
+    };
+    ctx.check()?;
+    let frag = sel
+        .time_clamped(signal.info.len)
+        .unwrap_or((0, signal.info.len));
+    // The CCF is always real; keep its shared buffer (no copy).
+    let values: std::sync::Arc<[f32]> = match d.signal.samples {
+        sa_core::Samples::Real(v) => v,
+        sa_core::Samples::Complex(_) => std::sync::Arc::from(Vec::new()),
+    };
+    let pyr = Pyramid::build(values.len(), |i| values[i]);
+    Ok(Ok(JobResult::Ccf {
+        doc,
+        frag,
+        values,
+        pyr,
+    }))
 }
 
 /// File formats of Save As (E-1, C-1).

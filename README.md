@@ -9,7 +9,10 @@ receiver or protocol decoder.
 Written in Rust with egui/eframe and wgpu. See [REQUIREMENTS.md](REQUIREMENTS.md)
 for the feature list and [ARCHITECTURE.md](ARCHITECTURE.md) for the design and milestones.
 
-Status: **M2**: signal preparation — Filter, Remove band/rectangle, Shift band down (direct /
+Status: **M3**: measurement of Br and carrier — Envelope (T-6) and MFSK clock (T-7) detectors,
+Measurement of Freq (C-3), ADP (B-2), ACF/CCF (T-10, T-22), Correction of BR (C-4), averaged
+Spectrum window (SP-1/SP-2), WaveForm window with LPF/HPF (W-1..W-7, W-9), Params bar (G-5);
+on top of **M2**: signal preparation — Filter, Remove band/rectangle, Shift band down (direct /
 inverted), Invert spectrum, I/Q → Real, Limiter, Derivative, Copy fragment, fractional Resample,
 Shift spectrum, Save As, History, Playback (on top of M1: GPU sonogram, V/H markers, A–G, zoom).
 
@@ -27,6 +30,11 @@ cargo run --release -p sa-cli -- gen qpsk --freq 1800 --baud 600 --dur 10 --amp 
 cargo run --release -p sa-cli -- sonogram q.wav -o q.png --fft 1024 --hop 256 --win kaiser --image 50 --palette sa
 cargo run --release -p sa-cli -- op filter q.wav --f 1500:2100 -o filtered.wav
 cargo run --release -p sa-cli -- op resample q.wav --sr 8061.58 -o r.wav   # also: shift --hz, shift_down, ...
+cargo run --release -p sa-cli -- measure adp q.wav --f 1200:2400 [--t 1:9] [--json]
+cargo run --release -p sa-cli -- op envelope q.wav --f 1200:2400 -o env.wav
+cargo run --release -p sa-cli -- measure freq env.wav --f 580:620           # clock line → Br
+cargo run --release -p sa-cli -- measure spectrum env.wav --fft 65536 --avg max --peaks 5 --csv s.csv
+cargo run --release -p sa-cli -- op correct-br q.wav --param measured=2373 --param nominal=2400 -o c.wav
 cargo test --workspace
 cargo bench -p sa-dsp      # STFT throughput;  cargo bench -p sa-analysis: first-screen time
 ```
@@ -86,6 +94,31 @@ required markers are missing.
 width, `2·SR/SizeFFT`; the tooltip shows the resulting filter length). Results larger than
 2³¹ samples or half of the physical memory are refused with a message.
 
+### Br / carrier measurement (M3)
+
+The **Br / Fc** toolbar row and the context menu:
+
+| Button | SA function | Result |
+|---|---|---|
+| Envelope | T-6 quadrature amplitude detector: \|z\| of the analytic signal of the H band (whole band without H), V fragment or whole record, mean removed | new window; its spectrum shows a line at Br for PSK/QAM |
+| MFSK clock | T-7 modified amplitude detector: \|d/dt\| of the smoothed instantaneous frequency | new window; line at Br also for constant-envelope FSK/MFSK/GMSK |
+| ACF | T-10 normalized autocorrelation of the V fragment | ACF window: lag (ms) with a peak list (lag, 1/lag) |
+| CCF | T-22 normalized CCF of the V fragment with the whole record | drawn over the signal in the WF window, fragment in yellow |
+| Spectrum | SP-1/SP-2 averaged spectrum (SizeFFT ≤ 2²⁰, zero-padding, WinF, overlap, mean / max-hold, dB / linear), Fl/Fu markers, peak list | Spectrum window; right-click → Measurement of Freq of the Fl–Fu range |
+| ADP | B-2: Br from both detectors (harmonic consistency), refined; confidence and candidates | result window with **Set as Br** |
+| Measure Freq | C-3: strongest line in V × H, ≤ 0.01 Hz on clean tones, with SNR and accuracy | result window with **Set as Br / Set as Carrier / Copy** |
+| Correct Br [→ nominal] | C-4: resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) | new window |
+
+Every window has a **Params bar** with the current **Br** and **Carrier** and their source
+(measured / ADP / manual); typing a value makes it manual. Derived windows inherit them, and the
+History panel shows them.
+
+**WaveForm** (context menu → WaveForm): min/max-decimated time plot (I, Q, \|z\| for I/Q), left-drag
+sets the V markers (shared with the sonogram) with F/G/D/E readout, Zoom to V, Full, Auto Y or
+Scale/Offset, Full screen, **LPF** (cut-off, cycles), **HPF**/DC-block, Copy fragment, ACF, CCF,
+quick **Freq** of the V fragment (zero crossings), Measure Freq, Spectrum, Save As. Results of
+WF functions open as WF windows (**Sonogram** switches the view).
+
 Right-click the sonogram for **Save As…** (WAV float32/PCM16 or RAW float32/int16; I/Q as stereo
 WAV or interleaved RAW). A fractional sample rate is kept exactly: WAV files get an extra `saSR`
 chunk (read back by this program; the header holds the rounded rate), RAW files a `<file>.json`
@@ -99,10 +132,12 @@ For visual checks and documentation the app can render a window and exit:
 ```sh
 signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 256 --win hann \
     --palette viridis --image 60 --alc --waveform --view-time 2:4 --view-freq 1000:3000 \
-    --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30] files...
+    --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30 \
+    --open spectrum|wf|acf|ccf --measure freq|adp --derived-select-freq 1200:1270] files...
 ```
 
-`--op` applies an operation to the first file (with the `--select-*` markers). It waits until the files are loaded and the visible sonogram tiles are computed (or the
+`--op` applies an operation to the first file (with the `--select-*` markers); `--open` /
+`--measure` act on its result (with `--derived-select-*` markers) or, without `--op`, on the file. It waits until the files are loaded and the visible sonogram tiles are computed (or the
 timeout), saves the PNG (physical pixels) and quits. Stereo files load channel L, or I/Q with
 `--iq`.
 
