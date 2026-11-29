@@ -106,6 +106,8 @@ pub enum OpKind {
     Lowpass,
     /// W-4 High-pass / DC-block.
     Highpass,
+    /// P-30…P-35 ISD corrector (blind equalizer, Auto) → corrected I/Q at 8 samples/symbol.
+    IsdCorrect,
 }
 
 /// What an operation needs from the window.
@@ -140,7 +142,7 @@ impl OpKind {
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
     /// correction, WF filters).
-    pub const ANALYSIS: [OpKind; 7] = [
+    pub const ANALYSIS: [OpKind; 8] = [
         OpKind::Envelope,
         OpKind::MfskClock,
         OpKind::Acf,
@@ -148,6 +150,7 @@ impl OpKind {
         OpKind::CorrectBr,
         OpKind::Lowpass,
         OpKind::Highpass,
+        OpKind::IsdCorrect,
     ];
 
     /// Every operation: [`OpKind::ALL`] then [`OpKind::ANALYSIS`].
@@ -177,6 +180,7 @@ impl OpKind {
             OpKind::CorrectBr => "correct_br",
             OpKind::Lowpass => "lowpass",
             OpKind::Highpass => "highpass",
+            OpKind::IsdCorrect => "isd_correct",
         }
     }
 
@@ -186,6 +190,7 @@ impl OpKind {
         match s.as_str() {
             "lpf" => return Some(OpKind::Lowpass),
             "hpf" | "dc_block" => return Some(OpKind::Highpass),
+            "isd" | "isd_corrector" => return Some(OpKind::IsdCorrect),
             _ => {}
         }
         OpKind::every().find(|k| k.name() == s)
@@ -213,6 +218,7 @@ impl OpKind {
             OpKind::CorrectBr => "Correct Br",
             OpKind::Lowpass => "LPF",
             OpKind::Highpass => "HPF",
+            OpKind::IsdCorrect => "ISD corrector",
         }
     }
 
@@ -279,6 +285,12 @@ impl OpKind {
             OpKind::Lowpass => {
                 "Low-pass filter: zero-phase 2nd-order Butterworth, −6 dB at the cut-off per \
                  cycle; repeat for softer, steeper filtering."
+            }
+            OpKind::IsdCorrect => {
+                "ISD corrector: blind adaptive equalizer (AM = constant modulus, X^N = line of \
+                 the N-th power; improved = decision-directed after convergence) run to \
+                 convergence (Auto). The corrected signal opens as a new I/Q window at 8 \
+                 samples per symbol (demodulate it with clock recovery and RRC off)."
             }
             OpKind::Highpass => {
                 "High-pass / DC-block: causal 1st-order high-pass (−3 dB at the cut-off), \
@@ -358,6 +370,42 @@ pub struct OpParams {
     /// Correct Br: nominal clock in Bd (required).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub br_nominal: Option<f64>,
+    /// ISD: symbol rate (default: the document's Br).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub br: Option<f64>,
+    /// ISD: carrier in Hz (default: the document's carrier).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<f64>,
+    /// ISD: AM (constant modulus) criterion (default on unless X^N only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub am: Option<bool>,
+    /// ISD: X^N criterion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xn: Option<bool>,
+    /// ISD: degree N of the X^N criterion (default 4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degree: Option<u32>,
+    /// ISD: number of T/2 taps (default 21).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taps: Option<u32>,
+    /// ISD: gradient iterations per Step (default 10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<u32>,
+    /// ISD: most Steps of Auto (default 40).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    /// ISD: improved (decision-directed) algorithm (default on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub improved: Option<bool>,
+    /// ISD: n-Ary of PSK (default: the document's n-Ary, else 4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_ary: Option<u32>,
+    /// ISD: constellation family (default PSK).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constellation: Option<crate::phaseplane::ConstellationKind>,
+    /// ISD: matched RRC roll-off of the front-end (0 = off; default 0.35).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rrc: Option<f64>,
 }
 
 impl OpParams {
@@ -404,6 +452,39 @@ impl OpParams {
             "max_lag" | "max_lag_s" => self.max_lag_s = Some(num()?),
             "measured" | "br_measured" => self.br_measured = Some(num()?),
             "nominal" | "br_nominal" => self.br_nominal = Some(num()?),
+            "br" => self.br = Some(num()?),
+            "carrier" | "fc_hz" => self.carrier = Some(num()?),
+            "mode" => match value.trim().to_ascii_lowercase().as_str() {
+                "am" => (self.am, self.xn) = (Some(true), Some(false)),
+                "xn" | "x^n" => (self.am, self.xn) = (Some(false), Some(true)),
+                "both" | "am+xn" => (self.am, self.xn) = (Some(true), Some(true)),
+                _ => return Err(format!("bad mode '{value}' (am, xn, both)")),
+            },
+            "am" => self.am = Some(flag()?),
+            "xn" => self.xn = Some(flag()?),
+            "improved" => self.improved = Some(flag()?),
+            "degree" | "taps" | "blocks" | "steps" | "n_ary" | "nary" => {
+                let v = num()?;
+                if !((1.0..=10_000.0).contains(&v) && v.fract() == 0.0) {
+                    return Err(format!("'{key}' must be a whole number ≥ 1"));
+                }
+                let v = Some(v as u32);
+                match key.trim().replace('-', "_").as_str() {
+                    "degree" => self.degree = v,
+                    "taps" => self.taps = v,
+                    "blocks" => self.blocks = v,
+                    "steps" => self.steps = v,
+                    _ => self.n_ary = v,
+                }
+            }
+            "constellation" | "kind" => {
+                self.constellation = Some(
+                    crate::phaseplane::ConstellationKind::parse(value).ok_or_else(|| {
+                        format!("bad constellation '{value}' (psk, qam16, qam32, qam64)")
+                    })?,
+                )
+            }
+            "rrc" | "alpha" => self.rrc = Some(num()?),
             _ => return Err(format!("unknown parameter '{key}'")),
         }
         Ok(())
@@ -638,6 +719,16 @@ impl Operation {
             ),
             // Component copies, per-component results and the output.
             OpKind::Highpass => (len, (len as u64).checked_mul(3 * width)?),
+            OpKind::IsdCorrect => {
+                let (a, b) = self.range_or_all(sig, sel);
+                let n = match self.params.br {
+                    Some(br) if br > 0.0 && sr > 0.0 => {
+                        ((b - a) as f64 * crate::isd::OUTPUT_SPS * br / sr).ceil() as usize
+                    }
+                    _ => b - a,
+                };
+                (n, (n as u64).checked_mul(8 * 3)?)
+            }
             _ => (len, len as u64 * width),
         })
     }
@@ -755,6 +846,8 @@ impl Operation {
         let mut carrier: Box<dyn Fn(f64) -> Option<f64>> = Box::new(Some);
         let mut br_map: Box<dyn Fn(f64) -> Option<f64>> = Box::new(Some);
         let mut out_sr = sr;
+        let mut isd_carrier: Option<f64> = None;
+        let mut isd_br: Option<Param> = None;
         let (samples, label) = match self.kind {
             OpKind::Filter | OpKind::RemoveBand => {
                 let band = self.band(sig, sel).map_err(OpError::Invalid)?;
@@ -1028,6 +1121,82 @@ impl Operation {
                 };
                 (y, label)
             }
+            OpKind::IsdCorrect => {
+                let br =
+                    p.br.or(parent.baud_rate.map(|b| b.value))
+                        .ok_or_else(|| OpError::Invalid("set Br first (br=…)".into()))?;
+                let fc = p
+                    .carrier
+                    .or(parent.carrier.map(|c| c.value))
+                    .ok_or_else(|| OpError::Invalid("set the carrier first (carrier=…)".into()))?;
+                let d = crate::isd::IsdParams::default();
+                let xn = p.xn.unwrap_or(false);
+                let ip = crate::isd::IsdParams {
+                    carrier: fc,
+                    br,
+                    am: p.am.unwrap_or(!xn),
+                    xn,
+                    degree: p.degree.unwrap_or(d.degree),
+                    taps: p.taps.map_or(d.taps, |t| t as usize),
+                    blocks: p.blocks.map_or(d.blocks, |t| t as usize),
+                    improved: p.improved.unwrap_or(d.improved),
+                    kind: p.constellation.unwrap_or_default(),
+                    n_ary: p.n_ary.or(parent.n_ary).unwrap_or(d.n_ary),
+                    rrc: match p.rrc {
+                        Some(a) if a > 0.0 => Some(a.min(1.0)),
+                        Some(_) => None,
+                        None => d.rrc,
+                    },
+                    ..d
+                };
+                let steps = p.steps.unwrap_or(40) as usize;
+                let mut ses = crate::isd::IsdSession::new(
+                    sig,
+                    sel,
+                    &ip,
+                    &sa_dsp::progress::stage(progress, 0.0, 0.4),
+                )?;
+                ses.auto(steps, &sa_dsp::progress::stage(progress, 0.4, 0.8))?;
+                let (y, sr2, df) = ses.output(&sa_dsp::progress::stage(progress, 0.8, 1.0))?;
+                out_sr = sr2;
+                let last = ses.history().last().copied();
+                rec.insert("time".into(), json!([ses.range().0, ses.range().1]));
+                rec.insert(
+                    "isd".into(),
+                    serde_json::to_value(ses.params()).unwrap_or(Value::Null),
+                );
+                rec.insert("mer_before_db".into(), json!(ses.mer_before()));
+                rec.insert(
+                    "mer_after_db".into(),
+                    json!(
+                        ses.best_mer()
+                            .max(last.map_or(f64::NEG_INFINITY, |l| l.mer_db))
+                    ),
+                );
+                rec.insert("steps_run".into(), json!(ses.history().len()));
+                rec.insert(
+                    "taps_out".into(),
+                    json!(ses.taps().iter().map(|t| [t.re, t.im]).collect::<Vec<_>>()),
+                );
+                rec.insert("residual_carrier_hz".into(), json!(df));
+                // The output is at baseband: the carrier becomes the residual offset.
+                carrier = Box::new(|_| None);
+                isd_carrier = Some(df);
+                let src = parent
+                    .baud_rate
+                    .map_or(sa_core::ParamSource::Manual, |b| b.source);
+                isd_br = Some(Param::new(br, src));
+                (
+                    y,
+                    format!(
+                        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
+                        ip.mode_label(),
+                        ip.taps | 1,
+                        ses.mer_before(),
+                        last.map_or(f64::NAN, |l| l.mer_db)
+                    ),
+                )
+            }
             OpKind::Highpass => {
                 let fc = p.cutoff_hz.unwrap_or(1.0);
                 let y = iir::highpass_with(x, sr, fc, progress)?;
@@ -1038,12 +1207,17 @@ impl Operation {
         let mut signal = Signal::new(samples, out_sr, label.clone());
         signal.info.source_path = sig.info.source_path.clone();
         let params = SignalParams {
-            baud_rate: parent
-                .baud_rate
-                .and_then(|b| br_map(b.value).map(|v| Param::new(v, b.source))),
-            carrier: parent
-                .carrier
-                .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
+            baud_rate: isd_br.or_else(|| {
+                parent
+                    .baud_rate
+                    .and_then(|b| br_map(b.value).map(|v| Param::new(v, b.source)))
+            }),
+            carrier: match isd_carrier {
+                Some(df) => Some(Param::new(df, sa_core::ParamSource::Measured)),
+                None => parent
+                    .carrier
+                    .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
+            },
             n_ary: parent.n_ary,
         };
         Ok(Derived {
@@ -1052,6 +1226,51 @@ impl Operation {
             label,
             params,
         })
+    }
+}
+
+/// Demodulation hints of a document (G-5, E-1): ISD corrector output is re-timed and
+/// matched-filtered (clock recovery and RRC off) with a known constellation; a file reopened
+/// with Signals Analyzer metadata carries the hints of the document it was saved from.
+pub fn demod_hints(op: &OpRecord) -> sa_core::DemodHints {
+    if op.name == OpKind::IsdCorrect.name() {
+        return sa_core::DemodHints {
+            clock_off: true,
+            rrc_off: true,
+            constellation: op.params["isd"]["kind"].as_str().map(str::to_string),
+        };
+    }
+    op.params
+        .get("meta")
+        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
+        .map(|m| m.hints)
+        .unwrap_or_default()
+}
+
+/// Metadata to persist with a saved document ([`sa_core::DocMeta`]).
+///
+/// A document reopened from such a file has its metadata under `op.params["meta"]`: the
+/// operation recorded is then the original one (never the nested metadata), so repeated
+/// Save As / open cycles do not grow the record.
+pub fn doc_meta(op: &OpRecord, params: &SignalParams) -> sa_core::DocMeta {
+    let hints = demod_hints(op);
+    let original = op
+        .params
+        .get("meta")
+        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
+        .map(|m| m.op);
+    let op = original.unwrap_or_else(|| {
+        let mut o = op.clone();
+        if let Some(obj) = o.params.as_object_mut() {
+            obj.remove("meta");
+        }
+        o
+    });
+    sa_core::DocMeta {
+        writer: format!("Signals Analyzer {}", env!("CARGO_PKG_VERSION")),
+        op,
+        params: *params,
+        hints,
     }
 }
 

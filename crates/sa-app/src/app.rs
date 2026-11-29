@@ -12,8 +12,10 @@ use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::audio::{self, Player};
+use crate::harmonics_view::{HarmonicsAction, HarmonicsWin};
 use crate::loader::{self, JobResult, JobValue, LoadSource, Loaded, OpInput, OpenAs, SaveFormat};
 use crate::overview::Overview;
+use crate::phaseplane_view::{Display, PhasePlaneWin, PpAction, PpMode};
 use crate::results::{ResultAction, ResultKind, ResultWin};
 use crate::screenshot::{Screenshot, ScreenshotOptions};
 use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
@@ -31,6 +33,10 @@ pub enum StartupOpen {
     Acf,
     /// CCF of the V fragment over the WaveForm.
     Ccf,
+    /// PhasePlane window of the V × H selection.
+    PhasePlane,
+    /// Harmonics (X^N) window of the V × H selection.
+    Harmonics,
 }
 
 /// A measurement to run on the target document in screenshot mode (`--measure`).
@@ -63,6 +69,8 @@ pub struct StartupOptions {
     pub derived_time: Option<(f64, f64)>,
     /// H markers (Hz) to place on the `op` result (screenshot mode).
     pub derived_freq: Option<(f64, f64)>,
+    /// PhasePlane settings `KEY=VALUE` for `--open phaseplane` (screenshot mode).
+    pub demod: Vec<(String, String)>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -77,6 +85,18 @@ struct PendingJob {
     audio: bool,
     /// Spectrum job of this Spectrum window.
     spectrum: Option<(u64, u64)>,
+    /// Job of a PhasePlane / Harmonics window.
+    win: Option<(u64, WinJob)>,
+}
+
+/// Kind of a PhasePlane / Harmonics window job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinJob {
+    Demod,
+    PpSpectrum,
+    Isd,
+    Harmonics,
+    HarmLine,
 }
 
 /// Per-document view state (not part of the document model).
@@ -163,6 +183,12 @@ pub struct SaApp {
     startup_target_pending: bool,
     derived_time: Option<(f64, f64)>,
     derived_freq: Option<(f64, f64)>,
+    /// PhasePlane windows (P-1, P-2).
+    phaseplanes: Vec<PhasePlaneWin>,
+    /// Harmonics windows (H-1…H-3).
+    harmonics: Vec<HarmonicsWin>,
+    /// Screenshot mode: PhasePlane settings.
+    startup_demod: Vec<(String, String)>,
 }
 
 impl SaApp {
@@ -208,6 +234,9 @@ impl SaApp {
             startup_measure: opts.measure,
             derived_time: opts.derived_time,
             derived_freq: opts.derived_freq,
+            phaseplanes: Vec::new(),
+            harmonics: Vec::new(),
+            startup_demod: opts.demod,
         };
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
@@ -231,6 +260,7 @@ impl SaApp {
             handle,
             audio: false,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -242,6 +272,7 @@ impl SaApp {
             handle,
             audio: false,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -328,6 +359,11 @@ impl SaApp {
                         self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)))
                     }
                     StartupOpen::Ccf => self.handle_action(id, ViewAction::Ccf),
+                    StartupOpen::PhasePlane => {
+                        self.handle_action(id, ViewAction::PhasePlane);
+                        self.apply_startup_demod();
+                    }
+                    StartupOpen::Harmonics => self.handle_action(id, ViewAction::Harmonics),
                 }
             }
             for m in std::mem::take(&mut self.startup_measure) {
@@ -350,6 +386,7 @@ impl SaApp {
             handle,
             audio: false,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -417,6 +454,7 @@ impl SaApp {
             handle,
             audio: false,
             spectrum: Some((win, request)),
+            win: None,
         });
     }
 
@@ -485,6 +523,7 @@ impl SaApp {
             handle,
             audio: false,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -513,6 +552,8 @@ impl SaApp {
             }
             ViewAction::Adp => self.start_adp(id),
             ViewAction::Ccf => self.start_ccf(id),
+            ViewAction::PhasePlane => self.open_phaseplane(id, None),
+            ViewAction::Harmonics => self.open_harmonics(id, None),
             ViewAction::ShowSonogram => {
                 if let Some(v) = self.views.get_mut(&id)
                     && v.body == OpenAs::Wave
@@ -559,6 +600,7 @@ impl SaApp {
             handle,
             audio: true,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -597,15 +639,18 @@ impl SaApp {
         };
         let samples = node.signal.samples.clone();
         let sr = node.signal.info.sample_rate;
+        // E-1 / G-5: the document's operation, parameters and demodulation hints go along.
+        let meta = Some(sa_analysis::ops::doc_meta(&node.op, &node.params).to_json());
         let label = format!("Saving {}", Self::file_name(&path));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::save(path, samples, sr, format, ctx)
+            loader::save(path, samples, sr, format, meta, ctx)
         });
         self.jobs.push(PendingJob {
             label,
             handle,
             audio: false,
             spectrum: None,
+            win: None,
         });
     }
 
@@ -615,13 +660,24 @@ impl SaApp {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), j.spectrum, outcome));
+                finished.push((j.label.clone(), j.spectrum, j.win, outcome));
                 false
             } else {
                 true
             }
         });
-        for (label, spectrum, outcome) in finished {
+        for (label, spectrum, win, outcome) in finished {
+            if let Some((w, kind)) = win
+                && !matches!(outcome, JobOutcome::Done(Ok(_)))
+            {
+                let msg = match &outcome {
+                    JobOutcome::Done(Err(m)) => Some(m.clone()),
+                    JobOutcome::Panicked(m) => Some(format!("internal error: {m}")),
+                    _ => None,
+                };
+                self.window_job_failed(w, kind, msg);
+                continue;
+            }
             // A Spectrum window whose *current* request ended without a result stops waiting
             // (errors or cancellations of superseded requests are ignored).
             if let Some((w, req)) = spectrum
@@ -645,6 +701,52 @@ impl SaApp {
                         && request == sp.request
                     {
                         sp.set_result(spec, peaks);
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::Demod {
+                    win,
+                    request,
+                    result,
+                })) => {
+                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win)
+                        && w.request == request
+                    {
+                        w.set_result(*result);
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::PpSpectrum { win, spec })) => {
+                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
+                        w.sp_computing = false;
+                        w.spectrum = Some(std::sync::Arc::new(spec));
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::Isd { win, session, view })) => {
+                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
+                        w.isd.busy = false;
+                        w.isd.error = None;
+                        w.isd.session = Some(*session);
+                        w.isd.view = *view;
+                        w.isd.generation += 1;
+                        w.tex_dirty();
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::Harmonics {
+                    win,
+                    request,
+                    result,
+                    auto,
+                })) => {
+                    if let Some(w) = self.harmonics.iter_mut().find(|w| w.id == win)
+                        && w.request == request
+                    {
+                        w.set_result(*result, auto.map(|a| *a));
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::HarmonicLine { win, line })) => {
+                    if let Some(w) = self.harmonics.iter_mut().find(|w| w.id == win) {
+                        w.measuring = false;
+                        w.carrier = line.carrier;
+                        w.measured = Some(line);
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Measured { doc, m })) => {
@@ -744,6 +846,473 @@ impl SaApp {
         }
     }
 
+    /// A PhasePlane / Harmonics job ended without a result.
+    fn window_job_failed(&mut self, w: u64, kind: WinJob, msg: Option<String>) {
+        if let Some(p) = self.phaseplanes.iter_mut().find(|p| p.id == w) {
+            match kind {
+                WinJob::Demod => {
+                    p.computing = false;
+                    if msg.is_some() {
+                        p.error = msg.clone();
+                        p.result = None;
+                    }
+                }
+                WinJob::PpSpectrum => p.sp_computing = false,
+                WinJob::Isd => {
+                    p.isd.busy = false;
+                    p.isd.error = msg.clone();
+                }
+                _ => {}
+            }
+        }
+        if let Some(h) = self.harmonics.iter_mut().find(|h| h.id == w) {
+            match kind {
+                WinJob::Harmonics => {
+                    h.computing = false;
+                    h.error = msg;
+                }
+                WinJob::HarmLine => {
+                    h.measuring = false;
+                    h.error = msg;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn push_win_job(&mut self, label: String, handle: JobHandle<JobValue>, win: u64, kind: WinJob) {
+        // A newer request of the same kind supersedes the running one.
+        if matches!(kind, WinJob::Demod | WinJob::Harmonics | WinJob::PpSpectrum) {
+            for j in self.jobs.iter().filter(|j| j.win == Some((win, kind))) {
+                j.handle.cancel();
+            }
+        }
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+            spectrum: None,
+            win: Some((win, kind)),
+        });
+    }
+
+    fn cancel_window_jobs(&self, win: u64) {
+        for j in self
+            .jobs
+            .iter()
+            .filter(|j| j.win.is_some_and(|(w, _)| w == win))
+        {
+            j.handle.cancel();
+        }
+    }
+
+    /// Open a PhasePlane window on the V × H selection of `id` (P-1, P-2); `with`: carrier and
+    /// n-Ary from the Harmonics window.
+    fn open_phaseplane(&mut self, id: DocId, with: Option<(f64, u32, Selection)>) {
+        let w = self.win_id();
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let sel = with.map_or(node.selection, |w| w.2);
+        let guess = sel.freq.map_or(0.0, |(a, b)| (a + b) / 2.0);
+        let mut pp = PhasePlaneWin::new(w, id, node.title.clone(), sel, &node.params, guess);
+        // Results of the ISD corrector (also reopened from a file with Signals Analyzer
+        // metadata) are re-timed and matched-filtered: clock recovery and RRC off.
+        let hints = sa_analysis::ops::demod_hints(&node.op);
+        if hints.clock_off {
+            pp.params.clock_recovery = false;
+        }
+        if hints.rrc_off {
+            pp.params.rrc = None;
+        }
+        if let Some(k) = hints
+            .constellation
+            .as_deref()
+            .and_then(sa_analysis::phaseplane::ConstellationKind::parse)
+        {
+            pp.params.kind = k;
+        }
+        if hints != sa_core::DemodHints::default() {
+            pp.dirty = true;
+        }
+        if let Some((fc, n, _)) = with {
+            pp.params.carrier = fc;
+            pp.params.n_ary = n.clamp(1, sa_analysis::phaseplane::MAX_N_ARY);
+            pp.dirty = true;
+        }
+        self.phaseplanes.push(pp);
+    }
+
+    fn open_harmonics(&mut self, id: DocId, sel: Option<Selection>) {
+        let w = self.win_id();
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let sel = sel.unwrap_or(node.selection);
+        let guess = node
+            .params
+            .carrier
+            .map(|c| c.value)
+            .or(sel.freq.map(|(a, b)| (a + b) / 2.0))
+            .unwrap_or(0.0);
+        let title = format!("Harmonics (X^N): {}", short_title(&node.title));
+        self.harmonics
+            .push(HarmonicsWin::new(w, id, title, sel, guess));
+    }
+
+    /// Screenshot mode: `--demod KEY=VALUE` on the newest PhasePlane window.
+    fn apply_startup_demod(&mut self) {
+        let kv = std::mem::take(&mut self.startup_demod);
+        let Some(w) = self.phaseplanes.last_mut() else {
+            return;
+        };
+        let mut isd_task = None;
+        for (k, v) in kv {
+            let num = v.parse::<f64>().ok();
+            match k.as_str() {
+                "fc" | "carrier" => w.params.carrier = num.unwrap_or(w.params.carrier),
+                "br" => w.params.br = num.unwrap_or(w.params.br),
+                "n" | "n_ary" | "nary" => w.params.n_ary = num.map_or(w.params.n_ary, |n| n as u32),
+                "kind" | "constellation" => {
+                    if let Some(c) = sa_analysis::phaseplane::ConstellationKind::parse(&v) {
+                        w.params.kind = c;
+                    }
+                }
+                "display" => {
+                    if let Some(d) = Display::parse(&v) {
+                        w.display = d;
+                    }
+                }
+                "relative" => w.relative = v != "0" && v != "false",
+                "pll" => {
+                    if let Some(p) = sa_analysis::phaseplane::PllSpeed::parse(&v) {
+                        w.params.pll = p;
+                    }
+                }
+                "rrc" => w.params.rrc = num.filter(|a| *a > 0.0),
+                "clock" => w.params.clock_recovery = v != "0" && v != "off",
+                "offset" => {
+                    w.params.offset = match v.as_str() {
+                        "on" => sa_analysis::phaseplane::OffsetMode::On,
+                        "auto" => sa_analysis::phaseplane::OffsetMode::Auto,
+                        _ => sa_analysis::phaseplane::OffsetMode::Off,
+                    }
+                }
+                "mode" => {
+                    w.mode = if v == "spectrum" {
+                        PpMode::Spectrum
+                    } else {
+                        PpMode::Plane
+                    }
+                }
+                "bits" => w.show_bits = v != "0",
+                "isd" => {
+                    w.isd.show = true;
+                    match v.as_str() {
+                        "xn" => (w.isd.params.am, w.isd.params.xn) = (false, true),
+                        "both" => (w.isd.params.am, w.isd.params.xn) = (true, true),
+                        _ => (w.isd.params.am, w.isd.params.xn) = (true, false),
+                    }
+                    isd_task = Some(true);
+                }
+                "isd_degree" | "degree" => w.isd.params.degree = num.map_or(4, |n| n as u32),
+                "isd_before" => w.isd.show_after = v == "0",
+                "then_n" | "then_n_ary" => w.then_n_ary = num.map(|n| n as u32),
+                _ => eprintln!("unknown --demod key '{k}'"),
+            }
+        }
+        w.dirty = true;
+        if isd_task.is_some() {
+            let mut p = w.isd.params;
+            p.carrier = w.params.carrier;
+            p.br = w.params.br;
+            p.kind = w.params.kind;
+            p.n_ary = w.params.n_ary;
+            p.rrc = w.params.rrc;
+            let id = w.id;
+            self.start_isd(id, crate::loader::IsdTask::NewAuto(p, 40));
+        }
+    }
+
+    fn start_demod(&mut self, win: u64) {
+        let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
+            return;
+        };
+        w.request += 1;
+        let (req, sel, params, doc) = (w.request, w.sel, w.params, w.doc);
+        let Some(node) = self.graph.get(doc) else {
+            return;
+        };
+        if let Err(m) = params.check(&node.signal) {
+            w.computing = false;
+            w.error = Some(m);
+            w.result = None;
+            return;
+        }
+        let signal = node.signal.clone();
+        let label = format!("PhasePlane ({})", short_title(&node.title));
+        let h = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_demod(win, req, signal, sel, params, ctx)
+        });
+        self.push_win_job(label, h, win, WinJob::Demod);
+    }
+
+    fn start_isd(&mut self, win: u64, task: crate::loader::IsdTask) {
+        let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
+            return;
+        };
+        let Some(node) = self.graph.get(w.doc) else {
+            return;
+        };
+        let session = match task {
+            crate::loader::IsdTask::Step | crate::loader::IsdTask::Auto(_) => {
+                match &w.isd.session {
+                    Some(s) => Some(Box::new(s.clone())),
+                    None => return,
+                }
+            }
+            _ => None,
+        };
+        w.isd.busy = true;
+        w.isd.error = None;
+        let (signal, sel) = (node.signal.clone(), w.sel);
+        let label = format!("ISD corrector ({})", short_title(&node.title));
+        let h = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_isd(win, signal, sel, session, task, ctx)
+        });
+        self.push_win_job(label, h, win, WinJob::Isd);
+    }
+
+    fn handle_pp(&mut self, win: u64, a: PpAction) {
+        match a {
+            PpAction::Demod => self.start_demod(win),
+            PpAction::Spectrum => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let Some(node) = self.graph.get(w.doc) else {
+                    return;
+                };
+                let (signal, sel) = (node.signal.clone(), w.sel);
+                let label = format!("Spectrum ({})", short_title(&node.title));
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_pp_spectrum(win, signal, sel, ctx)
+                });
+                self.push_win_job(label, h, win, WinJob::PpSpectrum);
+            }
+            PpAction::Isd(t) => self.start_isd(win, t),
+            PpAction::IsdStop => {
+                for j in self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.win == Some((win, WinJob::Isd)))
+                {
+                    j.handle.cancel();
+                }
+            }
+            PpAction::IsdSave => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let (Some(s), Some(node)) = (&w.isd.session, self.graph.get(w.doc)) else {
+                    return;
+                };
+                let session = Box::new(s.clone());
+                let (doc, title, path, params) = (
+                    w.doc,
+                    node.title.clone(),
+                    node.signal.info.source_path.clone(),
+                    node.params,
+                );
+                let label = format!("ISD corrector → new window ({})", short_title(&title));
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_isd_output(doc, title, path, params, session, ctx)
+                });
+                self.push_job(label, h);
+            }
+            PpAction::Harmonics => {
+                if let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) {
+                    let (doc, sel) = (w.doc, w.sel);
+                    self.open_harmonics(doc, Some(sel));
+                }
+            }
+            PpAction::LoadDoc(id) => {
+                let Some(node) = self.graph.get(id) else {
+                    return;
+                };
+                let (title, sel, params) = (node.title.clone(), node.selection, node.params);
+                if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
+                    let mut n = PhasePlaneWin::new(
+                        win,
+                        id,
+                        title,
+                        sel,
+                        &params,
+                        sel.freq.map_or(w.params.carrier, |(a, b)| (a + b) / 2.0),
+                    );
+                    n.params = sa_analysis::phaseplane::DemodParams {
+                        carrier: n.params.carrier,
+                        br: n.params.br,
+                        n_ary: n.params.n_ary,
+                        ..w.params
+                    };
+                    n.display = w.display;
+                    n.dirty = true;
+                    n.request = w.request + 1;
+                    *w = n;
+                }
+            }
+            PpAction::SaveBits => {
+                let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
+                    return;
+                };
+                let Some(data) = w.bit_file() else {
+                    return;
+                };
+                let ext = match w.bit_format {
+                    sa_analysis::phaseplane::BitFormat::Bytes => "bin",
+                    _ => "txt",
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save bit stream")
+                    .set_file_name(format!("bits.{ext}"))
+                    .save_file()
+                {
+                    let src: Vec<PathBuf> = self
+                        .graph
+                        .iter()
+                        .filter_map(|n| n.signal.info.source_path.clone())
+                        .collect();
+                    if src.iter().any(|s| sa_io::same_file(&path, s)) {
+                        self.errors
+                            .push("Refusing to overwrite a source file".into());
+                        return;
+                    }
+                    match std::fs::write(&path, data) {
+                        Ok(()) => w.status = Some(format!("Saved {}", path.display())),
+                        Err(e) => self.errors.push(format!("{}: {e}", path.display())),
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_harm(&mut self, win: u64, a: HarmonicsAction) {
+        let Some(h) = self.harmonics.iter_mut().find(|h| h.id == win) else {
+            return;
+        };
+        let doc = h.doc;
+        match a {
+            HarmonicsAction::Compute(auto) => {
+                h.request += 1;
+                let (req, sel, params) = (h.request, h.sel, h.params());
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let signal = node.signal.clone();
+                let label = format!("Harmonics X^{} ({})", params.n, short_title(&node.title));
+                let hd = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_harmonics(win, req, signal, sel, params, auto, ctx)
+                });
+                self.push_win_job(label, hd, win, WinJob::Harmonics);
+            }
+            HarmonicsAction::Measure(range) => {
+                let (sel, n, nm) = (h.sel, h.n, h.normalize);
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let signal = node.signal.clone();
+                let label = format!("Measurement of Freq X^{n}");
+                let hd = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_harmonic_line(win, signal, sel, n, nm, range, ctx)
+                });
+                self.push_win_job(label, hd, win, WinJob::HarmLine);
+            }
+            HarmonicsAction::SetCarrier(fc) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    n.params
+                        .set_carrier(Some(fc), sa_core::ParamSource::Measured);
+                }
+            }
+            HarmonicsAction::SetNary(k) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    n.params.n_ary = Some(k);
+                }
+            }
+            HarmonicsAction::PhasePlane(fc, k) => {
+                let sel = h.sel;
+                self.open_phaseplane(doc, Some((fc, k, sel)));
+            }
+        }
+    }
+
+    /// PhasePlane and Harmonics windows.
+    fn analysis_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let docs: Vec<(DocId, String)> = self
+            .graph
+            .iter()
+            .map(|n| (n.id, short_title(&n.title).to_string()))
+            .collect();
+        let mut pp_actions = Vec::new();
+        for (k, w) in self.phaseplanes.iter_mut().enumerate() {
+            let off = 24.0 * (k % 6) as f32;
+            let mut open = w.open;
+            let Some(node) = self.graph.get_mut(w.doc) else {
+                w.open = false;
+                continue;
+            };
+            egui::Window::new(w.title())
+                .id(Id::unique(("phaseplane", w.id)))
+                .open(&mut open)
+                .default_rect(egui::Rect::from_min_size(
+                    area.min + egui::vec2(area.width() * 0.04 + off, area.height() * 0.03 + off),
+                    egui::vec2(area.width() * 0.92, area.height() * 0.94),
+                ))
+                .min_size([640.0, 420.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    for a in w.ui(ui, &mut node.params, &docs) {
+                        pp_actions.push((w.id, a));
+                    }
+                });
+            w.open = open;
+        }
+        for w in self.phaseplanes.iter().filter(|w| !w.open) {
+            self.cancel_window_jobs(w.id);
+        }
+        self.phaseplanes.retain(|w| w.open);
+        for (w, a) in pp_actions {
+            self.handle_pp(w, a);
+        }
+        let mut h_actions = Vec::new();
+        for (k, h) in self.harmonics.iter_mut().enumerate() {
+            let off = 24.0 * (k % 6) as f32;
+            let mut open = h.open;
+            egui::Window::new(&h.title)
+                .id(Id::unique(("harmonics", h.id)))
+                .open(&mut open)
+                .default_rect(egui::Rect::from_min_size(
+                    area.min + egui::vec2(area.width() * 0.08 + off, area.height() * 0.1 + off),
+                    egui::vec2(area.width() * 0.86, area.height() * 0.8),
+                ))
+                .min_size([560.0, 320.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    for a in h.ui(ui) {
+                        h_actions.push((h.id, a));
+                    }
+                });
+            h.open = open;
+        }
+        for h in self.harmonics.iter().filter(|h| !h.open) {
+            self.cancel_window_jobs(h.id);
+        }
+        self.harmonics.retain(|h| h.open);
+        for (w, a) in h_actions {
+            self.handle_harm(w, a);
+        }
+    }
+
     fn add_result(&mut self, doc: DocId, kind: ResultKind) {
         let Some(node) = self.graph.get(doc) else {
             return;
@@ -772,6 +1341,14 @@ impl SaApp {
         self.stop_playback();
         self.spectra.clear();
         self.results.clear();
+        for w in &self.phaseplanes {
+            self.cancel_window_jobs(w.id);
+        }
+        for h in &self.harmonics {
+            self.cancel_window_jobs(h.id);
+        }
+        self.phaseplanes.clear();
+        self.harmonics.clear();
         for id in self.graph.ids() {
             self.forget_gpu(id);
         }
@@ -1012,6 +1589,7 @@ impl SaApp {
             self.handle_action(id, a);
         }
         self.aux_windows(ctx, area);
+        self.analysis_windows(ctx, area);
         // Remove windows closed via their close button.
         let closed: Vec<DocId> = self
             .views
@@ -1036,6 +1614,14 @@ impl SaApp {
                 self.cancel_spectrum_jobs(w);
             }
             self.spectra.retain(|s| s.doc != id);
+            for w in self.phaseplanes.iter().filter(|w| w.doc == id) {
+                self.cancel_window_jobs(w.id);
+            }
+            for h in self.harmonics.iter().filter(|h| h.doc == id) {
+                self.cancel_window_jobs(h.id);
+            }
+            self.phaseplanes.retain(|w| w.doc != id);
+            self.harmonics.retain(|h| h.doc != id);
             self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
@@ -1402,7 +1988,7 @@ fn wave_window_id(id: DocId) -> Id {
 }
 
 /// Last part of a derived title (`"a.wav ▸ Filter … ▸ Shift +10 Hz"` → `"Shift +10 Hz"`).
-fn short_title(title: &str) -> &str {
+pub(crate) fn short_title(title: &str) -> &str {
     title.rsplit(TITLE_SEP).next().unwrap_or(title)
 }
 
@@ -1518,7 +2104,12 @@ impl eframe::App for SaApp {
         self.message_modals(&ctx);
 
         let computing = self.views.values().any(|v| v.sono.is_computing())
-            || self.spectra.iter().any(|s| s.computing);
+            || self.spectra.iter().any(|s| s.computing)
+            || self
+                .phaseplanes
+                .iter()
+                .any(|w| w.playing || !w.is_settled())
+            || self.harmonics.iter().any(|h| !h.is_settled());
         let waves_busy = self
             .views
             .values_mut()
@@ -1536,7 +2127,9 @@ impl eframe::App for SaApp {
                 && self
                     .spectra
                     .iter()
-                    .all(|s| s.is_settled() && s.result.is_some());
+                    .all(|s| s.is_settled() && s.result.is_some())
+                && self.phaseplanes.iter().all(|w| w.is_settled())
+                && self.harmonics.iter().all(|h| h.is_settled());
             let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }

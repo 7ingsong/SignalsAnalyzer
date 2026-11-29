@@ -8,14 +8,21 @@
 //! * [`measure`]: Measurement of Freq (C-3), averaged spectrum (SP-1/SP-2) and ADP (B-2) on
 //!   a document's V/H selection.
 //!
-//! Planned contents (milestones M4–M6): Involution X^N, PhasePlane (PLL, RRC, modes) and the
-//! ISD corrector, AOF, phase detector, FSK-2/MFSK, Count freqs, VMW, bit stream export, and
+//! * [`involution`]: Harmonics X^N — carrier line N·Fc, sidelines ±Br, suggested n-Ary (H-1…H-3).
+//! * [`phaseplane`]: PSK/QAM demodulator (PLL, Gardner clock recovery, RRC, AFC, OQPSK),
+//!   constellation data and the bit stream (P-10…P-25, E-3).
+//! * [`isd`]: ISD corrector — blind fractionally spaced equalizer (P-30…P-35).
+//!
+//! Planned contents (milestones M5–M6): AOF, phase detector, FSK-2/MFSK, Count freqs, VMW, and
 //! OFDM analysis (Find CT, ADP, K calculator, channels and constellations).
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
+pub mod involution;
+pub mod isd;
 pub mod measure;
 pub mod ops;
+pub mod phaseplane;
 pub mod sonogram;
 
 pub use ops::{Derived, Needs, OpError, OpKind, OpParams, Operation};

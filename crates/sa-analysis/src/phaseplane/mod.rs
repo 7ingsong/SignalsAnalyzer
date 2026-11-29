@@ -1,0 +1,1802 @@
+//! PhasePlane: coherent PSK/QAM demodulator and constellation data (P-10…P-25), the bit
+//! stream (P-21, E-3) and the shared front-end of the ISD corrector.
+//!
+//! # Signal path
+//! 1. **Front-end** ([`FrontEnd`]): the V fragment (or the whole record) is mixed down by the
+//!    carrier `Fc` (phase from the sample index in `f64`, recursive oscillator re-anchored
+//!    every 4096 samples), filtered by the matched **RRC** filter (P-14, roll-off α, 16
+//!    symbols, unit DC gain) — or, with RRC off, a Kaiser low-pass of ±1.15·Br — with the
+//!    zero-phase FFT overlap-save FIR of `sa-dsp`, and decimated by an integer `D` so that
+//!    8…16 samples per symbol remain (fewer if the record has fewer). Real input needs no
+//!    analytic signal: the image at −2·Fc is in the stopband as long as the band does not
+//!    touch 0 Hz. The fragment is processed in chunks of 2²⁰ input samples, so memory does
+//!    not grow with the record.
+//! 2. **AFC** (coarse carrier, on by default): on the first 512 symbols, the strongest line
+//!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±0.1·Br·M is measured with
+//!    `sa_dsp::measure::tone`. Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost
+//!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
+//!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
+//!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
+//!    Lock is independent of the initial Fc error (tested to ±5 % of Br). Without a
+//!    significant X^M line the symbol-rate X^M at the best of 8 timing phases is tried, then
+//!    the coarse estimate if it is > 3σ from 0. **Limitation:** cross QAM-32 has no usable
+//!    4th-power line (its normalized 4th moment nearly cancels): it needs the carrier within
+//!    the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
+//! 3. **Symbol synchronizer**: a cubic Farrow interpolator ([`sa_dsp::interp`]) samples the
+//!    matched-filter output at the strobe `t_k` and half a symbol before it. Timing recovery
+//!    (P-13) is a **Gardner** detector `e = Re[(y_{k−1} − y_k)·y*_{k−½}]` (carrier-phase
+//!    independent; OQPSK: the I part on the strobes plus the Q part on the half-symbol
+//!    samples, after derotation), normalized by the AGC, driving a 2nd-order loop
+//!    (proportional + integral) on the strobe period. Without clock recovery the strobes are
+//!    at the nominal Br with the manual clock phase.
+//! 4. **Carrier PLL** (P-10, P-12): decision-directed phase detector `arg(z·â*)` (â the
+//!    nearest constellation point) into a 2nd-order type-2 loop (phase + frequency) at the
+//!    symbol rate. n-Ary 1 switches it off (the constellation then rotates with the residual
+//!    carrier, as in SA; the clock loop stays). An AGC normalizes the symbols: constant
+//!    modulus for PSK, decision-directed (`|â|² − Re(z·â*)`) for QAM.
+//!
+//! Loop bandwidths `B_n·T` (noise bandwidth × symbol period, damping ζ = 0.707):
+//!
+//! | PLL | carrier | clock | AGC step |
+//! |---|---|---|---|
+//! | Slow | 0.002 | 0.001 | 0.002 |
+//! | Medium | 0.01 | 0.004 | 0.005 |
+//! | Fast | 0.04 | 0.01 | 0.02 |
+//!
+//! Fast tracks a linear Doppler drift `ḟ` while the steady-state phase error
+//! `2π·ḟ/(Br²·ω_n²)` stays small (5 Hz/s at 300 Bd: ≈ 0.1 rad; Medium ≈ 1 rad).
+//!
+//! # Outputs
+//! Per symbol ([`Symbol`]): soft symbol after AGC and derotation, hard decision, carrier
+//! phase error, timing error, carrier frequency estimate. Per result: oversampled trajectory
+//! (8 points per symbol, for transitions/trajectory/eye diagram, P-15, P-24), MER/EVM and the
+//! S/N estimate (P-20: MER = Es/N0 at the matched-filter output), carrier and clock lock
+//! indicators, final Fc and Br. [`DemodResult`] derives the relative (differential)
+//! constellation (P-16), angles and their histogram (P-17), eye traces and the bit stream.
+//!
+//! **Accuracy targets** (unit tests, sa-gen RRC α = 0.35, 20 dB SNR over the full band, Fc
+//! error up to ±2 % of Br, Br error 100 ppm): lock on BPSK/QPSK/PSK-8/QAM-16 with MER within
+//! 2 dB of the theoretical `Es/N0 = SNR + 10·log10(sr/(2·Br))` (real input).
+//!
+//! # Offset modes (P-22)
+//! OQPSK has Q delayed by T/2. [`OffsetMode::Auto`] demodulates the first 4000 symbols both
+//! ways and keeps the mode with the better MER; the result reports both MERs and a confidence
+//! (`clamp((ΔMER − 1 dB)/6 dB)`), because the decision can be wrong for poor signals.
+//!
+//! # Continuous / NonStop (P-19)
+//! `passes > 1` demodulates the fragment repeatedly (Continuous); with `non_stop` all loops
+//! (and the AFC) are reset at the start of every pass, otherwise the loop state carries over.
+
+pub mod bits;
+pub mod constellation;
+
+use std::f64::consts::TAU;
+
+use sa_core::{Complex32, Samples, Selection, Signal};
+use sa_dsp::fir::{self, C64, Fir, Input};
+use sa_dsp::interp;
+use sa_dsp::involution::{self, Normalize};
+use sa_dsp::progress::{Progress, stage};
+use serde::{Deserialize, Serialize};
+
+pub use bits::BitFormat;
+pub use constellation::{Constellation, ConstellationKind, MAX_N_ARY};
+
+use crate::measure::selection_range;
+use crate::ops::OpError;
+
+/// PLL speed (P-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PllSpeed {
+    /// Narrow loops: precise measurements, slow acquisition.
+    Slow,
+    /// Default.
+    #[default]
+    Medium,
+    /// Fast acquisition and tracking (Doppler).
+    Fast,
+}
+
+impl PllSpeed {
+    /// All speeds.
+    pub const ALL: [PllSpeed; 3] = [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast];
+
+    /// UI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            PllSpeed::Slow => "Slow",
+            PllSpeed::Medium => "Medium",
+            PllSpeed::Fast => "Fast",
+        }
+    }
+
+    /// Parse `slow`/`medium`/`fast`/`quick`.
+    pub fn parse(s: &str) -> Option<PllSpeed> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "slow" => Some(PllSpeed::Slow),
+            "medium" | "med" => Some(PllSpeed::Medium),
+            "fast" | "quick" => Some(PllSpeed::Fast),
+            _ => None,
+        }
+    }
+
+    /// Carrier loop `B_n·T`.
+    pub fn carrier_bn(self) -> f64 {
+        match self {
+            PllSpeed::Slow => 0.002,
+            PllSpeed::Medium => 0.01,
+            PllSpeed::Fast => 0.04,
+        }
+    }
+
+    /// Clock loop `B_n·T`.
+    pub fn clock_bn(self) -> f64 {
+        match self {
+            PllSpeed::Slow => 0.001,
+            PllSpeed::Medium => 0.004,
+            PllSpeed::Fast => 0.01,
+        }
+    }
+
+    /// AGC step per symbol.
+    pub fn agc_step(self) -> f64 {
+        match self {
+            PllSpeed::Slow => 0.002,
+            PllSpeed::Medium => 0.005,
+            PllSpeed::Fast => 0.02,
+        }
+    }
+}
+
+/// Offset (staggered) modulation (P-22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetMode {
+    /// I and Q change together.
+    #[default]
+    Off,
+    /// OQPSK: Q delayed by half a symbol.
+    On,
+    /// Detect automatically (QPSK only).
+    Auto,
+}
+
+/// Parameters of the demodulator.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DemodParams {
+    /// Carrier frequency (Hz) in the document (P-11).
+    pub carrier: f64,
+    /// Symbol rate Br (Bd, P-11).
+    pub br: f64,
+    /// n-Ary 1…32 (PSK; 1 = carrier PLL off). Ignored for QAM.
+    pub n_ary: u32,
+    /// Constellation family.
+    pub kind: ConstellationKind,
+    /// Matched RRC filter roll-off (P-14); `None` = RRC off.
+    pub rrc: Option<f64>,
+    /// Loop speed (P-12).
+    pub pll: PllSpeed,
+    /// Clock (symbol timing) recovery (P-13).
+    pub clock_recovery: bool,
+    /// Manual clock phase in symbols (start phase; the only timing without clock recovery).
+    pub timing_offset: f64,
+    /// Exact phase tune: constant rotation of the output, degrees.
+    pub phase_offset_deg: f64,
+    /// OQPSK mode (P-22).
+    pub offset: OffsetMode,
+    /// Coarse carrier acquisition from the X^M line.
+    pub afc: bool,
+    /// Passes over the fragment (Continuous mode when > 1).
+    pub passes: u32,
+    /// NonStop (P-19): reset the loops at the start of every pass.
+    pub non_stop: bool,
+    /// Most symbols stored (later symbols only update the statistics).
+    pub max_symbols: usize,
+    /// Symbols with a stored trajectory (8 points each).
+    pub trajectory_symbols: usize,
+}
+
+impl Default for DemodParams {
+    fn default() -> Self {
+        DemodParams {
+            carrier: 0.0,
+            br: 1200.0,
+            n_ary: 4,
+            kind: ConstellationKind::Psk,
+            rrc: Some(0.35),
+            pll: PllSpeed::Medium,
+            clock_recovery: true,
+            timing_offset: 0.0,
+            phase_offset_deg: 0.0,
+            offset: OffsetMode::Off,
+            afc: true,
+            passes: 1,
+            non_stop: false,
+            max_symbols: DEFAULT_MAX_SYMBOLS,
+            trajectory_symbols: DEFAULT_TRAJECTORY_SYMBOLS,
+        }
+    }
+}
+
+impl DemodParams {
+    /// The reference constellation.
+    pub fn constellation(&self) -> Constellation {
+        Constellation::new(self.kind, self.n_ary)
+    }
+
+    /// Non-fatal warnings for these parameters on `sig` (shown by the UI and the CLI).
+    pub fn warnings(&self, sig: &Signal) -> Vec<String> {
+        let mut w = Vec::new();
+        let a = self.rrc.unwrap_or(1.0);
+        if sig.info.kind == sa_core::SignalKind::Real
+            && self.carrier.abs() < (1.0 + a) * self.br / 2.0
+        {
+            w.push(format!(
+                "real input with the carrier ({:.1} Hz) below (1+α)·Br/2 = {:.1} Hz: the signal \
+                 overlaps its mirror image at 0 Hz and cannot be demodulated cleanly — shift it \
+                 up (Shift spectrum) or use I/Q",
+                self.carrier,
+                (1.0 + a) * self.br / 2.0
+            ));
+        }
+        w
+    }
+
+    /// Check the parameters against a signal.
+    pub fn check(&self, sig: &Signal) -> Result<(), String> {
+        let sr = sig.info.sample_rate;
+        if !(sr.is_finite() && sr > 0.0) {
+            return Err("the signal has no valid sample rate".into());
+        }
+        if !(self.br.is_finite() && self.br > 0.0) {
+            return Err("set Br (symbol rate) first".into());
+        }
+        if self.br > sr / 2.0 {
+            return Err(format!(
+                "Br {} Bd is above half the sample rate ({} Hz)",
+                self.br,
+                sr / 2.0
+            ));
+        }
+        if !self.carrier.is_finite() {
+            return Err("set the carrier first".into());
+        }
+        if self.kind == ConstellationKind::Psk && !(1..=MAX_N_ARY).contains(&self.n_ary) {
+            return Err(format!("n-Ary must be 1…{MAX_N_ARY}"));
+        }
+        if let Some(a) = self.rrc
+            && !(a > 0.0 && a <= 1.0)
+        {
+            return Err("RRC α must be in (0, 1]".into());
+        }
+        Ok(())
+    }
+}
+
+/// Default cap of stored symbols.
+pub const DEFAULT_MAX_SYMBOLS: usize = 1 << 23;
+/// Default number of symbols with a stored trajectory.
+pub const DEFAULT_TRAJECTORY_SYMBOLS: usize = 200_000;
+/// Trajectory points per symbol.
+pub const TRAJ_PTS: usize = 8;
+/// Matched-filter span in symbols.
+pub const RRC_SPAN: usize = 16;
+/// Symbols used by the AFC's X^M line measurement.
+pub const AFC_SYMBOLS: usize = 512;
+/// Symbols used by the AFC's decision-free coarse estimate (comb disambiguation).
+pub const AFC_COARSE_SYMBOLS: usize = 2048;
+/// Drift rates (Hz/s of the carrier) tried by the AFC to de-chirp QAM's X^4 block when its
+/// line is smeared (Doppler).
+pub const AFC_CHIRP_RATES: [f64; 7] = [0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
+/// AFC search range, fraction of Br.
+pub const AFC_RANGE: f64 = 0.1;
+/// Symbols demodulated each way by the OQPSK detection.
+pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
+/// Input chunk of the front-end.
+const CHUNK: usize = 1 << 20;
+
+/// One demodulated symbol.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Symbol {
+    /// Soft symbol after AGC, carrier derotation and phase tune.
+    pub z: Complex32,
+    /// Hard decision (constellation index).
+    pub index: u8,
+    /// Carrier phase error, rad.
+    pub phase_err: f32,
+    /// Timing error (normalized Gardner output).
+    pub timing_err: f32,
+    /// Carrier frequency estimate, Hz (document frequency).
+    pub freq_hz: f32,
+}
+
+/// Matched filter, mixer and decimator (see the module docs).
+#[derive(Debug)]
+pub struct FrontEnd {
+    fir: Fir,
+    sr: f64,
+    carrier: f64,
+    decim: usize,
+    br: f64,
+}
+
+impl FrontEnd {
+    /// Front-end for sample rate `sr`, carrier `carrier`, symbol rate `br`, matched RRC
+    /// roll-off `rrc` (`None` → a wide ±2.5·Br low-pass, see [`wide_lowpass_taps`]).
+    pub fn new(sr: f64, carrier: f64, br: f64, rrc: Option<f64>) -> FrontEnd {
+        let sps_in = sr / br;
+        let decim = ((sps_in / 8.0).floor() as usize).max(1);
+        let taps = match rrc {
+            Some(a) => fir::rrc_taps(sps_in, a, RRC_SPAN),
+            None => wide_lowpass_taps(sr, br),
+        };
+        FrontEnd {
+            fir: Fir::from_real(&taps),
+            sr,
+            carrier,
+            decim,
+            br,
+        }
+    }
+
+    /// Decimation factor.
+    pub fn decimation(&self) -> usize {
+        self.decim
+    }
+
+    /// Output sample rate.
+    pub fn out_rate(&self) -> f64 {
+        self.sr / self.decim as f64
+    }
+
+    /// Output samples per symbol.
+    pub fn sps(&self) -> f64 {
+        self.out_rate() / self.br
+    }
+
+    /// Baseband samples for the input indices `a + j·D` in `[a + j0·D, min(b, a + j1·D))`.
+    pub fn block(
+        &self,
+        x: &Samples,
+        (a, b): (usize, usize),
+        (j0, j1): (usize, usize),
+        progress: Progress<'_>,
+    ) -> Result<Vec<Complex32>, OpError> {
+        let d = self.decim;
+        let n0 = a + j0 * d;
+        let n1 = (a + j1 * d).min(b);
+        if n1 <= n0 {
+            return Ok(Vec::new());
+        }
+        let delay = self.fir.delay();
+        // Mixed input over [n0 − delay, n1 + delay), zero outside [a, b).
+        let lo = n0 as isize - delay as isize;
+        let len = n1 - n0 + 2 * delay;
+        let mut u = vec![Complex32::new(0.0, 0.0); len];
+        let w = -TAU * self.carrier / self.sr;
+        let step = C64::from_polar(1.0, w);
+        let mut ph = C64::new(0.0, 0.0);
+        for (i, o) in u.iter_mut().enumerate() {
+            let n = lo + i as isize;
+            if n < a as isize || n >= b as isize {
+                continue;
+            }
+            let n = n as usize;
+            if i % 4096 == 0 || ph.re == 0.0 && ph.im == 0.0 {
+                ph = sa_dsp::spectral::phasor(n, -self.carrier, self.sr);
+            }
+            let v = match x {
+                Samples::Real(r) => C64::new(f64::from(r[n]), 0.0),
+                Samples::Complex(c) => C64::new(f64::from(c[n].re), f64::from(c[n].im)),
+            } * ph;
+            *o = Complex32::new(v.re as f32, v.im as f32);
+            ph *= step;
+        }
+        let mut full = vec![Complex32::new(0.0, 0.0); n1 - n0];
+        self.fir.process(
+            Input::Complex(&u),
+            &mut full,
+            delay,
+            &|_, y, dst: &mut [Complex32]| {
+                for (o, v) in dst.iter_mut().zip(y) {
+                    *o = Complex32::new(v.re as f32, v.im as f32);
+                }
+            },
+            progress,
+        )?;
+        Ok(full.into_iter().step_by(d).collect())
+    }
+
+    /// Number of output samples for the input range `[a, b)`.
+    pub fn out_len(&self, (a, b): (usize, usize)) -> usize {
+        (b.saturating_sub(a)).div_ceil(self.decim)
+    }
+}
+
+/// `Σ w[i]·e^{−j2πfi/sr} / n`.
+pub fn dtft(w: &[Complex32], sr: f64, f: f64) -> C64 {
+    let mut acc = C64::new(0.0, 0.0);
+    let step = C64::from_polar(1.0, -TAU * f / sr);
+    let mut ph = C64::new(1.0, 0.0);
+    for (i, v) in w.iter().enumerate() {
+        if i % 4096 == 0 {
+            ph = sa_dsp::spectral::phasor(i, -f, sr);
+        }
+        acc += C64::new(f64::from(v.re), f64::from(v.im)) * ph;
+        ph *= step;
+    }
+    acc / w.len().max(1) as f64
+}
+
+/// Decision-free coarse carrier offset (Hz) of baseband samples: the mean phase increment
+/// `arg Σ x[n+1]·x̄[n]` (unbiased for a symmetric spectrum; a filter centred on the old guess
+/// halves it).
+pub fn coarse_offset(x: &[Complex32], sr: f64) -> f64 {
+    let mut acc = C64::new(0.0, 0.0);
+    for w in x.windows(2) {
+        let v = w[1] * w[0].conj();
+        acc += C64::new(f64::from(v.re), f64::from(v.im));
+    }
+    acc.arg() * sr / TAU
+}
+
+/// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
+pub const AFC_PRIOR: f64 = 0.05;
+
+/// Amplitude ratio (10 dB) above which the strongest comb candidate wins outright in
+/// [`comb_centre`] (a dominant centre line, e.g. QPSK: ≈ 14 dB over its sidelines). Smaller
+/// margins are not decisive: the members of a flat comb (PSK-16 at N = 16) scatter by several
+/// dB with noise — a sideline was measured 7.8 dB above the true centre.
+pub const COMB_CLEAR_RATIO: f64 = 3.162_277_7;
+
+/// Weight of the line-amplitude evidence against the coarse estimate in [`comb_centre`].
+const COMB_AMP_WEIGHT: f64 = 5.0;
+
+/// Carrier line among the comb `f + j·br` (j = −3…3, accepted by `allowed`) of `x^M`. If the
+/// strongest candidate's triplet evidence `S_j` beats the runner-up by more than 10 dB it is
+/// the carrier; otherwise, among the candidates within 10 dB, the maximum of `5·ln(S_j/S_max) − ½·((c_j/M − coarse)/σ)² − ½·(c_j/M / prior)²` (the
+/// last term, optional: the entered carrier is normally within a few % of Br), where `S_j = |A(c)| +
+/// 2·min(|A(c − br)|, |A(c + br)|)` is the triplet evidence (decisive when the comb has a
+/// clear centre, PSK-8) and `coarse ± σ` the decision-free estimate of the offset (decisive
+/// for a flat comb, PSK-16; σ is at least Br/(4M) because the estimate can be biased).
+#[allow(clippy::too_many_arguments)]
+pub fn comb_centre(
+    w: &[Complex32],
+    sr: f64,
+    f: f64,
+    br: f64,
+    m: f64,
+    coarse: f64,
+    sigma: f64,
+    prior: Option<f64>,
+    allowed: impl Fn(f64) -> bool,
+) -> f64 {
+    let a = |x: f64| dtft(w, sr, x).norm();
+    let cands: Vec<(f64, f64)> = (-3..=3)
+        .map(|j| f + f64::from(j) * br)
+        .filter(|c| allowed(*c))
+        .map(|c| (c, a(c) + 2.0 * a(c - br).min(a(c + br))))
+        .collect();
+    let smax = cands.iter().map(|c| c.1).fold(0.0, f64::max);
+    if smax <= 0.0 {
+        return f;
+    }
+    // A clear amplitude winner (> 10 dB over the runner-up) is taken as it is: the coarse
+    // estimate may be biased (noise, a clipped band) and only decides among the candidates
+    // within 10 dB.
+    let mut sorted: Vec<&(f64, f64)> = cands.iter().collect();
+    sorted.sort_by(|x, y| y.1.total_cmp(&x.1));
+    if sorted.len() < 2 || sorted[0].1 >= COMB_CLEAR_RATIO * sorted[1].1 {
+        return sorted[0].0;
+    }
+    // The coarse estimate's uncertainty is at least a quarter of the ambiguity Br/M (bias).
+    let sigma = sigma.max(br / (4.0 * m));
+    cands
+        .iter()
+        .filter(|c| c.1 * COMB_CLEAR_RATIO >= smax)
+        .map(|&(c, sc)| {
+            let d = (c / m - coarse) / sigma;
+            let pr = prior.map_or(0.0, |p| c / m / p);
+            (
+                c,
+                COMB_AMP_WEIGHT * (sc / smax).max(1e-9).ln() - 0.5 * d * d - 0.5 * pr * pr,
+            )
+        })
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .map_or(f, |c| c.0)
+}
+
+/// Front-end filter with RRC off: Kaiser low-pass, −6 dB at 2.5·Br, transition Br, 60 dB,
+/// unit DC gain. Wide enough that rectangular chips keep their value at the chip centre (the
+/// Gibbs ripple of a narrow ±1.15·Br filter biased DCF77-like ±15.6° to ±18°) and that
+/// constant-envelope signals (GMSK, OQPSK) keep their shape; rejects the image at −2·Fc.
+pub fn wide_lowpass_taps(sr: f64, br: f64) -> Vec<f64> {
+    let cut = (2.5 * br / sr).min(0.45);
+    let tw = (br / sr).clamp(fir::min_transition(60.0), 0.2);
+    let mut h = fir::lowpass(cut, tw, 60.0);
+    if h.len() % 2 == 0 {
+        h.push(0.0);
+    }
+    h
+}
+
+/// Noise baseline of a constellation: `(E[cos(S·φ)], MER dB)` when the "symbols" are
+/// complex Gaussian noise — at the power the AGC settles to on noise — decided against the
+/// constellation (S its
+/// symmetry, φ the decision-directed phase error). Dense constellations (QAM-64) have a large
+/// baseline (≈ 0.78, 11.6 dB): the lock indicator and the MER are referenced to it.
+/// Deterministic (fixed generator), cached per constellation.
+pub fn noise_baseline(c: &Constellation) -> (f64, f64) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Cache = Mutex<HashMap<(ConstellationKind, u32), (f64, f64)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let key = (c.kind(), c.order());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|m| m.get(&key).copied()) {
+        return v;
+    }
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut uni = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        ((x >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let noise: Vec<Complex32> = (0..40_000)
+        .map(|_| {
+            let (u1, u2) = (uni(), uni());
+            Complex32::from_polar((-u1.ln()).sqrt() as f32, (TAU * u2) as f32)
+        })
+        .collect();
+    // Power of noise at the decision input: the AGC's equilibrium (1 for the constant-modulus
+    // AGC of PSK; for QAM where β·(1 − k²) + E[|â|² − Re(z·â*)] = 0, ≈ 0.8 for QAM-16).
+    let agc_err = |k: f32| {
+        let mut e = 0.0;
+        for &v in &noise {
+            let z = v * k;
+            let a = c.point(c.decide(z));
+            e += f64::from(a.norm_sqr() - (z * a.conj()).re)
+                + QAM_AGC_ANCHOR * (1.0 - f64::from(z.norm_sqr()));
+        }
+        e / noise.len() as f64
+    };
+    let k = if c.kind().is_qam() {
+        // The error decreases with the gain: bisection on [0.2, 2].
+        let (mut lo, mut hi) = (0.2f32, 2.0f32);
+        for _ in 0..30 {
+            let mid = 0.5 * (lo + hi);
+            if agc_err(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    } else {
+        1.0
+    };
+    let sym = f64::from(c.symmetry());
+    let (mut cs, mut e, mut r) = (0.0, 0.0, 0.0);
+    for &v in &noise {
+        let z = v * k;
+        let a = c.point(c.decide(z));
+        let w = z * a.conj();
+        cs += (sym * f64::from(w.im.atan2(w.re))).cos();
+        e += f64::from((z - a).norm_sqr());
+        r += f64::from(a.norm_sqr());
+    }
+    let n = noise.len() as f64;
+    let v = (cs / n, 10.0 * (r / e).log10());
+    if let Ok(mut m) = cache.lock() {
+        m.insert(key, v);
+    }
+    v
+}
+
+/// Symbols of the AGC power watchdog's mean.
+pub const POWER_WATCH_SYMBOLS: usize = 32;
+/// The watchdog re-normalizes the gain when the mean |z|² leaves `[0.5, 2]` (±3 dB).
+pub const POWER_WATCH_LOW: f64 = 0.5;
+/// Upper bound of the watchdog's power range.
+pub const POWER_WATCH_HIGH: f64 = 2.0;
+
+/// Weight β of the decision-free power anchor of the QAM AGC.
+pub const QAM_AGC_ANCHOR: f64 = 0.1;
+
+/// Lowest S/N reported by the decision-free M2M4 estimate (no signal), dB.
+pub const M2M4_FLOOR_DB: f64 = -10.0;
+
+/// Normalized carrier-lock metric above which the carrier counts as locked (measured: 0.50…0.82
+/// at the BER 1e-3…1e-2 operating points of BPSK 5 dB, QPSK 9 dB, PSK-8 14 dB, PSK-16 20 dB,
+/// QAM-16 17 dB, QAM-64 23 dB; ≤ 0.31 rotating or with a wrong carrier; ≈ 0 on noise).
+pub const CARRIER_LOCK_THRESHOLD: f64 = 0.4;
+/// Clock-lock threshold (dB of the half-symbol-shifted error over the strobe error):
+/// noise ≤ 1.1 dB, BPSK at Es/N0 5 dB ≥ 2.6 dB in the tests.
+pub const CLOCK_LOCK_THRESHOLD_DB: f64 = 2.0;
+/// The decision-directed MER must exceed the noise baseline by this much for a lock (dB).
+pub const LOCK_MER_MARGIN_DB: f64 = 3.0;
+
+/// 2nd-order loop gains `(proportional, integral)` for `B_n·T` and damping 0.707 with a
+/// detector gain of 1 (Gardner / Lindsey).
+pub fn loop_gains(bn: f64) -> (f64, f64) {
+    let zeta = std::f64::consts::FRAC_1_SQRT_2;
+    let th = bn / (zeta + 0.25 / zeta);
+    let d = 1.0 + 2.0 * zeta * th + th * th;
+    (4.0 * zeta * th / d, 4.0 * th * th / d)
+}
+
+/// Gardner detector gain (normalized output per symbol of timing error) used to scale the
+/// clock loop (measured on RRC α = 0.35 QPSK; the loop is robust to ±2× errors).
+pub const GARDNER_GAIN: f64 = 2.0;
+
+/// Exponential average.
+#[derive(Debug, Clone, Copy)]
+struct Ema {
+    v: f64,
+    k: f64,
+    init: bool,
+}
+
+impl Ema {
+    fn new(len: f64) -> Ema {
+        Ema {
+            v: 0.0,
+            k: 1.0 / len,
+            init: false,
+        }
+    }
+    fn add(&mut self, x: f64) {
+        if self.init {
+            self.v += self.k * (x - self.v);
+        } else {
+            self.v = x;
+            self.init = true;
+        }
+    }
+}
+
+/// Symbols of the lock-indicator window.
+pub const LOCK_WINDOW: usize = 256;
+
+/// Running mean over the last [`LOCK_WINDOW`] values.
+#[derive(Debug, Clone, Default)]
+struct Window {
+    v: std::collections::VecDeque<f64>,
+    sum: f64,
+}
+
+impl Window {
+    fn add(&mut self, x: f64) {
+        self.v.push_back(x);
+        self.sum += x;
+        if self.v.len() > LOCK_WINDOW {
+            self.sum -= self.v.pop_front().unwrap_or(0.0);
+        }
+    }
+    fn mean(&self) -> f64 {
+        if self.v.is_empty() {
+            0.0
+        } else {
+            self.sum / self.v.len() as f64
+        }
+    }
+}
+
+/// Loop and output state of the symbol synchronizer (streaming; see the module docs).
+#[derive(Debug)]
+pub struct SymbolSync {
+    p: DemodParams,
+    c: Constellation,
+    sps: f64,
+    out_rate: f64,
+    carrier0: f64,
+    buf: Vec<Complex32>,
+    base: usize,
+    t_next: f64,
+    t_prev: Option<f64>,
+    prev_s: Complex32,
+    prev_mq: Complex32,
+    prev_ok: bool,
+    integ: f64,
+    theta: f64,
+    omega: f64,
+    gain: f64,
+    gain_init: bool,
+    afc_pending: bool,
+    afc_offset: Option<f64>,
+    kc: (f64, f64),
+    kt: (f64, f64),
+    /// Mean |z|² of the AGC watchdog and the symbols since its last reset.
+    power: Ema,
+    power_n: usize,
+    /// Last `LOCK_WINDOW` values of `cos(S·φ_err)`.
+    lock_c: Window,
+    err_s: Ema,
+    err_w: Ema,
+    /// Output symbols.
+    pub symbols: Vec<Symbol>,
+    /// Trajectory points (TRAJ_PTS per symbol).
+    pub trajectory: Vec<Complex32>,
+    /// Raw (not derotated) half-symbol samples `[y(t_k − T/2), y(t_k)]` per symbol, if
+    /// captured (ISD corrector input).
+    pub halves: Option<Vec<Complex32>>,
+    /// Symbols seen (also beyond `max_symbols`).
+    pub count: usize,
+    /// Half-symbol samples are captured for the first `halves_limit` symbols only.
+    pub halves_limit: usize,
+    /// Second and fourth moments of the strobes (stats region) for the M2M4 S/N.
+    moments: (f64, f64, usize),
+    /// Index of the first symbol of every pass.
+    pub pass_starts: Vec<usize>,
+    /// Running sums for the final statistics: (err², ref², n) after `stats_from`.
+    sums: (f64, f64, usize),
+    stats_from: usize,
+    period_sum: (f64, usize),
+    rot: f32,
+}
+
+impl SymbolSync {
+    /// New synchronizer for baseband samples at `out_rate` (`carrier0`: the front-end's
+    /// carrier, for the frequency estimate).
+    pub fn new(p: &DemodParams, out_rate: f64, carrier0: f64) -> SymbolSync {
+        let sps = out_rate / p.br;
+        let c = p.constellation();
+        let mut s = SymbolSync {
+            p: *p,
+            c,
+            sps,
+            out_rate,
+            carrier0,
+            buf: Vec::new(),
+            base: 0,
+            t_next: 0.0,
+            t_prev: None,
+            prev_s: Complex32::new(0.0, 0.0),
+            prev_mq: Complex32::new(0.0, 0.0),
+            prev_ok: false,
+            integ: 0.0,
+            theta: 0.0,
+            omega: 0.0,
+            gain: 1.0,
+            gain_init: false,
+            afc_pending: false,
+            afc_offset: None,
+            kc: loop_gains(p.pll.carrier_bn()),
+            kt: {
+                let (a, b) = loop_gains(p.pll.clock_bn());
+                (a / GARDNER_GAIN, b / GARDNER_GAIN)
+            },
+            lock_c: Window::default(),
+            power: Ema::new(POWER_WATCH_SYMBOLS as f64),
+            power_n: 0,
+            err_s: Ema::new(256.0),
+            err_w: Ema::new(256.0),
+            symbols: Vec::new(),
+            trajectory: Vec::new(),
+            halves: None,
+            count: 0,
+            halves_limit: usize::MAX,
+            moments: (0.0, 0.0, 0),
+            pass_starts: Vec::new(),
+            sums: (0.0, 0.0, 0),
+            stats_from: 0,
+            period_sum: (0.0, 0),
+            rot: (p.phase_offset_deg.to_radians()) as f32,
+        };
+        s.reset_loops();
+        s
+    }
+
+    fn pll_on(&self) -> bool {
+        !self.c.is_unmodulated()
+    }
+
+    fn offset(&self) -> bool {
+        self.p.offset == OffsetMode::On
+    }
+
+    /// Reset all loops (start, NonStop).
+    pub fn reset_loops(&mut self) {
+        self.integ = 0.0;
+        self.theta = 0.0;
+        self.omega = 0.0;
+        self.gain_init = false;
+        self.prev_ok = false;
+        self.t_prev = None;
+        self.afc_pending = self.p.afc && self.pll_on();
+        self.lock_c = Window::default();
+        self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
+        self.power_n = 0;
+        self.err_s = Ema::new(256.0);
+        self.err_w = Ema::new(256.0);
+    }
+
+    /// Start a new pass over the fragment (buffer cleared; loops reset if NonStop).
+    pub fn start_pass(&mut self) {
+        self.pass_starts.push(self.count);
+        self.buf.clear();
+        self.base = 0;
+        let ph = (0.5 + self.p.timing_offset).rem_euclid(1.0);
+        self.t_next = self.sps * (1.0 + ph);
+        self.t_prev = None;
+        self.prev_ok = false;
+        if self.p.non_stop || self.count == 0 {
+            self.reset_loops();
+        }
+    }
+
+    /// Statistics are accumulated from symbol `n` on.
+    pub fn set_stats_from(&mut self, n: usize) {
+        self.stats_from = n;
+    }
+
+    /// Append baseband samples and process every complete symbol.
+    pub fn push(&mut self, x: &[Complex32]) {
+        self.buf.extend_from_slice(x);
+        if self.afc_pending {
+            let need = (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize;
+            if self.buf.len() >= need {
+                self.run_afc();
+            } else {
+                return;
+            }
+        }
+        self.run();
+    }
+
+    /// End of a pass: run the AFC on whatever is buffered and process the remaining symbols.
+    pub fn flush(&mut self) {
+        if self.afc_pending {
+            self.run_afc();
+        }
+        self.run();
+    }
+
+    fn run_afc(&mut self) {
+        self.afc_pending = false;
+        let br = self.p.br;
+        let nc = self
+            .buf
+            .len()
+            .min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        // QAM's X^4 line is weak (QAM-32: |E a⁴|/E|a|⁴ ≈ 0.15): use the long block.
+        let fine_syms = if self.c.kind().is_qam() {
+            AFC_COARSE_SYMBOLS
+        } else {
+            AFC_SYMBOLS
+        };
+        let n = self.buf.len().min((fine_syms as f64 * self.sps) as usize);
+        if n < 64 {
+            return;
+        }
+        let m = if self.c.kind().is_qam() {
+            4
+        } else {
+            self.c.order()
+        };
+        let mf = f64::from(m);
+        // Decision-free coarse estimate: mean phase increment of the matched-filter output,
+        // ×2 because the filter centred on the guess halves the apparent offset.
+        let coarse = 2.0 * coarse_offset(&self.buf[..nc], self.out_rate);
+        let lim = (mf * AFC_RANGE * br).min(0.45 * self.out_rate);
+        let measure_on = |n: usize| {
+            let w = involution::power(&self.buf[..n], m, Normalize::Magnitude);
+            let ws: Samples = w.clone().into();
+            let line = sa_dsp::measure::line(
+                &ws,
+                (0, n),
+                self.out_rate,
+                (-lim, lim),
+                &sa_dsp::no_progress,
+            )
+            .ok()
+            .flatten()
+            .filter(|l| l.status.is_ok());
+            (w, ws, line)
+        };
+        let (mut w, mut ws, mut line) = measure_on(n);
+        // The line came from the de-chirp search (a drift was detected).
+        let mut dechirped = false;
+        let mut n = n;
+        // A Doppler drift smears QAM's weak X^4 line over the long block: try de-chirped
+        // versions for a few drift rates and keep the most significant line (the frequency
+        // of a de-chirped line is the one at the start of the block).
+        if line.is_none() && self.c.kind().is_qam() {
+            let mut best: Option<(f64, Vec<Complex32>, sa_dsp::measure::LineMeasurement)> = None;
+            for &rate in &AFC_CHIRP_RATES {
+                for sign in [-1.0, 1.0] {
+                    let r = sign * rate * mf;
+                    let v: Vec<Complex32> = w
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            let t = i as f64 / self.out_rate;
+                            let ph = -std::f64::consts::PI * r * t * t;
+                            x * Complex32::from_polar(1.0, ph as f32)
+                        })
+                        .collect();
+                    let vs: Samples = v.clone().into();
+                    if let Some(l) = sa_dsp::measure::line(
+                        &vs,
+                        (0, n),
+                        self.out_rate,
+                        (-lim, lim),
+                        &sa_dsp::no_progress,
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|l| l.status.is_ok())
+                        && best.as_ref().is_none_or(|b| l.snr_db > b.2.snr_db)
+                    {
+                        best = Some((r, v, l));
+                    }
+                }
+            }
+            if let Some((_, v, l)) = best {
+                ws = v.clone().into();
+                w = v;
+                line = Some(l);
+                dechirped = true;
+            }
+        }
+        // A Doppler drift smears the line of the long QAM block: retry on 512 symbols.
+        let n_short = self.buf.len().min((AFC_SYMBOLS as f64 * self.sps) as usize);
+        if line.is_none() && n > n_short && n_short >= 64 {
+            (w, ws, line) = measure_on(n_short);
+            n = n_short;
+        }
+        // Without a significant line (weak QAM-32 X^4, or a line smeared by Doppler):
+        // 1. the symbol-rate X^M at the best timing phase;
+        // 2. PSK: the strongest X^M peak if it holds > 5 % of the mean magnitude (as before);
+        // 3. the coarse estimate of the *first* block (the start frequency) if > 3σ from 0;
+        // otherwise the entered carrier is kept.
+        let line = line.or_else(|| {
+            if self.c.kind().is_qam() {
+                return None;
+            }
+            let t = sa_dsp::measure::tone(&ws, self.out_rate, -lim, lim)?;
+            let mean_abs = w.iter().map(|v| f64::from(v.norm())).sum::<f64>() / n as f64;
+            (t.amp > 0.05 * mean_abs).then_some(sa_dsp::measure::LineMeasurement {
+                freq: t.freq,
+                amp: t.amp,
+                snr_db: f64::NAN,
+                noise_bw_hz: 0.0,
+                uncertainty_hz: f64::NAN,
+                samples_used: n,
+                decimation: 1,
+                duration_s: n as f64 / self.out_rate,
+                status: sa_dsp::measure::LineStatus::Ok,
+                window: sa_dsp::measure::RefineWindow::Rect,
+            })
+        });
+        let Some(t) = line else {
+            if let Some((df, th)) = self.symbol_rate_afc(nc, m) {
+                self.omega = TAU * df / br;
+                self.theta = th;
+                self.afc_offset = Some(df);
+                return;
+            }
+            let n0 = n.min((AFC_SYMBOLS as f64 * self.sps) as usize);
+            let start = 2.0 * coarse_offset(&self.buf[..n0], self.out_rate);
+            let sigma = 0.5 * br / (n0 as f64 / self.sps).max(1.0).sqrt();
+            if start.abs() > 3.0 * sigma && start.abs() <= AFC_RANGE * br {
+                self.omega = TAU * start / br;
+                self.afc_offset = Some(start);
+            }
+            return;
+        };
+        // The strongest line can be a clock sideline M·Fc ± k·Br (PSK-8/16 with α ≤ 0.35 show
+        // an almost flat comb): an offset of Br/M is invisible to the decisions (one
+        // constellation step per symbol). The comb member is chosen by [`comb_centre`].
+        let sigma = (0.5 * br / (nc as f64 / self.sps).max(1.0).sqrt()).max(1e-3 * br);
+        let centre = comb_centre(
+            &w,
+            self.out_rate,
+            t.freq,
+            br,
+            mf,
+            coarse,
+            sigma,
+            Some(AFC_PRIOR * br),
+            // The member must lie within the search range (±10 % of Br; the prior and the
+            // coarse estimate decide among the members). With a detected drift (de-chirped
+            // line) it is bounded more tightly by the ±5 % prior (+20 %): the likelihood could
+            // otherwise pick a member Br/M away, which the decisions cannot detect.
+            |c| {
+                let lim = if dechirped {
+                    1.2 * AFC_PRIOR * br
+                } else {
+                    AFC_RANGE * br
+                };
+                (c / mf).abs() <= lim
+            },
+        );
+        let f = if (centre - t.freq).abs() > 1e-9 {
+            // Refine near the chosen centre.
+            sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)
+                .map_or(centre, |x| x.freq)
+        } else {
+            t.freq
+        };
+        let acc = dtft(&w, self.out_rate, f);
+        let df = f / mf;
+        self.omega = TAU * df / br;
+        let mom = self.c.moment(m);
+        let ref_arg = f64::from(mom.im).atan2(f64::from(mom.re));
+        // Phase of the line at sample 0, advanced to the first strobe (at t_next).
+        self.theta = (acc.arg() - ref_arg) / mf + self.omega * self.t_next / self.sps;
+        self.afc_offset = Some(df);
+    }
+
+    /// Symbol-rate X^M carrier estimate on the first `n` buffered samples: for 8 timing
+    /// phases, `u_k = x(k·sps + φ)^M/|x|^(M−1)` and its strongest line within ±Br/2 (sample
+    /// rate Br) by Measurement of Freq; the phase with the strongest significant line wins.
+    /// Unambiguous for |Δf| < Br/(2M). Returns `(Δf Hz, θ at the first strobe)`.
+    fn symbol_rate_afc(&self, n: usize, m: u32) -> Option<(f64, f64)> {
+        let br = self.p.br;
+        let mf = f64::from(m);
+        let nsym = (n as f64 / self.sps) as usize;
+        if nsym < 64 {
+            return None;
+        }
+        let mut best: Option<(f64, f64, f64, f64)> = None;
+        for j in 0..8 {
+            let ph = self.sps * f64::from(j) / 8.0;
+            let u: Vec<Complex32> = (0..nsym - 1)
+                .map(|k| {
+                    let t = k as f64 * self.sps + ph;
+                    let i = t.floor() as usize;
+                    let mu = (t - t.floor()) as f32;
+                    let x0 = self.buf.get(i).copied().unwrap_or_default();
+                    let x1 = self.buf.get(i + 1).copied().unwrap_or_default();
+                    involution::power_one(x0 + (x1 - x0) * mu, m, Normalize::Magnitude)
+                })
+                .collect();
+            let us: Samples = u.clone().into();
+            let Some(l) = sa_dsp::measure::line(
+                &us,
+                (0, u.len()),
+                br,
+                (-0.5 * br, 0.5 * br),
+                &sa_dsp::no_progress,
+            )
+            .ok()
+            .flatten()
+            .filter(|l| l.status.is_ok()) else {
+                continue;
+            };
+            if best.is_none_or(|b| l.snr_db > b.0) {
+                let acc = dtft(&u, br, l.freq);
+                best = Some((l.snr_db, l.freq, acc.arg(), ph));
+            }
+        }
+        let (_, f, arg, ph) = best?;
+        let df = f / mf;
+        if df.abs() > AFC_RANGE * br {
+            return None;
+        }
+        let mom = self.c.moment(m);
+        let ref_arg = f64::from(mom.im).atan2(f64::from(mom.re));
+        let omega = TAU * df / br;
+        // Phase at sample `ph` → at the first strobe.
+        let th = (arg - ref_arg) / mf + omega * (self.t_next - ph) / self.sps;
+        Some((df, th))
+    }
+
+    #[inline]
+    fn at(&self, t: f64) -> Complex32 {
+        let i = t.floor();
+        let mu = (t - i) as f32;
+        let k = i as isize - self.base as isize;
+        let get = |j: isize| {
+            if j >= 0 && (j as usize) < self.buf.len() {
+                self.buf[j as usize]
+            } else {
+                Complex32::new(0.0, 0.0)
+            }
+        };
+        interp::eval(
+            interp::farrow([get(k - 1), get(k), get(k + 1), get(k + 2)]),
+            mu,
+        )
+    }
+
+    fn rotor(&self, theta: f64) -> Complex32 {
+        let (s, c) = (-theta).sin_cos();
+        Complex32::new(c as f32, s as f32) * self.gain as f32
+    }
+
+    /// Exact phase tune: applied to the displayed symbols only (after the decisions and the
+    /// loops), so it visibly rotates the plane.
+    fn tune(&self) -> Complex32 {
+        Complex32::from_polar(1.0, self.rot)
+    }
+
+    fn run(&mut self) {
+        loop {
+            let half = self.sps / 2.0;
+            let reach = self.t_next + if self.offset() { half } else { 0.0 } + 3.0;
+            if reach >= (self.base + self.buf.len()) as f64 {
+                break;
+            }
+            self.step();
+            // Drop samples that are no longer needed.
+            let keep_from = (self.t_prev.unwrap_or(self.t_next) - 3.0).max(0.0) as usize;
+            if keep_from > self.base + 8192 {
+                let k = keep_from - self.base;
+                self.buf.drain(..k);
+                self.base = keep_from;
+            }
+        }
+    }
+
+    fn step(&mut self) {
+        let sps = self.sps;
+        let t = self.t_next;
+        let s = self.at(t);
+        let m = self.at(t - sps / 2.0);
+        if !self.gain_init {
+            // Initial AGC from the samples around the first strobe.
+            let lo = (t - 2.0 * sps).max(self.base as f64) as usize - self.base;
+            let hi = ((t + 2.0 * sps) as usize - self.base).min(self.buf.len());
+            let p = self.buf[lo..hi]
+                .iter()
+                .map(|v| f64::from(v.norm_sqr()))
+                .sum::<f64>()
+                / (hi - lo).max(1) as f64;
+            self.gain = if p > 0.0 { 1.0 / p.sqrt() } else { 1.0 };
+            self.gain_init = true;
+        }
+        let rot = self.rotor(self.theta);
+        let mut z = s * rot;
+        let mq = if self.offset() {
+            let mq = self.at(t + sps / 2.0);
+            let rq = self.rotor(self.theta + self.omega / 2.0);
+            z = Complex32::new(z.re, (mq * rq).im);
+            mq
+        } else {
+            Complex32::new(0.0, 0.0)
+        };
+        let pll = self.pll_on();
+        let idx = self.c.decide(z);
+        let a = self.c.point(idx);
+        let e_c = if pll {
+            let v = z * a.conj();
+            v.im.atan2(v.re)
+        } else {
+            0.0
+        };
+        // Lock metrics: the "wrong" sample (half a symbol off) for the clock indicator.
+        let zw = if self.offset() {
+            let rq = self.rotor(self.theta - self.omega / 2.0);
+            Complex32::new((m * rq).re, z.im)
+        } else {
+            m * self.rotor(self.theta - self.omega / 2.0)
+        };
+        let ew = (zw - self.c.point(self.c.decide(zw))).norm_sqr();
+        let es = (z - a).norm_sqr();
+        self.err_s.add(f64::from(es));
+        self.err_w.add(f64::from(ew));
+        if pll {
+            let sym = f64::from(self.c.symmetry());
+            self.lock_c.add((sym * f64::from(e_c)).cos());
+        }
+        if self.count >= self.stats_from {
+            let r2 = f64::from(z.norm_sqr());
+            self.moments.0 += r2;
+            self.moments.1 += r2 * r2;
+            self.moments.2 += 1;
+        }
+        if self.count >= self.stats_from && pll {
+            self.sums.0 += f64::from(es);
+            self.sums.1 += f64::from(a.norm_sqr());
+            self.sums.2 += 1;
+        }
+        // Carrier loop.
+        if pll {
+            let e = f64::from(e_c);
+            self.theta += self.omega + self.kc.0 * e;
+            self.omega += self.kc.1 * e;
+            if self.theta.abs() > 1e6 {
+                self.theta = self.theta.rem_euclid(TAU);
+            }
+        }
+        // AGC: constant modulus for PSK; decision-directed for QAM (the per-symbol power of
+        // QAM varies with the data and would jitter the gain: ≈ −31 dB of MER at Medium).
+        let e_g = if self.c.kind().is_qam() && pll {
+            // Decision-directed plus a slow decision-free power anchor: the decision-directed
+            // term alone has a false equilibrium at half amplitude (QAM-16's outer points fall
+            // into the inner decision regions: e = 0.2 − 0.4k = 0 at k = ½), where a level
+            // step or a loud preamble would leave it as a "QPSK".
+            f64::from(a.norm_sqr() - (z * a.conj()).re)
+                + QAM_AGC_ANCHOR * (1.0 - f64::from(z.norm_sqr()))
+        } else {
+            1.0 - f64::from(z.norm_sqr())
+        };
+        let g = 1.0 + self.p.pll.agc_step() * e_g;
+        self.gain *= g.clamp(0.5, 2.0);
+        // Power watchdog: a level step (or a loud preamble that set the initial gain) leaves
+        // the mean power far from 1; re-normalize the gain from power at once instead of
+        // waiting for the slow loop.
+        self.power.add(f64::from(z.norm_sqr()));
+        self.power_n += 1;
+        if self.power_n >= POWER_WATCH_SYMBOLS
+            && !(POWER_WATCH_LOW..=POWER_WATCH_HIGH).contains(&self.power.v)
+        {
+            self.gain /= self.power.v.max(1e-12).sqrt();
+            self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
+            self.power_n = 0;
+        }
+        // Clock loop.
+        let mut e_t = 0.0f64;
+        let mut v = 0.0;
+        if self.p.clock_recovery && self.prev_ok {
+            let g2 = self.gain * self.gain;
+            e_t = if self.offset() {
+                let sd = s * rot;
+                let md = m * self.rotor(self.theta - self.omega / 2.0);
+                let pd = self.prev_s * rot;
+                let qd = mq * self.rotor(self.theta + self.omega / 2.0);
+                let pq = self.prev_mq * self.rotor(self.theta - self.omega / 2.0);
+                f64::from((pd.re - sd.re) * md.re + (pq.im - qd.im) * sd.im)
+            } else {
+                f64::from(((self.prev_s - s) * m.conj()).re) * g2
+            };
+            e_t = e_t.clamp(-4.0, 4.0);
+            self.integ += self.kt.1 * e_t;
+            self.integ = self.integ.clamp(-0.05, 0.05);
+            v = (self.kt.0 * e_t + self.integ).clamp(-0.25, 0.25);
+        }
+        if self.count >= self.stats_from {
+            self.period_sum.0 += v;
+            self.period_sum.1 += 1;
+        }
+        // Trajectory between the previous strobe and this one.
+        if self.symbols.len() < self.p.trajectory_symbols && self.symbols.len() < self.p.max_symbols
+        {
+            let tp = self.t_prev.unwrap_or(t - sps);
+            for j in 0..TRAJ_PTS {
+                let tt = tp + (t - tp) * j as f64 / TRAJ_PTS as f64;
+                self.trajectory.push(self.at(tt) * rot * self.tune());
+            }
+        }
+        if let Some(h) = &mut self.halves
+            && self.count < self.halves_limit
+        {
+            h.push(m);
+            h.push(s);
+        }
+        if self.symbols.len() < self.p.max_symbols {
+            self.symbols.push(Symbol {
+                z: z * self.tune(),
+                index: idx as u8,
+                phase_err: e_c,
+                timing_err: e_t as f32,
+                freq_hz: (self.carrier0 + self.omega * self.p.br / TAU) as f32,
+            });
+        }
+        self.count += 1;
+        self.prev_s = s;
+        self.prev_mq = mq;
+        self.prev_ok = true;
+        self.t_prev = Some(t);
+        self.t_next = t + sps * (1.0 + v);
+    }
+
+    /// Statistics of the symbols after `stats_from`.
+    pub fn stats(&self) -> DemodStats {
+        let (e, r, n) = self.sums;
+        let mer = if n > 0 && e > 0.0 {
+            10.0 * (r / e).log10()
+        } else if n > 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        };
+        let evm = if n > 0 && r > 0.0 {
+            100.0 * (e / r).sqrt()
+        } else {
+            f64::NAN
+        };
+        let (base_c, base_mer) = noise_baseline(&self.c);
+        let lock = (self.lock_c.mean() - base_c) / (1.0 - base_c).max(1e-6);
+        // M2M4 S/N (no decisions): S = √((2·M2² − M4)/(2 − k_a)), N = M2 − S.
+        let m2m4 = if self.moments.2 > 0 {
+            let n = self.moments.2 as f64;
+            let (m2, m4) = (self.moments.0 / n, self.moments.1 / n);
+            let ka = self.c.cma_radius();
+            let s = ((2.0 * m2 * m2 - m4).max(0.0) / (2.0 - ka).max(0.05)).sqrt();
+            let nn = (m2 - s).max(1e-12 * m2.max(1e-30));
+            (10.0 * (s.max(1e-12 * m2) / nn).log10()).max(M2M4_FLOOR_DB)
+        } else {
+            f64::NAN
+        };
+        let clock_db = if self.err_s.v > 0.0 {
+            10.0 * (self.err_w.v / self.err_s.v).log10()
+        } else {
+            f64::INFINITY
+        };
+        let clock_locked = clock_db > CLOCK_LOCK_THRESHOLD_DB;
+        // The carrier lamp also needs the clock: with the timing lost the decision-directed
+        // metric can stay above its threshold while few symbols are right (QAM-64, strong
+        // Doppler with a large carrier error).
+        let carrier_locked = self.pll_on()
+            && clock_locked
+            && lock > CARRIER_LOCK_THRESHOLD
+            && mer >= base_mer + LOCK_MER_MARGIN_DB;
+        // Without lock the decision-directed MER is biased up by the geometry (QAM-64 on noise
+        // reads ≈ 11.6 dB): report the smaller of it and the decision-free M2M4 estimate.
+        let (mer, evm) = if carrier_locked || !mer.is_finite() || m2m4.is_nan() || m2m4 >= mer {
+            (mer, evm)
+        } else {
+            // EVM consistent with the reported MER.
+            (m2m4, 100.0 * 10f64.powf(-m2m4 / 20.0))
+        };
+        let vbar = if self.period_sum.1 > 0 {
+            self.period_sum.0 / self.period_sum.1 as f64
+        } else {
+            0.0
+        };
+        DemodStats {
+            symbols: self.count,
+            mer_db: mer,
+            evm_pct: evm,
+            snr_db: mer,
+            carrier_lock: if self.pll_on() { lock } else { f64::NAN },
+            carrier_locked,
+            clock_lock_db: clock_db,
+            clock_locked,
+            final_carrier_hz: self.carrier0 + self.omega * self.p.br / TAU,
+            final_br: self.p.br / (1.0 + vbar),
+            afc_offset_hz: self.afc_offset,
+        }
+    }
+
+    /// Samples per symbol.
+    pub fn sps(&self) -> f64 {
+        self.sps
+    }
+}
+
+/// Summary of a demodulation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct DemodStats {
+    /// Symbols demodulated (all passes).
+    pub symbols: usize,
+    /// Modulation error ratio, dB (after the first quarter of the symbols). Without carrier
+    /// lock the smaller of the decision-directed value and the decision-free M2M4 estimate.
+    pub mer_db: f64,
+    /// RMS EVM, % of the RMS constellation.
+    pub evm_pct: f64,
+    /// S/N estimate (P-20), dB: the MER (Es/N0 at the matched-filter output).
+    pub snr_db: f64,
+    /// Carrier lock metric `E[cos(S·φ_err)]` (S the symmetry, last 256 symbols) referenced
+    /// to its value on noise for this constellation: `(m − m_noise)/(1 − m_noise)`
+    /// (1 = locked, ≈ 0 = noise or rotating).
+    pub carrier_lock: f64,
+    /// Carrier locked: `carrier_lock > 0.4`, the MER at least 3 dB above its noise baseline
+    /// ([`noise_baseline`]) and the clock locked.
+    pub carrier_locked: bool,
+    /// Clock lock metric: error of the half-symbol-shifted samples over the error at the
+    /// strobes, dB.
+    pub clock_lock_db: f64,
+    /// Clock locked (`clock_lock_db > 2 dB`).
+    pub clock_locked: bool,
+    /// Final carrier estimate, Hz.
+    pub final_carrier_hz: f64,
+    /// Br estimate from the clock loop, Bd.
+    pub final_br: f64,
+    /// Carrier offset found by the AFC, Hz.
+    pub afc_offset_hz: Option<f64>,
+}
+
+/// Result of the OQPSK detection (P-22).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OffsetDetection {
+    /// OQPSK detected.
+    pub offset: bool,
+    /// Confidence 0…1 (low: the decision may be wrong).
+    pub confidence: f64,
+    /// MER without offset, dB.
+    pub mer_normal_db: f64,
+    /// MER with offset, dB.
+    pub mer_offset_db: f64,
+}
+
+/// Result of [`demodulate`].
+#[derive(Debug, Clone)]
+pub struct DemodResult {
+    /// Effective parameters (offset mode resolved).
+    pub params: DemodParams,
+    /// Reference constellation.
+    pub constellation: Constellation,
+    /// Symbols (at most `params.max_symbols`).
+    pub symbols: Vec<Symbol>,
+    /// Index of the first symbol of every pass.
+    pub pass_starts: Vec<usize>,
+    /// Trajectory, [`TRAJ_PTS`] points per symbol for the first symbols.
+    pub trajectory: Vec<Complex32>,
+    /// Statistics.
+    pub stats: DemodStats,
+    /// OQPSK detection, if run.
+    pub offset_detection: Option<OffsetDetection>,
+    /// Non-fatal warnings ([`DemodParams::warnings`]).
+    pub warnings: Vec<String>,
+    /// More symbols than `max_symbols` (only the first are stored).
+    pub truncated: bool,
+    /// Samples demodulated `[start, end)`.
+    pub range: (usize, usize),
+    /// Samples per symbol at the synchronizer.
+    pub sps: f64,
+}
+
+/// Fragment of a demodulation: the V interval (whole record without V markers).
+pub fn demod_range(sig: &Signal, sel: &Selection) -> (usize, usize) {
+    selection_range(sig, sel)
+}
+
+/// Demodulate the V fragment of `sig` (whole record without V markers) with `params`.
+pub fn demodulate(
+    sig: &Signal,
+    sel: &Selection,
+    params: &DemodParams,
+    progress: Progress<'_>,
+) -> Result<DemodResult, OpError> {
+    params.check(sig).map_err(OpError::Invalid)?;
+    let range = demod_range(sig, sel);
+    let sr = sig.info.sample_rate;
+    if (range.1 - range.0) as f64 * params.br / sr < 16.0 {
+        return Err(OpError::Invalid(
+            "the fragment is too short (fewer than 16 symbols)".into(),
+        ));
+    }
+    let mut p = *params;
+    let mut detection = None;
+    let mut prog_main = (0.0f32, 1.0f32);
+    if p.offset == OffsetMode::Auto {
+        if p.kind == ConstellationKind::Psk && p.n_ary == 4 {
+            let d = detect_offset(sig, range, &p, &stage(progress, 0.0, 0.2))?;
+            p.offset = if d.offset {
+                OffsetMode::On
+            } else {
+                OffsetMode::Off
+            };
+            detection = Some(d);
+            prog_main = (0.2, 1.0);
+        } else {
+            p.offset = OffsetMode::Off;
+        }
+    }
+    let mut r = run(
+        sig,
+        range,
+        &p,
+        &stage(progress, prog_main.0, prog_main.1),
+        false,
+    )?;
+    r.offset_detection = detection;
+    r.warnings = params.warnings(sig);
+    Ok(r)
+}
+
+/// Run the front-end and the synchronizer over `range` (`capture`: keep the half-symbol
+/// samples for the ISD corrector).
+fn run(
+    sig: &Signal,
+    range: (usize, usize),
+    p: &DemodParams,
+    progress: Progress<'_>,
+    capture: bool,
+) -> Result<DemodResult, OpError> {
+    let (sync, _) = run_sync(sig, range, p, progress, capture)?;
+    let truncated = sync.count > sync.symbols.len();
+    let stats = sync.stats();
+    let sps = sync.sps();
+    let pass_starts = sync.pass_starts.clone();
+    Ok(DemodResult {
+        params: *p,
+        constellation: p.constellation(),
+        symbols: sync.symbols,
+        pass_starts,
+        trajectory: sync.trajectory,
+        stats,
+        offset_detection: None,
+        warnings: Vec::new(),
+        truncated,
+        range,
+        sps,
+    })
+}
+
+/// The synchronizer after all passes (and the front-end used).
+pub(crate) fn run_sync(
+    sig: &Signal,
+    range: (usize, usize),
+    p: &DemodParams,
+    progress: Progress<'_>,
+    capture: bool,
+) -> Result<(SymbolSync, FrontEnd), OpError> {
+    run_sync_with(
+        sig,
+        range,
+        p,
+        progress,
+        &mut SyncOptions {
+            capture: capture.then_some(usize::MAX),
+            ..SyncOptions::default()
+        },
+    )
+}
+
+/// Consumer of streamed half-symbol samples.
+pub(crate) type HalvesSink<'a> = dyn FnMut(&[Complex32]) + 'a;
+
+/// Options of [`run_sync_with`].
+#[derive(Default)]
+pub(crate) struct SyncOptions<'a> {
+    /// Capture the half-symbol samples of the first `n` symbols (`SymbolSync::halves`).
+    pub capture: Option<usize>,
+    /// Stop after this many symbols.
+    pub stop_after: Option<usize>,
+    /// Stream the half-symbol samples (raw, `[y(t_k − T/2), y(t_k)]` per symbol) of every
+    /// symbol to this callback, chunk by chunk (instead of keeping them).
+    pub stream: Option<&'a mut HalvesSink<'a>>,
+}
+
+impl std::fmt::Debug for SyncOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncOptions")
+            .field("capture", &self.capture)
+            .field("stop_after", &self.stop_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`run_sync`] with capture limits, early stop and streaming of the half-symbol samples.
+pub(crate) fn run_sync_with(
+    sig: &Signal,
+    range: (usize, usize),
+    p: &DemodParams,
+    progress: Progress<'_>,
+    opts: &mut SyncOptions<'_>,
+) -> Result<(SymbolSync, FrontEnd), OpError> {
+    let sr = sig.info.sample_rate;
+    let fe = FrontEnd::new(sr, p.carrier, p.br, p.rrc);
+    let mut sync = SymbolSync::new(p, fe.out_rate(), p.carrier);
+    if let Some(n) = opts.capture {
+        sync.halves = Some(Vec::new());
+        sync.halves_limit = n;
+    }
+    if opts.stream.is_some() {
+        sync.halves = Some(Vec::new());
+        sync.halves_limit = usize::MAX;
+    }
+    let total = fe.out_len(range);
+    let per_chunk = (CHUNK / fe.decimation()).max(1024);
+    let passes = p.passes.max(1) as usize;
+    let est_symbols = (total as f64 / fe.sps()) as usize;
+    sync.set_stats_from((passes - 1) * est_symbols + est_symbols / 4);
+    'passes: for pass in 0..passes {
+        sync.start_pass();
+        let mut j = 0;
+        while j < total {
+            let j1 = (j + per_chunk).min(total);
+            let f0 = (pass as f32 + j as f32 / total as f32) / passes as f32;
+            let f1 = (pass as f32 + j1 as f32 / total as f32) / passes as f32;
+            let x = fe.block(&sig.samples, range, (j, j1), &stage(progress, f0, f1))?;
+            sync.push(&x);
+            if let (Some(cb), Some(h)) = (opts.stream.as_mut(), sync.halves.as_mut()) {
+                cb(h);
+                h.clear();
+            }
+            j = j1;
+            if opts.stop_after.is_some_and(|n| sync.count >= n) {
+                break 'passes;
+            }
+        }
+        sync.flush();
+        if let (Some(cb), Some(h)) = (opts.stream.as_mut(), sync.halves.as_mut()) {
+            cb(h);
+            h.clear();
+        }
+    }
+    let _ = progress(1.0);
+    Ok((sync, fe))
+}
+
+/// P-22: demodulate the first [`OFFSET_DETECT_SYMBOLS`] symbols as QPSK and as OQPSK and
+/// compare the MERs.
+pub fn detect_offset(
+    sig: &Signal,
+    range: (usize, usize),
+    p: &DemodParams,
+    progress: Progress<'_>,
+) -> Result<OffsetDetection, OpError> {
+    let sr = sig.info.sample_rate;
+    let n = ((OFFSET_DETECT_SYMBOLS as f64 * sr / p.br) as usize).min(range.1 - range.0);
+    let sub = (range.0, range.0 + n);
+    let mut q = *p;
+    q.passes = 1;
+    q.trajectory_symbols = 0;
+    q.max_symbols = 0;
+    q.pll = PllSpeed::Medium;
+    q.offset = OffsetMode::Off;
+    let a = run(sig, sub, &q, &stage(progress, 0.0, 0.5), false)?;
+    q.offset = OffsetMode::On;
+    let b = run(sig, sub, &q, &stage(progress, 0.5, 1.0), false)?;
+    let (ma, mb) = (finite_or(a.stats.mer_db), finite_or(b.stats.mer_db));
+    let diff = (mb - ma).abs();
+    Ok(OffsetDetection {
+        offset: mb > ma,
+        confidence: ((diff - 1.0) / 6.0).clamp(0.0, 1.0),
+        mer_normal_db: a.stats.mer_db,
+        mer_offset_db: b.stats.mer_db,
+    })
+}
+
+fn finite_or(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else if v > 0.0 {
+        100.0
+    } else {
+        -100.0
+    }
+}
+
+/// Angle histogram (P-17).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AngleHistogram {
+    /// Counts per bin, bin `k` covers `[−180 + k·w, −180 + (k+1)·w)` degrees.
+    pub counts: Vec<u32>,
+    /// Bin width in degrees.
+    pub bin_deg: f64,
+}
+
+impl AngleHistogram {
+    /// Centre of bin `k` in degrees.
+    pub fn centre(&self, k: usize) -> f64 {
+        -180.0 + (k as f64 + 0.5) * self.bin_deg
+    }
+
+    /// Angles (degrees) of the local maxima holding at least `min_share` of the counts within
+    /// ±`half_width` bins, strongest first.
+    pub fn peaks(&self, min_share: f64, half_width: usize) -> Vec<f64> {
+        let n = self.counts.len();
+        let total: u64 = self.counts.iter().map(|&c| u64::from(c)).sum();
+        if n == 0 || total == 0 {
+            return Vec::new();
+        }
+        let at = |k: isize| self.counts[k.rem_euclid(n as isize) as usize];
+        let mut out: Vec<(u64, f64)> = Vec::new();
+        for k in 0..n as isize {
+            let c = at(k);
+            let is_max = (1..=half_width as isize).all(|d| c >= at(k - d) && c > at(k + d));
+            if !is_max {
+                continue;
+            }
+            let mass: u64 = (-(half_width as isize)..=half_width as isize)
+                .map(|d| u64::from(at(k + d)))
+                .sum();
+            if mass as f64 >= min_share * total as f64 {
+                out.push((mass, self.centre(k as usize)));
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.0));
+        out.into_iter().map(|(_, a)| a).collect()
+    }
+}
+
+impl DemodResult {
+    /// Relative (differential) constellation `z_k·z*_{k−1}/|z_{k−1}|` (P-16).
+    pub fn relative(&self) -> Vec<Complex32> {
+        relative(&self.symbols)
+    }
+
+    /// Angles in degrees of the absolute or relative symbols (P-17).
+    pub fn angles(&self, relative: bool) -> Vec<f32> {
+        let pts: Vec<Complex32> = if relative {
+            self.relative()
+        } else {
+            self.symbols.iter().map(|s| s.z).collect()
+        };
+        pts.iter().map(|z| z.im.atan2(z.re).to_degrees()).collect()
+    }
+
+    /// Histogram of [`DemodResult::angles`] with `bins` bins over 360°.
+    pub fn angle_histogram(&self, relative: bool, bins: usize) -> AngleHistogram {
+        histogram(&self.angles(relative), bins)
+    }
+
+    /// Eye-diagram traces (P-24): for each symbol with a trajectory, the I and Q values over
+    /// two symbols centred on the strobe (`2·TRAJ_PTS + 1` points from −T to +T).
+    pub fn eye_traces(&self, max: usize) -> Vec<Vec<Complex32>> {
+        let n = self.trajectory.len() / TRAJ_PTS;
+        let mut out = Vec::new();
+        // Symbol k's segment covers [t_{k−1}, t_k): the trace of strobe k is segment k,
+        // segment k+1 and the first point of segment k+2.
+        for k in 1..n.saturating_sub(2) {
+            if out.len() >= max {
+                break;
+            }
+            let mut t: Vec<Complex32> = self.trajectory[k * TRAJ_PTS..(k + 2) * TRAJ_PTS].to_vec();
+            t.push(self.trajectory[(k + 2) * TRAJ_PTS]);
+            out.push(t);
+        }
+        out
+    }
+
+    /// Bit stream (P-21, E-3) of the symbols (Gray labels; `differential`: PSK phase
+    /// differences). Empty if the constellation has no bit labels.
+    pub fn bits(&self, differential: bool) -> Vec<u8> {
+        let idx: Vec<u32> = self.symbols.iter().map(|s| u32::from(s.index)).collect();
+        bits::symbol_bits(&idx, &self.constellation, differential)
+    }
+
+    /// Hard decisions (constellation indices).
+    pub fn indices(&self) -> Vec<u32> {
+        self.symbols.iter().map(|s| u32::from(s.index)).collect()
+    }
+}
+
+/// `z_k·z*_{k−1}/|z_{k−1}|` of consecutive symbols.
+pub fn relative(symbols: &[Symbol]) -> Vec<Complex32> {
+    symbols
+        .windows(2)
+        .map(|w| {
+            let p = w[0].z;
+            let r = p.norm();
+            if r > 0.0 {
+                w[1].z * p.conj() / r
+            } else {
+                Complex32::new(0.0, 0.0)
+            }
+        })
+        .collect()
+}
+
+/// Histogram of angles in degrees over [−180, 180) with `bins` bins.
+pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
+    let bins = bins.max(1);
+    let w = 360.0 / bins as f64;
+    let mut counts = vec![0u32; bins];
+    for &a in angles {
+        if !a.is_finite() {
+            continue;
+        }
+        let k = ((f64::from(a) + 180.0) / w).floor() as isize;
+        counts[k.rem_euclid(bins as isize) as usize] += 1;
+    }
+    AngleHistogram { counts, bin_deg: w }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_gains_are_small_and_positive() {
+        let (a, b) = loop_gains(0.01);
+        assert!(a > 0.0 && b > 0.0 && b < a && a < 0.1);
+        assert_eq!(PllSpeed::parse("quick"), Some(PllSpeed::Fast));
+    }
+
+    #[test]
+    fn histogram_wraps_and_finds_peaks() {
+        let mut a = Vec::new();
+        for k in 0..8 {
+            for j in 0..100 {
+                a.push(
+                    (k as f32 * 45.0 - 180.0 + (j % 5) as f32 * 0.5 - 1.0 + 360.0) % 360.0 - 180.0,
+                );
+            }
+        }
+        let h = histogram(&a, 360);
+        assert_eq!(h.counts.iter().sum::<u32>(), 800);
+        let pk = h.peaks(0.05, 3);
+        assert_eq!(pk.len(), 8, "{pk:?}");
+    }
+}

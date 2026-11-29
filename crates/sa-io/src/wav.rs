@@ -92,6 +92,10 @@ pub(crate) fn collect_frames<T: Default>(
     Ok(out)
 }
 
+/// Largest Signals Analyzer metadata (`saOP` chunk / RAW sidecar `"meta"`) that is read or
+/// written, bytes: a corrupt or crafted file cannot make the loader allocate more.
+pub const MAX_SA_META: usize = 1 << 20;
+
 /// Parsed header of a WAV file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WavFormat {
@@ -134,6 +138,9 @@ pub struct WavFormat {
     pub data_size_unknown: bool,
     /// IDs of all chunks in file order (e.g. `["fmt ", "auxi", "data"]`).
     pub chunks: Vec<String>,
+    /// Signals Analyzer metadata (`saOP` chunk, UTF-8 JSON), if present and at most
+    /// [`MAX_SA_META`] bytes (larger chunks are ignored).
+    pub sa_meta: Option<String>,
 }
 
 impl WavFormat {
@@ -220,6 +227,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
 
     let mut fmt: Option<&[u8]> = None;
     let mut exact_sr: Option<f64> = None;
+    let mut sa_meta: Option<String> = None;
     let mut data: Option<(usize, usize, bool)> = None;
     let mut chunks = Vec::new();
     let mut data_size_unknown = false;
@@ -237,6 +245,11 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
             b"saSR" if len >= 8 => {
                 let v = f64::from_le_bytes(bytes[body..body + 8].try_into().expect("8 bytes"));
                 exact_sr = Some(v);
+            }
+            b"saOP" if len <= MAX_SA_META => {
+                sa_meta = std::str::from_utf8(&bytes[body..body + len])
+                    .ok()
+                    .map(|t| t.trim_end_matches('\0').to_string());
             }
             b"data" if data.is_none() => {
                 if declared == 0 && available > 0 && !looks_like_chunk(&bytes[body..]) {
@@ -336,6 +349,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavFormat> {
         channels,
         sample_rate,
         exact_sample_rate,
+        sa_meta,
         bits_per_sample,
         valid_bits,
         channel_mask,
@@ -566,6 +580,42 @@ impl WavFile {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Round 2 (minor 3): an `saOP` chunk larger than MAX_SA_META is ignored when read and
+    /// not written.
+    #[test]
+    fn oversized_sa_meta_is_ignored() {
+        let small = br#"{"a":1}"#;
+        let w = WavFile::from_bytes(build_wav(
+            &fmt_chunk(1, 1, 8000, 16),
+            &[(b"saOP", small)],
+            &[0, 0],
+        ))
+        .unwrap();
+        assert_eq!(w.format().sa_meta.as_deref(), Some(r#"{"a":1}"#));
+        let big = vec![b' '; MAX_SA_META + 1];
+        let w = WavFile::from_bytes(build_wav(
+            &fmt_chunk(1, 1, 8000, 16),
+            &[(b"saOP", &big)],
+            &[0, 0],
+        ))
+        .unwrap();
+        assert_eq!(w.format().sa_meta, None);
+        assert_eq!(w.format().chunks, vec!["fmt ", "saOP", "data"]);
+        let mut out = Vec::new();
+        let x: sa_core::Samples = vec![0.0f32; 4].into();
+        let big = format!("\"{}\"", "x".repeat(MAX_SA_META));
+        crate::write_wav_meta(
+            &mut out,
+            &x,
+            8000.0,
+            crate::WavSampleFormat::Pcm16,
+            Some(&big),
+        )
+        .unwrap();
+        let w = WavFile::from_bytes(out).unwrap();
+        assert_eq!(w.format().chunks, vec!["fmt ", "data"]);
+    }
 
     /// Build a WAV file from a raw `fmt ` body and data bytes, with optional extra chunks
     /// inserted before `data`.

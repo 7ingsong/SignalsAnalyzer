@@ -20,6 +20,11 @@
 //!      and any Br commensurate with their spacing gets at most [`TONE_GRID_CONFIDENCE`] (the
 //!      line structure of such signals cannot tell Br from multiples of the tone grid).
 //!
+//!    The grid of that cap is built from *every* significant stationary line (status Ok,
+//!    ≥ 30 dB in its bin, up to [`MAX_TONE_LINES`], [`sa_dsp::detect::significant_lines`])
+//!    whatever its share of the power — the 10 % rule only decides what is removed — so two
+//!    plain tones of very different levels cannot make their beat a confident Br.
+//!
 //!    X² runs only on a signal without tone lines (with them it gives the doubled tone
 //!    spacing).
 //! 3. **Lines.** For each detector output a search spectrum with the full resolution of the
@@ -36,7 +41,11 @@
 //!    than 8 dB below `f` and whose intermediate harmonics (members of the comb `k·g`, k ≤ 16,
 //!    that are not multiples of `f`) are on average within 6 dB of `f`'s own comb — so a comb
 //!    at `k·Br` (MFSK, FSK with Br far below its shift) gives Br, while a clock line with
-//!    noise between its harmonics stays.
+//!    noise between its harmonics stays. The descent is repeated from the new line until it
+//!    stops, so harmonics above `MAX_FAMILY_DIVISOR·Br` also reach Br (375 → 46.875 →
+//!    15.625 Bd for MFSK-16 at 15.625 Bd). After the merge, a lower candidate that the best
+//!    one is an integer multiple of wins if it scores within
+//!    [`FUNDAMENTAL_PREFERENCE_DB`] of it.
 //! 5. **X² line pair** (continuous-phase signals whose T-6/T-7 lines are weak, GMSK with small
 //!    B·T): squaring the complex envelope doubles the modulation index, so MSK/GMSK show two
 //!    discrete lines spaced exactly Br (§13.7). Accepted only if exactly two comparable lines
@@ -353,20 +362,31 @@ fn lines_of(s: &PowerSpectrum, lo: f64, hi: f64, det: Detector, thr: f64) -> Vec
             / ks.len() as f64
     };
     for l in &mut out {
-        let own = comb(l.freq, None);
-        for d in (2..=MAX_FAMILY_DIVISOR).rev() {
-            let g = l.freq / f64::from(d);
-            if g < lo {
-                continue;
+        // Repeated descent (to a fixpoint): a high harmonic `f = m·Br` with `m` above
+        // MAX_FAMILY_DIVISOR first reaches an intermediate member `f/d` of the comb and then
+        // continues from there (e.g. 375 → 46.875 → 15.625 for MFSK-16 at 15.625 Bd). Every
+        // step lowers the frequency at least 2×, so the loop terminates.
+        loop {
+            let own = comb(l.freq, None);
+            let mut moved = false;
+            for d in (2..=MAX_FAMILY_DIVISOR).rev() {
+                let g = l.freq / f64::from(d);
+                if g < lo {
+                    continue;
+                }
+                let Some(p) = local_max(g).filter(|p| p.prominence_db >= l.prominence - 8.5) else {
+                    continue;
+                };
+                // The intermediate harmonics (members of g's comb that are not multiples of
+                // f) must be lines too, not noise.
+                if comb(p.freq, Some(d)) >= own - 6.0 {
+                    l.freq = p.freq;
+                    l.prominence = p.prominence_db;
+                    moved = true;
+                    break;
+                }
             }
-            let Some(p) = local_max(g).filter(|p| p.prominence_db >= l.prominence - 8.5) else {
-                continue;
-            };
-            // The intermediate harmonics (members of g's comb that are not multiples of f)
-            // must be lines too, not noise.
-            if comb(p.freq, Some(d)) >= own - 6.0 {
-                l.freq = p.freq;
-                l.prominence = p.prominence_db;
+            if !moved {
                 break;
             }
         }
@@ -675,6 +695,38 @@ fn comb_ambiguous(cands: &[BrCandidate], lo: f64) -> bool {
 /// Confidence cap of a Br commensurate with the tone lines of integer-index FSK.
 pub const TONE_GRID_CONFIDENCE: f64 = 0.45;
 
+/// Most significant stationary lines looked for to build the tone grid of the cap.
+pub const MAX_TONE_LINES: usize = 4;
+
+/// Score window (dB) within which a lower candidate that the best one is an integer multiple
+/// of wins over it: comb members of MFSK / FSK clocks are often within 1–2 dB of each other,
+/// and the fundamental of the comb is Br.
+pub const FUNDAMENTAL_PREFERENCE_DB: f64 = 2.0;
+
+/// Move to the front the lowest candidate `g ≥ lo` such that the best candidate is `k·g`
+/// (k ≥ 2, within 0.1 %) and `g` scores within [`FUNDAMENTAL_PREFERENCE_DB`] of it.
+fn prefer_fundamental(cands: &mut [BrCandidate], lo: f64) {
+    let Some(best) = cands.first().copied() else {
+        return;
+    };
+    let pick = cands
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| {
+            let k = (best.br / c.br).round();
+            c.br >= lo
+                && k >= 2.0
+                && (best.br - k * c.br).abs() < 1e-3 * best.br
+                && c.score_db >= best.score_db - FUNDAMENTAL_PREFERENCE_DB
+        })
+        .min_by(|a, b| a.1.br.total_cmp(&b.1.br))
+        .map(|(i, _)| i);
+    if let Some(i) = pick {
+        cands[..=i].rotate_right(1);
+    }
+}
+
 /// `br` within 0.1 % of `m·s/k` (k ≤ 8, m ≤ 64) for the spacing `s` of two tone lines.
 fn commensurate_with_tones(br: f64, tones: &[f64]) -> bool {
     for (i, a) in tones.iter().enumerate() {
@@ -756,12 +808,21 @@ pub fn adp(
     };
     let mut zc = z0.clone();
     let mut carriers_removed = detect::remove_carriers(&mut zc, sr, band, 2);
-    // Two stationary lines = tone lines of the modulation (integer-index FSK/MFSK).
-    let tone_lines = if carriers_removed.len() >= 2 {
-        carriers_removed.clone()
-    } else {
-        Vec::new()
-    };
+    // Two or more significant stationary lines = tone lines (integer-index FSK/MFSK, or plain
+    // tones): the grid of the confidence cap is built from *every* significant line, whatever
+    // its share of the power (the 10 % rule only decides what is removed).
+    let mut tone_lines = detect::significant_lines(&z0, sr, band, MAX_TONE_LINES);
+    for &f in &carriers_removed {
+        if tone_lines
+            .iter()
+            .all(|t| (t - f).abs() > 1e-6 * f.abs().max(1.0))
+        {
+            tone_lines.push(f);
+        }
+    }
+    if tone_lines.len() < 2 {
+        tone_lines.clear();
+    }
     if progress(0.3).is_break() {
         return Err(OpError::Cancelled);
     }
@@ -809,7 +870,8 @@ pub fn adp(
     drop(zc);
     cands.sort_by(|x, y| y.score_db.total_cmp(&x.score_db));
     cands.truncate(8);
-    let candidates = dedupe(cands);
+    let mut candidates = dedupe(cands);
+    prefer_fundamental(&mut candidates, lo);
     let best = candidates.first().copied();
     let confidence = best.map_or(0.0, |b| {
         let snr = b.snr_db.unwrap_or(b.prominence_db);

@@ -2,9 +2,11 @@
 
 mod app;
 mod audio;
+mod harmonics_view;
 mod loader;
 mod overview;
 mod params_bar;
+mod phaseplane_view;
 mod plot_util;
 mod results;
 mod screenshot;
@@ -77,13 +79,19 @@ struct Args {
     #[arg(long = "op-arg", value_name = "KEY=VALUE")]
     op_args: Vec<String>,
     /// Screenshot mode: open a window on the target document (the --op result, or the first
-    /// file): spectrum, wf, acf, ccf. Repeatable.
+    /// file): spectrum, wf, acf, ccf, phaseplane, harmonics. Repeatable.
     #[arg(long = "open", value_name = "WINDOW")]
     open: Vec<String>,
     /// Screenshot mode: run a measurement on the target document: freq (Measurement of
     /// Freq), adp. Repeatable.
     #[arg(long = "measure", value_name = "WHAT")]
     measure: Vec<String>,
+    /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
+    /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
+    /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
+    /// n-Ary N after the first result). Repeatable.
+    #[arg(long = "demod", value_name = "KEY=VALUE")]
+    demod: Vec<String>,
     /// V markers A:B seconds on the --op result.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     derived_select_time: Option<(f64, f64)>,
@@ -168,8 +176,10 @@ fn main() -> eframe::Result {
             "wf" | "wave" | "waveform" => app::StartupOpen::Wave,
             "acf" => app::StartupOpen::Acf,
             "ccf" => app::StartupOpen::Ccf,
+            "phaseplane" | "pp" => app::StartupOpen::PhasePlane,
+            "harmonics" | "xn" => app::StartupOpen::Harmonics,
             _ => {
-                eprintln!("unknown window '{o}' (spectrum, wf, acf, ccf)");
+                eprintln!("unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics)");
                 std::process::exit(2);
             }
         });
@@ -212,6 +222,14 @@ fn main() -> eframe::Result {
         measure,
         derived_time: args.derived_select_time,
         derived_freq: args.derived_select_freq,
+        demod: args
+            .demod
+            .iter()
+            .filter_map(|kv| {
+                kv.split_once('=')
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            })
+            .collect(),
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

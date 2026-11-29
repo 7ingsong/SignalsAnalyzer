@@ -3,7 +3,9 @@
 //! * Tones, Gaussian noise at a given SNR.
 //! * [`psk`]: BPSK/QPSK with rectangular pulses (the original M0 generator).
 //! * [`shaped`]: BPSK/QPSK/PSK-8/QAM-16 with rectangular, root-raised-cosine (α) or Gaussian
-//!   (B·T) pulses.
+//!   (B·T) pulses; [`shaped_with`] adds explicit symbols (e.g. [`pi4_dqpsk_points`]), OQPSK,
+//!   a linear carrier drift (Doppler) and a multipath channel; [`shaped_symbols`] exposes the
+//!   random symbols for tests.
 //! * [`msk`]: MSK and GMSK (B·T); [`fsk`]: continuous-phase FSK-2/MFSK (shift, levels).
 //!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
@@ -236,6 +238,11 @@ pub enum Constellation {
     Psk8,
     /// Square 16-QAM, I and Q in {±1, ±3}/(3√2) (peak magnitude 1).
     Qam16,
+    /// Cross 32-QAM: the 6×6 grid {±1, ±3, ±5}² without its corners, scaled to peak
+    /// magnitude 1; index in row-major order (Q from −5 up, then I), as PhasePlane's QAM-32.
+    Qam32,
+    /// Square 64-QAM, I and Q in {±1, …, ±7}/(7√2); index `i + 8q`.
+    Qam64,
 }
 
 impl Constellation {
@@ -246,6 +253,8 @@ impl Constellation {
             Constellation::Qpsk => 4,
             Constellation::Psk8 => 8,
             Constellation::Qam16 => 16,
+            Constellation::Qam32 => 32,
+            Constellation::Qam64 => 64,
         }
     }
 
@@ -260,6 +269,21 @@ impl Constellation {
                 let lv = |b: u32| f64::from(2 * (b % 4)) - 3.0;
                 let s = 1.0 / (3.0 * 2f64.sqrt());
                 (lv(symbol) * s, lv(symbol / 4) * s)
+            }
+            Constellation::Qam32 => {
+                let lv = |i: u32| f64::from(2 * i) - 5.0;
+                let s = 1.0 / 34f64.sqrt();
+                let pts: Vec<(f64, f64)> = (0..36)
+                    .map(|k| (lv(k % 6), lv(k / 6)))
+                    .filter(|(a, b)| !(a.abs() == 5.0 && b.abs() == 5.0))
+                    .collect();
+                let (a, b) = pts[(symbol % 32) as usize];
+                (a * s, b * s)
+            }
+            Constellation::Qam64 => {
+                let lv = |b: u32| f64::from(2 * (b % 8)) - 7.0;
+                let s = 1.0 / (7.0 * 2f64.sqrt());
+                (lv(symbol) * s, lv(symbol / 8) * s)
             }
         }
     }
@@ -432,6 +456,120 @@ pub fn shaped(p: &ShapedParams) -> Samples {
             (a, b)
         };
         let th = cycle_phase(i, p.carrier, p.sample_rate);
+        let (c, sn) = (th.cos(), th.sin());
+        let re = bi * c - bq * sn;
+        if p.complex {
+            let im = bi * sn + bq * c;
+            out_c.push(Complex32::new((p.amp * re) as f32, (p.amp * im) as f32));
+        } else {
+            out_re.push((p.amp * re) as f32);
+        }
+    }
+    if p.complex {
+        out_c.into()
+    } else {
+        out_re.into()
+    }
+}
+
+/// Indices of the random symbols that [`shaped`] (and [`shaped_with`] without explicit
+/// symbols) draws for `p`, in time order; `Constellation::point(index)` is the sent point.
+/// Symbol `k` is centred at `(k + ½)/Br`. Used by tests to compare demodulated symbols and
+/// bits with the source.
+pub fn shaped_symbols(p: &ShapedParams) -> Vec<u32> {
+    let mut rng = Rng::new(p.seed);
+    let order = p.constellation.order();
+    (0..shaped_symbol_count(p))
+        .map(|_| (rng.next_u64() % u64::from(order)) as u32)
+        .collect()
+}
+
+/// Number of symbols [`shaped`] draws (covers the signal plus two).
+pub fn shaped_symbol_count(p: &ShapedParams) -> usize {
+    ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2
+}
+
+/// π/4-DQPSK points: phase `θₖ = θₖ₋₁ + (2m+1)·π/4` with random `m ∈ 0..4` (`θ₋₁ = 0`).
+/// Returns the points and the dibit values `m`.
+pub fn pi4_dqpsk_points(n: usize, seed: u64) -> (Vec<(f64, f64)>, Vec<u32>) {
+    let mut rng = Rng::new(seed);
+    let mut th = 0.0f64;
+    let mut pts = Vec::with_capacity(n);
+    let mut ms = Vec::with_capacity(n);
+    for _ in 0..n {
+        let m = (rng.next_u64() % 4) as u32;
+        th = (th + (2.0 * f64::from(m) + 1.0) * PI / 4.0).rem_euclid(TAU);
+        pts.push((th.cos(), th.sin()));
+        ms.push(m);
+    }
+    (pts, ms)
+}
+
+/// Impairments and options of [`shaped_with`] (all off by default, which gives exactly
+/// [`shaped`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShapedExtra {
+    /// Points to send instead of random ones (`(re, im)`, one per symbol; missing symbols
+    /// are 0). See [`shaped_symbol_count`] for the number needed.
+    pub symbols: Option<Vec<(f64, f64)>>,
+    /// Offset QPSK (OQPSK): the Q component is delayed by half a symbol.
+    pub q_offset: bool,
+    /// Linear carrier drift in Hz/s (Doppler): the instantaneous carrier is
+    /// `carrier + carrier_rate·t`.
+    pub carrier_rate: f64,
+    /// Multipath channel applied to the complex envelope: `(delay in symbols, (re, im) gain)`
+    /// per path, e.g. `[(0, (1, 0)), (1, 0.4·e^{j0.7}), (2, (−0.2, 0))]`. Empty → no channel.
+    pub channel: Vec<(f64, (f64, f64))>,
+}
+
+/// [`shaped`] with the options of [`ShapedExtra`] (explicit symbols, OQPSK, carrier drift,
+/// multipath). With `ShapedExtra::default()` the output is identical to [`shaped`].
+pub fn shaped_with(p: &ShapedParams, extra: &ShapedExtra) -> Samples {
+    if extra == &ShapedExtra::default() {
+        return shaped(p);
+    }
+    let half = p.pulse.half_span();
+    let n_sym = shaped_symbol_count(p);
+    let syms: Vec<(f64, f64)> = match &extra.symbols {
+        Some(s) => (0..n_sym)
+            .map(|k| s.get(k).copied().unwrap_or((0.0, 0.0)))
+            .collect(),
+        None => shaped_symbols(p)
+            .into_iter()
+            .map(|i| p.constellation.point(i))
+            .collect(),
+    };
+    let channel: Vec<(f64, (f64, f64))> = if extra.channel.is_empty() {
+        vec![(0.0, (1.0, 0.0))]
+    } else {
+        extra.channel.clone()
+    };
+    // Sum of the pulses of one component at `tau` symbol periods.
+    let train = |tau: f64, q: bool| -> f64 {
+        let k0 = (tau - 0.5 - half).ceil().max(0.0) as usize;
+        let k1 = ((tau - 0.5 + half).floor().max(-1.0) + 1.0) as usize;
+        let mut a = 0.0;
+        for (k, s) in syms.iter().enumerate().take(k1.min(n_sym)).skip(k0) {
+            let w = p.pulse.value(tau - k as f64 - 0.5);
+            a += w * if q { s.1 } else { s.0 };
+        }
+        a
+    };
+    let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
+    let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
+    let qd = if extra.q_offset { 0.5 } else { 0.0 };
+    for i in 0..p.len {
+        let tau = i as f64 * p.baud / p.sample_rate;
+        let (mut bi, mut bq) = (0.0, 0.0);
+        for &(d, (hr, hi)) in &channel {
+            let ei = train(tau - d, false);
+            let eq = train(tau - d - qd, true);
+            bi += hr * ei - hi * eq;
+            bq += hr * eq + hi * ei;
+        }
+        let t = i as f64 / p.sample_rate;
+        let th = cycle_phase(i, p.carrier, p.sample_rate)
+            + TAU * (0.5 * extra.carrier_rate * t * t).fract();
         let (c, sn) = (th.cos(), th.sin());
         let re = bi * c - bq * sn;
         if p.complex {
@@ -1047,6 +1185,105 @@ mod tests {
         for i in 1..v.len() {
             let d = f64::from((v[i] - v[i - 1]).norm());
             assert!(d <= max_step, "jump at {i}: {d}");
+        }
+    }
+
+    fn qpsk_params(len: usize) -> ShapedParams {
+        ShapedParams {
+            constellation: Constellation::Qpsk,
+            pulse: Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1000.0,
+            baud: 1000.0,
+            len,
+            amp: 0.5,
+            complex: true,
+            seed: 9,
+        }
+    }
+
+    #[test]
+    fn shaped_with_default_is_shaped_and_symbols_match() {
+        let p = qpsk_params(4000);
+        assert_eq!(shaped_with(&p, &ShapedExtra::default()), shaped(&p));
+        let idx = shaped_symbols(&p);
+        assert_eq!(idx.len(), shaped_symbol_count(&p));
+        // Explicit symbols equal to the random ones give the same signal (other path).
+        let pts: Vec<(f64, f64)> = idx.iter().map(|&i| p.constellation.point(i)).collect();
+        let extra = ShapedExtra {
+            symbols: Some(pts),
+            carrier_rate: 1e-30,
+            ..ShapedExtra::default()
+        };
+        let a = shaped(&p);
+        let b = shaped_with(&p, &extra);
+        let (a, b) = (a.as_complex().unwrap(), b.as_complex().unwrap());
+        let err = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).norm())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-5, "{err}");
+    }
+
+    #[test]
+    fn multipath_and_offset_and_doppler() {
+        let mut p = qpsk_params(8000);
+        p.carrier = 0.0;
+        p.pulse = Pulse::Rect;
+        // A single path delayed by exactly one symbol shifts the envelope by 8 samples.
+        let d = ShapedExtra {
+            channel: vec![(1.0, (0.0, 1.0))],
+            ..ShapedExtra::default()
+        };
+        let a = shaped(&p);
+        let b = shaped_with(&p, &d);
+        let (a, b) = (a.as_complex().unwrap(), b.as_complex().unwrap());
+        for i in 100..7000 {
+            let want = a[i - 8] * Complex32::new(0.0, 1.0);
+            assert!((b[i] - want).norm() < 1e-5, "{i}");
+        }
+        // OQPSK: Q changes half a symbol after I.
+        let o = shaped_with(
+            &p,
+            &ShapedExtra {
+                q_offset: true,
+                ..ShapedExtra::default()
+            },
+        );
+        let o = o.as_complex().unwrap();
+        for i in 100..7000 {
+            assert!((o[i].re - a[i].re).abs() < 1e-6);
+            assert!((o[i].im - a[i - 4].im).abs() < 1e-6, "{i}");
+        }
+        // Doppler: instantaneous frequency rises by carrier_rate·t.
+        let mut q = p;
+        q.constellation = Constellation::Bpsk;
+        q.len = 80_000;
+        let tone_like: Vec<(f64, f64)> = vec![(1.0, 0.0); 20_000];
+        let dd = shaped_with(
+            &q,
+            &ShapedExtra {
+                symbols: Some(tone_like),
+                carrier_rate: 5.0,
+                ..ShapedExtra::default()
+            },
+        );
+        let z = dd.as_complex().unwrap();
+        let f = |i: usize| f64::from((z[i + 1] * z[i].conj()).arg()) * 8000.0 / TAU;
+        assert!((f(8000) - 5.0).abs() < 0.05, "{}", f(8000));
+        assert!((f(72_000) - 45.0).abs() < 0.05, "{}", f(72_000));
+    }
+
+    #[test]
+    fn pi4_dqpsk_steps() {
+        let (pts, ms) = pi4_dqpsk_points(100, 3);
+        let mut prev = 0.0f64;
+        for (p, m) in pts.iter().zip(&ms) {
+            let th = p.1.atan2(p.0);
+            let d = (th - prev).rem_euclid(TAU);
+            assert!((d - (2.0 * f64::from(*m) + 1.0) * PI / 4.0).abs() < 1e-9);
+            prev = th;
         }
     }
 }

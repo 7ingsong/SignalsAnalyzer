@@ -46,6 +46,19 @@ pub fn write_wav<W: Write>(
     sample_rate: f64,
     format: WavSampleFormat,
 ) -> Result<()> {
+    write_wav_meta(w, samples, sample_rate, format, None)
+}
+
+/// [`write_wav`] with an optional Signals Analyzer metadata chunk `saOP` (UTF-8 JSON, e.g. the
+/// operation record and signal parameters of the document; padded to an even length). Other
+/// programs ignore the unknown chunk; [`crate::WavFormat::sa_meta`] reads it back.
+pub fn write_wav_meta<W: Write>(
+    w: &mut W,
+    samples: &Samples,
+    sample_rate: f64,
+    format: WavSampleFormat,
+    meta: Option<&str>,
+) -> Result<()> {
     let sr = sample_rate.round();
     if !(sr >= 1.0 && sr <= f64::from(u32::MAX)) {
         return Err(Error::InvalidParameter(format!(
@@ -74,8 +87,18 @@ pub fn write_wav<W: Write>(
     let data_len = samples.len() as u64 * u64::from(block_align);
     let exact = sample_rate.fract() != 0.0;
     let sr_chunk: u64 = if exact { 16 } else { 0 };
-    // fmt (16 + 8) + [saSR (8 + 8)] + data header (8) + "WAVE" (4)
-    let riff_len = 4 + 24 + sr_chunk + 8 + data_len + (data_len & 1);
+    // Metadata larger than MAX_SA_META is not written (it would be ignored on reading).
+    let meta = meta
+        .map(str::as_bytes)
+        .filter(|m| m.len() <= crate::wav::MAX_SA_META)
+        .unwrap_or(&[]);
+    let meta_chunk: u64 = if meta.is_empty() {
+        0
+    } else {
+        8 + meta.len() as u64 + (meta.len() as u64 & 1)
+    };
+    // fmt (16 + 8) + [saSR (8 + 8)] + [saOP] + data header (8) + "WAVE" (4)
+    let riff_len = 4 + 24 + sr_chunk + meta_chunk + 8 + data_len + (data_len & 1);
     if riff_len > u64::from(u32::MAX) {
         return Err(Error::InvalidParameter(
             "signal too large for a WAV file (> 4 GiB)".into(),
@@ -98,6 +121,14 @@ pub fn write_wav<W: Write>(
         header.extend_from_slice(&8u32.to_le_bytes());
         header.extend_from_slice(&sample_rate.to_le_bytes());
     }
+    if !meta.is_empty() {
+        header.extend_from_slice(b"saOP");
+        header.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        header.extend_from_slice(meta);
+        if meta.len() & 1 == 1 {
+            header.push(0);
+        }
+    }
     header.extend_from_slice(b"data");
     header.extend_from_slice(&(data_len as u32).to_le_bytes());
     w.write_all(&header)?;
@@ -118,13 +149,24 @@ pub fn write_wav_file(
     sample_rate: f64,
     format: WavSampleFormat,
 ) -> Result<()> {
+    write_wav_file_meta(path, samples, sample_rate, format, None)
+}
+
+/// [`write_wav_file`] with the optional `saOP` metadata chunk of [`write_wav_meta`].
+pub fn write_wav_file_meta(
+    path: impl AsRef<Path>,
+    samples: &Samples,
+    sample_rate: f64,
+    format: WavSampleFormat,
+    meta: Option<&str>,
+) -> Result<()> {
     let path = path.as_ref();
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".partial");
     let tmp = path.with_file_name(tmp_name);
     let result = (|| {
         let mut w = BufWriter::new(File::create(&tmp)?);
-        write_wav(&mut w, samples, sample_rate, format)?;
+        write_wav_meta(&mut w, samples, sample_rate, format, meta)?;
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -189,6 +231,39 @@ pub fn write_raw<W: Write>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sa_meta_chunk_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sa-io-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x: Samples = vec![0.1f32, -0.2, 0.3].into();
+        for meta in [r#"{"op":{"name":"x","params":{}}}"#, r#"{"a":1}"#] {
+            let p = dir.join("m.wav");
+            write_wav_file_meta(&p, &x, 8061.5, WavSampleFormat::Float32, Some(meta)).unwrap();
+            let w = crate::WavFile::open(&p).unwrap();
+            assert_eq!(w.format().chunks, vec!["fmt ", "saSR", "saOP", "data"]);
+            assert_eq!(w.format().sa_meta.as_deref(), Some(meta));
+            assert_eq!(w.format().exact_sample_rate, Some(8061.5));
+            assert_eq!(
+                w.read_signal(crate::ChannelSelection::LEFT)
+                    .unwrap()
+                    .samples,
+                x
+            );
+        }
+        // RAW sidecar.
+        let r = dir.join("m.raw");
+        std::fs::write(&r, [0u8; 8]).unwrap();
+        let fmt = crate::RawFormat::default();
+        crate::write_sidecar_meta(&r, &fmt, Some(r#"{"k":[1,2]}"#)).unwrap();
+        assert_eq!(crate::read_sidecar(&r), Some(fmt));
+        assert_eq!(
+            crate::read_sidecar_meta(&r).as_deref(),
+            Some(r#"{"k":[1,2]}"#)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::raw::{RawFormat, decode_raw};
     use crate::wav::{ChannelSelection, WavFile};

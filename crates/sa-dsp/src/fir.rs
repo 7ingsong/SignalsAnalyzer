@@ -88,6 +88,35 @@ pub fn sinc(x: f64) -> f64 {
     }
 }
 
+/// Root-raised-cosine impulse response at `t` symbol periods, roll-off `alpha` (clamped to
+/// `(0, 1]`); `∫ p² dt = T` (unit energy per symbol), and RRC ⊛ RRC is a raised cosine
+/// without ISI. Same definition as `sa_gen::rrc`.
+pub fn rrc(t: f64, alpha: f64) -> f64 {
+    use std::f64::consts::PI;
+    let a = alpha.clamp(1e-6, 1.0);
+    if t.abs() < 1e-12 {
+        return 1.0 - a + 4.0 * a / PI;
+    }
+    let q = 4.0 * a * t;
+    if (q.abs() - 1.0).abs() < 1e-9 {
+        let x = PI / (4.0 * a);
+        return a / 2f64.sqrt() * ((1.0 + 2.0 / PI) * x.sin() + (1.0 - 2.0 / PI) * x.cos());
+    }
+    ((PI * t * (1.0 - a)).sin() + q * (PI * t * (1.0 + a)).cos()) / (PI * t * (1.0 - q * q))
+}
+
+/// RRC matched-filter taps for `sps` samples per symbol (may be fractional), roll-off
+/// `alpha`, `span` symbols long (odd number of taps, centred), normalized to unit sum (DC
+/// gain 1, so a constant symbol stream keeps its amplitude).
+pub fn rrc_taps(sps: f64, alpha: f64, span: usize) -> Vec<f64> {
+    let half = ((span as f64 * sps / 2.0).round() as usize).max(1);
+    let h: Vec<f64> = (0..=2 * half)
+        .map(|i| rrc((i as f64 - half as f64) / sps, alpha))
+        .collect();
+    let s: f64 = h.iter().sum();
+    h.iter().map(|v| v / s).collect()
+}
+
 /// Kaiser-windowed sinc low-pass. `cutoff` is the −6 dB frequency and `transition` the full
 /// transition width, both as fractions of the sample rate. Unity DC gain.
 pub fn lowpass(cutoff: f64, transition: f64, atten_db: f64) -> Vec<f64> {
@@ -414,6 +443,31 @@ mod tests {
     use super::*;
     use crate::progress::no_progress;
     use std::ops::ControlFlow;
+
+    #[test]
+    fn rrc_taps_are_a_nyquist_pair() {
+        // RRC ⊛ RRC sampled at the symbol instants: zero ISI (raised cosine), within the
+        // truncation error of a 16-symbol span.
+        let sps = 8.0;
+        let h = rrc_taps(sps, 0.35, 16);
+        assert_eq!(h.len() % 2, 1);
+        assert!((h.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        let n = h.len();
+        let g: Vec<f64> = (0..2 * n - 1)
+            .map(|k| {
+                (0..n)
+                    .filter(|&i| k >= i && k - i < n)
+                    .map(|i| h[i] * h[k - i])
+                    .sum()
+            })
+            .collect();
+        let c = n - 1;
+        for m in 1..6 {
+            let isi = g[c + m * 8] / g[c];
+            assert!(isi.abs() < 2e-3, "{m}: {isi}");
+        }
+        assert!((rrc(0.0, 0.35) - (1.0 - 0.35 + 1.4 / std::f64::consts::PI)).abs() < 1e-12);
+    }
 
     fn db(x: f64) -> f64 {
         20.0 * x.max(1e-30).log10()

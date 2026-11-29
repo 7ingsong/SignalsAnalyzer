@@ -310,6 +310,32 @@ pub fn write_sidecar(path: &Path, fmt: &RawFormat) -> Result<()> {
     Ok(())
 }
 
+/// [`write_sidecar`] with Signals Analyzer document metadata under `"meta"` (the same JSON as
+/// the `saOP` WAV chunk).
+pub fn write_sidecar_meta(path: &Path, fmt: &RawFormat, meta: Option<&str>) -> Result<()> {
+    let mut text = sidecar_json(fmt);
+    if let Some(m) = meta.filter(|m| {
+        m.len() <= crate::wav::MAX_SA_META && serde_json::from_str::<serde_json::Value>(m).is_ok()
+    }) {
+        let end = text.rfind('}').unwrap_or(text.len());
+        text = format!("{},\n  \"meta\": {m}\n}}\n", text[..end].trim_end());
+    }
+    std::fs::write(sidecar_path(path), text)?;
+    Ok(())
+}
+
+/// The `"meta"` object of the sidecar of `path` as JSON text, if any.
+pub fn read_sidecar_meta(path: &Path) -> Option<String> {
+    let p = sidecar_path(path);
+    // Sidecar format fields + at most MAX_SA_META of metadata.
+    if std::fs::metadata(&p).ok()?.len() > (crate::wav::MAX_SA_META + 4096) as u64 {
+        return None;
+    }
+    let text = std::fs::read_to_string(p).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("meta").map(|m| m.to_string())
+}
+
 /// Read the sidecar of the RAW file at `path`, if it exists and is valid (Open As Data
 /// prefills its dialog from it).
 pub fn read_sidecar(path: &Path) -> Option<RawFormat> {

@@ -1,0 +1,1170 @@
+//! ISD corrector — SA's semi-automatic intersymbol distortion corrector (P-30…P-35),
+//! implemented as a **blind adaptive fractionally spaced equalizer**.
+//!
+//! # Input
+//! The PhasePlane front-end ([`crate::phaseplane::FrontEnd`]: mix by the carrier, matched
+//! RRC or low-pass, decimation) and the Gardner symbol synchronizer with the carrier PLL off
+//! give two samples per symbol `x[2k] = y(t_k − T/2)`, `x[2k+1] = y(t_k)` aligned to the
+//! recovered clock (also for a carrier that is only roughly known). The stream is normalized
+//! to unit power.
+//!
+//! # Equalizer
+//! `y_k = Σᵢ w̄ᵢ·x[2k + 1 + L/2 − i]` with `L` taps at T/2 (default 21, ≈ 10 symbols),
+//! initialized to a centre spike. Its output is normalized to unit power; the taps follow a
+//! **batch gradient descent with backtracking** on the training fragment (the first
+//! [`IsdParams::training`] symbols): each iteration computes the average gradient over all
+//! training symbols, tries a step of relative length μ (×1.25 after a success, ×0.5 and
+//! retry after a failure), and keeps it only if the cost decreases. This is deterministic,
+//! cannot diverge, and converges in tens of iterations. A *Step* (P-32) runs
+//! [`IsdParams::blocks`] iterations ("number of blocks": more = slower and more accurate).
+//!
+//! # Criteria (P-31; combinable — the costs are added, each normalized by its initial value)
+//! * **AM mode**: constant modulus `J = E(|y|² − R₂)²`, `R₂ = E|a|⁴/E|a|²` (CMA). It ignores
+//!   the carrier phase, so it works without knowing the carrier (PSK class), driven only by
+//!   the clock.
+//! * **X^N mode** (degree N = 4, 8, 12…): dispersion of `y^N` around its local mean
+//!   `J = E|y^N − m_k|²` — the power of `y^N` outside its spectral line at `N·Δf`. The line
+//!   rotation `Ω` (per symbol) is estimated from `arg Σ u_k·ū_{k−1}` (`u = y^N`), the rotation
+//!   is removed, the mean is taken over ±32 symbols and rotated back, so a residual carrier
+//!   up to `Br/(2N)` is allowed. Maximizing the line's share of the power is the SA idea of
+//!   the X^N corrector (lines at `N·Fc`); for PSK-M with `M | N` the ideal output makes
+//!   `y^N` constant. For **QAM** (whose `aᴺ` is not constant) the line gives the phase
+//!   reference instead: `φ_k = (arg m_k − arg E[aᴺ])/N`, the one of the N/4 candidates
+//!   `φ_k + 2πj/N` with the lowest cost (QAM is only π/2-symmetric), and the criterion is the
+//!   multi-modulus `E[(Re² z − R_m)² + (Im² z − R_m)²]` of `z = y·e^{−jφ_k}`,
+//!   `R_m = E[a_R⁴]/E[a_R²]` — so degree 12 refines the phase reference of degree 4.
+//! * **Improved algorithm**: once the decisions are reliable (MER ≥ `10·log10(order) + 6`
+//!   dB), switch to decision-directed LMS `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of
+//!   a 2nd-order PLL over the equalizer output (initialized from the X^M line, M the
+//!   constellation symmetry). This removes the residual dispersion of the blind criteria.
+//!
+//! # Metrics and output
+//! Every step reports the normalized cost (dB) and the MER after PLL and decisions
+//! ([`IsdStep`]), the convergence plot of the UI. The output (P-33, G-3) is the equalizer
+//! applied to the whole fragment at two samples per symbol, interpolated to **8 samples per
+//! symbol** ([`OUTPUT_SPS`]) as a new complex document at `8·Br` (the carrier becomes the residual offset
+//! estimated by the PLL), which can be opened in PhasePlane and saved.
+
+use std::f64::consts::TAU;
+
+use sa_core::{Complex32, Samples, Selection, Signal};
+use sa_dsp::fir::C64;
+use sa_dsp::progress::Progress;
+use sa_dsp::resample::{ResampleParams, Resampler};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+use crate::ops::OpError;
+use crate::phaseplane::{self, Constellation, ConstellationKind, DemodParams, PllSpeed};
+
+/// Parameters of the ISD corrector.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IsdParams {
+    /// Carrier (Hz), roughly known in AM mode.
+    pub carrier: f64,
+    /// Symbol rate (Bd).
+    pub br: f64,
+    /// AM (constant modulus) criterion.
+    pub am: bool,
+    /// X^N criterion.
+    pub xn: bool,
+    /// Degree N of the X^N criterion.
+    pub degree: u32,
+    /// Number of T/2-spaced taps (odd).
+    pub taps: usize,
+    /// Gradient iterations per Step.
+    pub blocks: usize,
+    /// Switch to decision-directed LMS once the decisions are reliable.
+    pub improved: bool,
+    /// Constellation family for R₂ and the decisions.
+    pub kind: ConstellationKind,
+    /// n-Ary for PSK.
+    pub n_ary: u32,
+    /// Matched RRC roll-off of the front-end (`None`: ±1.15·Br low-pass).
+    pub rrc: Option<f64>,
+    /// Training symbols (from the start of the fragment).
+    pub training: usize,
+    /// Initial relative step.
+    pub mu: f64,
+}
+
+impl Default for IsdParams {
+    fn default() -> Self {
+        IsdParams {
+            carrier: 0.0,
+            br: 1200.0,
+            am: true,
+            xn: false,
+            degree: 4,
+            taps: 21,
+            blocks: 10,
+            improved: true,
+            kind: ConstellationKind::Psk,
+            n_ary: 4,
+            rrc: Some(0.35),
+            training: 20_000,
+            mu: 0.05,
+        }
+    }
+}
+
+impl IsdParams {
+    fn constellation(&self) -> Constellation {
+        Constellation::new(self.kind, self.n_ary)
+    }
+
+    /// Mode label, e.g. `"AM + X^8"`.
+    pub fn mode_label(&self) -> String {
+        match (self.am, self.xn) {
+            (true, true) => format!("AM + X^{}", self.degree),
+            (false, true) => format!("X^{}", self.degree),
+            _ => "AM".to_string(),
+        }
+    }
+}
+
+/// Metrics of one Step.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct IsdStep {
+    /// Step number (1-based).
+    pub step: usize,
+    /// Cost relative to the start, dB.
+    pub cost_db: f64,
+    /// MER after PLL and decisions, dB.
+    pub mer_db: f64,
+    /// Decision-directed stage active.
+    pub dd: bool,
+    /// Relative step size μ after the step.
+    pub mu: f64,
+}
+
+/// State of an ISD corrector run (Step / Stop / Reset / Auto, P-32).
+#[derive(Debug, Clone)]
+pub struct IsdSession {
+    p: IsdParams,
+    c: Constellation,
+    /// T/2 stream of the training span only, normalized (shared: clones are cheap).
+    x: Arc<[C64]>,
+    /// Normalization applied to the raw stream (also used for the streamed output).
+    scale: f64,
+    nsym: usize,
+    w: Vec<C64>,
+    mu: f64,
+    j0: (f64, f64),
+    dd: bool,
+    /// Remaining warm-up Steps with the AM criterion (QAM in X^N-only mode).
+    warmup: usize,
+    history: Vec<IsdStep>,
+    before: Arc<[Complex32]>,
+    mer_before: f64,
+    /// Best taps so far and their MER (the initial spike to start with).
+    best: (Vec<C64>, f64),
+    range: (usize, usize),
+    /// The source signal (shared samples, no copy) for the streamed output.
+    sig: Signal,
+}
+
+/// Largest number of taps.
+pub const MAX_TAPS: usize = 201;
+
+/// Symbols of the local mean of `y^N`.
+const XN_HALF_WINDOW: usize = 32;
+
+/// Steps of the AM (constant modulus) warm-up before X^N-only mode on QAM: the multi-modulus
+/// X^N criterion of QAM needs a roughly open eye for its phase reference (without it 5 of 12
+/// records of the §13.2 channel stalled at ≈ 10 dB).
+pub const QAM_XN_WARMUP_STEPS: usize = 2;
+
+/// Margin (symbols) captured beyond the training span.
+const TRAIN_MARGIN: usize = 64;
+
+impl IsdSession {
+    /// Prepare the T/2 stream of the V fragment (whole record without V markers).
+    pub fn new(
+        sig: &Signal,
+        sel: &Selection,
+        params: &IsdParams,
+        progress: Progress<'_>,
+    ) -> Result<IsdSession, OpError> {
+        let mut p = *params;
+        p.taps = (p.taps.clamp(3, MAX_TAPS)) | 1;
+        p.blocks = p.blocks.max(1);
+        p.degree = p.degree.max(1);
+        if !p.am && !p.xn {
+            p.am = true;
+        }
+        let dp = DemodParams {
+            carrier: p.carrier,
+            br: p.br,
+            n_ary: 1,
+            kind: ConstellationKind::Psk,
+            rrc: isd_capture_rrc(p.rrc),
+            pll: PllSpeed::Medium,
+            afc: false,
+            max_symbols: 0,
+            trajectory_symbols: 0,
+            ..DemodParams::default()
+        };
+        dp.check(sig).map_err(OpError::Invalid)?;
+        let range = phaseplane::demod_range(sig, sel);
+        // Only the training span (plus the taps' reach) is kept.
+        let need = p.training.max(256) + MAX_TAPS + TRAIN_MARGIN;
+        let (sync, _) = phaseplane::run_sync_with(
+            sig,
+            range,
+            &dp,
+            progress,
+            &mut phaseplane::SyncOptions {
+                capture: Some(need),
+                stop_after: Some(need),
+                ..Default::default()
+            },
+        )?;
+        let halves = sync.halves.unwrap_or_default();
+        let nsym = halves.len() / 2;
+        if nsym < 4 * p.taps + 64 {
+            return Err(OpError::Invalid(format!(
+                "the fragment is too short for the ISD corrector ({nsym} symbols, at least {} \
+                 needed)",
+                4 * p.taps + 64
+            )));
+        }
+        let pw = halves.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / halves.len() as f64;
+        let s = if pw > 0.0 { 1.0 / pw.sqrt() } else { 1.0 };
+        let x: Arc<[C64]> = halves
+            .iter()
+            .map(|v| C64::new(f64::from(v.re) * s, f64::from(v.im) * s))
+            .collect();
+        drop(halves);
+        let c = p.constellation();
+        let mut session = IsdSession {
+            p,
+            c,
+            x,
+            scale: s,
+            nsym,
+            w: Vec::new(),
+            mu: p.mu,
+            j0: (1.0, 1.0),
+            dd: false,
+            warmup: 0,
+            history: Vec::new(),
+            before: Arc::from(Vec::new()),
+            mer_before: f64::NAN,
+            best: (Vec::new(), f64::NEG_INFINITY),
+            range,
+            sig: sig.clone(),
+        };
+        session.reset();
+        // Normalized like every MER of the session (comparable with PhasePlane).
+        let y = normalized(&session.outputs(&session.w));
+        let (rot, mer) = session.track(&y);
+        session.before = y
+            .iter()
+            .zip(&rot)
+            .take(MAX_SHOWN)
+            .map(|(v, r)| to32(v * r))
+            .collect();
+        session.mer_before = mer;
+        session.best = (session.w.clone(), mer);
+        Ok(session)
+    }
+
+    /// Parameters that need a new session (front-end, clock, training span, decisions)
+    /// differ from this session's.
+    pub fn needs_reset(&self, p: &IsdParams) -> bool {
+        let q = &self.p;
+        q.carrier != p.carrier
+            || q.br != p.br
+            || q.rrc != p.rrc
+            || q.training != p.training
+            || q.kind != p.kind
+            || (q.kind == ConstellationKind::Psk && q.n_ary != p.n_ary)
+    }
+
+    /// Gradient iterations per Step from now on.
+    pub fn set_blocks(&mut self, blocks: usize) {
+        self.p.blocks = blocks.max(1);
+    }
+
+    /// Change the number of taps (odd), keeping the current response centred.
+    pub fn set_taps(&mut self, taps: usize) {
+        let l = (taps.clamp(3, MAX_TAPS)) | 1;
+        if l == self.w.len() {
+            return;
+        }
+        let old = std::mem::take(&mut self.w);
+        let (ho, hn) = (old.len() as isize / 2, l as isize / 2);
+        self.w = (0..l as isize)
+            .map(|i| {
+                let j = i - hn + ho;
+                if j >= 0 && (j as usize) < old.len() {
+                    old[j as usize]
+                } else {
+                    C64::new(0.0, 0.0)
+                }
+            })
+            .collect();
+        self.p.taps = l;
+        let mut spike = vec![C64::new(0.0, 0.0); l];
+        spike[l / 2] = C64::new(1.0, 0.0);
+        self.best = (spike, self.mer_before);
+    }
+
+    /// Back to the centre-spike taps (history cleared).
+    pub fn reset(&mut self) {
+        let l = self.p.taps;
+        self.w = vec![C64::new(0.0, 0.0); l];
+        self.w[l / 2] = C64::new(1.0, 0.0);
+        self.mu = self.p.mu;
+        self.dd = false;
+        self.warmup = self.xn_warmup();
+        self.history.clear();
+        if self.mer_before.is_finite() {
+            self.best = (self.w.clone(), self.mer_before);
+        }
+        let y = self.outputs(&self.w);
+        let (ja, jx) = self.blind_costs(&normalized(&y));
+        self.j0 = (ja.max(1e-12), jx.max(1e-12));
+    }
+
+    /// Parameters.
+    pub fn params(&self) -> &IsdParams {
+        &self.p
+    }
+
+    /// Change the criteria (keeps the taps; the cost reference is re-measured).
+    pub fn set_mode(&mut self, am: bool, xn: bool, degree: u32, improved: bool) {
+        self.p.am = am || !xn;
+        self.p.xn = xn;
+        self.p.degree = degree.max(1);
+        self.p.improved = improved;
+        let y = self.outputs(&self.w);
+        let (ja, jx) = self.blind_costs(&normalized(&y));
+        self.j0 = (ja.max(1e-12), jx.max(1e-12));
+        if !improved {
+            self.dd = false;
+        }
+        self.warmup = 0;
+    }
+
+    fn xn_warmup(&self) -> usize {
+        if self.p.xn && !self.p.am && self.c.kind().is_qam() {
+            QAM_XN_WARMUP_STEPS
+        } else {
+            0
+        }
+    }
+
+    /// Criteria in use `(AM, X^N)` (the warm-up uses AM only).
+    fn criteria(&self) -> (bool, bool) {
+        if self.warmup > 0 {
+            (true, false)
+        } else {
+            (self.p.am, self.p.xn)
+        }
+    }
+
+    /// Best MER reached so far (dB) — the taps used by the output.
+    pub fn best_mer(&self) -> f64 {
+        self.best.1
+    }
+
+    /// Current taps.
+    pub fn taps(&self) -> &[C64] {
+        &self.w
+    }
+
+    /// Metrics of every Step so far.
+    pub fn history(&self) -> &[IsdStep] {
+        &self.history
+    }
+
+    /// Constellation before correction (PLL-derotated, at most 20 000 points).
+    pub fn before(&self) -> &[Complex32] {
+        &self.before
+    }
+
+    /// Symbols of the training span held in memory.
+    pub fn training_symbols(&self) -> usize {
+        self.nsym
+    }
+
+    /// MER before correction, dB.
+    pub fn mer_before(&self) -> f64 {
+        self.mer_before
+    }
+
+    /// Fragment `[start, end)`.
+    pub fn range(&self) -> (usize, usize) {
+        self.range
+    }
+
+    /// Symbols in the fragment.
+    pub fn symbols(&self) -> usize {
+        self.nsym
+    }
+
+    fn train_range(&self) -> (usize, usize) {
+        let h = self.p.taps / 2 + 1;
+        let k0 = h;
+        let k1 = (self.nsym - h).min(k0 + self.p.training.max(256));
+        (k0, k1)
+    }
+
+    /// Equalizer outputs over the training symbols.
+    fn outputs(&self, w: &[C64]) -> Vec<C64> {
+        let (k0, k1) = self.train_range();
+        self.outputs_range(w, k0, k1)
+    }
+
+    fn outputs_range(&self, w: &[C64], k0: usize, k1: usize) -> Vec<C64> {
+        let l = w.len();
+        let h = l / 2;
+        let wc: Vec<C64> = w.iter().map(|v| v.conj()).collect();
+        (k0..k1)
+            .map(|k| {
+                let c = 2 * k + 1 + h;
+                let mut acc = C64::new(0.0, 0.0);
+                for (i, wi) in wc.iter().enumerate() {
+                    acc += wi * self.x[c - i];
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// `(J_AM, J_XN)` of normalized outputs.
+    fn blind_costs(&self, y: &[C64]) -> (f64, f64) {
+        let r2 = self.c.cma_radius();
+        let n = y.len().max(1) as f64;
+        let ja = y.iter().map(|v| (v.norm_sqr() - r2).powi(2)).sum::<f64>() / n;
+        let jx = if !self.p.xn {
+            0.0
+        } else if self.c.kind().is_qam() {
+            let rot = self.qam_reference(y);
+            let rm = self.c.mma_radius();
+            y.iter()
+                .zip(&rot)
+                .map(|(v, r)| {
+                    let z = v * r;
+                    (z.re * z.re - rm).powi(2) + (z.im * z.im - rm).powi(2)
+                })
+                .sum::<f64>()
+                / n
+        } else {
+            let (u, m) = self.xn_means(y);
+            u.iter()
+                .zip(&m)
+                .map(|(a, b)| (a - b).norm_sqr())
+                .sum::<f64>()
+                / n
+        };
+        (ja, jx)
+    }
+
+    /// QAM in X^N mode: derotation phasors `e^{−jφ_k}` from the local mean of `y^N`
+    /// (`φ = (arg m − arg E[aᴺ])/N`), choosing among the N/4 candidates that differ by a
+    /// non-QAM-symmetric rotation the one with the lowest multi-modulus cost.
+    fn qam_reference(&self, y: &[C64]) -> Vec<C64> {
+        let nd = self.p.degree;
+        let (_, m) = self.xn_means(y);
+        let mom = self.c.moment(nd);
+        let ref_arg = f64::from(mom.im).atan2(f64::from(mom.re));
+        let base: Vec<f64> = m
+            .iter()
+            .map(|v| (v.arg() - ref_arg) / f64::from(nd))
+            .collect();
+        let cands = if nd % 4 == 0 { nd / 4 } else { nd }.max(1);
+        let rm = self.c.mma_radius();
+        let mut best = (f64::INFINITY, 0.0);
+        for j in 0..cands {
+            let off = TAU * f64::from(j) / f64::from(nd);
+            let c: f64 = y
+                .iter()
+                .zip(&base)
+                .step_by(4)
+                .map(|(v, b)| {
+                    let z = v * C64::from_polar(1.0, -(b + off));
+                    (z.re * z.re - rm).powi(2) + (z.im * z.im - rm).powi(2)
+                })
+                .sum();
+            if c < best.0 {
+                best = (c, off);
+            }
+        }
+        base.iter()
+            .map(|b| C64::from_polar(1.0, -(b + best.1)))
+            .collect()
+    }
+
+    /// `y^N` and its local mean (rotation removed and restored).
+    fn xn_means(&self, y: &[C64]) -> (Vec<C64>, Vec<C64>) {
+        let nd = self.p.degree;
+        let u: Vec<C64> = y.iter().map(|v| v.powu(nd)).collect();
+        let mut acc = C64::new(0.0, 0.0);
+        for w in u.windows(2) {
+            acc += w[1] * w[0].conj();
+        }
+        let om = acc.arg();
+        let v: Vec<C64> = u
+            .iter()
+            .enumerate()
+            .map(|(k, a)| a * C64::from_polar(1.0, -om * k as f64))
+            .collect();
+        let mut cum = Vec::with_capacity(v.len() + 1);
+        cum.push(C64::new(0.0, 0.0));
+        for a in &v {
+            let last = *cum.last().expect("non-empty");
+            cum.push(last + a);
+        }
+        let n = v.len();
+        let m: Vec<C64> = (0..n)
+            .map(|k| {
+                let a = k.saturating_sub(XN_HALF_WINDOW);
+                let b = (k + XN_HALF_WINDOW + 1).min(n);
+                (cum[b] - cum[a]) / (b - a) as f64 * C64::from_polar(1.0, om * k as f64)
+            })
+            .collect();
+        (u, m)
+    }
+
+    /// Cost of normalized outputs in the current stage.
+    fn cost(&self, y: &[C64]) -> f64 {
+        if self.dd {
+            let (rot, _) = self.track(y);
+            let n = y.len().max(1) as f64;
+            y.iter()
+                .zip(&rot)
+                .map(|(v, r)| {
+                    let z = v * r;
+                    let a = self.point_of(z);
+                    (z - a).norm_sqr()
+                })
+                .sum::<f64>()
+                / n
+        } else {
+            let (ja, jx) = self.blind_costs(y);
+            let (am, xn) = self.criteria();
+            let mut j = 0.0;
+            if am {
+                j += ja / self.j0.0;
+            }
+            if xn {
+                j += jx / self.j0.1;
+            }
+            j
+        }
+    }
+
+    fn point_of(&self, z: C64) -> C64 {
+        let a = self
+            .c
+            .point(self.c.decide(Complex32::new(z.re as f32, z.im as f32)));
+        C64::new(f64::from(a.re), f64::from(a.im))
+    }
+
+    /// Gradient `E[ē_k·x_k]` of the current stage at normalized outputs `y`.
+    fn gradient(&self, y: &[C64]) -> Vec<C64> {
+        let (k0, _) = self.train_range();
+        let n = y.len().max(1) as f64;
+        let e: Vec<C64> = if self.dd {
+            let (rot, _) = self.track(y);
+            y.iter()
+                .zip(&rot)
+                .map(|(v, r)| {
+                    let z = v * r;
+                    let a = self.point_of(z);
+                    v - a * r.conj()
+                })
+                .collect()
+        } else {
+            let r2 = self.c.cma_radius();
+            let (am, xn) = self.criteria();
+            let mut e: Vec<C64> = vec![C64::new(0.0, 0.0); y.len()];
+            if am {
+                for (o, v) in e.iter_mut().zip(y) {
+                    *o += v * ((v.norm_sqr() - r2) / self.j0.0);
+                }
+            }
+            if xn && self.c.kind().is_qam() {
+                let rot = self.qam_reference(y);
+                let rm = self.c.mma_radius();
+                for ((o, v), r) in e.iter_mut().zip(y).zip(&rot) {
+                    let z = v * r;
+                    let ez = C64::new(z.re * (z.re * z.re - rm), z.im * (z.im * z.im - rm));
+                    *o += ez * r.conj() / self.j0.1;
+                }
+            } else if xn {
+                let nd = self.p.degree;
+                let (u, m) = self.xn_means(y);
+                for (k, o) in e.iter_mut().enumerate() {
+                    let g = (u[k] - m[k]) * y[k].conj().powu(nd - 1) * f64::from(nd);
+                    *o += g / self.j0.1;
+                }
+            }
+            e
+        };
+        let l = self.w.len();
+        let h = l / 2;
+        let mut g = vec![C64::new(0.0, 0.0); l];
+        for (j, ek) in e.iter().enumerate() {
+            let k = k0 + j;
+            let c = 2 * k + 1 + h;
+            let ec = ek.conj();
+            for (i, gi) in g.iter_mut().enumerate() {
+                *gi += ec * self.x[c - i];
+            }
+        }
+        for gi in &mut g {
+            *gi /= n;
+        }
+        g
+    }
+
+    /// PLL over symbol-rate outputs: derotation phasors and the MER of the decisions.
+    fn track(&self, y: &[C64]) -> (Vec<C64>, f64) {
+        let (r, m, _) = self.track_full(y);
+        (r, m)
+    }
+
+    /// [`Self::track`] plus the final PLL frequency (rad/symbol).
+    fn track_full(&self, y: &[C64]) -> (Vec<C64>, f64, f64) {
+        let m = self.c.symmetry();
+        let mut acc = C64::new(0.0, 0.0);
+        let mut prev: Option<C64> = None;
+        for v in y.iter().take(4096) {
+            let u = v.powu(m);
+            if let Some(p) = prev {
+                acc += u * p.conj();
+            }
+            prev = Some(u);
+        }
+        let mut omega = acc.arg() / f64::from(m);
+        // Initial phase from the X^M line of the first symbols.
+        let mut line = C64::new(0.0, 0.0);
+        for (k, v) in y.iter().take(256).enumerate() {
+            line += v.powu(m) * C64::from_polar(1.0, -omega * f64::from(m) * k as f64);
+        }
+        let mom = self.c.moment(m);
+        let mut theta = (line.arg() - f64::from(mom.im).atan2(f64::from(mom.re))) / f64::from(m);
+        let (ka, kb) = phaseplane::loop_gains(0.01);
+        let mut rot = Vec::with_capacity(y.len());
+        let (mut e2, mut r2) = (0.0, 0.0);
+        let skip = y.len() / 4;
+        for (k, v) in y.iter().enumerate() {
+            let r = C64::from_polar(1.0, -theta);
+            let z = v * r;
+            let a = self.point_of(z);
+            let e = (z * a.conj()).arg();
+            if k >= skip {
+                e2 += (z - a).norm_sqr();
+                r2 += a.norm_sqr();
+            }
+            rot.push(r);
+            theta += omega + ka * e;
+            omega += kb * e;
+        }
+        let mer = if e2 > 0.0 {
+            10.0 * (r2 / e2).log10()
+        } else {
+            f64::INFINITY
+        };
+        (rot, mer, omega)
+    }
+
+    /// Run one Step ([`IsdParams::blocks`] iterations); returns its metrics.
+    pub fn step(&mut self) -> IsdStep {
+        match self.step_with(&sa_dsp::no_progress) {
+            Ok(st) => st,
+            Err(_) => unreachable!("no_progress never cancels"),
+        }
+    }
+
+    /// [`Self::step`] that can be stopped between iterations (the iterations done are kept).
+    pub fn step_with(&mut self, progress: Progress<'_>) -> Result<IsdStep, OpError> {
+        let n = self.p.blocks;
+        for i in 0..n {
+            if progress(i as f32 / n as f32).is_break() {
+                return Err(OpError::Cancelled);
+            }
+            self.iterate();
+        }
+        let was_warm = self.warmup > 0;
+        self.warmup = self.warmup.saturating_sub(1);
+        let y = normalized(&self.outputs(&self.w));
+        let (_, mer) = self.track(&y);
+        if self.p.improved
+            && !self.dd
+            && self.warmup == 0
+            && !self.c.is_unmodulated()
+            && mer >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+        {
+            self.dd = true;
+            self.mu = self.p.mu;
+        }
+        if mer > self.best.1 {
+            self.best = (self.w.clone(), mer);
+        }
+        let cost = self.cost(&y);
+        let st = IsdStep {
+            step: self.history.len() + 1,
+            cost_db: 10.0 * cost.max(1e-30).log10(),
+            mer_db: mer,
+            dd: self.dd || was_warm && self.warmup == 0,
+            mu: self.mu,
+        };
+        self.history.push(st);
+        Ok(st)
+    }
+
+    fn iterate(&mut self) {
+        let y = normalized(&self.outputs(&self.w));
+        let j = self.cost(&y);
+        let g = self.gradient(&y);
+        let gn = g.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+        let wn = self.w.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+        if gn <= 0.0 || !gn.is_finite() {
+            return;
+        }
+        for _ in 0..6 {
+            let s = self.mu * wn / gn;
+            let cand: Vec<C64> = self.w.iter().zip(&g).map(|(w, d)| w - d * s).collect();
+            let yc = self.outputs(&cand);
+            let p = yc.iter().map(|v| v.norm_sqr()).sum::<f64>() / yc.len().max(1) as f64;
+            if !(p > 0.0 && p.is_finite()) {
+                self.mu *= 0.5;
+                continue;
+            }
+            let jc = self.cost(&normalized(&yc));
+            if jc < j {
+                let k = 1.0 / p.sqrt();
+                self.w = cand.iter().map(|v| v * k).collect();
+                self.mu = (self.mu * 1.25).min(0.5);
+                return;
+            }
+            self.mu *= 0.5;
+        }
+        self.mu = self.mu.max(1e-6);
+    }
+
+    /// Auto: Steps until the MER and the cost stop improving (or `max_steps`). Stops early
+    /// when `progress` asks to. At the end the taps with the best MER are restored (never
+    /// worse than the initial spike), with a final history entry if that changed them.
+    pub fn auto(&mut self, max_steps: usize, progress: Progress<'_>) -> Result<(), OpError> {
+        let max_steps = max_steps.max(1);
+        let mut stall = 0;
+        for i in 0..max_steps {
+            let p = sa_dsp::progress::stage(
+                progress,
+                i as f32 / max_steps as f32,
+                (i + 1) as f32 / max_steps as f32,
+            );
+            let prev = self.history.last().copied();
+            let st = self.step_with(&p)?;
+            let better = prev.is_none_or(|p| {
+                st.dd != p.dd || st.mer_db > p.mer_db + 0.05 || st.cost_db < p.cost_db - 0.05
+            });
+            stall = if better || self.warmup > 0 {
+                0
+            } else {
+                stall + 1
+            };
+            if stall >= 3 {
+                break;
+            }
+        }
+        self.keep_best();
+        let _ = progress(1.0);
+        Ok(())
+    }
+
+    /// Restore the best taps if the current ones are worse (adds a history entry).
+    pub fn keep_best(&mut self) {
+        let cur = self.history.last().map_or(self.mer_before, |h| h.mer_db);
+        if self.best.1 > cur + 0.05 && !self.best.0.is_empty() {
+            self.w = self.best.0.clone();
+            let y = normalized(&self.outputs(&self.w));
+            let (_, mer) = self.track(&y);
+            let cost = self.cost(&y);
+            self.history.push(IsdStep {
+                step: self.history.len() + 1,
+                cost_db: 10.0 * cost.max(1e-30).log10(),
+                mer_db: mer,
+                dd: self.dd,
+                mu: self.mu,
+            });
+        }
+    }
+
+    /// The taps that [`Self::output`] saves: the best so far by MER (never worse than the
+    /// initial spike), else the current ones. The displays use them too (display == saved).
+    pub fn saved_taps(&self) -> &[C64] {
+        let cur = self.history.last().map_or(self.mer_before, |h| h.mer_db);
+        if self.best.1 >= cur && !self.best.0.is_empty() {
+            &self.best.0
+        } else {
+            &self.w
+        }
+    }
+
+    /// Equalized, PLL-derotated symbols of the training fragment (at most `max`), with the
+    /// taps that will be saved ([`Self::saved_taps`]).
+    pub fn constellation(&self, max: usize) -> Vec<Complex32> {
+        let y = normalized(&self.outputs(self.saved_taps()));
+        let (rot, _) = self.track(&y);
+        y.iter()
+            .zip(&rot)
+            .take(max)
+            .map(|(v, r)| to32(v * r))
+            .collect()
+    }
+
+    /// The equalizer (the best taps so far) applied to the whole fragment at 8
+    /// samples per symbol (complex, at `8·Br`), with the residual carrier offset (Hz)
+    /// estimated by the PLL on the training span. Streamed: the front-end and the clock
+    /// recovery run again chunk by chunk, the T/2 samples go through the equalizer and a ×4
+    /// polyphase interpolator; only the output is held in memory.
+    pub fn output(&self, progress: Progress<'_>) -> Result<(Samples, f64, f64), OpError> {
+        let sig = &self.sig;
+        let br = self.p.br;
+        let w = self.saved_taps();
+        // Residual carrier on the training span.
+        let (k0, k1) = self.train_range();
+        let ys = normalized(&self.outputs_range(w, k0, k1));
+        let (_, _, om) = self.track_full(&ys);
+        let df = om * br / TAU;
+        let dp = DemodParams {
+            carrier: self.p.carrier,
+            br,
+            n_ary: 1,
+            kind: ConstellationKind::Psk,
+            rrc: isd_capture_rrc(self.p.rrc),
+            pll: PllSpeed::Medium,
+            afc: false,
+            max_symbols: 0,
+            trajectory_symbols: 0,
+            ..DemodParams::default()
+        };
+        let mut eq = StreamEq::new(w, self.scale);
+        let mut cb = |h: &[Complex32]| eq.push(h);
+        phaseplane::run_sync_with(
+            sig,
+            self.range,
+            &dp,
+            progress,
+            &mut phaseplane::SyncOptions {
+                stream: Some(&mut cb),
+                ..Default::default()
+            },
+        )?;
+        let y = eq.finish();
+        Ok((y.into(), OUTPUT_SPS * br, df))
+    }
+
+    /// Spectrum of `y^N` of the corrected training fragment (4 samples per symbol for the plot) for the
+    /// P-30 display, with the expected lines `(N·Δf, N·Δf ± Br)` in Hz relative to the
+    /// carrier.
+    pub fn xn_spectrum(
+        &self,
+        n: u32,
+    ) -> Result<(sa_dsp::spectrum::PowerSpectrum, [f64; 3]), OpError> {
+        let (k0, k1) = self.train_range();
+        let taps = self.saved_taps();
+        let y = normalized(&self.outputs_range(taps, k0, k1));
+        let ys: Vec<Complex32> = y.iter().map(|v| to32(*v)).collect();
+        // Interleave with the half-symbol outputs for a 2-sps stream, then ×2.
+        let h = taps.len() / 2;
+        let wc: Vec<C64> = taps.iter().map(|v| v.conj()).collect();
+        let mut y2 = Vec::with_capacity(2 * ys.len());
+        for (j, s) in ys.iter().enumerate() {
+            let k = k0 + j;
+            let c = 2 * k + h;
+            let mut acc = C64::new(0.0, 0.0);
+            for (i, wi) in wc.iter().enumerate() {
+                acc += wi * self.x[c - i];
+            }
+            y2.push(to32(acc));
+            y2.push(*s);
+        }
+        let br = self.p.br;
+        let r = Resampler::new(2.0 * br, 4.0 * br, &ResampleParams::default());
+        let y4 = r.process_complex(&y2, &sa_dsp::no_progress)?;
+        let w = sa_dsp::involution::power(&y4, n, sa_dsp::involution::Normalize::Magnitude);
+        let x: Samples = w.into();
+        let len = x.len();
+        let wp = sa_dsp::spectrum::WelchParams {
+            fft_size: len.next_power_of_two().clamp(256, 1 << 14),
+            ..Default::default()
+        };
+        let spec = sa_dsp::spectrum::welch(&x, (0, len), 4.0 * br, &wp, &sa_dsp::no_progress)
+            .map_err(|e| match e {
+                sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
+                sa_dsp::spectrum::SpectrumError::Invalid(m) => OpError::Invalid(m),
+            })?;
+        let (_, _, om) = self.track_full(&y);
+        let df = om * br / TAU;
+        let nf = f64::from(n) * df;
+        Ok((spec, [nf, nf - br, nf + br]))
+    }
+}
+
+/// Streaming fractionally spaced equalizer followed by a ×4 interpolator (2 → 8 samples
+/// per symbol): `y2[n] = Σᵢ w̄ᵢ·x[n + L/2 − i]`, then zero-stuffing and a Kaiser low-pass
+/// (cut-off Br, 80 dB) in polyphase form. Delays are compensated: `y8[4n] = y2[n]`.
+struct StreamEq {
+    wc: Vec<C64>,
+    scale: f64,
+    /// Input history (normalized), `x[base..]`.
+    x: Vec<C64>,
+    base: usize,
+    /// Next y2 index to produce.
+    n: usize,
+    /// y2 history for the interpolator.
+    y2: Vec<C64>,
+    y2_base: usize,
+    m: usize,
+    g: Vec<f64>,
+    out: Vec<Complex32>,
+    skip: usize,
+}
+
+impl StreamEq {
+    fn new(w: &[C64], scale: f64) -> StreamEq {
+        // Low-pass at the 8·Br rate: −6 dB at Br (1/8), transition 0.6·Br.
+        let mut g = sa_dsp::fir::lowpass(0.125, 0.075, 80.0);
+        if g.len() % 2 == 0 {
+            g.push(0.0);
+        }
+        let g: Vec<f64> = g.iter().map(|v| v * 4.0).collect();
+        let skip = g.len() / 2;
+        StreamEq {
+            wc: w.iter().map(|v| v.conj()).collect(),
+            scale,
+            x: Vec::new(),
+            base: 0,
+            n: 0,
+            y2: Vec::new(),
+            y2_base: 0,
+            m: 0,
+            g,
+            out: Vec::new(),
+            skip,
+        }
+    }
+
+    fn x_at(&self, j: isize) -> C64 {
+        if j < self.base as isize {
+            return C64::new(0.0, 0.0);
+        }
+        self.x
+            .get(j as usize - self.base)
+            .copied()
+            .unwrap_or(C64::new(0.0, 0.0))
+    }
+
+    fn push(&mut self, h: &[Complex32]) {
+        let s = self.scale;
+        self.x.extend(
+            h.iter()
+                .map(|v| C64::new(f64::from(v.re) * s, f64::from(v.im) * s)),
+        );
+        let hl = self.wc.len() / 2;
+        // y2[n] needs x up to n + L/2.
+        while self.n + hl < self.base + self.x.len() {
+            self.emit_y2();
+        }
+        self.trim();
+    }
+
+    fn emit_y2(&mut self) {
+        let hl = self.wc.len() as isize / 2;
+        let n = self.n as isize;
+        let mut acc = C64::new(0.0, 0.0);
+        for (i, wi) in self.wc.iter().enumerate() {
+            acc += wi * self.x_at(n + hl - i as isize);
+        }
+        self.y2.push(acc);
+        self.n += 1;
+        self.interpolate();
+    }
+
+    /// Produce the 8-sps outputs that the new y2 sample completes.
+    fn interpolate(&mut self) {
+        // Output m (8-sps index, before delay compensation) = Σ_k g[m − 4k]·y2[k].
+        let last = self.y2_base + self.y2.len(); // y2 known for k < last
+        while self.m < 4 * last {
+            let m = self.m as isize;
+            let mut acc = C64::new(0.0, 0.0);
+            let lg = self.g.len() as isize;
+            // k from ceil((m − lg + 1)/4) to floor(m/4).
+            let k_hi = m.div_euclid(4);
+            let k_lo = (m - lg + 1 + 3).div_euclid(4).max(0);
+            for k in k_lo..=k_hi {
+                let gi = m - 4 * k;
+                if gi < 0 || gi >= lg {
+                    continue;
+                }
+                let yk = if (k as usize) >= self.y2_base {
+                    self.y2
+                        .get(k as usize - self.y2_base)
+                        .copied()
+                        .unwrap_or(C64::new(0.0, 0.0))
+                } else {
+                    C64::new(0.0, 0.0)
+                };
+                acc += yk * self.g[gi as usize];
+            }
+            if self.skip > 0 {
+                self.skip -= 1;
+            } else {
+                self.out.push(to32(acc));
+            }
+            self.m += 1;
+        }
+    }
+
+    fn trim(&mut self) {
+        let hl = self.wc.len();
+        if self.n > self.base + hl + 4096 {
+            let keep = self.n - hl;
+            self.x.drain(..keep - self.base);
+            self.base = keep;
+        }
+        let need = self.g.len() / 4 + 2;
+        let last = self.y2_base + self.y2.len();
+        if last > self.y2_base + need + 4096 {
+            let keep = last - need;
+            self.y2.drain(..keep - self.y2_base);
+            self.y2_base = keep;
+        }
+    }
+
+    /// Flush the delays and return the output (`4·len(y2)` samples).
+    fn finish(mut self) -> Vec<Complex32> {
+        let total = self.base + self.x.len();
+        while self.n < total {
+            self.emit_y2();
+        }
+        let want = 4 * self.n;
+        // Zero input after the end flushes the interpolator.
+        let extra = self.g.len() / 4 + 2;
+        for _ in 0..extra {
+            self.y2.push(C64::new(0.0, 0.0));
+            self.interpolate();
+        }
+        self.out.truncate(want);
+        self.out
+    }
+}
+
+/// Front-end filter of the ISD capture: the given RRC, or with RRC off an RRC with α = 1 — band-
+/// limited to ±Br with a zero at Br, the Nyquist frequency of the 2-samples-per-symbol stream
+/// (PhasePlane's wide ±2.5·Br low-pass would fold the noise between Br and 2.5·Br into the
+/// band; the equalizer compensates the shape).
+fn isd_capture_rrc(rrc: Option<f64>) -> Option<f64> {
+    Some(rrc.unwrap_or(1.0))
+}
+
+/// Samples per symbol of the corrected output document.
+pub const OUTPUT_SPS: f64 = 8.0;
+
+/// Points of the constellation displays.
+pub const MAX_SHOWN: usize = 20_000;
+
+fn to32(v: C64) -> Complex32 {
+    Complex32::new(v.re as f32, v.im as f32)
+}
+
+fn normalized(y: &[C64]) -> Vec<C64> {
+    let p = y.iter().map(|v| v.norm_sqr()).sum::<f64>() / y.len().max(1) as f64;
+    let k = if p > 0.0 { 1.0 / p.sqrt() } else { 1.0 };
+    y.iter().map(|v| v * k).collect()
+}
+
+/// Mean rotation per symbol of `y^m`, divided by m (rad/symbol).
+#[cfg(test)]
+fn residual_freq(y: &[C64], m: u32) -> f64 {
+    let mut acc = C64::new(0.0, 0.0);
+    let mut prev: Option<C64> = None;
+    for v in y {
+        let u = v.powu(m);
+        if let Some(p) = prev {
+            acc += u * p.conj();
+        }
+        prev = Some(u);
+    }
+    acc.arg() / f64::from(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_frequency_of_rotating_qpsk() {
+        let om = 0.01;
+        let y: Vec<C64> = (0..2000)
+            .map(|k| {
+                C64::from_polar(
+                    1.0,
+                    std::f64::consts::FRAC_PI_4 * (1 + 2 * (k * 7 % 4)) as f64,
+                ) * C64::from_polar(1.0, om * k as f64)
+            })
+            .collect();
+        assert!((residual_freq(&y, 4) - om).abs() < 1e-9);
+        let n = normalized(&[C64::new(2.0, 0.0), C64::new(0.0, 2.0)]);
+        assert!((n[0].norm() - 1.0).abs() < 1e-12);
+    }
+
+    /// Round 2 (minor 6): the streamed output (front-end + clock recovery again, streaming
+    /// equalizer, ×4 interpolator) carries the equalizer's training outputs at the strobes:
+    /// y8[8k + 4] = y2[2k + 1].
+    #[test]
+    fn streamed_output_matches_equalizer_strobes() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 40_000,
+            amp: 0.3,
+            complex: false,
+            seed: 3,
+        };
+        let extra = sa_gen::ShapedExtra {
+            channel: vec![(0.0, (1.0, 0.0)), (1.0, (0.3, 0.2))],
+            ..Default::default()
+        };
+        let sig = Signal::new(sa_gen::shaped_with(&p, &extra), 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            training: 3000,
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        ses.auto(10, &sa_dsp::no_progress).unwrap();
+        let (y, sr, _) = ses.output(&sa_dsp::no_progress).unwrap();
+        assert_eq!(sr, OUTPUT_SPS * 1200.0);
+        let y8 = y.as_complex().unwrap();
+        let (k0, k1) = ses.train_range();
+        let y2 = ses.outputs_range(ses.saved_taps(), k0, k1);
+        let mut worst = 0.0f64;
+        let mut peak = 0.0f64;
+        for (j, v) in y2.iter().enumerate() {
+            let k = k0 + j;
+            let o = y8[8 * k + 4];
+            // Same units: both equalize the raw stream × the session's scale.
+            let o = C64::new(f64::from(o.re), f64::from(o.im));
+            worst = worst.max((o - v).norm());
+            peak = peak.max(v.norm());
+        }
+        assert!(worst < 1e-3 * peak, "max deviation {worst} of {peak}");
+        // Display == saved: the constellation uses the saved taps.
+        assert_eq!(ses.constellation(10).len(), 10);
+    }
+}

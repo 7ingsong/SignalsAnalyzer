@@ -35,6 +35,117 @@ enum Command {
     /// Measurements on the selection: Measurement of Freq (freq), ADP baud rate (adp), averaged
     /// spectrum with peak list (spectrum).
     Measure(MeasureArgs),
+    /// Involution / Harmonics (H-1…H-3): spectrum of the selection raised to the power N, the
+    /// carrier from its line N·Fc, the sidelines N·Fc ± Br; --auto suggests n-Ary.
+    Harmonics(HarmonicsArgs),
+    /// PhasePlane demodulator (P-10…P-24): PSK or QAM with carrier PLL, clock recovery and
+    /// RRC; reports MER/EVM, S/N, lock, final Fc/Br and writes the bit stream (E-3).
+    Demod(DemodArgs),
+}
+
+#[derive(Debug, Args)]
+struct HarmonicsArgs {
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// Power N.
+    #[arg(long, default_value_t = 4)]
+    n: u32,
+    /// Try N = 2, 4, 8, 16 and suggest n-Ary (smallest N with a clear line).
+    #[arg(long)]
+    auto: bool,
+    /// Amplitude normalization before powering: magnitude (z^N/|z|^(N−1)), phase, none.
+    #[arg(long, default_value = "magnitude")]
+    normalize: String,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DemodKind {
+    /// n-ary PSK (--n-ary).
+    Psk,
+    /// QAM (--qam 16|32|64).
+    Qam,
+}
+
+#[derive(Debug, Args)]
+struct DemodArgs {
+    /// PSK or QAM.
+    #[arg(value_enum)]
+    kind: DemodKind,
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// Carrier in Hz.
+    #[arg(long, allow_negative_numbers = true)]
+    fc: f64,
+    /// Symbol rate in Bd.
+    #[arg(long)]
+    br: f64,
+    /// n-Ary of PSK (1 = carrier PLL off).
+    #[arg(long = "n-ary", default_value_t = 4)]
+    n_ary: u32,
+    /// QAM order: 16, 32 or 64.
+    #[arg(long, default_value_t = 16)]
+    qam: u32,
+    /// Matched RRC roll-off α, or "off".
+    #[arg(long, default_value = "0.35")]
+    rrc: String,
+    /// PLL speed: slow, medium, fast.
+    #[arg(long, default_value = "medium")]
+    pll: String,
+    /// Switch the clock (symbol timing) recovery off.
+    #[arg(long)]
+    no_clock: bool,
+    /// Manual clock phase (symbols) — the timing when --no-clock.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    clock_phase: f64,
+    /// Exact phase tune, degrees.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    phase: f64,
+    /// Offset mode (OQPSK): off, on, auto.
+    #[arg(long, default_value = "off")]
+    offset: String,
+    /// Switch the coarse carrier acquisition (AFC) off.
+    #[arg(long)]
+    no_afc: bool,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// Write the bit stream to this file.
+    #[arg(long, value_name = "FILE")]
+    bits: Option<PathBuf>,
+    /// Bit stream format: bin (0/1 text), bytes (packed), hex (x-separated), symbols (code map).
+    #[arg(long, default_value = "bin")]
+    bits_format: String,
+    /// Differential decoding (PSK): bits and code-map symbols from the phase steps.
+    #[arg(long)]
+    differential: bool,
+    /// π/4-DQPSK: decide on 8 PSK points, dibits from the phase steps (implies differential).
+    #[arg(long)]
+    pi4_dqpsk: bool,
+    /// Swap I and Q before the bit mapping (the other OQPSK lock state).
+    #[arg(long)]
+    swap_iq: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -135,6 +246,10 @@ struct OpArgs {
     /// Further parameters as KEY=VALUE (atten, cutoff, fade, scale_by_sr, ...).
     #[arg(long = "param", value_name = "KEY=VALUE")]
     params: Vec<String>,
+    /// Parameters as positional KEY=VALUE after the file (e.g. `mode=am degree=8 taps=21`
+    /// for isd-correct; br=… carrier=… if not measured).
+    #[arg(value_name = "KEY=VALUE")]
+    kv: Vec<String>,
     /// Output format: wav-f32 (default, lossless), wav-pcm16, raw-f32, raw-i16
     /// (I/Q → stereo WAV or interleaved RAW).
     #[arg(long, value_enum, default_value_t = SaveFormat::WavF32)]
@@ -269,6 +384,8 @@ enum GenKind {
     Psk8,
     /// 16-QAM (pulse shape --pulse).
     Qam16,
+    /// π/4-DQPSK (pulse shape --pulse).
+    Pi4Dqpsk,
     /// MSK at carrier --freq and bit rate --baud.
     Msk,
     /// GMSK with B·T --bt.
@@ -340,6 +457,15 @@ struct GenArgs {
     /// FSK number of tones.
     #[arg(long, default_value_t = 2)]
     levels: u32,
+    /// PSK/QAM through the multipath test channel [1, 0.4·e^{j0.7}, −0.2] (symbol-spaced).
+    #[arg(long)]
+    multipath: bool,
+    /// Offset QPSK: Q delayed by half a symbol.
+    #[arg(long)]
+    oqpsk: bool,
+    /// Linear carrier drift in Hz/s (Doppler).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    doppler: f64,
     /// Random seed (noise, symbols).
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -382,6 +508,8 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Sonogram(a) => sonogram(&a, out),
         Command::Op(a) => run_op(&a, out),
         Command::Measure(a) => run_measure(&a, out),
+        Command::Harmonics(a) => run_harmonics(&a, out),
+        Command::Demod(a) => run_demod(&a, out),
     }
 }
 
@@ -582,6 +710,243 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::involution::{self, HarmonicsParams};
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
+    let normalize = sa_dsp::involution::Normalize::parse(&a.normalize)
+        .with_context(|| format!("bad --normalize '{}' (magnitude, phase, none)", a.normalize))?;
+    let print_line =
+        |out: &mut dyn Write, n: u32, l: &Option<involution::HarmonicLine>| -> Result<()> {
+            match l {
+                Some(l) => writeln!(
+                    out,
+                    "  X^{n}: line {:.4} Hz → Fc {:.6} ± {:.6} Hz, SNR {:.1} dB, share {:.3}{}",
+                    l.freq_n,
+                    l.carrier,
+                    l.uncertainty,
+                    l.snr_db,
+                    l.share,
+                    if l.clear { "" } else { "  (no clear line)" }
+                )?,
+                None => writeln!(out, "  X^{n}: no line")?,
+            }
+            Ok(())
+        };
+    if a.auto {
+        let r = involution::auto(&sig, &sel, &sa_dsp::no_progress)
+            .map_err(|e| op_error("Harmonics", e))?;
+        if a.json {
+            let v = serde_json::json!({
+                "n_ary": r.n_ary, "carrier": r.carrier, "qam_hint": r.qam_hint,
+                "msk_like": r.msk_like,
+                "orders": r.orders,
+                "br": r.result.as_ref().and_then(|x| x.br),
+                "sidelines": r.result.as_ref().and_then(|x| x.sidelines),
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            return Ok(());
+        }
+        for o in &r.orders {
+            print_line(out, o.n, &o.line)?;
+        }
+        match r.n_ary {
+            Some(n) => writeln!(
+                out,
+                "Suggested n-Ary {n}{}, carrier {:.6} Hz",
+                if r.qam_hint {
+                    " (weak line: probably QAM)"
+                } else {
+                    ""
+                },
+                r.carrier.unwrap_or(f64::NAN)
+            )?,
+            None => writeln!(
+                out,
+                "No clear line for N = 2…16 (not PSK/QAM, or select the band)"
+            )?,
+        }
+        if let Some(br) = r.result.as_ref().and_then(|x| x.br) {
+            writeln!(out, "Sidelines: Br = {br:.6} Bd")?;
+        }
+        return Ok(());
+    }
+    let p = HarmonicsParams {
+        n: a.n.max(1),
+        normalize,
+        ..HarmonicsParams::default()
+    };
+    let r = involution::harmonics(&sig, &sel, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Harmonics", e))?;
+    if a.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Harmonics X^{}: band {:.3}–{:.3} Hz, {} samples, spectrum {:.4} Hz/bin",
+        r.n,
+        r.band.0,
+        r.band.1,
+        r.range.1 - r.range.0,
+        r.spectrum.df
+    )?;
+    print_line(out, r.n, &r.line)?;
+    if let (Some((lo, hi)), Some(br)) = (r.sidelines, r.br) {
+        writeln!(out, "  sidelines {lo:.4} / {hi:.4} Hz → Br = {br:.6} Bd")?;
+    }
+    Ok(())
+}
+
+fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::phaseplane::{
+        self, BitFormat, ConstellationKind, DemodParams, OffsetMode, PllSpeed,
+    };
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let sel = cli_selection(sig.info.sample_rate, a.time, None);
+    let kind = match a.kind {
+        DemodKind::Psk if a.pi4_dqpsk => ConstellationKind::Pi4Dqpsk,
+        DemodKind::Psk => ConstellationKind::Psk,
+        DemodKind::Qam => match a.qam {
+            16 => ConstellationKind::Qam16,
+            32 => ConstellationKind::Qam32,
+            64 => ConstellationKind::Qam64,
+            q => bail!("--qam must be 16, 32 or 64, got {q}"),
+        },
+    };
+    let rrc = match a.rrc.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" => None,
+        v => Some(
+            v.parse::<f64>()
+                .with_context(|| format!("bad --rrc '{v}'"))?,
+        ),
+    };
+    let pll = PllSpeed::parse(&a.pll)
+        .with_context(|| format!("bad --pll '{}' (slow, medium, fast)", a.pll))?;
+    let offset = match a.offset.to_ascii_lowercase().as_str() {
+        "off" => OffsetMode::Off,
+        "on" | "oqpsk" => OffsetMode::On,
+        "auto" => OffsetMode::Auto,
+        o => bail!("bad --offset '{o}' (off, on, auto)"),
+    };
+    let fmt = BitFormat::parse(&a.bits_format).with_context(|| {
+        format!(
+            "bad --bits-format '{}' (bin, bytes, hex, symbols)",
+            a.bits_format
+        )
+    })?;
+    let dp = DemodParams {
+        carrier: a.fc,
+        br: a.br,
+        n_ary: a.n_ary,
+        kind,
+        rrc,
+        pll,
+        clock_recovery: !a.no_clock,
+        timing_offset: a.clock_phase,
+        phase_offset_deg: a.phase,
+        offset,
+        afc: !a.no_afc,
+        trajectory_symbols: 0,
+        ..DemodParams::default()
+    };
+    for w in dp.warnings(&sig) {
+        eprintln!("warning: {w}");
+    }
+    let r = phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Demodulation", e))?;
+    let mut idx = r.indices();
+    if a.swap_iq {
+        idx = phaseplane::bits::swap_iq(&idx, &r.constellation);
+    }
+    let bits = phaseplane::bits::symbol_bits(&idx, &r.constellation, a.differential);
+    if r.truncated {
+        eprintln!(
+            "warning: only the first {} of {} symbols are stored; the bit stream covers them \
+             only (select a shorter fragment with --t)",
+            r.symbols.len(),
+            r.stats.symbols
+        );
+    }
+    if let Some(path) = &a.bits {
+        if sa_io::same_file(path, &a.file) {
+            bail!("refusing to overwrite the source file {}", a.file.display());
+        }
+        let codes = phaseplane::bits::symbol_codes(&idx, &r.constellation, a.differential);
+        let data = phaseplane::bits::format_for(&r.constellation, &bits, &codes, fmt);
+        std::fs::write(path, data).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let st = &r.stats;
+    if a.json {
+        let v = serde_json::json!({
+            "constellation": r.constellation.describe(),
+            "stats": st,
+            "offset_detection": r.offset_detection,
+            "offset": r.params.offset == OffsetMode::On,
+            "range": r.range,
+            "bits": bits.len(),
+            "truncated": r.truncated,
+            "warnings": dp.warnings(&sig),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "PhasePlane {}: {} symbols, MER {:.2} dB (EVM {:.2} %), S/N {:.2} dB",
+        r.constellation.describe(),
+        st.symbols,
+        st.mer_db,
+        st.evm_pct,
+        st.snr_db
+    )?;
+    writeln!(
+        out,
+        "  carrier {} ({:.2}), clock {} ({:.1} dB)",
+        if st.carrier_locked {
+            "locked"
+        } else {
+            "NOT locked"
+        },
+        st.carrier_lock,
+        if st.clock_locked {
+            "locked"
+        } else {
+            "NOT locked"
+        },
+        st.clock_lock_db
+    )?;
+    writeln!(
+        out,
+        "  final Fc {:.4} Hz{}, Br {:.6} Bd",
+        st.final_carrier_hz,
+        st.afc_offset_hz
+            .map(|f| format!(" (AFC {f:+.3} Hz)"))
+            .unwrap_or_default(),
+        st.final_br
+    )?;
+    if let Some(d) = r.offset_detection {
+        writeln!(
+            out,
+            "  offset mode: {} (confidence {:.2}; MER {:.1} dB without / {:.1} dB with offset)",
+            if d.offset { "OQPSK" } else { "none" },
+            d.confidence,
+            d.mer_normal_db,
+            d.mer_offset_db
+        )?;
+    }
+    if let Some(path) = &a.bits {
+        writeln!(
+            out,
+            "Wrote {} bits ({}) to {}",
+            bits.len(),
+            fmt.name(),
+            path.display()
+        )?;
+    }
+    Ok(())
+}
+
 fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
     use sa_analysis::{OpError, Operation};
     let mut kv: Vec<(String, String)> = Vec::new();
@@ -596,7 +961,7 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             kv.push((k.into(), v.to_string()));
         }
     }
-    for p in &a.params {
+    for p in a.params.iter().chain(&a.kv) {
         let (k, v) = p
             .split_once('=')
             .with_context(|| format!("expected KEY=VALUE, got '{p}'"))?;
@@ -623,7 +988,14 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", op.kind.name()),
         })?;
     let y = &d.signal;
-    save_signal(&a.output, &y.samples, y.info.sample_rate, a.format)?;
+    let meta = sa_analysis::ops::doc_meta(&d.record, &d.params).to_json();
+    save_signal(
+        &a.output,
+        &y.samples,
+        y.info.sample_rate,
+        a.format,
+        Some(&meta),
+    )?;
     writeln!(out, "{}", d.label)?;
     writeln!(
         out,
@@ -656,14 +1028,21 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
 
 /// Save As (E-1): WAV (float32 / PCM16) or RAW (float32 / int16, little-endian);
 /// complex signals as stereo WAV (L = I, R = Q) or interleaved I/Q RAW.
-fn save_signal(path: &PathBuf, s: &Samples, sr: f64, f: SaveFormat) -> Result<()> {
+fn save_signal(
+    path: &PathBuf,
+    s: &Samples,
+    sr: f64,
+    f: SaveFormat,
+    meta: Option<&str>,
+) -> Result<()> {
     let ctx = || format!("writing {}", path.display());
     match f {
         SaveFormat::WavF32 => {
-            sa_io::write_wav_file(path, s, sr, WavSampleFormat::Float32).with_context(ctx)
+            sa_io::write_wav_file_meta(path, s, sr, WavSampleFormat::Float32, meta)
+                .with_context(ctx)
         }
         SaveFormat::WavPcm16 => {
-            sa_io::write_wav_file(path, s, sr, WavSampleFormat::Pcm16).with_context(ctx)
+            sa_io::write_wav_file_meta(path, s, sr, WavSampleFormat::Pcm16, meta).with_context(ctx)
         }
         SaveFormat::RawF32 | SaveFormat::RawI16 => {
             let t = if matches!(f, SaveFormat::RawF32) {
@@ -681,7 +1060,7 @@ fn save_signal(path: &PathBuf, s: &Samples, sr: f64, f: SaveFormat) -> Result<()
                 interleaved_iq: matches!(s, Samples::Complex(_)),
                 sample_rate: sr,
             };
-            sa_io::write_sidecar(path, &fmt).with_context(ctx)?;
+            sa_io::write_sidecar_meta(path, &fmt, meta).with_context(ctx)?;
             Ok(())
         }
     }
@@ -937,15 +1316,18 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
         GenKind::Tone => sa_gen::tone(a.sr, n, a.freq, a.amp, 0.0),
         GenKind::Noise => sa_gen::white_noise(n, a.amp, a.complex, a.seed),
         _ if !(a.baud.is_finite() && a.baud > 0.0) => bail!("--baud must be positive"),
-        GenKind::Psk8 | GenKind::Qam16 | GenKind::Bpsk | GenKind::Qpsk
+        GenKind::Psk8 | GenKind::Qam16 | GenKind::Bpsk | GenKind::Qpsk | GenKind::Pi4Dqpsk
             if !matches!(a.pulse, PulseKind::Rect)
-                || matches!(a.kind, GenKind::Psk8 | GenKind::Qam16) =>
+                || matches!(a.kind, GenKind::Psk8 | GenKind::Qam16 | GenKind::Pi4Dqpsk)
+                || a.multipath
+                || a.oqpsk
+                || a.doppler != 0.0 =>
         {
-            sa_gen::shaped(&sa_gen::ShapedParams {
+            let p = sa_gen::ShapedParams {
                 constellation: match a.kind {
                     GenKind::Bpsk => sa_gen::Constellation::Bpsk,
                     GenKind::Qpsk => sa_gen::Constellation::Qpsk,
-                    GenKind::Psk8 => sa_gen::Constellation::Psk8,
+                    GenKind::Psk8 | GenKind::Pi4Dqpsk => sa_gen::Constellation::Psk8,
                     _ => sa_gen::Constellation::Qam16,
                 },
                 pulse: match a.pulse {
@@ -960,7 +1342,24 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
                 amp: a.amp,
                 complex: a.complex,
                 seed: a.seed,
-            })
+            };
+            let symbols = matches!(a.kind, GenKind::Pi4Dqpsk)
+                .then(|| sa_gen::pi4_dqpsk_points(sa_gen::shaped_symbol_count(&p), a.seed).0);
+            let extra = sa_gen::ShapedExtra {
+                symbols,
+                q_offset: a.oqpsk,
+                carrier_rate: a.doppler,
+                channel: if a.multipath {
+                    vec![
+                        (0.0, (1.0, 0.0)),
+                        (1.0, (0.4 * 0.7f64.cos(), 0.4 * 0.7f64.sin())),
+                        (2.0, (-0.2, 0.0)),
+                    ]
+                } else {
+                    Vec::new()
+                },
+            };
+            sa_gen::shaped_with(&p, &extra)
         }
         GenKind::Msk | GenKind::Gmsk => sa_gen::msk(&sa_gen::MskParams {
             sample_rate: a.sr,
@@ -983,20 +1382,22 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
             complex: a.complex,
             seed: a.seed,
         }),
-        GenKind::Bpsk | GenKind::Qpsk | GenKind::Psk8 | GenKind::Qam16 => sa_gen::psk(&PskParams {
-            modulation: if matches!(a.kind, GenKind::Bpsk) {
-                Psk::Bpsk
-            } else {
-                Psk::Qpsk
-            },
-            sample_rate: a.sr,
-            carrier: a.freq,
-            baud: a.baud,
-            len: n,
-            amp: a.amp,
-            complex: a.complex,
-            seed: a.seed,
-        }),
+        GenKind::Bpsk | GenKind::Qpsk | GenKind::Psk8 | GenKind::Qam16 | GenKind::Pi4Dqpsk => {
+            sa_gen::psk(&PskParams {
+                modulation: if matches!(a.kind, GenKind::Bpsk) {
+                    Psk::Bpsk
+                } else {
+                    Psk::Qpsk
+                },
+                sample_rate: a.sr,
+                carrier: a.freq,
+                baud: a.baud,
+                len: n,
+                amp: a.amp,
+                complex: a.complex,
+                seed: a.seed,
+            })
+        }
     };
     for &(f, amp) in &a.add_tone {
         let t = if a.complex {

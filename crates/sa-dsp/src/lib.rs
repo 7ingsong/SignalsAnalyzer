@@ -15,6 +15,9 @@
 //! * [`spectrum`]: averaged (Welch / max-hold) power spectrum with a peak list (SP-1, SP-2).
 //! * [`correlate`]: FFT-based ACF (T-10) and normalized CCF (T-22).
 //! * [`iir`]: soft zero-phase low-pass "cycles" (W-3) and the DC-block high-pass (W-4).
+//! * [`interp`]: cubic Farrow interpolator for symbol-timing recovery (P-13).
+//! * [`involution`]: `z^N` with amplitude normalization for the Harmonics module (H-1).
+//! * [`fir::rrc_taps`]: root-raised-cosine matched filter (P-14).
 //! * [`progress`]: progress callbacks and cancellation for long operations (G-6).
 //!
 //! This crate must never depend on UI crates; every algorithm is callable from `sa-cli`.
@@ -23,6 +26,8 @@ pub mod correlate;
 pub mod detect;
 pub mod fir;
 pub mod iir;
+pub mod interp;
+pub mod involution;
 pub mod measure;
 pub mod pointwise;
 pub mod progress;

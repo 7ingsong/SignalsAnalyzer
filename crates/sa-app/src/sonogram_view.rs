@@ -76,6 +76,10 @@ pub enum ViewAction {
     Ccf,
     /// Show the sonogram of a document whose window shows the WaveForm.
     ShowSonogram,
+    /// Open a PhasePlane window on the V × H selection (P-1).
+    PhasePlane,
+    /// Open the Harmonics (X^N) window on the V × H selection (H-1).
+    Harmonics,
 }
 
 /// Initial sonogram settings from the command line (mainly for `--screenshot`).
@@ -494,6 +498,23 @@ impl SonogramView {
             }
             if ui.button("Spectrum").clicked() {
                 actions.push(ViewAction::Spectrum);
+                ui.close();
+            }
+            let vh = sel.time.is_some() && sel.freq.is_some();
+            if ui
+                .add_enabled(vh, egui::Button::new("Harmonics (X^N)"))
+                .on_disabled_hover_text("Set the V and H markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::Harmonics);
+                ui.close();
+            }
+            if ui
+                .add_enabled(vh, egui::Button::new("PhasePlane"))
+                .on_disabled_hover_text("Set the V and H markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::PhasePlane);
                 ui.close();
             }
             if ui
@@ -1217,6 +1238,33 @@ impl SonogramView {
                 sel_check(false),
             ) {
                 actions.push(ViewAction::MeasureFreq);
+            }
+            ui.separator();
+            let vh = || -> Result<(), String> {
+                if sel.time.is_none() || sel.freq.is_none() {
+                    return Err(
+                        "set the V and H markers (time and band of the signal) first".into(),
+                    );
+                }
+                sel_check(true)
+            };
+            if button(
+                ui,
+                "Harmonics",
+                "Involution X^N: spectrum of the V × H selection raised to the power N; the line \
+                 N·Fc gives the carrier and the n-Ary of PSK/QAM",
+                vh(),
+            ) {
+                actions.push(ViewAction::Harmonics);
+            }
+            if button(
+                ui,
+                "PhasePlane",
+                "PhasePlane: coherent PSK/QAM demodulator (constellation, angles, eye, bit stream, \
+                 ISD corrector) on the V × H selection; uses the Br / Carrier of the Params bar",
+                vh(),
+            ) {
+                actions.push(ViewAction::PhasePlane);
             }
             ui.separator();
             let measured = params.baud_rate.map(|b| b.value);

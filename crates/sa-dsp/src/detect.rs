@@ -259,20 +259,41 @@ pub fn mfsk_clock_from(
 /// Modulated signals without a carrier (PSK/QAM, MSK, FSK with non-integer index) have no such
 /// line and are left unchanged.
 pub fn remove_carriers(z: &mut [Complex32], sr: f64, band: (f64, f64), max: usize) -> Vec<f64> {
+    strip_lines(z, sr, band, max, 0.1)
+}
+
+/// Frequencies of up to `max` significant stationary lines of `z` within `band`: lines found
+/// by Measurement of Freq with status `Ok` and an SNR ≥ 30 dB in their bin, *whatever their
+/// share of the power* (unlike [`remove_carriers`]); each is subtracted (on a copy) before
+/// the next is looked for. Used by ADP to build the tone grid of integer-index FSK.
+pub fn significant_lines(z: &[Complex32], sr: f64, band: (f64, f64), max: usize) -> Vec<f64> {
+    let mut w = z.to_vec();
+    strip_lines(&mut w, sr, band, max, 0.0)
+}
+
+/// Remove up to `max` lines with status `Ok`, SNR ≥ 30 dB and a power of at least
+/// `min_share` of the power of `z` before any removal.
+fn strip_lines(
+    z: &mut [Complex32],
+    sr: f64,
+    band: (f64, f64),
+    max: usize,
+    min_share: f64,
+) -> Vec<f64> {
     let mut removed = Vec::new();
     let n = z.len();
     if n < 64 {
         return removed;
     }
-    // The 10 % rule is relative to the signal *before* any removal (otherwise a second, weaker
-    // line would qualify only because the first was taken away).
+    // The power rule is relative to the signal *before* any removal (otherwise a second,
+    // weaker line would qualify only because the first was taken away).
     let power = z.iter().map(|c| f64::from(c.norm_sqr())).sum::<f64>() / n as f64;
     for _ in 0..max {
         let x: Samples = z.to_vec().into();
         let Ok(Some(m)) = crate::measure::line(&x, (0, n), sr, band, &crate::no_progress) else {
             break;
         };
-        if !m.status.is_ok() || m.snr_db < 30.0 || m.amp * m.amp < 0.1 * power {
+        if !m.status.is_ok() || m.snr_db < 30.0 || m.amp * m.amp < min_share * power {
             break;
         }
         let mut acc = crate::fir::C64::new(0.0, 0.0);

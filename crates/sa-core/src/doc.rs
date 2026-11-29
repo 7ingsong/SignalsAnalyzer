@@ -16,6 +16,72 @@ impl std::fmt::Display for DocId {
     }
 }
 
+/// Document metadata persisted with Save As (the `saOP` WAV chunk / RAW sidecar `"meta"`),
+/// restored when the file is opened again: the operation that produced the signal, its
+/// signal parameters (with their sources) and demodulation hints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocMeta {
+    /// Program that wrote the file.
+    pub writer: String,
+    /// Operation that produced the document.
+    pub op: OpRecord,
+    /// Br / carrier / n-Ary with their sources.
+    pub params: crate::SignalParams,
+    /// Demodulation hints, e.g. for ISD output: the signal is re-timed (clock recovery off),
+    /// already matched-filtered (RRC off), and its constellation.
+    #[serde(default)]
+    pub hints: DemodHints,
+}
+
+/// Demodulation hints of [`DocMeta`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DemodHints {
+    /// The symbol clock is already recovered (strobes at `(k + ½)/Br`).
+    pub clock_off: bool,
+    /// The signal is already matched-filtered.
+    pub rrc_off: bool,
+    /// Constellation family name (`"qam16"`, `"psk"`, …), if known.
+    pub constellation: Option<String>,
+}
+
+impl DocMeta {
+    /// Parse the JSON text of a `saOP` chunk / sidecar `"meta"`.
+    pub fn parse(text: &str) -> Option<DocMeta> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// JSON text.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    #[test]
+    fn doc_meta_round_trip() {
+        let mut params = crate::SignalParams::default();
+        params.set_baud_rate(Some(1200.0), crate::ParamSource::Adp);
+        params.set_carrier(Some(0.25), crate::ParamSource::Measured);
+        params.n_ary = Some(16);
+        let m = DocMeta {
+            writer: "Signals Analyzer".into(),
+            op: OpRecord::new("isd_correct", serde_json::json!({"taps": 21})),
+            params,
+            hints: DemodHints {
+                clock_off: true,
+                rrc_off: true,
+                constellation: Some("qam16".into()),
+            },
+        };
+        assert_eq!(DocMeta::parse(&m.to_json()), Some(m));
+        assert_eq!(DocMeta::parse("{}"), None);
+    }
+}
+
 /// Record of the operation that produced a node (`op + params`), for history and replay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpRecord {

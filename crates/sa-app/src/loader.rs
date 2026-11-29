@@ -71,6 +71,33 @@ pub enum JobResult {
     Measured { doc: DocId, m: FreqMeasurement },
     /// ADP of document `doc`.
     Adp { doc: DocId, r: AdpResult },
+    /// PhasePlane demodulation for window `win` (request `request`).
+    Demod {
+        win: u64,
+        request: u64,
+        result: Box<sa_analysis::phaseplane::DemodResult>,
+    },
+    /// High-resolution spectrum of a PhasePlane window (P-1).
+    PpSpectrum { win: u64, spec: PowerSpectrum },
+    /// Harmonics (X^N) spectrum for window `win`.
+    Harmonics {
+        win: u64,
+        request: u64,
+        result: Box<sa_analysis::involution::HarmonicsResult>,
+        /// From the automatic n-Ary search (when requested).
+        auto: Option<Box<sa_analysis::involution::AutoHarmonics>>,
+    },
+    /// Measurement of Freq of an X^N line (H-3).
+    HarmonicLine {
+        win: u64,
+        line: sa_analysis::involution::HarmonicLine,
+    },
+    /// ISD corrector session after a Step / Auto (P-32).
+    Isd {
+        win: u64,
+        session: Box<sa_analysis::isd::IsdSession>,
+        view: Box<IsdView>,
+    },
     /// CCF of the fragment `frag` of document `doc` (overlay of its WF window).
     Ccf {
         doc: DocId,
@@ -141,15 +168,18 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                 ChannelSelection::Single(c) => json!({"channel": c}),
                 ChannelSelection::Iq { i, q } => json!({"iq": [i, q]}),
             };
+            let meta = f.sa_meta.clone();
             Ok((
                 sig,
                 OpRecord::new("open_wav", json!({"path": path, "selection": sel_json})),
                 details,
+                meta,
             ))
         }),
         LoadSource::Raw(fmt) => RawFile::open(&path, fmt).and_then(|r| {
             let details = vec![("File size".to_string(), format!("{} bytes", r.file_len()))];
             let sig = r.read_signal_with_progress(&mut progress)?;
+            let meta = sa_io::read_sidecar_meta(&path);
             Ok((
                 sig,
                 OpRecord::new(
@@ -166,10 +196,11 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                     }),
                 ),
                 details,
+                meta,
             ))
         }),
     };
-    let (signal, op, details) = match res {
+    let (signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
         Err(sa_io::Error::Cancelled) => return Err(Cancelled),
         Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
@@ -181,6 +212,21 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         overview::DEFAULT_BUCKETS,
     );
     let title = signal.info.source.clone();
+    // Signals Analyzer metadata (Save As): restore the parameters and keep the operation and
+    // demodulation hints in the open record (G-5).
+    let mut params = SignalParams::default();
+    if let Some(m) = meta.as_deref().and_then(sa_core::DocMeta::parse) {
+        params = m.params;
+        details.push((
+            "Saved from".to_string(),
+            format!("{} ({})", m.op.name, m.writer),
+        ));
+        if let Some(obj) = op.params.as_object_mut()
+            && let Ok(v) = serde_json::to_value(&m)
+        {
+            obj.insert("meta".into(), v);
+        }
+    }
     Ok(Ok(JobResult::Loaded(Box::new(Loaded {
         signal,
         overview,
@@ -188,7 +234,7 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         title,
         details,
         parent: None,
-        params: SignalParams::default(),
+        params,
         open_as: OpenAs::Sonogram,
     }))))
 }
@@ -356,6 +402,229 @@ pub fn run_ccf(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> 
     }))
 }
 
+/// Display data of an ISD session, computed in the job.
+#[derive(Debug, Clone, Default)]
+pub struct IsdView {
+    /// Corrected constellation.
+    pub after: Vec<sa_core::Complex32>,
+    /// Spectrum of y^N of the corrected signal and its expected lines (Hz).
+    pub spectrum: Option<(PowerSpectrum, [f64; 3])>,
+}
+
+/// Demodulate for a PhasePlane window.
+pub fn run_demod(
+    win: u64,
+    request: u64,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::phaseplane::DemodParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::phaseplane::demodulate(&signal, &sel, &params, &progress) {
+        Ok(r) => Ok(Ok(JobResult::Demod {
+            win,
+            request,
+            result: Box::new(r),
+        })),
+        Err(e) => op_err("PhasePlane", e),
+    }
+}
+
+/// High-resolution spectrum of the V fragment for a PhasePlane window (P-1).
+pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    let n = sel
+        .time_clamped(signal.info.len)
+        .map_or(signal.info.len, |(a, b)| b - a);
+    let p = WelchParams {
+        fft_size: n.next_power_of_two().clamp(1024, 1 << 16),
+        zero_pad: 2,
+        ..WelchParams::default()
+    };
+    match measure::spectrum(&signal, &sel, &p, &progress) {
+        Ok(spec) => Ok(Ok(JobResult::PpSpectrum { win, spec })),
+        Err(e) => op_err("Spectrum", e),
+    }
+}
+
+/// Harmonics X^N (optionally the automatic n-Ary search first).
+pub fn run_harmonics(
+    win: u64,
+    request: u64,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::involution::HarmonicsParams,
+    auto: bool,
+    ctx: &JobContext,
+) -> JobBody {
+    use sa_analysis::involution;
+    let progress = job_progress(ctx, 1.0);
+    if auto {
+        return match involution::auto(&signal, &sel, &progress) {
+            Ok(mut a) => match a.result.take() {
+                Some(r) => Ok(Ok(JobResult::Harmonics {
+                    win,
+                    request,
+                    result: Box::new(r),
+                    auto: Some(Box::new(a)),
+                })),
+                None => Ok(Err("Harmonics: no result".into())),
+            },
+            Err(e) => op_err("Harmonics", e),
+        };
+    }
+    match involution::harmonics(&signal, &sel, &params, &progress) {
+        Ok(r) => Ok(Ok(JobResult::Harmonics {
+            win,
+            request,
+            result: Box::new(r),
+            auto: None,
+        })),
+        Err(e) => op_err("Harmonics", e),
+    }
+}
+
+/// H-3 Measurement of Freq of the X^N line in `range` (Hz of z^N).
+pub fn run_harmonic_line(
+    win: u64,
+    signal: Signal,
+    sel: Selection,
+    n: u32,
+    normalize: sa_dsp::involution::Normalize,
+    range: (f64, f64),
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::involution::measure_line(&signal, &sel, n, normalize, range, &progress) {
+        Ok(line) => Ok(Ok(JobResult::HarmonicLine { win, line })),
+        Err(e) => op_err("Measurement of Freq", e),
+    }
+}
+
+/// What an ISD job does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IsdTask {
+    /// Prepare a new session (P-31 parameters).
+    New(sa_analysis::isd::IsdParams),
+    /// New session and one Step.
+    NewStep(sa_analysis::isd::IsdParams),
+    /// New session and Auto.
+    NewAuto(sa_analysis::isd::IsdParams, usize),
+    /// One Step.
+    Step,
+    /// Steps until converged (at most this many).
+    Auto(usize),
+}
+
+/// Run an ISD task; the session travels into the job and back.
+pub fn run_isd(
+    win: u64,
+    signal: Signal,
+    sel: Selection,
+    session: Option<Box<sa_analysis::isd::IsdSession>>,
+    task: IsdTask,
+    ctx: &JobContext,
+) -> JobBody {
+    use sa_analysis::isd::IsdSession;
+    let progress = job_progress(ctx, 0.9);
+    let mut ses = match (task, session) {
+        (IsdTask::New(p) | IsdTask::NewStep(p) | IsdTask::NewAuto(p, _), _) => {
+            match IsdSession::new(&signal, &sel, &p, &progress) {
+                Ok(s) => Box::new(s),
+                Err(e) => return op_err("ISD corrector", e),
+            }
+        }
+        (_, Some(s)) => s,
+        (_, None) => return Ok(Err("ISD corrector: no session".into())),
+    };
+    match task {
+        IsdTask::New(_) => {}
+        IsdTask::Step | IsdTask::NewStep(_) => match ses.step_with(&progress) {
+            // Stop between iterations: keep the iterations done.
+            Ok(_) | Err(OpError::Cancelled) => {}
+            Err(e) => return op_err("ISD corrector", e),
+        },
+        IsdTask::Auto(n) | IsdTask::NewAuto(_, n) => match ses.auto(n, &progress) {
+            Ok(()) | Err(OpError::Cancelled) => {}
+            Err(e) => return op_err("ISD corrector", e),
+        },
+    }
+    let degree = ses.params().degree.max(1);
+    let view = IsdView {
+        after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
+        spectrum: ses.xn_spectrum(degree).ok(),
+    };
+    Ok(Ok(JobResult::Isd {
+        win,
+        session: ses,
+        view: Box::new(view),
+    }))
+}
+
+/// Save the ISD result as a new document (P-33, G-3).
+pub fn run_isd_output(
+    parent: DocId,
+    parent_title: String,
+    source_path: Option<PathBuf>,
+    parent_params: SignalParams,
+    session: Box<sa_analysis::isd::IsdSession>,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 0.95);
+    let (y, sr, df) = match session.output(&progress) {
+        Ok(v) => v,
+        Err(e) => return op_err("ISD corrector", e),
+    };
+    let p = session.params();
+    let last = session.history().last().copied();
+    let label = format!(
+        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
+        p.mode_label(),
+        p.taps,
+        session.mer_before(),
+        last.map_or(f64::NAN, |l| l.mer_db)
+    );
+    let mut signal = Signal::new(y, sr, label.clone());
+    signal.info.source_path = source_path;
+    let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);
+    let mut params = parent_params;
+    params.set_carrier(Some(df), sa_core::ParamSource::Measured);
+    params.set_baud_rate(
+        Some(p.br),
+        params
+            .baud_rate
+            .map_or(sa_core::ParamSource::Manual, |b| b.source),
+    );
+    let op = OpRecord::new(
+        OpKind::IsdCorrect.name(),
+        json!({
+            "isd": p,
+            "time": [session.range().0, session.range().1],
+            "steps_run": session.history().len(),
+            "mer_before_db": session.mer_before(),
+            "mer_after_db": last.map(|l| l.mer_db),
+            "residual_carrier_hz": df,
+            "taps_out": session.taps().iter().map(|t| [t.re, t.im]).collect::<Vec<_>>(),
+        }),
+    );
+    let details = vec![
+        ("Operation".to_string(), op.name.clone()),
+        ("Parameters".to_string(), op.params.to_string()),
+        ("Derived from".to_string(), parent_title.clone()),
+    ];
+    Ok(Ok(JobResult::Loaded(Box::new(Loaded {
+        title: format!("{parent_title}{TITLE_SEP}{label}"),
+        signal,
+        overview,
+        op,
+        details,
+        parent: Some(parent),
+        params,
+        open_as: OpenAs::Sonogram,
+    }))))
+}
+
 /// File formats of Save As (E-1, C-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SaveFormat {
@@ -401,15 +670,17 @@ pub fn save(
     samples: Samples,
     sample_rate: f64,
     format: SaveFormat,
+    meta: Option<String>,
     ctx: &JobContext,
 ) -> JobBody {
     ctx.check()?;
+    let m = meta.as_deref();
     let r = match format {
         SaveFormat::WavF32 => {
-            sa_io::write_wav_file(&path, &samples, sample_rate, WavSampleFormat::Float32)
+            sa_io::write_wav_file_meta(&path, &samples, sample_rate, WavSampleFormat::Float32, m)
         }
         SaveFormat::WavPcm16 => {
-            sa_io::write_wav_file(&path, &samples, sample_rate, WavSampleFormat::Pcm16)
+            sa_io::write_wav_file_meta(&path, &samples, sample_rate, WavSampleFormat::Pcm16, m)
         }
         SaveFormat::RawF32 | SaveFormat::RawI16 => (|| {
             use std::io::Write;
@@ -422,7 +693,7 @@ pub fn save(
             sa_io::write_raw(&mut w, &samples, t, Endianness::Little)?;
             w.flush()?;
             // Sidecar with the exact SR and format; Open As Data prefills from it.
-            sa_io::write_sidecar(
+            sa_io::write_sidecar_meta(
                 &path,
                 &RawFormat {
                     sample_type: t,
@@ -430,6 +701,7 @@ pub fn save(
                     interleaved_iq: matches!(samples, Samples::Complex(_)),
                     sample_rate,
                 },
+                m,
             )
         })(),
     };
@@ -462,4 +734,97 @@ pub fn prepare_audio(
         truncated,
         device,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
+    /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document.
+    #[test]
+    fn save_as_keeps_metadata_for_reopening() {
+        let dir = std::env::temp_dir().join(format!("sa-app-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = SignalParams::default();
+        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        params.set_carrier(Some(0.02), sa_core::ParamSource::Measured);
+        let op = OpRecord::new(
+            OpKind::IsdCorrect.name(),
+            json!({"isd": {"kind": "qam16", "taps": 21}}),
+        );
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        let x: Samples = (0..800)
+            .map(|i| sa_core::Complex32::new((i as f32).sin(), 0.0))
+            .collect::<Vec<_>>()
+            .into();
+        for (name, fmt, src) in [
+            (
+                "isd.wav",
+                SaveFormat::WavF32,
+                LoadSource::Wav(ChannelSelection::IQ),
+            ),
+            (
+                "isd.raw",
+                SaveFormat::RawF32,
+                LoadSource::Raw(RawFormat {
+                    sample_type: SampleType::F32,
+                    endianness: Endianness::Little,
+                    interleaved_iq: true,
+                    sample_rate: 9600.0,
+                }),
+            ),
+        ] {
+            let path = dir.join(name);
+            let (p2, x2, m2) = (path.clone(), x.clone(), Some(meta.clone()));
+            let h = sa_jobs::spawn("save", move |ctx| save(p2, x2, 9600.0, fmt, m2, ctx));
+            assert!(matches!(h.join(), Some(sa_jobs::JobOutcome::Done(Ok(_)))));
+            let p3 = path.clone();
+            let h = sa_jobs::spawn("load", move |ctx| load(p3, src, ctx));
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("{name}: load failed");
+            };
+            assert_eq!(l.params, params, "{name}");
+            let hints = sa_analysis::ops::demod_hints(&l.op);
+            assert!(hints.clock_off && hints.rrc_off, "{name}: {hints:?}");
+            assert_eq!(hints.constellation.as_deref(), Some("qam16"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 2 (minor 2): 50 Save As / open cycles keep the metadata the same size and the
+    /// parameters and hints unchanged (no nesting of the reopened file's metadata).
+    #[test]
+    fn metadata_does_not_grow_over_save_open_cycles() {
+        let dir = std::env::temp_dir().join(format!("sa-app-meta50-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = SignalParams::default();
+        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        params.set_carrier(Some(0.02), sa_core::ParamSource::Measured);
+        let mut op = OpRecord::new(OpKind::IsdCorrect.name(), json!({"isd": {"kind": "qam16"}}));
+        let x: Samples = vec![sa_core::Complex32::new(0.1, 0.2); 64].into();
+        let mut first_len = None;
+        for cycle in 0..50 {
+            let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+            let len = *first_len.get_or_insert(meta.len());
+            assert_eq!(meta.len(), len, "cycle {cycle}: metadata grew");
+            let path = dir.join("c.wav");
+            let (p2, x2) = (path.clone(), x.clone());
+            let h = sa_jobs::spawn("save", move |ctx| {
+                save(p2, x2, 9600.0, SaveFormat::WavF32, Some(meta), ctx)
+            });
+            assert!(matches!(h.join(), Some(sa_jobs::JobOutcome::Done(Ok(_)))));
+            let h = sa_jobs::spawn("load", move |ctx| {
+                load(path, LoadSource::Wav(ChannelSelection::IQ), ctx)
+            });
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("cycle {cycle}: load failed");
+            };
+            assert_eq!(l.params, params);
+            let hints = sa_analysis::ops::demod_hints(&l.op);
+            assert!(hints.clock_off && hints.rrc_off);
+            op = l.op;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

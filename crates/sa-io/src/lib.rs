@@ -16,7 +16,13 @@ pub mod wav;
 pub mod writer;
 
 pub use error::{Error, Result};
-pub use raw::{RawFile, RawFormat, decode_raw, read_sidecar, sidecar_path, write_sidecar};
+pub use raw::{
+    RawFile, RawFormat, decode_raw, read_sidecar, read_sidecar_meta, sidecar_path, write_sidecar,
+    write_sidecar_meta,
+};
 pub use sample::{Endianness, SampleType};
-pub use wav::{ChannelSelection, WavFile, WavFormat};
-pub use writer::{WavSampleFormat, same_file, write_raw, write_wav, write_wav_file};
+pub use wav::{ChannelSelection, MAX_SA_META, WavFile, WavFormat};
+pub use writer::{
+    WavSampleFormat, same_file, write_raw, write_wav, write_wav_file, write_wav_file_meta,
+    write_wav_meta,
+};

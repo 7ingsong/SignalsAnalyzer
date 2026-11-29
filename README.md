@@ -9,7 +9,12 @@ receiver or protocol decoder.
 Written in Rust with egui/eframe and wgpu. See [REQUIREMENTS.md](REQUIREMENTS.md)
 for the feature list and [ARCHITECTURE.md](ARCHITECTURE.md) for the design and milestones.
 
-Status: **M3**: measurement of Br and carrier — Envelope (T-6) and MFSK clock (T-7) detectors,
+Status: **M4**: PSK/QAM analysis — Harmonics X^N window (H-1…H-3: N·Fc line, sidelines, suggested
+n-Ary), PhasePlane demodulator and window (P-1, P-2, P-10…P-25: carrier PLL, Gardner clock
+recovery, RRC, AFC, OQPSK auto-detect, absolute/relative constellation, density heatmap,
+transitions, trajectory, angles + histogram, eye diagram, S/N/MER/EVM, lock indicators, dynamic
+display, bit stream E-3) and the ISD corrector (P-30…P-35, blind fractionally spaced equalizer);
+on top of **M3**: measurement of Br and carrier — Envelope (T-6) and MFSK clock (T-7) detectors,
 Measurement of Freq (C-3), ADP (B-2), ACF/CCF (T-10, T-22), Correction of BR (C-4), averaged
 Spectrum window (SP-1/SP-2), WaveForm window with LPF/HPF (W-1..W-7, W-9), Params bar (G-5);
 on top of **M2**: signal preparation — Filter, Remove band/rectangle, Shift band down (direct /
@@ -35,6 +40,11 @@ cargo run --release -p sa-cli -- op envelope q.wav --f 1200:2400 -o env.wav
 cargo run --release -p sa-cli -- measure freq env.wav --f 580:620           # clock line → Br
 cargo run --release -p sa-cli -- measure spectrum env.wav --fft 65536 --avg max --peaks 5 --csv s.csv
 cargo run --release -p sa-cli -- op correct-br q.wav --param measured=2373 --param nominal=2400 -o c.wav
+cargo run --release -p sa-cli -- harmonics q.wav --auto --f 1000:2600      # X^N: n-Ary, Fc, Br
+cargo run --release -p sa-cli -- demod psk q.wav --fc 1800 --br 600 --n-ary 4 --bits b.txt --bits-format hex --differential
+cargo run --release -p sa-cli -- gen qam16 --pulse rrc --freq 1800 --baud 1200 --dur 8 --snr 25 --multipath -o mp.wav
+cargo run --release -p sa-cli -- op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16
+cargo run --release -p sa-cli -- demod qam eq.wav --iq --fc 0 --br 1200 --rrc off --no-clock   # ISD output is re-timed
 cargo test --workspace
 cargo bench -p sa-dsp      # STFT throughput;  cargo bench -p sa-analysis: first-screen time
 ```
@@ -125,6 +135,44 @@ chunk (read back by this program; the header holds the rounded rate), RAW files 
 sidecar that **Open As Data** uses to prefill its dialog. Saving over a source file is refused. **Window → History** shows the document graph; click to focus a window.
 The same operations are available as `sa op <name> <file> [--t A:B] [--f LO:HI] ...`.
 
+### PSK/QAM analysis (M4)
+
+**Harmonics** (Br / Fc row, or the context menu; needs V × H): spectrum of the selection raised to
+the power N (normalized `z^N/|z|^(N−1)` by default) with the marker N·Fc, ◀/▶ to change N, a
+Carrier field with ±1 / ±0.1 / ±0.01 Hz, click in the plot to move the marker, **Measurement of
+Freq** of the line (divided by N), **Set as Carrier**, **Set n-Ary**, **PhasePlane**. The first run
+searches N = 2, 4, 8, 16 and suggests the smallest with a clear line (a weak line at N = 4 hints at
+QAM); the sidelines N·Fc ± Br give Br. A line pair without a centre line at X² is reported as
+MSK/GMSK-like (carrier = centre, Br = spacing). For PSK-16 the comb of lines is almost flat; the
+carrier line is chosen with the spectral centroid of the signal.
+
+**PhasePlane** (needs V × H; several windows can be open): mode *Spectrum* / *Phase plane*; Br,
+Carrier and n-Ary are bound to the Params bar of the document; PSK (n-Ary 1…32, 1 = carrier PLL
+off), π/4-DQPSK or QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a
+few Hz); PLL Slow/Medium/Fast; RRC α; Clock sync and manual clock phase; exact phase
+tune; Offset off / OQPSK / auto (with confidence); AFC; NonStop; Continuous. Displays: Points
+(density heatmap), Transitions, Trajectory, Angles (with histogram and peak list), Eye (I and Q);
+Absolute / Relative; ▶ Start / ■ Stop with speed, delay (tail length), brightness and Erase. The
+side panel shows carrier / clock lock lamps (referenced to the constellation's noise baseline, so
+dense QAM never reads "locked" on noise), S/N, MER, EVM, final Fc and Br, and warnings (e.g. a real
+signal whose carrier is too close to 0 Hz). **Bits**: 0/1, bytes, HEX with `x`, or the code map
+(32 symbols, 64 for QAM-64), differential decoding (phase steps), Swap I/Q (OQPSK lock state),
+Copy / Save…. The signal selector
+loads another window's document (P-23).
+
+**ISD corrector** (panel in PhasePlane): AM and/or X^N criterion, degree, Improved
+(decision-directed after convergence), blocks, taps; Step / Auto / Stop / Reset; convergence plot
+(MER and cost per step), X^N spectrum of the corrected signal with the expected lines, Before /
+After constellation, **Save as new document** (I/Q at 8 samples per symbol, carrier = residual
+offset; PhasePlane opens it with clock sync and RRC off because it is already re-timed). The
+corrector keeps the best taps (never worse than uncorrected); changed taps / blocks apply to the
+next Step, a changed carrier / Br / RRC / constellation needs Reset.
+
+**Save As keeps the document's metadata**: WAV files get an `saOP` chunk (JSON: the operation,
+Br / carrier / n-Ary with their sources, demodulation hints), RAW files a `"meta"` entry in the
+sidecar; reopening restores the parameters, and a reopened ISD output opens PhasePlane with clock
+sync and RRC off.
+
 ### Screenshot mode
 
 For visual checks and documentation the app can render a window and exit:
@@ -133,7 +181,8 @@ For visual checks and documentation the app can render a window and exit:
 signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 256 --win hann \
     --palette viridis --image 60 --alc --waveform --view-time 2:4 --view-freq 1000:3000 \
     --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30 \
-    --open spectrum|wf|acf|ccf --measure freq|adp --derived-select-freq 1200:1270] files...
+    --open spectrum|wf|acf|ccf|phaseplane|harmonics --measure freq|adp --derived-select-freq 1200:1270 \
+    --demod fc=1800 --demod br=1200 --demod n=4 --demod display=eye --demod relative=1 --demod isd=am] files...
 ```
 
 `--op` applies an operation to the first file (with the `--select-*` markers); `--open` /
