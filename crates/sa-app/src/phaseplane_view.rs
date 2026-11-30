@@ -44,6 +44,8 @@ pub enum PpAction {
     LoadDoc(DocId),
     /// Save the bit stream to a file (E-3).
     SaveBits,
+    /// Open the bit stream in the bit viewer (D-30).
+    BitViewer(Vec<u8>, String),
 }
 
 /// Window mode (P-1).
@@ -1109,6 +1111,15 @@ impl PhasePlaneWin {
             }
             if ui.button("Save…").clicked() {
                 actions.push(PpAction::SaveBits);
+            }
+            if ui
+                .button("Bit viewer")
+                .on_hover_text("Open the bit stream in the bit viewer (D-30)")
+                .clicked()
+            {
+                let idx = self.bit_indices(r, usize::MAX);
+                let bits = phaseplane::bits::symbol_bits(&idx, &r.constellation, self.differential);
+                actions.push(PpAction::BitViewer(bits, self.title()));
             }
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).weak());

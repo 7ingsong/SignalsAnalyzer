@@ -13,11 +13,16 @@
 //!   constellation data and the bit stream (P-10…P-25, E-3).
 //! * [`isd`]: ISD corrector — blind fractionally spaced equalizer (P-30…P-35).
 //!
-//! Planned contents (milestones M5–M6): AOF, phase detector, FSK-2/MFSK, Count freqs, VMW, and
-//! OFDM analysis (Find CT, ADP, K calculator, channels and constellations).
+//! * [`fsk`]: FSK/MFSK analysis (M5) — AOF, level histograms and Count freqs, FSK-2 / MFSK
+//!   demodulators, GMSK/GFSK shape (h, B·T), VMW raster, bit stream viewer; the phase
+//!   detector (T-12) is an operation of [`ops`].
+//!
+//! Planned contents (milestone M6): OFDM analysis (Find CT, ADP, K calculator, channels and
+//! constellations).
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
+pub mod fsk;
 pub mod involution;
 pub mod isd;
 pub mod measure;

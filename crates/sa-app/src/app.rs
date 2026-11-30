@@ -37,6 +37,18 @@ pub enum StartupOpen {
     PhasePlane,
     /// Harmonics (X^N) window of the V × H selection.
     Harmonics,
+    /// WaveForm with the "Sum" histogram and Count freqs (`--demod lo=… hi=…`).
+    WaveHist,
+    /// AOF window of the V × H selection.
+    Aof,
+    /// FSK-2 demodulator of the document.
+    Fsk2,
+    /// MFSK demodulator of the document.
+    Mfsk,
+    /// VMW raster of the document.
+    Vmw,
+    /// Bit viewer of the MFSK demodulator's bits.
+    Bits,
 }
 
 /// A measurement to run on the target document in screenshot mode (`--measure`).
@@ -189,6 +201,16 @@ pub struct SaApp {
     harmonics: Vec<HarmonicsWin>,
     /// Screenshot mode: PhasePlane settings.
     startup_demod: Vec<(String, String)>,
+    /// Screenshot mode: open the bit viewer once the demodulator has bits.
+    startup_bits: bool,
+    /// AOF windows (A-1…A-4).
+    aofs: Vec<crate::aof_view::AofWin>,
+    /// FSK-2 / MFSK demodulator windows (D-1…D-14).
+    fsks: Vec<crate::fsk_view::FskWin>,
+    /// VMW windows (V-1…V-5).
+    vmws: Vec<crate::vmw_view::VmwWin>,
+    /// Bit viewers (D-30).
+    bitwins: Vec<crate::bits_view::BitWin>,
 }
 
 impl SaApp {
@@ -237,6 +259,11 @@ impl SaApp {
             phaseplanes: Vec::new(),
             harmonics: Vec::new(),
             startup_demod: opts.demod,
+            startup_bits: false,
+            aofs: Vec::new(),
+            fsks: Vec::new(),
+            vmws: Vec::new(),
+            bitwins: Vec::new(),
         };
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
@@ -364,6 +391,76 @@ impl SaApp {
                         self.apply_startup_demod();
                     }
                     StartupOpen::Harmonics => self.handle_action(id, ViewAction::Harmonics),
+                    StartupOpen::WaveHist => {
+                        self.open_wave(id);
+                        let kv = self.startup_demod.clone();
+                        let get = |k: &str| {
+                            kv.iter()
+                                .find(|(a, _)| a == k)
+                                .and_then(|(_, v)| v.parse::<f64>().ok())
+                        };
+                        if let (Some(lo), Some(hi), Some(node), Some(v)) = (
+                            get("lo"),
+                            get("hi"),
+                            self.graph.get(id),
+                            self.views.get_mut(&id),
+                        ) && let Some(w) = v.wave.as_mut()
+                        {
+                            w.startup_hist(&node.signal, &node.selection, lo, hi);
+                        }
+                    }
+                    StartupOpen::Aof => {
+                        self.handle_action(id, ViewAction::Aof);
+                        let kv = self.startup_demod.clone();
+                        if let Some(w) = self.aofs.last_mut() {
+                            for (k, v) in kv.iter().filter(|(k, _)| k == "block" || k == "step") {
+                                w.apply_kv(k, v);
+                            }
+                        }
+                    }
+                    StartupOpen::Fsk2 | StartupOpen::Mfsk | StartupOpen::Bits => {
+                        let levels = if o == StartupOpen::Mfsk { 4 } else { 2 };
+                        self.handle_action(
+                            id,
+                            ViewAction::FskDemod {
+                                levels,
+                                markers: None,
+                            },
+                        );
+                        let kv = self.startup_demod.clone();
+                        if let Some(w) = self.fsks.last_mut() {
+                            for (k, v) in &kv {
+                                if [
+                                    "br",
+                                    "lo",
+                                    "hi",
+                                    "levels",
+                                    "threshold",
+                                    "rectify",
+                                    "map",
+                                    "gray",
+                                    "pos",
+                                    "format",
+                                ]
+                                .contains(&k.as_str())
+                                {
+                                    w.apply_kv(k, v);
+                                }
+                            }
+                        }
+                        if o == StartupOpen::Bits {
+                            self.startup_bits = true;
+                        }
+                    }
+                    StartupOpen::Vmw => {
+                        self.handle_action(id, ViewAction::Vmw);
+                        let kv = self.startup_demod.clone();
+                        if let Some(w) = self.vmws.last_mut() {
+                            for (k, v) in &kv {
+                                w.apply_kv(k, v);
+                            }
+                        }
+                    }
                 }
             }
             for m in std::mem::take(&mut self.startup_measure) {
@@ -554,6 +651,64 @@ impl SaApp {
             ViewAction::Ccf => self.start_ccf(id),
             ViewAction::PhasePlane => self.open_phaseplane(id, None),
             ViewAction::Harmonics => self.open_harmonics(id, None),
+            ViewAction::Aof => {
+                if let Some(node) = self.graph.get(id) {
+                    let w = self.next_win + 1;
+                    self.next_win = w;
+                    let br = node.params.baud_rate.map(|b| b.value);
+                    self.aofs.push(crate::aof_view::AofWin::new(
+                        w,
+                        id,
+                        short_title(&node.title),
+                        node.signal.clone(),
+                        node.selection,
+                        br,
+                    ));
+                }
+            }
+            ViewAction::FskDemod { levels, markers } => {
+                if let Some(node) = self.graph.get(id) {
+                    let w = self.next_win + 1;
+                    self.next_win = w;
+                    let levels = if levels == 0 {
+                        node.params.n_ary.unwrap_or(4).max(2)
+                    } else {
+                        levels
+                    };
+                    self.fsks.push(crate::fsk_view::FskWin::new(
+                        w,
+                        id,
+                        short_title(&node.title),
+                        node.signal.clone(),
+                        node.selection,
+                        &node.params,
+                        levels,
+                        markers,
+                    ));
+                }
+            }
+            ViewAction::Vmw => {
+                if let Some(node) = self.graph.get(id) {
+                    let w = self.next_win + 1;
+                    self.next_win = w;
+                    self.vmws.push(crate::vmw_view::VmwWin::new(
+                        w,
+                        id,
+                        short_title(&node.title),
+                        &node.signal,
+                        &node.selection,
+                    ));
+                }
+            }
+            ViewAction::SetGrid(n, shift) => {
+                if let Some(node) = self.graph.get_mut(id) {
+                    node.params.n_ary = Some(n);
+                    if let Some(s) = shift {
+                        node.params
+                            .set_shift(Some(s), sa_core::ParamSource::Measured);
+                    }
+                }
+            }
             ViewAction::ShowSonogram => {
                 if let Some(v) = self.views.get_mut(&id)
                     && v.body == OpenAs::Wave
@@ -1162,6 +1317,11 @@ impl SaApp {
                     *w = n;
                 }
             }
+            PpAction::BitViewer(bits, title) => {
+                let w = self.win_id();
+                self.bitwins
+                    .push(crate::bits_view::BitWin::new(w, &title, bits));
+            }
             PpAction::SaveBits => {
                 let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
                     return;
@@ -1311,6 +1471,152 @@ impl SaApp {
         for (w, a) in h_actions {
             self.handle_harm(w, a);
         }
+        self.m5_windows(ctx, area);
+    }
+
+    /// AOF, FSK demodulator, VMW and bit viewer windows (M5).
+    fn m5_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let rect = |k: usize, fw: f32, fh: f32| {
+            let off = 24.0 * (k % 6) as f32;
+            egui::Rect::from_min_size(
+                area.min
+                    + egui::vec2(
+                        area.width() * (1.0 - fw) / 2.0 + off,
+                        area.height() * 0.04 + off,
+                    ),
+                egui::vec2(area.width() * fw, area.height() * fh),
+            )
+        };
+        let mut aof_actions = Vec::new();
+        for (k, w) in self.aofs.iter_mut().enumerate() {
+            let mut open = w.open;
+            egui::Window::new(&w.title)
+                .id(Id::unique(("aof", w.id)))
+                .open(&mut open)
+                .default_rect(rect(k, 0.9, 0.9))
+                .min_size([600.0, 360.0])
+                .show(ctx, |ui| {
+                    for a in w.ui(ui) {
+                        aof_actions.push((w.doc, a));
+                    }
+                });
+            w.open = open;
+        }
+        self.aofs
+            .retain(|w| w.open && self.graph.get(w.doc).is_some());
+        for (doc, a) in aof_actions {
+            if let Some(n) = self.graph.get_mut(doc) {
+                match a {
+                    crate::aof_view::AofAction::SetNary(k) => n.params.n_ary = Some(k),
+                    crate::aof_view::AofAction::SetShift(s) => {
+                        n.params.set_shift(Some(s), sa_core::ParamSource::Measured)
+                    }
+                }
+            }
+        }
+        let mut fsk_actions = Vec::new();
+        for (k, w) in self.fsks.iter_mut().enumerate() {
+            let mut open = w.open;
+            let Some(node) = self.graph.get(w.doc) else {
+                w.open = false;
+                continue;
+            };
+            let params = node.params;
+            egui::Window::new(w.title())
+                .id(Id::unique(("fsk", w.id)))
+                .open(&mut open)
+                .default_rect(rect(k, 0.94, 0.92))
+                .min_size([700.0, 460.0])
+                .show(ctx, |ui| {
+                    for a in w.ui(ui, &params) {
+                        fsk_actions.push((w.doc, a));
+                    }
+                });
+            w.open = open;
+        }
+        self.fsks.retain(|w| w.open);
+        for (doc, a) in fsk_actions {
+            match a {
+                crate::fsk_view::FskAction::SetBr(b) => {
+                    if let Some(n) = self.graph.get_mut(doc) {
+                        n.params
+                            .set_baud_rate(Some(b), sa_core::ParamSource::Manual);
+                    }
+                }
+                crate::fsk_view::FskAction::BitViewer(bits, title) => {
+                    let w = self.win_id();
+                    self.bitwins
+                        .push(crate::bits_view::BitWin::new(w, &title, bits));
+                }
+                crate::fsk_view::FskAction::Save(data, ext) => self.save_bytes(data, ext),
+            }
+        }
+        for (k, w) in self.vmws.iter_mut().enumerate() {
+            let mut open = w.open;
+            egui::Window::new(&w.title)
+                .id(Id::unique(("vmw", w.id)))
+                .open(&mut open)
+                .default_rect(rect(k, 0.9, 0.9))
+                .min_size([500.0, 320.0])
+                .show(ctx, |ui| w.ui(ui));
+            w.open = open;
+        }
+        self.vmws.retain(|w| w.open);
+        for (k, w) in self.bitwins.iter_mut().enumerate() {
+            let mut open = w.open;
+            egui::Window::new(&w.title)
+                .id(Id::unique(("bits", w.id)))
+                .open(&mut open)
+                .default_rect(rect(k + 1, 0.85, 0.8))
+                .min_size([420.0, 260.0])
+                .show(ctx, |ui| w.ui(ui));
+            w.open = open;
+        }
+        self.bitwins.retain(|w| w.open);
+        // Screenshot mode: the bit viewer of the newest demodulator once it has bits.
+        if self.startup_bits
+            && let Some(w) = self.fsks.last_mut()
+            && w.is_settled()
+            && let Some(bits) = w.bits_for_viewer()
+        {
+            self.startup_bits = false;
+            let title = w.title();
+            let id = self.win_id();
+            let mut b = crate::bits_view::BitWin::new(id, &title, bits);
+            for (k, v) in self
+                .startup_demod
+                .iter()
+                .filter(|(k, _)| ["width", "pattern", "errors", "cell"].contains(&k.as_str()))
+            {
+                b.apply_kv(k, v);
+            }
+            self.bitwins.push(b);
+        }
+    }
+
+    /// Save bytes (a bit stream) to a file chosen by the user; never over a source file.
+    fn save_bytes(&mut self, data: Vec<u8>, ext: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save bit stream")
+            .set_file_name(format!("bits.{ext}"))
+            .save_file()
+        else {
+            return;
+        };
+        let src: Vec<PathBuf> = self
+            .graph
+            .iter()
+            .filter_map(|n| n.signal.info.source_path.clone())
+            .collect();
+        if src.iter().any(|s| sa_io::same_file(&path, s)) {
+            self.errors
+                .push("Refusing to overwrite a source file".into());
+            return;
+        }
+        match std::fs::write(&path, data) {
+            Ok(()) => self.status_msg = Some(format!("Saved {}", path.display())),
+            Err(e) => self.errors.push(format!("{}: {e}", path.display())),
+        }
     }
 
     fn add_result(&mut self, doc: DocId, kind: ResultKind) {
@@ -1349,6 +1655,10 @@ impl SaApp {
         }
         self.phaseplanes.clear();
         self.harmonics.clear();
+        self.aofs.clear();
+        self.fsks.clear();
+        self.vmws.clear();
+        self.bitwins.clear();
         for id in self.graph.ids() {
             self.forget_gpu(id);
         }
@@ -1382,6 +1692,26 @@ impl SaApp {
                         // Prefill from a sidecar written by Save As, if any (E-1).
                         let format = sa_io::read_sidecar(&p).unwrap_or_default();
                         self.raw_dialog = Some(RawDialog { path: p, format });
+                    }
+                }
+                if ui
+                    .button("Open bit stream…")
+                    .on_hover_text("Bit stream viewer (D-30): 0/1 text, HEX with x, or bytes")
+                    .clicked()
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Open bit stream")
+                        .pick_file()
+                {
+                    match std::fs::read(&p) {
+                        Ok(d) => {
+                            let w = self.win_id();
+                            self.bitwins.push(crate::bits_view::BitWin::from_file(
+                                w,
+                                &Self::file_name(&p),
+                                d,
+                            ));
+                        }
+                        Err(e) => self.errors.push(format!("{}: {e}", p.display())),
                     }
                 }
                 ui.separator();
@@ -1528,6 +1858,7 @@ impl SaApp {
                 ui.separator();
                 let a = match (view.body, view.wave.as_mut()) {
                     (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
+                        w.hz_scale = node.params.hz_scale;
                         w.ui(ui, &mut node.selection, &node.signal)
                     }
                     _ => view.sono.ui(
@@ -1567,6 +1898,7 @@ impl SaApp {
                 let r = win.show(ctx, |ui| {
                     crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
                     ui.separator();
+                    w.hz_scale = node.params.hz_scale;
                     w.ui(ui, &mut node.selection, &node.signal)
                 });
                 if let Some(r) = r {
@@ -1622,6 +1954,9 @@ impl SaApp {
             }
             self.phaseplanes.retain(|w| w.doc != id);
             self.harmonics.retain(|h| h.doc != id);
+            self.aofs.retain(|w| w.doc != id);
+            self.fsks.retain(|w| w.doc != id);
+            self.vmws.retain(|w| w.doc != id);
             self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
@@ -2109,7 +2444,10 @@ impl eframe::App for SaApp {
                 .phaseplanes
                 .iter()
                 .any(|w| w.playing || !w.is_settled())
-            || self.harmonics.iter().any(|h| !h.is_settled());
+            || self.harmonics.iter().any(|h| !h.is_settled())
+            || self.aofs.iter_mut().any(|w| !w.is_settled())
+            || self.fsks.iter_mut().any(|w| !w.is_settled())
+            || self.vmws.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
             .views
             .values_mut()
@@ -2129,7 +2467,12 @@ impl eframe::App for SaApp {
                     .iter()
                     .all(|s| s.is_settled() && s.result.is_some())
                 && self.phaseplanes.iter().all(|w| w.is_settled())
-                && self.harmonics.iter().all(|h| h.is_settled());
+                && self.harmonics.iter().all(|h| h.is_settled())
+                && self.aofs.iter_mut().all(|w| w.is_settled())
+                && self.fsks.iter_mut().all(|w| w.is_settled())
+                && self.vmws.iter_mut().all(|w| w.is_settled())
+                && self.bitwins.iter_mut().all(|w| w.is_settled())
+                && !self.startup_bits;
             let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }

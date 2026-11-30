@@ -9,7 +9,11 @@ receiver or protocol decoder.
 Written in Rust with egui/eframe and wgpu. See [REQUIREMENTS.md](REQUIREMENTS.md)
 for the feature list and [ARCHITECTURE.md](ARCHITECTURE.md) for the design and milestones.
 
-Status: **M4**: PSK/QAM analysis — Harmonics X^N window (H-1…H-3: N·Fc line, sidelines, suggested
+Status: **M5**: FSK/MFSK analysis — phase detector (T-12, Hz output), AOF with histogram mode
+(A-1…A-4), WF "Sum" histogram with Count freqs (W-8, D-20…D-23), FSK-2 and universal MFSK
+demodulators with auto phase sync, levels/eye display and bit mapping (D-1…D-4, D-10…D-14),
+GMSK/MSK/GFSK helper (D-31), VMW raster (V-1…V-5), bit stream viewer (D-30); on top of
+**M4**: PSK/QAM analysis — Harmonics X^N window (H-1…H-3: N·Fc line, sidelines, suggested
 n-Ary), PhasePlane demodulator and window (P-1, P-2, P-10…P-25: carrier PLL, Gardner clock
 recovery, RRC, AFC, OQPSK auto-detect, absolute/relative constellation, density heatmap,
 transitions, trajectory, angles + histogram, eye diagram, S/N/MER/EVM, lock indicators, dynamic
@@ -45,6 +49,22 @@ cargo run --release -p sa-cli -- demod psk q.wav --fc 1800 --br 600 --n-ary 4 --
 cargo run --release -p sa-cli -- gen qam16 --pulse rrc --freq 1800 --baud 1200 --dur 8 --snr 25 --multipath -o mp.wav
 cargo run --release -p sa-cli -- op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16
 cargo run --release -p sa-cli -- demod qam eq.wav --iq --fc 0 --br 1200 --rrc off --no-clock   # ISD output is re-timed
+# §13.4 FSK/MFSK chain (M5)
+cargo run --release -p sa-cli -- op copy m.wav --t 1:11 -o c1.wav
+cargo run --release -p sa-cli -- op shift_down c1.wav --f 8500:9500 -o c2.wav
+cargo run --release -p sa-cli -- op resample c2.wav --sr 4000 -o c3.wav
+cargo run --release -p sa-cli -- measure adp c3.wav --f 0:1200
+cargo run --release -p sa-cli -- op phase-detector c3.wav --f 0:1200 br=100 -o pd.wav   # Hz output, LPF 1.5·Br (Br for n_ary=2)
+cargo run --release -p sa-cli -- count-freqs pd.wav --lo 200 --hi 900          # grid N, Δf
+cargo run --release -p sa-cli -- demod mfsk pd.wav --levels 8 --lo 200 --hi 900 --bits b.txt --bits-format symbols
+cargo run --release -p sa-cli -- demod fsk2 pd2.wav --lo 1650 --hi 1950 [--threshold 1800 --invert --differential]
+cargo run --release -p sa-cli -- demod mfsk c4fm_pd.wav --levels 4 --lo 10200 --hi 13800 --map apco25 --bits d.txt
+cargo run --release -p sa-cli -- demod fsk2 c4fm_pd.wav --rectify --rect-centre 12000 --lo 600 --hi 1800   # D-4 folded levels
+cargo run --release -p sa-cli -- aof bul.wav --f 750:2650 --t 0.5:4.5 [--block 11 --step 3] [--hist] [--json]
+cargo run --release -p sa-cli -- fsk-params gmsk_pd.wav [--br 500]             # h, shift, B·T (D-31)
+cargo run --release -p sa-cli -- bits view b.txt [--width 120] [--pattern 0x5575F5] [--format text|hex|bytes]
+cargo run --release -p sa-cli -- bits search b.txt --pattern 0x5575F5 --errors 1
+cargo run --release -p sa-cli -- gen c4fm --sr 48000 --freq 12000 --dur 3 -o c4fm.wav   # also: gen gfsk --h 0.65 --bt 0.5
 cargo test --workspace
 cargo bench -p sa-dsp      # STFT throughput;  cargo bench -p sa-analysis: first-screen time
 ```
@@ -173,6 +193,75 @@ Br / carrier / n-Ary with their sources, demodulation hints), RAW files a `"meta
 sidecar; reopening restores the parameters, and a reopened ISD output opens PhasePlane with clock
 sync and RRC off.
 
+### FSK/MFSK analysis (M5)
+
+**Phase detector** (Br / Fc row → FSK, or the context menu; needs H): the instantaneous
+frequency of the H band in **Hz** (exact phase difference about the band centre — linear over
+the whole band; soft band edges so keyed signals do not ring; clicks at low SNR are held and
+the output is limited to the band ±25 %; a V fragment is processed with margins of the
+filters' reach). **A Br stored in the document (Params bar, ADP, a saved file's metadata, or
+`br=`) switches on the automatic LPF**: Gaussian, −6 dB at 1.5·Br for MFSK, at Br when the
+document's n-Ary is 2 (no overshoot); `fc=…` sets the cut-off, `lpf=off` disables it. For
+FSK the lowest implementation loss comes from a tight H band: the tones ± Br/2 (the
+demodulator shows this tip). The result opens as a WF window whose values are marked as Hz
+(kept by Copy / LPF / Resample and in saved files).
+
+**WF window**: **Sum** shows the level histogram (green on a Hz scale, light blue otherwise)
+with two H markers (left-drag; right-click a marker's triangle fixes it, one at a time),
+Hz/px zoom 0.5…0.01 and a pan slider; **Count freqs** gives the grid size N (4…400) and Δf,
+draws the fitted grid and allows −/+ correction; when another grid fits about as well it says
+**Ambiguous** with the alternatives (more lines or a longer fragment are needed), and "weak
+lines between channels: N may be 2N−1" when weak peaks sit on the midlines of the grid; moving a
+marker or the V fragment clears the result. **Set n-Ary** writes n-Ary and Shift.
+**FSK-2 / MFSK** send the V fragment to a demodulator (the histogram markers become its level
+markers), **VMW** opens the raster.
+
+**FSK-2 / MFSK demodulator**: Br (Enter), levels 2…256, auto phase sync (default: clock line
+of the transitions with a coarse Br search ±2 %, bursts / idle runs timed segment by segment;
+"Clock line weak: check Br" when it is not clear) or coarse phase slider, fine phase,
+integrate-and-dump decisions (default: the central half symbol for FSK-2, a point sample for
+MFSK — the window would average in the transitions of close levels; C4FM gains from 0.5 at low
+SNR; the level display always shows point samples, i.e. the true levels), double half-wave detector (the
+centre c is frozen at the middle of the markers when it is switched on and can be edited;
+the markers then sit on the folded levels); the signal plot shows the zero-beat lines
+(boundaries), decision instants, the extreme-level markers (red), the inner level lines (blue)
+and the decision line (yellow) — all draggable; eye diagram and the histogram of the values at
+the sync instants (C4FM shows its four levels); bits Natural / Gray / APCO-25 / custom map,
+Invert, Differential, 0/1 / bytes / HEX `x` / code map, inversion check (run lengths), Copy /
+Save / **Bit viewer**.
+
+**AOF** (needs V × H): L and S (samples), Start / Stop / progress, scatter time × frequency
+(low-quality blocks grey), histogram with the tones, spacing and the recommended L (⅓ of the
+shortest element; *Use L = …*), Set n-Ary / Set Shift.
+
+**VMW**: rows of length T (V-marker Δt), coarse (log) and fine regulators, *by angle* ◀ ▶ (30°…
+0.1° steps), stroboscopic step 1…1000, row height 2…10 px, γ / offset / contrast, start slider
+and wheel; right-drag along a slanted feature corrects T; **Auto align** measures the period
+(FFT autocorrelation in the background, Stop; a repeating sync word of 5 % of a frame is
+enough, ≈ 1e-7 relative).
+
+**Bit viewer** (from PhasePlane, the demodulators, or File → Open bit stream…): rows of
+adjustable width with suggested widths (FFT autocorrelation pooled over the multiples of a
+period, in the background, block-wise in O(max period) memory; frames up to 16 384 bits), sync word search (0/1 or `0x…`, error
+tolerance, inverted; background job), Invert / Differential (periods recomputed), file format
+guessed or chosen (0/1, HEX with `x` / `0x`, bytes).
+
+### Known limitations
+
+* PhasePlane AFC: with ≈ 5 Hz/s carrier drift plus a large carrier error, PSK-8/16 can rarely
+  (4/72 runs) lock exactly Br/M off with both lamps green; see the `phaseplane` module docs.
+* D-31 (`fsk-params`) handles binary FSK only (a rectangular-pulse signal with ≥ 3 levels is
+  an error); below ≈ 20 dB Es/N0 the label says "low confidence". GMSK B·T 0.2 at 20 dB
+  without LPF reads ≈ 0.165 (−18 %).
+* Count freqs at 10 dB in-band SNR with 128+ lines can still pick a wrong grid without an
+  "ambiguous" flag (2 of 108 cases in the tester's matrix); at ≥ 15 dB none.
+* AOF tone frequencies of the extreme tones are biased by up to ≈ 2 Hz with very short blocks
+  (L ≈ ⅓ symbol); the spacing stays within ±1 Hz (A-3).
+* The phase detector's default LPF is 1.5·Br (MFSK) / Br (n-Ary 2) (Gaussian) instead of SA's
+  ≈ 0.6·Br: the lower cut-off leaves inter-symbol interference on MFSK with large level jumps
+  and gains nothing for FSK-2 with integrate-and-dump decisions (measured, see
+  `sa_analysis::fsk::AUTO_LPF_BR_FACTOR`).
+
 ### Screenshot mode
 
 For visual checks and documentation the app can render a window and exit:
@@ -181,7 +270,8 @@ For visual checks and documentation the app can render a window and exit:
 signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 256 --win hann \
     --palette viridis --image 60 --alc --waveform --view-time 2:4 --view-freq 1000:3000 \
     --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30 \
-    --open spectrum|wf|acf|ccf|phaseplane|harmonics --measure freq|adp --derived-select-freq 1200:1270 \
+    --open spectrum|wf|acf|ccf|phaseplane|harmonics|wfhist|aof|fsk2|mfsk|vmw|bits \
+    --measure freq|adp --derived-select-freq 1200:1270 \
     --demod fc=1800 --demod br=1200 --demod n=4 --demod display=eye --demod relative=1 --demod isd=am] files...
 ```
 
@@ -199,7 +289,7 @@ Source files are always opened read-only and never modified.
 | `sa-core` | Data model: samples (`f32` / `Complex<f32>`), V/H selection, signal parameters (Br, carrier), document graph |
 | `sa-io` | WAV reader (own RIFF parser: PCM 8/16/24/32, float 32/64, extensible), RAW reader, WAV/RAW writers, read-only mmap |
 | `sa-dsp` | Pure DSP math with no UI dependencies: window functions, STFT, FIR design + zero-phase overlap-save, band/shift/inversion ops, fractional resampler, tone measurement |
-| `sa-analysis` | SA analysis modules, no UI dependencies: tiled LOD sonogram model; operation registry (M2) shared by app and CLI |
+| `sa-analysis` | SA analysis modules, no UI dependencies: tiled LOD sonogram model; operation registry (M2) shared by app and CLI; Involution, PhasePlane, ISD (M4); FSK/MFSK (M5: AOF, Count freqs, demodulators, VMW, bit viewer) |
 | `sa-gen` | Deterministic test signals: tones, noise at a given SNR, PSK/QAM-16 with RRC/Gaussian pulses, MSK/GMSK, FSK/MFSK |
 | `sa-jobs` | Background jobs with progress and cancellation |
 | `sa-render` | Palettes and dB→colour mapping (CPU, shared with the shader); wgpu sonogram renderer (feature `gpu`) |

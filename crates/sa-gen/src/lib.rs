@@ -6,7 +6,9 @@
 //!   (B·T) pulses; [`shaped_with`] adds explicit symbols (e.g. [`pi4_dqpsk_points`]), OQPSK,
 //!   a linear carrier drift (Doppler) and a multipath channel; [`shaped_symbols`] exposes the
 //!   random symbols for tests.
-//! * [`msk`]: MSK and GMSK (B·T); [`fsk`]: continuous-phase FSK-2/MFSK (shift, levels).
+//! * [`msk`]: MSK and GMSK (B·T); [`fsk`]: continuous-phase FSK-2/MFSK (shift, levels),
+//!   [`fsk_symbols`] its symbols; [`fm_symbols`]: CP-FM with explicit deviations and a shaped
+//!   frequency pulse (rectangular, Gaussian B·T, raised cosine), [`c4fm`]: APCO-25-like C4FM.
 //!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
@@ -726,6 +728,171 @@ pub fn fsk(p: &FskParams) -> Samples {
     }
 }
 
+/// Random symbols of [`fsk`] with the same parameters (`0 ≤ s < M`, symbol `k` covers
+/// `[k/Br, (k+1)/Br)`); a few more than the signal contains.
+pub fn fsk_symbols(p: &FskParams) -> Vec<u32> {
+    let m = p.levels.max(1);
+    let mut rng = Rng::new(p.seed);
+    let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
+    (0..n_sym)
+        .map(|_| (rng.next_u64() % u64::from(m)) as u32)
+        .collect()
+}
+
+/// Frequency pulse of [`fm_symbols`] (shape of the instantaneous frequency of one symbol).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum FreqPulse {
+    /// Rectangular: the frequency is `dev_k` during `[k/Br, (k+1)/Br)` (CP-FSK / MFSK).
+    #[default]
+    Rect,
+    /// Rectangle through a Gaussian filter of bandwidth-time product `bt` (GFSK / GMSK).
+    Gaussian {
+        /// B·T.
+        bt: f64,
+    },
+    /// Raised-cosine (Nyquist) pulse with roll-off `alpha`, truncated to ±8 symbols: the
+    /// frequency equals `dev_k` exactly at the symbol centre `(k + ½)/Br` (C4FM-like).
+    RaisedCosine {
+        /// Roll-off α.
+        alpha: f64,
+    },
+}
+
+impl FreqPulse {
+    /// Value at `tau` symbol periods from the pulse centre.
+    pub fn value(self, tau: f64) -> f64 {
+        match self {
+            FreqPulse::Rect => {
+                if (-0.5..0.5).contains(&tau) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            FreqPulse::Gaussian { bt } => gauss_rect(tau, bt),
+            FreqPulse::RaisedCosine { alpha } => raised_cosine(tau, alpha),
+        }
+    }
+
+    /// Half the support used, in symbols.
+    fn half_span(self) -> f64 {
+        match self {
+            FreqPulse::Rect => 0.5,
+            FreqPulse::Gaussian { bt } => (0.5 + 7.0 * gauss_sigma(bt)).ceil(),
+            FreqPulse::RaisedCosine { .. } => 8.0,
+        }
+    }
+}
+
+/// Raised-cosine (Nyquist) pulse at `t` symbol periods: 1 at 0, 0 at the other integers.
+pub fn raised_cosine(t: f64, alpha: f64) -> f64 {
+    let a = alpha.clamp(0.0, 1.0);
+    let sinc = if t.abs() < 1e-12 {
+        1.0
+    } else {
+        (PI * t).sin() / (PI * t)
+    };
+    let d = 1.0 - (2.0 * a * t).powi(2);
+    if d.abs() < 1e-9 {
+        // Limit at t = ±1/(2α).
+        return PI / 4.0 * sinc;
+    }
+    sinc * (PI * a * t).cos() / d
+}
+
+/// Parameters of a continuous-phase FM signal with a shaped frequency pulse ([`fm_symbols`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FmParams {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Centre frequency in Hz (complex output: offset from DC).
+    pub carrier: f64,
+    /// Symbol rate Br in Bd.
+    pub baud: f64,
+    /// Number of output samples.
+    pub len: usize,
+    /// Amplitude.
+    pub amp: f64,
+    /// Frequency pulse.
+    pub pulse: FreqPulse,
+    /// Complex I/Q output instead of real.
+    pub complex: bool,
+}
+
+/// Continuous-phase FM: instantaneous frequency `carrier + Σ_k dev[k]·g(t·Br − k − ½)` (Hz,
+/// `g` = [`FreqPulse::value`]); symbols beyond `dev` are 0. The phase is integrated per
+/// sample with the midpoint rule in `f64` (exact for rectangular pulses away from symbol
+/// boundaries, error ≪ 1e-9 cycles per sample for the smooth pulses).
+pub fn fm_symbols(p: &FmParams, dev: &[f64]) -> Samples {
+    let half = p.pulse.half_span();
+    let freq = |t_sym: f64| -> f64 {
+        // Symbols whose centre k + ½ is within `half` of t_sym.
+        let k0 = (t_sym - 0.5 - half).floor().max(0.0) as usize;
+        let k1 = ((t_sym - 0.5 + half).ceil().max(0.0) as usize + 1).min(dev.len());
+        let mut f = 0.0;
+        for (k, &d) in dev.iter().enumerate().take(k1).skip(k0) {
+            f += d * p.pulse.value(t_sym - k as f64 - 0.5);
+        }
+        f
+    };
+    let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
+    let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
+    // Deviation phase in cycles (kept in [0, 1)).
+    let mut cyc = 0.0f64;
+    for i in 0..p.len {
+        let cycles = cyc + (i as f64 * p.carrier / p.sample_rate).fract();
+        let th = TAU * cycles;
+        if p.complex {
+            out_c.push(Complex32::new(
+                (p.amp * th.cos()) as f32,
+                (p.amp * th.sin()) as f32,
+            ));
+        } else {
+            out_re.push((p.amp * th.cos()) as f32);
+        }
+        let mid = (i as f64 + 0.5) * p.baud / p.sample_rate;
+        cyc = (cyc + freq(mid) / p.sample_rate).rem_euclid(1.0);
+    }
+    if p.complex {
+        out_c.into()
+    } else {
+        out_re.into()
+    }
+}
+
+/// APCO-25 C4FM deviation of a dibit (`b1 b0` as 0…3): 01 → +1800 Hz, 00 → +600 Hz,
+/// 10 → −600 Hz, 11 → −1800 Hz.
+pub fn c4fm_deviation(dibit: u8) -> f64 {
+    match dibit & 3 {
+        0b01 => 1800.0,
+        0b00 => 600.0,
+        0b10 => -600.0,
+        _ => -1800.0,
+    }
+}
+
+/// C4FM-like test signal (APCO-25 phase 1): 4800 Bd, random dibits mapped by
+/// [`c4fm_deviation`], raised-cosine frequency pulse α = 0.2 (the inverse-sinc shaping of the
+/// standard is omitted, so the frequency equals the level exactly at the symbol centres).
+/// Returns the signal and the dibits (one per symbol, a few more than the signal contains).
+pub fn c4fm(sample_rate: f64, carrier: f64, len: usize, amp: f64, seed: u64) -> (Samples, Vec<u8>) {
+    let baud = 4800.0;
+    let mut rng = Rng::new(seed);
+    let n_sym = ((len as f64 * baud / sample_rate).ceil() as usize) + 10;
+    let dibits: Vec<u8> = (0..n_sym).map(|_| (rng.next_u64() & 3) as u8).collect();
+    let dev: Vec<f64> = dibits.iter().map(|&d| c4fm_deviation(d)).collect();
+    let p = FmParams {
+        sample_rate,
+        carrier,
+        baud,
+        len,
+        amp,
+        pulse: FreqPulse::RaisedCosine { alpha: 0.2 },
+        complex: false,
+    };
+    (fm_symbols(&p, &dev), dibits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,5 +1452,77 @@ mod tests {
             assert!((d - (2.0 * f64::from(*m) + 1.0) * PI / 4.0).abs() < 1e-9);
             prev = th;
         }
+    }
+
+    #[test]
+    fn fm_symbols_levels_and_symbols() {
+        // Rectangular pulse with explicit symbols equals fsk() with the same symbols.
+        let p = FskParams {
+            sample_rate: 8000.0,
+            carrier: 1500.0,
+            shift: 200.0,
+            levels: 4,
+            baud: 100.0,
+            len: 8000,
+            amp: 0.5,
+            complex: true,
+            seed: 5,
+        };
+        let syms = fsk_symbols(&p);
+        let dev: Vec<f64> = syms.iter().map(|&s| fsk_tone(&p, s) - p.carrier).collect();
+        let a = fsk(&p);
+        let b = fm_symbols(
+            &FmParams {
+                sample_rate: p.sample_rate,
+                carrier: p.carrier,
+                baud: p.baud,
+                len: p.len,
+                amp: p.amp,
+                pulse: FreqPulse::Rect,
+                complex: true,
+            },
+            &dev,
+        );
+        let (a, b) = (a.as_complex().unwrap(), b.as_complex().unwrap());
+        for k in 0..70 {
+            let i = k * 80 + 40;
+            assert!((inst_freq(a, i, 8000.0) - inst_freq(b, i, 8000.0)).abs() < 1e-3);
+        }
+        // C4FM: the frequency at the symbol centres equals the level.
+        let (c, dibits) = c4fm(48_000.0, 0.0, 48_000, 0.5, 3);
+        assert_eq!(c.len(), 48_000);
+        let mut cp = FmParams {
+            sample_rate: 48_000.0,
+            carrier: 0.0,
+            baud: 4800.0,
+            len: 48_000,
+            amp: 0.5,
+            pulse: FreqPulse::RaisedCosine { alpha: 0.2 },
+            complex: true,
+        };
+        let dev: Vec<f64> = dibits.iter().map(|&d| c4fm_deviation(d)).collect();
+        let z = fm_symbols(&cp, &dev);
+        let z = z.as_complex().unwrap();
+        for (k, &want) in dev.iter().enumerate().take(400).skip(20) {
+            // Centre of symbol k at sample 10k + 5 (10 samples per symbol): mean of the
+            // phase steps just before and after it.
+            let i = k * 10 + 5;
+            let f = 0.5 * (inst_freq(z, i, 48_000.0) + inst_freq(z, i + 1, 48_000.0));
+            assert!((f - want).abs() < 20.0, "symbol {k}: {f} vs {want}");
+        }
+        assert!((raised_cosine(0.0, 0.2) - 1.0).abs() < 1e-12);
+        assert!(raised_cosine(1.0, 0.2).abs() < 1e-12);
+        assert!((raised_cosine(2.5, 0.2) - raised_cosine(2.5 + 1e-7, 0.2)).abs() < 1e-5);
+        // Gaussian pulse: GMSK-like with h = 0.5 has a peak deviation ≤ Br/4.
+        cp.pulse = FreqPulse::Gaussian { bt: 0.3 };
+        let dev: Vec<f64> = (0..600)
+            .map(|k| if k % 3 == 0 { 1200.0 } else { -1200.0 })
+            .collect();
+        let g = fm_symbols(&cp, &dev);
+        let g = g.as_complex().unwrap();
+        let mx = (1..g.len())
+            .map(|i| inst_freq(g, i, 48_000.0).abs())
+            .fold(0.0, f64::max);
+        assert!(mx <= 1200.0 + 1.0 && mx > 900.0, "{mx}");
     }
 }

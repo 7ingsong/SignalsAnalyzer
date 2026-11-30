@@ -45,6 +45,7 @@ fn params(carrier: f64) -> SignalParams {
         baud_rate: Some(Param::new(600.0, ParamSource::Measured)),
         carrier: Some(Param::new(carrier, ParamSource::Measured)),
         n_ary: Some(4),
+        ..Default::default()
     }
 }
 

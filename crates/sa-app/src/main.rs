@@ -1,8 +1,12 @@
 //! Signals Analyzer desktop application.
 
+mod aof_view;
 mod app;
 mod audio;
+mod bits_view;
+mod fsk_view;
 mod harmonics_view;
+mod hist_panel;
 mod loader;
 mod overview;
 mod params_bar;
@@ -13,6 +17,7 @@ mod screenshot;
 mod sonogram_view;
 mod spectrum_view;
 mod view_state;
+mod vmw_view;
 mod wave_view;
 
 use std::path::PathBuf;
@@ -89,7 +94,10 @@ struct Args {
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
     /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
     /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
-    /// n-Ary N after the first result). Repeatable.
+    /// n-Ary N after the first result). Also the settings of the M5 windows: wfhist lo/hi;
+    /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos;
+    /// vmw period (ms), detune, step, rows, start, align=1; bits width, pattern, errors.
+    /// Repeatable.
     #[arg(long = "demod", value_name = "KEY=VALUE")]
     demod: Vec<String>,
     /// V markers A:B seconds on the --op result.
@@ -178,8 +186,17 @@ fn main() -> eframe::Result {
             "ccf" => app::StartupOpen::Ccf,
             "phaseplane" | "pp" => app::StartupOpen::PhasePlane,
             "harmonics" | "xn" => app::StartupOpen::Harmonics,
+            "wfhist" | "sum" | "count" => app::StartupOpen::WaveHist,
+            "aof" => app::StartupOpen::Aof,
+            "fsk2" => app::StartupOpen::Fsk2,
+            "mfsk" => app::StartupOpen::Mfsk,
+            "vmw" => app::StartupOpen::Vmw,
+            "bits" => app::StartupOpen::Bits,
             _ => {
-                eprintln!("unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics)");
+                eprintln!(
+                    "unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics, \
+                     wfhist, aof, fsk2, mfsk, vmw, bits)"
+                );
                 std::process::exit(2);
             }
         });

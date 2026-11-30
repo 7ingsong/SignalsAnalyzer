@@ -1,5 +1,7 @@
 //! `sa` — headless command-line interface to Signals Analyzer operations.
 
+mod fsk_cmd;
+
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -38,9 +40,22 @@ enum Command {
     /// Involution / Harmonics (H-1…H-3): spectrum of the selection raised to the power N, the
     /// carrier from its line N·Fc, the sidelines N·Fc ± Br; --auto suggests n-Ary.
     Harmonics(HarmonicsArgs),
-    /// PhasePlane demodulator (P-10…P-24): PSK or QAM with carrier PLL, clock recovery and
-    /// RRC; reports MER/EVM, S/N, lock, final Fc/Br and writes the bit stream (E-3).
+    /// Demodulators: PhasePlane (P-10…P-24) PSK or QAM with carrier PLL, clock recovery and
+    /// RRC; FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) on a discriminator output (phase
+    /// detector) with auto phase sync. Writes the bit stream (E-3).
     Demod(DemodArgs),
+    /// AOF — approximation by one frequency (A-1…A-4): points, histogram tones and spacing,
+    /// recommended block length.
+    Aof(fsk_cmd::AofArgs),
+    /// Count freqs (D-22): grid size N (4…400) of an MFSK discriminator output between two
+    /// markers on the extreme channels (Δf when the file is in Hz).
+    CountFreqs(fsk_cmd::CountFreqsArgs),
+    /// GMSK / MSK / GFSK helper (D-31): modulation index h, shift and B·T from a
+    /// phase-detector output and Br.
+    FskParams(fsk_cmd::FskParamsArgs),
+    /// Bit stream viewer (D-30): raster with suggested row widths, sync word search.
+    #[command(subcommand)]
+    Bits(fsk_cmd::BitsCmd),
 }
 
 #[derive(Debug, Args)]
@@ -78,6 +93,10 @@ enum DemodKind {
     Psk,
     /// QAM (--qam 16|32|64).
     Qam,
+    /// FSK-2 on a discriminator output (--lo/--hi on the two levels, --threshold).
+    Fsk2,
+    /// Universal MFSK (--levels, --lo/--hi on the extreme levels).
+    Mfsk,
 }
 
 #[derive(Debug, Args)]
@@ -92,12 +111,14 @@ struct DemodArgs {
     /// WAV channel to load (0 = L); ignored with --iq.
     #[arg(long, default_value_t = 0)]
     channel: u16,
-    /// Carrier in Hz.
+    /// Carrier in Hz (PSK/QAM).
     #[arg(long, allow_negative_numbers = true)]
-    fc: f64,
-    /// Symbol rate in Bd.
+    fc: Option<f64>,
+    /// Symbol rate in Bd (FSK/MFSK: default the file's Br).
     #[arg(long)]
-    br: f64,
+    br: Option<f64>,
+    #[command(flatten)]
+    fsk: fsk_cmd::FskDemodOpts,
     /// n-Ary of PSK (1 = carrier PLL off).
     #[arg(long = "n-ary", default_value_t = 4)]
     n_ary: u32,
@@ -392,6 +413,10 @@ enum GenKind {
     Gmsk,
     /// Continuous-phase FSK/MFSK centred at --freq: --levels tones spaced by --shift Hz.
     Fsk,
+    /// APCO-25-like C4FM at --freq: 4800 Bd, ±600/±1800 Hz, raised-cosine α 0.2.
+    C4fm,
+    /// Binary GFSK at --freq: index --h, Gaussian B·T --bt, --baud.
+    Gfsk,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -457,6 +482,9 @@ struct GenArgs {
     /// FSK number of tones.
     #[arg(long, default_value_t = 2)]
     levels: u32,
+    /// GFSK modulation index h.
+    #[arg(long, default_value_t = 0.5)]
+    h: f64,
     /// PSK/QAM through the multipath test channel [1, 0.4·e^{j0.7}, −0.2] (symbol-spaced).
     #[arg(long)]
     multipath: bool,
@@ -510,6 +538,10 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Measure(a) => run_measure(&a, out),
         Command::Harmonics(a) => run_harmonics(&a, out),
         Command::Demod(a) => run_demod(&a, out),
+        Command::Aof(a) => fsk_cmd::run_aof(&a, out),
+        Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
+        Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
+        Command::Bits(c) => fsk_cmd::run_bits(&c, out),
     }
 }
 
@@ -802,6 +834,27 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     use sa_analysis::phaseplane::{
         self, BitFormat, ConstellationKind, DemodParams, OffsetMode, PllSpeed,
     };
+    if matches!(a.kind, DemodKind::Fsk2 | DemodKind::Mfsk) {
+        let mut o = a.fsk.clone();
+        o.br = a.br;
+        o.clock_phase = a.clock_phase;
+        o.manual_phase |= a.no_clock;
+        return fsk_cmd::run_fsk_demod(
+            &a.file,
+            &a.raw,
+            a.channel,
+            matches!(a.kind, DemodKind::Fsk2),
+            &o,
+            a.time,
+            a.bits.as_ref(),
+            &a.bits_format,
+            a.differential,
+            a.json,
+            out,
+        );
+    }
+    let fc = a.fc.context("enter --fc (carrier)")?;
+    let br = a.br.context("enter --br (symbol rate)")?;
     let sig = load_signal(&a.file, &a.raw, a.channel)?;
     let sel = cli_selection(sig.info.sample_rate, a.time, None);
     let kind = match a.kind {
@@ -813,6 +866,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             64 => ConstellationKind::Qam64,
             q => bail!("--qam must be 16, 32 or 64, got {q}"),
         },
+        DemodKind::Fsk2 | DemodKind::Mfsk => unreachable!("handled above"),
     };
     let rrc = match a.rrc.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "0" => None,
@@ -836,8 +890,8 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         )
     })?;
     let dp = DemodParams {
-        carrier: a.fc,
-        br: a.br,
+        carrier: fc,
+        br,
         n_ary: a.n_ary,
         kind,
         rrc,
@@ -974,15 +1028,12 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             a.file.display()
         );
     }
-    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    // Parameters (Br, Hz scale…) of a file written by Signals Analyzer carry over (G-5).
+    let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
+    let sig = doc.signal;
     let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
     let d = op
-        .apply(
-            &sig,
-            &sel,
-            &sa_core::SignalParams::default(),
-            &sa_dsp::no_progress,
-        )
+        .apply(&sig, &sel, &doc.params, &sa_dsp::no_progress)
         .map_err(|e| match e {
             OpError::Cancelled => anyhow::anyhow!("cancelled"),
             OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", op.kind.name()),
@@ -1382,6 +1433,29 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
             complex: a.complex,
             seed: a.seed,
         }),
+        GenKind::C4fm => sa_gen::c4fm(a.sr, a.freq, n, a.amp, a.seed).0,
+        GenKind::Gfsk => {
+            let mut rng = sa_gen::Rng::new(a.seed);
+            let nsym = (n as f64 * a.baud / a.sr).ceil() as usize + 8;
+            let dev: Vec<f64> = (0..nsym)
+                .map(|_| {
+                    let d = a.h * a.baud / 2.0;
+                    if rng.next_u64() & 1 == 1 { d } else { -d }
+                })
+                .collect();
+            sa_gen::fm_symbols(
+                &sa_gen::FmParams {
+                    sample_rate: a.sr,
+                    carrier: a.freq,
+                    baud: a.baud,
+                    len: n,
+                    amp: a.amp,
+                    pulse: sa_gen::FreqPulse::Gaussian { bt: a.bt },
+                    complex: a.complex,
+                },
+                &dev,
+            )
+        }
         GenKind::Bpsk | GenKind::Qpsk | GenKind::Psk8 | GenKind::Qam16 | GenKind::Pi4Dqpsk => {
             sa_gen::psk(&PskParams {
                 modulation: if matches!(a.kind, GenKind::Bpsk) {

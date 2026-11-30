@@ -12,6 +12,7 @@
 //!   SNR and uncertainty ([`measure::line`]); quick frequency of a short fragment (W-5).
 //! * [`detect`]: analytic signal, T-6 quadrature amplitude detector (envelope), T-7 modified
 //!   amplitude detector for the MFSK clock.
+//! * [`discriminator`]: T-12 frequency / phase detector (instantaneous frequency in Hz).
 //! * [`spectrum`]: averaged (Welch / max-hold) power spectrum with a peak list (SP-1, SP-2).
 //! * [`correlate`]: FFT-based ACF (T-10) and normalized CCF (T-22).
 //! * [`iir`]: soft zero-phase low-pass "cycles" (W-3) and the DC-block high-pass (W-4).
@@ -24,6 +25,7 @@
 
 pub mod correlate;
 pub mod detect;
+pub mod discriminator;
 pub mod fir;
 pub mod iir;
 pub mod interp;

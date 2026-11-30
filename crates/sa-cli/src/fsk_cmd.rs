@@ -1,0 +1,660 @@
+//! M5 commands: AOF, Count freqs, FSK-2 / MFSK demodulators, FSK shape (h, B·T), bit viewer.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+use sa_analysis::fsk::{self, BitMapping, FskDemodParams, aof, bitview, demod, histogram};
+use sa_analysis::phaseplane::BitFormat;
+use sa_core::{OpRecord, Signal, SignalParams};
+
+use crate::{RawArgs, cli_selection, load_signal, op_error, parse_pair};
+
+/// A loaded file with the Signals Analyzer metadata it carries (Save As / `sa op`).
+pub struct Doc {
+    pub signal: Signal,
+    pub params: SignalParams,
+    pub op: Option<OpRecord>,
+}
+
+/// Load a file and its metadata (`saOP` chunk / RAW sidecar).
+pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
+    let signal = load_signal(file, raw, channel)?;
+    let meta = if raw.raw || raw.sample_type.is_some() {
+        sa_io::read_sidecar_meta(file)
+    } else {
+        sa_io::WavFile::open(file)
+            .ok()
+            .and_then(|w| w.format().sa_meta.clone())
+    };
+    let m = meta.as_deref().and_then(sa_core::DocMeta::parse);
+    Ok(Doc {
+        signal,
+        params: m.as_ref().map(|m| m.params).unwrap_or_default(),
+        op: m.map(|m| m.op),
+    })
+}
+
+fn real_values(s: &Signal) -> Vec<f32> {
+    match &s.samples {
+        sa_core::Samples::Real(v) => v.to_vec(),
+        sa_core::Samples::Complex(v) => v.iter().map(|c| c.re).collect(),
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct AofArgs {
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// H markers: frequency band LO:HI in Hz (required).
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: (f64, f64),
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// Block length L in samples (default ⅓ symbol with --br, else 2 ms).
+    #[arg(long)]
+    block: Option<usize>,
+    /// Step S in samples (default L/4).
+    #[arg(long)]
+    step: Option<usize>,
+    /// Br (for the default block length).
+    #[arg(long)]
+    br: Option<f64>,
+    /// Smallest block quality for the histogram (0…1).
+    #[arg(long, default_value_t = 0.8)]
+    min_quality: f64,
+    /// Print the histogram mode result (tones, spacing) — always computed; with --hist the
+    /// histogram peaks are listed too.
+    #[arg(long)]
+    hist: bool,
+    /// Write the points as CSV (t_s,f_hz,q).
+    #[arg(long, value_name = "CSV")]
+    csv: Option<PathBuf>,
+    /// Print the result as JSON (without the points).
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
+    let d = load_doc(&a.file, &a.raw, a.channel)?;
+    let sr = d.signal.info.sample_rate;
+    let sel = cli_selection(sr, a.time, Some(a.freq));
+    let br = a.br.or(d.params.baud_rate.map(|b| b.value));
+    let mut p = aof::default_params(sr, br);
+    if let Some(l) = a.block {
+        p.block = l;
+        p.step = (l / 4).max(1);
+    }
+    if let Some(s) = a.step {
+        p.step = s;
+    }
+    p.min_quality = a.min_quality;
+    let r = aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
+    if let Some(path) = &a.csv {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        writeln!(w, "t_s,f_hz,q")?;
+        for pt in &r.points {
+            writeln!(w, "{:.6},{:.4},{:.4}", pt.t, pt.f, pt.q)?;
+        }
+    }
+    if a.json {
+        let v = serde_json::json!({
+            "points": r.points.len(),
+            "block": r.params.block,
+            "step": r.params.step,
+            "band": r.band,
+            "tones": r.tones,
+            "peaks": if a.hist { serde_json::to_value(&r.peaks)? } else { serde_json::Value::Null },
+            "min_element_s": r.min_element_s,
+            "suggested_block": r.suggested_block,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "AOF: {} points (L {} samples = {:.3} ms, S {}), band {:.2}–{:.2} Hz",
+        r.points.len(),
+        r.params.block,
+        1000.0 * r.params.block as f64 / sr,
+        r.params.step,
+        r.band.0,
+        r.band.1
+    )?;
+    let t = &r.tones;
+    writeln!(
+        out,
+        "Histogram: {} frequencies, spacing {}",
+        t.tones.len(),
+        t.spacing.map_or("-".into(), |s| format!("{s:.3} Hz"))
+    )?;
+    if let Some(g) = &t.grid {
+        writeln!(out, "  grid of {} lines (channels {:?})", g.n, g.channels)?;
+    }
+    for (f, c) in t.tones.iter().zip(&t.counts) {
+        writeln!(out, "  {f:.3} Hz  ({c} points)")?;
+    }
+    if a.hist {
+        for p in &r.peaks {
+            writeln!(out, "  peak {:.3} Hz, mass {:.0}", p.pos, p.mass)?;
+        }
+    }
+    if let (Some(me), Some(l)) = (r.min_element_s, r.suggested_block) {
+        writeln!(
+            out,
+            "Minimum element {:.3} ms (≈ {:.2} Bd); recommended L ≈ {l} samples (⅓ element)",
+            me * 1000.0,
+            1.0 / me
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+pub struct CountFreqsArgs {
+    /// Input file: a discriminator output (phase detector) or any WF signal.
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L).
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// Marker on the lowest channel (value units: Hz for a phase-detector output).
+    #[arg(long, allow_negative_numbers = true)]
+    lo: f64,
+    /// Marker on the highest channel.
+    #[arg(long, allow_negative_numbers = true)]
+    hi: f64,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// Treat the values as Hz even without Signals Analyzer metadata.
+    #[arg(long)]
+    hz: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
+    let d = load_doc(&a.file, &a.raw, a.channel)?;
+    let x = real_values(&d.signal);
+    let sel = cli_selection(d.signal.info.sample_rate, a.time, None);
+    let (s0, s1) = sel.time_clamped(x.len()).unwrap_or((0, x.len()));
+    let hz = a.hz || d.params.hz_scale;
+    let r = histogram::count_freqs_values(&x[s0..s1], a.lo, a.hi);
+    if a.json {
+        let v = match &r {
+            Ok(c) => serde_json::json!({
+                "ok": true, "grid": c.grid.n, "step": c.grid.step, "hz_scale": hz,
+                "start": c.grid.start, "channels": c.grid.channels,
+                "rms_residual_steps": c.grid.rms_residual, "markers": c.markers,
+                "ambiguous": !c.alternatives.is_empty(), "alternatives": c.alternatives,
+                "weak_midlines": c.weak_midlines,
+            }),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+        };
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    match r {
+        Ok(c) => {
+            let unit = if hz { " Hz" } else { "" };
+            writeln!(out, "Count freqs: grid of {} frequencies", c.grid.n)?;
+            if hz {
+                writeln!(out, "  Δf {:.4}{unit}", c.grid.step)?;
+            } else {
+                writeln!(
+                    out,
+                    "  step {:.6} (unitless: the file has no Hz scale; use --hz for a \
+                     phase-detector output without metadata)",
+                    c.grid.step
+                )?;
+            }
+            writeln!(
+                out,
+                "  first line {:.4}{unit}, {} channels occupied ({:.0} %), fit RMS {:.3} steps",
+                c.grid.start,
+                c.grid.channels.len(),
+                100.0 * c.grid.channels.len() as f64 / c.grid.n as f64,
+                c.grid.rms_residual
+            )?;
+            if c.weak_midlines >= 2 {
+                writeln!(
+                    out,
+                    "  warning: weak lines between channels ({}): N may be {}",
+                    c.weak_midlines,
+                    2 * c.grid.n - 1
+                )?;
+            }
+            if !c.alternatives.is_empty() {
+                writeln!(
+                    out,
+                    "  warning: ambiguous — grids of {:?} fit about as well (more lines or a \
+                     longer fragment needed)",
+                    c.alternatives
+                )?;
+            }
+            Ok(())
+        }
+        Err(e) => bail!("Count freqs: {e}"),
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct FskParamsArgs {
+    /// Phase-detector output (Hz).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L).
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// Symbol rate in Bd (default: the file's Br).
+    #[arg(long)]
+    br: Option<f64>,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// The phase detector's LPF cut-off (default: from the file's metadata).
+    #[arg(long)]
+    lpf: Option<f64>,
+    /// Treat the values as Hz even without Signals Analyzer metadata.
+    #[arg(long)]
+    hz: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run_fsk_params(a: &FskParamsArgs, out: &mut impl Write) -> Result<()> {
+    let d = load_doc(&a.file, &a.raw, a.channel)?;
+    if !(a.hz || d.params.hz_scale) {
+        bail!(
+            "the file is not a phase-detector output in Hz (no Signals Analyzer metadata); run \
+             `sa op phase-detector` first, or pass --hz"
+        );
+    }
+    let br =
+        a.br.or(d.params.baud_rate.map(|b| b.value))
+            .context("enter --br (symbol rate)")?;
+    let x = real_values(&d.signal);
+    let sr = d.signal.info.sample_rate;
+    let sel = cli_selection(sr, a.time, None);
+    let range = sel.time_clamped(x.len()).unwrap_or((0, x.len()));
+    let lpf = match a.lpf {
+        Some(f) => Some((f, 1)),
+        None => d.op.as_ref().and_then(fsk::recorded_lpf),
+    };
+    let r = fsk::fsk_shape(&x, range, sr, br, lpf).map_err(anyhow::Error::msg)?;
+    if a.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
+        return Ok(());
+    }
+    writeln!(out, "{}", r.label)?;
+    writeln!(
+        out,
+        "  h {:.4}, shift {:.3} Hz (= {:.3}·Br), deviation ±{:.3} Hz, centre {:.3} Hz",
+        r.h,
+        r.shift_hz,
+        r.shift_hz / br,
+        r.deviation_hz,
+        r.centre_hz
+    )?;
+    writeln!(
+        out,
+        "  Gaussian fit B·T {:.3} (RMS {:.3} Hz) vs rectangular (RMS {:.3} Hz), {} symbols{}",
+        r.bt_fit,
+        r.gauss_rms_hz,
+        r.rect_rms_hz,
+        r.symbols,
+        lpf.map_or(String::new(), |(f, _)| format!(", LPF {f} Hz modelled"))
+    )?;
+    writeln!(out, "  confidence {:.2}", r.confidence)?;
+    Ok(())
+}
+
+/// FSK-2 / MFSK demodulation (`sa demod fsk2|mfsk`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_fsk_demod(
+    file: &PathBuf,
+    raw: &RawArgs,
+    channel: u16,
+    fsk2: bool,
+    o: &FskDemodOpts,
+    time: Option<(f64, f64)>,
+    bits_path: Option<&PathBuf>,
+    bits_format: &str,
+    differential: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let d = load_doc(file, raw, channel)?;
+    let sr = d.signal.info.sample_rate;
+    let br =
+        o.br.or(d.params.baud_rate.map(|b| b.value))
+            .context("enter --br (symbol rate)")?;
+    let levels = if fsk2 { 2 } else { o.levels };
+    let (lo, hi) = (
+        o.lo.context("put --lo on the lowest level")?,
+        o.hi.context("put --hi on the highest level")?,
+    );
+    let mut p = FskDemodParams::new(br, levels, lo, hi);
+    p.threshold = o.threshold;
+    p.auto_phase = !o.manual_phase;
+    p.phase = o.clock_phase;
+    p.fine = o.fine;
+    if let Some(w) = o.integrate {
+        p.integrate = w;
+    }
+    if o.rectify {
+        // Markers / threshold are in the folded domain; the centre is given in the raw one.
+        p.rectify = true;
+        p.rect_centre = Some(o.rect_centre.context(
+            "--rectify needs --rect-centre (the centre frequency, raw domain); --lo/--hi are \
+             then the folded levels, e.g. 600 and 1800 for C4FM",
+        )?);
+    }
+    if let Some(l) = &o.lines {
+        let v: Result<Vec<f64>, _> = l.split(',').map(|t| t.trim().parse::<f64>()).collect();
+        p.level_lines = Some(v.context("bad --lines (comma-separated values)")?);
+    }
+    let sel = cli_selection(sr, time, None);
+    let r = fsk::demodulate(&d.signal, &sel, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Demodulation", e))?;
+    let map = BitMapping {
+        gray: o.gray,
+        invert: o.invert,
+        differential,
+        custom: match o.map.as_deref() {
+            None => None,
+            Some("apco25" | "apco") => {
+                Some(demod::parse_map(demod::APCO25_MAP, levels).map_err(anyhow::Error::msg)?)
+            }
+            Some(m) => Some(demod::parse_map(m, levels).map_err(anyhow::Error::msg)?),
+        },
+    };
+    let (codes, bits) = demod::map_symbols(&r.symbols, levels, &map);
+    let fmt = BitFormat::parse(bits_format)
+        .with_context(|| format!("bad --bits-format '{bits_format}' (bin, bytes, hex, symbols)"))?;
+    if let Some(path) = bits_path {
+        if sa_io::same_file(path, file) {
+            bail!("refusing to overwrite the source file {}", file.display());
+        }
+        std::fs::write(path, demod::format_bits(&bits, &codes, levels, fmt))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    let runs = demod::run_stats(&bits);
+    if json {
+        let v = serde_json::json!({
+            "levels": levels,
+            "symbols": r.symbols.len(),
+            "bits": bits.len(),
+            "lines": r.lines,
+            "threshold": r.threshold,
+            "timing": {"phase": r.timing.phase, "br_tracked": r.timing.br_tracked,
+                       "line_db": r.timing.line_db, "locked": r.timing.locked,
+                       "segments": r.timing.segments},
+            "level_stats": r.level_stats,
+            "ambiguous": r.ambiguous,
+            "runs": runs,
+            "first_codes": demod::format_bits(&bits, &codes[..codes.len().min(64)], levels, BitFormat::Symbols)
+                .iter().map(|&c| c as char).collect::<String>(),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{} demodulator: {} symbols at {} Bd, {} bits",
+        if fsk2 {
+            "FSK-2".to_string()
+        } else {
+            format!("MFSK-{levels}")
+        },
+        r.symbols.len(),
+        br,
+        bits.len()
+    )?;
+    writeln!(
+        out,
+        "  timing: {} phase {:.3} symbol, clock line {:.1} dB, tracked Br {:.4} Bd",
+        if p.auto_phase { "auto" } else { "manual" },
+        r.timing.phase,
+        r.timing.line_db,
+        r.timing.br_tracked
+    )?;
+    writeln!(
+        out,
+        "  levels at the sync instants (line: mean ± std, count):"
+    )?;
+    for l in &r.level_stats {
+        writeln!(
+            out,
+            "    {:>12.3}: {:>12.3} ± {:<8.3} {}",
+            l.line, l.mean, l.std, l.count
+        )?;
+    }
+    if p.auto_phase && !r.timing.locked {
+        writeln!(
+            out,
+            "  warning: clock line weak ({:.1} dB): check Br",
+            r.timing.line_db
+        )?;
+        eprintln!("warning: clock line weak: check Br");
+    }
+    if !p.rectify {
+        let (b0, b1) = fsk::suggested_band(r.lines[0], r.lines[r.lines.len() - 1], br);
+        writeln!(
+            out,
+            "  tip: phase detector H band {b0:.1}…{b1:.1} Hz (tones ± Br/2) gives the lowest \
+             implementation loss"
+        )?;
+    }
+    writeln!(out, "  ambiguous decisions: {:.2} %", 100.0 * r.ambiguous)?;
+    writeln!(out, "  inversion check: {}", runs.summary())?;
+    if let Some(path) = bits_path {
+        writeln!(
+            out,
+            "Wrote {} bits ({}) to {}",
+            bits.len(),
+            fmt.name(),
+            path.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// Options of `sa demod fsk2|mfsk`.
+#[derive(Debug, Args, Clone)]
+pub struct FskDemodOpts {
+    /// Symbol rate (from `--br`, or the file's Br).
+    #[arg(skip)]
+    pub br: Option<f64>,
+    /// MFSK: number of levels (2…256).
+    #[arg(long, default_value_t = 4)]
+    pub levels: u32,
+    /// FSK/MFSK: marker on the lowest level (Hz for a phase-detector output).
+    #[arg(long, allow_negative_numbers = true)]
+    pub lo: Option<f64>,
+    /// FSK/MFSK: marker on the highest level.
+    #[arg(long, allow_negative_numbers = true)]
+    pub hi: Option<f64>,
+    /// FSK/MFSK: individual level lines, comma-separated (ascending, --levels values).
+    #[arg(long)]
+    pub lines: Option<String>,
+    /// FSK-2: decision line (default midway between the markers).
+    #[arg(long, allow_negative_numbers = true)]
+    pub threshold: Option<f64>,
+    /// FSK/MFSK: auto phase sync off (use --clock-phase / --fine).
+    #[arg(long)]
+    pub manual_phase: bool,
+    /// FSK/MFSK: fine phase of the decision instant, symbols (±0.5).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub fine: f64,
+    /// FSK/MFSK: double half-wave detector (decide on |x − centre|, D-4); --lo/--hi/--threshold
+    /// are then folded levels and --rect-centre is required.
+    #[arg(long)]
+    pub rectify: bool,
+    /// FSK/MFSK: centre of the double half-wave detector (raw domain, e.g. the carrier).
+    #[arg(long, allow_negative_numbers = true)]
+    pub rect_centre: Option<f64>,
+    /// FSK/MFSK: integrate-and-dump window around the decision instant, symbols (0 = point
+    /// sample).
+    /// (Default: 0.5 for FSK-2, 0 for MFSK.)
+    #[arg(long)]
+    pub integrate: Option<f64>,
+    /// FSK/MFSK: Gray code instead of natural binary.
+    #[arg(long)]
+    pub gray: bool,
+    /// FSK/MFSK: invert the stream.
+    #[arg(long)]
+    pub invert: bool,
+    /// FSK/MFSK: custom bits per level, e.g. `0:11,1:10,2:00,3:01` or `apco25`.
+    #[arg(long)]
+    pub map: Option<String>,
+    /// Manual clock phase (symbols); set from the PSK option of the same name.
+    #[arg(skip)]
+    pub clock_phase: f64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BitsCmd {
+    /// Raster of the bit stream with suggested row widths (D-30).
+    View(BitsArgs),
+    /// Search a sync word (0/1 or 0x… HEX) with up to --errors differences.
+    Search(BitsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BitsArgs {
+    /// Bit file: 0/1 text, HEX with x, or binary bytes.
+    file: PathBuf,
+    /// Bits per row (default: the best suggested period).
+    #[arg(long)]
+    width: Option<usize>,
+    /// Rows to print (view).
+    #[arg(long, default_value_t = 40)]
+    rows: usize,
+    /// Sync word (search; view highlights it with brackets).
+    #[arg(long)]
+    pattern: Option<String>,
+    /// Allowed bit errors in the sync word.
+    #[arg(long, default_value_t = 0)]
+    errors: usize,
+    /// Also find the inverted pattern.
+    #[arg(long)]
+    inverted: bool,
+    /// Invert the stream first.
+    #[arg(long)]
+    invert: bool,
+    /// Differential decoding first.
+    #[arg(long)]
+    differential: bool,
+    /// Longest period to search.
+    #[arg(long, default_value_t = bitview::MAX_PERIOD)]
+    max_period: usize,
+    /// Input format: text (0/1), hex (x-separated), bytes (binary); default: guessed.
+    #[arg(long)]
+    format: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
+    let (a, search) = match c {
+        BitsCmd::View(a) => (a, false),
+        BitsCmd::Search(a) => (a, true),
+    };
+    let data = std::fs::read(&a.file).with_context(|| format!("reading {}", a.file.display()))?;
+    let fmt = match a.format.as_deref() {
+        None => bitview::guess_format(&data),
+        Some("text" | "bin" | "01") => bitview::BitFileFormat::Text,
+        Some("hex") => bitview::BitFileFormat::Hex,
+        Some("bytes" | "binary" | "raw") => bitview::BitFileFormat::Bytes,
+        Some(f) => bail!("bad --format '{f}' (text, hex, bytes)"),
+    };
+    let bits = bitview::transform(&bitview::parse_bits(&data, fmt), a.invert, a.differential);
+    let periods = bitview::find_periods(&bits, a.max_period, 5);
+    let pattern = a
+        .pattern
+        .as_deref()
+        .map(bitview::parse_pattern)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let matches = pattern
+        .as_ref()
+        .map(|p| bitview::search(&bits, p, a.errors, a.inverted))
+        .unwrap_or_default();
+    if search && pattern.is_none() {
+        bail!("enter --pattern");
+    }
+    if a.json {
+        let v = serde_json::json!({
+            "bits": bits.len(), "format": format!("{fmt:?}"),
+            "periods": periods, "matches": matches,
+            "match_spacing": matches.windows(2).map(|w| w[1].pos - w[0].pos).collect::<Vec<_>>(),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(out, "{} bits ({fmt:?})", bits.len())?;
+    writeln!(
+        out,
+        "Suggested row widths: {}",
+        periods
+            .iter()
+            .map(|p| format!("{} ({:.2})", p.period, p.score))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )?;
+    if search {
+        writeln!(out, "{} matches:", matches.len())?;
+        for m in matches.iter().take(200) {
+            writeln!(
+                out,
+                "  bit {:>8}  errors {}{}",
+                m.pos,
+                m.errors,
+                if m.inverted { "  (inverted)" } else { "" }
+            )?;
+        }
+        return Ok(());
+    }
+    let w = a
+        .width
+        .or(periods.first().map(|p| p.period))
+        .unwrap_or(64)
+        .max(1);
+    let plen = pattern.as_ref().map_or(0, |p| p.len());
+    let mut hl = vec![false; bits.len()];
+    for m in &matches {
+        for h in hl.iter_mut().skip(m.pos).take(plen) {
+            *h = true;
+        }
+    }
+    for (r, row) in bits.chunks(w).take(a.rows).enumerate() {
+        let mut s = String::with_capacity(w * 2);
+        for (i, &b) in row.iter().enumerate() {
+            let k = r * w + i;
+            let c = if b == 1 { '1' } else { '0' };
+            if hl[k] && (k == 0 || !hl[k - 1]) {
+                s.push('[');
+            }
+            s.push(c);
+            if hl[k] && (k + 1 == bits.len() || !hl[k + 1]) {
+                s.push(']');
+            }
+        }
+        writeln!(out, "{:>8} {s}", r * w)?;
+    }
+    Ok(())
+}

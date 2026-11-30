@@ -80,6 +80,18 @@ pub enum ViewAction {
     PhasePlane,
     /// Open the Harmonics (X^N) window on the V × H selection (H-1).
     Harmonics,
+    /// Open the AOF window on the V × H selection (A-1).
+    Aof,
+    /// Open an FSK-2 / MFSK demodulator on the V fragment (W-6); `levels` 0 → n-Ary or 4;
+    /// `markers` on the extreme levels.
+    FskDemod {
+        levels: u32,
+        markers: Option<(f64, f64)>,
+    },
+    /// Open the VMW raster window (V-1).
+    Vmw,
+    /// Set n-Ary and shift of the document (Count freqs / AOF).
+    SetGrid(u32, Option<f64>),
 }
 
 /// Initial sonogram settings from the command line (mainly for `--screenshot`).
@@ -515,6 +527,23 @@ impl SonogramView {
                 .clicked()
             {
                 actions.push(ViewAction::PhasePlane);
+                ui.close();
+            }
+            if ui
+                .add_enabled(vh, egui::Button::new("AOF"))
+                .on_disabled_hover_text("Set the V and H markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::Aof);
+                ui.close();
+            }
+            if ui
+                .add_enabled(sel.freq.is_some(), egui::Button::new("Phase detector"))
+                .on_hover_text(OpKind::PhaseDetector.tooltip())
+                .on_disabled_hover_text("Set the H markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::OpWave(Operation::new(OpKind::PhaseDetector)));
                 ui.close();
             }
             if ui
@@ -1265,6 +1294,27 @@ impl SonogramView {
                 vh(),
             ) {
                 actions.push(ViewAction::PhasePlane);
+            }
+            ui.separator();
+            ui.label(RichText::new("FSK").strong());
+            let pd = Operation::new(OpKind::PhaseDetector);
+            if button(
+                ui,
+                "Phase detector",
+                OpKind::PhaseDetector.tooltip(),
+                pd.check(signal, sel),
+            ) {
+                actions.push(ViewAction::OpWave(pd));
+            }
+            if button(
+                ui,
+                "AOF",
+                "AOF — approximation by one frequency: a sliding block of the V × H selection \
+                 is fitted by one tone (time × frequency points); histogram mode gives the \
+                 number of tones and their spacing",
+                vh(),
+            ) {
+                actions.push(ViewAction::Aof);
             }
             ui.separator();
             let measured = params.baud_rate.map(|b| b.value);

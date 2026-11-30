@@ -1,0 +1,317 @@
+//! AOF window (A-1…A-4): block length L and step S, Start / Stop with progress, the time ×
+//! frequency scatter of the block frequencies (zoom with the wheel / Cmd + wheel, double click
+//! resets), the histogram mode panel with the tones, their spacing and the recommended block
+//! length; Set n-Ary / Shift into the Params bar.
+
+use eframe::egui::{self, Color32, RichText};
+use egui_plot::{Plot, PlotPoints, Points};
+use sa_analysis::fsk::aof::{self, AofParams, AofResult};
+use sa_core::{DocId, Selection, Signal};
+use sa_jobs::{JobHandle, JobOutcome};
+
+/// Largest number of scatter points drawn per frame.
+const MAX_DRAWN: usize = 60_000;
+
+/// Actions for the app.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AofAction {
+    /// Set n-Ary (number of tones or grid size).
+    SetNary(u32),
+    /// Set the tone spacing (Shift), Hz.
+    SetShift(f64),
+}
+
+/// An AOF window.
+pub struct AofWin {
+    pub id: u64,
+    pub doc: DocId,
+    pub title: String,
+    pub open: bool,
+    signal: Signal,
+    sel: Selection,
+    params: AofParams,
+    job: Option<JobHandle<Result<AofResult, String>>>,
+    result: Option<AofResult>,
+    error: Option<String>,
+    show_hist: bool,
+    good_only: bool,
+}
+
+impl std::fmt::Debug for AofWin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AofWin")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AofWin {
+    /// New window on the V × H selection; starts the first run (A-2: L from Br if known).
+    pub fn new(
+        id: u64,
+        doc: DocId,
+        title: &str,
+        signal: Signal,
+        sel: Selection,
+        br: Option<f64>,
+    ) -> AofWin {
+        let params = aof::default_params(signal.info.sample_rate, br);
+        let mut w = AofWin {
+            id,
+            doc,
+            title: format!("AOF: {title}"),
+            open: true,
+            signal,
+            sel,
+            params,
+            job: None,
+            result: None,
+            error: None,
+            show_hist: true,
+            good_only: false,
+        };
+        w.start();
+        w
+    }
+
+    /// No job running.
+    pub fn is_settled(&mut self) -> bool {
+        self.poll();
+        self.job.is_none()
+    }
+
+    /// Screenshot mode settings (`block`, `step`).
+    pub fn apply_kv(&mut self, k: &str, v: &str) {
+        let n = v.parse::<usize>().ok();
+        match k {
+            "block" | "l" => self.params.block = n.unwrap_or(self.params.block),
+            "step" | "s" => self.params.step = n.unwrap_or(self.params.step),
+            _ => eprintln!("unknown AOF key '{k}'"),
+        }
+        self.start();
+    }
+
+    fn start(&mut self) {
+        let (s, sel, p) = (self.signal.clone(), self.sel, self.params);
+        self.error = None;
+        self.job = Some(sa_jobs::spawn("AOF", move |ctx| {
+            let prog = crate::loader::job_progress(ctx, 1.0);
+            match aof::aof(&s, &sel, &p, &prog) {
+                Ok(r) => Ok(Ok(r)),
+                Err(sa_analysis::OpError::Cancelled) => Err(sa_jobs::Cancelled),
+                Err(sa_analysis::OpError::Invalid(m)) => Ok(Err(m)),
+            }
+        }));
+    }
+
+    fn poll(&mut self) {
+        if let Some(h) = &mut self.job
+            && let Some(o) = h.take_result()
+        {
+            self.job = None;
+            match o {
+                JobOutcome::Done(Ok(r)) => self.result = Some(r),
+                JobOutcome::Done(Err(e)) => self.error = Some(e),
+                JobOutcome::Panicked(m) => self.error = Some(format!("internal error: {m}")),
+                JobOutcome::Cancelled => {}
+            }
+        }
+    }
+
+    /// Draw the window.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<AofAction> {
+        self.poll();
+        let mut actions = Vec::new();
+        let sr = self.signal.info.sample_rate;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("L");
+            ui.add(egui::DragValue::new(&mut self.params.block).range(4..=65_536))
+                .on_hover_text("Block length in samples (≈ ⅓ of the shortest element, A-2)");
+            ui.label(
+                RichText::new(format!(
+                    "= {:.3} ms",
+                    1000.0 * self.params.block as f64 / sr
+                ))
+                .weak(),
+            );
+            ui.label("S");
+            ui.add(egui::DragValue::new(&mut self.params.step).range(1..=65_536))
+                .on_hover_text("Step between blocks, samples");
+            ui.label("min quality");
+            ui.add(
+                egui::DragValue::new(&mut self.params.min_quality)
+                    .range(0.0..=1.0)
+                    .speed(0.01),
+            )
+            .on_hover_text("Blocks with a lower one-tone quality are left out of the histogram");
+            let running = self.job.is_some();
+            if ui
+                .add_enabled(!running, egui::Button::new("▶ Start"))
+                .clicked()
+            {
+                self.start();
+            }
+            if running {
+                if ui.button("■ Stop").clicked() {
+                    self.job = None; // dropping the handle cancels the job
+                }
+                let p = self.job.as_ref().map_or(0.0, |j| j.progress());
+                ui.add(
+                    egui::ProgressBar::new(p)
+                        .desired_width(120.0)
+                        .show_percentage(),
+                );
+            }
+            if let Some(l) = self.result.as_ref().and_then(|r| r.suggested_block)
+                && l != self.params.block
+                && ui
+                    .button(format!("Use L = {l}"))
+                    .on_hover_text(
+                        "Recommended block: ⅓ of the minimum element measured on this run",
+                    )
+                    .clicked()
+            {
+                self.params.block = l;
+                self.params.step = (l / 4).max(1);
+                self.start();
+            }
+            ui.checkbox(&mut self.show_hist, "Histogram");
+            ui.checkbox(&mut self.good_only, "Good blocks only");
+            let (a, b) = self
+                .sel
+                .time_clamped(self.signal.info.len)
+                .unwrap_or((0, self.signal.info.len));
+            ui.label(RichText::new(format!("{} samples between V", b - a)).weak());
+        });
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(Color32::from_rgb(255, 120, 90)));
+        }
+        let Some(r) = &self.result else {
+            ui.label(RichText::new("computing…").weak());
+            return actions;
+        };
+        let h = ui.available_height().max(200.0);
+        let side = if self.show_hist { 300.0 } else { 0.0 };
+        let link = egui::Id::unique(("aof_link", self.id));
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - side).max(200.0);
+            ui.allocate_ui(egui::vec2(w, h), |ui| {
+                Plot::new(("aof_plot", self.id))
+                    .height(h - 6.0)
+                    .x_axis_label("time, s")
+                    .y_axis_label("Hz")
+                    .link_axis(link, egui::Vec2b::new(false, true))
+                    .show(ui, |pu| {
+                        let b = pu.plot_bounds();
+                        let (x0, x1) = (b.min()[0], b.max()[0]);
+                        let vis: Vec<&aof::AofPoint> = r
+                            .points
+                            .iter()
+                            .filter(|p| p.t >= x0 && p.t <= x1)
+                            .filter(|p| !self.good_only || f64::from(p.q) >= r.params.min_quality)
+                            .collect();
+                        let step = (vis.len() / MAX_DRAWN).max(1);
+                        let (good, bad): (Vec<[f64; 2]>, Vec<[f64; 2]>) = {
+                            let mut g = Vec::new();
+                            let mut bd = Vec::new();
+                            for p in vis.iter().step_by(step) {
+                                if f64::from(p.q) >= r.params.min_quality {
+                                    g.push([p.t, p.f]);
+                                } else {
+                                    bd.push([p.t, p.f]);
+                                }
+                            }
+                            (g, bd)
+                        };
+                        pu.points(
+                            Points::new("blocks", PlotPoints::from(good))
+                                .radius(1.2)
+                                .color(Color32::from_rgb(110, 220, 255)),
+                        );
+                        pu.points(
+                            Points::new("low quality", PlotPoints::from(bad))
+                                .radius(1.0)
+                                .color(Color32::from_gray(110)),
+                        );
+                        for &f in &r.tones.tones {
+                            pu.hline(
+                                egui_plot::HLine::new("", f)
+                                    .color(Color32::from_rgba_unmultiplied(250, 210, 60, 90)),
+                            );
+                        }
+                    });
+            });
+            if self.show_hist {
+                ui.vertical(|ui| {
+                    ui.set_width(side - 10.0);
+                    let hist = &r.histogram;
+                    let mx = hist.counts.iter().copied().fold(0.0, f64::max).max(1.0);
+                    Plot::new(("aof_hist", self.id))
+                        .height(h * 0.55)
+                        .link_axis(link, egui::Vec2b::new(false, true))
+                        .show_axes([false, true])
+                        .show(ui, |pu| {
+                            let bw = hist.bin_width();
+                            let bars: Vec<egui_plot::Bar> = hist
+                                .counts
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| **c > 0.0)
+                                .map(|(k, &c)| {
+                                    egui_plot::Bar::new(hist.centre(k), c / mx).width(bw)
+                                })
+                                .collect();
+                            pu.bar_chart(
+                                egui_plot::BarChart::new("histogram", bars)
+                                    .horizontal()
+                                    .color(Color32::from_rgb(70, 200, 90)),
+                            );
+                        });
+                    let t = &r.tones;
+                    ui.label(RichText::new(format!("{} frequencies", t.tones.len())).strong());
+                    if let Some(sp) = t.spacing {
+                        ui.label(RichText::new(format!("spacing {sp:.2} Hz")).strong());
+                    }
+                    if let Some(g) = &t.grid
+                        && g.n != t.tones.len()
+                    {
+                        ui.label(format!("grid of {} lines", g.n));
+                    }
+                    if let (Some(me), Some(l)) = (r.min_element_s, r.suggested_block) {
+                        ui.label(
+                            RichText::new(format!(
+                                "min element {:.3} ms (≈ {:.2} Bd), L ≈ {l}",
+                                me * 1000.0,
+                                1.0 / me
+                            ))
+                            .weak(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let n = t.grid.as_ref().map_or(t.tones.len(), |g| g.n) as u32;
+                        if n >= 2 && ui.button(format!("Set n-Ary {n}")).clicked() {
+                            actions.push(AofAction::SetNary(n));
+                        }
+                        if let Some(sp) = t.spacing
+                            && ui.button("Set Shift").clicked()
+                        {
+                            actions.push(AofAction::SetShift(sp));
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("aof_tones", self.id))
+                        .show(ui, |ui| {
+                            for (f, c) in t.tones.iter().zip(&t.counts) {
+                                ui.label(
+                                    RichText::new(format!("{f:>10.2} Hz  {c:>6}"))
+                                        .monospace()
+                                        .size(11.0),
+                                );
+                            }
+                        });
+                });
+            }
+        });
+        actions
+    }
+}

@@ -241,7 +241,10 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
 
 /// Progress callback for `sa-dsp` that forwards to a job (scaled to `[0, scale]`) and
 /// requests cancellation when the job is stopped.
-fn job_progress(ctx: &JobContext, scale: f32) -> impl Fn(f32) -> ControlFlow<()> + Sync + '_ {
+pub(crate) fn job_progress(
+    ctx: &JobContext,
+    scale: f32,
+) -> impl Fn(f32) -> ControlFlow<()> + Sync + '_ {
     move |f| {
         ctx.set_progress(scale * f);
         if ctx.is_cancelled() {

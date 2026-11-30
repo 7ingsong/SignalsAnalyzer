@@ -3423,6 +3423,8 @@ name = "sa-analysis"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "rayon",
+ "rustfft",
  "sa-core",
  "sa-dsp",
  "sa-gen",

@@ -106,6 +106,11 @@ pub struct WaveView {
     peaks: Vec<LagPeak>,
     /// `true` if this view is the main body of its document window (offers "Sonogram").
     pub is_main: bool,
+    /// The values are in Hz (phase-detector output, W-8): set by the app from the document.
+    pub hz_scale: bool,
+    /// "Sum" mode: level histogram with Count freqs (W-8).
+    pub sum: bool,
+    hist: crate::hist_panel::HistPanel,
 }
 
 impl std::fmt::Debug for WaveView {
@@ -194,13 +199,36 @@ impl WaveView {
             readout: String::new(),
             peaks: Vec::new(),
             is_main: false,
+            hz_scale: false,
+            sum: false,
+            hist: crate::hist_panel::HistPanel::new(salt),
         }
     }
 
     /// `true` once the overview is ready (screenshot mode).
     pub fn is_settled(&mut self) -> bool {
         self.poll();
-        !matches!(self.pyr, Pyr::Building(_))
+        !matches!(self.pyr, Pyr::Building(_)) && (!self.sum || self.hist.is_settled())
+    }
+
+    /// Markers of the histogram panel (for the demodulators, W-6).
+    pub fn hist_markers(&self) -> Option<(f64, f64)> {
+        match self.hist.markers {
+            [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+
+    /// Grid size found by Count freqs in the histogram panel.
+    pub fn hist_grid(&self) -> Option<usize> {
+        self.hist.grid().map(|g| g.n)
+    }
+
+    /// Screenshot mode: show the histogram with markers and run Count freqs.
+    pub fn startup_hist(&mut self, signal: &Signal, sel: &Selection, lo: f64, hi: f64) {
+        self.sum = true;
+        self.hist.markers = [Some(lo), Some(hi)];
+        self.hist.start_count(signal, sel);
     }
 
     fn poll(&mut self) {
@@ -259,6 +287,8 @@ impl WaveView {
         let info_h = 26.0;
         let side = if self.mode == WaveMode::Lag && !self.peaks.is_empty() {
             310.0
+        } else if self.sum && self.mode == WaveMode::Signal {
+            330.0
         } else {
             0.0
         };
@@ -273,7 +303,17 @@ impl WaveView {
             if side > 0.0 {
                 ui.vertical(|ui| {
                     ui.set_width(side - 10.0);
-                    self.peak_panel(ui, sel);
+                    if self.mode == WaveMode::Lag {
+                        self.peak_panel(ui, sel);
+                    } else {
+                        for a in self.hist.ui(ui, signal, sel, self.hz_scale, h) {
+                            match a {
+                                crate::hist_panel::HistAction::SetGrid(n, shift) => {
+                                    actions.push(ViewAction::SetGrid(n, shift));
+                                }
+                            }
+                        }
+                    }
                 });
             }
         });
@@ -329,6 +369,13 @@ impl WaveView {
                 ui.checkbox(&mut self.show_i, "I");
                 ui.checkbox(&mut self.show_q, "Q");
                 ui.checkbox(&mut self.show_mag, "|z|");
+            }
+            if self.mode == WaveMode::Signal {
+                ui.separator();
+                ui.toggle_value(&mut self.sum, "Sum").on_hover_text(
+                    "Histogram of the levels with H markers and Count freqs (W-8): green when \
+                     the values are in Hz (phase detector), light blue otherwise",
+                );
             }
             ui.separator();
             ui.toggle_value(&mut self.fullscreen, "Full screen")
@@ -475,6 +522,40 @@ impl WaveView {
                     None => "f: no periods found".into(),
                 });
             }
+            ui.separator();
+            let markers = self.hist_markers();
+            if ui
+                .button("FSK-2")
+                .on_hover_text(
+                    "Send the V fragment (whole signal without V markers) to the FSK-2 \
+                     demodulator (W-6); the histogram markers become its level markers",
+                )
+                .clicked()
+            {
+                actions.push(ViewAction::FskDemod { levels: 2, markers });
+            }
+            if ui
+                .button("MFSK")
+                .on_hover_text(
+                    "Send the V fragment to the universal MFSK demodulator (W-6); levels from \
+                     Count freqs (or n-Ary), markers from the histogram",
+                )
+                .clicked()
+            {
+                let levels = self.hist_grid().map_or(0, |n| n as u32);
+                actions.push(ViewAction::FskDemod { levels, markers });
+            }
+            if ui
+                .button("VMW")
+                .on_hover_text(
+                    "Raster display of the signal (V-1): rows of the V-marker Δt, stacked top \
+                     down",
+                )
+                .clicked()
+            {
+                actions.push(ViewAction::Vmw);
+            }
+            ui.separator();
             if ui
                 .button("Measure Freq")
                 .on_hover_text("Measurement of Freq (precise, spectral) of the V fragment")

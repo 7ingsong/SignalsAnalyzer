@@ -49,12 +49,27 @@ pub struct SignalParams {
     pub carrier: Option<Param>,
     /// Modulation order (2 for BPSK/FSK-2, 4 for QPSK, ...).
     pub n_ary: Option<u32>,
+    /// Spacing between adjacent FSK/MFSK tones ("Shift") in Hz (AOF, Count freqs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<Param>,
+    /// The sample values are frequencies in Hz (output of the phase detector T-12, and signals
+    /// derived from it by value-preserving operations such as LPF or Copy). The WF histogram
+    /// shows such a scale in Hz (green) and Count freqs reports Δf (W-8, D-22).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hz_scale: bool,
 }
 
 impl SignalParams {
     /// Set (or clear with `None`) the symbol rate; non-finite or non-positive values clear it.
     pub fn set_baud_rate(&mut self, value: Option<f64>, source: ParamSource) {
         self.baud_rate = value
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| Param::new(v, source));
+    }
+
+    /// Set (or clear with `None`) the tone spacing; non-finite or non-positive values clear it.
+    pub fn set_shift(&mut self, value: Option<f64>, source: ParamSource) {
+        self.shift = value
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| Param::new(v, source));
     }
@@ -79,6 +94,9 @@ impl SignalParams {
         if let Some(n) = self.n_ary {
             parts.push(format!("n-Ary {n}"));
         }
+        if let Some(s) = self.shift {
+            parts.push(format!("Shift {} Hz ({})", trim(s.value), s.source.label()));
+        }
         parts.join(", ")
     }
 }
@@ -99,11 +117,22 @@ mod tests {
             baud_rate: Some(Param::new(1200.0, ParamSource::Measured)),
             carrier: Some(Param::new(1800.5, ParamSource::Manual)),
             n_ary: Some(4),
+            shift: Some(Param::new(242.0, ParamSource::Measured)),
+            hz_scale: true,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: SignalParams = serde_json::from_str(&json).unwrap();
         assert_eq!(p, back);
         assert_eq!(SignalParams::default().baud_rate, None);
+        // Older metadata without the M5 fields still parses.
+        let old: SignalParams =
+            serde_json::from_str(r#"{"baud_rate":null,"carrier":null,"n_ary":null}"#).unwrap();
+        assert_eq!(old, SignalParams::default());
+        assert!(
+            !serde_json::to_string(&SignalParams::default())
+                .unwrap()
+                .contains("hz_scale")
+        );
     }
 
     #[test]

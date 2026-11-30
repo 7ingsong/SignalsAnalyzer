@@ -108,6 +108,8 @@ pub enum OpKind {
     Highpass,
     /// P-30…P-35 ISD corrector (blind equalizer, Auto) → corrected I/Q at 8 samples/symbol.
     IsdCorrect,
+    /// T-12 Frequency / phase detector: instantaneous frequency of the H band in Hz.
+    PhaseDetector,
 }
 
 /// What an operation needs from the window.
@@ -142,7 +144,7 @@ impl OpKind {
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
     /// correction, WF filters).
-    pub const ANALYSIS: [OpKind; 8] = [
+    pub const ANALYSIS: [OpKind; 9] = [
         OpKind::Envelope,
         OpKind::MfskClock,
         OpKind::Acf,
@@ -151,6 +153,7 @@ impl OpKind {
         OpKind::Lowpass,
         OpKind::Highpass,
         OpKind::IsdCorrect,
+        OpKind::PhaseDetector,
     ];
 
     /// Every operation: [`OpKind::ALL`] then [`OpKind::ANALYSIS`].
@@ -181,6 +184,7 @@ impl OpKind {
             OpKind::Lowpass => "lowpass",
             OpKind::Highpass => "highpass",
             OpKind::IsdCorrect => "isd_correct",
+            OpKind::PhaseDetector => "phase_detector",
         }
     }
 
@@ -191,6 +195,9 @@ impl OpKind {
             "lpf" => return Some(OpKind::Lowpass),
             "hpf" | "dc_block" => return Some(OpKind::Highpass),
             "isd" | "isd_corrector" => return Some(OpKind::IsdCorrect),
+            "pd" | "phase" | "fm" | "discriminator" | "freq_detector" => {
+                return Some(OpKind::PhaseDetector);
+            }
             _ => {}
         }
         OpKind::every().find(|k| k.name() == s)
@@ -219,6 +226,7 @@ impl OpKind {
             OpKind::Lowpass => "LPF",
             OpKind::Highpass => "HPF",
             OpKind::IsdCorrect => "ISD corrector",
+            OpKind::PhaseDetector => "Phase detector",
         }
     }
 
@@ -292,6 +300,13 @@ impl OpKind {
                  convergence (Auto). The corrected signal opens as a new I/Q window at 8 \
                  samples per symbol (demodulate it with clock recovery and RRC off)."
             }
+            OpKind::PhaseDetector => {
+                "Frequency / phase detector (discriminator): instantaneous frequency of the H \
+                 band in Hz, high-linearity and wideband (exact phase difference about the band \
+                 centre); clicks at low SNR are held and the output is limited to the band. \
+                 When Br is known a soft Gaussian LPF (−6 dB at 1.5·Br, at Br for FSK-2 / n-Ary 2; no overshoot) follows. The result opens as a \
+                 WF window in Hz (histogram, Count freqs, FSK-2 / MFSK demodulators)."
+            }
             OpKind::Highpass => {
                 "High-pass / DC-block: causal 1st-order high-pass (−3 dB at the cut-off), \
                  models the AC coupling of a hardware discriminator."
@@ -304,7 +319,9 @@ impl OpKind {
         let (time, freq, complex) = match self {
             OpKind::Filter | OpKind::RemoveBand => (false, true, false),
             OpKind::RemoveRect => (true, true, false),
-            OpKind::ShiftDown | OpKind::ShiftDownInverted => (false, true, false),
+            OpKind::ShiftDown | OpKind::ShiftDownInverted | OpKind::PhaseDetector => {
+                (false, true, false)
+            }
             OpKind::Copy | OpKind::Ccf => (true, false, false),
             OpKind::IqToReal => (false, false, true),
             _ => (false, false, false),
@@ -406,6 +423,13 @@ pub struct OpParams {
     /// ISD: matched RRC roll-off of the front-end (0 = off; default 0.35).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rrc: Option<f64>,
+    /// Phase detector: LPF after the detector (default on when Br is known; Gaussian, cut-off
+    /// `cutoff_hz`, default 1.5·Br, `passes` passes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lpf: Option<bool>,
+    /// Phase detector: hold clicks (default on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declick: Option<bool>,
 }
 
 impl OpParams {
@@ -485,6 +509,8 @@ impl OpParams {
                 )
             }
             "rrc" | "alpha" => self.rrc = Some(num()?),
+            "lpf" => self.lpf = Some(flag()?),
+            "declick" => self.declick = Some(flag()?),
             _ => return Err(format!("unknown parameter '{key}'")),
         }
         Ok(())
@@ -678,10 +704,10 @@ impl Operation {
                 (n, n as u64 * width)
             }
             // Analytic signal (complex f32), output, and (MFSK) two f32 intermediates.
-            OpKind::Envelope | OpKind::MfskClock => {
+            OpKind::Envelope | OpKind::MfskClock | OpKind::PhaseDetector => {
                 let (a, b) = self.range_or_all(sig, sel);
                 let n = b - a;
-                (n, (n as u64).checked_mul(20)?)
+                (n, (n as u64).checked_mul(28)?)
             }
             OpKind::Acf => {
                 let (a, b) = self.range_or_all(sig, sel);
@@ -1197,6 +1223,91 @@ impl Operation {
                     ),
                 )
             }
+            OpKind::PhaseDetector => {
+                let band = self.band(sig, sel).map_err(OpError::Invalid)?;
+                let (a, b) = self.range_or_all(sig, sel);
+                rec.insert("time".into(), json!([a, b]));
+                rec.insert("band".into(), json!([band.0, band.1]));
+                let declick = p.declick.unwrap_or(true);
+                let br = p.br.or(parent.baud_rate.map(|b| b.value));
+                // A Br given to the detector becomes the document's (manual) Br.
+                if let Some(b) = p.br.filter(|b| b.is_finite() && *b > 0.0) {
+                    isd_br = Some(Param::new(b, sa_core::ParamSource::Manual));
+                }
+                let lpf_hz = match (p.lpf, p.cutoff_hz, br) {
+                    (Some(false), ..) => None,
+                    (_, Some(fc), _) => Some(fc),
+                    (_, None, Some(br)) => {
+                        Some(crate::fsk::auto_lpf_factor(p.n_ary.or(parent.n_ary)) * br)
+                    }
+                    (Some(true), None, None) => {
+                        return Err(OpError::Invalid(
+                            "the LPF needs Br or a cut-off (fc=…)".into(),
+                        ));
+                    }
+                    _ => None,
+                }
+                .map(|f| f.min(0.49 * sr));
+                // A V fragment is processed with margins of the filters' reach (band filter
+                // and LPF) taken from the record and trimmed afterwards: no edge transients.
+                let tw = p
+                    .transition_hz
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or_else(|| sa_dsp::discriminator::default_transition(sr, Some(band)));
+                let reach_band =
+                    sa_dsp::fir::kaiser_len(sa_dsp::detect::DETECTOR_ATTEN_DB, tw / sr) / 2;
+                let reach_lpf = lpf_hz.map_or(0, |fc| {
+                    (4.0 * (2.0 * 2f64.ln()).sqrt() / (std::f64::consts::TAU * fc) * sr).ceil()
+                        as usize
+                });
+                let pad = reach_band + reach_lpf + 8;
+                let (pa, pb) = (a.saturating_sub(pad), (b + pad).min(x.len()));
+                let frag = if (pa, pb) == (0, x.len()) {
+                    x.clone()
+                } else {
+                    pointwise::copy_range(x, (pa, pb))
+                };
+                let f = sa_dsp::discriminator::phase_detector(
+                    &frag,
+                    sr,
+                    Some(band),
+                    p.transition_hz,
+                    declick,
+                    &sa_dsp::progress::stage(progress, 0.0, 0.8),
+                )?;
+                let passes = p.passes.unwrap_or(1).clamp(1, iir::MAX_CYCLES);
+                let y: sa_core::Samples = match lpf_hz {
+                    Some(fc) => {
+                        rec.insert("lpf_hz".into(), json!(fc));
+                        rec.insert("passes".into(), json!(passes));
+                        rec.insert("lpf_kind".into(), json!("gauss"));
+                        sa_dsp::discriminator::gaussian_lowpass(
+                            &f,
+                            sr,
+                            fc,
+                            passes,
+                            &sa_dsp::progress::stage(progress, 0.8, 1.0),
+                        )?[a - pa..b - pa]
+                            .to_vec()
+                            .into()
+                    }
+                    None => f[a - pa..b - pa].to_vec().into(),
+                };
+                rec.insert("declick".into(), json!(declick));
+                carrier = Box::new(|_| None);
+                let mut label = format!("Phase detector {}", band_text(band.0, band.1));
+                if let Some(fc) = lpf_hz {
+                    label.push_str(&format!(", LPF {} Hz", num(fc, 2)));
+                }
+                if (a, b) != (0, x.len()) {
+                    label.push_str(&format!(
+                        ", {}–{} s",
+                        num(a as f64 / sr, 3),
+                        num(b as f64 / sr, 3)
+                    ));
+                }
+                (y, label)
+            }
             OpKind::Highpass => {
                 let fc = p.cutoff_hz.unwrap_or(1.0);
                 let y = iir::highpass_with(x, sr, fc, progress)?;
@@ -1219,6 +1330,21 @@ impl Operation {
                     .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
             },
             n_ary: parent.n_ary,
+            // The tone spacing follows frequency-scaling operations and is meaningless for the
+            // lag / detector outputs.
+            shift: match self.kind {
+                OpKind::Acf | OpKind::Ccf | OpKind::Envelope | OpKind::MfskClock => None,
+                OpKind::CorrectBr => parent.shift.and_then(|s| {
+                    self.br_pair()
+                        .ok()
+                        .map(|(m, n)| Param::new(s.value * n / m, s.source))
+                }),
+                _ => parent.shift,
+            },
+            // Values in Hz: the phase detector, and value-preserving operations of its output.
+            hz_scale: self.kind == OpKind::PhaseDetector
+                || (parent.hz_scale
+                    && matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)),
         };
         Ok(Derived {
             signal,
@@ -1365,6 +1491,7 @@ mod tests {
                 baud_rate: Some(Param::new(600.0, ParamSource::Measured)),
                 carrier: Some(Param::new(1800.0, ParamSource::Measured)),
                 n_ary: Some(4),
+                ..Default::default()
             },
             "q.wav",
         );

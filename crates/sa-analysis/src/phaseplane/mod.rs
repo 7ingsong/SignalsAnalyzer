@@ -22,6 +22,12 @@
 //!    the coarse estimate if it is > 3σ from 0. **Limitation:** cross QAM-32 has no usable
 //!    4th-power line (its normalized 4th moment nearly cancels): it needs the carrier within
 //!    the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
+//!    **Known limitation (drift):** with a carrier drift of ≈ 5 Hz/s *and* a large initial
+//!    carrier error, the comb-member pick of PSK-8/16 can rarely land exactly Br/M off while
+//!    both lock lamps are green (4 of 72 randomized runs in the M4 review); the pick does not
+//!    model the drift over its 2048-symbol window. The no-drift case is covered by the
+//!    regression tests (AFC to ±5 % of Br). Workaround: a shorter V fragment, or enter the
+//!    carrier to within Br/(2M).
 //! 3. **Symbol synchronizer**: a cubic Farrow interpolator ([`sa_dsp::interp`]) samples the
 //!    matched-filter output at the strobe `t_k` and half a symbol before it. Timing recovery
 //!    (P-13) is a **Gardner** detector `e = Re[(y_{k−1} − y_k)·y*_{k−½}]` (carrier-phase

@@ -76,6 +76,7 @@ fn c4_correct_br_2373_to_2400() {
         baud_rate: Some(Param::new(before, ParamSource::Measured)),
         carrier: Some(Param::new(fc, ParamSource::Manual)),
         n_ary: Some(4),
+        ..Default::default()
     };
     let d = op
         .apply(&s, &Selection::default(), &parent, &no_progress)

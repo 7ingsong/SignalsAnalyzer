@@ -263,6 +263,7 @@ fn c4_correct_br_makes_clock_nominal() {
         baud_rate: Some(sa_core::Param::new(2373.0, sa_core::ParamSource::Measured)),
         carrier: Some(sa_core::Param::new(1800.0, sa_core::ParamSource::Manual)),
         n_ary: None,
+        ..Default::default()
     };
     let d = op
         .apply(&s, &Selection::default(), &parent, &no_progress)
