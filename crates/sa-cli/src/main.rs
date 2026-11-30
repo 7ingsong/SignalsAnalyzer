@@ -358,26 +358,33 @@ struct InfoArgs {
 
 #[derive(Debug, Args)]
 struct RawArgs {
-    /// Read the file as headerless samples ("Open As Data"). Implied by --type.
+    /// Read the file as headerless samples ("Open As Data"). Implied by --type and by a raw
+    /// extension (.cf32, .cs16, .cs8, .cu8, .raw, .iq, .bin…); other files without a RIFF
+    /// header are refused with a hint to use --raw. SDR file-name hints (`_48000SPS`,
+    /// `_10845000HZ`, `_14485kHz`, gqrx) fill in the format and the sample rate unless given
+    /// explicitly.
     #[arg(long)]
     raw: bool,
-    /// RAW sample type: u8, i8, i16, i24, i32, f32, f64.
+    /// RAW sample type: u8, i8, i16, i24, i32, f32, f64, or an SDR I/Q type cf32, cf64, cs16,
+    /// cs8, cu8 (implies --iq).
     #[arg(long = "type", value_name = "TYPE", value_parser = parse_sample_type)]
-    sample_type: Option<SampleType>,
-    /// RAW byte order.
-    #[arg(long, value_enum, default_value_t = Endian::Little)]
-    endian: Endian,
-    /// RAW samples are interleaved I/Q.
+    sample_type: Option<(SampleType, bool)>,
+    /// RAW byte order (default: little, or the sidecar's).
+    #[arg(long, value_enum)]
+    endian: Option<Endian>,
+    /// RAW samples are interleaved I/Q (WAV: load channels L/R as I/Q).
     #[arg(long)]
     iq: bool,
-    /// RAW sample rate in Hz.
-    #[arg(
-        long = "raw-sr",
-        value_name = "HZ",
-        default_value_t = 8000.0,
-        allow_negative_numbers = true
-    )]
-    raw_sr: f64,
+    /// RAW sample rate in Hz (default: from the file name or the sidecar, else 8000).
+    #[arg(long = "raw-sr", value_name = "HZ", allow_negative_numbers = true)]
+    raw_sr: Option<f64>,
+}
+
+impl RawArgs {
+    /// `true` if `file` is read as headerless data.
+    fn is_raw(&self, file: &std::path::Path) -> bool {
+        self.raw || self.sample_type.is_some() || sa_io::looks_raw(file)
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -386,9 +393,10 @@ enum Endian {
     Big,
 }
 
-fn parse_sample_type(s: &str) -> Result<SampleType, String> {
-    SampleType::parse(s)
-        .ok_or_else(|| format!("unknown sample type '{s}' (u8, i8, i16, i24, i32, f32, f64)"))
+fn parse_sample_type(s: &str) -> Result<(SampleType, bool), String> {
+    sa_io::parse_raw_kind(s).ok_or_else(|| {
+        format!("unknown sample type '{s}' (u8, i8, i16, i24, i32, f32, f64, cf32, cs16, cs8, cu8)")
+    })
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1117,26 +1125,59 @@ fn save_signal(
     }
 }
 
-fn raw_format(r: &RawArgs) -> RawFormat {
-    RawFormat {
-        sample_type: r.sample_type.unwrap_or(SampleType::I16),
-        endianness: match r.endian {
+/// RAW format of `file`: sidecar or file-name hints, overridden by the explicit flags.
+fn raw_format(file: &std::path::Path, r: &RawArgs) -> RawFormat {
+    let mut f = sa_io::guess_raw_format(file);
+    if let Some((t, iq)) = r.sample_type {
+        f.sample_type = t;
+        f.interleaved_iq = iq || r.iq;
+    } else if r.iq {
+        f.interleaved_iq = true;
+    }
+    if let Some(e) = r.endian {
+        f.endianness = match e {
             Endian::Little => Endianness::Little,
             Endian::Big => Endianness::Big,
-        },
-        interleaved_iq: r.iq,
-        sample_rate: r.raw_sr,
+        };
     }
+    if let Some(sr) = r.raw_sr {
+        f.sample_rate = sr;
+    } else if sa_io::read_sidecar(file).is_none()
+        && sa_io::RawHints::from_path(file).sample_rate.is_none()
+    {
+        eprintln!(
+            "note: {}: no sample rate given (--raw-sr) or found in the file name / sidecar; \
+             using {} Hz",
+            file.display(),
+            f.sample_rate
+        );
+    }
+    f
+}
+
+/// Open a WAV file; when it has no RIFF header the error says how to read it as data.
+fn open_wav(file: &std::path::Path) -> Result<WavFile> {
+    WavFile::open(file).with_context(|| {
+        if sa_io::not_wav_hint(file) {
+            format!(
+                "opening {}: not a WAV file — to read it as raw samples use --raw (or --type \
+                 cf32/cs16/cu8/i16…) with --raw-sr",
+                file.display()
+            )
+        } else {
+            format!("opening {}", file.display())
+        }
+    })
 }
 
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq).
 fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
-    if r.raw || r.sample_type.is_some() {
-        let f = RawFile::open(file, raw_format(r))
+    if r.is_raw(file) {
+        let f = RawFile::open(file, raw_format(file, r))
             .with_context(|| format!("opening {}", file.display()))?;
         return Ok(f.read_signal()?);
     }
-    let w = WavFile::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let w = open_wav(file)?;
     let sel = if r.iq {
         ChannelSelection::IQ
     } else {
@@ -1235,16 +1276,11 @@ fn print_stats(out: &mut impl Write, label: &str, s: &Samples) -> Result<()> {
 
 fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "File: {}", a.file.display())?;
-    if a.raw.raw || a.raw.sample_type.is_some() {
-        let fmt = RawFormat {
-            sample_type: a.raw.sample_type.unwrap_or(SampleType::I16),
-            endianness: match a.raw.endian {
-                Endian::Little => Endianness::Little,
-                Endian::Big => Endianness::Big,
-            },
-            interleaved_iq: a.raw.iq,
-            sample_rate: a.raw.raw_sr,
-        };
+    if a.raw.is_raw(&a.file) {
+        let fmt = raw_format(&a.file, &a.raw);
+        if let Some(c) = sa_io::RawHints::from_path(&a.file).center_hz {
+            writeln!(out, "Centre frequency (file name): {c} Hz")?;
+        }
         let f =
             RawFile::open(&a.file, fmt).with_context(|| format!("opening {}", a.file.display()))?;
         let frames = f.frames();
@@ -1267,7 +1303,7 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
 
-    let w = WavFile::open(&a.file).with_context(|| format!("opening {}", a.file.display()))?;
+    let w = open_wav(&a.file)?;
     let f = w.format();
     writeln!(out, "Format: {}", f.short_description())?;
     writeln!(
@@ -1526,6 +1562,47 @@ mod tests {
         assert_eq!(pcm16_clip_count(&s), 2); // 1.0 → 32768 and -1.2
         let c: Samples = vec![sa_core::Complex32::new(1.5, -1.5)].into();
         assert_eq!(pcm16_clip_count(&c), 2);
+    }
+
+    #[test]
+    fn raw_sdr_file_detected_from_the_name() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1000 complex f32 samples, no header; format and rate only in the name.
+        let p = dir.join("SDRuno_20251021_071515Z_14485kHz.wav_10845000HZ_48000SPS.cf32");
+        let bytes: Vec<u8> = (0..2000)
+            .flat_map(|k| ((k as f32 * 0.01).sin() * 0.25).to_le_bytes())
+            .collect();
+        std::fs::write(&p, bytes).unwrap();
+        let ps = p.to_str().unwrap();
+        let text = run(&["info", ps]).unwrap();
+        assert!(text.contains("Format: RAW f32 LE I/Q"), "{text}");
+        assert!(text.contains("Sample rate: 48000 Hz"), "{text}");
+        assert!(text.contains("Samples: 1000"), "{text}");
+        assert!(
+            text.contains("Centre frequency (file name): 10845000 Hz"),
+            "{text}"
+        );
+        // Explicit flags win over the hints.
+        let text = run(&["info", ps, "--type", "cs16", "--raw-sr", "1000"]).unwrap();
+        assert!(text.contains("RAW i16 LE I/Q"), "{text}");
+        assert!(text.contains("Sample rate: 1000 Hz"), "{text}");
+        assert!(text.contains("Samples: 2000"), "{text}");
+        // Operations take the same path.
+        let out = dir.join("c.wav");
+        run(&[
+            "op",
+            "copy",
+            ps,
+            "--t",
+            "0:0.01",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let text = run(&["info", out.to_str().unwrap()]).unwrap();
+        assert!(text.contains("Sample rate: 48000 Hz"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

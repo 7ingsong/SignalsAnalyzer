@@ -1,0 +1,332 @@
+//! V/H marker interaction (M-1): hit-testing of the four marker lines and the drag state
+//! machine of the sonogram windows. Pure logic, no UI types — the sonogram widget maps the
+//! pointer to plot coordinates and calls these functions.
+//!
+//! Mouse scheme (shown in the hint line under every sonogram):
+//! * drag a marker line (within [`PICK_PX`] px, resize cursor on hover) → moves only that line;
+//! * left-drag in an empty area → new V pair (time);
+//! * Shift + left-drag, or right-drag → new H pair (frequency);
+//! * Cmd/Ctrl + left-drag → new V × H rectangle (both pairs at once);
+//! * drag on the frequency axis → H pair, on the time axis → V pair;
+//! * middle-drag, wheel / two-finger scroll → pan time;
+//! * double-click → all markers off; double-click again → back on;
+//! * right click (no drag) → context menu.
+
+use sa_core::Selection;
+
+/// Pick distance of a marker line in points.
+pub const PICK_PX: f32 = 5.0;
+
+/// One of the four marker lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    /// Left V marker (start of the time interval).
+    VStart,
+    /// Right V marker.
+    VEnd,
+    /// Lower H marker.
+    HLo,
+    /// Upper H marker.
+    HHi,
+}
+
+impl Line {
+    /// `true` for the V (time) markers.
+    pub fn is_v(self) -> bool {
+        matches!(self, Line::VStart | Line::VEnd)
+    }
+}
+
+/// Screen positions of the marker lines: x of the V markers, y of the H markers.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LinePos {
+    /// x of `(VStart, VEnd)`.
+    pub v: Option<(f32, f32)>,
+    /// y of `(HLo, HHi)`.
+    pub h: Option<(f32, f32)>,
+}
+
+/// The marker line nearest to `(x, y)` within `pick` points, if any. V lines span the whole
+/// plot height and H lines its whole width, so only the perpendicular distance counts.
+pub fn hit_test(pos: &LinePos, x: f32, y: f32, pick: f32) -> Option<Line> {
+    let mut best: Option<(f32, Line)> = None;
+    let mut consider = |d: f32, l: Line| {
+        if d <= pick && best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, l));
+        }
+    };
+    if let Some((s, e)) = pos.v {
+        consider((x - s).abs(), Line::VStart);
+        consider((x - e).abs(), Line::VEnd);
+    }
+    if let Some((lo, hi)) = pos.h {
+        consider((y - lo).abs(), Line::HLo);
+        consider((y - hi).abs(), Line::HHi);
+    }
+    best.map(|(_, l)| l)
+}
+
+/// Mouse button that started a drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Primary,
+    Secondary,
+    Middle,
+}
+
+/// Keyboard modifiers at the start of a drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub shift: bool,
+    /// Cmd on macOS, Ctrl elsewhere.
+    pub command: bool,
+}
+
+/// Where a drag started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    /// The plot.
+    Plot,
+    /// The frequency axis.
+    FreqAxis,
+    /// The time axis.
+    TimeAxis,
+}
+
+/// A drag in progress.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Drag {
+    /// V markers: the other end stays at this sample (moving one line, or a new pair).
+    V(usize),
+    /// H markers: the other end stays at this frequency (Hz).
+    H(f64),
+    /// New V × H rectangle from this corner.
+    Rect(usize, f64),
+    /// Panning the time axis.
+    Pan,
+    /// Dragging the scroll-bar thumb; offset of the grab point from `t0` in seconds.
+    Thumb(f64),
+}
+
+/// Start a drag at sample `s` / frequency `f` (the press position), with `hit` the marker
+/// line under the press point.
+pub fn begin(
+    sel: &Selection,
+    zone: Zone,
+    hit: Option<Line>,
+    button: Button,
+    mods: Mods,
+    s: usize,
+    f: f64,
+) -> Drag {
+    match zone {
+        Zone::FreqAxis => return Drag::H(f),
+        Zone::TimeAxis => return Drag::V(s),
+        Zone::Plot => {}
+    }
+    if button == Button::Middle {
+        return Drag::Pan;
+    }
+    if let Some(line) = hit {
+        // Grab one line: the opposite one stays fixed.
+        match line {
+            Line::VStart => {
+                if let Some((_, e)) = sel.time {
+                    return Drag::V(e);
+                }
+            }
+            Line::VEnd => {
+                if let Some((st, _)) = sel.time {
+                    return Drag::V(st);
+                }
+            }
+            Line::HLo => {
+                if let Some((_, hi)) = sel.freq {
+                    return Drag::H(hi);
+                }
+            }
+            Line::HHi => {
+                if let Some((lo, _)) = sel.freq {
+                    return Drag::H(lo);
+                }
+            }
+        }
+    }
+    match button {
+        Button::Secondary => Drag::H(f),
+        _ if mods.command => Drag::Rect(s, f),
+        _ if mods.shift => Drag::H(f),
+        _ => Drag::V(s),
+    }
+}
+
+/// Selection while the pointer is at sample `s` / frequency `f`.
+pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
+    match drag {
+        Drag::V(fixed) => sel.with_time(fixed, s),
+        Drag::H(fixed) => sel.with_freq(fixed, f),
+        Drag::Rect(s0, f0) => sel.with_time(s0, s).with_freq(f0, f),
+        Drag::Pan | Drag::Thumb(_) => sel,
+    }
+}
+
+/// Double-click (M-1): markers off (remembered in `stash`), or back on.
+pub fn toggle(sel: &mut Selection, stash: &mut Option<Selection>) {
+    if sel.time.is_some() || sel.freq.is_some() {
+        *stash = Some(*sel);
+        *sel = Selection::default();
+    } else if let Some(s) = stash.take() {
+        *sel = s;
+    }
+}
+
+/// One-line help shown under the sonogram.
+pub const HINT: &str = "Drag: V markers · Shift-drag / right-drag: H markers · ⌘/Ctrl-drag: \
+                        V×H · drag a line to move it · double-click: markers off/on";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel() -> Selection {
+        Selection::default()
+            .with_time(1000, 2000)
+            .with_freq(100.0, 300.0)
+    }
+
+    const POS: LinePos = LinePos {
+        v: Some((100.0, 200.0)),
+        h: Some((400.0, 300.0)),
+    };
+
+    #[test]
+    fn hit_nearest_line() {
+        assert_eq!(hit_test(&POS, 103.0, 10.0, PICK_PX), Some(Line::VStart));
+        assert_eq!(hit_test(&POS, 196.0, 10.0, PICK_PX), Some(Line::VEnd));
+        assert_eq!(hit_test(&POS, 150.0, 402.0, PICK_PX), Some(Line::HLo));
+        assert_eq!(hit_test(&POS, 150.0, 305.0, PICK_PX), Some(Line::HHi));
+        assert_eq!(hit_test(&POS, 150.0, 350.0, PICK_PX), None);
+        // Near a crossing the closer line wins.
+        assert_eq!(hit_test(&POS, 101.0, 304.0, PICK_PX), Some(Line::VStart));
+        assert_eq!(hit_test(&POS, 104.0, 301.0, PICK_PX), Some(Line::HHi));
+        assert_eq!(hit_test(&LinePos::default(), 100.0, 300.0, PICK_PX), None);
+        assert!(Line::VEnd.is_v() && !Line::HLo.is_v());
+    }
+
+    #[test]
+    fn each_line_moves_alone() {
+        let s = sel();
+        let m = Mods::default();
+        // Left V line: the right one stays.
+        let d = begin(
+            &s,
+            Zone::Plot,
+            Some(Line::VStart),
+            Button::Primary,
+            m,
+            1000,
+            0.0,
+        );
+        let r = update(d, s, 500, 0.0);
+        assert_eq!(r.time, Some((500, 2000)));
+        assert_eq!(r.freq, s.freq);
+        // Dragging past the other line swaps the order but keeps the fixed one.
+        assert_eq!(update(d, s, 2500, 0.0).time, Some((2000, 2500)));
+        let d = begin(
+            &s,
+            Zone::Plot,
+            Some(Line::VEnd),
+            Button::Primary,
+            m,
+            2000,
+            0.0,
+        );
+        assert_eq!(update(d, s, 1800, 0.0).time, Some((1000, 1800)));
+        let d = begin(
+            &s,
+            Zone::Plot,
+            Some(Line::HLo),
+            Button::Primary,
+            m,
+            0,
+            100.0,
+        );
+        let r = update(d, s, 0, 150.0);
+        assert_eq!(r.freq, Some((150.0, 300.0)));
+        assert_eq!(r.time, s.time);
+        let d = begin(
+            &s,
+            Zone::Plot,
+            Some(Line::HHi),
+            Button::Secondary,
+            m,
+            0,
+            300.0,
+        );
+        assert_eq!(update(d, s, 0, 250.0).freq, Some((100.0, 250.0)));
+    }
+
+    #[test]
+    fn new_selections() {
+        let s = Selection::default();
+        let m = Mods::default();
+        let d = begin(&s, Zone::Plot, None, Button::Primary, m, 10, 50.0);
+        assert_eq!(d, Drag::V(10));
+        let r = update(d, s, 40, 99.0);
+        assert_eq!((r.time, r.freq), (Some((10, 40)), None));
+        // Shift-drag and right-drag: H pair.
+        let shift = Mods { shift: true, ..m };
+        assert_eq!(
+            begin(&s, Zone::Plot, None, Button::Primary, shift, 10, 50.0),
+            Drag::H(50.0)
+        );
+        let d = begin(&s, Zone::Plot, None, Button::Secondary, m, 10, 50.0);
+        let r = update(d, s, 40, 20.0);
+        assert_eq!((r.time, r.freq), (None, Some((20.0, 50.0))));
+        // Cmd-drag: rectangle.
+        let cmd = Mods { command: true, ..m };
+        let d = begin(&s, Zone::Plot, None, Button::Primary, cmd, 10, 50.0);
+        let r = update(d, s, 5, 70.0);
+        assert_eq!((r.time, r.freq), (Some((5, 10)), Some((50.0, 70.0))));
+        // Middle: pan, never changes the selection.
+        let d = begin(
+            &sel(),
+            Zone::Plot,
+            Some(Line::VStart),
+            Button::Middle,
+            m,
+            0,
+            0.0,
+        );
+        assert_eq!(d, Drag::Pan);
+        assert_eq!(update(d, sel(), 5, 5.0), sel());
+        // Axes.
+        assert_eq!(
+            begin(&s, Zone::FreqAxis, None, Button::Primary, m, 3, 7.0),
+            Drag::H(7.0)
+        );
+        assert_eq!(
+            begin(&s, Zone::TimeAxis, None, Button::Primary, m, 3, 7.0),
+            Drag::V(3)
+        );
+        // A new V pair keeps existing H markers (and vice versa).
+        let d = begin(&sel(), Zone::Plot, None, Button::Primary, m, 5000, 0.0);
+        let r = update(d, sel(), 6000, 0.0);
+        assert_eq!((r.time, r.freq), (Some((5000, 6000)), sel().freq));
+    }
+
+    #[test]
+    fn double_click_toggles() {
+        let mut s = sel();
+        let mut stash = None;
+        toggle(&mut s, &mut stash);
+        assert_eq!(s, Selection::default());
+        toggle(&mut s, &mut stash);
+        assert_eq!(s, sel());
+        assert!(stash.is_none());
+        // Nothing to restore: stays empty.
+        let mut e = Selection::default();
+        toggle(&mut e, &mut stash);
+        assert_eq!(e, Selection::default());
+    }
+}

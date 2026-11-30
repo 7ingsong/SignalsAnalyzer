@@ -4,11 +4,13 @@
 //!   `WAVE_FORMAT_EXTENSIBLE`), robust to unknown chunks, odd-size padding and malformed input
 //!   (F-1, F-2 info only).
 //! * [`raw`]: "Open As Data" reader for headerless sample streams (F-3).
+//! * [`hints`]: raw-file detection and SDR file-name hints (`.cf32`, `_48000SPS`, `_14485kHz`).
 //! * [`writer`]: WAV/RAW writers used by Save As (E-1) and `sa-gen`.
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
 
 pub mod error;
+pub mod hints;
 pub mod raw;
 pub mod sample;
 mod source;
@@ -16,6 +18,10 @@ pub mod wav;
 pub mod writer;
 
 pub use error::{Error, Result};
+pub use hints::{
+    RawHints, guess_raw_format, has_raw_extension, has_riff_header, looks_raw, not_wav_hint,
+    parse_raw_kind,
+};
 pub use raw::{
     RawFile, RawFormat, decode_raw, read_sidecar, read_sidecar_meta, sidecar_path, write_sidecar,
     write_sidecar_meta,

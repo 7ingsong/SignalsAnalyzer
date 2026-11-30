@@ -1,6 +1,7 @@
 //! `sa-analysis` — the SA analysis modules, built on `sa-dsp`, with no UI dependencies.
 //!
 //! * [`sonogram`]: tiled LOD sonogram model with a background worker and LRU tile cache (M1).
+//! * [`levels`]: automatic display level (reference / Top) of the visible sonogram tiles.
 //! * [`ops`]: registry of the signal-preparation operations (M2: T-3..T-5, T-13..T-21) shared
 //!   by the app and `sa-cli`; each produces a new document node with `op + params` (G-3).
 //!   M3 adds the detectors (T-6, T-7), ACF/CCF (T-10, T-22), Correction of BR (C-4) and the
@@ -25,6 +26,7 @@
 pub mod fsk;
 pub mod involution;
 pub mod isd;
+pub mod levels;
 pub mod measure;
 pub mod ops;
 pub mod phaseplane;

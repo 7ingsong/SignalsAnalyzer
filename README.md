@@ -34,6 +34,8 @@ development packages listed in `.github/workflows/ci.yml`.
 cargo run --release -p sa-app -- [files.wav...]   # desktop app ("signals-analyzer")
 cargo run --release -p sa-cli -- info rec.wav     # CLI ("sa")
 cargo run --release -p sa-cli -- info rec.cs16 --type i16 --iq --raw-sr 2400000
+cargo run --release -p sa-cli -- info SDRuno_20251021_071515Z_14485kHz.wav_10845000HZ_48000SPS.cf32  # hints from the name
+cargo run --release -p sa-app -- rec_48000SPS.cf32           # raw I/Q opens via "Open As Data", prefilled
 cargo run --release -p sa-cli -- gen bpsk --sr 8000 --freq 1800 --baud 300 --dur 5 --snr 20 -o bpsk.wav
 cargo run --release -p sa-cli -- gen qpsk --freq 1800 --baud 600 --dur 10 --amp 0.3 --add-tone 3000:0.1 --snr 25 -o q.wav
 cargo run --release -p sa-cli -- sonogram q.wav -o q.png --fft 1024 --hop 256 --win kaiser --image 50 --palette sa
@@ -84,23 +86,55 @@ Mouse and trackpad:
 
 | Action | Effect |
 |---|---|
-| Left-drag in the sonogram | Set the V markers (time) |
-| Shift + left-drag in the sonogram, or left-drag on the frequency axis | Set the H markers (frequency) |
-| Left-drag on the time axis | Set the V markers |
-| Drag a marker line or its handle | Move that marker |
+| Drag one of the four marker lines (±5 px, resize cursor on hover) | Move only that line |
+| Left-drag in an empty area | New V markers (time); H markers stay |
+| Shift + left-drag, or right-drag, in the sonogram; left-drag on the frequency axis | New H markers (frequency); V markers stay |
+| Cmd/Ctrl + left-drag | New V × H rectangle (both pairs) |
+| Left-drag on the time axis | New V markers |
 | Double-click | Hide the markers / show them again (SA's "combine markers" variant of the double-click is intentionally replaced by this toggle) |
 | Wheel, two-finger scroll | Pan time |
 | Cmd/Ctrl + wheel, pinch | Zoom time around the pointer |
 | Alt/Option + wheel or pinch | Zoom frequency around the pointer |
-| Right- or middle-drag | Pan time |
+| Middle-drag | Pan time |
+| Right click (no drag) | Context menu: Save As, WaveForm, Measurement of Freq, Correction of BR, … |
 | Scroll bar under the sonogram | Drag or click to move through the file |
 
-Lower toolbar: **Zoom to H band** (frequency to the H markers, time to the V markers if set),
-**Zoom back**, **Zoom reset**, **Waveform** strip, cursor readout (time, frequency, level) and the
-progress indicator with **Stop**. Info fields: A/B H-marker frequencies, C = |B−A|,
-D = Δt between the V markers (`MM:SS.mmm.uuu`), E = 1/Δt, F/G = times of the V markers.
+The same scheme is shown as a hint line under every sonogram (also in derived windows).
+
+**Top / auto** (upper toolbar): by default the display level is automatic — Top = 99.5th
+percentile of the visible sonogram + 5 dB, kept between median + 35 dB and median + Image − 6 dB
+(`sa_analysis::levels`), recomputed when the view, SizeFFT/Shear/WinF or Image change (not per
+frame); the bottom of the palette is Top − Image. Typing a Top value switches *auto* off
+(`--top DB` on the command line).
+
+**Lower panel — SA's functions 1–25 in SA's order** (tooltip "N. name — needs: …"; disabled
+buttons say what is missing): 1 Zoom H · 2 Back · 3 Full · 4 process indicator · 5 Stop (cancels
+the running jobs / the sonogram) · 6 ▶ Play V · 7 ■ stop playback · 8 Filter · 9 Cut V×H (remove
+rectangle) · 10 Cut H (remove band) · 11 AmpDet (quadrature amplitude detector) · 12 ModAmpDet
+(modified amplitude detector, MFSK clock) · 13 X^N (Harmonics) · 14 PhasePlane · 15 ACF · 16 AOF ·
+17 FreqDet (frequency / phase detector) · 18 Limiter · 19 IQ→Real · 20 H↓ (direct translation) ·
+21 H↓inv (translation with inversion) · 22 Copy V · 23 Resample · 24 value field (new SR for 23,
+Δf for 25; fractional) · 25 Shift. The **More** row has what SA's panel lacks: Edge, Invert,
+Derivative, CCF, Spectrum, ADP, Measure Freq, Correct Br, WF, waveform Strip.
+Info fields: A/B H-marker frequencies, C = |B−A|, D = Δt between the V markers
+(`MM:SS.mmm.uuu`), E = 1/Δt, F/G = times of the V markers, then the cursor readout.
+
+Inner windows have **Maximize / Restore** and **Close** buttons in their title (double-click
+the title toggles Maximize); a maximized window fills the main window and follows its size.
+Window ▸ Tile / Cascade arranges the signal windows.
+
+**Raw / SDR files**: files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat
+.pcm .sigmf-data`) open in the "Open As Data" dialog (other files without a RIFF header are
+refused with a hint to use File ▸ Open As Data… / `sa … --raw`), prefilled from a Save As
+sidecar or from the file name (`_48000SPS`, `2.4Msps`, `_10845000HZ`, `_14485kHz`, gqrx
+names; the last frequency token is the centre, shown in Info; a `kHz`/`MHz` token is never
+taken as the sample rate). On the command line `--raw cf32
+--sr 48000` opens without the dialog; screenshot mode never shows it.
 
 ### Operations (lower toolbar, SA's T-functions)
+
+The tables below use the full names; the lower panel shows the short labels listed above
+(e.g. Envelope = 11 AmpDet, MFSK clock = 12 ModAmpDet, Shift band down = 20 H↓).
 
 Every operation runs in the background (progress + **Stop** in the status bar) and opens its
 result in a **new window** titled with its provenance (`q.wav ▸ Filter 1500–2100 Hz`); the
@@ -267,7 +301,7 @@ guessed or chosen (0/1, HEX with `x` / `0x`, bytes).
 For visual checks and documentation the app can render a window and exit:
 
 ```sh
-signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 256 --win hann \
+signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--raw cf32 --sr 48000] [--maximize] [--top -60] [--fft 1024 --hop 256 --win hann \
     --palette viridis --image 60 --alc --waveform --view-time 2:4 --view-freq 1000:3000 \
     --select-time 2.5:3.0 --select-freq 1500:2100 --op filter --op-arg sr=8061.58 --timeout 30 \
     --open spectrum|wf|acf|ccf|phaseplane|harmonics|wfhist|aof|fsk2|mfsk|vmw|bits \
@@ -278,7 +312,9 @@ signals-analyzer --screenshot out.png --size 1400x900 [--iq] [--fft 1024 --hop 2
 `--op` applies an operation to the first file (with the `--select-*` markers); `--open` /
 `--measure` act on its result (with `--derived-select-*` markers) or, without `--op`, on the file. It waits until the files are loaded and the visible sonogram tiles are computed (or the
 timeout), saves the PNG (physical pixels) and quits. Stereo files load channel L, or I/Q with
-`--iq`.
+`--iq`. A file that fails to open is shot at once with the error; a watchdog thread exits the
+process 15 s after the timeout if no frame could be rendered, so it never hangs. Exit code 0 =
+saved, 1 = the PNG could not be written, 3 = no frame was rendered.
 
 Source files are always opened read-only and never modified.
 

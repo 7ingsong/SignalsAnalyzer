@@ -3,7 +3,7 @@
 //! Used for visual verification without looking at the screen.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,25 @@ pub struct ScreenshotOptions {
 const SETTLE_FRAMES: u32 = 5;
 /// Minimum time everything must stay ready (lets egui window fade-in animations finish).
 const SETTLE_TIME: Duration = Duration::from_millis(600);
+/// Process exit code of screenshot mode: 0 saved, [`EXIT_SAVE_FAILED`] the PNG could not be
+/// written, [`EXIT_NO_FRAME`] no frame was rendered (watchdog). `main` exits with it.
+pub static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+/// Exit code: the PNG could not be written.
+pub const EXIT_SAVE_FAILED: i32 = 1;
+/// Exit code: the watchdog gave up waiting for a frame.
+pub const EXIT_NO_FRAME: i32 = 3;
+
+/// Exit code for a screenshot result (`None`: no result at all).
+pub fn exit_code(result: Option<&Result<(), String>>) -> i32 {
+    match result {
+        Some(Ok(())) => 0,
+        _ => EXIT_SAVE_FAILED,
+    }
+}
+
+/// The watchdog exits the process this long after the timeout if no screenshot was saved
+/// (e.g. the OS stopped delivering frames to a hidden window).
+const WATCHDOG_GRACE: Duration = Duration::from_secs(15);
 
 /// State machine of the screenshot mode.
 #[derive(Debug)]
@@ -45,6 +64,7 @@ pub struct Screenshot {
 impl Screenshot {
     /// Screenshot of `expected_docs` documents.
     pub fn new(opts: ScreenshotOptions, expected_docs: usize) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
         Screenshot {
             opts,
             expected_docs,
@@ -53,9 +73,47 @@ impl Screenshot {
             ready_since: None,
             requested: false,
             closing: false,
-            done: Arc::new(AtomicBool::new(false)),
+            done,
             result: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Start the watchdog: repaint requests from a separate thread from the timeout on (the
+    /// event loop may idle when the OS throttles a background window), and a hard exit
+    /// [`WATCHDOG_GRACE`] after the timeout, so screenshot mode can never hang.
+    pub fn start_watchdog(&self, ctx: &egui::Context) {
+        let (ctx, done, timeout) = (ctx.clone(), Arc::clone(&self.done), self.opts.timeout);
+        let result = Arc::clone(&self.result);
+        let start = self.start;
+        std::thread::Builder::new()
+            .name("screenshot-watchdog".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if done.load(Ordering::Acquire) {
+                        // Give the UI a moment to close the window by itself.
+                        std::thread::sleep(Duration::from_secs(5));
+                        let code = result
+                            .lock()
+                            .map(|r| exit_code(r.as_ref()))
+                            .unwrap_or(EXIT_SAVE_FAILED);
+                        std::process::exit(code);
+                    }
+                    let t = start.elapsed();
+                    if t >= timeout {
+                        ctx.request_repaint();
+                    }
+                    if t >= timeout + WATCHDOG_GRACE {
+                        eprintln!(
+                            "Screenshot failed: no frame was rendered within {:.0} s after the \
+                             timeout (window hidden?)",
+                            WATCHDOG_GRACE.as_secs_f64()
+                        );
+                        std::process::exit(EXIT_NO_FRAME);
+                    }
+                }
+            })
+            .ok();
     }
 
     /// Number of documents to wait for.
@@ -82,13 +140,15 @@ impl Screenshot {
         if self.done.load(Ordering::Acquire) {
             if !self.closing {
                 self.closing = true;
-                match self.result.lock().map(|r| r.clone()) {
-                    Ok(Some(Ok(()))) => {
+                let r = self.result.lock().map(|r| r.clone()).ok().flatten();
+                match &r {
+                    Some(Ok(())) => {
                         eprintln!("Screenshot saved to {}", self.opts.path.display())
                     }
-                    Ok(Some(Err(e))) => eprintln!("Screenshot failed: {e}"),
-                    _ => eprintln!("Screenshot failed"),
+                    Some(Err(e)) => eprintln!("Screenshot failed: {e}"),
+                    None => eprintln!("Screenshot failed"),
                 }
+                EXIT_CODE.store(exit_code(r.as_ref()), Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
