@@ -24,6 +24,8 @@ const LEVEL: Color32 = Color32::from_rgb(90, 150, 255);
 const EXTREME: Color32 = Color32::from_rgb(240, 70, 70);
 const DECISION: Color32 = Color32::from_rgb(250, 210, 50);
 const TRACE: Color32 = Color32::from_rgb(110, 220, 120);
+/// Integrate-and-dump window set by the APCO-25 preset (C4FM SER 0.101 → 0.039 at 16 dB).
+const APCO25_INTEGRATE: f64 = 0.5;
 
 /// Actions for the app.
 #[derive(Debug, Clone)]
@@ -193,7 +195,7 @@ impl FskWin {
             "threshold" => self.params.threshold = num,
             "rectify" => self.params.set_rectify(v != "0"),
             "rect_centre" => self.params.rect_centre = num,
-            "map" if v == "apco25" => self.preset = MapPreset::Apco25,
+            "map" if v == "apco25" => self.select_apco25(),
             "gray" => self.preset = MapPreset::Gray,
             "pos" => self.pos = num.map_or(0, |n| n as usize),
             "format" => {
@@ -217,9 +219,22 @@ impl FskWin {
                     self.error = Some(e);
                     self.clear_result();
                 }
-                JobOutcome::Panicked(m) => self.error = Some(format!("internal error: {m}")),
+                JobOutcome::Panicked(m) => {
+                    self.error = Some(format!("internal error: {m}"));
+                    self.clear_result();
+                }
                 JobOutcome::Cancelled => {}
             }
+        }
+    }
+
+    /// Select the APCO-25 map preset: unless the user set the integrate window, it becomes
+    /// [`APCO25_INTEGRATE`] (C4FM SER 0.101 → 0.039 at 16 dB).
+    fn select_apco25(&mut self) {
+        self.preset = MapPreset::Apco25;
+        if !self.integrate_set && self.params.integrate != APCO25_INTEGRATE {
+            self.params.integrate = APCO25_INTEGRATE;
+            self.dirty = true;
         }
     }
 
@@ -487,11 +502,18 @@ impl FskWin {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.preset, MapPreset::Natural, "Natural");
                     ui.selectable_value(&mut self.preset, MapPreset::Gray, "Gray");
-                    ui.selectable_value(&mut self.preset, MapPreset::Apco25, "APCO-25")
+                    if ui
+                        .selectable_label(self.preset == MapPreset::Apco25, "APCO-25")
                         .on_hover_text(format!(
-                            "C4FM dibits from the lowest level: {}",
+                            "C4FM dibits from the lowest level: {}. Also sets the integrate \
+                             window to {APCO25_INTEGRATE} symbols (unless you changed it): \
+                             C4FM SER 0.101 → 0.039 at 16 dB",
                             demod::APCO25_MAP
-                        ));
+                        ))
+                        .clicked()
+                    {
+                        self.select_apco25();
+                    }
                     ui.selectable_value(&mut self.preset, MapPreset::Custom, "Custom map");
                 });
             if self.preset == MapPreset::Custom {
@@ -903,5 +925,36 @@ mod tests {
         w.clear_result();
         assert!(w.bits().is_none());
         assert!(w.bits_for_viewer().is_none());
+    }
+
+    /// M5 carry-over: the APCO-25 preset sets integrate 0.5 unless the user changed it.
+    #[test]
+    fn apco25_preset_sets_integrate() {
+        let s = Signal::new(vec![0.0f32; 800].into(), 8000.0, "f");
+        let mk = || {
+            FskWin::new(
+                1,
+                DocId(1),
+                "t",
+                s.clone(),
+                Selection::default(),
+                &SignalParams::default(),
+                4,
+                Some((-1.0, 1.0)),
+            )
+        };
+        let mut w = mk();
+        assert_eq!(w.params.integrate, demod::default_integrate(4));
+        w.select_apco25();
+        assert_eq!(w.preset, MapPreset::Apco25);
+        assert_eq!(w.params.integrate, APCO25_INTEGRATE);
+        let mut w = mk();
+        w.params.integrate = 0.2;
+        w.integrate_set = true;
+        w.select_apco25();
+        assert_eq!(w.params.integrate, 0.2, "user value kept");
+        let mut w = mk();
+        w.apply_kv("map", "apco25");
+        assert_eq!(w.params.integrate, APCO25_INTEGRATE);
     }
 }

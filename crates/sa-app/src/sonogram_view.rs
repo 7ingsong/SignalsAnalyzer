@@ -90,6 +90,8 @@ pub enum ViewAction {
     },
     /// Open the VMW raster window (V-1).
     Vmw,
+    /// Open the OFDM window on the V × H selection (O-1…O-36).
+    Ofdm,
     /// Set n-Ary and shift of the document (Count freqs / AOF).
     SetGrid(u32, Option<f64>),
 }
@@ -535,6 +537,14 @@ impl SonogramView {
                 .clicked()
             {
                 actions.push(ViewAction::Aof);
+                ui.close();
+            }
+            if ui
+                .add_enabled(vh, egui::Button::new("OFDM"))
+                .on_disabled_hover_text("Set the V and H markers first")
+                .clicked()
+            {
+                actions.push(ViewAction::Ofdm);
                 ui.close();
             }
             if ui
@@ -1315,6 +1325,16 @@ impl SonogramView {
                 vh(),
             ) {
                 actions.push(ViewAction::Aof);
+            }
+            if button(
+                ui,
+                "OFDM",
+                "OFDM module on the V × H selection: Find CT (correlation triangle), ADP (exact \
+                 Br, offset, channels), Calculator K, channel constellations (O-1…O-36). Keep \
+                 2–3 empty channels on each side of the H band and no pauses in the V fragment",
+                vh(),
+            ) {
+                actions.push(ViewAction::Ofdm);
             }
             ui.separator();
             let measured = params.baud_rate.map(|b| b.value);

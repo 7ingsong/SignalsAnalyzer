@@ -49,6 +49,8 @@ pub enum StartupOpen {
     Vmw,
     /// Bit viewer of the MFSK demodulator's bits.
     Bits,
+    /// OFDM window of the V × H selection (`--demod tab=… auto=…`).
+    Ofdm,
 }
 
 /// A measurement to run on the target document in screenshot mode (`--measure`).
@@ -97,6 +99,9 @@ struct PendingJob {
     audio: bool,
     /// Spectrum job of this Spectrum window.
     spectrum: Option<(u64, u64)>,
+    /// OFDM window to open on the document this job loads (Resample / Shift from an OFDM
+    /// window); dropped with the job when it fails or is cancelled.
+    follow: Option<OfdmFollow>,
     /// Job of a PhasePlane / Harmonics window.
     win: Option<(u64, WinJob)>,
 }
@@ -211,6 +216,17 @@ pub struct SaApp {
     vmws: Vec<crate::vmw_view::VmwWin>,
     /// Bit viewers (D-30).
     bitwins: Vec<crate::bits_view::BitWin>,
+    /// OFDM windows (O-1…O-36).
+    ofdms: Vec<crate::ofdm_view::OfdmWin>,
+}
+
+/// An OFDM window to open on a derived document once it is loaded (O-23: Resample to Fd and
+/// repeat; ADP: shift to the optimal position).
+#[derive(Debug, Clone)]
+struct OfdmFollow {
+    sel: Selection,
+    br_before: f64,
+    tab: crate::ofdm_view::Tab,
 }
 
 impl SaApp {
@@ -264,6 +280,7 @@ impl SaApp {
             fsks: Vec::new(),
             vmws: Vec::new(),
             bitwins: Vec::new(),
+            ofdms: Vec::new(),
         };
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
@@ -288,6 +305,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: None,
+            follow: None,
         });
     }
 
@@ -300,6 +318,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: None,
+            follow: None,
         });
     }
 
@@ -372,6 +391,7 @@ impl SaApp {
         self.opened += 1;
         self.active = Some(id);
         self.focus = Some(id);
+
         if parent.is_none()
             && let Some(op) = self.startup_op.take()
         {
@@ -452,6 +472,15 @@ impl SaApp {
                             self.startup_bits = true;
                         }
                     }
+                    StartupOpen::Ofdm => {
+                        self.handle_action(id, ViewAction::Ofdm);
+                        let kv = self.startup_demod.clone();
+                        if let Some(w) = self.ofdms.last_mut() {
+                            for (k, v) in &kv {
+                                w.apply_kv(k, v);
+                            }
+                        }
+                    }
                     StartupOpen::Vmw => {
                         self.handle_action(id, ViewAction::Vmw);
                         let kv = self.startup_demod.clone();
@@ -484,6 +513,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: None,
+            follow: None,
         });
     }
 
@@ -552,6 +582,7 @@ impl SaApp {
             audio: false,
             spectrum: Some((win, request)),
             win: None,
+            follow: None,
         });
     }
 
@@ -598,6 +629,17 @@ impl SaApp {
 
     /// Run `op` on document `id` as a background job; the result opens in a new window.
     fn start_op(&mut self, id: DocId, op: Operation, open_as: OpenAs) {
+        self.start_op_follow(id, op, open_as, None);
+    }
+
+    /// [`Self::start_op`] that opens an OFDM window on the result (`follow`).
+    fn start_op_follow(
+        &mut self,
+        id: DocId,
+        op: Operation,
+        open_as: OpenAs,
+        follow: Option<OfdmFollow>,
+    ) {
         let Some(node) = self.graph.get(id) else {
             return;
         };
@@ -621,6 +663,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: None,
+            follow,
         });
     }
 
@@ -700,6 +743,7 @@ impl SaApp {
                     ));
                 }
             }
+            ViewAction::Ofdm => self.open_ofdm(id, None),
             ViewAction::SetGrid(n, shift) => {
                 if let Some(node) = self.graph.get_mut(id) {
                     node.params.n_ary = Some(n);
@@ -756,6 +800,7 @@ impl SaApp {
             audio: true,
             spectrum: None,
             win: None,
+            follow: None,
         });
     }
 
@@ -806,6 +851,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: None,
+            follow: None,
         });
     }
 
@@ -815,13 +861,13 @@ impl SaApp {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), j.spectrum, j.win, outcome));
+                finished.push((j.label.clone(), j.spectrum, j.win, j.follow.take(), outcome));
                 false
             } else {
                 true
             }
         });
-        for (label, spectrum, win, outcome) in finished {
+        for (label, spectrum, win, follow, outcome) in finished {
             if let Some((w, kind)) = win
                 && !matches!(outcome, JobOutcome::Done(Ok(_)))
             {
@@ -942,7 +988,12 @@ impl SaApp {
                         });
                     }
                 }
-                JobOutcome::Done(Ok(JobResult::Loaded(l))) => self.add_document(*l),
+                JobOutcome::Done(Ok(JobResult::Loaded(l))) => {
+                    self.add_document(*l);
+                    if let (Some(f), Some(id)) = (follow, self.active) {
+                        self.open_ofdm(id, Some(f));
+                    }
+                }
                 JobOutcome::Done(Ok(JobResult::Saved(p))) => {
                     self.status_msg = Some(format!("Saved {}", p.display()));
                 }
@@ -1048,6 +1099,7 @@ impl SaApp {
             audio: false,
             spectrum: None,
             win: Some((win, kind)),
+            follow: None,
         });
     }
 
@@ -1472,9 +1524,136 @@ impl SaApp {
             self.handle_harm(w, a);
         }
         self.m5_windows(ctx, area);
+        self.m6_windows(ctx, area);
     }
 
     /// AOF, FSK demodulator, VMW and bit viewer windows (M5).
+    /// Open an OFDM window on document `id` (its V × H selection, or `follow.sel` for a
+    /// derived document, with the chain Find CT → ADP run automatically).
+    fn open_ofdm(&mut self, id: DocId, follow: Option<OfdmFollow>) {
+        let w = self.win_id();
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let sel = follow.as_ref().map_or(node.selection, |f| f.sel);
+        let mut win = crate::ofdm_view::OfdmWin::new(
+            w,
+            id,
+            short_title(&node.title),
+            node.signal.clone(),
+            sel,
+        );
+        if let Some(info) = node.params.ofdm
+            && info.valid_at(node.signal.info.sample_rate)
+        {
+            win.prefill(info);
+        }
+        if let Some(f) = follow {
+            win.br_before = Some(f.br_before);
+            win.tab = f.tab;
+            win.set_auto(crate::ofdm_view::Auto::Adp);
+        }
+        self.ofdms.push(win);
+    }
+
+    /// OFDM windows (M6).
+    fn m6_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let mut acts = Vec::new();
+        for (k, w) in self.ofdms.iter_mut().enumerate() {
+            let mut open = w.open;
+            let off = 24.0 * (k % 6) as f32;
+            let rect = egui::Rect::from_min_size(
+                area.min + egui::vec2(area.width() * 0.02 + off, area.height() * 0.03 + off),
+                egui::vec2(area.width() * 0.96, area.height() * 0.94),
+            );
+            egui::Window::new(&w.title)
+                .id(Id::unique(("ofdm", w.id)))
+                .open(&mut open)
+                .default_rect(rect)
+                .min_size([760.0, 480.0])
+                .show(ctx, |ui| {
+                    for a in w.ui(ui) {
+                        acts.push((w.doc, a));
+                    }
+                });
+            w.open = open;
+        }
+        self.ofdms
+            .retain(|w| w.open && self.graph.get(w.doc).is_some());
+        for (doc, a) in acts {
+            use crate::ofdm_view::OfdmAction;
+            match a {
+                OfdmAction::SetParams {
+                    br,
+                    shift,
+                    info,
+                    carrier,
+                } => {
+                    if let Some(n) = self.graph.get_mut(doc) {
+                        n.params.set_baud_rate(Some(br), sa_core::ParamSource::Adp);
+                        n.params.set_shift(Some(shift), sa_core::ParamSource::Adp);
+                        n.params
+                            .set_carrier(Some(carrier), sa_core::ParamSource::Adp);
+                        n.params.ofdm = Some(info);
+                    }
+                }
+                OfdmAction::Shift { hz, br_before } => {
+                    let Some(n) = self.graph.get(doc) else {
+                        continue;
+                    };
+                    // The same V fragment; the H band moves with the signal.
+                    let mut sel = Selection::default();
+                    if let Some((a, b)) = n.selection.time {
+                        sel = sel.with_time(a, b);
+                    }
+                    if let Some((lo, hi)) = n.selection.freq {
+                        let sr = n.signal.info.sample_rate;
+                        let (lo, hi) = (lo + hz, hi + hz);
+                        let (lo, hi) = if n.signal.info.kind == sa_core::SignalKind::Real {
+                            (lo.max(0.0), hi.min(sr / 2.0))
+                        } else {
+                            (lo, hi)
+                        };
+                        if hi > lo {
+                            sel = sel.with_freq(lo, hi);
+                        }
+                    }
+                    let mut op = Operation::new(OpKind::Shift);
+                    op.params.hz = Some(hz);
+                    let follow = OfdmFollow {
+                        sel,
+                        br_before,
+                        tab: crate::ofdm_view::Tab::Adp,
+                    };
+                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
+                }
+                OfdmAction::Resample { sr, br_before } => {
+                    let Some(n) = self.graph.get(doc) else {
+                        continue;
+                    };
+                    // The V × H selection at the new rate.
+                    let r = sr / n.signal.info.sample_rate;
+                    let mut sel = Selection::default();
+                    if let Some((a, b)) = n.selection.time {
+                        let s = |x: usize| (x as f64 * r).round() as usize;
+                        sel = sel.with_time(s(a), s(b));
+                    }
+                    if let Some((lo, hi)) = n.selection.freq {
+                        sel = sel.with_freq(lo, hi);
+                    }
+                    let mut op = Operation::new(OpKind::Resample);
+                    op.params.sr = Some(sr);
+                    let follow = OfdmFollow {
+                        sel,
+                        br_before,
+                        tab: crate::ofdm_view::Tab::Adp,
+                    };
+                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
+                }
+            }
+        }
+    }
+
     fn m5_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
         let rect = |k: usize, fw: f32, fh: f32| {
             let off = 24.0 * (k % 6) as f32;
@@ -1659,6 +1838,7 @@ impl SaApp {
         self.fsks.clear();
         self.vmws.clear();
         self.bitwins.clear();
+        self.ofdms.clear();
         for id in self.graph.ids() {
             self.forget_gpu(id);
         }
@@ -1957,6 +2137,7 @@ impl SaApp {
             self.aofs.retain(|w| w.doc != id);
             self.fsks.retain(|w| w.doc != id);
             self.vmws.retain(|w| w.doc != id);
+            self.ofdms.retain(|w| w.doc != id);
             self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
                 self.active = self.graph.ids().last().copied();
@@ -2447,7 +2628,8 @@ impl eframe::App for SaApp {
             || self.harmonics.iter().any(|h| !h.is_settled())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
-            || self.vmws.iter_mut().any(|w| !w.is_settled());
+            || self.vmws.iter_mut().any(|w| !w.is_settled())
+            || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
             .views
             .values_mut()
@@ -2472,6 +2654,7 @@ impl eframe::App for SaApp {
                 && self.fsks.iter_mut().all(|w| w.is_settled())
                 && self.vmws.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
+                && self.ofdms.iter_mut().all(|w| w.is_settled())
                 && !self.startup_bits;
             let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
             shot.update(&ctx, loading, settled, !self.errors.is_empty());

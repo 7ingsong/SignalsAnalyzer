@@ -1,6 +1,6 @@
 [package]
 name = "sa-gen"
-description = "Signals Analyzer test signal generator: tones, noise, BPSK/QPSK"
+description = "Signals Analyzer test signal generator: tones, noise, BPSK/QPSK, OFDM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 sa-core.workspace = true
+num-complex.workspace = true
 
 [lints]
 workspace = true

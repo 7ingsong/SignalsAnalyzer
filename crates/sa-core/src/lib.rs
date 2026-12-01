@@ -17,6 +17,6 @@ pub mod selection;
 
 pub use doc::{DemodHints, DocGraph, DocId, DocMeta, DocNode, OpRecord};
 pub use num_complex::Complex32;
-pub use params::{Param, ParamSource, SignalParams};
+pub use params::{OfdmInfo, Param, ParamSource, SignalParams};
 pub use samples::{ComponentStats, Samples, Signal, SignalInfo, SignalKind};
 pub use selection::Selection;

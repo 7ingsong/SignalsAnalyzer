@@ -10,15 +10,21 @@
 //!   [`fsk_symbols`] its symbols; [`fm_symbols`]: CP-FM with explicit deviations and a shaped
 //!   frequency pulse (rectangular, Gaussian B·T, raised cosine), [`c4fm`]: APCO-25-like C4FM.
 //!
+//! * [`ofdm`]: OFDM with a cyclic prefix (N channels, LU/LG at Fd, per-channel modulation,
+//!   pilots, service symbols, frequency offset, any output SR) with presets for the §14
+//!   reference signals; [`pseudo_ofdm`]: MT-63-like tones without CP.
+//!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
 
+mod ofdm;
 mod rng;
 
 use std::f64::consts::{PI, TAU};
 
 use sa_core::{Complex32, Samples};
 
+pub use ofdm::{OfdmModulation, OfdmParams, PseudoOfdmParams, ofdm, ofdm_data, pseudo_ofdm};
 pub use rng::Rng;
 
 /// Real sine `amp * sin(2π f t + phase)` with `n` samples at `sample_rate`.

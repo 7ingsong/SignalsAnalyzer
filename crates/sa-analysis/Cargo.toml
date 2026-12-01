@@ -23,5 +23,9 @@ criterion.workspace = true
 name = "first_screen"
 harness = false
 
+[[bench]]
+name = "ofdm"
+harness = false
+
 [lints]
 workspace = true

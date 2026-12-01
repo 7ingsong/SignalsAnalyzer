@@ -1345,6 +1345,29 @@ impl Operation {
             hz_scale: self.kind == OpKind::PhaseDetector
                 || (parent.hz_scale
                     && matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)),
+            // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
+            // are tagged with their sample rate, so after Resample they are not used as they
+            // are. The frequency offset changes with frequency-moving operations.
+            ofdm: match self.kind {
+                OpKind::Copy
+                | OpKind::Filter
+                | OpKind::RemoveBand
+                | OpKind::RemoveRect
+                | OpKind::Limiter
+                | OpKind::Derivative
+                | OpKind::Lowpass
+                | OpKind::Highpass
+                | OpKind::Resample => parent.ofdm,
+                OpKind::Shift
+                | OpKind::ShiftDown
+                | OpKind::ShiftDownInverted
+                | OpKind::Invert
+                | OpKind::IqToReal => parent.ofdm.map(|o| sa_core::OfdmInfo {
+                    offset_hz: None,
+                    ..o
+                }),
+                _ => None,
+            },
         };
         Ok(Derived {
             signal,

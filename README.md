@@ -9,7 +9,15 @@ receiver or protocol decoder.
 Written in Rust with egui/eframe and wgpu. See [REQUIREMENTS.md](REQUIREMENTS.md)
 for the feature list and [ARCHITECTURE.md](ARCHITECTURE.md) for the design and milestones.
 
-Status: **M5**: FSK/MFSK analysis — phase detector (T-12, Hz output), AOF with histogram mode
+Status: **M6**: OFDM module — Find CT (2-D LS/LU search of the correlation triangle, results
+table sortable by Am/K, triangle map with the LU marker, stepping by counts/symbols and
+stability, review monitor; O-1…O-6), ADP for OFDM (exact Br, fractional LU, frequency offset,
+channel count, positive triangle; O-10, O-11), Calculator K (List of K, Magic K reference,
+Shift/Br/K calculator, Resample to Fd = LS·Br with Br compared before/after; O-20…O-23),
+channel analysis (symbol spectrum, absolute/relative constellations with Each/Start+, virtual
+shift, sync to pilot, pilot/service-symbol detection, modulation ID, model A/B/C, channels ×
+symbols matrix; O-30…O-36), pseudo-OFDM (O-35), OFDM test generator (§14 presets); on top of
+**M5**: FSK/MFSK analysis — phase detector (T-12, Hz output), AOF with histogram mode
 (A-1…A-4), WF "Sum" histogram with Count freqs (W-8, D-20…D-23), FSK-2 and universal MFSK
 demodulators with auto phase sync, levels/eye display and bit mapping (D-1…D-4, D-10…D-14),
 GMSK/MSK/GFSK helper (D-31), VMW raster (V-1…V-5), bit stream viewer (D-30); on top of
@@ -48,6 +56,13 @@ cargo run --release -p sa-cli -- harmonics q.wav --auto --f 1000:2600      # X^N
 cargo run --release -p sa-cli -- demod psk q.wav --fc 1800 --br 600 --n-ary 4 --bits b.txt --bits-format hex --differential
 cargo run --release -p sa-cli -- gen qam16 --pulse rrc --freq 1800 --baud 1200 --dur 8 --snr 25 --multipath -o mp.wav
 cargo run --release -p sa-cli -- op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16
+cargo run --release -p sa-cli -- gen ofdm --preset windrm --sr 8000 --dur 20 --snr 25 --format f32 -o w.wav
+cargo run --release -p sa-cli -- ofdm find-ct w.wav --f 200:2900 [--min-br 10 --max-br 250 --symbols 40] [--json]
+cargo run --release -p sa-cli -- ofdm adp w.wav --lu 171 --lg 42 --ls 213 [--shift-out opt.wav]
+cargo run --release -p sa-cli -- ofdm k-list w.wav --br 37.4957 --shift 46.869 --resample 1 -o fd.wav
+cargo run --release -p sa-cli -- ofdm channels fd.wav --lu 172 --lg 43 --bin 20 --relative [--auto]
+cargo run --release -p sa-cli -- ofdm calc --shift 200 --br 120 --n 12
+cargo run --release -p sa-cli -- ofdm pseudo mt63.wav --f 300:1700 --min-br 3 --max-br 40
 cargo run --release -p sa-cli -- demod qam eq.wav --iq --fc 0 --br 1200 --rrc off --no-clock   # ISD output is re-timed
 # §13.4 FSK/MFSK chain (M5)
 cargo run --release -p sa-cli -- op copy m.wav --t 1:11 -o c1.wav

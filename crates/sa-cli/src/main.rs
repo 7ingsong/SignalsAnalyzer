@@ -1,6 +1,7 @@
 //! `sa` — headless command-line interface to Signals Analyzer operations.
 
 mod fsk_cmd;
+mod ofdm_cmd;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -56,6 +57,9 @@ enum Command {
     /// Bit stream viewer (D-30): raster with suggested row widths, sync word search.
     #[command(subcommand)]
     Bits(fsk_cmd::BitsCmd),
+    /// OFDM module (M6): find-ct, adp, k-list, calc, channels, pseudo.
+    #[command(subcommand)]
+    Ofdm(ofdm_cmd::OfdmCmd),
 }
 
 #[derive(Debug, Args)]
@@ -417,6 +421,12 @@ enum GenKind {
     C4fm,
     /// Binary GFSK at --freq: index --h, Gaussian B·T --bt, --baud.
     Gfsk,
+    /// OFDM with a cyclic prefix (--preset windrm|mil39|cis12|drm|test2 and overrides; output
+    /// at --sr, or at the preset's Fd with --at-fd).
+    Ofdm,
+    /// Pseudo-OFDM without CP (MT-63-like): --tones tones spaced --shift Hz from --freq,
+    /// DBPSK at --baud with a half-sine envelope.
+    PseudoOfdm,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -497,6 +507,8 @@ struct GenArgs {
     /// Random seed (noise, symbols).
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    #[command(flatten)]
+    ofdm: ofdm_cmd::OfdmGenArgs,
     /// Output sample format.
     #[arg(long, value_enum, default_value_t = OutFormat::Pcm16)]
     format: OutFormat,
@@ -542,6 +554,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
+        Command::Ofdm(c) => ofdm_cmd::run(&c, out),
     }
 }
 
@@ -1361,8 +1374,26 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
     if !(a.dur.is_finite() && a.dur >= 0.0) {
         bail!("--dur must be non-negative");
     }
-    let n = (a.sr * a.dur).round() as usize;
+    let mut n = (a.sr * a.dur).round() as usize;
+    let mut sr = a.sr;
+    if let GenKind::Ofdm = a.kind {
+        let p = a.ofdm.params(a.sr, a.dur, a.amp, a.complex, a.seed)?;
+        sr = p.sample_rate;
+        n = p.len();
+    }
     let mut s = match a.kind {
+        GenKind::Ofdm => sa_gen::ofdm(&a.ofdm.params(a.sr, a.dur, a.amp, a.complex, a.seed)?),
+        GenKind::PseudoOfdm => sa_gen::pseudo_ofdm(&sa_gen::PseudoOfdmParams {
+            sample_rate: a.sr,
+            tones: a.ofdm.tones(),
+            spacing: a.shift,
+            first_freq: a.freq,
+            baud: a.baud,
+            len: n,
+            amp: a.amp,
+            complex: a.complex,
+            seed: a.seed,
+        }),
         GenKind::Tone if a.complex => sa_gen::complex_tone(a.sr, n, a.freq, a.amp),
         GenKind::Tone => sa_gen::tone(a.sr, n, a.freq, a.amp, 0.0),
         GenKind::Noise => sa_gen::white_noise(n, a.amp, a.complex, a.seed),
@@ -1475,9 +1506,9 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
     };
     for &(f, amp) in &a.add_tone {
         let t = if a.complex {
-            sa_gen::complex_tone(a.sr, n, f, amp)
+            sa_gen::complex_tone(sr, n, f, amp)
         } else {
-            sa_gen::tone(a.sr, n, f, amp, 0.0)
+            sa_gen::tone(sr, n, f, amp, 0.0)
         };
         s = add_samples(&s, &t);
     }
@@ -1497,16 +1528,30 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
             );
         }
     }
-    sa_io::write_wav_file(&a.output, &s, a.sr, fmt)
+    sa_io::write_wav_file(&a.output, &s, sr, fmt)
         .with_context(|| format!("writing {}", a.output.display()))?;
     writeln!(
         out,
-        "Wrote {} samples ({:.3} s) to {}",
-        n,
-        a.dur,
+        "Wrote {} samples ({:.3} s at {} Hz) to {}",
+        s.len(),
+        s.len() as f64 / sr,
+        sr,
         a.output.display()
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// Run the CLI with `args` and return its output.
+    pub fn run(args: &[&str]) -> Result<String> {
+        let cli = Cli::try_parse_from(std::iter::once("sa").chain(args.iter().copied()))?;
+        let mut out = Vec::new();
+        run_command(cli.command, &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
 }
 
 #[cfg(test)]
@@ -1518,6 +1563,19 @@ mod tests {
         let mut out = Vec::new();
         run_command(cli.command, &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+
+    #[test]
+    fn negative_ranges_with_a_space_parse() {
+        for args in [
+            ["ofdm", "find-ct", "x.wav", "--f", "-6000:6000"],
+            ["ofdm", "adp", "x.wav", "--f", "-6000:6000"],
+            ["ofdm", "channels", "x.wav", "--t", "-1:5"],
+            ["measure", "freq", "x.wav", "--f", "-500:500"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("sa").chain(args.iter().copied()));
+            assert!(cli.is_ok(), "{args:?}: {:?}", cli.err());
+        }
     }
 
     #[test]

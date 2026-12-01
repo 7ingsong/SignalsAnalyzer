@@ -1,0 +1,1115 @@
+//! M6 OFDM commands: Find CT, ADP, List of K / calculator / Resample to Fd, channel analysis,
+//! pseudo-OFDM; and the `sa gen ofdm` / `sa gen pseudo-ofdm` arguments.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::{Args, Subcommand};
+use sa_analysis::ofdm::channels::{MatrixKind, angle_clusters};
+use sa_analysis::ofdm::{self, CtParams, KListParams, OfdmAdpParams, Prepared, kcalc};
+use sa_analysis::{OpKind, Operation};
+use sa_core::{Selection, Signal};
+use sa_gen::{OfdmModulation, OfdmParams};
+
+use crate::fsk_cmd::load_doc;
+use crate::{RawArgs, SaveFormat, cli_selection, op_error, parse_pair, save_signal};
+
+/// OFDM subcommands.
+#[derive(Debug, Subcommand)]
+pub enum OfdmCmd {
+    /// Find CT (O-1…O-5): 2-D search of the correlation triangle; ranked candidates
+    /// (Am, SR, LU, LG, LS, Br, Shift, K) and the stability of the best one.
+    FindCt(FindCtArgs),
+    /// ADP for OFDM (O-10, O-11): exact Br, fractional LU, frequency offset, channels.
+    Adp(AdpArgs),
+    /// List of K (O-20, O-21): SRnew = n·Br in [SR, 2·SR] with integer LU/LG, Magic K matches;
+    /// optionally resample to the chosen Fd (O-23).
+    KList(KListArgs),
+    /// Shift/Br/K calculator (O-22): LU/LG pairs for even LU from N to 3N.
+    Calc(CalcArgs),
+    /// Channel analysis (O-30…O-36): channels, pilots, modulation per channel, model A/B/C,
+    /// constellation of one channel.
+    Channels(ChannelsArgs),
+    /// Pseudo-OFDM without CP (O-35): tone spacing, Br, channel count.
+    Pseudo(PseudoArgs),
+}
+
+/// Input file and V/H markers.
+#[derive(Debug, Args)]
+pub struct Input {
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+impl Input {
+    fn load(&self) -> Result<(Signal, Selection, Prepared)> {
+        let (sig, sel, pr, _) = self.load_with_params()?;
+        Ok((sig, sel, pr))
+    }
+
+    /// Also the OFDM structure stored with the file (`SignalParams.ofdm`), when it is valid
+    /// at the file's sample rate.
+    fn load_with_params(&self) -> Result<(Signal, Selection, Prepared, Option<sa_core::OfdmInfo>)> {
+        let doc = load_doc(&self.file, &self.raw, self.channel)?;
+        let sig = doc.signal;
+        let info = doc.params.ofdm.filter(|o| o.valid_at(sig.info.sample_rate));
+        let sel = cli_selection(sig.info.sample_rate, self.time, self.freq);
+        let pr =
+            ofdm::prepare(&sig, &sel, &sa_dsp::no_progress).map_err(|e| op_error("OFDM", e))?;
+        Ok((sig, sel, pr, info))
+    }
+}
+
+/// LU / LG from the arguments, else from the file's OFDM parameters.
+fn lu_lg(
+    lu: Option<usize>,
+    lg: Option<usize>,
+    info: Option<sa_core::OfdmInfo>,
+) -> Result<(usize, usize)> {
+    match (lu, lg, info) {
+        (Some(u), Some(g), _) => Ok((u, g)),
+        (u, g, Some(o)) => Ok((u.unwrap_or(o.lu as usize), g.unwrap_or(o.lg as usize))),
+        _ => bail!("give --lu and --lg (the file carries no OFDM parameters for its rate)"),
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct FindCtArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Lowest OFDM symbol rate MinBr, Bd.
+    #[arg(long, default_value_t = 10.0)]
+    min_br: f64,
+    /// Highest OFDM symbol rate MaxBr, Bd.
+    #[arg(long, default_value_t = 250.0)]
+    max_br: f64,
+    /// LS range in samples MIN:MAX (instead of MinBr/MaxBr).
+    #[arg(long, value_name = "MIN:MAX", value_parser = parse_pair)]
+    ls: Option<(f64, f64)>,
+    /// Symbols summed (40 recommended).
+    #[arg(long, default_value_t = 40)]
+    symbols: usize,
+    /// First sample of the summed symbols (into the V fragment).
+    #[arg(long, default_value_t = 0)]
+    start: usize,
+    /// Candidates printed.
+    #[arg(long, default_value_t = 10)]
+    top: usize,
+    /// Sort by K instead of Am.
+    #[arg(long)]
+    by_k: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AdpArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    #[arg(long)]
+    lu: Option<usize>,
+    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    #[arg(long)]
+    lg: Option<usize>,
+    /// Symbol length LS (fractional allowed; default LU + LG).
+    #[arg(long)]
+    ls: Option<f64>,
+    /// Symbols per block of the Br refinement (≥ 6).
+    #[arg(long, default_value_t = 25)]
+    block: usize,
+    /// Refinement iterations.
+    #[arg(long, default_value_t = 3)]
+    iterations: usize,
+    /// Write the signal shifted to the optimal frequency position (by −offset) to this file.
+    #[arg(long, value_name = "FILE")]
+    shift_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct KListArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Measured Br, Bd.
+    #[arg(long)]
+    br: f64,
+    /// Measured Shift, Hz (default: from Find CT + ADP on the file).
+    #[arg(long)]
+    shift: Option<f64>,
+    /// Approximate K instead of Shift.
+    #[arg(long)]
+    k: Option<f64>,
+    /// Relative tolerance of LU.
+    #[arg(long, default_value_t = 0.003)]
+    tolerance: f64,
+    /// Entries printed.
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    /// Sort by K instead of the score.
+    #[arg(long)]
+    by_k: bool,
+    /// Resample the record to the Fd of entry N (1 = best) and repeat Find CT + ADP (O-23);
+    /// with -o the resampled record is saved.
+    #[arg(long, value_name = "N")]
+    resample: Option<usize>,
+    /// Output file of --resample.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CalcArgs {
+    /// Shift (subcarrier spacing), Hz.
+    #[arg(long)]
+    shift: f64,
+    /// Br, Bd.
+    #[arg(long)]
+    br: Option<f64>,
+    /// K (instead of Br).
+    #[arg(long)]
+    k: Option<f64>,
+    /// Number of channels N (LU from N to 3N).
+    #[arg(long, default_value_t = 16)]
+    n: usize,
+    /// Print as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ChannelsArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    #[arg(long)]
+    lu: Option<usize>,
+    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    #[arg(long)]
+    lg: Option<usize>,
+    /// Symbol length LS (default: from ADP).
+    #[arg(long)]
+    ls: Option<f64>,
+    /// Start of the useful part of a symbol, samples into the fragment (default: from ADP).
+    #[arg(long)]
+    timing: Option<f64>,
+    /// Virtual frequency shift, Hz (default: the ADP offset).
+    #[arg(long, allow_negative_numbers = true)]
+    offset: Option<f64>,
+    /// FFT window start before the useful part, samples (default LG/4).
+    #[arg(long)]
+    backoff: Option<f64>,
+    /// Most symbols analysed.
+    #[arg(long, default_value_t = 2000)]
+    symbols: usize,
+    /// Print the constellation of the channel in this (signed) FFT bin.
+    #[arg(long, allow_negative_numbers = true)]
+    bin: Option<i64>,
+    /// Relative (differential) constellation.
+    #[arg(long)]
+    relative: bool,
+    /// Every N-th symbol (O-32).
+    #[arg(long, default_value_t = 1)]
+    each: usize,
+    /// Offset 0…N−1 of --each.
+    #[arg(long, default_value_t = 0)]
+    start_plus: usize,
+    /// Correct the frequency from the pilots first (O-36).
+    #[arg(long)]
+    auto: bool,
+    /// Write the amplitude matrix (channels × symbols, dB) as CSV.
+    #[arg(long, value_name = "CSV")]
+    matrix: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct PseudoArgs {
+    #[command(flatten)]
+    input: Input,
+    /// Smallest tone spacing, Hz.
+    #[arg(long, default_value_t = 5.0)]
+    min_spacing: f64,
+    /// Largest tone spacing, Hz.
+    #[arg(long, default_value_t = 400.0)]
+    max_spacing: f64,
+    /// Br range of the envelope ADP, Bd.
+    #[arg(long)]
+    min_br: Option<f64>,
+    /// See --min-br.
+    #[arg(long)]
+    max_br: Option<f64>,
+}
+
+/// Run an OFDM subcommand.
+pub fn run(cmd: &OfdmCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        OfdmCmd::FindCt(a) => find_ct(a, out),
+        OfdmCmd::Adp(a) => adp(a, out),
+        OfdmCmd::KList(a) => k_list(a, out),
+        OfdmCmd::Calc(a) => calc(a, out),
+        OfdmCmd::Channels(a) => channels(a, out),
+        OfdmCmd::Pseudo(a) => pseudo(a, out),
+    }
+}
+
+fn ct_params(min_br: f64, max_br: f64, ls: Option<(f64, f64)>, symbols: usize) -> CtParams {
+    CtParams {
+        min_br,
+        max_br,
+        ls_range: ls.map(|(a, b)| (a.max(0.0) as usize, b.max(0.0) as usize)),
+        symbols,
+        ..Default::default()
+    }
+}
+
+fn print_candidates(out: &mut impl Write, c: &[ofdm::CtCandidate]) -> Result<()> {
+    writeln!(
+        out,
+        "  #   Am      SR          LU     LG     LS     Br            Shift        K"
+    )?;
+    for (i, c) in c.iter().enumerate() {
+        writeln!(
+            out,
+            "{:>3}  {:.4}  {:<10}  {:<5}  {:<5}  {:<5}  {:<12.6}  {:<11.5}  {:.5} ({}){}",
+            i + 1,
+            c.am,
+            c.sr,
+            c.lu,
+            c.lg,
+            c.ls,
+            c.br,
+            c.shift,
+            c.k,
+            {
+                let (n, d) = ofdm::reduce(c.lg as u64, c.lu as u64);
+                format!("{n}/{d}")
+            },
+            kcalc::magic_name(c.lg, c.lu)
+                .map(|m| format!("  ← {m}"))
+                .unwrap_or_default()
+        )?;
+    }
+    Ok(())
+}
+
+fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
+    let (_, _, pr) = a.input.load()?;
+    let mut p = ct_params(a.min_br, a.max_br, a.ls, a.symbols);
+    p.start = a.start;
+    let t = std::time::Instant::now();
+    let mut r = ofdm::find_ct(&pr.z, pr.sr, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Find CT", e))?;
+    let elapsed = t.elapsed().as_secs_f64();
+    if a.by_k {
+        r.candidates.sort_by(|x, y| x.k.total_cmp(&y.k));
+    }
+    // O-5 stability of #1 with the exact (fractional) LS from ADP: at SR ≠ Fd the integer LS
+    // drifts by its fraction every symbol, which would move the triangle.
+    let (stab, stab_ls) = match r.candidates.first() {
+        Some(c) => {
+            let ls = run_adp(&pr, c.lu, c.lg, Some(c.ls as f64))
+                .map(|r| r.ls)
+                .unwrap_or(c.ls as f64);
+            (
+                ofdm::ct::stability(&pr.z, c.lu, c.lg, ls, a.start, a.symbols),
+                Some(ls),
+            )
+        }
+        None => (None, None),
+    };
+    if a.input.json {
+        let mut v = serde_json::to_value(&r)?;
+        v["elapsed_s"] = serde_json::json!(elapsed);
+        v["stability"] = serde_json::to_value(&stab)?;
+        v["stability_ls"] = serde_json::json!(stab_ls);
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Find CT: SR {} Hz, LS {}…{} samples, {} pairs ({}), {:.2} s",
+        pr.sr,
+        r.ls_range.0,
+        r.ls_range.1,
+        r.evaluated,
+        if r.exhaustive {
+            "exhaustive"
+        } else {
+            "periodogram-pruned"
+        },
+        elapsed
+    )?;
+    for w in &r.warnings {
+        writeln!(out, "warning: {w}")?;
+    }
+    if r.candidates.is_empty() {
+        writeln!(out, "No triangle found")?;
+        return Ok(());
+    }
+    print_candidates(out, &r.candidates[..r.candidates.len().min(a.top)])?;
+    if let Some(s) = stab {
+        writeln!(
+            out,
+            "Stability of #1 (LS {:.4} from ADP): apex spread {:.2} samples, score {:.2} — {}",
+            stab_ls.unwrap_or(0.0),
+            s.spread,
+            s.score,
+            if s.stable { "stable" } else { "UNSTABLE" }
+        )?;
+    }
+    Ok(())
+}
+
+fn run_adp(pr: &Prepared, lu: usize, lg: usize, ls: Option<f64>) -> Result<ofdm::OfdmAdpResult> {
+    let mut p = OfdmAdpParams::new(lu, lg);
+    p.ls = ls;
+    p.band = pr.band;
+    ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &sa_dsp::no_progress).map_err(|e| op_error("ADP", e))
+}
+
+/// " (= a/b)" for a proven K fraction, " (≈ a/b)" for the nearest one, "" without a snap.
+fn k_frac_text(r: &ofdm::OfdmAdpResult) -> String {
+    match r.k_frac {
+        Some((a, b)) if r.k_frac_proven => format!(" (= {a}/{b})"),
+        Some((a, b)) => format!(" (≈ {a}/{b})"),
+        None => String::new(),
+    }
+}
+
+fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
+    // The reliability warning (if any) comes first, before the numbers it qualifies.
+    let first = usize::from(!r.reliable && !r.warnings.is_empty());
+    if first == 1 {
+        writeln!(out, "warning: {}", r.warnings[0])?;
+    }
+    writeln!(
+        out,
+        "Br {:.6} Bd (± {:.2e}), LS {:.4}, LU {} (exact {:.4}), LG {}, Shift {:.5} Hz, K {:.5}{}",
+        r.br,
+        r.br_uncertainty,
+        r.ls,
+        r.lu,
+        r.lu_frac,
+        r.lg,
+        r.shift,
+        r.k,
+        k_frac_text(r)
+    )?;
+    writeln!(
+        out,
+        "Channels {} (bins {}…{}, {:.2}…{:.2} Hz), offset {:+.4} Hz, Am {:.3}, triangle was {}",
+        r.channels,
+        r.first_bin,
+        r.last_bin,
+        r.band_hz.0,
+        r.band_hz.1,
+        r.offset_hz,
+        r.am,
+        if r.positive_before {
+            "positive"
+        } else {
+            "negative"
+        }
+    )?;
+    writeln!(
+        out,
+        "Offset {:+.4} Hz ± {:.4} (k = 2, {}); coarse (CP) {:+.4} Hz ± {:.4}",
+        r.offset_hz, r.offset_unc_hz, r.offset_method, r.offset_coarse_hz, r.offset_coarse_unc_hz
+    )?;
+    let its: Vec<String> = r.iterations.iter().map(|b| format!("{b:.6}")).collect();
+    writeln!(
+        out,
+        "Iterations: {} ({} blocks of {} symbols, {} symbols); timing {:.2}",
+        its.join(" → "),
+        r.blocks,
+        r.block_symbols,
+        r.symbols,
+        r.timing
+    )?;
+    for w in r.warnings.iter().skip(first) {
+        writeln!(out, "warning: {w}")?;
+    }
+    Ok(())
+}
+
+fn adp(a: &AdpArgs, out: &mut impl Write) -> Result<()> {
+    let (sig, _, pr, info) = a.input.load_with_params()?;
+    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let mut p = OfdmAdpParams::new(lu, lg);
+    p.ls = a.ls;
+    p.block = a.block;
+    p.iterations = a.iterations;
+    p.band = pr.band;
+    let r = ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("ADP", e))?;
+    if a.input.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
+    } else {
+        print_adp(out, &r)?;
+    }
+    if let Some(path) = &a.shift_out {
+        let mut op = Operation::new(OpKind::Shift);
+        op.params.hz = Some(-r.offset_hz);
+        let d = op
+            .apply(
+                &sig,
+                &Selection::default(),
+                &Default::default(),
+                &sa_dsp::no_progress,
+            )
+            .map_err(|e| op_error("shift", e))?;
+        let meta = sa_analysis::ops::doc_meta(&d.record, &d.params).to_json();
+        save_signal(
+            path,
+            &d.signal.samples,
+            d.signal.info.sample_rate,
+            SaveFormat::WavF32,
+            Some(&meta),
+        )?;
+        if !a.input.json {
+            writeln!(out, "Wrote {} ({})", path.display(), d.label)?;
+        }
+    }
+    Ok(())
+}
+
+fn k_list(a: &KListArgs, out: &mut impl Write) -> Result<()> {
+    let (sig, _, pr) = a.input.load()?;
+    let shift = match (a.shift, a.k) {
+        (Some(s), _) => Some(s),
+        (None, Some(_)) => None,
+        (None, None) => {
+            // Measure Shift: Find CT + ADP.
+            let r = ofdm::find_ct(&pr.z, pr.sr, &CtParams::default(), &sa_dsp::no_progress)
+                .map_err(|e| op_error("Find CT", e))?;
+            let Some(c) = r.candidates.first() else {
+                bail!("no triangle found; give --shift or --k");
+            };
+            Some(run_adp(&pr, c.lu, c.lg, Some(c.ls as f64))?.shift)
+        }
+    };
+    let mut l = ofdm::k_list(&KListParams {
+        sr: pr.sr,
+        br: a.br,
+        shift,
+        k: a.k,
+        tolerance: a.tolerance,
+    })
+    .map_err(anyhow::Error::msg)?;
+    if a.by_k {
+        kcalc::sort_by_k(&mut l.entries);
+    }
+    let mut resampled = None;
+    if let Some(n) = a.resample {
+        let Some(e) = l.entries.get(n.saturating_sub(1)) else {
+            bail!("--resample {n}: the list has {} entries", l.entries.len());
+        };
+        let fd = kcalc::fd_for(a.br, e.ls);
+        let mut op = Operation::new(OpKind::Resample);
+        op.params.sr = Some(fd);
+        let d = op
+            .apply(
+                &sig,
+                &Selection::default(),
+                &Default::default(),
+                &sa_dsp::no_progress,
+            )
+            .map_err(|e| op_error("resample", e))?;
+        if let Some(path) = &a.output {
+            let meta = sa_analysis::ops::doc_meta(&d.record, &d.params).to_json();
+            save_signal(path, &d.signal.samples, fd, SaveFormat::WavF32, Some(&meta))?;
+        }
+        let sel = cli_selection(fd, a.input.time, a.input.freq);
+        let pr2 = ofdm::prepare(&d.signal, &sel, &sa_dsp::no_progress)
+            .map_err(|e| op_error("OFDM", e))?;
+        let r2 = ofdm::find_ct(&pr2.z, fd, &CtParams::default(), &sa_dsp::no_progress)
+            .map_err(|e| op_error("Find CT", e))?;
+        let adp2 = match r2.candidates.first() {
+            Some(c) => Some(run_adp(&pr2, c.lu, c.lg, Some(c.ls as f64))?),
+            None => None,
+        };
+        resampled = Some((fd, e.clone(), r2, adp2));
+    }
+    if a.input.json {
+        let mut v = serde_json::to_value(&l)?;
+        v["entries"] = serde_json::to_value(&l.entries[..l.entries.len().min(a.top)])?;
+        v["shift"] = serde_json::json!(shift);
+        v["magic_k"] = serde_json::to_value(ofdm::MAGIC_K)?;
+        if let Some((fd, e, r2, adp2)) = &resampled {
+            v["resampled"] = serde_json::json!({
+                "fd": fd,
+                "entry": e,
+                "find_ct": r2.candidates.first(),
+                "adp": adp2,
+                "br_change": adp2.as_ref().map(|r| kcalc::br_change(a.br, r.br)),
+            });
+        }
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "List of K: SR {} Hz, Br {} Bd, Shift {}: {} considered, {} odd LU removed, {} \
+         implausible removed, {} left",
+        pr.sr,
+        a.br,
+        shift.map_or("-".into(), |s| format!("{s:.5} Hz")),
+        l.considered,
+        l.removed_odd,
+        l.removed_implausible,
+        l.entries.len()
+    )?;
+    writeln!(
+        out,
+        "  #   SRnew (Fd)      LS     LU     LG     K              dev     Magic K"
+    )?;
+    for (i, e) in l.entries.iter().take(a.top).enumerate() {
+        writeln!(
+            out,
+            "{:>3}  {:<14.6}  {:<5}  {:<5}  {:<5}  {:<7.5} {:>6}  {:<6.3}  {}",
+            i + 1,
+            e.sr_new,
+            e.ls,
+            e.lu,
+            e.lg,
+            e.k,
+            format!("{}/{}", e.k_frac.0, e.k_frac.1),
+            e.dev,
+            e.magic.as_deref().unwrap_or("")
+        )?;
+    }
+    if let Some((fd, e, r2, adp2)) = resampled {
+        writeln!(
+            out,
+            "Resampled to Fd = LS·Br = {} · {} = {fd:.6} Hz (LU {}, LG {}):",
+            e.ls, a.br, e.lu, e.lg
+        )?;
+        match r2.candidates.first() {
+            Some(c) => writeln!(
+                out,
+                "  Find CT: LU {} LG {} LS {} (Am {:.3}){}",
+                c.lu,
+                c.lg,
+                c.ls,
+                c.am,
+                if (c.lu, c.lg) == (e.lu, e.lg) {
+                    " — matches"
+                } else {
+                    " — DIFFERS"
+                }
+            )?,
+            None => writeln!(out, "  Find CT: no triangle")?,
+        }
+        if let Some(r) = adp2 {
+            writeln!(
+                out,
+                "  ADP: Br {:.6} Bd, change {:.2e} ({:.5} %), channels {}, offset {:+.4} Hz",
+                r.br,
+                kcalc::br_change(a.br, r.br),
+                kcalc::br_change(a.br, r.br) * 100.0,
+                r.channels,
+                r.offset_hz
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
+    if a.br.is_none() && a.k.is_none() {
+        bail!("give --br or --k");
+    }
+    let v = kcalc::lu_lg_pairs(a.shift, a.br, a.k, a.n);
+    if a.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  LU     LG          Fd             LS          K         "
+    )?;
+    for p in &v {
+        writeln!(
+            out,
+            "  {:<5}  {:<10.4}  {:<13.5}  {:<10.4}  {:<8.5}  {}{}",
+            p.lu,
+            p.lg,
+            p.fd,
+            p.ls,
+            p.k,
+            if p.fractional {
+                "fractional LG"
+            } else {
+                "integer"
+            },
+            p.magic
+                .as_deref()
+                .map(|m| format!("  ← {m}"))
+                .unwrap_or_default()
+        )?;
+    }
+    if v.iter().any(|p| p.extended) {
+        writeln!(
+            out,
+            "(no integer LG for LU in N…3N: the range was extended to 4N)"
+        )?;
+    }
+    Ok(())
+}
+
+fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
+    let (_, _, pr, info) = a.input.load_with_params()?;
+    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let need_adp = a.timing.is_none() || a.offset.is_none() || a.ls.is_none();
+    let adp = if need_adp {
+        Some(run_adp(&pr, lu, lg, a.ls)?)
+    } else {
+        None
+    };
+    let ls =
+        a.ls.or(adp.as_ref().map(|r| r.ls))
+            .unwrap_or((lu + lg) as f64);
+    let timing = a
+        .timing
+        .or(adp.as_ref().map(|r| r.timing))
+        .unwrap_or(lg as f64);
+    let mut cp = ofdm::ChannelParams::new(lu, lg, ls, timing);
+    cp.lu_frac = adp.as_ref().map(|r| r.lu_frac);
+    cp.band = pr.band;
+    cp.offset_hz = a
+        .offset
+        .or(adp.as_ref().map(|r| r.offset_hz))
+        .unwrap_or(0.0);
+    // The known rotation per symbol (ADP lattice) applies only to ADP's own offset.
+    if a.offset.is_none() {
+        cp.symbol_rotation = adp.as_ref().and_then(|r| r.symbol_rotation);
+    }
+    if let Some(b) = a.backoff {
+        cp.backoff = b;
+    }
+    cp.max_symbols = a.symbols;
+    let mut ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+        .map_err(|e| op_error("channels", e))?;
+    if a.auto
+        && let Some(s) = ch.auto_correct()
+    {
+        cp.offset_hz = s.offset_hz;
+        cp.ls = s.ls;
+        ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+            .map_err(|e| op_error("channels", e))?;
+    }
+    if let Some(path) = &a.matrix {
+        let m = ch.matrix(MatrixKind::Amplitude);
+        let mut s = String::new();
+        for j in 0..ch.nbins {
+            let row: Vec<String> = m[j * ch.nsym..(j + 1) * ch.nsym]
+                .iter()
+                .map(|v| format!("{v:.2}"))
+                .collect();
+            s.push_str(&format!("{},{}\n", ch.bin_lo + j as i64, row.join(",")));
+        }
+        std::fs::write(path, s)?;
+    }
+    let pts = a
+        .bin
+        .map(|b| ch.constellation(b, a.relative, a.each, a.start_plus, None));
+    if a.input.json {
+        let mut v = serde_json::to_value(&ch)?;
+        if let Some(p) = &pts {
+            v["constellation"] = serde_json::json!({
+                "bin": a.bin,
+                "relative": a.relative,
+                "clusters": angle_clusters(p),
+                "points": p.iter().take(2000).map(|z| [z.re, z.im]).collect::<Vec<_>>(),
+            });
+        }
+        v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
+        if let Some(r) = &adp {
+            v["reliable"] = serde_json::json!(r.reliable);
+            v["am"] = serde_json::json!(r.am);
+        }
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(());
+    }
+    if let Some(r) = adp.as_ref().filter(|r| !r.reliable) {
+        writeln!(
+            out,
+            "warning: no reliable OFDM structure (Am {:.2}{}): the channel count and modulation \
+             below are not reliable",
+            r.am,
+            if r.stable == Some(false) {
+                ", unstable"
+            } else {
+                ""
+            }
+        )?;
+    }
+    writeln!(
+        out,
+        "Channels: {} (bins {}…{}, spacing {:.4} Hz), {} symbols, offset {:+.4} Hz",
+        ch.channel_bins.len(),
+        ch.occupancy.first_bin,
+        ch.occupancy.last_bin,
+        ch.shift,
+        ch.nsym,
+        cp.offset_hz
+    )?;
+    writeln!(
+        out,
+        "Model {}; dominant modulation {}",
+        ch.model.describe(),
+        ch.dominant_modulation().map_or("?", |m| m.label())
+    )?;
+    for p in &ch.pilots {
+        writeln!(
+            out,
+            "Pilot bin {} ({:.2} Hz): coherence {:.3}, {:+.1} dB",
+            p.bin,
+            p.bin as f64 * ch.shift + cp.offset_hz,
+            p.coherence,
+            p.boost_db
+        )?;
+    }
+    if let Some((n, s)) = ch.service {
+        writeln!(out, "Service symbols: Each = {n}, Start+ = {s}")?;
+    }
+    writeln!(
+        out,
+        "  bin    Hz          level dB  modulation   A2    A4    A8    R4"
+    )?;
+    for m in &ch.modulation {
+        writeln!(
+            out,
+            "  {:<5}  {:<10.2}  {:>+7.1}   {:<11}  {:.2}  {:.2}  {:.2}  {:.2}",
+            m.bin,
+            m.bin as f64 * ch.shift + cp.offset_hz,
+            m.level_db,
+            m.modulation.label(),
+            m.abs_coh[1],
+            m.abs_coh[2],
+            m.abs_coh[3],
+            m.rel_coh[2]
+        )?;
+    }
+    if let (Some(b), Some(p)) = (a.bin, pts) {
+        writeln!(
+            out,
+            "Constellation bin {b} ({}): {} points, {} clusters",
+            if a.relative { "relative" } else { "absolute" },
+            p.len(),
+            angle_clusters(&p)
+        )?;
+    }
+    Ok(())
+}
+
+fn pseudo(a: &PseudoArgs, out: &mut impl Write) -> Result<()> {
+    let doc = load_doc(&a.input.file, &a.input.raw, a.input.channel)?;
+    let sig = doc.signal;
+    let sel = cli_selection(sig.info.sample_rate, a.input.time, a.input.freq);
+    let r = ofdm::pseudo_ofdm(
+        &sig,
+        &sel,
+        &ofdm::pseudo::PseudoParams {
+            min_spacing: a.min_spacing,
+            max_spacing: a.max_spacing,
+            min_br: a.min_br,
+            max_br: a.max_br,
+        },
+        &sa_dsp::no_progress,
+    )
+    .map_err(|e| op_error("pseudo-OFDM", e))?;
+    if a.input.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Spacing dF {:.4} Hz, Br {}, band {:.1}…{:.1} Hz (BW {:.1} Hz)",
+        r.spacing_hz,
+        r.br.map_or("-".into(), |b| format!("{b:.4} Bd")),
+        r.band.0,
+        r.band.1,
+        r.bandwidth_hz
+    )?;
+    writeln!(
+        out,
+        "Channels: counted {} ({:.2}…{:.2} Hz); N = (BW − 2·Br)/dF + 1 = {}",
+        r.channels_counted,
+        r.tones_hz.0,
+        r.tones_hz.1,
+        r.channels_formula.map_or("-".into(), |n| format!("{n:.2}"))
+    )?;
+    Ok(())
+}
+
+/// OFDM arguments of `sa gen ofdm` / `sa gen pseudo-ofdm`.
+#[derive(Debug, Args)]
+pub struct OfdmGenArgs {
+    /// OFDM preset: windrm, mil39, cis12, drm, test2 (§14 synthetic equivalents) or custom.
+    #[arg(long, default_value = "test2")]
+    preset: String,
+    /// Output at the preset's formation rate Fd instead of --sr.
+    #[arg(long)]
+    at_fd: bool,
+    /// Channels (overrides the preset).
+    #[arg(long)]
+    channels: Option<usize>,
+    /// Useful length LU at Fd.
+    #[arg(long)]
+    lu: Option<usize>,
+    /// Guard interval LG at Fd.
+    #[arg(long)]
+    lg: Option<usize>,
+    /// Formation rate Fd, Hz.
+    #[arg(long)]
+    fd: Option<f64>,
+    /// FFT bin of the first channel.
+    #[arg(long, allow_negative_numbers = true)]
+    first_bin: Option<i64>,
+    /// Channel modulation: bpsk, qpsk, psk8, qam16, dbpsk, dqpsk, pi4dqpsk.
+    #[arg(long)]
+    modulation: Option<String>,
+    /// Pilot channels (0-based), comma separated ("" = none).
+    #[arg(long)]
+    pilots: Option<String>,
+    /// Pilot amplitude relative to the data channels.
+    #[arg(long)]
+    pilot_boost: Option<f64>,
+    /// A service symbol every N symbols (0 = none).
+    #[arg(long)]
+    sync_every: Option<usize>,
+    /// Frequency offset of the whole signal, Hz.
+    #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+    offset: f64,
+    /// Pseudo-OFDM: number of tones.
+    #[arg(long, default_value_t = 64)]
+    tones: usize,
+}
+
+impl OfdmGenArgs {
+    /// Number of pseudo-OFDM tones.
+    pub fn tones(&self) -> usize {
+        self.tones
+    }
+
+    /// OFDM parameters for output rate `sr`, `dur` seconds.
+    pub fn params(
+        &self,
+        sr: f64,
+        dur: f64,
+        amp: f64,
+        complex: bool,
+        seed: u64,
+    ) -> Result<OfdmParams> {
+        let mut p = match self
+            .preset
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "windrm" => OfdmParams::windrm(sr),
+            "mil39" | "mil188110b39" => OfdmParams::mil39(sr),
+            "cis12" => OfdmParams::cis12(sr),
+            "drm" => OfdmParams::drm(sr),
+            "test2" | "custom" => {
+                let mut p = OfdmParams::test2();
+                p.sample_rate = sr;
+                p
+            }
+            other => bail!("unknown OFDM preset '{other}' (windrm, mil39, cis12, drm, test2)"),
+        };
+        if let Some(v) = self.channels {
+            p.channels = v;
+        }
+        if let Some(v) = self.lu {
+            p.lu = v;
+        }
+        if let Some(v) = self.lg {
+            p.lg = v;
+        }
+        if let Some(v) = self.fd {
+            p.fd = v;
+        }
+        if let Some(v) = self.first_bin {
+            p.first_bin = v;
+        }
+        if let Some(m) = &self.modulation {
+            p.modulation = OfdmModulation::parse(m)
+                .ok_or_else(|| anyhow::anyhow!("unknown modulation '{m}'"))?;
+        }
+        if let Some(s) = &self.pilots {
+            p.pilots = s
+                .split(',')
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.trim().parse::<usize>())
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(b) = self.pilot_boost {
+            p.pilot_boost = b;
+        }
+        if let Some(n) = self.sync_every {
+            p.sync_every = n;
+        }
+        if p.lu == 0 || p.fd.is_nan() || p.fd <= 0.0 {
+            bail!("LU and Fd must be positive");
+        }
+        p.offset_hz = self.offset;
+        p.amp = amp;
+        p.complex = complex;
+        p.seed = seed;
+        if self.at_fd {
+            p.sample_rate = p.fd;
+        }
+        Ok(p.with_duration(dur))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests_support::run;
+
+    #[test]
+    fn gen_find_ct_adp_klist_channels() {
+        let dir = std::env::temp_dir().join(format!("sa_m6_cli_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t2.wav");
+        let fs = f.to_str().unwrap();
+        let o = run(&[
+            "gen", "ofdm", "--preset", "test2", "--sr", "6400", "--dur", "8", "--amp", "0.3",
+            "--offset", "5", "--format", "f32", "-o", fs,
+        ])
+        .unwrap();
+        assert!(o.contains("Wrote"), "{o}");
+        let o = run(&["ofdm", "find-ct", fs, "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(v["candidates"][0]["lu"], 80);
+        assert_eq!(v["candidates"][0]["lg"], 16);
+        assert_eq!(v["stability"]["stable"], true);
+        let o = run(&["ofdm", "find-ct", fs]).unwrap();
+        assert!(o.contains("Stability of #1") && o.contains("1/5"), "{o}");
+        let o = run(&["ofdm", "adp", fs, "--lu", "80", "--lg", "16", "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(v["channels"], 30);
+        assert!((v["br"].as_f64().unwrap() - 66.6667).abs() < 1e-3);
+        assert!((v["offset_hz"].as_f64().unwrap() - 5.0).abs() < 0.2);
+        let sh = dir.join("sh.wav");
+        let o = run(&[
+            "ofdm",
+            "adp",
+            fs,
+            "--lu",
+            "80",
+            "--lg",
+            "16",
+            "--shift-out",
+            sh.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(o.contains("Shift spectrum") || o.contains("Wrote"), "{o}");
+        let o = run(&[
+            "ofdm",
+            "adp",
+            sh.to_str().unwrap(),
+            "--lu",
+            "80",
+            "--lg",
+            "16",
+            "--json",
+        ])
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!(v["offset_hz"].as_f64().unwrap().abs() < 0.2, "{o}");
+        let o = run(&[
+            "ofdm",
+            "channels",
+            fs,
+            "--lu",
+            "80",
+            "--lg",
+            "16",
+            "--bin",
+            "10",
+            "--relative",
+            "--json",
+        ])
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(v["constellation"]["clusters"], 4);
+        assert_eq!(v["dominant_modulation"], "Pi4Dqpsk");
+        let o = run(&["ofdm", "k-list", fs, "--br", "66.6666667", "--shift", "80"]).unwrap();
+        assert!(o.contains("List of K"), "{o}");
+        let o = run(&["ofdm", "calc", "--shift", "200", "--br", "120", "--n", "12"]).unwrap();
+        assert!(o.contains("CIS-12"), "{o}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn windrm_resample_to_fd() {
+        let dir = std::env::temp_dir().join(format!("sa_m6_cli_w_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("w.wav");
+        let fs = f.to_str().unwrap();
+        run(&[
+            "gen", "ofdm", "--preset", "windrm", "--sr", "8000", "--dur", "15", "--format", "f32",
+            "-o", fs,
+        ])
+        .unwrap();
+        let o = run(&["ofdm", "find-ct", fs, "--json", "--top", "3"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let c = &v["candidates"][0];
+        let (lu, lg, ls) = (
+            c["lu"].to_string(),
+            c["lg"].to_string(),
+            c["ls"].to_string(),
+        );
+        let o = run(&[
+            "ofdm", "adp", fs, "--lu", &lu, "--lg", &lg, "--ls", &ls, "--json",
+        ])
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        let br = v["br"].as_f64().unwrap();
+        let shift = v["shift"].as_f64().unwrap();
+        let out = dir.join("fd.wav");
+        let o = run(&[
+            "ofdm",
+            "k-list",
+            fs,
+            "--br",
+            &format!("{br}"),
+            "--shift",
+            &format!("{shift}"),
+            "--resample",
+            "1",
+            "-o",
+            out.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!(
+            v["entries"][0]["magic"]
+                .as_str()
+                .unwrap()
+                .contains("WinDRM")
+        );
+        assert_eq!(v["resampled"]["find_ct"]["lu"], 172);
+        assert_eq!(v["resampled"]["find_ct"]["lg"], 43);
+        assert!(v["resampled"]["br_change"].as_f64().unwrap() < 5e-6);
+        assert_eq!(v["resampled"]["adp"]["channels"], 51);
+        assert!(out.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

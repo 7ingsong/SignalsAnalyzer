@@ -1,0 +1,2138 @@
+//! Channel analysis of OFDM (O-30…O-36).
+//!
+//! For a candidate (LU, LG, fractional LS, timing = start of the useful part of a symbol,
+//! virtual frequency shift): the FFT window of symbol `k` starts `backoff` samples before its
+//! useful part `uₖ = timing + k·LS` (inside the CP, so a timing error of up to `backoff` does not
+//! mix neighbouring symbols), at the sample `sₖ = round(uₖ − backoff)`. The FFT of size LU of
+//! `z[n]·e^{−j2π·offset·n/SR}` gives one complex value per bin; the linear phase of the window
+//! position is removed (`× e^{+j2π·b·(uₖ − sₖ)/LU}`), so a noiseless signal at Fd returns the
+//! transmitted values (up to a common gain) — absolute constellations stand still when the
+//! virtual shift equals the frequency offset (O-33).
+//!
+//! * **Occupancy / channels** ([`occupancy`], O-30): mean power per bin over 200 symbols; a
+//!   bin inside the H band is occupied when it exceeds its own measured noise (the CP
+//!   difference below; at band edges floored at the filter's gain × the median noise) by
+//!   [`OCC_SNR_MIN_DB`] and is at most 18 dB below the level — boosted pilots or a tilt in a
+//!   tight H band do not hide the data channels. A bin that copies a ≥ 3 dB stronger occupied
+//!   bin up to 3 bins away (coherence ≥ 0.5) is leakage, not a channel. Without a noise
+//!   estimate (CP < 3 samples) or when it finds nothing (a badly wrong virtual shift), the two
+//!   clusters (Otsu) of the in-band levels are split when their means differ by ≥ 4.5 dB and
+//!   the high cluster holds ≥ 10 % of the bins of an H band.
+//! * **Constellations** (O-31, O-32): absolute values, or relative `vₖ·v*ₖ₋₁/|vₖ₋₁|`
+//!   (differential, consecutive symbols), for every `Each`-th symbol starting at `Start+`;
+//!   normalized by the channel RMS.
+//! * **Pilots**: a channel whose (unit-magnitude) values are coherent up to a constant
+//!   rotation per symbol: `max_ω |Σ e^{j(arg vₖ − ωk)}|/n ≥ 0.8` (ω by a zero-padded FFT, so a
+//!   residual frequency offset does not hide pilots). **Service symbols**: the smallest N ≤ 16
+//!   and offset s for which the symbols `k ≡ s (mod N)` are coherent on most data channels
+//!   (Each = N, Start+ = s shows them as single points).
+//! * **Sync to pilot** (O-33): the rotation ω of a pilot is a residual frequency offset
+//!   `ω·SR/(2π·LS)`: adding it to the virtual shift stops the rotation; its phase is the
+//!   reference rotation. **Auto** (O-36): with two or more pilots, the per-pilot rotations
+//!   `ω_b = α + β·b` also give the LS error (`ε = −β·LU/2π` samples per symbol).
+//! * **Noise per channel**: a second FFT window started `(LG − backoff)/2` samples earlier
+//!   (still inside the CP) sees the same values up to a fixed rotation per bin; after a
+//!   per-bin regression the difference is noise from `2·d` samples only, so
+//!   `N = mean|v₁ − c·v₂|²·LU/(2d)` — independent of the modulation. At the H band edges the
+//!   difference window also covers the filtered-out band, so N is floored at the filter's
+//!   noise gain over the bin × the median N of the channels.
+//! * **Modulation identification** (O-34, noise-aware, [`classify`]): channel SNR `ρ = S/N`;
+//!   coherence of the M-th power (M = 2, 4, 8) of the absolute values with ω search (`A_M`)
+//!   and of the relative values (`R_M`, constant rotation irrelevant) — unit values, so
+//!   insensitive to fading — compared with what M-PSK gives at this SNR (`exp(−M²/(4ρ))`,
+//!   relative `exp(−M²/(2ρ))`), never below 1.5 × the noise floor `√(ln(4n)/n)`; and the
+//!   signal's fourth moment with the noise removed, `κ = (E|v|⁴ − 4SN − 2N²)/S²` (PSK 1,
+//!   16-QAM 1.32, 64-QAM 1.38, Gaussian 2), computed after a gain normalisation: every symbol
+//!   divided by the mean power of the data channels in it (flat fading, AGC) and, with fewer
+//!   than 16 data channels, every channel by its own mean power over ±12 symbols.
+//!   A class is named only when its test passes and its competitors are rejected (a
+//!   competitor counts as rejected only when it would give a clearly measurable statistic at
+//!   this SNR and does not); otherwise `Unknown`. Pilot if `A_1 ≥ 0.8`; `Unknown` below
+//!   ρ = 2 (3 dB); BPSK (`A_2 ≥ 0.6·exp(−1/ρ)`, ω ≈ 0; DBPSK has the same points); QPSK
+//!   (`A_4 ≥ 0.6·exp(−4/ρ)` at ω ≈ 0, BPSK rejected; DQPSK cannot be told apart by the
+//!   points) or π/4-DQPSK (the 4th power alternates: ω ≈ π; or `R_4` with `arg ≈ π`) — this
+//!   assumes the residual rotation is below Br/16 (after ADP / sync to pilot); 8-PSK (`A_8`,
+//!   QPSK rejected); DBPSK (`R_2`, BPSK rejected); DQPSK (`R_4` at arg ≈ 0, QPSK and DBPSK
+//!   rejected); QAM only when no PSK / DPSK test passes, all of them are rejected and
+//!   `κ ± 2·se` lies within (1.16, 1.75). Without a noise estimate (CP of 1–2 samples) SNR and
+//!   κ are NaN ("n/a") and QAM is never named. A channel within ≈ 1 bin of a band edge is
+//!   mixed with its neighbours by the band filter: Unknown.
+//! * **Rotation per symbol**: channels m bins off the modem's own grid rotate by 2π·m·K per
+//!   symbol (ADP's fine-stage lattice). A QPSK rotating by π/4 per symbol is π/4-DQPSK to the
+//!   eye, so the QPSK / π/4-DQPSK (and DQPSK / π/4-DQPSK) split is made only when that
+//!   rotation is known ([`ChannelParams::symbol_rotation`], from ADP with an exact K:
+//!   [`ChannelParams::from_adp`]) or 4K is an integer; otherwise the combined classes
+//!   `QPSK / π/4-DQPSK` and `DQPSK / π/4-DQPSK` are reported.
+//!   [`ChannelAnalysis::dominant_modulation`] pools the statistics of the channels of the
+//!   most common class and the unidentified ones (pooled standard error of κ) and classifies
+//!   them again. Tested at clean / 20 / 10 dB on WinDRM, MIL-39, CIS-12, TANDEM (QPSK) and
+//!   DRM (16-QAM, κ ≈ 1.32; 10 s records at 10 dB by the pooled test), and on QPSK with slow
+//!   sine / Rayleigh fading and a 2-path channel (never QAM).
+//! * **Model A/B/C** (O-34; SA's exact definition is not documented, REQUIREMENTS §15 — ours):
+//!   A — no pilots (CP and differential modulation only); B — continuous pilot channels;
+//!   C — time-multiplexed pilots / service symbols (with or without continuous pilots).
+//! * **Matrix** (O-36): channels × symbols of amplitude (dB re. the median channel RMS),
+//!   absolute or relative phase.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+use rustfft::{Fft, FftPlanner};
+use sa_core::Complex32;
+use sa_dsp::fir::C64;
+use sa_dsp::progress::Progress;
+use serde::Serialize;
+
+use super::c64;
+use crate::OpError;
+
+/// An occupied bin is at most this far below the signal level (dB).
+pub const OCC_BELOW_LEVEL_DB: f32 = 18.0;
+/// Smallest gap (dB) between the means of the channel and empty-bin clusters of the in-band
+/// levels for them to count as separate (see [`occupancy`]).
+pub const OCC_MIN_GAP_DB: f32 = 4.5;
+/// A bin is occupied when its mean power (200 symbols) exceeds the measured noise by this
+/// much (dB). Noise-only bins read 1–1.5 dB above it (the CP-difference estimate of the
+/// band-limited noise of a real record is ≈ 1.3 dB low; up to 2.5 dB next to SR/2) with a
+/// scatter of ≈ 0.45 dB; a channel at 1.5 dB SNR reads ≈ 5 dB.
+pub const OCC_SNR_MIN_DB: f32 = 4.0;
+
+/// Coherence threshold of a pilot / service symbol.
+pub const PILOT_COHERENCE: f64 = 0.8;
+/// Largest period of service symbols searched.
+const MAX_SERVICE_PERIOD: usize = 16;
+
+/// Signed bin of FFT index `i` of size `n` (`[−n/2, n/2)`, the upper half negative).
+#[inline]
+pub fn signed_bin(i: usize, n: usize) -> i64 {
+    if i < n.div_ceil(2) {
+        i as i64
+    } else {
+        i as i64 - n as i64
+    }
+}
+
+/// FFT index of signed bin `b`.
+#[inline]
+pub fn bin_index(b: i64, n: usize) -> usize {
+    b.rem_euclid(n as i64) as usize
+}
+
+/// Sampling of the FFT window: `lu` points spaced `step` samples (`step = LU_frac/LU`; 1 at
+/// Fd). With `step ≠ 1` the window is read by band-limited interpolation so that the FFT bins
+/// fall exactly on the channel grid `b·SR/LU_frac` (no leakage between channels at SR ≠ Fd).
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    lu: usize,
+    step: f64,
+}
+
+impl Grid {
+    fn new(lu: usize, lu_frac: Option<f64>) -> Grid {
+        let step = lu_frac
+            .filter(|f| f.is_finite() && *f > 0.0 && (f - lu as f64).abs() > 1e-6)
+            .map_or(1.0, |f| f / lu as f64);
+        Grid { lu, step }
+    }
+
+    fn exact(&self) -> bool {
+        self.step == 1.0
+    }
+
+    /// Window of the useful part starting at `u` (fractional): `(start, d)` with `d` the delay
+    /// from the window start to `u` in FFT samples; `None` if it does not fit in `n` samples.
+    fn window(&self, n: usize, u: f64, backoff: f64) -> Option<(f64, f64)> {
+        if self.exact() {
+            let s = (u - backoff).round();
+            if s < 0.0 || s as usize + self.lu > n {
+                return None;
+            }
+            Some((s, u - s))
+        } else {
+            let s = u - backoff;
+            let end = s + self.lu as f64 * self.step;
+            if s < 0.0 || end + 1.0 > n as f64 {
+                return None;
+            }
+            Some((s, backoff / self.step))
+        }
+    }
+
+    /// DFT (normalized by `1/lu`) of the window from `start` after the virtual shift.
+    fn fft(
+        &self,
+        z: &[Complex32],
+        start: f64,
+        sr: f64,
+        offset_hz: f64,
+        fft: &Arc<dyn Fft<f64>>,
+        buf: &mut Vec<C64>,
+    ) {
+        buf.clear();
+        let w = -offset_hz / sr;
+        let rot = |t: f64| {
+            if offset_hz == 0.0 {
+                C64::new(1.0, 0.0)
+            } else {
+                C64::from_polar(1.0, TAU * (t * w).fract())
+            }
+        };
+        if self.exact() {
+            let s = start as usize;
+            for (n, zv) in z.iter().enumerate().skip(s).take(self.lu) {
+                buf.push(c64(*zv) * rot(n as f64));
+            }
+        } else {
+            for m in 0..self.lu {
+                let t = start + m as f64 * self.step;
+                buf.push(super::interp(z, t) * rot(t));
+            }
+        }
+        fft.process(buf);
+        let inv = 1.0 / self.lu as f64;
+        buf.iter_mut().for_each(|v| *v *= inv);
+    }
+}
+
+/// Occupancy of the FFT bins (O-30, ADP channel count).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Occupancy {
+    /// Mean power per bin, dB, signed order: index `i` ↔ bin `i − lu/2`. Bins within half a
+    /// bin of an H band edge are corrected for the band filter's loss (≤ 10 dB).
+    pub power_db: Vec<f32>,
+    /// Bin of index 0 of `power_db`.
+    pub bin0: i64,
+    /// Occupied flag per entry of `power_db`.
+    pub occupied: Vec<bool>,
+    /// Number of occupied bins (channels).
+    pub channels: usize,
+    /// Lowest / highest occupied bin.
+    pub first_bin: i64,
+    /// See `first_bin`.
+    pub last_bin: i64,
+    /// Floor (mean of the empty-bin cluster, or the lowest bin) and signal level (95th
+    /// percentile), dB.
+    pub floor_db: f32,
+    /// See `floor_db`.
+    pub level_db: f32,
+}
+
+/// Mean power per bin over `nsym` symbols with useful parts at `timing + k·ls` (window one
+/// sample into the CP) after the virtual shift `offset_hz`; `real`: only bins `0…LU/2`
+/// are considered. `lu_frac` (SR ≠ Fd): the bins are placed on the exact channel grid.
+/// `lg` (CP length at this SR, ≥ 3): the noise power of every bin is measured as in
+/// [`analyze_channels`] (a second window `(LG − 1)/2` samples earlier) and a bin is occupied
+/// when its mean power exceeds that noise by [`OCC_SNR_MIN_DB`]; otherwise (shorter CP) the
+/// levels are split in two clusters (see [`Occupancy`]).
+#[allow(clippy::too_many_arguments)]
+pub fn occupancy(
+    z: &[Complex32],
+    sr: f64,
+    lu: usize,
+    lu_frac: Option<f64>,
+    ls: f64,
+    timing: f64,
+    offset_hz: f64,
+    nsym: usize,
+    real: bool,
+    band: Option<(f64, f64)>,
+    lg: usize,
+) -> Occupancy {
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
+    let mut acc = vec![0.0f64; lu];
+    let mut buf = Vec::with_capacity(lu);
+    let mut buf2 = Vec::with_capacity(lu);
+    let mut used = 0usize;
+    let grid = Grid::new(lu, lu_frac);
+    // Noise per bin: second window `dsh` samples earlier (inside the CP), per-bin regression.
+    let dsh = ((lg as f64 - 1.0) * 0.5).floor();
+    let mut nacc = vec![(C64::new(0.0, 0.0), 0.0f64, 0.0f64); lu];
+    let (mut nused, mut dgrid) = (0usize, 0.0f64);
+    // Cross products of FFT bins up to LEAK_SPAN apart (index i with i + d): a bin whose
+    // values are a copy of a nearby stronger bin's is leakage (e.g. through the band filter at
+    // the H band edge), not a channel.
+    let mut adj = vec![[C64::new(0.0, 0.0); LEAK_SPAN]; lu];
+    for k in 0..nsym.max(1) {
+        let u = timing + k as f64 * ls;
+        let Some((s, _)) = grid.window(z.len(), u, 1.0) else {
+            continue;
+        };
+        grid.fft(z, s, sr, offset_hz, &fft, &mut buf);
+        for (a, v) in acc.iter_mut().zip(&buf) {
+            *a += v.norm_sqr();
+        }
+        for (i, a) in adj.iter_mut().enumerate() {
+            for (d, x) in a.iter_mut().enumerate() {
+                *x += buf[i] * buf[(i + d + 1) % lu].conj();
+            }
+        }
+        used += 1;
+        if dsh >= 1.0
+            && let Some((s2, _)) = grid.window(z.len(), u, 1.0 + dsh)
+        {
+            grid.fft(z, s2, sr, offset_hz, &fft, &mut buf2);
+            dgrid = (s - s2) / grid.step;
+            nused += 1;
+            for ((a, v1), v2) in nacc.iter_mut().zip(&buf).zip(&buf2) {
+                a.0 += v1 * v2.conj();
+                a.1 += v1.norm_sqr();
+                a.2 += v2.norm_sqr();
+            }
+        }
+    }
+    let bin0 = -((lu / 2) as i64);
+    let bin_hz = sr / lu_frac.unwrap_or(lu as f64);
+    // Power gain of the band filter over every bin (1 away from the H band edges).
+    let gains: Vec<f64> = (0..lu)
+        .map(|i| {
+            let f = (bin0 + i as i64) as f64 * bin_hz + offset_hz;
+            band.map_or(1.0, |(lo, hi)| {
+                let (lo, hi) = (lo.min(hi), lo.max(hi));
+                if f >= lo - 0.5 * bin_hz && f <= hi + 0.5 * bin_hz {
+                    edge_gain(f, lo, hi, bin_hz, sr)
+                } else {
+                    1.0
+                }
+            })
+        })
+        .collect();
+    let power_db: Vec<f32> = (0..lu)
+        .map(|i| {
+            let b = bin0 + i as i64;
+            let p = acc[bin_index(b, lu)] / used.max(1) as f64;
+            // A bin at the H band edge lost part of its power to the band filter: divide by the
+            // filter's power gain over the bin (the noise gain, ≤ the loss of a channel there,
+            // so empty bins come back to the floor and never above it), ≤ EDGE_COMP_MAX_DB.
+            let comp = (-10.0 * gains[i].max(1e-12).log10()).min(EDGE_COMP_MAX_DB);
+            (10.0 * (p.max(1e-30)).log10() + comp) as f32
+        })
+        .collect();
+    // Bins inside the H band (the analytic filter's stop band is not a noise floor).
+    let inband: Vec<bool> = (0..lu)
+        .map(|i| {
+            let f = (bin0 + i as i64) as f64 * bin_hz + offset_hz;
+            // Half a bin of margin: a channel partly cut by the H band edge still counts.
+            band.is_none_or(|(lo, hi)| {
+                f >= lo.min(hi) - 0.5 * bin_hz && f <= lo.max(hi) + 0.5 * bin_hz
+            })
+        })
+        .collect();
+    // Per-bin SNR of the mean power against the measured noise (raw, both before the edge
+    // compensation); at the H band edges the noise is floored at the bin's filter gain × the
+    // median noise of the in-band bins (the difference window also covers the band edge).
+    let snr_db: Option<Vec<f32>> = (nused >= 8 && dgrid >= 0.5).then(|| {
+        let noise: Vec<f64> = (0..lu)
+            .map(|i| {
+                let (c, p1, p2) = nacc[bin_index(bin0 + i as i64, lu)];
+                if p2 <= 0.0 {
+                    return f64::NAN;
+                }
+                (p1 - c.norm_sqr() / p2).max(0.0) / nused as f64 * lu as f64 / (2.0 * dgrid)
+            })
+            .collect();
+        let mut inb: Vec<f64> = (0..lu)
+            .filter(|&i| inband[i] && noise[i].is_finite())
+            .map(|i| noise[i])
+            .collect();
+        inb.sort_by(f64::total_cmp);
+        let med = inb.get(inb.len() / 2).copied().unwrap_or(f64::NAN);
+        // A real record without H band still has the analytic filter's edges near 0 Hz and
+        // SR/2: the same floor applies there.
+        let gn: Vec<f64> = if band.is_none() && real {
+            (0..lu)
+                .map(|i| {
+                    let f = (bin0 + i as i64) as f64 * bin_hz + offset_hz;
+                    if f > -0.5 * bin_hz && f < 0.5 * sr + 0.5 * bin_hz {
+                        // The analytic filter's band (see `sa_dsp::detect::analytic`).
+                        let w = sr * sa_dsp::detect::DEFAULT_TRANSITION_FRACTION;
+                        edge_gain(f, 0.75 * w, 0.5 * sr - 0.75 * w, bin_hz, sr)
+                    } else {
+                        1.0
+                    }
+                })
+                .collect()
+        } else {
+            gains.clone()
+        };
+        (0..lu)
+            .map(|i| {
+                let p = acc[bin_index(bin0 + i as i64, lu)] / used.max(1) as f64;
+                let n = noise[i].max(gn[i] * med);
+                if n > 0.0 && p > 0.0 {
+                    (10.0 * (p / n).log10()) as f32
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect()
+    });
+    // Coherence of signed bin b with b + d (d = 1…LEAK_SPAN).
+    let coh = |i: usize, d: usize| -> f32 {
+        let a = bin_index(bin0 + i as i64, lu);
+        let b = (a + d) % lu;
+        let den = (acc[a] * acc[b]).sqrt();
+        if den > 0.0 {
+            (adj[a][d - 1].norm() / den) as f32
+        } else {
+            0.0
+        }
+    };
+    let mut o = occupancy_from(
+        power_db,
+        bin0,
+        real,
+        &inband,
+        snr_db.as_deref(),
+        band.is_some(),
+    );
+    // Leakage: an occupied bin ≥ 3 dB below an occupied bin up to LEAK_SPAN bins away whose
+    // values it copies (coherence ≥ 0.5; independent channels give ≈ 1/√n).
+    let n = o.occupied.len();
+    let leak: Vec<bool> = (0..n)
+        .map(|i| {
+            o.occupied[i]
+                && (1..=LEAK_SPAN).any(|d| {
+                    let below = |j: usize, c: f32| {
+                        o.occupied[j] && c >= 0.5 && o.power_db[j] - o.power_db[i] >= 3.0
+                    };
+                    (i >= d && below(i - d, coh(i - d, d)))
+                        || (i + d < n && below(i + d, coh(i, d)))
+                })
+        })
+        .collect();
+    if leak.iter().any(|&l| l) {
+        for (oc, l) in o.occupied.iter_mut().zip(&leak) {
+            *oc &= !l;
+        }
+        let bins: Vec<i64> = (0..n)
+            .filter(|&i| o.occupied[i])
+            .map(|i| o.bin0 + i as i64)
+            .collect();
+        o.channels = bins.len();
+        o.first_bin = bins.first().copied().unwrap_or(0);
+        o.last_bin = bins.last().copied().unwrap_or(0);
+    }
+    o
+}
+
+/// A channel whose bin keeps less than this share of white noise through the band filter
+/// (centre within ≈ 1 bin of the band edge) is mixed with its neighbours by the filter: no
+/// modulation is named for it.
+const CUT_GAIN: f64 = 0.97;
+
+/// Bins up to this far apart are compared for leakage (see [`occupancy`]).
+const LEAK_SPAN: usize = 3;
+
+/// Largest compensation (dB) of the band filter's loss at an H band edge bin.
+const EDGE_COMP_MAX_DB: f64 = 10.0;
+
+/// Power gain of the analytic band filter of `(lo, hi)` (see `sa_dsp::detect::analytic`) for
+/// white noise seen through a DFT bin of width `bin_hz` centred at `f`: the filter's power
+/// response weighted by the bin's sinc² kernel (±8 bins). 1 inside the band away from its
+/// edges (≈ 1 a few bins inside: the bin's leakage also collects the missing noise outside).
+fn edge_gain(f: f64, lo: f64, hi: f64, bin_hz: f64, sr: f64) -> f64 {
+    let w = sr * sa_dsp::detect::DEFAULT_TRANSITION_FRACTION;
+    let span = 8.0 * bin_hz;
+    if f - span >= lo && f + span <= hi {
+        return 1.0;
+    }
+    let (mut num, mut den) = (0.0, 0.0);
+    for k in -256..=256 {
+        let x = k as f64 / 32.0;
+        let s = if k == 0 {
+            1.0
+        } else {
+            let a = std::f64::consts::PI * x;
+            (a.sin() / a).powi(2)
+        };
+        let g = sa_dsp::spectral::band_gain(f + x * bin_hz, lo, hi, w);
+        num += s * g * g;
+        den += s;
+    }
+    num / den
+}
+
+/// Otsu threshold of `v` (sorted ascending): the split maximizing the between-class variance.
+fn otsu(v: &[f32]) -> Option<f32> {
+    if v.len() < 4 {
+        return None;
+    }
+    let n = v.len() as f64;
+    let total: f64 = v.iter().map(|&x| f64::from(x)).sum();
+    let mut sum0 = 0.0;
+    let mut best = (f64::MIN, None);
+    for i in 0..v.len() - 1 {
+        sum0 += f64::from(v[i]);
+        let n0 = (i + 1) as f64;
+        let n1 = n - n0;
+        let (m0, m1) = (sum0 / n0, (total - sum0) / n1);
+        let between = n0 * n1 * (m0 - m1).powi(2);
+        if between > best.0 && v[i + 1] > v[i] {
+            best = (between, Some((v[i] + v[i + 1]) / 2.0));
+        }
+    }
+    best.1
+}
+
+/// Classify bins (see [`Occupancy`]). `snr_db`: per-bin mean power over the measured noise
+/// (dB), when available; `banded`: an H band restricts the bins.
+pub(crate) fn occupancy_from(
+    power_db: Vec<f32>,
+    bin0: i64,
+    real: bool,
+    inband: &[bool],
+    snr_db: Option<&[f32]>,
+    banded: bool,
+) -> Occupancy {
+    let consider: Vec<usize> = (0..power_db.len())
+        .filter(|&i| (!real || bin0 + i as i64 >= 0) && inband.get(i).copied().unwrap_or(true))
+        .collect();
+    let mut sorted: Vec<f32> = consider.iter().map(|&i| power_db[i]).collect();
+    sorted.sort_by(f32::total_cmp);
+    let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f).round() as usize];
+    let level_db = if sorted.is_empty() { 0.0 } else { q(0.95) };
+    // Two clusters (Otsu) of the in-band levels: channels and empty bins. They count as
+    // separate only when their means differ by ≥ OCC_MIN_GAP_DB (otherwise every bin is a
+    // channel, e.g. a tight H band or pilots boosted by 3 dB; at 200 symbols a bin level
+    // scatters by ≈ 0.3 dB, so 4.5 dB still separates channels at a channel SNR of ≈ 3 dB);
+    // the split is kept min(3 dB, gap/3) from both means and never
+    // more than OCC_BELOW_LEVEL_DB below the signal level (clean records with a very low
+    // floor would count side lobes / leakage).
+    let split = otsu(&sorted);
+    let means = split.map(|t| {
+        let lo: Vec<f32> = sorted.iter().copied().filter(|&v| v <= t).collect();
+        let hi: Vec<f32> = sorted.iter().copied().filter(|&v| v > t).collect();
+        let m = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        (m(&lo), m(&hi))
+    });
+    let hi_count = split.map_or(0, |t| sorted.iter().filter(|&&v| v > t).count());
+    // In a tight H band (every in-band bin a channel) a split that leaves fewer than 10 % of
+    // the bins in the high cluster separates boosted pilots from the data channels, not
+    // channels from noise.
+    let pilots_only = banded && hi_count * 10 < sorted.len();
+    let (floor_db, thr) = match (split, means) {
+        (Some(t), Some((m0, m1))) if m1 - m0 >= OCC_MIN_GAP_DB && !pilots_only => {
+            let margin = ((m1 - m0) / 3.0).min(3.0);
+            (
+                m0,
+                t.clamp(m0 + margin, m1 - margin)
+                    .max(level_db - OCC_BELOW_LEVEL_DB),
+            )
+        }
+        _ => (sorted.first().copied().unwrap_or(0.0), f32::NEG_INFINITY),
+    };
+    let mut occupied = vec![false; power_db.len()];
+    // The measured noise is used when it finds channels at all (a badly wrong virtual shift
+    // spreads every channel over its neighbours: the CP difference is then not noise and
+    // nothing clears it; the level split still shows where the signal is).
+    let snr_ok = snr_db.filter(|v| {
+        consider.iter().any(|&i| {
+            v[i].is_finite()
+                && v[i] >= OCC_SNR_MIN_DB
+                && power_db[i] > level_db - OCC_BELOW_LEVEL_DB
+        })
+    });
+    for &i in &consider {
+        let b = bin0 + i as i64;
+        // Real records: 0 Hz and SR/2 only count at the signal level.
+        let edge = real && (b == 0 || b == power_db.len() as i64 / 2);
+        let above = match snr_ok {
+            // Against the measured noise floor (not two signal levels): boosted pilots in a
+            // tight H band do not hide the data channels.
+            Some(v) => v[i] >= OCC_SNR_MIN_DB && power_db[i] > level_db - OCC_BELOW_LEVEL_DB,
+            None => power_db[i] > thr,
+        };
+        occupied[i] = above && (!edge || power_db[i] > level_db - 6.0);
+    }
+    let floor_db = match snr_ok {
+        Some(v) => {
+            let mut f: Vec<f32> = consider
+                .iter()
+                .filter(|&&i| v[i].is_finite())
+                .map(|&i| power_db[i] - v[i])
+                .collect();
+            f.sort_by(f32::total_cmp);
+            f.get(f.len() / 2).copied().unwrap_or(floor_db)
+        }
+        None => floor_db,
+    };
+    let occ_bins: Vec<i64> = (0..power_db.len())
+        .filter(|&i| occupied[i])
+        .map(|i| bin0 + i as i64)
+        .collect();
+    Occupancy {
+        channels: occ_bins.len(),
+        first_bin: occ_bins.first().copied().unwrap_or(0),
+        last_bin: occ_bins.last().copied().unwrap_or(0),
+        power_db,
+        bin0,
+        occupied,
+        floor_db,
+        level_db,
+    }
+}
+
+/// Parameters of [`analyze_channels`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+pub struct ChannelParams {
+    /// Useful length LU (FFT size), samples.
+    pub lu: usize,
+    /// Guard interval LG, samples.
+    pub lg: usize,
+    /// Symbol length LS (fractional), samples.
+    pub ls: f64,
+    /// Start of the useful part of a symbol, samples into the prepared signal (fractional).
+    pub timing: f64,
+    /// FFT window start before the useful part, samples (default LG/4).
+    pub backoff: f64,
+    /// Virtual frequency shift: the signal is multiplied by `e^{−j2π·offset·n/SR}`, Hz.
+    pub offset_hz: f64,
+    /// Rotation applied to all values (sync to pilot), rad.
+    pub rotation: f64,
+    /// Most symbols analysed.
+    pub max_symbols: usize,
+    /// Signed bin range analysed; default the occupied bins ± 2.
+    pub bins: Option<(i64, i64)>,
+    /// Fractional LU at this SR (ADP); when it differs from `lu` the FFT window is resampled so
+    /// that the bins fall on the channel grid (SR ≠ Fd).
+    #[serde(default)]
+    pub lu_frac: Option<f64>,
+    /// H band of the prepared signal, Hz: only bins inside it can be channels.
+    #[serde(default)]
+    pub band: Option<(f64, f64)>,
+    /// Known rotation per symbol of the channel values, rad: `2π·m·K` when the modem's
+    /// channels sit m bins off its own grid (ADP's fine-stage lattice with an exact K, see
+    /// [`super::adp::OfdmAdpResult::symbol_rotation`]); it is removed before the phase tests.
+    /// `None`: unknown — QPSK and π/4-DQPSK (and DQPSK / π/4-DQPSK) then cannot be told apart
+    /// unless 4K is an integer, and a combined class is reported.
+    #[serde(default)]
+    pub symbol_rotation: Option<f64>,
+}
+
+impl ChannelParams {
+    /// Defaults for `(lu, lg)` with the timing of a triangle apex.
+    pub fn new(lu: usize, lg: usize, ls: f64, timing: f64) -> Self {
+        ChannelParams {
+            lu,
+            lg,
+            ls,
+            timing,
+            backoff: (lg as f64 / 4.0).round(),
+            offset_hz: 0.0,
+            rotation: 0.0,
+            max_symbols: 2000,
+            bins: None,
+            lu_frac: None,
+            band: None,
+            symbol_rotation: None,
+        }
+    }
+
+    /// Parameters from an ADP result: lengths, timing, virtual shift, fractional LU and the
+    /// known symbol rotation (`band`: the prepared signal's H band).
+    pub fn from_adp(a: &super::adp::OfdmAdpResult, band: Option<(f64, f64)>) -> Self {
+        let mut p = ChannelParams::new(a.lu, a.lg, a.ls, a.timing);
+        p.offset_hz = a.offset_hz;
+        p.lu_frac = Some(a.lu_frac);
+        p.band = band;
+        p.symbol_rotation = a.symbol_rotation;
+        p
+    }
+}
+
+/// A detected pilot channel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Pilot {
+    /// Signed bin.
+    pub bin: i64,
+    /// Coherence (0…1).
+    pub coherence: f64,
+    /// Rotation per symbol, rad.
+    pub omega: f64,
+    /// Phase at symbol 0, rad.
+    pub phase: f64,
+    /// Level relative to the median data channel, dB.
+    pub boost_db: f64,
+}
+
+/// Identified modulation of a channel (O-34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ChannelMod {
+    /// Constant (pilot).
+    Pilot,
+    /// BPSK.
+    Bpsk,
+    /// QPSK (or DQPSK).
+    Qpsk,
+    /// 8-PSK.
+    Psk8,
+    /// QAM (amplitude and phase).
+    Qam,
+    /// Differential BPSK.
+    Dbpsk,
+    /// Differential QPSK.
+    Dqpsk,
+    /// π/4-DQPSK.
+    Pi4Dqpsk,
+    /// QPSK (or DQPSK) or π/4-DQPSK: the 4-point structure is certain, but the rotation per
+    /// symbol of the channels (carrier off the analysis grid) is unknown, so a QPSK rotating
+    /// by π/4 per symbol cannot be told from π/4-DQPSK.
+    QpskOrPi4,
+    /// DQPSK or π/4-DQPSK (relative values only), the rotation per symbol unknown.
+    DqpskOrPi4,
+    /// Not identified.
+    Unknown,
+}
+
+impl ChannelMod {
+    /// Display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChannelMod::Pilot => "Pilot",
+            ChannelMod::Bpsk => "BPSK",
+            ChannelMod::Qpsk => "QPSK/DQPSK",
+            ChannelMod::Psk8 => "8-PSK",
+            ChannelMod::Qam => "QAM",
+            ChannelMod::Dbpsk => "DBPSK",
+            ChannelMod::Dqpsk => "DQPSK",
+            ChannelMod::Pi4Dqpsk => "π/4-DQPSK",
+            ChannelMod::QpskOrPi4 => "QPSK / π/4-DQPSK",
+            ChannelMod::DqpskOrPi4 => "DQPSK / π/4-DQPSK",
+            ChannelMod::Unknown => "?",
+        }
+    }
+
+    /// Points of the relative constellation that identify it (for tests / UI hints).
+    pub fn relative_points(self) -> Option<u32> {
+        match self {
+            ChannelMod::Bpsk | ChannelMod::Dbpsk => Some(2),
+            ChannelMod::Qpsk
+            | ChannelMod::Dqpsk
+            | ChannelMod::Pi4Dqpsk
+            | ChannelMod::QpskOrPi4
+            | ChannelMod::DqpskOrPi4 => Some(4),
+            ChannelMod::Psk8 => Some(8),
+            _ => None,
+        }
+    }
+}
+
+/// Modulation statistics of one channel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ChannelId {
+    /// Signed bin.
+    pub bin: i64,
+    /// Identified modulation.
+    pub modulation: ChannelMod,
+    /// Amplitude dispersion `σ|v| / mean|v|`.
+    pub dispersion: f64,
+    /// Coherence of the absolute values' M-th power, M = 1, 2, 4, 8.
+    pub abs_coh: [f64; 4],
+    /// Rotation per symbol ω (rad) at which `abs_coh` was found.
+    pub abs_omega: [f64; 4],
+    /// Coherence of the relative values' M-th power, M = 1, 2, 4, 8.
+    pub rel_coh: [f64; 4],
+    /// `arg mean(dₖ⁴)` of the relative values, rad (≈ π for π/4-DQPSK, ≈ 0 for DQPSK).
+    pub rel4_phase: f64,
+    /// Mean power, dB re. the median channel.
+    pub level_db: f64,
+    /// Signal-to-noise ratio of the channel values, dB (noise from [`ChannelAnalysis::noise_power`];
+    /// NaN if not measurable, e.g. a CP of 1–2 samples: shown as "n/a").
+    pub snr_db: f64,
+    /// Normalized fourth moment of the signal `E|s|⁴/(E|s|²)²` with the noise removed
+    /// (`E|v|⁴ = E|s|⁴ + 4·S·N + 2·N²`) after the gain normalisation (fading, AGC; see the
+    /// module docs): 1 for PSK, 1.32 for 16-QAM, 1.38 for 64-QAM, 2 for Gaussian data; NaN if
+    /// not measurable.
+    pub kurtosis: f64,
+    /// Standard error of `kurtosis`.
+    pub kurtosis_se: f64,
+    /// Values (symbols) the statistics are based on.
+    pub values: usize,
+}
+
+/// SA's pilot models (O-34), see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum PilotModel {
+    /// No pilots.
+    A,
+    /// Continuous pilot channels.
+    B,
+    /// Time-multiplexed pilots / service symbols.
+    C,
+}
+
+impl PilotModel {
+    /// Description.
+    pub fn describe(self) -> &'static str {
+        match self {
+            PilotModel::A => "A: no pilots (CP timing, differential channels)",
+            PilotModel::B => "B: continuous pilot channels",
+            PilotModel::C => "C: service symbols / time-multiplexed pilots",
+        }
+    }
+}
+
+/// Residual correction from a pilot (O-33) or all pilots (O-36).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PilotSync {
+    /// New virtual shift (current + residual), Hz.
+    pub offset_hz: f64,
+    /// Residual frequency, Hz.
+    pub residual_hz: f64,
+    /// New LS (O-36 with ≥ 2 pilots; otherwise unchanged).
+    pub ls: f64,
+    /// Rotation that puts the pilot at phase 0, rad.
+    pub rotation: f64,
+}
+
+/// Result of [`analyze_channels`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChannelAnalysis {
+    /// Parameters used.
+    pub params: ChannelParams,
+    /// Sample rate, Hz.
+    pub sr: f64,
+    /// The prepared signal came from a real record.
+    #[serde(default)]
+    pub real: bool,
+    /// Bin spacing `SR/LU`, Hz.
+    pub shift: f64,
+    /// Symbols analysed.
+    pub nsym: usize,
+    /// First (signed) bin stored.
+    pub bin_lo: i64,
+    /// Bins stored.
+    pub nbins: usize,
+    /// Values `[symbol][bin − bin_lo]`, row-major.
+    #[serde(skip)]
+    pub values: Vec<Complex32>,
+    /// Noise power per stored bin (same scale as `|value|²`; NaN if not measurable): from the
+    /// difference of two FFT windows inside the CP (see [`analyze_channels`]).
+    #[serde(skip)]
+    pub noise_power: Vec<f64>,
+    /// Occupancy of all bins.
+    pub occupancy: Occupancy,
+    /// Occupied (channel) bins.
+    pub channel_bins: Vec<i64>,
+    /// Pilot channels.
+    pub pilots: Vec<Pilot>,
+    /// Service symbols `(every N, start s)`, if found.
+    pub service: Option<(usize, usize)>,
+    /// Modulation of each channel of `channel_bins`.
+    pub modulation: Vec<ChannelId>,
+    /// Pilot model.
+    pub model: PilotModel,
+    /// Start of the useful part of every analysed symbol.
+    pub symbol_starts: Vec<f64>,
+}
+
+/// O-30…O-36: per-symbol FFT of the channels (see the module docs). `real`: the prepared
+/// signal came from a real record.
+pub fn analyze_channels(
+    z: &[Complex32],
+    sr: f64,
+    real: bool,
+    p: &ChannelParams,
+    progress: Progress<'_>,
+) -> Result<ChannelAnalysis, OpError> {
+    if p.lu < 4 || p.ls.is_nan() || p.ls <= p.lu as f64 || sr.is_nan() || sr <= 0.0 {
+        return Err(OpError::Invalid("need LU ≥ 4 and LS > LU".into()));
+    }
+    let lu = p.lu;
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
+    let grid = Grid::new(lu, p.lu_frac);
+    let first = (p.timing - p.backoff).div_euclid(p.ls);
+    let t0 = p.timing - first * p.ls;
+    let t0 = if t0 - p.backoff < 0.0 { t0 + p.ls } else { t0 };
+    let mut starts = Vec::new();
+    for k in 0..p.max_symbols.max(1) {
+        let u = t0 + k as f64 * p.ls;
+        if grid.window(z.len(), u, p.backoff).is_none() {
+            break;
+        }
+        starts.push(u);
+    }
+    if starts.len() < 2 {
+        return Err(OpError::Invalid(
+            "fewer than 2 symbols in the fragment".into(),
+        ));
+    }
+    let nsym = starts.len();
+    let occupancy = occupancy(
+        z,
+        sr,
+        lu,
+        p.lu_frac,
+        p.ls,
+        t0,
+        p.offset_hz,
+        nsym.min(200),
+        real,
+        p.band,
+        p.lg,
+    );
+    let (lo, hi) = p.bins.unwrap_or_else(|| {
+        let lo = (occupancy.first_bin - 2).max(-((lu / 2) as i64));
+        let hi = (occupancy.last_bin + 2).min(lu.div_ceil(2) as i64 - 1);
+        (lo, hi)
+    });
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let nbins = (hi - lo + 1) as usize;
+    let rot = C64::from_polar(1.0, -p.rotation);
+    let mut values = vec![Complex32::new(0.0, 0.0); nsym * nbins];
+    let mut buf = Vec::with_capacity(lu);
+    let mut buf2 = Vec::with_capacity(lu);
+    // Noise per bin (modulation-independent): a second FFT window starting `dsh` samples
+    // earlier, still inside the CP, sees the same channel values up to a fixed rotation per
+    // bin; their difference after a per-bin regression is noise from 2·dsh samples only.
+    let dsh = ((p.lg as f64 - p.backoff) * 0.5).floor();
+    let backoff2 = p.backoff + dsh;
+    let mut nacc = vec![(C64::new(0.0, 0.0), 0.0f64, 0.0f64); nbins];
+    let mut nused = 0usize;
+    let mut dgrid = 0.0;
+    for (k, &u) in starts.iter().enumerate() {
+        let (s, d) = grid.window(z.len(), u, p.backoff).expect("checked");
+        grid.fft(z, s, sr, p.offset_hz, &fft, &mut buf);
+        let second = (dsh >= 1.0)
+            .then(|| grid.window(z.len(), u, backoff2))
+            .flatten();
+        if let Some((s2, _)) = second {
+            grid.fft(z, s2, sr, p.offset_hz, &fft, &mut buf2);
+            dgrid = (s - s2) / grid.step;
+            nused += 1;
+        }
+        for j in 0..nbins {
+            let b = lo + j as i64;
+            let raw = buf[bin_index(b, lu)];
+            if second.is_some() {
+                let v2 = buf2[bin_index(b, lu)];
+                let a = &mut nacc[j];
+                a.0 += raw * v2.conj();
+                a.1 += raw.norm_sqr();
+                a.2 += v2.norm_sqr();
+            }
+            let v = raw * C64::from_polar(1.0, TAU * b as f64 * d / lu as f64) * rot;
+            values[k * nbins + j] = Complex32::new(v.re as f32, v.im as f32);
+        }
+        if k % 256 == 255 && progress(0.6 * k as f32 / nsym as f32).is_break() {
+            return Err(OpError::Cancelled);
+        }
+    }
+    let noise_power: Vec<f64> = nacc
+        .iter()
+        .map(|&(c, p1, p2)| {
+            if nused < 8 || dgrid < 0.5 || p2 <= 0.0 {
+                return f64::NAN;
+            }
+            let res = (p1 - c.norm_sqr() / p2).max(0.0) / nused as f64;
+            res * lu as f64 / (2.0 * dgrid)
+        })
+        .collect();
+    let channel_bins: Vec<i64> = (0..occupancy.power_db.len())
+        .filter(|&i| occupancy.occupied[i])
+        .map(|i| occupancy.bin0 + i as i64)
+        .filter(|b| (lo..=hi).contains(b))
+        .collect();
+    // Channels at the H band edges: the difference window collects noise from beyond the
+    // band, where the filter removed it, so N reads low there; floor it at the filter's noise
+    // gain over the bin times the median N of the channels.
+    let mut noise_power = noise_power;
+    if let Some((blo, bhi)) = p.band {
+        let mut ns: Vec<f64> = channel_bins
+            .iter()
+            .map(|&b| noise_power[(b - lo) as usize])
+            .filter(|v| v.is_finite())
+            .collect();
+        ns.sort_by(f64::total_cmp);
+        if let Some(&med) = ns.get(ns.len() / 2) {
+            let bin_hz = sr / p.lu_frac.unwrap_or(lu as f64);
+            let (blo, bhi) = (blo.min(bhi), blo.max(bhi));
+            for (j, nv) in noise_power.iter_mut().enumerate() {
+                let f = (lo + j as i64) as f64 * bin_hz + p.offset_hz;
+                if nv.is_finite() && f >= blo - 0.5 * bin_hz && f <= bhi + 0.5 * bin_hz {
+                    *nv = nv.max(edge_gain(f, blo, bhi, bin_hz, sr) * med);
+                }
+            }
+        }
+    }
+    let mut a = ChannelAnalysis {
+        params: *p,
+        sr,
+        real,
+        shift: sr / p.lu_frac.unwrap_or(lu as f64),
+        nsym,
+        bin_lo: lo,
+        nbins,
+        values,
+        noise_power,
+        occupancy,
+        channel_bins,
+        pilots: Vec::new(),
+        service: None,
+        modulation: Vec::new(),
+        model: PilotModel::A,
+        symbol_starts: starts,
+    };
+    if progress(0.7).is_break() {
+        return Err(OpError::Cancelled);
+    }
+    a.detect_pilots();
+    if progress(0.8).is_break() {
+        return Err(OpError::Cancelled);
+    }
+    a.detect_service();
+    a.identify();
+    a.model = if a.service.is_some() {
+        PilotModel::C
+    } else if !a.pilots.is_empty() {
+        PilotModel::B
+    } else {
+        PilotModel::A
+    };
+    let _ = progress(1.0);
+    Ok(a)
+}
+
+/// `max_ω |Σ wₖ e^{−jωk}| / n` of `w` (zero-padded FFT, parabolic refinement); returns
+/// `(coherence, ω, phase)`.
+pub(crate) fn coherence(w: &[C64]) -> (f64, f64, f64) {
+    let n = w.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let len = (4 * n).next_power_of_two().max(16);
+    let mut buf: Vec<C64> = w.to_vec();
+    buf.resize(len, C64::new(0.0, 0.0));
+    FftPlanner::<f64>::new()
+        .plan_fft_forward(len)
+        .process(&mut buf);
+    let (im, _) = buf.iter().enumerate().fold((0, -1.0), |b, (i, v)| {
+        let m = v.norm();
+        if m > b.1 { (i, m) } else { b }
+    });
+    let m = |i: usize| buf[i % len].norm();
+    let (y0, y1, y2) = (m(im + len - 1), m(im), m(im + 1));
+    let den = y0 - 2.0 * y1 + y2;
+    let frac = if den.abs() > 1e-300 {
+        (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let omega = super::wrap(TAU * (im as f64 + frac) / len as f64, TAU);
+    // Exact value at the refined ω.
+    let s: C64 = w
+        .iter()
+        .enumerate()
+        .map(|(k, v)| v * C64::from_polar(1.0, -omega * k as f64))
+        .sum();
+    (s.norm() / n as f64, omega, s.arg())
+}
+
+fn unit_pow(v: C64, m: i32) -> C64 {
+    let a = v.norm();
+    if a > 0.0 {
+        (v / a).powi(m)
+    } else {
+        C64::new(0.0, 0.0)
+    }
+}
+
+impl ChannelAnalysis {
+    /// Value of symbol `k`, bin `b`.
+    pub fn value(&self, k: usize, b: i64) -> Option<Complex32> {
+        if k >= self.nsym || b < self.bin_lo || b >= self.bin_lo + self.nbins as i64 {
+            return None;
+        }
+        Some(self.values[k * self.nbins + (b - self.bin_lo) as usize])
+    }
+
+    /// All values of bin `b` (f64).
+    pub fn channel(&self, b: i64) -> Vec<C64> {
+        (0..self.nsym)
+            .filter_map(|k| self.value(k, b).map(c64))
+            .collect()
+    }
+
+    fn is_service(&self, k: usize) -> bool {
+        self.service.is_some_and(|(n, s)| k % n == s)
+    }
+
+    /// Constellation of bin `b` (O-31, O-32): every `each`-th symbol from `start_plus`
+    /// (`each` ≥ 1), absolute or relative to the previous symbol, normalized by the channel
+    /// RMS; symbols `range` (`None` → all).
+    pub fn constellation(
+        &self,
+        b: i64,
+        relative: bool,
+        each: usize,
+        start_plus: usize,
+        range: Option<(usize, usize)>,
+    ) -> Vec<Complex32> {
+        let v = self.channel(b);
+        if v.is_empty() {
+            return Vec::new();
+        }
+        let rms = (v.iter().map(|x| x.norm_sqr()).sum::<f64>() / v.len() as f64).sqrt();
+        let rms = if rms > 0.0 { rms } else { 1.0 };
+        let each = each.max(1);
+        let (a, e) = range.unwrap_or((0, v.len()));
+        (a.min(v.len())..e.min(v.len()))
+            .filter(|k| k % each == start_plus % each)
+            .filter_map(|k| {
+                let x = if relative {
+                    if k == 0 {
+                        return None;
+                    }
+                    let p = v[k - 1];
+                    let pn = p.norm();
+                    if pn <= 0.0 {
+                        return None;
+                    }
+                    v[k] * p.conj() / pn / rms
+                } else {
+                    v[k] / rms
+                };
+                Some(Complex32::new(x.re as f32, x.im as f32))
+            })
+            .collect()
+    }
+
+    /// Spectrum (dB, normalized to the strongest bin) of symbol `k` over the stored bins.
+    pub fn symbol_db(&self, k: usize) -> Vec<f32> {
+        let row = &self.values[k.min(self.nsym - 1) * self.nbins..][..self.nbins];
+        let p: Vec<f64> = row.iter().map(|v| f64::from(v.norm_sqr())).collect();
+        let m = p.iter().copied().fold(1e-300, f64::max);
+        p.iter()
+            .map(|&x| (10.0 * (x / m).max(1e-12).log10()) as f32)
+            .collect()
+    }
+
+    fn detect_pilots(&mut self) {
+        let levels: Vec<(i64, f64)> = self
+            .channel_bins
+            .iter()
+            .map(|&b| {
+                let v = self.channel(b);
+                (
+                    b,
+                    v.iter().map(|x| x.norm()).sum::<f64>() / v.len().max(1) as f64,
+                )
+            })
+            .collect();
+        let mut sorted: Vec<f64> = levels.iter().map(|l| l.1).collect();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted
+            .get(sorted.len() / 2)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1e-300);
+        if self.nsym < 8 {
+            return;
+        }
+        for &(b, lvl) in &levels {
+            let w: Vec<C64> = self
+                .channel(b)
+                .into_iter()
+                .map(|v| unit_pow(v, 1))
+                .collect();
+            let (c, omega, phase) = coherence(&w);
+            if c >= PILOT_COHERENCE {
+                self.pilots.push(Pilot {
+                    bin: b,
+                    coherence: c,
+                    omega,
+                    phase,
+                    boost_db: 20.0 * (lvl / median).log10(),
+                });
+            }
+        }
+    }
+
+    fn detect_service(&mut self) {
+        let data: Vec<i64> = self
+            .channel_bins
+            .iter()
+            .copied()
+            .filter(|b| !self.pilots.iter().any(|p| p.bin == *b))
+            .collect();
+        if data.is_empty() {
+            return;
+        }
+        // Up to 16 channels spread over the band.
+        let step = data.len().div_ceil(16).max(1);
+        let probe: Vec<Vec<C64>> = data
+            .iter()
+            .step_by(step)
+            .map(|&b| {
+                self.channel(b)
+                    .into_iter()
+                    .map(|v| unit_pow(v, 1))
+                    .collect()
+            })
+            .collect();
+        for n in 2..=MAX_SERVICE_PERIOD {
+            if self.nsym / n < 8 {
+                break;
+            }
+            for s in 0..n {
+                let mut cs: Vec<f64> = probe
+                    .iter()
+                    .map(|w| {
+                        let sub: Vec<C64> = w.iter().skip(s).step_by(n).copied().collect();
+                        coherence(&sub).0
+                    })
+                    .collect();
+                cs.sort_by(f64::total_cmp);
+                if cs[cs.len() / 2] >= PILOT_COHERENCE {
+                    self.service = Some((n, s));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What is known of the rotation per symbol of the channel values: `(full, fourth)` —
+    /// `full` when [`ChannelParams::symbol_rotation`] is given (removed before the tests);
+    /// `fourth` also when 4K is an integer (K = 1/4, 1/2, 3/4: the lattice rotation 2π·m·K
+    /// is then a multiple of π/2 for every m, invisible in the 4th power).
+    fn rotation_known(&self) -> (bool, bool) {
+        let p = &self.params;
+        if p.symbol_rotation.is_some() {
+            return (true, true);
+        }
+        let lu = p.lu_frac.unwrap_or(p.lu as f64);
+        let k4 = 4.0 * (p.ls - lu) / lu;
+        // Worst case over |m| ≤ LU/2: 4·m·ΔK below 1/8 of a turn.
+        let fourth = (k4 - k4.round()).abs() * 0.5 * lu < 0.125;
+        (false, fourth)
+    }
+
+    /// Channel `b` lies within about a bin of a band edge: the band filter's noise gain over
+    /// its bin is below [`CUT_GAIN`] (H band, or the analytic filter's edges of a real record).
+    fn cut_by_band_edge(&self, b: i64) -> bool {
+        let f = b as f64 * self.shift + self.params.offset_hz;
+        let band = self.params.band.or_else(|| {
+            self.real.then(|| {
+                let w = self.sr * sa_dsp::detect::DEFAULT_TRANSITION_FRACTION;
+                (0.75 * w, 0.5 * self.sr - 0.75 * w)
+            })
+        });
+        band.is_some_and(|(lo, hi)| {
+            edge_gain(f, lo.min(hi), lo.max(hi), self.shift, self.sr) < CUT_GAIN
+        })
+    }
+
+    fn identify(&mut self) {
+        let (rot_full, rot4) = self.rotation_known();
+        let levels: Vec<f64> = self
+            .channel_bins
+            .iter()
+            .map(|&b| {
+                let v = self.channel(b);
+                v.iter().map(|x| x.norm_sqr()).sum::<f64>() / v.len().max(1) as f64
+            })
+            .collect();
+        let mut sorted = levels.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted
+            .get(sorted.len() / 2)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1e-300);
+        // Gain normalisation for the amplitude statistics (fading, AGC): every symbol by the
+        // mean power of the data channels in it (exact for a flat gain), and with few data
+        // channels (< 16, the per-symbol mean of QAM powers would be noisy) every channel by
+        // its own mean power over ±12 symbols as well. The phase tests use unit values and
+        // need none.
+        let data_bins: Vec<i64> = self
+            .channel_bins
+            .iter()
+            .copied()
+            .filter(|b| !self.pilots.iter().any(|p| p.bin == *b))
+            .collect();
+        let nk = self.nsym;
+        let mut gain = vec![0.0f64; nk];
+        for &b in &data_bins {
+            for (g, v) in gain.iter_mut().zip(self.channel(b)) {
+                *g += v.norm_sqr();
+            }
+        }
+        let gmean = gain.iter().sum::<f64>() / nk.max(1) as f64;
+        for g in gain.iter_mut() {
+            *g = if gmean > 0.0 && *g > 0.0 {
+                *g / gmean
+            } else {
+                1.0
+            };
+        }
+        let few = data_bins.len() < 16;
+        const HALF_WINDOW: usize = 12;
+        let mut out = Vec::with_capacity(self.channel_bins.len());
+        for (i, &b) in self.channel_bins.iter().enumerate() {
+            let all = self.channel(b);
+            // Gain G_k of every symbol of this channel.
+            let g: Vec<f64> = if few {
+                let p: Vec<f64> = all
+                    .iter()
+                    .zip(&gain)
+                    .map(|(v, g)| v.norm_sqr() / g)
+                    .collect();
+                let pm = p.iter().sum::<f64>() / p.len().max(1) as f64;
+                let mut pre = vec![0.0f64; p.len() + 1];
+                for (k, x) in p.iter().enumerate() {
+                    pre[k + 1] = pre[k] + x;
+                }
+                (0..p.len())
+                    .map(|k| {
+                        let (lo, hi) = (
+                            k.saturating_sub(HALF_WINDOW),
+                            (k + HALF_WINDOW + 1).min(p.len()),
+                        );
+                        let w = (pre[hi] - pre[lo]) / (hi - lo) as f64;
+                        if pm > 0.0 && w > 0.0 {
+                            gain[k] * w / pm
+                        } else {
+                            gain[k]
+                        }
+                    })
+                    .collect()
+            } else {
+                gain.clone()
+            };
+            let keep: Vec<usize> = (0..all.len()).filter(|k| !self.is_service(*k)).collect();
+            let v: Vec<C64> = keep.iter().map(|&k| all[k]).collect();
+            let mags: Vec<f64> = v.iter().map(|x| x.norm()).collect();
+            let mean = mags.iter().sum::<f64>() / mags.len().max(1) as f64;
+            let var =
+                mags.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / mags.len().max(1) as f64;
+            let dispersion = if mean > 0.0 { var.sqrt() / mean } else { 0.0 };
+            let ms = [1, 2, 4, 8];
+            let mut abs_coh = [0.0; 4];
+            let mut abs_omega = [0.0; 4];
+            let mut rel_coh = [0.0; 4];
+            let mut rel4_phase: f64 = 0.0;
+            // Relative values of consecutive symbols (both not service symbols).
+            let rel: Vec<C64> = (1..all.len())
+                .filter(|&k| !self.is_service(k) && !self.is_service(k - 1))
+                .map(|k| all[k] * all[k - 1].conj())
+                .collect();
+            for (j, &m) in ms.iter().enumerate() {
+                let w: Vec<C64> = v.iter().map(|x| unit_pow(*x, m)).collect();
+                let (c, om, _) = coherence(&w);
+                abs_coh[j] = c;
+                abs_omega[j] = om;
+                let r: C64 = rel.iter().map(|x| unit_pow(*x, m)).sum();
+                rel_coh[j] = r.norm() / rel.len().max(1) as f64;
+                if m == 4 {
+                    rel4_phase = r.arg();
+                }
+            }
+            // Noise-aware statistics of the gain-normalised powers x_k = |v_k|²/G_k with the
+            // noise N/G_k: S, the signal's fourth moment and its standard error.
+            let noise = self
+                .noise_power
+                .get((b - self.bin_lo) as usize)
+                .copied()
+                .unwrap_or(f64::NAN);
+            let n = keep.len().max(1) as f64;
+            let xs: Vec<f64> = keep.iter().map(|&k| all[k].norm_sqr() / g[k]).collect();
+            let m2 = xs.iter().sum::<f64>() / n;
+            let m4 = xs.iter().map(|x| x * x).sum::<f64>() / n;
+            let n1 = keep.iter().map(|&k| noise / g[k]).sum::<f64>() / n;
+            let n2 = keep.iter().map(|&k| (noise / g[k]).powi(2)).sum::<f64>() / n;
+            let sig = m2 - n1;
+            // Not measurable (no noise estimate): SNR and κ are NaN ("n/a").
+            let (snr, kurtosis, kurtosis_se) = if noise.is_finite() && noise >= 0.0 && sig > 0.0 {
+                let k = (m4 - 4.0 * sig * n1 - 2.0 * n2) / (sig * sig);
+                let v4 = xs.iter().map(|x| (x * x - m4).powi(2)).sum::<f64>() / n;
+                (sig / n1, k, (v4 / n).sqrt() / (sig * sig))
+            } else if noise.is_finite() {
+                (0.0, f64::NAN, f64::NAN)
+            } else {
+                (f64::NAN, f64::NAN, f64::NAN)
+            };
+            // Known rotation per symbol (carrier off the grid): remove it from the M-th power
+            // rotations.
+            if let Some(r) = self.params.symbol_rotation {
+                for (w, m) in abs_omega.iter_mut().zip([1.0, 2.0, 4.0, 8.0]) {
+                    *w = super::wrap(*w - m * r, TAU);
+                }
+                rel4_phase = super::wrap(rel4_phase - 4.0 * r, TAU);
+            }
+            let pilot = self.pilots.iter().any(|p| p.bin == b);
+            let modulation = classify(
+                pilot,
+                &abs_coh,
+                &abs_omega,
+                &rel_coh,
+                rel4_phase,
+                (rot_full, rot4),
+                snr,
+                kurtosis,
+                kurtosis_se,
+                mags.len(),
+            );
+            // A channel cut by the band edge (H band, or the analytic filter of a real record
+            // near 0 Hz / SR/2) is mixed with its neighbours by the filter: its points do not
+            // show its modulation (amplitude rings, lost phase structure) — Unknown.
+            let modulation = if modulation != ChannelMod::Pilot && self.cut_by_band_edge(b) {
+                ChannelMod::Unknown
+            } else {
+                modulation
+            };
+            out.push(ChannelId {
+                bin: b,
+                modulation,
+                dispersion,
+                abs_coh,
+                abs_omega,
+                rel_coh,
+                rel4_phase,
+                level_db: 10.0 * (levels[i] / median).log10(),
+                snr_db: 10.0 * snr.log10(),
+                kurtosis,
+                kurtosis_se,
+                values: keep.len(),
+            });
+        }
+        self.modulation = out;
+    }
+
+    /// Modulation of the data channels: the statistics pooled over the channels of the most
+    /// common identified class and the unidentified ones (coherences averaged, κ averaged
+    /// with the pooled standard error `√Σse²/n`, median SNR) and classified again — more
+    /// power than any single channel (e.g. a 10 s DRM at 10 dB). Falls back to the most
+    /// common per-channel class when the pooled test is undecided.
+    pub fn dominant_modulation(&self) -> Option<ChannelMod> {
+        let data: Vec<&ChannelId> = self
+            .modulation
+            .iter()
+            .filter(|c| c.modulation != ChannelMod::Pilot)
+            .collect();
+        let mut counts: Vec<(ChannelMod, usize)> = Vec::new();
+        for m in data.iter().map(|c| c.modulation) {
+            match counts.iter_mut().find(|c| c.0 == m) {
+                Some(c) => c.1 += 1,
+                None => counts.push((m, 1)),
+            }
+        }
+        let majority = counts.iter().max_by_key(|c| c.1).map(|c| c.0);
+        let known = counts
+            .iter()
+            .filter(|c| c.0 != ChannelMod::Unknown)
+            .max_by_key(|c| c.1)
+            .map(|c| c.0);
+        let pool: Vec<&&ChannelId> = data
+            .iter()
+            .filter(|c| {
+                known.is_none_or(|k| c.modulation == k || c.modulation == ChannelMod::Unknown)
+            })
+            .collect();
+        if pool.is_empty() {
+            return majority;
+        }
+        let k = pool.len() as f64;
+        let mut abs_coh = [0.0; 4];
+        let mut rel_coh = [0.0; 4];
+        let mut abs_omega = [0.0; 4];
+        for c in &pool {
+            for j in 0..4 {
+                abs_coh[j] += c.abs_coh[j] / k;
+                rel_coh[j] += c.rel_coh[j] / k;
+            }
+        }
+        for (j, w) in abs_omega.iter_mut().enumerate() {
+            *w = pool
+                .iter()
+                .map(|c| C64::from_polar(1.0, c.abs_omega[j]))
+                .sum::<C64>()
+                .arg();
+        }
+        let rel4 = pool
+            .iter()
+            .map(|c| C64::from_polar(1.0, c.rel4_phase))
+            .sum::<C64>()
+            .arg();
+        let mut snrs: Vec<f64> = pool
+            .iter()
+            .map(|c| 10f64.powf(c.snr_db / 10.0))
+            .filter(|v| !v.is_nan())
+            .collect();
+        snrs.sort_by(f64::total_cmp);
+        let snr = snrs.get(snrs.len() / 2).copied().unwrap_or(f64::NAN);
+        let ks: Vec<(f64, f64)> = pool
+            .iter()
+            .filter(|c| c.kurtosis.is_finite() && c.kurtosis_se.is_finite())
+            .map(|c| (c.kurtosis, c.kurtosis_se))
+            .collect();
+        let (kurt, se) = if ks.is_empty() {
+            (f64::NAN, f64::NAN)
+        } else {
+            let n = ks.len() as f64;
+            (
+                ks.iter().map(|x| x.0).sum::<f64>() / n,
+                ks.iter().map(|x| x.1 * x.1).sum::<f64>().sqrt() / n,
+            )
+        };
+        let values = pool.iter().map(|c| c.values).min().unwrap_or(0);
+        let rot = self.rotation_known();
+        match classify(
+            false, &abs_coh, &abs_omega, &rel_coh, rel4, rot, snr, kurt, se, values,
+        ) {
+            ChannelMod::Unknown => majority,
+            m => Some(m),
+        }
+    }
+
+    /// O-33 sync to the pilot in bin `b` (any channel; meaningful for a pilot).
+    pub fn sync_to_pilot(&self, b: i64) -> Option<PilotSync> {
+        let w: Vec<C64> = self
+            .channel(b)
+            .into_iter()
+            .map(|v| unit_pow(v, 1))
+            .collect();
+        if w.len() < 4 {
+            return None;
+        }
+        let (_, omega, phase) = coherence(&w);
+        let residual = omega * self.sr / (TAU * self.params.ls);
+        Some(PilotSync {
+            offset_hz: self.params.offset_hz + residual,
+            residual_hz: residual,
+            ls: self.params.ls,
+            rotation: super::wrap(self.params.rotation + phase, TAU),
+        })
+    }
+
+    /// O-36 automatic frequency (and, with ≥ 2 pilots, LS) correction from all pilots.
+    pub fn auto_correct(&self) -> Option<PilotSync> {
+        match self.pilots.len() {
+            0 => None,
+            1 => self.sync_to_pilot(self.pilots[0].bin),
+            _ => {
+                // ω_b = α + β·b (weighted by coherence).
+                let pts: Vec<(f64, f64, f64)> = self
+                    .pilots
+                    .iter()
+                    .map(|p| (p.bin as f64, p.omega, p.coherence))
+                    .collect();
+                let sw: f64 = pts.iter().map(|p| p.2).sum();
+                let mx = pts.iter().map(|p| p.2 * p.0).sum::<f64>() / sw;
+                let my = pts.iter().map(|p| p.2 * p.1).sum::<f64>() / sw;
+                let sxx: f64 = pts.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
+                let beta = if sxx > 0.0 {
+                    pts.iter()
+                        .map(|p| p.2 * (p.0 - mx) * (p.1 - my))
+                        .sum::<f64>()
+                        / sxx
+                } else {
+                    0.0
+                };
+                let alpha = my - beta * mx;
+                let residual = alpha * self.sr / (TAU * self.params.ls);
+                let eps = -beta * self.params.lu as f64 / TAU;
+                let p0 = self.pilots[0];
+                Some(PilotSync {
+                    offset_hz: self.params.offset_hz + residual,
+                    residual_hz: residual,
+                    ls: self.params.ls + eps,
+                    rotation: super::wrap(self.params.rotation + p0.phase, TAU),
+                })
+            }
+        }
+    }
+
+    /// O-36 matrix channels × symbols: rows = stored bins (`bin_lo` up), columns = symbols.
+    /// Amplitude in dB re. the median RMS of the channels (boosted pilots stand out as
+    /// steady bright rows), phases in rad.
+    pub fn matrix(&self, kind: MatrixKind) -> Vec<f32> {
+        let mut rmss: Vec<f64> = self
+            .channel_bins
+            .iter()
+            .map(|&b| {
+                let v = self.channel(b);
+                (v.iter().map(|x| x.norm_sqr()).sum::<f64>() / v.len().max(1) as f64).sqrt()
+            })
+            .collect();
+        rmss.sort_by(f64::total_cmp);
+        let rms = rmss.get(rmss.len() / 2).copied().unwrap_or(1.0).max(1e-300);
+        let mut out = vec![0.0f32; self.nbins * self.nsym];
+        for j in 0..self.nbins {
+            let b = self.bin_lo + j as i64;
+            let v = self.channel(b);
+            for (k, x) in v.iter().enumerate() {
+                out[j * self.nsym + k] = match kind {
+                    MatrixKind::Amplitude => (20.0 * (x.norm() / rms).max(1e-6).log10()) as f32,
+                    MatrixKind::Phase => x.arg() as f32,
+                    MatrixKind::RelPhase => {
+                        if k == 0 {
+                            0.0
+                        } else {
+                            (x * v[k - 1].conj()).arg() as f32
+                        }
+                    }
+                };
+            }
+        }
+        out
+    }
+}
+
+/// Residual frequency offset from the channel values (ADP fine stage).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FineOffset {
+    /// Residual offset to add to the virtual shift of the analysis, Hz.
+    pub residual_hz: f64,
+    /// Expanded uncertainty (k = 2) of the residual, Hz.
+    pub uncertainty_hz: f64,
+    /// Power M used (1 = pilots).
+    pub m: u32,
+    /// From the pilot channels.
+    pub pilots: bool,
+}
+
+impl ChannelAnalysis {
+    /// Blind fine frequency estimate (O-10/O-11): the residual offset Δ of the virtual shift
+    /// rotates every channel by `ω = 2π·Δ·LS/SR` per symbol. With pilots, their values
+    /// (M = 1); otherwise the data channels raised to the power M ∈ {2, 4, 8} that is most
+    /// coherent between symbols two apart (lag 2 removes the alternating π/4 rotation of
+    /// π/4-DQPSK; QAM uses M = 4): `ω₀ = arg Σ u⁽ᴹ⁾ₖ·u⁽ᴹ⁾*ₖ₋₂ / 2M`, then a channel phase
+    /// reference `C_b` (for even and odd symbols separately) and a weighted line fit of the unwrapped common phase `arg Σ_b u⁽ᴹ⁾ₖ·C*_b`
+    /// over all symbols (2 passes); the uncertainty (k = 2) comes from the line through the
+    /// mean phases of 8 blocks of symbols. Unambiguous for `|Δ| < Br/(4M)` (the CP estimate is well
+    /// inside). `None` if no M is coherent (≥ 0.15).
+    pub fn fine_offset(&self) -> Option<FineOffset> {
+        if self.nsym < 8 {
+            return None;
+        }
+        let pilot_bins: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        let (bins, cands): (Vec<i64>, Vec<i32>) = if pilot_bins.is_empty() {
+            (self.channel_bins.clone(), vec![2, 4, 8])
+        } else {
+            (pilot_bins, vec![1])
+        };
+        if bins.is_empty() {
+            return None;
+        }
+        let rows: Vec<Vec<C64>> = bins.iter().map(|&b| self.channel(b)).collect();
+        let nk = self.nsym;
+        let pow = |m: i32| -> Vec<Vec<C64>> {
+            rows.iter()
+                .map(|r| r.iter().map(|v| unit_pow(*v, m)).collect())
+                .collect()
+        };
+        // M by lag-2 coherence.
+        let mut best: Option<(i32, f64, Vec<Vec<C64>>, C64)> = None;
+        for m in cands {
+            let u = pow(m);
+            let mut d = C64::new(0.0, 0.0);
+            let mut cnt = 0.0f64;
+            for r in &u {
+                for k in 2..nk {
+                    d += r[k] * r[k - 2].conj();
+                    cnt += 1.0;
+                }
+            }
+            let c = d.norm() / cnt.max(1.0);
+            if best.as_ref().is_none_or(|b| c > b.1) {
+                best = Some((m, c, u, d));
+            }
+        }
+        let (m, c, u, d) = best?;
+        if c < 0.15 {
+            return None;
+        }
+        let mf = f64::from(m);
+        let mut w_m = d.arg() / 2.0; // M·ω per symbol
+        let mut sigma = f64::NAN;
+        for _ in 0..2 {
+            // Channel references with the current rotation removed, separately for even and
+            // odd symbols (π/4-DQPSK alternates the sign of u⁴).
+            let refs: Vec<[C64; 2]> = u
+                .iter()
+                .map(|r| {
+                    let mut c = [C64::new(0.0, 0.0); 2];
+                    for (k, v) in r.iter().enumerate() {
+                        c[k % 2] += v * C64::from_polar(1.0, -w_m * k as f64);
+                    }
+                    c
+                })
+                .collect();
+            let mut pts = Vec::with_capacity(nk);
+            let mut prev = 0.0f64;
+            for k in 0..nk {
+                let s: C64 = u
+                    .iter()
+                    .zip(&refs)
+                    .map(|(r, c)| r[k] * c[k % 2].conj())
+                    .sum::<C64>()
+                    * C64::from_polar(1.0, -w_m * k as f64);
+                if s.norm() <= 0.0 {
+                    continue;
+                }
+                let ph = prev + super::wrap(s.arg() - prev, std::f64::consts::TAU);
+                prev = ph;
+                pts.push((k as f64, ph, s.norm_sqr()));
+            }
+            let (_, slope, _) = super::adp::line_fit_pub(&pts)?;
+            w_m += slope;
+            // Uncertainty from 8 blocks of symbols: the mean residual phase of every block
+            // (about its own centre) fitted by a line; the residual spread of those 8 points
+            // includes the correlated phase noise that the per-symbol residuals miss.
+            let g = 8usize;
+            let per = pts.len() / g;
+            if per >= 2 {
+                let blocks: Vec<(f64, f64, f64)> = (0..g)
+                    .map(|i| {
+                        let b = &pts[i * per..(i + 1) * per];
+                        let sw: f64 = b.iter().map(|p| p.2).sum();
+                        let t = b.iter().map(|p| p.0 * p.2).sum::<f64>() / sw;
+                        let ph = b.iter().map(|p| (p.1 - slope * p.0) * p.2).sum::<f64>() / sw;
+                        (t, ph + slope * t, 1.0)
+                    })
+                    .collect();
+                if let Some((_, _, sb)) = super::adp::line_fit_pub(&blocks) {
+                    sigma = sb;
+                }
+            }
+        }
+        let k = self.sr / (std::f64::consts::TAU * self.params.ls) / mf;
+        Some(FineOffset {
+            residual_hz: w_m * k,
+            // 95 % (Student t, 6 degrees of freedom of the 8-block fit).
+            uncertainty_hz: 2.45 * sigma * k,
+            m: m as u32,
+            pilots: m == 1,
+        })
+    }
+}
+
+/// Lowest channel SNR (linear) at which a modulation is named (below: `Unknown`).
+const MIN_ID_SNR: f64 = 2.0;
+/// Fourth moment separating constant-modulus (PSK, 1) from ring constellations (16-QAM 1.32,
+/// 64-QAM 1.38); above `QAM_KURT_MAX` the amplitude looks Gaussian (2), not like QAM.
+const QAM_KURT_MIN: f64 = 1.16;
+/// See [`QAM_KURT_MIN`].
+const QAM_KURT_MAX: f64 = 1.75;
+
+/// Modulation of one channel (O-34) from its statistics (see the module docs). A class is
+/// named only when its own test passes **and** its competitors are rejected; a competitor
+/// counts as rejected only if it would show a clearly measurable statistic at this SNR and
+/// does not — otherwise the answer is `Unknown`.
+///
+/// * Expected coherence of M-PSK at channel SNR ρ (Gaussian phase noise of variance `1/(2ρ)`
+///   per value, twice that for relative values): `e_M = exp(−M²/(4ρ))`, relative
+///   `exp(−M²/(2ρ))`; with the SNR not measurable (`NaN`, too short a CP) ρ = ∞.
+/// * Pass: coherence ≥ `max(f·e_M, floor)` (f = 0.6 absolute, 0.5 relative); `floor` = 1.5 ×
+///   the noise floor `√(ln(4n)/n)` of the coherence with the ω search. Reject: `0.5·e_M ≥
+///   floor` and coherence < `0.5·e_M`.
+/// * The ω of the M-th power separates QPSK (ω ≈ 0 after ADP) from π/4-DQPSK (the 4th power
+///   alternates: ω ≈ π) at the SNR where A_4 itself is detectable.
+/// * QAM: no PSK / DPSK test passes, BPSK / QPSK / DBPSK / DQPSK are rejected, and the
+///   noise-corrected fourth moment shows rings (`kurtosis` ± 2 se within ([`QAM_KURT_MIN`],
+///   [`QAM_KURT_MAX`])). Without a noise estimate κ is not used: `Unknown`.
+#[allow(clippy::too_many_arguments)]
+fn classify(
+    pilot: bool,
+    abs_coh: &[f64; 4],
+    abs_omega: &[f64; 4],
+    rel_coh: &[f64; 4],
+    rel4_phase: f64,
+    (rot_full, rot4): (bool, bool),
+    snr: f64,
+    kurtosis: f64,
+    kurtosis_se: f64,
+    n: usize,
+) -> ChannelMod {
+    use std::f64::consts::FRAC_PI_2;
+    if pilot || abs_coh[0] >= PILOT_COHERENCE {
+        return ChannelMod::Pilot;
+    }
+    if snr < MIN_ID_SNR {
+        return ChannelMod::Unknown;
+    }
+    // Coherence of pure noise with the ω search: ≈ √(ln(4n)/n) at its maximum.
+    let n = n.max(2) as f64;
+    let floor = 1.5 * ((4.0 * n).ln() / n).sqrt();
+    let rho = if snr.is_finite() && snr > 0.0 {
+        snr
+    } else {
+        f64::INFINITY
+    };
+    let ea = |m: f64| (-(m * m) / (4.0 * rho)).exp();
+    let er = |m: f64| (-(m * m) / (2.0 * rho)).exp();
+    let pass = |c: f64, e: f64, f: f64| c >= (f * e).max(floor);
+    let rej = |c: f64, e: f64| 0.5 * e >= floor && c < 0.5 * e;
+    let near0 = |w: f64| w.abs() < FRAC_PI_2;
+    let (a2, a4, a8) = (abs_coh[1], abs_coh[2], abs_coh[3]);
+    let (r2, r4) = (rel_coh[1], rel_coh[2]);
+    let a2_rej = rej(a2, ea(2.0));
+    let a4_rej = rej(a4, ea(4.0));
+    let r2_rej = rej(r2, er(2.0));
+    let r4_rej = rej(r4, er(4.0));
+    if pass(a2, ea(2.0), 0.6) {
+        // BPSK (DBPSK has the same points); an alternating square (ω ≈ π) is not BPSK — only
+        // decidable with the rotation per symbol known.
+        return if !rot_full || near0(abs_omega[1]) {
+            ChannelMod::Bpsk
+        } else {
+            ChannelMod::Unknown
+        };
+    }
+    if pass(a4, ea(4.0), 0.6) {
+        if !a2_rej {
+            return ChannelMod::Unknown;
+        }
+        // ω ≈ 0: QPSK; ω ≈ π (the 4th power alternates): π/4-DQPSK — only with the rotation
+        // per symbol known (else a QPSK rotating by π/4 per symbol looks the same).
+        return match (rot4, near0(abs_omega[2])) {
+            (false, _) => ChannelMod::QpskOrPi4,
+            (true, true) => ChannelMod::Qpsk,
+            (true, false) => ChannelMod::Pi4Dqpsk,
+        };
+    }
+    if pass(r4, er(4.0), 0.5) && rel4_phase.abs() > FRAC_PI_2 && a2_rej {
+        return if rot4 {
+            ChannelMod::Pi4Dqpsk
+        } else {
+            ChannelMod::DqpskOrPi4
+        };
+    }
+    // 8-PSK: QPSK and π/4-DQPSK (8 absolute positions too, but a coherent relative 4th
+    // power) rejected, and the absolute / relative 4th powers — ≈ 0 for 8-PSK — not
+    // significant (a channel degraded beyond its SNR, e.g. cut at the band edge, can push a
+    // π/4-DQPSK below the rejection level without making it 8-PSK).
+    if pass(a8, ea(8.0), 0.6)
+        && (!rot_full || near0(abs_omega[3]))
+        && a4_rej
+        && a2_rej
+        && r4_rej
+        && a4 < floor
+        && r4 < floor
+    {
+        return ChannelMod::Psk8;
+    }
+    if pass(r2, er(2.0), 0.6) && a2_rej {
+        return ChannelMod::Dbpsk;
+    }
+    if pass(r4, er(4.0), 0.5) && (!rot4 || near0(rel4_phase)) && a4_rej && r2_rej {
+        return if rot4 {
+            ChannelMod::Dqpsk
+        } else {
+            ChannelMod::DqpskOrPi4
+        };
+    }
+    // Amplitude rings, every PSK / DPSK hypothesis rejected.
+    let rings = kurtosis.is_finite() && {
+        let se = if kurtosis_se.is_finite() {
+            kurtosis_se
+        } else {
+            0.0
+        };
+        kurtosis - 2.0 * se > QAM_KURT_MIN && kurtosis + 2.0 * se < QAM_KURT_MAX
+    };
+    if rings && a2_rej && a4_rej && r2_rej && r4_rej {
+        ChannelMod::Qam
+    } else {
+        ChannelMod::Unknown
+    }
+}
+
+/// Quantity of the channels × symbols matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MatrixKind {
+    /// Amplitude, dB re. the channel RMS.
+    Amplitude,
+    /// Absolute phase, rad.
+    Phase,
+    /// Phase difference to the previous symbol, rad.
+    RelPhase,
+}
+
+/// Full FFT spectrum (dB, LU bins in signed order: index `i` ↔ bin `i − LU/2`) of symbol `k`
+/// of the analysis `a` (O-30), recomputed from the prepared signal.
+pub fn symbol_spectrum(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Vec<f32> {
+    let p = &a.params;
+    let lu = p.lu;
+    let u = a.symbol_starts[k.min(a.nsym - 1)];
+    let grid = Grid::new(lu, p.lu_frac);
+    let Some((s, _)) = grid.window(z.len(), u, p.backoff) else {
+        return vec![-120.0; lu];
+    };
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
+    let mut buf = Vec::with_capacity(lu);
+    grid.fft(z, s, a.sr, p.offset_hz, &fft, &mut buf);
+    let bin0 = -((lu / 2) as i64);
+    (0..lu)
+        .map(|i| {
+            let v = buf[bin_index(bin0 + i as i64, lu)];
+            (10.0 * v.norm_sqr().max(1e-30).log10()) as f32
+        })
+        .collect()
+}
+
+/// Number of clusters of a constellation (points on the unit circle by angle): the smallest
+/// M in {1, 2, 4, 8} whose M-th power is coherent (≥ 0.7); 0 if none. Used to check e.g. that
+/// the relative constellation of π/4-DQPSK has 4 points.
+pub fn angle_clusters(pts: &[Complex32]) -> u32 {
+    for m in [1, 2, 4, 8] {
+        let s: C64 = pts.iter().map(|v| unit_pow(c64(*v), m)).sum();
+        if s.norm() / pts.len().max(1) as f64 >= 0.7 {
+            return m as u32;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ofdm::test_util::analytic;
+    use sa_gen::{OfdmModulation, OfdmParams, add_awgn, ofdm};
+
+    fn run(p: &OfdmParams, snr: Option<f64>, offset: f64) -> ChannelAnalysis {
+        let mut x = ofdm(p);
+        if let Some(s) = snr {
+            x = add_awgn(&x, s, 9);
+        }
+        let z = analytic(&x, p.sample_rate);
+        let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        c.offset_hz = offset;
+        // The generator's carrier is on the grid (the offset is the generator's): no rotation.
+        c.symbol_rotation = Some(0.0);
+        analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap()
+    }
+
+    #[test]
+    fn test2_pi4_dqpsk_relative_has_4_points() {
+        let p = OfdmParams::test2().with_duration(5.0);
+        let a = run(&p, Some(25.0), 0.0);
+        assert_eq!(a.channel_bins.len(), 30);
+        assert_eq!(a.channel_bins[0], 5);
+        assert!(a.pilots.is_empty());
+        assert_eq!(a.model, PilotModel::A);
+        assert_eq!(a.dominant_modulation(), Some(ChannelMod::Pi4Dqpsk));
+        let rel = a.constellation(12, true, 1, 0, None);
+        assert_eq!(angle_clusters(&rel), 4);
+        let abs = a.constellation(12, false, 1, 0, None);
+        assert_eq!(angle_clusters(&abs), 8);
+        // Relative points at odd multiples of π/4.
+        let m: C64 = rel.iter().map(|v| unit_pow(c64(*v), 4)).sum::<C64>() / rel.len() as f64;
+        assert!(
+            (m.arg().abs() - std::f64::consts::PI).abs() < 0.2,
+            "{}",
+            m.arg()
+        );
+    }
+
+    #[test]
+    fn edge_gain_of_the_band_filter() {
+        let (sr, bin) = (8000.0, 200.0);
+        // Deep inside: 1; centred on the edge: about half the power (a little more: the
+        // transition band lies outside the band); 0.4 bin outside: less.
+        assert_eq!(edge_gain(2000.0, 200.0, 8000.0, bin, sr), 1.0);
+        let near = edge_gain(1500.0, 200.0, 3000.0, bin, sr);
+        assert!(near > 0.99 && near < 1.0, "{near}");
+        let at = edge_gain(3000.0, 200.0, 3000.0, bin, sr);
+        assert!((0.5..0.62).contains(&at), "{at}");
+        let out = edge_gain(3080.0, 200.0, 3000.0, bin, sr);
+        assert!(out < at && out > 0.05, "{out}");
+        // Symmetric at the lower edge.
+        let lo = edge_gain(200.0, 200.0, 3000.0, bin, sr);
+        assert!((lo - at).abs() < 1e-9, "{lo} {at}");
+    }
+
+    #[test]
+    fn noise_aware_modulation_at_10_db_and_unknown_when_undecidable() {
+        // Per-channel noise estimate close to the truth, and the right class at 10 dB.
+        let p = OfdmParams::test2().with_duration(10.0);
+        let a = run(&p, Some(10.0), 0.0);
+        assert_eq!(a.dominant_modulation(), Some(ChannelMod::Pi4Dqpsk));
+        let snr: Vec<f64> = a.modulation.iter().map(|m| m.snr_db).collect();
+        assert!(snr.iter().all(|s| (8.0..20.0).contains(s)), "{snr:?}");
+        let mut q = OfdmParams::drm(12000.0).with_duration(20.0);
+        q.seed = 3;
+        let a = run(&q, Some(10.0), 0.0);
+        let k: Vec<(f64, f64, f64)> = a
+            .modulation
+            .iter()
+            .take(6)
+            .map(|m| (m.snr_db, m.kurtosis, m.kurtosis_se))
+            .collect();
+        assert_eq!(a.dominant_modulation(), Some(ChannelMod::Qam), "{k:?}");
+        // Far below the decision SNR: not a confident class.
+        let a = run(&p, Some(-6.0), 0.0);
+        let d = a.dominant_modulation();
+        assert!(
+            d.is_none_or(|m| m == ChannelMod::Unknown || m == ChannelMod::Pi4Dqpsk),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn classify_rules() {
+        // Rotation per symbol known (removed).
+        const K: (bool, bool) = (true, true);
+        let z = [0.0; 4];
+        let pi = std::f64::consts::PI;
+        let coh = |a4: f64| [0.0, 0.0, a4, a4];
+        // QPSK at 12 dB: κ ≈ 1, A_4 ≈ 0.77 at ω ≈ 0.
+        let m = classify(
+            false,
+            &coh(0.77),
+            &z,
+            &[0.0, 0.0, 0.6, 0.6],
+            0.0,
+            K,
+            16.0,
+            1.0,
+            0.03,
+            3000,
+        );
+        assert_eq!(m, ChannelMod::Qpsk);
+        // π/4-DQPSK at 5.5 dB: A_4 ≈ 0.3 found at ω ≈ π (alternating), R_4 below its floor.
+        let w = [0.0, 0.0, pi, 0.0];
+        let m = classify(
+            false,
+            &coh(0.3),
+            &w,
+            &[0.0, 0.0, 0.05, 0.0],
+            pi,
+            K,
+            3.5,
+            1.0,
+            0.05,
+            1300,
+        );
+        assert_eq!(m, ChannelMod::Pi4Dqpsk);
+        // 16-QAM at 11 dB: κ ≈ 1.32 ± 0.07, all PSK hypotheses rejected.
+        let r = [0.0, 0.02, 0.04, 0.0];
+        let m = classify(false, &coh(0.17), &z, &r, 0.0, K, 13.0, 1.32, 0.07, 750);
+        assert_eq!(m, ChannelMod::Qam);
+        // Same κ, but A_4 cannot reject QPSK (too low an SNR for e_4 to be measurable).
+        let m = classify(false, &coh(0.05), &z, &r, 0.0, K, 2.5, 1.32, 0.02, 300);
+        assert_eq!(m, ChannelMod::Unknown);
+        // Gaussian data: κ ≈ 2 → not QAM, not PSK.
+        let m = classify(false, &coh(0.02), &z, &z, 0.0, K, 30.0, 2.0, 0.02, 3000);
+        assert_eq!(m, ChannelMod::Unknown);
+        // 8-PSK only when QPSK is rejected.
+        let a = [0.0, 0.01, 0.02, 0.7];
+        let m = classify(false, &a, &z, &z, 0.0, K, 30.0, 1.0, 0.01, 3000);
+        assert_eq!(m, ChannelMod::Psk8);
+        // No noise estimate (CP of 1 sample): dispersed points without a PSK structure are
+        // Unknown, never QAM.
+        let m = classify(
+            false,
+            &coh(0.1),
+            &z,
+            &z,
+            0.0,
+            K,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            3000,
+        );
+        assert_eq!(m, ChannelMod::Unknown);
+        // Below 3 dB channel SNR → Unknown even with some coherence.
+        let m = classify(false, &coh(0.5), &z, &z, 0.0, K, 1.5, 1.0, 0.1, 3000);
+        assert_eq!(m, ChannelMod::Unknown);
+        // Pilot regardless of SNR.
+        let m = classify(false, &[0.9; 4], &z, &z, 0.0, K, 1.0, 1.0, 0.0, 3000);
+        assert_eq!(m, ChannelMod::Pilot);
+        // Rotation per symbol unknown (carrier off the grid, 4K not an integer): the 4-point
+        // structure gives the combined classes, never one of the two.
+        let u = (false, false);
+        let w = [0.0, 0.0, pi, 0.0];
+        let m = classify(false, &coh(0.8), &w, &z, 0.0, u, 20.0, 1.0, 0.02, 3000);
+        assert_eq!(m, ChannelMod::QpskOrPi4);
+        let m = classify(false, &coh(0.8), &z, &z, 0.0, u, 20.0, 1.0, 0.02, 3000);
+        assert_eq!(m, ChannelMod::QpskOrPi4);
+        let r4 = [0.0, 0.0, 0.7, 0.0];
+        let m = classify(false, &coh(0.02), &z, &r4, pi, u, 20.0, 1.0, 0.02, 3000);
+        assert_eq!(m, ChannelMod::DqpskOrPi4);
+        let m = classify(false, &coh(0.02), &z, &r4, 0.0, u, 20.0, 1.0, 0.02, 3000);
+        assert_eq!(m, ChannelMod::DqpskOrPi4);
+        // 4K an integer (e.g. K = 1/4): decidable without the rotation.
+        let m = classify(
+            false,
+            &coh(0.8),
+            &w,
+            &z,
+            0.0,
+            (false, true),
+            20.0,
+            1.0,
+            0.02,
+            3000,
+        );
+        assert_eq!(m, ChannelMod::Pi4Dqpsk);
+    }
+
+    #[test]
+    fn drm_pilots_service_symbols_and_qam() {
+        let p = OfdmParams::drm(12000.0).with_duration(8.0);
+        let a = run(&p, Some(30.0), 0.0);
+        assert_eq!(a.channel_bins.len(), 101);
+        let bins: Vec<i64> = a.pilots.iter().map(|p| p.bin).collect();
+        assert_eq!(bins, vec![22 + 17, 22 + 50, 22 + 83]);
+        assert!(a.pilots.iter().all(|p| (p.boost_db - 3.0).abs() < 1.5));
+        assert_eq!(a.service, Some((15, 0)));
+        assert_eq!(a.model, PilotModel::C);
+        assert_eq!(a.dominant_modulation(), Some(ChannelMod::Qam));
+        // Each = 15, Start+ = 0: the service symbols are single points.
+        let pts = a.constellation(30, false, 15, 0, None);
+        assert_eq!(angle_clusters(&pts), 1);
+    }
+
+    #[test]
+    fn virtual_shift_and_sync_to_pilot() {
+        let mut p = OfdmParams::windrm(37.495728 * 215.0).with_duration(6.0);
+        p.offset_hz = 3.0;
+        // Without the shift the pilot rotates; sync to it recovers the offset.
+        let a = run(&p, None, 0.0);
+        let pb = 7 + 8;
+        let s = a.sync_to_pilot(pb).unwrap();
+        assert!((s.offset_hz - 3.0).abs() < 0.02, "{s:?}");
+        let b = run(&p, None, s.offset_hz);
+        let pts = b.constellation(pb, false, 1, 0, None);
+        assert_eq!(angle_clusters(&pts), 1);
+        // QPSK data channels: 4 absolute points after the correction.
+        let q = b.constellation(7 + 3, false, 1, 0, None);
+        assert_eq!(angle_clusters(&q), 4);
+        assert_eq!(b.dominant_modulation(), Some(ChannelMod::Qpsk));
+        assert_eq!(b.model, PilotModel::B);
+        // O-36 with 3 pilots.
+        let c = a.auto_correct().unwrap();
+        assert!(
+            (c.offset_hz - 3.0).abs() < 0.02 && (c.ls - 215.0).abs() < 0.01,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn bpsk_and_dbpsk_ids_and_matrix() {
+        let mut p = OfdmParams::cis12(7200.0).with_duration(3.0);
+        p.modulation = OfdmModulation::Bpsk;
+        let a = run(&p, Some(30.0), 0.0);
+        assert_eq!(a.dominant_modulation(), Some(ChannelMod::Bpsk));
+        let m = a.matrix(MatrixKind::Amplitude);
+        assert_eq!(m.len(), a.nbins * a.nsym);
+        // Data channels around 0 dB, the empty margin bins far below.
+        let row = |b: i64| {
+            let j = (b - a.bin_lo) as usize;
+            m[j * a.nsym..(j + 1) * a.nsym].iter().sum::<f32>() / a.nsym as f32
+        };
+        assert!(
+            row(6).abs() < 1.0 && row(a.bin_lo) < -20.0,
+            "{} {}",
+            row(6),
+            row(a.bin_lo)
+        );
+        let sp = a.symbol_db(3);
+        assert_eq!(sp.len(), a.nbins);
+        assert!(sp.iter().copied().fold(f32::MIN, f32::max) == 0.0);
+        assert_eq!(signed_bin(7, 8), -1);
+        assert_eq!(bin_index(-1, 8), 7);
+    }
+}

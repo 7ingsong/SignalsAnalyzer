@@ -17,8 +17,10 @@
 //!   demodulators, GMSK/GFSK shape (h, B·T), VMW raster, bit stream viewer; the phase
 //!   detector (T-12) is an operation of [`ops`].
 //!
-//! Planned contents (milestone M6): OFDM analysis (Find CT, ADP, K calculator, channels and
-//! constellations).
+//! * [`ofdm`]: OFDM analysis (M6) — Find CT (correlation triangle, results list, triangle map,
+//!   stepping / stability), ADP for OFDM (exact Br, offset, channels), Calculator K (List of
+//!   K, Magic K, Shift/Br/K calculator, Fd), channel analysis (spectrum, constellations,
+//!   pilots, sync to pilot, modulation ID, model A/B/C, matrix), pseudo-OFDM (O-1…O-36).
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
@@ -26,6 +28,7 @@ pub mod fsk;
 pub mod involution;
 pub mod isd;
 pub mod measure;
+pub mod ofdm;
 pub mod ops;
 pub mod phaseplane;
 pub mod sonogram;

@@ -1,0 +1,2378 @@
+//! OFDM window (M6, O-1…O-36), opened from the sonogram on the V × H selection.
+//!
+//! Tabs:
+//! * **Find CT** — MinBr/MaxBr (or LS in samples), Symbols (red below 40), Find CT / Stop; the
+//!   results table (sortable by Am or K; double-click opens the channel analysis); the
+//!   triangle map (auto-scaled, only the positive part drawn, yellow LU marker on the rising
+//!   side — click / drag to move it, ←/→ keys step it); stepping by counts and by symbols,
+//!   the Symbols slider and the stability readout (O-5); the review monitor (1024 samples
+//!   with a start slider, the CP of every symbol shaded, O-6).
+//! * **ADP** — block size, iterations; Br, channels, offset, LU/LG/LS, Shift, K (O-10, O-11);
+//!   Set Params (Br, Shift, LU/LG into the document), Shift to the optimal position (new
+//!   document), Use virtual shift.
+//! * **Calculator K** — List of K with the Magic K matches highlighted, the reference table,
+//!   the Shift/Br/K calculator, Resample to Fd = LS·Br (new document, Find CT + ADP repeated
+//!   there, Br before/after compared) (O-20…O-23).
+//! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
+//!   double-click: lowest channel), constellation of the channel (absolute / relative, Each /
+//!   Start+), virtual shift, Sync to pilot, Auto (pilots), modulation per channel and model
+//!   A/B/C, channels × symbols matrix (O-30…O-36).
+//!
+//! All heavy work runs in background jobs; the triangle map / stability / spectra /
+//! constellations are cached by the generation of the result they come from.
+
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
+};
+use egui_plot::{Line, Plot, PlotPoints, VLine};
+use sa_analysis::OpError;
+use sa_analysis::ofdm::channels::{ChannelMod, MatrixKind, symbol_spectrum};
+use sa_analysis::ofdm::ct::{Stability, stability};
+use sa_analysis::ofdm::{
+    self, ChannelAnalysis, ChannelParams, CtCandidate, CtParams, CtResult, KList, KListParams,
+    OfdmAdpParams, OfdmAdpResult, Prepared, TriangleMap, kcalc,
+};
+use sa_core::{Complex32, DocId, Selection, Signal};
+use sa_jobs::{JobHandle, JobOutcome};
+
+const YELLOW: Color32 = Color32::from_rgb(250, 210, 50);
+const GREEN: Color32 = Color32::from_rgb(90, 220, 110);
+const RED: Color32 = Color32::from_rgb(240, 80, 70);
+const CYAN: Color32 = Color32::from_rgb(110, 210, 255);
+/// Samples of the review monitor (O-6).
+pub const REVIEW_LEN: usize = 1024;
+/// Most matrix columns drawn (symbols are decimated beyond).
+const MATRIX_COLS: usize = 1200;
+
+/// Actions for the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OfdmAction {
+    /// Write the ADP results into the document's parameters (G-5).
+    SetParams {
+        br: f64,
+        shift: f64,
+        info: sa_core::OfdmInfo,
+        carrier: f64,
+    },
+    /// Shift the document by `hz` (new document) and open an OFDM window on it.
+    Shift { hz: f64, br_before: f64 },
+    /// Resample the document to `sr` (new document) and repeat the analysis there.
+    Resample { sr: f64, br_before: f64 },
+}
+
+/// Tabs of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    FindCt,
+    Adp,
+    CalcK,
+    Channels,
+}
+
+/// What to run automatically once the previous step finished (screenshot mode, follow-up
+/// windows after Resample / Shift).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Auto {
+    None,
+    FindCt,
+    Adp,
+    Channels,
+}
+
+type Job<T> = Option<JobHandle<Result<T, String>>>;
+
+/// Key of the constellation cache: channel generation, bin, relative, Each, Start+, symbol
+/// range.
+type PtsKey = (u64, i64, bool, usize, usize, (usize, usize));
+
+/// Key of the triangle map cache.
+type TriKey = (u64, usize, usize, u64, usize, usize);
+
+/// An OFDM window.
+pub struct OfdmWin {
+    pub id: u64,
+    pub doc: DocId,
+    pub title: String,
+    pub open: bool,
+    signal: Signal,
+    sel: Selection,
+    pub tab: Tab,
+    auto: Auto,
+    prep: Option<Arc<Prepared>>,
+    prep_gen: u64,
+    prep_job: Job<Arc<Prepared>>,
+    error: Option<String>,
+    status: Option<String>,
+    // Find CT.
+    pub ct: CtParams,
+    ls_in_samples: bool,
+    ct_job: Job<CtResult>,
+    ct_result: Option<CtResult>,
+    ct_elapsed: Option<f64>,
+    ct_started: Option<std::time::Instant>,
+    sort_by_k: bool,
+    /// The candidate of the triangle map / ADP / channels.
+    pub cand: Option<CtCandidate>,
+    tri_start: usize,
+    tri_symbols: usize,
+    step: usize,
+    /// LU marker: FFT start within the symbol, samples from `tri_start` (mod LS).
+    marker: Option<f64>,
+    tri_cache: Option<TriValue>,
+    /// Background job of the triangle map (one at a time; the next key starts when it ends).
+    tri_job: Job<TriValue>,
+    /// Start sample of the Find CT search that produced `ct_result` (candidate apexes are
+    /// relative to it).
+    ct_start: usize,
+    /// Set the LU marker from the next triangle map (candidate without a known apex).
+    marker_from_tri: bool,
+    /// Candidate `(LU, LS)` the running / last ADP was started for (a result for another
+    /// candidate is stale).
+    adp_for: Option<(usize, usize)>,
+    /// LU / LG from the document's parameters, applied once the signal is prepared.
+    prefill: Option<sa_core::OfdmInfo>,
+    /// Triangle map scale, samples per pixel (`None` = auto).
+    tri_spp: Option<f32>,
+    /// Constellation of all symbols (otherwise `const_span` symbols around the current one).
+    const_all: bool,
+    const_span: usize,
+    review_start: usize,
+    // ADP.
+    adp_block: usize,
+    adp_iterations: usize,
+    adp_job: Job<OfdmAdpResult>,
+    pub adp: Option<OfdmAdpResult>,
+    /// Br of the parent document's analysis (follow-up windows after Resample / Shift).
+    pub br_before: Option<f64>,
+    // Calculator K.
+    k_br: f64,
+    k_shift: f64,
+    k_tol: f64,
+    k_list: Option<KList>,
+    k_by_k: bool,
+    k_selected: Option<usize>,
+    /// Run List of K when ADP finishes.
+    k_auto: bool,
+    /// Apply Auto (pilots) once to the next channel result (screenshot mode).
+    auto_correct_once: bool,
+    /// Start the channel analysis from the triangle (LU marker) once the map of the current
+    /// key is ready (screenshot mode, as a double-click on the candidate).
+    ch_from_tri: bool,
+    calc_shift: f64,
+    calc_br: f64,
+    calc_k: f64,
+    calc_use_k: bool,
+    calc_n: usize,
+    // Channels.
+    pub chp: Option<ChannelParams>,
+    ch_job: Job<Arc<ChannelAnalysis>>,
+    ch: Option<Arc<ChannelAnalysis>>,
+    ch_gen: u64,
+    cur_symbol: usize,
+    sel_bin: Option<i64>,
+    relative: bool,
+    each: usize,
+    start_plus: usize,
+    matrix_kind: MatrixKind,
+    spec_cache: Option<((u64, usize), Vec<f32>)>,
+    pts_cache: Option<(PtsKey, Arc<[Complex32]>)>,
+    pts_tex: Option<(PtsKey, TextureHandle)>,
+    matrix_tex: Option<((u64, u8), TextureHandle)>,
+}
+
+impl std::fmt::Debug for OfdmWin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfdmWin")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Map an analysis result to the job value (cancellation → job cancelled).
+fn job_value<T>(r: Result<T, OpError>) -> Result<Result<T, String>, sa_jobs::Cancelled> {
+    match r {
+        Ok(v) => Ok(Ok(v)),
+        Err(OpError::Cancelled) => Err(sa_jobs::Cancelled),
+        Err(OpError::Invalid(m)) => Ok(Err(m)),
+    }
+}
+
+/// State of a job after polling.
+enum Taken<T> {
+    /// Finished with a result or an error (failure / panic).
+    Done(Result<T, String>),
+    /// Stopped by the user.
+    Cancelled,
+    /// Running, or no job.
+    Pending,
+}
+
+/// Take a finished job's outcome.
+fn take<T>(job: &mut Job<T>) -> Taken<T> {
+    let Some(o) = job.as_mut().and_then(|j| j.take_result()) else {
+        return Taken::Pending;
+    };
+    *job = None;
+    match o {
+        JobOutcome::Done(r) => Taken::Done(r),
+        JobOutcome::Panicked(m) => Taken::Done(Err(format!("internal error: {m}"))),
+        JobOutcome::Cancelled => Taken::Cancelled,
+    }
+}
+
+/// Largest `symbols × LS` of the triangle map / stability (samples per evaluation).
+const MAX_TRI_SAMPLES: usize = 4_000_000;
+
+/// Triangle map and stability of a key (computed in a job).
+type TriValue = (TriKey, Option<TriangleMap>, Option<Stability>);
+
+fn running<T>(job: &Job<T>) -> Option<f32> {
+    job.as_ref().map(|j| j.progress())
+}
+
+impl OfdmWin {
+    /// New window on the V × H selection of `signal`; prepares the analytic signal.
+    pub fn new(id: u64, doc: DocId, title: &str, signal: Signal, sel: Selection) -> OfdmWin {
+        let mut w = OfdmWin {
+            id,
+            doc,
+            title: format!("OFDM: {title}"),
+            open: true,
+            signal,
+            sel,
+            tab: Tab::FindCt,
+            auto: Auto::None,
+            prep: None,
+            prep_gen: 0,
+            prep_job: None,
+            error: None,
+            status: None,
+            ct: CtParams::default(),
+            ls_in_samples: false,
+            ct_job: None,
+            ct_result: None,
+            ct_elapsed: None,
+            ct_started: None,
+            sort_by_k: false,
+            cand: None,
+            tri_start: 0,
+            tri_symbols: ofdm::DEFAULT_SYMBOLS,
+            step: 1,
+            marker: None,
+            tri_cache: None,
+            tri_job: None,
+            ct_start: 0,
+            marker_from_tri: false,
+            adp_for: None,
+            prefill: None,
+            tri_spp: None,
+            const_all: false,
+            const_span: 200,
+            review_start: 0,
+            adp_block: 25,
+            adp_iterations: 3,
+            adp_job: None,
+            adp: None,
+            br_before: None,
+            k_br: 0.0,
+            k_shift: 0.0,
+            k_tol: 0.003,
+            k_list: None,
+            k_by_k: false,
+            k_selected: None,
+            k_auto: false,
+            auto_correct_once: false,
+            ch_from_tri: false,
+            calc_shift: 0.0,
+            calc_br: 0.0,
+            calc_k: 0.25,
+            calc_use_k: false,
+            calc_n: 16,
+            chp: None,
+            ch_job: None,
+            ch: None,
+            ch_gen: 0,
+            cur_symbol: 0,
+            sel_bin: None,
+            relative: false,
+            each: 1,
+            start_plus: 0,
+            matrix_kind: MatrixKind::Amplitude,
+            spec_cache: None,
+            pts_cache: None,
+            pts_tex: None,
+            matrix_tex: None,
+        };
+        w.start_prepare();
+        w
+    }
+
+    /// Run the chain up to `a` automatically.
+    pub fn set_auto(&mut self, a: Auto) {
+        self.auto = a;
+        if self.prep.is_some() && a >= Auto::FindCt && self.ct_result.is_none() {
+            self.start_find_ct();
+        }
+    }
+
+    /// No job running and nothing pending.
+    pub fn is_settled(&mut self) -> bool {
+        self.poll();
+        self.prep_job.is_none()
+            && self.ct_job.is_none()
+            && self.adp_job.is_none()
+            && self.ch_job.is_none()
+            && self.tri_job.is_none()
+            && !(self.ch_from_tri && self.cand.is_some() && self.error.is_none())
+            && !(self.auto >= Auto::FindCt && self.ct_result.is_none() && self.error.is_none())
+            && !(self.auto >= Auto::Adp && self.adp.is_none() && self.error.is_none())
+            && !(self.auto >= Auto::Channels && self.ch.is_none() && self.error.is_none())
+    }
+
+    /// Screenshot-mode settings (`--demod KEY=VALUE`).
+    pub fn apply_kv(&mut self, k: &str, v: &str) {
+        let num = v.parse::<f64>().ok();
+        match k {
+            "tab" => {
+                self.tab = match v {
+                    "adp" => Tab::Adp,
+                    "k" | "calck" | "calc" => Tab::CalcK,
+                    "channels" | "ch" => Tab::Channels,
+                    _ => Tab::FindCt,
+                }
+            }
+            "auto" => self.set_auto(match v {
+                "findct" | "1" => Auto::FindCt,
+                "adp" | "2" => Auto::Adp,
+                "channels" | "3" => Auto::Channels,
+                _ => Auto::None,
+            }),
+            "min_br" => self.ct.min_br = num.unwrap_or(self.ct.min_br),
+            "max_br" => self.ct.max_br = num.unwrap_or(self.ct.max_br),
+            "symbols" => self.ct.symbols = num.map_or(self.ct.symbols, |n| n as usize),
+            "bin" => self.sel_bin = num.map(|b| b as i64),
+            "relative" => self.relative = v != "0",
+            "each" => self.each = num.map_or(1, |n| (n as usize).max(1)),
+            "start_plus" => self.start_plus = num.map_or(0, |n| n as usize),
+            "symbol" => self.cur_symbol = num.map_or(0, |n| n as usize),
+            "all_symbols" => self.const_all = v != "0",
+            "tri_start" => {
+                if let Some(n) = num {
+                    self.set_tri_start(n.max(0.0) as usize);
+                }
+            }
+            "matrix" => {
+                self.matrix_kind = match v {
+                    "phase" => MatrixKind::Phase,
+                    "rel" | "relphase" => MatrixKind::RelPhase,
+                    _ => MatrixKind::Amplitude,
+                }
+            }
+            "autocorrect" => self.auto_correct_once = v != "0",
+            "from_triangle" => self.ch_from_tri = v != "0",
+            "klist" => {
+                if v != "0" {
+                    self.k_auto = true;
+                }
+            }
+            _ => eprintln!("unknown OFDM key '{k}'"),
+        }
+    }
+
+    fn start_prepare(&mut self) {
+        let (s, sel) = (self.signal.clone(), self.sel);
+        self.prep_job = Some(sa_jobs::spawn("OFDM: analytic signal", move |ctx| {
+            let prog = crate::loader::job_progress(ctx, 1.0);
+            job_value(ofdm::prepare(&s, &sel, &prog).map(Arc::new))
+        }));
+    }
+
+    fn start_find_ct(&mut self) {
+        let Some(pr) = self.prep.clone() else {
+            return;
+        };
+        if let Some(j) = &self.ct_job {
+            j.cancel();
+        }
+        let p = self.ct;
+        self.error = None;
+        self.ct_start = p.start;
+        self.ct_started = Some(std::time::Instant::now());
+        self.ct_job = Some(sa_jobs::spawn("Find CT", move |ctx| {
+            let prog = crate::loader::job_progress(ctx, 1.0);
+            job_value(ofdm::find_ct(&pr.z, pr.sr, &p, &prog))
+        }));
+    }
+
+    fn start_adp(&mut self) {
+        let (Some(pr), Some(c)) = (self.prep.clone(), self.cand) else {
+            return;
+        };
+        if let Some(j) = &self.adp_job {
+            j.cancel();
+        }
+        let mut p = OfdmAdpParams::new(c.lu, c.lg);
+        p.ls = Some(c.ls as f64);
+        p.block = self.adp_block;
+        p.iterations = self.adp_iterations;
+        p.symbols = self.ct.symbols;
+        p.start = self.tri_start;
+        p.band = pr.band;
+        self.adp_for = Some((c.lu, c.ls));
+        self.adp_job = Some(sa_jobs::spawn("OFDM ADP", move |ctx| {
+            let prog = crate::loader::job_progress(ctx, 1.0);
+            job_value(ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &prog))
+        }));
+    }
+
+    fn start_channels(&mut self) {
+        let (Some(pr), Some(p)) = (self.prep.clone(), self.chp) else {
+            return;
+        };
+        if let Some(j) = &self.ch_job {
+            j.cancel();
+        }
+        self.ch_job = Some(sa_jobs::spawn("OFDM channels", move |ctx| {
+            let prog = crate::loader::job_progress(ctx, 1.0);
+            job_value(ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &p, &prog).map(Arc::new))
+        }));
+    }
+
+    /// The ADP result belongs to the current candidate.
+    fn adp_current(&self) -> Option<&OfdmAdpResult> {
+        let c = self.cand?;
+        self.adp
+            .as_ref()
+            .filter(|a| a.lu == c.lu && self.adp_for == Some((c.lu, c.ls)))
+    }
+
+    /// Channel parameters of the current candidate: ADP timing/offset/fractional LU if ADP
+    /// ran on it, otherwise the triangle at the current start (`tri_start + apex`) with the
+    /// FFT window starting at the LU marker.
+    fn channel_params_from_candidate(&self) -> Option<ChannelParams> {
+        let c = self.cand?;
+        if let Some(a) = self.adp_current() {
+            return Some(ChannelParams::from_adp(
+                a,
+                self.prep.as_ref().and_then(|pr| pr.band),
+            ));
+        }
+        let tri = self
+            .tri_cache
+            .as_ref()
+            .filter(|(k, _, _)| k.1 == c.lu && k.4 == self.tri_start)
+            .and_then(|(_, t, _)| t.clone());
+        let (ls, apex_rel) = match &tri {
+            Some(t) => (t.ls, t.apex),
+            None => (
+                c.ls as f64,
+                (self.ct_start as f64 + c.apex - self.tri_start as f64).rem_euclid(c.ls as f64),
+            ),
+        };
+        let mut p = ChannelParams::new(c.lu, c.lg, ls, self.tri_start as f64 + apex_rel);
+        p.band = self.prep.as_ref().and_then(|pr| pr.band);
+        if let Some(m) = self.marker {
+            // The marker is the FFT start (relative to tri_start): backoff = apex − marker.
+            p.backoff = (apex_rel - m).rem_euclid(ls).min(c.lg as f64);
+        }
+        Some(p)
+    }
+
+    /// Select a candidate (triangle map, ADP, channels follow). Its apex is relative to the
+    /// start of the search; the LU marker is relative to `tri_start`.
+    pub fn select(&mut self, c: CtCandidate) {
+        self.cand = Some(c);
+        let ls = c.ls as f64;
+        let apex_abs = self.ct_start as f64 + c.apex;
+        self.marker =
+            Some((apex_abs - self.tri_start as f64 - (c.lg as f64 / 4.0).round()).rem_euclid(ls));
+        self.tri_symbols = c.symbols.max(2);
+        self.tri_cache = None;
+    }
+
+    /// Move the start of the triangle map; the LU marker keeps its absolute position.
+    fn set_tri_start(&mut self, new: usize) {
+        let ls = self.tri_ls();
+        if let Some(m) = self.marker
+            && ls > 0.0
+        {
+            self.marker = Some((m + self.tri_start as f64 - new as f64).rem_euclid(ls));
+        }
+        self.tri_start = new;
+    }
+
+    /// Use the LU / LG stored with the document (`SignalParams.ofdm`) as the first candidate.
+    pub fn prefill(&mut self, info: sa_core::OfdmInfo) {
+        self.prefill = Some(info);
+        self.apply_prefill();
+    }
+
+    fn apply_prefill(&mut self) {
+        let (Some(info), Some(pr)) = (self.prefill, self.prep.as_ref()) else {
+            return;
+        };
+        if self.cand.is_some() || !info.valid_at(pr.sr) {
+            return;
+        }
+        let (lu, lg) = (info.lu as usize, info.lg as usize);
+        let ls = lu + lg;
+        self.prefill = None;
+        self.select(CtCandidate {
+            am: 0.0,
+            sr: pr.sr,
+            lu,
+            lg,
+            ls,
+            br: pr.sr / ls as f64,
+            shift: pr.sr / lu as f64,
+            k: lg as f64 / lu as f64,
+            apex: 0.0,
+            phase: 0.0,
+            positive: true,
+            symbols: self.ct.symbols,
+            ls_frac: ls as f64,
+        });
+        self.marker_from_tri = true;
+        self.status = Some(format!("LU {lu} / LG {lg} from the document's parameters"));
+    }
+
+    fn set_ct_result(&mut self, r: CtResult) {
+        self.ct_elapsed = self.ct_started.map(|t| t.elapsed().as_secs_f64());
+        if let Some(c) = r.candidates.first() {
+            self.select(*c);
+        } else {
+            self.cand = None;
+            self.auto = Auto::None;
+            self.status = Some("No triangle found".into());
+        }
+        self.ct_result = Some(r);
+        if self.auto >= Auto::Adp && self.cand.is_some() {
+            self.start_adp();
+        }
+    }
+
+    fn set_adp(&mut self, r: OfdmAdpResult) {
+        self.k_br = r.br;
+        self.k_shift = r.shift;
+        self.calc_shift = r.shift;
+        self.calc_br = r.br;
+        self.calc_n = r.channels.max(2);
+        let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
+        self.chp = Some(p);
+        if self.cand.is_some_and(|c| c.lu == r.lu) {
+            // LU marker on the rising side of the exact triangle.
+            let m = r.timing - self.tri_start as f64 - (r.lg as f64 / 4.0).round();
+            self.marker = Some(m.rem_euclid(r.ls));
+            self.tri_cache = None;
+        }
+        self.adp = Some(r);
+        if self.k_auto {
+            self.run_k_list();
+        }
+        if self.auto >= Auto::Channels {
+            self.start_channels();
+        }
+    }
+
+    fn set_channels(&mut self, a: ChannelAnalysis) {
+        self.ch_gen += 1;
+        if self.sel_bin.is_none_or(|b| !a.channel_bins.contains(&b)) {
+            self.sel_bin = a
+                .channel_bins
+                .get(a.channel_bins.len() / 3)
+                .copied()
+                .or(a.channel_bins.first().copied());
+        }
+        self.cur_symbol = self.cur_symbol.min(a.nsym.saturating_sub(1));
+        let fix = if self.auto_correct_once {
+            self.auto_correct_once = false;
+            a.auto_correct()
+        } else {
+            None
+        };
+        if let Some(s) = fix {
+            let mut q = a.params;
+            q.offset_hz = s.offset_hz;
+            q.ls = s.ls;
+            q.rotation = s.rotation;
+            self.chp = Some(q);
+            self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+        }
+        self.ch = Some(Arc::new(a));
+        self.spec_cache = None;
+        self.pts_cache = None;
+        if fix.is_some() {
+            self.start_channels();
+        }
+    }
+
+    /// No channel result (failed run): the caches go too.
+    fn clear_channels(&mut self) {
+        self.ch = None;
+        self.ch_gen += 1;
+        self.spec_cache = None;
+        self.pts_cache = None;
+    }
+
+    fn poll(&mut self) {
+        match take(&mut self.prep_job) {
+            Taken::Done(Ok(p)) => {
+                self.review_start = 0;
+                self.prep = Some(p);
+                self.prep_gen += 1;
+                self.tri_cache = None;
+                self.apply_prefill();
+                if self.auto >= Auto::FindCt {
+                    self.start_find_ct();
+                }
+            }
+            Taken::Done(Err(e)) => {
+                self.error = Some(e);
+                self.auto = Auto::None;
+            }
+            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Pending => {}
+        }
+        match take(&mut self.ct_job) {
+            Taken::Done(Ok(r)) => self.set_ct_result(r),
+            Taken::Done(Err(e)) => {
+                self.error = Some(e);
+                self.ct_result = None;
+                self.cand = None;
+                self.tri_cache = None;
+                self.auto = Auto::None;
+            }
+            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Pending => {}
+        }
+        match take(&mut self.adp_job) {
+            Taken::Done(Ok(r)) => {
+                // A result for a candidate that is no longer selected is stale.
+                if self
+                    .cand
+                    .is_some_and(|c| self.adp_for == Some((c.lu, c.ls)) && c.lu == r.lu)
+                {
+                    self.set_adp(r);
+                } else {
+                    self.status = Some("ADP result of another candidate ignored".into());
+                }
+            }
+            Taken::Done(Err(e)) => {
+                self.error = Some(e);
+                self.adp = None;
+                self.auto = Auto::None;
+            }
+            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Pending => {}
+        }
+        match take(&mut self.ch_job) {
+            Taken::Done(Ok(a)) => self.set_channels(Arc::unwrap_or_clone(a)),
+            Taken::Done(Err(e)) => {
+                self.error = Some(e);
+                self.clear_channels();
+                self.auto = Auto::None;
+            }
+            Taken::Cancelled => self.auto = Auto::None,
+            Taken::Pending => {}
+        }
+        match take(&mut self.tri_job) {
+            Taken::Done(Ok(v)) => {
+                if self.marker_from_tri
+                    && let Some(t) = &v.1
+                {
+                    self.marker_from_tri = false;
+                    self.marker = Some((t.apex - (t.lg as f64 / 4.0).round()).rem_euclid(t.ls));
+                }
+                self.tri_cache = Some(v);
+                if self.ch_from_tri && self.tri_cache.as_ref().map(|c| c.0) == self.tri_key() {
+                    self.ch_from_tri = false;
+                    self.chp = self.channel_params_from_candidate();
+                    self.start_channels();
+                }
+            }
+            Taken::Done(Err(e)) => self.error = Some(e),
+            Taken::Cancelled | Taken::Pending => {}
+        }
+        // The triangle is normally computed when the Find CT tab draws it; the "channels from
+        // the triangle" request needs it on any tab.
+        if self.ch_from_tri && self.cand.is_some() && self.ct_job.is_none() {
+            let _ = self.triangle();
+        }
+    }
+
+    fn run_k_list(&mut self) {
+        let Some(pr) = &self.prep else {
+            return;
+        };
+        match ofdm::k_list(&KListParams {
+            sr: pr.sr,
+            br: self.k_br,
+            shift: (self.k_shift > 0.0).then_some(self.k_shift),
+            k: None,
+            tolerance: self.k_tol,
+        }) {
+            Ok(mut l) => {
+                if self.k_by_k {
+                    kcalc::sort_by_k(&mut l.entries);
+                }
+                self.k_selected = (!l.entries.is_empty()).then_some(0);
+                self.k_list = Some(l);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.k_list = None;
+            }
+        }
+    }
+
+    /// Draw the window.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<OfdmAction> {
+        self.poll();
+        let mut actions = Vec::new();
+        ui.horizontal(|ui| {
+            for (t, name) in [
+                (Tab::FindCt, "Find CT"),
+                (Tab::Adp, "ADP"),
+                (Tab::CalcK, "Calculator K"),
+                (Tab::Channels, "Channels"),
+            ] {
+                ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
+            }
+            ui.separator();
+            if let Some(p) = running(&self.prep_job) {
+                ui.add(
+                    egui::ProgressBar::new(p)
+                        .desired_width(120.0)
+                        .text("analytic signal"),
+                );
+            }
+            if let Some(pr) = &self.prep {
+                ui.label(
+                    RichText::new(format!(
+                        "SR {} Hz, {} samples ({:.2} s){}",
+                        pr.sr,
+                        pr.z.len(),
+                        pr.z.len() as f64 / pr.sr,
+                        pr.band
+                            .map(|(a, b)| format!(", band {a:.0}–{b:.0} Hz"))
+                            .unwrap_or_default()
+                    ))
+                    .weak(),
+                );
+            }
+            if let Some(s) = &self.status {
+                ui.label(RichText::new(s).color(GREEN));
+            }
+        });
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(RED));
+        }
+        ui.separator();
+        match self.tab {
+            Tab::FindCt => self.find_ct_tab(ui),
+            Tab::Adp => self.adp_tab(ui, &mut actions),
+            Tab::CalcK => self.calc_tab(ui, &mut actions),
+            Tab::Channels => self.channels_tab(ui),
+        }
+        actions
+    }
+
+    // ---------------------------------------------------------------- Find CT
+
+    fn find_ct_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.ls_in_samples, "LS in samples")
+                .on_hover_text("Search range as LS min/max in samples instead of MinBr/MaxBr");
+            if self.ls_in_samples {
+                let sr = self.prep.as_ref().map_or(8000.0, |p| p.sr);
+                let (mut a, mut b) = self.ct.ls_range.unwrap_or((
+                    (sr / self.ct.max_br) as usize,
+                    (sr / self.ct.min_br) as usize,
+                ));
+                ui.label("LS min");
+                ui.add(egui::DragValue::new(&mut a).range(6..=ofdm::MAX_LS));
+                ui.label("max");
+                ui.add(egui::DragValue::new(&mut b).range(6..=ofdm::MAX_LS))
+                    .on_hover_text(format!("LS up to {} samples (O-2)", ofdm::MAX_LS));
+                self.ct.ls_range = Some((a, b));
+            } else {
+                self.ct.ls_range = None;
+                ui.label("MinBr");
+                ui.add(
+                    egui::DragValue::new(&mut self.ct.min_br)
+                        .range(0.1..=10000.0)
+                        .speed(0.5),
+                );
+                ui.label("MaxBr");
+                ui.add(
+                    egui::DragValue::new(&mut self.ct.max_br)
+                        .range(0.2..=20000.0)
+                        .speed(1.0),
+                );
+                ui.label("Bd");
+            }
+            ui.separator();
+            let few = self.ct.few_symbols();
+            ui.label(if few {
+                RichText::new("Symbols").color(RED)
+            } else {
+                RichText::new("Symbols")
+            });
+            ui.add(egui::DragValue::new(&mut self.ct.symbols).range(2..=2000))
+                .on_hover_text("Symbols summed (40 recommended; fewer is shown in red, O-2)");
+            ui.separator();
+            if let Some(j) = &self.ct_job {
+                if ui.button("Stop").clicked() {
+                    j.cancel();
+                }
+                ui.add(
+                    egui::ProgressBar::new(j.progress())
+                        .desired_width(140.0)
+                        .show_percentage(),
+                );
+            } else if ui
+                .add_enabled(
+                    self.prep.is_some(),
+                    egui::Button::new(RichText::new("Find CT").strong()),
+                )
+                .on_hover_text(
+                    "2-D search over (LS, LU) of the CP correlation triangle (O-1); results \
+                     sorted by Am",
+                )
+                .clicked()
+            {
+                self.start_find_ct();
+            }
+            if let (Some(r), Some(t)) = (&self.ct_result, self.ct_elapsed) {
+                ui.label(
+                    RichText::new(format!(
+                        "{} pairs{}, {:.2} s",
+                        r.evaluated,
+                        if r.exhaustive { "" } else { " (pruned)" },
+                        t
+                    ))
+                    .weak(),
+                );
+            }
+        });
+        if let Some(r) = &self.ct_result {
+            for w in &r.warnings {
+                ui.label(RichText::new(format!("⚠ {w}")).color(YELLOW));
+            }
+        }
+        let h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(430.0);
+                ui.set_height(h);
+                self.results_table(ui, h * 0.95);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                self.triangle_panel(ui, h);
+            });
+        });
+    }
+
+    fn results_table(&mut self, ui: &mut egui::Ui, h: f32) {
+        let Some(r) = &self.ct_result else {
+            ui.label(RichText::new("Press Find CT").weak());
+            return;
+        };
+        let mut rows: Vec<CtCandidate> = r.candidates.clone();
+        if self.sort_by_k {
+            rows.sort_by(|a, b| a.k.total_cmp(&b.k));
+        }
+        let mut clicked: Option<(CtCandidate, bool)> = None;
+        let mut sort = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("ofdm_results", self.id))
+            .max_height(h)
+            .show(ui, |ui| {
+                egui::Grid::new(("ofdm_grid", self.id))
+                    .striped(true)
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        if ui
+                            .selectable_label(!self.sort_by_k, RichText::new("Am").strong())
+                            .on_hover_text("Sort by triangle amplitude")
+                            .clicked()
+                        {
+                            sort = Some(false);
+                        }
+                        for hd in ["SR", "LU", "LG", "LS", "Br", "Shift"] {
+                            ui.label(RichText::new(hd).strong());
+                        }
+                        if ui
+                            .selectable_label(self.sort_by_k, RichText::new("K").strong())
+                            .on_hover_text("Sort by K = LG/LU")
+                            .clicked()
+                        {
+                            sort = Some(true);
+                        }
+                        ui.end_row();
+                        for c in &rows {
+                            let sel = self.cand.is_some_and(|s| s.lu == c.lu && s.ls == c.ls);
+                            let resp = ui.selectable_label(sel, format!("{:.3}", c.am));
+                            if resp.double_clicked() {
+                                clicked = Some((*c, true));
+                            } else if resp.clicked() {
+                                clicked = Some((*c, false));
+                            }
+                            let mono = |s: String| RichText::new(s).monospace().size(11.5);
+                            ui.label(mono(format!("{}", c.sr)));
+                            ui.label(mono(format!("{}", c.lu)));
+                            ui.label(mono(format!("{}", c.lg)));
+                            ui.label(mono(format!("{}", c.ls)));
+                            ui.label(mono(format!("{:.4}", c.br)));
+                            ui.label(mono(format!("{:.3}", c.shift)));
+                            let (n, d) = ofdm::reduce(c.lg as u64, c.lu as u64);
+                            let magic = kcalc::magic_name(c.lg, c.lu);
+                            let t = mono(format!("{:.4} ({n}/{d})", c.k));
+                            let l = ui.label(if magic.is_some() { t.color(YELLOW) } else { t });
+                            if let Some(m) = magic {
+                                l.on_hover_text(format!("Magic K: {m}"));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(s) = sort {
+            self.sort_by_k = s;
+        }
+        if let Some((c, double)) = clicked {
+            self.select(c);
+            if double {
+                self.chp = self.channel_params_from_candidate();
+                self.tab = Tab::Channels;
+                self.start_channels();
+            }
+        }
+    }
+
+    /// LS of the triangle map: the exact (fractional) LS of ADP when it ran on this
+    /// candidate, else the candidate's integer LS.
+    fn tri_ls(&self) -> f64 {
+        match (self.cand, &self.adp) {
+            (Some(c), Some(a)) if a.lu == c.lu && (a.ls - c.ls as f64).abs() < 3.0 => a.ls,
+            (Some(c), _) => c.ls as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// Symbols of the triangle map, capped so that `symbols × LS ≤ MAX_TRI_SAMPLES`.
+    fn tri_symbols_capped(&self, ls: f64) -> usize {
+        self.tri_symbols
+            .min(((MAX_TRI_SAMPLES as f64 / ls.max(1.0)) as usize).max(2))
+    }
+
+    /// Key of the triangle map for the current state.
+    fn tri_key(&self) -> Option<TriKey> {
+        let c = self.cand?;
+        let ls = self.tri_ls();
+        Some((
+            self.prep_gen,
+            c.lu,
+            c.lg,
+            ls.to_bits(),
+            self.tri_start,
+            self.tri_symbols_capped(ls),
+        ))
+    }
+
+    /// The triangle map and stability of the current state, computed in a background job;
+    /// until it is ready the last map (possibly of an older key) is shown.
+    fn triangle(&mut self) -> Option<(TriangleMap, Option<Stability>)> {
+        let key = self.tri_key()?;
+        if self.tri_cache.as_ref().is_none_or(|(k, _, _)| *k != key)
+            && self.tri_job.is_none()
+            && let Some(pr) = self.prep.clone()
+        {
+            let (lu, lg, ls, start, k) = (key.1, key.2, f64::from_bits(key.3), key.4, key.5);
+            self.tri_job = Some(sa_jobs::spawn("OFDM triangle", move |_ctx| {
+                let t = ofdm::triangle_map(&pr.z, lu, lg, ls, start, k);
+                let s = stability(&pr.z, lu, lg, ls, start, k);
+                Ok(Ok((key, t, s)))
+            }));
+        }
+        let (_, t, s) = self.tri_cache.as_ref()?;
+        Some((t.clone()?, s.clone()))
+    }
+
+    fn triangle_panel(&mut self, ui: &mut egui::Ui, h: f32) {
+        let Some(c) = self.cand else {
+            ui.label(RichText::new("No candidate").weak());
+            return;
+        };
+        let n = self.prep.as_ref().map_or(0, |p| p.z.len());
+        // Stepping controls (O-5).
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Step");
+            ui.add(egui::DragValue::new(&mut self.step).range(1..=c.ls.max(1)))
+                .on_hover_text("Samples per step (counts)");
+            if ui.button("◀").on_hover_text("Back by counts").clicked() {
+                self.set_tri_start(self.tri_start.saturating_sub(self.step));
+            }
+            if ui.button("▶").on_hover_text("Forward by counts").clicked() {
+                self.set_tri_start((self.tri_start + self.step).min(n.saturating_sub(1)));
+            }
+            ui.separator();
+            if ui
+                .button("◀ symbol")
+                .on_hover_text("Back by one symbol (LS)")
+                .clicked()
+            {
+                self.set_tri_start(self.tri_start.saturating_sub(c.ls));
+            }
+            if ui
+                .button("symbol ▶")
+                .on_hover_text("Forward by one symbol (LS)")
+                .clicked()
+            {
+                self.set_tri_start((self.tri_start + c.ls).min(n.saturating_sub(1)));
+            }
+            ui.separator();
+            ui.label("Symbols");
+            ui.add(egui::Slider::new(&mut self.tri_symbols, 2..=400).logarithmic(true))
+                .on_hover_text("The triangle must not move when this changes (O-5)");
+            ui.label(format!("start {}", self.tri_start));
+        });
+        let Some((t, stab)) = self.triangle() else {
+            if self.tri_job.is_some() {
+                ui.label(RichText::new("computing the triangle…").weak());
+            } else {
+                ui.label(RichText::new("The fragment is too short for this start").color(RED));
+            }
+            return;
+        };
+        let mut info = format!(
+            "LU {}  LG {}  LS {:.4}  Am {:.3}  apex {:.1}  CP phase {:+.1}°  raw triangle {}",
+            c.lu,
+            c.lg,
+            t.ls,
+            t.am,
+            t.apex,
+            t.phase.to_degrees(),
+            if t.positive { "positive" } else { "negative" }
+        );
+        if let Some(m) = self.marker {
+            info.push_str(&format!("  LU marker {m:.0}"));
+        }
+        ui.label(RichText::new(info).monospace().size(11.5));
+        if let Some(s) = &stab {
+            let txt = format!(
+                "Stability: apex spread {:.2} samples over {} tests, score {:.2} — {}",
+                s.spread,
+                s.apexes.len(),
+                s.score,
+                if s.stable { "stable" } else { "UNSTABLE" }
+            );
+            ui.label(RichText::new(txt).color(if s.stable { GREEN } else { RED }))
+                .on_hover_text(
+                    s.apexes
+                        .iter()
+                        .map(|(k, a)| format!("{k}: apex {a:.2}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+        }
+        // Triangle map (O-4): auto scale shows the whole symbol up to 30 samples/px, beyond
+        // that 25 samples/px centred on the apex; the wheel (or the field) zooms.
+        let nv = t.values.len().max(1);
+        let width = ui.available_width().max(200.0);
+        let fit = nv as f32 / width;
+        ui.horizontal(|ui| {
+            let mut auto = self.tri_spp.is_none();
+            if ui
+                .checkbox(&mut auto, "Auto scale")
+                .on_hover_text("Whole symbol up to 30 samples/px, otherwise 25 samples/px")
+                .changed()
+            {
+                self.tri_spp = if auto { None } else { Some(fit.min(25.0)) };
+            }
+            if let Some(spp) = &mut self.tri_spp {
+                ui.add(
+                    egui::DragValue::new(spp)
+                        .range(0.02..=fit.max(0.05))
+                        .speed(0.05)
+                        .suffix(" samples/px"),
+                );
+            }
+        });
+        let spp = self
+            .tri_spp
+            .unwrap_or(if fit <= 30.0 { fit } else { 25.0 })
+            .clamp(0.02, fit.max(0.02));
+        let span = (width * spp) as f64;
+        let v0 = if span >= nv as f64 - 1e-9 {
+            0.0
+        } else {
+            t.apex - span / 2.0
+        };
+        let size = Vec2::new(width, (h * 0.42).max(140.0));
+        let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
+        let rect = resp.rect;
+        painter.rect_filled(rect, 2.0, Color32::from_rgb(12, 14, 30));
+        let ymax = t.values.iter().copied().fold(0.0f32, f32::max).max(1e-6) * 1.08;
+        let rel = |i: f64| (i - v0).rem_euclid(nv as f64);
+        let x_of = |i: f64| rect.left() + ((rel(i) + 0.5) / spp as f64) as f32;
+        let visible = |i: f64| rel(i) < span;
+        let y_of = |v: f32| rect.bottom() - (v.max(0.0) / ymax) * (rect.height() - 14.0);
+        let px_per = 1.0 / spp;
+        for (i, &v) in t.values.iter().enumerate() {
+            if v <= 0.0 || !visible(i as f64) {
+                continue;
+            }
+            let x = x_of(i as f64);
+            painter.line_segment(
+                [Pos2::new(x, rect.bottom()), Pos2::new(x, y_of(v))],
+                Stroke::new(px_per.max(1.0), Color32::from_rgb(70, 150, 255)),
+            );
+        }
+        if visible(t.apex) {
+            let apex_x = x_of(t.apex);
+            painter.line_segment(
+                [
+                    Pos2::new(apex_x, rect.top()),
+                    Pos2::new(apex_x, rect.bottom()),
+                ],
+                Stroke::new(1.0, GREEN.gamma_multiply(0.7)),
+            );
+        }
+        if (resp.clicked() || resp.dragged())
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let i = (v0 + f64::from((p.x - rect.left()) * spp) - 0.5).round();
+            self.marker = Some(i.rem_euclid(t.ls));
+        }
+        if resp.hovered() {
+            let (d, wheel) = ui.input(|i| {
+                (
+                    f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
+                        - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32),
+                    i.smooth_scroll_delta.y,
+                )
+            });
+            if d != 0.0
+                && let Some(m) = self.marker
+            {
+                self.marker = Some((m + d).rem_euclid(t.ls));
+            }
+            if wheel != 0.0 {
+                let z = (1.0 - wheel * 0.004).clamp(0.5, 2.0);
+                self.tri_spp = Some((spp * z).clamp(0.02, fit.max(0.02)));
+            }
+        }
+        if let Some(m) = self.marker
+            && visible(m)
+        {
+            let x = x_of(m);
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(2.0, YELLOW),
+            );
+            painter.text(
+                Pos2::new(x + 3.0, rect.top() + 2.0),
+                egui::Align2::LEFT_TOP,
+                "LU",
+                egui::FontId::proportional(12.0),
+                YELLOW,
+            );
+        }
+        painter.text(
+            rect.right_top() + Vec2::new(-4.0, 2.0),
+            egui::Align2::RIGHT_TOP,
+            format!(
+                "{:.2} samples/px, {} symbols from {}",
+                spp, t.symbols, t.start
+            ),
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(170),
+        );
+        resp.on_hover_text(
+            "Correlation triangle: x = FFT start within the symbol. Click / drag (or ←/→) the \
+             yellow LU marker; put it on the rising (left) side",
+        );
+        // Review monitor (O-6).
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Review");
+            let max = n.saturating_sub(REVIEW_LEN);
+            ui.add(egui::Slider::new(&mut self.review_start, 0..=max).text("start"))
+                .on_hover_text("Monitor window of 1024 samples (O-6)");
+        });
+        let Some(pr) = &self.prep else {
+            return;
+        };
+        let a = self.review_start.min(pr.z.len());
+        let b = (a + REVIEW_LEN).min(pr.z.len());
+        let pts: PlotPoints<'_> = (a..b).map(|i| [i as f64, f64::from(pr.z[i].re)]).collect();
+        let ls = t.ls;
+        let apex0 = self.tri_start as f64 + t.apex;
+        Plot::new(("ofdm_review", self.id))
+            .height(ui.available_height().max(80.0))
+            .show_axes([true, false])
+            .allow_scroll(false)
+            .show(ui, |pu| {
+                pu.line(Line::new("signal", pts).color(CYAN));
+                // CP of every symbol in view: from apex − LG to apex.
+                let k0 = ((a as f64 - apex0) / ls).floor() as i64;
+                let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
+                let inside = |x: f64| x >= a as f64 && x < b as f64;
+                for k in k0..=k1 {
+                    let u = apex0 + k as f64 * ls;
+                    if inside(u) {
+                        pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
+                    }
+                    let cs = u - c.lg as f64;
+                    if inside(cs) {
+                        pu.vline(VLine::new("CP start", cs).color(GREEN.gamma_multiply(0.5)));
+                    }
+                }
+            });
+    }
+
+    // ---------------------------------------------------------------- ADP
+
+    fn adp_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<OfdmAction>) {
+        ui.horizontal_wrapped(|ui| {
+            match self.cand {
+                Some(c) => ui.label(format!("Candidate LU {} LG {} LS {}", c.lu, c.lg, c.ls)),
+                None => ui.label(RichText::new("Run Find CT and pick a candidate").weak()),
+            };
+            ui.separator();
+            ui.label("Block");
+            ui.add(egui::DragValue::new(&mut self.adp_block).range(adp_min()..=200))
+                .on_hover_text("Symbols per block of the Br refinement (20–30, at least 6)");
+            ui.label("symbols, iterations");
+            ui.add(egui::DragValue::new(&mut self.adp_iterations).range(1..=6));
+            if let Some(j) = &self.adp_job {
+                if ui.button("Stop").clicked() {
+                    j.cancel();
+                }
+                ui.add(egui::ProgressBar::new(j.progress()).desired_width(140.0));
+            } else if ui
+                .add_enabled(
+                    self.cand.is_some(),
+                    egui::Button::new(RichText::new("ADP").strong()),
+                )
+                .on_hover_text(
+                    "Recheck CT, exact Br, frequency offset, positive triangle, channels (O-10)",
+                )
+                .clicked()
+            {
+                self.start_adp();
+            }
+        });
+        let Some(r) = self.adp.clone() else {
+            return;
+        };
+        ui.separator();
+        if !r.reliable {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ No reliable OFDM structure (Am {:.2}{}): the values below are not reliable",
+                    r.am,
+                    if r.stable == Some(false) {
+                        ", unstable"
+                    } else {
+                        ""
+                    }
+                ))
+                .color(RED)
+                .strong(),
+            );
+        }
+        let unrel = if r.reliable { "" } else { "  (unreliable)" };
+        egui::Grid::new(("ofdm_adp", self.id))
+            .striped(true)
+            .spacing([24.0, 4.0])
+            .show(ui, |ui| {
+                let big = |s: String| RichText::new(s).monospace().size(15.0).strong();
+                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    ui.label(k);
+                    ui.label(big(v));
+                    ui.end_row();
+                };
+                row(
+                    ui,
+                    "Br",
+                    format!("{:.6} Bd  (± {:.1e})", r.br, r.br_uncertainty),
+                );
+                row(
+                    ui,
+                    "Channels",
+                    format!(
+                        "{}  (bins {}…{}){unrel}",
+                        r.channels, r.first_bin, r.last_bin
+                    ),
+                );
+                row(
+                    ui,
+                    "Frequency shift",
+                    format!(
+                        "{:+.4} Hz  (± {:.4}, k = 2; {})",
+                        r.offset_hz, r.offset_unc_hz, r.offset_method
+                    ),
+                );
+                row(
+                    ui,
+                    "  coarse (CP)",
+                    format!(
+                        "{:+.4} Hz  (± {:.4}, k = 2)",
+                        r.offset_coarse_hz, r.offset_coarse_unc_hz
+                    ),
+                );
+                row(
+                    ui,
+                    "LU / LG / LS",
+                    format!("{} / {} / {:.4}", r.lu, r.lg, r.ls),
+                );
+                row(ui, "LU (exact at this SR)", format!("{:.4}", r.lu_frac));
+                row(ui, "Shift = SR/LU", format!("{:.5} Hz", r.shift));
+                let kf = match r.k_frac {
+                    Some((a, b)) if r.k_frac_proven => format!(" (= {a}/{b})"),
+                    Some((a, b)) => format!(" (≈ {a}/{b})"),
+                    None => String::new(),
+                };
+                row(ui, "K", format!("{:.5}{kf}{unrel}", r.k));
+                row(
+                    ui,
+                    "Channel band",
+                    format!("{:.2} … {:.2} Hz", r.band_hz.0, r.band_hz.1),
+                );
+                row(
+                    ui,
+                    "Triangle",
+                    format!(
+                        "Am {:.3}, was {} (CP phase {:+.1}°)",
+                        r.am,
+                        if r.positive_before {
+                            "positive"
+                        } else {
+                            "negative"
+                        },
+                        r.phase.to_degrees()
+                    ),
+                );
+                let its: Vec<String> = r.iterations.iter().map(|b| format!("{b:.6}")).collect();
+                row(
+                    ui,
+                    "Iterations",
+                    format!(
+                        "{}  ({} blocks × {})",
+                        its.join(" → "),
+                        r.blocks,
+                        r.block_symbols
+                    ),
+                );
+                if let Some(b) = self.br_before {
+                    let ch = kcalc::br_change(b, r.br);
+                    row(
+                        ui,
+                        "Br before / change",
+                        format!("{b:.6} → {:.6}  ({:.5} %)", r.br, ch * 100.0),
+                    );
+                }
+            });
+        for w in &r.warnings {
+            ui.label(RichText::new(format!("⚠ {w}")).color(YELLOW));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Set Params")
+                .on_hover_text("Br, Shift and LU/LG into the document's parameters (G-5)")
+                .clicked()
+            {
+                let sr = self.prep.as_ref().map_or(0.0, |p| p.sr);
+                actions.push(OfdmAction::SetParams {
+                    br: r.br,
+                    shift: r.shift,
+                    info: sa_core::OfdmInfo {
+                        lu: r.lu as u32,
+                        lg: r.lg as u32,
+                        sr,
+                        channels: Some(r.channels as u32),
+                        offset_hz: Some(r.offset_hz),
+                    },
+                    carrier: (r.band_hz.0 + r.band_hz.1) / 2.0,
+                });
+                self.status = Some("Params set".into());
+            }
+            if ui
+                .button("Shift to optimal position")
+                .on_hover_text(
+                    "New document shifted by −offset: channels on the FFT bins, positive triangle",
+                )
+                .clicked()
+            {
+                actions.push(OfdmAction::Shift {
+                    hz: -r.offset_hz,
+                    br_before: r.br,
+                });
+            }
+            if ui
+                .button("Use virtual shift")
+                .on_hover_text("Channel analysis with this offset (the signal is not moved)")
+                .clicked()
+            {
+                let p = ChannelParams::from_adp(&r, self.prep.as_ref().and_then(|pr| pr.band));
+                self.chp = Some(p);
+                self.tab = Tab::Channels;
+                self.start_channels();
+            }
+            if ui.button("Calculator K").clicked() {
+                self.tab = Tab::CalcK;
+                self.run_k_list();
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- Calculator K
+
+    fn calc_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<OfdmAction>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Br");
+            ui.add(
+                egui::DragValue::new(&mut self.k_br)
+                    .speed(0.001)
+                    .max_decimals(6),
+            );
+            ui.label("Shift");
+            ui.add(
+                egui::DragValue::new(&mut self.k_shift)
+                    .speed(0.001)
+                    .max_decimals(5),
+            );
+            ui.label("tolerance");
+            ui.add(
+                egui::DragValue::new(&mut self.k_tol)
+                    .range(1e-5..=0.05)
+                    .speed(0.0005)
+                    .max_decimals(4),
+            );
+            if ui
+                .button(RichText::new("List of K").strong())
+                .on_hover_text(
+                    "SRnew = n·Br in [SR, 2·SR]; odd LU and implausible entries removed (O-20)",
+                )
+                .clicked()
+            {
+                self.run_k_list();
+            }
+            if ui.checkbox(&mut self.k_by_k, "sort by K").changed()
+                && let Some(l) = &mut self.k_list
+            {
+                if self.k_by_k {
+                    kcalc::sort_by_k(&mut l.entries);
+                } else {
+                    l.entries.sort_by(|a, b| a.score.total_cmp(&b.score));
+                }
+            }
+        });
+        let h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(560.0);
+                self.k_table(ui, h * 0.62, actions);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                self.magic_table(ui);
+                ui.separator();
+                self.calculator(ui);
+            });
+        });
+    }
+
+    fn k_table(&mut self, ui: &mut egui::Ui, h: f32, actions: &mut Vec<OfdmAction>) {
+        let Some(l) = &self.k_list else {
+            ui.label(RichText::new("Run ADP, then List of K").weak());
+            return;
+        };
+        ui.label(format!(
+            "{} considered → {} odd LU removed, {} implausible removed → {} left",
+            l.considered,
+            l.removed_odd,
+            l.removed_implausible,
+            l.entries.len()
+        ));
+        let mut pick = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("ofdm_k", self.id))
+            .max_height(h)
+            .show(ui, |ui| {
+                egui::Grid::new(("ofdm_kgrid", self.id))
+                    .striped(true)
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        for hd in ["#", "SRnew (Fd)", "LS", "LU", "LG", "K", "dev", "Magic K"] {
+                            ui.label(RichText::new(hd).strong());
+                        }
+                        ui.end_row();
+                        for (i, e) in l.entries.iter().enumerate().take(300) {
+                            let sel = self.k_selected == Some(i);
+                            if ui.selectable_label(sel, format!("{}", i + 1)).clicked() {
+                                pick = Some(i);
+                            }
+                            let m = |s: String| {
+                                let t = RichText::new(s).monospace().size(11.5);
+                                if e.magic.is_some() {
+                                    t.color(YELLOW)
+                                } else {
+                                    t
+                                }
+                            };
+                            ui.label(m(format!("{:.6}", e.sr_new)));
+                            ui.label(m(format!("{}", e.ls)));
+                            ui.label(m(format!("{}", e.lu)));
+                            ui.label(m(format!("{}", e.lg)));
+                            ui.label(m(format!("{:.5} ({}/{})", e.k, e.k_frac.0, e.k_frac.1)));
+                            ui.label(m(format!("{:.3}", e.dev)));
+                            ui.label(m(e.magic.clone().unwrap_or_default()));
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(i) = pick {
+            self.k_selected = Some(i);
+        }
+        let entry = self.k_selected.and_then(|i| l.entries.get(i)).cloned();
+        ui.horizontal(|ui| {
+            let fd = entry.as_ref().map(|e| kcalc::fd_for(self.k_br, e.ls));
+            if ui
+                .add_enabled(
+                    fd.is_some(),
+                    egui::Button::new(
+                        RichText::new(match fd {
+                            Some(f) => format!("Resample to Fd = LS·Br = {f:.6} Hz"),
+                            None => "Resample to Fd = LS·Br".into(),
+                        })
+                        .strong(),
+                    ),
+                )
+                .on_hover_text(
+                    "New document at the fractional rate Fd; Find CT and ADP are repeated there \
+                     and Br is compared (O-23)",
+                )
+                .clicked()
+                && let Some(f) = fd
+            {
+                actions.push(OfdmAction::Resample {
+                    sr: f,
+                    br_before: self.k_br,
+                });
+            }
+        });
+    }
+
+    fn magic_table(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Magic K (reference)").strong());
+        let found: Vec<(u64, u64)> = self
+            .k_list
+            .iter()
+            .flat_map(|l| l.entries.iter().take(10).map(|e| e.k_frac))
+            .chain(self.cand.map(|c| ofdm::reduce(c.lg as u64, c.lu as u64)))
+            .collect();
+        egui::Grid::new(("ofdm_magic", self.id))
+            .striped(true)
+            .show(ui, |ui| {
+                for m in ofdm::MAGIC_K {
+                    let hit = found.contains(&(u64::from(m.num), u64::from(m.den)));
+                    let c = if hit { YELLOW } else { Color32::from_gray(190) };
+                    ui.label(RichText::new(m.name).color(c));
+                    ui.label(
+                        RichText::new(format!("{}/{}", m.num, m.den))
+                            .monospace()
+                            .color(c),
+                    );
+                    ui.label(RichText::new(format!("{:.5}", m.k())).monospace().color(c));
+                    ui.label(if hit {
+                        RichText::new("◀ match").color(YELLOW)
+                    } else {
+                        RichText::new("")
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn calculator(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Shift / Br / K calculator").strong())
+            .on_hover_text("LU/LG pairs for even LU from N to 3N; a fractional LG flags an inconsistency (O-22)");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Shift");
+            ui.add(
+                egui::DragValue::new(&mut self.calc_shift)
+                    .speed(0.01)
+                    .max_decimals(5),
+            );
+            ui.radio_value(&mut self.calc_use_k, false, "Br");
+            ui.add_enabled(
+                !self.calc_use_k,
+                egui::DragValue::new(&mut self.calc_br)
+                    .speed(0.01)
+                    .max_decimals(6),
+            );
+            ui.radio_value(&mut self.calc_use_k, true, "K");
+            ui.add_enabled(
+                self.calc_use_k,
+                egui::DragValue::new(&mut self.calc_k)
+                    .speed(0.001)
+                    .max_decimals(5),
+            );
+            ui.label("N");
+            ui.add(egui::DragValue::new(&mut self.calc_n).range(2..=4096));
+        });
+        let pairs = kcalc::lu_lg_pairs(
+            self.calc_shift,
+            (!self.calc_use_k).then_some(self.calc_br),
+            self.calc_use_k.then_some(self.calc_k),
+            self.calc_n,
+        );
+        egui::ScrollArea::vertical()
+            .id_salt(("ofdm_calc", self.id))
+            .max_height(ui.available_height().max(60.0))
+            .show(ui, |ui| {
+                egui::Grid::new(("ofdm_calc_grid", self.id))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for hd in ["LU", "LG", "Fd", "K", ""] {
+                            ui.label(RichText::new(hd).strong());
+                        }
+                        ui.end_row();
+                        for p in pairs
+                            .iter()
+                            .filter(|p| !p.fractional)
+                            .chain(pairs.iter().filter(|p| p.fractional).take(40))
+                        {
+                            let c = if p.fractional {
+                                RED
+                            } else if p.magic.is_some() {
+                                YELLOW
+                            } else {
+                                GREEN
+                            };
+                            let m = |s: String| RichText::new(s).monospace().size(11.5).color(c);
+                            ui.label(m(format!("{}", p.lu)));
+                            ui.label(m(format!("{:.3}", p.lg)));
+                            ui.label(m(format!("{:.4}", p.fd)));
+                            ui.label(m(format!("{:.5}", p.k)));
+                            let mut note = if p.fractional {
+                                "fractional LG".to_string()
+                            } else {
+                                p.magic.clone().unwrap_or_default()
+                            };
+                            if p.extended {
+                                note.push_str(" (extended > 3N)");
+                            }
+                            ui.label(m(note));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    // ---------------------------------------------------------------- Channels
+
+    fn channels_tab(&mut self, ui: &mut egui::Ui) {
+        if self.chp.is_none() {
+            self.chp = self.channel_params_from_candidate();
+        }
+        let Some(mut p) = self.chp else {
+            ui.label(RichText::new("Run Find CT (and ADP) first").weak());
+            return;
+        };
+        let before = p;
+        if let Some(r) = self.adp.as_ref().filter(|r| !r.reliable) {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ No reliable OFDM structure (Am {:.2}{}): channel count and modulation are \
+                     not reliable",
+                    r.am,
+                    if r.stable == Some(false) {
+                        ", unstable"
+                    } else {
+                        ""
+                    }
+                ))
+                .color(RED)
+                .strong(),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("LU {}  LG {}", p.lu, p.lg));
+            ui.label("LS");
+            ui.add(egui::DragValue::new(&mut p.ls).speed(0.001).max_decimals(4));
+            ui.label("timing");
+            ui.add(
+                egui::DragValue::new(&mut p.timing)
+                    .speed(0.1)
+                    .max_decimals(2),
+            )
+            .on_hover_text("Start of the useful part of a symbol, samples");
+            ui.label("backoff");
+            ui.add(
+                egui::DragValue::new(&mut p.backoff)
+                    .range(0.0..=p.lg as f64)
+                    .speed(0.1),
+            )
+            .on_hover_text("FFT window start before the useful part (inside the CP)");
+            ui.label("Virtual shift");
+            ui.add(
+                egui::DragValue::new(&mut p.offset_hz)
+                    .speed(0.01)
+                    .max_decimals(4)
+                    .suffix(" Hz"),
+            )
+            .on_hover_text(
+                "The signal is multiplied by e^(−j2π·f·t) before the FFT; not moved \
+                     physically (O-33). Adjust until the constellation stops rotating",
+            );
+            if let Some(j) = &self.ch_job {
+                if ui.button("Stop").clicked() {
+                    j.cancel();
+                }
+                ui.add(egui::ProgressBar::new(j.progress()).desired_width(100.0));
+            } else if ui.button(RichText::new("Analyze").strong()).clicked() {
+                self.chp = Some(p);
+                self.start_channels();
+            }
+        });
+        if p != before {
+            self.chp = Some(p);
+        }
+        let Some(a) = self.ch.clone() else {
+            if self.ch_job.is_none() {
+                ui.label(RichText::new("Press Analyze").weak());
+            }
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Symbol");
+            ui.add(egui::Slider::new(
+                &mut self.cur_symbol,
+                0..=a.nsym.saturating_sub(1),
+            ));
+            ui.separator();
+            let sel = self.sel_bin;
+            if ui
+                .add_enabled(sel.is_some(), egui::Button::new("Sync to pilot"))
+                .on_hover_text(
+                    "Stop the rotation of the selected (pilot) channel: its rotation becomes a \
+                     virtual frequency correction (O-33)",
+                )
+                .clicked()
+                && let Some(s) = sel.and_then(|b| a.sync_to_pilot(b))
+            {
+                let mut q = a.params;
+                q.offset_hz = s.offset_hz;
+                q.rotation = s.rotation;
+                self.chp = Some(q);
+                self.status = Some(format!("Synced: residual {:+.4} Hz", s.residual_hz));
+                self.start_channels();
+            }
+            if ui
+                .add_enabled(!a.pilots.is_empty(), egui::Button::new("Auto (pilots)"))
+                .on_hover_text("Frequency and LS from all pilots (O-36)")
+                .clicked()
+                && let Some(s) = a.auto_correct()
+            {
+                let mut q = a.params;
+                q.offset_hz = s.offset_hz;
+                q.ls = s.ls;
+                q.rotation = s.rotation;
+                self.chp = Some(q);
+                self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+                self.start_channels();
+            }
+            ui.separator();
+            ui.label(format!(
+                "{} channels (bins {}…{}), {} pilots{}, model {}",
+                a.channel_bins.len(),
+                a.occupancy.first_bin,
+                a.occupancy.last_bin,
+                a.pilots.len(),
+                a.service
+                    .map(|(n, s)| format!(", service symbols Each {n} Start+ {s}"))
+                    .unwrap_or_default(),
+                a.model.describe()
+            ));
+        });
+        let h = ui.available_height();
+        let w = ui.available_width();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((w * 0.62).max(300.0));
+                self.spectrum(ui, &a, (h * 0.36).max(120.0));
+                self.matrix(ui, &a, (h * 0.52).max(100.0));
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                self.constellation(ui, &a, (h * 0.5).clamp(160.0, 420.0));
+                self.mod_table(ui, &a);
+            });
+        });
+    }
+
+    fn spectrum(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, h: f32) {
+        let key = (self.ch_gen, self.cur_symbol);
+        if self.spec_cache.as_ref().is_none_or(|(k, _)| *k != key)
+            && let Some(pr) = &self.prep
+        {
+            self.spec_cache = Some((key, symbol_spectrum(&pr.z, a, self.cur_symbol)));
+        }
+        let Some((_, db)) = &self.spec_cache else {
+            return;
+        };
+        let lu = a.params.lu;
+        let bin0 = -((lu / 2) as i64);
+        // Show the stored bins ± a margin (the whole positive half for real records).
+        let lo = (a.bin_lo - 4).max(bin0);
+        let hi = (a.bin_lo + a.nbins as i64 + 4).min(bin0 + lu as i64 - 1);
+        ui.label(
+            RichText::new(format!(
+                "FFT spectrum of symbol {} (FFT Size = LU = {lu}, bin {:.4} Hz)",
+                self.cur_symbol, a.shift
+            ))
+            .strong(),
+        );
+        let size = Vec2::new(ui.available_width(), h);
+        let (resp, painter) = ui.allocate_painter(size, Sense::click());
+        let rect = resp.rect;
+        let strip = 10.0;
+        let plot = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.bottom() - strip - 2.0),
+        );
+        painter.rect_filled(rect, 2.0, Color32::from_rgb(12, 14, 30));
+        let vals: Vec<f32> = (lo..=hi).map(|b| db[(b - bin0) as usize]).collect();
+        let top = vals.iter().copied().fold(f32::MIN, f32::max);
+        let bottom = top - 60.0;
+        let nb = vals.len().max(1);
+        let x_of = |b: i64| plot.left() + ((b - lo) as f32 + 0.5) / nb as f32 * plot.width();
+        let bw = (plot.width() / nb as f32 * 0.7).max(1.0);
+        for (i, &v) in vals.iter().enumerate() {
+            let b = lo + i as i64;
+            let y = plot.bottom() - ((v - bottom) / (top - bottom)).clamp(0.0, 1.0) * plot.height();
+            let c = if Some(b) == self.sel_bin {
+                RED
+            } else if a.pilots.iter().any(|p| p.bin == b) {
+                YELLOW
+            } else {
+                Color32::from_rgb(70, 150, 255)
+            };
+            painter.line_segment(
+                [Pos2::new(x_of(b), plot.bottom()), Pos2::new(x_of(b), y)],
+                Stroke::new(bw, c),
+            );
+        }
+        // Channel strip (O-30).
+        let sy = rect.bottom() - strip;
+        for &b in &a.channel_bins {
+            if b < lo || b > hi {
+                continue;
+            }
+            let c = if Some(b) == self.sel_bin {
+                RED
+            } else if a.pilots.iter().any(|p| p.bin == b) {
+                YELLOW
+            } else {
+                GREEN
+            };
+            painter.line_segment(
+                [Pos2::new(x_of(b), sy), Pos2::new(x_of(b), rect.bottom())],
+                Stroke::new(bw.max(1.5), c),
+            );
+        }
+        let pick = |p: Pos2| -> i64 {
+            lo + (((p.x - plot.left()) / plot.width() * nb as f32 - 0.5).round() as i64)
+                .clamp(0, nb as i64 - 1)
+        };
+        if resp.double_clicked() {
+            self.sel_bin = a.channel_bins.first().copied();
+        } else if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let b = pick(p);
+            // Nearest channel.
+            self.sel_bin = a
+                .channel_bins
+                .iter()
+                .copied()
+                .min_by_key(|c| c.abs_diff(b))
+                .or(Some(b));
+        }
+        if let Some(b) = self.sel_bin {
+            painter.text(
+                plot.left_top() + Vec2::new(4.0, 2.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "channel bin {b} ({:.2} Hz)",
+                    b as f64 * a.shift + a.params.offset_hz
+                ),
+                egui::FontId::proportional(12.0),
+                RED,
+            );
+        }
+        resp.on_hover_text("Click: select a channel; double-click: the lowest channel");
+    }
+
+    fn constellation(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, size: f32) {
+        let Some(b) = self.sel_bin else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Channel {b}")).strong());
+            ui.selectable_value(&mut self.relative, false, "Absolute");
+            ui.selectable_value(&mut self.relative, true, "Relative")
+                .on_hover_text("v(k)·v*(k−1): differential modulation (O-31)");
+            ui.label("Each");
+            ui.add(egui::DragValue::new(&mut self.each).range(1..=64))
+                .on_hover_text("Show every N-th symbol (O-32)");
+            ui.label("Start+");
+            let m = self.each.max(1) - 1;
+            ui.add(egui::DragValue::new(&mut self.start_plus).range(0..=m));
+            ui.separator();
+            ui.checkbox(&mut self.const_all, "All symbols")
+                .on_hover_text("Otherwise the symbols around the current one (Symbol slider)");
+            if !self.const_all {
+                ui.add(
+                    egui::DragValue::new(&mut self.const_span)
+                        .range(2..=100_000)
+                        .suffix(" symbols"),
+                );
+            }
+        });
+        self.start_plus = self.start_plus.min(self.each.max(1) - 1);
+        // O-31: the constellation follows the symbol stepping.
+        let range = if self.const_all {
+            (0, a.nsym)
+        } else {
+            let half = self.const_span / 2;
+            let lo = self.cur_symbol.saturating_sub(half);
+            (lo, (lo + self.const_span).min(a.nsym))
+        };
+        let key = (
+            self.ch_gen,
+            b,
+            self.relative,
+            self.each,
+            self.start_plus,
+            range,
+        );
+        if self.pts_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let pts: Arc<[Complex32]> = a
+                .constellation(b, self.relative, self.each, self.start_plus, Some(range))
+                .into();
+            self.pts_cache = Some((key, pts));
+        }
+        let pts = self
+            .pts_cache
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+        let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
+        let rect = resp.rect;
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
+        let grid = Stroke::new(1.0, Color32::from_gray(60));
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), rect.center().y),
+                Pos2::new(rect.right(), rect.center().y),
+            ],
+            grid,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(rect.center().x, rect.top()),
+                Pos2::new(rect.center().x, rect.bottom()),
+            ],
+            grid,
+        );
+        let range = 1.8f32;
+        painter.circle_stroke(rect.center(), rect.width() / 2.0 / range, grid);
+        if self.pts_tex.as_ref().is_none_or(|(k, _)| *k != key) {
+            let img = crate::phaseplane_view::density_image(&pts, range, 256, 4.0);
+            self.pts_tex = Some((
+                key,
+                ui.ctx().load_texture(
+                    format!("ofdm_pts{}", self.id),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ),
+            ));
+        }
+        if let Some((_, t)) = &self.pts_tex {
+            painter.image(
+                t.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let clusters = ofdm::channels::angle_clusters(&pts);
+        let id = a.modulation.iter().find(|m| m.bin == b);
+        painter.text(
+            rect.left_top() + Vec2::new(4.0, 2.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "{} points, {}{}",
+                pts.len(),
+                if clusters > 0 {
+                    format!("{clusters} clusters")
+                } else {
+                    "no clusters".into()
+                },
+                id.map(|m| format!(" — {}", m.modulation.label()))
+                    .unwrap_or_default()
+            ),
+            egui::FontId::proportional(12.0),
+            Color32::from_gray(210),
+        );
+    }
+
+    fn mod_table(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis) {
+        ui.label(
+            RichText::new(format!(
+                "Modulation: {} (heuristic, O-34)",
+                a.dominant_modulation().map_or("?", ChannelMod::label)
+            ))
+            .strong(),
+        );
+        let mut pick = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("ofdm_mod", self.id))
+            .max_height(ui.available_height().max(60.0))
+            .show(ui, |ui| {
+                egui::Grid::new(("ofdm_mod_grid", self.id))
+                    .striped(true)
+                    .spacing([10.0, 1.0])
+                    .show(ui, |ui| {
+                        for hd in ["bin", "Hz", "dB", "modulation", "A4", "R4"] {
+                            ui.label(RichText::new(hd).strong());
+                        }
+                        ui.end_row();
+                        for m in &a.modulation {
+                            let c = if m.modulation == ChannelMod::Pilot {
+                                Color32::from_rgb(200, 140, 0)
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let t = |s: String| RichText::new(s).monospace().size(11.0).color(c);
+                            if ui
+                                .selectable_label(
+                                    self.sel_bin == Some(m.bin),
+                                    t(format!("{}", m.bin)),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(m.bin);
+                            }
+                            ui.label(t(format!(
+                                "{:.1}",
+                                m.bin as f64 * a.shift + a.params.offset_hz
+                            )));
+                            ui.label(t(format!("{:+.1}", m.level_db)));
+                            ui.label(t(m.modulation.label().to_string()));
+                            ui.label(t(format!("{:.2}", m.abs_coh[2])));
+                            ui.label(t(format!("{:.2}", m.rel_coh[2])));
+                            ui.end_row();
+                        }
+                    });
+            });
+        if pick.is_some() {
+            self.sel_bin = pick;
+        }
+    }
+
+    fn matrix(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, h: f32) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Matrix channels × symbols").strong());
+            ui.selectable_value(&mut self.matrix_kind, MatrixKind::Amplitude, "Amplitude");
+            ui.selectable_value(&mut self.matrix_kind, MatrixKind::Phase, "Phase");
+            ui.selectable_value(
+                &mut self.matrix_kind,
+                MatrixKind::RelPhase,
+                "Relative phase",
+            );
+        });
+        let kind_id = self.matrix_kind as u8;
+        let key = (self.ch_gen, kind_id);
+        let cols = a.nsym.min(MATRIX_COLS);
+        if self.matrix_tex.as_ref().is_none_or(|(k, _)| *k != key) {
+            let m = a.matrix(self.matrix_kind);
+            let lut = sa_render::Palette::parse("inferno")
+                .unwrap_or_default()
+                .lut();
+            let mut px = Vec::with_capacity(cols * a.nbins);
+            // Row 0 at the top = highest bin.
+            for j in (0..a.nbins).rev() {
+                for c in 0..cols {
+                    let k = c * a.nsym / cols;
+                    let v = m[j * a.nsym + k];
+                    let col = match self.matrix_kind {
+                        MatrixKind::Amplitude => {
+                            let t = ((v + 24.0) / 30.0).clamp(0.0, 1.0);
+                            let l = lut[(t * 255.0) as usize];
+                            Color32::from_rgb(l[0], l[1], l[2])
+                        }
+                        _ => phase_color(v),
+                    };
+                    px.push(col);
+                }
+            }
+            let img = ColorImage::new([cols.max(1), a.nbins.max(1)], px);
+            self.matrix_tex = Some((
+                key,
+                ui.ctx().load_texture(
+                    format!("ofdm_mx{}", self.id),
+                    img,
+                    egui::TextureOptions::NEAREST,
+                ),
+            ));
+        }
+        let size = Vec2::new(ui.available_width(), h.max(60.0));
+        let (resp, painter) = ui.allocate_painter(size, Sense::click());
+        let rect = resp.rect;
+        if let Some((_, t)) = &self.matrix_tex {
+            painter.image(
+                t.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        // Current symbol and selected channel.
+        let x = rect.left() + (self.cur_symbol as f32 + 0.5) / a.nsym.max(1) as f32 * rect.width();
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.6)),
+        );
+        if let Some(b) = self.sel_bin {
+            let j = (b - a.bin_lo) as f32;
+            let y = rect.bottom() - (j + 0.5) / a.nbins.max(1) as f32 * rect.height();
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.left() + 8.0, y)],
+                Stroke::new(2.0, RED),
+            );
+        }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let k = ((p.x - rect.left()) / rect.width() * a.nsym as f32) as usize;
+            let j = ((rect.bottom() - p.y) / rect.height() * a.nbins as f32) as i64;
+            self.cur_symbol = k.min(a.nsym.saturating_sub(1));
+            self.sel_bin = Some(a.bin_lo + j.clamp(0, a.nbins as i64 - 1));
+        }
+        resp.on_hover_text(format!(
+            "Channels (bins {}…{}, bottom → top) × symbols (0…{}, left → right); click: symbol and \
+             channel. Pilots are the steady rows (O-36)",
+            a.bin_lo,
+            a.bin_lo + a.nbins as i64 - 1,
+            a.nsym.saturating_sub(1)
+        ));
+    }
+}
+
+fn adp_min() -> usize {
+    ofdm::adp::MIN_BLOCK
+}
+
+/// Cyclic colour of a phase (rad).
+fn phase_color(ph: f32) -> Color32 {
+    let h = (ph / std::f32::consts::TAU).rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    Color32::from_rgb((r * 220.0) as u8, (g * 220.0) as u8, (b * 220.0) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(w: &mut OfdmWin) {
+        for _ in 0..2000 {
+            if w.is_settled() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("OFDM window did not settle");
+    }
+
+    /// The chain Find CT → ADP → channels runs in jobs; results replace caches by generation.
+    #[test]
+    fn auto_chain_and_caches() {
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.set_auto(Auto::Channels);
+        wait(&mut w);
+        let c = w.cand.expect("candidate");
+        assert_eq!((c.lu, c.lg), (80, 16));
+        let a = w.adp.clone().expect("adp");
+        assert_eq!(a.channels, 30);
+        let ch = w.ch.clone().expect("channels");
+        assert_eq!(ch.channel_bins.len(), 30);
+        let g = w.ch_gen;
+        // A failed channel run clears the result and bumps the generation.
+        w.clear_channels();
+        assert!(w.ch.is_none() && w.ch_gen == g + 1);
+        // Triangle cache is keyed by its inputs (computed in a job).
+        let tri = |w: &mut OfdmWin| {
+            for _ in 0..2000 {
+                if let Some(t) = w.triangle()
+                    && w.tri_cache.as_ref().map(|c| c.0) == w.tri_key()
+                {
+                    return t.0;
+                }
+                w.poll();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("no triangle");
+        };
+        let t1 = tri(&mut w);
+        w.set_tri_start(w.tri_start + 96);
+        let t2 = tri(&mut w);
+        assert!(
+            (t1.apex - t2.apex).abs() < 1.0,
+            "stepping by a symbol keeps the apex"
+        );
+        assert!(w.tri_cache.as_ref().unwrap().0.4 == w.tri_start);
+        // Calculator K from the ADP result: K = 1/5 at Fd 6400.
+        w.run_k_list();
+        let l = w.k_list.as_ref().unwrap();
+        assert!(l.entries.iter().take(3).any(|e| e.lu == 80 && e.lg == 16));
+    }
+
+    /// Review A: stepping by a non-multiple of LS keeps the LU marker on the same absolute
+    /// sample and the channel parameters from the triangle (no ADP) point at the true symbol
+    /// boundaries: the π/4-DQPSK relative constellation has 4 points.
+    #[test]
+    fn stepping_by_counts_keeps_the_timing() {
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.set_auto(Auto::FindCt);
+        wait(&mut w);
+        let c = w.cand.expect("candidate");
+        assert_eq!((c.lu, c.lg, c.ls), (80, 16, 96));
+        // Useful parts start at 16 + k·96; the marker is LG/4 = 4 samples before.
+        let abs_marker = |w: &OfdmWin| w.tri_start as f64 + w.marker.unwrap();
+        let m0 = abs_marker(&w).rem_euclid(96.0);
+        assert!((m0 - 12.0).abs() <= 1.0, "marker {m0}");
+        for step in [37usize, 37 + 5, 250] {
+            w.set_tri_start(w.tri_start + step);
+            assert!(
+                (abs_marker(&w).rem_euclid(96.0) - m0).abs() < 1e-9,
+                "marker moved with start"
+            );
+            wait(&mut w);
+            let _ = w.triangle();
+            wait(&mut w);
+            let t = w.triangle().expect("triangle").0;
+            assert!(
+                ((w.tri_start as f64 + t.apex).rem_euclid(96.0) - 16.0).abs() <= 1.0,
+                "apex at start {}: {}",
+                w.tri_start,
+                t.apex
+            );
+            let cp = w.channel_params_from_candidate().unwrap();
+            assert!(((cp.timing.rem_euclid(96.0)) - 16.0).abs() <= 1.0, "{cp:?}");
+            assert!((cp.backoff - 4.0).abs() <= 1.0, "{cp:?}");
+            w.chp = Some(cp);
+            w.start_channels();
+            wait(&mut w);
+            let ch = w.ch.clone().expect("channels");
+            assert_eq!(ch.channel_bins.len(), 30);
+            let rel = ch.constellation(15, true, 1, 0, None);
+            assert_eq!(
+                ofdm::channels::angle_clusters(&rel),
+                4,
+                "start {}",
+                w.tri_start
+            );
+        }
+    }
+
+    /// Review C: a cancelled / empty Find CT ends the automatic chain (the window settles).
+    #[test]
+    fn cancelled_or_empty_chain_settles() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "silence");
+        let mut w = OfdmWin::new(1, DocId(1), "s", s, Selection::default());
+        w.set_auto(Auto::Channels);
+        wait(&mut w);
+        assert!(w.cand.is_none() && w.auto == Auto::None);
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        wait(&mut w);
+        w.set_auto(Auto::Adp);
+        if let Some(j) = &w.ct_job {
+            j.cancel();
+        }
+        wait(&mut w);
+        assert!(w.auto == Auto::None || w.adp.is_some());
+    }
+
+    /// Review N: an ADP result for a candidate that is no longer selected is ignored.
+    #[test]
+    fn stale_adp_is_ignored() {
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.set_auto(Auto::FindCt);
+        wait(&mut w);
+        let c = w.cand.unwrap();
+        w.start_adp();
+        let mut other = c;
+        other.lu += 1;
+        other.ls += 1;
+        w.select(other);
+        wait(&mut w);
+        assert!(w.adp.is_none(), "stale ADP result applied");
+        w.select(c);
+        w.start_adp();
+        wait(&mut w);
+        assert!(w.adp_current().is_some());
+    }
+
+    /// Prefill from `SignalParams.ofdm`.
+    #[test]
+    fn prefill_from_document_params() {
+        let p = sa_gen::OfdmParams::test2().with_duration(3.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.prefill(sa_core::OfdmInfo {
+            lu: 80,
+            lg: 16,
+            sr: 6400.0,
+            channels: None,
+            offset_hz: None,
+        });
+        wait(&mut w);
+        let c = w.cand.expect("prefilled candidate");
+        assert_eq!((c.lu, c.lg, c.ls), (80, 16, 96));
+        let _ = w.triangle();
+        wait(&mut w);
+        let m = w.marker.unwrap();
+        assert!((m - 12.0).abs() <= 1.0, "marker from the triangle: {m}");
+    }
+
+    #[test]
+    fn phase_colors_cycle() {
+        assert_eq!(phase_color(0.0), phase_color(std::f32::consts::TAU));
+        assert_ne!(phase_color(0.0), phase_color(std::f32::consts::PI));
+    }
+}

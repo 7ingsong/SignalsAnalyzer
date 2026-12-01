@@ -8,6 +8,7 @@ mod fsk_view;
 mod harmonics_view;
 mod hist_panel;
 mod loader;
+mod ofdm_view;
 mod overview;
 mod params_bar;
 mod phaseplane_view;
@@ -96,7 +97,10 @@ struct Args {
     /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result). Also the settings of the M5 windows: wfhist lo/hi;
     /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos;
-    /// vmw period (ms), detune, step, rows, start, align=1; bits width, pattern, errors.
+    /// vmw period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
+    /// ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
+    /// symbols, klist=1, autocorrect=1, bin, relative=1, each, start_plus, symbol,
+    /// matrix=amp|phase|rel.
     /// Repeatable.
     #[arg(long = "demod", value_name = "KEY=VALUE")]
     demod: Vec<String>,
@@ -192,10 +196,11 @@ fn main() -> eframe::Result {
             "mfsk" => app::StartupOpen::Mfsk,
             "vmw" => app::StartupOpen::Vmw,
             "bits" => app::StartupOpen::Bits,
+            "ofdm" => app::StartupOpen::Ofdm,
             _ => {
                 eprintln!(
                     "unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics, \
-                     wfhist, aof, fsk2, mfsk, vmw, bits)"
+                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm)"
                 );
                 std::process::exit(2);
             }

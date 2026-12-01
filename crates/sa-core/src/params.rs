@@ -57,6 +57,36 @@ pub struct SignalParams {
     /// shows such a scale in Hz (green) and Count freqs reports Δf (W-8, D-22).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hz_scale: bool,
+    /// OFDM structure found by the OFDM module (Find CT / ADP, M6). The symbol rate Br and the
+    /// subcarrier spacing Shift are in [`SignalParams::baud_rate`] / [`SignalParams::shift`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ofdm: Option<OfdmInfo>,
+}
+
+/// OFDM structure of a signal (M6): useful length LU and guard interval LG in samples, valid at
+/// the sample rate `sr` (a document with another rate — e.g. after Resample — must not use
+/// them as they are), plus the ADP readouts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OfdmInfo {
+    /// Useful symbol length LU, samples at `sr`.
+    pub lu: u32,
+    /// Guard interval (cyclic prefix) LG, samples at `sr`.
+    pub lg: u32,
+    /// Sample rate at which `lu` / `lg` were found.
+    pub sr: f64,
+    /// Number of channels (ADP), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
+    /// Frequency offset of the channel grid from the FFT bins, Hz (ADP), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_hz: Option<f64>,
+}
+
+impl OfdmInfo {
+    /// `lu` / `lg` apply to a signal at `sr` (same rate to 1e-9 relative).
+    pub fn valid_at(&self, sr: f64) -> bool {
+        (self.sr - sr).abs() <= 1e-9 * sr.abs().max(1.0)
+    }
 }
 
 impl SignalParams {
@@ -97,6 +127,9 @@ impl SignalParams {
         if let Some(s) = self.shift {
             parts.push(format!("Shift {} Hz ({})", trim(s.value), s.source.label()));
         }
+        if let Some(o) = self.ofdm {
+            parts.push(format!("OFDM LU {} LG {}", o.lu, o.lg));
+        }
         parts.join(", ")
     }
 }
@@ -119,6 +152,13 @@ mod tests {
             n_ary: Some(4),
             shift: Some(Param::new(242.0, ParamSource::Measured)),
             hz_scale: true,
+            ofdm: Some(OfdmInfo {
+                lu: 172,
+                lg: 43,
+                sr: 8061.58,
+                channels: Some(51),
+                offset_hz: Some(-2.5),
+            }),
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: SignalParams = serde_json::from_str(&json).unwrap();
@@ -150,5 +190,15 @@ mod tests {
         p.set_carrier(Some(f64::NAN), ParamSource::Manual);
         assert_eq!(p.carrier, None);
         assert_eq!(ParamSource::Manual.label(), "manual");
+        p.ofdm = Some(OfdmInfo {
+            lu: 80,
+            lg: 16,
+            sr: 6400.0,
+            channels: None,
+            offset_hz: None,
+        });
+        assert!(p.summary().ends_with("OFDM LU 80 LG 16"), "{}", p.summary());
+        assert!(p.ofdm.unwrap().valid_at(6400.0));
+        assert!(!p.ofdm.unwrap().valid_at(8000.0));
     }
 }
