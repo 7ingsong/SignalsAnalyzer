@@ -72,6 +72,17 @@
 //! # Continuous / NonStop (P-19)
 //! `passes > 1` demodulates the fragment repeatedly (Continuous); with `non_stop` all loops
 //! (and the AFC) are reset at the start of every pass, otherwise the loop state carries over.
+//!
+//! # Tracked Carrier / BR
+//! As in SA, where the `Carrier` and `BR` fields of the running PhasePlane follow the
+//! demodulator's generators, the loops' running estimates are exposed as [`TrackPoint`]s:
+//! carrier `Fc + ω·Br_t/2π` (AFC + carrier PLL frequency, ω in rad per symbol) and clock
+//! `Br_t = Br/(1 + i)` (i the integral term of the clock loop = mean relative period
+//! correction; `Br` when `Synch BR` is off). They are recorded every [`TRACK_EVERY`] symbols
+//! ([`DemodResult::track`], ending with the final estimates of [`DemodStats`]) and streamed to
+//! the caller of [`demodulate_tracked`] once per processed chunk. Accuracy (unit test, PSK-4
+//! 1200 Bd, 20 dB SNR, entered carrier 37.3 Hz and BR 0.3 % off): final carrier within
+//! 0.3 Hz, final BR within 0.05 Bd of the truth.
 
 pub mod bits;
 pub mod constellation;
@@ -302,6 +313,22 @@ pub const AFC_RANGE: f64 = 0.1;
 pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
 /// Input chunk of the front-end.
 const CHUNK: usize = 1 << 20;
+/// Symbols between two recorded [`TrackPoint`]s.
+pub const TRACK_EVERY: usize = 64;
+
+/// Running estimates of the demodulator's generators (SA's tracked `Carrier` / `BR`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TrackPoint {
+    /// Symbols demodulated so far (all passes).
+    pub symbol: usize,
+    /// Carrier: entered `Fc` + AFC + carrier PLL frequency, Hz (document frequency).
+    pub carrier_hz: f64,
+    /// Clock: entered `Br` corrected by the clock loop's integral term, Bd.
+    pub br: f64,
+}
+
+/// Consumer of streamed [`TrackPoint`]s.
+pub type TrackSink<'a> = dyn FnMut(TrackPoint) + 'a;
 
 /// One demodulated symbol.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -737,6 +764,8 @@ pub struct SymbolSync {
     moments: (f64, f64, usize),
     /// Index of the first symbol of every pass.
     pub pass_starts: Vec<usize>,
+    /// Tracked carrier / BR every [`TRACK_EVERY`] symbols (while symbols are stored).
+    pub track: Vec<TrackPoint>,
     /// Running sums for the final statistics: (err², ref², n) after `stats_from`.
     sums: (f64, f64, usize),
     stats_from: usize,
@@ -787,6 +816,7 @@ impl SymbolSync {
             halves_limit: usize::MAX,
             moments: (0.0, 0.0, 0),
             pass_starts: Vec::new(),
+            track: Vec::new(),
             sums: (0.0, 0.0, 0),
             stats_from: 0,
             period_sum: (0.0, 0),
@@ -794,6 +824,16 @@ impl SymbolSync {
         };
         s.reset_loops();
         s
+    }
+
+    /// Running estimates of the carrier and the clock (SA's tracked `Carrier` / `BR`).
+    pub fn tracked(&self) -> TrackPoint {
+        let br = self.p.br / (1.0 + self.integ);
+        TrackPoint {
+            symbol: self.count,
+            carrier_hz: self.carrier0 + self.omega * br / TAU,
+            br,
+        }
     }
 
     fn pll_on(&self) -> bool {
@@ -1285,6 +1325,9 @@ impl SymbolSync {
             });
         }
         self.count += 1;
+        if self.count % TRACK_EVERY == 0 && self.count <= self.p.max_symbols {
+            self.track.push(self.tracked());
+        }
         self.prev_s = s;
         self.prev_mq = mq;
         self.prev_ok = true;
@@ -1346,6 +1389,7 @@ impl SymbolSync {
         } else {
             0.0
         };
+        let final_br = self.p.br / (1.0 + vbar);
         DemodStats {
             symbols: self.count,
             mer_db: mer,
@@ -1355,8 +1399,9 @@ impl SymbolSync {
             carrier_locked,
             clock_lock_db: clock_db,
             clock_locked,
-            final_carrier_hz: self.carrier0 + self.omega * self.p.br / TAU,
-            final_br: self.p.br / (1.0 + vbar),
+            // ω is the phase advance per strobe interval 1/Br_t.
+            final_carrier_hz: self.carrier0 + self.omega * final_br / TAU,
+            final_br,
             afc_offset_hz: self.afc_offset,
         }
     }
@@ -1437,6 +1482,9 @@ pub struct DemodResult {
     pub range: (usize, usize),
     /// Samples per symbol at the synchronizer.
     pub sps: f64,
+    /// Tracked carrier / BR every [`TRACK_EVERY`] symbols of the stored symbols, ending with
+    /// the final estimates ([`DemodStats::final_carrier_hz`], [`DemodStats::final_br`]).
+    pub track: Vec<TrackPoint>,
 }
 
 /// Fragment of a demodulation: the V interval (whole record without V markers).
@@ -1450,6 +1498,19 @@ pub fn demodulate(
     sel: &Selection,
     params: &DemodParams,
     progress: Progress<'_>,
+) -> Result<DemodResult, OpError> {
+    demodulate_tracked(sig, sel, params, progress, &mut |_| {})
+}
+
+/// [`demodulate`], streaming the running carrier / BR estimates to `on_track` once per
+/// processed chunk (2²⁰ input samples) and at the end (the final estimates). The OQPSK
+/// detection of [`OffsetMode::Auto`] does not report.
+pub fn demodulate_tracked(
+    sig: &Signal,
+    sel: &Selection,
+    params: &DemodParams,
+    progress: Progress<'_>,
+    on_track: &mut TrackSink<'_>,
 ) -> Result<DemodResult, OpError> {
     params.check(sig).map_err(OpError::Invalid)?;
     let range = demod_range(sig, sel);
@@ -1481,27 +1542,47 @@ pub fn demodulate(
         range,
         &p,
         &stage(progress, prog_main.0, prog_main.1),
-        false,
+        Some(&mut *on_track),
     )?;
+    if let Some(t) = r.track.last() {
+        on_track(*t);
+    }
     r.offset_detection = detection;
     r.warnings = params.warnings(sig);
     Ok(r)
 }
 
-/// Run the front-end and the synchronizer over `range` (`capture`: keep the half-symbol
-/// samples for the ISD corrector).
-fn run(
+/// Run the front-end and the synchronizer over `range` (`track`: stream the running
+/// estimates).
+fn run<'a>(
     sig: &Signal,
     range: (usize, usize),
     p: &DemodParams,
     progress: Progress<'_>,
-    capture: bool,
+    track: Option<&'a mut TrackSink<'a>>,
 ) -> Result<DemodResult, OpError> {
-    let (sync, _) = run_sync(sig, range, p, progress, capture)?;
+    let (sync, _) = run_sync_with(
+        sig,
+        range,
+        p,
+        progress,
+        &mut SyncOptions {
+            track,
+            ..SyncOptions::default()
+        },
+    )?;
     let truncated = sync.count > sync.symbols.len();
     let stats = sync.stats();
     let sps = sync.sps();
     let pass_starts = sync.pass_starts.clone();
+    let mut track = sync.track;
+    // The last point: the final (averaged) estimates, at the last stored symbol.
+    track.retain(|t| t.symbol < sync.symbols.len());
+    track.push(TrackPoint {
+        symbol: sync.symbols.len(),
+        carrier_hz: stats.final_carrier_hz,
+        br: stats.final_br,
+    });
     Ok(DemodResult {
         params: *p,
         constellation: p.constellation(),
@@ -1514,27 +1595,8 @@ fn run(
         truncated,
         range,
         sps,
+        track,
     })
-}
-
-/// The synchronizer after all passes (and the front-end used).
-pub(crate) fn run_sync(
-    sig: &Signal,
-    range: (usize, usize),
-    p: &DemodParams,
-    progress: Progress<'_>,
-    capture: bool,
-) -> Result<(SymbolSync, FrontEnd), OpError> {
-    run_sync_with(
-        sig,
-        range,
-        p,
-        progress,
-        &mut SyncOptions {
-            capture: capture.then_some(usize::MAX),
-            ..SyncOptions::default()
-        },
-    )
 }
 
 /// Consumer of streamed half-symbol samples.
@@ -1550,6 +1612,8 @@ pub(crate) struct SyncOptions<'a> {
     /// Stream the half-symbol samples (raw, `[y(t_k − T/2), y(t_k)]` per symbol) of every
     /// symbol to this callback, chunk by chunk (instead of keeping them).
     pub stream: Option<&'a mut HalvesSink<'a>>,
+    /// Stream the running carrier / BR estimates ([`SymbolSync::tracked`]) after every chunk.
+    pub track: Option<&'a mut TrackSink<'a>>,
 }
 
 impl std::fmt::Debug for SyncOptions<'_> {
@@ -1557,11 +1621,13 @@ impl std::fmt::Debug for SyncOptions<'_> {
         f.debug_struct("SyncOptions")
             .field("capture", &self.capture)
             .field("stop_after", &self.stop_after)
+            .field("track", &self.track.is_some())
             .finish_non_exhaustive()
     }
 }
 
-/// [`run_sync`] with capture limits, early stop and streaming of the half-symbol samples.
+/// The synchronizer after all passes (and the front-end used), with capture limits, early
+/// stop and streaming of the half-symbol samples and of the tracked carrier / BR.
 pub(crate) fn run_sync_with(
     sig: &Signal,
     range: (usize, usize),
@@ -1598,6 +1664,9 @@ pub(crate) fn run_sync_with(
                 cb(h);
                 h.clear();
             }
+            if let Some(cb) = opts.track.as_mut() {
+                cb(sync.tracked());
+            }
             j = j1;
             if opts.stop_after.is_some_and(|n| sync.count >= n) {
                 break 'passes;
@@ -1630,9 +1699,9 @@ pub fn detect_offset(
     q.max_symbols = 0;
     q.pll = PllSpeed::Medium;
     q.offset = OffsetMode::Off;
-    let a = run(sig, sub, &q, &stage(progress, 0.0, 0.5), false)?;
+    let a = run(sig, sub, &q, &stage(progress, 0.0, 0.5), None)?;
     q.offset = OffsetMode::On;
-    let b = run(sig, sub, &q, &stage(progress, 0.5, 1.0), false)?;
+    let b = run(sig, sub, &q, &stage(progress, 0.5, 1.0), None)?;
     let (ma, mb) = (finite_or(a.stats.mer_db), finite_or(b.stats.mer_db));
     let diff = (mb - ma).abs();
     Ok(OffsetDetection {
@@ -1697,6 +1766,38 @@ impl AngleHistogram {
 }
 
 impl DemodResult {
+    /// Tracked carrier / BR after `n` stored symbols (playback position): linear
+    /// interpolation of [`DemodResult::track`]; the entered values before the first point,
+    /// the final estimates from the last stored symbol on.
+    pub fn tracked_at(&self, n: usize) -> TrackPoint {
+        let first = TrackPoint {
+            symbol: 0,
+            carrier_hz: self.params.carrier,
+            br: self.params.br,
+        };
+        let k = self.track.partition_point(|t| t.symbol <= n);
+        let a = if k == 0 { first } else { self.track[k - 1] };
+        let Some(b) = self.track.get(k) else {
+            return TrackPoint { symbol: n, ..a };
+        };
+        let span = (b.symbol - a.symbol).max(1) as f64;
+        let f = (n.saturating_sub(a.symbol) as f64 / span).clamp(0.0, 1.0);
+        TrackPoint {
+            symbol: n,
+            carrier_hz: a.carrier_hz + (b.carrier_hz - a.carrier_hz) * f,
+            br: a.br + (b.br - a.br) * f,
+        }
+    }
+
+    /// Final tracked carrier / BR (the values SA leaves in the fields after the run).
+    pub fn tracked_final(&self) -> TrackPoint {
+        TrackPoint {
+            symbol: self.symbols.len(),
+            carrier_hz: self.stats.final_carrier_hz,
+            br: self.stats.final_br,
+        }
+    }
+
     /// Relative (differential) constellation `z_k·z*_{k−1}/|z_{k−1}|` (P-16).
     pub fn relative(&self) -> Vec<Complex32> {
         relative(&self.symbols)
@@ -1804,5 +1905,123 @@ mod tests {
         assert_eq!(h.counts.iter().sum::<u32>(), 800);
         let pk = h.peaks(0.05, 3);
         assert_eq!(pk.len(), 8, "{pk:?}");
+    }
+
+    /// PSK-4, 1200 Bd at 1800 Hz (8 kHz, RRC 0.35, 20 dB), as a [`Signal`].
+    fn psk4(len: usize) -> Signal {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&p), 20.0, 111),
+            8000.0,
+            "t",
+        )
+    }
+
+    /// Entered carrier 37.3 Hz below and BR 0.3 % above the truth (SA: the fields converge).
+    fn off_params() -> DemodParams {
+        DemodParams {
+            carrier: 1800.0 - 37.3,
+            br: 1200.0 * 1.003,
+            pll: PllSpeed::Fast,
+            ..DemodParams::default()
+        }
+    }
+
+    #[test]
+    fn tracked_carrier_and_br_converge_to_the_truth() {
+        let s = psk4(200_000);
+        let dp = off_params();
+        let mut streamed = Vec::new();
+        let r = demodulate_tracked(
+            &s,
+            &Selection::default(),
+            &dp,
+            &sa_dsp::no_progress,
+            &mut |t| streamed.push(t),
+        )
+        .unwrap();
+        assert!(
+            r.stats.carrier_locked && r.stats.clock_locked,
+            "{:?}",
+            r.stats
+        );
+        let f = r.tracked_final();
+        assert!((f.carrier_hz - 1800.0).abs() < 0.3, "{f:?}");
+        assert!((f.br - 1200.0).abs() < 0.05, "{f:?}");
+        // The record starts at the entered values and ends at the final estimates.
+        let t0 = r.tracked_at(0);
+        assert_eq!((t0.carrier_hz, t0.br), (dp.carrier, dp.br));
+        let end = r.tracked_at(r.symbols.len());
+        assert_eq!((end.carrier_hz, end.br), (f.carrier_hz, f.br));
+        assert_eq!(r.tracked_at(usize::MAX).carrier_hz, f.carrier_hz);
+        // Monotonic, sparse record; the running estimates are close after 1/4 of the symbols.
+        assert!(r.track.windows(2).all(|w| w[0].symbol < w[1].symbol));
+        assert!(r.track.len() <= r.symbols.len() / TRACK_EVERY + 1);
+        let mid = r.tracked_at(r.symbols.len() / 4);
+        assert!((mid.carrier_hz - 1800.0).abs() < 1.0, "{mid:?}");
+        assert!((mid.br - 1200.0).abs() < 0.5, "{mid:?}");
+        // Streamed: at least one running snapshot and the final values last.
+        assert!(streamed.len() >= 2, "{streamed:?}");
+        let last = *streamed.last().unwrap();
+        assert_eq!((last.carrier_hz, last.br), (f.carrier_hz, f.br));
+    }
+
+    #[test]
+    fn running_snapshots_stream_per_chunk() {
+        // Three chunks of the front-end: three running snapshots plus the final one, in
+        // symbol order, each already moved from the entered values.
+        let s = psk4(CHUNK * 5 / 2);
+        let mut streamed = Vec::new();
+        demodulate_tracked(
+            &s,
+            &Selection::default(),
+            &off_params(),
+            &sa_dsp::no_progress,
+            &mut |t| streamed.push(t),
+        )
+        .unwrap();
+        assert_eq!(streamed.len(), 4, "{streamed:?}");
+        assert!(streamed.windows(2).all(|w| w[0].symbol <= w[1].symbol));
+        for t in &streamed {
+            assert!((t.carrier_hz - 1800.0).abs() < 1.0, "{t:?}");
+            assert!((t.br - 1200.0).abs() < 0.5, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_tracked_without_the_loops() {
+        let s = psk4(60_000);
+        // Synch BR off: BR stays as entered.
+        let dp = DemodParams {
+            clock_recovery: false,
+            br: 1200.0,
+            ..off_params()
+        };
+        let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(r.track.iter().all(|t| t.br == 1200.0));
+        assert!((r.tracked_final().carrier_hz - 1800.0).abs() < 0.5);
+        // n-Ary 1 (carrier PLL and AFC off): the carrier stays as entered.
+        let dp = DemodParams {
+            n_ary: 1,
+            ..off_params()
+        };
+        let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(
+            r.track
+                .iter()
+                .all(|t| t.carrier_hz == dp.carrier || t.symbol == 0)
+        );
+        assert_eq!(r.tracked_final().carrier_hz, dp.carrier);
+        assert!((r.tracked_final().br - 1200.0).abs() < 0.5);
     }
 }

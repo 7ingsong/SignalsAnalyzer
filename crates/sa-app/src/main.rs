@@ -112,7 +112,8 @@ struct Args {
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
     /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
     /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
-    /// n-Ary N after the first result). Also the settings of the M5 windows: wfhist lo/hi;
+    /// n-Ary N after the first result, life=0|1, nonstop=0|1, run=1: press Start, the Carrier /
+    /// BR fields end on the tracked values; use life=0). Also the settings of the M5 windows: wfhist lo/hi;
     /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos,
     /// display=levels|eye|trace|hist, bpp (bits per pixel); vmw (the VMW mode of the WF
     /// window) period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
