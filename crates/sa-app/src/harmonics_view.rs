@@ -1,36 +1,154 @@
-//! Harmonics (X^N) window (H-1…H-3): spectrum of the selection raised to the power N with a
-//! marker line at N·Fc, harmonic selection (previous / next N), a Carrier field with ±1 /
-//! ±0.1 / ±0.01 Hz steps, Measurement of Freq of the line (precise, divided by N) and
-//! "Set as Carrier" / "Set n-Ary" into the document's parameters (G-5). The first
-//! computation runs the automatic n-Ary search. All computations are background jobs.
+//! Harmonics (X^N) window (H-1…H-3) laid out as SA's `<file>(q)` window (UI-1, SA help
+//! item25 / item11, shots item11_1…3, item94_5):
+//!
+//! * a full sonogram window ([`SonogramView`]) of the V × H selection raised to the power N
+//!   **relative to the carrier** (`sa_analysis::involution::involution_signal`), with the
+//!   normal upper toolbar and the Info overlay; its frequencies are "complex" `N·(f − fc)`;
+//! * the lower bar `< << [carrier] >> >  Stⁿ  < [N] >  Control` (1–10 of the help):
+//!   `<`/`>` ±1 Hz, `<<`/`>>` ±10 Hz, Stⁿ starts the calculation with the current settings
+//!   (nothing recomputes by itself), `<`/`>` step N, Control draws a marker line at the
+//!   frequency of the carrier field;
+//! * a line is picked with the V and H markers, popup › Measurement of Freq measures it in
+//!   the background; the real carrier `fc + f/N` appears as a draggable floating label
+//!   (right-click removes it) and becomes Sc (PhasePlane's Carrier).
+//!
+//! Defaults: carrier = centre of the caller's H markers, N = 2; the first calculation runs
+//! when the window opens.
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, PointerButton, RichText};
-use egui_plot::{Line, Plot, VLine};
-use sa_analysis::involution::{AutoHarmonics, HarmonicLine, HarmonicsParams, HarmonicsResult};
-use sa_core::format::format_hz;
+use eframe::egui::{self, Color32, RichText};
+use sa_analysis::involution::InvolutionSignal;
 use sa_core::{DocId, Selection};
 use sa_dsp::involution::Normalize;
 
-use crate::plot_util::max_pool;
+use crate::info_overlay::{self, Shared};
+use crate::overview::Overview;
+use crate::sa_icons::{Icon, icon_button};
+use crate::sonogram_view::{FloatLabel, SonoMode, SonogramView, ViewAction};
 
-/// Orders offered by the previous / next buttons.
-pub const ORDERS: [u32; 9] = [1, 2, 3, 4, 6, 8, 12, 16, 32];
+/// Largest N offered by the `<` / `>` buttons.
+pub const MAX_N: u32 = 64;
+/// Model ids of the Harmonics sonograms (kept apart from the document ids).
+const MODEL_BASE: u64 = 1 << 48;
 
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarmonicsAction {
-    /// Compute the spectrum (`true`: automatic n-Ary search).
-    Compute(bool),
-    /// H-3: Measurement of Freq of the line in this range (Hz of z^N).
-    Measure((f64, f64)),
-    /// Set the document's carrier (measured).
-    SetCarrier(f64),
-    /// Set the document's n-Ary.
-    SetNary(u32),
-    /// Open PhasePlane with this carrier and n-Ary.
-    PhasePlane(f64, u32),
+    /// Stⁿ: compute the (q) signal with [`HarmonicsWin::params`].
+    Compute,
+    /// Measurement of Freq of the line in this selection of the (q) signal (H-3).
+    Measure(Selection),
+    /// An action of the sonogram body (Br / Sc typed into the overlay, Stop).
+    View(Box<ViewAction>),
+}
+
+/// The lower bar's fields.
+#[derive(Debug, Clone, PartialEq)]
+struct Bar {
+    carrier: f64,
+    carrier_text: String,
+    n: u32,
+    n_text: String,
+    control: bool,
+}
+
+impl Bar {
+    fn set_carrier(&mut self, v: f64) {
+        self.carrier = v;
+        self.carrier_text = info_overlay::num(v, 4);
+    }
+
+    fn set_n(&mut self, n: u32) {
+        self.n = n.clamp(1, MAX_N);
+        self.n_text = self.n.to_string();
+    }
+
+    /// `< << [carrier] >> >  Stⁿ  < [N] >  Control`.
+    fn ui(&mut self, ui: &mut egui::Ui, computing: bool, out: &mut Vec<HarmonicsAction>) {
+        ui.add_space(6.0);
+        for (label, d, tip) in [
+            ("<", -1.0, "Carrier − 1 Hz"),
+            ("<<", -10.0, "Carrier − 10 Hz"),
+        ] {
+            if ui.button(label).on_hover_text(tip).clicked() {
+                self.set_carrier(self.carrier + d);
+            }
+        }
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.carrier_text)
+                    .desired_width(80.0)
+                    .font(egui::FontId::monospace(13.0)),
+            )
+            .on_hover_text(
+                "3. Frequency of the carrier (Hz) relative to which the signal is raised to the \
+                 power N. Press Stⁿ to recalculate.",
+            );
+        if r.lost_focus() {
+            match info_overlay::parse_value(&self.carrier_text) {
+                Some(v) => self.set_carrier(v),
+                None => self.set_carrier(self.carrier),
+            }
+        }
+        for (label, d, tip) in [
+            (">>", 10.0, "Carrier + 10 Hz"),
+            (">", 1.0, "Carrier + 1 Hz"),
+        ] {
+            if ui.button(label).on_hover_text(tip).clicked() {
+                self.set_carrier(self.carrier + d);
+            }
+        }
+        ui.add_space(8.0);
+        let check = if computing {
+            Err("the calculation is running".to_string())
+        } else {
+            Ok(())
+        };
+        if icon_button(
+            ui,
+            Icon::Stn,
+            "6. Stⁿ: start the calculation with the current carrier and N",
+            check,
+        )
+        .clicked()
+        {
+            out.push(HarmonicsAction::Compute);
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(self.n > 1, egui::Button::new("<"))
+            .on_hover_text("Previous harmonic (N − 1)")
+            .clicked()
+        {
+            self.set_n(self.n - 1);
+        }
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.n_text)
+                    .desired_width(28.0)
+                    .font(egui::FontId::monospace(13.0)),
+            )
+            .on_hover_text("8. The studied harmonic N (power)");
+        if r.lost_focus() {
+            match self.n_text.trim().parse::<u32>() {
+                Ok(n) => self.set_n(n),
+                Err(_) => self.set_n(self.n),
+            }
+        }
+        if ui
+            .add_enabled(self.n < MAX_N, egui::Button::new(">"))
+            .on_hover_text("Next harmonic (N + 1)")
+            .clicked()
+        {
+            self.set_n(self.n + 1);
+        }
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.control, "Control").on_hover_text(
+            "Control: a marker line at the frequency of the carrier field; align it with the \
+             line on the sonogram to read the exact carrier",
+        );
+    }
 }
 
 /// State of one Harmonics window.
@@ -40,349 +158,245 @@ pub struct HarmonicsWin {
     pub id: u64,
     /// Document.
     pub doc: DocId,
-    /// Title.
+    /// Title (`<document>(q)`).
     pub title: String,
-    /// V × H selection.
+    /// V × H selection of the document.
     pub sel: Selection,
-    /// Power N.
-    pub n: u32,
-    /// Normalization.
+    bar: Bar,
+    /// Normalization before powering.
     pub normalize: Normalize,
-    /// Last spectrum.
-    pub result: Option<Arc<HarmonicsResult>>,
-    /// Automatic search result.
-    pub auto: Option<AutoHarmonics>,
+    /// The current (q) signal.
+    pub q: Option<Arc<InvolutionSignal>>,
+    overview: Option<Overview>,
+    /// Its sonogram.
+    sono: Option<SonogramView>,
+    /// V × H markers of the (q) window.
+    pub qsel: Selection,
     /// Job running.
     pub computing: bool,
-    /// Needs computation.
+    /// The first calculation is due.
     pub dirty: bool,
-    /// Next computation is the automatic search.
-    pub want_auto: bool,
-    /// Request counter.
+    /// Request counter (also numbers the sonogram models).
     pub request: u64,
-    /// Carrier field (Hz).
-    pub carrier: f64,
-    /// Last Measurement of Freq.
-    pub measured: Option<HarmonicLine>,
+    /// A Measurement of Freq is running.
+    pub measuring: bool,
     /// Last error.
     pub error: Option<String>,
     /// Open.
     pub open: bool,
-    /// A Measurement of Freq is running.
-    pub measuring: bool,
-    pending_x: Option<(f64, f64)>,
+    /// Info overlay default of new sonograms.
+    pub info_default: bool,
+    /// Screenshot mode: open the popup menu once the sonogram exists.
+    pub force_popup: bool,
 }
 
 impl HarmonicsWin {
-    /// New window; the first computation searches n-Ary automatically.
+    /// New window on `sel` of document `doc`; carrier = centre of the H markers, N = 2.
     pub fn new(id: u64, doc: DocId, title: String, sel: Selection, carrier: f64) -> HarmonicsWin {
+        let mut bar = Bar {
+            carrier,
+            carrier_text: String::new(),
+            n: 2,
+            n_text: String::new(),
+            control: false,
+        };
+        bar.set_carrier(carrier);
+        bar.set_n(2);
         HarmonicsWin {
             id,
             doc,
             title,
             sel,
-            n: 4,
+            bar,
             normalize: Normalize::Magnitude,
-            result: None,
-            auto: None,
+            q: None,
+            overview: None,
+            sono: None,
+            qsel: Selection::default(),
             computing: false,
             dirty: true,
-            want_auto: true,
             request: 0,
-            carrier,
-            measured: None,
+            measuring: false,
             error: None,
             open: true,
-            measuring: false,
-            pending_x: None,
+            info_default: true,
+            force_popup: false,
         }
     }
 
-    /// Parameters of the next computation.
-    pub fn params(&self) -> HarmonicsParams {
-        HarmonicsParams {
-            n: self.n,
-            normalize: self.normalize,
-            ..HarmonicsParams::default()
-        }
+    /// `(N, carrier, normalization)` of the next calculation.
+    pub fn params(&self) -> (u32, f64, Normalize) {
+        (self.bar.n, self.bar.carrier, self.normalize)
+    }
+
+    /// GPU model id of the current sonogram.
+    pub fn model_id(&self) -> Option<u64> {
+        self.sono.as_ref().map(|s| s.model_id())
     }
 
     /// `true` when nothing is pending (screenshot mode).
     pub fn is_settled(&self) -> bool {
-        !self.computing && !self.dirty && !self.measuring
+        !self.computing
+            && !self.dirty
+            && !self.measuring
+            && self.sono.as_ref().is_none_or(|s| s.is_settled())
     }
 
-    /// A result arrived.
-    pub fn set_result(&mut self, r: HarmonicsResult, auto: Option<AutoHarmonics>) {
+    /// `true` while the sonogram computes tiles.
+    pub fn is_computing(&self) -> bool {
+        self.sono.as_ref().is_some_and(|s| s.is_computing())
+    }
+
+    /// A new (q) signal arrived: a new sonogram with the previous toolbar settings. Returns
+    /// the GPU model id of the replaced sonogram (to release).
+    pub fn set_result(
+        &mut self,
+        q: InvolutionSignal,
+        overview: Overview,
+        ctx: &egui::Context,
+    ) -> Option<u64> {
         self.computing = false;
         self.error = None;
-        self.n = r.n;
-        if let Some(l) = r.line.filter(|l| l.clear) {
-            self.carrier = l.carrier;
+        let info = q.signal.info.clone();
+        let model = MODEL_BASE + (self.id << 16) + (self.request & 0xffff);
+        let mut sono = SonogramView::new(model, q.signal.samples.clone(), info, ctx);
+        sono.mode = SonoMode::Harmonics;
+        sono.info_on = self.info_default;
+        let old = self.sono.take();
+        if let Some(o) = &old {
+            sono.adopt_settings(o);
         }
-        let w = 1.5 * (r.band.1 - r.band.0) * f64::from(r.n) / 2.0;
-        let c = f64::from(r.n) * self.carrier;
-        self.pending_x = Some((c - w, c + w));
-        if auto.is_some() {
-            self.auto = auto;
+        if std::mem::take(&mut self.force_popup) {
+            sono.force_popup = true;
         }
-        self.result = Some(Arc::new(r));
+        self.qsel = Selection::default();
+        self.sono = Some(sono);
+        self.q = Some(Arc::new(q));
+        self.overview = Some(overview);
+        old.map(|o| o.model_id())
+    }
+
+    /// Measurement of Freq of the (q) window finished: `f_w` Hz of the (q) signal. Adds the
+    /// floating label and returns the real carrier (the new Sc).
+    pub fn measured(&mut self, f_w: f64) -> Option<f64> {
+        self.measuring = false;
+        let q = self.q.as_ref()?;
+        let fc = q.carrier_of(f_w);
+        let sr = q.signal.info.sample_rate;
+        let t = self
+            .qsel
+            .time
+            .map_or(q.signal.info.duration_secs() / 2.0, |(a, b)| {
+                a.max(b) as f64 / sr
+            });
+        if let Some(s) = &mut self.sono {
+            s.labels.push(FloatLabel {
+                t,
+                f: f_w,
+                text: format!("{} Hz", info_overlay::num(fc, 2)),
+                offset: egui::vec2(6.0, 0.0),
+            });
+        }
+        Some(fc)
     }
 
     /// Draw the window.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<HarmonicsAction> {
-        let mut actions = Vec::new();
-        let before = (self.n, self.normalize);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("X^N").strong());
-            let i = ORDERS.iter().position(|&o| o == self.n).unwrap_or(3);
-            if ui
-                .add_enabled(i > 0, egui::Button::new("◀"))
-                .on_hover_text("Previous harmonic")
-                .clicked()
-            {
-                self.n = ORDERS[i - 1];
-            }
-            ui.label(
-                RichText::new(format!("N = {}", self.n))
-                    .monospace()
-                    .strong(),
-            );
-            if ui
-                .add_enabled(i + 1 < ORDERS.len(), egui::Button::new("▶"))
-                .on_hover_text("Next harmonic")
-                .clicked()
-            {
-                self.n = ORDERS[(i + 1).min(ORDERS.len() - 1)];
-            }
-            ui.separator();
-            ui.label("Normalize");
-            for nm in [Normalize::Magnitude, Normalize::Phase, Normalize::None] {
-                ui.selectable_value(&mut self.normalize, nm, nm.name())
-                    .on_hover_text(match nm {
-                        Normalize::Magnitude => {
-                            "z^N/|z|^(N−1): keeps |z|, limits the dynamic range"
-                        }
-                        Normalize::Phase => "z^N/|z|^N: phase only",
-                        Normalize::None => "plain z^N",
-                    });
-            }
-            ui.separator();
-            if ui
-                .button("Auto")
-                .on_hover_text("Find n-Ary: the smallest N (2, 4, 8, 16) with a clear line")
-                .clicked()
-            {
-                self.want_auto = true;
-                self.dirty = true;
-            }
-            if self.computing || self.measuring {
-                ui.spinner();
-            }
-        });
-        if (self.n, self.normalize) != before {
-            self.dirty = true;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Carrier").strong());
-            ui.add(
-                egui::DragValue::new(&mut self.carrier)
-                    .speed(0.01)
-                    .max_decimals(4)
-                    .suffix(" Hz"),
-            );
-            for (l, d) in [
-                ("−1", -1.0),
-                ("+1", 1.0),
-                ("−0.1", -0.1),
-                ("+0.1", 0.1),
-                ("−0.01", -0.01),
-                ("+0.01", 0.01),
-            ] {
-                if ui.small_button(l).clicked() {
-                    self.carrier += d;
-                }
-            }
-            ui.label(
-                RichText::new(format!(
-                    "N·Fc = {}",
-                    format_hz(f64::from(self.n) * self.carrier, 3)
-                ))
-                .monospace(),
-            );
-            ui.separator();
-            let bin = self
-                .result
-                .as_ref()
-                .map_or(1.0, |r| r.spectrum.df * 8.0)
-                .max(0.5);
-            if ui
-                .button("Measurement of Freq")
-                .on_hover_text(
-                    "Precise frequency of the line near the marker (±8 bins), divided by N",
-                )
-                .clicked()
-            {
-                let c = f64::from(self.n) * self.carrier;
-                self.measuring = true;
-                actions.push(HarmonicsAction::Measure((c - bin, c + bin)));
-            }
-            if ui
-                .button("Set as Carrier")
-                .on_hover_text("Carrier of the document (and its PhasePlane windows)")
-                .clicked()
-            {
-                actions.push(HarmonicsAction::SetCarrier(self.carrier));
-            }
-            if ui
-                .button("Set n-Ary")
-                .on_hover_text("n-Ary of the document = N")
-                .clicked()
-            {
-                actions.push(HarmonicsAction::SetNary(self.n));
-            }
-            if ui.button("PhasePlane").clicked() {
-                actions.push(HarmonicsAction::PhasePlane(self.carrier, self.n));
-            }
-        });
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_ok: bool,
+        busy: Option<(&str, f32)>,
+        shared: &Shared,
+    ) -> Vec<HarmonicsAction> {
+        let mut out = Vec::new();
         if self.dirty && !self.computing {
             self.dirty = false;
             self.computing = true;
-            actions.push(HarmonicsAction::Compute(std::mem::take(
-                &mut self.want_auto,
-            )));
+            out.push(HarmonicsAction::Compute);
         }
-        let h = (ui.available_height() - 64.0).max(160.0);
-        let res = self.result.clone();
-        let marker = f64::from(self.n) * self.carrier;
-        let pending = self.pending_x.take();
-        let mut new_carrier = None;
-        let resp = Plot::new(("harm_plot", self.id))
-            .height(h)
-            .allow_boxed_zoom(false)
-            .pan_pointer_button(PointerButton::Middle)
-            .x_axis_label(format!("frequency of z^{}, Hz", self.n))
-            .y_axis_label("level, dB")
-            .show(ui, |pu| {
-                if let Some((a, b)) = pending {
-                    pu.set_plot_bounds_x(a..=b);
-                    pu.set_auto_bounds(egui::Vec2b::new(false, true));
-                }
-                if let Some(r) = &res {
-                    let b = pu.plot_bounds();
-                    let px = (pu.transform().frame().width() as usize).max(16);
-                    let s = &r.spectrum;
-                    let off = r.offset_hz;
-                    let pts = max_pool(
-                        &s.db,
-                        s.f0 + off,
-                        s.df,
-                        (b.min()[0], b.max()[0]),
-                        px,
-                        &|v| v,
-                    );
-                    pu.line(
-                        Line::new(format!("X^{}", r.n), pts)
-                            .color(Color32::from_rgb(90, 200, 255))
-                            .width(1.0),
-                    );
-                    if let Some((lo, hi)) = r.sidelines {
-                        pu.vline(
-                            VLine::new("N·Fc ± Br", lo).color(Color32::from_rgb(255, 110, 255)),
-                        );
-                        pu.vline(
-                            VLine::new("N·Fc ± Br", hi).color(Color32::from_rgb(255, 110, 255)),
-                        );
-                    }
-                }
-                pu.vline(
-                    VLine::new("N·Fc", marker)
-                        .color(Color32::from_rgba_unmultiplied(255, 220, 0, 160))
-                        .style(egui_plot::LineStyle::dashed_loose()),
+        let computing = self.computing;
+        match (self.sono.as_mut(), self.q.as_ref(), self.overview.as_ref()) {
+            (Some(sono), Some(q), Some(ov)) => {
+                // Control: the carrier field's frequency in the (q) domain, N·(fc' − fc).
+                sono.control_hz = self
+                    .bar
+                    .control
+                    .then(|| f64::from(q.n) * (self.bar.carrier - q.carrier));
+                let bar = &mut self.bar;
+                let acts = sono.ui_with(
+                    ui,
+                    &mut self.qsel,
+                    ov,
+                    render_ok,
+                    busy,
+                    shared,
+                    &mut |v, ui, sel, busy, actions| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            v.zoom_tools(ui, sel, busy, actions);
+                            bar.ui(ui, computing, &mut out);
+                        });
+                    },
                 );
-                let r = pu.response().clone();
-                if r.clicked_by(PointerButton::Primary)
-                    && let Some(p) = pu.pointer_coordinate()
-                {
-                    new_carrier = Some(p.x);
-                }
-            });
-        let _ = resp;
-        if let Some(x) = new_carrier {
-            self.carrier = x / f64::from(self.n.max(1));
-        }
-        self.info(ui, &mut actions);
-        actions
-    }
-
-    fn info(&self, ui: &mut egui::Ui, actions: &mut Vec<HarmonicsAction>) {
-        ui.horizontal_wrapped(|ui| {
-            if let Some(r) = &self.result {
-                match r.line {
-                    Some(l) => {
-                        ui.label(
-                            RichText::new(format!(
-                                "Line {} → Fc {:.4} ± {:.4} Hz, SNR {:.1} dB, share {:.3}{}",
-                                format_hz(l.freq_n, 3),
-                                l.carrier,
-                                l.uncertainty,
-                                l.snr_db,
-                                l.share,
-                                if l.clear { "" } else { " (no clear line)" }
-                            ))
-                            .monospace(),
-                        );
-                    }
-                    None => {
-                        ui.label("No line");
-                    }
-                }
-                if let Some(br) = r.br {
-                    ui.separator();
-                    ui.label(RichText::new(format!("sidelines: Br {br:.4} Bd")).monospace());
-                }
-            }
-            if let Some(a) = &self.auto {
-                ui.separator();
-                match a.n_ary {
-                    Some(n) => {
-                        ui.label(
-                            RichText::new(format!(
-                                "Suggested n-Ary {n}{}",
-                                if a.qam_hint {
-                                    " (weak line: probably QAM)"
-                                } else {
-                                    ""
-                                }
-                            ))
-                            .color(Color32::from_rgb(90, 220, 120)),
-                        );
-                        if ui.small_button("Set").clicked() {
-                            actions.push(HarmonicsAction::SetNary(n));
+                for a in acts {
+                    match a {
+                        ViewAction::MeasureFreq => {
+                            self.measuring = true;
+                            out.push(HarmonicsAction::Measure(self.qsel));
                         }
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new("No clear line for N = 2…16")
-                                .color(Color32::from_rgb(230, 180, 60)),
-                        );
+                        a
+                        @ (ViewAction::SetBr(_) | ViewAction::SetSc(_) | ViewAction::StopJobs) => {
+                            out.push(HarmonicsAction::View(Box::new(a)))
+                        }
+                        _ => {}
                     }
                 }
             }
-            if let Some(m) = &self.measured {
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "Measured: Fc {:.5} ± {:.5} Hz",
-                        m.carrier, m.uncertainty
-                    ))
-                    .monospace()
-                    .strong(),
-                );
+            _ => {
+                let h = (ui.available_height() - 40.0).max(80.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        if computing {
+                            ui.spinner();
+                        } else {
+                            ui.label(RichText::new("Press Stⁿ to calculate").weak());
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    self.bar.ui(ui, computing, &mut out);
+                });
             }
-            if let Some(e) = &self.error {
-                ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-            }
-        });
+        }
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(Color32::LIGHT_RED));
+        }
+        if out.contains(&HarmonicsAction::Compute) {
+            self.computing = true;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_bar_steps() {
+        let sel = Selection::default().with_freq(1000.0, 2164.0);
+        let mut w = HarmonicsWin::new(1, DocId(1), "a(q)".into(), sel, 1582.0);
+        assert_eq!(w.params(), (2, 1582.0, Normalize::Magnitude));
+        assert!(w.dirty && !w.is_settled());
+        w.bar.set_carrier(w.bar.carrier + 10.0);
+        w.bar.set_n(0);
+        assert_eq!(w.params().0, 1);
+        w.bar.set_n(1000);
+        assert_eq!(w.params().0, MAX_N);
+        assert_eq!(w.params().1, 1592.0);
+        assert_eq!(w.bar.carrier_text, "1592");
+        // No (q) signal yet: no measurement.
+        assert_eq!(w.measured(10.0), None);
     }
 }
