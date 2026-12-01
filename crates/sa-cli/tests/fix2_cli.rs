@@ -76,6 +76,8 @@ fn fsk_demod_refuses_iq_and_double_half_wave_op() {
         err.contains("not a phase-detector output") && err.contains("Phase detector"),
         "{err}"
     );
+    let err = fails(&["count-freqs", &iq, "--iq", "--lo", "100", "--hi", "500"]);
+    assert!(err.contains("not a phase-detector output"), "{err}");
     // The double half-wave detector: real detector output only.
     let err = fails(&["op", "double_half_wave", &iq, "--iq", "-o", &du]);
     assert!(err.contains("real signal"), "{err}");

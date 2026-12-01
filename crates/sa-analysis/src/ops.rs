@@ -1378,10 +1378,22 @@ impl Operation {
                 }),
                 _ => parent.shift,
             },
-            // Values in Hz: the phase detector, and value-preserving operations of its output.
+            // Values in Hz (absolute): the phase detector, and value-preserving operations of
+            // its output — Copy, LPF, Resample, and real Filter / Remove band that keep 0 Hz
+            // (the trace's DC is the absolute frequency). Not HPF / DC-block (removes the
+            // absolute level) nor Correction of BR (scales every frequency), nor the detectors.
             hz_scale: self.kind == OpKind::PhaseDetector
                 || (parent.hz_scale
-                    && matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)),
+                    && (matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)
+                        || (sig.info.kind == SignalKind::Real
+                            && sel.freq.is_some_and(|(lo, hi)| {
+                                let has_dc = lo.min(hi) <= 0.0;
+                                match self.kind {
+                                    OpKind::Filter => has_dc,
+                                    OpKind::RemoveBand => !has_dc,
+                                    _ => false,
+                                }
+                            })))),
             // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
             // are tagged with their sample rate, so after Resample they are not used as they
             // are. The frequency offset changes with frequency-moving operations.

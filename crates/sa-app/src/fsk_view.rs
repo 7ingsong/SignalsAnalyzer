@@ -143,6 +143,9 @@ pub struct FskWin {
     /// What the window was opened on: an I/Q document is not demodulated (SA's FSK dem works
     /// on the phase-detector output in Hz).
     input: fsk::DemodInput,
+    /// "Phase detector on the selection" was pressed and its job runs (the button is
+    /// disabled: one click, one detector and one new window).
+    pub pd_pending: bool,
 }
 
 /// Key of the bit cache: result generation, mapping preset, custom map, invert,
@@ -233,6 +236,7 @@ impl FskWin {
             disp_w: 600,
             rrc_alpha: 0.5,
             input,
+            pd_pending: false,
         }
     }
 
@@ -473,7 +477,7 @@ impl FskWin {
     /// The input warning (not a phase-detector output) with the one-click phase detector.
     /// Returns the button's rectangle (tests).
     fn input_banner(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         doc_sel: &Selection,
         actions: &mut Vec<FskAction>,
@@ -503,8 +507,12 @@ impl FskWin {
                     );
                     let b = ui
                         .add_enabled(
-                            check.is_ok(),
-                            egui::Button::new("Phase detector on the selection"),
+                            check.is_ok() && !self.pd_pending,
+                            egui::Button::new(if self.pd_pending {
+                                "Phase detector running…"
+                            } else {
+                                "Phase detector on the selection"
+                            }),
                         )
                         .on_hover_text(
                             "Run the Phase detector (function 17) on the document's V × H \
@@ -512,6 +520,9 @@ impl FskWin {
                              its output in Hz",
                         );
                     let b = match &check {
+                        _ if self.pd_pending => b.on_disabled_hover_text(
+                            "The phase detector runs; the FSK dem opens on its output",
+                        ),
                         Err(e) => b.on_disabled_hover_text(format!(
                             "Set the H markers on the signal band first ({e})"
                         )),
@@ -519,6 +530,7 @@ impl FskWin {
                     };
                     rect = Some(b.rect);
                     if b.clicked() {
+                        self.pd_pending = true;
                         actions.push(FskAction::PhaseDetector {
                             levels: self.params.levels,
                             br: self.params.br,
@@ -1884,6 +1896,14 @@ mod tests {
             matches!(acts.as_slice(), [FskAction::PhaseDetector { levels: 2, br }] if *br == 100.0),
             "{acts:?}"
         );
+        // A second (double) click does nothing while the detector runs.
+        assert!(w.pd_pending);
+        for _ in 0..2 {
+            h.click(r.center(), PointerButton::Primary, &mut |ui| {
+                w.input_banner(ui, &band, &mut acts);
+            });
+        }
+        assert_eq!(acts.len(), 1, "{acts:?}");
         assert!(w.job.is_none() && w.result.is_none());
     }
 

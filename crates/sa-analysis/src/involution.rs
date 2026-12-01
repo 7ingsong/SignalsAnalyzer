@@ -16,7 +16,9 @@
 //!    [`crate::phaseplane::comb_centre`] — triplet evidence plus the decision-free spectral
 //!    centroid of `z` (smoothed spectrum, threshold at most 10 dB below its top, so an H
 //!    band that fits the signal tightly does not bias it; accurate to a few Hz, the ambiguity
-//!    is Br/N). For N ≤ 8 the symmetric pair `N·Fc ± Br` is extra evidence: a strongest line
+//!    is Br/N); the ±3-member search is centred on the comb member nearest `N·centroid`
+//!    (measured, not extrapolated: m₀ + k·Br accumulates k times the error of Br). For N ≤ 8
+//!    the symmetric pair `N·Fc ± Br` is extra evidence: a strongest line
 //!    with a balanced pair and a 6 dB better triplet is not moved to a candidate whose pair
 //!    is lopsided (a sideline). `Fc = f_line / N`, the
 //!    line's uncertainty divided by N (≈ 1e-3 Hz for a clean 10 s record; target ≤ 0.01/N).
@@ -377,10 +379,28 @@ pub fn analyse(
                 .unwrap_or_else(|| crate::phaseplane::coarse_offset(&prep.z, prep.sr_w));
             let sigma = (0.25 * d / nsym.sqrt()).max(1e-3 * d);
             let w = x.as_complex().unwrap_or(&[]);
+            // comb_centre looks at ±3 members: centre its search on the member nearest the
+            // decision-free estimate N·coarse (the most prominent peak of a flat PSK-16 comb
+            // can be 4 members out with a tight H band).
+            let anchor = m0.freq + ((f64::from(n) * coarse - m0.freq) / d).round() * d;
+            // Measured there: m0 + k·d carries k times the error of d, enough to land on a
+            // null of the line's DTFT for k = 4 over a few seconds.
+            let anchor = if anchor.abs() <= reach && (anchor - m0.freq).abs() > 0.5 * d {
+                measure::line(
+                    &x,
+                    (0, len),
+                    prep.sr_w,
+                    (anchor - 0.25 * d, anchor + 0.25 * d),
+                    &sa_dsp::no_progress,
+                )?
+                .map_or(anchor, |l| l.freq)
+            } else {
+                m0.freq
+            };
             let c = crate::phaseplane::comb_centre(
                 w,
                 prep.sr_w,
-                m0.freq,
+                anchor,
                 d,
                 f64::from(n),
                 coarse,
@@ -397,7 +417,8 @@ pub fn analyse(
             // pairs scatter with noise (a true centre was measured lopsided by > 10 dB) and the
             // decision-free centroid has to decide.
             let keep = n <= PAIR_GUARD_MAX_N
-                && triplet(w, prep.sr_w, m0.freq, d) >= PAIR_BALANCED * triplet(w, prep.sr_w, c, d)
+                && triplet(w, prep.sr_w, m0.freq, d)
+                    >= TRIPLET_MARGIN * triplet(w, prep.sr_w, c, d)
                 && pair_balanced(w, prep.sr_w, m0.freq, d, PAIR_BALANCED)
                 && !pair_balanced(w, prep.sr_w, c, d, PAIR_LOPSIDED);
             if (c - m0.freq).abs() > 0.5 * d
@@ -536,6 +557,9 @@ const PAIR_GUARD_MAX_N: u32 = 8;
 /// Amplitude ratio (6 dB) up to which the two sidelines `f ± br` of a carrier line count as
 /// a balanced pair.
 const PAIR_BALANCED: f64 = 2.0;
+/// Triplet-evidence ratio (6 dB) by which the strongest line must beat the candidate for the
+/// symmetric-pair guard of [`analyse`].
+const TRIPLET_MARGIN: f64 = 2.0;
 /// Amplitude ratio (10 dB) beyond which a candidate's pair is lopsided (it is a sideline).
 const PAIR_LOPSIDED: f64 = 3.162_277_7;
 

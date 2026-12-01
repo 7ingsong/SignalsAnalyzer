@@ -347,7 +347,8 @@ struct SonogramArgs {
     /// Level at the top of the palette, dBFS. Default: the automatic level of the app's
     /// sonogram (Top = 99.5th percentile + 5 dB, kept between median + 35 dB and
     /// median + Image − 6 dB), so weak recordings (e.g. −60 dBFS) are not drawn black. Give a
-    /// value (e.g. `--top 0`) to fix it.
+    /// value (e.g. `--top 0`) to fix it. For a Filter result (Signals Analyzer metadata) the
+    /// level comes from the kept band, as in the app.
     #[arg(long, allow_negative_numbers = true)]
     top: Option<f32>,
     /// ALC: normalize every FFT block by its strongest component.
@@ -1283,7 +1284,8 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         hop: a.hop.unwrap_or(a.fft),
         window,
     };
-    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
+    let sig = doc.signal;
     let stft = sa_dsp::Stft::new(params, sig.samples.kind())?;
     let cols = stft.n_columns(sig.samples.len());
     if cols == 0 {
@@ -1302,10 +1304,25 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     let (top_db, auto) = match a.top {
         Some(t) => (t, false),
         None if a.alc => (0.0, false),
-        None => (
-            sa_analysis::levels::auto_top_db_values(&data, a.image).unwrap_or(0.0),
-            true,
-        ),
+        None => {
+            // A Filter result: the kept band only (as the app, `levels::level_band`).
+            let band = doc.op.as_ref().and_then(sa_analysis::levels::level_band);
+            let (sr, n) = (sig.info.sample_rate, a.fft as f64);
+            let complex = sig.samples.kind() == sa_core::SignalKind::Complex;
+            let freq_of = |k: usize| {
+                let b = (k * factor) as f64 + (factor as f64 - 1.0) / 2.0;
+                if complex {
+                    (b - n / 2.0) * sr / n
+                } else {
+                    b * sr / n
+                }
+            };
+            (
+                sa_analysis::levels::auto_top_db_band(&data, bins, freq_of, band, a.image)
+                    .unwrap_or(0.0),
+                true,
+            )
+        }
     };
     let map = sa_render::LevelMap {
         top_db,

@@ -119,9 +119,8 @@ The same scheme is shown as a hint line under every sonogram (also in derived wi
 **Top / auto** (upper toolbar): by default the display level is automatic — Top = 99.5th
 percentile of the visible sonogram + 5 dB, kept between median + 35 dB and median + Image − 6 dB
 (`sa_analysis::levels`), recomputed when the view, SizeFFT/Shear/WinF or Image change (not per
-frame); the bottom of the palette is Top − Image. When the strong part (within 20 dB of the
-99.5th percentile) covers ≥ 4 % of the view — a band, e.g. after Filter — the median is the stop
-band and the upper bound is not applied, so the pass band keeps its texture. Typing a Top value
+frame); the bottom of the palette is Top − Image. For a Filter result the statistics come from
+the kept band only (its stop band would otherwise be the median and saturate the pass band). Typing a Top value
 switches *auto* off (`--top DB` on the command line). `sa sonogram` uses the same automatic
 level unless `--top` is given.
 

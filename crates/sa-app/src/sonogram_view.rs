@@ -203,6 +203,9 @@ pub struct SonogramView {
     rs_text: String,
     /// Automatic Top level from the visible tiles (S-3, see `sa_analysis::levels`).
     pub auto_level: bool,
+    /// Band whose statistics set the automatic level (the kept band of a Filter result,
+    /// `sa_analysis::levels::level_band`); `None` → the visible band.
+    pub level_band: Option<(f64, f64)>,
     /// View and STFT parameters of the last automatic level; `pending`: recompute once the
     /// tiles of the current view are complete.
     level_key: Option<(Range, StftParams, u32)>,
@@ -285,6 +288,7 @@ impl SonogramView {
             readout: None,
             rs_text: info_overlay::num(info.sample_rate, 6),
             auto_level: true,
+            level_band: None,
             level_key: None,
             level_pending: false,
             level_key_time: 0.0,
@@ -530,7 +534,12 @@ impl SonogramView {
             LevelDue::Now => {}
         }
         let r = self.view.r;
-        if let Some(st) = sa_analysis::levels::level_stats(tiles, r.t0, r.t1, r.f_lo, r.f_hi) {
+        // A Filter result: the kept band only (its stop band would cap the level).
+        let (f_lo, f_hi) = match self.level_band {
+            Some((a, b)) if r.f_lo.max(a) < r.f_hi.min(b) => (r.f_lo.max(a), r.f_hi.min(b)),
+            _ => (r.f_lo, r.f_hi),
+        };
+        if let Some(st) = sa_analysis::levels::level_stats(tiles, r.t0, r.t1, f_lo, f_hi) {
             let top = sa_analysis::levels::auto_top_db(&st, self.map.range_db);
             let cur = self.level_done.then_some(self.map.top_db);
             self.map.top_db = sa_analysis::levels::with_hysteresis(cur, top);

@@ -71,6 +71,59 @@ fn central_line_wins_for_all_band_widths() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// 16-PSK (N = 16, the flat comb where the centroid decides): the centroid change must not
+/// regress it across the band widths.
+#[test]
+fn psk16_n16_all_band_widths() {
+    let mut bad = Vec::new();
+    for complex in [false, true] {
+        let fc = if complex { 250.5 } else { 1750.5 };
+        let p = ShapedParams {
+            constellation: Constellation::Psk8,
+            pulse: Pulse::rrc(0.35),
+            sample_rate: SR,
+            carrier: fc,
+            baud: BR,
+            len: 40_000,
+            amp: 0.5,
+            complex,
+            seed: 2,
+        };
+        let nsym = sa_gen::shaped_symbol_count(&p);
+        let mut rng = sa_gen::Rng::new(9);
+        let pts: Vec<(f64, f64)> = (0..nsym)
+            .map(|_| {
+                let a = std::f64::consts::TAU * (rng.next_u64() % 16) as f64 / 16.0;
+                (a.cos(), a.sin())
+            })
+            .collect();
+        let x = sa_gen::shaped_with(
+            &p,
+            &sa_gen::ShapedExtra {
+                symbols: Some(pts),
+                ..Default::default()
+            },
+        );
+        let s = Signal::new(sa_gen::add_awgn(&x, 30.0, 102), SR, "psk16");
+        for half in [700.0, 800.0, 850.0, 1000.0, 1200.0, 1500.0] {
+            let sel = Selection::default().with_freq(fc - half, fc + half);
+            let hp = HarmonicsParams {
+                n: 16,
+                ..HarmonicsParams::default()
+            };
+            let r = involution::harmonics(&s, &sel, &hp, &no_progress).unwrap();
+            let e = r.line.map_or(f64::NAN, |l| l.carrier - fc);
+            if e.is_nan() || e.abs() > 0.01 {
+                bad.push(format!(
+                    "{} ±{half}: Fc err {e:+.3} Hz",
+                    if complex { "I/Q" } else { "real" }
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// The regression case through `auto` (suggested n-Ary and carrier).
 #[test]
 fn auto_psk8_wide_band() {

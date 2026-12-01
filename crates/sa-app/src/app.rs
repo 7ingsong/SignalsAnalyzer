@@ -426,6 +426,7 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
+        let level_band = sa_analysis::levels::level_band(&op);
         let id = self.graph.insert(parent, op, signal, params, title);
         // Results of WF functions (LPF / HPF / Copy … from a WF window) open as WF: `<==`
         // walks back through these only.
@@ -433,6 +434,7 @@ impl SaApp {
             self.wf_made.insert(id);
         }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
+        sono.level_band = level_band;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
         if parent.is_none()
@@ -1103,6 +1105,13 @@ impl SaApp {
             }
         });
         for (label, spectrum, win, follow, outcome) in finished {
+            // The FSK dem's phase detector ended without a document: its button is free again.
+            if let Some(Follow::Fsk { replace, .. }) = &follow
+                && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
+                && let Some(w) = self.fsks.iter_mut().find(|w| w.id == *replace)
+            {
+                w.pd_pending = false;
+            }
             if let Some((w, kind)) = win
                 && !matches!(outcome, JobOutcome::Done(Ok(_)))
             {
