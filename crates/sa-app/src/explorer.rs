@@ -266,6 +266,8 @@ impl PreviewCtl {
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
+    /// Lower-case name (fast search).
+    pub lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
@@ -321,6 +323,7 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
             file_kind(&path)
         };
         out.push(Entry {
+            lower: name.to_lowercase(),
             name,
             path,
             is_dir,
@@ -330,22 +333,29 @@ pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, Str
             signal,
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.lower.cmp(&b.lower)));
     Ok(out)
 }
 
 /// Fast search: entries whose name contains `query` (case-insensitive); with `signals_only`
 /// only folders and signal files.
+#[cfg(test)]
 pub fn filter_entries<'a>(entries: &'a [Entry], query: &str, signals_only: bool) -> Vec<&'a Entry> {
+    filter_indices(entries, query, signals_only)
+        .into_iter()
+        .map(|i| &entries[i])
+        .collect()
+}
+
+/// Indices of [`filter_entries`].
+pub fn filter_indices(entries: &[Entry], query: &str, signals_only: bool) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     entries
         .iter()
-        .filter(|e| !signals_only || e.is_dir || e.signal)
-        .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
+        .enumerate()
+        .filter(|(_, e)| !signals_only || e.is_dir || e.signal)
+        .filter(|(_, e)| q.is_empty() || e.lower.contains(&q))
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -367,7 +377,7 @@ fn last_dir_file() -> Option<PathBuf> {
 
 fn load_last_dir() -> Option<PathBuf> {
     let s = std::fs::read_to_string(last_dir_file()?).ok()?;
-    let p = PathBuf::from(s.trim());
+    let p = PathBuf::from(s.trim_end_matches(['\n', '\r']));
     p.is_dir().then_some(p)
 }
 
@@ -414,7 +424,12 @@ pub struct Explorer {
     dir: PathBuf,
     path_text: String,
     back: Vec<PathBuf>,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
+    /// Filtered rows (indices into `entries`) and what they were computed for (search,
+    /// filter, listing generation).
+    filtered: Arc<Vec<usize>>,
+    filtered_for: Option<(String, bool, u64)>,
+    list_gen: u64,
     listing: Option<JobHandle<Result<Vec<Entry>, String>>>,
     list_error: Option<String>,
     search: String,
@@ -464,7 +479,10 @@ impl Explorer {
             path_text: dir.display().to_string(),
             dir,
             back: Vec::new(),
-            entries: Vec::new(),
+            entries: Arc::new(Vec::new()),
+            filtered: Arc::new(Vec::new()),
+            filtered_for: None,
+            list_gen: 0,
             listing: None,
             list_error: None,
             search: String::new(),
@@ -582,21 +600,25 @@ impl Explorer {
         if k.path != sel {
             return;
         }
-        // Another data file of the same type keeps the options (a folder of unknown records
-        // is usually one format); anything else is prefilled from its header / guess.
-        let same_kind = self.use_options
-            && !d.probe.is_wav()
-            && !self.opts_from_wav
-            && self
-                .opts_for
-                .as_ref()
-                .is_some_and(|p| p.extension() == sel.extension());
+        let same_kind = self.keeps_options(&sel, d.probe.is_wav());
         if !same_kind && let Some(f) = d.format {
             self.opts = DataOptions::from_format(&f);
         }
         self.opts_from_wav = d.probe.is_wav();
         self.opts.prescale = 1.0;
         self.opts_for = Some(sel);
+    }
+
+    /// Another data file of the same type keeps the current Use options (a folder of unknown
+    /// records is usually one format); anything else is prefilled from its header / guess.
+    fn keeps_options(&self, path: &Path, is_wav: bool) -> bool {
+        self.use_options
+            && !is_wav
+            && !self.opts_from_wav
+            && self
+                .opts_for
+                .as_ref()
+                .is_some_and(|p| p.extension() == path.extension())
     }
 
     /// Per-frame bookkeeping: listing and preview jobs.
@@ -607,11 +629,13 @@ impl Explorer {
             self.listing = None;
             match o {
                 JobOutcome::Done(Ok(v)) => {
-                    self.entries = v;
+                    self.entries = Arc::new(v);
+                    self.list_gen += 1;
                     self.list_error = None;
                 }
                 JobOutcome::Done(Err(e)) => {
-                    self.entries.clear();
+                    self.entries = Arc::new(Vec::new());
+                    self.list_gen += 1;
                     self.list_error = Some(e);
                 }
                 JobOutcome::Cancelled => {}
@@ -654,19 +678,17 @@ impl Explorer {
         if self.busy() || self.hover.is_some() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
-        if let Some(a) = &action {
-            if self.persist
-                && let ExplorerAction::OpenHeader(p) | ExplorerAction::OpenData(p, _) = a
-                && let Some(d) = p.parent()
-            {
-                save_last_dir(d);
-            }
+        if action.is_some() {
             self.close();
         }
         action
     }
 
+    /// Close the window (Ok, Cancel, Escape, the title bar's ×); the folder is remembered.
     fn close(&mut self) {
+        if self.open && self.persist {
+            save_last_dir(&self.dir);
+        }
         self.open = false;
         self.preview.cancel();
         self.listing = None;
@@ -679,15 +701,28 @@ impl Explorer {
         if self.use_options && self.opts_for.as_ref() == Some(&path) {
             return Some(ExplorerAction::OpenData(path, self.opts.to_format()));
         }
-        // A data file (no WAV header) opens with its guessed format.
-        if let Some((k, Ok(d))) = self.preview.shown()
-            && k.path == path
-            && !d.probe.is_wav()
-            && let Some(f) = d.format
-        {
-            return Some(ExplorerAction::OpenData(path, f));
+        // What the file is: from its preview, else a quick header probe (Ok / Enter before
+        // the preview arrived).
+        let (is_wav, default) = match self.preview.shown() {
+            Some((k, Ok(d))) if k.path == path => (d.probe.is_wav(), d.format),
+            _ => match FileProbe::probe(&path) {
+                Ok(p) => (p.is_wav(), p.default_format()),
+                Err(_) => return Some(ExplorerAction::OpenHeader(path)),
+            },
+        };
+        if self.use_options {
+            if self.keeps_options(&path, is_wav) {
+                return Some(ExplorerAction::OpenData(path, self.opts.to_format()));
+            }
+            if let Some(f) = default {
+                return Some(ExplorerAction::OpenData(path, f));
+            }
         }
-        Some(ExplorerAction::OpenHeader(path))
+        // A data file (no WAV header) opens with its guessed format.
+        match default {
+            Some(f) if !is_wav => Some(ExplorerAction::OpenData(path, f)),
+            _ => Some(ExplorerAction::OpenHeader(path)),
+        }
     }
 
     fn body(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
@@ -840,10 +875,19 @@ impl Explorer {
 
     fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
         let mut action = None;
-        let rows: Vec<Entry> = filter_entries(&self.entries, &self.search, self.signals_only)
-            .into_iter()
-            .cloned()
-            .collect();
+        // Filtered rows are recomputed only when the listing, the search or the filter change.
+        let key = (self.search.clone(), self.signals_only, self.list_gen);
+        if self.filtered_for.as_ref() != Some(&key) {
+            self.filtered = Arc::new(filter_indices(
+                &self.entries,
+                &self.search,
+                self.signals_only,
+            ));
+            self.filtered_for = Some(key);
+        }
+        let entries = Arc::clone(&self.entries);
+        let idx = Arc::clone(&self.filtered);
+        let rows: Vec<&Entry> = idx.iter().map(|&i| &entries[i]).collect();
         // Fast search: the first match becomes the selection.
         if !self.search.trim().is_empty()
             && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
@@ -995,7 +1039,7 @@ impl Explorer {
             )
         });
         if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
-            let files: Vec<&Entry> = rows.iter().filter(|e| !e.is_dir).collect();
+            let files: Vec<&Entry> = rows.iter().copied().filter(|e| !e.is_dir).collect();
             let cur = files
                 .iter()
                 .position(|e| Some(&e.path) == self.selected.as_ref());
@@ -1699,6 +1743,129 @@ mod tests {
         assert_eq!(p, raw);
         assert_eq!(f.sample_rate, 50_000.0);
         assert!(f.interleaved_iq);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn preview_of(p: &Path) -> Arc<PreviewData> {
+        let p = p.to_path_buf();
+        match sa_jobs::spawn("t", move |ctx| {
+            preview_job(&p, None, &ReadPlan::default(), ctx)
+        })
+        .join()
+        {
+            Some(JobOutcome::Done(Ok(d))) => d,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// Bin-wise maximum over all columns of the quick sonogram.
+    fn max_spectrum(pv: &FilePreview) -> Vec<f32> {
+        let mut m = vec![f32::NEG_INFINITY; pv.bins];
+        for c in 0..pv.cols {
+            for (k, v) in pv.sono[c * pv.bins..(c + 1) * pv.bins].iter().enumerate() {
+                m[k] = m[k].max(*v);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn short_file_preview_is_not_smeared() {
+        let d = tmp("short");
+        let mut lines = Vec::new();
+        for secs in [2usize, 120] {
+            let p = d.join(format!("t{secs}.wav"));
+            let s = sa_gen::tone(8000.0, secs * 8000, 1000.0, 0.5, 0.0);
+            sa_io::write_wav_file(&p, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+            let data = preview_of(&p);
+            let pv = data.preview.as_ref().unwrap();
+            assert!(pv.cols >= 1);
+            lines.push(pv.strongest().unwrap());
+        }
+        let bin = 8000.0 / 512.0;
+        for (f, _) in &lines {
+            assert!((f - 1000.0).abs() <= bin, "line at {f}");
+        }
+        assert!(
+            (lines[0].1 - lines[1].1).abs() <= 1.0,
+            "2 s: {} dB, 120 s: {} dB",
+            lines[0].1,
+            lines[1].1
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn fsk_170_hz_shows_two_lines() {
+        let d = tmp("fsk");
+        for secs in [10usize, 30] {
+            let p = d.join(format!("fsk{secs}.wav"));
+            // Phase-continuous FSK, 10 Bd, 1000 / 1170 Hz, pseudo-random bits.
+            let sr = 8000.0;
+            let mut ph = 0.0f64;
+            let mut state = 0x1234_5678u32;
+            let v: Vec<f32> = (0..secs * 8000)
+                .map(|i| {
+                    if i % 800 == 0 {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                    }
+                    let f = if state & 1 == 1 { 1170.0 } else { 1000.0 };
+                    ph += 2.0 * std::f64::consts::PI * f / sr;
+                    (0.5 * ph.sin()) as f32
+                })
+                .collect();
+            let s = sa_core::Samples::Real(v.into());
+            sa_io::write_wav_file(&p, &s, sr, sa_io::WavSampleFormat::Pcm16).unwrap();
+            let data = preview_of(&p);
+            let pv = data.preview.as_ref().unwrap();
+            let m = max_spectrum(pv);
+            let bin = |f: f64| (f / (sr / pv.fft_size as f64)).round() as usize;
+            let (a, b, mid) = (m[bin(1000.0)], m[bin(1170.0)], m[bin(1085.0)]);
+            assert!(
+                mid < a.min(b) - 10.0,
+                "{secs} s: 1000 Hz {a} dB, 1085 Hz {mid} dB, 1170 Hz {b} dB"
+            );
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn ok_before_the_preview_uses_a_quick_probe() {
+        let d = tmp("okearly");
+        let a = std::path::absolute(d.join("a_50000SPS.cf32")).unwrap();
+        let b = std::path::absolute(d.join("b_50000SPS.cf32")).unwrap();
+        let w = std::path::absolute(d.join("c.wav")).unwrap();
+        write_cf32_tone(&a, 1000, 0.1, 0.5);
+        write_cf32_tone(&b, 1000, 0.1, 0.5);
+        let s = sa_gen::tone(8000.0, 800, 100.0, 0.5, 0.0);
+        sa_io::write_wav_file(&w, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        let mut ex = Explorer::new(false);
+        // No preview yet: the data file still opens as data with its guessed format.
+        ex.selected = Some(b.clone());
+        let Some(ExplorerAction::OpenData(_, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!((f.sample_rate, f.interleaved_iq), (50_000.0, true));
+        // Use options set on `a` carry over to `b` (same kind) …
+        ex.use_options = true;
+        ex.opts = DataOptions::from_format(&f);
+        ex.opts.sample_rate = 12_345.0;
+        ex.opts_for = Some(a.clone());
+        let Some(ExplorerAction::OpenData(_, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!(f.sample_rate, 12_345.0);
+        // … but not to a WAV, which uses its header.
+        ex.selected = Some(w.clone());
+        let Some(ExplorerAction::OpenData(_, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!(f.sample_rate, 8000.0);
+        assert!(f.data_start >= 44);
+        ex.use_options = false;
+        assert_eq!(ex.choice(), Some(ExplorerAction::OpenHeader(w)));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -26,8 +26,8 @@ pub use hints::{
     parse_raw_kind,
 };
 pub use probe::{
-    ChannelPick, DataOptions, FileProbe, GuessSource, ProbeKind, ReadPlan, StridedRead,
-    read_strided, wav_as_data,
+    ChannelPick, DataOptions, DataOverrides, FileProbe, GuessSource, ProbeKind, ReadPlan,
+    StridedRead, forced_data_format, read_strided, wav_as_data,
 };
 pub use raw::{
     MAX_CHANNELS, RawFile, RawFormat, decode_raw, read_sidecar, read_sidecar_meta, sidecar_path,

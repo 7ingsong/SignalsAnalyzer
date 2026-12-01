@@ -373,7 +373,11 @@ impl SaApp {
             // Screenshot of the explorer: the first file selected, nothing loaded. Command-line
             // RAW options switch Use options on.
             if let Some(p) = opts.files.first() {
-                let fmt = app.cli_has_data_options().then(|| app.cli_data_format(p));
+                let fmt = if app.cli_has_data_options() {
+                    app.cli_data_format(p)
+                } else {
+                    None
+                };
                 app.explorer.show_file(p, fmt);
             } else {
                 app.explorer.show();
@@ -393,43 +397,37 @@ impl SaApp {
             .unwrap_or_else(|| path.display().to_string())
     }
 
-    /// `true` if command-line options ask to read the command-line files as data.
+    /// `true` if command-line options force the command-line files (WAV too) to be read as
+    /// data: `--raw`, `--data-start`, `--prescale`. `--sr` alone only applies to RAW files.
+    fn cli_forces_data(&self) -> bool {
+        self.cli_raw.is_some() || self.cli_data_start.is_some() || self.cli_prescale.is_some()
+    }
+
+    /// `true` if command-line data options are given (RAW files then open without the
+    /// explorer; `--show open` switches Use options on).
     fn cli_has_data_options(&self) -> bool {
-        self.cli_raw.is_some()
-            || self.cli_raw_sr.is_some()
-            || self.cli_data_start.is_some()
-            || self.cli_prescale.is_some()
+        self.cli_forces_data() || self.cli_raw_sr.is_some()
     }
 
-    /// Data format of a command-line file: header / guess, with the command-line options.
-    fn cli_data_format(&self, path: &Path) -> RawFormat {
-        let mut format = loader::data_format_of(path);
-        self.apply_cli_format(&mut format);
-        format
+    /// Data format of a command-line file for `--show open`: header / guess with the
+    /// command-line options; `None` if it cannot be read as data.
+    fn cli_data_format(&self, path: &Path) -> Option<RawFormat> {
+        let (format, wav) = sa_io::forced_data_format(path).ok()?;
+        Some(self.apply_cli_format(&format, wav))
     }
 
-    /// Apply `--raw` / `--iq` / `--sr` / `--data-start` / `--prescale` to `format`.
-    fn apply_cli_format(&self, format: &mut RawFormat) {
-        if let Some((t, iq)) = self.cli_raw {
-            format.sample_type = t;
-            format.interleaved_iq = iq || self.auto_iq;
-            if format.interleaved_iq {
-                format.channels = 1;
-                format.channel = 0;
-            }
-        } else if self.auto_iq {
-            format.interleaved_iq = true;
+    /// Apply `--raw` / `--iq` / `--sr` / `--data-start` / `--prescale` to `format` through SA's
+    /// Use options model (a stereo WAV stays two channels).
+    fn apply_cli_format(&self, format: &RawFormat, wav: bool) -> RawFormat {
+        sa_io::DataOverrides {
+            sample_type: self.cli_raw,
+            iq: self.auto_iq,
+            sample_rate: self.cli_raw_sr,
+            data_start: self.cli_data_start,
+            prescale: self.cli_prescale,
+            ..Default::default()
         }
-        if let Some(sr) = self.cli_raw_sr {
-            format.sample_rate = sr;
-        }
-        if let Some(d) = self.cli_data_start {
-            format.data_start = d;
-            format.data_len = None;
-        }
-        if let Some(g) = self.cli_prescale {
-            format.prescale = g;
-        }
+        .apply(format, wav)
     }
 
     /// Start opening a file: parse the WAV header in the background first; data files (raw
@@ -437,7 +435,7 @@ impl SaApp {
     /// Use options (F-3, F-9).
     fn open_wav(&mut self, path: PathBuf) {
         let label = format!("Reading header of {}", Self::file_name(&path));
-        let force_raw = self.cli_has_data_options() && self.cli_files.contains(&path);
+        let force_raw = self.cli_forces_data() && self.cli_files.contains(&path);
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
             loader::probe(path, force_raw, ctx)
         });
@@ -1298,17 +1296,21 @@ impl SaApp {
                     path,
                     mut format,
                     hints,
+                    wav,
                 })) => {
                     let cli = self.cli_files.contains(&path);
                     if cli {
-                        self.apply_cli_format(&mut format);
+                        format = self.apply_cli_format(&format, wav);
                     }
                     // Command-line RAW options / screenshot mode open at once; otherwise the
                     // explorer shows the file with Use options, so the guessed format can be
                     // checked on the preview first.
                     let direct = self.screenshot.is_some() || (cli && self.cli_has_data_options());
                     if direct {
-                        if hints.sample_rate.is_none() && !(cli && self.cli_raw_sr.is_some()) {
+                        if !wav
+                            && hints.sample_rate.is_none()
+                            && !(cli && self.cli_raw_sr.is_some())
+                        {
                             eprintln!(
                                 "{}: no sample rate in the file name, using {} Hz (use --sr)",
                                 path.display(),

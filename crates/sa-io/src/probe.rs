@@ -392,6 +392,109 @@ impl DataOptions {
     }
 }
 
+/// Command-line format options (`--type`/`--raw`, `--iq`, `--endian`, `--sr`,
+/// `--data-start`, `--prescale`, `--raw-channels`, `--raw-channel`) applied to a base format
+/// through [`DataOptions`], so a stereo WAV stays two channels: `--type i16` alone reads
+/// `Ch - 1`, never L and R interleaved as one stream.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DataOverrides {
+    /// Sample type and whether the type name implies I/Q (`cf32`…).
+    pub sample_type: Option<(SampleType, bool)>,
+    /// Interleaved I/Q (`--iq`).
+    pub iq: bool,
+    pub endianness: Option<Endianness>,
+    pub sample_rate: Option<f64>,
+    pub data_start: Option<u64>,
+    pub prescale: Option<f32>,
+    /// Channels in the file.
+    pub channels: Option<u16>,
+    /// Channel to read, **1-based** (SA's `Ch - N`).
+    pub channel: Option<u16>,
+}
+
+impl DataOverrides {
+    /// `base` with the overrides. `base_is_wav`: the base comes from a WAV header, whose
+    /// channel count is real and kept; a guessed data layout is replaced by an explicit type.
+    pub fn apply(&self, base: &RawFormat, base_is_wav: bool) -> RawFormat {
+        let mut o = DataOptions::from_format(base);
+        if let Some((t, iq_kind)) = self.sample_type {
+            o.sample_type = t;
+            if !base_is_wav {
+                // The type describes the whole stream: one channel unless I/Q.
+                o.channels = 1;
+                o.pick = ChannelPick::Ch(0);
+            }
+            if iq_kind || self.iq {
+                o.pick = ChannelPick::AllIq;
+                if o.channels % 2 == 1 {
+                    o.channels = (o.channels + 1).min(MAX_CHANNELS);
+                }
+            } else if o.pick == ChannelPick::AllIq {
+                o.pick = ChannelPick::Ch(0);
+            }
+        } else if self.iq {
+            o.pick = ChannelPick::AllIq;
+            if o.channels % 2 == 1 {
+                o.channels = (o.channels + 1).min(MAX_CHANNELS);
+            }
+        }
+        if let Some(n) = self.channels {
+            o.channels = n;
+            if let ChannelPick::Ch(c) = o.pick
+                && c >= n
+            {
+                o.pick = ChannelPick::Ch(0);
+            }
+        }
+        if let Some(k) = self.channel {
+            o.pick = ChannelPick::Ch(k.saturating_sub(1));
+        }
+        if let Some(e) = self.endianness {
+            o.endianness = e;
+        }
+        if let Some(sr) = self.sample_rate {
+            o.sample_rate = sr;
+        }
+        if let Some(d) = self.data_start {
+            o.data_start = d;
+            o.data_len = None;
+        }
+        if let Some(g) = self.prescale {
+            o.prescale = g;
+        }
+        let mut f = o.to_format();
+        // `to_format` clamps; an out-of-range explicit channel must still be reported.
+        if let ChannelPick::Ch(c) = o.pick
+            && c >= f.channels
+        {
+            f.channel = c;
+        }
+        if let Some(n) = self.channels
+            && !(1..=MAX_CHANNELS).contains(&n)
+        {
+            f.channels = n;
+        }
+        f
+    }
+}
+
+/// Format for reading `path` as data when the user forces it (`--raw`, `--data-start`,
+/// `--prescale`): a WAV from its header (an error for codecs that cannot be read as data —
+/// never a byte-0 guess), anything else the sidecar / file-name guess. Also returns whether
+/// the file is a WAV.
+pub fn forced_data_format(path: &Path) -> Result<(RawFormat, bool)> {
+    let probe = FileProbe::probe(path)?;
+    match (&probe.kind, probe.default_format()) {
+        (ProbeKind::Wav(f), None) => Err(Error::InvalidParameter(format!(
+            "{}: {} cannot be read as data",
+            path.display(),
+            f.short_description()
+        ))),
+        (_, Some(fmt)) => Ok((fmt, probe.is_wav())),
+        (ProbeKind::Data { guess, .. }, None) => Ok((*guess, false)),
+    }
+}
+
 /// How much of a file a preview reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadPlan {
@@ -434,6 +537,12 @@ pub struct StridedRead {
 /// otherwise each column reads `max(min_frames, budget / C)` frames from the start of its span
 /// (positional reads — the file is never mapped or read as a whole). `cancel` is polled before
 /// every chunk; returns [`Error::Cancelled`] when it says so.
+///
+/// The number of columns `C` is `plan.columns`, reduced so that every column has at least
+/// `min_frames` frames (short files get fewer, full-length columns: one quick-sonogram FFT
+/// never sees a zero-padded fragment) and so that `C · min_frames` frames fit in the budget.
+/// Bytes read never exceed `budget_bytes`, except when a single `min_frames` chunk is larger
+/// than the budget (then exactly one chunk is read).
 pub fn read_strided(
     path: &Path,
     fmt: &RawFormat,
@@ -456,12 +565,16 @@ pub fn read_strided(
     if total == 0 {
         return Ok(out);
     }
-    let cols = (plan.columns.max(1) as u64).min(total);
+    let min_frames = plan.min_frames.max(1) as u64;
+    let cols = (plan.columns.max(1) as u64)
+        .min(total / min_frames)
+        .min(plan.budget_bytes / (min_frames * fb))
+        .max(1);
     out.whole = total * fb <= plan.budget_bytes;
     let per_col = if out.whole {
         u64::MAX
     } else {
-        (plan.budget_bytes / cols / fb).max(plan.min_frames.max(1) as u64)
+        (plan.budget_bytes / cols / fb).max(min_frames)
     };
     let mut buf = Vec::new();
     for c in 0..cols {
@@ -667,6 +780,74 @@ mod tests {
     }
 
     #[test]
+    fn overrides_keep_stereo_wav_channels() {
+        let stereo = RawFormat {
+            interleaved_iq: true,
+            sample_rate: 8000.0,
+            data_start: 44,
+            data_len: Some(32000),
+            ..RawFormat::default()
+        };
+        // --type i16 on a stereo WAV: channel 1 of 2, not L/R as one stream.
+        let f = DataOverrides {
+            sample_type: Some((SampleType::I16, false)),
+            ..Default::default()
+        }
+        .apply(&stereo, true);
+        assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 0, false));
+        assert_eq!(f.frames_in(32044), 8000);
+        // --raw-channel 2 alone: R.
+        let f = DataOverrides {
+            channel: Some(2),
+            ..Default::default()
+        }
+        .apply(&stereo, true);
+        assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 1, false));
+        assert!(f.validate().is_ok());
+        // Out of range is reported, not clamped.
+        let f = DataOverrides {
+            channel: Some(3),
+            ..Default::default()
+        }
+        .apply(&stereo, true);
+        assert!(f.validate().is_err());
+        // cs16 on a guessed mono data file: I/Q.
+        let f = DataOverrides {
+            sample_type: Some((SampleType::I16, true)),
+            ..Default::default()
+        }
+        .apply(&RawFormat::default(), false);
+        assert!(f.interleaved_iq);
+        assert_eq!((f.channels, f.channel), (1, 0));
+        // f32 on a .cf32 guess: the whole stream as real values.
+        let cf32 = RawFormat {
+            sample_type: SampleType::F32,
+            interleaved_iq: true,
+            ..RawFormat::default()
+        };
+        let f = DataOverrides {
+            sample_type: Some((SampleType::F32, false)),
+            ..Default::default()
+        }
+        .apply(&cf32, false);
+        assert_eq!((f.channels, f.interleaved_iq), (1, false));
+        // 4 channels of I/Q pairs.
+        let f = DataOverrides {
+            sample_type: Some((SampleType::I16, false)),
+            channels: Some(4),
+            channel: Some(3),
+            data_start: Some(10),
+            prescale: Some(2.0),
+            ..Default::default()
+        }
+        .apply(&RawFormat::default(), false);
+        assert_eq!(
+            (f.channels, f.channel, f.data_start, f.prescale),
+            (4, 2, 10, 2.0)
+        );
+    }
+
+    #[test]
     fn prescale_resets_on_format_or_channel_change() {
         let mut o = DataOptions {
             prescale: 8.0,
@@ -717,6 +898,20 @@ mod tests {
         );
         assert!(r.chunks.iter().all(|c| c.len() >= plan.min_frames));
         assert_eq!(*r.starts.last().unwrap(), 511 * r.total_frames / 512);
+        // 16 channels of f32 I/Q (128-byte frames): still within the budget.
+        let wide = RawFormat {
+            channels: 16,
+            ..fmt
+        };
+        let r = read_strided(&p, &wide, &plan, &|| false).unwrap();
+        assert!(r.bytes_read <= plan.budget_bytes, "{}", r.bytes_read);
+        assert!(r.chunks.iter().all(|c| c.len() >= plan.min_frames));
+        // Short file: fewer, full-length columns.
+        let short = d.join("short.cf32");
+        std::fs::write(&short, vec![0u8; 8 * 3000]).unwrap();
+        let r = read_strided(&short, &fmt, &plan, &|| false).unwrap();
+        assert_eq!(r.chunks.len(), 3000 / plan.min_frames);
+        assert!(r.chunks.iter().all(|c| c.len() >= plan.min_frames));
         // Cancellation is observed before reading.
         assert!(matches!(
             read_strided(&p, &fmt, &plan, &|| true),

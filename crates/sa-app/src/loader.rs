@@ -52,6 +52,9 @@ pub enum JobResult {
         path: PathBuf,
         format: RawFormat,
         hints: sa_io::RawHints,
+        /// The format comes from a WAV header (forced with `--raw` / `--data-start` /
+        /// `--prescale`).
+        wav: bool,
     },
     /// Signal decoded, or produced by an operation (`Loaded::parent` set).
     Loaded(Box<Loaded>),
@@ -144,24 +147,21 @@ pub type JobValue = Result<JobResult, String>;
 /// Return type of a job closure: `Err(Cancelled)` on cancellation.
 pub type JobBody = Result<JobValue, Cancelled>;
 
-/// Data format of `path` before any user choice: a WAV's sample data from its header
-/// (`sa_io::wav_as_data`), else the sidecar / file-name guess.
-pub fn data_format_of(path: &std::path::Path) -> RawFormat {
-    sa_io::FileProbe::probe(path)
-        .ok()
-        .and_then(|p| p.default_format())
-        .unwrap_or_else(|| sa_io::guess_raw_format(path))
-}
-
 /// Parse a WAV header.
 pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
     if force_raw || sa_io::looks_raw(&path) {
         let hints = sa_io::RawHints::from_path(&path);
-        let format = data_format_of(&path);
+        // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
+        // guess.
+        let (format, wav) = match sa_io::forced_data_format(&path) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
             hints,
+            wav,
         }));
     }
     Ok(WavFile::open(&path)

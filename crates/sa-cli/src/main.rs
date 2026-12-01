@@ -1241,48 +1241,28 @@ fn save_signal(
     }
 }
 
-/// RAW format of `file`: sidecar or file-name hints, overridden by the explicit flags.
-fn raw_format(file: &std::path::Path, r: &RawArgs) -> RawFormat {
-    // A WAV read as data starts from its header's format (data offset, type, rate).
-    let probe = sa_io::FileProbe::probe(file).ok();
-    let wav = probe.as_ref().is_some_and(|p| p.is_wav());
-    let mut f = probe
-        .as_ref()
-        .and_then(|p| p.default_format())
-        .unwrap_or_else(|| sa_io::guess_raw_format(file));
-    if let Some((t, iq)) = r.sample_type {
-        f.sample_type = t;
-        f.interleaved_iq = iq || r.iq;
-        if f.interleaved_iq {
-            f.channels = 1;
-            f.channel = 0;
-        }
-    } else if r.iq {
-        f.interleaved_iq = true;
-    }
-    if let Some(n) = r.raw_channels {
-        f.channels = n;
-        f.channel = 0;
-    }
-    if let Some(k) = r.raw_channel {
-        f.channel = k.saturating_sub(1);
-    }
-    if let Some(d) = r.data_start {
-        f.data_start = d;
-        f.data_len = None;
-    }
-    if let Some(g) = r.prescale {
-        f.prescale = g;
-    }
-    if let Some(e) = r.endian {
-        f.endianness = match e {
+/// RAW format of `file`: a WAV from its header (an error for codecs that cannot be read as
+/// data), else the sidecar or file-name hints; overridden by the explicit flags through SA's
+/// Use options model (a stereo WAV stays two channels).
+fn raw_format(file: &std::path::Path, r: &RawArgs) -> Result<RawFormat> {
+    let (base, wav) =
+        sa_io::forced_data_format(file).with_context(|| format!("opening {}", file.display()))?;
+    let ov = sa_io::DataOverrides {
+        sample_type: r.sample_type,
+        iq: r.iq,
+        endianness: r.endian.map(|e| match e {
             Endian::Little => Endianness::Little,
             Endian::Big => Endianness::Big,
-        };
-    }
-    if let Some(sr) = r.raw_sr {
-        f.sample_rate = sr;
-    } else if !wav
+        }),
+        sample_rate: r.raw_sr,
+        data_start: r.data_start,
+        prescale: r.prescale,
+        channels: r.raw_channels,
+        channel: r.raw_channel,
+    };
+    let f = ov.apply(&base, wav);
+    if r.raw_sr.is_none()
+        && !wav
         && sa_io::read_sidecar(file).is_none()
         && sa_io::RawHints::from_path(file).sample_rate.is_none()
     {
@@ -1293,7 +1273,7 @@ fn raw_format(file: &std::path::Path, r: &RawArgs) -> RawFormat {
             f.sample_rate
         );
     }
-    f
+    Ok(f)
 }
 
 /// Open a WAV file; when it has no RIFF header the error says how to read it as data.
@@ -1314,7 +1294,7 @@ fn open_wav(file: &std::path::Path) -> Result<WavFile> {
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq).
 fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
     if r.is_raw(file) {
-        let f = RawFile::open(file, raw_format(file, r))
+        let f = RawFile::open(file, raw_format(file, r)?)
             .with_context(|| format!("opening {}", file.display()))?;
         return Ok(f.read_signal()?);
     }
@@ -1412,7 +1392,7 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
         || a.raw.raw_channels.is_some()
         || a.raw.raw_channel.is_some();
     let fmt = if use_options {
-        let f = raw_format(&a.file, &a.raw);
+        let f = raw_format(&a.file, &a.raw)?;
         writeln!(
             out,
             "Use options: {}, {} Hz",
@@ -1533,7 +1513,7 @@ fn print_stats(out: &mut impl Write, label: &str, s: &Samples) -> Result<()> {
 fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "File: {}", a.file.display())?;
     if a.raw.is_raw(&a.file) {
-        let fmt = raw_format(&a.file, &a.raw);
+        let fmt = raw_format(&a.file, &a.raw)?;
         if let Some(c) = sa_io::RawHints::from_path(&a.file).center_hz {
             writeln!(out, "Centre frequency (file name): {c} Hz")?;
         }
@@ -1919,6 +1899,33 @@ mod tests {
         .unwrap();
         assert!(text.contains("Kind: real"), "{text}");
         assert!(text.contains("ch 2/2"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn type_on_stereo_wav_keeps_channels() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-stwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("st.wav");
+        let v: Vec<sa_core::Complex32> = (0..8000)
+            .map(|_| sa_core::Complex32::new(0.25, -0.5))
+            .collect();
+        sa_io::write_wav_file(
+            &p,
+            &Samples::Complex(v.into()),
+            8000.0,
+            WavSampleFormat::Pcm16,
+        )
+        .unwrap();
+        let ps = p.to_str().unwrap();
+        let text = run(&["info", ps, "--type", "i16"]).unwrap();
+        assert!(text.contains("Duration: 1.000000 s"), "{text}");
+        assert!(text.contains("ch 1/2"), "{text}");
+        assert!(text.contains("peak 0.250000"), "{text}");
+        let text = run(&["info", ps, "--raw-channel", "2"]).unwrap();
+        assert!(text.contains("ch 2/2"), "{text}");
+        assert!(text.contains("peak 0.500000"), "{text}");
+        assert!(run(&["info", ps, "--raw-channel", "3"]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -149,7 +149,13 @@ pub fn compute(
             let (lo, hi, rms) = envelope(ch);
             let mut out = vec![sa_dsp::FLOOR_DB; bins];
             let mut peak = [sa_dsp::FLOOR_DB];
-            let n = stft.n_columns(ch.len());
+            // Only full FFT frames (a trailing fragment would be zero-padded and striped); a
+            // chunk shorter than one FFT gives one padded frame.
+            let n = if ch.len() >= fft {
+                ch.len() / fft
+            } else {
+                stft.n_columns(ch.len())
+            };
             if n > 0 && ch.kind() == kind {
                 stft.compute_pooled(ch, 0, n, &mut out, &mut peak, &|| cancel())
                     .map_err(|_| Cancelled)?;
