@@ -282,9 +282,9 @@ impl PhasePlaneWin {
         shared: &Shared,
         carrier_guess: f64,
     ) -> PhasePlaneWin {
-        let br = shared.br_at_open(p);
+        let br = shared.br_at_open();
         let mut params = DemodParams {
-            carrier: shared.sc_at_open(p).unwrap_or(carrier_guess),
+            carrier: shared.sc_at_open().unwrap_or(carrier_guess),
             br: br.unwrap_or(DEFAULT_BR),
             n_ary: p.n_ary.unwrap_or(4),
             // SA 6.2.6.3 opens with PLL Quick (shot item275_3).
@@ -1973,18 +1973,14 @@ mod tests {
     /// Carrier and BR come from Sc / Br at open; later measurements do not move them.
     #[test]
     fn carrier_and_br_copied_at_open_only() {
+        // The document has its own Br / carrier; the session's measurements win (SA).
         let mut p = SignalParams::default();
-        p.set_baud_rate(Some(2400.0), sa_core::ParamSource::Measured);
-        p.set_carrier(Some(1729.3), sa_core::ParamSource::Measured);
-        let mut w = PhasePlaneWin::new(
-            1,
-            DocId(1),
-            "t".into(),
-            Selection::default(),
-            &p,
-            &Shared::default(),
-            0.0,
-        );
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        p.set_carrier(Some(1700.0), sa_core::ParamSource::Measured);
+        let mut sh = Shared::default();
+        sh.set_br(2400.0);
+        sh.set_sc(1729.3);
+        let mut w = PhasePlaneWin::new(1, DocId(1), "t".into(), Selection::default(), &p, &sh, 0.0);
         assert_eq!((w.params.carrier, w.params.br), (1729.3, 2400.0));
         assert!(w.dirty, "Br known: demodulate at once");
         p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Measured);
@@ -1994,7 +1990,19 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(w.params.br, 2400.0);
-        // No measurement: carrier from the H markers' guess, BR 1200, nothing started.
+        // A document Br without a session measurement is not taken: 33.33, nothing started.
+        let w = PhasePlaneWin::new(
+            3,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &p,
+            &Shared::default(),
+            1500.0,
+        );
+        assert_eq!((w.params.carrier, w.params.br), (1500.0, DEFAULT_BR));
+        assert!(!w.dirty);
+        // No measurement: carrier from the H markers' guess, BR 33.33, nothing started.
         let w = PhasePlaneWin::new(
             2,
             DocId(1),

@@ -324,13 +324,13 @@ impl WaveView {
     /// Follow the document's parameters and the session values: Hz scale, and the global Br
     /// of the overlay (the session's last Br, as in the sonogram's overlay); the LPF cut-off
     /// is copied from Br only the first time (when the window opens, spec §3.3: the
-    /// document's own Br, else the session's, else 33.33).
+    /// session's measured Br — the document's own never overrides it — else 33.33).
     pub fn set_doc_params(&mut self, p: &SignalParams, shared: &Shared) {
         self.hz_scale = p.hz_scale;
         self.br = shared.br;
         if !self.params_seen {
             self.params_seen = true;
-            let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
+            let br = shared.br_at_open().unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
         }
     }
@@ -1424,26 +1424,23 @@ mod tests {
     #[test]
     fn lpf_cutoff_copied_from_br_only_at_open() {
         let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
-        let mut sh = Shared::default();
-        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        // The document's own ADP Br 1200; the session measured 1199.9: that one is taken.
         let mut p = SignalParams::default();
-        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Measured);
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        let mut sh = Shared::default();
+        sh.set_br(1199.9);
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
         w.set_doc_params(&p, &sh);
-        assert_eq!(w.lpf_cutoff(), 1200.0);
+        assert_eq!(w.lpf_cutoff(), 1199.9);
         // A later measurement does not change the module's field (spec §3.3); the Info
         // overlay shows the session's last Br.
-        p.set_baud_rate(Some(600.0), sa_core::ParamSource::Measured);
         sh.set_br(600.0);
         w.set_doc_params(&p, &sh);
-        assert_eq!(w.lpf_cutoff(), 1200.0);
+        assert_eq!(w.lpf_cutoff(), 1199.9);
         assert_eq!(w.br, 600.0, "the Info overlay shows the last Br");
-        // Without a Br of the document the cut-off is the session's measured Br …
+        // Nothing measured in the session: SA's default Br 33.33, even with a document Br.
         let mut w = WaveView::new(2, &s, WaveMode::Signal);
-        w.set_doc_params(&SignalParams::default(), &sh);
-        assert_eq!(w.lpf_cutoff(), 600.0);
-        // … and without any measurement SA's default Br 33.33.
-        let mut w = WaveView::new(3, &s, WaveMode::Signal);
-        w.set_doc_params(&SignalParams::default(), &Shared::default());
+        w.set_doc_params(&p, &Shared::default());
         assert_eq!(w.lpf_cutoff(), DEFAULT_BR);
     }
 

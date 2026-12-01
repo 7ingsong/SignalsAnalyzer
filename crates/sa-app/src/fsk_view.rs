@@ -175,12 +175,11 @@ impl FskWin {
         title: &str,
         signal: Signal,
         sel: Selection,
-        params: &SignalParams,
         shared: &Shared,
         levels: u32,
         markers: Option<(f64, f64)>,
     ) -> FskWin {
-        let br = shared.br_at_open(params).unwrap_or(DEFAULT_BR);
+        let br = shared.br_at_open().unwrap_or(DEFAULT_BR);
         let levels = levels.clamp(2, demod::MAX_LEVELS);
         // Default markers: the 2 % / 98 % quantiles of a decimated copy.
         let (lo, hi) = markers.unwrap_or_else(|| quantiles(&signal, &sel));
@@ -1592,7 +1591,6 @@ mod tests {
             "t",
             s1.clone(),
             Selection::default(),
-            &SignalParams::default(),
             &Shared::default(),
             2,
             Some((1400.0, 1600.0)),
@@ -1646,7 +1644,6 @@ mod tests {
                 "t",
                 s.clone(),
                 Selection::default(),
-                &SignalParams::default(),
                 &Shared::default(),
                 4,
                 Some((-1.0, 1.0)),
@@ -1671,23 +1668,18 @@ mod tests {
     #[test]
     fn br_copied_at_open_and_default_map() {
         let s = Signal::new(vec![0.0f32; 800].into(), 8000.0, "f");
+        // The document has its own ADP Br 1200; the session measured 1199.9: the global last
+        // measurement wins.
         let mut p = SignalParams::default();
-        p.set_baud_rate(Some(1199.9), sa_core::ParamSource::Measured);
-        let mut w = FskWin::new(
-            1,
-            DocId(1),
-            "t",
-            s,
-            Selection::default(),
-            &p,
-            &Shared::default(),
-            2,
-            None,
-        );
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        let mut sh = Shared::default();
+        sh.set_br(1199.9);
+        let mut w = FskWin::new(1, DocId(1), "t", s, Selection::default(), &sh, 2, None);
         assert_eq!(w.params.br, 1199.9);
         assert_eq!(w.format, BitFormat::Symbols);
         // A later measurement does not change the running module.
         p.set_baud_rate(Some(600.0), sa_core::ParamSource::Measured);
+        sh.set_br(600.0);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             w.ui(ui, &p);
@@ -1732,7 +1724,6 @@ mod tests {
             "t",
             s,
             Selection::default(),
-            &SignalParams::default(),
             &Shared::default(),
             2,
             None,

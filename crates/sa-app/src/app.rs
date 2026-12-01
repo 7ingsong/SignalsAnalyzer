@@ -834,7 +834,8 @@ impl SaApp {
                 if let Some(node) = self.graph.get(id) {
                     let w = self.next_win + 1;
                     self.next_win = w;
-                    let br = node.params.baud_rate.map(|b| b.value);
+                    // Block from the session's measured Br (the document's never overrides it).
+                    let br = self.shared.br_at_open();
                     self.aofs.push(crate::aof_view::AofWin::new(
                         w,
                         id,
@@ -855,14 +856,13 @@ impl SaApp {
                     } else {
                         levels
                     };
-                    // BR: the document's / the session's Br, else SA's default 33.33.
+                    // BR: the session's Br, else SA's default 33.33.
                     self.fsks.push(crate::fsk_view::FskWin::new(
                         w,
                         id,
                         short_title(&node.title),
                         node.signal.clone(),
                         node.selection,
-                        &node.params,
                         &self.shared,
                         levels,
                         markers,
@@ -929,12 +929,12 @@ impl SaApp {
     }
 
     /// Open the Correction of BR dialog (C-4) for document `id`: Existent = the session's Br
-    /// (or the document's), Required = the nearest standard rate.
+    /// (33.33 while nothing was measured), Required = the nearest standard rate.
     fn open_correct_br(&mut self, id: DocId) {
-        let Some(n) = self.graph.get(id) else {
+        if self.graph.get(id).is_none() {
             return;
-        };
-        let br = self.shared.br_for(n.params.baud_rate.map(|b| b.value));
+        }
+        let br = self.shared.br;
         let num = |v: f64| crate::info_overlay::num(v, 2);
         self.correct_br = Some(CorrectBrDialog {
             doc: id,
@@ -1396,8 +1396,8 @@ impl SaApp {
         };
         let sel = with.map_or(node.selection, |w| w.2);
         let guess = sel.freq.map_or(0.0, |(a, b)| (a + b) / 2.0);
-        // Carrier / BR: the document's, else the session's Sc / Br, else the H markers' centre
-        // and SA's default 33.33 (the demodulation then waits for a real Br).
+        // Carrier / BR: the session's Sc / Br (the document's never override them), else the
+        // H markers' centre and SA's default 33.33 (the demodulation then waits for a Br).
         let mut pp = PhasePlaneWin::new(
             w,
             id,
@@ -2166,12 +2166,16 @@ impl SaApp {
 
     fn apply_result(&mut self, a: ResultAction) {
         match a {
+            // Adopting a measured value from a result window is a new measurement for the
+            // session (last measurement wins).
             ResultAction::SetBr(doc, v, src) => {
+                self.shared.set_br(v);
                 if let Some(n) = self.graph.get_mut(doc) {
                     n.params.set_baud_rate(Some(v), src);
                 }
             }
             ResultAction::SetCarrier(doc, v, src) => {
+                self.shared.set_sc(v);
                 if let Some(n) = self.graph.get_mut(doc) {
                     n.params.set_carrier(Some(v), src);
                 }
@@ -3509,16 +3513,19 @@ mod tests {
         assert!(mdi.open_maximized);
     }
 
-    /// Merge of UI-1 / UI-2: one Br / Sc for the whole session. A Br measured anywhere (here:
-    /// Measurement of Freq on another document) and the Sc of the Harmonics window reach
-    /// WaveForm (LPF), PhasePlane (BR, Carrier) and FSK dem (BR) when they open on a
-    /// document without values of its own; CloseAllWindows resets them to SA's defaults.
+    /// One Br / Sc for the whole session, and the global last measurement wins (SA): a
+    /// document with its own ADP Br 1200 / carrier 1700, the session measures Br 1199.9 and
+    /// Sc 1800 → WaveForm (LPF), PhasePlane (BR, Carrier) and FSK dem (BR) open with the
+    /// session's values. Nothing measured → 33.33 (and the H-marker carrier); CloseAllWindows
+    /// resets to that.
     #[test]
     fn measured_br_reaches_modules_at_open_and_close_all_resets_it() {
         use crate::fsk_view::FskWin;
         use crate::info_overlay::DEFAULT_BR;
         let s = sa_core::Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
-        let p = sa_core::SignalParams::default();
+        let mut p = sa_core::SignalParams::default();
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        p.set_carrier(Some(1700.0), sa_core::ParamSource::Adp);
         let open = |shared: &Shared| {
             let mut wf = WaveView::new(1, &s, WaveMode::Signal);
             wf.set_doc_params(&p, shared);
@@ -3537,7 +3544,6 @@ mod tests {
                 "t",
                 s.clone(),
                 Selection::default(),
-                &p,
                 shared,
                 2,
                 Some((-1.0, 1.0)),
@@ -3554,11 +3560,17 @@ mod tests {
         assert_eq!(
             open(&shared),
             (DEFAULT_BR, DEFAULT_BR, 1500.0, DEFAULT_BR),
-            "nothing measured: 33.33, carrier from the H markers"
+            "nothing measured: 33.33, carrier from the H markers (the document's are not used)"
         );
-        shared.set_br(1200.0);
+        shared.set_br(1199.9);
         shared.set_sc(1800.0);
-        assert_eq!(open(&shared), (1200.0, 1200.0, 1800.0, 1200.0));
+        assert_eq!(open(&shared), (1199.9, 1199.9, 1800.0, 1199.9));
+        // push_shared_to_doc: the session's values overwrite the document's (Session source).
+        let mut q = p;
+        assert!(shared.apply_to(&mut q, true));
+        assert_eq!(q.baud_rate.unwrap().value, 1199.9);
+        assert_eq!(q.baud_rate.unwrap().source, sa_core::ParamSource::Session);
+        assert_eq!(q.carrier.unwrap().value, 1800.0);
         // The last measurement wins.
         shared.set_br(2400.0);
         assert_eq!(open(&shared).0, 2400.0);
