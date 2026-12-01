@@ -8,6 +8,8 @@ mod fsk_view;
 mod harmonics_view;
 mod hist_panel;
 mod loader;
+mod markers;
+mod mdi;
 mod ofdm_view;
 mod overview;
 mod params_bar;
@@ -62,9 +64,22 @@ struct Args {
     /// Initial Image (dynamic range, dB).
     #[arg(long)]
     image: Option<f32>,
-    /// Load stereo files given on the command line as I/Q without asking.
+    /// Fixed Top level in dB (default: automatic level from the visible sonogram).
+    #[arg(long, allow_negative_numbers = true)]
+    top: Option<f32>,
+    /// Load stereo files given on the command line as I/Q without asking (RAW: interleaved
+    /// I/Q).
     #[arg(long)]
     iq: bool,
+    /// Open the files as headerless data of this format without the dialog: u8, i8, i16, i24,
+    /// i32, f32, f64 (real; with --iq: I/Q) or cf32, cf64, cs16, cs8, cu8 (I/Q). Files with a
+    /// raw extension (.cf32, .cs16, .cu8, .raw, .iq, .bin…) are detected anyway; SDR file-name
+    /// hints (`_48000SPS`, `_10845000HZ`, `_14485kHz`) prefill format and rate.
+    #[arg(long, value_name = "FORMAT", value_parser = parse_raw)]
+    raw: Option<(sa_io::SampleType, bool)>,
+    /// Sample rate (Hz) of RAW files given on the command line (overrides file-name hints).
+    #[arg(long, value_name = "HZ")]
+    sr: Option<f64>,
     /// Show the waveform strip.
     #[arg(long)]
     waveform: bool,
@@ -110,6 +125,9 @@ struct Args {
     /// H markers LO:HI Hz on the --op result.
     #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
     derived_select_freq: Option<(f64, f64)>,
+    /// Maximize the first signal window (inside the main window).
+    #[arg(long)]
+    maximize: bool,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -125,6 +143,12 @@ fn parse_size(s: &str) -> Result<(f32, f32), String> {
         return Err("size must be at least 320x240".into());
     }
     Ok((w, h))
+}
+
+fn parse_raw(s: &str) -> Result<(sa_io::SampleType, bool), String> {
+    sa_io::parse_raw_kind(s).ok_or_else(|| {
+        format!("unknown raw format '{s}' (u8, i8, i16, i24, i32, f32, f64, cf32, cs16, cs8, cu8)")
+    })
 }
 
 fn parse_pair(s: &str) -> Result<(f64, f64), String> {
@@ -225,6 +249,7 @@ fn main() -> eframe::Result {
         alc: args.alc,
         show_waveform: args.waveform,
         image_db: args.image,
+        top_db: args.top,
         view_time: args.view_time,
         view_freq: args.view_freq,
     };
@@ -239,6 +264,9 @@ fn main() -> eframe::Result {
         }),
         view,
         iq: args.iq,
+        raw: args.raw,
+        maximize: args.maximize,
+        raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,
         measure,
@@ -253,19 +281,35 @@ fn main() -> eframe::Result {
             })
             .collect(),
     };
+    let shot = opts.screenshot.is_some();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Signals Analyzer")
+        .with_inner_size([w, h])
+        .with_min_inner_size([640.0, 400.0])
+        .with_drag_and_drop(true);
+    if shot {
+        // Screenshot mode: visible, focused and on top, so the OS does not consider the window
+        // occluded (the app also asks eframe to paint while hidden, see `SaApp::logic`).
+        viewport = viewport
+            .with_visible(true)
+            .with_active(true)
+            .with_always_on_top();
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Signals Analyzer")
-            .with_inner_size([w, h])
-            .with_min_inner_size([640.0, 400.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let r = eframe::run_native(
         "Signals Analyzer",
         options,
         Box::new(|cc| Ok(Box::new(app::SaApp::new(cc, opts)))),
-    )
+    );
+    // Screenshot mode: non-zero when the PNG could not be saved.
+    let code = screenshot::EXIT_CODE.load(std::sync::atomic::Ordering::Acquire);
+    if r.is_ok() && code != 0 {
+        std::process::exit(code);
+    }
+    r
 }
 
 #[cfg(test)]
@@ -291,5 +335,16 @@ mod tests {
         .unwrap();
         assert_eq!(a.select_freq, Some((-500.0, 500.0)));
         assert_eq!(a.files, vec![PathBuf::from("a.wav")]);
+        let a = Args::try_parse_from(["signals-analyzer", "--raw", "cf32", "--sr", "48000", "x"])
+            .unwrap();
+        assert_eq!(a.raw, Some((sa_io::SampleType::F32, true)));
+        assert_eq!(a.sr, Some(48000.0));
+        assert!(Args::try_parse_from(["signals-analyzer", "--raw", "zz", "x"]).is_err());
+        assert_eq!(screenshot::exit_code(Some(&Ok(()))), 0);
+        assert_eq!(
+            screenshot::exit_code(Some(&Err("disk full".into()))),
+            screenshot::EXIT_SAVE_FAILED
+        );
+        assert_eq!(screenshot::exit_code(None), screenshot::EXIT_SAVE_FAILED);
     }
 }

@@ -85,6 +85,13 @@ pub struct StartupOptions {
     pub derived_freq: Option<(f64, f64)>,
     /// PhasePlane settings `KEY=VALUE` for `--open phaseplane` (screenshot mode).
     pub demod: Vec<(String, String)>,
+    /// `--raw FORMAT`: open the command-line files as headerless data of this sample type
+    /// (and I/Q flag), without the "Open As Data" dialog.
+    pub raw: Option<(SampleType, bool)>,
+    /// `--sr N`: sample rate of command-line RAW files (overrides file-name hints).
+    pub raw_sr: Option<f64>,
+    /// Maximize the first document window.
+    pub maximize: bool,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -149,6 +156,8 @@ struct SaveDialog {
 struct RawDialog {
     path: PathBuf,
     format: RawFormat,
+    /// What the extension / file name told (shown in the dialog).
+    hints: sa_io::RawHints,
 }
 
 /// The Signals Analyzer application.
@@ -218,6 +227,14 @@ pub struct SaApp {
     bitwins: Vec<crate::bits_view::BitWin>,
     /// OFDM windows (O-1…O-36).
     ofdms: Vec<crate::ofdm_view::OfdmWin>,
+    /// Files given on the command line (`--raw` / `--sr` apply to them only).
+    cli_files: Vec<PathBuf>,
+    cli_raw: Option<(SampleType, bool)>,
+    cli_raw_sr: Option<f64>,
+    /// Maximize / restore / tile / cascade of the inner windows.
+    mdi: crate::mdi::Mdi,
+    /// Maximize the next document window (`--maximize`).
+    maximize_next: bool,
 }
 
 /// An OFDM window to open on a derived document once it is loaded (O-23: Resample to Fd and
@@ -281,7 +298,15 @@ impl SaApp {
             vmws: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
+            cli_files: opts.files.clone(),
+            cli_raw: opts.raw,
+            cli_raw_sr: opts.raw_sr,
+            mdi: crate::mdi::Mdi::default(),
+            maximize_next: opts.maximize,
         };
+        if let Some(s) = &app.screenshot {
+            s.start_watchdog(&app.ctx);
+        }
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
             app.open_wav(p);
@@ -295,10 +320,14 @@ impl SaApp {
             .unwrap_or_else(|| path.display().to_string())
     }
 
-    /// Start opening a WAV file: parse the header in the background first.
+    /// Start opening a file: parse the WAV header in the background first; files with a raw
+    /// extension go to "Open As Data" (F-3, F-9).
     fn open_wav(&mut self, path: PathBuf) {
         let label = format!("Reading header of {}", Self::file_name(&path));
-        let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::probe(path, ctx));
+        let force_raw = self.cli_raw.is_some() && self.cli_files.contains(&path);
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::probe(path, force_raw, ctx)
+        });
         self.jobs.push(PendingJob {
             label,
             handle,
@@ -389,6 +418,9 @@ impl SaApp {
             },
         );
         self.opened += 1;
+        if std::mem::take(&mut self.maximize_next) {
+            self.mdi.toggle(doc_window_id(id));
+        }
         self.active = Some(id);
         self.focus = Some(id);
 
@@ -775,6 +807,11 @@ impl SaApp {
                 self.start_play(id);
             }
             ViewAction::StopPlay => {}
+            ViewAction::StopJobs => {
+                for j in self.jobs.iter().filter(|j| !j.audio) {
+                    j.handle.cancel();
+                }
+            }
         }
     }
 
@@ -985,6 +1022,43 @@ impl SaApp {
                             path,
                             format,
                             channel: 0,
+                        });
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::ProbedRaw {
+                    path,
+                    mut format,
+                    hints,
+                })) => {
+                    let cli = self.cli_files.contains(&path);
+                    if cli {
+                        if let Some((t, iq)) = self.cli_raw {
+                            format.sample_type = t;
+                            format.interleaved_iq = iq || self.auto_iq;
+                        } else if self.auto_iq {
+                            format.interleaved_iq = true;
+                        }
+                        if let Some(sr) = self.cli_raw_sr {
+                            format.sample_rate = sr;
+                        }
+                    }
+                    // Command-line / screenshot mode never shows the dialog.
+                    let direct = self.screenshot.is_some()
+                        || (cli && (self.cli_raw.is_some() || self.cli_raw_sr.is_some()));
+                    if direct {
+                        if hints.sample_rate.is_none() && !(cli && self.cli_raw_sr.is_some()) {
+                            eprintln!(
+                                "{}: no sample rate in the file name, using {} Hz (use --sr)",
+                                path.display(),
+                                format.sample_rate
+                            );
+                        }
+                        self.start_load(path, LoadSource::Raw(format));
+                    } else {
+                        self.raw_dialog = Some(RawDialog {
+                            path,
+                            format,
+                            hints,
                         });
                     }
                 }
@@ -1473,20 +1547,24 @@ impl SaApp {
                 w.open = false;
                 continue;
             };
-            egui::Window::new(w.title())
-                .id(Id::unique(("phaseplane", w.id)))
-                .open(&mut open)
-                .default_rect(egui::Rect::from_min_size(
+            self.mdi.show(
+                ctx,
+                Id::unique(("phaseplane", w.id)),
+                RichText::new(w.title()),
+                &mut open,
+                egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.04 + off, area.height() * 0.03 + off),
                     egui::vec2(area.width() * 0.92, area.height() * 0.94),
-                ))
-                .min_size([640.0, 420.0])
-                .resizable(true)
-                .show(ctx, |ui| {
+                ),
+                [640.0, 420.0],
+                area,
+                false,
+                |ui| {
                     for a in w.ui(ui, &mut node.params, &docs) {
                         pp_actions.push((w.id, a));
                     }
-                });
+                },
+            );
             w.open = open;
         }
         for w in self.phaseplanes.iter().filter(|w| !w.open) {
@@ -1500,20 +1578,24 @@ impl SaApp {
         for (k, h) in self.harmonics.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
             let mut open = h.open;
-            egui::Window::new(&h.title)
-                .id(Id::unique(("harmonics", h.id)))
-                .open(&mut open)
-                .default_rect(egui::Rect::from_min_size(
+            self.mdi.show(
+                ctx,
+                Id::unique(("harmonics", h.id)),
+                RichText::new(&h.title),
+                &mut open,
+                egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.08 + off, area.height() * 0.1 + off),
                     egui::vec2(area.width() * 0.86, area.height() * 0.8),
-                ))
-                .min_size([560.0, 320.0])
-                .resizable(true)
-                .show(ctx, |ui| {
+                ),
+                [560.0, 320.0],
+                area,
+                false,
+                |ui| {
                     for a in h.ui(ui) {
                         h_actions.push((h.id, a));
                     }
-                });
+                },
+            );
             h.open = open;
         }
         for h in self.harmonics.iter().filter(|h| !h.open) {
@@ -1669,16 +1751,21 @@ impl SaApp {
         let mut aof_actions = Vec::new();
         for (k, w) in self.aofs.iter_mut().enumerate() {
             let mut open = w.open;
-            egui::Window::new(&w.title)
-                .id(Id::unique(("aof", w.id)))
-                .open(&mut open)
-                .default_rect(rect(k, 0.9, 0.9))
-                .min_size([600.0, 360.0])
-                .show(ctx, |ui| {
+            self.mdi.show(
+                ctx,
+                Id::unique(("aof", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k, 0.9, 0.9),
+                [600.0, 360.0],
+                area,
+                false,
+                |ui| {
                     for a in w.ui(ui) {
                         aof_actions.push((w.doc, a));
                     }
-                });
+                },
+            );
             w.open = open;
         }
         self.aofs
@@ -1701,16 +1788,21 @@ impl SaApp {
                 continue;
             };
             let params = node.params;
-            egui::Window::new(w.title())
-                .id(Id::unique(("fsk", w.id)))
-                .open(&mut open)
-                .default_rect(rect(k, 0.94, 0.92))
-                .min_size([700.0, 460.0])
-                .show(ctx, |ui| {
+            self.mdi.show(
+                ctx,
+                Id::unique(("fsk", w.id)),
+                RichText::new(w.title()),
+                &mut open,
+                rect(k, 0.94, 0.92),
+                [700.0, 460.0],
+                area,
+                false,
+                |ui| {
                     for a in w.ui(ui, &params) {
                         fsk_actions.push((w.doc, a));
                     }
-                });
+                },
+            );
             w.open = open;
         }
         self.fsks.retain(|w| w.open);
@@ -1732,23 +1824,33 @@ impl SaApp {
         }
         for (k, w) in self.vmws.iter_mut().enumerate() {
             let mut open = w.open;
-            egui::Window::new(&w.title)
-                .id(Id::unique(("vmw", w.id)))
-                .open(&mut open)
-                .default_rect(rect(k, 0.9, 0.9))
-                .min_size([500.0, 320.0])
-                .show(ctx, |ui| w.ui(ui));
+            self.mdi.show(
+                ctx,
+                Id::unique(("vmw", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k, 0.9, 0.9),
+                [500.0, 320.0],
+                area,
+                false,
+                |ui| w.ui(ui),
+            );
             w.open = open;
         }
         self.vmws.retain(|w| w.open);
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
-            egui::Window::new(&w.title)
-                .id(Id::unique(("bits", w.id)))
-                .open(&mut open)
-                .default_rect(rect(k + 1, 0.85, 0.8))
-                .min_size([420.0, 260.0])
-                .show(ctx, |ui| w.ui(ui));
+            self.mdi.show(
+                ctx,
+                Id::unique(("bits", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k + 1, 0.85, 0.8),
+                [420.0, 260.0],
+                area,
+                false,
+                |ui| w.ui(ui),
+            );
             w.open = open;
         }
         self.bitwins.retain(|w| w.open);
@@ -1861,6 +1963,7 @@ impl SaApp {
                     if let Some(p) = rfd::FileDialog::new()
                         .set_title("Open")
                         .add_filter("WAV files", &["wav", "WAV"])
+                        .add_filter("SDR I/Q (raw)", &sa_io::hints::RAW_EXTENSIONS)
                         .add_filter("All files", &["*"])
                         .pick_file()
                     {
@@ -1869,9 +1972,15 @@ impl SaApp {
                 }
                 if ui.button("Open As Data…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().set_title("Open As Data").pick_file() {
-                        // Prefill from a sidecar written by Save As, if any (E-1).
-                        let format = sa_io::read_sidecar(&p).unwrap_or_default();
-                        self.raw_dialog = Some(RawDialog { path: p, format });
+                        // Prefill from a sidecar written by Save As (E-1), else from the SDR
+                        // file-name hints (F-9).
+                        let format = sa_io::guess_raw_format(&p);
+                        let hints = sa_io::RawHints::from_path(&p);
+                        self.raw_dialog = Some(RawDialog {
+                            path: p,
+                            format,
+                            hints,
+                        });
                     }
                 }
                 if ui
@@ -1919,6 +2028,42 @@ impl SaApp {
             });
             ui.menu_button("Window", |ui| {
                 ui.checkbox(&mut self.show_history, "History");
+                ui.separator();
+                let ids: Vec<Id> = self.graph.ids().into_iter().map(doc_window_id).collect();
+                if ui
+                    .add_enabled(!ids.is_empty(), egui::Button::new("Tile"))
+                    .on_hover_text("Arrange the signal windows in a grid")
+                    .clicked()
+                {
+                    self.mdi.tile(&ids, self.doc_area);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!ids.is_empty(), egui::Button::new("Cascade"))
+                    .on_hover_text("Arrange the signal windows in a cascade")
+                    .clicked()
+                {
+                    self.mdi.cascade(&ids, self.doc_area);
+                    ui.close();
+                }
+                let active = self.active.map(doc_window_id);
+                let max = active.is_some_and(|a| self.mdi.is_maximized(a));
+                if ui
+                    .add_enabled(
+                        active.is_some(),
+                        egui::Button::new(if max {
+                            "Restore active window"
+                        } else {
+                            "Maximize active window"
+                        }),
+                    )
+                    .on_hover_text("Also: the button in the window title, or double-click on it")
+                    .clicked()
+                    && let Some(a) = active
+                {
+                    self.mdi.toggle(a);
+                    ui.close();
+                }
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("About").clicked() {
@@ -1996,6 +2141,12 @@ impl SaApp {
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
         let playing = self.play_req.map(|(d, _)| d);
+        // Process indicator of the lower panel (functions 4–5): the oldest running job.
+        let busy: Option<(String, f32)> = self
+            .jobs
+            .iter()
+            .find(|j| !j.audio)
+            .map(|j| (j.label.clone(), j.handle.progress()));
         for id in self.graph.ids() {
             let (Some(node), Some(view)) = (self.graph.get_mut(id), self.views.get_mut(&id)) else {
                 continue;
@@ -2015,43 +2166,44 @@ impl SaApp {
             view.sono.playing = playing == Some(id);
             let full =
                 view.body != OpenAs::Sonogram && view.wave.as_ref().is_some_and(|w| w.fullscreen);
-            let mut win = egui::Window::new(title)
-                .id(doc_window_id(id))
-                .open(&mut view.open)
-                .default_rect(rect)
-                .min_size([480.0, 320.0])
-                .resizable(true)
-                .collapsible(true);
-            if full {
-                win = win.fixed_rect(area.shrink(2.0));
-            }
-            let resp = win.show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    egui::CollapsingHeader::new("Info")
-                        .id_salt(("info", id.0))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            info_grid(ui, id, &info, &view.details);
-                        });
-                });
-                crate::params_bar::params_bar(ui, ("doc", id.0), &mut node.params);
-                ui.separator();
-                let a = match (view.body, view.wave.as_mut()) {
-                    (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
-                        w.hz_scale = node.params.hz_scale;
-                        w.ui(ui, &mut node.selection, &node.signal)
-                    }
-                    _ => view.sono.ui(
-                        ui,
-                        &mut node.selection,
-                        &node.signal,
-                        &node.params,
-                        &view.overview,
-                        render_ok,
-                    ),
-                };
-                actions.extend(a.into_iter().map(|a| (id, a)));
-            });
+            let resp = self.mdi.show(
+                ctx,
+                doc_window_id(id),
+                title,
+                &mut view.open,
+                rect,
+                [480.0, 320.0],
+                area,
+                full,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        egui::CollapsingHeader::new("Info")
+                            .id_salt(("info", id.0))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                info_grid(ui, id, &info, &view.details);
+                            });
+                    });
+                    crate::params_bar::params_bar(ui, ("doc", id.0), &mut node.params);
+                    ui.separator();
+                    let a = match (view.body, view.wave.as_mut()) {
+                        (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
+                            w.hz_scale = node.params.hz_scale;
+                            w.ui(ui, &mut node.selection, &node.signal)
+                        }
+                        _ => view.sono.ui(
+                            ui,
+                            &mut node.selection,
+                            &node.signal,
+                            &node.params,
+                            &view.overview,
+                            render_ok,
+                            busy.as_ref().map(|(l, p)| (l.as_str(), *p)),
+                        ),
+                    };
+                    actions.extend(a.into_iter().map(|a| (id, a)));
+                },
+            );
             if let Some(r) = resp
                 && Some(r.response.layer_id) == top
             {
@@ -2063,24 +2215,26 @@ impl SaApp {
                 && let Some(w) = view.wave.as_mut()
             {
                 let mut open = true;
-                let mut win = egui::Window::new(format!("WF: {}  {}", node.title, id))
-                    .id(wave_window_id(id))
-                    .open(&mut open)
-                    .default_rect(egui::Rect::from_center_size(
+                let full = w.fullscreen;
+                let r = self.mdi.show(
+                    ctx,
+                    wave_window_id(id),
+                    RichText::new(format!("WF: {}  {}", node.title, id)),
+                    &mut open,
+                    egui::Rect::from_center_size(
                         area.center(),
                         egui::vec2(area.width() * 0.8, area.height() * 0.6),
-                    ))
-                    .min_size([420.0, 260.0])
-                    .resizable(true);
-                if w.fullscreen {
-                    win = win.fixed_rect(area.shrink(2.0));
-                }
-                let r = win.show(ctx, |ui| {
-                    crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
-                    ui.separator();
-                    w.hz_scale = node.params.hz_scale;
-                    w.ui(ui, &mut node.selection, &node.signal)
-                });
+                    ),
+                    [420.0, 260.0],
+                    area,
+                    full,
+                    |ui| {
+                        crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
+                        ui.separator();
+                        w.hz_scale = node.params.hz_scale;
+                        w.ui(ui, &mut node.selection, &node.signal)
+                    },
+                );
                 if let Some(r) = r {
                     if let Some(a) = r.inner {
                         actions.extend(a.into_iter().map(|a| (id, a)));
@@ -2114,6 +2268,8 @@ impl SaApp {
                 self.stop_playback();
             }
             self.views.remove(&id);
+            self.mdi.forget(doc_window_id(id));
+            self.mdi.forget(wave_window_id(id));
             self.graph.remove(id);
             self.forget_gpu(id);
             let gone: Vec<u64> = self
@@ -2151,20 +2307,24 @@ impl SaApp {
         for (k, sp) in self.spectra.iter_mut().enumerate() {
             let off = 20.0 * (k % 6) as f32;
             let mut open = sp.open;
-            egui::Window::new(&sp.title)
-                .id(Id::unique(("spectrum", sp.id)))
-                .open(&mut open)
-                .default_rect(egui::Rect::from_min_size(
+            self.mdi.show(
+                ctx,
+                Id::unique(("spectrum", sp.id)),
+                RichText::new(&sp.title),
+                &mut open,
+                egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.12 + off, area.height() * 0.18 + off),
                     egui::vec2(area.width() * 0.82, area.height() * 0.72),
-                ))
-                .min_size([520.0, 280.0])
-                .resizable(true)
-                .show(ctx, |ui| {
+                ),
+                [520.0, 280.0],
+                area,
+                false,
+                |ui| {
                     for a in sp.ui(ui) {
                         sp_actions.push((sp.id, sp.doc, a));
                     }
-                });
+                },
+            );
             sp.open = open;
         }
         let closed: Vec<u64> = self
@@ -2388,6 +2548,11 @@ impl SaApp {
             ui.set_width(380.0);
             ui.heading("Open As Data");
             ui.label(Self::file_name(&d.path));
+            if !d.hints.is_empty() {
+                ui.label(
+                    RichText::new(format!("From the file name: {}", d.hints.describe())).weak(),
+                );
+            }
             ui.add_space(8.0);
             egui::Grid::new("raw_grid").num_columns(2).show(ui, |ui| {
                 ui.label("Sample type");
@@ -2567,6 +2732,16 @@ fn info_grid(
 }
 
 impl eframe::App for SaApp {
+    /// Runs every frame, also when the window is occluded or minimized (eframe then skips
+    /// `ui`). Screenshot mode asks for the UI to run and paint anyway — a terminal or another
+    /// window covering the new window must not stall the screenshot.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.screenshot.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_jobs();
         self.handle_drops(ui);
@@ -2656,7 +2831,10 @@ impl eframe::App for SaApp {
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())
                 && !self.startup_bits;
-            let loading = !self.jobs.is_empty() || self.graph.len() < shot.expected_docs();
+            // A file that failed to open never arrives: with an error shown and no job left the
+            // screenshot is taken at once (it shows the error).
+            let loading = !self.jobs.is_empty()
+                || (self.graph.len() < shot.expected_docs() && self.errors.is_empty());
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }
     }

@@ -46,6 +46,13 @@ pub enum LoadSource {
 pub enum JobResult {
     /// WAV header parsed; the UI decides which channel(s) to load.
     Probed { path: PathBuf, format: WavFormat },
+    /// A raw file (by extension, or forced by `--raw`): the guessed RAW format (sidecar or
+    /// SDR file-name hints) and the hints themselves, for the "Open As Data" dialog (F-3, F-9).
+    ProbedRaw {
+        path: PathBuf,
+        format: RawFormat,
+        hints: sa_io::RawHints,
+    },
     /// Signal decoded, or produced by an operation (`Loaded::parent` set).
     Loaded(Box<Loaded>),
     /// A file was written (Save As).
@@ -131,13 +138,29 @@ pub type JobValue = Result<JobResult, String>;
 pub type JobBody = Result<JobValue, Cancelled>;
 
 /// Parse a WAV header.
-pub fn probe(path: PathBuf, _ctx: &JobContext) -> JobBody {
+pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
+    if force_raw || sa_io::looks_raw(&path) {
+        let hints = sa_io::RawHints::from_path(&path);
+        let format = sa_io::guess_raw_format(&path);
+        return Ok(Ok(JobResult::ProbedRaw {
+            path,
+            format,
+            hints,
+        }));
+    }
     Ok(WavFile::open(&path)
         .map(|w| JobResult::Probed {
             path: path.clone(),
             format: w.format().clone(),
         })
-        .map_err(|e| format!("{}: {e}", path.display())))
+        .map_err(|e| {
+            let hint = if sa_io::not_wav_hint(&path) {
+                " — use File ▸ Open As Data… to read it as raw samples"
+            } else {
+                ""
+            };
+            format!("{}: {e}{hint}", path.display())
+        }))
 }
 
 /// Decode a file and compute its overview.
@@ -177,7 +200,13 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
             ))
         }),
         LoadSource::Raw(fmt) => RawFile::open(&path, fmt).and_then(|r| {
-            let details = vec![("File size".to_string(), format!("{} bytes", r.file_len()))];
+            let mut details = vec![("File size".to_string(), format!("{} bytes", r.file_len()))];
+            if let Some(c) = sa_io::RawHints::from_path(&path).center_hz {
+                details.push((
+                    "Centre frequency (file name)".to_string(),
+                    format!("{c} Hz"),
+                ));
+            }
             let sig = r.read_signal_with_progress(&mut progress)?;
             let meta = sa_io::read_sidecar_meta(&path);
             Ok((

@@ -1,0 +1,214 @@
+//! QA of the automatic sonogram level (S-3, S-6) on real tiles from `SonogramModel`:
+//! known noise floor and tone power, Top / bottom placement, all-zero / constant input,
+//! a huge carrier vs weak signals, leading digital silence, hysteresis / stability.
+
+use std::time::{Duration, Instant};
+
+use sa_analysis::SonogramModel;
+use sa_analysis::levels::{
+    FLOOR_MARGIN_DB, HYSTERESIS_DB, MIN_ABOVE_FLOOR_DB, auto_top_db, level_stats, with_hysteresis,
+};
+use sa_core::{Complex32, Samples};
+use sa_dsp::{StftParams, WindowKind};
+
+const IMAGE: f32 = 50.0;
+
+fn params(n: usize) -> StftParams {
+    StftParams {
+        fft_size: n,
+        hop: n,
+        window: WindowKind::Hann,
+    }
+}
+
+/// Stats of the whole signal at full resolution (level 0) once every tile is ready.
+fn stats(x: Samples, sr: f64, n: usize) -> sa_analysis::levels::LevelStats {
+    stats_range(x, sr, n, None)
+}
+
+fn stats_range(
+    x: Samples,
+    sr: f64,
+    n: usize,
+    t: Option<(f64, f64)>,
+) -> sa_analysis::levels::LevelStats {
+    let m = SonogramModel::new(x, sr, params(n)).unwrap();
+    let l = m.layout();
+    let (t0, t1) = t.unwrap_or((l.col_to_time(0.0), l.col_to_time(l.n_cols as f64)));
+    let (f_lo, f_hi) = l.full_freq_range();
+    let start = Instant::now();
+    let v = loop {
+        let v = m.tiles_for_view(t0, t1, l.n_cols as f32 * 2.0);
+        if v.missing == 0 {
+            break v;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "tiles timeout");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    level_stats(&v.tiles, t0, t1, f_lo, f_hi).expect("no stats")
+}
+
+fn db(a: f64) -> f32 {
+    (20.0 * a.log10()) as f32
+}
+
+/// Complex tone of amplitude A (−40 dBFS) in complex white noise: median ≈ per-bin noise
+/// power, high percentile ≈ tone, Top = tone + 5 dB within the clamps, bottom = Top − Image
+/// lies below the floor.
+#[test]
+fn tone_in_noise_known_levels() {
+    let sr = 48_000.0;
+    let n = 256;
+    let len = 48_000 * 4;
+    let amp = 0.01; // −40 dBFS
+    let rms = 1e-3; // per-bin floor: 10·log10(rms²·ENBW/N)
+    let tone = sa_gen::complex_tone(sr, len, 6_000.0, amp);
+    let noise = sa_gen::white_noise(len, rms, true, 3);
+    let x: Samples = match (&tone, &noise) {
+        (Samples::Complex(a), Samples::Complex(b)) => a
+            .iter()
+            .zip(b.iter())
+            .map(|(u, v)| *u + *v)
+            .collect::<Vec<Complex32>>()
+            .into(),
+        _ => unreachable!(),
+    };
+    let s = stats(x, sr, n);
+    let floor = (10.0 * (rms * rms * 1.5 / n as f64).log10()) as f32;
+    // Median of |X|² of complex Gaussian noise is ln2 ≈ −1.6 dB below the mean.
+    assert!(
+        (s.median_db - (floor - 1.6)).abs() < 2.0,
+        "median {} vs floor {floor}",
+        s.median_db
+    );
+    assert!((s.max_db - db(amp)).abs() < 1.0, "max {}", s.max_db);
+    // Tone (±1–2 bins of 256 = ~1.2 %) is above the 99.5th percentile.
+    // p99.5 lands on the main lobe (Hann side bins are −6 dB).
+    assert!((s.high_db - db(amp)).abs() < 7.0, "high {}", s.high_db);
+    let top = auto_top_db(&s, IMAGE);
+    let expected = (s.high_db + 5.0).clamp(
+        s.median_db + MIN_ABOVE_FLOOR_DB,
+        s.median_db + IMAGE - FLOOR_MARGIN_DB,
+    );
+    assert_eq!(top, expected);
+    assert!(
+        (top - db(amp)).abs() <= 6.0,
+        "top {top} vs tone {}",
+        db(amp)
+    );
+    let bottom = top - IMAGE;
+    assert!(
+        bottom < s.median_db - FLOOR_MARGIN_DB + 0.01,
+        "bottom {bottom} median {}",
+        s.median_db
+    );
+}
+
+/// Weak SDR-like recording (floor ≈ −110 dB, signals ≈ −80 dB): the top follows the data,
+/// not 0 dBFS.
+#[test]
+fn weak_recording_is_not_black() {
+    let sr = 50_000.0;
+    let len = 50_000 * 2;
+    let x = sa_gen::add_awgn(&sa_gen::complex_tone(sr, len, -7_000.0, 1e-4), 20.0, 5);
+    let s = stats(x, sr, 512);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(top < -60.0 && top > -100.0, "top {top} {s:?}");
+    assert!(s.median_db > top - IMAGE, "floor below the palette");
+}
+
+/// All-zero, constant (DC) and noise-only inputs: finite levels, no panic, floor inside the
+/// palette.
+#[test]
+fn zero_constant_and_noise_only() {
+    let sr = 8_000.0;
+    let len = 8_000 * 2;
+    // Zeros (STFT floor −300 dB everywhere).
+    let z: Samples = vec![0.0f32; len].into();
+    let s = stats(z, sr, 256);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(top.is_finite(), "{top}");
+    // Constant DC: one strong bin.
+    let c: Samples = vec![0.5f32; len].into();
+    let s = stats(c, sr, 256);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(top.is_finite(), "{top} {s:?}");
+    // Noise only: top = median + 35.
+    let w = sa_gen::white_noise(len, 0.01, false, 1);
+    let s = stats(w, sr, 256);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(
+        (top - (s.median_db + MIN_ABOVE_FLOOR_DB)).abs() < 1e-3,
+        "{top} {s:?}"
+    );
+}
+
+/// A full-scale carrier next to weak signals: the weak ones stay visible (floor in the
+/// palette), the carrier saturates.
+#[test]
+fn huge_carrier_vs_weak_signals() {
+    let sr = 48_000.0;
+    let len = 48_000 * 2;
+    let x = sa_gen::multitone(
+        sr,
+        len,
+        &[
+            (3_000.0, 0.9, 0.0),
+            (9_000.0, 3e-4, 0.0),
+            (12_000.0, 3e-4, 0.0),
+        ],
+    );
+    let x = sa_gen::add_awgn(&x, 40.0, 2); // floor ~ far below the weak tones
+    let s = stats(x, sr, 512);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(top <= s.median_db + IMAGE - FLOOR_MARGIN_DB + 1e-3);
+    assert!(top < s.max_db, "carrier should saturate: top {top} {s:?}");
+    // Weak tones at −76 dBFS (amplitude 3e-4 real → −76.5 dB) are above the bottom.
+    assert!(
+        db(3e-4) > top - IMAGE,
+        "weak tones below the palette: top {top}"
+    );
+}
+
+/// A recording with leading digital silence (zeros) over 60 % of the view: the level must
+/// follow the actual signal, not the −300 dB STFT floor of the silent part.
+#[test]
+fn leading_digital_silence_does_not_wreck_the_level() {
+    let sr = 8_000.0;
+    let len = 8_000 * 10;
+    let sig = sa_gen::add_awgn(&sa_gen::tone(sr, len, 1_000.0, 0.01, 0.0), 20.0, 4);
+    let mut v = match sig {
+        Samples::Real(r) => r.to_vec(),
+        _ => unreachable!(),
+    };
+    for x in v.iter_mut().take(len * 6 / 10) {
+        *x = 0.0;
+    }
+    let s = stats(v.into(), sr, 256);
+    let top = auto_top_db(&s, IMAGE);
+    // The real signal is a −46 dBFS tone (0.01 real → −46 dB) over a noise floor ~−80 dB.
+    assert!(
+        top > -80.0,
+        "top {top} dB: digital silence (STFT floor −300 dB) pulled the level down, the \
+         signal saturates; stats {s:?}"
+    );
+}
+
+/// Stability: the same signal with a different noise seed / slightly shifted view does not
+/// move the level by more than the hysteresis.
+#[test]
+fn stable_under_small_changes() {
+    let sr = 8_000.0;
+    let len = 8_000 * 8;
+    let mk = |seed| sa_gen::add_awgn(&sa_gen::tone(sr, len, 1_500.0, 0.05, 0.0), 15.0, seed);
+    let a = auto_top_db(&stats(mk(1), sr, 256), IMAGE);
+    let b = auto_top_db(&stats(mk(2), sr, 256), IMAGE);
+    assert!((a - b).abs() < HYSTERESIS_DB, "{a} vs {b}");
+    assert_eq!(with_hysteresis(Some(a), b), a);
+    // A 5 % shift of the view.
+    let c = auto_top_db(&stats_range(mk(1), sr, 256, Some((0.4, 7.6))), IMAGE);
+    assert!((a - c).abs() < HYSTERESIS_DB, "{a} vs {c}");
+    // Hysteresis boundaries.
+    assert_eq!(with_hysteresis(Some(-40.0), -40.0 - HYSTERESIS_DB), -41.5);
+    assert_eq!(with_hysteresis(Some(-40.0), -41.49), -40.0);
+}
