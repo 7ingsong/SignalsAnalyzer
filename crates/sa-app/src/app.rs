@@ -281,6 +281,8 @@ struct OfdmFollow {
     sel: Selection,
     br_before: f64,
     tab: crate::ofdm_view::Tab,
+    /// K assumed by the repeated ADP (a Magic K row of List of K).
+    assume_k: Option<(u64, u64)>,
 }
 
 impl SaApp {
@@ -1875,6 +1877,7 @@ impl SaApp {
         if let Some(f) = follow {
             win.br_before = Some(f.br_before);
             win.tab = f.tab;
+            win.set_assume_k(f.assume_k);
             win.set_auto(crate::ofdm_view::Auto::Adp);
         }
         self.ofdms.push(win);
@@ -1955,10 +1958,15 @@ impl SaApp {
                         sel,
                         br_before,
                         tab: crate::ofdm_view::Tab::Adp,
+                        assume_k: None,
                     };
                     self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
                 }
-                OfdmAction::Resample { sr, br_before } => {
+                OfdmAction::Resample {
+                    sr,
+                    br_before,
+                    assume_k,
+                } => {
                     let Some(n) = self.graph.get(doc) else {
                         continue;
                     };
@@ -1978,6 +1986,7 @@ impl SaApp {
                         sel,
                         br_before,
                         tab: crate::ofdm_view::Tab::Adp,
+                        assume_k,
                     };
                     self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
                 }

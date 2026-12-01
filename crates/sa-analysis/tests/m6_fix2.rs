@@ -950,7 +950,8 @@ fn non_ofdm_adp_is_marked_unreliable() {
         );
         assert!(!a.reliable, "{name}");
         assert!(
-            a.warnings[0].contains("no reliable OFDM structure"),
+            a.warnings[0].starts_with("No OFDM structure found")
+                || a.warnings[0].starts_with("Weak OFDM structure"),
             "{:?}",
             a.warnings
         );

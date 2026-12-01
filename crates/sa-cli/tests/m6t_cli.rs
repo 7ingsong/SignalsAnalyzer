@@ -394,3 +394,179 @@ fn ofdm_cli_errors() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// M6.1: `--assume-k` with malformed values (graceful failure, no panic), and the JSON fields
+/// `reliability`, `assumed_k`, `rotation_assumed` of `adp` (accepted, refused, absent) and
+/// the reliability of `channels`.
+#[test]
+fn assume_k_cli_and_json_fields() {
+    let d = dir("assumek");
+    let src = p(&d, "mil.wav");
+    ok(&[
+        "gen", "ofdm", "--preset", "mil39", "--at-fd", "--dur", "20", "--snr", "20", "--offset",
+        "3.1", "--format", "f32", "-o", &src,
+    ]);
+    let base = ["ofdm", "adp", src.as_str(), "--lu", "128", "--lg", "34"];
+    for bad in [
+        "",
+        "abc",
+        "17",
+        "17/",
+        "/64",
+        "17/0",
+        "0/64",
+        "-1/4",
+        "1/-4",
+        "1.5/4",
+        "1/4/5",
+        "99999999999999999999/1",
+        "1/4x",
+    ] {
+        let mut a: Vec<&str> = base.to_vec();
+        a.push("--assume-k");
+        a.push(bad);
+        let o = sa(&a);
+        let err = String::from_utf8_lossy(&o.stderr);
+        eprintln!(
+            "--assume-k {bad:?} → exit {:?}: {}",
+            o.status.code(),
+            err.lines().next().unwrap_or("")
+        );
+        assert!(!o.status.success(), "--assume-k {bad:?} accepted");
+        assert!(!err.contains("panicked"), "{bad:?}: {err}");
+    }
+    // M6.1 round 3 contract. 40 dB: the assumed K tightens U → used (`assumed_k` set,
+    // method "assuming K"). 20 dB: no gain → CP headline, `assumed_k` null,
+    // `assumed_no_gain` set, text "Assumed K not used: …".
+    let hi = p(&d, "mil40.wav");
+    ok(&[
+        "gen", "ofdm", "--preset", "mil39", "--at-fd", "--dur", "20", "--snr", "40", "--offset",
+        "3.1", "--format", "f32", "-o", &hi,
+    ]);
+    let run = |file: &str, k: Option<&str>| -> serde_json::Value {
+        let mut a: Vec<&str> = vec!["ofdm", "adp", file, "--lu", "128", "--lg", "34"];
+        if let Some(k) = k {
+            a.push("--assume-k");
+            a.push(k);
+        }
+        a.push("--json");
+        json(&a)
+    };
+    let show = |what: &str, v: &serde_json::Value| {
+        eprintln!(
+            "adp {what}: reliability {} assumed_k {} no_gain {} rotation_assumed {} method {} \
+             offset {} ± {} (CP ± {})",
+            v["reliability"],
+            v["assumed_k"],
+            v["assumed_no_gain"],
+            v["rotation_assumed"],
+            v["offset_method"],
+            v["offset_hz"],
+            v["offset_unc_hz"],
+            v["offset_coarse_unc_hz"]
+        );
+        for key in [
+            "reliability",
+            "assumed_k",
+            "assumed_no_gain",
+            "rotation_assumed",
+        ] {
+            assert!(v.get(key).is_some(), "{what}: no {key} field");
+        }
+        assert_eq!(v["reliability"], "Reliable", "{what}");
+    };
+    // 40 dB, correct K: used.
+    let used = run(&hi, Some("17/64"));
+    show("40 dB 17/64", &used);
+    assert_eq!(used["assumed_k"], serde_json::json!([17, 64]));
+    assert!(used["assumed_no_gain"].is_null());
+    assert!(used["rotation_assumed"].is_boolean());
+    assert!(
+        used["offset_method"]
+            .as_str()
+            .unwrap()
+            .contains("assuming K")
+    );
+    assert!((f(&used["offset_hz"]) - 3.1).abs() < 0.01);
+    assert!(f(&used["offset_unc_hz"]) <= f(&used["offset_coarse_unc_hz"]));
+    // Unreduced and spaced forms give the same K.
+    assert_eq!(
+        run(&hi, Some("34/128"))["assumed_k"],
+        serde_json::json!([17, 64])
+    );
+    assert_eq!(
+        run(&hi, Some("17 / 64"))["assumed_k"],
+        serde_json::json!([17, 64])
+    );
+    // 20 dB, correct K: no gain → CP headline.
+    let nogain = run(&src, Some("17/64"));
+    let none = run(&src, None);
+    show("20 dB 17/64", &nogain);
+    show("20 dB none", &none);
+    assert!(nogain["assumed_k"].is_null(), "{}", nogain["assumed_k"]);
+    assert_eq!(nogain["offset_method"], "CP");
+    assert_eq!(nogain["rotation_assumed"], false);
+    assert!(nogain["symbol_rotation"].is_null());
+    let msg = nogain["assumed_no_gain"].as_str().unwrap_or("");
+    assert!(msg.contains("adds no precision"), "{msg}");
+    assert_eq!(
+        nogain["offset_hz"], none["offset_hz"],
+        "CP headline = no assumption"
+    );
+    let t = ok(&[
+        "ofdm",
+        "adp",
+        &src,
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+        "--assume-k",
+        "17/64",
+    ]);
+    assert!(t.contains("Assumed K not used"), "{t}");
+    let t40 = ok(&[
+        "ofdm",
+        "adp",
+        &hi,
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+        "--assume-k",
+        "17/64",
+    ]);
+    assert!(!t40.contains("Assumed K not used"), "{t40}");
+    // Wrong K (far): refused at both SNRs, never used.
+    for file in [&src, &hi] {
+        let refd = run(file, Some("1/4"));
+        show("1/4", &refd);
+        assert!(refd["assumed_k"].is_null() && refd["assumed_no_gain"].is_null());
+        assert_eq!(refd["rotation_assumed"], false);
+        assert!(
+            refd["warnings"].to_string().contains("refused"),
+            "{}",
+            refd["warnings"]
+        );
+    }
+    assert!(none["assumed_k"].is_null() && none["assumed_no_gain"].is_null());
+    // Channels: reliability present.
+    let ch = json(&[
+        "ofdm",
+        "channels",
+        &hi,
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+        "--assume-k",
+        "17/64",
+        "--json",
+    ]);
+    eprintln!(
+        "channels 40 dB 17/64: reliability {} dominant {} params.symbol_rotation {}",
+        ch["reliability"], ch["dominant_modulation"], ch["params"]["symbol_rotation"]
+    );
+    assert!(ch.get("reliability").is_some());
+    let _ = std::fs::remove_dir_all(&d);
+}

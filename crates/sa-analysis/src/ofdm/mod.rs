@@ -36,7 +36,7 @@ use sa_dsp::progress::Progress;
 
 use crate::OpError;
 
-pub use adp::{OfdmAdpParams, OfdmAdpResult, ofdm_adp};
+pub use adp::{OfdmAdpParams, OfdmAdpResult, OfdmReliability, ofdm_adp};
 pub use channels::{ChannelAnalysis, ChannelParams, analyze_channels};
 pub use ct::{CtCandidate, CtParams, CtResult, TriangleMap, find_ct, triangle_map};
 pub use kcalc::{KEntry, KList, KListParams, MAGIC_K, MagicK, k_list};
