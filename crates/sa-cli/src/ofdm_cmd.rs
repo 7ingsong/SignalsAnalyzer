@@ -352,18 +352,12 @@ fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
     }
     // O-5 stability of #1 with the exact (fractional) LS from ADP: at SR ≠ Fd the integer LS
     // drifts by its fraction every symbol, which would move the triangle.
-    let (stab, stab_ls) = match r.candidates.first() {
-        Some(c) => {
-            let ls = run_adp(&pr, c.lu, c.lg, Some(c.ls as f64))
-                .map(|r| r.ls)
-                .unwrap_or(c.ls as f64);
-            (
-                ofdm::ct::stability(&pr.z, c.lu, c.lg, ls, a.start, a.symbols),
-                Some(ls),
-            )
-        }
-        None => (None, None),
-    };
+    let stab = r.candidates.first().and_then(|c| {
+        ofdm::adp::candidate_stability(
+            &pr.z, pr.sr, pr.real, pr.band, c.lu, c.lg, c.ls_frac, a.start, a.symbols,
+        )
+    });
+    let stab_ls = stab.as_ref().map(|s| s.ls);
     if a.input.json {
         let mut v = serde_json::to_value(&r)?;
         v["elapsed_s"] = serde_json::json!(elapsed);
@@ -574,7 +568,7 @@ fn k_list(a: &KListArgs, out: &mut impl Write) -> Result<()> {
             let Some(c) = r.candidates.first() else {
                 bail!("no triangle found; give --shift or --k");
             };
-            Some(run_adp(&pr, c.lu, c.lg, Some(c.ls as f64))?.shift)
+            Some(run_adp(&pr, c.lu, c.lg, Some(c.ls_frac))?.shift)
         }
     };
     let mut l = ofdm::k_list(&KListParams {
@@ -614,7 +608,7 @@ fn k_list(a: &KListArgs, out: &mut impl Write) -> Result<()> {
         let r2 = ofdm::find_ct(&pr2.z, fd, &CtParams::default(), &sa_dsp::no_progress)
             .map_err(|e| op_error("Find CT", e))?;
         let adp2 = match r2.candidates.first() {
-            Some(c) => Some(run_adp(&pr2, c.lu, c.lg, Some(c.ls as f64))?),
+            Some(c) => Some(run_adp(&pr2, c.lu, c.lg, Some(c.ls_frac))?),
             None => None,
         };
         resampled = Some((fd, e.clone(), r2, adp2));

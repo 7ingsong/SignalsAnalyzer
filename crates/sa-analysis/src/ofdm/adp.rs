@@ -39,9 +39,9 @@
 //!    error ε of LU moves it by `b·Shift·ε/LU`. At Fd both LU and LS are integers, so `LU/LS`
 //!    is a fraction; `LU_frac` is snapped to a fraction (`k_frac` reports K; `None` = not
 //!    snapped, `lu_frac` is then the measured value) only when it is unambiguous: within
-//!    ±4σ of the measured ratio (σ from 8…32 groups of symbols, with the systematic `lu_sys`
-//!    and a floor of 3e-4 sample) there must be no other plausible fraction: (1) an integer
-//!    LU when LS is an integer, unique among the Magic K and the fractions with a denominator
+//!    ±4σ of the measured ratio (σ from 8…32 groups of symbols with a floor of 3e-4 sample,
+//!    plus the systematic `lu_sys` once: it is a measured bias, not a random error) there
+//!    must be no other plausible fraction: (1) an integer LU when LS is an integer, unique among the Magic K and the fractions with a denominator
 //!    ≤ [`SNAP_MAX_DEN`]
 //!    (an integer LS alone does not mean SR = Fd: any SR = n·Br gives one with a fractional
 //!    LU); else (2) a fraction that is a Magic K or has a denominator ≤ [`SNAP_MAX_DEN`], with
@@ -155,6 +155,34 @@ impl OfdmReliability {
             )),
         }
     }
+}
+
+/// O-5 stability of a Find CT candidate `(lu, lg, ls)` (integer LS of the search) the way the
+/// CLI and the OFDM window both report it: at the exact (fractional) LS of the ADP Br
+/// refinement ([`ofdm_adp`] with the default parameters and the H band `band`), at `start`
+/// with `symbols` symbols. Falls back to `ls` when ADP fails or its recheck moved LS by
+/// 3 samples or more.
+#[allow(clippy::too_many_arguments)]
+pub fn candidate_stability(
+    z: &[Complex32],
+    sr: f64,
+    real: bool,
+    band: Option<(f64, f64)>,
+    lu: usize,
+    lg: usize,
+    ls: f64,
+    start: usize,
+    symbols: usize,
+) -> Option<ct::Stability> {
+    let mut p = OfdmAdpParams::new(lu, lg);
+    p.ls = Some(ls);
+    p.band = band;
+    let exact = ofdm_adp(z, sr, real, &p, &sa_dsp::no_progress)
+        .ok()
+        .map(|r| r.ls)
+        .filter(|x| x.is_finite() && (x - ls).abs() < 3.0)
+        .unwrap_or(ls);
+    ct::stability(z, lu, lg, exact, start, symbols)
 }
 
 /// Smallest block of the Br refinement, symbols.
@@ -833,9 +861,8 @@ fn fractions_in(lo: f64, hi: f64, max_q: u64) -> Vec<(u64, u64)> {
 /// wrong snap biases the offset by `b·Shift·ε/LU`. A candidate is accepted only when
 ///
 /// * it is a Magic K (`LU/LS = den/(num + den)`) or has a denominator ≤ [`SNAP_MAX_DEN`];
-/// * the ±4σ window of the measured ratio (σ including the systematic `lu_sys`) is narrower
-///   than `1/(4q²)` and contains no other
-///   fraction with a denominator ≤ `max(2q, 2·LS)` (unique among every LU/LS a formation rate
+/// * the window of the measured ratio (±4σ statistical plus the systematic `lu_sys` once) is
+///   narrower than `1/(4q²)` and contains no other fraction with a denominator ≤ `max(2q, 2·LS)` (unique among every LU/LS a formation rate
 ///   up to 2·SR could have, Magic K included);
 /// * the CP phase fit at the snapped lag with the slope fixed at 0 is not significantly worse
 ///   than the free line fit at the measured lag ([`lag_fits`], F-test at 99.9 %).
@@ -1276,17 +1303,24 @@ pub fn ofdm_adp(
     // An integer LS does not imply SR = Fd (any SR = n·Br gives one, with a fractional LU):
     // the integer LU must also be the only LU/LS fraction (denominator ≤ 2·LS, Magic K
     // included) within ±4σ of the measured ratio (`ratio_unique`).
-    let sig_all = if sigma.is_finite() { sigma } else { 0.0 }
-        .hypot(lu_sys)
-        .hypot(LU_SYS_FLOOR);
+    let sig_stat = if sigma.is_finite() { sigma } else { 0.0 }.hypot(LU_SYS_FLOOR);
+    let sig_all = sig_stat.hypot(lu_sys);
+    // Windows of the snaps and tests: `k` statistical σ plus the systematic lu_sys once.
+    // lu_sys is a measured difference of two fits (an estimate of the bias, not a random
+    // error): scaling it by the coverage factor of the random part made the window so wide
+    // that a correct, unique fraction was refused (real 20-channel HF modem, H band 250…2550
+    // Hz: lu_sys 0.02 sample, ±4·hypot = ±0.096 sample reached the next fraction with a
+    // denominator ≤ 2·LS, 0.0999 sample from LU/LS = 4/5; without the H band the same record
+    // snapped).
+    let win = |k: f64| k * sig_stat + lu_sys;
     let int_near = |x: f64| {
         let n = x.round();
         (ls_integer
             && sigma.is_finite()
             && sigma > 0.0
             && n >= 2.0
-            && (x - n).abs() <= 4.0 * sig_all
-            && ratio_unique(lu_measured, 4.0 * sig_all, ls.round(), n)
+            && (x - n).abs() <= win(4.0)
+            && ratio_unique(lu_measured, win(4.0), ls.round(), n)
             && ((lu_measured - n).abs() <= 4.0 * LU_SYS_FLOOR
                 || lag_fits(z, lu_frac, n, lg, ls, timing, use_sym, band)))
         .then_some(n)
@@ -1296,7 +1330,7 @@ pub fn ofdm_adp(
     // from the measured LU: then LU is exact. A ratio snap ties LU to LS: its error is
     // LU/LS·σ_LS (× 1.25, see `ls_term` below).
     let mut snap_eps: Option<f64> = None;
-    let int_certain = |n: f64| 1.0 - (n - lu_measured).abs() >= 6.0 * sig_all;
+    let int_certain = |n: f64| 1.0 - (n - lu_measured).abs() >= win(6.0);
     // An integer snap is proven (K exact, LU exact) only when n/LS is also the only fraction
     // with a denominator ≤ 2·LS in the ±4σ window (`ratio_unique_wide`): `ratio_unique` keeps
     // an integer LU at Fd usable at 10 dB, but SR = n·Br with a non-Magic K (e.g. 33/128 at
@@ -1304,7 +1338,7 @@ pub fn ofdm_adp(
     // integer is used as LU with its distance to the measurement as the LU error.
     let mut k_proven = false;
     let int_proven =
-        |n: f64| int_certain(n) && ratio_unique_wide(lu_measured, 4.0 * sig_all, ls.round(), n);
+        |n: f64| int_certain(n) && ratio_unique_wide(lu_measured, win(4.0), ls.round(), n);
     if let Some(n) = int_near(lu_frac) {
         if let Some(ph) = phase_at_lag(z, n, lg, ls, timing, use_sym, band) {
             if int_proven(n) {
@@ -1320,7 +1354,9 @@ pub fn ofdm_adp(
                 k_frac = Some(super::reduce(lsr as u64 - n as u64, n as u64));
             }
         }
-    } else if let Some((p_, q)) = snap_ratio(z, lu_frac, sig_all, lg, ls, timing, use_sym, band) {
+    } else if let Some((p_, q)) =
+        snap_ratio(z, lu_frac, win(4.0) / 4.0, lg, ls, timing, use_sym, band)
+    {
         let cand = ls * p_ as f64 / q as f64;
         let int = int_near(cand);
         let cand = int.unwrap_or(cand);
@@ -1407,7 +1443,7 @@ pub fn ofdm_adp(
     // and the fine stage below has to agree under both hypotheses.
     let int_alt = (ls_integer && snap_eps.is_none() && !lu_unknown && !lu_integer)
         .then(|| lu_frac.round())
-        .filter(|n| *n >= 2.0 && sigma.is_finite() && (lu_frac - n).abs() <= 6.0 * sig_all);
+        .filter(|n| *n >= 2.0 && sigma.is_finite() && (lu_frac - n).abs() <= win(6.0));
     let int_dist = if ls_integer && snap_eps.is_none() && !lu_unknown {
         (lu_frac - lu_frac.round()).abs()
     } else {
@@ -1434,13 +1470,13 @@ pub fn ofdm_adp(
         let (n, d) = super::reduce(n, d);
         let ka = n as f64 / d as f64;
         let lag = ls / (1.0 + ka);
-        if (lag - lu_measured).abs() <= 4.0 * sig_all {
+        if (lag - lu_measured).abs() <= win(4.0) {
             Some(((n, d), ka, lag))
         } else {
             warnings.push(format!(
                 "assumed K = {n}/{d} refused: it implies LU {lag:.4}, measured {lu_measured:.4} \
                  (more than 4σ = {:.4} apart)",
-                4.0 * sig_all
+                win(4.0)
             ));
             None
         }
@@ -1544,7 +1580,7 @@ pub fn ofdm_adp(
         (assumed, fine_raw, fine.as_mut())
     {
         let r0 = lu_measured / ls;
-        let w = 4.0 * sig_all / ls;
+        let w = win(4.0) / ls;
         let mut ratios = fractions_in(r0 - w, r0 + w, (2.0 * ls).ceil() as u64);
         for m in super::kcalc::MAGIC_K {
             let f = super::reduce(u64::from(m.den), u64::from(m.num + m.den));
