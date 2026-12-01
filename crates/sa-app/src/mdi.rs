@@ -31,6 +31,11 @@ pub struct Mdi {
     raise: HashSet<Id>,
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
+    /// New windows open maximized (UI-1, user request; the restore rectangle is the window's
+    /// default, cascaded rectangle). Off by default.
+    pub open_maximized: bool,
+    /// Windows shown at least once (a window is "new" until then).
+    seen: HashSet<Id>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
@@ -98,6 +103,23 @@ impl Mdi {
         self.resize.remove(&id);
         self.raise.remove(&id);
         self.last.remove(&id);
+        self.seen.remove(&id);
+    }
+
+    /// Placement state where new windows open maximized (UI-1).
+    pub fn new_maximized() -> Self {
+        Mdi {
+            open_maximized: true,
+            ..Mdi::default()
+        }
+    }
+
+    /// Forget every window (Windows › CloseAllWindows), keeping the settings.
+    pub fn reset(&mut self) {
+        *self = Mdi {
+            open_maximized: self.open_maximized,
+            ..Mdi::default()
+        };
     }
 
     /// Arrange `ids` in a grid over `area` (restores maximized / collapsed ones).
@@ -137,6 +159,10 @@ impl Mdi {
     ) -> Option<egui::InnerResponse<Option<R>>> {
         if !*open {
             return None;
+        }
+        if self.seen.insert(id) && self.open_maximized && !force_max {
+            self.maximized.entry(id).or_insert(default_rect);
+            self.raise.insert(id);
         }
         if self.raise.remove(&id) {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
@@ -445,9 +471,15 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::new_with(|_| {})
+        }
+
+        fn new_with(setup: impl FnOnce(&mut Mdi)) -> Self {
+            let mut mdi = Mdi::default();
+            setup(&mut mdi);
             let mut h = Harness {
                 ctx: egui::Context::default(),
-                mdi: Mdi::default(),
+                mdi,
                 open: true,
                 time: 0.0,
                 id: Id::unique("mdi-test"),
@@ -599,6 +631,26 @@ mod tests {
         h.settle();
         assert!(!h.open);
         assert!(h.rect.is_none());
+    }
+
+    /// UI-1: with `open_maximized` a new window opens maximized; Restore returns its default
+    /// rectangle; a reset forgets it, so it opens maximized again.
+    #[test]
+    fn new_windows_open_maximized() {
+        let mut h = Harness::new_with(|m| m.open_maximized = true);
+        assert!(h.mdi.is_maximized(h.id));
+        let r = h.rect.unwrap();
+        assert!(close(r, AREA.shrink(1.0)), "{r:?}");
+        h.mdi.toggle(h.id);
+        h.settle();
+        assert!(close(h.rect.unwrap(), DEFAULT), "{:?}", h.rect);
+        // Stays restored (not "new" any more).
+        h.settle();
+        assert!(!h.mdi.is_maximized(h.id));
+        h.mdi.reset();
+        assert!(h.mdi.open_maximized);
+        h.settle();
+        assert!(h.mdi.is_maximized(h.id));
     }
 
     #[test]

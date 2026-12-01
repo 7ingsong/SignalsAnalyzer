@@ -86,6 +86,17 @@ struct HarmonicsArgs {
     /// H markers: frequency band LO:HI in Hz.
     #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
     freq: Option<(f64, f64)>,
+    /// The app's Harmonics window `(q)`: raise the selection to the power N relative to this
+    /// carrier (Hz); a line at f of the original appears at N·(f − carrier).
+    #[arg(long, value_name = "HZ", allow_negative_numbers = true)]
+    q_carrier: Option<f64>,
+    /// With --q-carrier: Measurement of Freq of the line in this band of the (q) signal
+    /// (LO:HI, Hz of the (q) window); prints the real carrier carrier + f/N.
+    #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    q_line: Option<(f64, f64)>,
+    /// With --q-carrier: write the (q) signal (complex) as a stereo float WAV.
+    #[arg(long, value_name = "WAV")]
+    q_out: Option<PathBuf>,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -769,6 +780,50 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
     let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
     let normalize = sa_dsp::involution::Normalize::parse(&a.normalize)
         .with_context(|| format!("bad --normalize '{}' (magnitude, phase, none)", a.normalize))?;
+    if let Some(fc) = a.q_carrier {
+        let q = involution::involution_signal(&sig, &sel, a.n, fc, normalize, &sa_dsp::no_progress)
+            .map_err(|e| op_error("Harmonics", e))?;
+        if let Some(p) = &a.q_out {
+            sa_io::write_wav_file(
+                p,
+                &q.signal.samples,
+                q.signal.info.sample_rate,
+                WavSampleFormat::Float32,
+            )
+            .with_context(|| format!("writing {}", p.display()))?;
+        }
+        let line = match a.q_line {
+            Some((lo, hi)) => {
+                let qsel = sa_core::Selection::default().with_freq(lo, hi);
+                let m = sa_analysis::measure::measure_freq(&q.signal, &qsel, &sa_dsp::no_progress)
+                    .map_err(|e| op_error("Measurement of Freq", e))?;
+                Some((
+                    m.line.freq,
+                    q.carrier_of(m.line.freq),
+                    m.line.uncertainty_hz / f64::from(q.n),
+                ))
+            }
+            None => None,
+        };
+        if a.json {
+            let v = serde_json::json!({
+                "n": q.n, "carrier": q.carrier, "sr": q.signal.info.sample_rate,
+                "range": q.range, "band": q.band,
+                "line": line.map(|(f, c, u)| serde_json::json!({"freq_q": f, "carrier": c, "uncertainty": u})),
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        } else {
+            writeln!(
+                out,
+                "(q) X^{} relative to {} Hz: {} samples at {:.3} Hz",
+                q.n, q.carrier, q.signal.info.len, q.signal.info.sample_rate
+            )?;
+            if let Some((f, c, u)) = line {
+                writeln!(out, "  line {f:.4} Hz of (q) → carrier {c:.6} ± {u:.6} Hz")?;
+            }
+        }
+        return Ok(());
+    }
     let print_line =
         |out: &mut dyn Write, n: u32, l: &Option<involution::HarmonicLine>| -> Result<()> {
             match l {

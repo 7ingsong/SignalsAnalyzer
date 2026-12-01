@@ -246,6 +246,14 @@ impl WaveView {
         }
     }
 
+    /// Default LPF cut-off from the session's Br when the WF module opens (SA 6.0.6.3: "the
+    /// remembered values are used as default settings"); clamped to 1 Hz … Fd/2.
+    pub fn set_lpf_default(&mut self, br: f64) {
+        if br.is_finite() && br > 0.0 {
+            self.lpf_fc = br.clamp(1.0, (self.sr / 2.0).max(1.0));
+        }
+    }
+
     /// Zoom to the V fragment in the next frame (W-2 quick zoom).
     pub fn zoom_to(&mut self, sel: &Selection) {
         if let Some((a, b)) = sel.time_clamped(self.len) {

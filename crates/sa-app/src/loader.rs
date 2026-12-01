@@ -86,18 +86,25 @@ pub enum JobResult {
     },
     /// High-resolution spectrum of a PhasePlane window (P-1).
     PpSpectrum { win: u64, spec: PowerSpectrum },
-    /// Harmonics (X^N) spectrum for window `win`.
-    Harmonics {
+    /// The (q) signal of the Harmonics window `win` (request `request`).
+    Involution {
         win: u64,
         request: u64,
-        result: Box<sa_analysis::involution::HarmonicsResult>,
-        /// From the automatic n-Ary search (when requested).
-        auto: Option<Box<sa_analysis::involution::AutoHarmonics>>,
+        q: Box<sa_analysis::involution::InvolutionSignal>,
+        overview: Overview,
     },
-    /// Measurement of Freq of an X^N line (H-3).
-    HarmonicLine {
+    /// Measurement of Freq in the Harmonics window `win` (H-3): the line `f_w` (Hz of the
+    /// (q) signal of request `q_request`) and the real carrier computed from that signal.
+    QMeasured {
         win: u64,
-        line: sa_analysis::involution::HarmonicLine,
+        q_request: u64,
+        f_w: f64,
+        carrier: f64,
+    },
+    /// Tools › X^N: suggest n-Ary of document `doc`.
+    HarmonicsAuto {
+        doc: DocId,
+        auto: Box<sa_analysis::involution::AutoHarmonics>,
     },
     /// ISD corrector session after a Step / Auto (P-32).
     Isd {
@@ -317,7 +324,7 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         ("Derived from".to_string(), input.parent_title.clone()),
     ];
     Ok(Ok(JobResult::Loaded(Box::new(Loaded {
-        title: format!("{}{TITLE_SEP}{}", input.parent_title, d.label),
+        title: derived_title(&input.parent_title, &d.label, &op),
         signal: d.signal,
         overview,
         op: d.record,
@@ -330,6 +337,33 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
             input.open_as
         },
     }))))
+}
+
+/// SA's window-title suffix of R / S results (SA shot article448_2): `(r_<SR>)` for Resample,
+/// `(s_<±Δf>)` for Shift; empty for other operations.
+pub fn sa_title_suffix(op: &Operation) -> String {
+    let n = |v: f64| crate::info_overlay::num(v, 6);
+    match op.kind {
+        OpKind::Resample => op
+            .params
+            .sr
+            .map_or(String::new(), |v| format!("(r_{})", n(v))),
+        OpKind::Shift => op.params.hz.map_or(String::new(), |v| {
+            format!("(s_{}{})", if v >= 0.0 { "+" } else { "" }, n(v))
+        }),
+        _ => String::new(),
+    }
+}
+
+/// Title of a derived document: SA's suffix appended directly for R / S
+/// (`<parent>(r_11333334)`), else `<parent> ▸ <label>`.
+pub fn derived_title(parent: &str, label: &str, op: &Operation) -> String {
+    let suffix = sa_title_suffix(op);
+    if suffix.is_empty() {
+        format!("{parent}{TITLE_SEP}{label}")
+    } else {
+        format!("{parent}{suffix}")
+    }
 }
 
 fn op_err(what: &str, e: OpError) -> Result<JobValue, Cancelled> {
@@ -480,57 +514,152 @@ pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContex
     }
 }
 
-/// Harmonics X^N (optionally the automatic n-Ary search first).
-pub fn run_harmonics(
+/// H-1: the (q) signal of the Harmonics window (X^N relative to `carrier`) and its overview.
+#[allow(clippy::too_many_arguments)]
+pub fn run_involution(
     win: u64,
     request: u64,
     signal: Signal,
     sel: Selection,
-    params: sa_analysis::involution::HarmonicsParams,
-    auto: bool,
+    n: u32,
+    carrier: f64,
+    normalize: sa_dsp::involution::Normalize,
     ctx: &JobContext,
 ) -> JobBody {
-    use sa_analysis::involution;
+    let progress = job_progress(ctx, 0.95);
+    let q = match sa_analysis::involution::involution_signal(
+        &signal, &sel, n, carrier, normalize, &progress,
+    ) {
+        Ok(q) => q,
+        Err(e) => return op_err("Harmonics", e),
+    };
+    ctx.check()?;
+    let overview = overview::compute(
+        &q.signal.samples,
+        q.signal.info.sample_rate,
+        overview::DEFAULT_BUCKETS,
+    );
+    Ok(Ok(JobResult::Involution {
+        win,
+        request,
+        q: Box::new(q),
+        overview,
+    }))
+}
+
+/// H-3: Measurement of Freq in the (q) window; the line is converted to the real carrier
+/// with the job's own (q) signal (`fc + f/N`), so a later Stⁿ cannot change the result.
+pub fn run_q_measure(
+    win: u64,
+    q_request: u64,
+    q: std::sync::Arc<sa_analysis::involution::InvolutionSignal>,
+    sel: Selection,
+    ctx: &JobContext,
+) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    if auto {
-        return match involution::auto(&signal, &sel, &progress) {
-            Ok(mut a) => match a.result.take() {
-                Some(r) => Ok(Ok(JobResult::Harmonics {
-                    win,
-                    request,
-                    result: Box::new(r),
-                    auto: Some(Box::new(a)),
-                })),
-                None => Ok(Err("Harmonics: no result".into())),
-            },
-            Err(e) => op_err("Harmonics", e),
-        };
-    }
-    match involution::harmonics(&signal, &sel, &params, &progress) {
-        Ok(r) => Ok(Ok(JobResult::Harmonics {
+    match measure::measure_freq(&q.signal, &sel, &progress) {
+        Ok(m) => Ok(Ok(JobResult::QMeasured {
             win,
-            request,
-            result: Box::new(r),
-            auto: None,
+            q_request,
+            f_w: m.line.freq,
+            carrier: q.carrier_of(m.line.freq),
         })),
-        Err(e) => op_err("Harmonics", e),
+        Err(e) => op_err("Measurement of Freq", e),
     }
 }
 
-/// H-3 Measurement of Freq of the X^N line in `range` (Hz of z^N).
-pub fn run_harmonic_line(
-    win: u64,
-    signal: Signal,
-    sel: Selection,
-    n: u32,
-    normalize: sa_dsp::involution::Normalize,
-    range: (f64, f64),
-    ctx: &JobContext,
-) -> JobBody {
+/// Tools › X^N: suggest n-Ary (the automatic search of the involution module).
+pub fn run_harmonics_auto(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match sa_analysis::involution::measure_line(&signal, &sel, n, normalize, range, &progress) {
-        Ok(line) => Ok(Ok(JobResult::HarmonicLine { win, line })),
-        Err(e) => op_err("Measurement of Freq", e),
+    match sa_analysis::involution::auto(&signal, &sel, &progress) {
+        Ok(mut a) => {
+            a.result = None;
+            Ok(Ok(JobResult::HarmonicsAuto {
+                doc,
+                auto: Box::new(a),
+            }))
+        }
+        Err(e) => op_err("X^N auto", e),
+    }
+}
+
+/// File › Demo…: a generated test signal (sa-gen) as a new document.
+pub fn run_demo(kind: DemoKind, ctx: &JobContext) -> JobBody {
+    ctx.set_progress(0.1);
+    let sr = 8000.0;
+    let len = (sr * 20.0) as usize;
+    let samples = match kind {
+        DemoKind::Qpsk => {
+            let p = sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Qpsk,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: sr,
+                carrier: 1800.0,
+                baud: 1200.0,
+                len,
+                amp: 0.3,
+                complex: false,
+                seed: 1,
+            };
+            sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 2)
+        }
+        DemoKind::Fsk2 => {
+            let p = sa_gen::FskParams {
+                sample_rate: sr,
+                carrier: 1925.0,
+                shift: 850.0,
+                levels: 2,
+                baud: 100.0,
+                len,
+                amp: 0.3,
+                complex: false,
+                seed: 3,
+            };
+            sa_gen::add_awgn(&sa_gen::fsk(&p), 25.0, 4)
+        }
+        DemoKind::Tones => sa_gen::add_awgn(
+            &sa_gen::multitone(sr, len, &[(1000.0, 0.2, 0.0), (2500.0, 0.1, 0.0)]),
+            20.0,
+            5,
+        ),
+    };
+    ctx.check()?;
+    let signal = Signal::new(samples, sr, format!("Demo: {}", kind.label()));
+    let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);
+    Ok(Ok(JobResult::Loaded(Box::new(Loaded {
+        title: format!("Demo — {}", kind.label()),
+        signal,
+        overview,
+        op: OpRecord::new("demo", json!({ "kind": kind.label() })),
+        details: vec![("Generated".into(), kind.label().into())],
+        parent: None,
+        params: SignalParams::default(),
+        open_as: OpenAs::Sonogram,
+    }))))
+}
+
+/// Demo signals of File › Demo….
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoKind {
+    /// QPSK 1200 Bd at 1800 Hz, RRC 0.35, 25 dB SNR.
+    Qpsk,
+    /// FSK-2 100 Bd, 1500 / 2350 Hz.
+    Fsk2,
+    /// Two tones in noise.
+    Tones,
+}
+
+impl DemoKind {
+    /// All demos.
+    pub const ALL: [DemoKind; 3] = [DemoKind::Qpsk, DemoKind::Fsk2, DemoKind::Tones];
+
+    /// Menu label.
+    pub fn label(self) -> &'static str {
+        match self {
+            DemoKind::Qpsk => "QPSK 1200 Bd, 1800 Hz",
+            DemoKind::Fsk2 => "FSK-2 100 Bd, 1500/2350 Hz",
+            DemoKind::Tones => "Tones 1000 + 2500 Hz in noise",
+        }
     }
 }
 
@@ -771,6 +900,50 @@ pub fn prepare_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UI-1: SA's title suffixes of the R / S results.
+    #[test]
+    fn r_and_s_title_suffixes() {
+        let mut r = Operation::new(OpKind::Resample);
+        r.params.sr = Some(11_333_334.0);
+        assert_eq!(sa_title_suffix(&r), "(r_11333334)");
+        assert_eq!(derived_title("a.wav", "Resample", &r), "a.wav(r_11333334)");
+        r.params.sr = Some(7777.77);
+        assert_eq!(sa_title_suffix(&r), "(r_7777.77)");
+        let mut s = Operation::new(OpKind::Shift);
+        s.params.hz = Some(-250.5);
+        assert_eq!(sa_title_suffix(&s), "(s_-250.5)");
+        s.params.hz = Some(100.0);
+        assert_eq!(derived_title("a.wav(q)", "Shift", &s), "a.wav(q)(s_+100)");
+        let f = Operation::new(OpKind::Filter);
+        assert_eq!(sa_title_suffix(&f), "");
+        assert_eq!(
+            derived_title("a.wav", "Filter 1–2 Hz", &f),
+            "a.wav ▸ Filter 1–2 Hz"
+        );
+    }
+
+    /// File › Demo… produces a document.
+    #[test]
+    fn demo_signals() {
+        for k in DemoKind::ALL {
+            let mut h = sa_jobs::spawn("demo", move |ctx| run_demo(k, ctx));
+            let out = loop {
+                if let Some(o) = h.take_result() {
+                    break o;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            match out {
+                sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l))) => {
+                    assert_eq!(l.signal.info.sample_rate, 8000.0);
+                    assert_eq!(l.signal.info.len, 160_000);
+                    assert!(l.parent.is_none());
+                }
+                o => panic!("{k:?}: {o:?}"),
+            }
+        }
+    }
 
     /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
     /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document.

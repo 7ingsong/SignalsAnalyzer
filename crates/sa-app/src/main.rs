@@ -7,6 +7,7 @@ mod bits_view;
 mod fsk_view;
 mod harmonics_view;
 mod hist_panel;
+mod info_overlay;
 mod loader;
 mod markers;
 mod mdi;
@@ -16,6 +17,7 @@ mod params_bar;
 mod phaseplane_view;
 mod plot_util;
 mod results;
+mod sa_icons;
 mod screenshot;
 mod sonogram_view;
 mod spectrum_view;
@@ -125,9 +127,14 @@ struct Args {
     /// H markers LO:HI Hz on the --op result.
     #[arg(long, value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
     derived_select_freq: Option<(f64, f64)>,
-    /// Maximize the first signal window (inside the main window).
-    #[arg(long)]
+    /// Kept for compatibility: every new window opens maximized inside the main window.
+    #[arg(long, hide = true)]
     maximize: bool,
+    /// Screenshot mode: also show `popup` (the popup menu of the target window; with
+    /// `--open harmonics` of the Harmonics window) or `presets` (the R / S preset list).
+    /// Repeatable.
+    #[arg(long = "show", value_name = "WHAT")]
+    show: Vec<String>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -230,6 +237,18 @@ fn main() -> eframe::Result {
             }
         });
     }
+    let _ = args.maximize;
+    let (mut show_popup, mut show_presets) = (false, false);
+    for s in &args.show {
+        match s.to_ascii_lowercase().as_str() {
+            "popup" | "menu" => show_popup = true,
+            "presets" | "rs" => show_presets = true,
+            _ => {
+                eprintln!("unknown --show '{s}' (popup, presets)");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut measure = Vec::new();
     for m in &args.measure {
         measure.push(match m.to_ascii_lowercase().as_str() {
@@ -265,7 +284,8 @@ fn main() -> eframe::Result {
         view,
         iq: args.iq,
         raw: args.raw,
-        maximize: args.maximize,
+        show_popup,
+        show_presets,
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,

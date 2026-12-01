@@ -189,6 +189,18 @@ pub fn prepare(
     n: u32,
     progress: Progress<'_>,
 ) -> Result<Prepared, OpError> {
+    prepare_for(sig, sel, n, None, progress)
+}
+
+/// [`prepare`]; with `carrier`, `sr_w = 1.25·N·(B + 2·|carrier − f₀|)` so that the N-th power
+/// relative to that carrier does not wrap around either.
+fn prepare_for(
+    sig: &Signal,
+    sel: &Selection,
+    n: u32,
+    carrier: Option<f64>,
+    progress: Progress<'_>,
+) -> Result<Prepared, OpError> {
     let sr = sig.info.sample_rate;
     if !(sr.is_finite() && sr > 0.0) {
         return Err(OpError::Invalid(
@@ -217,7 +229,8 @@ pub fn prepare(
         })
         .collect();
     drop(z);
-    let target = 1.25 * f64::from(n) * bw;
+    let reach = bw + carrier.map_or(0.0, |c| 2.0 * (c - f0).abs());
+    let target = 1.25 * f64::from(n) * reach;
     let (z, sr_w) = if (target / sr - 1.0).abs() < 0.05 {
         (mixed, sr)
     } else {
@@ -671,5 +684,88 @@ pub fn measure_line(
         clear: ok
             && m.snr_db
                 >= sa_dsp::measure::significance_db((b - a) * m.duration_s) + CLEAR_MARGIN_DB,
+    })
+}
+
+/// The signal of SA's Harmonics window `<file>(q)` (H-1): the V × H selection raised to the
+/// power N **relative to a carrier** `fc`, `w = (z·e^{−j2π·fc·t})^N`, as a complex signal at
+/// the rate `sr_w = 1.25·N·(B + 2·|fc − f₀|)` (f₀ = centre of the H band), so no line wraps
+/// around `±sr_w/2` even with the carrier off the centre. A component at `f` of the original
+/// appears at `N·(f − fc)`: the window's frequency read-outs are "complex" frequencies (SA
+/// help, 6.0.6.1) and may be negative.
+#[derive(Debug, Clone)]
+pub struct InvolutionSignal {
+    /// `w` (complex, `sr_w`).
+    pub signal: Signal,
+    /// Power N.
+    pub n: u32,
+    /// Carrier `fc` (Hz of the original) the signal is relative to.
+    pub carrier: f64,
+    /// Samples of the original analysed `[start, end)`.
+    pub range: (usize, usize),
+    /// H band used (Hz of the original).
+    pub band: (f64, f64),
+}
+
+impl InvolutionSignal {
+    /// Real carrier of a line measured at `f_w` (Hz of `w`): `fc + f_w / N`.
+    pub fn carrier_of(&self, f_w: f64) -> f64 {
+        carrier_of_line(self.carrier, self.n, f_w)
+    }
+}
+
+/// `fc + f_w / N`: the frequency of the original whose N-th power relative to `fc` lies at
+/// `f_w` (inverse of `f_w = N·(f − fc)`).
+pub fn carrier_of_line(carrier: f64, n: u32, f_w: f64) -> f64 {
+    carrier + f_w / f64::from(n.max(1))
+}
+
+/// Build the [`InvolutionSignal`] of the V × H selection for order `n` and carrier `carrier`
+/// (H-1). Accuracy: the mixing phase is computed in `f64` per sample, so a line measured in
+/// `w` with Measurement of Freq maps back to the carrier with the measurement's uncertainty
+/// divided by N (SA: "approximately 1-2 hertz"; here ≤ 0.01 Hz on a clean PSK record of a
+/// few seconds).
+pub fn involution_signal(
+    sig: &Signal,
+    sel: &Selection,
+    n: u32,
+    carrier: f64,
+    normalize: Normalize,
+    progress: Progress<'_>,
+) -> Result<InvolutionSignal, OpError> {
+    if !carrier.is_finite() {
+        return Err(OpError::Invalid("enter a carrier frequency".into()));
+    }
+    let n = n.max(1);
+    let prep = prepare_for(sig, sel, n, Some(carrier), &stage(progress, 0.0, 0.85))?;
+    // Mix the band-centred z by (fc − f₀): z' = z·e^{−j2π(fc−f₀)t} at sr_w.
+    let d = carrier - prep.f0;
+    let mixed: Vec<sa_core::Complex32> = prep
+        .z
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let m = sa_dsp::spectral::phasor(i, -d, prep.sr_w);
+            let a = sa_dsp::fir::C64::new(f64::from(v.re), f64::from(v.im)) * m;
+            sa_core::Complex32::new(a.re as f32, a.im as f32)
+        })
+        .collect();
+    if progress(0.9).is_break() {
+        return Err(OpError::Cancelled);
+    }
+    let w = involution::power(&mixed, n, normalize);
+    let mut signal = Signal::new(
+        w.into(),
+        prep.sr_w,
+        format!("X^{n} relative to {carrier:.2} Hz"),
+    );
+    signal.info.source_path = sig.info.source_path.clone();
+    let _ = progress(1.0);
+    Ok(InvolutionSignal {
+        signal,
+        n,
+        carrier,
+        range: prep.range,
+        band: prep.band,
     })
 }
