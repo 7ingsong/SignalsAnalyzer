@@ -1208,10 +1208,9 @@ impl Operation {
                 // The output is at baseband: the carrier becomes the residual offset.
                 carrier = Box::new(|_| None);
                 isd_carrier = Some(df);
-                let src = parent
-                    .baud_rate
-                    .map_or(sa_core::ParamSource::Manual, |b| b.source);
-                isd_br = Some(Param::new(br, src));
+                // Br (the re-timing clock) and the residual carrier are intrinsic to the
+                // output: the session's Br / Sc never replace them.
+                isd_br = Some(Param::new(br, sa_core::ParamSource::Derived));
                 (
                     y,
                     format!(
@@ -1324,7 +1323,7 @@ impl Operation {
                     .and_then(|b| br_map(b.value).map(|v| Param::new(v, b.source)))
             }),
             carrier: match isd_carrier {
-                Some(df) => Some(Param::new(df, sa_core::ParamSource::Measured)),
+                Some(df) => Some(Param::new(df, sa_core::ParamSource::Derived)),
                 None => parent
                     .carrier
                     .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
@@ -1394,6 +1393,24 @@ pub fn demod_hints(op: &OpRecord) -> sa_core::DemodHints {
         .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
         .map(|m| m.hints)
         .unwrap_or_default()
+}
+
+/// Mark the Br and carrier of a document made by `op_name` as intrinsic
+/// ([`sa_core::ParamSource::Derived`]) when the operation fixes them by construction. Only the
+/// ISD corrector does: its output is complex at baseband (carrier = the residual offset) and
+/// re-timed at Br. Used when such a document is reopened from its Signals Analyzer metadata
+/// (also files saved before the `Derived` source existed). Returns `true` if `op_name` is one.
+pub fn mark_intrinsic(op_name: &str, params: &mut SignalParams) -> bool {
+    if op_name != OpKind::IsdCorrect.name() {
+        return false;
+    }
+    for p in [&mut params.baud_rate, &mut params.carrier]
+        .into_iter()
+        .flatten()
+    {
+        p.source = sa_core::ParamSource::Derived;
+    }
+    true
 }
 
 /// Metadata to persist with a saved document ([`sa_core::DocMeta`]).

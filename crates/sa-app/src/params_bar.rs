@@ -12,6 +12,7 @@ pub fn source_color(s: ParamSource) -> Color32 {
         ParamSource::Adp => Color32::from_rgb(90, 160, 240),
         ParamSource::Manual => Color32::from_rgb(235, 170, 60),
         ParamSource::Session => Color32::from_rgb(170, 170, 170),
+        ParamSource::Derived => Color32::from_rgb(190, 130, 230),
     }
 }
 
@@ -69,6 +70,10 @@ fn badge(ui: &mut egui::Ui, p: Option<Param>) {
                 ParamSource::Measured => "Set from a measurement (Measurement of Freq)",
                 ParamSource::Adp => "Set from ADP (automatic definition of parameters)",
                 ParamSource::Manual => "Entered by hand",
+                ParamSource::Derived => {
+                    "Intrinsic to this signal (e.g. the ISD corrector's output); the session's Br \
+                     / Sc do not replace it"
+                }
                 ParamSource::Session => {
                     "The session's last measurement (Br / Sc of the Info overlay), taken when a \
                      module opened"

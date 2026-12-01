@@ -253,6 +253,9 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
     let mut params = SignalParams::default();
     if let Some(m) = meta.as_deref().and_then(sa_core::DocMeta::parse) {
         params = m.params;
+        // The ISD corrector's Br / residual carrier stay intrinsic (files written before the
+        // `Derived` source have them as Measured / Manual).
+        sa_analysis::ops::mark_intrinsic(&m.op.name, &mut params);
         details.push((
             "Saved from".to_string(),
             format!("{} ({})", m.op.name, m.writer),
@@ -749,14 +752,11 @@ pub fn run_isd_output(
     let mut signal = Signal::new(y, sr, label.clone());
     signal.info.source_path = source_path;
     let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);
+    // Br (the re-timing clock) and the residual carrier are intrinsic to the output: the
+    // session's Br / Sc never replace them.
     let mut params = parent_params;
-    params.set_carrier(Some(df), sa_core::ParamSource::Measured);
-    params.set_baud_rate(
-        Some(p.br),
-        params
-            .baud_rate
-            .map_or(sa_core::ParamSource::Manual, |b| b.source),
-    );
+    params.set_carrier(Some(df), sa_core::ParamSource::Derived);
+    params.set_baud_rate(Some(p.br), sa_core::ParamSource::Derived);
     let op = OpRecord::new(
         OpKind::IsdCorrect.name(),
         json!({
@@ -946,7 +946,9 @@ mod tests {
     }
 
     /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
-    /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document.
+    /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document. The
+    /// file here is a legacy one (Br ADP, carrier Measured): reopened, both are intrinsic
+    /// (`Derived`), so the session's Br / Sc never replace them.
     #[test]
     fn save_as_keeps_metadata_for_reopening() {
         let dir = std::env::temp_dir().join(format!("sa-app-meta-{}", std::process::id()));
@@ -989,7 +991,10 @@ mod tests {
             let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
                 panic!("{name}: load failed");
             };
-            assert_eq!(l.params, params, "{name}");
+            let mut want = params;
+            want.set_baud_rate(Some(1200.0), sa_core::ParamSource::Derived);
+            want.set_carrier(Some(0.02), sa_core::ParamSource::Derived);
+            assert_eq!(l.params, want, "{name}");
             let hints = sa_analysis::ops::demod_hints(&l.op);
             assert!(hints.clock_off && hints.rrc_off, "{name}: {hints:?}");
             assert_eq!(hints.constellation.as_deref(), Some("qam16"));
@@ -1004,8 +1009,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sa-app-meta50-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut params = SignalParams::default();
-        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
-        params.set_carrier(Some(0.02), sa_core::ParamSource::Measured);
+        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Derived);
+        params.set_carrier(Some(0.02), sa_core::ParamSource::Derived);
         let mut op = OpRecord::new(OpKind::IsdCorrect.name(), json!({"isd": {"kind": "qam16"}}));
         let x: Samples = vec![sa_core::Complex32::new(0.1, 0.2); 64].into();
         let mut first_len = None;

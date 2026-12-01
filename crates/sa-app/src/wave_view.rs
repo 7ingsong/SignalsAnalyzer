@@ -330,7 +330,7 @@ impl WaveView {
         self.br = shared.br;
         if !self.params_seen {
             self.params_seen = true;
-            let br = shared.br_at_open().unwrap_or(DEFAULT_BR);
+            let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
         }
     }

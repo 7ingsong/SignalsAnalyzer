@@ -177,6 +177,10 @@ fn isd_correct_operation_creates_a_document() {
     assert!(d.signal.samples.as_complex().is_some());
     assert_eq!(d.params.baud_rate.unwrap().value, BR);
     assert!(d.params.carrier.unwrap().value.abs() < 0.5);
+    // Br and the residual carrier are intrinsic to the output (never replaced by the
+    // session's Br / Sc).
+    assert_eq!(d.params.baud_rate.unwrap().source, ParamSource::Derived);
+    assert_eq!(d.params.carrier.unwrap().source, ParamSource::Derived);
     assert_eq!(d.record.name, "isd_correct");
     assert!(
         d.record.params["mer_after_db"].as_f64().unwrap() > 20.0,

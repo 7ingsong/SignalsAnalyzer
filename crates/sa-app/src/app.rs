@@ -828,14 +828,15 @@ impl SaApp {
                 })
             }
             ViewAction::Ccf => self.start_ccf(id),
-            ViewAction::PhasePlane => self.open_phaseplane(id, None),
+            ViewAction::PhasePlane => self.open_phaseplane(id),
             ViewAction::Harmonics => self.open_harmonics(id, None),
             ViewAction::Aof => {
                 if let Some(node) = self.graph.get(id) {
                     let w = self.next_win + 1;
                     self.next_win = w;
-                    // Block from the session's measured Br (the document's never overrides it).
-                    let br = self.shared.br_at_open();
+                    // Block from the session's measured Br (only an intrinsic Br of the
+                    // document overrides it).
+                    let br = self.shared.br_at_open(&node.params);
                     self.aofs.push(crate::aof_view::AofWin::new(
                         w,
                         id,
@@ -863,6 +864,7 @@ impl SaApp {
                         short_title(&node.title),
                         node.signal.clone(),
                         node.selection,
+                        &node.params,
                         &self.shared,
                         levels,
                         markers,
@@ -929,12 +931,16 @@ impl SaApp {
     }
 
     /// Open the Correction of BR dialog (C-4) for document `id`: Existent = the session's Br
-    /// (33.33 while nothing was measured), Required = the nearest standard rate.
+    /// (an intrinsic Br of the document wins; 33.33 while there is none), Required = the
+    /// nearest standard rate.
     fn open_correct_br(&mut self, id: DocId) {
-        if self.graph.get(id).is_none() {
+        let Some(n) = self.graph.get(id) else {
             return;
-        }
-        let br = self.shared.br;
+        };
+        let br = self
+            .shared
+            .br_at_open(&n.params)
+            .unwrap_or(crate::info_overlay::DEFAULT_BR);
         let num = |v: f64| crate::info_overlay::num(v, 2);
         self.correct_br = Some(CorrectBrDialog {
             doc: id,
@@ -1386,18 +1392,18 @@ impl SaApp {
         }
     }
 
-    /// Open a PhasePlane window on the V × H selection of `id` (P-1, P-2); `with`: carrier and
-    /// n-Ary from the Harmonics window.
-    fn open_phaseplane(&mut self, id: DocId, with: Option<(f64, u32, Selection)>) {
+    /// Open a PhasePlane window on the V × H selection of `id` (P-1, P-2).
+    fn open_phaseplane(&mut self, id: DocId) {
         let w = self.win_id();
         self.push_shared_to_doc(id, true);
         let Some(node) = self.graph.get(id) else {
             return;
         };
-        let sel = with.map_or(node.selection, |w| w.2);
+        let sel = node.selection;
         let guess = sel.freq.map_or(0.0, |(a, b)| (a + b) / 2.0);
-        // Carrier / BR: the session's Sc / Br (the document's never override them), else the
-        // H markers' centre and SA's default 33.33 (the demodulation then waits for a Br).
+        // Carrier / BR: values intrinsic to the signal (ISD output), else the session's Sc /
+        // Br (the document's other values never override them), else the H markers' centre
+        // and SA's default 33.33 (the demodulation then waits for a Br).
         let mut pp = PhasePlaneWin::new(
             w,
             id,
@@ -1407,30 +1413,7 @@ impl SaApp {
             &self.shared,
             guess,
         );
-        // Results of the ISD corrector (also reopened from a file with Signals Analyzer
-        // metadata) are re-timed and matched-filtered: clock recovery and RRC off.
-        let hints = sa_analysis::ops::demod_hints(&node.op);
-        if hints.clock_off {
-            pp.params.clock_recovery = false;
-        }
-        if hints.rrc_off {
-            pp.params.rrc = None;
-        }
-        if let Some(k) = hints
-            .constellation
-            .as_deref()
-            .and_then(sa_analysis::phaseplane::ConstellationKind::parse)
-        {
-            pp.params.kind = k;
-        }
-        if hints != sa_core::DemodHints::default() {
-            pp.dirty = true;
-        }
-        if let Some((fc, n, _)) = with {
-            pp.params.carrier = fc;
-            pp.params.n_ary = n.clamp(1, sa_analysis::phaseplane::MAX_N_ARY);
-            pp.dirty = true;
-        }
+        apply_demod_hints(&mut pp, &node.op);
         self.phaseplanes.push(pp);
     }
 
@@ -1643,6 +1626,7 @@ impl SaApp {
                     return;
                 };
                 let (title, sel, params) = (node.title.clone(), node.selection, node.params);
+                let op = node.op.clone();
                 if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
                     let mut n = PhasePlaneWin::new(
                         win,
@@ -1660,6 +1644,8 @@ impl SaApp {
                         ..w.params
                     };
                     n.display = w.display;
+                    // An ISD output loaded into the window: re-timed and matched-filtered.
+                    apply_demod_hints(&mut n, &op);
                     n.dirty = true;
                     n.request = w.request + 1;
                     *w = n;
@@ -3202,6 +3188,29 @@ impl SaApp {
     }
 }
 
+/// Results of the ISD corrector (also reopened from a file with Signals Analyzer metadata)
+/// are re-timed and matched-filtered: clock recovery and RRC off, the constellation known,
+/// demodulated at once.
+fn apply_demod_hints(pp: &mut PhasePlaneWin, op: &sa_core::OpRecord) {
+    let hints = sa_analysis::ops::demod_hints(op);
+    if hints.clock_off {
+        pp.params.clock_recovery = false;
+    }
+    if hints.rrc_off {
+        pp.params.rrc = None;
+    }
+    if let Some(k) = hints
+        .constellation
+        .as_deref()
+        .and_then(sa_analysis::phaseplane::ConstellationKind::parse)
+    {
+        pp.params.kind = k;
+    }
+    if hints != sa_core::DemodHints::default() {
+        pp.dirty = true;
+    }
+}
+
 /// Status bar bookkeeping of a module window drawn on `layer`: it is the hovered target when
 /// its layer is under the pointer, the top target when it is the topmost layer.
 fn status_target(
@@ -3544,6 +3553,7 @@ mod tests {
                 "t",
                 s.clone(),
                 Selection::default(),
+                &p,
                 shared,
                 2,
                 Some((-1.0, 1.0)),
@@ -3580,6 +3590,56 @@ mod tests {
             (DEFAULT_BR, DEFAULT_BR, 1500.0, DEFAULT_BR),
             "CloseAllWindows resets Br / Sc"
         );
+    }
+
+    /// Reviewer blocker of 562571b: an ISD corrector output (complex at baseband, carrier =
+    /// residual 0.02 Hz, Br = its re-timing clock, both `Derived`) keeps them although the
+    /// session measured Sc 1800 / Br 1199.9: PhasePlane opens with 0.02 / 2400 and the
+    /// document's parameters are not changed (no spreading to derived documents / Save As).
+    #[test]
+    fn isd_output_keeps_its_carrier_and_br_against_the_session() {
+        let mut shared = Shared::default();
+        shared.set_br(1199.9);
+        shared.set_sc(1800.0);
+        let mut doc = sa_core::SignalParams::default();
+        doc.set_baud_rate(Some(2400.0), sa_core::ParamSource::Derived);
+        doc.set_carrier(Some(0.02), sa_core::ParamSource::Derived);
+        doc.n_ary = Some(4);
+        let before = doc;
+        // push_shared_to_doc
+        assert!(!shared.apply_to(&mut doc, true));
+        assert_eq!(doc, before);
+        let op = sa_core::OpRecord::new(
+            sa_analysis::OpKind::IsdCorrect.name(),
+            serde_json::json!({"isd": {"kind": "psk"}}),
+        );
+        let mut pp = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "isd".into(),
+            Selection::default(),
+            &doc,
+            &shared,
+            1500.0,
+        );
+        apply_demod_hints(&mut pp, &op);
+        assert_eq!((pp.params.carrier, pp.params.br), (0.02, 2400.0));
+        assert!(!pp.params.clock_recovery && pp.params.rrc.is_none());
+        assert!(pp.dirty);
+        // An ordinary document (ADP values) still takes the session's.
+        let mut other = sa_core::SignalParams::default();
+        other.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        other.set_carrier(Some(1700.0), sa_core::ParamSource::Adp);
+        let pp = PhasePlaneWin::new(
+            2,
+            DocId(2),
+            "o".into(),
+            Selection::default(),
+            &other,
+            &shared,
+            1500.0,
+        );
+        assert_eq!((pp.params.carrier, pp.params.br), (1800.0, 1199.9));
     }
 
     #[test]

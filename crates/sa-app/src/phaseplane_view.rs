@@ -282,9 +282,9 @@ impl PhasePlaneWin {
         shared: &Shared,
         carrier_guess: f64,
     ) -> PhasePlaneWin {
-        let br = shared.br_at_open();
+        let br = shared.br_at_open(p);
         let mut params = DemodParams {
-            carrier: shared.sc_at_open().unwrap_or(carrier_guess),
+            carrier: shared.sc_at_open(p).unwrap_or(carrier_guess),
             br: br.unwrap_or(DEFAULT_BR),
             n_ary: p.n_ary.unwrap_or(4),
             // SA 6.2.6.3 opens with PLL Quick (shot item275_3).

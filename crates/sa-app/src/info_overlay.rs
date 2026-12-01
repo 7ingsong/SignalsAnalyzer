@@ -62,21 +62,24 @@ impl Shared {
     /// Write the session's values into the parameters of the document a module opens on
     /// (SA: "the remembered values are used as default settings"; G-5 then propagates them):
     /// a measured Br, and with `carrier` the Sc, with source [`ParamSource::Session`]. As in
-    /// SA the global last measurement wins: it overwrites the document's own value (Measured
-    /// / ADP / Manual) too; nothing is written while the session has no measurement. Returns
-    /// `true` if something changed.
+    /// SA the global last measurement wins: it overwrites the document's Measured / ADP /
+    /// Manual value too; nothing is written while the session has no measurement. A value
+    /// intrinsic to the signal ([`ParamSource::Derived`], e.g. the ISD corrector's output) is
+    /// never overwritten. Returns `true` if something changed.
     pub fn apply_to(&self, p: &mut SignalParams, carrier: bool) -> bool {
-        let current = |v: Option<sa_core::Param>, new: f64| {
-            v.is_some_and(|v| v.source == ParamSource::Session && v.value == new)
+        let keep = |v: Option<sa_core::Param>, new: f64| {
+            v.is_some_and(|v| {
+                v.source.is_intrinsic() || (v.source == ParamSource::Session && v.value == new)
+            })
         };
         let mut changed = false;
-        if self.br_set && !current(p.baud_rate, self.br) {
+        if self.br_set && !keep(p.baud_rate, self.br) {
             p.set_baud_rate(Some(self.br), ParamSource::Session);
             changed = true;
         }
         if carrier
             && let Some(sc) = self.sc
-            && !current(p.carrier, sc)
+            && !keep(p.carrier, sc)
         {
             p.set_carrier(Some(sc), ParamSource::Session);
             changed = true;
@@ -84,20 +87,30 @@ impl Shared {
         changed
     }
 
-    /// Br a module copies when it opens (spec §3.3; WaveForm's LPF, PhasePlane's and FSK
-    /// dem's BR, AOF's block): the session's last measured Br — the document's own Br never
-    /// overrides it (SA has only the global value). `None` while nothing was measured in the
-    /// session: the module uses [`DEFAULT_BR`] and waits for a real one.
-    pub fn br_at_open(&self) -> Option<f64> {
-        self.br_set.then_some(self.br)
+    /// Br a module copies when it opens on a document with parameters `p` (spec §3.3;
+    /// WaveForm's LPF, PhasePlane's and FSK dem's BR, AOF's block): a Br intrinsic to the
+    /// signal ([`ParamSource::Derived`]), else the session's last measured Br — any other Br
+    /// of the document never overrides it (SA has only the global value). `None` while
+    /// neither exists: the module uses [`DEFAULT_BR`] and waits for a real one.
+    pub fn br_at_open(&self, p: &SignalParams) -> Option<f64> {
+        intrinsic(p.baud_rate)
+            .filter(|v| *v > 0.0)
+            .or(self.br_set.then_some(self.br))
     }
 
-    /// Carrier a module copies when it opens (PhasePlane's Carrier): the session's Sc (last
-    /// measurement in the Harmonics window); `None` while not measured (the module falls back
-    /// to the centre of the H markers).
-    pub fn sc_at_open(&self) -> Option<f64> {
-        self.sc
+    /// Carrier a module copies when it opens on a document with parameters `p` (PhasePlane's
+    /// Carrier): a carrier intrinsic to the signal, else the session's Sc (last measurement in
+    /// the Harmonics window); `None` while neither exists (the module falls back to the centre
+    /// of the H markers).
+    pub fn sc_at_open(&self, p: &SignalParams) -> Option<f64> {
+        intrinsic(p.carrier).or(self.sc)
     }
+}
+
+/// The value of `p` if it is intrinsic to the signal ([`ParamSource::Derived`]) and finite.
+fn intrinsic(p: Option<sa_core::Param>) -> Option<f64> {
+    p.filter(|p| p.source.is_intrinsic() && p.value.is_finite())
+        .map(|p| p.value)
 }
 
 /// Which line of the overlay a value is (Br and Sc are editable).
@@ -329,18 +342,19 @@ mod tests {
     fn shared_values_last_measurement_wins() {
         let mut s = Shared::default();
         assert_eq!(s.br, DEFAULT_BR);
-        assert_eq!(s.br_at_open(), None);
-        assert_eq!(s.sc_at_open(), None);
+        let none = SignalParams::default();
+        assert_eq!(s.br_at_open(&none), None);
+        assert_eq!(s.sc_at_open(&none), None);
         s.set_br(2400.0);
         s.set_br(f64::NAN);
         s.set_br(-1.0);
         assert_eq!(s.br, 2400.0);
-        assert_eq!(s.br_at_open(), Some(2400.0));
+        assert_eq!(s.br_at_open(&none), Some(2400.0));
         assert_eq!(s.sc, None);
         s.set_sc(1800.5);
         s.set_sc(f64::INFINITY);
         assert_eq!(s.sc, Some(1800.5));
-        assert_eq!(s.sc_at_open(), Some(1800.5));
+        assert_eq!(s.sc_at_open(&none), Some(1800.5));
         assert_eq!(parse_value(" 7777,77 "), Some(7777.77));
         assert_eq!(parse_value("x"), None);
         assert_eq!(parse_value("inf"), None);
@@ -378,6 +392,34 @@ mod tests {
         // CloseAllWindows resets the session values.
         s = Shared::default();
         assert!(!s.br_set && s.sc.is_none());
-        assert_eq!(s.br_at_open(), None);
+        assert_eq!(s.br_at_open(&none), None);
+    }
+
+    /// Values intrinsic to the signal (ISD corrector output) are never replaced by the
+    /// session's Br / Sc, and modules take them.
+    #[test]
+    fn derived_values_are_not_overridden() {
+        let mut s = Shared::default();
+        s.set_br(1199.9);
+        s.set_sc(1800.0);
+        let mut isd = SignalParams::default();
+        isd.set_baud_rate(Some(2400.0), ParamSource::Derived);
+        isd.set_carrier(Some(0.02), ParamSource::Derived);
+        let before = isd;
+        assert!(!s.apply_to(&mut isd, true));
+        assert_eq!(isd, before);
+        assert_eq!(s.br_at_open(&isd), Some(2400.0));
+        assert_eq!(s.sc_at_open(&isd), Some(0.02));
+        // Only the carrier is intrinsic: Br from the session.
+        let mut half = SignalParams::default();
+        half.set_baud_rate(Some(1200.0), ParamSource::Adp);
+        half.set_carrier(Some(0.02), ParamSource::Derived);
+        assert_eq!(s.br_at_open(&half), Some(1199.9));
+        assert_eq!(s.sc_at_open(&half), Some(0.02));
+        assert!(s.apply_to(&mut half, true));
+        assert_eq!(half.baud_rate.unwrap().value, 1199.9);
+        assert_eq!(half.carrier.unwrap().value, 0.02);
+        // Nothing measured: the intrinsic values still.
+        assert_eq!(Shared::default().br_at_open(&isd), Some(2400.0));
     }
 }

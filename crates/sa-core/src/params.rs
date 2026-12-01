@@ -12,11 +12,20 @@ pub enum ParamSource {
     /// Entered by the user.
     Manual,
     /// Taken from the session's last measurement (SA's global Br / Sc) when a module opened;
-    /// may be replaced by a newer session value, never replaces Manual / ADP values.
+    /// replaced by a newer session value.
     Session,
+    /// Intrinsic to the signal by construction (e.g. the ISD corrector's output: complex at
+    /// baseband, carrier = the residual offset, Br = the re-timing clock). Never replaced by
+    /// the session's Br / Sc.
+    Derived,
 }
 
 impl ParamSource {
+    /// `true` for a value the session's Br / Sc must not override ([`ParamSource::Derived`]).
+    pub fn is_intrinsic(self) -> bool {
+        self == ParamSource::Derived
+    }
+
     /// Short badge text for the UI.
     pub fn label(self) -> &'static str {
         match self {
@@ -24,6 +33,7 @@ impl ParamSource {
             ParamSource::Adp => "ADP",
             ParamSource::Manual => "manual",
             ParamSource::Session => "session",
+            ParamSource::Derived => "derived",
         }
     }
 }
