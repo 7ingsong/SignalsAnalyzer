@@ -24,7 +24,7 @@ fn tandem(sr: f64) -> OfdmParams {
 }
 
 /// Find CT top candidate → ADP: (CT Am, ADP am, am_triangle, reliable, warnings).
-fn adp_of(x: Samples, sr: f64) -> Option<(f64, f64, f64, bool, Vec<String>)> {
+fn adp_of(x: Samples, sr: f64) -> Option<(f64, f64, f64, bool, Vec<String>, String)> {
     let s = Signal::new(x, sr, "x");
     let pr = ofdm::prepare(&s, &Selection::default(), &no_progress).ok()?;
     let r = ofdm::find_ct(&pr.z, pr.sr, &CtParams::default(), &no_progress).ok()?;
@@ -33,7 +33,14 @@ fn adp_of(x: Samples, sr: f64) -> Option<(f64, f64, f64, bool, Vec<String>)> {
     ap.ls = Some(c.ls as f64);
     ap.band = pr.band;
     let a = ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &ap, &no_progress).ok()?;
-    Some((c.am, a.am, a.am_triangle, a.reliable, a.warnings.clone()))
+    Some((
+        c.am,
+        a.am,
+        a.am_triangle,
+        a.reliable,
+        a.warnings.clone(),
+        format!("{:?}", a.reliability),
+    ))
 }
 
 fn q(v: &mut [f64], f: f64) -> f64 {
@@ -54,8 +61,9 @@ fn am_distribution_and_reliable_flag() {
         ("DRM", OfdmParams::drm, 11025.0),
         ("TANDEM", tandem, 7500.0),
     ];
-    for snr in [10.0, 8.0, 6.0] {
+    for snr in [10.0, 8.0, 6.0, 3.0, 2.0, 1.0, 0.0] {
         let (mut ams, mut unrel) = (Vec::new(), Vec::new());
+        let mut levels: Vec<(String, usize)> = Vec::new();
         for (name, mk, other) in &presets {
             let fd = mk(8000.0).fd;
             for sr in [fd, *other] {
@@ -64,11 +72,22 @@ fn am_distribution_and_reliable_flag() {
                     p.seed = 90 + seed;
                     p.offset_hz = 0.2 * p.shift();
                     let x = add_awgn(&sa_gen::ofdm(&p), snr, 190 + seed);
-                    let Some((ct_am, am, amt, rel, _)) = adp_of(x, sr) else {
-                        fails.push(format!("{name} {sr} {snr} dB s{seed}: ADP failed"));
+                    let Some((ct_am, am, amt, rel, _, lvl)) = adp_of(x, sr) else {
+                        if snr >= 6.0 {
+                            fails.push(format!("{name} {sr} {snr} dB s{seed}: ADP failed"));
+                        }
                         continue;
                     };
                     ams.push(am);
+                    match levels.iter_mut().find(|l| l.0 == lvl) {
+                        Some(l) => l.1 += 1,
+                        None => levels.push((lvl.clone(), 1)),
+                    }
+                    if snr >= 6.0 && lvl != "Reliable" {
+                        fails.push(format!(
+                            "{name}@{sr:.0} {snr} dB s{seed}: {lvl} (am {am:.3})"
+                        ));
+                    }
                     if !rel {
                         unrel.push(format!(
                             "{name}@{sr:.0} s{seed} (CT Am {ct_am:.3}, am {am:.3}, triangle {amt:.3})"
@@ -87,6 +106,7 @@ fn am_distribution_and_reliable_flag() {
             unrel.len(),
             unrel
         );
+        eprintln!("OFDM {snr} dB reliability levels: {levels:?}");
         if snr >= 10.0 && !unrel.is_empty() {
             fails.push(format!("OFDM at {snr} dB flagged unreliable: {unrel:?}"));
         }
@@ -126,6 +146,7 @@ fn am_distribution_and_reliable_flag() {
     };
     for snr in [20.0, 10.0] {
         let (mut ams, mut rel_list, mut warned) = (Vec::new(), Vec::new(), 0usize);
+        let mut levels: Vec<(String, usize)> = Vec::new();
         let mut total = 0usize;
         for seed in [1u64, 2] {
             let mut g = sa_gen::PseudoOfdmParams::mt63_like(20.0);
@@ -167,13 +188,23 @@ fn am_distribution_and_reliable_flag() {
             ];
             for (name, x) in cases {
                 total += 1;
-                let Some((ct_am, am, amt, rel, warn)) = adp_of(add_awgn(&x, snr, 50 + seed), sr)
+                let Some((ct_am, am, amt, rel, warn, lvl)) =
+                    adp_of(add_awgn(&x, snr, 50 + seed), sr)
                 else {
                     eprintln!("  {name} s{seed} {snr} dB: no candidate / ADP error (fine)");
                     warned += 1;
                     continue;
                 };
                 ams.push(am);
+                match levels.iter_mut().find(|l| l.0 == lvl) {
+                    Some(l) => l.1 += 1,
+                    None => levels.push((lvl.clone(), 1)),
+                }
+                if lvl == "Reliable" {
+                    fails.push(format!(
+                        "non-OFDM {name} s{seed} {snr} dB: Reliable (am {am:.3})"
+                    ));
+                }
                 if !warn.is_empty() {
                     warned += 1;
                 }
@@ -193,6 +224,7 @@ fn am_distribution_and_reliable_flag() {
             rel_list.len(),
             rel_list
         );
+        eprintln!("non-OFDM {snr} dB reliability levels: {levels:?}");
         if !rel_list.is_empty() {
             fails.push(format!(
                 "non-OFDM at {snr} dB marked reliable: {rel_list:?}"

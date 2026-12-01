@@ -137,6 +137,38 @@ pub struct AdpArgs {
     /// Write the signal shifted to the optimal frequency position (by −offset) to this file.
     #[arg(long, value_name = "FILE")]
     shift_out: Option<PathBuf>,
+    /// Assume K = LG/LU exactly (e.g. a Magic K: 17/64) for the fine frequency stage; refused
+    /// if it disagrees with the measured LU/LS.
+    #[arg(long, value_name = "N/D", value_parser = parse_fraction)]
+    assume_k: Option<(u64, u64)>,
+}
+
+/// `N/D` with positive integers.
+fn parse_fraction(s: &str) -> std::result::Result<(u64, u64), String> {
+    let (n, d) = s
+        .split_once('/')
+        .ok_or_else(|| format!("expected N/D, got '{s}'"))?;
+    let n: u64 = n
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad numerator '{n}'"))?;
+    let d: u64 = d
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad denominator '{d}'"))?;
+    if n == 0 || d == 0 {
+        return Err(format!("'{s}': N and D must be positive"));
+    }
+    Ok((n, d))
+}
+
+/// `± U` with a finite uncertainty, "± n/a" otherwise.
+fn pm(u: f64, prec: usize) -> String {
+    if u.is_finite() {
+        format!("± {u:.prec$}")
+    } else {
+        "± n/a".to_string()
+    }
 }
 
 #[derive(Debug, Args)]
@@ -229,6 +261,9 @@ pub struct ChannelsArgs {
     /// Correct the frequency from the pilots first (O-36).
     #[arg(long)]
     auto: bool,
+    /// Assume K = LG/LU exactly (N/D) for ADP's fine frequency stage (see `ofdm adp`).
+    #[arg(long, value_name = "N/D", value_parser = parse_fraction)]
+    assume_k: Option<(u64, u64)>,
     /// Write the amplitude matrix (channels × symbols, dB) as CSV.
     #[arg(long, value_name = "CSV")]
     matrix: Option<PathBuf>,
@@ -373,9 +408,20 @@ fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
 }
 
 fn run_adp(pr: &Prepared, lu: usize, lg: usize, ls: Option<f64>) -> Result<ofdm::OfdmAdpResult> {
+    run_adp_k(pr, lu, lg, ls, None)
+}
+
+fn run_adp_k(
+    pr: &Prepared,
+    lu: usize,
+    lg: usize,
+    ls: Option<f64>,
+    assumed_k: Option<(u64, u64)>,
+) -> Result<ofdm::OfdmAdpResult> {
     let mut p = OfdmAdpParams::new(lu, lg);
     p.ls = ls;
     p.band = pr.band;
+    p.assumed_k = assumed_k;
     ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &sa_dsp::no_progress).map_err(|e| op_error("ADP", e))
 }
 
@@ -390,15 +436,22 @@ fn k_frac_text(r: &ofdm::OfdmAdpResult) -> String {
 
 fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
     // The reliability warning (if any) comes first, before the numbers it qualifies.
-    let first = usize::from(!r.reliable && !r.warnings.is_empty());
+    let first =
+        usize::from(r.reliability != ofdm::OfdmReliability::Reliable && !r.warnings.is_empty());
     if first == 1 {
         writeln!(out, "warning: {}", r.warnings[0])?;
     }
     writeln!(
         out,
-        "Br {:.6} Bd (± {:.2e}), LS {:.4}, LU {} (exact {:.4}), LG {}, Shift {:.5} Hz, K {:.5}{}",
+        "Br {:.6} Bd ({}), LS {:.4}, LU {} (exact {:.4}), LG {}, Shift {:.5} Hz, K {:.5}{}",
         r.br,
-        r.br_uncertainty,
+        if !r.br_uncertainty.is_finite() {
+            "± n/a".to_string()
+        } else if r.br_uncertainty <= 1e-12 * r.br {
+            "exact: LS snapped".to_string()
+        } else {
+            format!("± {:.2e}", r.br_uncertainty)
+        },
         r.ls,
         r.lu,
         r.lu_frac,
@@ -425,9 +478,27 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Offset {:+.4} Hz ± {:.4} (k = 2, {}); coarse (CP) {:+.4} Hz ± {:.4}",
-        r.offset_hz, r.offset_unc_hz, r.offset_method, r.offset_coarse_hz, r.offset_coarse_unc_hz
+        "Offset {:+.4} Hz {} (k = 2, {}); coarse (CP, unconditional) {:+.4} Hz {}",
+        r.offset_hz,
+        pm(r.offset_unc_hz, 4),
+        r.offset_method,
+        r.offset_coarse_hz,
+        pm(r.offset_coarse_unc_hz, 4)
     )?;
+    if let Some((n, d)) = r.assumed_k {
+        writeln!(
+            out,
+            "Assumed K = {n}/{d}: the offset above rests on it{}",
+            if r.rotation_assumed {
+                " (and so does the rotation per symbol)"
+            } else {
+                ""
+            }
+        )?;
+    }
+    if let Some(msg) = &r.assumed_no_gain {
+        writeln!(out, "Assumed K not used: {msg}")?;
+    }
     let its: Vec<String> = r.iterations.iter().map(|b| format!("{b:.6}")).collect();
     writeln!(
         out,
@@ -438,7 +509,12 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
         r.symbols,
         r.timing
     )?;
-    for w in r.warnings.iter().skip(first) {
+    for w in r
+        .warnings
+        .iter()
+        .skip(first)
+        .filter(|w| r.assumed_no_gain.as_ref() != Some(*w))
+    {
         writeln!(out, "warning: {w}")?;
     }
     Ok(())
@@ -452,6 +528,7 @@ fn adp(a: &AdpArgs, out: &mut impl Write) -> Result<()> {
     p.block = a.block;
     p.iterations = a.iterations;
     p.band = pr.band;
+    p.assumed_k = a.assume_k;
     let r = ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &sa_dsp::no_progress)
         .map_err(|e| op_error("ADP", e))?;
     if a.input.json {
@@ -674,7 +751,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
     let need_adp = a.timing.is_none() || a.offset.is_none() || a.ls.is_none();
     let adp = if need_adp {
-        Some(run_adp(&pr, lu, lg, a.ls)?)
+        Some(run_adp_k(&pr, lu, lg, a.ls, a.assume_k)?)
     } else {
         None
     };
@@ -736,25 +813,19 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             });
         }
         v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
+        if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
+            v["hint"] = serde_json::json!(h);
+        }
         if let Some(r) = &adp {
             v["reliable"] = serde_json::json!(r.reliable);
+            v["reliability"] = serde_json::to_value(r.reliability)?;
             v["am"] = serde_json::json!(r.am);
         }
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         return Ok(());
     }
-    if let Some(r) = adp.as_ref().filter(|r| !r.reliable) {
-        writeln!(
-            out,
-            "warning: no reliable OFDM structure (Am {:.2}{}): the channel count and modulation \
-             below are not reliable",
-            r.am,
-            if r.stable == Some(false) {
-                ", unstable"
-            } else {
-                ""
-            }
-        )?;
+    if let Some(m) = adp.as_ref().and_then(|r| r.reliability.message(r.am)) {
+        writeln!(out, "warning: {m}")?;
     }
     writeln!(
         out,
@@ -772,6 +843,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         ch.model.describe(),
         ch.dominant_modulation().map_or("?", |m| m.label())
     )?;
+    if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
+        writeln!(out, "hint: {h}")?;
+    }
     for p in &ch.pilots {
         writeln!(
             out,
@@ -979,7 +1053,17 @@ impl OfdmGenArgs {
 
 #[cfg(test)]
 mod tests {
+    use super::{parse_fraction, pm};
     use crate::tests_support::run;
+
+    #[test]
+    fn plus_minus_and_fraction() {
+        assert_eq!(pm(0.12345, 4), "± 0.1235");
+        assert_eq!(pm(f64::NAN, 4), "± n/a");
+        assert_eq!(parse_fraction("17/64"), Ok((17, 64)));
+        assert!(parse_fraction("0/64").is_err());
+        assert!(parse_fraction("17").is_err());
+    }
 
     #[test]
     fn gen_find_ct_adp_klist_channels() {

@@ -3,9 +3,10 @@
 //! Given a Find CT candidate (LU, LG, and LS ≈ LU + LG):
 //! 1. **Recheck CT**: the triangle of the candidate and its neighbours (LU ± 1, LS ± 2) on
 //!    `symbols` symbols; the best one is used (`recheck_moved` tells if it differs). Its Am is
-//!    Find CT's measure (`am`; the plain triangle Am is `am_triangle`). With Am below
-//!    [`RELIABLE_AM`] or an unstable triangle at the exact LS, the result is marked
-//!    unreliable (`reliable`, and a first warning "no reliable OFDM structure").
+//!    Find CT's measure (`am`; the plain triangle Am is `am_triangle`). With the stability
+//!    of the triangle at the exact LS it gives [`OfdmReliability`]: Reliable (Am ≥
+//!    [`RELIABLE_AM`], stable), Weak (Am ≥ [`WEAK_AM`], or unstable with Am ≥ RELIABLE_AM),
+//!    None — with a first warning for the last two.
 //! 2. **Exact Br** (2–3 iterations): the record is cut into blocks of `block` symbols (20–30,
 //!    at least [`MIN_BLOCK`]). In every block the CP products are folded with the current
 //!    fractional LS at 1/8-sample resolution, and the apex of the triangle is the middle of
@@ -74,6 +75,18 @@
 //!    CP value and its uncertainty stay (`"CP"`; e.g. TANDEM, K = 59/256, lattice spacing
 //!    Br/256 ≈ 0.1 Hz, or any unsnapped K at 10 dB). Both values are reported. All
 //!    uncertainties are at least 1e-5·Shift.
+//!    **Assumed K** ([`OfdmAdpParams::assumed_k`], e.g. a Magic K picked by the user): unless
+//!    it disagrees with the measured LU/LS by more than 4σ (then refused with a warning), the
+//!    lattice uses it as exact with the CP value at LU = LS/(1 + K); the method string says
+//!    "assuming K = n/d", `rotation_assumed` marks the rotation, and the unconditional CP value
+//!    stays in `offset_coarse_hz` ± `offset_coarse_unc_hz`. Every competitor fraction (a Magic
+//!    K or LU/LS with a denominator ≤ 2·LS) whose LU lies within the same ±4σ is resolved too
+//!    (up to [`MAX_K_COMPETITORS`], Magic K first); their answers inside the unconditional CP
+//!    window widen the uncertainty to cover them, a disagreeing rotation is dropped, and a
+//!    warning says the data cannot distinguish them at this SNR. The assumed value is used
+//!    only when its uncertainty is below the CP one; otherwise the CP value stays the
+//!    headline, no rotation is given and `assumed_no_gain` says "assuming K = a/b adds no
+//!    precision at this SNR".
 //! 6. **Channels**: per-symbol FFTs of size LU on the exact channel grid (the window is
 //!    resampled to `LU_frac` when SR ≠ Fd) after the virtual shift, mean power per bin; only
 //!    bins inside the H band (± half a bin; a bin cut by the band edge is corrected for the
@@ -96,6 +109,52 @@ const EDGE_BINS_TRY: [f64; 4] = [6.0, 3.0, 2.0, 1.5];
 /// Smallest Am (as Find CT) of a reliable OFDM structure: non-OFDM inputs reach ≈ 0.45 at
 /// most (single-carrier PSK at 20 dB), OFDM at 10 dB ≥ 0.52 in the tests.
 pub const RELIABLE_AM: f64 = 0.5;
+/// Below this Am (as Find CT) there is no OFDM structure at all.
+pub const WEAK_AM: f64 = 0.35;
+
+/// Trust in the OFDM structure found by ADP (Am as Find CT, stability of the triangle at the
+/// exact LS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum OfdmReliability {
+    /// Am ≥ [`RELIABLE_AM`] and a stable triangle.
+    Reliable,
+    /// [`WEAK_AM`] ≤ Am < [`RELIABLE_AM`] (stable), or Am ≥ [`RELIABLE_AM`] with an unstable
+    /// triangle: OFDM at low SNR or a non-OFDM signal — K and the channels are uncertain.
+    Weak,
+    /// Am < [`WEAK_AM`], or an unstable triangle with Am < [`RELIABLE_AM`]: no cyclic-prefix
+    /// correlation — K, Br and the channels mean nothing.
+    None,
+}
+
+impl OfdmReliability {
+    /// Classify Am and the stability.
+    pub fn from_am(am: f64, stable: Option<bool>) -> Self {
+        let unstable = stable == Some(false);
+        if am.is_nan() || am < WEAK_AM || (unstable && am < RELIABLE_AM) {
+            OfdmReliability::None
+        } else if am < RELIABLE_AM || unstable {
+            OfdmReliability::Weak
+        } else {
+            OfdmReliability::Reliable
+        }
+    }
+
+    /// The user message (`None` for a reliable structure).
+    pub fn message(self, am: f64) -> Option<String> {
+        match self {
+            OfdmReliability::Reliable => None,
+            OfdmReliability::Weak => Some(format!(
+                "Weak OFDM structure (Am {am:.2}): the CP correlation is marginal. It may be OFDM \
+                 at low SNR or a non-OFDM signal; check the triangle stability and use a longer \
+                 V fragment. K and channel results are uncertain."
+            )),
+            OfdmReliability::None => Some(format!(
+                "No OFDM structure found (Am {am:.2}): no cyclic-prefix correlation. K, Br and \
+                 channel results are not meaningful."
+            )),
+        }
+    }
+}
 
 /// Smallest block of the Br refinement, symbols.
 pub const MIN_BLOCK: usize = 6;
@@ -121,6 +180,11 @@ pub struct OfdmAdpParams {
     pub start: usize,
     /// H band of the analytic signal of a real record (for the second offset pass).
     pub band: Option<(f64, f64)>,
+    /// K = LG/LU assumed exact (`(num, den)`, e.g. a Magic K picked in the Calculator K /
+    /// List of K, O-23): the fine stage's lattice then uses it like a proven K. Refused (with a
+    /// warning) when it disagrees with the measured LU/LS by more than 4σ.
+    #[serde(default)]
+    pub assumed_k: Option<(u64, u64)>,
 }
 
 impl OfdmAdpParams {
@@ -135,6 +199,7 @@ impl OfdmAdpParams {
             symbols: super::DEFAULT_SYMBOLS,
             start: 0,
             band: None,
+            assumed_k: None,
         }
     }
 }
@@ -205,10 +270,25 @@ pub struct OfdmAdpResult {
     /// The triangle with the exact LS is stable (O-5); `None` if not testable.
     #[serde(default)]
     pub stable: Option<bool>,
-    /// The OFDM structure is reliable: `am ≥` [`RELIABLE_AM`] and not unstable. Otherwise the
-    /// channel count, K and the offset describe no real OFDM signal (a warning says so).
+    /// The OFDM structure is reliable (`reliability == Reliable`).
     #[serde(default)]
     pub reliable: bool,
+    /// How much the OFDM structure can be trusted (see [`OfdmReliability`]); a warning says
+    /// so unless reliable.
+    pub reliability: OfdmReliability,
+    /// The K assumed for the fine stage (from [`OfdmAdpParams::assumed_k`], reduced), `None`
+    /// if none was given or it was refused.
+    #[serde(default)]
+    pub assumed_k: Option<(u64, u64)>,
+    /// `symbol_rotation` rests on the assumed K, not on a measured one.
+    #[serde(default)]
+    pub rotation_assumed: bool,
+    /// An accepted assumed K did not tighten the offset (its uncertainty, with the competitors'
+    /// spread, was not below the CP one): the message ("assuming K = a/b adds no precision at
+    /// this SNR (competitors …)"); the offset is then the CP value, `assumed_k` is `None` and
+    /// no rotation is given.
+    #[serde(default)]
+    pub assumed_no_gain: Option<String>,
     /// Start of the useful part of the first whole symbol, samples into the prepared signal.
     pub timing: f64,
     /// CP correlation phase before the frequency correction, rad.
@@ -489,6 +569,85 @@ fn occupied_span(occ: &super::channels::Occupancy, real: bool) -> (i64, i64) {
 /// Two compatible lattice points (closer than 3 uncertainties apart) widen the answer to
 /// both or fall back to CP.
 const LATTICE_WINDOW: f64 = 1.5;
+
+/// Resolve the fine-stage lattice (see step 5 of the module docs): the M-th power residual
+/// `f` (relative to the analysis shift `offset_ref`) with K = `k_` (spread `s_k`, k = 1 per
+/// unit m), |m| ≤ `m_max`, against the CP hypotheses `(value, U)`. Returns the residual with
+/// its uncertainty (fine + half the hull), the smallest |m| and the rotation per symbol
+/// (when every compatible candidate agrees and K is exact).
+#[allow(clippy::too_many_arguments)]
+fn resolve_lattice(
+    f: super::channels::FineOffset,
+    k_: f64,
+    s_k: f64,
+    m_max: i64,
+    cp_hyps: &[(f64, f64)],
+    offset_ref: f64,
+    shift: f64,
+    br_: f64,
+) -> Option<(super::channels::FineOffset, i64, Option<f64>)> {
+    let step = br_ / (2.0 * f64::from(f.m));
+    // (candidate relative to the analysis shift, m, spread k = 2)
+    let mut cands: Vec<(f64, i64, f64)> = Vec::new();
+    for m in -m_max..=m_max {
+        let c = wrap(f.residual_hz - m as f64 * k_ * br_, step);
+        let spread = 2.0 * (m as f64).abs() * br_ * s_k;
+        for c in [c - step, c, c + step] {
+            cands.push((c, m, spread));
+        }
+    }
+    // Candidates compatible with the CP value of any hypothesis (value d relative to
+    // the analysis shift, uncertainty u): within LATTICE_WINDOW·u of d (including
+    // their spread). The answer is the hull of all compatible candidates (its centre,
+    // half its width added to the uncertainty); it is used only when every hypothesis
+    // has a compatible candidate and the hull is narrower than the CP uncertainty —
+    // two distinct compatible lattice points fall back to CP.
+    let (mut lo, mut hi, mut m_best) = (f64::INFINITY, f64::NEG_INFINITY, None::<i64>);
+    let mut u_min = f64::INFINITY;
+    // Rotation per symbol 2π·m·K of the channel values (mod 2π) of every compatible
+    // candidate: known only with an exact K and when they all agree.
+    let mut rots: Vec<f64> = Vec::new();
+    for &(o, u) in cp_hyps {
+        let d = wrap(o - offset_ref, shift);
+        u_min = u_min.min(u);
+        let mut any = false;
+        for &(c, m, sp) in &cands {
+            if (c - d).abs() <= LATTICE_WINDOW * u + sp {
+                any = true;
+                lo = lo.min(c - sp);
+                hi = hi.max(c + sp);
+                if m_best.is_none_or(|b| m.abs() < b.abs()) {
+                    m_best = Some(m);
+                }
+                rots.push((m as f64 * k_).rem_euclid(1.0));
+            }
+        }
+        if !any {
+            return None;
+        }
+    }
+    let half = 0.5 * (hi - lo);
+    if half.is_nan() || half >= u_min {
+        return None;
+    }
+    let mut g = f;
+    g.residual_hz = 0.5 * (lo + hi);
+    g.uncertainty_hz = f.uncertainty_hz + half;
+    let r0 = rots.first().copied();
+    let rot = r0
+        .filter(|r0| {
+            s_k == 0.0
+                && rots.iter().all(|r| {
+                    let d = (r - r0).rem_euclid(1.0);
+                    d.min(1.0 - d) < 1e-6
+                })
+        })
+        .map(|r| super::wrap(std::f64::consts::TAU * r, std::f64::consts::TAU));
+    Some((g, m_best?, rot))
+}
+
+/// Most competitor K resolved for an assumed K (the nearest to the measured LU first).
+const MAX_K_COMPETITORS: usize = 48;
 
 /// Number of groups of consecutive symbols for the spread-based uncertainties of the CP fit:
 /// 8…32, ≥ 40 symbols per group when the record allows.
@@ -1261,9 +1420,40 @@ pub fn ofdm_adp(
         };
         (off, cp_value(lu_frac, eps).map_or(f64::NAN, |v| v.1))
     };
+    // Assumed K (O-11 / O-23, e.g. a Magic K picked by the user): LU = LS/(1 + K) exactly under
+    // the assumption; refused when the measured LU disagrees by more than 4σ.
+    let assumed: Option<((u64, u64), f64, f64)> = p.assumed_k.and_then(|(n, d)| {
+        if n == 0 || d == 0 {
+            warnings.push(format!(
+                "assumed K = {n}/{d} ignored: not a positive fraction"
+            ));
+            return None;
+        }
+        let (n, d) = super::reduce(n, d);
+        let ka = n as f64 / d as f64;
+        let lag = ls / (1.0 + ka);
+        if (lag - lu_measured).abs() <= 4.0 * sig_all {
+            Some(((n, d), ka, lag))
+        } else {
+            warnings.push(format!(
+                "assumed K = {n}/{d} refused: it implies LU {lag:.4}, measured {lu_measured:.4} \
+                 (more than 4σ = {:.4} apart)",
+                4.0 * sig_all
+            ));
+            None
+        }
+    });
     // CP hypotheses for the fine stage: the measured LU (without the integer alternative), and
-    // the integer LU (exact under that hypothesis) when it is plausible.
-    let cp_hyps: Vec<(f64, f64)> = if int_dist > 0.0 {
+    // the integer LU (exact under that hypothesis) when it is plausible; with an assumed K the
+    // CP value at LU = LS/(1 + K) alone.
+    let cp_hyps: Vec<(f64, f64)> = if let Some((_, _, lag)) = assumed {
+        let eps = if sigma_ls.is_finite() {
+            1.25 * sigma_ls * lag / ls
+        } else {
+            0.0
+        };
+        cp_value(lag, eps).into_iter().collect()
+    } else if int_dist > 0.0 {
         let mut h = vec![(
             offset_coarse_hz,
             cp_value(lu_frac, eps_meas).map_or(f64::NAN, |v| v.1),
@@ -1278,10 +1468,10 @@ pub fn ofdm_adp(
     // 4b. Fine offset from the channel values (blind, M-th power or pilots).
     let mut cpar = super::channels::ChannelParams::new(lu, lg, ls, timing);
     cpar.offset_hz = offset_coarse_hz;
-    cpar.lu_frac = Some(lu_frac);
+    cpar.lu_frac = Some(assumed.map_or(lu_frac, |a| a.2));
     cpar.band = p.band;
     cpar.max_symbols = nsym.min(3000);
-    let fine = super::channels::analyze_channels(z, sr, real, &cpar, &sa_dsp::no_progress)
+    let fine_raw = super::channels::analyze_channels(z, sr, real, &cpar, &sa_dsp::no_progress)
         .ok()
         .and_then(|a| a.fine_offset())
         .map(|mut f| {
@@ -1289,7 +1479,8 @@ pub fn ofdm_adp(
             let step = sr / ls / (2.0 * f64::from(f.m));
             f.residual_hz = wrap(f.residual_hz, step);
             f
-        })
+        });
+    let mut fine = fine_raw
         // A rotation per symbol also comes from where the modem's channels were placed:
         // channels m bins off the modem's own grid rotate by 2π·m·K per symbol (an arbitrary
         // receiver LO puts the grid anywhere), so the M-th power measures
@@ -1302,96 +1493,142 @@ pub fn ofdm_adp(
                 return None;
             }
             let br_ = sr / ls;
-            let step = br_ / (2.0 * f64::from(f.m));
             // K: exact only when snapped (the snaps require an unambiguous fraction); else the
             // measured K, whose error spreads the candidate of m by 2|m|·Br·σ_K (k = 2). No
             // Magic K or simple fraction is assumed without a snap.
             let k_meas = (ls - lu_measured) / lu_measured;
             let s_k_meas = sig_all / lu_measured * (1.0 + k_meas);
-            let (k_, s_k, m_max) = match k_frac {
-                // Unproven snap: the snapped K, spread by its distance to the measured K.
-                Some((n, d)) if !k_proven => {
-                    let k_s = n as f64 / d as f64;
-                    (
-                        k_s,
-                        s_k_meas.max((k_s - k_meas).abs()),
-                        (lu as i64 / 2).max(1),
-                    )
+            let (k_, s_k, m_max) = match (assumed, k_frac) {
+                // Assumed K: exact under the assumption.
+                (Some(((_, d), ka, _)), _) => {
+                    (ka, 0.0, (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)))
                 }
-                Some((n, d)) => (
-                    n as f64 / d as f64,
-                    0.0,
-                    // m and m ± d give the same candidate (m·K·Br then differs by n·Br, a
-                    // multiple of the step): |m| ≤ d/2 covers all.
-                    (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)),
-                ),
-                None if sigma.is_finite() => (
-                    k_meas,
-                    s_k_meas,
-                    // The modem's own DC may be anywhere: m modulo LU (m and m ± LU give the
-                    // same candidate, LU·K·Br = LG·Br being a multiple of the step).
-                    (lu as i64 / 2).max(1),
-                ),
-                None => return None,
-            };
-            // (candidate relative to the analysis shift, m, spread k = 2)
-            let mut cands: Vec<(f64, i64, f64)> = Vec::new();
-            for m in -m_max..=m_max {
-                let c = wrap(f.residual_hz - m as f64 * k_ * br_, step);
-                let spread = 2.0 * (m as f64).abs() * br_ * s_k;
-                for c in [c - step, c, c + step] {
-                    cands.push((c, m, spread));
-                }
-            }
-            // Candidates compatible with the CP value of any hypothesis (value d relative to
-            // the analysis shift, uncertainty u): within LATTICE_WINDOW·u of d (including
-            // their spread). The answer is the hull of all compatible candidates (its centre,
-            // half its width added to the uncertainty); it is used only when every hypothesis
-            // has a compatible candidate and the hull is narrower than the CP uncertainty —
-            // two distinct compatible lattice points fall back to CP.
-            let (mut lo, mut hi, mut m_best) = (f64::INFINITY, f64::NEG_INFINITY, None::<i64>);
-            let mut u_min = f64::INFINITY;
-            // Rotation per symbol 2π·m·K of the channel values (mod 2π) of every compatible
-            // candidate: known only with an exact K and when they all agree.
-            let mut rots: Vec<f64> = Vec::new();
-            for &(o, u) in &cp_hyps {
-                let d = wrap(o - offset_coarse_hz, shift);
-                u_min = u_min.min(u);
-                let mut any = false;
-                for &(c, m, sp) in &cands {
-                    if (c - d).abs() <= LATTICE_WINDOW * u + sp {
-                        any = true;
-                        lo = lo.min(c - sp);
-                        hi = hi.max(c + sp);
-                        if m_best.is_none_or(|b| m.abs() < b.abs()) {
-                            m_best = Some(m);
-                        }
-                        rots.push((m as f64 * k_).rem_euclid(1.0));
+                (None, k_frac) => match k_frac {
+                    // Unproven snap: the snapped K, spread by its distance to the measured K.
+                    Some((n, d)) if !k_proven => {
+                        let k_s = n as f64 / d as f64;
+                        (
+                            k_s,
+                            s_k_meas.max((k_s - k_meas).abs()),
+                            (lu as i64 / 2).max(1),
+                        )
                     }
-                }
-                if !any {
-                    return None;
-                }
-            }
-            let half = 0.5 * (hi - lo);
-            if half.is_nan() || half >= u_min {
-                return None;
-            }
-            let mut g = f;
-            g.residual_hz = 0.5 * (lo + hi);
-            g.uncertainty_hz = f.uncertainty_hz + half;
-            let r0 = rots.first().copied();
-            let rot = r0
-                .filter(|r0| {
-                    s_k == 0.0
-                        && rots.iter().all(|r| {
-                            let d = (r - r0).rem_euclid(1.0);
-                            d.min(1.0 - d) < 1e-6
-                        })
-                })
-                .map(|r| super::wrap(std::f64::consts::TAU * r, std::f64::consts::TAU));
-            Some((g, m_best?, rot))
+                    Some((n, d)) => (
+                        n as f64 / d as f64,
+                        0.0,
+                        // m and m ± d give the same candidate (m·K·Br then differs by n·Br, a
+                        // multiple of the step): |m| ≤ d/2 covers all.
+                        (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)),
+                    ),
+                    None if sigma.is_finite() => (
+                        k_meas,
+                        s_k_meas,
+                        // The modem's own DC may be anywhere: m modulo LU (m and m ± LU give the
+                        // same candidate, LU·K·Br = LG·Br being a multiple of the step).
+                        (lu as i64 / 2).max(1),
+                    ),
+                    None => return None,
+                },
+            };
+            resolve_lattice(f, k_, s_k, m_max, &cp_hyps, offset_coarse_hz, shift, br_)
         });
+    // An assumed K the data cannot tell from others: every competitor fraction (a Magic K or
+    // LU/LS with a denominator ≤ 2·LS) whose implied LU lies within ±4σ of the measured one is
+    // resolved too; when their answers (offset or rotation) differ, the uncertainty covers the
+    // spread and the rotation is unknown — the user still gets the assumed K's estimate.
+    // Names of the competitors resolved (for the warnings below).
+    let mut competitors: Option<String> = None;
+    if let (Some(((an, ad), _, alag)), Some(fr), Some((g, _, rot))) =
+        (assumed, fine_raw, fine.as_mut())
+    {
+        let r0 = lu_measured / ls;
+        let w = 4.0 * sig_all / ls;
+        let mut ratios = fractions_in(r0 - w, r0 + w, (2.0 * ls).ceil() as u64);
+        for m in super::kcalc::MAGIC_K {
+            let f = super::reduce(u64::from(m.den), u64::from(m.num + m.den));
+            let v = f.0 as f64 / f.1 as f64;
+            if v >= r0 - w && v <= r0 + w && !ratios.contains(&f) {
+                ratios.push(f);
+            }
+        }
+        let a_k = (an, ad);
+        // Closest competitors first (at most MAX_K_COMPETITORS resolved).
+        let mut comps: Vec<(u64, u64)> = ratios
+            .into_iter()
+            .filter(|&(p_, q)| p_ > 0 && p_ < q)
+            .map(|(p_, q)| super::reduce(q - p_, p_))
+            .filter(|&k| k != a_k)
+            .collect();
+        // Magic K first (named in the warning), then the nearest to the measured LU.
+        let is_magic = |k: &(u64, u64)| {
+            super::kcalc::MAGIC_K
+                .iter()
+                .any(|m| super::reduce(u64::from(m.num), u64::from(m.den)) == *k)
+        };
+        comps.sort_by(|x, y| {
+            let d = |k: &(u64, u64)| (ls / (1.0 + k.0 as f64 / k.1 as f64) - lu_measured).abs();
+            is_magic(y).cmp(&is_magic(x)).then(d(x).total_cmp(&d(y)))
+        });
+        comps.dedup();
+        if !comps.is_empty() {
+            let main = offset_coarse_hz + g.residual_hz;
+            let u_main = cp_hyps.first().map_or(f64::NAN, |h| h.1);
+            let eps = if sigma_ls.is_finite() {
+                1.25 * sigma_ls * alag / ls
+            } else {
+                0.0
+            };
+            let mut spread = 0.0f64;
+            let mut rot_agree = rot.is_some();
+            for &(cn, cd) in comps.iter().take(MAX_K_COMPETITORS) {
+                let ck = cn as f64 / cd as f64;
+                let Some(h) = cp_value(ls / (1.0 + ck), eps) else {
+                    continue;
+                };
+                let h = (h.0, if h.1.is_finite() { h.1 } else { u_main });
+                let m_max = (cd as i64 / 2).clamp(1, (lu as i64 / 2).max(1));
+                if let Some((gc, _, rc)) =
+                    resolve_lattice(fr, ck, 0.0, m_max, &[h], offset_coarse_hz, shift, sr / ls)
+                {
+                    let ans = offset_coarse_hz + gc.residual_hz;
+                    // Only answers the unconditional CP value allows (any K) count.
+                    if wrap(ans - offset_coarse_hz, shift).abs()
+                        > LATTICE_WINDOW * offset_coarse_unc_hz + gc.uncertainty_hz
+                    {
+                        continue;
+                    }
+                    let d = wrap(ans - main, shift).abs();
+                    spread = spread.max(d + gc.uncertainty_hz);
+                    let same_rot = match (*rot, rc) {
+                        (Some(a), Some(b)) => wrap(a - b, std::f64::consts::TAU).abs() < 1e-6,
+                        _ => false,
+                    };
+                    rot_agree &= same_rot;
+                }
+            }
+            let names: Vec<String> = comps
+                .iter()
+                .take(3)
+                .map(|(a, b)| format!("{a}/{b}"))
+                .collect();
+            let more = comps.len().saturating_sub(3);
+            competitors = Some(format!(
+                "{}{}",
+                names.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ));
+            if spread > g.uncertainty_hz {
+                g.uncertainty_hz = spread;
+            }
+            if !rot_agree {
+                *rot = None;
+            }
+        }
+    }
     // An error of LS rotates bin b by 2π·b·ε/LU per symbol, which the fine stage reads as an
     // offset of ≈ b·Shift·ε/LS (b = the centre bin of the channels). σ_LS of the block fit is
     // ≈ 1.2× too small in the seed sweeps (correlated apex errors): a factor 1.25 is applied.
@@ -1400,15 +1637,43 @@ pub fn ofdm_adp(
     } else {
         0.0
     };
+    // An assumed K is used only when it tightens the offset: when its uncertainty (with the
+    // competitors' spread) is not below the unconditional CP one, the CP value stays the
+    // headline and the rotation is dropped (e.g. large-denominator K at 10–20 dB).
+    let mut assumed_no_gain = None;
+    if let (Some(((an, ad), _, _)), Some((g, _, _))) = (assumed, fine) {
+        let u_assumed = g.uncertainty_hz.hypot(2.0 * ls_term);
+        if u_assumed >= offset_coarse_unc_hz {
+            let msg = format!(
+                "assuming K = {an}/{ad} adds no precision at this SNR ({}±{u_assumed:.4} Hz vs \
+                 CP ±{offset_coarse_unc_hz:.4} Hz); the offset is the CP value",
+                competitors
+                    .as_ref()
+                    .map_or(String::new(), |c| format!("competitors {c}; ")),
+            );
+            warnings.push(msg.clone());
+            assumed_no_gain = Some(msg);
+            fine = None;
+        } else if let Some(c) = &competitors {
+            warnings.push(format!(
+                "the data cannot distinguish K = {an}/{ad} from {c} at this SNR"
+            ));
+        }
+    }
     let symbol_rotation = fine.and_then(|f| f.2);
     let (offset_hz, offset_unc_hz, offset_method) = match fine.map(|f| (f.0, f.1)) {
         Some((f, m)) => (
             wrap(offset_coarse_hz + f.residual_hz, shift),
             (f.uncertainty_hz).hypot(2.0 * ls_term),
-            if f.pilots {
-                format!("pilots (lattice m = {m})")
-            } else {
-                format!("M-th power, M = {} (lattice m = {m})", f.m)
+            {
+                let assume = assumed.map_or(String::new(), |((n, d), _, _)| {
+                    format!(", assuming K = {n}/{d}")
+                });
+                if f.pilots {
+                    format!("pilots (lattice m = {m}{assume})")
+                } else {
+                    format!("M-th power, M = {} (lattice m = {m}{assume})", f.m)
+                }
             },
         ),
         None => (offset_coarse_hz, offset_coarse_unc_hz, "CP".to_string()),
@@ -1444,23 +1709,15 @@ pub fn ofdm_adp(
     // Reliability of the OFDM structure: Am (as Find CT) and the stability of the triangle at
     // the exact LS.
     let stable = ct::stability(z, lu, lg, ls, start, p.symbols).map(|s| s.stable);
-    let reliable = recheck.am >= RELIABLE_AM && stable != Some(false);
-    if !reliable {
-        let mut why = format!("Am {:.2}", recheck.am);
-        if stable == Some(false) {
-            why.push_str(", unstable");
-        }
-        warnings.insert(
-            0,
-            format!(
-                "no reliable OFDM structure ({why}): the channel count, K and the offset are \
-                 not reliable"
-            ),
-        );
+    let reliability = OfdmReliability::from_am(recheck.am, stable);
+    let reliable = reliability == OfdmReliability::Reliable;
+    if let Some(msg) = reliability.message(recheck.am) {
+        warnings.insert(0, msg);
     }
     let _ = progress(1.0);
     // Channel b sits at b·Shift (fractional LU) + offset.
     let fbin = |b: i64| b as f64 * shift + offset_hz;
+    let fine_used = offset_method != "CP";
     Ok(OfdmAdpResult {
         sr,
         br,
@@ -1488,6 +1745,11 @@ pub fn ofdm_adp(
         am_triangle,
         stable,
         reliable,
+        reliability,
+        // In force only when the fine stage used it (not with the CP fallback).
+        assumed_k: assumed.filter(|_| fine_used).map(|a| a.0),
+        rotation_assumed: assumed.is_some() && symbol_rotation.is_some(),
+        assumed_no_gain,
         timing,
         phase,
         positive_before: tri.positive,

@@ -702,6 +702,13 @@ impl ChannelMod {
         }
     }
 
+    /// A hint for the user, for the combined classes.
+    pub fn hint(self) -> Option<&'static str> {
+        matches!(self, ChannelMod::QpskOrPi4 | ChannelMod::DqpskOrPi4).then_some(
+            "Rotation per symbol unknown: widen the H band, use a longer fragment, or assume K",
+        )
+    }
+
     /// Points of the relative constellation that identify it (for tests / UI hints).
     pub fn relative_points(self) -> Option<u32> {
         match self {

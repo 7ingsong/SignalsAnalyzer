@@ -40,6 +40,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 const YELLOW: Color32 = Color32::from_rgb(250, 210, 50);
 const GREEN: Color32 = Color32::from_rgb(90, 220, 110);
 const RED: Color32 = Color32::from_rgb(240, 80, 70);
+const AMBER: Color32 = Color32::from_rgb(255, 170, 40);
 const CYAN: Color32 = Color32::from_rgb(110, 210, 255);
 /// Samples of the review monitor (O-6).
 pub const REVIEW_LEN: usize = 1024;
@@ -58,8 +59,13 @@ pub enum OfdmAction {
     },
     /// Shift the document by `hz` (new document) and open an OFDM window on it.
     Shift { hz: f64, br_before: f64 },
-    /// Resample the document to `sr` (new document) and repeat the analysis there.
-    Resample { sr: f64, br_before: f64 },
+    /// Resample the document to `sr` (new document) and repeat the analysis there; ADP then
+    /// assumes `assume_k` (a Magic K row) for its fine frequency stage.
+    Resample {
+        sr: f64,
+        br_before: f64,
+        assume_k: Option<(u64, u64)>,
+    },
 }
 
 /// Tabs of the window.
@@ -146,6 +152,10 @@ pub struct OfdmWin {
     pub adp: Option<OfdmAdpResult>,
     /// Br of the parent document's analysis (follow-up windows after Resample / Shift).
     pub br_before: Option<f64>,
+    /// K assumed by ADP's fine stage (a Magic K row picked, or typed); `None` by default.
+    pub assume_k: Option<(u64, u64)>,
+    /// Text of the "Assume K" field.
+    assume_k_text: String,
     // Calculator K.
     k_br: f64,
     k_shift: f64,
@@ -276,6 +286,8 @@ impl OfdmWin {
             adp_job: None,
             adp: None,
             br_before: None,
+            assume_k: None,
+            assume_k_text: String::new(),
             k_br: 0.0,
             k_shift: 0.0,
             k_tol: 0.003,
@@ -310,6 +322,12 @@ impl OfdmWin {
     }
 
     /// Run the chain up to `a` automatically.
+    /// Set (or clear) the K assumed by the next ADP, and its text field.
+    pub fn set_assume_k(&mut self, k: Option<(u64, u64)>) {
+        self.assume_k = k;
+        self.assume_k_text = k.map_or(String::new(), |(n, d)| format!("{n}/{d}"));
+    }
+
     pub fn set_auto(&mut self, a: Auto) {
         self.auto = a;
         if self.prep.is_some() && a >= Auto::FindCt && self.ct_result.is_none() {
@@ -349,6 +367,7 @@ impl OfdmWin {
                 "channels" | "3" => Auto::Channels,
                 _ => Auto::None,
             }),
+            "assume_k" => self.set_assume_k(parse_fraction(v)),
             "min_br" => self.ct.min_br = num.unwrap_or(self.ct.min_br),
             "max_br" => self.ct.max_br = num.unwrap_or(self.ct.max_br),
             "symbols" => self.ct.symbols = num.map_or(self.ct.symbols, |n| n as usize),
@@ -420,6 +439,7 @@ impl OfdmWin {
         p.symbols = self.ct.symbols;
         p.start = self.tri_start;
         p.band = pr.band;
+        p.assumed_k = self.assume_k;
         self.adp_for = Some((c.lu, c.ls));
         self.adp_job = Some(sa_jobs::spawn("OFDM ADP", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
@@ -1265,27 +1285,39 @@ impl OfdmWin {
             {
                 self.start_adp();
             }
+            ui.separator();
+            ui.label("Assume K").on_hover_text(
+                "K = LG/LU taken as exact for the fine frequency stage (e.g. a Magic K: \"Assume \
+                 this K\" in List of K / Calculator K fills it). Empty: none. Refused if it \
+                 disagrees with the measured LU/LS; unverified otherwise.",
+            );
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.assume_k_text)
+                    .hint_text("n/d")
+                    .desired_width(70.0),
+            );
+            if edit.changed() {
+                self.assume_k = parse_fraction(&self.assume_k_text);
+            }
+            if self.assume_k.is_some() && ui.small_button("Clear").clicked() {
+                self.set_assume_k(None);
+            }
+            if !self.assume_k_text.trim().is_empty() && self.assume_k.is_none() {
+                ui.label(RichText::new("n/d expected").color(RED));
+            }
+            ui.label(armed_text(self.assume_k));
         });
         let Some(r) = self.adp.clone() else {
             return;
         };
         ui.separator();
-        if !r.reliable {
-            ui.label(
-                RichText::new(format!(
-                    "⚠ No reliable OFDM structure (Am {:.2}{}): the values below are not reliable",
-                    r.am,
-                    if r.stable == Some(false) {
-                        ", unstable"
-                    } else {
-                        ""
-                    }
-                ))
-                .color(RED)
-                .strong(),
-            );
-        }
-        let unrel = if r.reliable { "" } else { "  (unreliable)" };
+        reliability_banner(ui, &r);
+        assumed_banner(ui, &r);
+        let unrel = match r.reliability {
+            ofdm::OfdmReliability::Reliable => "",
+            ofdm::OfdmReliability::Weak => "  (uncertain)",
+            ofdm::OfdmReliability::None => "  (not meaningful)",
+        };
         egui::Grid::new(("ofdm_adp", self.id))
             .striped(true)
             .spacing([24.0, 4.0])
@@ -1296,11 +1328,7 @@ impl OfdmWin {
                     ui.label(big(v));
                     ui.end_row();
                 };
-                row(
-                    ui,
-                    "Br",
-                    format!("{:.6} Bd  (± {:.1e})", r.br, r.br_uncertainty),
-                );
+                row(ui, "Br", br_text(r.br, r.br_uncertainty));
                 row(
                     ui,
                     "Channels",
@@ -1313,16 +1341,19 @@ impl OfdmWin {
                     ui,
                     "Frequency shift",
                     format!(
-                        "{:+.4} Hz  (± {:.4}, k = 2; {})",
-                        r.offset_hz, r.offset_unc_hz, r.offset_method
+                        "{:+.4} Hz  ({}, k = 2; {})",
+                        r.offset_hz,
+                        pm(r.offset_unc_hz),
+                        r.offset_method
                     ),
                 );
                 row(
                     ui,
                     "  coarse (CP)",
                     format!(
-                        "{:+.4} Hz  (± {:.4}, k = 2)",
-                        r.offset_coarse_hz, r.offset_coarse_unc_hz
+                        "{:+.4} Hz  ({}, k = 2; unconditional)",
+                        r.offset_coarse_hz,
+                        pm(r.offset_coarse_unc_hz)
                     ),
                 );
                 row(
@@ -1377,7 +1408,15 @@ impl OfdmWin {
                     );
                 }
             });
-        for w in &r.warnings {
+        // The reliability message is the banner above, not repeated here.
+        // Neither is the assumed-K note (the amber banner).
+        let skip = usize::from(r.reliability != ofdm::OfdmReliability::Reliable);
+        for w in r
+            .warnings
+            .iter()
+            .skip(skip)
+            .filter(|w| r.assumed_no_gain.as_ref() != Some(*w))
+        {
             ui.label(RichText::new(format!("⚠ {w}")).color(YELLOW));
         }
         ui.add_space(6.0);
@@ -1541,7 +1580,20 @@ impl OfdmWin {
             self.k_selected = Some(i);
         }
         let entry = self.k_selected.and_then(|i| l.entries.get(i)).cloned();
+        let mut arm = None;
         ui.horizontal(|ui| {
+            // Explicit: the selected row's K is assumed only on request.
+            if let Some(e) = entry.as_ref()
+                && ui
+                    .button(format!("Assume this K ({}/{})", e.k_frac.0, e.k_frac.1))
+                    .on_hover_text(
+                        "The next ADP takes this K as exact for its fine frequency stage \
+                         (unverified; shown next to the ADP button)",
+                    )
+                    .clicked()
+            {
+                arm = Some(e.k_frac);
+            }
             let fd = entry.as_ref().map(|e| kcalc::fd_for(self.k_br, e.ls));
             if ui
                 .add_enabled(
@@ -1564,9 +1616,15 @@ impl OfdmWin {
                 actions.push(OfdmAction::Resample {
                     sr: f,
                     br_before: self.k_br,
+                    // An armed assumption carries over (shown armed in the new window).
+                    assume_k: self.assume_k,
                 });
             }
+            ui.label(armed_text(self.assume_k));
         });
+        if let Some(k) = arm {
+            self.set_assume_k(Some(k));
+        }
     }
 
     fn magic_table(&self, ui: &mut egui::Ui) {
@@ -1633,6 +1691,7 @@ impl OfdmWin {
             self.calc_use_k.then_some(self.calc_k),
             self.calc_n,
         );
+        let mut assume = None;
         egui::ScrollArea::vertical()
             .id_salt(("ofdm_calc", self.id))
             .max_height(ui.available_height().max(60.0))
@@ -1640,7 +1699,7 @@ impl OfdmWin {
                 egui::Grid::new(("ofdm_calc_grid", self.id))
                     .striped(true)
                     .show(ui, |ui| {
-                        for hd in ["LU", "LG", "Fd", "K", ""] {
+                        for hd in ["LU", "LG", "Fd", "K", "", ""] {
                             ui.label(RichText::new(hd).strong());
                         }
                         ui.end_row();
@@ -1670,10 +1729,28 @@ impl OfdmWin {
                                 note.push_str(" (extended > 3N)");
                             }
                             ui.label(m(note));
+                            // A Magic K row: an explicit button assumes it for the next ADP.
+                            if p.magic.is_some() && !p.fractional {
+                                let k = sa_analysis::ofdm::reduce(p.lg.round() as u64, p.lu as u64);
+                                if ui
+                                    .small_button("Assume this K")
+                                    .on_hover_text(
+                                        "The next ADP takes this K as exact (unverified)",
+                                    )
+                                    .clicked()
+                                {
+                                    assume = Some(k);
+                                }
+                            } else {
+                                ui.label("");
+                            }
                             ui.end_row();
                         }
                     });
             });
+        if let Some(k) = assume {
+            self.set_assume_k(Some(k));
+        }
     }
 
     // ---------------------------------------------------------------- Channels
@@ -1687,21 +1764,9 @@ impl OfdmWin {
             return;
         };
         let before = p;
-        if let Some(r) = self.adp.as_ref().filter(|r| !r.reliable) {
-            ui.label(
-                RichText::new(format!(
-                    "⚠ No reliable OFDM structure (Am {:.2}{}): channel count and modulation are \
-                     not reliable",
-                    r.am,
-                    if r.stable == Some(false) {
-                        ", unstable"
-                    } else {
-                        ""
-                    }
-                ))
-                .color(RED)
-                .strong(),
-            );
+        if let Some(r) = self.adp.clone() {
+            reliability_banner(ui, &r);
+            assumed_banner(ui, &r);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("LU {}  LG {}", p.lu, p.lg));
@@ -2039,10 +2104,19 @@ impl OfdmWin {
         ui.label(
             RichText::new(format!(
                 "Modulation: {} (heuristic, O-34)",
-                a.dominant_modulation().map_or("?", ChannelMod::label)
+                modulation_text(
+                    a.dominant_modulation().map_or("?", ChannelMod::label),
+                    self.adp
+                        .as_ref()
+                        .filter(|r| r.rotation_assumed && a.params.symbol_rotation.is_some())
+                        .and_then(|r| r.assumed_k)
+                )
             ))
             .strong(),
         );
+        if let Some(h) = a.dominant_modulation().and_then(ChannelMod::hint) {
+            ui.label(RichText::new(format!("Hint: {h}")).color(YELLOW));
+        }
         let mut pick = None;
         egui::ScrollArea::vertical()
             .id_salt(("ofdm_mod", self.id))
@@ -2197,9 +2271,151 @@ fn phase_color(ph: f32) -> Color32 {
     Color32::from_rgb((r * 220.0) as u8, (g * 220.0) as u8, (b * 220.0) as u8)
 }
 
+/// `± U` with a finite uncertainty, "± n/a" otherwise.
+fn pm(u: f64) -> String {
+    if u.is_finite() {
+        format!("± {u:.4}")
+    } else {
+        "± n/a".to_string()
+    }
+}
+
+/// Amber (weak) or red (none) banner of the ADP reliability; nothing when reliable.
+fn reliability_banner(ui: &mut egui::Ui, r: &ofdm::OfdmAdpResult) {
+    let Some(msg) = r.reliability.message(r.am) else {
+        return;
+    };
+    let c = if r.reliability == ofdm::OfdmReliability::Weak {
+        AMBER
+    } else {
+        RED
+    };
+    ui.label(RichText::new(format!("⚠ {msg}")).color(c).strong());
+}
+
+/// `n/d` with positive integers.
+fn parse_fraction(s: &str) -> Option<(u64, u64)> {
+    let (n, d) = s.trim().split_once('/')?;
+    let (n, d) = (n.trim().parse::<u64>().ok()?, d.trim().parse::<u64>().ok()?);
+    (n > 0 && d > 0).then_some((n, d))
+}
+
+/// Armed-state label next to the ADP button / Resample: the K assumed by the next ADP.
+fn armed_text(k: Option<(u64, u64)>) -> RichText {
+    match k {
+        Some((n, d)) => RichText::new(format!("armed: assume K = {n}/{d}"))
+            .color(AMBER)
+            .strong(),
+        None => RichText::new("no K assumed").weak(),
+    }
+}
+
+/// Banner text while ADP's offset rests on an assumed K, or when the assumed K added no
+/// precision and the CP value was kept (`None` otherwise).
+fn assumed_banner_text(r: &ofdm::OfdmAdpResult) -> Option<String> {
+    if let Some(msg) = &r.assumed_no_gain {
+        let mut m = msg.clone();
+        if let Some(c) = m.get(..1) {
+            let up = c.to_uppercase();
+            m.replace_range(..1, &up);
+        }
+        return Some(format!("{m}."));
+    }
+    let (n, d) = r.assumed_k?;
+    let what = if r.rotation_assumed {
+        "Offset and rotation assume"
+    } else {
+        "Offset assumes"
+    };
+    let cp = if r.offset_coarse_unc_hz.is_finite() {
+        format!(
+            "{:+.4} ± {:.4} Hz",
+            r.offset_coarse_hz, r.offset_coarse_unc_hz
+        )
+    } else {
+        format!("{:+.4} Hz (± n/a)", r.offset_coarse_hz)
+    };
+    Some(format!(
+        "{what} K = {n}/{d} (unverified). Unconditional CP: {cp}."
+    ))
+}
+
+/// Amber banner of an assumed K (ADP and Channels tabs).
+fn assumed_banner(ui: &mut egui::Ui, r: &ofdm::OfdmAdpResult) {
+    if let Some(t) = assumed_banner_text(r) {
+        ui.label(RichText::new(format!("⚠ {t}")).color(AMBER).strong());
+    }
+}
+
+/// A modulation label, marked when its QPSK / π/4 split rests on an assumed K.
+fn modulation_text(label: &str, assumed: Option<(u64, u64)>) -> String {
+    match assumed {
+        Some((n, d)) => format!("{label} (assuming K = {n}/{d})"),
+        None => label.to_string(),
+    }
+}
+
+/// Br with its uncertainty; an exactly snapped LS shows as exact, not as float noise.
+fn br_text(br: f64, unc: f64) -> String {
+    if !unc.is_finite() {
+        format!("{br:.6} Bd  (± n/a)")
+    } else if unc <= 1e-12 * br {
+        format!("{br:.6} Bd  (exact: LS snapped)")
+    } else {
+        format!("{br:.6} Bd  (± {unc:.1e})")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assumed_banner_reads_rotation_assumed() {
+        let mut p = sa_gen::OfdmParams::mil39(8000.0).with_duration(8.0);
+        p.sample_rate = p.fd;
+        let s = Signal::new(sa_gen::ofdm(&p), p.fd, "m");
+        let pr = ofdm::prepare(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
+        let mut q = OfdmAdpParams::new(128, 34);
+        q.band = pr.band;
+        q.assumed_k = Some((17, 64));
+        let mut r = ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &q, &sa_dsp::no_progress).unwrap();
+        assert_eq!(r.assumed_k, Some((17, 64)));
+        r.rotation_assumed = false;
+        let t = assumed_banner_text(&r).unwrap();
+        assert!(
+            t.starts_with("Offset assumes K = 17/64 (unverified). Unconditional CP: "),
+            "{t}"
+        );
+        r.rotation_assumed = true;
+        let t = assumed_banner_text(&r).unwrap();
+        assert!(
+            t.starts_with("Offset and rotation assume K = 17/64 (unverified)."),
+            "{t}"
+        );
+        r.assumed_k = None;
+        assert!(assumed_banner_text(&r).is_none());
+        r.assumed_no_gain = Some("assuming K = 21/79 adds no precision at this SNR (x)".into());
+        assert_eq!(
+            assumed_banner_text(&r).unwrap(),
+            "Assuming K = 21/79 adds no precision at this SNR (x)."
+        );
+    }
+
+    #[test]
+    fn assumed_k_texts_read_rotation_assumed() {
+        assert_eq!(modulation_text("QPSK/DQPSK", None), "QPSK/DQPSK");
+        assert_eq!(
+            modulation_text("π/4-DQPSK", Some((17, 64))),
+            "π/4-DQPSK (assuming K = 17/64)"
+        );
+        assert_eq!(
+            br_text(43.298284, 1e-17),
+            "43.298284 Bd  (exact: LS snapped)"
+        );
+        assert_eq!(br_text(43.298284, 2e-5), "43.298284 Bd  (± 2.0e-5)");
+        assert_eq!(br_text(43.0, f64::NAN), "43.000000 Bd  (± n/a)");
+    }
 
     fn wait(w: &mut OfdmWin) {
         for _ in 0..2000 {
