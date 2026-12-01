@@ -13,11 +13,6 @@ mod markers;
 mod mdi;
 mod ofdm_view;
 mod overview;
-// The per-document Br / Carrier bar (G-5) is no longer shown: UI-1 replaced it in the sonogram
-// window with the Info overlay's Br / Sc, UI-2 removed it from the WaveForm window (SA has
-// none). Kept until it is decided whether it goes to Tools.
-#[allow(dead_code)]
-mod params_bar;
 mod phaseplane_view;
 mod plot_util;
 mod results;

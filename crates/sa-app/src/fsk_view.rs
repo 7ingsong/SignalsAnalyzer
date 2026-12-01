@@ -14,13 +14,14 @@
 //!   → white dot clouds, one column per `bits per pixel` symbols, one band per level; the
 //!   white lines are the lines of solution (FSK-2: the decision line, draggable, D-3), the
 //!   blue ▶ markers on the left edge sit on the extreme levels and can be dragged, inner level
-//!   lines too (D-10); level numbers on the right. The right scroll bar is the brightness,
+//!   lines too (D-10); level numbers in a black column on the right. The right scroll bar is the brightness,
 //!   the bottom one moves through the symbols. The popup switches the display to the eye
 //!   diagram (D-13), the signal trace with the zero-beat lines (D-1) or the histogram of the
 //!   levels at the sync instants with per-level statistics (D-3).
 //! * **Text output** on the right (cyan on black): `SA - MFSK dem`, Levels, Fd, Br, Data as,
 //!   Data (popup: Copy, Save, Bit viewer).
-//! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000), vertical zoom, progress, filter
+//! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000; the automatic fit
+//!   is shown with its fractional value and marked `auto`), vertical zoom, progress, filter
 //!   start / back to initial (shown as in SA, not available), `D` = output the bit stream
 //!   (opens the bit viewer, D-30).
 
@@ -46,6 +47,9 @@ const TEXT: Color32 = Color32::from_rgb(0, 230, 230);
 const APCO25_INTEGRATE: f64 = 0.5;
 /// Largest X scale, symbols per pixel (SA: "max value 1000 bits per pixel").
 const MAX_BPP: usize = 1000;
+/// Width of the level-number column on the right of the level display: the dot clouds stop
+/// before it, so the numbers stand on black as in SA (shots item232_1, item192_2).
+const NUM_W: f32 = 40.0;
 /// Most symbols drawn into one level-display image (caps bits/pixel × width).
 const MAX_IMG_SYMBOLS: usize = 2_000_000;
 /// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
@@ -131,8 +135,7 @@ pub struct FskWin {
     lv_wanted: Option<TexKey>,
     /// Width of the display in the last frame.
     disp_w: usize,
-    /// RRC input filter as in SA (not available: shown disabled).
-    rrc_cut: f64,
+    /// RRC roll-off of SA's input filter group (not available: shown disabled, cut-off blank).
     rrc_alpha: f64,
 }
 
@@ -219,7 +222,6 @@ impl FskWin {
             lv_job: None,
             lv_wanted: None,
             disp_w: 600,
-            rrc_cut: if br > 0.0 { br } else { 1200.0 },
             rrc_alpha: 0.5,
         }
     }
@@ -457,14 +459,19 @@ impl FskWin {
                         ui.horizontal(|ui| {
                             let mut on = false;
                             ui.checkbox(&mut on, "RRC");
-                            ui.add(
-                                egui::DragValue::new(&mut self.rrc_cut)
-                                    .range(5.0..=1e6)
-                                    .max_decimals(0),
-                            );
+                            // No input filter runs here, so no cut-off is shown (a number
+                            // would suggest one is applied).
+                            egui::ComboBox::from_id_salt(("fsk_rrc_cut", self.id))
+                                .selected_text("")
+                                .width(64.0)
+                                .show_ui(ui, |_| {});
                         });
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.rrc_alpha).max_decimals(2));
+                            ui.add(
+                                egui::DragValue::new(&mut self.rrc_alpha)
+                                    .min_decimals(2)
+                                    .max_decimals(2),
+                            );
                             ui.add(
                                 egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0)
                                     .show_value(false),
@@ -736,7 +743,12 @@ impl FskWin {
             outer.min,
             Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
         );
-        self.disp_w = rect.width().max(16.0) as usize;
+        let num_w = if self.display == FskDisplay::Levels {
+            NUM_W
+        } else {
+            0.0
+        };
+        self.disp_w = (rect.width() - num_w).max(16.0) as usize;
         // Right scroll bar: brightness / contrast.
         ui_kit::scroll_bar_at(
             ui,
@@ -850,9 +862,17 @@ impl FskWin {
         let n = r.instants.len();
         self.pos = self.pos.min(n.saturating_sub(1));
         let spp = self.spp();
+        // The dot clouds; the level numbers get the column on the right.
+        let img_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(
+                (rect.right() - NUM_W).max(rect.left() + 16.0),
+                rect.bottom(),
+            ),
+        );
         let size = [
-            (rect.width() as usize).max(1),
-            (rect.height() as usize).max(1),
+            (img_rect.width() as usize).max(1),
+            (img_rect.height() as usize).max(1),
         ];
         let key: TexKey = (
             self.result_gen,
@@ -889,7 +909,7 @@ impl FskWin {
         if let Some(t) = &self.tex {
             p.image(
                 t.id(),
-                rect,
+                img_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
@@ -914,19 +934,21 @@ impl FskWin {
                 );
             }
         }
-        // Level numbers on the right, markers on the left edge.
+        // Level numbers in their own column on the right (on black, as in SA), markers on
+        // the left edge.
+        let num_size = if m <= 8 { 17.0 } else { 13.0 };
         for (i, &l) in lines.iter().enumerate() {
             let y = y_of(l);
             if m <= 32 {
                 p.text(
-                    Pos2::new(rect.right() - 30.0, y),
+                    Pos2::new(img_rect.right() + 0.5 * NUM_W, y),
                     egui::Align2::CENTER_CENTER,
                     format!("{i}"),
-                    egui::FontId::proportional(14.0),
+                    egui::FontId::monospace(num_size),
                     if i % 2 == 0 {
-                        Color32::from_rgb(60, 140, 255)
+                        Color32::from_rgb(80, 160, 255)
                     } else {
-                        Color32::from_rgb(240, 70, 70)
+                        Color32::from_rgb(255, 80, 80)
                     },
                 );
             }
@@ -1081,32 +1103,58 @@ impl FskWin {
     fn bottom_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            // Shown as whole bits per pixel (the automatic fit may be fractional).
-            let b = (self.spp().ceil() as usize).clamp(1, MAX_BPP);
-            let before = b;
-            self.bpp = b;
+            // The automatic fit may be fractional: it is shown as it is (two decimals) and
+            // marked "auto"; the buttons and the field then set whole bits per pixel.
+            let spp = self.spp();
+            let b = (spp.round() as usize).clamp(1, MAX_BPP);
+            let mut set = None;
             if ui_kit::tool(ui, true, "<", "X scale ÷2 (bits per pixel)").clicked() {
-                self.bpp = (b / 2).max(1);
+                set = Some((b / 2).max(1));
             }
             if ui_kit::tool(ui, true, "◀", "X scale −1 bit per pixel").clicked() {
-                self.bpp = (b - 1).max(1);
+                set = Some((b - 1).max(1));
             }
-            let mut v = b;
-            if ui
-                .add(egui::DragValue::new(&mut v).range(1..=MAX_BPP))
-                .on_hover_text("X scale: bits per pixel (1…1000)")
-                .changed()
+            let (mut v, r) = if self.bpp_auto {
+                let mut v = spp;
+                let r = ui.add(
+                    egui::DragValue::new(&mut v)
+                        .range(1e-3..=MAX_BPP as f64)
+                        .max_decimals(2)
+                        .min_decimals(if spp.fract() == 0.0 { 0 } else { 2 })
+                        .speed(0.1),
+                );
+                (v, r)
+            } else {
+                let mut v = b as f64;
+                let r = ui.add(
+                    egui::DragValue::new(&mut v)
+                        .range(1.0..=MAX_BPP as f64)
+                        .max_decimals(0)
+                        .speed(0.1),
+                );
+                (v, r)
+            };
+            if r.on_hover_text(
+                "X scale: bits per pixel (1…1000); \"auto\": all symbols fit the width",
+            )
+            .changed()
             {
-                self.bpp = v;
+                v = v.round().clamp(1.0, MAX_BPP as f64);
+                set = Some(v as usize);
             }
             if ui_kit::tool(ui, true, "▶", "X scale +1 bit per pixel").clicked() {
-                self.bpp = (b + 1).min(MAX_BPP);
+                set = Some((b + 1).min(MAX_BPP));
             }
             if ui_kit::tool(ui, true, ">", "X scale ×2 (bits per pixel)").clicked() {
-                self.bpp = (b * 2).min(MAX_BPP);
+                set = Some((b * 2).min(MAX_BPP));
             }
-            if self.bpp != before {
+            if let Some(n) = set {
+                self.bpp = n;
                 self.bpp_auto = false;
+            }
+            if self.bpp_auto {
+                ui.label(RichText::new("auto").weak())
+                    .on_hover_text("The X scale follows the display width");
             }
             ui.add_space(6.0);
             if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
@@ -1742,6 +1790,43 @@ mod tests {
         w.bpp_auto = false;
         w.bpp = 3;
         assert_eq!(w.spp(), 3.0);
+    }
+
+    /// The lower bar shows the automatic X scale as it is (fractional, "auto") and drawing it
+    /// does not turn the automatic fit off; `▶` sets whole bits per pixel.
+    #[test]
+    fn auto_x_scale_shown_fractional() {
+        use crate::ui_kit::harness::Harness;
+        let s = fsk_signal(4);
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let n = r.instants.len();
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "t",
+            s,
+            Selection::default(),
+            &SignalParams::default(),
+            &Shared::default(),
+            2,
+            None,
+        );
+        w.set_result(r);
+        w.disp_w = ((n as f64) / 1.14).round() as usize;
+        let spp = w.spp();
+        assert!(spp > 1.0 && spp < 1.5, "{spp}");
+        let mut h = Harness::new();
+        let mut acts = Vec::new();
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut |ui| w.bottom_bar(ui, &mut acts));
+        }
+        assert!(w.bpp_auto, "drawing must not leave the automatic scale");
+        assert_eq!(w.spp(), spp);
+        // A manual step from the shown value: round(1.14) + 1 = 2 whole bits per pixel.
+        w.bpp_auto = false;
+        w.bpp = (spp.round() as usize + 1).min(MAX_BPP);
+        assert_eq!(w.spp(), 2.0);
     }
 
     /// The BR spin columns step one digit each (±10, ±1, ±0.1 … ±0.00001); Enter commits a

@@ -249,7 +249,8 @@ pub struct SaApp {
     /// Tools › Signal info.
     show_signal_info: bool,
     /// Window under the pointer in the last frame (status bar), else the topmost module
-    /// window (Harmonics, PhasePlane, FSK dem), if it is above the document windows.
+    /// window (Spectrum, Harmonics, PhasePlane, AOF, FSK dem, Bits of a demodulator, OFDM),
+    /// if it is above the document windows. A module window stands for its document.
     hovered: Option<StatusTarget>,
     top_win: Option<StatusTarget>,
     /// Screenshot mode: popup menu / R-S preset list of the target window.
@@ -1331,6 +1332,11 @@ impl SaApp {
 
     /// A PhasePlane / Harmonics job ended without a result.
     fn window_job_failed(&mut self, w: u64, kind: WinJob, msg: Option<String>) {
+        // A superseded run (Break, then a parameter edit started a new one) ending late must
+        // not touch the window: its state (Start / Break, error, result) follows the live run.
+        if matches!(kind, WinJob::Demod | WinJob::Harmonics) && live_win_job(&self.jobs, w, kind) {
+            return;
+        }
         if let Some(p) = self.phaseplanes.iter_mut().find(|p| p.id == w) {
             match kind {
                 WinJob::Demod => {
@@ -1639,12 +1645,7 @@ impl SaApp {
                         &self.shared,
                         sel.freq.map_or(w.params.carrier, |(a, b)| (a + b) / 2.0),
                     );
-                    n.params = sa_analysis::phaseplane::DemodParams {
-                        carrier: n.params.carrier,
-                        br: n.params.br,
-                        n_ary: n.params.n_ary,
-                        ..w.params
-                    };
+                    n.params = load_doc_params(&w.params, &w.hints, &n.params, &op);
                     n.display = w.display;
                     // An ISD output loaded into the window: re-timed and matched-filtered.
                     apply_demod_hints(&mut n, &op);
@@ -1654,9 +1655,11 @@ impl SaApp {
                 }
             }
             PpAction::BitViewer(bits, title) => {
+                let doc = self.phaseplanes.iter().find(|w| w.id == win).map(|w| w.doc);
                 let w = self.win_id();
-                self.bitwins
-                    .push(crate::bits_view::BitWin::new(w, &title, bits));
+                let mut b = crate::bits_view::BitWin::new(w, &title, bits);
+                b.doc = doc;
+                self.bitwins.push(b);
             }
             PpAction::SaveBits => {
                 let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) else {
@@ -1741,7 +1744,6 @@ impl SaApp {
         // `hovered` before).
         let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
         let top = ctx.top_layer_id();
-        self.top_win = None;
         let mut pp_actions = Vec::new();
         for (k, w) in self.phaseplanes.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
@@ -1850,7 +1852,7 @@ impl SaApp {
             self.handle_harm(w, a);
         }
         self.m5_windows(ctx, area, (under, top));
-        self.m6_windows(ctx, area);
+        self.m6_windows(ctx, area, (under, top));
     }
 
     /// AOF, FSK demodulator, VMW and bit viewer windows (M5).
@@ -1883,8 +1885,13 @@ impl SaApp {
         self.ofdms.push(win);
     }
 
-    /// OFDM windows (M6).
-    fn m6_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+    /// OFDM windows (M6); `pointer`: the layers under the pointer and on top (status bar).
+    fn m6_windows(
+        &mut self,
+        ctx: &egui::Context,
+        area: egui::Rect,
+        pointer: (Option<egui::LayerId>, Option<egui::LayerId>),
+    ) {
         let mut acts = Vec::new();
         for (k, w) in self.ofdms.iter_mut().enumerate() {
             let mut open = w.open;
@@ -1893,7 +1900,7 @@ impl SaApp {
                 area.min + egui::vec2(area.width() * 0.02 + off, area.height() * 0.03 + off),
                 egui::vec2(area.width() * 0.96, area.height() * 0.94),
             );
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("ofdm", w.id)),
                 RichText::new(&w.title),
@@ -1907,6 +1914,12 @@ impl SaApp {
                         acts.push((w.doc, a));
                     }
                 },
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
             );
             w.open = open;
         }
@@ -2016,7 +2029,7 @@ impl SaApp {
         let mut aof_actions = Vec::new();
         for (k, w) in self.aofs.iter_mut().enumerate() {
             let mut open = w.open;
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("aof", w.id)),
                 RichText::new(&w.title),
@@ -2030,6 +2043,12 @@ impl SaApp {
                         aof_actions.push((w.doc, a));
                     }
                 },
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
             );
             w.open = open;
         }
@@ -2078,19 +2097,20 @@ impl SaApp {
             w.open = open;
         }
         self.fsks.retain(|w| w.open);
-        for (_doc, a) in fsk_actions {
+        for (doc, a) in fsk_actions {
             match a {
                 crate::fsk_view::FskAction::BitViewer(bits, title) => {
                     let w = self.win_id();
-                    self.bitwins
-                        .push(crate::bits_view::BitWin::new(w, &title, bits));
+                    let mut b = crate::bits_view::BitWin::new(w, &title, bits);
+                    b.doc = Some(doc);
+                    self.bitwins.push(b);
                 }
                 crate::fsk_view::FskAction::Save(data, ext) => self.save_bytes(data, ext),
             }
         }
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("bits", w.id)),
                 RichText::new(&w.title),
@@ -2101,6 +2121,15 @@ impl SaApp {
                 false,
                 |ui| w.ui(ui),
             );
+            // Bits of a demodulator: the status bar shows its document.
+            if let Some(doc) = w.doc {
+                status_target(
+                    resp.map(|r| r.response.layer_id),
+                    pointer,
+                    StatusTarget::Doc(doc),
+                    (&mut self.hovered, &mut self.top_win),
+                );
+            }
             w.open = open;
         }
         self.bitwins.retain(|w| w.open);
@@ -2111,9 +2140,10 @@ impl SaApp {
             && let Some(bits) = w.bits_for_viewer()
         {
             self.startup_bits = false;
-            let title = w.title();
+            let (title, doc) = (w.title(), w.doc);
             let id = self.win_id();
             let mut b = crate::bits_view::BitWin::new(id, &title, bits);
+            b.doc = Some(doc);
             for (k, v) in self
                 .startup_demod
                 .iter()
@@ -2700,6 +2730,8 @@ impl SaApp {
             self.active = new_active;
         }
         self.hovered = hovered;
+        // Module windows (Spectrum, PhasePlane, …) set the top target below.
+        self.top_win = None;
         for (id, a) in actions {
             self.handle_action(id, a);
         }
@@ -2757,11 +2789,15 @@ impl SaApp {
 
     /// Spectrum and result windows.
     fn aux_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let pointer = (
+            ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p)),
+            ctx.top_layer_id(),
+        );
         let mut sp_actions = Vec::new();
         for (k, sp) in self.spectra.iter_mut().enumerate() {
             let off = 20.0 * (k % 6) as f32;
             let mut open = sp.open;
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("spectrum", sp.id)),
                 RichText::new(&sp.title),
@@ -2778,6 +2814,12 @@ impl SaApp {
                         sp_actions.push((sp.id, sp.doc, a));
                     }
                 },
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(sp.doc),
+                (&mut self.hovered, &mut self.top_win),
             );
             sp.open = open;
         }
@@ -3202,6 +3244,7 @@ impl SaApp {
 /// demodulated at once.
 fn apply_demod_hints(pp: &mut PhasePlaneWin, op: &sa_core::OpRecord) {
     let hints = sa_analysis::ops::demod_hints(op);
+    pp.hints = hints.clone();
     if hints.clock_off {
         pp.params.clock_recovery = false;
     }
@@ -3218,6 +3261,40 @@ fn apply_demod_hints(pp: &mut PhasePlaneWin, op: &sa_core::OpRecord) {
     if hints != sa_core::DemodHints::default() {
         pp.dirty = true;
     }
+}
+
+/// PhasePlane › LoadFile: the demodulator settings of the window carry over to the newly
+/// loaded document (`fresh` holds its carrier, Br and n-Ary), except the ones the previous
+/// document's demodulation hints forced (an ISD output: clock recovery and RRC off). When the
+/// new document has no such hint, those go back to their defaults; a document with hints gets
+/// them from [`apply_demod_hints`] afterwards.
+fn load_doc_params(
+    old: &sa_analysis::phaseplane::DemodParams,
+    old_hints: &sa_core::DemodHints,
+    fresh: &sa_analysis::phaseplane::DemodParams,
+    new_op: &sa_core::OpRecord,
+) -> sa_analysis::phaseplane::DemodParams {
+    let defaults = sa_analysis::phaseplane::DemodParams::default();
+    let new_hints = sa_analysis::ops::demod_hints(new_op);
+    let mut p = sa_analysis::phaseplane::DemodParams {
+        carrier: fresh.carrier,
+        br: fresh.br,
+        n_ary: fresh.n_ary,
+        ..*old
+    };
+    if old_hints.clock_off && !new_hints.clock_off {
+        p.clock_recovery = defaults.clock_recovery;
+    }
+    if old_hints.rrc_off && !new_hints.rrc_off {
+        p.rrc = defaults.rrc;
+    }
+    p
+}
+
+/// A job of `kind` for window `w` is running and not cancelled (the window's current run).
+fn live_win_job(jobs: &[PendingJob], w: u64, kind: WinJob) -> bool {
+    jobs.iter()
+        .any(|j| j.win == Some((w, kind)) && !j.handle.is_cancel_requested())
 }
 
 /// Status bar bookkeeping of a module window drawn on `layer`: it is the hovered target when
@@ -3649,6 +3726,92 @@ mod tests {
             1500.0,
         );
         assert_eq!((pp.params.carrier, pp.params.br), (1800.0, 1199.9));
+    }
+
+    /// PhasePlane › LoadFile after an ISD output: the ordinary document gets clock recovery
+    /// and RRC back; the user's other settings (PLL, roll-off of a hint-free window…) carry
+    /// over, and another ISD output keeps them off.
+    #[test]
+    fn load_file_undoes_isd_hints() {
+        use sa_analysis::phaseplane::{DemodParams, PllSpeed};
+        let shared = Shared::default();
+        let isd_op = sa_core::OpRecord::new(
+            sa_analysis::OpKind::IsdCorrect.name(),
+            serde_json::json!({"isd": {"kind": "psk"}}),
+        );
+        let plain_op = sa_core::OpRecord::new("open_file", serde_json::Value::Null);
+        let open = |op: &sa_core::OpRecord| {
+            let mut pp = PhasePlaneWin::new(
+                1,
+                DocId(1),
+                "a".into(),
+                Selection::default(),
+                &sa_core::SignalParams::default(),
+                &shared,
+                1500.0,
+            );
+            apply_demod_hints(&mut pp, op);
+            pp
+        };
+        let mut isd = open(&isd_op);
+        isd.params.pll = PllSpeed::Slow;
+        assert!(!isd.params.clock_recovery && isd.params.rrc.is_none());
+        let fresh = DemodParams {
+            carrier: 1700.0,
+            br: 1200.0,
+            n_ary: 2,
+            ..DemodParams::default()
+        };
+        // ISD output → ordinary document.
+        let p = load_doc_params(&isd.params, &isd.hints, &fresh, &plain_op);
+        assert!(p.clock_recovery);
+        assert_eq!(p.rrc, DemodParams::default().rrc);
+        assert_eq!((p.carrier, p.br, p.n_ary), (1700.0, 1200.0, 2));
+        assert_eq!(p.pll, PllSpeed::Slow, "other settings carry over");
+        // ISD output → ISD output: still off (also after apply_demod_hints).
+        let p = load_doc_params(&isd.params, &isd.hints, &fresh, &isd_op);
+        assert!(!p.clock_recovery && p.rrc.is_none());
+        // Ordinary → ordinary: the user's own choices are kept.
+        let mut plain = open(&plain_op);
+        plain.params.clock_recovery = false;
+        plain.params.rrc = Some(0.2);
+        let p = load_doc_params(&plain.params, &plain.hints, &fresh, &plain_op);
+        assert!(!p.clock_recovery);
+        assert_eq!(p.rrc, Some(0.2));
+    }
+
+    /// Break, then a parameter edit: the late end of the cancelled run does not count as the
+    /// end of the new one (the PhasePlane label stays `Break` while the new run is going).
+    #[test]
+    fn superseded_run_is_not_the_live_one() {
+        let job = |win| {
+            let handle = sa_jobs::spawn("t", |ctx| {
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(sa_jobs::Cancelled)
+            });
+            PendingJob {
+                label: "t".into(),
+                handle,
+                audio: false,
+                spectrum: None,
+                follow: None,
+                win: Some((win, WinJob::Demod)),
+            }
+        };
+        let old = job(1);
+        old.handle.cancel(); // Break
+        let mut jobs = vec![job(1)]; // the new run (the old one has just ended)
+        assert!(live_win_job(&jobs, 1, WinJob::Demod));
+        assert!(!live_win_job(&jobs, 2, WinJob::Demod), "other window");
+        assert!(!live_win_job(&jobs, 1, WinJob::Isd), "other kind");
+        jobs.push(old);
+        jobs[0].handle.cancel(); // Break again: no live run
+        assert!(!live_win_job(&jobs, 1, WinJob::Demod));
+        for j in jobs {
+            let _ = j.handle.join();
+        }
     }
 
     #[test]

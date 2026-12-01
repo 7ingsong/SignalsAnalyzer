@@ -86,7 +86,8 @@
 //!    warning says the data cannot distinguish them at this SNR. The assumed value is used
 //!    only when its uncertainty is below the CP one; otherwise the CP value stays the
 //!    headline, no rotation is given and `assumed_no_gain` says "assuming K = a/b adds no
-//!    precision at this SNR".
+//!    precision at this SNR" (or "… not used: no unique lattice answer" when the lattice
+//!    resolved nothing under it).
 //! 6. **Channels**: per-symbol FFTs of size LU on the exact channel grid (the window is
 //!    resampled to `LU_frac` when SR ≠ Fd) after the virtual shift, mean power per bin; only
 //!    bins inside the H band (± half a bin; a bin cut by the band edge is corrected for the
@@ -283,10 +284,11 @@ pub struct OfdmAdpResult {
     /// `symbol_rotation` rests on the assumed K, not on a measured one.
     #[serde(default)]
     pub rotation_assumed: bool,
-    /// An accepted assumed K did not tighten the offset (its uncertainty, with the competitors'
-    /// spread, was not below the CP one): the message ("assuming K = a/b adds no precision at
-    /// this SNR (competitors …)"); the offset is then the CP value, `assumed_k` is `None` and
-    /// no rotation is given.
+    /// An accepted assumed K did not give the offset: the message, either "assuming K = a/b
+    /// adds no precision at this SNR (competitors …)" (its uncertainty, with the competitors'
+    /// spread, was not below the CP one) or "assumed K = a/b not used: no unique lattice
+    /// answer" (the fine stage resolved nothing under it). The offset is then the CP value,
+    /// `assumed_k` is `None` and no rotation is given.
     #[serde(default)]
     pub assumed_no_gain: Option<String>,
     /// Start of the useful part of the first whole symbol, samples into the prepared signal.
@@ -1639,24 +1641,21 @@ pub fn ofdm_adp(
     };
     // An assumed K is used only when it tightens the offset: when its uncertainty (with the
     // competitors' spread) is not below the unconditional CP one, the CP value stays the
-    // headline and the rotation is dropped (e.g. large-denominator K at 10–20 dB).
+    // headline and the rotation is dropped (e.g. large-denominator K at 10–20 dB); likewise
+    // when the lattice gave no unique answer under it.
     let mut assumed_no_gain = None;
-    if let (Some(((an, ad), _, _)), Some((g, _, _))) = (assumed, fine) {
-        let u_assumed = g.uncertainty_hz.hypot(2.0 * ls_term);
-        if u_assumed >= offset_coarse_unc_hz {
-            let msg = format!(
-                "assuming K = {an}/{ad} adds no precision at this SNR ({}±{u_assumed:.4} Hz vs \
-                 CP ±{offset_coarse_unc_hz:.4} Hz); the offset is the CP value",
-                competitors
-                    .as_ref()
-                    .map_or(String::new(), |c| format!("competitors {c}; ")),
-            );
+    if let Some((k_a, _, _)) = assumed {
+        let u_assumed = fine.map(|(g, _, _)| g.uncertainty_hz.hypot(2.0 * ls_term));
+        if let Some(msg) =
+            assumed_k_unused(k_a, u_assumed, offset_coarse_unc_hz, competitors.as_deref())
+        {
             warnings.push(msg.clone());
             assumed_no_gain = Some(msg);
             fine = None;
         } else if let Some(c) = &competitors {
             warnings.push(format!(
-                "the data cannot distinguish K = {an}/{ad} from {c} at this SNR"
+                "the data cannot distinguish K = {}/{} from {c} at this SNR",
+                k_a.0, k_a.1
             ));
         }
     }
@@ -1763,10 +1762,63 @@ pub fn ofdm_adp(
     })
 }
 
+/// Why an accepted assumed K `k` does not give the headline offset, `None` when it does.
+/// `u_assumed` is the uncertainty of the fine stage under the assumption (`None`: the lattice
+/// gave no unique answer), `u_cp` the unconditional CP one, `competitors` the fractions the
+/// data cannot tell from `k`.
+fn assumed_k_unused(
+    (n, d): (u64, u64),
+    u_assumed: Option<f64>,
+    u_cp: f64,
+    competitors: Option<&str>,
+) -> Option<String> {
+    let Some(u) = u_assumed else {
+        return Some(format!(
+            "assumed K = {n}/{d} not used: no unique lattice answer; the offset is the CP value"
+        ));
+    };
+    // A NaN U_CP (unknown) leaves nothing to compare against: the comparison is false and the
+    // assumed value is kept, the only finite uncertainty there is.
+    if u >= u_cp {
+        return Some(format!(
+            "assuming K = {n}/{d} adds no precision at this SNR ({}±{u:.4} Hz vs CP ±{u_cp:.4} \
+             Hz); the offset is the CP value",
+            competitors.map_or(String::new(), |c| format!("competitors {c}; ")),
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ofdm::test_util::{analytic, complex};
+
+    #[test]
+    fn assumed_k_unused_reasons() {
+        // Tighter than CP: used.
+        assert_eq!(assumed_k_unused((17, 64), Some(0.01), 0.05, None), None);
+        // No gain, with and without competitors.
+        let m = assumed_k_unused((17, 64), Some(0.05), 0.05, None).unwrap();
+        assert!(
+            m.starts_with("assuming K = 17/64 adds no precision at this SNR (±0.0500 Hz"),
+            "{m}"
+        );
+        let m = assumed_k_unused((17, 64), Some(0.1), 0.05, Some("55/207")).unwrap();
+        assert!(m.contains("(competitors 55/207; ±0.1000 Hz"), "{m}");
+        assert!(m.ends_with("the offset is the CP value"), "{m}");
+        // The lattice gave no unique answer: said so, not silently dropped.
+        assert_eq!(
+            assumed_k_unused((59, 256), None, 0.05, None).as_deref(),
+            Some(
+                "assumed K = 59/256 not used: no unique lattice answer; the offset is the CP \
+                 value"
+            )
+        );
+        assert!(assumed_k_unused((59, 256), None, f64::NAN, None).is_some());
+        // Unknown U_CP: nothing to compare against, the assumed value is kept.
+        assert_eq!(assumed_k_unused((17, 64), Some(0.01), f64::NAN, None), None);
+    }
     use sa_gen::{OfdmParams, add_awgn, ofdm};
 
     fn run(z: &[Complex32], sr: f64, lu: usize, lg: usize, ls: Option<f64>) -> OfdmAdpResult {

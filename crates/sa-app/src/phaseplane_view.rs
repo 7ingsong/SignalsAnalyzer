@@ -152,6 +152,9 @@ pub struct PhasePlaneWin {
     pub sel: Selection,
     /// Demodulator parameters.
     pub params: DemodParams,
+    /// Demodulation hints of the document that were applied to `params` (an ISD output turns
+    /// clock recovery and RRC off); LoadFile undoes them for a document without hints.
+    pub hints: sa_core::DemodHints,
     /// What the upper graph shows.
     pub mode: PpMode,
     /// Display.
@@ -300,6 +303,7 @@ impl PhasePlaneWin {
             doc_title,
             sel,
             params,
+            hints: sa_core::DemodHints::default(),
             mode: PpMode::Plane,
             display: Display::Points,
             relative: false,

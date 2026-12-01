@@ -36,6 +36,8 @@ pub struct BitWin {
     pub id: u64,
     pub title: String,
     pub open: bool,
+    /// Document whose demodulation produced the bits (status bar); `None` for a bit file.
+    pub doc: Option<sa_core::DocId>,
     raw: Arc<Vec<u8>>,
     /// Bytes of a file (re-parsed when the format is changed).
     file: Option<Arc<Vec<u8>>>,
@@ -78,6 +80,7 @@ impl BitWin {
             id,
             title: format!("Bits: {title}"),
             open: true,
+            doc: None,
             raw: Arc::new(bits),
             file: None,
             format: None,
