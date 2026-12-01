@@ -189,6 +189,18 @@ pub fn prepare(
     n: u32,
     progress: Progress<'_>,
 ) -> Result<Prepared, OpError> {
+    prepare_for(sig, sel, n, None, progress)
+}
+
+/// [`prepare`]; with `carrier`, `sr_w = 1.25·N·(B + 2·|carrier − f₀|)` so that the N-th power
+/// relative to that carrier does not wrap around either.
+fn prepare_for(
+    sig: &Signal,
+    sel: &Selection,
+    n: u32,
+    carrier: Option<f64>,
+    progress: Progress<'_>,
+) -> Result<Prepared, OpError> {
     let sr = sig.info.sample_rate;
     if !(sr.is_finite() && sr > 0.0) {
         return Err(OpError::Invalid(
@@ -217,7 +229,8 @@ pub fn prepare(
         })
         .collect();
     drop(z);
-    let target = 1.25 * f64::from(n) * bw;
+    let reach = bw + carrier.map_or(0.0, |c| 2.0 * (c - f0).abs());
+    let target = 1.25 * f64::from(n) * reach;
     let (z, sr_w) = if (target / sr - 1.0).abs() < 0.05 {
         (mixed, sr)
     } else {
@@ -676,10 +689,10 @@ pub fn measure_line(
 
 /// The signal of SA's Harmonics window `<file>(q)` (H-1): the V × H selection raised to the
 /// power N **relative to a carrier** `fc`, `w = (z·e^{−j2π·fc·t})^N`, as a complex signal at
-/// the rate `sr_w = 1.25·N·B` of [`prepare`]. A component at `f` of the original appears at
-/// `N·(f − fc)`: the window's frequency read-outs are "complex" frequencies (SA help,
-/// 6.0.6.1) and may be negative. With `|fc − f₀| > B/8` (f₀ = centre of the H band) the
-/// outer lines wrap around `±sr_w/2`, as they would in SA; the default carrier is the centre.
+/// the rate `sr_w = 1.25·N·(B + 2·|fc − f₀|)` (f₀ = centre of the H band), so no line wraps
+/// around `±sr_w/2` even with the carrier off the centre. A component at `f` of the original
+/// appears at `N·(f − fc)`: the window's frequency read-outs are "complex" frequencies (SA
+/// help, 6.0.6.1) and may be negative.
 #[derive(Debug, Clone)]
 pub struct InvolutionSignal {
     /// `w` (complex, `sr_w`).
@@ -724,7 +737,7 @@ pub fn involution_signal(
         return Err(OpError::Invalid("enter a carrier frequency".into()));
     }
     let n = n.max(1);
-    let prep = prepare(sig, sel, n, &stage(progress, 0.0, 0.85))?;
+    let prep = prepare_for(sig, sel, n, Some(carrier), &stage(progress, 0.0, 0.85))?;
     // Mix the band-centred z by (fc − f₀): z' = z·e^{−j2π(fc−f₀)t} at sr_w.
     let d = carrier - prep.f0;
     let mixed: Vec<sa_core::Complex32> = prep

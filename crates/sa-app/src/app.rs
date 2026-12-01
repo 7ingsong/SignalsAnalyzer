@@ -248,11 +248,20 @@ pub struct SaApp {
     show_mouse_help: bool,
     /// Tools › Signal info.
     show_signal_info: bool,
-    /// Document window under the pointer in the last frame (status bar).
-    hovered_doc: Option<DocId>,
+    /// Window under the pointer in the last frame (status bar), else the topmost Harmonics
+    /// window, if it is above the document windows.
+    hovered: Option<StatusTarget>,
+    top_harm: Option<u64>,
     /// Screenshot mode: popup menu / R-S preset list of the target window.
     startup_popup: bool,
     startup_presets: bool,
+}
+
+/// The window the main status bar describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusTarget {
+    Doc(DocId),
+    Harmonics(u64),
 }
 
 /// State of the Correction of BR dialog (SA help item10_10).
@@ -335,7 +344,8 @@ impl SaApp {
             correct_br: None,
             show_mouse_help: false,
             show_signal_info: false,
-            hovered_doc: None,
+            hovered: None,
+            top_harm: None,
             startup_popup: opts.show_popup,
             startup_presets: opts.show_presets,
         };
@@ -887,19 +897,8 @@ impl SaApp {
     /// remembered values are used as default settings"): a measured Br (and, for PhasePlane,
     /// Sc) is written into the document's parameters (G-5), which the module reads.
     fn push_shared_to_doc(&mut self, id: DocId, carrier: bool) {
-        let Some(n) = self.graph.get_mut(id) else {
-            return;
-        };
-        if self.shared.br_set && n.params.baud_rate.map(|b| b.value) != Some(self.shared.br) {
-            n.params
-                .set_baud_rate(Some(self.shared.br), sa_core::ParamSource::Measured);
-        }
-        if carrier
-            && let Some(sc) = self.shared.sc
-            && n.params.carrier.map(|c| c.value) != Some(sc)
-        {
-            n.params
-                .set_carrier(Some(sc), sa_core::ParamSource::Measured);
+        if let Some(n) = self.graph.get_mut(id) {
+            self.shared.apply_to(&mut n.params, carrier);
         }
     }
 
@@ -1087,15 +1086,22 @@ impl SaApp {
                         self.forget_model(m);
                     }
                 }
-                JobOutcome::Done(Ok(JobResult::QMeasured { win, m })) => {
-                    let fc = self
-                        .harmonics
-                        .iter_mut()
-                        .find(|w| w.id == win)
-                        .and_then(|w| w.measured(m.line.freq).map(|fc| (w.doc, fc)));
+                JobOutcome::Done(Ok(JobResult::QMeasured {
+                    win,
+                    q_request,
+                    f_w,
+                    carrier,
+                })) => {
+                    // The job converted the line with its own (q) signal, so the carrier is
+                    // right even if St^n replaced the signal meanwhile (then only the label is
+                    // skipped).
+                    let doc = self.harmonics.iter_mut().find(|w| w.id == win).map(|w| {
+                        w.measured(q_request, f_w, carrier);
+                        w.doc
+                    });
                     // Sc = the last measurement in the Harmonics window (also the document's
                     // carrier, G-5).
-                    if let Some((doc, fc)) = fc {
+                    if let Some((doc, fc)) = doc.map(|d| (d, carrier)) {
                         self.shared.set_sc(fc);
                         if let Some(n) = self.graph.get_mut(doc) {
                             n.params
@@ -1683,10 +1689,10 @@ impl SaApp {
                     h.measuring = false;
                     return;
                 };
-                let signal = q.signal.clone();
+                let q_request = h.q_request;
                 let label = format!("Measurement of Freq X^{}", q.n);
                 let hd = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_q_measure(win, signal, qsel, ctx)
+                    loader::run_q_measure(win, q_request, q, qsel, ctx)
                 });
                 self.push_win_job(label, hd, win, WinJob::HarmLine);
             }
@@ -1744,10 +1750,13 @@ impl SaApp {
             .find(|j| !j.audio)
             .map(|j| (j.label.clone(), j.handle.progress()));
         let shared = self.shared;
+        let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
+        let top = ctx.top_layer_id();
+        self.top_harm = None;
         for (k, h) in self.harmonics.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
             let mut open = h.open;
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("harmonics", h.id)),
                 RichText::new(&h.title),
@@ -1766,6 +1775,15 @@ impl SaApp {
                     }
                 },
             );
+            if let Some(r) = &resp {
+                let layer = Some(r.response.layer_id);
+                if layer == under {
+                    self.hovered = Some(StatusTarget::Harmonics(h.id));
+                }
+                if layer == top {
+                    self.top_harm = Some(h.id);
+                }
+            }
             h.open = open;
         }
         let closed: Vec<(u64, Option<u64>)> = self
@@ -2136,11 +2154,10 @@ impl SaApp {
         self.graph.clear();
         self.views.clear();
         self.active = None;
-        self.hovered_doc = None;
+        self.hovered = None;
+        self.top_harm = None;
         self.correct_br = None;
-        // "The full reset of the current session … include Br and Sc" (SA help item97_7).
-        self.shared = Shared::default();
-        self.mdi.reset();
+        reset_session(&mut self.shared, &mut self.mdi);
     }
 
     /// Release the GPU tiles of a closed document.
@@ -2319,7 +2336,8 @@ impl SaApp {
             if ui
                 .add_enabled(has, egui::Button::new("Spectrum"))
                 .on_hover_text(
-                    "Averaged high-resolution spectrum of the V fragment (whole signal without                      V markers), zoomed to the H band",
+                    "Averaged high-resolution spectrum of the V fragment (whole signal without \
+                     V markers), zoomed to the H band",
                 )
                 .clicked()
                 && let Some(id) = active
@@ -2330,7 +2348,8 @@ impl SaApp {
             if ui
                 .add_enabled(has, egui::Button::new("X^N: suggest n-Ary"))
                 .on_hover_text(
-                    "Try N = 2, 4, 8, 16 on the V × H selection and suggest the n-Ary (smallest                      N with a clear line); sets the document's n-Ary for PhasePlane",
+                    "Try N = 2, 4, 8, 16 on the V × H selection and suggest the n-Ary (smallest \
+                     N with a clear line); sets the document's n-Ary for PhasePlane",
                 )
                 .clicked()
                 && let Some(id) = active
@@ -2414,8 +2433,39 @@ impl SaApp {
     /// messages and the running processes.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let doc = self.hovered_doc.or(self.active);
-            if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
+            let target = self
+                .hovered
+                .or(self.top_harm.map(StatusTarget::Harmonics))
+                .or(self.active.map(StatusTarget::Doc));
+            // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
+            let q = match target {
+                Some(StatusTarget::Harmonics(w)) => self
+                    .harmonics
+                    .iter()
+                    .find(|h| h.id == w)
+                    .and_then(|h| h.q.clone()),
+                _ => None,
+            };
+            let doc = match target {
+                Some(StatusTarget::Doc(id)) => Some(id),
+                _ => None,
+            };
+            if let Some(q) = q {
+                let info = &q.signal.info;
+                ui.label(format!(
+                    "SamplingRate = {}",
+                    crate::info_overlay::num(info.sample_rate, 6)
+                ));
+                ui.separator();
+                ui.label("BitPerSample = 32 (float)");
+                ui.separator();
+                ui.label(
+                    info.source_path
+                        .as_ref()
+                        .map(|p| format!("{}(q)", p.display()))
+                        .unwrap_or_else(|| info.source.clone()),
+                );
+            } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
                 let info = &node.signal.info;
                 ui.label(format!(
                     "SamplingRate = {}",
@@ -2485,6 +2535,8 @@ impl SaApp {
         let playing = self.play_req.map(|(d, _)| d);
         let shared = self.shared;
         let mut hovered = None;
+        // Only the window whose layer is under the pointer counts (overlapping windows).
+        let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
         // Process indicator of the lower panel (functions 4–5): the oldest running job.
         let busy: Option<(String, f32)> = self
             .jobs
@@ -2543,8 +2595,8 @@ impl SaApp {
                 if Some(r.response.layer_id) == top {
                     new_active = Some(id);
                 }
-                if r.response.contains_pointer() {
-                    hovered = Some(id);
+                if under == Some(r.response.layer_id) {
+                    hovered = Some(StatusTarget::Doc(id));
                 }
             }
             // Separate WaveForm window of a sonogram document (C-2).
@@ -2580,6 +2632,9 @@ impl SaApp {
                     if Some(r.response.layer_id) == top {
                         new_active = Some(id);
                     }
+                    if under == Some(r.response.layer_id) {
+                        hovered = Some(StatusTarget::Doc(id));
+                    }
                 }
                 if !open {
                     view.wave_open = false;
@@ -2589,7 +2644,7 @@ impl SaApp {
         if new_active.is_some() {
             self.active = new_active;
         }
-        self.hovered_doc = hovered;
+        self.hovered = hovered;
         for (id, a) in actions {
             self.handle_action(id, a);
         }
@@ -2952,22 +3007,8 @@ impl SaApp {
         let Some(d) = &mut self.correct_br else {
             return;
         };
-        let parse = crate::info_overlay::parse_value;
         let mut done: Option<bool> = None;
-        let (m, n) = (parse(&d.existent), parse(&d.required));
-        let check = match (m, n) {
-            (Some(m), Some(n)) if m > 0.0 && n > 0.0 => {
-                if (n / m - 1.0).abs() <= CORRECT_BR_MAX_DELTA + 1e-12 {
-                    Ok((m, n))
-                } else {
-                    Err(format!(
-                        "the change is {:+.1} %, more than ±30 %",
-                        (n / m - 1.0) * 100.0
-                    ))
-                }
-            }
-            _ => Err("enter both baud rates (> 0)".to_string()),
-        };
+        let check = correct_br_check(&d.existent, &d.required);
         egui::Modal::new(Id::unique("correct_br")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Correction of BR");
@@ -3020,7 +3061,10 @@ impl SaApp {
                 ui.heading("Markers and mouse");
                 ui.label(crate::markers::HINT);
                 ui.label(
-                    "Wheel / two-finger scroll: pan time · Cmd/Ctrl + wheel or pinch: zoom time ·                      Alt/Option + wheel: zoom frequency · right click: popup menu · Info                      overlay: click Br or Sc to edit · floating labels: drag with the left                      button, right click removes",
+                    "Wheel / two-finger scroll: pan time · Cmd/Ctrl + wheel or pinch: zoom time · \
+                     Alt/Option + wheel: zoom frequency · right click: popup menu · Info \
+                     overlay: click Br or Sc to edit · floating labels: drag with the left \
+                     button, right click removes",
                 );
                 ui.add_space(8.0);
                 ui.button("OK").clicked()
@@ -3093,6 +3137,31 @@ impl SaApp {
         for p in dropped {
             self.open_wav(p);
         }
+    }
+}
+
+/// Windows › CloseAllWindows: "the full reset of the current session and reset all inner
+/// variables, include Br and Sc" (SA help item97_7), and the window placements.
+fn reset_session(shared: &mut Shared, mdi: &mut crate::mdi::Mdi) {
+    *shared = Shared::default();
+    mdi.reset();
+}
+
+/// The Correction of BR dialog's gate: both rates > 0 and the change within ±30 %.
+fn correct_br_check(existent: &str, required: &str) -> Result<(f64, f64), String> {
+    let parse = crate::info_overlay::parse_value;
+    match (parse(existent), parse(required)) {
+        (Some(m), Some(n)) if m > 0.0 && n > 0.0 => {
+            if (n / m - 1.0).abs() <= CORRECT_BR_MAX_DELTA + 1e-12 {
+                Ok((m, n))
+            } else {
+                Err(format!(
+                    "the change is {:+.1} %, more than ±30 %",
+                    (n / m - 1.0) * 100.0
+                ))
+            }
+        }
+        _ => Err("enter both baud rates (> 0)".to_string()),
     }
 }
 
@@ -3315,6 +3384,36 @@ impl eframe::App for SaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_of_br_gate_is_30_percent() {
+        assert_eq!(correct_br_check("2373", "2400"), Ok((2373.0, 2400.0)));
+        assert_eq!(correct_br_check("1000", "1300"), Ok((1000.0, 1300.0)));
+        assert_eq!(correct_br_check("1000", "700"), Ok((1000.0, 700.0)));
+        assert!(correct_br_check("1000", "1301").is_err());
+        assert!(correct_br_check("1000", "699").is_err());
+        assert!(correct_br_check("33,33", "50").is_err());
+        assert_eq!(correct_br_check("33,33", "40"), Ok((33.33, 40.0)));
+        assert!(correct_br_check("", "40").is_err());
+        assert!(correct_br_check("0", "40").is_err());
+        assert!(correct_br_check("-5", "-5").is_err());
+    }
+
+    #[test]
+    fn close_all_windows_resets_br_sc_and_placements() {
+        let mut shared = Shared::default();
+        shared.set_br(1200.0);
+        shared.set_sc(1800.0);
+        let mut mdi = crate::mdi::Mdi::new_maximized();
+        let id = Id::unique("w");
+        mdi.toggle(id);
+        assert!(mdi.is_maximized(id));
+        reset_session(&mut shared, &mut mdi);
+        assert_eq!(shared, Shared::default());
+        assert_eq!(shared.br, crate::info_overlay::DEFAULT_BR);
+        assert!(!mdi.is_maximized(id));
+        assert!(mdi.open_maximized);
+    }
 
     #[test]
     fn status_bar_bits_per_sample() {

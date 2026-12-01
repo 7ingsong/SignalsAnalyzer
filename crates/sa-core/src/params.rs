@@ -11,6 +11,9 @@ pub enum ParamSource {
     Adp,
     /// Entered by the user.
     Manual,
+    /// Taken from the session's last measurement (SA's global Br / Sc) when a module opened;
+    /// may be replaced by a newer session value, never replaces Manual / ADP values.
+    Session,
 }
 
 impl ParamSource {
@@ -20,6 +23,7 @@ impl ParamSource {
             ParamSource::Measured => "measured",
             ParamSource::Adp => "ADP",
             ParamSource::Manual => "manual",
+            ParamSource::Session => "session",
         }
     }
 }

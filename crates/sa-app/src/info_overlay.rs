@@ -9,13 +9,15 @@
 //! Windows › CloseAllWindows resets them. The per-document `SignalParams` (G-5) are kept and
 //! still propagate to derived documents; the overlay is only the SA-style display and editor.
 
-use sa_core::Selection;
 use sa_core::format::format_mmss;
+use sa_core::{ParamSource, Selection, SignalParams};
 
 /// SA's Br before any measurement (help item193: "Br is equal 33.33 Hz by default").
 pub const DEFAULT_BR: f64 = 33.33;
 
-/// Session-wide last measurements (SA help 6.0.6.3).
+/// Session-wide last measurements (SA help 6.0.6.3). The whole API: read `br` / `sc`, write
+/// with [`Shared::set_br`] / [`Shared::set_sc`], give them to a document whose module opens
+/// with [`Shared::apply_to`], reset with `Shared::default()` (CloseAllWindows).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shared {
     /// Last measured Br (Hz / Bd).
@@ -50,6 +52,31 @@ impl Shared {
         if sc.is_finite() {
             self.sc = Some(sc);
         }
+    }
+
+    /// Write the session's values into the parameters of the document a module opens on
+    /// (SA: "the remembered values are used as default settings"; G-5 then propagates them):
+    /// a measured Br, and with `carrier` the Sc, with source [`ParamSource::Session`]. A value
+    /// of the document's own (Measured / ADP / Manual) is never overwritten; only an unset
+    /// value or an older session value is. Returns `true` if something changed.
+    pub fn apply_to(&self, p: &mut SignalParams, carrier: bool) -> bool {
+        let replaceable = |v: Option<sa_core::Param>, new: f64| match v {
+            None => true,
+            Some(v) => v.source == ParamSource::Session && v.value != new,
+        };
+        let mut changed = false;
+        if self.br_set && replaceable(p.baud_rate, self.br) {
+            p.set_baud_rate(Some(self.br), ParamSource::Session);
+            changed = true;
+        }
+        if carrier
+            && let Some(sc) = self.sc
+            && replaceable(p.carrier, sc)
+        {
+            p.set_carrier(Some(sc), ParamSource::Session);
+            changed = true;
+        }
+        changed
     }
 
     /// Br for a module that opens: the session value once set, else the document's, else
@@ -175,16 +202,19 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
             out.push((
                 Line::S,
                 if dt > 0.0 {
-                    num(1.0 / dt, 4)
+                    num(1.0 / dt, 2)
                 } else {
                     "0".into()
                 },
             ));
         }
+        // V markers off: shown combined at the start, as SA shows combined markers
+        // (t1 = t2, dT = 0, S = 0).
         _ => {
-            for l in [Line::T1, Line::T2, Line::DT, Line::S] {
-                out.push((l, "-".into()));
-            }
+            out.push((Line::T1, time_ms(0.0)));
+            out.push((Line::T2, time_ms(0.0)));
+            out.push((Line::DT, format_mmss(0.0)));
+            out.push((Line::S, "0".into()));
         }
     }
     out.push((Line::Br, num(shared.br, 2)));
@@ -234,14 +264,16 @@ mod tests {
         assert_eq!(get(Line::T1), "00:08.640");
         assert_eq!(get(Line::T2), "00:34.026");
         assert_eq!(get(Line::DT), "00:25.386.000");
-        assert_eq!(get(Line::S), "0.0394");
+        assert_eq!(get(Line::S), "0.04");
         assert_eq!(get(Line::Br), "33.33");
         // Sc = Fc until measured.
         assert_eq!(get(Line::Sc), "1771.5");
         // No markers: the whole band, no times.
         let l = lines(&Selection::default(), sr, (0.0, 4000.0), &sh);
         assert_eq!(l[0].1, "4000");
-        assert_eq!(l[4].1, "-");
+        assert_eq!(l[4].1, "00:00.000");
+        assert_eq!(l[6].1, "00:00.000.000");
+        assert_eq!(l[7].1, "0");
     }
 
     #[test]
@@ -262,6 +294,32 @@ mod tests {
         assert_eq!(parse_value(" 7777,77 "), Some(7777.77));
         assert_eq!(parse_value("x"), None);
         assert_eq!(parse_value("inf"), None);
+        // apply_to: unset → Session; the document's own values stay; older Session values are
+        // replaced. A module opened on another document gets the values, the measured
+        // document is not touched by it.
+        let mut measured_on = SignalParams::default();
+        measured_on.set_baud_rate(Some(1200.0), ParamSource::Measured);
+        let mut other = SignalParams::default();
+        assert!(s.apply_to(&mut other, true));
+        assert_eq!(other.baud_rate.unwrap().value, 2400.0);
+        assert_eq!(other.baud_rate.unwrap().source, ParamSource::Session);
+        assert_eq!(other.carrier.unwrap().value, 1800.5);
+        // Only the unset carrier changes; the measured Br stays.
+        assert!(s.apply_to(&mut measured_on, true));
+        assert_eq!(measured_on.baud_rate.unwrap().value, 1200.0);
+        assert_eq!(measured_on.carrier.unwrap().source, ParamSource::Session);
+        let mut manual = SignalParams::default();
+        manual.set_baud_rate(Some(50.0), ParamSource::Manual);
+        manual.set_carrier(Some(1000.0), ParamSource::Adp);
+        assert!(!s.apply_to(&mut manual, true));
+        assert_eq!(manual.baud_rate.unwrap().value, 50.0);
+        assert_eq!(manual.carrier.unwrap().value, 1000.0);
+        s.set_br(75.0);
+        assert!(s.apply_to(&mut other, false));
+        assert_eq!(other.baud_rate.unwrap().value, 75.0);
+        assert!(!s.apply_to(&mut other, true));
+        // Not measured yet: nothing is written.
+        assert!(!Shared::default().apply_to(&mut SignalParams::default(), true));
         // CloseAllWindows resets the session values.
         s = Shared::default();
         assert!(!s.br_set && s.sc.is_none());

@@ -149,15 +149,16 @@ pub struct FloatLabel {
 
 /// The `R · [value ▾] · S` presets of SA 6.2.1.8 (SA help item204 / item203_1): `Freq Rate`
 /// (the sample rate), `Freq Up` / `Freq Low` (2 × the upper / lower H marker, for R) and
-/// `+dFreq` / `-dFreq` (± the H-marker spacing, for S). `None` where the H markers are not set.
+/// `dFreq+` / `dFreq-` (± the H-marker spacing, for S; 6.2.4+ captions). `None` where the H
+/// markers are not set.
 pub fn rs_presets(sr: f64, freq: Option<(f64, f64)>) -> [(&'static str, Option<f64>); 5] {
     let band = freq.map(|(a, b)| (a.min(b), a.max(b)));
     [
         ("Freq Rate", Some(sr)),
         ("Freq Up", band.map(|(_, hi)| 2.0 * hi.abs())),
         ("Freq Low", band.map(|(lo, _)| 2.0 * lo.abs())),
-        ("+dFreq", band.map(|(lo, hi)| hi - lo)),
-        ("-dFreq", band.map(|(lo, hi)| lo - hi)),
+        ("dFreq+", band.map(|(lo, hi)| hi - lo)),
+        ("dFreq-", band.map(|(lo, hi)| lo - hi)),
     ]
 }
 
@@ -227,6 +228,9 @@ pub struct SonogramView {
     label_drag: Option<usize>,
     /// Horizontal marker line (Hz of this window): the Harmonics window's `Control`.
     pub control_hz: Option<f64>,
+    /// Measurement of Freq of the popup is disabled for this reason (Harmonics window while
+    /// Stⁿ calculates or a measurement runs).
+    pub measure_block: Option<String>,
     /// Screenshot mode: open the popup menu / the R/S preset list in the next frame.
     pub force_popup: bool,
     pub force_presets: bool,
@@ -294,6 +298,7 @@ impl SonogramView {
             label_rects: Vec::new(),
             label_drag: None,
             control_hz: None,
+            measure_block: None,
             force_popup: false,
             force_presets: false,
             info,
@@ -972,6 +977,7 @@ impl SonogramView {
         };
         let mut open = true;
         let mode = self.mode;
+        let block = self.measure_block.clone();
         egui::Popup::new(
             Id::unique(("sono_popup", self.model_id)),
             ui.ctx().clone(),
@@ -1025,19 +1031,24 @@ impl SonogramView {
                     actions,
                 );
             }
-            item(
-                ui,
-                "Measurement of Freq",
-                if mode == SonoMode::Main {
-                    "Precise frequency of the strongest line in the V × H selection; the result \
-                     becomes Br (Info overlay) and is offered to PhasePlane, FSK dem and WF"
-                } else {
-                    "Precise frequency of the line in the V × H selection, converted back to the \
-                     real carrier; the result becomes Sc (PhasePlane's Carrier)"
-                },
-                Some(ViewAction::MeasureFreq),
-                actions,
-            );
+            let tip = if mode == SonoMode::Main {
+                "Precise frequency of the strongest line in the V × H selection; the result \
+                 becomes Br (Info overlay) and is offered to PhasePlane, FSK dem and WF"
+            } else {
+                "Precise frequency of the line in the V × H selection, converted back to the \
+                 real carrier; the result becomes Sc (PhasePlane's Carrier)"
+            };
+            let r = ui
+                .add_enabled(block.is_none(), egui::Button::new("Measurement of Freq"))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(format!(
+                    "{tip}\n\nUnavailable: {}",
+                    block.as_deref().unwrap_or("")
+                ));
+            if r.clicked() {
+                actions.push(ViewAction::MeasureFreq);
+                ui.close();
+            }
             if mode == SonoMode::Main {
                 item(
                     ui,
@@ -1276,10 +1287,17 @@ impl SonogramView {
                 font.clone(),
                 Color32::WHITE,
             );
-            let r = ui
-                .interact(row, id.with(("row", k)), Sense::click())
-                .on_hover_text(line.hint());
+            // Only the editable values (Br, Sc) take clicks; the rest of the overlay leaves
+            // clicks, double-clicks and right-clicks to the sonogram under it.
             if editable {
+                let vw = painter
+                    .layout_no_wrap(value.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let hit = Rect::from_min_size(vrect.min, vec2(vw + 6.0, vrect.height()));
+                let r = ui
+                    .interact(hit, id.with(("row", k)), Sense::click())
+                    .on_hover_text(line.hint());
                 if r.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::Text);
                     painter.line_segment(
@@ -1950,7 +1968,8 @@ fn band_field(
         let (bg, fg) = if zoomed {
             (Color32::from_rgb(0, 0, 150), Color32::from_rgb(255, 255, 0))
         } else {
-            (Color32::from_gray(72), Color32::from_gray(225))
+            // Windows read-only field look (SA: grey for the full band).
+            (Color32::from_rgb(212, 208, 200), Color32::BLACK)
         };
         let v = ui.visuals_mut();
         for w in [
@@ -2084,8 +2103,8 @@ mod tests {
         assert_eq!(p[0], ("Freq Rate", Some(48_000.0)));
         assert_eq!(p[1], ("Freq Up", Some(11_333_334.0)));
         assert_eq!(p[2], ("Freq Low", Some(10_000.0)));
-        assert_eq!(p[3], ("+dFreq", Some(5_661_667.0)));
-        assert_eq!(p[4], ("-dFreq", Some(-5_661_667.0)));
+        assert_eq!(p[3], ("dFreq+", Some(5_661_667.0)));
+        assert_eq!(p[4], ("dFreq-", Some(-5_661_667.0)));
         // Without H markers only Freq Rate is available.
         let p = rs_presets(8000.0, None);
         assert_eq!(p[0].1, Some(8000.0));

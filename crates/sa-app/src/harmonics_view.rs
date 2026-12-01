@@ -65,7 +65,13 @@ impl Bar {
     }
 
     /// `< << [carrier] >> >  Stⁿ  < [N] >  Control`.
-    fn ui(&mut self, ui: &mut egui::Ui, computing: bool, out: &mut Vec<HarmonicsAction>) {
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        computing: bool,
+        measuring: bool,
+        out: &mut Vec<HarmonicsAction>,
+    ) {
         ui.add_space(6.0);
         for (label, d, tip) in [
             ("<", -1.0, "Carrier − 1 Hz"),
@@ -102,6 +108,8 @@ impl Bar {
         ui.add_space(8.0);
         let check = if computing {
             Err("the calculation is running".to_string())
+        } else if measuring {
+            Err("Measurement of Freq is running".to_string())
         } else {
             Ok(())
         };
@@ -178,6 +186,9 @@ pub struct HarmonicsWin {
     pub dirty: bool,
     /// Request counter (also numbers the sonogram models).
     pub request: u64,
+    /// Request that produced the current (q) signal (measurements of an older one are not
+    /// labelled on the new sonogram).
+    pub q_request: u64,
     /// A Measurement of Freq is running.
     pub measuring: bool,
     /// Last error.
@@ -216,6 +227,7 @@ impl HarmonicsWin {
             computing: false,
             dirty: true,
             request: 0,
+            q_request: 0,
             measuring: false,
             error: None,
             open: true,
@@ -256,6 +268,7 @@ impl HarmonicsWin {
         ctx: &egui::Context,
     ) -> Option<u64> {
         self.computing = false;
+        self.q_request = self.request;
         self.error = None;
         let info = q.signal.info.clone();
         let model = MODEL_BASE + (self.id << 16) + (self.request & 0xffff);
@@ -276,12 +289,17 @@ impl HarmonicsWin {
         old.map(|o| o.model_id())
     }
 
-    /// Measurement of Freq of the (q) window finished: `f_w` Hz of the (q) signal. Adds the
-    /// floating label and returns the real carrier (the new Sc).
-    pub fn measured(&mut self, f_w: f64) -> Option<f64> {
+    /// Measurement of Freq of the (q) window finished: `f_w` Hz of the (q) signal of request
+    /// `q_request`, `fc` the real carrier computed by the job from that signal. Adds the
+    /// floating label if the signal is still the one shown; returns `true` if it was.
+    pub fn measured(&mut self, q_request: u64, f_w: f64, fc: f64) -> bool {
         self.measuring = false;
-        let q = self.q.as_ref()?;
-        let fc = q.carrier_of(f_w);
+        if q_request != self.q_request {
+            return false;
+        }
+        let Some(q) = self.q.as_ref() else {
+            return false;
+        };
         let sr = q.signal.info.sample_rate;
         let t = self
             .qsel
@@ -297,7 +315,7 @@ impl HarmonicsWin {
                 offset: egui::vec2(6.0, 0.0),
             });
         }
-        Some(fc)
+        true
     }
 
     /// Draw the window.
@@ -315,6 +333,7 @@ impl HarmonicsWin {
             out.push(HarmonicsAction::Compute);
         }
         let computing = self.computing;
+        let measuring = self.measuring;
         match (self.sono.as_mut(), self.q.as_ref(), self.overview.as_ref()) {
             (Some(sono), Some(q), Some(ov)) => {
                 // Control: the carrier field's frequency in the (q) domain, N·(fc' − fc).
@@ -322,6 +341,13 @@ impl HarmonicsWin {
                     .bar
                     .control
                     .then(|| f64::from(q.n) * (self.bar.carrier - q.carrier));
+                sono.measure_block = if computing {
+                    Some("Stⁿ is calculating a new signal".into())
+                } else if measuring {
+                    Some("a Measurement of Freq is running".into())
+                } else {
+                    None
+                };
                 let bar = &mut self.bar;
                 let acts = sono.ui_with(
                     ui,
@@ -334,7 +360,7 @@ impl HarmonicsWin {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             v.zoom_tools(ui, sel, busy, actions);
-                            bar.ui(ui, computing, &mut out);
+                            bar.ui(ui, computing, measuring, &mut out);
                         });
                     },
                 );
@@ -365,7 +391,7 @@ impl HarmonicsWin {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    self.bar.ui(ui, computing, &mut out);
+                    self.bar.ui(ui, computing, measuring, &mut out);
                 });
             }
         }
@@ -396,7 +422,42 @@ mod tests {
         assert_eq!(w.params().0, MAX_N);
         assert_eq!(w.params().1, 1592.0);
         assert_eq!(w.bar.carrier_text, "1592");
-        // No (q) signal yet: no measurement.
-        assert_eq!(w.measured(10.0), None);
+        // No (q) signal yet: no label.
+        assert!(!w.measured(0, 10.0, 1600.0));
+        assert!(!w.measuring);
+    }
+
+    /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
+    /// new sonogram; one of the current signal is.
+    #[test]
+    fn stale_measurement_is_not_labelled() {
+        let ctx = egui::Context::default();
+        let sel = Selection::default().with_freq(1000.0, 2000.0);
+        let mut w = HarmonicsWin::new(7, DocId(1), "a(q)".into(), sel, 1500.0);
+        let q = |carrier: f64| InvolutionSignal {
+            signal: sa_core::Signal::new(
+                vec![sa_core::Complex32::new(1.0, 0.0); 4096].into(),
+                4000.0,
+                "q",
+            ),
+            n: 2,
+            carrier,
+            range: (0, 4096),
+            band: (1000.0, 2000.0),
+        };
+        w.request = 1;
+        let ov = crate::overview::compute(&q(1500.0).signal.samples, 4000.0, 16);
+        w.set_result(q(1500.0), ov.clone(), &ctx);
+        assert_eq!(w.q_request, 1);
+        // Measurement started on request 1, then St^n (request 2) finished first.
+        w.measuring = true;
+        w.request = 2;
+        w.set_result(q(1510.0), ov, &ctx);
+        assert!(!w.measured(1, 20.0, 1510.0));
+        assert!(!w.measuring);
+        assert!(w.sono.as_ref().unwrap().labels.is_empty());
+        assert!(w.measured(2, 20.0, 1520.0));
+        assert_eq!(w.sono.as_ref().unwrap().labels.len(), 1);
+        assert_eq!(w.sono.as_ref().unwrap().labels[0].text, "1520 Hz");
     }
 }

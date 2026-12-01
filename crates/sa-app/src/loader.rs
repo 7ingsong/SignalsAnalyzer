@@ -93,8 +93,14 @@ pub enum JobResult {
         q: Box<sa_analysis::involution::InvolutionSignal>,
         overview: Overview,
     },
-    /// Measurement of Freq in the Harmonics window `win` (Hz of its (q) signal, H-3).
-    QMeasured { win: u64, m: FreqMeasurement },
+    /// Measurement of Freq in the Harmonics window `win` (H-3): the line `f_w` (Hz of the
+    /// (q) signal of request `q_request`) and the real carrier computed from that signal.
+    QMeasured {
+        win: u64,
+        q_request: u64,
+        f_w: f64,
+        carrier: f64,
+    },
     /// Tools › X^N: suggest n-Ary of document `doc`.
     HarmonicsAuto {
         doc: DocId,
@@ -318,12 +324,7 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         ("Derived from".to_string(), input.parent_title.clone()),
     ];
     Ok(Ok(JobResult::Loaded(Box::new(Loaded {
-        title: format!(
-            "{}{TITLE_SEP}{}{}",
-            input.parent_title,
-            d.label,
-            sa_title_suffix(&op)
-        ),
+        title: derived_title(&input.parent_title, &d.label, &op),
         signal: d.signal,
         overview,
         op: d.record,
@@ -346,11 +347,22 @@ pub fn sa_title_suffix(op: &Operation) -> String {
         OpKind::Resample => op
             .params
             .sr
-            .map_or(String::new(), |v| format!(" (r_{})", n(v))),
+            .map_or(String::new(), |v| format!("(r_{})", n(v))),
         OpKind::Shift => op.params.hz.map_or(String::new(), |v| {
-            format!(" (s_{}{})", if v >= 0.0 { "+" } else { "" }, n(v))
+            format!("(s_{}{})", if v >= 0.0 { "+" } else { "" }, n(v))
         }),
         _ => String::new(),
+    }
+}
+
+/// Title of a derived document: SA's suffix appended directly for R / S
+/// (`<parent>(r_11333334)`), else `<parent> ▸ <label>`.
+pub fn derived_title(parent: &str, label: &str, op: &Operation) -> String {
+    let suffix = sa_title_suffix(op);
+    if suffix.is_empty() {
+        format!("{parent}{TITLE_SEP}{label}")
+    } else {
+        format!("{parent}{suffix}")
     }
 }
 
@@ -535,11 +547,23 @@ pub fn run_involution(
     }))
 }
 
-/// H-3: Measurement of Freq in the (q) window (Hz of the (q) signal).
-pub fn run_q_measure(win: u64, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+/// H-3: Measurement of Freq in the (q) window; the line is converted to the real carrier
+/// with the job's own (q) signal (`fc + f/N`), so a later Stⁿ cannot change the result.
+pub fn run_q_measure(
+    win: u64,
+    q_request: u64,
+    q: std::sync::Arc<sa_analysis::involution::InvolutionSignal>,
+    sel: Selection,
+    ctx: &JobContext,
+) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match measure::measure_freq(&signal, &sel, &progress) {
-        Ok(m) => Ok(Ok(JobResult::QMeasured { win, m })),
+    match measure::measure_freq(&q.signal, &sel, &progress) {
+        Ok(m) => Ok(Ok(JobResult::QMeasured {
+            win,
+            q_request,
+            f_w: m.line.freq,
+            carrier: q.carrier_of(m.line.freq),
+        })),
         Err(e) => op_err("Measurement of Freq", e),
     }
 }
@@ -882,15 +906,21 @@ mod tests {
     fn r_and_s_title_suffixes() {
         let mut r = Operation::new(OpKind::Resample);
         r.params.sr = Some(11_333_334.0);
-        assert_eq!(sa_title_suffix(&r), " (r_11333334)");
+        assert_eq!(sa_title_suffix(&r), "(r_11333334)");
+        assert_eq!(derived_title("a.wav", "Resample", &r), "a.wav(r_11333334)");
         r.params.sr = Some(7777.77);
-        assert_eq!(sa_title_suffix(&r), " (r_7777.77)");
+        assert_eq!(sa_title_suffix(&r), "(r_7777.77)");
         let mut s = Operation::new(OpKind::Shift);
         s.params.hz = Some(-250.5);
-        assert_eq!(sa_title_suffix(&s), " (s_-250.5)");
+        assert_eq!(sa_title_suffix(&s), "(s_-250.5)");
         s.params.hz = Some(100.0);
-        assert_eq!(sa_title_suffix(&s), " (s_+100)");
-        assert_eq!(sa_title_suffix(&Operation::new(OpKind::Filter)), "");
+        assert_eq!(derived_title("a.wav(q)", "Shift", &s), "a.wav(q)(s_+100)");
+        let f = Operation::new(OpKind::Filter);
+        assert_eq!(sa_title_suffix(&f), "");
+        assert_eq!(
+            derived_title("a.wav", "Filter 1–2 Hz", &f),
+            "a.wav ▸ Filter 1–2 Hz"
+        );
     }
 
     /// File › Demo… produces a document.

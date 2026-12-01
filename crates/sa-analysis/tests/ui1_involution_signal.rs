@@ -45,6 +45,26 @@ fn line_of_the_carrier_maps_back() {
     assert!((fc - FC).abs() < 0.01, "{fc}");
 }
 
+/// A carrier far from the band centre: the rate grows so the lines do not wrap.
+#[test]
+fn off_centre_carrier_does_not_wrap() {
+    let s = qpsk();
+    let sel = Selection::default().with_freq(1000.0, 2600.0);
+    let guess = 1500.0; // 300 Hz below the centre, |d| > B/8
+    let q = involution::involution_signal(&s, &sel, 4, guess, Normalize::Magnitude, &no_progress)
+        .unwrap();
+    let want = 4.0 * (FC - guess);
+    assert!(
+        q.signal.info.sample_rate / 2.0 > want + 2400.0,
+        "{}",
+        q.signal.info.sample_rate
+    );
+    let qsel = Selection::default().with_freq(want - 30.0, want + 30.0);
+    let m = measure::measure_freq(&q.signal, &qsel, &no_progress).unwrap();
+    let fc = q.carrier_of(m.line.freq);
+    assert!((fc - FC).abs() < 0.01, "{fc}");
+}
+
 #[test]
 fn carrier_of_line_is_the_inverse_mapping() {
     assert_eq!(carrier_of_line(1745.0, 8, 2854.0), 1745.0 + 2854.0 / 8.0);
