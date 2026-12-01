@@ -1,10 +1,16 @@
-//! VMW window (V-1…V-5): raster display of the "keying voltage".
+//! VMW mode of the WaveForm window (V-1…V-5, spec §4.6): raster display of the "keying
+//! voltage". SA switches the WF window itself into VMW with `- VMW -` and back with
+//! `WaveForm`; this panel is the body of the WF window in that mode.
 //!
-//! * Line length T: **As Time** = Δt of the V markers (when the window opens), a non-linear
-//!   (logarithmic) coarse regulator ±50 %, a fine regulator ±0.1 % and a numeric field; **by
-//!   angle**: ◀ / ▶ straighten a slant of the chosen angle step (30°…0.1°) (V-2).
-//! * Stroboscopic step k 1…1000 (rows advance by k·T), row height 2…10 px, non-linear
-//!   brightness (γ), level offset and contrast, navigation by the start slider / wheel (V-3).
+//! Layout as in SA 6.2.1.8+ (shots item12_6, item203_2):
+//! * top row: strobe combo (step 1…1000) · `Y scale - N` (row height 1…10 px) · `As time`
+//!   (line time = Δt of the V markers) · `Bright` (non-linear) · `WaveForm` (back to WF) ·
+//!   big `TS SS:mmm.uuu.nnn` read-out where a left / right click on a digit adds / subtracts
+//!   one unit of that digit (6.0.5.21) · `More ▾` (our extras: fine regulator, straighten by
+//!   angle, Auto align, contrast);
+//! * the raster with the right scroll bar = shift relative to zero (level offset) and the
+//!   bottom scroll bar = navigation in the file;
+//! * bottom row: `TS` field (type, Enter) + the extremely non-linear line-time regulator.
 //! * Right-drag draws a line along a slanted feature; on release T is corrected so that the
 //!   feature becomes vertical (V-4). **Auto align** measures the period from the FFT
 //!   autocorrelation in a background job (≈ 1e-7 relative).
@@ -13,8 +19,10 @@
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, Stroke, TextureHandle};
 use sa_analysis::fsk::vmw::{self, RasterParams};
-use sa_core::{DocId, Selection, Signal};
+use sa_core::Signal;
 use sa_jobs::{JobHandle, JobOutcome};
+
+use crate::ui_kit;
 
 /// Raster values and the parameters they were made with.
 struct Raster {
@@ -24,15 +32,22 @@ struct Raster {
     q: (f32, f32),
 }
 
-/// A VMW window.
-pub struct VmwWin {
-    pub id: u64,
-    pub doc: DocId,
-    pub title: String,
-    pub open: bool,
+/// Strobe steps offered in the list (any 1…1000 can be typed).
+const STROBES: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000];
+
+/// What the WF window must do after the VMW panel was drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmwOut {
+    /// `WaveForm` pressed: back to the WF mode.
+    pub back: bool,
+}
+
+/// VMW state of a WF window.
+pub struct VmwPanel {
+    salt: u64,
     x: std::sync::Arc<[f32]>,
     sr: f64,
-    /// Base line length (V markers), s.
+    /// Base line length, s.
     t0: f64,
     /// Coarse (log) and fine regulators.
     coarse: f64,
@@ -44,6 +59,8 @@ pub struct VmwWin {
     offset: f32,
     contrast: f32,
     start_s: f64,
+    /// `As time`: the line time follows the Δt of the V markers.
+    as_time: bool,
     job: Option<JobHandle<Raster>>,
     raster: Option<Raster>,
     tex: Option<TextureHandle>,
@@ -54,34 +71,27 @@ pub struct VmwWin {
     align_job: Option<JobHandle<(f64, Option<vmw::PeriodFit>)>>,
 }
 
-impl std::fmt::Debug for VmwWin {
+impl std::fmt::Debug for VmwPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VmwWin")
-            .field("id", &self.id)
+        f.debug_struct("VmwPanel")
+            .field("salt", &self.salt)
             .finish_non_exhaustive()
     }
 }
 
-impl VmwWin {
-    /// New window: T = Δt of the V markers (or 100 ms), starting at the first V marker.
-    pub fn new(id: u64, doc: DocId, title: &str, signal: &Signal, sel: &Selection) -> VmwWin {
+impl VmwPanel {
+    /// New panel: T = `t` (the last Δt measured in WF) or 100 ms, starting at `start` s.
+    pub fn new(salt: u64, signal: &Signal, t: Option<f64>, start: f64) -> VmwPanel {
         let sr = signal.info.sample_rate;
         let x: std::sync::Arc<[f32]> = match &signal.samples {
             sa_core::Samples::Real(v) => v.clone(),
             sa_core::Samples::Complex(v) => v.iter().map(|c| c.re).collect::<Vec<_>>().into(),
         };
-        let (t0, start) = match sel.time_clamped(signal.info.len) {
-            Some((a, b)) if b > a + 8 => ((b - a) as f64 / sr, a as f64 / sr),
-            _ => (
-                0.1f64.min(signal.info.duration_secs() / 4.0).max(16.0 / sr),
-                0.0,
-            ),
-        };
-        VmwWin {
-            id,
-            doc,
-            title: format!("VMW: {title}"),
-            open: true,
+        let t0 = t
+            .filter(|t| *t * sr > 8.0)
+            .unwrap_or_else(|| 0.1f64.min(signal.info.duration_secs() / 4.0).max(16.0 / sr));
+        VmwPanel {
+            salt,
             x,
             sr,
             t0,
@@ -89,11 +99,12 @@ impl VmwWin {
             fine: 0.0,
             angle_step: 1.0,
             step: 1,
-            row_px: 3,
+            row_px: 2,
             gamma: 0.7,
             offset: 0.0,
             contrast: 1.0,
             start_s: start,
+            as_time: false,
             job: None,
             raster: None,
             tex: None,
@@ -130,7 +141,7 @@ impl VmwWin {
             ("period", Some(ms)) => self.set_period(ms / 1000.0),
             ("detune", Some(f)) => self.fine = f,
             ("step", Some(s)) => self.step = (s as u32).clamp(1, 1000),
-            ("rows" | "row_px", Some(r)) => self.row_px = (r as u32).clamp(2, 10),
+            ("rows" | "row_px", Some(r)) => self.row_px = (r as u32).clamp(1, 10),
             ("start", Some(s)) => self.start_s = s,
             ("align", _) => self.auto_align(),
             _ => eprintln!("unknown VMW key '{k}'"),
@@ -182,35 +193,78 @@ impl VmwWin {
         }));
     }
 
-    /// Draw the window.
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.poll();
-        let dur = self.x.len() as f64 / self.sr;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("As Time").strong());
-            let mut ms = self.period() * 1000.0;
-            let sp = ms * 1e-4;
+    /// Top row of the VMW mode.
+    fn top_row(&mut self, ui: &mut egui::Ui, dt: Option<f64>, out: &mut VmwOut) {
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("vmw_strobe", self.salt))
+                .width(56.0)
+                .selected_text(self.step.to_string())
+                .show_ui(ui, |ui| {
+                    for s in STROBES {
+                        ui.selectable_value(&mut self.step, s, s.to_string());
+                    }
+                    ui.add(egui::DragValue::new(&mut self.step).range(1..=1000))
+                        .on_hover_text("Any step 1…1000");
+                })
+                .response
+                .on_hover_text("Build of image: stroboscopic step, rows advance by step × TS");
+            egui::ComboBox::from_id_salt(("vmw_y", self.salt))
+                .width(96.0)
+                .selected_text(format!("Y scale - {}", self.row_px))
+                .show_ui(ui, |ui| {
+                    for n in 1..=10u32 {
+                        ui.selectable_value(&mut self.row_px, n, format!("Y scale - {n}"));
+                    }
+                })
+                .response
+                .on_hover_text("Stretching of a line to N pixels");
+            ui.add_enabled(
+                dt.is_some(),
+                egui::Checkbox::new(&mut self.as_time, "As time"),
+            )
+            .on_hover_text("Line time = Δt of the V markers")
+            .on_disabled_hover_text("Set the V markers in WaveForm first");
+            ui.label(RichText::new("Bright").strong());
+            let mut b = 1.0 / self.gamma;
             if ui
                 .add(
-                    egui::DragValue::new(&mut ms)
-                        .speed(sp)
-                        .max_decimals(6)
-                        .suffix(" ms"),
+                    egui::Slider::new(&mut b, 0.33..=5.0)
+                        .logarithmic(true)
+                        .show_value(false),
                 )
-                .on_hover_text("Line length T")
+                .on_hover_text("Brightness (non-linear)")
                 .changed()
             {
-                self.set_period(ms / 1000.0);
+                self.gamma = 1.0 / b;
             }
-            ui.label("coarse");
-            ui.add(egui::Slider::new(&mut self.coarse, -0.7..=0.7).show_value(false))
-                .on_hover_text("Non-linear line length regulator (×0.5…×2)");
-            ui.label("fine");
-            ui.add(egui::Slider::new(&mut self.fine, -1e-3..=1e-3).show_value(false))
-                .on_hover_text("Fine regulator ±0.1 %");
-            ui.separator();
-            ui.label(RichText::new("by angle").strong());
-            egui::ComboBox::from_id_salt(("vmw_ang", self.id))
+            if ui
+                .add(egui::Button::new("WaveForm").fill(Color32::from_rgb(60, 120, 210)))
+                .on_hover_text("Back to the WaveForm mode")
+                .clicked()
+            {
+                out.back = true;
+            }
+            ui.label(RichText::new("TS").strong().size(16.0));
+            if let Some(t) = ui_kit::ts_digits(ui, self.period(), 20.0) {
+                self.as_time = false;
+                self.set_period(t);
+            }
+            ui.menu_button("More ▾", |ui| self.more_menu(ui));
+            if self.job.is_some() || self.align_job.is_some() {
+                ui.spinner();
+            }
+        });
+    }
+
+    /// Our extras without a place in SA's VMW toolbar.
+    fn more_menu(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Fine ±0.1 %");
+            ui.add(egui::Slider::new(&mut self.fine, -1e-3..=1e-3).show_value(false));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Straighten by angle");
+            egui::ComboBox::from_id_salt(("vmw_ang", self.salt))
                 .width(60.0)
                 .selected_text(format!("{}°", self.angle_step))
                 .show_ui(ui, |ui| {
@@ -219,8 +273,7 @@ impl VmwWin {
                     }
                 });
             let w = self.tex_key.map_or(800.0, |k| k.0.width as f64);
-            let k = self.step;
-            let rp = f64::from(self.row_px);
+            let (k, rp) = (self.step, f64::from(self.row_px));
             if ui
                 .button("◀")
                 .on_hover_text("Straighten a slant to the left")
@@ -237,52 +290,151 @@ impl VmwWin {
                 let t = vmw::period_from_angle(self.period(), self.angle_step, rp, w, k);
                 self.set_period(t);
             }
-            if self.align_job.is_some() {
-                if ui.button("■ Stop").clicked() {
-                    self.align_job = None;
-                    self.status = None;
-                }
-                ui.spinner();
-            } else if ui
-                .button("Auto align")
-                .on_hover_text(
-                    "Measure the period of the frame structure near T (autocorrelation of up to \
-                     200 rows; a repeating sync word of 5 % of a frame is enough)",
-                )
-                .clicked()
-            {
-                self.auto_align();
-            }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("step");
-            ui.add(egui::DragValue::new(&mut self.step).range(1..=1000))
-                .on_hover_text("Stroboscopic step: rows advance by step × T");
-            ui.label("row");
-            ui.add(
-                egui::DragValue::new(&mut self.row_px)
-                    .range(2..=10)
-                    .suffix(" px"),
-            );
-            ui.label("brightness γ");
-            ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
-            ui.label("offset");
-            ui.add(egui::Slider::new(&mut self.offset, -1.0..=1.0));
-            ui.label("contrast");
+        ui.horizontal(|ui| {
+            ui.label("Contrast");
             ui.add(egui::Slider::new(&mut self.contrast, 0.2..=5.0).logarithmic(true));
-            ui.label("start");
-            ui.add(egui::Slider::new(&mut self.start_s, 0.0..=dur.max(1e-6)).suffix(" s"));
         });
-        if let Some(s) = &self.status {
-            ui.label(RichText::new(s).weak());
+        if self.align_job.is_some() {
+            if ui.button("■ Stop auto align").clicked() {
+                self.align_job = None;
+                self.status = None;
+            }
+        } else if ui
+            .button("Auto align")
+            .on_hover_text(
+                "Measure the period of the frame structure near TS (autocorrelation of up to \
+                 200 rows; a repeating sync word of 5 % of a frame is enough)",
+            )
+            .clicked()
+        {
+            self.auto_align();
+            ui.close();
         }
+    }
+
+    /// Draw the VMW mode; `dt` = Δt of the V markers, `info` = show the overlay.
+    pub fn ui(&mut self, ui: &mut egui::Ui, dt: Option<f64>, info: bool) -> VmwOut {
+        self.poll();
+        let mut out = VmwOut::default();
+        if self.as_time
+            && let Some(t) = dt
+            && (t - self.period()).abs() > 1e-15
+        {
+            self.set_period(t);
+        }
+        if dt.is_none() {
+            self.as_time = false;
+        }
+        self.top_row(ui, dt, &mut out);
+        let dur = self.x.len() as f64 / self.sr;
+        let bottom_h = 26.0 + ui_kit::BAR;
         let avail = ui.available_size();
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(avail.x.max(200.0), avail.y.max(120.0)),
+        let (outer, _) = ui.allocate_exact_size(
+            egui::vec2(avail.x.max(200.0), (avail.y - bottom_h).max(120.0)),
+            Sense::hover(),
+        );
+        let rect = egui::Rect::from_min_max(
+            outer.min,
+            egui::pos2(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+        );
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("vmw_canvas", self.salt)),
             Sense::click_and_drag(),
         );
-        let width = (rect.width() as usize).clamp(64, 2048);
+        // Right scroll bar: shift relative to zero (level offset).
+        let mut off = f64::from(1.0 - self.offset) / 2.0 * 0.9;
+        if ui_kit::scroll_bar_at(
+            ui,
+            ("vmw_off", self.salt),
+            egui::Rect::from_min_max(
+                egui::pos2(rect.right(), rect.top()),
+                egui::pos2(outer.right(), rect.bottom()),
+            ),
+            false,
+            &mut off,
+            0.1,
+            1.0,
+        ) {
+            self.offset = (1.0 - 2.0 * off / 0.9) as f32;
+        }
+        // Bottom scroll bar: navigation in the file.
         let rows = ((rect.height() / self.row_px as f32) as usize).max(1);
+        let page = (rows as f64 * self.period() * f64::from(self.step)).min(dur);
+        let mut start = self.start_s;
+        if ui_kit::scroll_bar_at(
+            ui,
+            ("vmw_nav", self.salt),
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), outer.bottom()),
+            ),
+            true,
+            &mut start,
+            page,
+            dur,
+        ) {
+            self.start_s = start;
+        }
+        self.raster_view(ui, rect, &resp, rows, dur);
+        if info {
+            let p = ui.painter_at(rect);
+            let s = dt.filter(|d| *d > 0.0).map_or(0.0, |d| 1.0 / d);
+            ui_kit::info_overlay(
+                &p,
+                rect,
+                &[
+                    format!("dT = {}", dt.map_or("0".into(), ui_kit::ts_text)),
+                    format!("S = {}", crate::plot_util::trim_num(s, 4)),
+                    format!(
+                        "TSs = {}",
+                        crate::plot_util::trim_num(1.0 / self.period(), 6)
+                    ),
+                ],
+            );
+        }
+        // Bottom row: TS field + the non-linear regulator.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TS").strong());
+            let mut t = self.period();
+            let (ch, r) = ui_kit::num_field(
+                ui,
+                ("vmw_ts", self.salt),
+                &mut t,
+                |v| format!("{:.9}", v),
+                110.0,
+                true,
+            );
+            r.on_hover_text("Line time, s (type and press Enter)");
+            if ch {
+                self.as_time = false;
+                self.set_period(t);
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(120.0);
+            if ui
+                .add(egui::Slider::new(&mut self.coarse, -0.7..=0.7).show_value(false))
+                .on_hover_text("Regulation of the line time (non-linear, ×0.5…×2)")
+                .changed()
+            {
+                self.as_time = false;
+            }
+            if let Some(s) = &self.status {
+                ui.label(RichText::new(s).weak().size(11.0));
+            }
+        });
+        out
+    }
+
+    fn raster_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        resp: &egui::Response,
+        rows: usize,
+        dur: f64,
+    ) {
+        let width = (rect.width() as usize).clamp(64, 2048);
         let key = RasterParams {
             start_s: self.start_s,
             period_s: self.period(),
@@ -339,7 +491,7 @@ impl VmwWin {
                     .collect();
                 let img = ColorImage::new([w, h], px);
                 self.tex = Some(ui.ctx().load_texture(
-                    format!("vmw{}", self.id),
+                    format!("vmw{}", self.salt),
                     img,
                     egui::TextureOptions::NEAREST,
                 ));
@@ -355,15 +507,6 @@ impl VmwWin {
                     Color32::WHITE,
                 );
             }
-        }
-        if self.job.is_some() {
-            painter.text(
-                rect.right_top() + egui::vec2(-8.0, 8.0),
-                egui::Align2::RIGHT_TOP,
-                "computing…",
-                egui::FontId::proportional(12.0),
-                Color32::LIGHT_GRAY,
-            );
         }
         // V-4: right-drag a line along a slanted feature.
         if resp.drag_started_by(egui::PointerButton::Secondary)
@@ -394,11 +537,12 @@ impl VmwWin {
                     self.step,
                 );
                 self.status = Some(format!(
-                    "Slant {:.2}°: T {:.6} → {:.6} ms",
+                    "Slant {:.2}°: TS {:.6} → {:.6} ms",
                     (dx / dy).atan().to_degrees(),
                     self.period() * 1000.0,
                     t * 1000.0
                 ));
+                self.as_time = false;
                 self.set_period(t);
             }
         }
@@ -406,9 +550,8 @@ impl VmwWin {
             let col = f64::from(p.x - rect.left()) / f64::from(rect.width());
             let row = ((p.y - rect.top()) / self.row_px as f32) as usize;
             let t = self.start_s + (row as f64 * f64::from(self.step) + col) * self.period();
-            resp.on_hover_text_at_pointer(format!(
-                "row {row}, t {:.6} s  (right-drag along a slant to align, V-4)",
-                t
+            resp.clone().on_hover_text_at_pointer(format!(
+                "row {row}, t {t:.6} s  (right-drag along a slant to align)"
             ));
         }
     }

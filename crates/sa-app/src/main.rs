@@ -19,6 +19,7 @@ mod results;
 mod screenshot;
 mod sonogram_view;
 mod spectrum_view;
+mod ui_kit;
 mod view_state;
 mod vmw_view;
 mod wave_view;
@@ -111,8 +112,9 @@ struct Args {
     /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
     /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result). Also the settings of the M5 windows: wfhist lo/hi;
-    /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos;
-    /// vmw period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
+    /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos,
+    /// display=levels|eye|trace|hist, bpp (bits per pixel); vmw (the VMW mode of the WF
+    /// window) period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
     /// ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
     /// symbols, klist=1, autocorrect=1, bin, relative=1, each, start_plus, symbol,
     /// matrix=amp|phase|rel.

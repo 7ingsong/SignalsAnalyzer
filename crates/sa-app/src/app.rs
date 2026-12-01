@@ -221,8 +221,6 @@ pub struct SaApp {
     aofs: Vec<crate::aof_view::AofWin>,
     /// FSK-2 / MFSK demodulator windows (D-1…D-14).
     fsks: Vec<crate::fsk_view::FskWin>,
-    /// VMW windows (V-1…V-5).
-    vmws: Vec<crate::vmw_view::VmwWin>,
     /// Bit viewers (D-30).
     bitwins: Vec<crate::bits_view::BitWin>,
     /// OFDM windows (O-1…O-36).
@@ -295,7 +293,6 @@ impl SaApp {
             startup_bits: false,
             aofs: Vec::new(),
             fsks: Vec::new(),
-            vmws: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
             cli_files: opts.files.clone(),
@@ -493,6 +490,8 @@ impl SaApp {
                                     "gray",
                                     "pos",
                                     "format",
+                                    "display",
+                                    "bpp",
                                 ]
                                 .contains(&k.as_str())
                                 {
@@ -516,7 +515,12 @@ impl SaApp {
                     StartupOpen::Vmw => {
                         self.handle_action(id, ViewAction::Vmw);
                         let kv = self.startup_demod.clone();
-                        if let Some(w) = self.vmws.last_mut() {
+                        if let Some(w) = self
+                            .views
+                            .get_mut(&id)
+                            .and_then(|v| v.wave.as_mut())
+                            .and_then(|w| w.vmw_mut())
+                        {
                             for (k, v) in &kv {
                                 w.apply_kv(k, v);
                             }
@@ -547,6 +551,25 @@ impl SaApp {
             win: None,
             follow: None,
         });
+    }
+
+    /// WF `<==` (spec §4.2): raise the WaveForm of the signal before the WF processing chain
+    /// (LPF / HPF / Copy made from WF windows) that led to `id`.
+    fn wave_back(&mut self, id: DocId) {
+        let mut cur = id;
+        while let Some(n) = self.graph.get(cur)
+            && ["lowpass", "highpass", "copy"].contains(&n.op.name.as_str())
+            && let Some(p) = self.graph.live_parent(cur)
+        {
+            cur = p;
+        }
+        if cur == id {
+            self.errors
+                .push("<==: this is the initial signal (no WF processing to undo)".into());
+        } else {
+            self.open_wave(cur);
+            self.focus = Some(cur);
+        }
     }
 
     /// Open the WaveForm window of `id` (C-2), zoomed to the V fragment.
@@ -763,16 +786,13 @@ impl SaApp {
                 }
             }
             ViewAction::Vmw => {
-                if let Some(node) = self.graph.get(id) {
-                    let w = self.next_win + 1;
-                    self.next_win = w;
-                    self.vmws.push(crate::vmw_view::VmwWin::new(
-                        w,
-                        id,
-                        short_title(&node.title),
-                        &node.signal,
-                        &node.selection,
-                    ));
+                // VMW is a mode of the WaveForm window (spec §4.6).
+                self.open_wave(id);
+                if let (Some(node), Some(w)) = (
+                    self.graph.get(id),
+                    self.views.get_mut(&id).and_then(|v| v.wave.as_mut()),
+                ) {
+                    w.open_vmw(&node.signal, &node.selection);
                 }
             }
             ViewAction::Ofdm => self.open_ofdm(id, None),
@@ -1552,15 +1572,16 @@ impl SaApp {
                 Id::unique(("phaseplane", w.id)),
                 RichText::new(w.title()),
                 &mut open,
+                // SA's PhasePlane has a fixed size (spec §5.1).
                 egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.04 + off, area.height() * 0.03 + off),
-                    egui::vec2(area.width() * 0.92, area.height() * 0.94),
+                    crate::phaseplane_view::CONTENT + egui::vec2(20.0, 40.0),
                 ),
                 [640.0, 420.0],
                 area,
                 false,
                 |ui| {
-                    for a in w.ui(ui, &mut node.params, &docs) {
+                    for a in w.ui(ui, &node.params, &docs) {
                         pp_actions.push((w.id, a));
                     }
                 },
@@ -1806,14 +1827,8 @@ impl SaApp {
             w.open = open;
         }
         self.fsks.retain(|w| w.open);
-        for (doc, a) in fsk_actions {
+        for (_doc, a) in fsk_actions {
             match a {
-                crate::fsk_view::FskAction::SetBr(b) => {
-                    if let Some(n) = self.graph.get_mut(doc) {
-                        n.params
-                            .set_baud_rate(Some(b), sa_core::ParamSource::Manual);
-                    }
-                }
                 crate::fsk_view::FskAction::BitViewer(bits, title) => {
                     let w = self.win_id();
                     self.bitwins
@@ -1822,22 +1837,6 @@ impl SaApp {
                 crate::fsk_view::FskAction::Save(data, ext) => self.save_bytes(data, ext),
             }
         }
-        for (k, w) in self.vmws.iter_mut().enumerate() {
-            let mut open = w.open;
-            self.mdi.show(
-                ctx,
-                Id::unique(("vmw", w.id)),
-                RichText::new(&w.title),
-                &mut open,
-                rect(k, 0.9, 0.9),
-                [500.0, 320.0],
-                area,
-                false,
-                |ui| w.ui(ui),
-            );
-            w.open = open;
-        }
-        self.vmws.retain(|w| w.open);
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
             self.mdi.show(
@@ -1938,7 +1937,6 @@ impl SaApp {
         self.harmonics.clear();
         self.aofs.clear();
         self.fsks.clear();
-        self.vmws.clear();
         self.bitwins.clear();
         self.ofdms.clear();
         for id in self.graph.ids() {
@@ -2138,6 +2136,7 @@ impl SaApp {
         let top = ctx.top_layer_id();
         let mut new_active = None;
         let mut actions = Vec::new();
+        let mut backs = Vec::new();
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
         let playing = self.play_req.map(|(d, _)| d);
@@ -2188,8 +2187,12 @@ impl SaApp {
                     ui.separator();
                     let a = match (view.body, view.wave.as_mut()) {
                         (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
-                            w.hz_scale = node.params.hz_scale;
-                            w.ui(ui, &mut node.selection, &node.signal)
+                            w.set_doc_params(&node.params);
+                            let a = w.ui(ui, &mut node.selection, &node.signal);
+                            if w.take_back() {
+                                backs.push(id);
+                            }
+                            a
                         }
                         _ => view.sono.ui(
                             ui,
@@ -2229,10 +2232,12 @@ impl SaApp {
                     area,
                     full,
                     |ui| {
-                        crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
-                        ui.separator();
-                        w.hz_scale = node.params.hz_scale;
-                        w.ui(ui, &mut node.selection, &node.signal)
+                        w.set_doc_params(&node.params);
+                        let a = w.ui(ui, &mut node.selection, &node.signal);
+                        if w.take_back() {
+                            backs.push(id);
+                        }
+                        a
                     },
                 );
                 if let Some(r) = r {
@@ -2253,6 +2258,9 @@ impl SaApp {
         }
         for (id, a) in actions {
             self.handle_action(id, a);
+        }
+        for id in backs {
+            self.wave_back(id);
         }
         self.aux_windows(ctx, area);
         self.analysis_windows(ctx, area);
@@ -2292,7 +2300,6 @@ impl SaApp {
             self.harmonics.retain(|h| h.doc != id);
             self.aofs.retain(|w| w.doc != id);
             self.fsks.retain(|w| w.doc != id);
-            self.vmws.retain(|w| w.doc != id);
             self.ofdms.retain(|w| w.doc != id);
             self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
@@ -2803,7 +2810,6 @@ impl eframe::App for SaApp {
             || self.harmonics.iter().any(|h| !h.is_settled())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
-            || self.vmws.iter_mut().any(|w| !w.is_settled())
             || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
             .views
@@ -2827,7 +2833,6 @@ impl eframe::App for SaApp {
                 && self.harmonics.iter().all(|h| h.is_settled())
                 && self.aofs.iter_mut().all(|w| w.is_settled())
                 && self.fsks.iter_mut().all(|w| w.is_settled())
-                && self.vmws.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())
                 && !self.startup_bits;

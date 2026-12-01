@@ -1,29 +1,46 @@
-//! PhasePlane window (P-1, P-2, P-10…P-25) with the ISD corrector panel (P-30…P-35).
+//! PhasePlane window (P-1, P-2, P-10…P-25) with the ISD corrector (P-30…P-35), laid out as
+//! SA's fixed-size module (spec §5.1–5.3, shots item11_7/8/9, item139_1, item275_3).
 //!
-//! Two modes (P-1): the high-resolution spectrum of the V × H selection (default, as in SA)
-//! and the phase plane. The phase plane shows the demodulated symbols of
-//! `sa_analysis::phaseplane` as a density heatmap (P-25) or as transitions / trajectory
-//! (P-15), absolute or relative (P-16), the angles with their histogram (P-17) and the eye
-//! diagram (P-24), with S/N / EVM / MER and lock indicators (P-20). Dynamic display (P-18):
-//! Start/Stop plays the symbols back at an adjustable speed with a tail ("relative delay"),
-//! brightness and Erase. Br / Carrier / n-Ary are bound to the document's parameters (G-5).
-//! Demodulation, spectra and every ISD step run as background jobs (the UI only draws the
-//! last result). Several windows can run independently (P-2).
+//! **Upper half — ISD corrector.** Left: the graph (yellow trace, red line = expected
+//! carrier / PLL frequency, cyan lines = expected sidelines) with the horizontal scroll bar
+//! (frequency navigation) and the vertical one (scale). It shows the spectrum of the signal
+//! (a click on a peak sets the carrier) or, after a corrector step, the X^N spectrum of the
+//! corrected signal; with `Angles` on, the histogram of the angles (top: positive, bottom:
+//! negative, 180° … 0° from left to right; a left click on a peak adds a numbered record to
+//! the output window, max 10, a right click clears them). Middle: `Mode` (AM / X^N), `N`,
+//! `(B)`, `Corr-OFF/ON`, `SaveAs` │ `Blocks` 10…50, `Auto` (one correction step), `Break`,
+//! `Reset`, `More ▾` (taps, run to convergence, combined AM + X^N, corrected training
+//! symbols before/after). Right: the output window (bit stream, angle records, corrector
+//! figures).
+//!
+//! **Lower half — phase viewer.** The constellation (density heatmap P-25, transitions,
+//! trajectory or eye diagram P-24 from its popup) with the image-scale scroll bar; the group
+//! `Carrier` / `BR` (copied from the global Sc / Br when the window opens, spec §3.3; Enter
+//! commits) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
+//! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick / Hard, `AutoReset`,
+//! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode, playback speed); then S/N
+//! with `Offset mode detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the
+//! sliders `Trimming` / `Delay` / `Points...` / `Contrast`, progress; buttons `Start`
+//! (`Break` while running), `Clear`, `LoadFile`. Status bar: `F = …`, Br, MER / EVM / lock
+//! lamps (P-20), file name.
+//!
+//! Our flow opens the window on the V × H selection directly in the phase-plane mode (SA
+//! opens it as a spectrum viewer and switches on `LoadFile`): the signal spectrum lives in the
+//! upper graph instead. Demodulation, spectra and every ISD step run as background jobs.
 
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use egui_plot::{Bar, BarChart, Line, Plot, PlotPoints, VLine};
-use sa_analysis::isd::{IsdParams, IsdSession, IsdStep};
+use egui_plot::{Line, Plot, PlotPoints};
+use sa_analysis::isd::{IsdParams, IsdSession};
 use sa_analysis::phaseplane::{
     self, BitFormat, ConstellationKind, DemodParams, DemodResult, OffsetMode, PllSpeed, TRAJ_PTS,
 };
-use sa_core::format::format_hz;
-use sa_core::{Complex32, DocId, ParamSource, Selection, SignalParams};
+use sa_core::{Complex32, DocId, Selection, SignalParams};
 use sa_dsp::spectrum::PowerSpectrum;
 
 use crate::loader::{IsdTask, IsdView};
-use crate::plot_util::max_pool;
+use crate::ui_kit;
 
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,12 +65,12 @@ pub enum PpAction {
     BitViewer(Vec<u8>, String),
 }
 
-/// Window mode (P-1).
+/// What the upper graph shows (P-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PpMode {
-    /// High-resolution spectrum.
+    /// The high-resolution spectrum of the signal.
     Spectrum,
-    /// Phase plane.
+    /// The corrector's X^N spectrum once there is one (else the signal spectrum).
     Plane,
 }
 
@@ -66,7 +83,7 @@ pub enum Display {
     Transitions,
     /// Oversampled path between the symbols.
     Trajectory,
-    /// Angles on the unit circle with their histogram.
+    /// Angles on the unit circle (the histogram is in the upper graph).
     Angles,
     /// Eye diagram of I and Q.
     Eye,
@@ -102,7 +119,7 @@ impl Display {
 /// ISD panel state.
 #[derive(Debug)]
 pub struct IsdPanel {
-    /// Shown.
+    /// The constellation shows the corrector's training symbols.
     pub show: bool,
     /// Parameters of a new session.
     pub params: IsdParams,
@@ -132,11 +149,11 @@ pub struct PhasePlaneWin {
     pub sel: Selection,
     /// Demodulator parameters.
     pub params: DemodParams,
-    /// Mode.
+    /// What the upper graph shows.
     pub mode: PpMode,
     /// Display.
     pub display: Display,
-    /// Relative constellation (P-16).
+    /// Relative constellation (P-16, `Diff` 1).
     pub relative: bool,
     /// Last result.
     pub result: Option<Arc<DemodResult>>,
@@ -161,25 +178,35 @@ pub struct PhasePlaneWin {
     pos: f64,
     /// Playback speed, symbols per second.
     pub speed: f64,
-    /// Tail ("relative delay"), symbols.
+    /// Points of the dynamic display (`Points...`, SA's "time of life").
     pub tail: usize,
-    /// Brightness of the density display.
+    /// Brightness of the density display (`Contrast`).
     pub brightness: f32,
     erase_from: usize,
-    /// Continuous: loop the playback (and demodulate two passes).
+    /// `NonStop`: loop the playback (and demodulate two passes).
     pub continuous: bool,
-    /// Bit stream panel shown.
+    /// `Life`: dynamic display on `Start`.
+    pub life: bool,
+    /// `Output Dem as`: the bit stream goes to the output window.
     pub show_bits: bool,
     /// Bit stream format.
     pub bit_format: BitFormat,
-    /// Differential decoding.
+    /// Differential decoding of the bits.
     pub differential: bool,
     /// Swap I/Q before the bit mapping (OQPSK lock state).
     pub swap_iq: bool,
+    /// `Vectors of dem`: draw the decision vectors (reference points).
+    pub vectors: bool,
+    /// Image scale of the constellation (its scroll bar).
+    scale_pos: f64,
+    /// Upper graph view: frequency span start (scroll) and dB scale position.
+    sp_pos: Option<f64>,
+    sp_scale: f64,
+    /// Angle records (`Angles`): angles in degrees, max 10.
+    angle_marks: Vec<f64>,
     cache: ViewCache,
     /// ISD panel.
     pub isd: IsdPanel,
-    synced: SignalParams,
     texture: Option<egui::TextureHandle>,
     tex_key: Option<TexKey>,
     /// Incremented with every demodulation result: part of every cached view's key.
@@ -188,6 +215,8 @@ pub struct PhasePlaneWin {
     pub status: Option<String>,
     /// Screenshot mode: change n-Ary to this after the first result (re-demodulation).
     pub then_n_ary: Option<u32>,
+    /// Cursor read-out of the upper graph.
+    hover: String,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -219,16 +248,28 @@ type TexKey = (usize, usize, bool, u32, bool, u64, u64, bool, bool);
 
 /// Characters of the bit stream shown in the panel (Copy / Save use the whole stream).
 const BITS_SHOWN: usize = 4096;
-
 /// Points of the transitions view.
 const MAX_SEGMENTS: usize = 4000;
 /// Traces of the eye diagram.
 const MAX_EYE: usize = 300;
 /// Heatmap resolution.
 const TEX: usize = 320;
+/// Size of the window's content (SA's module is fixed-size).
+pub const CONTENT: Vec2 = Vec2::new(1060.0, 610.0);
+/// Height of the upper half.
+const UPPER_H: f32 = 290.0;
+/// Constellation side.
+const PLANE: f32 = 270.0;
+/// Most angle records.
+const MAX_MARKS: usize = 10;
+
+const YELLOW: Color32 = Color32::from_rgb(240, 240, 40);
+const CYAN: Color32 = Color32::from_rgb(40, 200, 220);
+const RED: Color32 = Color32::from_rgb(230, 40, 40);
 
 impl PhasePlaneWin {
-    /// New window on document `doc` with selection `sel` and the document's parameters.
+    /// New window on document `doc` with selection `sel`. Carrier and BR are copied from the
+    /// global Sc / Br (spec §3.3) here only; later measurements do not change the window.
     pub fn new(
         id: u64,
         doc: DocId,
@@ -237,13 +278,14 @@ impl PhasePlaneWin {
         p: &SignalParams,
         carrier_guess: f64,
     ) -> PhasePlaneWin {
+        let br = ui_kit::br_at_open(p);
         let mut params = DemodParams {
-            carrier: p.carrier.map_or(carrier_guess, |c| c.value),
-            br: p.baud_rate.map_or(1200.0, |b| b.value),
+            carrier: ui_kit::sc_at_open(p).unwrap_or(carrier_guess),
+            br: br.unwrap_or(1200.0),
             n_ary: p.n_ary.unwrap_or(4),
             ..DemodParams::default()
         };
-        if params.n_ary > 4 && !params.n_ary.is_power_of_two() && params.n_ary > 32 {
+        if params.n_ary > phaseplane::MAX_N_ARY {
             params.n_ary = 4;
         }
         PhasePlaneWin {
@@ -257,7 +299,7 @@ impl PhasePlaneWin {
             relative: false,
             result: None,
             computing: false,
-            dirty: p.baud_rate.is_some(),
+            dirty: br.is_some(),
             request: 0,
             error: None,
             spectrum: None,
@@ -267,13 +309,20 @@ impl PhasePlaneWin {
             playing: false,
             pos: 0.0,
             speed: 2000.0,
-            tail: 2000,
+            tail: 1000,
             brightness: 1.0,
             erase_from: 0,
             continuous: false,
+            life: true,
             show_bits: false,
             bit_format: BitFormat::Hex,
             differential: true,
+            swap_iq: false,
+            vectors: false,
+            scale_pos: 0.45,
+            sp_pos: None,
+            sp_scale: 0.45,
+            angle_marks: Vec::new(),
             isd: IsdPanel {
                 show: false,
                 params: IsdParams::default(),
@@ -284,14 +333,13 @@ impl PhasePlaneWin {
                 show_after: true,
                 generation: 0,
             },
-            swap_iq: false,
             cache: ViewCache::default(),
-            synced: *p,
             texture: None,
             tex_key: None,
             result_gen: 0,
             status: None,
             then_n_ary: None,
+            hover: String::new(),
         }
     }
 
@@ -307,10 +355,7 @@ impl PhasePlaneWin {
 
     /// `true` when nothing is pending (screenshot mode).
     pub fn is_settled(&self) -> bool {
-        !self.computing
-            && !self.dirty
-            && !self.isd.busy
-            && (self.mode == PpMode::Plane || !self.sp_computing)
+        !self.computing && !self.dirty && !self.isd.busy && !self.sp_computing && !self.sp_dirty
     }
 
     /// A demodulation finished.
@@ -333,58 +378,46 @@ impl PhasePlaneWin {
         }
     }
 
-    /// Follow changes of the document's parameters (G-5).
-    fn sync(&mut self, doc: &SignalParams) {
-        if *doc == self.synced {
-            return;
-        }
-        if let Some(b) = doc.baud_rate
-            && Some(b) != self.synced.baud_rate
-        {
-            self.params.br = b.value;
-            self.dirty = true;
-        }
-        if let Some(c) = doc.carrier
-            && Some(c) != self.synced.carrier
-        {
-            self.params.carrier = c.value;
-            self.dirty = true;
-        }
-        if let Some(n) = doc.n_ary
-            && Some(n) != self.synced.n_ary
-            && self.params.kind == ConstellationKind::Psk
-        {
-            self.params.n_ary = n.clamp(1, phaseplane::MAX_N_ARY);
-            self.dirty = true;
-        }
-        self.synced = *doc;
-    }
-
-    /// Draw the window.
+    /// Draw the window. The document's parameters are not followed after the window opened
+    /// (SA copies Br / Sc only at module start, spec §3.3).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        doc_params: &mut SignalParams,
+        _doc_params: &SignalParams,
         docs: &[(DocId, String)],
     ) -> Vec<PpAction> {
         let mut actions = Vec::new();
-        self.sync(doc_params);
-        self.toolbar(ui, doc_params, docs, &mut actions);
-        ui.separator();
-        if self.mode == PpMode::Spectrum {
-            if self.sp_dirty && !self.sp_computing {
-                self.sp_dirty = false;
-                self.sp_computing = true;
-                actions.push(PpAction::Spectrum);
-            }
-            self.spectrum_plot(ui);
-        } else {
-            if self.dirty && !self.computing {
-                self.dirty = false;
-                self.computing = true;
-                actions.push(PpAction::Demod);
-            }
-            self.plane(ui, &mut actions);
+        if self.sp_dirty && !self.sp_computing {
+            self.sp_dirty = false;
+            self.sp_computing = true;
+            actions.push(PpAction::Spectrum);
+        }
+        let before = self.params;
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        ui.allocate_ui_with_layout(CONTENT, egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_size(CONTENT);
+            ui.horizontal(|ui| {
+                ui.set_height(UPPER_H);
+                self.upper_graph(ui);
+                self.isd_block(ui, &mut actions);
+                self.output_window(ui, &mut actions);
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                self.plane_area(ui, &mut actions);
+                self.params_group(ui);
+                self.right_area(ui);
+                self.buttons(ui, docs, &mut actions);
+            });
+            self.status_bar(ui);
+        });
+        if self.params != before {
+            self.dirty = true;
+        }
+        if self.dirty && !self.computing {
+            self.dirty = false;
+            self.computing = true;
+            actions.push(PpAction::Demod);
         }
         if self.playing {
             ui.ctx().request_repaint();
@@ -392,254 +425,551 @@ impl PhasePlaneWin {
         actions
     }
 
-    fn toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        doc_params: &mut SignalParams,
-        docs: &[(DocId, String)],
-        actions: &mut Vec<PpAction>,
-    ) {
-        let before = self.params;
-        ui.horizontal_wrapped(|ui| {
-            // P-23: file / window selector.
-            ui.label("Signal");
-            egui::ComboBox::from_id_salt(("pp_doc", self.id))
-                .width(220.0)
-                .selected_text(crate::app::short_title(&self.doc_title).to_string())
-                .show_ui(ui, |ui| {
-                    for (id, t) in docs {
-                        if ui
-                            .selectable_label(*id == self.doc, format!("{t}  {id}"))
-                            .clicked()
-                            && *id != self.doc
-                        {
-                            actions.push(PpAction::LoadDoc(*id));
-                        }
-                    }
-                });
-            ui.separator();
-            ui.selectable_value(&mut self.mode, PpMode::Spectrum, "Spectrum")
-                .on_hover_text("High-resolution spectrum of the selection");
-            ui.selectable_value(&mut self.mode, PpMode::Plane, "Phase plane");
-            ui.separator();
-            if ui
-                .button("Harmonics (X^N)")
-                .on_hover_text("Open the Harmonics window on this selection")
-                .clicked()
-            {
-                actions.push(PpAction::Harmonics);
-            }
-            ui.separator();
-            if self.computing {
-                ui.spinner();
-                ui.label(RichText::new("demodulating…").weak());
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Br").strong());
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.params.br)
-                        .range(0.01..=1.0e9)
-                        .speed(0.1)
-                        .max_decimals(6)
-                        .suffix(" Bd"),
-                )
-                .changed()
-            {
-                doc_params.set_baud_rate(Some(self.params.br), ParamSource::Manual);
-            }
-            ui.label(RichText::new("Carrier").strong());
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.params.carrier)
-                        .speed(0.1)
-                        .max_decimals(4)
-                        .suffix(" Hz"),
-                )
-                .changed()
-            {
-                doc_params.set_carrier(Some(self.params.carrier), ParamSource::Manual);
-            }
-            for (l, d) in [("−1", -1.0), ("+1", 1.0), ("−0.1", -0.1), ("+0.1", 0.1)] {
-                if ui.small_button(l).clicked() {
-                    self.params.carrier += d;
-                    doc_params.set_carrier(Some(self.params.carrier), ParamSource::Manual);
-                }
-            }
-            ui.separator();
-            egui::ComboBox::from_id_salt(("pp_kind", self.id))
-                .width(80.0)
-                .selected_text(self.params.kind.name())
-                .show_ui(ui, |ui| {
-                    for k in ConstellationKind::ALL {
-                        ui.selectable_value(&mut self.params.kind, k, k.name());
-                    }
-                });
-            if self.params.kind == ConstellationKind::Psk {
-                ui.label("n-Ary");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.params.n_ary)
-                            .range(1..=phaseplane::MAX_N_ARY),
-                    )
-                    .on_hover_text("1 = carrier PLL off (the clock loop stays)")
-                    .changed()
-                {
-                    doc_params.n_ary = Some(self.params.n_ary);
-                }
-            }
-            ui.separator();
-            ui.label("PLL");
-            for s in PllSpeed::ALL {
-                ui.selectable_value(&mut self.params.pll, s, s.name());
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let mut rrc = self.params.rrc.is_some();
-            let mut a = self.params.rrc.unwrap_or(0.35);
-            ui.checkbox(&mut rrc, "RRC");
-            if rrc {
-                ui.add(
-                    egui::DragValue::new(&mut a)
-                        .range(0.05..=1.0)
-                        .speed(0.01)
-                        .prefix("α "),
-                );
-            }
-            self.params.rrc = rrc.then_some(a);
-            ui.checkbox(&mut self.params.clock_recovery, "Clock sync")
-                .on_hover_text(
-                    "Symbol timing recovery (Gardner). Off: nominal Br with the clock phase below",
-                );
-            ui.add(
-                egui::DragValue::new(&mut self.params.timing_offset)
-                    .range(-1.0..=1.0)
-                    .speed(0.01)
-                    .prefix("clock phase "),
-            )
-            .on_hover_text("Manual clock phase in symbols");
-            ui.add(
-                egui::DragValue::new(&mut self.params.phase_offset_deg)
-                    .range(-180.0..=180.0)
-                    .speed(0.5)
-                    .prefix("phase ")
-                    .suffix("°"),
-            )
-            .on_hover_text("Exact phase tune: rotation of the constellation");
-            ui.label("Offset");
-            for (m, l) in [
-                (OffsetMode::Off, "off"),
-                (OffsetMode::On, "OQPSK"),
-                (OffsetMode::Auto, "auto"),
-            ] {
-                ui.selectable_value(&mut self.params.offset, m, l);
-            }
-            ui.checkbox(&mut self.params.afc, "AFC")
-                .on_hover_text("Coarse carrier acquisition from the X^M line");
-            ui.checkbox(&mut self.params.non_stop, "NonStop")
-                .on_hover_text(
-                    "Reset the generators and the PLL at the end of the file (large Doppler)",
-                );
-            if ui
-                .checkbox(&mut self.continuous, "Continuous")
-                .on_hover_text("Loop the playback; demodulate two passes")
-                .changed()
-            {
-                self.params.passes = if self.continuous { 2 } else { 1 };
-            }
-        });
-        if self.params != before {
-            self.dirty = true;
-        }
-        if self.mode == PpMode::Plane {
-            ui.horizontal_wrapped(|ui| {
-                for d in Display::ALL {
-                    if ui.selectable_label(self.display == d, d.name()).clicked() {
-                        self.display = d;
-                        self.tex_key = None;
-                    }
-                }
-                ui.separator();
-                ui.selectable_value(&mut self.relative, false, "Absolute");
-                ui.selectable_value(&mut self.relative, true, "Relative")
-                    .on_hover_text("First phase difference z_k·z*_(k−1) (DPSK, π/4-DQPSK)");
-                ui.separator();
-                let label = if self.playing {
-                    "■ Stop"
-                } else {
-                    "▶ Start"
-                };
-                if ui
-                    .button(label)
-                    .on_hover_text("Dynamic display: play the symbols back")
-                    .clicked()
-                {
-                    self.playing = !self.playing;
-                    if self.playing {
-                        let n = self.result.as_ref().map_or(0, |r| r.symbols.len());
-                        if self.pos as usize >= n {
-                            self.pos = 0.0;
-                            self.erase_from = 0;
-                        }
-                    }
-                }
-                ui.add(
-                    egui::DragValue::new(&mut self.speed)
-                        .range(10.0..=1.0e6)
-                        .speed(10.0)
-                        .suffix(" sym/s"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.tail)
-                        .range(1..=1_000_000)
-                        .speed(10.0)
-                        .prefix("delay "),
-                )
-                .on_hover_text("Relative delay: number of symbols in the tail");
-                ui.add(
-                    egui::Slider::new(&mut self.brightness, 0.1..=8.0)
-                        .logarithmic(true)
-                        .text("brightness"),
-                );
-                if ui.button("Erase").clicked() {
-                    self.erase_from = self.pos as usize;
-                    self.tex_key = None;
-                }
-                ui.separator();
-                ui.checkbox(&mut self.show_bits, "Bits");
-                ui.checkbox(&mut self.isd.show, "ISD corrector");
-            });
-        }
-    }
+    // ---------------------------------------------------------------- upper half
 
-    fn spectrum_plot(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = self.spectrum.clone() else {
-            if self.sp_computing {
-                ui.spinner();
-            }
+    fn upper_graph(&mut self, ui: &mut egui::Ui) {
+        let size = Vec2::new(600.0 + ui_kit::BAR, UPPER_H - 6.0);
+        let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+        let rect = Rect::from_min_max(
+            outer.min,
+            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+        );
+        ui_kit::scroll_bar_at(
+            ui,
+            ("pp_sp_scale", self.id),
+            Rect::from_min_max(
+                Pos2::new(rect.right(), rect.top()),
+                Pos2::new(outer.right(), rect.bottom()),
+            ),
+            false,
+            &mut self.sp_scale,
+            0.1,
+            1.0,
+        );
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("pp_graph", self.id)),
+            Sense::click(),
+        );
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, Color32::BLACK);
+        if self.display == Display::Angles {
+            let mut dummy = 0.0;
+            ui_kit::scroll_bar_at(
+                ui,
+                ("pp_sp_nav", self.id),
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.bottom()),
+                    Pos2::new(rect.right(), outer.bottom()),
+                ),
+                true,
+                &mut dummy,
+                1.0,
+                1.0,
+            );
+            self.angle_graph(ui, rect, &resp);
+            return;
+        }
+        // Spectrum: the corrector's X^N spectrum after a step, else the signal spectrum.
+        let isd_spec = self
+            .isd
+            .view
+            .spectrum
+            .clone()
+            .filter(|_| self.mode == PpMode::Plane);
+        let (spec, lines, is_isd): (Option<PowerSpectrum>, Vec<(f64, Color32)>, bool) =
+            match isd_spec {
+                Some((s, l)) => (Some(s), vec![(l[0], RED), (l[1], CYAN), (l[2], CYAN)], true),
+                None => {
+                    let (fc, br) = (self.params.carrier, self.params.br);
+                    let l = if self.isd.params.am && !self.isd.params.xn {
+                        vec![(fc, RED), (fc + br, CYAN), (fc - br, CYAN)]
+                    } else {
+                        vec![(fc, RED), (fc + br / 2.0, CYAN), (fc - br / 2.0, CYAN)]
+                    };
+                    (self.spectrum.as_deref().cloned(), l, false)
+                }
+            };
+        let Some(s) = spec else {
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.sp_computing {
+                    "computing spectrum…"
+                } else {
+                    ""
+                },
+                egui::FontId::proportional(13.0),
+                Color32::GRAY,
+            );
             return;
         };
-        let carrier = self.params.carrier;
-        let band = self.sel.freq;
-        Plot::new(("pp_sp", self.id))
-            .allow_boxed_zoom(false)
-            .x_axis_label("frequency, Hz")
-            .y_axis_label("level, dB")
-            .show(ui, |pu| {
-                let b = pu.plot_bounds();
-                let px = (pu.transform().frame().width() as usize).max(16);
-                let pts = max_pool(&s.db, s.f0, s.df, (b.min()[0], b.max()[0]), px, &|v| v);
-                pu.line(Line::new("spectrum", pts).color(Color32::from_rgb(90, 200, 255)));
-                pu.vline(VLine::new("Carrier", carrier).color(Color32::YELLOW));
-                if let Some((a, c)) = band {
-                    pu.vline(VLine::new("H", a).color(Color32::from_rgb(255, 110, 255)));
-                    pu.vline(VLine::new("H", c).color(Color32::from_rgb(255, 110, 255)));
-                }
-            });
+        let n = s.db.len();
+        let f_end = s.f0 + s.df * n as f64;
+        // Default view: the H band of the selection (signal spectrum) or everything.
+        let (full0, full1) = match (is_isd, self.sel.freq) {
+            (false, Some((a, b))) if b > a => {
+                let pad = (b - a) * 0.15;
+                ((a - pad).max(s.f0), (b + pad).min(f_end))
+            }
+            _ => (s.f0, f_end),
+        };
+        let page = full1 - full0;
+        let mut pos = self
+            .sp_pos
+            .unwrap_or(full0 - s.f0)
+            .clamp(0.0, (f_end - s.f0 - page).max(0.0));
+        ui_kit::scroll_bar_at(
+            ui,
+            ("pp_sp_nav", self.id),
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom()),
+                Pos2::new(rect.right(), outer.bottom()),
+            ),
+            true,
+            &mut pos,
+            page,
+            f_end - s.f0,
+        );
+        self.sp_pos = Some(pos);
+        let (fa, fb) = (s.f0 + pos, s.f0 + pos + page);
+        let x_of = |f: f64| rect.left() + ((f - fa) / (fb - fa)) as f32 * rect.width();
+        let f_of = |x: f32| fa + f64::from(x - rect.left()) / f64::from(rect.width()) * (fb - fa);
+        // dB range: top = max, the scroll bar sets the dynamic range 20…120 dB.
+        let k0 = (((fa - s.f0) / s.df).floor().max(0.0) as usize).min(n.saturating_sub(1));
+        let k1 = (((fb - s.f0) / s.df).ceil() as usize).clamp(k0 + 1, n);
+        let top = s.db[k0..k1]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let range = 20.0 + (1.0 - self.sp_scale / 0.9) as f32 * 100.0;
+        let y_of = |db: f32| {
+            rect.top() + 4.0 + ((top - db) / range).clamp(0.0, 1.0) * (rect.height() - 6.0)
+        };
+        let w = rect.width() as usize;
+        let pts = crate::plot_util::max_pool(&s.db, s.f0, s.df, (fa, fb), w.max(16), &|v| v);
+        let line: Vec<Pos2> = pts
+            .iter()
+            .map(|q| Pos2::new(x_of(q[0]), y_of(q[1] as f32)))
+            .collect();
+        for (f, c) in &lines {
+            let x = x_of(*f);
+            if rect.x_range().contains(x) {
+                p.line_segment(
+                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                    Stroke::new(1.0, *c),
+                );
+            }
+        }
+        if line.len() > 1 {
+            p.add(egui::Shape::line(line, Stroke::new(1.0, YELLOW)));
+        }
+        p.text(
+            rect.left_top() + Vec2::new(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            if is_isd {
+                "X^N of the corrected signal"
+            } else {
+                "Click on the peak of the carrier"
+            },
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(150),
+        );
+        if let Some(h) = resp.hover_pos() {
+            self.hover = format!("F = {:.2}", f_of(h.x));
+        }
+        // A click on a peak sets the carrier (signal spectrum).
+        if !is_isd
+            && resp.clicked()
+            && let Some(c) = resp.interact_pointer_pos()
+        {
+            let lo = ((f_of(c.x - 5.0) - s.f0) / s.df).max(0.0) as usize;
+            let hi = (((f_of(c.x + 5.0) - s.f0) / s.df).max(0.0) as usize + 1).min(n);
+            if hi > lo {
+                let k = (lo..hi)
+                    .max_by(|&a, &b| s.db[a].total_cmp(&s.db[b]))
+                    .unwrap_or(lo);
+                self.params.carrier = s.f0 + s.df * k as f64;
+            }
+        }
+        resp.context_menu(|ui| {
+            ui.radio_value(&mut self.mode, PpMode::Spectrum, "Spectrum of the signal");
+            ui.radio_value(&mut self.mode, PpMode::Plane, "X^N of the corrected signal")
+                .on_hover_text("Shown after a corrector step");
+        });
     }
 
-    /// Symbols currently shown: `[a, b)`.
+    /// Angles mode: the histogram of the angles (spec §5.2, 6.1.0.7).
+    fn angle_graph(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response) {
+        let p = ui.painter_at(rect);
+        let Some(r) = self.result.clone() else {
+            return;
+        };
+        let n = r.symbols.len();
+        let (a, b) = self.shown_range(n);
+        let (h, _) = self.angle_hist(&r, (a, b));
+        let mid = rect.center().y;
+        p.line_segment(
+            [Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)],
+            Stroke::new(1.0, Color32::from_gray(80)),
+        );
+        let mx = h.counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let x_of = |deg: f64| rect.right() - (deg.abs() / 180.0) as f32 * rect.width();
+        for (k, &c) in h.counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let ang = h.centre(k);
+            let len = c as f32 / mx * (rect.height() / 2.0 - 4.0);
+            let x = x_of(ang);
+            let y1 = if ang >= 0.0 { mid - len } else { mid + len };
+            p.line_segment(
+                [Pos2::new(x, mid), Pos2::new(x, y1)],
+                Stroke::new(1.5, YELLOW),
+            );
+        }
+        let colors = [RED, CYAN, Color32::GREEN, Color32::from_rgb(255, 120, 255)];
+        for (i, &m) in self.angle_marks.iter().enumerate() {
+            let x = x_of(m);
+            let c = colors[i % colors.len()];
+            p.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(1.0, c),
+            );
+            p.text(
+                Pos2::new(
+                    x + 2.0,
+                    if m >= 0.0 {
+                        rect.top() + 2.0
+                    } else {
+                        rect.bottom() - 14.0
+                    },
+                ),
+                egui::Align2::LEFT_TOP,
+                format!("{}", i + 1),
+                egui::FontId::proportional(11.0),
+                c,
+            );
+        }
+        let ang_at = |q: Pos2| {
+            let d = f64::from((rect.right() - q.x) / rect.width()) * 180.0;
+            if q.y > mid { -d } else { d }
+        };
+        if let Some(q) = resp.hover_pos() {
+            let d = ang_at(q);
+            self.hover = format!("Angle_D = {:.1}°   Angle_I = {:.1}°", d.abs(), d);
+        }
+        if resp.clicked()
+            && let Some(q) = resp.interact_pointer_pos()
+            && self.angle_marks.len() < MAX_MARKS
+        {
+            // Snap to the strongest bin within ±3°.
+            let want = ang_at(q);
+            let best = (0..h.counts.len())
+                .filter(|&k| (h.centre(k) - want).abs() <= 3.0)
+                .max_by_key(|&k| h.counts[k])
+                .map_or(want, |k| h.centre(k));
+            self.angle_marks.push(best);
+        }
+        if resp.secondary_clicked() {
+            self.angle_marks.clear();
+        }
+    }
+
+    fn isd_block(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
+        let busy = self.isd.busy;
+        let has = self.isd.session.is_some();
+        let mut params = self.isd.params;
+        params.carrier = self.params.carrier;
+        params.br = self.params.br;
+        params.kind = self.params.kind;
+        params.n_ary = self.params.n_ary;
+        params.rrc = self.params.rrc;
+        if !params.am && !params.xn {
+            params.am = true;
+        }
+        let changed = self.isd.session.as_ref().is_some_and(|s| {
+            let q = s.params();
+            q.am != params.am
+                || q.xn != params.xn
+                || q.degree != params.degree
+                || q.improved != params.improved
+        });
+        // Carrier, Br, RRC, training or the constellation need a new session (Reset).
+        let stale = self
+            .isd
+            .session
+            .as_ref()
+            .is_some_and(|s| s.needs_reset(&params));
+        let run_ok = !busy && !stale;
+        ui.vertical(|ui| {
+            ui.set_width(200.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(92.0);
+                    group(ui, "Mode", |ui| {
+                        let p = &mut self.isd.params;
+                        if ui.radio(p.am && !p.xn, "AM").clicked() {
+                            (p.am, p.xn) = (true, false);
+                        }
+                        if ui.radio(p.xn && !p.am, "X^N").clicked() {
+                            (p.am, p.xn) = (false, true);
+                        }
+                    });
+                    group(ui, "N", |ui| {
+                        let p = &mut self.isd.params;
+                        egui::ComboBox::from_id_salt(("isd_deg", self.id))
+                            .width(50.0)
+                            .selected_text(p.degree.to_string())
+                            .show_ui(ui, |ui| {
+                                for d in [2, 4, 8, 12, 16] {
+                                    ui.selectable_value(&mut p.degree, d, d.to_string());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Harmonic used by the corrector (X^N mode)");
+                    });
+                    ui.checkbox(&mut self.isd.params.improved, "(B)")
+                        .on_hover_text("Improved algorithm: decision-directed once reliable");
+                    let on = self
+                        .isd
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| !s.history().is_empty());
+                    ui.label(if on {
+                        RichText::new("Corr-ON")
+                            .strong()
+                            .color(Color32::from_rgb(40, 190, 60))
+                    } else {
+                        RichText::new("Corr-OFF").strong().color(RED)
+                    });
+                    if ui
+                        .add_enabled(!busy && has, egui::Button::new("SaveAs"))
+                        .on_hover_text(
+                            "The corrected signal (I/Q, 8 samples/symbol) opens in a new window",
+                        )
+                        .clicked()
+                    {
+                        actions.push(PpAction::IsdSave);
+                    }
+                });
+                ui.vertical(|ui| {
+                    group(ui, "Blocks", |ui| {
+                        for b in [10, 20, 30, 40, 50] {
+                            ui.radio_value(&mut self.isd.params.blocks, b, b.to_string());
+                        }
+                    })
+                    .on_hover_text("More blocks: more accurate (and slower)");
+                    let apply = |s: &mut IsdSession| {
+                        if changed {
+                            s.set_mode(params.am, params.xn, params.degree, params.improved);
+                        }
+                        s.set_taps(params.taps);
+                        s.set_blocks(params.blocks);
+                    };
+                    if ui
+                        .add_enabled(
+                            run_ok,
+                            egui::Button::new("Auto").min_size(Vec2::new(64.0, 0.0)),
+                        )
+                        .on_hover_text("One correction step (repeat 4–5 times)")
+                        .on_disabled_hover_text(
+                            "Press Reset to apply the changed carrier / Br / RRC / constellation",
+                        )
+                        .clicked()
+                    {
+                        if let Some(s) = self.isd.session.as_mut() {
+                            apply(s);
+                        }
+                        self.isd.show = true;
+                        actions.push(PpAction::Isd(if has {
+                            IsdTask::Step
+                        } else {
+                            IsdTask::NewStep(params)
+                        }));
+                    }
+                    if ui
+                        .add_enabled(
+                            busy,
+                            egui::Button::new("Break").min_size(Vec2::new(64.0, 0.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(PpAction::IsdStop);
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new("Reset").min_size(Vec2::new(64.0, 0.0)),
+                        )
+                        .on_hover_text("Corrector off (a new session with the current parameters)")
+                        .clicked()
+                    {
+                        self.isd.session = None;
+                        self.isd.view = IsdView::default();
+                        self.isd.show = false;
+                        actions.push(PpAction::Isd(IsdTask::New(params)));
+                    }
+                    ui.menu_button("More ▾", |ui| {
+                        let p = &mut self.isd.params;
+                        let mut both = p.am && p.xn;
+                        if ui
+                            .checkbox(&mut both, "AM + X^N combined")
+                            .on_hover_text("Both criteria at once (P-31)")
+                            .changed()
+                        {
+                            (p.am, p.xn) = if both { (true, true) } else { (true, false) };
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut p.taps)
+                                .range(3..=sa_analysis::isd::MAX_TAPS)
+                                .prefix("taps "),
+                        )
+                        .on_hover_text("Strong or long echoes need 41–61 taps");
+                        ui.add(
+                            egui::DragValue::new(&mut p.blocks)
+                                .range(1..=200)
+                                .prefix("blocks "),
+                        );
+                        if ui
+                            .add_enabled(run_ok, egui::Button::new("Run to convergence"))
+                            .clicked()
+                        {
+                            if let Some(s) = self.isd.session.as_mut() {
+                                apply(s);
+                            }
+                            self.isd.show = true;
+                            actions.push(PpAction::Isd(if has {
+                                IsdTask::Auto(40)
+                            } else {
+                                IsdTask::NewAuto(params, 40)
+                            }));
+                            ui.close();
+                        }
+                        ui.checkbox(&mut self.isd.show, "Plane shows the training symbols");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.isd.show_after, false, "Before");
+                            ui.selectable_value(&mut self.isd.show_after, true, "After");
+                        });
+                    });
+                    if busy {
+                        ui.spinner();
+                    }
+                });
+            });
+            if stale {
+                ui.label(
+                    RichText::new("Carrier / Br / RRC changed: Reset")
+                        .size(11.0)
+                        .color(Color32::from_rgb(230, 160, 40)),
+                );
+            }
+            if let Some(e) = &self.isd.error {
+                ui.label(RichText::new(e).size(11.0).color(Color32::LIGHT_RED));
+            }
+        });
+    }
+
+    /// The output window (15): bit stream, angle records, corrector figures.
+    fn output_window(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
+        let w = ui.available_width().max(120.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, UPPER_H - 6.0), Sense::hover());
+        ui.painter_at(rect).rect_filled(rect, 0.0, Color32::BLACK);
+        let mut text = String::new();
+        if let Some(s) = &self.isd.session
+            && let Some(l) = s.history().last()
+        {
+            text.push_str(&format!(
+                "ISD step {}: MER {:.1} dB (before {:.1}), cost {:.1} dB{}\n",
+                l.step,
+                l.mer_db,
+                s.mer_before(),
+                l.cost_db,
+                if l.dd { ", DD" } else { "" }
+            ));
+        }
+        if !self.angle_marks.is_empty() {
+            text.push_str("No.  angle   diff\n");
+            let mut prev: Option<f64> = None;
+            for (i, m) in self.angle_marks.iter().enumerate() {
+                text.push_str(&format!(
+                    "{:>2}  {:>6.1}  {}\n",
+                    i + 1,
+                    m,
+                    prev.map_or("-".into(), |p| format!("{:.1}", m - p))
+                ));
+                prev = Some(*m);
+            }
+        }
+        if self.show_bits
+            && let Some(r) = self.result.clone()
+        {
+            text.push_str(&self.cached_bit_text(&r));
+        }
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(3.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let out = egui::ScrollArea::vertical()
+            .id_salt(("pp_out", self.id))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .monospace()
+                            .size(11.0)
+                            .color(Color32::from_rgb(0, 230, 230)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                )
+            });
+        out.inner.context_menu(|ui| {
+            ui.checkbox(&mut self.differential, "Differential")
+                .on_hover_text("PSK: bits and code-map symbols from the phase steps");
+            ui.checkbox(&mut self.swap_iq, "Swap I/Q")
+                .on_hover_text("Exchange I and Q before the mapping (the other OQPSK lock state)");
+            ui.separator();
+            let r = self.result.clone();
+            if ui
+                .add_enabled(r.is_some(), egui::Button::new("Copy"))
+                .clicked()
+                && let Some(r) = &r
+            {
+                ui.ctx().copy_text(self.bit_text(r, usize::MAX));
+                self.status = Some("Bit stream copied".into());
+                ui.close();
+            }
+            if ui
+                .add_enabled(r.is_some(), egui::Button::new("Save…"))
+                .clicked()
+            {
+                actions.push(PpAction::SaveBits);
+                ui.close();
+            }
+            if ui
+                .add_enabled(r.is_some(), egui::Button::new("Bit viewer"))
+                .on_hover_text("Open the bit stream in the bit viewer (D-30)")
+                .clicked()
+                && let Some(r) = &r
+            {
+                let idx = self.bit_indices(r, usize::MAX);
+                let bits = phaseplane::bits::symbol_bits(&idx, &r.constellation, self.differential);
+                actions.push(PpAction::BitViewer(bits, self.title()));
+                ui.close();
+            }
+            if ui.button("Clear angle records").clicked() {
+                self.angle_marks.clear();
+                ui.close();
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- lower half
+
+    /// Symbols currently shown: `[a, b)`, advancing the playback.
     fn visible(&mut self, n: usize, dt: f64) -> (usize, usize) {
         if self.playing {
             self.pos += self.speed * dt;
@@ -652,6 +982,13 @@ impl PhasePlaneWin {
                     self.playing = false;
                 }
             }
+        }
+        self.shown_range(n)
+    }
+
+    /// Symbols shown without advancing.
+    fn shown_range(&self, n: usize) -> (usize, usize) {
+        if self.playing {
             let b = (self.pos as usize).min(n);
             (b.saturating_sub(self.tail).max(self.erase_from.min(b)), b)
         } else {
@@ -662,46 +999,70 @@ impl PhasePlaneWin {
         }
     }
 
-    fn plane(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
-        let Some(r) = self.result.clone() else {
-            if let Some(e) = &self.error {
-                ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-            } else if self.computing {
-                ui.spinner();
-            } else {
-                ui.label(
-                    RichText::new(
-                        "Set Br and the carrier (Params bar, Harmonics or Measurement of Freq)",
-                    )
-                    .weak(),
-                );
+    fn plane_area(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
+        let (outer, _) =
+            ui.allocate_exact_size(Vec2::new(PLANE + ui_kit::BAR, PLANE), Sense::hover());
+        let rect = Rect::from_min_size(outer.min, Vec2::splat(PLANE));
+        ui_kit::scroll_bar_at(
+            ui,
+            ("pp_scale", self.id),
+            Rect::from_min_max(Pos2::new(rect.right(), rect.top()), outer.max),
+            false,
+            &mut self.scale_pos,
+            0.1,
+            1.0,
+        );
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("pp_plane", self.id)),
+            Sense::click(),
+        );
+        resp.context_menu(|ui| {
+            for d in [
+                Display::Points,
+                Display::Transitions,
+                Display::Trajectory,
+                Display::Eye,
+            ] {
+                if ui.selectable_label(self.display == d, d.name()).clicked() {
+                    self.display = d;
+                    self.tex_key = None;
+                    ui.close();
+                }
             }
+            ui.separator();
+            if ui.button("Harmonics (X^N) window").clicked() {
+                actions.push(PpAction::Harmonics);
+                ui.close();
+            }
+        });
+        let Some(r) = self.result.clone() else {
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 0.0, Color32::BLACK);
+            let msg = match (&self.error, self.computing) {
+                (Some(e), _) => e.clone(),
+                (None, true) => "demodulating…".into(),
+                _ => "Set BR and Carrier".into(),
+            };
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(12.0),
+                Color32::LIGHT_GRAY,
+            );
             return;
         };
         let dt = ui.input(|i| f64::from(i.stable_dt).min(0.1));
         let (a, b) = self.visible(r.symbols.len(), dt);
-        let isd_h = if self.isd.show { 250.0 } else { 0.0 };
-        let bits_h = if self.show_bits { 90.0 } else { 0.0 };
-        let avail = ui.available_size();
-        let h = (avail.y - isd_h - bits_h - 8.0).max(200.0);
-        let side = 300.0f32.min(avail.x * 0.4);
-        ui.horizontal(|ui| {
-            let size = (avail.x - side - 12.0).min(h).max(160.0);
-            match self.display {
-                Display::Eye => self.eye(ui, &r, Vec2::new(avail.x - side - 12.0, h)),
-                _ => self.constellation(ui, &r, (a, b), size),
-            }
-            ui.vertical(|ui| {
-                ui.set_width(side);
-                self.side_panel(ui, &r, (a, b));
-            });
-        });
-        if self.show_bits {
-            self.bits_panel(ui, &r, actions);
-        }
-        if self.isd.show {
-            ui.separator();
-            self.isd_panel(ui, actions);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        match self.display {
+            Display::Eye => self.eye(&mut child, &r, rect.size()),
+            _ => self.constellation(&mut child, &r, (a, b), rect),
         }
     }
 
@@ -725,7 +1086,7 @@ impl PhasePlaneWin {
             return self.cache.points.clone();
         }
         let pts: Arc<[Complex32]> = if self.isd_view() {
-            // The ISD panel replaces the plane by the corrected / original training symbols.
+            // The corrector's corrected / original training symbols.
             if self.isd.show_after {
                 self.isd.view.after.clone().into()
             } else {
@@ -752,39 +1113,23 @@ impl PhasePlaneWin {
         ui: &mut egui::Ui,
         r: &DemodResult,
         (a, b): (usize, usize),
-        size: f32,
+        rect: Rect,
     ) {
-        let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
-        let rect = resp.rect;
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
-        let range = if r.constellation.kind().is_qam() {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        let base = if r.constellation.kind().is_qam() {
             1.7
         } else {
             1.6
         };
+        // Image scale (scroll bar): ×0.25 … ×4.
+        let range = base * 4f32.powf((self.scale_pos as f32 / 0.9 - 0.5) * 2.0);
         let to_screen = |z: Complex32| {
             Pos2::new(
                 rect.center().x + z.re / range * rect.width() / 2.0,
                 rect.center().y - z.im / range * rect.height() / 2.0,
             )
         };
-        // Axes and unit circle.
-        let grid = Stroke::new(1.0, Color32::from_gray(60));
-        painter.line_segment(
-            [
-                Pos2::new(rect.left(), rect.center().y),
-                Pos2::new(rect.right(), rect.center().y),
-            ],
-            grid,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(rect.center().x, rect.top()),
-                Pos2::new(rect.center().x, rect.bottom()),
-            ],
-            grid,
-        );
-        painter.circle_stroke(rect.center(), rect.width() / 2.0 / range, grid);
         let pts = self.points(r, (a, b));
         match self.display {
             Display::Points | Display::Angles => {
@@ -792,7 +1137,7 @@ impl PhasePlaneWin {
                     a,
                     b,
                     self.relative,
-                    (self.brightness * 100.0) as u32,
+                    (self.brightness * 100.0) as u32 ^ range.to_bits(),
                     self.display == Display::Angles,
                     self.result_gen,
                     self.isd.generation,
@@ -833,12 +1178,12 @@ impl PhasePlaneWin {
                 let n = pts.len();
                 let from = n.saturating_sub(MAX_SEGMENTS);
                 let alpha = (40.0 * self.brightness).clamp(8.0, 255.0) as u8;
-                let st = Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 200, 255, alpha));
+                let st = Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 230, 80, alpha));
                 for w in pts[from..].windows(2) {
                     painter.line_segment([to_screen(w[0]), to_screen(w[1])], st);
                 }
                 for z in &pts[from..] {
-                    painter.circle_filled(to_screen(*z), 1.5, Color32::from_rgb(255, 230, 120));
+                    painter.circle_filled(to_screen(*z), 1.5, Color32::from_rgb(200, 255, 120));
                 }
             }
             Display::Trajectory => {
@@ -853,54 +1198,47 @@ impl PhasePlaneWin {
                 if path.len() > 1 {
                     painter.add(egui::Shape::line(
                         path,
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 200, 255, alpha)),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(80, 230, 80, alpha)),
                     ));
                 }
                 for s in &r.symbols[from.min(r.symbols.len())..b2.min(r.symbols.len())] {
-                    painter.circle_filled(to_screen(s.z), 1.5, Color32::from_rgb(255, 230, 120));
+                    painter.circle_filled(to_screen(s.z), 1.5, Color32::from_rgb(200, 255, 120));
                 }
             }
             Display::Eye => {}
         }
-        // Reference points.
-        if !self.relative
-            && !(self.isd.show && !self.isd.view.after.is_empty() && !self.isd.show_after)
-        {
+        // Vectors of dem: the decision vectors (reference points).
+        if self.vectors && !self.relative {
             for p in r.constellation.points() {
-                painter.circle_stroke(
-                    to_screen(*p),
-                    3.0,
-                    Stroke::new(1.0, Color32::from_rgb(255, 80, 80)),
+                painter.line_segment(
+                    [rect.center(), to_screen(*p)],
+                    Stroke::new(1.0, Color32::from_rgb(90, 160, 255)),
                 );
+                painter.circle_stroke(to_screen(*p), 3.0, Stroke::new(1.0, RED));
             }
         }
         painter.text(
-            rect.left_top() + Vec2::new(6.0, 4.0),
+            rect.left_top() + Vec2::new(4.0, 3.0),
             egui::Align2::LEFT_TOP,
             format!(
-                "{}{} {}",
+                "{}{}{}",
                 r.constellation.describe(),
                 if r.params.offset == OffsetMode::On {
                     " (offset)"
                 } else {
                     ""
                 },
-                if self.relative {
-                    "relative"
-                } else {
-                    "absolute"
-                }
+                if self.relative { " relative" } else { "" }
             ),
-            egui::FontId::proportional(13.0),
-            Color32::LIGHT_GRAY,
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(150),
         );
     }
 
     fn eye(&self, ui: &mut egui::Ui, r: &DemodResult, size: Vec2) {
         let traces = r.eye_traces(MAX_EYE);
-        let half = size.y / 2.0 - 4.0;
+        let half = size.y / 2.0 - 2.0;
         ui.vertical(|ui| {
-            ui.set_width(size.x);
             for (label, f) in [("I", 0usize), ("Q", 1usize)] {
                 Plot::new(("pp_eye", self.id, f))
                     .width(size.x)
@@ -908,8 +1246,7 @@ impl PhasePlaneWin {
                     .allow_drag(false)
                     .allow_zoom(false)
                     .allow_scroll(false)
-                    .show_axes([true, true])
-                    .x_axis_label(format!("{label}: time, symbols"))
+                    .show_axes([false, false])
                     .show(ui, |pu| {
                         for t in &traces {
                             let pts: PlotPoints<'_> = t
@@ -921,8 +1258,8 @@ impl PhasePlaneWin {
                                 })
                                 .collect();
                             pu.line(
-                                Line::new("", pts)
-                                    .color(Color32::from_rgba_unmultiplied(110, 200, 255, 40))
+                                Line::new(label, pts)
+                                    .color(Color32::from_rgba_unmultiplied(80, 230, 80, 40))
                                     .width(1.0),
                             );
                         }
@@ -931,207 +1268,449 @@ impl PhasePlaneWin {
         });
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui, r: &DemodResult, (a, b): (usize, usize)) {
-        for w in &r.warnings {
-            ui.label(RichText::new(w).color(Color32::from_rgb(230, 180, 60)));
-        }
-        if self.isd_view() {
-            // ISD view: the corrector's own figures; the PhasePlane lamps and Fc/Br refer to
-            // the uncorrected signal and are not shown.
-            ui.label(
-                RichText::new(if self.isd.show_after {
-                    "ISD corrector — corrected training symbols"
-                } else {
-                    "ISD corrector — training symbols before correction"
-                })
-                .strong(),
-            );
-            if let Some(ses) = &self.isd.session {
-                let last = ses.history().last().copied();
-                egui::Grid::new(("pp_isd_stats", self.id))
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        let mut row = |k: &str, v: String| {
-                            ui.label(k);
-                            ui.label(RichText::new(v).monospace());
-                            ui.end_row();
-                        };
-                        row("MER before", format!("{:.2} dB", ses.mer_before()));
-                        row(
-                            "MER after",
-                            last.map_or("-".into(), |l| format!("{:.2} dB", l.mer_db)),
-                        );
-                        row("Best MER", format!("{:.2} dB", ses.best_mer()));
-                        row("Step", last.map_or("0".into(), |l| l.step.to_string()));
-                        row(
-                            "Cost",
-                            last.map_or("-".into(), |l| format!("{:.1} dB", l.cost_db)),
-                        );
-                        row(
-                            "Stage",
-                            last.map_or("blind".into(), |l| {
-                                if l.dd {
-                                    "decision-directed".into()
-                                } else {
-                                    "blind".into()
-                                }
-                            }),
-                        );
-                        row("Taps", ses.taps().len().to_string());
-                        row("Training", format!("{} symbols", ses.training_symbols()));
-                    });
-            }
-            return;
-        }
-        let st = &r.stats;
-        let lamp = |ui: &mut egui::Ui, on: bool, label: &str| {
-            let c = if on {
-                Color32::from_rgb(80, 220, 100)
-            } else {
-                Color32::from_rgb(220, 70, 60)
-            };
-            ui.horizontal(|ui| {
-                let (rr, p) = ui.allocate_painter(Vec2::splat(12.0), Sense::hover());
-                p.circle_filled(rr.rect.center(), 5.0, c);
-                ui.label(label);
-            });
-        };
-        lamp(
-            ui,
-            st.carrier_locked,
-            &format!("Carrier lock {:.2}", st.carrier_lock),
-        );
-        lamp(
-            ui,
-            st.clock_locked,
-            &format!("Clock lock {:.1} dB", st.clock_lock_db),
-        );
-        egui::Grid::new(("pp_stats", self.id))
-            .num_columns(2)
+    /// The group Carrier / BR / n-Ary / … │ PLL / AutoReset / … (spec §5.3 item 2).
+    fn params_group(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
-                let mut row = |k: &str, v: String| {
-                    ui.label(k);
-                    ui.label(RichText::new(v).monospace());
-                    ui.end_row();
-                };
-                row("S/N", format!("{:.2} dB", st.snr_db));
-                row("MER", format!("{:.2} dB", st.mer_db));
-                row("EVM", format!("{:.2} %", st.evm_pct));
-                row("Fc", format_hz(st.final_carrier_hz, 3));
-                row("Br", format!("{:.4} Bd", st.final_br));
-                if let Some(f) = st.afc_offset_hz {
-                    row("AFC", format!("{f:+.3} Hz"));
+                ui.set_height(PLANE - 10.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(170.0);
+                        ui.horizontal(|ui| {
+                            let mut fc = self.params.carrier;
+                            let (ch, r) = ui_kit::num_field(
+                                ui,
+                                ("pp_fc", self.id),
+                                &mut fc,
+                                |v| format!("{v:.2}"),
+                                80.0,
+                                false,
+                            );
+                            r.on_hover_text("Carrier, Hz (copied from Sc when the window opens)");
+                            if ch {
+                                self.params.carrier = fc;
+                            }
+                            ui.label("Carrier");
+                        });
+                        ui.horizontal(|ui| {
+                            let mut br = self.params.br;
+                            let (ch, r) = ui_kit::num_field(
+                                ui,
+                                ("pp_br", self.id),
+                                &mut br,
+                                |v| format!("{v:.2}"),
+                                80.0,
+                                false,
+                            );
+                            r.on_hover_text("BR, Bd (copied from Br when the window opens)");
+                            if ch && br > 0.0 {
+                                self.params.br = br;
+                            }
+                            ui.label("BR");
+                        });
+                        ui.horizontal(|ui| {
+                            self.n_ary_combo(ui);
+                            ui.label("n-Ary");
+                        });
+                        ui.checkbox(&mut self.params.clock_recovery, "Synch BR")
+                            .on_hover_text("Clock (symbol timing) synchronization (P-13)");
+                        if ui
+                            .checkbox(&mut self.continuous, "NonStop")
+                            .on_hover_text("Continuous: loop the display, demodulate two passes")
+                            .changed()
+                        {
+                            self.params.passes = if self.continuous { 2 } else { 1 };
+                        }
+                        let mut rrc = self.params.rrc.is_some();
+                        let mut a = self.params.rrc.unwrap_or(0.35);
+                        ui.checkbox(&mut rrc, "RRC filter");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 110.0;
+                            ui.add_enabled(
+                                rrc,
+                                egui::Slider::new(&mut a, 0.05..=1.0).show_value(false),
+                            )
+                            .on_hover_text("RRC roll-off α (P-14)");
+                            ui.label(RichText::new(format!("{a:.2}")).weak());
+                        });
+                        self.params.rrc = rrc.then_some(a);
+                    });
+                    ui.vertical(|ui| {
+                        group(ui, "PLL", |ui| {
+                            for (s, l) in [
+                                (PllSpeed::Slow, "Slow"),
+                                (PllSpeed::Medium, "Medium"),
+                                (PllSpeed::Fast, "Quick"),
+                            ] {
+                                ui.radio_value(&mut self.params.pll, s, l);
+                            }
+                            ui.add_enabled(false, egui::RadioButton::new(false, "Hard"))
+                                .on_disabled_hover_text(
+                                    "SA 6.2.6.3 \"Hard\" loop: not available in this engine",
+                                );
+                        });
+                        ui.checkbox(&mut self.params.non_stop, "AutoReset")
+                            .on_hover_text(
+                                "Reset the generators and the PLL at the end of the file (large \
+                             Doppler, P-19)",
+                            );
+                        let mut tr = self.display == Display::Transitions;
+                        if ui
+                            .checkbox(&mut tr, "Transitions")
+                            .on_hover_text("Show the transitions between the points (P-15)")
+                            .changed()
+                        {
+                            self.display = if tr {
+                                Display::Transitions
+                            } else {
+                                Display::Points
+                            };
+                            self.tex_key = None;
+                        }
+                        ui.checkbox(&mut self.life, "Life")
+                            .on_hover_text("Dynamic display: Start plays the symbols back (P-18)");
+                        ui.horizontal(|ui| {
+                            let mut d = u8::from(self.relative);
+                            egui::ComboBox::from_id_salt(("pp_diff", self.id))
+                                .width(36.0)
+                                .selected_text(d.to_string())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut d, 0, "0")
+                                        .on_hover_text("Absolute");
+                                    ui.selectable_value(&mut d, 1, "1")
+                                        .on_hover_text("First phase difference (DPSK, π/4-DQPSK)");
+                                    for k in ["2", "3"] {
+                                        ui.add_enabled(false, egui::Button::selectable(false, k))
+                                            .on_disabled_hover_text(
+                                                "Second / third difference: not available",
+                                            );
+                                    }
+                                });
+                            if (d == 1) != self.relative {
+                                self.relative = d == 1;
+                                self.tex_key = None;
+                            }
+                            ui.label("Diff");
+                        });
+                        ui.menu_button("More ▾", |ui| {
+                            ui.checkbox(&mut self.params.afc, "AFC")
+                                .on_hover_text("Coarse carrier acquisition from the X^M line");
+                            ui.horizontal(|ui| {
+                                ui.label("Offset");
+                                for (m, l) in [
+                                    (OffsetMode::Off, "off"),
+                                    (OffsetMode::On, "OQPSK"),
+                                    (OffsetMode::Auto, "auto"),
+                                ] {
+                                    ui.selectable_value(&mut self.params.offset, m, l);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Life speed");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.speed)
+                                        .range(10.0..=1.0e6)
+                                        .speed(10.0)
+                                        .suffix(" sym/s"),
+                                );
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    fn n_ary_combo(&mut self, ui: &mut egui::Ui) {
+        let text = if self.params.kind == ConstellationKind::Psk {
+            self.params.n_ary.to_string()
+        } else {
+            self.params.kind.name().to_string()
+        };
+        egui::ComboBox::from_id_salt(("pp_nary", self.id))
+            .width(80.0)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for n in [1u32, 2, 4, 8, 16, 32] {
+                    if ui
+                        .selectable_label(
+                            self.params.kind == ConstellationKind::Psk && self.params.n_ary == n,
+                            n.to_string(),
+                        )
+                        .clicked()
+                    {
+                        self.params.kind = ConstellationKind::Psk;
+                        self.params.n_ary = n;
+                    }
                 }
-                row("Symbols", format!("{}–{} of {}", a, b, st.symbols));
-                if let Some(d) = r.offset_detection {
-                    row(
-                        "Offset",
-                        format!(
-                            "{} (conf. {:.2})",
-                            if d.offset { "OQPSK" } else { "none" },
-                            d.confidence
-                        ),
+                ui.horizontal(|ui| {
+                    ui.label("any");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.params.n_ary)
+                                .range(1..=phaseplane::MAX_N_ARY),
+                        )
+                        .changed()
+                    {
+                        self.params.kind = ConstellationKind::Psk;
+                    }
+                });
+                ui.separator();
+                for k in ConstellationKind::ALL
+                    .into_iter()
+                    .filter(|k| *k != ConstellationKind::Psk)
+                {
+                    ui.selectable_value(&mut self.params.kind, k, k.name());
+                }
+            })
+            .response
+            .on_hover_text("n-Ary 1…32 (1 = carrier PLL off); QAM / π/4-DQPSK below (P-10, P-25)");
+    }
+
+    /// S/N, Angles, Vectors of dem, Output Dem as, the four sliders, progress.
+    fn right_area(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.set_width(300.0);
+            ui.horizontal(|ui| {
+                let snr = self.result.as_ref().map_or(0.0, |r| r.stats.snr_db);
+                ui.label(RichText::new(format!("{snr:.4}")).strong())
+                    .on_hover_text("Relative S/N (P-20), dB");
+                if let Some(r) = &self.result
+                    && (r.params.offset == OffsetMode::On
+                        || r.offset_detection.is_some_and(|d| d.offset))
+                {
+                    let unsure = r.offset_detection.is_some_and(|d| d.confidence < 0.5);
+                    ui.label(
+                        RichText::new(if unsure {
+                            "Offset mode detected (uncertain)"
+                        } else {
+                            "Offset mode detected"
+                        })
+                        .color(Color32::from_rgb(40, 90, 230)),
                     );
                 }
             });
-        if let Some(d) = r.offset_detection
-            && d.confidence < 0.5
-        {
-            ui.label(
-                RichText::new("Offset detection uncertain — check both modes")
-                    .color(Color32::from_rgb(230, 180, 60)),
-            );
-        }
-        if r.truncated {
-            ui.label(RichText::new("Only the first symbols are stored").weak());
-        }
-        if self.display == Display::Angles {
-            let key = (self.result_gen, a, b, self.relative);
-            if self.cache.hist_key != Some(key) || self.cache.hist.is_none() {
-                let n = b.min(r.symbols.len());
-                let s = &r.symbols[a.min(n)..n];
-                let ang: Vec<f32> = if self.relative {
-                    phaseplane::relative(s)
-                        .iter()
-                        .map(|z| z.im.atan2(z.re).to_degrees())
-                        .collect()
-                } else {
-                    s.iter()
-                        .map(|x| x.z.im.atan2(x.z.re).to_degrees())
-                        .collect()
-                };
-                let h = phaseplane::histogram(&ang, 180);
-                let pk = h.peaks(0.03, 3);
-                self.cache.hist = Some((h, pk));
-                self.cache.hist_key = Some(key);
-            }
-            let Some((h, pk)) = self.cache.hist.clone() else {
-                return;
-            };
-            ui.label(RichText::new("Histogram of angles").strong());
-            let bars: Vec<Bar> = h
-                .counts
-                .iter()
-                .enumerate()
-                .map(|(k, &c)| Bar::new(h.centre(k), f64::from(c)).width(h.bin_deg))
-                .collect();
-            Plot::new(("pp_hist", self.id))
-                .height(170.0)
-                .allow_drag(false)
-                .allow_zoom(false)
-                .allow_scroll(false)
-                .x_axis_label("angle, °")
-                .show(ui, |pu| {
-                    pu.bar_chart(
-                        BarChart::new("angles", bars).color(Color32::from_rgb(90, 200, 255)),
+            ui.horizontal(|ui| {
+                let mut ang = self.display == Display::Angles;
+                if ui
+                    .checkbox(&mut ang, "Angles")
+                    .on_hover_text(
+                        "Angle measurement: histogram of the angles in the upper graph (P-17)",
                     )
-                });
-            let txt: Vec<String> = pk.iter().take(16).map(|p| format!("{p:.0}°")).collect();
-            ui.label(
-                RichText::new(format!("Peaks: {}", txt.join(" ")))
-                    .monospace()
-                    .size(11.0),
+                    .changed()
+                {
+                    self.display = if ang {
+                        Display::Angles
+                    } else {
+                        Display::Points
+                    };
+                    self.tex_key = None;
+                }
+                ui.checkbox(&mut self.vectors, "Vectors of dem")
+                    .on_hover_text("Draw the decision vectors of the demodulator");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_bits, "Output Dem as")
+                    .on_hover_text(
+                        "Bit stream to the output window (P-21); popup there: Copy / Save",
+                    );
+                egui::ComboBox::from_id_salt(("pp_fmt", self.id))
+                    .width(90.0)
+                    .selected_text(self.bit_format.label())
+                    .show_ui(ui, |ui| {
+                        for f in BitFormat::ALL {
+                            ui.selectable_value(&mut self.bit_format, f, f.label());
+                        }
+                    });
+            });
+            ui.spacing_mut().slider_width = 170.0;
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.params.phase_offset_deg, -180.0..=180.0)
+                        .show_value(false),
+                )
+                .on_hover_text("Fine phase: rotation of the constellation, degrees");
+                ui.label(format!("Trimming {:.0}", self.params.phase_offset_deg));
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.params.timing_offset, -1.0..=1.0).show_value(false),
+                )
+                .on_hover_text("Real delay: clock phase, symbols");
+                ui.label(format!("Delay {:.3}", self.params.timing_offset));
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.tail, 10..=200_000)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+                .on_hover_text("Points of the dynamic display (tail)");
+                ui.label(format!("Points... {}", self.tail));
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.brightness, 0.1..=8.0)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+                .on_hover_text("Brightness of the points");
+                ui.label(format!("Contrast {:.0}", self.brightness * 15.0));
+            });
+            let n = self.result.as_ref().map_or(0, |r| r.symbols.len()).max(1);
+            let frac = if self.computing {
+                0.0
+            } else {
+                (self.pos / n as f64).clamp(0.0, 1.0) as f32
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(240.0)
+                    .corner_radius(0.0)
+                    .desired_height(10.0)
+                    .animate(self.computing),
             );
-        }
+        });
     }
 
-    fn bits_panel(&mut self, ui: &mut egui::Ui, r: &DemodResult, actions: &mut Vec<PpAction>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Bit stream").strong());
-            for f in BitFormat::ALL {
-                ui.selectable_value(&mut self.bit_format, f, f.label());
-            }
-            ui.checkbox(&mut self.differential, "Differential")
-                .on_hover_text("PSK: bits and code-map symbols from the phase steps");
-            ui.checkbox(&mut self.swap_iq, "Swap I/Q")
-                .on_hover_text("Exchange I and Q before the mapping (the other OQPSK lock state)");
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(self.bit_text(r, usize::MAX));
-                self.status = Some("Bit stream copied".into());
-            }
-            if ui.button("Save…").clicked() {
-                actions.push(PpAction::SaveBits);
-            }
+    fn buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        docs: &[(DocId, String)],
+        actions: &mut Vec<PpAction>,
+    ) {
+        ui.vertical(|ui| {
+            ui.set_width(90.0);
+            ui.add_space(20.0);
+            let running = self.playing || self.computing;
+            let bsize = Vec2::new(80.0, 22.0);
             if ui
-                .button("Bit viewer")
-                .on_hover_text("Open the bit stream in the bit viewer (D-30)")
+                .add(egui::Button::new(if running { "Break" } else { "Start" }).min_size(bsize))
+                .on_hover_text(
+                    "Start: demodulate and (with Life) play the symbols back; Break stops",
+                )
                 .clicked()
             {
-                let idx = self.bit_indices(r, usize::MAX);
-                let bits = phaseplane::bits::symbol_bits(&idx, &r.constellation, self.differential);
-                actions.push(PpAction::BitViewer(bits, self.title()));
+                if running {
+                    self.playing = false;
+                } else {
+                    if self.result.is_none() {
+                        self.dirty = true;
+                    }
+                    if self.life {
+                        self.playing = true;
+                        self.pos = 0.0;
+                        self.erase_from = 0;
+                    }
+                }
+            }
+            if ui
+                .add(egui::Button::new("Clear").min_size(bsize))
+                .on_hover_text("Erase the display")
+                .clicked()
+            {
+                self.erase_from = self.pos as usize;
+                self.tex_key = None;
+            }
+            ui.add_space(PLANE - 120.0);
+            ui.menu_button("LoadFile", |ui| {
+                ui.label(RichText::new("SA - select file for PhasePlane").strong());
+                ui.separator();
+                for (id, t) in docs {
+                    if ui
+                        .selectable_label(*id == self.doc, format!("{t}  {id}"))
+                        .clicked()
+                    {
+                        if *id != self.doc {
+                            actions.push(PpAction::LoadDoc(*id));
+                        }
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Load another open signal into this window (P-23)");
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let field = |ui: &mut egui::Ui, t: String| {
+                egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| ui.label(RichText::new(t).monospace().size(11.0)));
+            };
+            match &self.result {
+                Some(r) => {
+                    let st = &r.stats;
+                    field(ui, format!("F = {:.2}", st.final_carrier_hz));
+                    field(ui, format!("Br = {:.4}", st.final_br));
+                    field(
+                        ui,
+                        format!("MER {:.1} dB  EVM {:.1} %", st.mer_db, st.evm_pct),
+                    );
+                    lamp(
+                        ui,
+                        st.carrier_locked,
+                        &format!("carrier {:.2}", st.carrier_lock),
+                    );
+                    lamp(
+                        ui,
+                        st.clock_locked,
+                        &format!("clock {:.1} dB", st.clock_lock_db),
+                    );
+                    if let Some(f) = st.afc_offset_hz {
+                        field(ui, format!("AFC {f:+.2} Hz"));
+                    }
+                    for w in &r.warnings {
+                        ui.label(
+                            RichText::new(w)
+                                .size(11.0)
+                                .color(Color32::from_rgb(230, 160, 40)),
+                        );
+                    }
+                }
+                None => field(ui, "F = -".into()),
+            }
+            if !self.hover.is_empty() {
+                field(ui, self.hover.clone());
             }
             if let Some(s) = &self.status {
-                ui.label(RichText::new(s).weak());
+                ui.label(RichText::new(s).weak().size(11.0));
             }
+            ui.label(RichText::new(&self.doc_title).size(11.0));
         });
-        let text = self.cached_bit_text(r);
-        egui::ScrollArea::vertical()
-            .id_salt(("pp_bits", self.id))
-            .max_height(60.0)
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
-            });
+    }
+
+    // ---------------------------------------------------------------- bits / angles
+
+    fn angle_hist(
+        &mut self,
+        r: &DemodResult,
+        (a, b): (usize, usize),
+    ) -> (phaseplane::AngleHistogram, Vec<f64>) {
+        let key = (self.result_gen, a, b, self.relative);
+        if self.cache.hist_key != Some(key) || self.cache.hist.is_none() {
+            let n = b.min(r.symbols.len());
+            let s = &r.symbols[a.min(n)..n];
+            let ang: Vec<f32> = if self.relative {
+                phaseplane::relative(s)
+                    .iter()
+                    .map(|z| z.im.atan2(z.re).to_degrees())
+                    .collect()
+            } else {
+                s.iter()
+                    .map(|x| x.z.im.atan2(x.z.re).to_degrees())
+                    .collect()
+            };
+            let h = phaseplane::histogram(&ang, 500);
+            let pk = h.peaks(0.03, 3);
+            self.cache.hist = Some((h, pk));
+            self.cache.hist_key = Some(key);
+        }
+        self.cache.hist.clone().expect("just computed")
     }
 
     /// Bit-panel text, cached per (result, format, differential, Swap I/Q).
@@ -1187,16 +1766,7 @@ impl PhasePlaneWin {
         }
         let codes = phaseplane::bits::symbol_codes(&idx, c, self.differential);
         let v = phaseplane::bits::format_for(c, &bits, &codes, fmt);
-        let s = String::from_utf8_lossy(&v[..v.len().min(max)]).into_owned();
-        if fmt == BitFormat::Bits {
-            s.as_bytes()
-                .chunks(64)
-                .map(|c| String::from_utf8_lossy(c).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            s
-        }
+        String::from_utf8_lossy(&v[..v.len().min(max)]).into_owned()
     }
 
     /// Bytes to write for "Save…" (E-3).
@@ -1213,198 +1783,34 @@ impl PhasePlaneWin {
             self.bit_format,
         ))
     }
+}
 
-    fn isd_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
-        let p = &mut self.isd.params;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("ISD corrector").strong());
-            ui.checkbox(&mut p.am, "AM").on_hover_text("Constant-modulus criterion driven by the clock: works without the exact carrier (PSK class)");
-            ui.checkbox(&mut p.xn, "X^N").on_hover_text("Criterion on the N-th power: the line N·Fc (needs the carrier)");
-            ui.label("degree");
-            egui::ComboBox::from_id_salt(("isd_deg", self.id))
-                .width(50.0)
-                .selected_text(p.degree.to_string())
-                .show_ui(ui, |ui| {
-                    for d in [2, 4, 8, 12, 16] {
-                        ui.selectable_value(&mut p.degree, d, d.to_string());
-                    }
-                });
-            ui.checkbox(&mut p.improved, "Improved").on_hover_text("Decision-directed LMS once the decisions are reliable");
-            ui.add(egui::DragValue::new(&mut p.blocks).range(1..=200).prefix("blocks "))
-                .on_hover_text("Gradient iterations per Step (more = slower, more accurate)");
-            ui.add(egui::DragValue::new(&mut p.taps).range(3..=sa_analysis::isd::MAX_TAPS).prefix("taps "));
-            ui.separator();
-            let busy = self.isd.busy;
-            let has = self.isd.session.is_some();
-            let mut params = *p;
-            params.carrier = self.params.carrier;
-            params.br = self.params.br;
-            params.kind = self.params.kind;
-            params.n_ary = self.params.n_ary;
-            params.rrc = self.params.rrc;
-            if !params.am && !params.xn {
-                params.am = true;
-            }
-            let changed = self.isd.session.as_ref().is_some_and(|s| {
-                let q = s.params();
-                q.am != params.am || q.xn != params.xn || q.degree != params.degree || q.improved != params.improved
-            });
-            // Carrier, Br, RRC, training or the constellation need a new session (Reset).
-            let stale = self.isd.session.as_ref().is_some_and(|s| s.needs_reset(&params));
-            let run_ok = !busy && !stale;
-            let apply = |s: &mut IsdSession| {
-                if changed {
-                    s.set_mode(params.am, params.xn, params.degree, params.improved);
-                }
-                s.set_taps(params.taps);
-                s.set_blocks(params.blocks);
-            };
-            let step = ui
-                .add_enabled(run_ok, egui::Button::new("Step"))
-                .on_disabled_hover_text("Press Reset to apply the changed carrier / Br / RRC / constellation");
-            if step.clicked() {
-                if let Some(s) = self.isd.session.as_mut() {
-                    apply(s);
-                }
-                actions.push(PpAction::Isd(if has { IsdTask::Step } else { IsdTask::NewStep(params) }));
-            }
-            let auto = ui
-                .add_enabled(run_ok, egui::Button::new("Auto"))
-                .on_hover_text("Run Steps until converged")
-                .on_disabled_hover_text("Press Reset to apply the changed carrier / Br / RRC / constellation");
-            if auto.clicked() {
-                if let Some(s) = self.isd.session.as_mut() {
-                    apply(s);
-                }
-                actions.push(PpAction::Isd(if has { IsdTask::Auto(40) } else { IsdTask::NewAuto(params, 40) }));
-            }
-            if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
-                actions.push(PpAction::IsdStop);
-            }
-            if ui.add_enabled(!busy, egui::Button::new("Reset")).clicked() {
-                self.isd.session = None;
-                self.isd.view = IsdView::default();
-                actions.push(PpAction::Isd(IsdTask::New(params)));
-            }
-            if ui
-                .add_enabled(!busy && has, egui::Button::new("Save as new document"))
-                .on_hover_text("The corrected signal (I/Q, 8 samples/symbol) opens in a new window")
-                .clicked()
-            {
-                actions.push(PpAction::IsdSave);
-            }
-            ui.selectable_value(&mut self.isd.show_after, false, "Before");
-            ui.selectable_value(&mut self.isd.show_after, true, "After");
-            if busy {
-                ui.spinner();
-            }
-            if let Some(e) = &self.isd.error {
-                ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-            }
-            if stale {
-                ui.label(
-                    RichText::new("Carrier / Br / RRC / constellation changed — press Reset to apply")
-                        .color(Color32::from_rgb(230, 180, 60)),
-                );
-            }
-        });
-        let hist: Vec<IsdStep> = self
-            .isd
-            .session
-            .as_ref()
-            .map(|s| s.history().to_vec())
-            .unwrap_or_default();
-        let before = self
-            .isd
-            .session
-            .as_ref()
-            .map_or(f64::NAN, |s| s.mer_before());
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() / 2.0 - 8.0).max(200.0);
-            Plot::new(("isd_conv", self.id))
-                .width(w)
-                .height(150.0)
-                .x_axis_label("step")
-                .y_axis_label("MER, dB")
-                .allow_drag(false)
-                .allow_scroll(false)
-                .show(ui, |pu| {
-                    let mut pts: Vec<[f64; 2]> = vec![[0.0, before]];
-                    pts.extend(hist.iter().map(|h| [h.step as f64, h.mer_db]));
-                    pu.line(
-                        Line::new("MER", pts)
-                            .color(Color32::from_rgb(90, 220, 120))
-                            .width(2.0),
-                    );
-                    let c: Vec<[f64; 2]> =
-                        hist.iter().map(|h| [h.step as f64, -h.cost_db]).collect();
-                    pu.line(Line::new("−cost, dB", c).color(Color32::from_rgb(230, 180, 60)));
-                });
-            let spec = self.isd.view.spectrum.clone();
-            let deg = self
-                .isd
-                .session
-                .as_ref()
-                .map_or(self.isd.params.degree, |s| s.params().degree);
-            Plot::new(("isd_xn", self.id))
-                .width(w)
-                .height(150.0)
-                .x_axis_label(format!(
-                    "X^{deg} of the corrected signal, Hz (relative to {}·Fc)",
-                    deg
-                ))
-                .allow_scroll(false)
-                .show(ui, |pu| {
-                    if let Some((s, lines)) = &spec {
-                        let b = pu.plot_bounds();
-                        let px = (pu.transform().frame().width() as usize).max(16);
-                        let pts = max_pool(&s.db, s.f0, s.df, (b.min()[0], b.max()[0]), px, &|v| v);
-                        pu.line(Line::new("X^N", pts).color(Color32::from_rgb(90, 200, 255)));
-                        pu.vline(VLine::new("carrier line", lines[0]).color(Color32::YELLOW));
-                        pu.vline(
-                            VLine::new("sidelines", lines[1])
-                                .color(Color32::from_rgb(255, 110, 255)),
-                        );
-                        pu.vline(
-                            VLine::new("sidelines", lines[2])
-                                .color(Color32::from_rgb(255, 110, 255)),
-                        );
-                    }
-                });
-        });
-        // Stalled well below a useful gain with few taps: strong echoes need 41–61 taps.
-        if hist.len() >= 3 {
-            let n = hist.len();
-            let flat = (hist[n - 1].mer_db - hist[n - 3].mer_db).abs() < 0.1;
-            let taps = self.isd.session.as_ref().map_or(0, |s| s.taps().len());
-            if flat && hist[n - 1].mer_db < before + 3.0 && taps < 41 {
-                ui.label(
-                    RichText::new(format!(
-                        "The corrector stalls with {taps} taps: strong or long echoes need more \
-                         (try 41–61 taps)"
-                    ))
-                    .color(Color32::from_rgb(230, 180, 60)),
-                );
-            }
-        }
-        if let Some(h) = hist.last() {
-            ui.label(
-                RichText::new(format!(
-                    "Step {}: MER {:.1} dB (before {:.1} dB), cost {:.1} dB{}",
-                    h.step,
-                    h.mer_db,
-                    before,
-                    h.cost_db,
-                    if h.dd { ", decision-directed" } else { "" }
-                ))
-                .monospace(),
-            );
-        }
-    }
+/// A titled group box (SA's `Mode`, `N`, `Blocks`, `PLL`).
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(title).strong().size(12.0));
+            add(ui);
+        })
+        .response
+}
+
+/// A lock lamp of the status bar (P-20).
+fn lamp(ui: &mut egui::Ui, on: bool, label: &str) {
+    let c = if on {
+        Color32::from_rgb(80, 220, 100)
+    } else {
+        Color32::from_rgb(220, 70, 60)
+    };
+    let (r, p) = ui.allocate_painter(Vec2::splat(12.0), Sense::hover());
+    p.circle_filled(r.rect.center(), 5.0, c);
+    ui.label(RichText::new(label).size(11.0));
 }
 
 /// Density heatmap (P-25) of `pts` within `±range` as a `size × size` image: counts are
-/// log-scaled (brightness multiplies them) through the inferno palette.
+/// log-scaled (brightness multiplies them), green → yellow → white like SA's points.
 pub fn density_image(
     pts: &[Complex32],
     range: f32,
@@ -1421,9 +1827,6 @@ pub fn density_image(
         }
     }
     let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let lut = sa_render::Palette::parse("inferno")
-        .unwrap_or_default()
-        .lut();
     let norm = (1.0 + max).ln();
     let pixels = counts
         .iter()
@@ -1432,10 +1835,14 @@ pub fn density_image(
                 Color32::from_rgba_unmultiplied(0, 0, 0, 0)
             } else {
                 let t = ((1.0 + c as f32 * brightness).ln() / (norm + brightness.ln().max(0.0)))
-                    .clamp(0.08, 1.0);
-                let k = (t * 255.0) as usize;
-                let c = lut[k.min(255)];
-                Color32::from_rgb(c[0], c[1], c[2])
+                    .clamp(0.12, 1.0);
+                if t < 0.6 {
+                    let u = t / 0.6;
+                    Color32::from_rgb((u * 120.0) as u8, (90.0 + u * 165.0) as u8, 0)
+                } else {
+                    let u = (t - 0.6) / 0.4;
+                    Color32::from_rgb((120.0 + u * 135.0) as u8, 255, (u * 220.0) as u8)
+                }
             }
         })
         .collect();
@@ -1490,6 +1897,7 @@ mod tests {
         let n = r1.symbols.len();
         let p1 = w.points(&r1, (0, n));
         let t1 = w.cached_bit_text(&r1);
+        let h1 = w.angle_hist(&r1, (0, n)).1;
         // The job of the next request starts: the old result is drawn under the new request.
         w.request += 1;
         let _ = w.points(&r1, (0, n));
@@ -1504,6 +1912,9 @@ mod tests {
         let t2 = w.cached_bit_text(&r2);
         assert_ne!(t1, t2);
         assert_eq!(t2, w.bit_text(&r2, BITS_SHOWN));
+        // QPSK: 4 angle peaks, BPSK: 2.
+        assert_eq!(h1.len(), 4);
+        assert_eq!(w.angle_hist(&r2, (0, n)).1.len(), 2);
     }
 
     #[test]
@@ -1523,5 +1934,34 @@ mod tests {
         let img = density_image(&[Complex32::new(5.0, 0.0)], 1.0, 8, 1.0);
         assert!(img.pixels.iter().all(|c| c.a() == 0));
         assert_eq!(Display::parse("eye"), Some(Display::Eye));
+    }
+
+    /// Carrier and BR come from Sc / Br at open; later measurements do not move them.
+    #[test]
+    fn carrier_and_br_copied_at_open_only() {
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(2400.0), sa_core::ParamSource::Measured);
+        p.set_carrier(Some(1729.3), sa_core::ParamSource::Measured);
+        let mut w = PhasePlaneWin::new(1, DocId(1), "t".into(), Selection::default(), &p, 0.0);
+        assert_eq!((w.params.carrier, w.params.br), (1729.3, 2400.0));
+        assert!(w.dirty, "Br known: demodulate at once");
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Measured);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let _ = w.ui(ui, &p, &[]);
+        });
+        out.textures_delta.clear();
+        assert_eq!(w.params.br, 2400.0);
+        // No measurement: carrier from the H markers' guess, BR 1200, nothing started.
+        let w = PhasePlaneWin::new(
+            2,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            1500.0,
+        );
+        assert_eq!((w.params.carrier, w.params.br), (1500.0, 1200.0));
+        assert!(!w.dirty);
     }
 }
