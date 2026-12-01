@@ -700,8 +700,53 @@ pub fn nearest_level(lines: &[f64], v: f64) -> u32 {
     }
 }
 
-/// Demodulate the V fragment (whole record without V markers) of a real signal (I/Q: the I
-/// component).
+/// What the FSK-2 / MFSK demodulators are given. In SA they are called from the WaveForm of
+/// a **phase-detector** (discriminator) output, whose values are the instantaneous frequency
+/// in Hz (spec §5.4, help item193).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DemodInput {
+    /// Phase-detector output (or a value-preserving copy of it): values in Hz.
+    PhaseDetector,
+    /// A real signal without the Hz scale (e.g. an external discriminator recording): it is
+    /// demodulated as it is, with a note.
+    RealValues,
+    /// Complex I/Q: not demodulated (its I component is not a frequency).
+    Iq,
+}
+
+/// Message shown / returned for an I/Q input.
+pub const IQ_INPUT_MSG: &str = "Input is not a phase-detector output (I/Q signal). Apply the \
+     Phase detector (function 17) to the signal band first.";
+
+/// Note for a real input without the Hz scale.
+pub const REAL_INPUT_MSG: &str = "Input is not a phase-detector output (values are not in Hz): \
+     demodulating the values as they are. For a radio signal apply the Phase detector \
+     (function 17) to the signal band first.";
+
+impl DemodInput {
+    /// Classify the document `signal` with parameters `params` (`hz_scale` is set by the
+    /// phase detector and kept by Copy / LPF / Resample of its output).
+    pub fn of(signal: &Signal, params: &sa_core::SignalParams) -> DemodInput {
+        match &signal.samples {
+            sa_core::Samples::Complex(_) => DemodInput::Iq,
+            sa_core::Samples::Real(_) if params.hz_scale => DemodInput::PhaseDetector,
+            sa_core::Samples::Real(_) => DemodInput::RealValues,
+        }
+    }
+
+    /// The warning for this input, if any.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            DemodInput::PhaseDetector => None,
+            DemodInput::RealValues => Some(REAL_INPUT_MSG),
+            DemodInput::Iq => Some(IQ_INPUT_MSG),
+        }
+    }
+}
+
+/// Demodulate the V fragment (whole record without V markers) of a real signal — the
+/// phase-detector output in Hz. An I/Q signal is refused ([`IQ_INPUT_MSG`]): demodulating its
+/// I component would give a meaningless smear.
 pub fn demodulate(
     signal: &Signal,
     sel: &Selection,
@@ -710,13 +755,9 @@ pub fn demodulate(
 ) -> Result<FskDemodResult, OpError> {
     let sr = signal.info.sample_rate;
     p.check(sr).map_err(OpError::Invalid)?;
-    let owned: Vec<f32>;
     let x: &[f32] = match &signal.samples {
         sa_core::Samples::Real(v) => v,
-        sa_core::Samples::Complex(v) => {
-            owned = v.iter().map(|c| c.re).collect();
-            &owned
-        }
+        sa_core::Samples::Complex(_) => return Err(OpError::Invalid(IQ_INPUT_MSG.into())),
     };
     let len = x.len();
     let range = sel.time_clamped(len).unwrap_or((0, len));
@@ -1056,6 +1097,60 @@ pub fn run_stats(bits: &[u8]) -> RunStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An I/Q input is classified as such and refused (never demodulated as its I
+    /// component); a phase-detector output (Hz scale) and plain real values are accepted.
+    #[test]
+    fn input_check_refuses_iq() {
+        let p = sa_gen::FskParams {
+            sample_rate: 8000.0,
+            carrier: 300.0,
+            shift: 200.0,
+            levels: 2,
+            baud: 100.0,
+            len: 16_000,
+            amp: 0.5,
+            complex: true,
+            seed: 3,
+        };
+        let iq = Signal::new(sa_gen::fsk(&p), 8000.0, "iq");
+        let mut params = sa_core::SignalParams::default();
+        assert_eq!(DemodInput::of(&iq, &params), DemodInput::Iq);
+        assert_eq!(DemodInput::Iq.warning(), Some(IQ_INPUT_MSG));
+        let dp = FskDemodParams::new(100.0, 2, 200.0, 400.0);
+        let e = demodulate(&iq, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap_err();
+        assert!(
+            matches!(&e, OpError::Invalid(m) if m == IQ_INPUT_MSG),
+            "{e:?}"
+        );
+        // Even a (wrong) Hz flag does not make I/Q acceptable.
+        params.hz_scale = true;
+        assert_eq!(DemodInput::of(&iq, &params), DemodInput::Iq);
+        // The phase detector's output.
+        let x = sa_gen::fsk(&sa_gen::FskParams {
+            complex: false,
+            carrier: 1500.0,
+            ..p
+        });
+        let z = sa_dsp::discriminator::phase_detector(
+            &x,
+            8000.0,
+            Some((1200.0, 1800.0)),
+            None,
+            true,
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
+        let pd = Signal::new(z.into(), 8000.0, "pd");
+        assert_eq!(DemodInput::of(&pd, &params), DemodInput::PhaseDetector);
+        assert_eq!(DemodInput::PhaseDetector.warning(), None);
+        params.hz_scale = false;
+        assert_eq!(DemodInput::of(&pd, &params), DemodInput::RealValues);
+        assert!(DemodInput::RealValues.warning().is_some());
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = demodulate(&pd, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(r.symbols.len() > 100);
+    }
 
     #[test]
     fn mapping_and_formats() {

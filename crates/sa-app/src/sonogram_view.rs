@@ -1663,13 +1663,15 @@ impl SonogramView {
                 op.params.transition_hz = Some(edge);
                 self.op_tool(ui, icon, Some(n), op, signal, sel, actions);
             }
-            tool(
+            // Double half-wave detector (SA 6.2.1.2), left of the clock detectors.
+            self.op_tool(
                 ui,
                 Icon::DoubleHalfWave,
                 None,
-                "Double half-wave detector (SA 6.2.1.2)",
-                "",
-                Err("not implemented in this version".into()),
+                Operation::new(OpKind::DoubleHalfWave),
+                signal,
+                sel,
+                actions,
             );
             // 11–12: clock detectors (T-6, T-7).
             self.op_tool(
@@ -2002,6 +2004,9 @@ fn needs_text(kind: OpKind) -> &'static str {
         _ => match kind {
             OpKind::Envelope | OpKind::MfskClock => {
                 "nothing (whole record; V/H markers limit it to the fragment / band)"
+            }
+            OpKind::DoubleHalfWave => {
+                "a real signal (detector output; V/H markers limit it to the fragment / band)"
             }
             OpKind::Acf => "nothing (V fragment, or the whole record)",
             _ => "",

@@ -484,6 +484,13 @@ impl HistPanel {
                                 ui.label(txt(format!("Freq grid: {}", g.n)));
                                 if hz {
                                     ui.label(txt(format!("Delta: {:.2} Hz", g.step)));
+                                } else {
+                                    // SA: amplitude histogram; frequencies need the phase
+                                    // detector's output.
+                                    ui.label(txt(format!(
+                                        "Delta: {:.4} (not Hz: not a phase-detector output)",
+                                        g.step
+                                    )));
                                 }
                                 if let Some(Ok(c)) = &self.result
                                     && self.manual.is_none()

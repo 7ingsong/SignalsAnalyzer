@@ -33,7 +33,8 @@ enum Command {
     /// filter, remove_band, remove_rect, shift_down, shift_down_inv, invert, iq_to_real,
     /// limiter, derivative, copy, resample, shift; envelope, mfsk_clock, acf, ccf,
     /// correct_br (--param measured=… --param nominal=…), lowpass / highpass
-    /// (--param fc=… [--param cycles=…]).
+    /// (--param fc=… [--param cycles=…]), phase_detector, isd_correct, double_half_wave
+    /// (alias dhw: full-wave rectifier of a real detector output, for the clock line).
     Op(OpArgs),
     /// Measurements on the selection: Measurement of Freq (freq), ADP baud rate (adp), averaged
     /// spectrum with peak list (spectrum).
@@ -343,9 +344,12 @@ struct SonogramArgs {
     /// Image: dynamic range in dB.
     #[arg(long, default_value_t = 50.0)]
     image: f32,
-    /// Level at the top of the palette, dBFS.
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-    top: f32,
+    /// Level at the top of the palette, dBFS. Default: the automatic level of the app's
+    /// sonogram (Top = 99.5th percentile + 5 dB, kept between median + 35 dB and
+    /// median + Image − 6 dB), so weak recordings (e.g. −60 dBFS) are not drawn black. Give a
+    /// value (e.g. `--top 0`) to fix it.
+    #[arg(long, allow_negative_numbers = true)]
+    top: Option<f32>,
     /// ALC: normalize every FFT block by its strongest component.
     #[arg(long)]
     alc: bool,
@@ -1293,8 +1297,18 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     } else {
         (spec.data, spec.bins)
     };
+    // Top: given, or the app's automatic level of the whole picture (not used with ALC,
+    // which normalizes every column by itself).
+    let (top_db, auto) = match a.top {
+        Some(t) => (t, false),
+        None if a.alc => (0.0, false),
+        None => (
+            sa_analysis::levels::auto_top_db_values(&data, a.image).unwrap_or(0.0),
+            true,
+        ),
+    };
     let map = sa_render::LevelMap {
-        top_db: a.top,
+        top_db,
         range_db: a.image,
         alc: a.alc,
     };
@@ -1313,6 +1327,14 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         sig.info.sample_rate / a.fft as f64,
         a.output.display()
     )?;
+    if !a.alc {
+        writeln!(
+            out,
+            "  Top {top_db:.1} dBFS{}, Image {} dB",
+            if auto { " (auto)" } else { "" },
+            a.image
+        )?;
+    }
     Ok(())
 }
 

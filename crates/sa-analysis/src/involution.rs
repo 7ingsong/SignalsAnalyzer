@@ -14,7 +14,11 @@
 //!    `N·Fc + k·Br` that is almost flat for PSK-16 (α ≤ 0.35), so the strongest peak can be a
 //!    sideline: the comb member that is the carrier is chosen by
 //!    [`crate::phaseplane::comb_centre`] — triplet evidence plus the decision-free spectral
-//!    centroid of `z` (accurate to a few Hz, the ambiguity is Br/N). `Fc = f_line / N`, the
+//!    centroid of `z` (smoothed spectrum, threshold at most 10 dB below its top, so an H
+//!    band that fits the signal tightly does not bias it; accurate to a few Hz, the ambiguity
+//!    is Br/N). For N ≤ 8 the symmetric pair `N·Fc ± Br` is extra evidence: a strongest line
+//!    with a balanced pair and a 6 dB better triplet is not moved to a candidate whose pair
+//!    is lopsided (a sideline). `Fc = f_line / N`, the
 //!    line's uncertainty divided by N (≈ 1e-3 Hz for a clean 10 s record; target ≤ 0.01/N).
 //! 4. **Sidelines:** the strongest symmetric pair of peaks `f_line ± Δ` (Δ from 10 symbols
 //!    per fragment to B), each refined; `Br = (f₊ − f₋)/2`.
@@ -384,7 +388,20 @@ pub fn analyse(
                 None,
                 |c| c.abs() <= reach,
             );
+            // Symmetric-pair evidence (SA: the carrier line stands between its two clock
+            // sidelines): the strongest line keeps its place when its pair N·Fc ± Br is
+            // balanced while the moved-to candidate's is lopsided (a sideline N·Fc − Br has
+            // the carrier on one side and the weak N·Fc − 2·Br on the other).
+            // Only for N ≤ 8 and when the strongest line's triplet evidence also clearly
+            // (6 dB) beats the candidate's: in the flat comb of PSK-16 at N = 16 the members'
+            // pairs scatter with noise (a true centre was measured lopsided by > 10 dB) and the
+            // decision-free centroid has to decide.
+            let keep = n <= PAIR_GUARD_MAX_N
+                && triplet(w, prep.sr_w, m0.freq, d) >= PAIR_BALANCED * triplet(w, prep.sr_w, c, d)
+                && pair_balanced(w, prep.sr_w, m0.freq, d, PAIR_BALANCED)
+                && !pair_balanced(w, prep.sr_w, c, d, PAIR_LOPSIDED);
             if (c - m0.freq).abs() > 0.5 * d
+                && !keep
                 && let Some(mc) = measure::line(
                     &x,
                     (0, len),
@@ -453,9 +470,18 @@ fn comb_spacing(
         .map(f64::abs)
 }
 
-/// Spectral centroid (Hz) of `z` from the bins within `±half` that stand at least 10 dB above
-/// the in-band noise floor (20th percentile of the in-band bins), so that noise filling a
-/// wide or clipped H band does not pull it to the band centre. `None` if no bin qualifies.
+/// Spectral centroid (Hz) of `z` from the in-band (`±half`) part of its spectrum that stands
+/// out of the in-band noise floor, so that noise filling a wide or clipped H band does not
+/// pull it to the band centre. `None` if no bin qualifies.
+///
+/// The spectrum is first smoothed over [`CENTROID_SMOOTH`] of the in-band bins (a raw Welch
+/// periodogram of a PSK signal scatters by several dB from bin to bin). The noise floor is
+/// the 20th percentile of the smoothed in-band bins and the threshold
+/// `max(floor + 10 dB, top − 30 dB)`, but at most `top − CENTROID_SPAN_DB`: when the H band
+/// fits the signal tightly (e.g. ±850 Hz around an 8-PSK of ±810 Hz) the 20th percentile is
+/// the signal itself, `floor + 10 dB` would lie above most of it, and the centroid of the few
+/// remaining random spectral peaks was off by up to ≈ Br/10 — enough for
+/// [`crate::phaseplane::comb_centre`] to pick the clock sideline `N·Fc − Br` (Fc off by Br/N).
 fn signal_centroid(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<f64> {
     let x: Samples = z.to_vec().into();
     let wp = WelchParams {
@@ -467,18 +493,34 @@ fn signal_centroid(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<f64> 
     };
     let s = spectrum::welch(&x, (0, z.len()), sr, &wp, &sa_dsp::no_progress).ok()?;
     let inband: Vec<(f64, f64)> = (0..s.db.len())
-        .map(|k| (s.freq(k), f64::from(s.db[k])))
+        .map(|k| (s.freq(k), 10f64.powf(f64::from(s.db[k]) / 10.0)))
         .filter(|(f, _)| f.abs() <= half)
         .collect();
     if inband.len() < 8 {
         return None;
     }
-    let mut lv: Vec<f64> = inband.iter().map(|p| p.1).collect();
+    // Moving average of the power over a fraction of the band (odd width, centred).
+    let w = ((inband.len() as f64 * CENTROID_SMOOTH) as usize / 2).max(1);
+    let mut cum = Vec::with_capacity(inband.len() + 1);
+    cum.push(0.0);
+    for &(_, p) in &inband {
+        cum.push(cum[cum.len() - 1] + p);
+    }
+    let smooth: Vec<(f64, f64)> = (0..inband.len())
+        .map(|k| {
+            let (a, b) = (k.saturating_sub(w), (k + w + 1).min(inband.len()));
+            let p = (cum[b] - cum[a]) / (b - a) as f64;
+            (inband[k].0, 10.0 * p.max(1e-300).log10())
+        })
+        .collect();
+    let mut lv: Vec<f64> = smooth.iter().map(|p| p.1).collect();
     lv.sort_by(f64::total_cmp);
     let top = lv[lv.len() - 1];
-    let thr = (lv[lv.len() / 5] + 10.0).max(top - 30.0);
+    let thr = (lv[lv.len() / 5] + 10.0)
+        .max(top - 30.0)
+        .min(top - CENTROID_SPAN_DB);
     let (mut sw, mut sf) = (0.0, 0.0);
-    for &(f, db) in &inband {
+    for &(f, db) in &smooth {
         if db >= thr {
             let p = 10f64.powf(db / 10.0);
             sw += p;
@@ -487,6 +529,34 @@ fn signal_centroid(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<f64> 
     }
     (sw > 0.0).then(|| sf / sw)
 }
+
+/// Largest N for which the symmetric-pair guard of [`analyse`] applies (combs with a clear
+/// centre; PSK-16 at N = 16 is flat).
+const PAIR_GUARD_MAX_N: u32 = 8;
+/// Amplitude ratio (6 dB) up to which the two sidelines `f ± br` of a carrier line count as
+/// a balanced pair.
+const PAIR_BALANCED: f64 = 2.0;
+/// Amplitude ratio (10 dB) beyond which a candidate's pair is lopsided (it is a sideline).
+const PAIR_LOPSIDED: f64 = 3.162_277_7;
+
+/// Triplet evidence `|A(f)| + 2·min(|A(f − br)|, |A(f + br)|)` of a carrier candidate (as in
+/// [`crate::phaseplane::comb_centre`]).
+fn triplet(w: &[sa_core::Complex32], sr: f64, f: f64, br: f64) -> f64 {
+    let a = |x: f64| crate::phaseplane::dtft(w, sr, x).norm();
+    a(f) + 2.0 * a(f - br).min(a(f + br))
+}
+
+/// The lines `f − br` and `f + br` of `w` are within `ratio` of each other (amplitude).
+fn pair_balanced(w: &[sa_core::Complex32], sr: f64, f: f64, br: f64, ratio: f64) -> bool {
+    let a = crate::phaseplane::dtft(w, sr, f - br).norm();
+    let b = crate::phaseplane::dtft(w, sr, f + br).norm();
+    a.max(b) <= ratio * a.min(b)
+}
+
+/// Smoothing width of [`signal_centroid`], fraction of the in-band bins.
+const CENTROID_SMOOTH: f64 = 1.0 / 64.0;
+/// The centroid's threshold is at least this far below the (smoothed) top, dB.
+const CENTROID_SPAN_DB: f64 = 10.0;
 
 /// `|⟨w·e^{−j2πfn/sr}⟩|² / ⟨|w|²⟩`.
 fn line_share(x: &Samples, sr: f64, f: f64) -> f64 {

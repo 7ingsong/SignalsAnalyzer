@@ -749,7 +749,8 @@ impl WaveView {
                     "FSK dem",
                     "Send the V fragment (whole signal without V markers) to the FSK-2 / MFSK \
                      demodulator (W-6); levels from Count freqs (else 2), the Sum H markers \
-                     become its level markers",
+                     become its level markers. It works on the phase-detector output (Hz); an \
+                     I/Q signal is not demodulated — the window offers the Phase detector",
                 )
                 .clicked()
                 {

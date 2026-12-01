@@ -479,3 +479,89 @@ fn raw_input_and_errors() {
     assert_eq!(std::fs::read(&wav).unwrap(), before);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// A weak recording (tone at ≈ −54 dBFS over a −100 dBFS-ish floor): without `--top` the CLI
+/// uses the app's automatic level (`sa_analysis::levels`, shared code) and the picture is not
+/// dark; `--top 0` still overrides it (and is dark).
+#[test]
+fn weak_recording_auto_level() {
+    let d = dir("autolevel");
+    let sr = 8000.0;
+    let n = 64_000;
+    let tone = sa_gen::tone(sr, n, 1000.0, 0.002 * std::f64::consts::SQRT_2, 0.0);
+    let noise = sa_gen::white_noise(n, 2e-5, false, 7);
+    let x: Vec<f32> = match (&tone, &noise) {
+        (Samples::Real(a), Samples::Real(b)) => {
+            a.iter().zip(b.iter()).map(|(a, b)| a + b).collect()
+        }
+        _ => unreachable!(),
+    };
+    let samples = Samples::from(x);
+    let wav = d.join("weak.wav");
+    write_wav_file(&wav, &samples, sr, WavSampleFormat::Float32).unwrap();
+
+    // Library pipeline with the automatic level of the whole picture.
+    let o = |top: f32| Opts {
+        fft: 1024,
+        hop: 1024,
+        win: "kaiser",
+        beta: 8.0,
+        image: 50.0,
+        top,
+        alc: false,
+        palette: "sa",
+        max_w: 2048,
+        max_h: 2048,
+    };
+    let stft = sa_dsp::Stft::new(
+        sa_dsp::StftParams {
+            fft_size: 1024,
+            hop: 1024,
+            window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),
+        },
+        samples.kind(),
+    )
+    .unwrap();
+    let spec = stft.compute_all(&samples, 1);
+    let top = sa_analysis::levels::auto_top_db_values(&spec.data, 50.0).unwrap();
+    assert!(top < -30.0 && top > -80.0, "auto top {top}");
+
+    // Share of the picture drawn in the palette's bottom colour ("all dark").
+    let bottom = sa_render::Palette::parse("sa").unwrap().lut()[0];
+    let dark = |top: f32| {
+        let map = sa_render::LevelMap {
+            top_db: top,
+            range_db: 50.0,
+            alc: false,
+        };
+        let img = sa_render::render_columns(
+            &spec.data,
+            &spec.peaks,
+            spec.bins,
+            &map,
+            sa_render::Palette::parse("sa").unwrap(),
+        );
+        let px = img.pixels.chunks(4);
+        let n = px.len() as f64;
+        px.filter(|p| *p == bottom).count() as f64 / n
+    };
+    let (auto_dark, zero_dark) = (dark(top), dark(0.0));
+    assert!(zero_dark > 0.95, "--top 0 should be all dark: {zero_dark}");
+    assert!(auto_dark < 0.2, "auto level still dark: {auto_dark}");
+
+    // CLI without --top: byte-identical to the automatic level, reported as auto.
+    let png = d.join("auto.png");
+    let text = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    assert!(text.contains("(auto)"), "{text}");
+    assert!(
+        std::fs::read(&png).unwrap() == expected_png(&samples, &o(top)),
+        "the CLI's automatic level differs from sa_analysis::levels"
+    );
+    keep(&png, "weak_auto.png");
+    // --top overrides.
+    let png0 = d.join("top0.png");
+    let text = ok(&["sonogram", s(&wav), "-o", s(&png0), "--top", "0"]);
+    assert!(!text.contains("(auto)"), "{text}");
+    assert!(std::fs::read(&png0).unwrap() == expected_png(&samples, &o(0.0)));
+    std::fs::remove_dir_all(&d).unwrap();
+}

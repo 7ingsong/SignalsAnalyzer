@@ -343,7 +343,8 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
 }
 
 /// SA's window-title suffix of R / S results (SA shot article448_2): `(r_<SR>)` for Resample,
-/// `(s_<±Δf>)` for Shift; empty for other operations.
+/// `(s_<±Δf>)` for Shift, `(du)` for the double half-wave detector; empty for other
+/// operations.
 pub fn sa_title_suffix(op: &Operation) -> String {
     let n = |v: f64| crate::info_overlay::num(v, 6);
     match op.kind {
@@ -354,6 +355,8 @@ pub fn sa_title_suffix(op: &Operation) -> String {
         OpKind::Shift => op.params.hz.map_or(String::new(), |v| {
             format!("(s_{}{})", if v >= 0.0 { "+" } else { "" }, n(v))
         }),
+        // SA's `(du<n>)` (shot of 6.2.1.2); no counter here.
+        OpKind::DoubleHalfWave => "(du)".into(),
         _ => String::new(),
     }
 }
@@ -915,6 +918,11 @@ mod tests {
         assert_eq!(sa_title_suffix(&s), "(s_-250.5)");
         s.params.hz = Some(100.0);
         assert_eq!(derived_title("a.wav(q)", "Shift", &s), "a.wav(q)(s_+100)");
+        let d = Operation::new(OpKind::DoubleHalfWave);
+        assert_eq!(
+            derived_title("a.wav", "Double half-wave detector", &d),
+            "a.wav(du)"
+        );
         let f = Operation::new(OpKind::Filter);
         assert_eq!(sa_title_suffix(&f), "");
         assert_eq!(

@@ -17,6 +17,13 @@
 //!    (never black, never bright) and the signals in the upper part; a single very strong
 //!    carrier (60–90 dB above the floor in 16-bit SDR recordings) saturates instead of
 //!    pushing everything else to black.
+//! 4. **Band-limited pictures** (the result of Filter, function 8, or a band edge in view):
+//!    when the strong part — values within [`STRONG_SPAN_DB`] of p99.5 — covers at least
+//!    [`BAND_SHARE`] of the view, it is a band, not a carrier, and the median is the stop band
+//!    (often 80–100 dB down). The upper clamp is then not applied: `top = max(p99.5 +
+//!    HEADROOM_DB, lower bound)`, so the pass band keeps its texture (SA) instead of being
+//!    solid saturated red over a dark stop band. A pass band narrower than ≈ 4 % of the view
+//!    is treated like a carrier; zooming in on it makes it the strong part.
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -38,6 +45,10 @@ pub const FLOOR_MARGIN_DB: f32 = 6.0;
 pub const HYSTERESIS_DB: f32 = 1.5;
 /// High percentile used as the signal reference.
 pub const HIGH_PERCENTILE: f64 = 0.995;
+/// The strong part of a view: values within this of the high percentile (dB).
+pub const STRONG_SPAN_DB: f32 = 20.0;
+/// Share of the view the strong part must cover to count as a band rather than a carrier.
+pub const BAND_SHARE: f32 = 0.04;
 /// Values at or below this (dB) are digital silence and do not count (unless everything is).
 pub const SILENCE_DB: f32 = -240.0;
 
@@ -52,6 +63,8 @@ pub struct LevelStats {
     pub max_db: f32,
     /// Values examined.
     pub samples: usize,
+    /// Share (0…1) of the values within [`STRONG_SPAN_DB`] of `high_db` (the strong part).
+    pub strong_share: f32,
 }
 
 /// Visible index range `[a, b)` of `n` cells starting at `x0` with width `dx`, clipped to
@@ -117,6 +130,32 @@ pub fn level_stats(
             k += n;
         }
     }
+    stats_of(vals)
+}
+
+/// Statistics of a whole sonogram given as plain dB values (e.g. the CLI's rendered
+/// columns, `sa sonogram`): the same sub-sampling and statistics as [`level_stats`], so the
+/// CLI and the app pick the same automatic level. `None` if no value is finite.
+pub fn level_stats_values(data: &[f32]) -> Option<LevelStats> {
+    let stride = data.len().div_ceil(MAX_SAMPLES).max(1);
+    let vals: Vec<f32> = data
+        .iter()
+        .step_by(stride)
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    stats_of(vals)
+}
+
+/// Automatic Top level (dB) of a whole sonogram of dB values (see [`level_stats_values`],
+/// [`auto_top_db`]); `None` if no value is finite.
+pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
+    level_stats_values(data).map(|s| auto_top_db(&s, image_db))
+}
+
+/// Median / high percentile / maximum of finite dB values (digital silence left out unless
+/// everything is silent).
+fn stats_of(mut vals: Vec<f32>) -> Option<LevelStats> {
     if vals.is_empty() {
         return None;
     }
@@ -131,7 +170,12 @@ pub fn level_stats(
     let median_db = pick(&mut vals, 0.5);
     let high_db = pick(&mut vals, HIGH_PERCENTILE);
     let max_db = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let strong = vals
+        .iter()
+        .filter(|&&v| v >= high_db - STRONG_SPAN_DB)
+        .count();
     Some(LevelStats {
+        strong_share: strong as f32 / n as f32,
         median_db,
         high_db,
         max_db,
@@ -146,7 +190,12 @@ pub fn auto_top_db(s: &LevelStats, image_db: f32) -> f32 {
     // gives way to it when Image is narrow, so the floor is never drawn black.
     let hi = s.median_db + image_db.max(FLOOR_MARGIN_DB + 1.0) - FLOOR_MARGIN_DB;
     let lo = (s.median_db + MIN_ABOVE_FLOOR_DB).min(hi);
-    (s.high_db + HEADROOM_DB).clamp(lo, hi)
+    if s.strong_share >= BAND_SHARE {
+        // A band (step 4): no upper clamp from a stop-band median.
+        (s.high_db + HEADROOM_DB).max(lo)
+    } else {
+        (s.high_db + HEADROOM_DB).clamp(lo, hi)
+    }
 }
 
 /// Apply hysteresis: the new top if it differs from `current` by at least [`HYSTERESIS_DB`].
@@ -317,6 +366,28 @@ mod tests {
         let s = level_stats(&[t], 0.0, 10.0, -0.5, 9.5).unwrap();
         assert_eq!(s.median_db, -300.0);
         assert!(auto_top_db(&s, 50.0).is_finite());
+    }
+
+    /// The plain-values entry point (CLI `sa sonogram`) gives the same statistics and level
+    /// as the tile one for the same data.
+    #[test]
+    fn plain_values_match_tiles() {
+        let f = |c: usize, k: usize| {
+            if k == 7 {
+                -60.0
+            } else {
+                -110.0 + ((c * 31 + k * 17) % 9) as f32
+            }
+        };
+        let t = tile(200, 64, f);
+        let a = level_stats(std::slice::from_ref(&t), 0.0, 200.0, -0.5, 63.5).unwrap();
+        let b = level_stats_values(&t.data).unwrap();
+        assert_eq!(a, b);
+        let top = auto_top_db_values(&t.data, 50.0).unwrap();
+        assert_eq!(top, auto_top_db(&a, 50.0));
+        assert!(top > -70.0 && top < -40.0, "{top}");
+        assert!(auto_top_db_values(&[f32::NEG_INFINITY; 4], 50.0).is_none());
+        assert!(auto_top_db_values(&[], 50.0).is_none());
     }
 
     #[test]

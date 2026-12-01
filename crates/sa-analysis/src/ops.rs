@@ -110,6 +110,9 @@ pub enum OpKind {
     IsdCorrect,
     /// T-12 Frequency / phase detector: instantaneous frequency of the H band in Hz.
     PhaseDetector,
+    /// Double half-wave detector (SA 6.2.1.2, D-4): full-wave rectification of a real signal
+    /// (detector output) for the clock line.
+    DoubleHalfWave,
 }
 
 /// What an operation needs from the window.
@@ -144,7 +147,7 @@ impl OpKind {
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
     /// correction, WF filters).
-    pub const ANALYSIS: [OpKind; 9] = [
+    pub const ANALYSIS: [OpKind; 10] = [
         OpKind::Envelope,
         OpKind::MfskClock,
         OpKind::Acf,
@@ -154,6 +157,7 @@ impl OpKind {
         OpKind::Highpass,
         OpKind::IsdCorrect,
         OpKind::PhaseDetector,
+        OpKind::DoubleHalfWave,
     ];
 
     /// Every operation: [`OpKind::ALL`] then [`OpKind::ANALYSIS`].
@@ -185,6 +189,7 @@ impl OpKind {
             OpKind::Highpass => "highpass",
             OpKind::IsdCorrect => "isd_correct",
             OpKind::PhaseDetector => "phase_detector",
+            OpKind::DoubleHalfWave => "double_half_wave",
         }
     }
 
@@ -198,6 +203,7 @@ impl OpKind {
             "pd" | "phase" | "fm" | "discriminator" | "freq_detector" => {
                 return Some(OpKind::PhaseDetector);
             }
+            "dhw" | "full_wave" | "rectify" => return Some(OpKind::DoubleHalfWave),
             _ => {}
         }
         OpKind::every().find(|k| k.name() == s)
@@ -227,6 +233,7 @@ impl OpKind {
             OpKind::Highpass => "HPF",
             OpKind::IsdCorrect => "ISD corrector",
             OpKind::PhaseDetector => "Phase detector",
+            OpKind::DoubleHalfWave => "Double half-wave detector",
         }
     }
 
@@ -310,6 +317,13 @@ impl OpKind {
             OpKind::Highpass => {
                 "High-pass / DC-block: causal 1st-order high-pass (−3 dB at the cut-off), \
                  models the AC coupling of a hardware discriminator."
+            }
+            OpKind::DoubleHalfWave => {
+                "Double half-wave detector (SA 6.2.1.2): full-wave rectification |x − mean| of \
+                 a real signal that is the keying voltage after an FSK / FM / AM detector \
+                 (phase-detector output, discriminator recording), of the H band if set, for \
+                 the V fragment or the whole record, mean removed. Fast; gives the clock line \
+                 at Br for FSK-2, C4FM and similar signals where other detectors fail."
             }
         }
     }
@@ -704,7 +718,10 @@ impl Operation {
                 (n, n as u64 * width)
             }
             // Analytic signal (complex f32), output, and (MFSK) two f32 intermediates.
-            OpKind::Envelope | OpKind::MfskClock | OpKind::PhaseDetector => {
+            OpKind::Envelope
+            | OpKind::MfskClock
+            | OpKind::PhaseDetector
+            | OpKind::DoubleHalfWave => {
                 let (a, b) = self.range_or_all(sig, sel);
                 let n = b - a;
                 (n, (n as u64).checked_mul(28)?)
@@ -797,6 +814,14 @@ impl Operation {
                     ));
                 }
             },
+            OpKind::DoubleHalfWave => {
+                if sig.info.kind == SignalKind::Complex {
+                    return Err("needs a real signal (a detector output, e.g. of the Phase \
+                                detector); for I/Q use the quadrature amplitude detector (11)"
+                        .into());
+                }
+                self.opt_band(sig, sel)?;
+            }
             OpKind::MfskClock => {
                 if let Some(f) = self.params.smooth_hz
                     && !(f.is_finite() && f > 0.0)
@@ -1038,7 +1063,7 @@ impl Operation {
                     ),
                 )
             }
-            OpKind::Envelope | OpKind::MfskClock => {
+            OpKind::Envelope | OpKind::MfskClock | OpKind::DoubleHalfWave => {
                 let band = self.opt_band(sig, sel).map_err(OpError::Invalid)?;
                 let (a, b) = self.range_or_all(sig, sel);
                 rec.insert("time".into(), json!([a, b]));
@@ -1052,6 +1077,15 @@ impl Operation {
                     let dc = p.remove_dc.unwrap_or(true);
                     rec.insert("remove_dc".into(), json!(dc));
                     detect::envelope(&frag, sr, band, dc, p.transition_hz, progress)?
+                } else if self.kind == OpKind::DoubleHalfWave {
+                    let sa_core::Samples::Real(v) = &frag else {
+                        return Err(OpError::Invalid(
+                            "the double half-wave detector needs a real signal".into(),
+                        ));
+                    };
+                    let dc = p.remove_dc.unwrap_or(true);
+                    rec.insert("remove_dc".into(), json!(dc));
+                    detect::double_half_wave(v, sr, band, dc, p.transition_hz, progress)?
                 } else {
                     let smooth = p
                         .smooth_hz
@@ -1332,7 +1366,11 @@ impl Operation {
             // The tone spacing follows frequency-scaling operations and is meaningless for the
             // lag / detector outputs.
             shift: match self.kind {
-                OpKind::Acf | OpKind::Ccf | OpKind::Envelope | OpKind::MfskClock => None,
+                OpKind::Acf
+                | OpKind::Ccf
+                | OpKind::Envelope
+                | OpKind::MfskClock
+                | OpKind::DoubleHalfWave => None,
                 OpKind::CorrectBr => parent.shift.and_then(|s| {
                     self.br_pair()
                         .ok()
