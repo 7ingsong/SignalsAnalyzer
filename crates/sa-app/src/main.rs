@@ -4,6 +4,7 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod explorer;
 mod fsk_view;
 mod harmonics_view;
 mod hist_panel;
@@ -82,6 +83,13 @@ struct Args {
     /// Sample rate (Hz) of RAW files given on the command line (overrides file-name hints).
     #[arg(long, value_name = "HZ")]
     sr: Option<f64>,
+    /// SA's "Data start": bytes skipped at the start of the command-line files, which are
+    /// read as data (a WAV: from its header's format).
+    #[arg(long, value_name = "BYTES")]
+    data_start: Option<u64>,
+    /// SA's pre-scaler: gain applied when the command-line files are read as data.
+    #[arg(long, value_name = "X")]
+    prescale: Option<f32>,
     /// Show the waveform strip.
     #[arg(long)]
     waveform: bool,
@@ -132,8 +140,9 @@ struct Args {
     #[arg(long, hide = true)]
     maximize: bool,
     /// Screenshot mode: also show `popup` (the popup menu of the target window; with
-    /// `--open harmonics` of the Harmonics window) or `presets` (the R / S preset list).
-    /// Repeatable.
+    /// `--open harmonics` of the Harmonics window), `presets` (the R / S preset list) or
+    /// `open` (the Open file explorer with the first file selected and previewed; RAW options
+    /// such as --raw / --sr / --data-start switch its Use options on). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Screenshot timeout in seconds.
@@ -239,13 +248,14 @@ fn main() -> eframe::Result {
         });
     }
     let _ = args.maximize;
-    let (mut show_popup, mut show_presets) = (false, false);
+    let (mut show_popup, mut show_presets, mut show_open) = (false, false, false);
     for s in &args.show {
         match s.to_ascii_lowercase().as_str() {
             "popup" | "menu" => show_popup = true,
             "presets" | "rs" => show_presets = true,
+            "open" | "explorer" => show_open = true,
             _ => {
-                eprintln!("unknown --show '{s}' (popup, presets)");
+                eprintln!("unknown --show '{s}' (popup, presets, open)");
                 std::process::exit(2);
             }
         }
@@ -287,6 +297,9 @@ fn main() -> eframe::Result {
         raw: args.raw,
         show_popup,
         show_presets,
+        show_open,
+        data_start: args.data_start,
+        prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,
@@ -361,6 +374,20 @@ mod tests {
         assert_eq!(a.raw, Some((sa_io::SampleType::F32, true)));
         assert_eq!(a.sr, Some(48000.0));
         assert!(Args::try_parse_from(["signals-analyzer", "--raw", "zz", "x"]).is_err());
+        let a = Args::try_parse_from([
+            "signals-analyzer",
+            "--data-start",
+            "68",
+            "--prescale",
+            "4",
+            "--show",
+            "open",
+            "x.wav",
+        ])
+        .unwrap();
+        assert_eq!(a.data_start, Some(68));
+        assert_eq!(a.prescale, Some(4.0));
+        assert_eq!(a.show, ["open"]);
         assert_eq!(screenshot::exit_code(Some(&Ok(()))), 0);
         assert_eq!(
             screenshot::exit_code(Some(&Err("disk full".into()))),

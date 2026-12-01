@@ -270,7 +270,7 @@ impl RawHints {
             sample_type: self.sample_type.unwrap_or(base.sample_type),
             interleaved_iq: self.interleaved_iq.unwrap_or(base.interleaved_iq),
             sample_rate: self.sample_rate.unwrap_or(base.sample_rate),
-            endianness: base.endianness,
+            ..base
         }
     }
 

@@ -23,6 +23,9 @@
 //!   K, Magic K, Shift/Br/K calculator, Fd), channel analysis (spectrum, constellations,
 //!   pilots, sync to pilot, modulation ID, model A/B/C, matrix), pseudo-OFDM (O-1…O-36).
 //!
+//! * [`preview`]: quick whole-file preview (envelope, quick sonogram, automatic level) of the
+//!   Open file explorer.
+//!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
 pub mod fsk;
@@ -33,6 +36,7 @@ pub mod measure;
 pub mod ofdm;
 pub mod ops;
 pub mod phaseplane;
+pub mod preview;
 pub mod sonogram;
 
 pub use ops::{Derived, Needs, OpError, OpKind, OpParams, Operation};

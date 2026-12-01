@@ -144,11 +144,20 @@ pub type JobValue = Result<JobResult, String>;
 /// Return type of a job closure: `Err(Cancelled)` on cancellation.
 pub type JobBody = Result<JobValue, Cancelled>;
 
+/// Data format of `path` before any user choice: a WAV's sample data from its header
+/// (`sa_io::wav_as_data`), else the sidecar / file-name guess.
+pub fn data_format_of(path: &std::path::Path) -> RawFormat {
+    sa_io::FileProbe::probe(path)
+        .ok()
+        .and_then(|p| p.default_format())
+        .unwrap_or_else(|| sa_io::guess_raw_format(path))
+}
+
 /// Parse a WAV header.
 pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
     if force_raw || sa_io::looks_raw(&path) {
         let hints = sa_io::RawHints::from_path(&path);
-        let format = sa_io::guess_raw_format(&path);
+        let format = data_format_of(&path);
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
@@ -162,7 +171,7 @@ pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
         })
         .map_err(|e| {
             let hint = if sa_io::not_wav_hint(&path) {
-                " — use File ▸ Open As Data… to read it as raw samples"
+                " — use File ▸ Open file... with Use options to read it as data"
             } else {
                 ""
             };
@@ -229,6 +238,11 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                         },
                         "interleaved_iq": fmt.interleaved_iq,
                         "sample_rate": fmt.sample_rate,
+                        "data_start": fmt.data_start,
+                        "data_len": fmt.data_len,
+                        "channels": fmt.channels,
+                        "channel": fmt.channel,
+                        "prescale": fmt.prescale,
                     }),
                 ),
                 details,
@@ -861,6 +875,7 @@ pub fn save(
                     endianness: Endianness::Little,
                     interleaved_iq: matches!(samples, Samples::Complex(_)),
                     sample_rate,
+                    ..RawFormat::default()
                 },
                 m,
             )
@@ -979,6 +994,7 @@ mod tests {
                     endianness: Endianness::Little,
                     interleaved_iq: true,
                     sample_rate: 9600.0,
+                    ..RawFormat::default()
                 }),
             ),
         ] {

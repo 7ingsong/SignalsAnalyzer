@@ -25,6 +25,12 @@ struct Cli {
 enum Command {
     /// Print format information, duration, sample rate and peak/RMS per channel.
     Info(InfoArgs),
+    /// Quick preview of a whole file, as in the app's Open file explorer: the detected format
+    /// (WAV header, or the guessed data format), a bounded strided read (multi-GB files read
+    /// at most --budget-mb), the envelope peak, the strongest line and optionally the quick
+    /// sonogram as a PNG. RAW options (--type, --raw-sr, --data-start, --prescale…) are SA's
+    /// "Use options".
+    Preview(PreviewArgs),
     /// Generate a test signal into a WAV file.
     Gen(GenArgs),
     /// Render a sonogram PNG (same STFT and palettes as the app).
@@ -372,6 +378,26 @@ struct InfoArgs {
 }
 
 #[derive(Debug, Args)]
+struct PreviewArgs {
+    /// Input file (WAV, or any file as data).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// Preview columns.
+    #[arg(long, default_value_t = 512)]
+    columns: usize,
+    /// Most bytes read, in MiB (files whose data fit are read completely).
+    #[arg(long = "budget-mb", default_value_t = 16)]
+    budget_mb: u64,
+    /// FFT size of the quick sonogram.
+    #[arg(long, default_value_t = 512)]
+    fft: usize,
+    /// Write the quick sonogram (automatic level) to this PNG.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct RawArgs {
     /// Read the file as headerless samples ("Open As Data"). Implied by --type and by a raw
     /// extension (.cf32, .cs16, .cs8, .cu8, .raw, .iq, .bin…); other files without a RIFF
@@ -393,12 +419,32 @@ struct RawArgs {
     /// RAW sample rate in Hz (default: from the file name or the sidecar, else 8000).
     #[arg(long = "raw-sr", value_name = "HZ", allow_negative_numbers = true)]
     raw_sr: Option<f64>,
+    /// SA's "Data start": bytes skipped at the start of the file (implies --raw; a WAV is
+    /// then read as data with its header's format).
+    #[arg(long = "data-start", value_name = "BYTES")]
+    data_start: Option<u64>,
+    /// SA's pre-scaler: gain applied while reading as data (implies --raw).
+    #[arg(long, value_name = "X")]
+    prescale: Option<f32>,
+    /// Interleaved channels in a data file, 1–16 (implies --raw; with --iq each channel is an
+    /// I/Q pair).
+    #[arg(long = "raw-channels", value_name = "N")]
+    raw_channels: Option<u16>,
+    /// Channel to read from a multi-channel data file, 1-based (SA's `Ch - N`).
+    #[arg(long = "raw-channel", value_name = "K")]
+    raw_channel: Option<u16>,
 }
 
 impl RawArgs {
     /// `true` if `file` is read as headerless data.
     fn is_raw(&self, file: &std::path::Path) -> bool {
-        self.raw || self.sample_type.is_some() || sa_io::looks_raw(file)
+        self.raw
+            || self.sample_type.is_some()
+            || self.data_start.is_some()
+            || self.prescale.is_some()
+            || self.raw_channels.is_some()
+            || self.raw_channel.is_some()
+            || sa_io::looks_raw(file)
     }
 }
 
@@ -563,6 +609,7 @@ fn main() -> Result<()> {
 fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
     match cmd {
         Command::Info(a) => info(&a, out),
+        Command::Preview(a) => preview(&a, out),
         Command::Gen(a) => gen_signal(&a, out),
         Command::Sonogram(a) => sonogram(&a, out),
         Command::Op(a) => run_op(&a, out),
@@ -1186,6 +1233,7 @@ fn save_signal(
                 endianness: Endianness::Little,
                 interleaved_iq: matches!(s, Samples::Complex(_)),
                 sample_rate: sr,
+                ..RawFormat::default()
             };
             sa_io::write_sidecar_meta(path, &fmt, meta).with_context(ctx)?;
             Ok(())
@@ -1195,12 +1243,36 @@ fn save_signal(
 
 /// RAW format of `file`: sidecar or file-name hints, overridden by the explicit flags.
 fn raw_format(file: &std::path::Path, r: &RawArgs) -> RawFormat {
-    let mut f = sa_io::guess_raw_format(file);
+    // A WAV read as data starts from its header's format (data offset, type, rate).
+    let probe = sa_io::FileProbe::probe(file).ok();
+    let wav = probe.as_ref().is_some_and(|p| p.is_wav());
+    let mut f = probe
+        .as_ref()
+        .and_then(|p| p.default_format())
+        .unwrap_or_else(|| sa_io::guess_raw_format(file));
     if let Some((t, iq)) = r.sample_type {
         f.sample_type = t;
         f.interleaved_iq = iq || r.iq;
+        if f.interleaved_iq {
+            f.channels = 1;
+            f.channel = 0;
+        }
     } else if r.iq {
         f.interleaved_iq = true;
+    }
+    if let Some(n) = r.raw_channels {
+        f.channels = n;
+        f.channel = 0;
+    }
+    if let Some(k) = r.raw_channel {
+        f.channel = k.saturating_sub(1);
+    }
+    if let Some(d) = r.data_start {
+        f.data_start = d;
+        f.data_len = None;
+    }
+    if let Some(g) = r.prescale {
+        f.prescale = g;
     }
     if let Some(e) = r.endian {
         f.endianness = match e {
@@ -1210,7 +1282,8 @@ fn raw_format(file: &std::path::Path, r: &RawArgs) -> RawFormat {
     }
     if let Some(sr) = r.raw_sr {
         f.sample_rate = sr;
-    } else if sa_io::read_sidecar(file).is_none()
+    } else if !wav
+        && sa_io::read_sidecar(file).is_none()
         && sa_io::RawHints::from_path(file).sample_rate.is_none()
     {
         eprintln!(
@@ -1313,6 +1386,121 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         sig.info.sample_rate / a.fft as f64,
         a.output.display()
     )?;
+    Ok(())
+}
+
+/// `sa preview`: the explorer's preview (probe → bounded strided read → envelope + quick
+/// sonogram) without the UI.
+fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
+    let probe = sa_io::FileProbe::probe(&a.file)
+        .with_context(|| format!("opening {}", a.file.display()))?;
+    writeln!(out, "File: {}", a.file.display())?;
+    writeln!(out, "Detected: {}", probe.format_line())?;
+    if let Some(n) = &probe.note {
+        writeln!(out, "Note: {n}")?;
+    }
+    for l in probe.express_lines() {
+        writeln!(out, "  {l}")?;
+    }
+    let use_options = a.raw.raw
+        || a.raw.sample_type.is_some()
+        || a.raw.iq
+        || a.raw.raw_sr.is_some()
+        || a.raw.endian.is_some()
+        || a.raw.data_start.is_some()
+        || a.raw.prescale.is_some()
+        || a.raw.raw_channels.is_some()
+        || a.raw.raw_channel.is_some();
+    let fmt = if use_options {
+        let f = raw_format(&a.file, &a.raw);
+        writeln!(
+            out,
+            "Use options: {}, {} Hz",
+            f.short_description(),
+            f.sample_rate
+        )?;
+        f
+    } else {
+        probe
+            .default_format()
+            .context("this codec cannot be read as data (no preview)")?
+    };
+    let plan = sa_io::ReadPlan {
+        columns: a.columns.max(1),
+        min_frames: a.fft.max(8),
+        budget_bytes: a.budget_mb.max(1) << 20,
+    };
+    let t0 = std::time::Instant::now();
+    let read = sa_io::read_strided(&a.file, &fmt, &plan, &|| false)
+        .with_context(|| format!("reading {}", a.file.display()))?;
+    let pv = sa_analysis::preview::compute(
+        &read.chunks,
+        read.total_frames,
+        read.whole,
+        fmt.sample_rate,
+        &sa_analysis::preview::PreviewParams {
+            fft_size: a.fft.max(8),
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .map_err(|_| anyhow::anyhow!("cancelled"))?;
+    writeln!(
+        out,
+        "Read: {} bytes in {} columns ({}), {} ms",
+        read.bytes_read,
+        pv.cols,
+        if read.whole {
+            "whole file"
+        } else {
+            "decimated"
+        },
+        t0.elapsed().as_millis()
+    )?;
+    writeln!(
+        out,
+        "Frames: {} ({:.3} s, {})",
+        pv.total_frames,
+        pv.duration_secs(),
+        if pv.kind == sa_core::SignalKind::Complex {
+            "complex I/Q"
+        } else {
+            "real"
+        }
+    )?;
+    writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
+    if let Some((f, db)) = pv.strongest() {
+        writeln!(out, "Strongest line: {f:.1} Hz ({db:.1} dB)")?;
+    }
+    writeln!(
+        out,
+        "Level: floor {:.1} dB, top {:.1} dB",
+        pv.floor_db, pv.top_db
+    )?;
+    if let Some(o) = &a.output
+        && pv.cols > 0
+    {
+        let img = sa_render::render_columns(
+            &pv.sono,
+            &pv.peaks,
+            pv.bins,
+            &sa_render::LevelMap {
+                top_db: pv.top_db,
+                range_db: pv.range_db,
+                alc: false,
+            },
+            sa_render::Palette::Sa,
+        );
+        img.save_png(o)
+            .with_context(|| format!("writing {}", o.display()))?;
+        writeln!(
+            out,
+            "Wrote {}x{} preview to {}",
+            img.width,
+            img.height,
+            o.display()
+        )?;
+    }
     Ok(())
 }
 
@@ -1667,6 +1855,71 @@ mod tests {
             let cli = Cli::try_parse_from(std::iter::once("sa").chain(args.iter().copied()));
             assert!(cli.is_ok(), "{args:?}: {:?}", cli.err());
         }
+    }
+
+    #[test]
+    fn preview_and_data_options() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 6-byte junk header, then cf32 frames of a tone at +SR/4.
+        let p = dir.join("x_8000SPS.dat");
+        let mut bytes = vec![0x55u8; 6];
+        for k in 0..16_000 {
+            let ph = std::f64::consts::FRAC_PI_2 * k as f64;
+            bytes.extend_from_slice(&(0.25 * ph.cos() as f32).to_le_bytes());
+            bytes.extend_from_slice(&(0.25 * ph.sin() as f32).to_le_bytes());
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let ps = p.to_str().unwrap();
+        let png = dir.join("p.png");
+        let text = run(&[
+            "preview",
+            ps,
+            "--type",
+            "cf32",
+            "--data-start",
+            "6",
+            "--prescale",
+            "2",
+            "-o",
+            png.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            text.contains("Use options: RAW f32 LE I/Q @6 ×2, 8000 Hz"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Frames: 16000 (2.000 s, complex I/Q)"),
+            "{text}"
+        );
+        assert!(text.contains("whole file"), "{text}");
+        assert!(text.contains("Envelope peak: 0.5"), "{text}");
+        assert!(text.contains("Strongest line: 2000.0 Hz"), "{text}");
+        assert!(png.exists());
+        // Without the data start the frames are misaligned: no clean line at 2000 Hz.
+        let text = run(&["preview", ps, "--type", "cf32"]).unwrap();
+        assert!(!text.contains("Strongest line: 2000.0 Hz"), "{text}");
+        // Same options in `info`.
+        let text = run(&["info", ps, "--type", "cf32", "--data-start", "6"]).unwrap();
+        assert!(text.contains("Samples: 16000"), "{text}");
+        // Channel 2 of 2 (Q) as a real signal.
+        let text = run(&[
+            "info",
+            ps,
+            "--type",
+            "f32",
+            "--data-start",
+            "6",
+            "--raw-channels",
+            "2",
+            "--raw-channel",
+            "2",
+        ])
+        .unwrap();
+        assert!(text.contains("Kind: real"), "{text}");
+        assert!(text.contains("ch 2/2"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

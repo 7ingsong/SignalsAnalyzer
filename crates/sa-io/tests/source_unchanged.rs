@@ -89,6 +89,7 @@ fn read_raw_every_way(p: &Path) {
                         endianness: e,
                         interleaved_iq: iq,
                         sample_rate: 8000.0,
+                        ..RawFormat::default()
                     },
                 )
                 .unwrap();

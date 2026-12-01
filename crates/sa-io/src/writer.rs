@@ -418,6 +418,7 @@ mod tests {
             endianness: Endianness::Big,
             interleaved_iq: true,
             sample_rate: 1.0,
+            ..RawFormat::default()
         };
         assert_eq!(decode_raw(&buf, &fmt).unwrap(), s);
     }

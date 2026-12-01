@@ -1,0 +1,1710 @@
+//! SA's own **Open file** explorer (6.1.1.3 / 6.1.1.5; help items 146/147 and 150/151): one
+//! `File ▸ Open file...` for WAV files and for any file read as data.
+//!
+//! * Directory navigation (Back, Up, Update, editable path), a file list with Name / Type /
+//!   Size / Date, fast search in the file name and a `Signals` / `All files` filter. The last
+//!   directory is remembered between sessions.
+//! * "Express data of file" box: the header info (`Wave tag`, `Channels`, `Freq rate`,
+//!   `Bits per sample`, `Data size`) in white for SA's standard records (PCM 16-bit mono) and
+//!   yellow for everything else; for data files the guessed format and where it came from.
+//! * Preview of the whole file (SA "Auto preview" / "Hot track"): the amplitude envelope and a
+//!   quick sonogram with an automatic level, for the selected file and — with Auto preview
+//!   on — for the file under the pointer. Computed by a cancellable background job; moving
+//!   to another file cancels the previous one; large files are read in a bounded number of
+//!   strided chunks (`sa_io::read_strided`), so a multi-gigabyte record previews in a
+//!   fraction of a second.
+//! * `Use options` (off by default): Bits, byte order (A = little, B = big), Channels and the
+//!   channel (`All - I/Q`, `Ch - N`), Data start, Freq rate and the pre-scaler. Every change
+//!   updates the preview, so the right format / rate of an unknown record can be found by
+//!   looking at the sonogram. With Use options on, Ok opens the file as data with these
+//!   options; off, by its header (WAV) or the guessed data format.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+use sa_analysis::preview::{self, FilePreview, PreviewParams};
+
+use sa_io::{
+    ChannelPick, DataOptions, Endianness, FileProbe, MAX_CHANNELS, RawFormat, ReadPlan, SampleType,
+};
+use sa_jobs::{Cancelled, JobContext, JobHandle, JobOutcome};
+
+/// How long the pointer rests on a file before Hot track previews it.
+const HOVER_DWELL: Duration = Duration::from_millis(120);
+/// Finished previews kept for going back and forth.
+const CACHE: usize = 24;
+/// SA's explorer colours: blue background, yellow graph, white / yellow info text.
+const BG: Color32 = Color32::from_rgb(0, 0, 120);
+const GRAPH: Color32 = Color32::from_rgb(255, 230, 0);
+const GRAPH_RMS: Color32 = Color32::from_rgb(255, 255, 160);
+const FULL_SCALE: Color32 = Color32::from_rgb(230, 30, 30);
+const INFO_STD: Color32 = Color32::WHITE;
+const INFO_WARN: Color32 = Color32::from_rgb(255, 230, 0);
+
+/// What a preview is computed for: a file, and the data format when Use options is on
+/// (`None`: the header / guessed format).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewKey {
+    pub path: PathBuf,
+    pub format: Option<RawFormat>,
+}
+
+/// A finished preview.
+#[derive(Debug)]
+pub struct PreviewData {
+    pub probe: FileProbe,
+    /// Format the preview was read with (`None`: not readable as data, e.g. ADPCM WAV).
+    pub format: Option<RawFormat>,
+    pub preview: Option<FilePreview>,
+    /// The quick sonogram rendered with the automatic level.
+    pub image: Option<sa_render::RgbaImage>,
+    /// Bytes read from the file.
+    pub bytes_read: u64,
+    pub elapsed: Duration,
+}
+
+/// Outcome of a preview job: the data, or a user-facing error.
+pub type PreviewResult = Result<Arc<PreviewData>, String>;
+
+/// Probe `path`, read a bounded strided preview with `format` (else the header / guessed
+/// format) and build the envelope and quick sonogram. Runs in a job; cancellable between
+/// chunks and columns.
+pub fn preview_job(
+    path: &Path,
+    format: Option<RawFormat>,
+    plan: &ReadPlan,
+    ctx: &JobContext,
+) -> Result<PreviewResult, Cancelled> {
+    let t0 = Instant::now();
+    let probe = match FileProbe::probe(path) {
+        Ok(p) => p,
+        Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
+    };
+    ctx.check()?;
+    let fmt = format.or_else(|| probe.default_format());
+    let mut data = PreviewData {
+        probe,
+        format: fmt,
+        preview: None,
+        image: None,
+        bytes_read: 0,
+        elapsed: Duration::ZERO,
+    };
+    if let Some(fmt) = fmt {
+        let cancel = || ctx.is_cancelled();
+        let read = match sa_io::read_strided(path, &fmt, plan, &cancel) {
+            Ok(r) => r,
+            Err(sa_io::Error::Cancelled) => return Err(Cancelled),
+            Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
+        };
+        ctx.set_progress(0.5);
+        data.bytes_read = read.bytes_read;
+        let pv = preview::compute(
+            &read.chunks,
+            read.total_frames,
+            read.whole,
+            fmt.sample_rate,
+            &PreviewParams::default(),
+            &cancel,
+        )
+        .map_err(|_| Cancelled)?;
+        if pv.cols > 0 {
+            data.image = Some(sa_render::render_columns(
+                &pv.sono,
+                &pv.peaks,
+                pv.bins,
+                &sa_render::LevelMap {
+                    top_db: pv.top_db,
+                    range_db: pv.range_db,
+                    alc: false,
+                },
+                sa_render::Palette::Sa,
+            ));
+        }
+        data.preview = Some(pv);
+    }
+    data.elapsed = t0.elapsed();
+    Ok(Ok(Arc::new(data)))
+}
+
+/// The preview job of the explorer: at most one running; asking for another key cancels it.
+/// Finished previews are cached by key.
+#[derive(Default)]
+pub struct PreviewCtl {
+    running: Option<(PreviewKey, JobHandle<PreviewResult>)>,
+    shown: Option<(PreviewKey, PreviewResult)>,
+    cache: Vec<(PreviewKey, Arc<PreviewData>)>,
+    /// Jobs started (for tests and the status line).
+    pub started: u64,
+}
+
+impl std::fmt::Debug for PreviewCtl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewCtl")
+            .field("running", &self.running.as_ref().map(|(k, _)| k))
+            .field("shown", &self.shown.as_ref().map(|(k, _)| k))
+            .field("started", &self.started)
+            .finish()
+    }
+}
+
+impl PreviewCtl {
+    /// Show the preview of `key`: from the cache, or by starting `job` (cancelling the
+    /// running job of another key).
+    pub fn want_with<F>(&mut self, key: PreviewKey, job: F)
+    where
+        F: FnOnce(&JobContext) -> Result<PreviewResult, Cancelled> + Send + 'static,
+    {
+        if self.running.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        if self.shown.as_ref().is_some_and(|(k, _)| *k == key) {
+            // Back to what is shown: the preview of another file is no longer wanted.
+            self.cancel();
+            return;
+        }
+        if let Some((_, d)) = self.cache.iter().find(|(k, _)| *k == key) {
+            self.shown = Some((key, Ok(Arc::clone(d))));
+            // A preview of another file still running is no longer wanted.
+            self.cancel();
+            return;
+        }
+        self.cancel();
+        self.started += 1;
+        let name = key
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.running = Some((key, sa_jobs::spawn(format!("Preview {name}"), job)));
+    }
+
+    /// [`PreviewCtl::want_with`] with [`preview_job`].
+    pub fn want(&mut self, key: PreviewKey) {
+        let (path, fmt) = (key.path.clone(), key.format);
+        self.want_with(key, move |ctx| {
+            preview_job(&path, fmt, &ReadPlan::default(), ctx)
+        });
+    }
+
+    /// Cancel the running job (its result is dropped).
+    pub fn cancel(&mut self) {
+        if let Some((_, h)) = self.running.take() {
+            h.cancel();
+        }
+    }
+
+    /// Collect a finished job; `true` if what is shown changed.
+    pub fn poll(&mut self) -> bool {
+        let Some((_, h)) = &mut self.running else {
+            return false;
+        };
+        let Some(outcome) = h.take_result() else {
+            return false;
+        };
+        let (key, _) = self.running.take().expect("running");
+        match outcome {
+            JobOutcome::Done(r) => {
+                if let Ok(d) = &r {
+                    self.cache.retain(|(k, _)| *k != key);
+                    self.cache.push((key.clone(), Arc::clone(d)));
+                    // Opening with Use options prefilled from the header gives the same
+                    // picture: cache it under the explicit format too.
+                    if key.format.is_none()
+                        && let Some(f) = d.format
+                    {
+                        let alias = PreviewKey {
+                            path: key.path.clone(),
+                            format: Some(f),
+                        };
+                        self.cache.retain(|(k, _)| *k != alias);
+                        self.cache.push((alias, Arc::clone(d)));
+                    }
+                    if self.cache.len() > CACHE {
+                        let n = self.cache.len() - CACHE;
+                        self.cache.drain(..n);
+                    }
+                }
+                self.shown = Some((key, r));
+                true
+            }
+            JobOutcome::Cancelled => false,
+            JobOutcome::Panicked(m) => {
+                self.shown = Some((key, Err(format!("preview failed: {m}"))));
+                true
+            }
+        }
+    }
+
+    /// `true` while a job runs.
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Key and result shown.
+    pub fn shown(&self) -> Option<&(PreviewKey, PreviewResult)> {
+        self.shown.as_ref()
+    }
+
+    /// Key of the running job.
+    #[cfg(test)]
+    pub fn running_key(&self) -> Option<&PreviewKey> {
+        self.running.as_ref().map(|(k, _)| k)
+    }
+
+    /// Forget all previews (Update).
+    pub fn clear(&mut self) {
+        self.cancel();
+        self.shown = None;
+        self.cache.clear();
+    }
+}
+
+/// A row of the file list.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// `Folder`, `wav`, `cf32 I/Q`, `data`, or the extension.
+    pub kind: String,
+    /// A signal file (WAV by header, or a data extension).
+    pub signal: bool,
+}
+
+/// Type column of a file: WAV by its RIFF header whatever the extension (as SA), SDR data
+/// extensions with their sample type, else the extension.
+pub fn file_kind(path: &Path) -> (String, bool) {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if sa_io::has_riff_header(path) {
+        return ("wav".into(), true);
+    }
+    if sa_io::has_raw_extension(path) {
+        let k = match sa_io::parse_raw_kind(&ext) {
+            Some((t, true)) => format!("{t} I/Q"),
+            Some((t, false)) => t.to_string(),
+            None => format!("data .{ext}"),
+        };
+        return (k, true);
+    }
+    // MP3 and other containers are listed with the signals (F-2), opened by their header.
+    let audio = matches!(ext.as_str(), "wav" | "mp3" | "wave");
+    (ext, audio)
+}
+
+/// List `dir`: folders first, then files, by name (case-insensitive); hidden entries skipped.
+pub fn list_dir(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        if cancel() {
+            return Err("cancelled".into());
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = e.path();
+        // Follow symlinks (folders' links count as folders).
+        let md = std::fs::metadata(&path).ok();
+        let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+        let (kind, signal) = if is_dir {
+            ("Folder".to_string(), false)
+        } else {
+            file_kind(&path)
+        };
+        out.push(Entry {
+            name,
+            path,
+            is_dir,
+            size: md.as_ref().map_or(0, |m| m.len()),
+            modified: md.and_then(|m| m.modified().ok()),
+            kind,
+            signal,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Fast search: entries whose name contains `query` (case-insensitive); with `signals_only`
+/// only folders and signal files.
+pub fn filter_entries<'a>(entries: &'a [Entry], query: &str, signals_only: bool) -> Vec<&'a Entry> {
+    let q = query.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|e| !signals_only || e.is_dir || e.signal)
+        .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
+        .collect()
+}
+
+/// File where the last directory is remembered.
+fn last_dir_file() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/Signals Analyzer"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Signals Analyzer"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|c| c.join("signals-analyzer"))
+    };
+    base.map(|b| b.join("last_dir.txt"))
+}
+
+fn load_last_dir() -> Option<PathBuf> {
+    let s = std::fs::read_to_string(last_dir_file()?).ok()?;
+    let p = PathBuf::from(s.trim());
+    p.is_dir().then_some(p)
+}
+
+fn save_last_dir(dir: &Path) {
+    if let Some(f) = last_dir_file() {
+        if let Some(parent) = f.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+    }
+}
+
+/// What the user chose.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExplorerAction {
+    /// Open by the header (WAV: channel question for stereo) — Use options off.
+    OpenHeader(PathBuf),
+    /// Open as data with this format (Use options on, or a data file).
+    OpenData(PathBuf, RawFormat),
+}
+
+/// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
+const BITS: [(SampleType, &str); 7] = [
+    (SampleType::U8, "8 (unsigned)"),
+    (SampleType::I8, "8 (signed)"),
+    (SampleType::I16, "16"),
+    (SampleType::I24, "24"),
+    (SampleType::I32, "32"),
+    (SampleType::F32, "float 32"),
+    (SampleType::F64, "float 64"),
+];
+
+/// SDR presets of the Bits list: type + two channels as I/Q.
+const PRESETS: [(&str, SampleType); 4] = [
+    ("cf32", SampleType::F32),
+    ("cs16", SampleType::I16),
+    ("cs8", SampleType::I8),
+    ("cu8", SampleType::U8),
+];
+
+/// The Open file explorer.
+pub struct Explorer {
+    pub open: bool,
+    dir: PathBuf,
+    path_text: String,
+    back: Vec<PathBuf>,
+    entries: Vec<Entry>,
+    listing: Option<JobHandle<Result<Vec<Entry>, String>>>,
+    list_error: Option<String>,
+    search: String,
+    signals_only: bool,
+    selected: Option<PathBuf>,
+    /// File under the pointer and since when.
+    hover: Option<(PathBuf, Instant)>,
+    /// SA "Auto preview" (Hot track): preview the file under the pointer.
+    pub auto_preview: bool,
+    /// SA "Use options".
+    pub use_options: bool,
+    pub opts: DataOptions,
+    /// File the options were prefilled for, and whether it was a WAV.
+    opts_for: Option<PathBuf>,
+    opts_from_wav: bool,
+    /// Screenshot mode: the pointer position is unknown, so Hot track is ignored.
+    pub ignore_pointer: bool,
+    pub preview: PreviewCtl,
+    tex: Option<(PreviewKey, egui::TextureHandle)>,
+    /// Remember the directory between sessions (off in screenshot mode and tests).
+    persist: bool,
+    /// Scroll the list to the selected row once.
+    scroll_to_selected: bool,
+}
+
+impl std::fmt::Debug for Explorer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Explorer")
+            .field("dir", &self.dir)
+            .field("selected", &self.selected)
+            .field("use_options", &self.use_options)
+            .finish()
+    }
+}
+
+impl Explorer {
+    /// A closed explorer at the remembered directory (else the home / current directory).
+    pub fn new(persist: bool) -> Explorer {
+        let dir = persist
+            .then(load_last_dir)
+            .flatten()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        Explorer {
+            open: false,
+            path_text: dir.display().to_string(),
+            dir,
+            back: Vec::new(),
+            entries: Vec::new(),
+            listing: None,
+            list_error: None,
+            search: String::new(),
+            signals_only: true,
+            selected: None,
+            hover: None,
+            auto_preview: true,
+            use_options: false,
+            opts: DataOptions::default(),
+            opts_for: None,
+            opts_from_wav: false,
+            ignore_pointer: false,
+            preview: PreviewCtl::default(),
+            tex: None,
+            persist,
+            scroll_to_selected: false,
+        }
+    }
+
+    /// Open the window at the current directory.
+    pub fn show(&mut self) {
+        self.open = true;
+        self.refresh();
+    }
+
+    /// Open the window with `file` selected (drag-and-drop of a data file, `--show open`),
+    /// optionally with Use options on and prefilled with `opts`.
+    pub fn show_file(&mut self, file: &Path, opts: Option<RawFormat>) {
+        let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        if let Some(d) = file.parent() {
+            self.set_dir(d.to_path_buf(), false);
+        }
+        self.open = true;
+        self.refresh();
+        self.select(file.clone());
+        self.scroll_to_selected = true;
+        if let Some(f) = opts {
+            self.use_options = true;
+            self.opts = DataOptions::from_format(&f);
+            self.opts_for = Some(file);
+            self.opts_from_wav = false;
+        }
+    }
+
+    fn set_dir(&mut self, dir: PathBuf, remember: bool) {
+        if remember && dir != self.dir {
+            self.back.push(self.dir.clone());
+        }
+        self.path_text = dir.display().to_string();
+        self.dir = dir;
+        self.search.clear();
+    }
+
+    fn go(&mut self, dir: PathBuf) {
+        self.set_dir(dir, true);
+        self.refresh();
+    }
+
+    /// Re-read the directory (SA's Update).
+    pub fn refresh(&mut self) {
+        let dir = self.dir.clone();
+        self.listing = Some(sa_jobs::spawn("List folder", move |ctx| {
+            let cancel = || ctx.is_cancelled();
+            let r = list_dir(&dir, &cancel);
+            ctx.check()?;
+            Ok(r)
+        }));
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.selected.as_ref() != Some(&path) {
+            self.selected = Some(path);
+            // SA: the pre-scaler goes back to 1 for another record.
+            self.opts.prescale = 1.0;
+        }
+    }
+
+    /// `true` while the listing or a preview runs (screenshot mode waits for it).
+    pub fn busy(&self) -> bool {
+        self.open && (self.listing.is_some() || self.preview.busy())
+    }
+
+    /// The preview key the explorer wants now: the hovered file (Auto preview, after a short
+    /// dwell), else the selected one with the options when Use options is on.
+    fn wanted(&self) -> Option<PreviewKey> {
+        if self.auto_preview
+            && !self.ignore_pointer
+            && let Some((p, t)) = &self.hover
+            && t.elapsed() >= HOVER_DWELL
+            && Some(p) != self.selected.as_ref()
+        {
+            return Some(PreviewKey {
+                path: p.clone(),
+                format: None,
+            });
+        }
+        let path = self.selected.clone()?;
+        let format = (self.use_options && self.opts_for.as_ref() == Some(&path))
+            .then(|| self.opts.to_format());
+        Some(PreviewKey { path, format })
+    }
+
+    /// Prefill the options for the selected file from its preview (header / guess), or keep
+    /// them for a file of the same data type (same extension, no header).
+    fn sync_options(&mut self) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        if self.opts_for.as_ref() == Some(&sel) {
+            return;
+        }
+        let Some((k, Ok(d))) = self.preview.shown() else {
+            return;
+        };
+        if k.path != sel {
+            return;
+        }
+        // Another data file of the same type keeps the options (a folder of unknown records
+        // is usually one format); anything else is prefilled from its header / guess.
+        let same_kind = self.use_options
+            && !d.probe.is_wav()
+            && !self.opts_from_wav
+            && self
+                .opts_for
+                .as_ref()
+                .is_some_and(|p| p.extension() == sel.extension());
+        if !same_kind && let Some(f) = d.format {
+            self.opts = DataOptions::from_format(&f);
+        }
+        self.opts_from_wav = d.probe.is_wav();
+        self.opts.prescale = 1.0;
+        self.opts_for = Some(sel);
+    }
+
+    /// Per-frame bookkeeping: listing and preview jobs.
+    fn poll(&mut self) {
+        if let Some(h) = &mut self.listing
+            && let Some(o) = h.take_result()
+        {
+            self.listing = None;
+            match o {
+                JobOutcome::Done(Ok(v)) => {
+                    self.entries = v;
+                    self.list_error = None;
+                }
+                JobOutcome::Done(Err(e)) => {
+                    self.entries.clear();
+                    self.list_error = Some(e);
+                }
+                JobOutcome::Cancelled => {}
+                JobOutcome::Panicked(m) => self.list_error = Some(m),
+            }
+        }
+        self.preview.poll();
+        // The options always show the selected file's format (greyed while Use options is
+        // off), so switching them on starts from what the file is.
+        self.sync_options();
+        if let Some(k) = self.wanted() {
+            self.preview.want(k);
+        }
+    }
+
+    /// Draw the explorer; returns the user's choice when Ok / double-click.
+    pub fn ui(&mut self, ctx: &egui::Context) -> Option<ExplorerAction> {
+        if !self.open {
+            return None;
+        }
+        self.poll();
+        let mut action = None;
+        let mut open = true;
+        let screen = ctx.content_rect();
+        let size = Vec2::new(
+            (screen.width() - 40.0).clamp(640.0, 1100.0),
+            (screen.height() - 60.0).clamp(480.0, 760.0),
+        );
+        egui::Window::new("SA Open file")
+            .id(egui::Id::unique("sa_open_file"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(size)
+            .default_pos(screen.center() - size / 2.0)
+            .show(ctx, |ui| action = self.body(ui));
+        if !open {
+            self.close();
+        }
+        if self.busy() || self.hover.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        if let Some(a) = &action {
+            if self.persist
+                && let ExplorerAction::OpenHeader(p) | ExplorerAction::OpenData(p, _) = a
+                && let Some(d) = p.parent()
+            {
+                save_last_dir(d);
+            }
+            self.close();
+        }
+        action
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.preview.cancel();
+        self.listing = None;
+        self.hover = None;
+    }
+
+    /// The choice for Ok on the selected file.
+    fn choice(&self) -> Option<ExplorerAction> {
+        let path = self.selected.clone()?;
+        if self.use_options && self.opts_for.as_ref() == Some(&path) {
+            return Some(ExplorerAction::OpenData(path, self.opts.to_format()));
+        }
+        // A data file (no WAV header) opens with its guessed format.
+        if let Some((k, Ok(d))) = self.preview.shown()
+            && k.path == path
+            && !d.probe.is_wav()
+            && let Some(f) = d.format
+        {
+            return Some(ExplorerAction::OpenData(path, f));
+        }
+        Some(ExplorerAction::OpenHeader(path))
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
+        let mut action = None;
+        // Navigation row.
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.back.is_empty(), egui::Button::new("⬅"))
+                .on_hover_text("Back")
+                .clicked()
+                && let Some(d) = self.back.pop()
+            {
+                self.set_dir(d, false);
+                self.refresh();
+            }
+            if ui.button("⬆").on_hover_text("Up one folder").clicked()
+                && let Some(p) = self.dir.parent()
+            {
+                self.go(p.to_path_buf());
+            }
+            if ui
+                .button("⟳")
+                .on_hover_text("Update: re-read the folder and the previews")
+                .clicked()
+            {
+                self.preview.clear();
+                self.tex = None;
+                self.refresh();
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.path_text).desired_width(ui.available_width()),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let p = PathBuf::from(self.path_text.trim());
+                if p.is_dir() {
+                    self.go(p);
+                } else if p.is_file() {
+                    self.show_file(&p, None);
+                } else {
+                    self.path_text = self.dir.display().to_string();
+                }
+            }
+        });
+        ui.separator();
+        let total_h = ui.available_height();
+        let graph_h = (total_h * 0.38).clamp(150.0, 300.0);
+        let top_h = (total_h - graph_h - 58.0).max(160.0);
+        let side_w = 250.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(
+                Vec2::new(
+                    ui.available_width() - side_w - 2.0 * ui.spacing().item_spacing.x,
+                    top_h,
+                ),
+                |ui| {
+                    ui.set_min_height(top_h);
+                    ui.vertical(|ui| {
+                        let list_h = top_h - 30.0;
+                        action = self.file_list(ui, list_h).or(action.take());
+                        ui.horizontal(|ui| {
+                            ui.set_max_width(ui.available_width());
+                            ui.label("Search");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .desired_width((ui.available_width() - 130.0).max(60.0))
+                                    .hint_text("part of the file name"),
+                            );
+                            egui::ComboBox::from_id_salt("explorer_filter")
+                                .width(100.0)
+                                .selected_text(if self.signals_only {
+                                    "wav & data"
+                                } else {
+                                    "All files"
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.signals_only, true, "wav & data");
+                                    ui.selectable_value(&mut self.signals_only, false, "All files");
+                                });
+                        });
+                    });
+                },
+            );
+            ui.allocate_ui(Vec2::new(side_w, top_h), |ui| {
+                ui.set_width(side_w);
+                ui.vertical(|ui| {
+                    if let Some(a) = self.side_panel(ui) {
+                        action = Some(a);
+                    }
+                });
+            });
+        });
+        ui.separator();
+        self.graph(ui, graph_h);
+        // Status: format line and full path.
+        let (line, path) = self.status_lines();
+        ui.label(RichText::new(line).small());
+        ui.label(RichText::new(path).small().weak());
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close();
+        }
+        action
+    }
+
+    fn status_lines(&self) -> (String, String) {
+        let key = self.preview.shown().map(|(k, _)| k.path.clone());
+        let path = self
+            .hover_path()
+            .or(self.selected.clone())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.dir.display().to_string());
+        let line = match self.preview.shown() {
+            Some((k, Ok(d))) => {
+                let mut s = match (&k.format, &d.format) {
+                    (Some(f), _) => format!("Use options: {}", describe(f, d.probe.file_len)),
+                    _ => d.probe.format_line(),
+                };
+                if let Some(pv) = &d.preview {
+                    s.push_str(&format!(
+                        "  |  preview: {} ({} read in {} ms)",
+                        if pv.whole { "whole file" } else { "decimated" },
+                        bytes_text(d.bytes_read),
+                        d.elapsed.as_millis()
+                    ));
+                } else {
+                    s.push_str("  |  no preview: the codec cannot be read as data");
+                }
+                if let Some(n) = &d.probe.note {
+                    s = format!("{n}. {s}");
+                }
+                s
+            }
+            Some((_, Err(e))) => e.clone(),
+            None if self.preview.busy() => "Preview…".into(),
+            None => String::new(),
+        };
+        let line = if self.preview.busy() && key.is_some() {
+            format!("{line}  (updating…)")
+        } else {
+            line
+        };
+        (line, path)
+    }
+
+    fn hover_path(&self) -> Option<PathBuf> {
+        self.hover
+            .as_ref()
+            .filter(|_| self.auto_preview)
+            .map(|(p, _)| p.clone())
+    }
+
+    fn file_list(&mut self, ui: &mut egui::Ui, height: f32) -> Option<ExplorerAction> {
+        let mut action = None;
+        let rows: Vec<Entry> = filter_entries(&self.entries, &self.search, self.signals_only)
+            .into_iter()
+            .cloned()
+            .collect();
+        // Fast search: the first match becomes the selection.
+        if !self.search.trim().is_empty()
+            && !rows.iter().any(|e| Some(&e.path) == self.selected.as_ref())
+            && let Some(first) = rows.iter().find(|e| !e.is_dir)
+        {
+            self.select(first.path.clone());
+        }
+        let row_h = 18.0;
+        let w = ui.available_width();
+        let cols = [w - 300.0, 90.0, 90.0, 110.0];
+        // Header painted in exactly the list width (widgets with spacing would widen the
+        // window a little on every frame).
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+        let mut x = hr.left() + 4.0;
+        for (t, cw) in ["Name", "Type/Ext", "Size", "Date"].iter().zip(cols) {
+            ui.painter().text(
+                egui::pos2(x, hr.center().y),
+                egui::Align2::LEFT_CENTER,
+                *t,
+                egui::FontId::proportional(13.0),
+                ui.visuals().strong_text_color(),
+            );
+            x += cw;
+        }
+        let mut hovered_now = None;
+        let mut enter_dir = None;
+        let frame = egui::Frame::new().fill(BG).inner_margin(2.0);
+        frame.show(ui, |ui| {
+            ui.set_min_height(height - row_h - 8.0);
+            let mut sa = egui::ScrollArea::vertical()
+                .max_height(height - row_h - 8.0)
+                .auto_shrink([false, false]);
+            if self.scroll_to_selected
+                && let Some(i) = rows
+                    .iter()
+                    .position(|e| Some(&e.path) == self.selected.as_ref())
+            {
+                sa = sa.vertical_scroll_offset((i as f32 * row_h - 3.0 * row_h).max(0.0));
+                self.scroll_to_selected = false;
+            }
+            sa.show_rows(ui, row_h, rows.len(), |ui, range| {
+                for e in &rows[range] {
+                    let sel = Some(&e.path) == self.selected.as_ref();
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_h),
+                        Sense::click(),
+                    );
+                    let p = ui.painter_at(rect);
+                    if sel {
+                        p.rect_filled(rect, 0.0, Color32::from_rgb(0, 60, 200));
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 0.0, Color32::from_rgb(0, 30, 160));
+                    }
+                    let color = if e.is_dir {
+                        Color32::from_rgb(255, 220, 120)
+                    } else if e.signal {
+                        if sel {
+                            Color32::from_rgb(120, 255, 255)
+                        } else {
+                            Color32::WHITE
+                        }
+                    } else {
+                        Color32::from_gray(170)
+                    };
+                    let font = egui::FontId::proportional(13.0);
+                    let mut x = rect.left() + 4.0;
+                    let icon = if e.is_dir { "📁 " } else { "" };
+                    let texts = [
+                        format!("{icon}{}", e.name),
+                        e.kind.clone(),
+                        if e.is_dir {
+                            String::new()
+                        } else {
+                            e.size.to_string()
+                        },
+                        e.modified.map(date_text).unwrap_or_default(),
+                    ];
+                    for (k, (t, cw)) in texts.iter().zip(cols).enumerate() {
+                        let clip = egui::Rect::from_min_size(
+                            egui::pos2(x, rect.top()),
+                            Vec2::new(cw - 6.0, row_h),
+                        );
+                        let align = if k == 2 {
+                            egui::Align2::RIGHT_CENTER
+                        } else {
+                            egui::Align2::LEFT_CENTER
+                        };
+                        let pos = if k == 2 {
+                            egui::pos2(clip.right(), clip.center().y)
+                        } else {
+                            egui::pos2(clip.left(), clip.center().y)
+                        };
+                        p.with_clip_rect(clip)
+                            .text(pos, align, t, font.clone(), color);
+                        x += cw;
+                    }
+                    if resp.hovered() && !e.is_dir {
+                        hovered_now = Some(e.path.clone());
+                    }
+                    if resp.clicked() {
+                        if e.is_dir {
+                            self.selected = None;
+                        } else {
+                            self.select(e.path.clone());
+                        }
+                    }
+                    if resp.double_clicked() {
+                        if e.is_dir {
+                            enter_dir = Some(e.path.clone());
+                        } else {
+                            self.select(e.path.clone());
+                            action = self.choice();
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Update").clicked() {
+                            self.preview.clear();
+                            self.refresh();
+                            ui.close();
+                        }
+                        ui.checkbox(&mut self.auto_preview, "Auto preview");
+                        if ui.button("Cancel").clicked() {
+                            ui.close();
+                        }
+                    });
+                }
+            });
+            if let Some(e) = &self.list_error {
+                ui.colored_label(INFO_WARN, e);
+            } else if self.listing.is_some() && rows.is_empty() {
+                ui.colored_label(Color32::WHITE, "Reading the folder…");
+            }
+        });
+        if let Some(d) = enter_dir {
+            self.go(d);
+        }
+        // Hot track: remember when the pointer came to this file.
+        match (&hovered_now, &self.hover) {
+            (Some(p), Some((q, _))) if p == q => {}
+            (Some(p), _) => self.hover = Some((p.clone(), Instant::now())),
+            (None, _) => self.hover = None,
+        }
+        // Keyboard: arrows move the selection, Enter opens.
+        let (up, down, enter) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        if (up || down) && !ui.ctx().egui_wants_keyboard_input() {
+            let files: Vec<&Entry> = rows.iter().filter(|e| !e.is_dir).collect();
+            let cur = files
+                .iter()
+                .position(|e| Some(&e.path) == self.selected.as_ref());
+            let next = match (cur, up) {
+                (None, _) => Some(0),
+                (Some(i), true) => i.checked_sub(1),
+                (Some(i), false) => (i + 1 < files.len()).then_some(i + 1),
+            };
+            if let Some(n) = next.and_then(|n| files.get(n)) {
+                self.select(n.path.clone());
+                self.scroll_to_selected = true;
+            }
+        }
+        if enter && !ui.ctx().egui_wants_keyboard_input() && self.selected.is_some() {
+            action = self.choice();
+        }
+        action
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
+        let mut action = None;
+        // Express data of the file.
+        let (lines, standard) = match self.preview.shown() {
+            Some((_, Ok(d))) => (d.probe.express_lines(), d.probe.is_standard()),
+            Some((_, Err(e))) => (vec![e.clone()], false),
+            None => (Vec::new(), true),
+        };
+        egui::Frame::new()
+            .fill(BG)
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), 104.0));
+                ui.vertical_centered(|ui| {
+                    for l in &lines {
+                        ui.label(RichText::new(l).color(if standard {
+                            INFO_STD
+                        } else {
+                            INFO_WARN
+                        }));
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        let can = self.selected.is_some();
+        let r = ui.add_enabled(
+            can,
+            egui::Checkbox::new(&mut self.use_options, "Use options"),
+        );
+        let r = r.on_hover_text(
+            "Interpret the selected file with these options (Bits, Channels, Data start, Freq \
+             rate, pre-scaler) instead of its header",
+        );
+        if r.changed() && self.use_options {
+            // Prefill from the header / guess of the selected file.
+            self.opts_for = None;
+            self.sync_options();
+        }
+        let before = self.opts;
+        let mut new = self.opts;
+        ui.add_enabled_ui(self.use_options && can, |ui| {
+            egui::Grid::new("explorer_opts")
+                .num_columns(2)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Data start");
+                    let mut ds = new.data_start as f64;
+                    let (ch, _) = crate::ui_kit::num_field(
+                        ui,
+                        "explorer_data_start",
+                        &mut ds,
+                        |v| format!("{v:.0}"),
+                        110.0,
+                        false,
+                    );
+                    if ch && ds.is_finite() && ds >= 0.0 {
+                        new.data_start = ds.round() as u64;
+                        // A new start changes the data: read to the end of the file.
+                        new.data_len = None;
+                    }
+                    ui.end_row();
+                    ui.label("Channels");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut new.channels)
+                                .range(1..=MAX_CHANNELS)
+                                .speed(0.05),
+                        )
+                        .on_hover_text("Interleaved channels in the file (an I/Q file has 2)");
+                        egui::ComboBox::from_id_salt("explorer_channel")
+                            .width(80.0)
+                            .selected_text(new.pick.label())
+                            .show_ui(ui, |ui| {
+                                for c in new.channel_choices() {
+                                    ui.selectable_value(&mut new.pick, c, c.label());
+                                }
+                            });
+                    });
+                    ui.end_row();
+                    ui.label("Bits");
+                    egui::ComboBox::from_id_salt("explorer_bits")
+                        .width(130.0)
+                        .selected_text(bits_label(new.sample_type))
+                        .show_ui(ui, |ui| {
+                            for (t, l) in BITS {
+                                ui.selectable_value(&mut new.sample_type, t, l);
+                            }
+                            ui.separator();
+                            for (name, t) in PRESETS {
+                                let on = new.sample_type == t
+                                    && new.pick == ChannelPick::AllIq
+                                    && new.channels == 2;
+                                if ui.selectable_label(on, format!("{name} (I/Q)")).clicked() {
+                                    new.sample_type = t;
+                                    new.channels = 2;
+                                    new.pick = ChannelPick::AllIq;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Byte order");
+                    ui.add_enabled_ui(new.sample_type.bytes() > 1, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut new.endianness, Endianness::Little, "A")
+                                .on_hover_text("Little-endian (default)");
+                            ui.radio_value(&mut new.endianness, Endianness::Big, "B")
+                                .on_hover_text("Big-endian");
+                        });
+                    });
+                    ui.end_row();
+                    ui.label("Freq rate");
+                    let mut sr = new.sample_rate;
+                    let (ch, _) = crate::ui_kit::num_field(
+                        ui,
+                        "explorer_rate",
+                        &mut sr,
+                        |v| crate::info_overlay::num(v, 6),
+                        110.0,
+                        false,
+                    );
+                    if ch && sr.is_finite() && sr > 0.0 {
+                        new.sample_rate = sr;
+                    }
+                    ui.end_row();
+                    ui.label("Pre-scaler");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut new.prescale, 0.01..=1000.0)
+                                .logarithmic(true)
+                                .max_decimals(3),
+                        );
+                    });
+                    ui.end_row();
+                });
+        });
+        if let ChannelPick::Ch(c) = new.pick
+            && c >= new.channels
+        {
+            new.pick = ChannelPick::Ch(new.channels - 1);
+        }
+        if new != before {
+            self.opts.set_keep_prescale(new);
+        }
+        ui.checkbox(&mut self.auto_preview, "Auto preview")
+            .on_hover_text("Preview the file under the pointer (Hot track)");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can, egui::Button::new("Ok").min_size(Vec2::new(90.0, 24.0)))
+                .clicked()
+            {
+                action = self.choice();
+            }
+            if ui
+                .add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 24.0)))
+                .clicked()
+            {
+                self.close();
+            }
+        });
+        action
+    }
+
+    /// The preview: envelope (yellow on blue, full-scale lines in red) and the quick
+    /// sonogram below it.
+    fn graph(&mut self, ui: &mut egui::Ui, height: f32) {
+        let shown = self.preview.shown().cloned();
+        let w = ui.available_width();
+        let env_h = (height * 0.42).max(50.0);
+        let (env_rect, _) = ui.allocate_exact_size(Vec2::new(w, env_h), Sense::hover());
+        let (sono_rect, sono_resp) =
+            ui.allocate_exact_size(Vec2::new(w, height - env_h - 4.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(env_rect, 0.0, BG);
+        let [r, g, b, _] = sa_render::BACKGROUND;
+        p.rect_filled(sono_rect, 0.0, Color32::from_rgb(r, g, b));
+        let Some((key, Ok(d))) = shown else {
+            if let Some((_, Err(e))) = self.preview.shown() {
+                p.text(
+                    env_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    e,
+                    egui::FontId::proportional(13.0),
+                    INFO_WARN,
+                );
+            }
+            return;
+        };
+        let Some(pv) = &d.preview else {
+            p.text(
+                env_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "No preview for this codec",
+                egui::FontId::proportional(13.0),
+                INFO_WARN,
+            );
+            return;
+        };
+        let font = egui::FontId::monospace(11.0);
+        if pv.cols > 0 {
+            // Vertical scale: full scale ±1, or the peak for weak records.
+            let range = if pv.peak >= 0.25 {
+                pv.peak.max(1.0) * 1.05
+            } else {
+                (pv.peak * 1.1).max(1e-9)
+            };
+            let mid = env_rect.center().y;
+            let ky = env_rect.height() / 2.0 / range;
+            let dx = env_rect.width() / pv.cols as f32;
+            for (c, ((&lo, &hi), &rms)) in pv
+                .env_min
+                .iter()
+                .zip(&pv.env_max)
+                .zip(&pv.env_rms)
+                .enumerate()
+            {
+                let x = env_rect.left() + (c as f32 + 0.5) * dx;
+                let y0 = (mid - hi * ky).max(env_rect.top());
+                let y1 = (mid - lo * ky).min(env_rect.bottom());
+                p.line_segment(
+                    [egui::pos2(x, y0), egui::pos2(x, y1.max(y0 + 1.0))],
+                    egui::Stroke::new(dx.max(1.0), GRAPH),
+                );
+                p.line_segment(
+                    [egui::pos2(x, mid - rms * ky), egui::pos2(x, mid + rms * ky)],
+                    egui::Stroke::new(dx.max(1.0) * 0.5, GRAPH_RMS),
+                );
+            }
+            if range <= 1.06 {
+                for s in [-1.0f32, 1.0] {
+                    let y = mid - s * ky;
+                    p.line_segment(
+                        [
+                            egui::pos2(env_rect.left(), y),
+                            egui::pos2(env_rect.right(), y),
+                        ],
+                        egui::Stroke::new(1.0, FULL_SCALE),
+                    );
+                }
+            }
+            let peak_db = if pv.peak > 0.0 {
+                format!("{:.1} dBFS", 20.0 * pv.peak.log10())
+            } else {
+                "silence".into()
+            };
+            p.text(
+                env_rect.left_top() + Vec2::new(4.0, 2.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "peak {peak_db}{}",
+                    if range > 1.06 || pv.peak < 0.25 {
+                        " (scaled to the peak)"
+                    } else {
+                        ""
+                    }
+                ),
+                font.clone(),
+                Color32::WHITE,
+            );
+            p.text(
+                env_rect.right_top() + Vec2::new(-4.0, 2.0),
+                egui::Align2::RIGHT_TOP,
+                format!("{} s", crate::info_overlay::num(pv.duration_secs(), 4)),
+                font.clone(),
+                Color32::WHITE,
+            );
+        }
+        // Quick sonogram texture (uploaded once per preview).
+        if let Some(img) = &d.image {
+            if self.tex.as_ref().is_none_or(|(k, _)| *k != key) {
+                let ci =
+                    egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.pixels);
+                self.tex = Some((
+                    key.clone(),
+                    ui.ctx()
+                        .load_texture("explorer_sono", ci, egui::TextureOptions::LINEAR),
+                ));
+            }
+            if let Some((_, t)) = &self.tex {
+                p.image(
+                    t.id(),
+                    sono_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let (f0, f1) = (pv.bin_freq(0), pv.bin_freq(pv.bins - 1));
+            for (y, f, a) in [
+                (sono_rect.top() + 2.0, f1, egui::Align2::LEFT_TOP),
+                (sono_rect.bottom() - 2.0, f0, egui::Align2::LEFT_BOTTOM),
+            ] {
+                p.text(
+                    egui::pos2(sono_rect.left() + 4.0, y),
+                    a,
+                    format!("{} Hz", crate::info_overlay::num(f.round(), 9)),
+                    font.clone(),
+                    Color32::WHITE,
+                );
+            }
+            p.text(
+                sono_rect.right_top() + Vec2::new(-4.0, 2.0),
+                egui::Align2::RIGHT_TOP,
+                format!("FFT {}  top {:.0} dB", pv.fft_size, pv.top_db),
+                font,
+                Color32::WHITE,
+            );
+            if let Some(pos) = sono_resp.hover_pos() {
+                let fy = (sono_rect.bottom() - pos.y) / sono_rect.height();
+                let f =
+                    pv.bin_freq(0) + f64::from(fy) * (pv.bin_freq(pv.bins - 1) - pv.bin_freq(0));
+                let t =
+                    f64::from((pos.x - sono_rect.left()) / sono_rect.width()) * pv.duration_secs();
+                sono_resp.on_hover_text(format!(
+                    "{} Hz, {} s",
+                    crate::info_overlay::num(f.round(), 9),
+                    crate::info_overlay::num(t, 4)
+                ));
+            }
+        }
+    }
+
+    /// Paths of the entries listed (tests).
+    #[cfg(test)]
+    fn names(&self) -> std::collections::HashSet<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+}
+
+/// Short format description of `f` for the status line.
+fn describe(f: &RawFormat, file_len: u64) -> String {
+    format!(
+        "{}, {} Hz, {} s",
+        f.short_description(),
+        crate::info_overlay::num(f.sample_rate, 6),
+        crate::info_overlay::num(f.frames_in(file_len) as f64 / f.sample_rate, 4)
+    )
+}
+
+fn bits_label(t: SampleType) -> &'static str {
+    BITS.iter().find(|(b, _)| *b == t).map_or("?", |(_, l)| *l)
+}
+
+fn bytes_text(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / f64::from(1u32 << 20))
+    } else if n >= 1 << 10 {
+        format!("{:.0} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` (UTC) of a modification time.
+fn date_text(t: SystemTime) -> String {
+    let Ok(d) = t.duration_since(SystemTime::UNIX_EPOCH) else {
+        return String::new();
+    };
+    let secs = d.as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{dd:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sa_core::SignalKind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sa-app-explorer-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wait<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        let t0 = Instant::now();
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn run(ctl: &mut PreviewCtl, key: PreviewKey) -> Arc<PreviewData> {
+        ctl.want(key.clone());
+        wait(|| {
+            ctl.poll();
+            match ctl.shown() {
+                Some((k, Ok(d))) if *k == key => Some(Arc::clone(d)),
+                Some((k, Err(e))) if *k == key => panic!("{e}"),
+                _ => None,
+            }
+        })
+    }
+
+    fn write_cf32_tone(p: &Path, n: usize, f_norm: f64, amp: f32) {
+        let mut b = Vec::with_capacity(n * 8);
+        for i in 0..n {
+            let ph = 2.0 * std::f64::consts::PI * f_norm * i as f64;
+            b.extend_from_slice(&(amp * ph.cos() as f32).to_le_bytes());
+            b.extend_from_slice(&(amp * ph.sin() as f32).to_le_bytes());
+        }
+        std::fs::write(p, b).unwrap();
+    }
+
+    #[test]
+    fn preview_job_on_wav() {
+        let d = tmp("wav");
+        let p = d.join("tone.wav");
+        let s = sa_gen::tone(8000.0, 40_000, 1500.0, 0.5, 0.0);
+        sa_io::write_wav_file(&p, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        let mut ctl = PreviewCtl::default();
+        let data = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: None,
+            },
+        );
+        assert!(data.probe.is_wav());
+        let pv = data.preview.as_ref().unwrap();
+        assert!(pv.whole);
+        assert_eq!(pv.kind, SignalKind::Real);
+        assert!((pv.duration_secs() - 5.0).abs() < 1e-9);
+        assert!((pv.peak - 0.5).abs() < 0.01);
+        let (f, _) = pv.strongest().unwrap();
+        assert!((f - 1500.0).abs() <= 16.0, "line at {f}");
+        let img = data.image.as_ref().unwrap();
+        assert_eq!((img.width, img.height), (pv.cols, pv.bins));
+        // The same preview again comes from the cache: no new job.
+        let started = ctl.started;
+        ctl.want(PreviewKey {
+            path: d.join("other.wav"),
+            format: None,
+        });
+        ctl.want(PreviewKey {
+            path: p.clone(),
+            format: None,
+        });
+        assert_eq!(ctl.started, started + 1);
+        assert!(
+            !ctl.busy(),
+            "the running job of the other file was cancelled"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn preview_job_on_raw_and_options_change_it() {
+        let d = tmp("raw");
+        let p = d.join("rec_96000SPS.cf32");
+        // A tone at +SR/8.
+        write_cf32_tone(&p, 96_000, 0.125, 0.25);
+        let mut ctl = PreviewCtl::default();
+        let base = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: None,
+            },
+        );
+        let pv = base.preview.as_ref().unwrap();
+        assert_eq!(pv.kind, SignalKind::Complex);
+        assert_eq!(pv.sample_rate, 96_000.0);
+        let (f, _) = pv.strongest().unwrap();
+        assert!((f - 12_000.0).abs() <= 200.0, "line at {f}");
+        let fmt = base.format.unwrap();
+        // Use options: another Freq rate scales the line and the duration.
+        let mut o = DataOptions::from_format(&fmt);
+        o.sample_rate = 48_000.0;
+        let r = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: Some(o.to_format()),
+            },
+        );
+        let pv2 = r.preview.as_ref().unwrap();
+        assert!((pv2.duration_secs() - 2.0).abs() < 1e-9);
+        assert!((pv2.strongest().unwrap().0 - 6_000.0).abs() <= 100.0);
+        // Ch - 1: the I values as a real signal.
+        o.pick = ChannelPick::Ch(0);
+        let r = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: Some(o.to_format()),
+            },
+        );
+        let pv3 = r.preview.as_ref().unwrap();
+        assert_eq!(pv3.kind, SignalKind::Real);
+        assert_eq!(pv3.bins, 257);
+        // Pre-scaler ×4 lifts the envelope.
+        o.prescale = 4.0;
+        let r = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: Some(o.to_format()),
+            },
+        );
+        assert!((r.preview.as_ref().unwrap().peak - 1.0).abs() < 0.01);
+        // Wrong Bits (i16): different frames and no clean line.
+        let r = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: Some(RawFormat {
+                    sample_type: SampleType::I16,
+                    ..fmt
+                }),
+            },
+        );
+        assert_eq!(r.preview.as_ref().unwrap().total_frames, 192_000);
+        // The prefilled format is an alias of the header preview: cached.
+        let started = ctl.started;
+        ctl.want(PreviewKey {
+            path: p.clone(),
+            format: Some(fmt),
+        });
+        assert_eq!(ctl.started, started);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn switching_files_cancels_the_running_preview() {
+        let mut ctl = PreviewCtl::default();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::clone(&stopped);
+        ctl.want_with(
+            PreviewKey {
+                path: "/a".into(),
+                format: None,
+            },
+            move |ctx| {
+                // A slow preview: runs until cancelled.
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                s2.store(true, Ordering::SeqCst);
+                Err(Cancelled)
+            },
+        );
+        assert!(ctl.busy());
+        ctl.want_with(
+            PreviewKey {
+                path: "/b".into(),
+                format: None,
+            },
+            |_| Ok(Err("b".into())),
+        );
+        wait(|| stopped.load(Ordering::SeqCst).then_some(()));
+        assert_eq!(ctl.running_key().map(|k| k.path.clone()), Some("/b".into()));
+        wait(|| {
+            ctl.poll();
+            ctl.shown().map(|(k, _)| k.path.clone())
+        });
+        assert_eq!(ctl.shown().unwrap().0.path, PathBuf::from("/b"));
+        assert_eq!(ctl.started, 2);
+    }
+
+    #[test]
+    fn large_file_preview_is_bounded_and_fast() {
+        let d = tmp("large");
+        let p = d.join("big_2000000SPS.cs16");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(3 << 30).unwrap();
+        drop(f);
+        let mut ctl = PreviewCtl::default();
+        let t0 = Instant::now();
+        let data = run(
+            &mut ctl,
+            PreviewKey {
+                path: p.clone(),
+                format: None,
+            },
+        );
+        assert!(
+            data.bytes_read <= ReadPlan::default().budget_bytes,
+            "{}",
+            data.bytes_read
+        );
+        let pv = data.preview.as_ref().unwrap();
+        assert!(!pv.whole);
+        assert_eq!(pv.total_frames, (3u64 << 30) / 4);
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn listing_kinds_filter_and_search() {
+        let d = tmp("list");
+        std::fs::create_dir(d.join("Sub")).unwrap();
+        let s = sa_gen::tone(8000.0, 100, 100.0, 0.5, 0.0);
+        sa_io::write_wav_file(d.join("b.wav"), &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        // A WAV with another extension is a WAV (content).
+        sa_io::write_wav_file(d.join("a.txt"), &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        std::fs::write(d.join("UNID_48000SPS.cu8"), [0u8; 16]).unwrap();
+        std::fs::write(d.join("notes.md"), b"hello").unwrap();
+        std::fs::write(d.join(".hidden"), b"x").unwrap();
+        let v = list_dir(&d, &|| false).unwrap();
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Sub", "a.txt", "b.wav", "notes.md", "UNID_48000SPS.cu8"]
+        );
+        let kind = |n: &str| v.iter().find(|e| e.name == n).unwrap().kind.clone();
+        assert_eq!(kind("Sub"), "Folder");
+        assert_eq!(kind("a.txt"), "wav");
+        assert_eq!(kind("UNID_48000SPS.cu8"), "u8 I/Q");
+        assert_eq!(kind("notes.md"), "md");
+        let shown: Vec<&str> = filter_entries(&v, "", true)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(shown, ["Sub", "a.txt", "b.wav", "UNID_48000SPS.cu8"]);
+        let found: Vec<&str> = filter_entries(&v, "uni", false)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(found, ["UNID_48000SPS.cu8"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn explorer_choice_follows_use_options() {
+        let d = tmp("choice");
+        let wav = d.join("x.wav");
+        let s = sa_gen::tone(8000.0, 8000, 100.0, 0.5, 0.0);
+        sa_io::write_wav_file(&wav, &s, 8000.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+        let raw = d.join("y_50000SPS.cf32");
+        write_cf32_tone(&raw, 5000, 0.1, 0.5);
+        let mut ex = Explorer::new(false);
+        ex.show_file(&wav, None);
+        wait(|| {
+            ex.poll();
+            (!ex.busy()).then_some(())
+        });
+        assert!(ex.names().contains("y_50000SPS.cf32"));
+        let wav = std::path::absolute(&wav).unwrap();
+        assert_eq!(ex.choice(), Some(ExplorerAction::OpenHeader(wav.clone())));
+        // Use options: prefilled from the header, Ok opens as data.
+        ex.use_options = true;
+        ex.opts_for = None;
+        ex.sync_options();
+        let ExplorerAction::OpenData(_, f) = ex.choice().unwrap() else {
+            panic!()
+        };
+        assert_eq!(f.sample_rate, 8000.0);
+        assert_eq!(f.sample_type, SampleType::I16);
+        assert!(f.data_start >= 44);
+        // A data file without Use options opens with its guessed format.
+        ex.use_options = false;
+        let raw = std::path::absolute(&raw).unwrap();
+        ex.select(raw.clone());
+        wait(|| {
+            ex.poll();
+            (!ex.busy() && ex.preview.shown().is_some_and(|(k, _)| k.path == raw)).then_some(())
+        });
+        let ExplorerAction::OpenData(p, f) = ex.choice().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p, raw);
+        assert_eq!(f.sample_rate, 50_000.0);
+        assert!(f.interleaved_iq);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn dates() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(date_text(t), "2023-11-14 22:13");
+    }
+}
