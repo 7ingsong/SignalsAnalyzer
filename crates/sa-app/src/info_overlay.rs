@@ -8,7 +8,12 @@
 //! Br and Sc are session-wide ([`Shared`]); modules take them as defaults when they open, and
 //! Windows › CloseAllWindows resets them. The per-document `SignalParams` (G-5) are kept and
 //! still propagate to derived documents; the overlay is only the SA-style display and editor.
+//!
+//! Every module window draws its Info block with [`panel`] (placement and background): the
+//! sonogram / Harmonics windows put editable `label = value` rows into it, the WaveForm / VMW
+//! windows plain text lines ([`paint_lines`]).
 
+use eframe::egui::{self, Color32, Rect, Vec2, pos2};
 use sa_core::format::format_mmss;
 use sa_core::{ParamSource, Selection, SignalParams};
 
@@ -77,6 +82,27 @@ impl Shared {
             changed = true;
         }
         changed
+    }
+
+    /// Br a module copies when it opens (spec §3.3; WaveForm's LPF, PhasePlane's and FSK
+    /// dem's BR): the document's own Br (Measured / ADP / Manual), else the session's last
+    /// measured Br (the same precedence as [`Shared::apply_to`]). `None` when there is
+    /// neither: the module shows [`DEFAULT_BR`] and waits for a real one.
+    pub fn br_at_open(&self, p: &SignalParams) -> Option<f64> {
+        let mut q = *p;
+        self.apply_to(&mut q, false);
+        q.baud_rate
+            .map(|b| b.value)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Carrier a module copies when it opens (PhasePlane's Carrier): the document's own, else
+    /// the session's Sc (last measurement in the Harmonics window); `None` when there is
+    /// neither.
+    pub fn sc_at_open(&self, p: &SignalParams) -> Option<f64> {
+        let mut q = *p;
+        self.apply_to(&mut q, true);
+        q.carrier.map(|c| c.value).filter(|v| v.is_finite())
     }
 
     /// Br for a module that opens: the session value once set, else the document's, else
@@ -222,6 +248,45 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
     out
 }
 
+/// Background of the Info block.
+const PANEL_BG: Color32 = Color32::from_black_alpha(110);
+
+/// The Info block of `size` in the upper-right corner of `plot`, background painted; `None`
+/// (nothing painted) when it does not fit.
+pub fn panel(painter: &egui::Painter, plot: Rect, size: Vec2) -> Option<Rect> {
+    let rect = Rect::from_min_size(pos2(plot.right() - size.x - 8.0, plot.top() + 6.0), size);
+    if !plot.contains_rect(rect) {
+        return None;
+    }
+    painter.rect_filled(rect, 3.0, PANEL_BG);
+    Some(rect)
+}
+
+/// An Info block of plain text lines (WaveForm / VMW), monospace so the values line up.
+pub fn paint_lines(painter: &egui::Painter, plot: Rect, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let font = egui::FontId::monospace(12.0);
+    let galleys: Vec<_> = lines
+        .iter()
+        .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), Color32::WHITE))
+        .collect();
+    let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 12.0;
+    let lh = galleys.first().map_or(14.0, |g| g.size().y);
+    let h = lh * galleys.len() as f32 + 8.0;
+    let Some(r) = panel(painter, plot, Vec2::new(w, h)) else {
+        return;
+    };
+    for (k, g) in galleys.into_iter().enumerate() {
+        painter.galley(
+            pos2(r.left() + 6.0, r.top() + 4.0 + k as f32 * lh),
+            g,
+            Color32::WHITE,
+        );
+    }
+}
+
 /// Parse a typed value (`,` accepted as the decimal separator, as in SA's Russian locale).
 pub fn parse_value(s: &str) -> Option<f64> {
     s.trim()
@@ -320,6 +385,14 @@ mod tests {
         assert!(!s.apply_to(&mut other, true));
         // Not measured yet: nothing is written.
         assert!(!Shared::default().apply_to(&mut SignalParams::default(), true));
+        // br_at_open / sc_at_open: the document's own value, else the session's, else None.
+        let none = SignalParams::default();
+        assert_eq!(Shared::default().br_at_open(&none), None);
+        assert_eq!(Shared::default().sc_at_open(&none), None);
+        assert_eq!(s.br_at_open(&none), Some(75.0));
+        assert_eq!(s.sc_at_open(&none), Some(1800.5));
+        assert_eq!(s.br_at_open(&manual), Some(50.0));
+        assert_eq!(s.sc_at_open(&manual), Some(1000.0));
         // CloseAllWindows resets the session values.
         s = Shared::default();
         assert!(!s.br_set && s.sc.is_none());

@@ -188,6 +188,8 @@ pub struct SaApp {
     show_history: bool,
     /// Window to bring to the front in the next frame.
     focus: Option<DocId>,
+    /// Documents made by WF functions (from a WF window): the chain `<==` walks back.
+    wf_made: std::collections::HashSet<DocId>,
     /// Playing document and its stream (T-2).
     player: Option<(DocId, Player)>,
     /// Operation to apply to the first opened document (screenshot mode).
@@ -226,8 +228,6 @@ pub struct SaApp {
     aofs: Vec<crate::aof_view::AofWin>,
     /// FSK-2 / MFSK demodulator windows (D-1…D-14).
     fsks: Vec<crate::fsk_view::FskWin>,
-    /// VMW windows (V-1…V-5).
-    vmws: Vec<crate::vmw_view::VmwWin>,
     /// Bit viewers (D-30).
     bitwins: Vec<crate::bits_view::BitWin>,
     /// OFDM windows (O-1…O-36).
@@ -248,10 +248,10 @@ pub struct SaApp {
     show_mouse_help: bool,
     /// Tools › Signal info.
     show_signal_info: bool,
-    /// Window under the pointer in the last frame (status bar), else the topmost Harmonics
-    /// window, if it is above the document windows.
+    /// Window under the pointer in the last frame (status bar), else the topmost module
+    /// window (Harmonics, PhasePlane, FSK dem), if it is above the document windows.
     hovered: Option<StatusTarget>,
-    top_harm: Option<u64>,
+    top_win: Option<StatusTarget>,
     /// Screenshot mode: popup menu / R-S preset list of the target window.
     startup_popup: bool,
     startup_presets: bool,
@@ -311,6 +311,7 @@ impl SaApp {
             save_dialog: None,
             show_history: false,
             focus: None,
+            wf_made: Default::default(),
             player: None,
             startup_op: opts.op,
             status_msg: None,
@@ -332,7 +333,6 @@ impl SaApp {
             startup_bits: false,
             aofs: Vec::new(),
             fsks: Vec::new(),
-            vmws: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
             cli_files: opts.files.clone(),
@@ -345,7 +345,7 @@ impl SaApp {
             show_mouse_help: false,
             show_signal_info: false,
             hovered: None,
-            top_harm: None,
+            top_win: None,
             startup_popup: opts.show_popup,
             startup_presets: opts.show_presets,
         };
@@ -410,6 +410,11 @@ impl SaApp {
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         let id = self.graph.insert(parent, op, signal, params, title);
+        // Results of WF functions (LPF / HPF / Copy … from a WF window) open as WF: `<==`
+        // walks back through these only.
+        if parent.is_some() && open_as == OpenAs::Wave {
+            self.wf_made.insert(id);
+        }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
@@ -538,6 +543,8 @@ impl SaApp {
                                     "gray",
                                     "pos",
                                     "format",
+                                    "display",
+                                    "bpp",
                                 ]
                                 .contains(&k.as_str())
                                 {
@@ -561,7 +568,12 @@ impl SaApp {
                     StartupOpen::Vmw => {
                         self.handle_action(id, ViewAction::Vmw);
                         let kv = self.startup_demod.clone();
-                        if let Some(w) = self.vmws.last_mut() {
+                        if let Some(w) = self
+                            .views
+                            .get_mut(&id)
+                            .and_then(|v| v.wave.as_mut())
+                            .and_then(|w| w.vmw_mut())
+                        {
                             for (k, v) in &kv {
                                 w.apply_kv(k, v);
                             }
@@ -606,21 +618,41 @@ impl SaApp {
         });
     }
 
+    /// WF `<==` (spec §4.2): raise the WaveForm of the signal before the WF processing chain
+    /// (LPF / HPF / Copy made from WF windows) that led to `id`.
+    fn wave_back(&mut self, id: DocId) {
+        match wf_back_target(&self.graph, &self.wf_made, id) {
+            None => self
+                .errors
+                .push("<==: this is the initial signal (no WF processing to undo)".into()),
+            Some(cur) => {
+                // An existing WF keeps its zoom.
+                self.show_wave(cur, false);
+                self.focus = Some(cur);
+            }
+        }
+    }
+
     /// Open the WaveForm window of `id` (C-2), zoomed to the V fragment.
     fn open_wave(&mut self, id: DocId) {
+        self.show_wave(id, true);
+    }
+
+    /// Show (create or raise) the WaveForm of `id`; `zoom`: zoom it to the V fragment (a new
+    /// WF is always zoomed).
+    fn show_wave(&mut self, id: DocId, zoom: bool) {
         let (Some(node), Some(view)) = (self.graph.get(id), self.views.get_mut(&id)) else {
             return;
         };
-        let shared = self.shared;
-        let w = view.wave.get_or_insert_with(|| {
-            let mut w = WaveView::new(id.0, &node.signal, WaveMode::Signal);
-            // Br → LPF cut-off when the module opens (SA 6.0.6.3 / 6.2.4.2).
-            if shared.br_set {
-                w.set_lpf_default(shared.br);
-            }
-            w
-        });
-        w.zoom_to(&node.selection);
+        let new = view.wave.is_none();
+        // The LPF cut-off follows the session's Br when the module opens: the window takes
+        // it in its first `set_doc_params` (spec §3.3).
+        let w = view
+            .wave
+            .get_or_insert_with(|| WaveView::new(id.0, &node.signal, WaveMode::Signal));
+        if zoom || new {
+            w.zoom_to(&node.selection);
+        }
         if view.body == OpenAs::Sonogram {
             view.wave_open = true;
         }
@@ -823,34 +855,28 @@ impl SaApp {
                     } else {
                         levels
                     };
-                    // Without any Br the module starts with SA's default 33.33.
-                    let mut params = node.params;
-                    if params.baud_rate.is_none() {
-                        params.set_baud_rate(Some(self.shared.br), sa_core::ParamSource::Manual);
-                    }
+                    // BR: the document's / the session's Br, else SA's default 33.33.
                     self.fsks.push(crate::fsk_view::FskWin::new(
                         w,
                         id,
                         short_title(&node.title),
                         node.signal.clone(),
                         node.selection,
-                        &params,
+                        &node.params,
+                        &self.shared,
                         levels,
                         markers,
                     ));
                 }
             }
             ViewAction::Vmw => {
-                if let Some(node) = self.graph.get(id) {
-                    let w = self.next_win + 1;
-                    self.next_win = w;
-                    self.vmws.push(crate::vmw_view::VmwWin::new(
-                        w,
-                        id,
-                        short_title(&node.title),
-                        &node.signal,
-                        &node.selection,
-                    ));
+                // VMW is a mode of the WaveForm window (spec §4.6).
+                self.open_wave(id);
+                if let (Some(node), Some(w)) = (
+                    self.graph.get(id),
+                    self.views.get_mut(&id).and_then(|v| v.wave.as_mut()),
+                ) {
+                    w.open_vmw(&node.signal, &node.selection);
                 }
             }
             ViewAction::Ofdm => self.open_ofdm(id, None),
@@ -1370,11 +1396,17 @@ impl SaApp {
         };
         let sel = with.map_or(node.selection, |w| w.2);
         let guess = sel.freq.map_or(0.0, |(a, b)| (a + b) / 2.0);
-        let mut pp = PhasePlaneWin::new(w, id, node.title.clone(), sel, &node.params, guess);
-        // No Br at all: SA's default 33.33 (the demodulation waits for a real one).
-        if node.params.baud_rate.is_none() {
-            pp.params.br = self.shared.br;
-        }
+        // Carrier / BR: the document's, else the session's Sc / Br, else the H markers' centre
+        // and SA's default 33.33 (the demodulation then waits for a real Br).
+        let mut pp = PhasePlaneWin::new(
+            w,
+            id,
+            node.title.clone(),
+            sel,
+            &node.params,
+            &self.shared,
+            guess,
+        );
         // Results of the ISD corrector (also reopened from a file with Signals Analyzer
         // metadata) are re-timed and matched-filtered: clock recovery and RRC off.
         let hints = sa_analysis::ops::demod_hints(&node.op);
@@ -1562,6 +1594,15 @@ impl SaApp {
                 self.push_win_job(label, h, win, WinJob::PpSpectrum);
             }
             PpAction::Isd(t) => self.start_isd(win, t),
+            PpAction::CancelDemod => {
+                for j in self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.win == Some((win, WinJob::Demod)))
+                {
+                    j.handle.cancel();
+                }
+            }
             PpAction::IsdStop => {
                 for j in self
                     .jobs
@@ -1609,6 +1650,7 @@ impl SaApp {
                         title,
                         sel,
                         &params,
+                        &self.shared,
                         sel.freq.map_or(w.params.carrier, |(a, b)| (a + b) / 2.0),
                     );
                     n.params = sa_analysis::phaseplane::DemodParams {
@@ -1707,6 +1749,11 @@ impl SaApp {
             .iter()
             .map(|n| (n.id, short_title(&n.title).to_string()))
             .collect();
+        // Status bar: the module window under the pointer / on top (the doc windows set
+        // `hovered` before).
+        let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
+        let top = ctx.top_layer_id();
+        self.top_win = None;
         let mut pp_actions = Vec::new();
         for (k, w) in self.phaseplanes.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
@@ -1715,23 +1762,41 @@ impl SaApp {
                 w.open = false;
                 continue;
             };
-            self.mdi.show(
+            // SA's PhasePlane has a fixed size (spec §5.1): not resizable, not maximizable;
+            // on a smaller screen the content scrolls.
+            let wid = Id::unique(("phaseplane", w.id));
+            let size = (crate::phaseplane_view::CONTENT + egui::vec2(24.0, 44.0))
+                .min(area.size() - egui::vec2(8.0, 8.0));
+            self.mdi.set_fixed_size(wid, size);
+            let resp = self.mdi.show(
                 ctx,
-                Id::unique(("phaseplane", w.id)),
+                wid,
                 RichText::new(w.title()),
                 &mut open,
                 egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.04 + off, area.height() * 0.03 + off),
-                    egui::vec2(area.width() * 0.92, area.height() * 0.94),
+                    size,
                 ),
-                [640.0, 420.0],
+                [320.0, 200.0],
                 area,
                 false,
                 |ui| {
-                    for a in w.ui(ui, &mut node.params, &docs) {
-                        pp_actions.push((w.id, a));
-                    }
+                    egui::ScrollArea::both()
+                        .id_salt(("pp_scroll", w.id))
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
+                            for a in w.ui(ui, &node.params, &docs) {
+                                pp_actions.push((w.id, a));
+                            }
+                        });
                 },
+            );
+            // PhasePlane works on its document's signal: the status bar shows that one.
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                (under, top),
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
             );
             w.open = open;
         }
@@ -1750,9 +1815,6 @@ impl SaApp {
             .find(|j| !j.audio)
             .map(|j| (j.label.clone(), j.handle.progress()));
         let shared = self.shared;
-        let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
-        let top = ctx.top_layer_id();
-        self.top_harm = None;
         for (k, h) in self.harmonics.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
             let mut open = h.open;
@@ -1775,15 +1837,12 @@ impl SaApp {
                     }
                 },
             );
-            if let Some(r) = &resp {
-                let layer = Some(r.response.layer_id);
-                if layer == under {
-                    self.hovered = Some(StatusTarget::Harmonics(h.id));
-                }
-                if layer == top {
-                    self.top_harm = Some(h.id);
-                }
-            }
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                (under, top),
+                StatusTarget::Harmonics(h.id),
+                (&mut self.hovered, &mut self.top_win),
+            );
             h.open = open;
         }
         let closed: Vec<(u64, Option<u64>)> = self
@@ -1802,7 +1861,7 @@ impl SaApp {
         for (w, a) in h_actions {
             self.handle_harm(w, a);
         }
-        self.m5_windows(ctx, area);
+        self.m5_windows(ctx, area, (under, top));
         self.m6_windows(ctx, area);
     }
 
@@ -1940,7 +1999,14 @@ impl SaApp {
         }
     }
 
-    fn m5_windows(&mut self, ctx: &egui::Context, area: egui::Rect) {
+    /// AOF, FSK dem, bit viewer and OFDM windows; `pointer`: the layers under the pointer and
+    /// on top (status bar).
+    fn m5_windows(
+        &mut self,
+        ctx: &egui::Context,
+        area: egui::Rect,
+        pointer: (Option<egui::LayerId>, Option<egui::LayerId>),
+    ) {
         let rect = |k: usize, fw: f32, fh: f32| {
             let off = 24.0 * (k % 6) as f32;
             egui::Rect::from_min_size(
@@ -1992,7 +2058,7 @@ impl SaApp {
                 continue;
             };
             let params = node.params;
-            self.mdi.show(
+            let resp = self.mdi.show(
                 ctx,
                 Id::unique(("fsk", w.id)),
                 RichText::new(w.title()),
@@ -2007,17 +2073,18 @@ impl SaApp {
                     }
                 },
             );
+            // FSK dem works on its document's signal: the status bar shows that one.
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
+            );
             w.open = open;
         }
         self.fsks.retain(|w| w.open);
-        for (doc, a) in fsk_actions {
+        for (_doc, a) in fsk_actions {
             match a {
-                crate::fsk_view::FskAction::SetBr(b) => {
-                    if let Some(n) = self.graph.get_mut(doc) {
-                        n.params
-                            .set_baud_rate(Some(b), sa_core::ParamSource::Manual);
-                    }
-                }
                 crate::fsk_view::FskAction::BitViewer(bits, title) => {
                     let w = self.win_id();
                     self.bitwins
@@ -2026,22 +2093,6 @@ impl SaApp {
                 crate::fsk_view::FskAction::Save(data, ext) => self.save_bytes(data, ext),
             }
         }
-        for (k, w) in self.vmws.iter_mut().enumerate() {
-            let mut open = w.open;
-            self.mdi.show(
-                ctx,
-                Id::unique(("vmw", w.id)),
-                RichText::new(&w.title),
-                &mut open,
-                rect(k, 0.9, 0.9),
-                [500.0, 320.0],
-                area,
-                false,
-                |ui| w.ui(ui),
-            );
-            w.open = open;
-        }
-        self.vmws.retain(|w| w.open);
         for (k, w) in self.bitwins.iter_mut().enumerate() {
             let mut open = w.open;
             self.mdi.show(
@@ -2145,7 +2196,6 @@ impl SaApp {
         self.harmonics.clear();
         self.aofs.clear();
         self.fsks.clear();
-        self.vmws.clear();
         self.bitwins.clear();
         self.ofdms.clear();
         for id in self.graph.ids() {
@@ -2155,8 +2205,9 @@ impl SaApp {
         self.views.clear();
         self.active = None;
         self.hovered = None;
-        self.top_harm = None;
+        self.top_win = None;
         self.correct_br = None;
+        self.wf_made.clear();
         reset_session(&mut self.shared, &mut self.mdi);
     }
 
@@ -2435,7 +2486,7 @@ impl SaApp {
         ui.horizontal(|ui| {
             let target = self
                 .hovered
-                .or(self.top_harm.map(StatusTarget::Harmonics))
+                .or(self.top_win)
                 .or(self.active.map(StatusTarget::Doc));
             // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
             let q = match target {
@@ -2530,6 +2581,7 @@ impl SaApp {
         let top = ctx.top_layer_id();
         let mut new_active = None;
         let mut actions = Vec::new();
+        let mut backs = Vec::new();
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
         let playing = self.play_req.map(|(d, _)| d);
@@ -2573,10 +2625,12 @@ impl SaApp {
                 |ui| {
                     let a = match (view.body, view.wave.as_mut()) {
                         (OpenAs::Wave | OpenAs::Lag, Some(w)) => {
-                            crate::params_bar::params_bar(ui, ("doc", id.0), &mut node.params);
-                            ui.separator();
-                            w.hz_scale = node.params.hz_scale;
-                            w.ui(ui, &mut node.selection, &node.signal)
+                            w.set_doc_params(&node.params, &shared);
+                            let a = w.ui(ui, &mut node.selection, &node.signal);
+                            if w.take_back() {
+                                backs.push(id);
+                            }
+                            a
                         }
                         _ => view.sono.ui(
                             ui,
@@ -2619,10 +2673,12 @@ impl SaApp {
                     area,
                     full,
                     |ui| {
-                        crate::params_bar::params_bar(ui, ("wf", id.0), &mut node.params);
-                        ui.separator();
-                        w.hz_scale = node.params.hz_scale;
-                        w.ui(ui, &mut node.selection, &node.signal)
+                        w.set_doc_params(&node.params, &shared);
+                        let a = w.ui(ui, &mut node.selection, &node.signal);
+                        if w.take_back() {
+                            backs.push(id);
+                        }
+                        a
                     },
                 );
                 if let Some(r) = r {
@@ -2647,6 +2703,9 @@ impl SaApp {
         self.hovered = hovered;
         for (id, a) in actions {
             self.handle_action(id, a);
+        }
+        for id in backs {
+            self.wave_back(id);
         }
         self.aux_windows(ctx, area);
         self.analysis_windows(ctx, area);
@@ -2689,7 +2748,6 @@ impl SaApp {
             self.harmonics.retain(|h| h.doc != id);
             self.aofs.retain(|w| w.doc != id);
             self.fsks.retain(|w| w.doc != id);
-            self.vmws.retain(|w| w.doc != id);
             self.ofdms.retain(|w| w.doc != id);
             self.results.retain(|r| r.doc != id);
             if self.active == Some(id) {
@@ -3140,6 +3198,25 @@ impl SaApp {
     }
 }
 
+/// Status bar bookkeeping of a module window drawn on `layer`: it is the hovered target when
+/// its layer is under the pointer, the top target when it is the topmost layer.
+fn status_target(
+    layer: Option<egui::LayerId>,
+    (under, top): (Option<egui::LayerId>, Option<egui::LayerId>),
+    target: StatusTarget,
+    (hovered, top_win): (&mut Option<StatusTarget>, &mut Option<StatusTarget>),
+) {
+    let Some(layer) = layer else {
+        return;
+    };
+    if Some(layer) == under {
+        *hovered = Some(target);
+    }
+    if Some(layer) == top {
+        *top_win = Some(target);
+    }
+}
+
 /// Windows › CloseAllWindows: "the full reset of the current session and reset all inner
 /// variables, include Br and Sc" (SA help item97_7), and the window placements.
 fn reset_session(shared: &mut Shared, mdi: &mut crate::mdi::Mdi) {
@@ -3202,6 +3279,25 @@ fn doc_window_id(id: DocId) -> Id {
 /// Egui id of the separate WaveForm window of a document.
 fn wave_window_id(id: DocId) -> Id {
     Id::unique(("wave", id.0))
+}
+
+/// Target of WF `<==` (spec §4.2): walk up from `id` through the documents made by WF
+/// functions (`wf_made`: LPF / HPF / Copy from a WF window; a sonogram's Copy V is not one)
+/// to the signal before the WF processing. `None` when `id` itself is not WF-made.
+fn wf_back_target(
+    graph: &sa_core::DocGraph,
+    wf_made: &std::collections::HashSet<DocId>,
+    id: DocId,
+) -> Option<DocId> {
+    let mut cur = id;
+    while wf_made.contains(&cur)
+        && let Some(n) = graph.get(cur)
+        && ["lowpass", "highpass", "copy"].contains(&n.op.name.as_str())
+        && let Some(p) = graph.live_parent(cur)
+    {
+        cur = p;
+    }
+    (cur != id).then_some(cur)
 }
 
 /// Last part of a derived title (`"a.wav ▸ Filter … ▸ Shift +10 Hz"` → `"Shift +10 Hz"`).
@@ -3344,7 +3440,6 @@ impl eframe::App for SaApp {
                 .any(|h| !h.is_settled() || h.is_computing())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
-            || self.vmws.iter_mut().any(|w| !w.is_settled())
             || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
             .views
@@ -3368,7 +3463,6 @@ impl eframe::App for SaApp {
                 && self.harmonics.iter().all(|h| h.is_settled())
                 && self.aofs.iter_mut().all(|w| w.is_settled())
                 && self.fsks.iter_mut().all(|w| w.is_settled())
-                && self.vmws.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())
                 && !self.startup_bits;
@@ -3415,6 +3509,67 @@ mod tests {
         assert!(mdi.open_maximized);
     }
 
+    /// Merge of UI-1 / UI-2: one Br / Sc for the whole session. A Br measured anywhere (here:
+    /// Measurement of Freq on another document) and the Sc of the Harmonics window reach
+    /// WaveForm (LPF), PhasePlane (BR, Carrier) and FSK dem (BR) when they open on a
+    /// document without values of its own; CloseAllWindows resets them to SA's defaults.
+    #[test]
+    fn measured_br_reaches_modules_at_open_and_close_all_resets_it() {
+        use crate::fsk_view::FskWin;
+        use crate::info_overlay::DEFAULT_BR;
+        let s = sa_core::Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let p = sa_core::SignalParams::default();
+        let open = |shared: &Shared| {
+            let mut wf = WaveView::new(1, &s, WaveMode::Signal);
+            wf.set_doc_params(&p, shared);
+            let pp = PhasePlaneWin::new(
+                2,
+                DocId(1),
+                "t".into(),
+                Selection::default(),
+                &p,
+                shared,
+                1500.0,
+            );
+            let fsk = FskWin::new(
+                3,
+                DocId(1),
+                "t",
+                s.clone(),
+                Selection::default(),
+                &p,
+                shared,
+                2,
+                Some((-1.0, 1.0)),
+            );
+            (
+                wf.lpf_cutoff(),
+                pp.params.br,
+                pp.params.carrier,
+                fsk.params.br,
+            )
+        };
+        let mut shared = Shared::default();
+        let mut mdi = crate::mdi::Mdi::new_maximized();
+        assert_eq!(
+            open(&shared),
+            (DEFAULT_BR, DEFAULT_BR, 1500.0, DEFAULT_BR),
+            "nothing measured: 33.33, carrier from the H markers"
+        );
+        shared.set_br(1200.0);
+        shared.set_sc(1800.0);
+        assert_eq!(open(&shared), (1200.0, 1200.0, 1800.0, 1200.0));
+        // The last measurement wins.
+        shared.set_br(2400.0);
+        assert_eq!(open(&shared).0, 2400.0);
+        reset_session(&mut shared, &mut mdi);
+        assert_eq!(
+            open(&shared),
+            (DEFAULT_BR, DEFAULT_BR, 1500.0, DEFAULT_BR),
+            "CloseAllWindows resets Br / Sc"
+        );
+    }
+
     #[test]
     fn status_bar_bits_per_sample() {
         let mut info = sa_core::Signal::new(vec![0.0f32; 4].into(), 8000.0, "x").info;
@@ -3429,5 +3584,38 @@ mod tests {
             info.source_format = Some(fmt.into());
             assert_eq!(bits_per_sample(&info), bits, "{fmt}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wf_back_tests {
+    use super::*;
+    use sa_core::{DocGraph, OpRecord, Signal};
+
+    #[test]
+    fn back_walks_only_wf_made_filters() {
+        let s = || Signal::new(vec![0.0f32; 16].into(), 8000.0, "t");
+        let op = |n: &str| OpRecord::new(n, serde_json::Value::Null);
+        let mut g = DocGraph::default();
+        let root = g.insert(None, op("open_file"), s(), Default::default(), "a");
+        // A sonogram Copy V (not WF-made), then WF: LPF, HPF, Copy, and an ACF.
+        let copy_v = g.insert(Some(root), op("copy"), s(), Default::default(), "b");
+        let lpf = g.insert(Some(copy_v), op("lowpass"), s(), Default::default(), "c");
+        let hpf = g.insert(Some(lpf), op("highpass"), s(), Default::default(), "d");
+        let cp = g.insert(Some(hpf), op("copy"), s(), Default::default(), "e");
+        let acf = g.insert(Some(cp), op("acf"), s(), Default::default(), "f");
+        let wf: std::collections::HashSet<DocId> = [lpf, hpf, cp, acf].into();
+        assert_eq!(
+            wf_back_target(&g, &wf, cp),
+            Some(copy_v),
+            "stops at the sonogram Copy V"
+        );
+        assert_eq!(wf_back_target(&g, &wf, lpf), Some(copy_v));
+        assert_eq!(wf_back_target(&g, &wf, copy_v), None, "not WF-made");
+        assert_eq!(wf_back_target(&g, &wf, root), None);
+        assert_eq!(wf_back_target(&g, &wf, acf), None, "ACF is not a filter");
+        // A closed parent ends the walk at the last live document.
+        g.remove(lpf);
+        assert_eq!(wf_back_target(&g, &wf, cp), Some(hpf));
     }
 }

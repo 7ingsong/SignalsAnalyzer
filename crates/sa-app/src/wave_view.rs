@@ -1,37 +1,64 @@
-//! WaveForm (WF) window (W-1..W-7, W-9) and, in lag mode, the ACF window (T-10).
+//! WaveForm (WF) window (W-1..W-9, spec §4) and, in lag mode, the ACF window (T-10).
 //!
-//! * Time-domain plot of the document: real signals as one trace, I/Q as I and Q (optionally
-//!   |z|), min/max-decimated to the screen through a background-built [`Pyramid`] so that
-//!   overloads and spikes stay visible at any zoom (W-1).
-//! * Horizontal zoom (Cmd/Ctrl + wheel, buttons), pan (wheel, middle drag), vertical scale and
-//!   offset or auto fit, quick zoom to the V fragment, full-screen toggle (W-2).
-//! * V markers shared with the sonogram (G-4): left-drag sets them, dragging a marker moves it;
-//!   readout of the marker positions, Δt (`MM:SS.mmm.uuu`) and 1/Δt; quick frequency of the V
-//!   fragment by zero crossings (W-5).
-//! * LPF with cut-off and number of cycles (W-3), HPF / DC-block (W-4), Copy fragment (W-6),
-//!   ACF → new window, CCF drawn over the signal with the used fragment in yellow (W-7),
-//!   Save As (W-9) — each derived signal opens as a new document (G-3).
+//! Layout as in SA 6.2.5.9 (shots item272_3, item195_1, item12_5):
+//! * **top toolbar**, left to right: `LPF` cut-off (type + Enter, or the list; the cut-off is
+//!   copied from the global Br when the window opens, spec §3.3) · `<==` (back to the initial
+//!   signal) · `RRC` α field + slider · frequency read-out of the V fragment (W-5) ·
+//!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
+//!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner);
+//! * **plot**: black, light-blue trace (green after the phase detector), min/max-decimated
+//!   through a background-built [`Pyramid`] so spikes stay visible at any zoom (W-1). V
+//!   markers are lines with green ▼ triangles at the top; left-drag moves / sets them, a
+//!   **right click on a marker locks it (red)** — one marker at a time (6.0.5.0). The
+//!   horizontal scroll bar moves through the file, the **right scroll bar shifts the trace
+//!   relative to zero** (it does not scroll);
+//! * **lower toolbar**: `◀▶` / `▶◀` horizontal zoom, `▲▼` / `▼▲` vertical zoom, `Z+` (the
+//!   V-marker span fills the window) / `Z-` (back), progress, `▶LPF` (start the filter), `■`
+//!   (stop), `Copy` (fragment to a new window, W-6), `Save`, `FSK dem` (W-6), `ACF`, `CCF`
+//!   (W-7), then the cursor read-out.
+//! * Popup (right click on the plot): `Save as…`, `Count freqs` (Sum), HPF / DC-block (W-4),
+//!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
+//!   toolbars. Cmd/Ctrl + wheel zooms at the cursor and the wheel pans (extras, SA does not
+//!   describe a wheel).
 //!
-//! Lag mode (ACF documents): x in milliseconds of lag, marker readout Δlag and 1/Δlag, and a
+//! Every filter / copy / correlation produces a new document (G-3); `<==` raises the window
+//! of the signal before the WF processing chain instead of undoing in place.
+//!
+//! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
 //! list of the strongest ACF peaks with their lag and 1/lag.
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, PointerButton, RichText};
-use egui_plot::{Line, Plot, PlotPoint, Span, Text, VLine};
+use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use sa_analysis::{OpKind, Operation};
 use sa_core::format::{format_hz, format_mmss};
-use sa_core::{Samples, Selection, Signal, SignalKind};
+use sa_core::{Samples, Selection, Signal, SignalKind, SignalParams};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::hist_panel::{HistAction, HistPanel, YMap};
+use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::plot_util::{Pyramid, decimate, trim_num};
 use crate::sonogram_view::ViewAction;
+use crate::ui_kit;
+use crate::vmw_view::VmwPanel;
 
-/// Largest V fragment for the quick (zero-crossing) frequency measurement.
-const QUICK_MAX: usize = 1 << 22;
-const MARKER: Color32 = Color32::from_rgb(230, 60, 60);
+/// Largest V fragment for the quick (zero-crossing) frequency read-out.
+const QUICK_MAX: usize = 1 << 21;
+const MARKER: Color32 = Color32::from_rgb(220, 220, 220);
+const MARK_TRI: Color32 = Color32::from_rgb(40, 160, 40);
+const LOCKED: Color32 = Color32::from_rgb(235, 50, 50);
 const CCF_COLOR: Color32 = Color32::from_rgb(255, 90, 200);
-const FRAG_COLOR: Color32 = Color32::from_rgba_premultiplied(120, 110, 0, 70);
+const FRAG_COLOR: Color32 = Color32::from_rgba_premultiplied(120, 110, 0, 90);
+const TRACE: Color32 = Color32::from_rgb(40, 220, 240);
+const TRACE_HZ: Color32 = Color32::from_rgb(60, 230, 60);
+const HIST: Color32 = Color32::from_rgb(60, 220, 60);
+const HIST_HZ: Color32 = Color32::from_rgb(250, 230, 40);
+/// LPF list (SA's list contents are not described).
+const LPF_LIST: [f64; 10] = [
+    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+];
+/// Pixels of a marker's hit zone.
+const HIT: f32 = 5.0;
 
 /// What the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +85,8 @@ struct OverviewData {
     pyrs: Vec<Pyramid>,
     /// Largest |value| of the displayed components.
     peak: f64,
+    /// Smallest and largest value of the first component.
+    range: (f64, f64),
     /// ACF peaks (lag mode).
     peaks: Vec<LagPeak>,
 }
@@ -75,6 +104,19 @@ struct LagPeak {
     value: f32,
 }
 
+/// Horizontal view: first visible sample and samples per pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HView {
+    x0: f64,
+    spp: f64,
+}
+
+/// A V-marker drag: the end that stays.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    fixed: usize,
+}
+
 /// State of one WF (or ACF) window.
 pub struct WaveView {
     salt: u64,
@@ -83,34 +125,63 @@ pub struct WaveView {
     len: usize,
     kind: SignalKind,
     peak: f64,
+    /// Value range of the signal (the initial vertical view).
+    range: (f64, f64),
     pyr: Pyr,
     show_i: bool,
     show_q: bool,
     show_mag: bool,
-    auto_y: bool,
-    gain: f64,
-    offset: f64,
-    pending_x: Option<(f64, f64)>,
-    pending_reset: bool,
+    /// Horizontal view (`None`: fit the whole signal in the next frame).
+    view: Option<HView>,
+    /// `Z+` history for `Z-`.
+    zstack: Vec<HView>,
+    /// Zoom to these samples in the next frame.
+    pending_span: Option<(f64, f64)>,
+    /// Vertical zoom (1: the peak fills 90 % of the height).
+    vzoom: f64,
+    /// Right scroll bar position 0…0.9 (0.45 = zero in the middle).
+    vpos: f64,
     lpf_fc: f64,
     lpf_cycles: u32,
     hpf_fc: f64,
+    /// RRC α (SA 6.2.1.4): shown as in SA; no RRC operation exists yet.
+    rrc_alpha: f64,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
-    quick: Option<String>,
+    /// Quick frequency of the V fragment, cached per fragment.
+    quick: Option<((usize, usize), String)>,
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
-    /// Fixed end of a V-marker drag, samples.
-    drag: Option<usize>,
+    drag: Option<Drag>,
+    /// The locked (red) V marker, as its sample position.
+    locked: Option<usize>,
     readout: String,
     peaks: Vec<LagPeak>,
+    show_peaks: bool,
     /// `true` if this view is the main body of its document window (offers "Sonogram").
     pub is_main: bool,
     /// The values are in Hz (phase-detector output, W-8): set by the app from the document.
     pub hz_scale: bool,
     /// "Sum" mode: level histogram with Count freqs (W-8).
     pub sum: bool,
-    hist: crate::hist_panel::HistPanel,
+    hist: HistPanel,
+    /// `Info` overlay.
+    info: bool,
+    /// Global Br shown in the overlay.
+    br: f64,
+    /// The document's parameters were seen once (LPF cut-off copied from Br at open).
+    params_seen: bool,
+    /// VMW mode (spec §4.6) and its state.
+    vmw_mode: bool,
+    vmw: Option<VmwPanel>,
+    /// `<==` pressed: the app raises the initial signal's window.
+    back: bool,
+    /// Last visible sample range (Sum mode, Count freqs).
+    visible: (usize, usize),
+    /// Width of the plot in the last frame, pixels.
+    visible_px: f64,
+    /// The plot rectangle of the last frame (tests).
+    last_canvas: Rect,
 }
 
 impl std::fmt::Debug for WaveView {
@@ -141,6 +212,29 @@ fn comp(s: &Samples, c: usize, i: usize) -> f32 {
     }
 }
 
+/// Horizontal view after zooming `v` by `factor` (< 1 zooms in) around pixel `at` of a
+/// `w`-pixel plot, clamped to a signal of `len` samples.
+fn zoom_view(v: HView, factor: f64, at: f64, w: f64, len: usize) -> HView {
+    let centre = v.x0 + at * v.spp;
+    let max_spp = (len as f64 / w.max(1.0)).max(1.0 / 64.0);
+    let spp = (v.spp * factor).clamp(1.0 / 64.0, max_spp);
+    clamp_view(
+        HView {
+            x0: centre - at * spp,
+            spp,
+        },
+        w,
+        len,
+    )
+}
+
+/// Keep the view inside the signal.
+fn clamp_view(v: HView, w: f64, len: usize) -> HView {
+    let page = v.spp * w;
+    let x0 = v.x0.clamp(0.0, (len as f64 - page).max(0.0));
+    HView { x0, spp: v.spp }
+}
+
 impl WaveView {
     /// New view of `signal`; the min/max pyramid is built in the background.
     pub fn new(salt: u64, signal: &Signal, mode: WaveMode) -> WaveView {
@@ -164,13 +258,22 @@ impl WaveView {
                     a.max(f64::from(lo.abs())).max(f64::from(hi.abs()))
                 })
                 .max(1e-12);
+            let range = pyrs
+                .first()
+                .and_then(|p| p.range(0, len, &|i| comp(samples_ref, 0, i)))
+                .map_or((-peak, peak), |(lo, hi)| (f64::from(lo), f64::from(hi)));
             ctx.check()?;
             let peaks = if mode == WaveMode::Lag {
                 lag_peaks(samples.as_real().unwrap_or(&[]), 8)
             } else {
                 Vec::new()
             };
-            Ok(OverviewData { pyrs, peak, peaks })
+            Ok(OverviewData {
+                pyrs,
+                peak,
+                range,
+                peaks,
+            })
         });
         let sr = signal.info.sample_rate;
         WaveView {
@@ -180,38 +283,135 @@ impl WaveView {
             len,
             kind: signal.info.kind,
             peak: 1.0,
+            range: (-1.0, 1.0),
             pyr: Pyr::Building(handle),
             show_i: true,
-            show_q: true,
+            show_q: false,
             show_mag: false,
-            auto_y: true,
-            gain: 1.0,
-            offset: 0.0,
-            pending_x: None,
-            pending_reset: false,
-            lpf_fc: (sr / 20.0).round().max(1.0),
+            view: None,
+            zstack: Vec::new(),
+            pending_span: None,
+            vzoom: 1.0,
+            vpos: 0.45,
+            lpf_fc: DEFAULT_BR,
             lpf_cycles: 1,
             hpf_fc: 30.0f64.min(sr / 4.0),
+            rrc_alpha: 0.5,
             ccf: None,
             quick: None,
             fullscreen: false,
             drag: None,
+            locked: None,
             readout: String::new(),
             peaks: Vec::new(),
+            show_peaks: true,
             is_main: false,
             hz_scale: false,
             sum: false,
-            hist: crate::hist_panel::HistPanel::new(salt),
+            hist: HistPanel::new(salt),
+            info: true,
+            br: DEFAULT_BR,
+            params_seen: false,
+            vmw_mode: false,
+            vmw: None,
+            back: false,
+            visible: (0, len),
+            visible_px: 800.0,
+            last_canvas: Rect::NOTHING,
         }
+    }
+
+    /// Follow the document's parameters and the session values: Hz scale, and the global Br
+    /// of the overlay (the session's last Br, as in the sonogram's overlay); the LPF cut-off
+    /// is copied from Br only the first time (when the window opens, spec §3.3: the
+    /// document's own Br, else the session's, else 33.33).
+    pub fn set_doc_params(&mut self, p: &SignalParams, shared: &Shared) {
+        self.hz_scale = p.hz_scale;
+        self.br = shared.br;
+        if !self.params_seen {
+            self.params_seen = true;
+            let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
+            self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
+        }
+    }
+
+    /// LPF cut-off (Hz).
+    #[cfg(test)]
+    pub fn lpf_cutoff(&self) -> f64 {
+        self.lpf_fc
+    }
+
+    /// `<==` was pressed since the last call.
+    pub fn take_back(&mut self) -> bool {
+        std::mem::take(&mut self.back)
+    }
+
+    /// Switch to the VMW mode (spec §4.6): the line time is the Δt of the V markers (the last
+    /// dT measured in WF), the raster starts at the first V marker.
+    pub fn open_vmw(&mut self, signal: &Signal, sel: &Selection) {
+        if self.mode != WaveMode::Signal {
+            return;
+        }
+        let t = sel
+            .time_clamped(self.len)
+            .filter(|(a, b)| b > a)
+            .map(|(a, b)| (b - a) as f64 / self.sr);
+        let start = sel.time.map(|(a, _)| a as f64 / self.sr);
+        let comp = self.primary();
+        match &mut self.vmw {
+            // Kept across toggles: only TS / start follow the markers, the source follows
+            // the component selection (no copy of the record on the UI thread).
+            Some(v) => {
+                v.set_source(signal, comp);
+                v.retarget(t, start);
+            }
+            None => {
+                self.vmw = Some(VmwPanel::new(
+                    self.salt,
+                    signal,
+                    comp,
+                    t,
+                    start.unwrap_or(0.0),
+                ))
+            }
+        }
+        self.vmw_mode = true;
+    }
+
+    /// Component used by Sum and VMW: real records 0; I/Q: I (0), or |z| (2) when the `|z|`
+    /// trace is on.
+    fn primary(&self) -> usize {
+        if self.kind == SignalKind::Complex && self.show_mag {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Name of [`Self::primary`] for the overlay (`None` for real records).
+    fn primary_name(&self) -> Option<&'static str> {
+        (self.kind == SignalKind::Complex).then_some(if self.show_mag { "|z|" } else { "I" })
+    }
+
+    /// The VMW state (screenshot mode).
+    pub fn vmw_mut(&mut self) -> Option<&mut VmwPanel> {
+        self.vmw.as_mut()
+    }
+
+    /// `true` while the window shows the VMW mode.
+    #[cfg(test)]
+    pub fn in_vmw(&self) -> bool {
+        self.vmw_mode
     }
 
     /// `true` once the overview is ready (screenshot mode).
     pub fn is_settled(&mut self) -> bool {
         self.poll();
-        !matches!(self.pyr, Pyr::Building(_)) && (!self.sum || self.hist.is_settled())
+        let vmw_ok = !self.vmw_mode || self.vmw.as_mut().is_none_or(|v| v.is_settled());
+        !matches!(self.pyr, Pyr::Building(_)) && (!self.sum || self.hist.is_settled()) && vmw_ok
     }
 
-    /// Markers of the histogram panel (for the demodulators, W-6).
+    /// Markers of the histogram (for the demodulators, W-6).
     pub fn hist_markers(&self) -> Option<(f64, f64)> {
         match self.hist.markers {
             [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
@@ -219,7 +419,7 @@ impl WaveView {
         }
     }
 
-    /// Grid size found by Count freqs in the histogram panel.
+    /// Grid size found by Count freqs.
     pub fn hist_grid(&self) -> Option<usize> {
         self.hist.grid().map(|g| g.n)
     }
@@ -228,7 +428,8 @@ impl WaveView {
     pub fn startup_hist(&mut self, signal: &Signal, sel: &Selection, lo: f64, hi: f64) {
         self.sum = true;
         self.hist.markers = [Some(lo), Some(hi)];
-        self.hist.start_count(signal, sel);
+        let r = sel.time_clamped(self.len).unwrap_or((0, self.len));
+        self.hist.start_count(signal, r, self.primary());
     }
 
     fn poll(&mut self) {
@@ -238,6 +439,7 @@ impl WaveView {
             self.pyr = match o {
                 JobOutcome::Done(d) => {
                     self.peak = d.peak;
+                    self.range = d.range;
                     self.peaks = d.peaks;
                     Pyr::Ready(Arc::new(d.pyrs))
                 }
@@ -246,37 +448,25 @@ impl WaveView {
         }
     }
 
-    /// Default LPF cut-off from the session's Br when the WF module opens (SA 6.0.6.3: "the
-    /// remembered values are used as default settings"); clamped to 1 Hz … Fd/2.
-    pub fn set_lpf_default(&mut self, br: f64) {
-        if br.is_finite() && br > 0.0 {
-            self.lpf_fc = br.clamp(1.0, (self.sr / 2.0).max(1.0));
-        }
-    }
-
     /// Zoom to the V fragment in the next frame (W-2 quick zoom).
     pub fn zoom_to(&mut self, sel: &Selection) {
         if let Some((a, b)) = sel.time_clamped(self.len) {
             let pad = (b - a) as f64 * 0.02;
-            self.pending_x = Some((self.x_of(a as f64 - pad), self.x_of(b as f64 + pad)));
+            self.pending_span = Some((a as f64 - pad, b as f64 + pad));
         }
     }
 
     /// Show the whole signal in the next frame (e.g. to see all CCF peaks).
     pub fn show_all(&mut self) {
-        self.pending_reset = true;
+        self.view = None;
     }
 
-    /// x coordinate of (fractional) sample `i`: seconds, or ms of lag.
-    fn x_of(&self, i: f64) -> f64 {
+    /// Time (s) or lag (ms) text of sample `i`.
+    fn x_text(&self, i: f64) -> String {
         match self.mode {
-            WaveMode::Signal => i / self.sr,
-            WaveMode::Lag => 1000.0 * i / self.sr,
+            WaveMode::Signal => format_mmss(i / self.sr),
+            WaveMode::Lag => lag_text(i / self.sr),
         }
-    }
-
-    fn dx(&self) -> f64 {
-        self.x_of(1.0)
     }
 
     /// Draw the window body.
@@ -288,151 +478,97 @@ impl WaveView {
     ) -> Vec<ViewAction> {
         self.poll();
         let mut actions = Vec::new();
-        self.toolbar(ui, sel, signal, &mut actions);
-        if self.mode == WaveMode::Signal {
-            self.filter_bar(ui, sel, signal, &mut actions);
+        if self.vmw_mode
+            && let Some(v) = self.vmw.as_mut()
+        {
+            let dt = sel
+                .time_clamped(self.len)
+                .filter(|(a, b)| b > a)
+                .map(|(a, b)| (b - a) as f64 / self.sr);
+            if v.ui(ui, dt, self.info).back {
+                self.vmw_mode = false;
+            }
+            return actions;
         }
-        let info_h = 26.0;
-        let side = if self.mode == WaveMode::Lag && !self.peaks.is_empty() {
-            310.0
-        } else if self.sum && self.mode == WaveMode::Signal {
-            330.0
+        self.vmw_mode = false;
+        self.top_toolbar(ui, sel, signal);
+        let low_h = 26.0;
+        let side = if self.mode == WaveMode::Lag && self.show_peaks && !self.peaks.is_empty() {
+            300.0
         } else {
             0.0
         };
-        let h = (ui.available_height() - info_h).max(120.0);
+        let h = (ui.available_height() - low_h).max(120.0);
         ui.horizontal(|ui| {
             let w = (ui.available_width() - side).max(200.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(w, h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.plot(ui, sel, signal, h, &mut actions),
-            );
+            let (outer, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            self.canvas(ui, outer, sel, signal, &mut actions);
             if side > 0.0 {
                 ui.vertical(|ui| {
                     ui.set_width(side - 10.0);
-                    if self.mode == WaveMode::Lag {
-                        self.peak_panel(ui, sel);
-                    } else {
-                        for a in self.hist.ui(ui, signal, sel, self.hz_scale, h) {
-                            match a {
-                                crate::hist_panel::HistAction::SetGrid(n, shift) => {
-                                    actions.push(ViewAction::SetGrid(n, shift));
-                                }
-                            }
-                        }
-                    }
+                    self.peak_panel(ui, sel);
                 });
             }
         });
-        self.info_row(ui, sel);
+        self.lower_toolbar(ui, sel, signal, &mut actions);
         actions
     }
 
-    fn toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        sel: &Selection,
-        signal: &Signal,
-        actions: &mut Vec<ViewAction>,
-    ) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(sel.time.is_some(), egui::Button::new("Zoom to V"))
-                .on_hover_text("Zoom to the fragment between the V markers")
-                .on_disabled_hover_text("Set the V markers first (left-drag in the plot)")
-                .clicked()
-            {
-                self.zoom_to(sel);
-            }
-            if ui
-                .button("Full")
-                .on_hover_text("Show the whole signal")
-                .clicked()
-            {
-                self.pending_reset = true;
-            }
-            ui.separator();
-            ui.toggle_value(&mut self.auto_y, "Auto Y")
-                .on_hover_text("Fit the vertical scale to the visible data");
-            ui.add_enabled_ui(!self.auto_y, |ui| {
-                ui.label("Scale ×");
-                ui.add(
-                    egui::DragValue::new(&mut self.gain)
-                        .range(0.01..=1.0e6)
-                        .speed(0.02)
-                        .max_decimals(3),
-                )
-                .on_hover_text("Vertical magnification relative to the signal's peak");
-                ui.label("Offset");
-                ui.add(
-                    egui::DragValue::new(&mut self.offset)
-                        .speed(self.peak / 200.0)
-                        .max_decimals(6),
-                )
-                .on_hover_text("Level shown at the centre of the plot (offset from zero)");
-            });
-            if self.kind == SignalKind::Complex && self.mode == WaveMode::Signal {
-                ui.separator();
-                ui.checkbox(&mut self.show_i, "I");
-                ui.checkbox(&mut self.show_q, "Q");
-                ui.checkbox(&mut self.show_mag, "|z|");
-            }
-            if self.mode == WaveMode::Signal {
-                ui.separator();
-                ui.toggle_value(&mut self.sum, "Sum").on_hover_text(
-                    "Histogram of the levels with H markers and Count freqs (W-8): green when \
-                     the values are in Hz (phase detector), light blue otherwise",
-                );
-            }
-            ui.separator();
-            ui.toggle_value(&mut self.fullscreen, "Full screen")
-                .on_hover_text("Maximize this window (toggle)");
-            if self.is_main && self.mode == WaveMode::Signal && ui.button("Sonogram").clicked() {
-                actions.push(ViewAction::ShowSonogram);
-            }
-            if ui.button("Save As…").clicked() {
-                actions.push(ViewAction::SaveAs);
-            }
+    fn top_toolbar(&mut self, ui: &mut egui::Ui, sel: &Selection, signal: &Signal) {
+        let sr = self.sr;
+        ui.horizontal(|ui| {
             if self.mode == WaveMode::Lag {
-                ui.separator();
                 ui.label(
                     RichText::new(format!(
-                        "{} lags, {} per sample",
+                        "ACF: {} lags, {} per sample",
                         signal.info.len,
-                        lag_text(1.0 / self.sr)
+                        lag_text(1.0 / sr)
                     ))
                     .weak(),
                 );
+                ui.add_space(ui.available_width() - 60.0);
+                ui.checkbox(&mut self.info, "Info");
+                return;
             }
-        });
-    }
-
-    fn filter_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        sel: &Selection,
-        signal: &Signal,
-        actions: &mut Vec<ViewAction>,
-    ) {
-        let sr = self.sr;
-        ui.horizontal_wrapped(|ui| {
-            let mut lp = Operation::new(OpKind::Lowpass);
-            lp.params.cutoff_hz = Some(self.lpf_fc);
-            lp.params.passes = Some(self.lpf_cycles);
-            op_button(ui, &lp, signal, sel, "LPF", actions);
-            ui.add(
-                egui::DragValue::new(&mut self.lpf_fc)
-                    .range(1.0..=sr / 2.0 * 0.98)
-                    .speed(1.0)
-                    .max_decimals(3)
-                    .suffix(" Hz"),
-            )
-            .on_hover_text(format!(
-                "LPF cut-off (−6 dB per cycle), 1 Hz … Fd/2.\nResponse of {} cycle(s): {:.1} dB at \
-                 2 × cut-off, {:.1} dB at 4 × cut-off (bilinear Butterworth, zero phase).",
+            ui.label(RichText::new("LPF").strong());
+            let mut fc = self.lpf_fc;
+            let (br, cycles) = (self.br, &mut self.lpf_cycles);
+            // One editable combo: type + Enter, or pick from the list (SA's LPF box).
+            let (ch, r) = ui_kit::edit_combo(
+                ui,
+                ("lpf", self.salt),
+                &mut fc,
+                |v| trim_num(v, 3),
+                54.0,
+                |ui, v| {
+                    if br < sr / 2.0
+                        && ui
+                            .selectable_label(false, format!("{} (Br)", trim_num(br, 2)))
+                            .clicked()
+                    {
+                        *v = br;
+                        ui.close();
+                    }
+                    for f in LPF_LIST {
+                        if f < sr / 2.0 && ui.selectable_label(*v == f, trim_num(f, 0)).clicked() {
+                            *v = f;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("cycles");
+                        ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
+                            .on_hover_text("Number of soft filtering passes (W-3)");
+                    });
+                },
+            );
+            r.on_hover_text(format!(
+                "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
+                 copied from Br when the window opens). ▶LPF below starts the filter.\n\
+                 {} cycle(s): {:.1} dB at 2 × cut-off (bilinear Butterworth, zero phase).",
                 self.lpf_cycles,
-                10.0 * sa_dsp::iir::lowpass_gain_digital(
+                20.0 * sa_dsp::iir::lowpass_gain_digital(
                     2.0 * self.lpf_fc,
                     self.lpf_fc,
                     self.lpf_cycles,
@@ -440,420 +576,722 @@ impl WaveView {
                 )
                 .max(1e-30)
                 .log10()
-                    * 2.0,
-                10.0 * sa_dsp::iir::lowpass_gain_digital(
-                    (4.0 * self.lpf_fc).min(sr / 2.0),
-                    self.lpf_fc,
-                    self.lpf_cycles,
-                    sr
-                )
-                .max(1e-30)
-                .log10()
-                    * 2.0
             ));
-            egui::ComboBox::from_id_salt(("lpf_list", self.salt))
-                .width(20.0)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    for f in [10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0] {
-                        if f < sr / 2.0 {
-                            ui.selectable_value(&mut self.lpf_fc, f, format!("{f} Hz"));
-                        }
-                    }
-                });
-            ui.label("cycles");
-            ui.add(egui::DragValue::new(&mut self.lpf_cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
-                .on_hover_text("Number of soft filtering passes");
-            ui.separator();
-            let mut hp = Operation::new(OpKind::Highpass);
-            hp.params.cutoff_hz = Some(self.hpf_fc);
-            op_button(ui, &hp, signal, sel, "HPF", actions);
-            ui.add(
-                egui::DragValue::new(&mut self.hpf_fc)
-                    .range(0.01..=sr / 2.0 * 0.98)
-                    .speed(0.5)
-                    .max_decimals(3)
-                    .suffix(" Hz"),
-            )
-            .on_hover_text("HPF / DC-block cut-off (e.g. 8 or 30 Hz)");
-            ui.separator();
-            op_button(
-                ui,
-                &Operation::new(OpKind::Copy),
-                signal,
-                sel,
-                "Copy fragment",
-                actions,
-            );
-            op_button(
-                ui,
-                &Operation::new(OpKind::Acf),
-                signal,
-                sel,
-                "ACF",
-                actions,
-            );
-            let ccf = Operation::new(OpKind::Ccf);
-            let check = ccf.check(signal, sel);
-            let r = ui
-                .add_enabled(check.is_ok(), egui::Button::new("CCF"))
+            if ch {
+                self.lpf_fc = fc.clamp(1.0, sr / 2.0 * 0.98);
+            }
+            if ui
+                .button(RichText::new("<==").strong())
                 .on_hover_text(
-                    "CCF of the V fragment with the whole signal, drawn over the signal; the \
-                     fragment is highlighted in yellow",
+                    "Back to the initial state: raise the window of the signal before the WF \
+                     processing (LPF / HPF / Copy) — every filter here made a new window",
+                )
+                .clicked()
+            {
+                self.back = true;
+            }
+            ui.add_enabled_ui(false, |ui| {
+                ui.label("RRC");
+                ui.add(
+                    egui::DragValue::new(&mut self.rrc_alpha)
+                        .range(0.05..=1.0)
+                        .speed(0.01)
+                        .max_decimals(2),
                 );
-            let r = match &check {
-                Err(m) => r.on_disabled_hover_text(format!("Unavailable: {m}")),
-                Ok(()) => r,
-            };
-            if r.clicked() {
-                actions.push(ViewAction::Ccf);
-            }
-            if self.ccf.is_some() && ui.small_button("Clear CCF").clicked() {
-                self.ccf = None;
-            }
-            ui.separator();
-            let quick_ok = sel
-                .time_clamped(self.len)
-                .is_some_and(|(a, b)| b - a >= 3 && b - a <= QUICK_MAX);
-            if ui
-                .add_enabled(quick_ok, egui::Button::new("Freq"))
+                ui.add(egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0).show_value(false));
+            })
+            .response
+            .on_disabled_hover_text(
+                "RRC filter of the WF (SA 6.2.1.4): not available yet — the WF filter is the LPF",
+            );
+            // Quick frequency of the V fragment (W-5).
+            let q = self.quick_text(sel, signal);
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.set_min_width(130.0);
+                    ui.label(RichText::new(q).monospace());
+                })
+                .response
                 .on_hover_text(
-                    "Quick frequency of the V fragment (zero crossings; I/Q: mean phase step)",
+                    "Operative measurement of the frequency of the fragment between the V \
+                     markers (zero crossings; I/Q: mean phase step)",
+                );
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("- VMW -").color(Color32::WHITE))
+                        .fill(Color32::from_rgb(60, 120, 210)),
                 )
-                .on_disabled_hover_text("Set the V markers around a few periods first")
+                .on_hover_text("Switch this window to the VMW raster (V-1); WaveForm returns")
                 .clicked()
-                && let Some((a, b)) = sel.time_clamped(self.len)
             {
-                let frag = sa_dsp::pointwise::copy_range(&signal.samples, (a, b));
-                self.quick = Some(match sa_dsp::measure::quick_freq(&frag, self.sr) {
-                    Some(f) => format!("f ≈ {}", format_hz(f, 3)),
-                    None => "f: no periods found".into(),
-                });
+                self.open_vmw(signal, sel);
             }
-            ui.separator();
-            let markers = self.hist_markers();
-            if ui
-                .button("FSK-2")
-                .on_hover_text(
-                    "Send the V fragment (whole signal without V markers) to the FSK-2 \
-                     demodulator (W-6); the histogram markers become its level markers",
+            ui.checkbox(&mut self.sum, "Sum").on_hover_text(
+                "Histogram of the visible part (W-8): yellow when the values are in Hz (phase \
+                 detector), green otherwise. Right-drag sets the H markers; popup → Count freqs",
+            );
+            ui.checkbox(&mut self.info, "Info");
+        });
+    }
+
+    /// Text of the frequency read-out, computed once per V fragment.
+    fn quick_text(&mut self, sel: &Selection, signal: &Signal) -> String {
+        let Some((a, b)) = sel.time_clamped(self.len).filter(|(a, b)| b - a >= 3) else {
+            return "0 Hz".into();
+        };
+        if b - a > QUICK_MAX {
+            return "fragment too long".into();
+        }
+        if let Some((k, t)) = &self.quick
+            && *k == (a, b)
+        {
+            return t.clone();
+        }
+        let frag = sa_dsp::pointwise::copy_range(&signal.samples, (a, b));
+        let t = match sa_dsp::measure::quick_freq(&frag, self.sr) {
+            Some(f) => format_hz(f, 2),
+            None => "0 Hz".into(),
+        };
+        self.quick = Some(((a, b), t.clone()));
+        t
+    }
+
+    fn lower_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &Selection,
+        signal: &Signal,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let w = self.last_width();
+        let len = self.len;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let v = self.view.unwrap_or(HView {
+                x0: 0.0,
+                spp: (len.max(1) as f64 / w).max(1.0 / 64.0),
+            });
+            if ui_kit::tool(ui, true, "◀▶", "Horizontal scale: stretch").clicked() {
+                self.view = Some(zoom_view(v, 0.5, w / 2.0, w, len.max(1)));
+            }
+            if ui_kit::tool(ui, true, "▶◀", "Horizontal scale: shrink").clicked() {
+                self.view = Some(zoom_view(v, 2.0, w / 2.0, w, len.max(1)));
+            }
+            if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
+                self.vzoom = (self.vzoom * 2.0).min(1e6);
+            }
+            if ui_kit::tool(ui, true, "▼▲", "Vertical scale: shrink").clicked() {
+                self.vzoom = (self.vzoom / 2.0).max(1e-3);
+            }
+            let zin = sel.time_clamped(len).is_some_and(|(a, b)| b > a);
+            if ui_kit::tool(
+                ui,
+                zin,
+                "Z+",
+                "Fragment between the V markers over the whole window",
+            )
+            .clicked()
+                && let Some((a, b)) = sel.time_clamped(len)
+            {
+                if let Some(v) = self.view {
+                    self.zstack.push(v);
+                }
+                self.pending_span = Some((a as f64, b as f64));
+            }
+            if ui_kit::tool(
+                ui,
+                !self.zstack.is_empty(),
+                "Z-",
+                "Back to the scale before Z+",
+            )
+            .clicked()
+            {
+                self.view = self.zstack.pop();
+            }
+            ui.add_space(4.0);
+            let busy =
+                matches!(self.pyr, Pyr::Building(_)) || (self.sum && !self.hist.is_settled());
+            ui.add(
+                egui::ProgressBar::new(if busy { 0.5 } else { 0.0 })
+                    .desired_width(70.0)
+                    .desired_height(12.0)
+                    .corner_radius(0.0)
+                    .animate(busy),
+            );
+            ui.add_space(4.0);
+            if self.mode == WaveMode::Signal {
+                let mut lp = Operation::new(OpKind::Lowpass);
+                lp.params.cutoff_hz = Some(self.lpf_fc);
+                lp.params.passes = Some(self.lpf_cycles);
+                op_tool(ui, &lp, signal, sel, "▶LPF", actions);
+                if ui_kit::tool(ui, true, "■", "Stop the current process").clicked() {
+                    actions.push(ViewAction::StopJobs);
+                }
+                op_tool(
+                    ui,
+                    &Operation::new(OpKind::Copy),
+                    signal,
+                    sel,
+                    "Copy",
+                    actions,
+                );
+            }
+            if ui_kit::tool(ui, true, "Save", "Save as… (WAV / RAW, W-9)").clicked() {
+                actions.push(ViewAction::SaveAs);
+            }
+            if self.mode == WaveMode::Signal {
+                let markers = self.hist_markers();
+                if ui_kit::tool(
+                    ui,
+                    true,
+                    "FSK dem",
+                    "Send the V fragment (whole signal without V markers) to the FSK-2 / MFSK \
+                     demodulator (W-6); levels from Count freqs (else 2), the Sum H markers \
+                     become its level markers",
                 )
                 .clicked()
-            {
-                actions.push(ViewAction::FskDemod { levels: 2, markers });
+                {
+                    let levels = self.hist_grid().map_or(2, |n| n as u32);
+                    actions.push(ViewAction::FskDemod { levels, markers });
+                }
+                op_tool(
+                    ui,
+                    &Operation::new(OpKind::Acf),
+                    signal,
+                    sel,
+                    "ACF",
+                    actions,
+                );
+                let ccf = Operation::new(OpKind::Ccf);
+                let check = ccf.check(signal, sel);
+                let tip = "CCF of the V fragment with the whole signal, drawn over the dimmed \
+                           signal; the fragment is painted yellow (W-7)";
+                if ui_kit::tool(ui, check.is_ok(), "CCF", tip).clicked() {
+                    actions.push(ViewAction::Ccf);
+                }
             }
-            if ui
-                .button("MFSK")
-                .on_hover_text(
-                    "Send the V fragment to the universal MFSK demodulator (W-6); levels from \
-                     Count freqs (or n-Ary), markers from the histogram",
-                )
-                .clicked()
-            {
-                let levels = self.hist_grid().map_or(0, |n| n as u32);
-                actions.push(ViewAction::FskDemod { levels, markers });
-            }
-            if ui
-                .button("VMW")
-                .on_hover_text(
-                    "Raster display of the signal (V-1): rows of the V-marker Δt, stacked top \
-                     down",
-                )
-                .clicked()
-            {
-                actions.push(ViewAction::Vmw);
-            }
-            ui.separator();
-            if ui
-                .button("Measure Freq")
-                .on_hover_text("Measurement of Freq (precise, spectral) of the V fragment")
-                .clicked()
-            {
-                actions.push(ViewAction::MeasureFreq);
-            }
-            if ui
-                .button("Spectrum")
-                .on_hover_text("Averaged spectrum of the V fragment (or the whole signal)")
-                .clicked()
-            {
-                actions.push(ViewAction::Spectrum);
+            ui.add_space(8.0);
+            ui.label(RichText::new(&self.readout).monospace().size(11.0));
+            match self.pyr {
+                Pyr::Building(_) => {
+                    ui.label(RichText::new("building overview… (preview)").weak());
+                }
+                Pyr::Failed => {
+                    ui.label(RichText::new("overview unavailable (preview)").weak());
+                }
+                Pyr::Ready(_) => {}
             }
         });
     }
 
-    fn plot(
+    /// Width of the plot in the last frame (zoom buttons).
+    fn last_width(&self) -> f64 {
+        self.visible_px.max(100.0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn canvas(
         &mut self,
         ui: &mut egui::Ui,
+        outer: Rect,
         sel: &mut Selection,
         signal: &Signal,
-        height: f32,
         actions: &mut Vec<ViewAction>,
     ) {
-        let samples = &signal.samples;
-        let len = self.len;
-        let dx = self.dx();
-        let dur_x = self.x_of(len as f64);
+        let rect = Rect::from_min_max(
+            outer.min,
+            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+        );
+        let w = f64::from(rect.width()).max(1.0);
+        self.visible_px = w;
+        let len = self.len.max(1);
+        // Horizontal view.
+        if let Some((a, b)) = self.pending_span.take() {
+            let spp = ((b - a) / w).max(1.0 / 64.0);
+            self.view = Some(clamp_view(HView { x0: a, spp }, w, len));
+        }
+        let fit = HView {
+            x0: 0.0,
+            spp: (len as f64 / w).max(1.0 / 64.0),
+        };
+        let mut v = clamp_view(self.view.unwrap_or(fit), w, len);
+        // Horizontal scroll bar: moving through the file.
+        let mut x0 = v.x0;
+        if ui_kit::scroll_bar_at(
+            ui,
+            ("wf_h", self.salt),
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom()),
+                Pos2::new(rect.right(), outer.bottom()),
+            ),
+            true,
+            &mut x0,
+            v.spp * w,
+            len as f64,
+        ) {
+            v.x0 = x0;
+        }
+        // Right scroll bar: displacement of the trace relative to zero.
+        ui_kit::scroll_bar_at(
+            ui,
+            ("wf_v", self.salt),
+            Rect::from_min_max(
+                Pos2::new(rect.right(), rect.top()),
+                Pos2::new(outer.right(), rect.bottom()),
+            ),
+            false,
+            &mut self.vpos,
+            0.1,
+            1.0,
+        );
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("wf_canvas", self.salt)),
+            Sense::click_and_drag(),
+        );
+        // Wheel: Cmd/Ctrl zooms at the cursor, otherwise pans (extras).
+        if resp.hovered() {
+            let (d, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.command));
+            let at = resp
+                .hover_pos()
+                .map_or(w / 2.0, |p| f64::from(p.x - rect.left()));
+            if zoom && d.y != 0.0 {
+                v = zoom_view(v, (-f64::from(d.y) / 200.0).exp(), at, w, len);
+            } else if !zoom && (d.x != 0.0 || d.y != 0.0) {
+                let dd = if d.x != 0.0 { d.x } else { d.y };
+                v.x0 -= f64::from(dd) * v.spp;
+                v = clamp_view(v, w, len);
+            }
+        }
+        // Vertical mapping.
+        let half = f64::from(rect.height()) * 0.45;
+        // Real signals: the value range fills the plot (a phase-detector output in Hz is not
+        // centred on zero); I/Q: zero in the middle. The right scroll bar shifts it.
+        let (mid, amp) = if self.kind == SignalKind::Complex {
+            (0.0, self.peak)
+        } else {
+            (
+                0.5 * (self.range.0 + self.range.1),
+                (0.5 * (self.range.1 - self.range.0)).max(self.peak * 1e-6),
+            )
+        };
+        let upp = amp / self.vzoom / half.max(1.0);
+        let centre = mid + (self.vpos / 0.9 * 2.0 - 1.0) * 2.0 * amp / self.vzoom;
+        let ym = YMap { centre, upp, rect };
+        let v0 = v;
+        let x_of = move |i: f64| rect.left() + ((i - v0.x0) / v0.spp) as f32;
+        let s_of = move |x: f32| {
+            (v0.x0 + f64::from(x - rect.left()) * v0.spp)
+                .round()
+                .clamp(0.0, len as f64) as usize
+        };
+        let i0 = v.x0.floor().max(0.0) as usize;
+        let i1 = ((v.x0 + w * v.spp).ceil() as usize).min(self.len);
+        self.visible = (i0.min(i1), i1);
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, Color32::BLACK);
+        let border = Stroke::new(1.0, Color32::from_rgb(170, 160, 40));
+        p.line_segment([rect.left_top(), rect.right_top()], border);
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], border);
+        let y0 = ym.y(0.0);
+        if rect.y_range().contains(y0) {
+            p.line_segment(
+                [Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)],
+                Stroke::new(1.0, Color32::from_gray(110)),
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(rect.left(), y0 - 5.0),
+                    Pos2::new(rect.left() + 8.0, y0),
+                    Pos2::new(rect.left(), y0 + 5.0),
+                ],
+                MARK_TRI,
+                Stroke::NONE,
+            ));
+        }
+        // CCF fragment (yellow, W-7).
+        if let Some(c) = &self.ccf {
+            let (a, b) = (
+                x_of(c.frag.0 as f64),
+                x_of(c.frag.1 as f64).max(x_of(c.frag.0 as f64) + 1.0),
+            );
+            p.rect_filled(
+                Rect::from_x_y_ranges(a..=b, rect.y_range()),
+                0.0,
+                FRAG_COLOR,
+            );
+        }
+        // Traces (dimmed under the histogram or the CCF).
         let pyr = match &self.pyr {
             Pyr::Ready(p) => Some(Arc::clone(p)),
             _ => None,
         };
-        let lag = self.mode == WaveMode::Lag;
-        let sr = self.sr;
-        let label_fmt = move |name: &str, p: &PlotPoint| -> String {
-            let x = if lag {
-                lag_text(p.x / 1000.0)
-            } else {
-                format_mmss(p.x)
-            };
-            let pre = if name.is_empty() {
-                String::new()
-            } else {
-                format!("{name}\n")
-            };
-            format!("{pre}{x}\n{:.6}", p.y)
-        };
-        // With a CCF: its own lane below the signal, x-linked, fixed ±1 axis (W-7).
-        let lane_h = if self.ccf.is_some() {
-            (height * 0.36).max(80.0)
-        } else {
-            0.0
-        };
-        let main_h = (height - lane_h).max(80.0);
-        let link = egui::Id::unique(("wf_link", self.salt));
-        let plot = Plot::new(("wf_plot", self.salt))
-            .height(main_h)
-            .y_axis_min_width(56.0)
-            .link_axis(link, egui::Vec2b::new(true, false))
-            .link_cursor(link, egui::Vec2b::new(true, false))
-            .allow_boxed_zoom(false)
-            .allow_double_click_reset(true)
-            .pan_pointer_button(PointerButton::Middle)
-            .allow_zoom(egui::Vec2b::new(true, self.auto_y))
-            .allow_scroll(egui::Vec2b::new(true, false))
-            .x_axis_label(if lag { "lag, ms" } else { "time, s" })
-            .y_axis_label(if lag { "r" } else { "level" })
-            .label_formatter(move |h| match h {
-                egui_plot::HoverPosition::NearDataPoint {
-                    plot_name,
-                    position,
-                    ..
-                } => Some(label_fmt(plot_name, position)),
-                egui_plot::HoverPosition::Elsewhere { position } => Some(label_fmt("", position)),
-            })
-            .auto_bounds(egui::Vec2b::new(false, self.auto_y))
-            .default_x_bounds(0.0, dur_x.max(dx));
-        let auto_y = self.auto_y;
-        let (gain, offset, peak) = (self.gain, self.offset, self.peak);
-        let pending_x = self.pending_x.take();
-        let reset = std::mem::take(&mut self.pending_reset);
+        let dim = self.sum || self.ccf.is_some();
         let shows = [
             self.kind == SignalKind::Real || self.show_i,
             self.kind == SignalKind::Complex && self.show_q,
             self.kind == SignalKind::Complex && self.show_mag,
         ];
-        let ccf = self.ccf.clone();
-        let mut drag = self.drag;
-        let mut readout = String::new();
-        let mut new_sel = *sel;
-        let x_of = |i: f64| if lag { 1000.0 * i / sr } else { i / sr };
-        let sample_of = |x: f64| {
-            let i = if lag { x * sr / 1000.0 } else { x * sr };
-            i.round().clamp(0.0, len as f64) as usize
+        let colors = if self.kind == SignalKind::Complex {
+            [TRACE, Color32::from_rgb(255, 160, 60), TRACE_HZ]
+        } else if self.hz_scale {
+            [TRACE_HZ; 3]
+        } else {
+            [TRACE; 3]
         };
-        let resp = plot.show(ui, |pu| {
-            if reset {
-                pu.set_plot_bounds_x(0.0..=dur_x.max(dx));
-                pu.set_auto_bounds(egui::Vec2b::new(false, true));
-            } else if let Some((a, b)) = pending_x {
-                pu.set_plot_bounds_x(a..=b);
+        let px = (w as usize).max(16);
+        for (c, show) in shows.iter().enumerate() {
+            if !*show || self.len == 0 {
+                continue;
             }
-            if !auto_y {
-                let r = peak / gain.max(1e-9);
-                pu.set_plot_bounds_y(offset - r..=offset + r);
-            }
-            let b = pu.plot_bounds();
-            let px = (pu.transform().frame().width() as usize).max(16);
-            let xr = (b.min()[0], b.max()[0]);
-            let names = match signal.info.kind {
-                SignalKind::Real => ["Signal", "", ""],
-                SignalKind::Complex => ["I", "Q", "|z|"],
+            let samples = &signal.samples;
+            let raw = |i: usize| comp(samples, c, i);
+            let pts = decimate(
+                self.len,
+                0.0,
+                1.0,
+                (v.x0, v.x0 + w * v.spp),
+                px,
+                &raw,
+                pyr.as_ref().and_then(|p| p.get(c)),
+                &|y| y,
+            );
+            let line: Vec<Pos2> = pts
+                .iter()
+                .map(|q| {
+                    Pos2::new(
+                        x_of(q[0]),
+                        ym.y(q[1]).clamp(rect.top() - 2.0, rect.bottom() + 2.0),
+                    )
+                })
+                .collect();
+            let col = if dim {
+                colors[c].gamma_multiply(0.35)
+            } else {
+                colors[c]
             };
-            let colors = [
-                Color32::from_rgb(80, 170, 255),
-                Color32::from_rgb(255, 160, 60),
-                Color32::from_rgb(120, 220, 120),
-            ];
-            // Fragment used by the CCF (yellow, W-7).
-            if let Some(c) = &ccf {
-                pu.span(
-                    Span::new("", x_of(c.frag.0 as f64)..=x_of(c.frag.1 as f64)).fill(FRAG_COLOR),
-                );
+            if line.len() > 1 {
+                p.add(egui::Shape::line(line, Stroke::new(1.0, col)));
             }
-            for (c, show) in shows.iter().enumerate() {
-                if !*show {
+        }
+        // CCF over the dimmed signal (full height ±1, I/Q: 0…1).
+        if let Some(c) = &self.ccf {
+            let complex = self.kind == SignalKind::Complex;
+            let (lo, hi) = if complex { (-0.05, 1.1) } else { (-1.1, 1.1) };
+            let cy = |val: f64| rect.bottom() - ((val - lo) / (hi - lo)) as f32 * rect.height();
+            let vals = &c.values;
+            let raw = |i: usize| vals[i];
+            let pts = decimate(
+                vals.len(),
+                0.0,
+                1.0,
+                (v.x0, v.x0 + w * v.spp),
+                px,
+                &raw,
+                Some(&c.pyr),
+                &|y| y,
+            );
+            let line: Vec<Pos2> = pts
+                .iter()
+                .map(|q| Pos2::new(x_of(q[0]), cy(q[1])))
+                .collect();
+            if line.len() > 1 {
+                p.add(egui::Shape::line(line, Stroke::new(1.2, CCF_COLOR)));
+            }
+            p.text(
+                Pos2::new(x_of(c.frag.0 as f64) + 3.0, rect.top() + 3.0),
+                egui::Align2::LEFT_TOP,
+                "CCF fragment",
+                egui::FontId::proportional(11.0),
+                Color32::from_rgb(230, 200, 0),
+            );
+        }
+        // Sum: the histogram of the visible part.
+        if self.sum && self.mode == WaveMode::Signal {
+            self.hist.ensure(signal, self.visible, self.primary());
+            self.hist
+                .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
+        } else if self.hz_scale && self.mode == WaveMode::Signal {
+            // After the phase detector the H markers measure frequencies (spec §4.3).
+            self.hist.draw_markers(&p, ym);
+        }
+        self.last_canvas = rect;
+        // ACF peaks (lag mode).
+        if self.mode == WaveMode::Lag {
+            for (k, pk) in self.peaks.iter().take(3).enumerate() {
+                let x = x_of(pk.lag as f64);
+                if rect.x_range().contains(x) {
+                    p.text(
+                        Pos2::new(x, ym.y(f64::from(pk.value)) - 2.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        format!("{}", k + 1),
+                        egui::FontId::proportional(12.0),
+                        Color32::YELLOW,
+                    );
+                }
+            }
+        }
+        // Locked marker must still be a marker.
+        if let Some(l) = self.locked
+            && !sel.time.is_some_and(|(s, e)| s == l || e == l)
+        {
+            self.locked = None;
+        }
+        // V markers: lines with ▼ triangles at the top (red when locked).
+        if let Some((s, e)) = sel.time {
+            for t in [s, e] {
+                let x = x_of(t as f64);
+                if !rect.x_range().contains(x) {
                     continue;
                 }
-                let raw = |i: usize| comp(samples, c, i);
-                let pts = decimate(
-                    len,
-                    0.0,
-                    dx,
-                    xr,
-                    px,
-                    &raw,
-                    pyr.as_ref().and_then(|p| p.get(c)),
-                    &|y| y,
+                let lk = self.locked == Some(t);
+                p.line_segment(
+                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                    Stroke::new(1.0, if lk { LOCKED } else { MARKER }),
                 );
-                pu.line(Line::new(names[c], pts).color(colors[c]).width(1.0));
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(x - 6.0, rect.top()),
+                        Pos2::new(x + 6.0, rect.top()),
+                        Pos2::new(x, rect.top() + 9.0),
+                    ],
+                    if lk { LOCKED } else { MARK_TRI },
+                    Stroke::NONE,
+                ));
             }
-            // V markers.
-            if let Some((s, e)) = new_sel.time {
-                pu.span(
-                    Span::new("V", x_of(s as f64)..=x_of(e as f64))
-                        .fill(Color32::from_rgba_unmultiplied(230, 60, 60, 22)),
-                );
-                for t in [s, e] {
-                    pu.vline(VLine::new("", x_of(t as f64)).color(MARKER).width(1.5));
-                }
-            }
-            if lag {
-                for (i, p) in self.peaks.iter().take(3).enumerate() {
-                    let x = x_of(p.lag as f64);
-                    pu.text(
-                        Text::new(
-                            "",
-                            PlotPoint::new(x, f64::from(p.value)),
-                            RichText::new(format!("{}", i + 1)).color(Color32::YELLOW),
-                        )
-                        .anchor(egui::Align2::CENTER_BOTTOM),
-                    );
-                }
-            }
-            // Interaction: left-drag sets the V markers, a marker line can be grabbed.
-            let r = pu.response().clone();
-            let tr = *pu.transform();
-            let pointer = pu.pointer_coordinate();
-            if let Some(p) = pointer {
-                let i = sample_of(p.x);
-                readout = if lag {
-                    format!("lag {}   r {:.4}", lag_text(i as f64 / sr), p.y)
+        }
+        // Interaction.
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let hist_took = (self.sum || self.hz_scale)
+            && self.mode == WaveMode::Signal
+            && self.hist.interact(ui, &resp, ym);
+        let near_marker = |x: f32| -> Option<usize> {
+            sel.time.and_then(|(s, e)| {
+                [s, e]
+                    .into_iter()
+                    .map(|t| (t, (x_of(t as f64) - x).abs()))
+                    .filter(|(_, d)| *d <= HIT)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(t, _)| t)
+            })
+        };
+        // A right click that (un)locks a marker must not open the popup.
+        let mut marker_click = hist_took && resp.secondary_clicked();
+        if !hist_took {
+            if resp.secondary_clicked()
+                && let Some(pp) = pointer
+                && let Some(t) = near_marker(pp.x)
+            {
+                // Right click on a marker locks it (only one); again unlocks.
+                marker_click = true;
+                self.locked = if self.locked == Some(t) {
+                    None
                 } else {
-                    format!("t {}   {:.6}", format_mmss(i as f64 / sr), p.y)
+                    Some(t)
                 };
             }
-            if r.drag_started_by(PointerButton::Primary)
-                && let Some(p) = pointer
+            if resp.drag_started_by(PointerButton::Primary)
+                && let Some(pp) = pointer
             {
-                let at = sample_of(p.x);
-                let near = |t: usize| {
-                    (tr.position_from_point_x(x_of(t as f64)) - tr.position_from_point_x(p.x)).abs()
-                        <= 5.0
+                let at = s_of(pp.x);
+                self.drag = match (sel.time, near_marker(pp.x), self.locked) {
+                    (Some((s, e)), Some(t), lk) if lk != Some(t) => Some(Drag {
+                        fixed: if t == s { e } else { s },
+                    }),
+                    (Some(_), _, Some(l)) => Some(Drag { fixed: l }),
+                    _ => Some(Drag { fixed: at }),
                 };
-                drag = Some(match new_sel.time {
-                    Some((s, e)) if near(s) => e,
-                    Some((s, e)) if near(e) => s,
-                    _ => at,
-                });
             }
-            if r.dragged_by(PointerButton::Primary)
-                && let (Some(fixed), Some(p)) = (drag, pointer)
+            if resp.dragged_by(PointerButton::Primary)
+                && let (Some(d), Some(pp)) = (self.drag, pointer)
             {
-                new_sel = new_sel.with_time(fixed, sample_of(p.x));
+                // Dragging past an edge scrolls the view.
+                if pp.x > rect.right() {
+                    v.x0 += f64::from(pp.x - rect.right()) * v.spp * 0.5;
+                } else if pp.x < rect.left() {
+                    v.x0 -= f64::from(rect.left() - pp.x) * v.spp * 0.5;
+                }
+                v = clamp_view(v, w, len);
+                let to = (v.x0 + f64::from(pp.x - rect.left()) * v.spp)
+                    .round()
+                    .clamp(0.0, self.len as f64) as usize;
+                *sel = sel.with_time(d.fixed, to);
+                ui.ctx().request_repaint();
             }
-            if r.drag_stopped() {
-                drag = None;
+            if resp.drag_stopped() {
+                self.drag = None;
+            }
+        }
+        if let Some(pp) = resp.hover_pos() {
+            let i = s_of(pp.x);
+            self.readout = format!("{}   {:.6}", self.x_text(i as f64), ym.v(pp.y));
+        }
+        self.view = Some(v);
+        // Info overlay.
+        if self.info {
+            let lines = self.info_lines(sel, ym);
+            crate::info_overlay::paint_lines(&p, rect, &lines);
+        }
+        if self.sum && self.mode == WaveMode::Signal {
+            for a in self.hist.label_ui(ui, rect, self.hz_scale) {
+                match a {
+                    HistAction::SetGrid(n, shift) => actions.push(ViewAction::SetGrid(n, shift)),
+                }
+            }
+        }
+        if !marker_click {
+            self.context_menu(&resp, sel, signal, actions);
+        }
+    }
+
+    /// Lines of the Info overlay: on a Hz scale (Sum or the phase detector's H markers)
+    /// `Fu Fc Fl dF Hz/pix` first, then `t1 t2 dT S Br` (without V markers t1/t2 are the
+    /// view's range), and the component of Sum / VMW for I/Q.
+    fn info_lines(&self, sel: &Selection, ym: YMap) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.mode == WaveMode::Signal && self.hz_scale {
+            lines.extend(self.hist.info_lines(ym, true));
+        }
+        let (a, b) = sel.time_clamped(self.len).unwrap_or(self.visible);
+        let dt = b.saturating_sub(a) as f64 / self.sr;
+        if self.mode == WaveMode::Lag {
+            lines.push(format!("lag1 = {}", lag_text(a as f64 / self.sr)));
+            lines.push(format!("lag2 = {}", lag_text(b as f64 / self.sr)));
+            lines.push(format!("dlag = {}", lag_text(dt)));
+        } else {
+            lines.push(format!("t1 = {}", format_mmss(a as f64 / self.sr)));
+            lines.push(format!("t2 = {}", format_mmss(b as f64 / self.sr)));
+            lines.push(format!("dT = {}", format_mmss(dt)));
+        }
+        lines.push(format!(
+            "S = {}",
+            if dt > 0.0 {
+                trim_num(1.0 / dt, 4)
+            } else {
+                "0".into()
+            }
+        ));
+        if self.mode == WaveMode::Signal {
+            lines.push(format!("Br = {}", trim_num(self.br, 2)));
+            if self.sum
+                && let Some(c) = self.primary_name()
+            {
+                lines.push(format!("Sum of {c}"));
+            }
+        }
+        lines
+    }
+
+    fn context_menu(
+        &mut self,
+        resp: &egui::Response,
+        sel: &Selection,
+        signal: &Signal,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let lag = self.mode == WaveMode::Lag;
+        // SA's popup: Save as ▸ / Count freqs / Cancel; our functions are under More ▸.
+        resp.context_menu(|ui| {
+            ui.menu_button("Save as", |ui| {
+                if ui
+                    .button("WAV / RAW file…")
+                    .on_hover_text("Save the signal of this window (W-9)")
+                    .clicked()
+                {
+                    actions.push(ViewAction::SaveAs);
+                    ui.close();
+                }
+            });
+            if !lag
+                && ui
+                    .add_enabled(self.sum, egui::Button::new("Count freqs"))
+                    .on_hover_text(
+                        "Grid size N (4…400) from the lines between the two H markers on the \
+                         extreme channels (Sum mode); works with 20–30 % of the channels present",
+                    )
+                    .on_disabled_hover_text("Turn Sum on and set the H markers first")
+                    .clicked()
+            {
+                self.hist.start_count(signal, self.visible, self.primary());
+                ui.close();
+            }
+            ui.menu_button("More", |ui| self.more_menu(ui, sel, signal, actions));
+            if ui.button("Cancel").clicked() {
+                ui.close();
             }
         });
-        if let Some(c) = &ccf {
-            let complex = signal.info.kind == SignalKind::Complex;
-            let ymin = if complex { -0.05 } else { -1.05 };
-            let frag = (x_of(c.frag.0 as f64), x_of(c.frag.1 as f64));
-            Plot::new(("wf_ccf", self.salt))
-                .height(lane_h - 4.0)
-                .y_axis_min_width(56.0)
-                .link_axis(link, egui::Vec2b::new(true, false))
-                .link_cursor(link, egui::Vec2b::new(true, false))
-                .allow_boxed_zoom(false)
-                .pan_pointer_button(PointerButton::Middle)
-                .allow_zoom(egui::Vec2b::new(true, false))
-                .allow_scroll(egui::Vec2b::new(true, false))
-                .allow_drag(egui::Vec2b::new(true, false))
-                .default_y_bounds(ymin, 1.15)
-                .auto_bounds(egui::Vec2b::new(false, false))
-                .y_axis_label(if complex { "|CCF|" } else { "CCF" })
-                .show(ui, |pu| {
-                    pu.set_plot_bounds_y(ymin..=1.15);
-                    let b = pu.plot_bounds();
-                    let px = (pu.transform().frame().width() as usize).max(16);
-                    pu.span(Span::new("", frag.0..=frag.1).fill(FRAG_COLOR));
-                    let v = &c.values;
-                    let raw = |i: usize| v[i];
-                    let pts = decimate(
-                        v.len(),
-                        0.0,
-                        dx,
-                        (b.min()[0], b.max()[0]),
-                        px,
-                        &raw,
-                        Some(&c.pyr),
-                        &|y| y,
-                    );
-                    pu.line(Line::new("CCF", pts).color(CCF_COLOR).width(1.2));
-                    pu.hline(egui_plot::HLine::new("", 1.0).color(Color32::from_gray(140)));
-                    pu.text(
-                        Text::new(
-                            "",
-                            PlotPoint::new(frag.0, 1.12),
-                            RichText::new("CCF fragment").color(Color32::from_rgb(200, 160, 0)),
-                        )
-                        .anchor(egui::Align2::LEFT_TOP),
-                    );
+    }
+
+    /// Our functions without a place in SA's WF (popup → More ▸).
+    fn more_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &Selection,
+        signal: &Signal,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let lag = self.mode == WaveMode::Lag;
+        {
+            if !lag {
+                ui.menu_button("HPF / DC-block", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("cut-off");
+                        ui.add(
+                            egui::DragValue::new(&mut self.hpf_fc)
+                                .range(0.01..=self.sr / 2.0 * 0.98)
+                                .speed(0.5)
+                                .max_decimals(3)
+                                .suffix(" Hz"),
+                        );
+                    });
+                    let mut hp = Operation::new(OpKind::Highpass);
+                    hp.params.cutoff_hz = Some(self.hpf_fc);
+                    let ok = hp.check(signal, sel);
+                    if ui
+                        .add_enabled(ok.is_ok(), egui::Button::new("Run HPF"))
+                        .on_hover_text(OpKind::Highpass.tooltip())
+                        .clicked()
+                    {
+                        actions.push(ViewAction::OpWave(hp));
+                        ui.close();
+                    }
                 });
+                if ui.button("Measurement of Freq").clicked() {
+                    actions.push(ViewAction::MeasureFreq);
+                    ui.close();
+                }
+                if ui.button("Spectrum").clicked() {
+                    actions.push(ViewAction::Spectrum);
+                    ui.close();
+                }
+                if self.kind == SignalKind::Complex {
+                    ui.separator();
+                    // I is always drawn; Q and |z| are added on request. Sum and VMW use I,
+                    // or |z| when it is on.
+                    ui.checkbox(&mut self.show_q, "Show Q");
+                    ui.checkbox(&mut self.show_mag, "|z|")
+                        .on_hover_text("Draw |z|; Sum and VMW then use |z| instead of I");
+                }
+            } else {
+                ui.checkbox(&mut self.show_peaks, "ACF peaks list");
+            }
+            if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
+                self.ccf = None;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Show the whole signal").clicked() {
+                self.view = None;
+                ui.close();
+            }
+            ui.checkbox(&mut self.fullscreen, "Full screen");
+            if self.is_main && !lag && ui.button("Sonogram").clicked() {
+                actions.push(ViewAction::ShowSonogram);
+                ui.close();
+            }
         }
-        self.drag = drag;
-        self.readout = readout;
-        if new_sel != *sel {
-            *sel = new_sel;
-            self.quick = None;
-        }
-        resp.response.context_menu(|ui| {
-            if ui.button("Save As…").clicked() {
-                actions.push(ViewAction::SaveAs);
-                ui.close();
-            }
-            if lag {
-                return;
-            }
-            if ui
-                .add_enabled(sel.time.is_some(), egui::Button::new("Copy fragment"))
-                .clicked()
-            {
-                actions.push(ViewAction::OpWave(Operation::new(OpKind::Copy)));
-                ui.close();
-            }
-            if ui.button("ACF").clicked() {
-                actions.push(ViewAction::OpWave(Operation::new(OpKind::Acf)));
-                ui.close();
-            }
-            if ui
-                .add_enabled(
-                    Operation::new(OpKind::Ccf).check(signal, sel).is_ok(),
-                    egui::Button::new("CCF"),
-                )
-                .clicked()
-            {
-                actions.push(ViewAction::Ccf);
-                ui.close();
-            }
-            if ui.button("Spectrum").clicked() {
-                actions.push(ViewAction::Spectrum);
-                ui.close();
-            }
-            if ui.button("Measurement of Freq").clicked() {
-                actions.push(ViewAction::MeasureFreq);
-                ui.close();
-            }
-        });
     }
 
     fn peak_panel(&mut self, ui: &mut egui::Ui, sel: &mut Selection) {
@@ -883,72 +1321,10 @@ impl WaveView {
                 }
             });
     }
-
-    fn info_row(&self, ui: &mut egui::Ui, sel: &Selection) {
-        ui.horizontal(|ui| {
-            let field = |ui: &mut egui::Ui, k: &str, v: String| {
-                ui.label(RichText::new(k).strong());
-                egui::Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .inner_margin(egui::Margin::symmetric(4, 1))
-                    .corner_radius(2.0)
-                    .show(ui, |ui| ui.label(RichText::new(v).monospace()));
-            };
-            match sel.time {
-                Some((s, e)) => {
-                    let (t0, t1) = (s as f64 / self.sr, e as f64 / self.sr);
-                    let dt = t1 - t0;
-                    if self.mode == WaveMode::Lag {
-                        field(ui, "Lag 1", lag_text(t0));
-                        field(ui, "Lag 2", lag_text(t1));
-                        field(ui, "Δlag", lag_text(dt));
-                    } else {
-                        field(ui, "F", format_mmss(t0));
-                        field(ui, "G", format_mmss(t1));
-                        field(ui, "D", format_mmss(dt));
-                    }
-                    field(
-                        ui,
-                        if self.mode == WaveMode::Lag {
-                            "1/Δlag"
-                        } else {
-                            "E"
-                        },
-                        if dt > 0.0 {
-                            format_hz(1.0 / dt, 4)
-                        } else {
-                            "-".into()
-                        },
-                    );
-                }
-                None => {
-                    ui.label(
-                        RichText::new("Left-drag to set the V markers; middle-drag or wheel to pan, Cmd/Ctrl+wheel to zoom")
-                            .weak(),
-                    );
-                }
-            }
-            if let Some(q) = &self.quick {
-                ui.separator();
-                ui.label(RichText::new(q).strong());
-            }
-            ui.separator();
-            ui.label(RichText::new(&self.readout).monospace().size(12.0));
-            match self.pyr {
-                Pyr::Building(_) => {
-                    ui.label(RichText::new("building overview… (preview)").weak());
-                }
-                Pyr::Failed => {
-                    ui.label(RichText::new("overview unavailable (preview)").weak());
-                }
-                Pyr::Ready(_) => {}
-            }
-        });
-    }
 }
 
-/// Add an operation button (disabled with the reason when `check` fails).
-fn op_button(
+/// A lower-toolbar operation button (disabled with the reason when `check` fails).
+fn op_tool(
     ui: &mut egui::Ui,
     op: &Operation,
     signal: &Signal,
@@ -958,14 +1334,11 @@ fn op_button(
 ) {
     let check = op.check(signal, sel);
     let tip = op.kind.tooltip();
-    let r = ui
-        .add_enabled(check.is_ok(), egui::Button::new(label))
-        .on_hover_text(tip);
-    let r = match &check {
-        Err(m) => r.on_disabled_hover_text(format!("{tip}\n\nUnavailable: {m}")),
-        Ok(()) => r,
+    let tip = match &check {
+        Err(m) => format!("{tip}\n\nUnavailable: {m}"),
+        Ok(()) => tip.to_string(),
     };
-    if r.clicked() {
+    if ui_kit::tool(ui, check.is_ok(), label, &tip).clicked() {
         actions.push(ViewAction::OpWave(*op));
     }
 }
@@ -1027,5 +1400,157 @@ mod tests {
         assert_eq!(p[1].lag, 200);
         assert_eq!(lag_text(0.0123456), "12.346 ms");
         assert_eq!(lag_text(12.5), "12.5 s");
+    }
+
+    #[test]
+    fn zoom_buttons_keep_the_centre_and_stay_inside() {
+        let v = HView {
+            x0: 1000.0,
+            spp: 10.0,
+        };
+        let z = zoom_view(v, 0.5, 50.0, 100.0, 100_000);
+        assert_eq!(z.spp, 5.0);
+        // Centre sample 1500 stays under pixel 50.
+        assert!((z.x0 + 50.0 * z.spp - 1500.0).abs() < 1e-9);
+        // Shrinking beyond the whole signal fits it.
+        let z = zoom_view(v, 1e6, 50.0, 100.0, 100_000);
+        assert_eq!(z.spp, 1000.0);
+        assert_eq!(z.x0, 0.0);
+        // Scrolling past the end is clamped.
+        let c = clamp_view(HView { x0: 1e9, spp: 10.0 }, 100.0, 100_000);
+        assert_eq!(c.x0, 99_000.0);
+    }
+
+    #[test]
+    fn lpf_cutoff_copied_from_br_only_at_open() {
+        let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let mut sh = Shared::default();
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Measured);
+        w.set_doc_params(&p, &sh);
+        assert_eq!(w.lpf_cutoff(), 1200.0);
+        // A later measurement does not change the module's field (spec §3.3); the Info
+        // overlay shows the session's last Br.
+        p.set_baud_rate(Some(600.0), sa_core::ParamSource::Measured);
+        sh.set_br(600.0);
+        w.set_doc_params(&p, &sh);
+        assert_eq!(w.lpf_cutoff(), 1200.0);
+        assert_eq!(w.br, 600.0, "the Info overlay shows the last Br");
+        // Without a Br of the document the cut-off is the session's measured Br …
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        w.set_doc_params(&SignalParams::default(), &sh);
+        assert_eq!(w.lpf_cutoff(), 600.0);
+        // … and without any measurement SA's default Br 33.33.
+        let mut w = WaveView::new(3, &s, WaveMode::Signal);
+        w.set_doc_params(&SignalParams::default(), &Shared::default());
+        assert_eq!(w.lpf_cutoff(), DEFAULT_BR);
+    }
+
+    #[test]
+    fn vmw_is_a_mode_of_the_window() {
+        let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let sel = Selection::default().with_time(800, 1600);
+        w.open_vmw(&s, &sel);
+        assert!(w.in_vmw());
+        // Line time = Δt of the V markers.
+        assert!((w.vmw_mut().unwrap().period() - 0.1).abs() < 1e-12);
+        // Back to WF and again: the panel (and its settings) is kept, TS / start follow the
+        // markers.
+        w.vmw_mut().unwrap().apply_kv("step", "4");
+        w.vmw_mode = false;
+        w.open_vmw(&s, &Selection::default().with_time(1000, 1400));
+        let v = w.vmw_mut().unwrap();
+        assert!((v.period() - 0.05).abs() < 1e-12);
+        assert_eq!(v.step(), 4, "settings kept");
+        // Without markers TS stays.
+        w.open_vmw(&s, &Selection::default());
+        assert!((w.vmw_mut().unwrap().period() - 0.05).abs() < 1e-12);
+        // Not in the ACF window.
+        let mut a = WaveView::new(2, &s, WaveMode::Lag);
+        a.open_vmw(&s, &sel);
+        assert!(!a.in_vmw());
+    }
+
+    /// I/Q: I only by default; Sum and VMW follow the component (I, or |z| when shown).
+    #[test]
+    fn iq_shows_i_and_sum_follows_the_component() {
+        let z: Vec<sa_core::Complex32> = (0..4000)
+            .map(|k| sa_core::Complex32::new((k as f32 * 0.1).cos(), (k as f32 * 0.1).sin()))
+            .collect();
+        let s = Signal::new(sa_core::Samples::Complex(z.into()), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        assert!(w.show_i && !w.show_q && !w.show_mag);
+        assert_eq!((w.primary(), w.primary_name()), (0, Some("I")));
+        w.show_mag = true;
+        assert_eq!((w.primary(), w.primary_name()), (2, Some("|z|")));
+        w.open_vmw(&s, &Selection::default().with_time(0, 800));
+        assert_eq!(w.vmw_mut().unwrap().component(), 2);
+    }
+
+    /// A right click on a V marker locks it (red) and does not open the popup; elsewhere the
+    /// popup opens. A locked marker stays put while the other one is dragged.
+    #[test]
+    fn right_click_locks_a_marker_without_the_popup() {
+        use crate::ui_kit::harness::Harness;
+        let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default().with_time(2000, 6000);
+        let mut h = Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let r = w.last_canvas;
+        let x_at = |i: f64| r.left() + (i * f64::from(r.width()) / 8000.0) as f32;
+        let at = Pos2::new(x_at(2000.0), r.center().y);
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(at, PointerButton::Secondary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.locked, Some(2000));
+        assert!(
+            !egui::Popup::is_any_open(&h.ctx),
+            "no popup on a marker click"
+        );
+        // Drag from anywhere: the locked marker stays, the other follows.
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let (p0, p1) = (
+            Pos2::new(x_at(3000.0), r.center().y),
+            Pos2::new(x_at(7000.0), r.center().y),
+        );
+        h.frame(vec![egui::Event::PointerMoved(p0)], &mut f);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![btn(p0, true)], &mut f);
+        for k in 1..=5 {
+            let q = p0 + (p1 - p0) * (k as f32 / 5.0);
+            h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+        }
+        h.frame(vec![btn(p1, false)], &mut f);
+        // Elsewhere the popup opens.
+        h.click(
+            Pos2::new(x_at(4500.0), r.center().y),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(a, 2000, "locked marker kept");
+        assert!(b.abs_diff(7000) <= 20, "other marker moved: {b}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "popup elsewhere");
     }
 }

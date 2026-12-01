@@ -1,37 +1,59 @@
-//! FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) demodulator window.
+//! FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) demodulator window, laid out as SA's
+//! `SA - MFSK dem` (6.2.3.8, shots item232_1, item192_2; spec §5.4).
 //!
-//! * Top: Br (bound to the document's Params bar; type a value and press Enter), levels,
-//!   auto phase sync (default on), coarse phase slider and fine phase (D-2), double half-wave
-//!   detector (D-4), equal spacing of the level lines.
-//! * Signal plot: the discriminator output around the chosen position with the zero-beat
-//!   lines (symbol boundaries, D-1), the decision instants, the level lines (red: the markers
-//!   on the extreme levels, blue: the lines between them; all draggable, D-10) and, for FSK-2,
-//!   the decision line (yellow, draggable, D-3).
-//! * Eye diagram (two symbols around the instants, D-13) and the histogram of the values at
-//!   the sync instants with per-level statistics (D-3: C4FM shows four levels).
-//! * Bits: Gray / natural, Invert, Differential, custom map (APCO-25 preset), output format
-//!   (0/1, bytes, HEX with `x`, code map), inversion check, Copy / Save / Bit viewer (D-12,
-//!   D-14, D-30).
+//! * **Top bar**, left to right: the input filter group (`RRC` + cut-off combo, α field +
+//!   slider — shown as in SA, not available yet) · **BR** field (type, Enter; copied from the
+//!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
+//!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd) · phase tools: auto phase sync checkbox + `A`
+//!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of the
+//!   decision instant) and `<= Roughly` (coarse phase, manual mode) sliders · levels (2…256)
+//!   and `Raw` (HEX bytes with `x` instead of the default 32-symbol map) · `More ▾` (bit
+//!   mapping, invert, differential, format, integrate-and-dump, double half-wave, equal
+//!   spacing, Copy / Save / Bit viewer — our extras, D-4, D-12, D-14).
+//! * **Level display** (black): the values around every decision instant as green → yellow
+//!   → white dot clouds, one column per `bits per pixel` symbols, one band per level; the
+//!   white lines are the lines of solution (FSK-2: the decision line, draggable, D-3), the
+//!   blue ▶ markers on the left edge sit on the extreme levels and can be dragged, inner level
+//!   lines too (D-10); level numbers on the right. The right scroll bar is the brightness,
+//!   the bottom one moves through the symbols. The popup switches the display to the eye
+//!   diagram (D-13), the signal trace with the zero-beat lines (D-1) or the histogram of the
+//!   levels at the sync instants with per-level statistics (D-3).
+//! * **Text output** on the right (cyan on black): `SA - MFSK dem`, Levels, Fd, Br, Data as,
+//!   Data (popup: Copy, Save, Bit viewer).
+//! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000), vertical zoom, progress, filter
+//!   start / back to initial (shown as in SA, not available), `D` = output the bit stream
+//!   (opens the bit viewer, D-30).
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points, VLine};
 use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, demod};
 use sa_analysis::phaseplane::BitFormat;
 use sa_core::{DocId, Selection, Signal, SignalParams};
+use std::sync::Arc;
+
 use sa_jobs::{JobHandle, JobOutcome};
+
+use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::ui_kit;
 
 const LEVEL: Color32 = Color32::from_rgb(90, 150, 255);
 const EXTREME: Color32 = Color32::from_rgb(240, 70, 70);
 const DECISION: Color32 = Color32::from_rgb(250, 210, 50);
 const TRACE: Color32 = Color32::from_rgb(110, 220, 120);
+const MARKER: Color32 = Color32::from_rgb(40, 90, 255);
+const TEXT: Color32 = Color32::from_rgb(0, 230, 230);
 /// Integrate-and-dump window set by the APCO-25 preset (C4FM SER 0.101 → 0.039 at 16 dB).
 const APCO25_INTEGRATE: f64 = 0.5;
+/// Largest X scale, symbols per pixel (SA: "max value 1000 bits per pixel").
+const MAX_BPP: usize = 1000;
+/// Most symbols drawn into one level-display image (caps bits/pixel × width).
+const MAX_IMG_SYMBOLS: usize = 2_000_000;
+/// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
+const BR_STEPS: [&[f64]; 2] = [&[10.0, 1.0], &[0.1, 0.01, 0.001, 0.0001, 0.00001]];
 
 /// Actions for the app.
 #[derive(Debug, Clone)]
 pub enum FskAction {
-    /// Set the document's Br.
-    SetBr(f64),
     /// Open the bit viewer with these bits.
     BitViewer(Vec<u8>, String),
     /// Save data to a file chosen by the user (`ext` suggestion).
@@ -47,6 +69,19 @@ enum MapPreset {
     Custom,
 }
 
+/// What the display shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FskDisplay {
+    /// SA's level display (dot clouds per symbol).
+    Levels,
+    /// Eye diagram (D-13).
+    Eye,
+    /// Discriminator trace with the zero-beat lines and the instants (D-1).
+    Trace,
+    /// Histogram of the values at the sync instants (D-3).
+    Histogram,
+}
+
 /// A demodulator window.
 pub struct FskWin {
     pub id: u64,
@@ -56,22 +91,29 @@ pub struct FskWin {
     sel: Selection,
     signal: Signal,
     pub params: FskDemodParams,
-    fsk2: bool,
     preset: MapPreset,
     map_text: String,
     invert: bool,
     differential: bool,
     format: BitFormat,
     job: Option<JobHandle<Result<FskDemodResult, String>>>,
-    result: Option<FskDemodResult>,
+    result: Option<Arc<FskDemodResult>>,
     error: Option<String>,
     dirty: bool,
-    /// First symbol shown in the signal plot.
+    /// First symbol shown.
     pos: usize,
-    /// Symbols shown.
+    /// Symbols of the trace display.
     span: usize,
+    /// X scale: symbols per pixel column.
+    bpp: usize,
+    /// The X scale follows the display width (until the user sets it).
+    bpp_auto: bool,
+    /// Vertical zoom of the level display.
+    vzoom: f64,
+    /// Brightness of the level display (right scroll bar position 0…0.9).
+    bright: f64,
+    display: FskDisplay,
     drag: Option<i32>,
-    br_text: String,
     status: Option<String>,
     /// Generation of `result` (bumped on every new result or when it is cleared).
     result_gen: u64,
@@ -80,11 +122,27 @@ pub struct FskWin {
     /// Bits of the current result and mapping (computed once per result / mapping change,
     /// never per frame).
     cache: Option<(BitsKey, std::sync::Arc<BitsCache>)>,
+    /// Level-display texture and its key.
+    tex: Option<egui::TextureHandle>,
+    tex_key: Option<TexKey>,
+    /// Level-display image being built, with its key.
+    lv_job: Option<(TexKey, JobHandle<ColorImage>)>,
+    /// Key the display wants now (screenshot mode: settled when the texture has it).
+    lv_wanted: Option<TexKey>,
+    /// Width of the display in the last frame.
+    disp_w: usize,
+    /// RRC input filter as in SA (not available: shown disabled).
+    rrc_cut: f64,
+    rrc_alpha: f64,
 }
 
 /// Key of the bit cache: result generation, mapping preset, custom map, invert,
 /// differential, format, levels.
 type BitsKey = (u64, u8, String, bool, bool, BitFormat, u32);
+
+/// Key of the level-display texture: result generation, first symbol, symbols per pixel,
+/// size, view range bits, brightness bits.
+type TexKey = (u64, usize, u64, [usize; 2], [u64; 2], u64);
 
 /// Mapped bits of a result, with their text and inversion check.
 #[derive(Debug)]
@@ -108,7 +166,8 @@ impl std::fmt::Debug for FskWin {
 }
 
 impl FskWin {
-    /// New window on the V fragment `sel` of `signal`; `levels` 2 → FSK-2.
+    /// New window on the V fragment `sel` of `signal`; `levels` 2 → FSK-2. BR is copied from
+    /// the global Br (spec §3.3) only here.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
@@ -117,14 +176,14 @@ impl FskWin {
         signal: Signal,
         sel: Selection,
         params: &SignalParams,
+        shared: &Shared,
         levels: u32,
         markers: Option<(f64, f64)>,
     ) -> FskWin {
-        let br = params.baud_rate.map_or(0.0, |b| b.value);
+        let br = shared.br_at_open(params).unwrap_or(DEFAULT_BR);
         let levels = levels.clamp(2, demod::MAX_LEVELS);
         // Default markers: the 2 % / 98 % quantiles of a decimated copy.
         let (lo, hi) = markers.unwrap_or_else(|| quantiles(&signal, &sel));
-        let fsk2 = levels == 2;
         let p = FskDemodParams::new(br, levels, lo, hi);
         FskWin {
             id,
@@ -134,43 +193,54 @@ impl FskWin {
             sel,
             signal,
             params: p,
-            fsk2,
             preset: MapPreset::Natural,
             map_text: String::new(),
             invert: false,
             differential: false,
-            format: BitFormat::Bits,
+            format: BitFormat::Symbols,
             job: None,
             result: None,
             error: None,
             dirty: true,
             pos: 0,
             span: 24,
+            bpp: 0,
+            bpp_auto: true,
+            vzoom: 1.0,
+            bright: 0.3,
+            display: FskDisplay::Levels,
             drag: None,
-            br_text: if br > 0.0 {
-                format!("{br}")
-            } else {
-                String::new()
-            },
             status: None,
             result_gen: 0,
             integrate_set: false,
             cache: None,
+            tex: None,
+            tex_key: None,
+            lv_job: None,
+            lv_wanted: None,
+            disp_w: 600,
+            rrc_cut: if br > 0.0 { br } else { 1200.0 },
+            rrc_alpha: 0.5,
         }
     }
 
     /// No job running.
     pub fn is_settled(&mut self) -> bool {
         self.poll();
-        self.job.is_none() && !self.dirty
+        let image_ok = self.display != FskDisplay::Levels
+            || self.result.is_none()
+            || (self.lv_job.is_none()
+                && self.lv_wanted.is_some()
+                && self.lv_wanted == self.tex_key);
+        self.job.is_none() && !self.dirty && image_ok
     }
 
     /// Window title (follows the number of levels).
     pub fn title(&self) -> String {
-        if self.fsk2 {
-            format!("FSK-2: {}", self.doc_title)
+        if self.params.levels == 2 {
+            format!("FSK-2 dem: {}", self.doc_title)
         } else {
-            format!("MFSK-{}: {}", self.params.levels, self.doc_title)
+            format!("MFSK-{} dem: {}", self.params.levels, self.doc_title)
         }
     }
 
@@ -181,7 +251,6 @@ impl FskWin {
             "br" => {
                 if let Some(b) = num {
                     self.params.br = b;
-                    self.br_text = v.to_string();
                 }
             }
             "lo" => self.params.lo = num.unwrap_or(self.params.lo),
@@ -189,7 +258,9 @@ impl FskWin {
             "levels" => {
                 if let Some(n) = num {
                     self.params.levels = (n as u32).clamp(2, demod::MAX_LEVELS);
-                    self.fsk2 = self.params.levels == 2;
+                    if !self.integrate_set {
+                        self.params.integrate = demod::default_integrate(self.params.levels);
+                    }
                 }
             }
             "threshold" => self.params.threshold = num,
@@ -202,6 +273,18 @@ impl FskWin {
                 if let Some(f) = BitFormat::parse(v) {
                     self.format = f;
                 }
+            }
+            "display" => {
+                self.display = match v {
+                    "eye" => FskDisplay::Eye,
+                    "trace" => FskDisplay::Trace,
+                    "hist" | "histogram" => FskDisplay::Histogram,
+                    _ => FskDisplay::Levels,
+                }
+            }
+            "bpp" => {
+                self.bpp = num.map_or(0, |n| (n as usize).clamp(1, MAX_BPP));
+                self.bpp_auto = self.bpp == 0;
             }
             _ => eprintln!("unknown FSK demodulator key '{k}'"),
         }
@@ -240,7 +323,7 @@ impl FskWin {
 
     /// A new result (bit cache invalidated).
     pub(crate) fn set_result(&mut self, r: FskDemodResult) {
-        self.result = Some(r);
+        self.result = Some(Arc::new(r));
         self.result_gen += 1;
         self.cache = None;
         self.error = None;
@@ -328,61 +411,199 @@ impl FskWin {
         Some(c)
     }
 
-    /// Draw the window.
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc_params: &SignalParams) -> Vec<FskAction> {
+    /// Draw the window. The document's parameters are not followed after the window opened
+    /// (SA copies Br only at module start, spec §3.3).
+    pub fn ui(&mut self, ui: &mut egui::Ui, _doc_params: &SignalParams) -> Vec<FskAction> {
         self.poll();
         let mut actions = Vec::new();
-        // Br follows the Params bar unless typed here.
-        if let Some(b) = doc_params.baud_rate
-            && (b.value - self.params.br).abs() > 1e-12
-            && self.br_text.parse::<f64>().ok() != Some(b.value)
-        {
-            self.params.br = b.value;
-            self.br_text = format!("{}", b.value);
+        let before = self.params.clone();
+        self.top_bar(ui, &mut actions);
+        if self.params != before {
             self.dirty = true;
         }
-        let before = self.params.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Br");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.br_text).desired_width(80.0));
-            if r.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Ok(v) = self.br_text.trim().parse::<f64>()
-                && v > 0.0
-            {
-                self.params.br = v;
-                actions.push(FskAction::SetBr(v));
-            }
-            r.on_hover_text("Symbol rate; type and press Enter (D-1)");
-            ui.label("Bd");
-            ui.separator();
-            if !self.fsk2 {
-                ui.label("Levels");
-                if ui
-                    .add(egui::DragValue::new(&mut self.params.levels).range(2..=demod::MAX_LEVELS))
-                    .on_hover_text("Number of levels 2…256 (D-10)")
-                    .changed()
-                    && !self.integrate_set
-                {
-                    self.params.integrate = demod::default_integrate(self.params.levels);
-                }
-            }
-            ui.checkbox(&mut self.params.auto_phase, "Auto phase")
-                .on_hover_text("Automatic phase synchronization from the symbol transitions (D-2)");
-            ui.add_enabled_ui(!self.params.auto_phase, |ui| {
-                ui.label("phase");
-                ui.add(egui::Slider::new(&mut self.params.phase, 0.0..=1.0).step_by(0.005))
-                    .on_hover_text("Coarse phasing: position of a symbol boundary (symbols)");
+        // Keep custom lines consistent with the level count.
+        if let Some(l) = &self.params.level_lines
+            && l.len() != self.params.levels as usize
+        {
+            self.params.level_lines = None;
+        }
+        if self.dirty {
+            self.start();
+        }
+        let bottom_h = 28.0;
+        let h = (ui.available_height() - bottom_h).max(160.0);
+        ui.horizontal(|ui| {
+            let text_w = 270.0f32.min(ui.available_width() * 0.35);
+            let w = (ui.available_width() - text_w - 6.0).max(200.0);
+            let (outer, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            self.display_area(ui, outer);
+            self.text_panel(ui, Vec2::new(text_w, h), &mut actions);
+        });
+        self.bottom_bar(ui, &mut actions);
+        actions
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
+        let group = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| add(ui));
+        };
+        ui.horizontal(|ui| {
+            // Input filter group (as in SA; not available yet).
+            group(ui, &mut |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let mut on = false;
+                            ui.checkbox(&mut on, "RRC");
+                            ui.add(
+                                egui::DragValue::new(&mut self.rrc_cut)
+                                    .range(5.0..=1e6)
+                                    .max_decimals(0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.rrc_alpha).max_decimals(2));
+                            ui.add(
+                                egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0)
+                                    .show_value(false),
+                            );
+                        });
+                    });
+                })
+                .response
+                .on_disabled_hover_text(
+                    "Input filter of the dem (LPF / RRC, SA 6.2.1.4): not available here — \
+                     filter in the WaveForm (▶LPF) before sending the fragment",
+                );
             });
-            ui.label("fine");
+            // BR field + spin columns.
+            group(ui, &mut |ui| {
+                br_control(ui, self.id, &mut self.params.br);
+            });
+            // Phase tools.
+            group(ui, &mut |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.params.auto_phase, "")
+                            .on_hover_text("Automatic phase synchronization (D-2, default on)");
+                        let can = self.result.as_ref().is_some_and(|r| r.params.auto_phase);
+                        if ui
+                            .add_enabled(can, egui::Button::new(RichText::new("A").strong()))
+                            .on_hover_text(
+                                "Adopt the phase found by the automatic synchronization and \
+                                 continue by hand (Roughly / Exactly)",
+                            )
+                            .clicked()
+                            && let Some(r) = &self.result
+                        {
+                            self.params.phase = r.timing.phase.rem_euclid(1.0);
+                            self.params.auto_phase = false;
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.params.fine, -0.5..=0.5).show_value(false),
+                        )
+                        .on_hover_text("Exact phase of the decision instant (±0.5 symbol)");
+                        ui.label("<= Exactly");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(46.0);
+                        ui.add_enabled(
+                            !self.params.auto_phase,
+                            egui::Slider::new(&mut self.params.phase, 0.0..=1.0).show_value(false),
+                        )
+                        .on_hover_text("Rough phase: position of a symbol boundary (symbols)")
+                        .on_disabled_hover_text("Switch the automatic phase off first");
+                        ui.label("<= Roughly");
+                    });
+                });
+            });
+            // Levels and output format.
+            group(ui, &mut |ui| {
+                ui.vertical(|ui| {
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.params.levels)
+                                .range(2..=demod::MAX_LEVELS),
+                        )
+                        .on_hover_text("Number of levels 2…256 (D-10)")
+                        .changed()
+                        && !self.integrate_set
+                    {
+                        self.params.integrate = demod::default_integrate(self.params.levels);
+                    }
+                    let mut raw = self.format == BitFormat::Hex;
+                    if ui
+                        .checkbox(&mut raw, "Raw")
+                        .on_hover_text(
+                            "Raw: HEX bytes separated by x; off: the default 32-symbol map",
+                        )
+                        .changed()
+                    {
+                        self.format = if raw {
+                            BitFormat::Hex
+                        } else {
+                            BitFormat::Symbols
+                        };
+                    }
+                });
+            });
+            ui.menu_button("More ▾", |ui| self.more_menu(ui, actions));
+            if self.job.is_some() {
+                ui.spinner();
+            }
+        });
+    }
+
+    /// Our extras without a place in SA's toolbars (bit mapping D-14, D-4, integrate, …).
+    fn more_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
+        ui.label(RichText::new("Bits").strong());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.preset, MapPreset::Natural, "Natural");
+            ui.selectable_value(&mut self.preset, MapPreset::Gray, "Gray");
+            if ui
+                .selectable_label(self.preset == MapPreset::Apco25, "APCO-25")
+                .on_hover_text(format!(
+                    "C4FM dibits from the lowest level: {}. Also sets the integrate window to \
+                     {APCO25_INTEGRATE} symbols (unless you changed it): C4FM SER 0.101 → \
+                     0.039 at 16 dB",
+                    demod::APCO25_MAP
+                ))
+                .clicked()
+            {
+                self.select_apco25();
+            }
+            ui.selectable_value(&mut self.preset, MapPreset::Custom, "Custom map");
+        });
+        if self.preset == MapPreset::Custom {
             ui.add(
-                egui::DragValue::new(&mut self.params.fine)
-                    .range(-0.5..=0.5)
-                    .speed(0.002)
-                    .max_decimals(3),
+                egui::TextEdit::singleline(&mut self.map_text)
+                    .desired_width(180.0)
+                    .hint_text("0:10,1:00,2:01,3:11"),
             )
-            .on_hover_text("Fine phase of the decision instant (symbols)");
-            ui.label("integrate");
+            .on_hover_text("Bits per level (0 = lowest), e.g. 0→10, 1→00, 2→01, 3→11 (D-14)");
+        }
+        if let Err(e) = self.mapping(
+            self.result
+                .as_ref()
+                .map_or(self.params.levels, |r| r.params.levels),
+        ) {
+            ui.label(RichText::new(e).color(Color32::from_rgb(255, 160, 80)));
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.invert, "Invert");
+            ui.checkbox(&mut self.differential, "Differential");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Format");
+            for f in BitFormat::ALL {
+                ui.selectable_value(&mut self.format, f, f.label());
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Integrate");
             if ui
                 .add(
                     egui::DragValue::new(&mut self.params.integrate)
@@ -400,20 +621,22 @@ impl FskWin {
             {
                 self.integrate_set = true;
             }
-            let mut rect = self.params.rectify;
-            if ui
-                .checkbox(&mut rect, "Double half-wave")
-                .on_hover_text(
-                    "Double half-wave detector (D-4): decide on |x − c|, c frozen at the middle \
-                     of the markers when switched on; the ±1/±3 levels of C4FM fold into \
-                     inner/outer — set the markers on the folded levels",
-                )
-                .changed()
-            {
-                self.params.set_rectify(rect);
-            }
-            if self.params.rectify {
-                let mut c = self.params.rect_centre();
+        });
+        let mut rect = self.params.rectify;
+        if ui
+            .checkbox(&mut rect, "Double half-wave")
+            .on_hover_text(
+                "Double half-wave detector (D-4): decide on |x − c|, c frozen at the middle of \
+                 the markers when switched on; the ±1/±3 levels of C4FM fold into inner/outer — \
+                 set the markers on the folded levels",
+            )
+            .changed()
+        {
+            self.params.set_rectify(rect);
+        }
+        if self.params.rectify {
+            let mut c = self.params.rect_centre();
+            ui.horizontal(|ui| {
                 ui.label("c");
                 if ui
                     .add(egui::DragValue::new(&mut c).speed(1.0).max_decimals(3))
@@ -422,156 +645,533 @@ impl FskWin {
                 {
                     self.params.rect_centre = Some(c);
                 }
-            }
-            if !self.fsk2
-                && ui
-                    .button("Equal spacing")
-                    .on_hover_text("Reset the inner level lines to equal spacing")
-                    .clicked()
-            {
-                self.params.level_lines = None;
-            }
-        });
-        if self.params != before {
-            self.dirty = true;
+            });
         }
-        // Keep custom lines consistent with the level count.
-        if let Some(l) = &self.params.level_lines
-            && l.len() != self.params.levels as usize
+        if self.params.levels > 2
+            && ui
+                .button("Equal spacing")
+                .on_hover_text("Reset the inner level lines to equal spacing")
+                .clicked()
         {
             self.params.level_lines = None;
         }
-        if self.dirty {
-            self.start();
-        }
-        self.bit_controls(ui, &mut actions);
-        if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(Color32::from_rgb(255, 120, 90)));
-        }
-        if let Some(r) = &self.result {
-            if r.params.auto_phase && !r.timing.locked {
-                ui.label(
-                    RichText::new(format!(
-                        "Clock line weak ({:.1} dB): check Br",
-                        r.timing.line_db
-                    ))
-                    .color(Color32::from_rgb(255, 160, 60)),
-                );
-            }
-            if !r.params.rectify && r.lines.len() >= 2 {
-                let (b0, b1) =
-                    fsk::suggested_band(r.lines[0], r.lines[r.lines.len() - 1], r.params.br);
-                ui.label(
-                    RichText::new(format!(
-                        "Tip: phase detector H band {b0:.1}…{b1:.1} Hz (tones ± Br/2) gives the \
-                         lowest implementation loss"
-                    ))
-                    .weak()
-                    .size(11.0),
-                );
-            }
-        }
-        let h = (ui.available_height() - 120.0).max(200.0);
-        ui.horizontal(|ui| {
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(w * 0.62, h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.signal_plot(ui, h),
+        ui.separator();
+        if let Some(c) = self.bits() {
+            ui.label(
+                RichText::new(format!("Inversion check: {}", c.runs.summary()))
+                    .size(11.0)
+                    .weak(),
             );
-            ui.vertical(|ui| {
-                ui.set_width(w * 0.36);
-                self.eye_plot(ui, h * 0.55);
-                self.level_panel(ui, h * 0.45 - 8.0);
-            });
-        });
-        self.bit_text(ui);
-        actions
+        }
+        self.output_buttons(ui, actions);
+        if let Some(r) = &self.result
+            && !r.params.rectify
+            && r.lines.len() >= 2
+        {
+            let (b0, b1) = fsk::suggested_band(r.lines[0], r.lines[r.lines.len() - 1], r.params.br);
+            ui.label(
+                RichText::new(format!(
+                    "Tip: phase detector H band {b0:.1}…{b1:.1} Hz (tones ± Br/2) gives the \
+                     lowest implementation loss"
+                ))
+                .weak()
+                .size(11.0),
+            );
+        }
     }
 
-    fn bit_controls(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Bits").strong());
-            egui::ComboBox::from_id_salt(("fsk_map", self.id))
-                .selected_text(match self.preset {
-                    MapPreset::Natural => "Natural",
-                    MapPreset::Gray => "Gray",
-                    MapPreset::Apco25 => "APCO-25",
-                    MapPreset::Custom => "Custom map",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.preset, MapPreset::Natural, "Natural");
-                    ui.selectable_value(&mut self.preset, MapPreset::Gray, "Gray");
-                    if ui
-                        .selectable_label(self.preset == MapPreset::Apco25, "APCO-25")
-                        .on_hover_text(format!(
-                            "C4FM dibits from the lowest level: {}. Also sets the integrate \
-                             window to {APCO25_INTEGRATE} symbols (unless you changed it): \
-                             C4FM SER 0.101 → 0.039 at 16 dB",
-                            demod::APCO25_MAP
-                        ))
-                        .clicked()
-                    {
-                        self.select_apco25();
-                    }
-                    ui.selectable_value(&mut self.preset, MapPreset::Custom, "Custom map");
-                });
-            if self.preset == MapPreset::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.map_text)
-                        .desired_width(160.0)
-                        .hint_text("0:10,1:00,2:01,3:11"),
-                )
-                .on_hover_text("Bits per level (0 = lowest), e.g. 0→10, 1→00, 2→01, 3→11 (D-14)");
+    /// Copy / Save / Bit viewer.
+    fn output_buttons(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
+        let m_res = self
+            .result
+            .as_ref()
+            .map_or(self.params.levels, |r| r.params.levels);
+        let Some(c) = self.bits() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                let v = demod::format_bits(&c.bits, &c.codes, m_res, self.format);
+                ui.ctx().copy_text(String::from_utf8_lossy(&v).into_owned());
+                self.status = Some("Copied".into());
+                ui.close();
             }
-            ui.checkbox(&mut self.invert, "Invert");
-            ui.checkbox(&mut self.differential, "Differential");
-            for f in BitFormat::ALL {
-                ui.selectable_value(&mut self.format, f, f.label());
+            if ui.button("Save…").clicked() {
+                let v = demod::format_bits(&c.bits, &c.codes, m_res, self.format);
+                let ext = if self.format == BitFormat::Bytes {
+                    "bin"
+                } else {
+                    "txt"
+                };
+                actions.push(FskAction::Save(v, ext));
+                ui.close();
             }
-            let bits = self.bits();
-            let m_res = self
-                .result
-                .as_ref()
-                .map_or(self.params.levels, |r| r.params.levels);
-            if let Some(c) = &bits {
-                let (codes, bits) = (&c.codes, &c.bits);
-                if ui.button("Copy").clicked() {
-                    let v = demod::format_bits(bits, codes, m_res, self.format);
-                    ui.ctx().copy_text(String::from_utf8_lossy(&v).into_owned());
-                    self.status = Some("Copied".into());
+            if ui
+                .button("Bit viewer")
+                .on_hover_text("Open the bits in the bit stream viewer (D-30)")
+                .clicked()
+            {
+                actions.push(FskAction::BitViewer(c.bits.clone(), self.title()));
+                ui.close();
+            }
+        });
+    }
+
+    /// Value range `(lo, hi)` of the level display.
+    fn value_range(&self) -> (f64, f64) {
+        let lines = self.params.lines();
+        let (a, b) = (
+            lines.first().copied().unwrap_or(-1.0),
+            lines.last().copied().unwrap_or(1.0),
+        );
+        let m = f64::from(self.params.levels.max(2));
+        let step = ((b - a) / (m - 1.0)).abs().max(1e-9);
+        let c = 0.5 * (a + b);
+        let half = (0.5 * (b - a).abs() + 0.8 * step) / self.vzoom;
+        (c - half, c + half)
+    }
+
+    fn display_area(&mut self, ui: &mut egui::Ui, outer: Rect) {
+        let rect = Rect::from_min_max(
+            outer.min,
+            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
+        );
+        self.disp_w = rect.width().max(16.0) as usize;
+        // Right scroll bar: brightness / contrast.
+        ui_kit::scroll_bar_at(
+            ui,
+            ("fsk_bright", self.id),
+            Rect::from_min_max(
+                Pos2::new(rect.right(), rect.top()),
+                Pos2::new(outer.right(), rect.bottom()),
+            ),
+            false,
+            &mut self.bright,
+            0.1,
+            1.0,
+        );
+        // Bottom scroll bar: moving through the symbols.
+        let n = self.result.as_ref().map_or(0, |r| r.instants.len());
+        let per_page = match self.display {
+            FskDisplay::Levels => (self.disp_w as f64 * self.spp()).ceil() as usize,
+            _ => self.span,
+        };
+        let mut pos = self.pos as f64;
+        if ui_kit::scroll_bar_at(
+            ui,
+            ("fsk_nav", self.id),
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom()),
+                Pos2::new(rect.right(), outer.bottom()),
+            ),
+            true,
+            &mut pos,
+            per_page as f64,
+            n.max(1) as f64,
+        ) {
+            self.pos = pos.round() as usize;
+        }
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("fsk_disp", self.id)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            let dd = if d.x != 0.0 { d.x } else { d.y };
+            if dd != 0.0 {
+                let step = (f64::from(-dd) * self.spp()).round() as i64;
+                self.pos = (self.pos as i64 + step).clamp(0, n.saturating_sub(1) as i64) as usize;
+            }
+        }
+        resp.context_menu(|ui| {
+            for (d, l) in [
+                (FskDisplay::Levels, "Levels (SA)"),
+                (FskDisplay::Eye, "Eye diagram"),
+                (FskDisplay::Trace, "Signal trace"),
+                (FskDisplay::Histogram, "Levels at the sync instants"),
+            ] {
+                if ui.selectable_label(self.display == d, l).clicked() {
+                    self.display = d;
+                    ui.close();
                 }
-                if ui.button("Save…").clicked() {
-                    let v = demod::format_bits(bits, codes, m_res, self.format);
-                    let ext = if self.format == BitFormat::Bytes {
-                        "bin"
+            }
+        });
+        match self.display {
+            FskDisplay::Levels => self.levels_view(ui, rect, &resp),
+            other => {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let h = rect.height();
+                match other {
+                    FskDisplay::Eye => self.eye_plot(&mut child, h),
+                    FskDisplay::Trace => self.signal_plot(&mut child, h),
+                    _ => self.level_panel(&mut child, h),
+                }
+            }
+        }
+        if let Some(e) = &self.error {
+            ui.painter_at(rect).text(
+                rect.left_bottom() + Vec2::new(8.0, -6.0),
+                egui::Align2::LEFT_BOTTOM,
+                e,
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(255, 120, 90),
+            );
+        }
+    }
+
+    /// SA's level display: dot clouds per symbol, lines of solution, ▶ markers.
+    fn levels_view(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response) {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, Color32::BLACK);
+        let (vlo, vhi) = self.value_range();
+        let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
+        let v_of =
+            |y: f32| vlo + f64::from(rect.bottom() - y) / f64::from(rect.height()) * (vhi - vlo);
+        let Some(r) = self.result.as_ref() else {
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.job.is_some() {
+                    "demodulating…"
+                } else {
+                    ""
+                },
+                egui::FontId::proportional(13.0),
+                Color32::GRAY,
+            );
+            return;
+        };
+        let r = r.clone();
+        let n = r.instants.len();
+        self.pos = self.pos.min(n.saturating_sub(1));
+        let spp = self.spp();
+        let size = [
+            (rect.width() as usize).max(1),
+            (rect.height() as usize).max(1),
+        ];
+        let key: TexKey = (
+            self.result_gen,
+            self.pos,
+            spp.to_bits(),
+            size,
+            [vlo.to_bits(), vhi.to_bits()],
+            self.bright.to_bits(),
+        );
+        // The image is built in a job; the old one stays (stretched) until the new one is
+        // ready. No rebuild while the window is being resized.
+        self.poll_level_image(ui.ctx());
+        let resizing =
+            ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
+        self.lv_wanted = Some(key);
+        if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
+            let (s, pos, boost) = (
+                self.signal.clone(),
+                self.pos,
+                (1.0 - self.bright / 0.9) as f32,
+            );
+            let rr = r.clone();
+            self.lv_job = Some((
+                key,
+                sa_jobs::spawn("FSK level display", move |ctx| {
+                    ctx.check()?;
+                    Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
+                }),
+            ));
+        }
+        if self.lv_job.is_some() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(t) = &self.tex {
+            p.image(
+                t.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        // Lines of solution (between the levels; FSK-2: the decision line).
+        let lines = r.lines.clone();
+        let m = lines.len();
+        if let Some(t) = r.threshold.filter(|_| m == 2) {
+            p.line_segment(
+                [
+                    Pos2::new(rect.left(), y_of(t)),
+                    Pos2::new(rect.right(), y_of(t)),
+                ],
+                Stroke::new(1.0, Color32::WHITE),
+            );
+        } else {
+            for w in lines.windows(2) {
+                let y = y_of(0.5 * (w[0] + w[1]));
+                p.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    Stroke::new(1.0, Color32::WHITE),
+                );
+            }
+        }
+        // Level numbers on the right, markers on the left edge.
+        for (i, &l) in lines.iter().enumerate() {
+            let y = y_of(l);
+            if m <= 32 {
+                p.text(
+                    Pos2::new(rect.right() - 30.0, y),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{i}"),
+                    egui::FontId::proportional(14.0),
+                    if i % 2 == 0 {
+                        Color32::from_rgb(60, 140, 255)
                     } else {
-                        "txt"
-                    };
-                    actions.push(FskAction::Save(v, ext));
-                }
-                if ui
-                    .button("Bit viewer")
-                    .on_hover_text("Open the bits in the bit stream viewer (D-30)")
-                    .clicked()
-                {
-                    actions.push(FskAction::BitViewer(bits.clone(), self.title()));
+                        Color32::from_rgb(240, 70, 70)
+                    },
+                );
+            }
+            if i != 0 && i + 1 != m {
+                p.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.left() + 14.0, y)],
+                    Stroke::new(1.0, LEVEL),
+                );
+            }
+        }
+        for v in [self.params.lo, self.params.hi] {
+            let y = y_of(v);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(rect.left(), y - 6.0),
+                    Pos2::new(rect.left() + 10.0, y),
+                    Pos2::new(rect.left(), y + 6.0),
+                ],
+                MARKER,
+                Stroke::NONE,
+            ));
+        }
+        // Dragging the markers, level lines and the decision line.
+        let ptr = resp.interact_pointer_pos();
+        if resp.drag_started()
+            && let Some(q) = ptr
+        {
+            let mut cand: Vec<(i32, f32)> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (i as i32, (y_of(l) - q.y).abs()))
+                .collect();
+            if let Some(t) = r.threshold.filter(|_| m == 2) {
+                cand.push((-1, (y_of(t) - q.y).abs()));
+            }
+            self.drag = cand
+                .into_iter()
+                .filter(|c| c.1 <= 7.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|c| c.0);
+        }
+        if resp.dragged()
+            && let (Some(i), Some(q)) = (self.drag, ptr)
+        {
+            self.move_line(i, v_of(q.y));
+        }
+        if resp.drag_stopped() {
+            self.drag = None;
+        }
+        if let Some(q) = resp.hover_pos() {
+            let k = self.pos + (f64::from(q.x - rect.left()) * spp) as usize;
+            resp.clone().on_hover_text_at_pointer(format!(
+                "symbol {k}, {:.2}  (drag the ▶ markers / lines; popup: other displays)",
+                v_of(q.y)
+            ));
+        }
+    }
+
+    /// A finished level-display job becomes the texture.
+    fn poll_level_image(&mut self, ctx: &egui::Context) {
+        let Some((key, h)) = &mut self.lv_job else {
+            return;
+        };
+        let Some(o) = h.take_result() else {
+            return;
+        };
+        let key = *key;
+        self.lv_job = None;
+        if let JobOutcome::Done(img) = o {
+            match &mut self.tex {
+                Some(t) => t.set(img, egui::TextureOptions::NEAREST),
+                None => {
+                    self.tex = Some(ctx.load_texture(
+                        format!("fsk_lv{}", self.id),
+                        img,
+                        egui::TextureOptions::NEAREST,
+                    ))
                 }
             }
-            if self.job.is_some() {
-                ui.spinner();
+            self.tex_key = Some(key);
+        }
+    }
+
+    /// Symbols per pixel column of the level display: automatic = all symbols fill the
+    /// width (fractional, also below 1 for short signals), else the bits per pixel set in
+    /// the lower bar; at most [`MAX_IMG_SYMBOLS`] symbols per image.
+    fn spp(&self) -> f64 {
+        let w = self.disp_w.max(1) as f64;
+        let cap = MAX_IMG_SYMBOLS as f64 / w;
+        let n = self.result.as_ref().map_or(0, |r| r.instants.len());
+        if self.bpp_auto {
+            (n.max(1) as f64 / w).clamp(1e-3, cap)
+        } else {
+            (self.bpp.max(1) as f64).min(cap)
+        }
+    }
+
+    fn text_panel(&mut self, ui: &mut egui::Ui, size: Vec2, actions: &mut Vec<FskAction>) {
+        let header = {
+            let r = self.result.as_ref();
+            let lv = r.map_or(self.params.levels, |r| r.params.levels);
+            let br = r.map_or(self.params.br, |r| r.params.br);
+            let mut h = format!(
+                "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\nData as: {}\n",
+                crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
+                crate::plot_util::trim_num(br, 5),
+                match self.format {
+                    BitFormat::Symbols => "Default map",
+                    BitFormat::Hex => "Raw",
+                    BitFormat::Bits => "Bits",
+                    BitFormat::Bytes => "Bytes (HEX)",
+                }
+            );
+            if let Some(r) = r
+                && r.params.auto_phase
+                && !r.timing.locked
+            {
+                h.push_str(&format!(
+                    "Clock line weak ({:.1} dB): check Br\n",
+                    r.timing.line_db
+                ));
             }
+            h.push_str("Data:\n");
+            h
+        };
+        let data = self.bits().map(|c| c.text.clone()).unwrap_or_default();
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter_at(rect).rect_filled(rect, 0.0, Color32::BLACK);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(4.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let r = egui::ScrollArea::vertical()
+            .id_salt(("fsk_text", self.id))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{header}{data}"))
+                            .monospace()
+                            .size(13.0)
+                            .color(TEXT),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                )
+            });
+        r.inner.context_menu(|ui| self.output_buttons(ui, actions));
+        let _ = r;
+    }
+
+    fn bottom_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // Shown as whole bits per pixel (the automatic fit may be fractional).
+            let b = (self.spp().ceil() as usize).clamp(1, MAX_BPP);
+            let before = b;
+            self.bpp = b;
+            if ui_kit::tool(ui, true, "<", "X scale ÷2 (bits per pixel)").clicked() {
+                self.bpp = (b / 2).max(1);
+            }
+            if ui_kit::tool(ui, true, "◀", "X scale −1 bit per pixel").clicked() {
+                self.bpp = (b - 1).max(1);
+            }
+            let mut v = b;
+            if ui
+                .add(egui::DragValue::new(&mut v).range(1..=MAX_BPP))
+                .on_hover_text("X scale: bits per pixel (1…1000)")
+                .changed()
+            {
+                self.bpp = v;
+            }
+            if ui_kit::tool(ui, true, "▶", "X scale +1 bit per pixel").clicked() {
+                self.bpp = (b + 1).min(MAX_BPP);
+            }
+            if ui_kit::tool(ui, true, ">", "X scale ×2 (bits per pixel)").clicked() {
+                self.bpp = (b * 2).min(MAX_BPP);
+            }
+            if self.bpp != before {
+                self.bpp_auto = false;
+            }
+            ui.add_space(6.0);
+            if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
+                self.vzoom = (self.vzoom * 1.5).min(100.0);
+            }
+            if ui_kit::tool(ui, true, "▼▲", "Vertical scale: shrink").clicked() {
+                self.vzoom = (self.vzoom / 1.5).max(0.05);
+            }
+            ui.add_space(6.0);
+            let busy = self.job.is_some();
+            let stats = self.result.as_ref().map_or_else(
+                || "no result yet".to_string(),
+                |r| {
+                    let t = &r.timing;
+                    format!(
+                        "{} symbols · phase {:.3} · clock line {:.1} dB · Br {:.4} · ambiguous \
+                         {:.2} %",
+                        r.symbols.len(),
+                        if t.phase > 0.9995 { 0.0 } else { t.phase },
+                        t.line_db,
+                        t.br_tracked,
+                        100.0 * r.ambiguous
+                    )
+                },
+            );
+            ui.add(
+                egui::ProgressBar::new(if busy { 0.5 } else { 0.0 })
+                    .desired_width(80.0)
+                    .desired_height(12.0)
+                    .corner_radius(0.0)
+                    .animate(busy),
+            )
+            .on_hover_text(stats);
+            ui.add_space(6.0);
+            ui_kit::tool(
+                ui,
+                false,
+                "▶F",
+                "Start the input filter (SA): not available here — filter in the WaveForm",
+            );
+            ui_kit::tool(
+                ui,
+                false,
+                "↺",
+                "Back to the initial signal (SA): the window always works on the signal it was \
+                 opened with",
+            );
+            ui.add_space(6.0);
+            let has = self.result.is_some();
+            if ui_kit::tool(
+                ui,
+                has,
+                "D",
+                "Output the bit stream (opens the bit viewer, D-30)",
+            )
+            .clicked()
+                && let Some(c) = self.bits()
+            {
+                actions.push(FskAction::BitViewer(c.bits.clone(), self.title()));
+            }
+            ui.add_space(8.0);
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).weak());
             }
         });
-        if let Err(e) = self.mapping(
-            self.result
-                .as_ref()
-                .map_or(self.params.levels, |r| r.params.levels),
-        ) {
-            ui.label(RichText::new(e).color(Color32::from_rgb(255, 160, 80)));
-        }
     }
 
     fn signal_plot(&mut self, ui: &mut egui::Ui, h: f32) {
@@ -580,13 +1180,6 @@ impl FskWin {
             return;
         };
         let n = r.instants.len();
-        ui.horizontal(|ui| {
-            ui.label("Symbol");
-            let mx = n.saturating_sub(1).max(1);
-            ui.add(egui::Slider::new(&mut self.pos, 0..=mx));
-            ui.label("span");
-            ui.add(egui::DragValue::new(&mut self.span).range(4..=400));
-        });
         let sr = r.sr;
         let sps = sr / r.params.br;
         let k0 = self.pos.min(n.saturating_sub(1));
@@ -627,7 +1220,7 @@ impl FskWin {
         let thr = r.threshold;
         let drag = self.drag;
         let resp = Plot::new(("fsk_sig", self.id))
-            .height(h - 30.0)
+            .height(h)
             .allow_drag(false)
             .allow_boxed_zoom(false)
             .x_axis_label("symbols (zero-beat lines at the boundaries)")
@@ -764,7 +1357,7 @@ impl FskWin {
         let hist = &r.sync_hist;
         let mx = hist.counts.iter().copied().fold(0.0, f64::max).max(1.0);
         Plot::new(("fsk_lv", self.id))
-            .height((h - 70.0).max(60.0))
+            .height((h - 24.0).max(60.0))
             .allow_drag(false)
             .allow_zoom(false)
             .allow_scroll(false)
@@ -787,39 +1380,148 @@ impl FskWin {
                     pu.hline(HLine::new("", l).color(LEVEL.gamma_multiply(0.6)));
                 }
             });
-        let t = &r.timing;
-        ui.label(
-            RichText::new(format!(
-                "{} symbols · {} phase {:.3} · clock line {:.1} dB · Br {:.4} Bd · ambiguous {:.2} %",
-                r.symbols.len(),
-                if r.params.auto_phase { "auto" } else { "manual" },
-                if t.phase > 0.9995 { 0.0 } else { t.phase },
-                t.line_db,
-                t.br_tracked,
-                100.0 * r.ambiguous
-            ))
-            .monospace()
-            .size(11.0),
-        );
     }
+}
 
-    fn bit_text(&mut self, ui: &mut egui::Ui) {
-        let Some(c) = self.bits() else {
-            return;
-        };
-        ui.label(
-            RichText::new(format!("Inversion check: {}", c.runs.summary()))
-                .size(11.0)
-                .weak(),
+/// Rectangles of the BR control (tests).
+#[derive(Debug)]
+struct BrRects {
+    field: Rect,
+    /// `(step, ▲, ▼)` per spin column.
+    spins: Vec<(f64, Rect, Rect)>,
+}
+
+/// SA's BR control: the field (type, Enter commits; D-1) and the ▲/▼ columns, one per digit
+/// (±10, ±1 │ ±0.1 … ±0.00001 Bd); the value stays on the 0.00001 grid.
+fn br_control(ui: &mut egui::Ui, id: u64, br: &mut f64) -> BrRects {
+    let mut out = BrRects {
+        field: Rect::NOTHING,
+        spins: Vec::new(),
+    };
+    ui.vertical(|ui| {
+        let mut v = *br;
+        let (ch, r) = ui_kit::num_field(
+            ui,
+            ("fsk_br", id),
+            &mut v,
+            |v| format!("{v:.5}"),
+            96.0,
+            true,
         );
-        let text = c.text.clone();
-        egui::ScrollArea::vertical()
-            .id_salt(("fsk_bits", self.id))
-            .max_height(60.0)
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
+        out.field = r.rect;
+        r.on_hover_text(
+            "Symbol rate, Bd: type and press Enter (D-1), or use the ▲/▼ columns \
+             (±10, ±1 │ ±0.1 … ±0.00001)",
+        );
+        if ch && v > 0.0 {
+            *br = v;
+        }
+    });
+    let snap = |v: f64| (v * 1e5).round() / 1e5;
+    for steps in BR_STEPS {
+        ui.add_space(4.0);
+        for &d in steps {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let tip = format!("BR ± {}", crate::plot_util::trim_num(d, 5));
+                let up = ui.small_button("▲").on_hover_text(&tip);
+                if up.clicked() {
+                    *br = snap(*br + d);
+                }
+                let down = ui.small_button("▼").on_hover_text(&tip);
+                if down.clicked() && *br - d > 0.0 {
+                    *br = snap(*br - d);
+                }
+                out.spins.push((d, up.rect, down.rect));
             });
+        }
     }
+    out
+}
+
+/// SA's level display as an image of `size` pixels: from symbol `pos` on, `spp` symbols per
+/// pixel column (below 1 a symbol spans several columns and its samples spread over them),
+/// the samples within ±0.3 symbol of every decision instant are accumulated per pixel and
+/// coloured green → yellow → white; `boost` (−1…1) is the brightness. At most
+/// [`MAX_IMG_SYMBOLS`] symbols are read.
+fn level_image(
+    signal: &Signal,
+    r: &FskDemodResult,
+    pos: usize,
+    spp: f64,
+    size: [usize; 2],
+    (vlo, vhi): (f64, f64),
+    boost: f32,
+) -> ColorImage {
+    let [w, h] = size;
+    let mut counts = vec![0u32; w * h];
+    let spp = spp.max(1e-6);
+    let sps = r.sr / r.params.br.max(1e-9);
+    let reach = (0.3 * sps).max(0.0);
+    // Columns per symbol: zoomed in, more samples per symbol so its cloud fills them.
+    let cols = 1.0 / spp;
+    let points = (6.0f64).max(cols.min(2.0 * reach));
+    let step = (2.0 * reach / points).max(1.0);
+    let centre = r.params.rect_centre();
+    let rect = r.params.rectify;
+    let get = |i: usize| -> Option<f64> {
+        let v = match &signal.samples {
+            sa_core::Samples::Real(x) => f64::from(*x.get(i)?),
+            sa_core::Samples::Complex(x) => f64::from(x.get(i)?.re),
+        };
+        Some(if rect { (v - centre).abs() } else { v })
+    };
+    let span = (vhi - vlo).max(1e-12);
+    let n = r.instants.len();
+    let last = (pos + (w as f64 * spp).ceil() as usize + 1)
+        .min(n)
+        .min(pos + MAX_IMG_SYMBOLS);
+    for (k, &t) in r.instants.iter().enumerate().take(last).skip(pos) {
+        let x0 = (k - pos) as f64 / spp;
+        let mut o = -reach;
+        while o <= reach + 1e-9 {
+            // Position of the sample inside the symbol's columns.
+            let frac = if reach > 0.0 {
+                (o + reach) / (2.0 * reach + 1e-9)
+            } else {
+                0.5
+            };
+            let col = (x0 + frac * cols.max(0.0)).floor();
+            let i = (t + o).round();
+            if col >= 0.0
+                && (col as usize) < w
+                && i >= 0.0
+                && let Some(v) = get(i as usize)
+            {
+                let y = ((vhi - v) / span * h as f64).floor();
+                if y >= 0.0 && (y as usize) < h {
+                    counts[y as usize * w + col as usize] += 1;
+                }
+            }
+            o += step;
+        }
+    }
+    let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let gain = 10f32.powf(boost * 1.5 - 1.0);
+    let pixels = counts
+        .iter()
+        .map(|&c| {
+            if c == 0 {
+                Color32::BLACK
+            } else {
+                let t = ((1.0 + c as f32 * gain).ln() / (1.0 + max * gain).ln()).clamp(0.0, 1.0);
+                // green → yellow → white
+                if t < 0.7 {
+                    let u = t / 0.7;
+                    Color32::from_rgb((u * 255.0) as u8, (170.0 + u * 85.0) as u8, 0)
+                } else {
+                    let u = (t - 0.7) / 0.3;
+                    Color32::from_rgb(255, 255, (u * 255.0) as u8)
+                }
+            }
+        })
+        .collect();
+    ColorImage::new([w, h], pixels)
 }
 
 /// 2 % / 98 % quantiles of the V fragment (decimated to ≤ 200k values).
@@ -852,10 +1554,7 @@ fn quantiles(signal: &Signal, sel: &Selection) -> (f64, f64) {
 mod tests {
     use super::*;
 
-    /// Like M4 N1: a new result and any mapping change replace the cached bits / text /
-    /// inversion check; an unchanged state reuses the cache.
-    #[test]
-    fn bit_cache_follows_results_and_mapping() {
+    fn fsk_signal(seed: u64) -> Signal {
         let p = sa_gen::FskParams {
             sample_rate: 8000.0,
             carrier: 1500.0,
@@ -865,24 +1564,26 @@ mod tests {
             len: 16_000,
             amp: 0.5,
             complex: false,
-            seed: 3,
+            seed,
         };
-        let mk = |seed: u64| {
-            let mut q = p;
-            q.seed = seed;
-            let x = sa_gen::fsk(&q);
-            let z = sa_dsp::discriminator::phase_detector(
-                &x,
-                8000.0,
-                Some((1200.0, 1800.0)),
-                None,
-                true,
-                &sa_dsp::no_progress,
-            )
-            .unwrap();
-            Signal::new(z.into(), 8000.0, "f")
-        };
-        let s1 = mk(1);
+        let x = sa_gen::fsk(&p);
+        let z = sa_dsp::discriminator::phase_detector(
+            &x,
+            8000.0,
+            Some((1200.0, 1800.0)),
+            None,
+            true,
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
+        Signal::new(z.into(), 8000.0, "f")
+    }
+
+    /// Like M4 N1: a new result and any mapping change replace the cached bits / text /
+    /// inversion check; an unchanged state reuses the cache.
+    #[test]
+    fn bit_cache_follows_results_and_mapping() {
+        let s1 = fsk_signal(1);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r1 = fsk::demodulate(&s1, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
         let mut w = FskWin::new(
@@ -892,6 +1593,7 @@ mod tests {
             s1.clone(),
             Selection::default(),
             &SignalParams::default(),
+            &Shared::default(),
             2,
             Some((1400.0, 1600.0)),
         );
@@ -907,7 +1609,13 @@ mod tests {
         assert_eq!(c1.runs.ones, c2.runs.zeros);
         w.invert = false;
         // A new result with the same symbol count replaces the cache.
-        let r2 = fsk::demodulate(&mk(2), &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let r2 = fsk::demodulate(
+            &fsk_signal(2),
+            &Selection::default(),
+            &dp,
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
         w.set_result(r2);
         let c3 = w.bits().unwrap();
         assert_ne!(c1.text, c3.text);
@@ -939,6 +1647,7 @@ mod tests {
                 s.clone(),
                 Selection::default(),
                 &SignalParams::default(),
+                &Shared::default(),
                 4,
                 Some((-1.0, 1.0)),
             )
@@ -956,5 +1665,146 @@ mod tests {
         let mut w = mk();
         w.apply_kv("map", "apco25");
         assert_eq!(w.params.integrate, APCO25_INTEGRATE);
+    }
+
+    /// BR is copied from the global Br at open only; the default output is SA's map.
+    #[test]
+    fn br_copied_at_open_and_default_map() {
+        let s = Signal::new(vec![0.0f32; 800].into(), 8000.0, "f");
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(1199.9), sa_core::ParamSource::Measured);
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "t",
+            s,
+            Selection::default(),
+            &p,
+            &Shared::default(),
+            2,
+            None,
+        );
+        assert_eq!(w.params.br, 1199.9);
+        assert_eq!(w.format, BitFormat::Symbols);
+        // A later measurement does not change the running module.
+        p.set_baud_rate(Some(600.0), sa_core::ParamSource::Measured);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            w.ui(ui, &p);
+        });
+        out.textures_delta.clear();
+        assert_eq!(w.params.br, 1199.9);
+    }
+
+    /// The level display puts the two FSK-2 bands in the upper and lower half.
+    #[test]
+    fn level_image_shows_two_bands() {
+        let s = fsk_signal(3);
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let img = level_image(&s, &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
+        let lit = |rows: std::ops::Range<usize>| {
+            rows.flat_map(|y| (0..100).map(move |x| (x, y)))
+                .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
+                .count()
+        };
+        let (top, mid, bottom) = (lit(0..25), lit(28..32), lit(35..60));
+        assert!(top > 50 && bottom > 50, "top {top}, bottom {bottom}");
+        assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
+        // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
+        let img = level_image(&s, &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let right = (0..60)
+            .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
+            .count();
+        assert!(right > 0, "the last columns are drawn");
+    }
+
+    /// Automatic X scale fills the display width, also with few symbols.
+    #[test]
+    fn auto_x_scale_fills_the_width() {
+        let s = fsk_signal(4);
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let n = r.instants.len();
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "t",
+            s,
+            Selection::default(),
+            &SignalParams::default(),
+            &Shared::default(),
+            2,
+            None,
+        );
+        assert_eq!(
+            w.params.br, DEFAULT_BR,
+            "default Br 33.33 without a measurement"
+        );
+        w.set_result(r);
+        w.disp_w = 1000;
+        assert!((w.spp() * 1000.0 - n as f64).abs() < 1e-6, "n = {n}");
+        w.bpp_auto = false;
+        w.bpp = 3;
+        assert_eq!(w.spp(), 3.0);
+    }
+
+    /// The BR spin columns step one digit each (±10, ±1, ±0.1 … ±0.00001); Enter commits a
+    /// typed value.
+    #[test]
+    fn br_spin_steps_and_enter() {
+        use crate::ui_kit::harness::Harness;
+        use egui::PointerButton;
+        let mut h = Harness::new();
+        let mut br = 1200.0;
+        let rects = std::cell::RefCell::new(BrRects {
+            field: Rect::NOTHING,
+            spins: Vec::new(),
+        });
+        let mut f = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| *rects.borrow_mut() = br_control(ui, 7, &mut br));
+        };
+        h.frame(Vec::new(), &mut f);
+        let spins: Vec<(f64, Rect, Rect)> = rects.borrow().spins.clone();
+        let field = rects.borrow().field;
+        assert_eq!(
+            spins.iter().map(|s| s.0).collect::<Vec<_>>(),
+            vec![10.0, 1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001]
+        );
+        let mut want = 1200.0;
+        for (d, up, down) in &spins {
+            h.click(up.center(), PointerButton::Primary, &mut f);
+            want += d;
+            h.click(up.center(), PointerButton::Primary, &mut f);
+            want += d;
+            h.click(down.center(), PointerButton::Primary, &mut f);
+            want -= d;
+        }
+        drop(f);
+        assert!((br - 1211.11111).abs() < 1e-9, "{br}");
+        assert!((br - want).abs() < 1e-6);
+        // Type a value: committed by Enter only.
+        let mut f = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                br_control(ui, 7, &mut br);
+            });
+        };
+        h.click(field.center(), PointerButton::Primary, &mut f);
+        h.key(egui::Key::A, &mut f);
+        h.frame(
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            &mut f,
+        );
+        h.type_text("4800", &mut f);
+        h.key(egui::Key::Enter, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(br, 4800.0);
     }
 }

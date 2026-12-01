@@ -32,16 +32,25 @@ pub struct Mdi {
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
     /// New windows open maximized (UI-1, user request; the restore rectangle is the window's
-    /// default, cascaded rectangle). Off by default.
+    /// default, cascaded rectangle). Off by default. Fixed-size windows never are.
     pub open_maximized: bool,
     /// Windows shown at least once (a window is "new" until then).
     seen: HashSet<Id>,
+    /// Fixed-size windows (SA's PhasePlane): not resizable, not maximizable.
+    fixed: HashMap<Id, Vec2>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
 }
 
 impl Mdi {
+    /// Give a window a fixed size: it cannot be resized or maximized (tile / cascade only
+    /// move it).
+    pub fn set_fixed_size(&mut self, id: Id, size: Vec2) {
+        self.fixed.insert(id, size);
+        self.maximized.remove(&id);
+    }
+
     /// `true` if the window is maximized.
     pub fn is_maximized(&self, id: Id) -> bool {
         self.maximized.contains_key(&id)
@@ -55,6 +64,13 @@ impl Mdi {
     /// Maximize (remembering the current rectangle, expanding a collapsed window and raising
     /// it) or restore a window.
     pub fn toggle(&mut self, id: Id) {
+        if self.fixed.contains_key(&id) {
+            // A fixed-size window is never maximized (Restore still works).
+            if let Some(r) = self.maximized.remove(&id) {
+                self.place.insert(id, (r, PLACE_FRAMES));
+            }
+            return;
+        }
         if let Some(r) = self.maximized.remove(&id) {
             self.place.insert(id, (r, PLACE_FRAMES));
         } else {
@@ -104,6 +120,7 @@ impl Mdi {
         self.raise.remove(&id);
         self.last.remove(&id);
         self.seen.remove(&id);
+        self.fixed.remove(&id);
     }
 
     /// Placement state where new windows open maximized (UI-1).
@@ -160,25 +177,38 @@ impl Mdi {
         if !*open {
             return None;
         }
-        if self.seen.insert(id) && self.open_maximized && !force_max {
+        if self.seen.insert(id)
+            && self.open_maximized
+            && !force_max
+            && !self.fixed.contains_key(&id)
+        {
             self.maximized.entry(id).or_insert(default_rect);
             self.raise.insert(id);
         }
         if self.raise.remove(&id) {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
         }
-        let maximized = self.is_maximized(id) || force_max;
+        let fixed = self.fixed.get(&id).copied();
+        let maximized = fixed.is_none() && (self.is_maximized(id) || force_max);
         let collapsed = !maximized && self.is_collapsed(id);
         let mut w = egui::Window::new(title.text().to_string())
             .id(id)
             .title_bar(false)
             .default_rect(default_rect)
             .min_size(min_size)
-            .resizable(!maximized && !collapsed);
+            .resizable(!maximized && !collapsed && fixed.is_none());
+        if let Some(size) = fixed
+            && !collapsed
+        {
+            w = w.fixed_size(size);
+        }
         if maximized {
             w = w.fixed_rect(area.shrink(1.0));
         } else if let Some((r, n)) = self.place.get_mut(&id) {
-            w = w.fixed_rect(*r);
+            w = match fixed {
+                Some(_) => w.current_pos(r.min),
+                None => w.fixed_rect(*r),
+            };
             *n -= 1;
             if *n == 0 {
                 self.place.remove(&id);
@@ -201,7 +231,7 @@ impl Mdi {
             let bar = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
             bar_rect = bar;
             let hdr = ui.interact(bar, id.with("mdi_title"), Sense::click());
-            if hdr.double_clicked() && !force_max {
+            if hdr.double_clicked() && !force_max && fixed.is_none() {
                 toggle = true;
             }
             ui.horizontal(|ui| {
@@ -237,6 +267,7 @@ impl Mdi {
                         (Icon::Maximize, "Maximize (or double-click the title bar)")
                     };
                     if !force_max
+                        && fixed.is_none()
                         && icon_button(ui, icon, id.with("mdi_max"))
                             .on_hover_text(tip)
                             .clicked()
@@ -651,6 +682,34 @@ mod tests {
         assert!(h.mdi.open_maximized);
         h.settle();
         assert!(h.mdi.is_maximized(h.id));
+    }
+
+    /// Merge of UI-1 and UI-2: a fixed-size window (PhasePlane) is never maximized, not even
+    /// when new windows open maximized; Maximize / double-click do nothing on it.
+    #[test]
+    fn fixed_size_windows_never_open_maximized() {
+        let id = Id::unique("mdi-test");
+        let mut h = Harness::new_with(|m| {
+            m.open_maximized = true;
+            m.set_fixed_size(id, vec2(400.0, 300.0));
+        });
+        assert!(!h.mdi.is_maximized(h.id));
+        let r = h.rect.unwrap();
+        assert!(r.width() < 500.0 && r.height() < 400.0, "{r:?}");
+        h.mdi.toggle(h.id);
+        h.settle();
+        assert!(!h.mdi.is_maximized(h.id));
+        let p = h.title();
+        h.time += 1.0;
+        h.click(p);
+        h.click(p);
+        h.settle();
+        assert!(!h.mdi.is_maximized(h.id));
+        assert!(close(h.rect.unwrap(), r), "{:?} vs {r:?}", h.rect);
+        // Other windows still open maximized.
+        let mut h = Harness::new_with(|m| m.open_maximized = true);
+        assert!(h.mdi.is_maximized(h.id));
+        h.settle();
     }
 
     #[test]

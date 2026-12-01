@@ -1221,15 +1221,13 @@ impl SonogramView {
         let font = FontId::proportional(13.0);
         let row_h = 16.0;
         let width = 168.0;
-        let rect = Rect::from_min_size(
-            pos2(plot.right() - width - 8.0, plot.top() + 6.0),
+        let Some(rect) = info_overlay::panel(
+            &ui.painter_at(plot),
+            plot,
             vec2(width, row_h * lines.len() as f32 + 6.0),
-        );
-        if !plot.contains_rect(rect) {
+        ) else {
             return;
-        }
-        ui.painter_at(plot)
-            .rect_filled(rect, 3.0, Color32::from_black_alpha(110));
+        };
         let id = Id::unique(("overlay", self.model_id));
         for (k, (line, value)) in lines.iter().enumerate() {
             let row = Rect::from_min_size(
