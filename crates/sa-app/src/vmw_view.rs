@@ -45,7 +45,17 @@ pub struct VmwOut {
 /// VMW state of a WF window.
 pub struct VmwPanel {
     salt: u64,
-    x: std::sync::Arc<[f32]>,
+    /// The values shown (a real record is shared, I/Q is converted once in a job).
+    x: Option<std::sync::Arc<[f32]>>,
+    /// Component of an I/Q record: 0 = I, 2 = |z| (the WF's selection).
+    comp: usize,
+    /// Conversion of an I/Q record to the component, in the background.
+    src_job: Option<JobHandle<std::sync::Arc<[f32]>>>,
+    /// Auto align requested before the values were ready.
+    pending_align: bool,
+    /// Samples in the record, and whether it is I/Q.
+    len: usize,
+    complex: bool,
     sr: f64,
     /// Base line length, s.
     t0: f64,
@@ -80,19 +90,21 @@ impl std::fmt::Debug for VmwPanel {
 }
 
 impl VmwPanel {
-    /// New panel: T = `t` (the last Δt measured in WF) or 100 ms, starting at `start` s.
-    pub fn new(salt: u64, signal: &Signal, t: Option<f64>, start: f64) -> VmwPanel {
+    /// New panel on component `comp` (I/Q: 0 = I, 2 = |z|): T = `t` (the last Δt measured
+    /// in WF) or 100 ms, starting at `start` s.
+    pub fn new(salt: u64, signal: &Signal, comp: usize, t: Option<f64>, start: f64) -> VmwPanel {
         let sr = signal.info.sample_rate;
-        let x: std::sync::Arc<[f32]> = match &signal.samples {
-            sa_core::Samples::Real(v) => v.clone(),
-            sa_core::Samples::Complex(v) => v.iter().map(|c| c.re).collect::<Vec<_>>().into(),
-        };
         let t0 = t
             .filter(|t| *t * sr > 8.0)
             .unwrap_or_else(|| 0.1f64.min(signal.info.duration_secs() / 4.0).max(16.0 / sr));
-        VmwPanel {
+        let mut p = VmwPanel {
             salt,
-            x,
+            x: None,
+            comp: usize::MAX,
+            src_job: None,
+            pending_align: false,
+            len: signal.info.len,
+            complex: signal.info.kind == sa_core::SignalKind::Complex,
             sr,
             t0,
             coarse: 0.0,
@@ -112,7 +124,72 @@ impl VmwPanel {
             line: None,
             status: None,
             align_job: None,
+        };
+        p.set_source(signal, comp);
+        p
+    }
+
+    /// Show component `comp` of `signal` (no-op when it is already shown). A real record is
+    /// shared without a copy; an I/Q record is converted once, in a cancellable job. The
+    /// settings (TS, strobe, brightness …) are kept.
+    pub fn set_source(&mut self, signal: &Signal, comp: usize) {
+        let comp = if signal.info.kind == sa_core::SignalKind::Real {
+            0
+        } else {
+            comp
+        };
+        if comp == self.comp {
+            return;
         }
+        self.comp = comp;
+        self.raster = None;
+        self.tex_key = None;
+        match &signal.samples {
+            sa_core::Samples::Real(v) => {
+                self.x = Some(v.clone());
+                self.src_job = None;
+            }
+            sa_core::Samples::Complex(v) => {
+                self.x = None;
+                let v = v.clone();
+                self.src_job = Some(sa_jobs::spawn("VMW values", move |ctx| {
+                    let mut out = Vec::with_capacity(v.len());
+                    for c in v.chunks(1 << 20) {
+                        ctx.check()?;
+                        if comp == 0 {
+                            out.extend(c.iter().map(|z| z.re));
+                        } else {
+                            out.extend(c.iter().map(|z| z.norm()));
+                        }
+                    }
+                    Ok(std::sync::Arc::from(out))
+                }));
+            }
+        }
+    }
+
+    /// The WF's V markers changed: TS = their Δt and the raster starts at the first one
+    /// (only what is given; the other settings stay).
+    pub fn retarget(&mut self, t: Option<f64>, start: Option<f64>) {
+        if let Some(t) = t.filter(|t| *t * self.sr > 8.0) {
+            self.as_time = false;
+            self.set_period(t);
+        }
+        if let Some(s) = start {
+            self.start_s = s;
+        }
+    }
+
+    /// Stroboscopic step.
+    #[cfg(test)]
+    pub fn step(&self) -> u32 {
+        self.step
+    }
+
+    /// The component shown (I/Q: 0 = I, 2 = |z|; real records: 0).
+    #[cfg(test)]
+    pub fn component(&self) -> usize {
+        self.comp
     }
 
     /// Line length T in seconds.
@@ -131,7 +208,10 @@ impl VmwPanel {
     /// No job running and the image matches the settings.
     pub fn is_settled(&mut self) -> bool {
         self.poll();
-        self.job.is_none() && self.align_job.is_none() && self.raster.is_some()
+        self.src_job.is_none()
+            && self.job.is_none()
+            && self.align_job.is_none()
+            && self.raster.is_some()
     }
 
     /// Screenshot mode settings (`period` ms, `step`, `rows` px, `start` s, `detune` fraction).
@@ -149,6 +229,17 @@ impl VmwPanel {
     }
 
     fn poll(&mut self) {
+        if let Some(h) = &mut self.src_job
+            && let Some(o) = h.take_result()
+        {
+            self.src_job = None;
+            if let JobOutcome::Done(x) = o {
+                self.x = Some(x);
+                if std::mem::take(&mut self.pending_align) {
+                    self.auto_align();
+                }
+            }
+        }
         if let Some(h) = &mut self.job
             && let Some(o) = h.take_result()
         {
@@ -182,8 +273,12 @@ impl VmwPanel {
 
     /// Start the automatic alignment (FFT autocorrelation, cancellable job).
     fn auto_align(&mut self) {
+        let Some(x) = self.x.clone() else {
+            self.pending_align = true;
+            return;
+        };
         let t = self.period();
-        let (x, sr, start, step) = (self.x.clone(), self.sr, self.start_s, self.step);
+        let (sr, start, step) = (self.sr, self.start_s, self.step);
         self.status = Some("Auto align: measuring…".into());
         self.align_job = Some(sa_jobs::spawn("VMW auto align", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
@@ -250,7 +345,7 @@ impl VmwPanel {
                 self.set_period(t);
             }
             ui.menu_button("More ▾", |ui| self.more_menu(ui));
-            if self.job.is_some() || self.align_job.is_some() {
+            if self.job.is_some() || self.align_job.is_some() || self.src_job.is_some() {
                 ui.spinner();
             }
         });
@@ -327,7 +422,7 @@ impl VmwPanel {
             self.as_time = false;
         }
         self.top_row(ui, dt, &mut out);
-        let dur = self.x.len() as f64 / self.sr;
+        let dur = self.len as f64 / self.sr;
         let bottom_h = 26.0 + ui_kit::BAR;
         let avail = ui.available_size();
         let (outer, _) = ui.allocate_exact_size(
@@ -381,32 +476,34 @@ impl VmwPanel {
         if info {
             let p = ui.painter_at(rect);
             let s = dt.filter(|d| *d > 0.0).map_or(0.0, |d| 1.0 / d);
-            ui_kit::info_overlay(
-                &p,
-                rect,
-                &[
-                    format!("dT = {}", dt.map_or("0".into(), ui_kit::ts_text)),
-                    format!("S = {}", crate::plot_util::trim_num(s, 4)),
-                    format!(
-                        "TSs = {}",
-                        crate::plot_util::trim_num(1.0 / self.period(), 6)
-                    ),
-                ],
-            );
+            let mut lines = vec![
+                format!("dT = {}", dt.map_or("0".into(), ui_kit::ts_text)),
+                format!("S = {}", crate::plot_util::trim_num(s, 4)),
+                format!(
+                    "TSs = {}",
+                    crate::plot_util::trim_num(1.0 / self.period(), 6)
+                ),
+            ];
+            if self.complex {
+                lines.push(format!("of {}", if self.comp == 0 { "I" } else { "|z|" }));
+            }
+            ui_kit::info_overlay(&p, rect, &lines);
         }
-        // Bottom row: TS field + the non-linear regulator.
+        // Bottom row: TS field (SA's S:mmm.uuu.nnn) + the non-linear regulator.
         ui.horizontal(|ui| {
             ui.label(RichText::new("TS").strong());
             let mut t = self.period();
-            let (ch, r) = ui_kit::num_field(
+            let (ch, r) = ui_kit::num_field_with(
                 ui,
                 ("vmw_ts", self.salt),
                 &mut t,
-                |v| format!("{:.9}", v),
-                110.0,
+                ui_kit::ts_field_text,
+                ui_kit::parse_ts,
+                140.0,
+                true,
                 true,
             );
-            r.on_hover_text("Line time, s (type and press Enter)");
+            r.on_hover_text("Line time S:mmm.uuu.nnn (type and press Enter)");
             if ch {
                 self.as_time = false;
                 self.set_period(t);
@@ -442,8 +539,10 @@ impl VmwPanel {
             rows,
             width,
         };
-        if self.raster.as_ref().is_none_or(|r| r.key != key) && self.job.is_none() {
-            let x = self.x.clone();
+        if self.raster.as_ref().is_none_or(|r| r.key != key)
+            && self.job.is_none()
+            && let Some(x) = self.x.clone()
+        {
             let sr = self.sr;
             self.job = Some(sa_jobs::spawn("VMW raster", move |_ctx| {
                 let values = vmw::raster(&x, sr, &key);

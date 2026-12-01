@@ -29,6 +29,8 @@ use egui_plot::{HLine, Line, Plot, PlotPoints, Points, VLine};
 use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, demod};
 use sa_analysis::phaseplane::BitFormat;
 use sa_core::{DocId, Selection, Signal, SignalParams};
+use std::sync::Arc;
+
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::ui_kit;
@@ -43,6 +45,8 @@ const TEXT: Color32 = Color32::from_rgb(0, 230, 230);
 const APCO25_INTEGRATE: f64 = 0.5;
 /// Largest X scale, symbols per pixel (SA: "max value 1000 bits per pixel").
 const MAX_BPP: usize = 1000;
+/// Most symbols drawn into one level-display image (caps bits/pixel × width).
+const MAX_IMG_SYMBOLS: usize = 2_000_000;
 /// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
 const BR_STEPS: [&[f64]; 2] = [&[10.0, 1.0], &[0.1, 0.01, 0.001, 0.0001, 0.00001]];
 
@@ -92,7 +96,7 @@ pub struct FskWin {
     differential: bool,
     format: BitFormat,
     job: Option<JobHandle<Result<FskDemodResult, String>>>,
-    result: Option<FskDemodResult>,
+    result: Option<Arc<FskDemodResult>>,
     error: Option<String>,
     dirty: bool,
     /// First symbol shown.
@@ -120,6 +124,10 @@ pub struct FskWin {
     /// Level-display texture and its key.
     tex: Option<egui::TextureHandle>,
     tex_key: Option<TexKey>,
+    /// Level-display image being built, with its key.
+    lv_job: Option<(TexKey, JobHandle<ColorImage>)>,
+    /// Key the display wants now (screenshot mode: settled when the texture has it).
+    lv_wanted: Option<TexKey>,
     /// Width of the display in the last frame.
     disp_w: usize,
     /// RRC input filter as in SA (not available: shown disabled).
@@ -133,7 +141,7 @@ type BitsKey = (u64, u8, String, bool, bool, BitFormat, u32);
 
 /// Key of the level-display texture: result generation, first symbol, symbols per pixel,
 /// size, view range bits, brightness bits.
-type TexKey = (u64, usize, usize, [usize; 2], [u64; 2], u64);
+type TexKey = (u64, usize, u64, [usize; 2], [u64; 2], u64);
 
 /// Mapped bits of a result, with their text and inversion check.
 #[derive(Debug)]
@@ -170,7 +178,7 @@ impl FskWin {
         levels: u32,
         markers: Option<(f64, f64)>,
     ) -> FskWin {
-        let br = ui_kit::br_at_open(params).unwrap_or(0.0);
+        let br = ui_kit::br_at_open(params).unwrap_or(ui_kit::DEFAULT_BR);
         let levels = levels.clamp(2, demod::MAX_LEVELS);
         // Default markers: the 2 % / 98 % quantiles of a decimated copy.
         let (lo, hi) = markers.unwrap_or_else(|| quantiles(&signal, &sel));
@@ -206,6 +214,8 @@ impl FskWin {
             cache: None,
             tex: None,
             tex_key: None,
+            lv_job: None,
+            lv_wanted: None,
             disp_w: 600,
             rrc_cut: if br > 0.0 { br } else { 1200.0 },
             rrc_alpha: 0.5,
@@ -215,7 +225,12 @@ impl FskWin {
     /// No job running.
     pub fn is_settled(&mut self) -> bool {
         self.poll();
-        self.job.is_none() && !self.dirty
+        let image_ok = self.display != FskDisplay::Levels
+            || self.result.is_none()
+            || (self.lv_job.is_none()
+                && self.lv_wanted.is_some()
+                && self.lv_wanted == self.tex_key);
+        self.job.is_none() && !self.dirty && image_ok
     }
 
     /// Window title (follows the number of levels).
@@ -306,7 +321,7 @@ impl FskWin {
 
     /// A new result (bit cache invalidated).
     pub(crate) fn set_result(&mut self, r: FskDemodResult) {
-        self.result = Some(r);
+        self.result = Some(Arc::new(r));
         self.result_gen += 1;
         self.cache = None;
         self.error = None;
@@ -463,41 +478,7 @@ impl FskWin {
             });
             // BR field + spin columns.
             group(ui, &mut |ui| {
-                ui.vertical(|ui| {
-                    let mut br = self.params.br;
-                    let (ch, r) = ui_kit::num_field(
-                        ui,
-                        ("fsk_br", self.id),
-                        &mut br,
-                        |v| format!("{v:.5}"),
-                        96.0,
-                        true,
-                    );
-                    r.on_hover_text(
-                        "Symbol rate, Bd: type and press Enter (D-1), or use the ▲/▼ columns \
-                         (±10, ±1 │ ±0.1 … ±0.00001)",
-                    );
-                    if ch && br > 0.0 {
-                        self.params.br = br;
-                    }
-                });
-                for steps in BR_STEPS {
-                    ui.add_space(4.0);
-                    for &d in steps {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let tip = format!("BR ± {}", crate::plot_util::trim_num(d, 5));
-                            if ui.small_button("▲").on_hover_text(&tip).clicked() {
-                                self.params.br += d;
-                            }
-                            if ui.small_button("▼").on_hover_text(&tip).clicked()
-                                && self.params.br - d > 0.0
-                            {
-                                self.params.br -= d;
-                            }
-                        });
-                    }
-                }
+                br_control(ui, self.id, &mut self.params.br);
             });
             // Phase tools.
             group(ui, &mut |ui| {
@@ -770,7 +751,7 @@ impl FskWin {
         // Bottom scroll bar: moving through the symbols.
         let n = self.result.as_ref().map_or(0, |r| r.instants.len());
         let per_page = match self.display {
-            FskDisplay::Levels => self.disp_w * self.bpp.max(1),
+            FskDisplay::Levels => (self.disp_w as f64 * self.spp()).ceil() as usize,
             _ => self.span,
         };
         let mut pos = self.pos as f64;
@@ -797,7 +778,7 @@ impl FskWin {
             let d = ui.input(|i| i.smooth_scroll_delta);
             let dd = if d.x != 0.0 { d.x } else { d.y };
             if dd != 0.0 {
-                let step = (f64::from(-dd) * self.bpp.max(1) as f64).round() as i64;
+                let step = (f64::from(-dd) * self.spp()).round() as i64;
                 self.pos = (self.pos as i64 + step).clamp(0, n.saturating_sub(1) as i64) as usize;
             }
         }
@@ -863,13 +844,10 @@ impl FskWin {
             );
             return;
         };
+        let r = r.clone();
         let n = r.instants.len();
         self.pos = self.pos.min(n.saturating_sub(1));
-        if self.bpp_auto || self.bpp == 0 {
-            // Fit all symbols into the display until the user sets the X scale.
-            self.bpp = n.div_ceil(self.disp_w.max(1)).clamp(1, MAX_BPP);
-        }
-        let bpp = self.bpp.clamp(1, MAX_BPP);
+        let spp = self.spp();
         let size = [
             (rect.width() as usize).max(1),
             (rect.height() as usize).max(1),
@@ -877,32 +855,34 @@ impl FskWin {
         let key: TexKey = (
             self.result_gen,
             self.pos,
-            bpp,
+            spp.to_bits(),
             size,
             [vlo.to_bits(), vhi.to_bits()],
             self.bright.to_bits(),
         );
-        if self.tex_key != Some(key) {
-            let img = level_image(
-                &self.signal,
-                r,
+        // The image is built in a job; the old one stays (stretched) until the new one is
+        // ready. No rebuild while the window is being resized.
+        self.poll_level_image(ui.ctx());
+        let resizing =
+            ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
+        self.lv_wanted = Some(key);
+        if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
+            let (s, pos, boost) = (
+                self.signal.clone(),
                 self.pos,
-                bpp,
-                size,
-                (vlo, vhi),
                 (1.0 - self.bright / 0.9) as f32,
             );
-            match &mut self.tex {
-                Some(t) => t.set(img, egui::TextureOptions::NEAREST),
-                None => {
-                    self.tex = Some(ui.ctx().load_texture(
-                        format!("fsk_lv{}", self.id),
-                        img,
-                        egui::TextureOptions::NEAREST,
-                    ))
-                }
-            }
-            self.tex_key = Some(key);
+            let rr = r.clone();
+            self.lv_job = Some((
+                key,
+                sa_jobs::spawn("FSK level display", move |ctx| {
+                    ctx.check()?;
+                    Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
+                }),
+            ));
+        }
+        if self.lv_job.is_some() {
+            ui.ctx().request_repaint();
         }
         if let Some(t) = &self.tex {
             p.image(
@@ -995,11 +975,50 @@ impl FskWin {
             self.drag = None;
         }
         if let Some(q) = resp.hover_pos() {
-            let k = self.pos + ((q.x - rect.left()) as usize) * bpp;
+            let k = self.pos + (f64::from(q.x - rect.left()) * spp) as usize;
             resp.clone().on_hover_text_at_pointer(format!(
                 "symbol {k}, {:.2}  (drag the ▶ markers / lines; popup: other displays)",
                 v_of(q.y)
             ));
+        }
+    }
+
+    /// A finished level-display job becomes the texture.
+    fn poll_level_image(&mut self, ctx: &egui::Context) {
+        let Some((key, h)) = &mut self.lv_job else {
+            return;
+        };
+        let Some(o) = h.take_result() else {
+            return;
+        };
+        let key = *key;
+        self.lv_job = None;
+        if let JobOutcome::Done(img) = o {
+            match &mut self.tex {
+                Some(t) => t.set(img, egui::TextureOptions::NEAREST),
+                None => {
+                    self.tex = Some(ctx.load_texture(
+                        format!("fsk_lv{}", self.id),
+                        img,
+                        egui::TextureOptions::NEAREST,
+                    ))
+                }
+            }
+            self.tex_key = Some(key);
+        }
+    }
+
+    /// Symbols per pixel column of the level display: automatic = all symbols fill the
+    /// width (fractional, also below 1 for short signals), else the bits per pixel set in
+    /// the lower bar; at most [`MAX_IMG_SYMBOLS`] symbols per image.
+    fn spp(&self) -> f64 {
+        let w = self.disp_w.max(1) as f64;
+        let cap = MAX_IMG_SYMBOLS as f64 / w;
+        let n = self.result.as_ref().map_or(0, |r| r.instants.len());
+        if self.bpp_auto {
+            (n.max(1) as f64 / w).clamp(1e-3, cap)
+        } else {
+            (self.bpp.max(1) as f64).min(cap)
         }
     }
 
@@ -1060,8 +1079,10 @@ impl FskWin {
     fn bottom_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let b = self.bpp.max(1);
-            let before = self.bpp;
+            // Shown as whole bits per pixel (the automatic fit may be fractional).
+            let b = (self.spp().ceil() as usize).clamp(1, MAX_BPP);
+            let before = b;
+            self.bpp = b;
             if ui_kit::tool(ui, true, "<", "X scale ÷2 (bits per pixel)").clicked() {
                 self.bpp = (b / 2).max(1);
             }
@@ -1094,13 +1115,29 @@ impl FskWin {
             }
             ui.add_space(6.0);
             let busy = self.job.is_some();
+            let stats = self.result.as_ref().map_or_else(
+                || "no result yet".to_string(),
+                |r| {
+                    let t = &r.timing;
+                    format!(
+                        "{} symbols · phase {:.3} · clock line {:.1} dB · Br {:.4} · ambiguous \
+                         {:.2} %",
+                        r.symbols.len(),
+                        if t.phase > 0.9995 { 0.0 } else { t.phase },
+                        t.line_db,
+                        t.br_tracked,
+                        100.0 * r.ambiguous
+                    )
+                },
+            );
             ui.add(
                 egui::ProgressBar::new(if busy { 0.5 } else { 0.0 })
                     .desired_width(80.0)
                     .desired_height(12.0)
                     .corner_radius(0.0)
                     .animate(busy),
-            );
+            )
+            .on_hover_text(stats);
             ui.add_space(6.0);
             ui_kit::tool(
                 ui,
@@ -1117,28 +1154,18 @@ impl FskWin {
             );
             ui.add_space(6.0);
             let has = self.result.is_some();
-            if ui_kit::tool(ui, has, "D", "Output the bit stream (opens the bit viewer, D-30)")
-                .clicked()
+            if ui_kit::tool(
+                ui,
+                has,
+                "D",
+                "Output the bit stream (opens the bit viewer, D-30)",
+            )
+            .clicked()
                 && let Some(c) = self.bits()
             {
                 actions.push(FskAction::BitViewer(c.bits.clone(), self.title()));
             }
             ui.add_space(8.0);
-            if let Some(r) = &self.result {
-                let t = &r.timing;
-                ui.label(
-                    RichText::new(format!(
-                        "{} symbols · phase {:.3} · clock line {:.1} dB · Br {:.4} · ambiguous {:.2} %",
-                        r.symbols.len(),
-                        if t.phase > 0.9995 { 0.0 } else { t.phase },
-                        t.line_db,
-                        t.br_tracked,
-                        100.0 * r.ambiguous
-                    ))
-                    .monospace()
-                    .size(11.0),
-                );
-            }
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).weak());
             }
@@ -1354,23 +1381,85 @@ impl FskWin {
     }
 }
 
-/// SA's level display as an image of `size` pixels: for the symbols from `pos`, `bpp` per
-/// column, the samples within ±0.3 symbol of every decision instant are accumulated per
-/// pixel and coloured green → yellow → white; `boost` (−1…1) is the brightness.
+/// Rectangles of the BR control (tests).
+#[derive(Debug)]
+struct BrRects {
+    field: Rect,
+    /// `(step, ▲, ▼)` per spin column.
+    spins: Vec<(f64, Rect, Rect)>,
+}
+
+/// SA's BR control: the field (type, Enter commits; D-1) and the ▲/▼ columns, one per digit
+/// (±10, ±1 │ ±0.1 … ±0.00001 Bd); the value stays on the 0.00001 grid.
+fn br_control(ui: &mut egui::Ui, id: u64, br: &mut f64) -> BrRects {
+    let mut out = BrRects {
+        field: Rect::NOTHING,
+        spins: Vec::new(),
+    };
+    ui.vertical(|ui| {
+        let mut v = *br;
+        let (ch, r) = ui_kit::num_field(
+            ui,
+            ("fsk_br", id),
+            &mut v,
+            |v| format!("{v:.5}"),
+            96.0,
+            true,
+        );
+        out.field = r.rect;
+        r.on_hover_text(
+            "Symbol rate, Bd: type and press Enter (D-1), or use the ▲/▼ columns \
+             (±10, ±1 │ ±0.1 … ±0.00001)",
+        );
+        if ch && v > 0.0 {
+            *br = v;
+        }
+    });
+    let snap = |v: f64| (v * 1e5).round() / 1e5;
+    for steps in BR_STEPS {
+        ui.add_space(4.0);
+        for &d in steps {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let tip = format!("BR ± {}", crate::plot_util::trim_num(d, 5));
+                let up = ui.small_button("▲").on_hover_text(&tip);
+                if up.clicked() {
+                    *br = snap(*br + d);
+                }
+                let down = ui.small_button("▼").on_hover_text(&tip);
+                if down.clicked() && *br - d > 0.0 {
+                    *br = snap(*br - d);
+                }
+                out.spins.push((d, up.rect, down.rect));
+            });
+        }
+    }
+    out
+}
+
+/// SA's level display as an image of `size` pixels: from symbol `pos` on, `spp` symbols per
+/// pixel column (below 1 a symbol spans several columns and its samples spread over them),
+/// the samples within ±0.3 symbol of every decision instant are accumulated per pixel and
+/// coloured green → yellow → white; `boost` (−1…1) is the brightness. At most
+/// [`MAX_IMG_SYMBOLS`] symbols are read.
 fn level_image(
     signal: &Signal,
     r: &FskDemodResult,
     pos: usize,
-    bpp: usize,
+    spp: f64,
     size: [usize; 2],
     (vlo, vhi): (f64, f64),
     boost: f32,
 ) -> ColorImage {
     let [w, h] = size;
     let mut counts = vec![0u32; w * h];
+    let spp = spp.max(1e-6);
     let sps = r.sr / r.params.br.max(1e-9);
     let reach = (0.3 * sps).max(0.0);
-    let step = (2.0 * reach / 6.0).max(1.0);
+    // Columns per symbol: zoomed in, more samples per symbol so its cloud fills them.
+    let cols = 1.0 / spp;
+    let points = (6.0f64).max(cols.min(2.0 * reach));
+    let step = (2.0 * reach / points).max(1.0);
     let centre = r.params.rect_centre();
     let rect = r.params.rectify;
     let get = |i: usize| -> Option<f64> {
@@ -1382,25 +1471,32 @@ fn level_image(
     };
     let span = (vhi - vlo).max(1e-12);
     let n = r.instants.len();
-    for col in 0..w {
-        let k0 = pos + col * bpp;
-        if k0 >= n {
-            break;
-        }
-        for &t in &r.instants[k0..(k0 + bpp).min(n)] {
-            let mut o = -reach;
-            while o <= reach + 1e-9 {
-                let i = (t + o).round();
-                if i >= 0.0
-                    && let Some(v) = get(i as usize)
-                {
-                    let y = ((vhi - v) / span * h as f64).floor();
-                    if y >= 0.0 && (y as usize) < h {
-                        counts[y as usize * w + col] += 1;
-                    }
+    let last = (pos + (w as f64 * spp).ceil() as usize + 1)
+        .min(n)
+        .min(pos + MAX_IMG_SYMBOLS);
+    for (k, &t) in r.instants.iter().enumerate().take(last).skip(pos) {
+        let x0 = (k - pos) as f64 / spp;
+        let mut o = -reach;
+        while o <= reach + 1e-9 {
+            // Position of the sample inside the symbol's columns.
+            let frac = if reach > 0.0 {
+                (o + reach) / (2.0 * reach + 1e-9)
+            } else {
+                0.5
+            };
+            let col = (x0 + frac * cols.max(0.0)).floor();
+            let i = (t + o).round();
+            if col >= 0.0
+                && (col as usize) < w
+                && i >= 0.0
+                && let Some(v) = get(i as usize)
+            {
+                let y = ((vhi - v) / span * h as f64).floor();
+                if y >= 0.0 && (y as usize) < h {
+                    counts[y as usize * w + col as usize] += 1;
                 }
-                o += step;
             }
+            o += step;
         }
     }
     let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
@@ -1592,7 +1688,7 @@ mod tests {
         let s = fsk_signal(3);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-        let img = level_image(&s, &r, 0, 1, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image(&s, &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
         let lit = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..100).map(move |x| (x, y)))
                 .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
@@ -1601,5 +1697,100 @@ mod tests {
         let (top, mid, bottom) = (lit(0..25), lit(28..32), lit(35..60));
         assert!(top > 50 && bottom > 50, "top {top}, bottom {bottom}");
         assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
+        // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
+        let img = level_image(&s, &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let right = (0..60)
+            .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
+            .count();
+        assert!(right > 0, "the last columns are drawn");
+    }
+
+    /// Automatic X scale fills the display width, also with few symbols.
+    #[test]
+    fn auto_x_scale_fills_the_width() {
+        let s = fsk_signal(4);
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let n = r.instants.len();
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "t",
+            s,
+            Selection::default(),
+            &SignalParams::default(),
+            2,
+            None,
+        );
+        assert_eq!(
+            w.params.br,
+            ui_kit::DEFAULT_BR,
+            "default Br 33.33 without a measurement"
+        );
+        w.set_result(r);
+        w.disp_w = 1000;
+        assert!((w.spp() * 1000.0 - n as f64).abs() < 1e-6, "n = {n}");
+        w.bpp_auto = false;
+        w.bpp = 3;
+        assert_eq!(w.spp(), 3.0);
+    }
+
+    /// The BR spin columns step one digit each (±10, ±1, ±0.1 … ±0.00001); Enter commits a
+    /// typed value.
+    #[test]
+    fn br_spin_steps_and_enter() {
+        use crate::ui_kit::harness::Harness;
+        use egui::PointerButton;
+        let mut h = Harness::new();
+        let mut br = 1200.0;
+        let rects = std::cell::RefCell::new(BrRects {
+            field: Rect::NOTHING,
+            spins: Vec::new(),
+        });
+        let mut f = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| *rects.borrow_mut() = br_control(ui, 7, &mut br));
+        };
+        h.frame(Vec::new(), &mut f);
+        let spins: Vec<(f64, Rect, Rect)> = rects.borrow().spins.clone();
+        let field = rects.borrow().field;
+        assert_eq!(
+            spins.iter().map(|s| s.0).collect::<Vec<_>>(),
+            vec![10.0, 1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001]
+        );
+        let mut want = 1200.0;
+        for (d, up, down) in &spins {
+            h.click(up.center(), PointerButton::Primary, &mut f);
+            want += d;
+            h.click(up.center(), PointerButton::Primary, &mut f);
+            want += d;
+            h.click(down.center(), PointerButton::Primary, &mut f);
+            want -= d;
+        }
+        drop(f);
+        assert!((br - 1211.11111).abs() < 1e-9, "{br}");
+        assert!((br - want).abs() < 1e-6);
+        // Type a value: committed by Enter only.
+        let mut f = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                br_control(ui, 7, &mut br);
+            });
+        };
+        h.click(field.center(), PointerButton::Primary, &mut f);
+        h.key(egui::Key::A, &mut f);
+        h.frame(
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            &mut f,
+        );
+        h.type_text("4800", &mut f);
+        h.key(egui::Key::Enter, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(br, 4800.0);
     }
 }

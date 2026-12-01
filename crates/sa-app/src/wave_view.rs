@@ -179,6 +179,8 @@ pub struct WaveView {
     visible: (usize, usize),
     /// Width of the plot in the last frame, pixels.
     visible_px: f64,
+    /// The plot rectangle of the last frame (tests).
+    last_canvas: Rect,
 }
 
 impl std::fmt::Debug for WaveView {
@@ -283,7 +285,7 @@ impl WaveView {
             range: (-1.0, 1.0),
             pyr: Pyr::Building(handle),
             show_i: true,
-            show_q: true,
+            show_q: false,
             show_mag: false,
             view: None,
             zstack: Vec::new(),
@@ -314,6 +316,7 @@ impl WaveView {
             back: false,
             visible: (0, len),
             visible_px: 800.0,
+            last_canvas: Rect::NOTHING,
         }
     }
 
@@ -348,13 +351,43 @@ impl WaveView {
         }
         let t = sel
             .time_clamped(self.len)
+            .filter(|(a, b)| b > a)
             .map(|(a, b)| (b - a) as f64 / self.sr);
-        let start = sel.time.map_or(0.0, |(a, _)| a as f64 / self.sr);
+        let start = sel.time.map(|(a, _)| a as f64 / self.sr);
+        let comp = self.primary();
         match &mut self.vmw {
-            Some(_) if t.is_none() => {}
-            _ => self.vmw = Some(VmwPanel::new(self.salt, signal, t, start)),
+            // Kept across toggles: only TS / start follow the markers, the source follows
+            // the component selection (no copy of the record on the UI thread).
+            Some(v) => {
+                v.set_source(signal, comp);
+                v.retarget(t, start);
+            }
+            None => {
+                self.vmw = Some(VmwPanel::new(
+                    self.salt,
+                    signal,
+                    comp,
+                    t,
+                    start.unwrap_or(0.0),
+                ))
+            }
         }
         self.vmw_mode = true;
+    }
+
+    /// Component used by Sum and VMW: real records 0; I/Q: I (0), or |z| (2) when the `|z|`
+    /// trace is on.
+    fn primary(&self) -> usize {
+        if self.kind == SignalKind::Complex && self.show_mag {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Name of [`Self::primary`] for the overlay (`None` for real records).
+    fn primary_name(&self) -> Option<&'static str> {
+        (self.kind == SignalKind::Complex).then_some(if self.show_mag { "|z|" } else { "I" })
     }
 
     /// The VMW state (screenshot mode).
@@ -393,7 +426,7 @@ impl WaveView {
         self.sum = true;
         self.hist.markers = [Some(lo), Some(hi)];
         let r = sel.time_clamped(self.len).unwrap_or((0, self.len));
-        self.hist.start_count(signal, r);
+        self.hist.start_count(signal, r, self.primary());
     }
 
     fn poll(&mut self) {
@@ -496,13 +529,36 @@ impl WaveView {
             }
             ui.label(RichText::new("LPF").strong());
             let mut fc = self.lpf_fc;
-            let (ch, r) = ui_kit::num_field(
+            let (br, cycles) = (self.br, &mut self.lpf_cycles);
+            // One editable combo: type + Enter, or pick from the list (SA's LPF box).
+            let (ch, r) = ui_kit::edit_combo(
                 ui,
                 ("lpf", self.salt),
                 &mut fc,
                 |v| trim_num(v, 3),
                 54.0,
-                false,
+                |ui, v| {
+                    if br < sr / 2.0
+                        && ui
+                            .selectable_label(false, format!("{} (Br)", trim_num(br, 2)))
+                            .clicked()
+                    {
+                        *v = br;
+                        ui.close();
+                    }
+                    for f in LPF_LIST {
+                        if f < sr / 2.0 && ui.selectable_label(*v == f, trim_num(f, 0)).clicked() {
+                            *v = f;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("cycles");
+                        ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
+                            .on_hover_text("Number of soft filtering passes (W-3)");
+                    });
+                },
             );
             r.on_hover_text(format!(
                 "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
@@ -521,33 +577,6 @@ impl WaveView {
             if ch {
                 self.lpf_fc = fc.clamp(1.0, sr / 2.0 * 0.98);
             }
-            egui::ComboBox::from_id_salt(("lpf_list", self.salt))
-                .width(14.0)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    let br = self.br;
-                    if br < sr / 2.0
-                        && ui
-                            .selectable_label(false, format!("{} (Br)", trim_num(br, 2)))
-                            .clicked()
-                    {
-                        self.lpf_fc = br;
-                    }
-                    for f in LPF_LIST {
-                        if f < sr / 2.0 {
-                            ui.selectable_value(&mut self.lpf_fc, f, trim_num(f, 0));
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("cycles");
-                        ui.add(
-                            egui::DragValue::new(&mut self.lpf_cycles)
-                                .range(1..=sa_dsp::iir::MAX_CYCLES),
-                        )
-                        .on_hover_text("Number of soft filtering passes (W-3)");
-                    });
-                });
             if ui
                 .button(RichText::new("<==").strong())
                 .on_hover_text(
@@ -978,10 +1007,14 @@ impl WaveView {
         }
         // Sum: the histogram of the visible part.
         if self.sum && self.mode == WaveMode::Signal {
-            self.hist.ensure(signal, self.visible);
+            self.hist.ensure(signal, self.visible, self.primary());
             self.hist
                 .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
+        } else if self.hz_scale && self.mode == WaveMode::Signal {
+            // After the phase detector the H markers measure frequencies (spec §4.3).
+            self.hist.draw_markers(&p, ym);
         }
+        self.last_canvas = rect;
         // ACF peaks (lag mode).
         if self.mode == WaveMode::Lag {
             for (k, pk) in self.peaks.iter().take(3).enumerate() {
@@ -1028,8 +1061,9 @@ impl WaveView {
         }
         // Interaction.
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        let hist_took =
-            self.sum && self.mode == WaveMode::Signal && self.hist.interact(ui, &resp, ym);
+        let hist_took = (self.sum || self.hz_scale)
+            && self.mode == WaveMode::Signal
+            && self.hist.interact(ui, &resp, ym);
         let near_marker = |x: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
                 [s, e]
@@ -1094,41 +1128,7 @@ impl WaveView {
         self.view = Some(v);
         // Info overlay.
         if self.info {
-            let mut lines = Vec::new();
-            match sel.time_clamped(self.len) {
-                Some((a, b)) => {
-                    let dt = (b - a) as f64 / self.sr;
-                    if self.mode == WaveMode::Lag {
-                        lines.push(format!("lag1 = {}", lag_text(a as f64 / self.sr)));
-                        lines.push(format!("lag2 = {}", lag_text(b as f64 / self.sr)));
-                        lines.push(format!("dlag = {}", lag_text(dt)));
-                    } else {
-                        lines.push(format!("t1 = {}", format_mmss(a as f64 / self.sr)));
-                        lines.push(format!("t2 = {}", format_mmss(b as f64 / self.sr)));
-                        lines.push(format!("dT = {}", format_mmss(dt)));
-                    }
-                    lines.push(format!(
-                        "S = {}",
-                        if dt > 0.0 {
-                            trim_num(1.0 / dt, 4)
-                        } else {
-                            "0".into()
-                        }
-                    ));
-                }
-                None => {
-                    lines.push("t1 = -".into());
-                    lines.push("t2 = -".into());
-                    lines.push("dT = -".into());
-                    lines.push("S = 0".into());
-                }
-            }
-            if self.mode == WaveMode::Signal {
-                lines.push(format!("Br = {}", trim_num(self.br, 2)));
-                if self.sum && self.hz_scale {
-                    lines.extend(self.hist.info_lines(ym, true));
-                }
-            }
+            let lines = self.info_lines(sel, ym);
             ui_kit::info_overlay(&p, rect, &lines);
         }
         if self.sum && self.mode == WaveMode::Signal {
@@ -1143,6 +1143,44 @@ impl WaveView {
         }
     }
 
+    /// Lines of the Info overlay: on a Hz scale (Sum or the phase detector's H markers)
+    /// `Fu Fc Fl dF Hz/pix` first, then `t1 t2 dT S Br` (without V markers t1/t2 are the
+    /// view's range), and the component of Sum / VMW for I/Q.
+    fn info_lines(&self, sel: &Selection, ym: YMap) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.mode == WaveMode::Signal && self.hz_scale {
+            lines.extend(self.hist.info_lines(ym, true));
+        }
+        let (a, b) = sel.time_clamped(self.len).unwrap_or(self.visible);
+        let dt = b.saturating_sub(a) as f64 / self.sr;
+        if self.mode == WaveMode::Lag {
+            lines.push(format!("lag1 = {}", lag_text(a as f64 / self.sr)));
+            lines.push(format!("lag2 = {}", lag_text(b as f64 / self.sr)));
+            lines.push(format!("dlag = {}", lag_text(dt)));
+        } else {
+            lines.push(format!("t1 = {}", format_mmss(a as f64 / self.sr)));
+            lines.push(format!("t2 = {}", format_mmss(b as f64 / self.sr)));
+            lines.push(format!("dT = {}", format_mmss(dt)));
+        }
+        lines.push(format!(
+            "S = {}",
+            if dt > 0.0 {
+                trim_num(1.0 / dt, 4)
+            } else {
+                "0".into()
+            }
+        ));
+        if self.mode == WaveMode::Signal {
+            lines.push(format!("Br = {}", trim_num(self.br, 2)));
+            if self.sum
+                && let Some(c) = self.primary_name()
+            {
+                lines.push(format!("Sum of {c}"));
+            }
+        }
+        lines
+    }
+
     fn context_menu(
         &mut self,
         resp: &egui::Response,
@@ -1151,13 +1189,20 @@ impl WaveView {
         actions: &mut Vec<ViewAction>,
     ) {
         let lag = self.mode == WaveMode::Lag;
+        // SA's popup: Save as ▸ / Count freqs / Cancel; our functions are under More ▸.
         resp.context_menu(|ui| {
-            if ui.button("Save as…").clicked() {
-                actions.push(ViewAction::SaveAs);
-                ui.close();
-            }
-            if !lag {
+            ui.menu_button("Save as", |ui| {
                 if ui
+                    .button("WAV / RAW file…")
+                    .on_hover_text("Save the signal of this window (W-9)")
+                    .clicked()
+                {
+                    actions.push(ViewAction::SaveAs);
+                    ui.close();
+                }
+            });
+            if !lag
+                && ui
                     .add_enabled(self.sum, egui::Button::new("Count freqs"))
                     .on_hover_text(
                         "Grid size N (4…400) from the lines between the two H markers on the \
@@ -1165,11 +1210,28 @@ impl WaveView {
                     )
                     .on_disabled_hover_text("Turn Sum on and set the H markers first")
                     .clicked()
-                {
-                    self.hist.start_count(signal, self.visible);
-                    ui.close();
-                }
-                ui.separator();
+            {
+                self.hist.start_count(signal, self.visible, self.primary());
+                ui.close();
+            }
+            ui.menu_button("More", |ui| self.more_menu(ui, sel, signal, actions));
+            if ui.button("Cancel").clicked() {
+                ui.close();
+            }
+        });
+    }
+
+    /// Our functions without a place in SA's WF (popup → More ▸).
+    fn more_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        sel: &Selection,
+        signal: &Signal,
+        actions: &mut Vec<ViewAction>,
+    ) {
+        let lag = self.mode == WaveMode::Lag;
+        {
+            if !lag {
                 ui.menu_button("HPF / DC-block", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("cut-off");
@@ -1203,9 +1265,11 @@ impl WaveView {
                 }
                 if self.kind == SignalKind::Complex {
                     ui.separator();
-                    ui.checkbox(&mut self.show_i, "Show I");
+                    // I is always drawn; Q and |z| are added on request. Sum and VMW use I,
+                    // or |z| when it is on.
                     ui.checkbox(&mut self.show_q, "Show Q");
-                    ui.checkbox(&mut self.show_mag, "Show |z|");
+                    ui.checkbox(&mut self.show_mag, "|z|")
+                        .on_hover_text("Draw |z|; Sum and VMW then use |z| instead of I");
                 }
             } else {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
@@ -1224,10 +1288,7 @@ impl WaveView {
                 actions.push(ViewAction::ShowSonogram);
                 ui.close();
             }
-            if ui.button("Cancel").clicked() {
-                ui.close();
-            }
-        });
+        }
     }
 
     fn peak_panel(&mut self, ui: &mut egui::Ui, sel: &mut Selection) {
@@ -1385,9 +1446,101 @@ mod tests {
         assert!(w.in_vmw());
         // Line time = Δt of the V markers.
         assert!((w.vmw_mut().unwrap().period() - 0.1).abs() < 1e-12);
+        // Back to WF and again: the panel (and its settings) is kept, TS / start follow the
+        // markers.
+        w.vmw_mut().unwrap().apply_kv("step", "4");
+        w.vmw_mode = false;
+        w.open_vmw(&s, &Selection::default().with_time(1000, 1400));
+        let v = w.vmw_mut().unwrap();
+        assert!((v.period() - 0.05).abs() < 1e-12);
+        assert_eq!(v.step(), 4, "settings kept");
+        // Without markers TS stays.
+        w.open_vmw(&s, &Selection::default());
+        assert!((w.vmw_mut().unwrap().period() - 0.05).abs() < 1e-12);
         // Not in the ACF window.
         let mut a = WaveView::new(2, &s, WaveMode::Lag);
         a.open_vmw(&s, &sel);
         assert!(!a.in_vmw());
+    }
+
+    /// I/Q: I only by default; Sum and VMW follow the component (I, or |z| when shown).
+    #[test]
+    fn iq_shows_i_and_sum_follows_the_component() {
+        let z: Vec<sa_core::Complex32> = (0..4000)
+            .map(|k| sa_core::Complex32::new((k as f32 * 0.1).cos(), (k as f32 * 0.1).sin()))
+            .collect();
+        let s = Signal::new(sa_core::Samples::Complex(z.into()), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        assert!(w.show_i && !w.show_q && !w.show_mag);
+        assert_eq!((w.primary(), w.primary_name()), (0, Some("I")));
+        w.show_mag = true;
+        assert_eq!((w.primary(), w.primary_name()), (2, Some("|z|")));
+        w.open_vmw(&s, &Selection::default().with_time(0, 800));
+        assert_eq!(w.vmw_mut().unwrap().component(), 2);
+    }
+
+    /// A right click on a V marker locks it (red) and does not open the popup; elsewhere the
+    /// popup opens. A locked marker stays put while the other one is dragged.
+    #[test]
+    fn right_click_locks_a_marker_without_the_popup() {
+        use crate::ui_kit::harness::Harness;
+        let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default().with_time(2000, 6000);
+        let mut h = Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let r = w.last_canvas;
+        let x_at = |i: f64| r.left() + (i * f64::from(r.width()) / 8000.0) as f32;
+        let at = Pos2::new(x_at(2000.0), r.center().y);
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(at, PointerButton::Secondary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.locked, Some(2000));
+        assert!(
+            !egui::Popup::is_any_open(&h.ctx),
+            "no popup on a marker click"
+        );
+        // Drag from anywhere: the locked marker stays, the other follows.
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let (p0, p1) = (
+            Pos2::new(x_at(3000.0), r.center().y),
+            Pos2::new(x_at(7000.0), r.center().y),
+        );
+        h.frame(vec![egui::Event::PointerMoved(p0)], &mut f);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![btn(p0, true)], &mut f);
+        for k in 1..=5 {
+            let q = p0 + (p1 - p0) * (k as f32 / 5.0);
+            h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+        }
+        h.frame(vec![btn(p1, false)], &mut f);
+        // Elsewhere the popup opens.
+        h.click(
+            Pos2::new(x_at(4500.0), r.center().y),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(a, 2000, "locked marker kept");
+        assert!(b.abs_diff(7000) <= 20, "other marker moved: {b}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "popup elsewhere");
     }
 }

@@ -59,6 +59,8 @@ pub enum PpAction {
     Harmonics,
     /// Load another document into this window (P-23).
     LoadDoc(DocId),
+    /// Cancel the running demodulation (`Break`).
+    CancelDemod,
     /// Save the bit stream to a file (E-3).
     SaveBits,
     /// Open the bit stream in the bit viewer (D-30).
@@ -281,8 +283,10 @@ impl PhasePlaneWin {
         let br = ui_kit::br_at_open(p);
         let mut params = DemodParams {
             carrier: ui_kit::sc_at_open(p).unwrap_or(carrier_guess),
-            br: br.unwrap_or(1200.0),
+            br: br.unwrap_or(ui_kit::DEFAULT_BR),
             n_ary: p.n_ary.unwrap_or(4),
+            // SA 6.2.6.3 opens with PLL Quick (shot item275_3).
+            pll: PllSpeed::Fast,
             ..DemodParams::default()
         };
         if params.n_ary > phaseplane::MAX_N_ARY {
@@ -325,7 +329,13 @@ impl PhasePlaneWin {
             angle_marks: Vec::new(),
             isd: IsdPanel {
                 show: false,
-                params: IsdParams::default(),
+                // SA's defaults: Mode X^N, Blocks 30 (shots item11_8, item275_3).
+                params: IsdParams {
+                    am: false,
+                    xn: true,
+                    blocks: 30,
+                    ..IsdParams::default()
+                },
                 session: None,
                 busy: false,
                 view: IsdView::default(),
@@ -877,6 +887,11 @@ impl PhasePlaneWin {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, UPPER_H - 6.0), Sense::hover());
         ui.painter_at(rect).rect_filled(rect, 0.0, Color32::BLACK);
         let mut text = String::new();
+        if let Some(r) = &self.result {
+            for w in &r.warnings {
+                text.push_str(&format!("! {w}\n"));
+            }
+        }
         if let Some(s) = &self.isd.session
             && let Some(l) = s.history().last()
         {
@@ -1350,11 +1365,23 @@ impl PhasePlaneWin {
                                     "SA 6.2.6.3 \"Hard\" loop: not available in this engine",
                                 );
                         });
-                        ui.checkbox(&mut self.params.non_stop, "AutoReset")
-                            .on_hover_text(
-                                "Reset the generators and the PLL at the end of the file (large \
-                             Doppler, P-19)",
-                            );
+                        // P-19 mapping: NonStop = continuous (two passes), AutoReset = reset
+                        // of the generators and the PLL before every pass.
+                        if !self.continuous {
+                            self.params.non_stop = false;
+                        }
+                        ui.add_enabled(
+                            self.continuous,
+                            egui::Checkbox::new(&mut self.params.non_stop, "AutoReset"),
+                        )
+                        .on_hover_text(
+                            "Reset the generators and the PLL at the end of the file, before the \
+                             next pass (large Doppler, P-19)",
+                        )
+                        .on_disabled_hover_text(
+                            "Works with NonStop only: without NonStop there is no next pass to \
+                             reset for",
+                        );
                         let mut tr = self.display == Display::Transitions;
                         if ui
                             .checkbox(&mut tr, "Transitions")
@@ -1592,7 +1619,12 @@ impl PhasePlaneWin {
                 .clicked()
             {
                 if running {
+                    // Break: stop the playback and cancel a running demodulation.
                     self.playing = false;
+                    if self.computing {
+                        self.computing = false;
+                        actions.push(PpAction::CancelDemod);
+                    }
                 } else {
                     if self.result.is_none() {
                         self.dirty = true;
@@ -1612,7 +1644,7 @@ impl PhasePlaneWin {
                 self.erase_from = self.pos as usize;
                 self.tex_key = None;
             }
-            ui.add_space(PLANE - 120.0);
+            ui.add_space(64.0);
             ui.menu_button("LoadFile", |ui| {
                 ui.label(RichText::new("SA - select file for PhasePlane").strong());
                 ui.separator();
@@ -1633,55 +1665,66 @@ impl PhasePlaneWin {
         });
     }
 
+    /// SA's status bar: `F = …` (or the cursor read-out of the upper graph) and the file
+    /// name. The other figures (Br, MER, EVM, locks P-20, AFC) are in its tooltip; the
+    /// demodulator's warnings go to the output window.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.horizontal(|ui| {
-            let field = |ui: &mut egui::Ui, t: String| {
-                egui::Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| ui.label(RichText::new(t).monospace().size(11.0)));
-            };
-            match &self.result {
-                Some(r) => {
-                    let st = &r.stats;
-                    field(ui, format!("F = {:.2}", st.final_carrier_hz));
-                    field(ui, format!("Br = {:.4}", st.final_br));
-                    field(
-                        ui,
-                        format!("MER {:.1} dB  EVM {:.1} %", st.mer_db, st.evm_pct),
-                    );
-                    lamp(
-                        ui,
-                        st.carrier_locked,
-                        &format!("carrier {:.2}", st.carrier_lock),
-                    );
-                    lamp(
-                        ui,
-                        st.clock_locked,
-                        &format!("clock {:.1} dB", st.clock_lock_db),
-                    );
-                    if let Some(f) = st.afc_offset_hz {
-                        field(ui, format!("AFC {f:+.2} Hz"));
-                    }
-                    for w in &r.warnings {
-                        ui.label(
-                            RichText::new(w)
-                                .size(11.0)
-                                .color(Color32::from_rgb(230, 160, 40)),
-                        );
-                    }
+        let details = match &self.result {
+            Some(r) => {
+                let st = &r.stats;
+                let lock = |b: bool| if b { "locked" } else { "NOT locked" };
+                let mut t = format!(
+                    "Br = {:.4} Bd\nMER {:.2} dB, EVM {:.2} %, S/N {:.2} dB\ncarrier {} \
+                     ({:.2})\nclock {} ({:.1} dB)\nsymbols {}",
+                    st.final_br,
+                    st.mer_db,
+                    st.evm_pct,
+                    st.snr_db,
+                    lock(st.carrier_locked),
+                    st.carrier_lock,
+                    lock(st.clock_locked),
+                    st.clock_lock_db,
+                    st.symbols
+                );
+                if let Some(f) = st.afc_offset_hz {
+                    t.push_str(&format!("\nAFC {f:+.3} Hz"));
                 }
-                None => field(ui, "F = -".into()),
+                if r.truncated {
+                    t.push_str("\nonly the first symbols are stored");
+                }
+                t
             }
-            if !self.hover.is_empty() {
-                field(ui, self.hover.clone());
-            }
-            if let Some(s) = &self.status {
-                ui.label(RichText::new(s).weak().size(11.0));
-            }
-            ui.label(RichText::new(&self.doc_title).size(11.0));
-        });
+            None => "no result yet".into(),
+        };
+        let f = if self.hover.is_empty() {
+            self.result.as_ref().map_or("F = -".into(), |r| {
+                format!("F = {:.2}", r.stats.final_carrier_hz)
+            })
+        } else {
+            self.hover.clone()
+        };
+        let mut name = self.doc_title.clone();
+        if let Some(s) = &self.status {
+            name = format!("{name}   ({s})");
+        }
+        let resp = ui
+            .horizontal(|ui| {
+                let field = |ui: &mut egui::Ui, t: String, w: f32| {
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.set_min_width(w);
+                            ui.label(RichText::new(t).monospace().size(11.0));
+                        });
+                };
+                field(ui, f, 200.0);
+                let w = ui.available_width() - 20.0;
+                field(ui, name, w);
+            })
+            .response;
+        resp.on_hover_text(details);
     }
 
     // ---------------------------------------------------------------- bits / angles
@@ -1795,18 +1838,6 @@ fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) -> egu
             add(ui);
         })
         .response
-}
-
-/// A lock lamp of the status bar (P-20).
-fn lamp(ui: &mut egui::Ui, on: bool, label: &str) {
-    let c = if on {
-        Color32::from_rgb(80, 220, 100)
-    } else {
-        Color32::from_rgb(220, 70, 60)
-    };
-    let (r, p) = ui.allocate_painter(Vec2::splat(12.0), Sense::hover());
-    p.circle_filled(r.rect.center(), 5.0, c);
-    ui.label(RichText::new(label).size(11.0));
 }
 
 /// Density heatmap (P-25) of `pts` within `±range` as a `size × size` image: counts are
@@ -1961,7 +1992,14 @@ mod tests {
             &SignalParams::default(),
             1500.0,
         );
-        assert_eq!((w.params.carrier, w.params.br), (1500.0, 1200.0));
+        assert_eq!(
+            (w.params.carrier, w.params.br),
+            (1500.0, ui_kit::DEFAULT_BR)
+        );
+        // SA's defaults: PLL Quick, corrector Mode X^N with 30 blocks.
+        assert_eq!(w.params.pll, PllSpeed::Fast);
+        assert!(w.isd.params.xn && !w.isd.params.am);
+        assert_eq!(w.isd.params.blocks, 30);
         assert!(!w.dirty);
     }
 }

@@ -31,12 +31,21 @@ pub struct Mdi {
     raise: HashSet<Id>,
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
+    /// Fixed-size windows (SA's PhasePlane): not resizable, not maximizable.
+    fixed: HashMap<Id, Vec2>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
 }
 
 impl Mdi {
+    /// Give a window a fixed size: it cannot be resized or maximized (tile / cascade only
+    /// move it).
+    pub fn set_fixed_size(&mut self, id: Id, size: Vec2) {
+        self.fixed.insert(id, size);
+        self.maximized.remove(&id);
+    }
+
     /// `true` if the window is maximized.
     pub fn is_maximized(&self, id: Id) -> bool {
         self.maximized.contains_key(&id)
@@ -98,6 +107,7 @@ impl Mdi {
         self.resize.remove(&id);
         self.raise.remove(&id);
         self.last.remove(&id);
+        self.fixed.remove(&id);
     }
 
     /// Arrange `ids` in a grid over `area` (restores maximized / collapsed ones).
@@ -141,18 +151,27 @@ impl Mdi {
         if self.raise.remove(&id) {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
         }
-        let maximized = self.is_maximized(id) || force_max;
+        let fixed = self.fixed.get(&id).copied();
+        let maximized = fixed.is_none() && (self.is_maximized(id) || force_max);
         let collapsed = !maximized && self.is_collapsed(id);
         let mut w = egui::Window::new(title.text().to_string())
             .id(id)
             .title_bar(false)
             .default_rect(default_rect)
             .min_size(min_size)
-            .resizable(!maximized && !collapsed);
+            .resizable(!maximized && !collapsed && fixed.is_none());
+        if let Some(size) = fixed
+            && !collapsed
+        {
+            w = w.fixed_size(size);
+        }
         if maximized {
             w = w.fixed_rect(area.shrink(1.0));
         } else if let Some((r, n)) = self.place.get_mut(&id) {
-            w = w.fixed_rect(*r);
+            w = match fixed {
+                Some(_) => w.current_pos(r.min),
+                None => w.fixed_rect(*r),
+            };
             *n -= 1;
             if *n == 0 {
                 self.place.remove(&id);
@@ -175,7 +194,7 @@ impl Mdi {
             let bar = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
             bar_rect = bar;
             let hdr = ui.interact(bar, id.with("mdi_title"), Sense::click());
-            if hdr.double_clicked() && !force_max {
+            if hdr.double_clicked() && !force_max && fixed.is_none() {
                 toggle = true;
             }
             ui.horizontal(|ui| {
@@ -211,6 +230,7 @@ impl Mdi {
                         (Icon::Maximize, "Maximize (or double-click the title bar)")
                     };
                     if !force_max
+                        && fixed.is_none()
                         && icon_button(ui, icon, id.with("mdi_max"))
                             .on_hover_text(tip)
                             .clicked()

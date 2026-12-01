@@ -96,8 +96,8 @@ pub struct HistPanel {
     salt: u64,
     job: Option<JobHandle<Cum>>,
     hist: Option<Arc<Cum>>,
-    /// Sample range of the histogram (requested).
-    range: Option<(usize, usize)>,
+    /// Sample range and component of the histogram (requested).
+    range: Option<((usize, usize), usize)>,
     /// The two H markers (value units).
     pub markers: [Option<f64>; 2],
     /// Index of the fixed marker.
@@ -119,11 +119,71 @@ impl std::fmt::Debug for HistPanel {
     }
 }
 
-fn real_values(s: &Samples, (a, b): (usize, usize)) -> Vec<f32> {
+/// Samples converted per chunk for I/Q (no full copy of the visible range).
+const CHUNK: usize = 1 << 20;
+/// Most values given to Count freqs from an I/Q record (decimated beyond that).
+const CF_MAX: usize = 1 << 22;
+
+/// Value `i` of component `comp` (real: the value; I/Q: 0 = I, otherwise |z|).
+fn value(s: &Samples, comp: usize, i: usize) -> f32 {
     match s {
-        Samples::Real(v) => v[a..b].to_vec(),
-        Samples::Complex(v) => v[a..b].iter().map(|c| c.re).collect(),
+        Samples::Real(v) => v[i],
+        Samples::Complex(v) if comp == 0 => v[i].re,
+        Samples::Complex(v) => v[i].norm(),
     }
+}
+
+/// Histogram of component `comp` of samples `[a, b)`: a real record is read in place; an
+/// I/Q one in chunks of [`CHUNK`] (two passes: range, then counts), never copied whole.
+fn comp_histogram(
+    s: &Samples,
+    comp: usize,
+    (a, b): (usize, usize),
+    ctx: &sa_jobs::JobContext,
+) -> Result<Histogram, sa_jobs::Cancelled> {
+    if let Samples::Real(v) = s {
+        return Ok(histogram::value_histogram(&v[a..b], None, BINS));
+    }
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in (a..b).step_by(CHUNK) {
+        ctx.check()?;
+        for i in c..(c + CHUNK).min(b) {
+            let v = f64::from(value(s, comp, i));
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+    }
+    if lo > hi {
+        (lo, hi) = (-1.0, 1.0);
+    }
+    // Include the maximum: widen by a hair.
+    let hi = hi + (hi - lo).max(1e-12) * 1e-6;
+    let mut out: Option<Histogram> = None;
+    let mut buf = Vec::with_capacity(CHUNK.min(b - a));
+    for c in (a..b).step_by(CHUNK) {
+        ctx.check()?;
+        buf.clear();
+        buf.extend((c..(c + CHUNK).min(b)).map(|i| value(s, comp, i)));
+        let h = histogram::value_histogram(&buf, Some((lo, hi)), BINS);
+        match &mut out {
+            Some(o) => o
+                .counts
+                .iter_mut()
+                .zip(&h.counts)
+                .for_each(|(x, y)| *x += y),
+            None => out = Some(h),
+        }
+    }
+    Ok(out.unwrap_or_else(|| histogram::value_histogram(&[], Some((lo, hi)), BINS)))
+}
+
+/// Values of component `comp` of `[a, b)` for Count freqs: an I/Q record is decimated to at
+/// most [`CF_MAX`] values.
+fn cf_values(s: &Samples, comp: usize, (a, b): (usize, usize)) -> Vec<f32> {
+    let step = (b - a).div_ceil(CF_MAX).max(1);
+    (a..b).step_by(step).map(|i| value(s, comp, i)).collect()
 }
 
 impl HistPanel {
@@ -183,24 +243,23 @@ impl HistPanel {
 
     /// Keep the histogram of samples `r` (the visible part) up to date: a new job starts when
     /// the range changed and no job is running (the newest range wins).
-    pub fn ensure(&mut self, signal: &Signal, r: (usize, usize)) {
+    /// `comp`: the component (real: 0; I/Q: 0 = I, 2 = |z|).
+    pub fn ensure(&mut self, signal: &Signal, r: (usize, usize), comp: usize) {
         self.poll();
-        if self.range == Some(r) || self.job.is_some() || r.1 <= r.0 {
+        if self.range == Some((r, comp)) || self.job.is_some() || r.1 <= r.0 {
             return;
         }
-        self.range = Some(r);
+        self.range = Some((r, comp));
         let s = signal.samples.clone();
         self.job = Some(sa_jobs::spawn("WF histogram", move |ctx| {
-            let x = real_values(&s, r);
-            ctx.check()?;
-            let h = histogram::value_histogram(&x, None, BINS);
+            let h = comp_histogram(&s, comp, r, ctx)?;
             ctx.check()?;
             Ok(Cum::new(h))
         }));
     }
 
-    /// Start Count freqs with the two markers on samples `r`.
-    pub fn start_count(&mut self, signal: &Signal, r: (usize, usize)) {
+    /// Start Count freqs with the two markers on component `comp` of samples `r`.
+    pub fn start_count(&mut self, signal: &Signal, r: (usize, usize), comp: usize) {
         self.label.get_or_insert(egui::vec2(60.0, 30.0));
         let (Some(a), Some(b)) = (self.markers[0], self.markers[1]) else {
             self.result = Some(Err("put the two H markers on the extreme channels".into()));
@@ -208,9 +267,15 @@ impl HistPanel {
         };
         let s = signal.samples.clone();
         self.cf_job = Some(sa_jobs::spawn("Count freqs", move |ctx| {
-            let x = real_values(&s, r);
-            ctx.check()?;
-            Ok(histogram::count_freqs_values(&x, a, b).map_err(|e| e.to_string()))
+            let res = match &s {
+                Samples::Real(v) => histogram::count_freqs_values(&v[r.0..r.1], a, b),
+                _ => {
+                    let x = cf_values(&s, comp, r);
+                    ctx.check()?;
+                    histogram::count_freqs_values(&x, a, b)
+                }
+            };
+            Ok(res.map_err(|e| e.to_string()))
         }));
     }
 
@@ -277,6 +342,12 @@ impl HistPanel {
                 }
             }
         }
+        self.draw_markers(p, m);
+    }
+
+    /// Draw only the H markers (phase-detector WF outside Sum, spec §4.3).
+    pub fn draw_markers(&self, p: &egui::Painter, m: YMap) {
+        let rect = m.rect;
         for (i, mk) in self.markers.iter().enumerate() {
             let Some(v) = *mk else { continue };
             let y = m.y(v);
@@ -396,11 +467,12 @@ impl HistPanel {
             .default_pos(pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(255, 255, 225))
+                    .fill(Color32::from_rgb(0, 110, 0))
                     .stroke(Stroke::new(1.0, Color32::BLACK))
                     .inner_margin(egui::Margin::symmetric(6, 3))
                     .show(ui, |ui| {
-                        let txt = |s: String| egui::RichText::new(s).color(Color32::BLACK);
+                        let txt =
+                            |s: String| egui::RichText::new(s).color(Color32::YELLOW).strong();
                         if busy {
                             ui.label(txt("Count freqs…".into()));
                         }

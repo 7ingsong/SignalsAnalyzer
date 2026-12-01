@@ -183,6 +183,8 @@ pub struct SaApp {
     show_history: bool,
     /// Window to bring to the front in the next frame.
     focus: Option<DocId>,
+    /// Documents made by WF functions (from a WF window): the chain `<==` walks back.
+    wf_made: std::collections::HashSet<DocId>,
     /// Playing document and its stream (T-2).
     player: Option<(DocId, Player)>,
     /// Operation to apply to the first opened document (screenshot mode).
@@ -272,6 +274,7 @@ impl SaApp {
             save_dialog: None,
             show_history: false,
             focus: None,
+            wf_made: Default::default(),
             player: None,
             startup_op: opts.op,
             status_msg: None,
@@ -362,6 +365,11 @@ impl SaApp {
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         let id = self.graph.insert(parent, op, signal, params, title);
+        // Results of WF functions (LPF / HPF / Copy … from a WF window) open as WF: `<==`
+        // walks back through these only.
+        if parent.is_some() && open_as == OpenAs::Wave {
+            self.wf_made.insert(id);
+        }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
         sono.apply_startup(&self.startup_view);
         if parent.is_none()
@@ -556,31 +564,36 @@ impl SaApp {
     /// WF `<==` (spec §4.2): raise the WaveForm of the signal before the WF processing chain
     /// (LPF / HPF / Copy made from WF windows) that led to `id`.
     fn wave_back(&mut self, id: DocId) {
-        let mut cur = id;
-        while let Some(n) = self.graph.get(cur)
-            && ["lowpass", "highpass", "copy"].contains(&n.op.name.as_str())
-            && let Some(p) = self.graph.live_parent(cur)
-        {
-            cur = p;
-        }
-        if cur == id {
-            self.errors
-                .push("<==: this is the initial signal (no WF processing to undo)".into());
-        } else {
-            self.open_wave(cur);
-            self.focus = Some(cur);
+        match wf_back_target(&self.graph, &self.wf_made, id) {
+            None => self
+                .errors
+                .push("<==: this is the initial signal (no WF processing to undo)".into()),
+            Some(cur) => {
+                // An existing WF keeps its zoom.
+                self.show_wave(cur, false);
+                self.focus = Some(cur);
+            }
         }
     }
 
     /// Open the WaveForm window of `id` (C-2), zoomed to the V fragment.
     fn open_wave(&mut self, id: DocId) {
+        self.show_wave(id, true);
+    }
+
+    /// Show (create or raise) the WaveForm of `id`; `zoom`: zoom it to the V fragment (a new
+    /// WF is always zoomed).
+    fn show_wave(&mut self, id: DocId, zoom: bool) {
         let (Some(node), Some(view)) = (self.graph.get(id), self.views.get_mut(&id)) else {
             return;
         };
+        let new = view.wave.is_none();
         let w = view
             .wave
             .get_or_insert_with(|| WaveView::new(id.0, &node.signal, WaveMode::Signal));
-        w.zoom_to(&node.selection);
+        if zoom || new {
+            w.zoom_to(&node.selection);
+        }
         if view.body == OpenAs::Sonogram {
             view.wave_open = true;
         }
@@ -1402,6 +1415,15 @@ impl SaApp {
                 self.push_win_job(label, h, win, WinJob::PpSpectrum);
             }
             PpAction::Isd(t) => self.start_isd(win, t),
+            PpAction::CancelDemod => {
+                for j in self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.win == Some((win, WinJob::Demod)))
+                {
+                    j.handle.cancel();
+                }
+            }
             PpAction::IsdStop => {
                 for j in self
                     .jobs
@@ -1567,23 +1589,33 @@ impl SaApp {
                 w.open = false;
                 continue;
             };
+            // SA's PhasePlane has a fixed size (spec §5.1): not resizable, not maximizable;
+            // on a smaller screen the content scrolls.
+            let wid = Id::unique(("phaseplane", w.id));
+            let size = (crate::phaseplane_view::CONTENT + egui::vec2(24.0, 44.0))
+                .min(area.size() - egui::vec2(8.0, 8.0));
+            self.mdi.set_fixed_size(wid, size);
             self.mdi.show(
                 ctx,
-                Id::unique(("phaseplane", w.id)),
+                wid,
                 RichText::new(w.title()),
                 &mut open,
-                // SA's PhasePlane has a fixed size (spec §5.1).
                 egui::Rect::from_min_size(
                     area.min + egui::vec2(area.width() * 0.04 + off, area.height() * 0.03 + off),
-                    crate::phaseplane_view::CONTENT + egui::vec2(20.0, 40.0),
+                    size,
                 ),
-                [640.0, 420.0],
+                [320.0, 200.0],
                 area,
                 false,
                 |ui| {
-                    for a in w.ui(ui, &node.params, &docs) {
-                        pp_actions.push((w.id, a));
-                    }
+                    egui::ScrollArea::both()
+                        .id_salt(("pp_scroll", w.id))
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
+                            for a in w.ui(ui, &node.params, &docs) {
+                                pp_actions.push((w.id, a));
+                            }
+                        });
                 },
             );
             w.open = open;
@@ -2675,6 +2707,25 @@ fn wave_window_id(id: DocId) -> Id {
     Id::unique(("wave", id.0))
 }
 
+/// Target of WF `<==` (spec §4.2): walk up from `id` through the documents made by WF
+/// functions (`wf_made`: LPF / HPF / Copy from a WF window; a sonogram's Copy V is not one)
+/// to the signal before the WF processing. `None` when `id` itself is not WF-made.
+fn wf_back_target(
+    graph: &sa_core::DocGraph,
+    wf_made: &std::collections::HashSet<DocId>,
+    id: DocId,
+) -> Option<DocId> {
+    let mut cur = id;
+    while wf_made.contains(&cur)
+        && let Some(n) = graph.get(cur)
+        && ["lowpass", "highpass", "copy"].contains(&n.op.name.as_str())
+        && let Some(p) = graph.live_parent(cur)
+    {
+        cur = p;
+    }
+    (cur != id).then_some(cur)
+}
+
 /// Last part of a derived title (`"a.wav ▸ Filter … ▸ Shift +10 Hz"` → `"Shift +10 Hz"`).
 pub(crate) fn short_title(title: &str) -> &str {
     title.rsplit(TITLE_SEP).next().unwrap_or(title)
@@ -2842,5 +2893,38 @@ impl eframe::App for SaApp {
                 || (self.graph.len() < shot.expected_docs() && self.errors.is_empty());
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod wf_back_tests {
+    use super::*;
+    use sa_core::{DocGraph, OpRecord, Signal};
+
+    #[test]
+    fn back_walks_only_wf_made_filters() {
+        let s = || Signal::new(vec![0.0f32; 16].into(), 8000.0, "t");
+        let op = |n: &str| OpRecord::new(n, serde_json::Value::Null);
+        let mut g = DocGraph::default();
+        let root = g.insert(None, op("open_file"), s(), Default::default(), "a");
+        // A sonogram Copy V (not WF-made), then WF: LPF, HPF, Copy, and an ACF.
+        let copy_v = g.insert(Some(root), op("copy"), s(), Default::default(), "b");
+        let lpf = g.insert(Some(copy_v), op("lowpass"), s(), Default::default(), "c");
+        let hpf = g.insert(Some(lpf), op("highpass"), s(), Default::default(), "d");
+        let cp = g.insert(Some(hpf), op("copy"), s(), Default::default(), "e");
+        let acf = g.insert(Some(cp), op("acf"), s(), Default::default(), "f");
+        let wf: std::collections::HashSet<DocId> = [lpf, hpf, cp, acf].into();
+        assert_eq!(
+            wf_back_target(&g, &wf, cp),
+            Some(copy_v),
+            "stops at the sonogram Copy V"
+        );
+        assert_eq!(wf_back_target(&g, &wf, lpf), Some(copy_v));
+        assert_eq!(wf_back_target(&g, &wf, copy_v), None, "not WF-made");
+        assert_eq!(wf_back_target(&g, &wf, root), None);
+        assert_eq!(wf_back_target(&g, &wf, acf), None, "ACF is not a filter");
+        // A closed parent ends the walk at the last live document.
+        g.remove(lpf);
+        assert_eq!(wf_back_target(&g, &wf, cp), Some(hpf));
     }
 }
