@@ -982,9 +982,13 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         };
-    let br = a.br.filter(|b| b.is_finite() && *b > 0.0);
+    let br =
+        a.br.filter(|b| b.is_finite() && *b >= sa_analysis::involution::MIN_BR);
     if a.br.is_some() && br.is_none() {
-        bail!("--br must be a positive number of Bd");
+        bail!(
+            "--br must be at least {} Bd",
+            sa_analysis::involution::MIN_BR
+        );
     }
     if a.auto {
         let r = involution::auto_with(&sig, &sel, br, &sa_dsp::no_progress)
@@ -1016,11 +1020,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             Some(n) => writeln!(
                 out,
                 "Suggested n-Ary {n}{}, carrier {:.6} Hz",
-                if r.qam_hint {
-                    " (weak line: probably QAM)"
-                } else {
-                    ""
-                },
+                r.qam_note(),
                 r.carrier.unwrap_or(f64::NAN)
             )?,
             None => writeln!(

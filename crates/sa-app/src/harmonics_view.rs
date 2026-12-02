@@ -347,7 +347,6 @@ impl HarmonicsWin {
         }
     }
 
-    /// `(N, carrier, normalization)` of the next calculation.
     /// Set the carrier field and N (screenshot mode / scripting).
     pub fn set_bar(&mut self, carrier: Option<f64>, n: Option<u32>) {
         if let Some(c) = carrier.filter(|c| c.is_finite()) {
@@ -358,6 +357,7 @@ impl HarmonicsWin {
         }
     }
 
+    /// `(N, carrier, normalization)` of the next calculation.
     pub fn params(&self) -> (u32, f64, Normalize) {
         (self.bar.n, self.bar.carrier, self.normalize)
     }
@@ -605,8 +605,6 @@ mod tests {
         assert!(!w.measuring);
     }
 
-    /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
-    /// new sonogram; one of the current signal is.
     /// The lines row lists every candidate with its implied carrier; a click puts it into
     /// the carrier field (SA article item101: X^4 lines for 1667 and 1336 Hz).
     #[test]
@@ -645,6 +643,8 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
+    /// new sonogram; one of the current signal is.
     #[test]
     fn stale_measurement_is_not_labelled() {
         let ctx = egui::Context::default();

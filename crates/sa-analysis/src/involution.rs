@@ -32,6 +32,8 @@
 //!    ([`LinePair`]): `N·Fc ± N·Br/4`. [`auto`] reports them as MSK/GMSK-like (carrier =
 //!    centre / N, Br = 2·spacing/N) instead of an n-Ary.
 //! 7. **Suggested n-Ary** ([`auto`]): the smallest N in [`AUTO_ORDERS`] with a clear line
+//!    whose carrier lies near the clock band centre of a known Br ([`AUTO_CENTRE_TOL_BR`];
+//!    step 8)
 //!    (BPSK → 2, QPSK → 4, PSK-8 → 8, PSK-16 → 16). QAM-16 also gives 4 but with a much
 //!    weaker line (share ≈ 0.03 against ≈ 0.3 for QPSK, RRC 0.35 at 20 dB SNR); below
 //!    [`QAM_SHARE`] at N = 4 the result hints at QAM. A first clear line at N = 12 (none at
@@ -217,6 +219,8 @@ pub struct HarmonicsResult {
     /// ([`HarmonicsParams::br`]), else the measured sidelines / comb spacing when
     /// [`clock_centre`] confirms a clock feature at it.
     pub br_used: Option<f64>,
+    /// `br_used` is the known Br ([`HarmonicsParams::br`]) confirmed by the signal.
+    pub br_known: bool,
     /// Band centre (Hz): [`clock_centre`] with `br_used`, else the spectral centroid.
     pub centre: Option<f64>,
     /// `centre` is the clock feature's ([`clock_centre`]); only then is a candidate flagged
@@ -417,6 +421,26 @@ pub fn analyse(
     let mut sidelines = None;
     let mut br = None;
     let mut comb_d = None;
+    let half = bw / 2.0;
+    // `clock_centre` of z at a cyclic frequency, computed once per Br.
+    let cache = std::cell::RefCell::new(Vec::<(f64, Option<f64>)>::new());
+    let clock = |b: f64| -> Option<f64> {
+        if let Some(&(_, c)) = cache.borrow().iter().find(|(k, _)| *k == b) {
+            return c;
+        }
+        let c = clock_centre(&prep.z, prep.sr_w, b, half);
+        cache.borrow_mut().push((b, c));
+        c
+    };
+    // Br with a clock feature of its own, not a harmonic of one (rect pulses also have a
+    // cyclic feature at 2·Br): the fundamental `b/2` if that has a feature too.
+    let fundamental = |b: f64| if clock(b / 2.0).is_some() { b / 2.0 } else { b };
+    // A known Br (ADP, the session's Br) is used only if the signal confirms it: a clock
+    // feature at it (and not at Br/2), or agreement with the measured sidelines. A stale or
+    // wrong Br (2·Br, 0.75·Br) falls back to the measured spacing.
+    let known_raw = params.br.filter(|b| b.is_finite() && *b >= MIN_BR);
+    let known_clock = known_raw.filter(|&b| clock(b).is_some() && clock(b / 2.0).is_none());
+    let mut known_used = None;
     if let Some(pk) = top
         && let Some(m0) = fine(pk.freq)
     {
@@ -425,23 +449,32 @@ pub fn analyse(
         // The strongest peak can be a clock sideline of a comb N·Fc + k·Br (PSK-16 with
         // α ≤ 0.35 has an almost flat comb): choose the comb member that is the carrier with
         // the triplet evidence and the decision-free spectral centroid of z.
-        // A known Br (ADP) is the comb spacing.
-        let known_br = params.br.filter(|b| b.is_finite() && *b > 0.0);
-        let spacing = known_br
-            .or_else(|| {
-                side_pair(&spec, &x, prep.sr_w, m0.freq, (lo, bw), seg_bin)
-                    .map(|(a, b)| (b.freq - a.freq) / 2.0)
-            })
-            .or_else(|| comb_spacing(&spec, m0.freq, reach, (lo, bw), seg_bin));
+        let measured = side_pair(&spec, &x, prep.sr_w, m0.freq, (lo, bw), seg_bin)
+            .map(|(a, b)| (b.freq - a.freq) / 2.0)
+            .or_else(|| comb_spacing(&spec, m0.freq, reach, (lo, bw), seg_bin))
+            .map(|d| {
+                if clock(d).is_some() {
+                    fundamental(d)
+                } else {
+                    d
+                }
+            });
+        known_used = known_raw.filter(|&b| {
+            known_clock.is_some() || measured.is_some_and(|d| (d - b).abs() <= KNOWN_BR_AGREE * b)
+        });
+        let spacing = known_used.or(measured);
         comb_d = spacing;
         if m0.status.is_ok()
             && let Some(d) = spacing
         {
             let nsym = (dur * d).max(1.0);
-            // Decision-free carrier estimate: the band centre of the clock feature (immune to
-            // a tilted channel, step 8), else the spectral centroid.
-            let coarse = clock_centre(&prep.z, prep.sr_w, d, bw / 2.0)
-                .or_else(|| signal_centroid(&prep.z, prep.sr_w, bw / 2.0))
+            // Decision-free carrier estimate: with a known Br confirmed by the signal, the
+            // band centre of its clock feature (immune to a tilted channel, step 8: QAM-16 of
+            // article item101); otherwise the spectral centroid (a symbol-spaced echo can
+            // shift the clock centre by ≈ Br/4, enough to pick a sideline of a QPSK).
+            let clock_prior = known_used.and_then(|_| clock(d));
+            let coarse = clock_prior
+                .or_else(|| signal_centroid(&prep.z, prep.sr_w, half))
                 .unwrap_or_else(|| crate::phaseplane::coarse_offset(&prep.z, prep.sr_w));
             let sigma = (0.25 * d / nsym.sqrt()).max(1e-3 * d);
             let w = x.as_complex().unwrap_or(&[]);
@@ -495,6 +528,20 @@ pub fn analyse(
                     >= TRIPLET_MARGIN * triplet(w, prep.sr_w, c, d)
                 && pair_balanced(w, prep.sr_w, m0.freq, d, PAIR_BALANCED)
                 && !pair_balanced(w, prep.sr_w, c, d, PAIR_LOPSIDED);
+            // With a known Br the comb is not measured from m0's own sidelines (m0 may be a
+            // spur): the moved-to line must also imply a carrier at the band centre.
+            // (the comb member nearest the centre, within half the comb spacing, and a comb
+            // member itself: both sidelines f ± Br stand out — an isolated spur has none).
+            let pad = (spec.fft_len / spec.seg_len.max(1)).max(1);
+            let at_centre = |f: f64| {
+                known_used.is_none()
+                    || (clock(d)
+                        .is_none_or(|ctr| (f / f64::from(n) - ctr).abs() <= 0.5 * d / f64::from(n))
+                        && spec
+                            .prominence_near(f - d, 3 * pad)
+                            .min(spec.prominence_near(f + d, 3 * pad))
+                            >= MOVE_SIDE_DB)
+            };
             if (c - m0.freq).abs() > 0.5 * d
                 && !keep
                 && let Some(mc) = measure::line(
@@ -504,6 +551,7 @@ pub fn analyse(
                     (c - 0.25 * d, c + 0.25 * d),
                     &sa_dsp::no_progress,
                 )?
+                && at_centre(mc.freq)
             {
                 m = mc;
             }
@@ -518,15 +566,15 @@ pub fn analyse(
     }
     let _ = progress(0.85);
     // Step 8: the candidates, the band centre and the several-lines warning.
-    // Br: the known one, else the measured sidelines / comb spacing if the signal has a
-    // clock feature at it (a spacing of noise peaks is not a Br).
-    let half = bw / 2.0;
-    let (br_used, centre_bb) = match params.br.filter(|b| b.is_finite() && *b > 0.0) {
-        Some(b) => (Some(b), clock_centre(&prep.z, prep.sr_w, b, half)),
+    // Br: the confirmed known one, else the measured sidelines / comb spacing if the signal
+    // has a clock feature at it (a spacing of noise peaks is not a Br), as its fundamental.
+    let (br_used, centre_bb) = match known_used.or(known_clock) {
+        Some(b) => (Some(b), clock(b)),
         None => br
             .or(comb_d)
-            .and_then(|b| clock_centre(&prep.z, prep.sr_w, b, half).map(|c| (b, c)))
-            .map_or((None, None), |(b, c)| (Some(b), Some(c))),
+            .filter(|&b| clock(b).is_some())
+            .map(fundamental)
+            .map_or((None, None), |b| (Some(b), clock(b))),
     };
     let centre_clock = centre_bb.is_some();
     let candidates = candidates(
@@ -562,6 +610,7 @@ pub fn analyse(
             })
             .collect(),
         br_used,
+        br_known: br_used.is_some() && br_used == known_used.or(known_clock),
         centre: centre_bb
             .or_else(|| signal_centroid(&prep.z, prep.sr_w, half))
             .map(|c| prep.f0 + c),
@@ -654,9 +703,16 @@ fn candidates(
         PeakRanking::Prominence,
         thr,
     );
-    // The chosen line (it may be a weaker comb member) is always a candidate.
+    // The chosen line (it may be a weaker comb member, or merged into a stronger peak's
+    // cluster) is always a candidate of its own.
+    let near_chosen = |f: f64| {
+        c.chosen
+            .is_some_and(|g| (g - f).abs() <= CHOSEN_BINS * c.seg_bin)
+    };
     if let Some(f) = c.chosen
-        && !peaks.iter().any(|p| (p.freq - f).abs() < min_sep)
+        && !peaks
+            .iter()
+            .any(|p| (p.freq - f).abs() <= CHOSEN_BINS * c.seg_bin)
     {
         let k = spec.bin_of(f).round().max(0.0) as usize;
         peaks.push(sa_dsp::spectrum::SpectralPeak {
@@ -689,15 +745,34 @@ fn candidates(
                     )
                 }),
                 at_centre: false,
-                chosen: c.chosen.is_some_and(|g| (g - f).abs() < min_sep / 2.0),
+                chosen: false,
             }
         })
         .collect();
     out.sort_by(|a, b| b.prominence_db.total_cmp(&a.prominence_db));
-    out.truncate(MAX_CANDIDATES + 1);
+    // Exactly one chosen candidate: the one nearest the chosen line (refinement moves the
+    // peaks by a fraction of a bin).
+    if let Some(g) = c.chosen
+        && let Some(i) = out
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| near_chosen(x.freq_n))
+            .min_by(|a, b| (a.1.freq_n - g).abs().total_cmp(&(b.1.freq_n - g).abs()))
+            .map(|(i, _)| i)
+    {
+        out[i].chosen = true;
+    }
+    // Keep the chosen one when truncating.
+    let mut kept: Vec<LineCandidate> = Vec::with_capacity(MAX_CANDIDATES + 1);
+    for x in &out {
+        if kept.len() < MAX_CANDIDATES || x.chosen {
+            kept.push(*x);
+        }
+    }
+    let mut out = kept;
     // The candidate nearest the band centre, within half the comb ambiguity Br/N.
     if let (Some(ctr), Some(b)) = (c.centre_bb, c.br) {
-        let tol = 0.5 * b / nf;
+        let tol = centre_tol(b, c.n);
         if let Some(best) = out
             .iter_mut()
             .min_by(|a, b| (a.carrier - ctr).abs().total_cmp(&(b.carrier - ctr).abs()))
@@ -708,6 +783,25 @@ fn candidates(
     }
     out
 }
+
+/// Tolerance of the band-centre flag (Hz of the carrier): half the comb ambiguity
+/// `Br/(2N)`, at most [`CENTRE_TOL_BR`]·Br (the centre itself is accurate to a few % of Br;
+/// at low N half the ambiguity would accept lines far from the centre).
+pub fn centre_tol(br: f64, n: u32) -> f64 {
+    (0.5 * br / f64::from(n.max(1))).min(CENTRE_TOL_BR * br)
+}
+
+/// With a known Br, a line the comb search moves to must have both sidelines at least this
+/// prominent (dB).
+const MOVE_SIDE_DB: f64 = 5.0;
+/// Largest band-centre tolerance, fraction of Br ([`centre_tol`]).
+pub const CENTRE_TOL_BR: f64 = 0.06;
+/// A known Br agrees with the measured sidelines within this fraction.
+pub const KNOWN_BR_AGREE: f64 = 5e-3;
+/// Smallest Br accepted (Bd): below it the cyclic analysis needs absurd segment lengths.
+pub const MIN_BR: f64 = 1.0;
+/// The chosen line is the candidate within this many segment bins of it.
+const CHOSEN_BINS: f64 = 2.0;
 
 /// [`HarmonicsResult::several_lines`] of a candidate list (sorted, strongest first): more
 /// than one line within [`SEVERAL_LINES_DB`] of the strongest, unless the strongest is both
@@ -736,7 +830,14 @@ fn several(c: &[LineCandidate]) -> bool {
 /// `z` is mixed by ∓Br/2 in `f64` per sample, segments of ≈ 64 bins per Br (Hann, 50 %
 /// overlap) are averaged coherently in blocks of [`CENTRE_BLOCK`] (≈ 1 s at 1–2 kBd; an
 /// error of Br of up to ≈ 0.2 Hz does not cancel the average) and the blocks' magnitudes
-/// summed. The centroid uses the bins ≥ ¼ of the maximum. The feature must be real: the
+/// summed. Only bins with `|f| + Br/2 ≤ half` count (both shifted copies inside the band).
+/// The centre is the midpoint of the coherent zone around the maximum (block coherence ≥
+/// ½; the coherence is ≈ 1 over the whole overlap zone whatever the channel, so a
+/// symbol-spaced echo does not move it — the magnitude's centroid moved by ≈ Br/4); if that
+/// zone fills the usable range (rect pulses), the centroid of the contiguous bins around the
+/// maximum that stay ≥ ½ of it. Measured on the reviewer's sweep (PSK-2…16 / QAM-16, RRC 0.35
+/// and rect, with and without the generator's multipath, 8–20 dB): within 30 Hz of Fc at
+/// Br 1200. The feature must be real: the
 /// largest block coherence `Σ|ΣA·B̄| / Σ√(Σ|A|²·Σ|B|²)` of the band must reach
 /// [`CENTRE_MIN_COHERENCE`] (noise ≈ 0.2, the clock band of a PSK/QAM signal ≈ 1), so a
 /// wrong Br gives `None`. `None` also if `z` is too short (< 16 segment lengths, ≈ 32
@@ -745,9 +846,19 @@ pub fn clock_centre(z: &[sa_core::Complex32], sr: f64, br: f64, half: f64) -> Op
     if !(sr.is_finite() && sr > 0.0 && br.is_finite() && br > 0.0 && br < sr) {
         return None;
     }
-    let l = ((sr * 64.0 / br).max(64.0) as usize).next_power_of_two();
+    // Length check in f64 before any cast (a tiny Br would overflow `next_power_of_two`).
+    let lf = (sr * 64.0 / br).max(64.0);
     // At least ≈ 32 segments: the coherence of fewer noise segments reaches the threshold.
-    if z.len() < CENTRE_MIN_LEN * l {
+    let need = lf.log2().ceil().exp2() * CENTRE_MIN_LEN as f64;
+    if !need.is_finite() || need > z.len() as f64 {
+        return None;
+    }
+    let l = (lf as usize).next_power_of_two();
+    // Only bins whose both shifted copies f ± Br/2 lie in the band: near the band edges one
+    // copy is the filtered-out skirt, which biased the centroid (and accepted α = 2·Br of
+    // rect pulses through the edges).
+    let half = half - br / 2.0;
+    if half <= 0.0 {
         return None;
     }
     let win: Vec<f64> = (0..l)
@@ -807,15 +918,65 @@ pub fn clock_centre(z: &[sa_core::Complex32], sr: f64, br: f64, half: f64) -> Op
     if coherence < CENTRE_MIN_COHERENCE {
         return None;
     }
-    let (mut sw, mut sf) = (0.0, 0.0);
-    for &k in &inband {
-        if acc[k] >= 0.25 * top {
-            sw += acc[k];
-            sf += acc[k] * freq(k);
+    // Centroid of the contiguous region around the maximum that stays above half of it (in
+    // frequency order): the feature of a shaped pulse is one hump at Fc; rect pulses have a
+    // broad sinc² product whose far parts are cut and aliased by the band edges, which biased
+    // a centroid over all bins (rect BPSK, full band: 2209 Hz for Fc 1800).
+    let mut ord: Vec<usize> = inband.clone();
+    ord.sort_by(|&a, &b| freq(a).total_cmp(&freq(b)));
+    let imax = (0..ord.len()).max_by(|&a, &b| acc[ord[a]].total_cmp(&acc[ord[b]]))?;
+    // Channel-invariant centre: the spectral coherence |S|/√(P₊·P₋) is ≈ 1 over the whole
+    // overlap zone of the band edges (|f − Fc| < α·Br/2) whatever the channel, while |S| is
+    // weighted by |H(f + Br/2)·H(f − Br/2)| (a symbol-spaced echo moved its centroid by
+    // ≈ Br/4). The midpoint of the coherent zone around the maximum is the centre, unless the
+    // zone fills the whole usable range (rect pulses: no edges inside the band).
+    let cohk = |k: usize| {
+        if den[k] >= 1e-3 * dmax {
+            acc[k] / den[k]
+        } else {
+            0.0
         }
+    };
+    {
+        let thr = CENTRE_ZONE_COHERENCE;
+        let (mut a, mut b) = (imax, imax);
+        if cohk(ord[imax]) >= thr {
+            while a > 0 && cohk(ord[a - 1]) >= thr {
+                a -= 1;
+            }
+            while b + 1 < ord.len() && cohk(ord[b + 1]) >= thr {
+                b += 1;
+            }
+            if a > 0 && b + 1 < ord.len() && b > a {
+                // Sub-bin edges: linear interpolation of the threshold crossing.
+                let edge = |inner: usize, outer: usize| {
+                    let (ci, co) = (cohk(ord[inner]), cohk(ord[outer]));
+                    let t = ((ci - thr) / (ci - co).max(1e-12)).clamp(0.0, 1.0);
+                    freq(ord[inner]) + t * (freq(ord[outer]) - freq(ord[inner]))
+                };
+                return Some(0.5 * (edge(a, a - 1) + edge(b, b + 1)));
+            }
+        }
+    }
+    let (mut lo, mut hi) = (imax, imax);
+    while lo > 0 && acc[ord[lo - 1]] >= CENTRE_REGION * top {
+        lo -= 1;
+    }
+    while hi + 1 < ord.len() && acc[ord[hi + 1]] >= CENTRE_REGION * top {
+        hi += 1;
+    }
+    let (mut sw, mut sf) = (0.0, 0.0);
+    for &k in &ord[lo..=hi] {
+        sw += acc[k];
+        sf += acc[k] * freq(k);
     }
     (sw > 0.0).then(|| sf / sw)
 }
+
+/// Coherence that delimits the overlap zone of [`clock_centre`].
+const CENTRE_ZONE_COHERENCE: f64 = 0.5;
+/// Region of [`clock_centre`]'s centroid: contiguous bins ≥ this fraction of the maximum.
+const CENTRE_REGION: f64 = 0.5;
 
 /// Shortest input of [`clock_centre`], segment lengths (≈ 2× as many segments).
 const CENTRE_MIN_LEN: usize = 16;
@@ -1072,6 +1233,16 @@ pub struct AutoHarmonics {
 }
 
 impl AutoHarmonics {
+    /// The note after the suggested n-Ary: `" (first line at X^12: probably QAM)"`,
+    /// `" (weak line: probably QAM)"` or empty.
+    pub fn qam_note(&self) -> &'static str {
+        match (self.qam_hint, self.order) {
+            (true, Some(12)) => " (first line at X^12: probably QAM)",
+            (true, _) => " (weak line: probably QAM)",
+            _ => "",
+        }
+    }
+
     /// The chosen order's check.
     pub fn chosen(&self) -> Option<&OrderCheck> {
         self.order
@@ -1097,6 +1268,22 @@ impl AutoHarmonics {
             ));
         }
         Some(s)
+    }
+}
+
+/// Largest distance (fraction of Br) of a chosen line's carrier from the clock band centre
+/// for [`auto`] to accept it: lines far outside the modulation's band (an aliasing image of
+/// rect pulses at X^2, a band-edge line, a spur) are clear but are not its carrier. The
+/// coherent-zone centre is within ≈ 0.03·Br on the reviewer's sweep.
+pub const AUTO_CENTRE_TOL_BR: f64 = 0.25;
+
+/// The chosen line's carrier is within [`AUTO_CENTRE_TOL_BR`]·Br of the clock band centre
+/// of a known Br (always `true` without one: a measured spacing can itself be wrong, e.g.
+/// 1600 for rect BPSK at Br 1200 on the full band, and its centre with it).
+fn near_band_centre(r: &HarmonicsResult) -> bool {
+    match (r.br_known && r.centre_clock, r.centre, r.br_used, r.line) {
+        (true, Some(c), Some(b), Some(l)) => (l.carrier - c).abs() <= AUTO_CENTRE_TOL_BR * b,
+        _ => true,
     }
 }
 
@@ -1158,7 +1345,7 @@ pub fn auto_with(
             last = Some(r);
             break;
         }
-        if r.line.is_some_and(|l| l.clear) {
+        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) {
             chosen = Some(r);
             break;
         }
@@ -1269,6 +1456,48 @@ pub fn involution_signal(
     }
     let n = n.max(1);
     let prep = prepare_for(sig, sel, n, Some(carrier), &stage(progress, 0.0, 0.85))?;
+    q_from(sig, &prep, carrier, normalize, progress)
+}
+
+/// [`involution_signal`] and the X^N analysis ([`analyse`], the candidates of step 8) of the
+/// same prepared signal (one preparation for the Harmonics window's job). The analysis'
+/// error (other than a cancel) gives `None`.
+pub fn involution_signal_and_lines(
+    sig: &Signal,
+    sel: &Selection,
+    carrier: f64,
+    params: &HarmonicsParams,
+    progress: Progress<'_>,
+) -> Result<(InvolutionSignal, Option<HarmonicsResult>), OpError> {
+    if !carrier.is_finite() {
+        return Err(OpError::Invalid("enter a carrier frequency".into()));
+    }
+    let n = params.n.max(1);
+    let prep = prepare_for(sig, sel, n, Some(carrier), &stage(progress, 0.0, 0.5))?;
+    let q = q_from(
+        sig,
+        &prep,
+        carrier,
+        params.normalize,
+        &stage(progress, 0.5, 0.6),
+    )?;
+    let lines = match analyse(&prep, params, &stage(progress, 0.6, 1.0)) {
+        Ok(r) => Some(r),
+        Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+        Err(_) => None,
+    };
+    Ok((q, lines))
+}
+
+/// The (q) signal of a prepared signal (the mixing and powering of [`involution_signal`]).
+fn q_from(
+    sig: &Signal,
+    prep: &Prepared,
+    carrier: f64,
+    normalize: Normalize,
+    progress: Progress<'_>,
+) -> Result<InvolutionSignal, OpError> {
+    let n = prep.n;
     // Mix the band-centred z by (fc − f₀): z' = z·e^{−j2π(fc−f₀)t} at sr_w.
     let d = carrier - prep.f0;
     let mixed: Vec<sa_core::Complex32> = prep

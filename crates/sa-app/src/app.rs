@@ -1502,11 +1502,7 @@ impl SaApp {
                             format!(
                                 "X^N auto: n-Ary {n}{}, carrier {fc:.3} Hz (n-Ary set for \
                                  PhasePlane)",
-                                if auto.qam_hint {
-                                    " (weak line: probably QAM)"
-                                } else {
-                                    ""
-                                }
+                                auto.qam_note()
                             )
                         }
                         _ => match auto.msk_like {

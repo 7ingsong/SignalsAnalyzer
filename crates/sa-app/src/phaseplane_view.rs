@@ -594,9 +594,6 @@ impl PhasePlaneWin {
         }
     }
 
-    /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
-    /// in the result) from the current signal (the corrected one while `Corr-ON`, after the
-    /// last corrector step).
     /// The "try the ISD corrector" hint for the shown result
     /// ([`sa_analysis::phaseplane::isd_hint`]); not while a corrector is on or running.
     pub fn isd_hint(&self) -> Option<&'static str> {
@@ -607,6 +604,9 @@ impl PhasePlaneWin {
         phaseplane::isd_hint(r, self.clock_known)
     }
 
+    /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
+    /// in the result) from the current signal (the corrected one while `Corr-ON`, after the
+    /// last corrector step).
     fn is_current(&self, r: &DemodResult) -> bool {
         let mut q = r.params;
         if self.params.offset == OffsetMode::Auto {
