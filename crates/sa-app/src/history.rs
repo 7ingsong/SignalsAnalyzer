@@ -2,15 +2,22 @@
 //!
 //! SA itself has no undo; here it follows SA's model "each operation creates a new window":
 //!
-//! * **Created** (an operation, Open file, Generate, Demo made a document): Undo closes the
-//!   new window; Redo brings it back under the same id — from a kept copy of its samples when
-//!   that is still in memory, else by replaying its operation from its parent (or source).
+//! * **Created** (an operation, Open file, Generate, Demo, History ▸ Reopen made documents):
+//!   Undo closes the new windows; Redo brings them back under the same ids — from a kept copy
+//!   of the samples when that is still in memory, else by replaying the operation from the
+//!   parent (or source).
 //! * **Closed** (the user closed one window, or a branch): Undo reopens, Redo closes again.
-//! * **Edit** of the active window: V/H markers, the document's parameters (Br, carrier,
-//!   n-Ary…) and the sonogram toolbar settings (SizeFFT, Shear, WinF, Image…). A change is
-//!   committed when no mouse button is down, so a marker drag is one step; further changes of
-//!   the same kind on the same window within [`COALESCE_SECS`] merge into that step (typing,
-//!   scrolling a combo).
+//! * **Edit** of a window by the user: V/H markers and the sonogram toolbar settings
+//!   (SizeFFT, Shear, WinF, Image…). A change is committed when no mouse button is down, so a
+//!   marker drag is one step; further changes of the same kind on the same window within
+//!   [`COALESCE_SECS`] merge into that step (typing, scrolling a combo) — never across an Undo
+//!   or Redo. The document's parameters (Br, carrier, n-Ary…) are not edits: they are
+//!   measurement results written by the program (and shared with the session's Br / Sc), so
+//!   Undo never rewinds them.
+//!
+//! Reopening is a background job: the step waits in [`History::pending`] and moves to the
+//! other stack only when the documents are back ([`History::finish`]); if none came back it
+//! returns to where it was. Undo / Redo are refused while a step is pending.
 //!
 //! Closed documents stay in the history (the History panel shows them; "Reopen" replays
 //! them). Memory is bounded: at most [`MAX_ENTRIES`] undo steps, and kept copies of closed
@@ -18,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use sa_core::{DocId, Selection, Signal, SignalParams};
+use sa_core::{DocId, Selection, Signal};
 use sa_session::{NodeRecord, Recipe, SourceRecord, WindowRecord};
 
 use crate::sonogram_view::SonoSettings;
@@ -35,8 +42,6 @@ pub const KEEP_MAX_BYTES: u64 = 256 << 20;
 pub struct DocState {
     /// V/H markers.
     pub selection: Selection,
-    /// Br, carrier, n-Ary… (G-5).
-    pub params: SignalParams,
     /// Sonogram toolbar settings (`None` for a window without a sonogram).
     pub sono: Option<SonoSettings>,
 }
@@ -45,7 +50,6 @@ pub struct DocState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditKind {
     Markers,
-    Params,
     Settings,
     Several,
 }
@@ -54,7 +58,6 @@ impl EditKind {
     fn of(a: &DocState, b: &DocState) -> Option<EditKind> {
         let k = [
             (a.selection != b.selection, EditKind::Markers),
-            (a.params != b.params, EditKind::Params),
             (a.sono != b.sono, EditKind::Settings),
         ];
         let mut changed = k.iter().filter(|(c, _)| *c).map(|(_, k)| *k);
@@ -69,7 +72,6 @@ impl EditKind {
     fn label(self) -> &'static str {
         match self {
             EditKind::Markers => "markers",
-            EditKind::Params => "parameters",
             EditKind::Settings => "sonogram settings",
             EditKind::Several => "window state",
         }
@@ -79,8 +81,8 @@ impl EditKind {
 /// One undo step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UndoEntry {
-    /// A document was created.
-    Created { doc: DocId, label: String },
+    /// Documents were created (or reopened from the history).
+    Created { docs: Vec<DocId>, label: String },
     /// Documents were closed (one window, or a branch).
     Closed { docs: Vec<DocId>, label: String },
     /// An edit of a document window.
@@ -95,7 +97,42 @@ pub enum UndoEntry {
     },
 }
 
+/// What a pending step does once its documents are back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepDir {
+    /// Undo of a `Closed`: goes to Redo.
+    Undo,
+    /// Redo of a `Created`: goes back to Undo.
+    Redo,
+    /// A new `Created` (History ▸ Reopen): pushed as a new step.
+    New,
+}
+
+/// A step waiting for its documents to be recomputed.
+#[derive(Debug, Clone)]
+pub struct PendingStep {
+    pub token: u64,
+    pub entry: UndoEntry,
+    pub dir: StepDir,
+}
+
 impl UndoEntry {
+    /// The documents the step opens or closes (none for an edit).
+    pub fn docs(&self) -> &[DocId] {
+        match self {
+            UndoEntry::Created { docs, .. } | UndoEntry::Closed { docs, .. } => docs,
+            UndoEntry::Edit { .. } => &[],
+        }
+    }
+
+    fn with_docs(&self, keep: &[DocId]) -> UndoEntry {
+        let mut e = self.clone();
+        if let UndoEntry::Created { docs, .. } | UndoEntry::Closed { docs, .. } = &mut e {
+            docs.retain(|d| keep.contains(d));
+        }
+        e
+    }
+
     /// Menu text, e.g. `"Undo close a.wav"`.
     pub fn label(&self) -> &str {
         match self {
@@ -150,6 +187,11 @@ pub struct History {
     /// Byte budget of the kept copies.
     pub keep_budget: u64,
     seq: u64,
+    /// Steps waiting for a reopen job.
+    pub pending: Vec<PendingStep>,
+    next_token: u64,
+    /// The last undo step must not absorb further edits (an Undo / Redo happened since).
+    sealed: bool,
 }
 
 impl Default for History {
@@ -165,6 +207,9 @@ impl Default for History {
             max_entries: MAX_ENTRIES,
             keep_budget: (sa_analysis::ops::memory_budget() / 8).min(1 << 30),
             seq: 0,
+            pending: Vec::new(),
+            next_token: 0,
+            sealed: false,
         }
     }
 }
@@ -206,6 +251,7 @@ impl History {
                 at: t0,
                 ..
             }) = self.undo.back_mut()
+            && !self.sealed
             && d0 == doc
             && k0 == kind
             && at - *t0 <= COALESCE_SECS
@@ -219,6 +265,7 @@ impl History {
             return;
         }
         self.undo.push_back(e);
+        self.sealed = false;
         while self.undo.len() > self.max_entries {
             self.undo.pop_front();
         }
@@ -260,12 +307,58 @@ impl History {
 
     /// Take the step to undo.
     pub fn pop_undo(&mut self) -> Option<UndoEntry> {
+        self.sealed = true;
         self.undo.pop_back()
     }
 
     /// Take the step to redo.
     pub fn pop_redo(&mut self) -> Option<UndoEntry> {
+        self.sealed = true;
         self.redo.pop()
+    }
+
+    /// `true` while a step waits for a reopen job (Undo / Redo are refused).
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Park a step until its documents are recomputed; returns the token of the job.
+    pub fn begin(&mut self, entry: UndoEntry, dir: StepDir) -> u64 {
+        self.next_token += 1;
+        self.pending.push(PendingStep {
+            token: self.next_token,
+            entry,
+            dir,
+        });
+        self.next_token
+    }
+
+    /// The reopen job `token` ended with `reopened` documents back: the step moves on with
+    /// those (Undo → Redo stack, Redo → Undo stack, New → a new step); if none came back it
+    /// returns to the stack it was taken from (a new step is dropped).
+    pub fn finish(&mut self, token: u64, reopened: &[DocId]) {
+        let Some(i) = self.pending.iter().position(|p| p.token == token) else {
+            return;
+        };
+        let p = self.pending.remove(i);
+        let none_back = !p.entry.docs().iter().any(|d| reopened.contains(d));
+        let back = p.entry.with_docs(reopened);
+        match (p.dir, none_back) {
+            (StepDir::Undo, false) => self.push_redo(back),
+            (StepDir::Undo, true) => self.push_undone(p.entry),
+            (StepDir::Redo, false) => self.push_undone(back),
+            (StepDir::Redo, true) => self.push_redo(p.entry),
+            (StepDir::New, false) => self.push(back),
+            (StepDir::New, true) => {}
+        }
+        self.sealed = true;
+    }
+
+    /// Roll back every pending step (its job ended without a result).
+    pub fn abort_pending(&mut self) {
+        for t in self.pending.iter().map(|p| p.token).collect::<Vec<_>>() {
+            self.finish(t, &[]);
+        }
     }
 
     /// An undone step becomes redoable.
@@ -364,8 +457,21 @@ mod tests {
     fn st(t: usize) -> DocState {
         DocState {
             selection: Selection::default().with_time(0, t),
-            params: SignalParams::default(),
             sono: None,
+        }
+    }
+
+    fn settings(fft: usize) -> SonoSettings {
+        SonoSettings {
+            fft_size: fft,
+            hop: fft,
+            hop_ratio: Some(1),
+            window: sa_dsp::WindowKind::Hann,
+            beta: 8.0,
+            map: sa_render::LevelMap::default(),
+            palette: sa_render::Palette::default(),
+            auto_level: true,
+            edge_hz: None,
         }
     }
 
@@ -377,7 +483,7 @@ mod tests {
                 title: "x".into(),
                 op: sa_core::OpRecord::new("x", json!({})),
                 recipe: Recipe::Demo { name: "d".into() },
-                params: SignalParams::default(),
+                params: sa_core::SignalParams::default(),
                 selection: Selection::default(),
                 open: false,
                 view: serde_json::Value::Null,
@@ -412,12 +518,16 @@ mod tests {
         // Pause → new step.
         h.track(d, st(40), "a", 3.0);
         assert_eq!(h.depth(), (2, 0));
-        // Other kind (parameters) → new step even within 1 s.
+        // Other kind (sonogram settings) → new step even within 1 s.
         let mut p = st(40);
-        p.params.n_ary = Some(4);
+        p.sono = Some(settings(2048));
         h.track(d, p.clone(), "a", 3.2);
         assert_eq!(h.depth(), (3, 0));
-        assert!(h.undo_label().unwrap().starts_with("parameters of a"));
+        assert!(
+            h.undo_label()
+                .unwrap()
+                .starts_with("sonogram settings of a")
+        );
         // Other window → new step.
         h.track(DocId(2), st(1), "b", 3.3);
         h.track(DocId(2), st(2), "b", 3.4);
@@ -437,7 +547,7 @@ mod tests {
         };
         for i in 0..8 {
             h.push(UndoEntry::Created {
-                doc: DocId(i),
+                docs: vec![DocId(i)],
                 label: format!("c{i}"),
             });
         }
@@ -455,6 +565,69 @@ mod tests {
             label: "x".into(),
         });
         assert_eq!(h.depth().1, 0, "a new step clears Redo");
+    }
+
+    /// Review 1: an edit after an Undo never merges into the step below it.
+    #[test]
+    fn no_coalescing_across_undo() {
+        let mut h = History::default();
+        let d = DocId(1);
+        h.track(d, st(10), "a", 0.0);
+        h.track(d, st(20), "a", 5.0); // step A: 10 → 20
+        h.track(d, st(30), "a", 7.0); // step B: 20 → 30
+        let b = h.pop_undo().unwrap();
+        h.push_redo(b);
+        h.set_committed(d, st(20));
+        // Within 1 s of step A's time stamp, same kind: still a new step.
+        h.track(d, st(25), "a", 7.2);
+        assert_eq!(h.depth(), (2, 0));
+        match h.pop_undo().unwrap() {
+            UndoEntry::Edit { before, after, .. } => {
+                assert_eq!((&*before, &*after), (&st(20), &st(25)));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    /// Review 1: a step waiting for a reopen moves only when the job reports; with nothing
+    /// back it returns to its stack; partial results keep only the documents that came back.
+    #[test]
+    fn pending_steps_move_on_finish_only() {
+        let mut h = History::default();
+        let closed = UndoEntry::Closed {
+            docs: vec![DocId(1), DocId(2)],
+            label: "close".into(),
+        };
+        h.push(closed.clone());
+        let e = h.pop_undo().unwrap();
+        let t = h.begin(e, StepDir::Undo);
+        assert!(h.busy());
+        assert_eq!(h.depth(), (0, 0), "on no stack while the job runs");
+        h.finish(t, &[]);
+        assert!(!h.busy());
+        assert_eq!(h.depth(), (1, 0), "failed: back on Undo");
+        let e = h.pop_undo().unwrap();
+        let t = h.begin(e, StepDir::Undo);
+        h.finish(t, &[DocId(2)]);
+        assert_eq!(h.depth(), (0, 1));
+        assert_eq!(h.redo.last().unwrap().docs(), &[DocId(2)]);
+        // Redo of a Created that fails goes back to Redo; New that fails is dropped.
+        let e = UndoEntry::Created {
+            docs: vec![DocId(3)],
+            label: "c".into(),
+        };
+        let t = h.begin(e.clone(), StepDir::Redo);
+        h.finish(t, &[]);
+        assert_eq!(h.depth(), (0, 2));
+        let t = h.begin(e.clone(), StepDir::New);
+        let t2 = h.begin(e, StepDir::New);
+        h.finish(t, &[DocId(3)]);
+        assert_eq!(h.depth(), (1, 0), "a new step clears Redo");
+        h.abort_pending();
+        assert!(!h.busy());
+        assert_eq!(h.depth(), (1, 0));
+        h.finish(t2, &[DocId(3)]); // unknown token: ignored
+        assert_eq!(h.depth(), (1, 0));
     }
 
     /// Kept copies stay within the budget, oldest dropped first; a document that cannot be

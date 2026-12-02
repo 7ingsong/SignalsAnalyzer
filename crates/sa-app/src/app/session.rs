@@ -20,7 +20,7 @@ use sa_session::{
 use serde_json::{Value, json};
 
 use super::{OpenAs, SaApp, doc_window_id, short_title, wave_window_id};
-use crate::history::{ClosedDoc, DocState, UndoEntry};
+use crate::history::{ClosedDoc, DocState, StepDir, UndoEntry};
 use crate::loader::{self, Loaded, ReopenInput, ReopenPurpose};
 
 /// What the user decided for a source that needs attention.
@@ -41,6 +41,8 @@ pub(crate) enum Decision {
 pub(crate) struct PromptRow {
     pub status: SourceStatus,
     pub decision: Decision,
+    /// A located file is being checked.
+    pub checking: bool,
 }
 
 /// The missing-source dialog of Open Session….
@@ -54,9 +56,9 @@ pub(crate) struct SourcePrompt {
 impl SourcePrompt {
     /// All sources that need attention are decided.
     pub fn ready(&self) -> bool {
-        self.rows
-            .iter()
-            .all(|r| !r.status.needs_attention() || r.decision != Decision::Pending)
+        self.rows.iter().all(|r| {
+            !r.checking && (!r.status.needs_attention() || r.decision != Decision::Pending)
+        })
     }
 
     /// The session with located paths, and what to read per source.
@@ -112,13 +114,12 @@ fn body_of(v: &Value) -> OpenAs {
 impl SaApp {
     // ---------------------------------------------------------------- records
 
-    /// The tracked state of a live document window (markers, parameters, sonogram settings).
+    /// The tracked state of a live document window (markers, sonogram settings; the measured parameters are not edits).
     pub(crate) fn doc_state(&self, id: DocId) -> Option<DocState> {
         let node = self.graph.get(id)?;
         let view = self.views.get(&id)?;
         Some(DocState {
             selection: node.selection,
-            params: node.params,
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
         })
     }
@@ -216,9 +217,9 @@ impl SaApp {
             .collect();
         for (id, c) in &self.history.closed {
             if !self.graph.contains(*id) {
+                // `open` stays true for a window a session could not restore.
                 let mut r = c.record.clone();
                 r.id = id.0;
-                r.open = false;
                 nodes.push(r);
             }
         }
@@ -257,7 +258,7 @@ impl SaApp {
     // ---------------------------------------------------------------- save / open
 
     /// File ▸ Save Session…: ask for a path, then save in the background.
-    pub(crate) fn save_session_dialog(&mut self) {
+    pub(crate) fn save_session_dialog(&mut self) -> bool {
         let mut d = rfd::FileDialog::new()
             .set_title("Save Session")
             .add_filter("Signals Analyzer session", &[sa_session::EXTENSION]);
@@ -274,7 +275,9 @@ impl SaApp {
                 path.set_extension(sa_session::EXTENSION);
             }
             self.save_session(path);
+            return true;
         }
+        false
     }
 
     /// Save the current state to `path` (fingerprints and writing in a job).
@@ -294,6 +297,44 @@ impl SaApp {
             .add_filter("Signals Analyzer session", &[sa_session::EXTENSION])
             .pick_file()
         {
+            if self.graph.is_empty() && self.history.closed.is_empty() {
+                self.open_session(path);
+            } else {
+                // Opening replaces everything: ask first (Save Session first… / Open / Cancel).
+                self.confirm_open = Some(path);
+            }
+        }
+    }
+
+    /// "Close the current windows and open the session?" before Open Session… replaces them.
+    pub(crate) fn confirm_open_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_open.clone() else {
+            return;
+        };
+        let (mut save, mut open, mut cancel) = (false, false, false);
+        egui::Modal::new(Id::unique("confirm_open_session")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("Open Session");
+            ui.label(format!(
+                "Close the current windows and open the session {}? The windows, markers and \
+                 the history (Undo) of the current work are discarded.",
+                SaApp::file_name(&path)
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui
+                    .button("Save Session first...")
+                    .on_hover_text("Save the current work, then open the session")
+                    .clicked();
+                open = ui.button("Open").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            self.confirm_open = None;
+        } else if open || (save && self.save_session_dialog()) {
+            // The save job holds its own snapshot: opening may proceed at once.
+            self.confirm_open = None;
             self.open_session(path);
         }
     }
@@ -323,6 +364,7 @@ impl SaApp {
                     .map(|status| PromptRow {
                         status,
                         decision: Decision::Pending,
+                        checking: false,
                     })
                     .collect(),
             });
@@ -422,10 +464,11 @@ impl SaApp {
             .collect()
     }
 
-    /// Reopen closed documents (Undo of a close, Redo, History ▸ Reopen) in a job.
-    pub(crate) fn start_reopen(&mut self, ids: Vec<DocId>, purpose: ReopenPurpose) {
+    /// Reopen closed documents (Undo of a close, Redo, History ▸ Reopen) in a job; `false`
+    /// if there is nothing to reopen (no job started).
+    pub(crate) fn start_reopen(&mut self, ids: Vec<DocId>, purpose: ReopenPurpose) -> bool {
         let choices = self.source_choices();
-        self.start_reopen_with(ids, choices, purpose);
+        self.start_reopen_with(ids, choices, purpose)
     }
 
     fn start_reopen_with(
@@ -433,13 +476,13 @@ impl SaApp {
         ids: Vec<DocId>,
         choices: Vec<SourceChoice>,
         purpose: ReopenPurpose,
-    ) {
+    ) -> bool {
         let ids: Vec<DocId> = ids
             .into_iter()
             .filter(|id| !self.graph.contains(*id) && self.history.closed.contains_key(id))
             .collect();
         if ids.is_empty() {
-            return;
+            return false;
         }
         let mut nodes: Vec<NodeRecord> = self
             .history
@@ -479,8 +522,10 @@ impl SaApp {
             .map(|c| short_title(&c.record.title).to_string())
             .collect();
         let label = match purpose {
-            ReopenPurpose::Session { .. } => format!("Restoring session ({} windows)", ids.len()),
-            _ => format!("Reopening {}", names.join(", ")),
+            ReopenPurpose::Session { .. } => {
+                format!("{} session ({} windows)", loader::REOPENING, ids.len())
+            }
+            _ => format!("{} {}", loader::REOPENING, names.join(", ")),
         };
         let input = ReopenInput {
             nodes,
@@ -492,6 +537,7 @@ impl SaApp {
         };
         let h = sa_jobs::spawn(label.clone(), move |ctx| loader::run_reopen(input, ctx));
         self.push_job(label, h);
+        true
     }
 
     /// Recomputed documents arrived: open their windows with the saved state.
@@ -499,8 +545,10 @@ impl SaApp {
         &mut self,
         docs: Vec<(DocId, Signal, crate::overview::Overview)>,
         failed: Vec<(DocId, String)>,
+        wanted: Vec<DocId>,
         purpose: ReopenPurpose,
     ) {
+        let mut back = Vec::new();
         for (id, signal, overview) in docs {
             if self.graph.contains(id) {
                 continue;
@@ -539,21 +587,28 @@ impl SaApp {
             if let Some(s) = self.doc_state(id) {
                 self.history.set_committed(id, s);
             }
+            back.push(id);
         }
-        for (id, m) in &failed {
-            let rec = self.history.closed.get(id).map(|c| &c.record);
-            // A session reports the windows it could not restore (closed ancestors replayed
-            // only for them are named in their reason).
-            if !matches!(purpose, ReopenPurpose::Session { .. }) || rec.is_some_and(|r| r.open) {
-                let title = rec.map_or(String::new(), |r| r.title.clone());
-                self.errors
-                    .push(format!("Could not reopen {title} {id}: {m}"));
-            }
+        // Only the documents asked for are reported; an ancestor that stopped them is named
+        // in their reason ("parent … not available (…)"). Records keep their `open` flag, so
+        // a window that could not be restored is still open in the next Save Session.
+        let not_back: Vec<&(DocId, String)> = failed
+            .iter()
+            .filter(|(id, _)| wanted.contains(id))
+            .collect();
+        for (id, m) in &not_back {
+            let title = self
+                .history
+                .closed
+                .get(id)
+                .map_or(String::new(), |c| c.record.title.clone());
+            self.errors
+                .push(format!("Could not reopen {title} {id}: {m}"));
+        }
+        if let ReopenPurpose::Step(token) = purpose {
+            self.history.finish(token, &back);
         }
         if let ReopenPurpose::Session { active } = purpose {
-            for c in self.history.closed.values_mut() {
-                c.record.open = false;
-            }
             if let Some(a) = active.filter(|a| self.graph.contains(*a)) {
                 self.active = Some(a);
                 self.focus = Some(a);
@@ -561,10 +616,10 @@ impl SaApp {
             self.status_msg = Some(format!(
                 "Session restored: {} window(s){}",
                 self.graph.len(),
-                if failed.is_empty() {
+                if not_back.is_empty() {
                     String::new()
                 } else {
-                    format!(", {} not restored", failed.len())
+                    format!(", {} not restored", not_back.len())
                 }
             ));
         }
@@ -796,65 +851,143 @@ impl SaApp {
         out
     }
 
-    /// Undo the last step (X-3). Returns `false` if there is nothing to undo.
+    /// Undo the last step (X-3). Returns `false` if nothing was undone: the stack is empty, a
+    /// reopen is still running (its step is not on a stack yet), or the step no longer
+    /// applies (it is dropped, with a message in the status bar — never skipped silently).
+    /// Reopening runs as a job; the step reaches the Redo stack when the documents are back.
     pub(crate) fn undo(&mut self) -> bool {
-        while let Some(e) = self.history.pop_undo() {
-            let done = match &e {
-                UndoEntry::Created { doc, .. } => {
-                    let live = self.graph.contains(*doc);
-                    if live {
-                        self.close_docs(&[*doc], None);
-                    }
-                    live
-                }
-                UndoEntry::Closed { docs, .. } => {
-                    let back: Vec<DocId> = docs
-                        .iter()
-                        .copied()
-                        .filter(|d| self.history.closed.contains_key(d))
-                        .collect();
-                    let any = !back.is_empty();
-                    self.start_reopen(back, ReopenPurpose::UndoRedo);
-                    any
-                }
-                UndoEntry::Edit { doc, before, .. } => self.apply_state(*doc, before),
-            };
-            if done {
-                self.status_msg = Some(format!("Undo {}", e.label()));
-                self.history.push_redo(e);
-                return true;
-            }
+        if self.history.busy() {
+            self.status_msg = Some("Undo: wait until the windows being reopened are back".into());
+            return false;
         }
-        false
+        let Some(e) = self.history.pop_undo() else {
+            return false;
+        };
+        let label = e.label().to_string();
+        let done = match &e {
+            UndoEntry::Created { docs, label } => {
+                let live: Vec<DocId> = docs
+                    .iter()
+                    .copied()
+                    .filter(|d| self.graph.contains(*d))
+                    .collect();
+                if !live.is_empty() {
+                    self.close_docs(&live, None);
+                    self.history.push_redo(UndoEntry::Created {
+                        docs: live,
+                        label: label.clone(),
+                    });
+                }
+                true
+            }
+            UndoEntry::Closed { docs, label } => {
+                let back: Vec<DocId> = docs
+                    .iter()
+                    .copied()
+                    .filter(|d| self.history.closed.contains_key(d))
+                    .collect();
+                !back.is_empty() && {
+                    let entry = UndoEntry::Closed {
+                        docs: back.clone(),
+                        label: label.clone(),
+                    };
+                    self.reopen_step(back, entry, StepDir::Undo)
+                }
+            }
+            UndoEntry::Edit { doc, before, .. } => {
+                let ok = self.apply_state(*doc, before);
+                if ok {
+                    self.history.push_redo(e.clone());
+                }
+                ok
+            }
+        };
+        self.status_msg = Some(if done {
+            format!("Undo {label}")
+        } else {
+            format!("Undo: \"{label}\" no longer applies (its windows are gone); step dropped")
+        });
+        done
     }
 
-    /// Redo the last undone step (X-3). Returns `false` if there is nothing to redo.
+    /// Redo the last undone step (X-3); see [`SaApp::undo`].
     pub(crate) fn redo(&mut self) -> bool {
-        while let Some(e) = self.history.pop_redo() {
-            let done = match &e {
-                UndoEntry::Created { doc, .. } => {
-                    let can = self.history.closed.contains_key(doc);
-                    self.start_reopen(vec![*doc], ReopenPurpose::UndoRedo);
-                    can
-                }
-                UndoEntry::Closed { docs, .. } => {
-                    let live: Vec<DocId> = docs
-                        .iter()
-                        .copied()
-                        .filter(|d| self.graph.contains(*d))
-                        .collect();
-                    self.close_docs(&live, None);
-                    !live.is_empty()
-                }
-                UndoEntry::Edit { doc, after, .. } => self.apply_state(*doc, after),
-            };
-            if done {
-                self.status_msg = Some(format!("Redo {}", e.label()));
-                self.history.push_undone(e);
-                return true;
-            }
+        if self.history.busy() {
+            self.status_msg = Some("Redo: wait until the windows being reopened are back".into());
+            return false;
         }
-        false
+        let Some(e) = self.history.pop_redo() else {
+            return false;
+        };
+        let label = e.label().to_string();
+        let done = match &e {
+            UndoEntry::Created { docs, label } => {
+                let back: Vec<DocId> = docs
+                    .iter()
+                    .copied()
+                    .filter(|d| self.history.closed.contains_key(d))
+                    .collect();
+                !back.is_empty() && {
+                    let entry = UndoEntry::Created {
+                        docs: back.clone(),
+                        label: label.clone(),
+                    };
+                    self.reopen_step(back, entry, StepDir::Redo)
+                }
+            }
+            UndoEntry::Closed { docs, label } => {
+                let live: Vec<DocId> = docs
+                    .iter()
+                    .copied()
+                    .filter(|d| self.graph.contains(*d))
+                    .collect();
+                !live.is_empty() && {
+                    self.close_docs(&live, None);
+                    self.history.push_undone(UndoEntry::Closed {
+                        docs: live,
+                        label: label.clone(),
+                    });
+                    true
+                }
+            }
+            UndoEntry::Edit { doc, after, .. } => {
+                let ok = self.apply_state(*doc, after);
+                if ok {
+                    self.history.push_undone(e.clone());
+                }
+                ok
+            }
+        };
+        self.status_msg = Some(if done {
+            format!("Redo {label}")
+        } else {
+            format!("Redo: \"{label}\" no longer applies (its windows are gone); step dropped")
+        });
+        done
+    }
+
+    /// Reopen `ids` for the undo step `entry` (parked until the job reports). `false` if no
+    /// job could start (the step is then settled as "nothing came back").
+    pub(crate) fn reopen_step(&mut self, ids: Vec<DocId>, entry: UndoEntry, dir: StepDir) -> bool {
+        let token = self.history.begin(entry, dir);
+        if self.start_reopen(ids, ReopenPurpose::Step(token)) {
+            true
+        } else {
+            self.history.finish(token, &[]);
+            false
+        }
+    }
+
+    /// A reopen job ended without reporting (panicked): settle its pending steps.
+    pub(crate) fn sweep_pending_steps(&mut self) {
+        if self.history.busy()
+            && !self
+                .jobs
+                .iter()
+                .any(|j| j.label.starts_with(loader::REOPENING))
+        {
+            self.history.abort_pending();
+        }
     }
 
     /// Text of the step Undo would undo / Redo would redo.
@@ -869,7 +1002,6 @@ impl SaApp {
     fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
         if let (Some(n), Some(v)) = (self.graph.get_mut(doc), self.views.get_mut(&doc)) {
             n.selection = s.selection;
-            n.params = s.params;
             if let Some(st) = &s.sono {
                 v.sono.set_settings(st);
             }
@@ -879,13 +1011,12 @@ impl SaApp {
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {
             c.record.selection = s.selection;
-            c.record.params = s.params;
             return true;
         }
         false
     }
 
-    /// Commit the edits of the document windows (markers, parameters, sonogram settings) as
+    /// Commit the edits of the document windows (markers, sonogram settings; the measured parameters are not edits) as
     /// undo steps once no mouse button is down (a drag is one step).
     pub(crate) fn track_edits(&mut self, ctx: &egui::Context) {
         let (down, now) = ctx.input(|i| (i.pointer.any_down(), i.time));
@@ -905,6 +1036,17 @@ impl SaApp {
     }
 
     // ---------------------------------------------------------------- dialogs
+
+    /// A located source file was checked (its row shows the result).
+    pub(crate) fn located_checked(&mut self, index: usize, path: PathBuf, status: SourceStatus) {
+        if let Some(p) = &mut self.session_prompt
+            && let Some(row) = p.rows.get_mut(index)
+            && row.decision == Decision::Located(path)
+        {
+            row.status = status;
+            row.checking = false;
+        }
+    }
 
     /// The missing-source dialog of Open Session….
     pub(crate) fn session_prompt_modal(&mut self, ctx: &egui::Context) {
@@ -959,6 +1101,10 @@ impl SaApp {
                                     "Open anyway (results may differ from the saved session)"
                                         .to_string(),
                                     egui::Color32::from_rgb(220, 170, 60),
+                                ),
+                                (Decision::Located(_), _) if row.checking => (
+                                    "Located: checking…".to_string(),
+                                    ui.visuals().weak_text_color(),
                                 ),
                                 (Decision::Located(_), st) => (
                                     format!("Located: {}", st.describe()),
@@ -1022,10 +1168,20 @@ impl SaApp {
                 .pick_file()
             && let Some(p) = &mut self.session_prompt
         {
+            // The fingerprint (≤ 2 MiB read, maybe from a slow disk) is checked in a job.
             let saved = p.session.sources[i].fingerprint.clone();
-            let st = SourceStatus::check(&file, saved.as_ref());
-            p.rows[i].status = st;
-            p.rows[i].decision = Decision::Located(file);
+            p.rows[i].decision = Decision::Located(file.clone());
+            p.rows[i].checking = true;
+            let label = format!("Checking {}", SaApp::file_name(&file));
+            let h = sa_jobs::spawn(label.clone(), move |_ctx| {
+                let status = SourceStatus::check(&file, saved.as_ref());
+                Ok(Ok(loader::JobResult::LocatedChecked {
+                    index: i,
+                    path: file,
+                    status,
+                }))
+            });
+            self.push_job(label, h);
         }
         if cancel {
             self.session_prompt = None;
@@ -1217,7 +1373,11 @@ mod tests {
         assert_eq!(p2.relative, p1.relative);
         assert_eq!(b.shared, a.shared);
         // Reopen the closed Shift from the history: identical to the original.
-        b.start_reopen(vec![sh2], ReopenPurpose::History);
+        let e = UndoEntry::Created {
+            docs: vec![sh2],
+            label: "reopen".into(),
+        };
+        assert!(b.reopen_step(vec![sh2], e, StepDir::New));
         pump(&mut b, "reopen", |b| b.graph.contains(sh2));
         assert_eq!(
             b.graph.get(sh2).unwrap().signal.samples,
@@ -1374,6 +1534,80 @@ mod tests {
         assert!(a.graph.is_empty(), "{:?}", a.graph.ids());
         assert!(a.redo());
         pump(&mut a, "redo open", |a| a.graph.contains(root));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review 1: a second Undo while the first one's reopen is running is refused (nothing is
+    /// dropped or skipped); the step reaches Redo only when the window is back; a reopen that
+    /// fails puts the step back on Undo.
+    #[test]
+    fn undo_waits_for_the_reopen() {
+        let d = tmp("undo-async");
+        let mut a = app();
+        let src = source(&d);
+        let root = open(&mut a, &src);
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1200.0, 2400.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        a.close_docs(&[f], Some("close filter".into()));
+        assert_eq!(a.history.depth(), (3, 0));
+        assert!(a.undo(), "reopen started");
+        assert!(!a.undo(), "refused while the reopen runs");
+        assert!(!a.redo(), "refused while the reopen runs");
+        assert_eq!(
+            a.history.depth(),
+            (2, 0),
+            "the close step is pending, the rest untouched"
+        );
+        pump(&mut a, "reopen", |a| {
+            a.graph.contains(f) && !a.history.busy()
+        });
+        assert_eq!(a.history.depth(), (2, 1));
+        assert!(a.graph.contains(root) && a.graph.contains(f));
+        assert_eq!(
+            a.history.undo_label(),
+            Some(short_title(&a.graph.get(f).unwrap().title))
+        );
+        // Undo + Redo at once: Redo waits too; afterwards the stacks are consistent.
+        assert!(a.redo(), "close again");
+        assert!(a.undo());
+        assert!(!a.redo());
+        pump(&mut a, "reopen 2", |a| {
+            a.graph.contains(f) && !a.history.busy()
+        });
+        assert_eq!(a.history.depth(), (2, 1));
+        // A reopen that fails (no kept copy, not replayable) returns the step to Undo.
+        assert!(a.redo());
+        assert!(!a.graph.contains(f));
+        let c = a.history.closed.get_mut(&f).unwrap();
+        c.record.recipe = Recipe::Unavailable {
+            reason: "test".into(),
+        };
+        c.kept = None;
+        assert!(a.undo());
+        pump(&mut a, "failed reopen", |a| !a.history.busy());
+        assert!(!a.graph.contains(f));
+        assert_eq!(a.history.depth(), (3, 0), "back on Undo");
+        assert!(
+            a.errors.iter().any(|e| e.contains("test")),
+            "{:?}",
+            a.errors
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review 2: an operation result arriving after CloseAllWindows is dropped (its job is
+    /// cancelled, and a parent that vanished is not attached to).
+    #[test]
+    fn close_all_stops_operation_jobs() {
+        let d = tmp("closeall");
+        let mut a = app();
+        let src = source(&d);
+        let root = open(&mut a, &src);
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1200.0, 2400.0);
+        a.start_op(root, Operation::new(OpKind::Filter), OpenAs::Sonogram);
+        a.close_all();
+        pump(&mut a, "jobs end", |_| true);
+        assert!(a.graph.is_empty(), "{:?}", a.graph.ids());
         let _ = std::fs::remove_dir_all(&d);
     }
 

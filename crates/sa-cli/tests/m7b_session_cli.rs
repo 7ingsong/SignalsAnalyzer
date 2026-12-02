@@ -249,19 +249,21 @@ fn replay_missing_and_changed_sources() {
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(read(&out.join("004_resample.wav")).samples, want[2].samples);
-    // Skipped → nothing can be replayed: an error listing why.
+    // Skipped → nothing written, by request: exit 0 with a note.
+    let out3 = d.join("out3");
     let o = sa(&[
         "session",
         "replay",
         f.to_str().unwrap(),
         "--out",
-        d.join("out3").to_str().unwrap(),
+        out3.to_str().unwrap(),
         "--skip",
         "0",
     ]);
-    assert!(!o.status.success());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let t = String::from_utf8_lossy(&o.stdout);
-    assert!(t.contains("source skipped"), "{t}");
+    assert!(t.contains("note: 3 document(s) not written"), "{t}");
+    assert!(!out3.join("004_resample.wav").exists());
     // A different file at the saved path → refused unless --force.
     let other = sa_gen::multitone(8000.0, 16_000, &[(500.0, 0.3, 0.0)]);
     sa_io::write_wav_file_meta(&src, &other, 8000.0, sa_io::WavSampleFormat::Float32, None)

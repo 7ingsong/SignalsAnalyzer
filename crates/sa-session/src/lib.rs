@@ -27,7 +27,7 @@ use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType};
 use serde::{Deserialize, Serialize};
 
 pub use fingerprint::{Fingerprint, SourceStatus};
-pub use replay::{ReplayOutput, ReplayedNode, SourceChoice, open_source, replay};
+pub use replay::{ReplayOutput, ReplayedNode, SourceChoice, open_source, replay, replay_each};
 
 /// `format` field of a session file.
 pub const FORMAT: &str = "signals-analyzer-session";
@@ -424,12 +424,25 @@ impl Session {
     }
 
     /// Internal consistency: unique node ids, source indices in range, parents of operations
-    /// present in the session.
+    /// present in the session, no parent cycles.
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = std::collections::HashSet::new();
         for n in &self.nodes {
             if !ids.insert(n.id) {
                 return Err(format!("duplicate document id {}", n.id));
+            }
+        }
+        let parent: std::collections::HashMap<u64, Option<u64>> =
+            self.nodes.iter().map(|n| (n.id, n.parent)).collect();
+        for n in &self.nodes {
+            let mut cur = n.parent;
+            let mut steps = 0;
+            while let Some(p) = cur {
+                if p == n.id || steps > self.nodes.len() {
+                    return Err(format!("document {} is its own ancestor", n.id));
+                }
+                steps += 1;
+                cur = parent.get(&p).copied().flatten();
             }
         }
         for n in &self.nodes {
@@ -454,9 +467,17 @@ impl Session {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    /// Read a session file.
+    /// Read a session file. Relative source paths (a hand-edited or moved session) are taken
+    /// relative to the session file's directory.
     pub fn load(path: &Path) -> Result<Session, SessionError> {
-        Session::parse(&std::fs::read_to_string(path)?)
+        let mut s = Session::parse(&std::fs::read_to_string(path)?)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for src in &mut s.sources {
+            if src.path.is_relative() {
+                src.path = dir.join(&src.path);
+            }
+        }
+        Ok(s)
     }
 
     /// Write the session to `path` (through a temporary file, so a failed write never leaves
@@ -469,13 +490,50 @@ impl Session {
         {
             return Err(SessionError::WouldOverwriteSource(s.path.clone()));
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, self.to_json())?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
+        // A fresh temporary next to the target (never an existing file), renamed over it.
+        use std::io::Write;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".into());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut attempt = 0u32;
+        let (tmp, mut file) = loop {
+            let tmp = dir.join(format!(
+                ".{name}.{}.{stamp}.{attempt}.tmp",
+                std::process::id()
+            ));
+            if let Some(s) = self
+                .sources
+                .iter()
+                .find(|s| sa_io::same_file(&tmp, &s.path))
+            {
+                return Err(SessionError::WouldOverwriteSource(s.path.clone()));
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let written = file
+            .write_all(self.to_json().as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        written
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
         Ok(())
     }
 
@@ -593,9 +651,28 @@ mod tests {
         let mut bad = s.clone();
         bad.nodes[0].recipe = Recipe::Open { source: 7 };
         assert!(Session::parse(&bad.to_json()).is_err());
-        let mut bad = s;
+        let mut bad = s.clone();
         bad.nodes.remove(0);
         assert!(Session::parse(&bad.to_json()).is_err(), "op without parent");
+        // Parent cycle 0 → 3 → 0.
+        let mut bad = s;
+        bad.nodes[0].parent = Some(3);
+        let e = Session::parse(&bad.to_json()).unwrap_err().to_string();
+        assert!(e.contains("own ancestor"), "{e}");
+    }
+
+    #[test]
+    fn relative_sources_resolve_against_the_session_dir() {
+        let dir = std::env::temp_dir().join(format!("sa-session-rel-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut s = sample();
+        s.sources[0].path = PathBuf::from("rec/a.wav");
+        let f = dir.join("sub").join("r.sasession");
+        std::fs::write(&f, s.to_json()).unwrap();
+        let back = Session::load(&f).unwrap();
+        assert_eq!(back.sources[0].path, dir.join("sub").join("rec/a.wav"));
+        assert_eq!(back.sources[1].path, PathBuf::from("/data/b.cf32"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -654,7 +731,14 @@ mod tests {
         let out = dir.join("x.sasession");
         s.save(&out).unwrap();
         assert_eq!(Session::load(&out).unwrap(), s);
-        assert!(!dir.join("x.sasession.tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Saving again over the session works (rename over an existing file).
+        s.save(&out).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

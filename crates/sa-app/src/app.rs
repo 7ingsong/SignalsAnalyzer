@@ -279,6 +279,8 @@ pub struct SaApp {
     history: crate::history::History,
     /// The missing-source dialog of Open Session… (E-5).
     session_prompt: Option<session::SourcePrompt>,
+    /// Open Session… asks before it replaces the current windows: the chosen file.
+    confirm_open: Option<PathBuf>,
     /// Bit viewers of a restored session waiting for their FSK window's bits.
     pending_bits: Vec<(
         u64,
@@ -447,6 +449,7 @@ impl SaApp {
             },
             history: Default::default(),
             session_prompt: None,
+            confirm_open: None,
             pending_bits: Vec::new(),
             session_path: None,
         };
@@ -570,6 +573,15 @@ impl SaApp {
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         let level_band = sa_analysis::levels::level_band(&op);
+        // An operation result whose parent vanished (CloseAllWindows / a new session while it
+        // ran) is stale: dropped.
+        if reuse_id.is_none()
+            && let Some(p) = parent
+            && !self.graph.contains(p)
+            && !self.history.closed.contains_key(&p)
+        {
+            return;
+        }
         let id = match reuse_id {
             // Redo / Reopen / session: back under its own id (no new undo step).
             Some(id) => {
@@ -596,8 +608,10 @@ impl SaApp {
                 if let Some(r) = recipe {
                     self.history.recipes.insert(id, r);
                 }
-                self.history
-                    .push(crate::history::UndoEntry::Created { doc: id, label });
+                self.history.push(crate::history::UndoEntry::Created {
+                    docs: vec![id],
+                    label,
+                });
                 id
             }
         };
@@ -1580,8 +1594,14 @@ impl SaApp {
                 JobOutcome::Done(Ok(JobResult::Reopened {
                     docs,
                     failed,
+                    wanted,
                     purpose,
-                })) => self.finish_reopen(docs, failed, purpose),
+                })) => self.finish_reopen(docs, failed, wanted, purpose),
+                JobOutcome::Done(Ok(JobResult::LocatedChecked {
+                    index,
+                    path,
+                    status,
+                })) => self.located_checked(index, path, status),
                 JobOutcome::Done(Ok(JobResult::Audio {
                     doc,
                     generation,
@@ -2535,6 +2555,11 @@ impl SaApp {
 
     fn close_all(&mut self) {
         self.stop_playback();
+        // Results of running jobs would land on windows that are gone: stop them (not the
+        // writing of files: Save As / Save Session).
+        for j in self.jobs.iter().filter(|j| !j.label.starts_with("Saving")) {
+            j.handle.cancel();
+        }
         self.spectra.clear();
         self.results.clear();
         for w in &self.phaseplanes {
@@ -2765,8 +2790,14 @@ impl SaApp {
     /// Tools: the functions of this program that SA does not have (on the active window).
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Tools", |ui| {
-            // X-3 (SA has no undo): operations, closed windows, marker / parameter edits.
+            // X-3 (SA has no undo): operations, closed windows, marker / setting edits. Off
+            // while windows are being reopened.
             let (u, r) = self.undo_redo_labels();
+            let (u, r) = if self.history.busy() {
+                (None, None)
+            } else {
+                (u, r)
+            };
             if ui
                 .add_enabled(
                     u.is_some(),
@@ -2774,7 +2805,7 @@ impl SaApp {
                 )
                 .on_hover_text(
                     "Undo the last operation (closes its window), window close (reopens it) or \
-                     marker / parameter edit",
+                     marker / sonogram-setting edit",
                 )
                 .clicked()
             {
@@ -3262,6 +3293,8 @@ impl SaApp {
         ui.horizontal(|ui| {
             ui.heading("History");
             let (u, r) = self.undo_redo_labels();
+            let busy = self.history.busy();
+            let (u, r) = if busy { (None, None) } else { (u, r) };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(r.is_some(), egui::Button::new("Redo").small())
@@ -3300,19 +3333,17 @@ impl SaApp {
             Some(HistAct::Focus(id)) => self.focus = Some(id),
             Some(HistAct::Close(ids, label)) => self.close_docs(&ids, Some(label)),
             Some(HistAct::Reopen(ids)) => {
-                for &id in &ids {
-                    self.history.push(crate::history::UndoEntry::Created {
-                        doc: id,
-                        label: format!(
-                            "reopen {}",
-                            self.history
-                                .closed
-                                .get(&id)
-                                .map_or("", |c| short_title(&c.record.title))
-                        ),
-                    });
-                }
-                self.start_reopen(ids, loader::ReopenPurpose::History);
+                let label = format!(
+                    "reopen {}",
+                    ids.first()
+                        .and_then(|id| self.history.closed.get(id))
+                        .map_or("", |c| short_title(&c.record.title))
+                );
+                let entry = crate::history::UndoEntry::Created {
+                    docs: ids.clone(),
+                    label,
+                };
+                self.reopen_step(ids, entry, crate::history::StepDir::New);
             }
             None => {}
         }
@@ -3440,7 +3471,10 @@ impl SaApp {
                     }
                 } else {
                     if ui
-                        .add_enabled(node.replayable, egui::Button::new("Reopen"))
+                        .add_enabled(
+                            node.replayable && !self.history.busy(),
+                            egui::Button::new("Reopen"),
+                        )
                         .on_hover_text("Recompute the document by replaying its operation")
                         .clicked()
                     {
@@ -3450,7 +3484,7 @@ impl SaApp {
                     let closed: Vec<DocId> = self.closed_branch(nodes, id);
                     if ui
                         .add_enabled(
-                            node.replayable && closed.len() > 1,
+                            node.replayable && closed.len() > 1 && !self.history.busy(),
                             egui::Button::new("Reopen branch"),
                         )
                         .on_hover_text("Reopen it and the closed windows derived from it")
@@ -3956,6 +3990,7 @@ impl eframe::App for SaApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_jobs();
+        self.sweep_pending_steps();
         self.handle_drops(ui);
         let ctx = ui.ctx().clone();
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
@@ -4023,6 +4058,7 @@ impl eframe::App for SaApp {
             self.generator_action(a);
         }
         self.help_windows(&ctx);
+        self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
 

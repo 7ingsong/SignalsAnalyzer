@@ -38,7 +38,8 @@ pub struct ReplayArgs {
     /// path (Locate…). Repeatable.
     #[arg(long = "source", value_name = "N=PATH")]
     sources: Vec<String>,
-    /// Skip source N: documents made from it are not written. Repeatable.
+    /// Skip source N: the documents made from it are not written (a note, not an error: the
+    /// exit status stays 0 when everything else was replayed). Repeatable.
     #[arg(long = "skip", value_name = "N")]
     skip: Vec<usize>,
     /// Use sources whose fingerprint does not match (Open anyway); otherwise that is an error.
@@ -180,17 +181,12 @@ fn replay(a: &ReplayArgs, out: &mut impl Write) -> Result<()> {
         .filter(|n| !a.open_only || n.open)
         .map(|n| n.id)
         .collect();
-    let r = sa_session::replay(
-        &s.nodes,
-        &s.sources,
-        &choices,
-        &Default::default(),
-        &wanted,
-        &sa_dsp::no_progress,
-    )
-    .map_err(|_| anyhow::anyhow!("cancelled"))?;
-    for rn in &r.nodes {
-        let Some(n) = s.node(rn.id) else { continue };
+    // Each document is written as soon as it is computed (memory: one dependency chain).
+    let mut write_err: Option<anyhow::Error> = None;
+    let mut write = |rn: sa_session::ReplayedNode| -> Result<()> {
+        let Some(n) = s.node(rn.id) else {
+            return Ok(());
+        };
         let path = a
             .out
             .join(format!("{:03}_{}.wav", rn.id, file_part(&n.op.name)));
@@ -222,17 +218,63 @@ fn replay(a: &ReplayArgs, out: &mut impl Write) -> Result<()> {
             rn.signal.info.len,
             rn.signal.info.sample_rate
         )?;
+        Ok(())
+    };
+    let r = sa_session::replay_each(
+        &s.nodes,
+        &s.sources,
+        &choices,
+        &Default::default(),
+        &wanted,
+        &sa_dsp::no_progress,
+        &mut |rn| match write(rn) {
+            Ok(()) => true,
+            Err(e) => {
+                write_err = Some(e);
+                false
+            }
+        },
+    );
+    if let Some(e) = write_err {
+        return Err(e);
     }
-    for (id, m) in &r.failed {
-        writeln!(out, "#{id} not replayed: {m}")?;
+    let failed = r.map_err(|_| anyhow::anyhow!("cancelled"))?;
+    // Documents made from a skipped source are not written by request: a note, not an error.
+    let from_skipped = |id: u64| {
+        let mut cur = s.node(id);
+        let mut steps = 0;
+        while let Some(n) = cur {
+            if let Recipe::Open { source } = n.recipe {
+                return a.skip.contains(&source);
+            }
+            steps += 1;
+            if steps > s.nodes.len() {
+                break;
+            }
+            cur = n.parent.and_then(|p| s.node(p));
+        }
+        false
+    };
+    let (mut skipped, mut missing) = (0, 0);
+    for (id, m) in &failed {
+        if !wanted.contains(id) {
+            continue;
+        }
+        if from_skipped(*id) {
+            skipped += 1;
+        } else {
+            missing += 1;
+            writeln!(out, "#{id} not replayed: {m}")?;
+        }
     }
-    let missing_wanted = r
-        .failed
-        .iter()
-        .filter(|(id, _)| wanted.contains(id))
-        .count();
-    if missing_wanted > 0 {
-        bail!("{missing_wanted} document(s) could not be replayed");
+    if skipped > 0 {
+        writeln!(
+            out,
+            "note: {skipped} document(s) not written: made from a skipped source"
+        )?;
+    }
+    if missing > 0 {
+        bail!("{missing} document(s) could not be replayed");
     }
     Ok(())
 }

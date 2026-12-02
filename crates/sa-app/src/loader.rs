@@ -129,7 +129,16 @@ pub enum JobResult {
     Reopened {
         docs: Vec<(DocId, Signal, Overview)>,
         failed: Vec<(DocId, String)>,
+        /// The documents asked for (failures of other ids are ancestors).
+        wanted: Vec<DocId>,
         purpose: ReopenPurpose,
+    },
+    /// Locate… of the missing-source dialog: the located file checked against the saved
+    /// fingerprint of source `index`.
+    LocatedChecked {
+        index: usize,
+        path: PathBuf,
+        status: sa_session::SourceStatus,
     },
     /// CCF of the fragment `frag` of document `doc` (overlay of its WF window).
     Ccf {
@@ -143,10 +152,9 @@ pub enum JobResult {
 /// Why documents are recomputed (messages, and what follows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReopenPurpose {
-    /// Undo of a close / Redo of an operation.
-    UndoRedo,
-    /// History ▸ Reopen.
-    History,
+    /// Undo of a close, Redo of an operation, History ▸ Reopen: the pending undo step with
+    /// this token (see `History::begin`).
+    Step(u64),
     /// File ▸ Open Session…: then the active window of the session.
     Session { active: Option<DocId> },
 }
@@ -164,22 +172,43 @@ pub struct ReopenInput {
     pub purpose: ReopenPurpose,
 }
 
-/// Recompute documents (replay of their recipes, E-5 / X-3) and their overviews.
+/// Label prefix of the reopen jobs (the app rolls back pending undo steps when no such job is
+/// left without having reported).
+pub const REOPENING: &str = "Reopening";
+
+/// Recompute documents (replay of their recipes, E-5 / X-3) and their overviews. Always
+/// reports (also when stopped: nothing back, every wanted document "cancelled"), so a pending
+/// undo step is settled.
 pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
     let progress = job_progress(ctx, 0.9);
     let wanted: Vec<u64> = input.wanted.iter().map(|d| d.0).collect();
-    let out = sa_session::replay(
+    let cancelled = |input: &ReopenInput| -> JobBody {
+        Ok(Ok(JobResult::Reopened {
+            docs: Vec::new(),
+            failed: input
+                .wanted
+                .iter()
+                .map(|d| (*d, "cancelled".to_string()))
+                .collect(),
+            wanted: input.wanted.clone(),
+            purpose: input.purpose,
+        }))
+    };
+    let Ok(out) = sa_session::replay(
         &input.nodes,
         &input.sources,
         &input.choices,
         &input.available,
         &wanted,
         &progress,
-    )
-    .map_err(|_| Cancelled)?;
+    ) else {
+        return cancelled(&input);
+    };
     let mut docs = Vec::with_capacity(out.nodes.len());
     for n in out.nodes {
-        ctx.check()?;
+        if ctx.is_cancelled() {
+            return cancelled(&input);
+        }
         let ov = overview::compute(
             &n.signal.samples,
             n.signal.info.sample_rate,
@@ -194,6 +223,7 @@ pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
             .into_iter()
             .map(|(id, m)| (DocId(id), m))
             .collect(),
+        wanted: input.wanted,
         purpose: input.purpose,
     }))
 }

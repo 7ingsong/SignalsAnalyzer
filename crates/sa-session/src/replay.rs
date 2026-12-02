@@ -98,11 +98,45 @@ pub fn replay(
     wanted: &[u64],
     progress: Progress<'_>,
 ) -> Result<ReplayOutput, Cancelled> {
+    let mut out = ReplayOutput::default();
+    out.failed = replay_each(
+        nodes,
+        sources,
+        choices,
+        available,
+        wanted,
+        progress,
+        &mut |n| {
+            out.nodes.push(n);
+            true
+        },
+    )?;
+    // Parents first, as in the graph.
+    let by_id: HashMap<u64, &NodeRecord> = nodes.iter().map(|n| (n.id, n)).collect();
+    let pos: HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    out.nodes
+        .sort_by_key(|n| (depth(n.id, &by_id), pos.get(&n.id).copied()));
+    Ok(out)
+}
+
+/// [`replay`] that hands every wanted document to `sink` as soon as it is computed (parents
+/// before children) and keeps a signal only while a later document still needs it: the
+/// memory peak is one dependency chain, whatever the number of documents (`sa session replay`
+/// writes each file at once). `sink` returning `false` stops the replay (`Err(Cancelled)`).
+/// Returns the documents that could not be computed, with the reason.
+pub fn replay_each(
+    nodes: &[NodeRecord],
+    sources: &[SourceRecord],
+    choices: &[SourceChoice],
+    available: &HashMap<u64, Signal>,
+    wanted: &[u64],
+    progress: Progress<'_>,
+    sink: &mut dyn FnMut(ReplayedNode) -> bool,
+) -> Result<Vec<(u64, String)>, Cancelled> {
     let by_id: HashMap<u64, &NodeRecord> = nodes.iter().map(|n| (n.id, n)).collect();
     // Dependency order (parents first) of everything needed.
     let mut order: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
-    let mut out = ReplayOutput::default();
     for &w in wanted {
         let mut chain = Vec::new();
         let mut cur = Some(w);
@@ -141,23 +175,35 @@ pub fn replay(
     let mut signals: HashMap<u64, Signal> = HashMap::new();
     let mut failed: HashMap<u64, String> = HashMap::new();
     for id in order {
-        if let Some(s) = available.get(&id) {
-            signals.insert(id, s.clone());
-            continue;
-        }
-        let base = done as f32 / steps as f32;
-        let span = 1.0 / steps as f32;
-        let sub = move |f: f32| progress(base + span * f.clamp(0.0, 1.0));
-        let r = match by_id.get(&id) {
-            None => Err(StepError::Failed(format!(
-                "document {id} is not in the session"
-            ))),
-            Some(n) => step(n, sources, choices, &signals, &failed, &sub),
+        let r = if let Some(s) = available.get(&id) {
+            Ok(s.clone())
+        } else {
+            let base = done as f32 / steps as f32;
+            let span = 1.0 / steps as f32;
+            let sub = move |f: f32| progress(base + span * f.clamp(0.0, 1.0));
+            let r = match by_id.get(&id) {
+                None => Err(StepError::Failed(format!(
+                    "document {id} is not in the session"
+                ))),
+                Some(n) => step(n, sources, choices, &signals, &failed, &sub),
+            };
+            done += 1;
+            r
         };
-        done += 1;
         match r {
             Ok(s) => {
-                signals.insert(id, s);
+                if wanted_set.contains(&id)
+                    && !sink(ReplayedNode {
+                        id,
+                        signal: s.clone(),
+                    })
+                {
+                    return Err(Cancelled);
+                }
+                // Kept only while a later document is computed from it.
+                if pending_children.get(&id).is_some_and(|c| *c > 0) {
+                    signals.insert(id, s);
+                }
             }
             Err(StepError::Cancelled) => return Err(Cancelled),
             Err(StepError::Failed(m)) => {
@@ -165,13 +211,14 @@ pub fn replay(
             }
         }
         // Release a parent nobody needs any more.
-        if let Some(n) = by_id.get(&id)
+        if !available.contains_key(&id)
+            && let Some(n) = by_id.get(&id)
             && n.recipe.needs_parent()
             && let Some(p) = n.parent
             && let Some(c) = pending_children.get_mut(&p)
         {
             *c -= 1;
-            if *c == 0 && !wanted_set.contains(&p) {
+            if *c == 0 {
                 signals.remove(&p);
             }
         }
@@ -179,26 +226,9 @@ pub fn replay(
             return Err(Cancelled);
         }
     }
-    let mut emitted = HashSet::new();
-    for &w in wanted {
-        if !emitted.insert(w) {
-            continue;
-        }
-        if let Some(s) = signals.get(&w) {
-            out.nodes.push(ReplayedNode {
-                id: w,
-                signal: s.clone(),
-            });
-        }
-    }
-    // Parents first, as in the graph.
-    let pos: HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
-    out.nodes
-        .sort_by_key(|n| (depth(n.id, &by_id), pos.get(&n.id).copied()));
     let mut f: Vec<(u64, String)> = failed.into_iter().collect();
     f.sort_by_key(|(id, _)| *id);
-    out.failed = f;
-    Ok(out)
+    Ok(f)
 }
 
 /// Depth of `id` in the derivation graph (0 for a root).
@@ -503,6 +533,54 @@ mod tests {
         assert!(out.failed.is_empty(), "{:?}", out.failed);
         assert_eq!(out.nodes[0].id, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `replay_each` hands each wanted document over as soon as it is computed, parents
+    /// first, and a sink returning `false` stops it.
+    #[test]
+    fn streaming_order_and_stop() {
+        let demo = Recipe::Demo {
+            name: sa_gen::demo::DemoKind::Tones.label().into(),
+        };
+        let nodes = vec![
+            node(0, None, demo),
+            node(1, Some(0), op(OpKind::Filter, |_| {})),
+            node(2, Some(1), op(OpKind::Shift, |o| o.params.hz = Some(10.0))),
+            node(3, Some(0), op(OpKind::Shift, |o| o.params.hz = Some(-10.0))),
+        ];
+        let mut seen = Vec::new();
+        let failed = replay_each(
+            &nodes,
+            &[],
+            &[],
+            &HashMap::new(),
+            &[2, 3, 0],
+            &sa_dsp::no_progress,
+            &mut |n| {
+                seen.push(n.id);
+                true
+            },
+        )
+        .unwrap();
+        assert!(failed.is_empty());
+        assert_eq!(seen.len(), 3);
+        let at = |id| seen.iter().position(|x| *x == id).unwrap();
+        assert!(at(0) < at(2) && at(0) < at(3), "{seen:?}");
+        let mut n = 0;
+        let r = replay_each(
+            &nodes,
+            &[],
+            &[],
+            &HashMap::new(),
+            &[0, 1, 2],
+            &sa_dsp::no_progress,
+            &mut |_| {
+                n += 1;
+                false
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(n, 1);
     }
 
     #[test]
