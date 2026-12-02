@@ -615,6 +615,12 @@ impl PhasePlaneWin {
         q == self.params && self.result_isd == self.corr_on()
     }
 
+    /// The shown result is the demodulation of the current parameters and signal (tours,
+    /// X-1).
+    pub fn result_is_current(&self) -> bool {
+        self.result.as_ref().is_some_and(|r| self.is_current(r))
+    }
+
     /// `Break`: stop the playback and a running demodulation; the values shown now stay in
     /// the fields (taken over at the end of the frame).
     pub fn press_break(&mut self, actions: &mut Vec<PpAction>) {
@@ -1088,21 +1094,21 @@ impl PhasePlaneWin {
                         s.set_taps(params.taps);
                         s.set_blocks(params.blocks);
                     };
-                    if ui
+                    let auto = ui
                         .add_enabled(
                             run_ok,
                             egui::Button::new("Auto").min_size(Vec2::new(64.0, 0.0)),
                         )
                         .on_hover_text(
-                        "One correction step from the current taps; repeat to keep improving. A \
-                         step that lowers the MER is rolled back. Then Start demodulates the \
-                         corrected signal (Corr-ON).",
-                    )
+                            "One correction step from the current taps; repeat to keep \
+                             improving. A step that lowers the MER is rolled back. Then Start \
+                             demodulates the corrected signal (Corr-ON).",
+                        )
                         .on_disabled_hover_text(
                             "Press Reset to apply the changed carrier / Br / RRC / constellation",
-                        )
-                        .clicked()
-                    {
+                        );
+                    crate::tour::anchor(ui, "pp:isd", auto.rect);
+                    if auto.clicked() {
                         if let Some(s) = self.isd.session.as_mut() {
                             apply(s);
                         }
@@ -1998,13 +2004,13 @@ impl PhasePlaneWin {
             ui.add_space(20.0);
             let running = self.playing || self.computing;
             let bsize = Vec2::new(80.0, 22.0);
-            if ui
+            let start = ui
                 .add(egui::Button::new(if running { "Break" } else { "Start" }).min_size(bsize))
                 .on_hover_text(
                     "Start: demodulate and (with Life) play the symbols back; Break stops",
-                )
-                .clicked()
-            {
+                );
+            crate::tour::anchor(ui, "pp:start", start.rect);
+            if start.clicked() {
                 if running {
                     // Break: stop the playback and cancel a running demodulation.
                     self.press_break(actions);

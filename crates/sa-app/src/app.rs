@@ -27,6 +27,7 @@ use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 mod session;
+mod tours;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,12 @@ pub struct StartupOptions {
     pub session: Option<PathBuf>,
     /// Show the History panel (`--show history`).
     pub show_history: bool,
+    /// Show Help ▸ User Guide at this section (`--show help`, `--help-section SLUG`; empty:
+    /// the start).
+    pub show_help: Option<String>,
+    /// Start this tour (`--tour NAME`) and do its steps before step `.1` (0-based,
+    /// `--tour-step N`) for the user ("Do it for me").
+    pub tour: Option<(crate::tour::TourId, usize)>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -302,6 +309,12 @@ pub struct SaApp {
     )>,
     /// Last session file saved or opened (default name of Save Session…).
     session_path: Option<PathBuf>,
+    /// Help ▸ User Guide (X-1).
+    help: crate::help::HelpWindow,
+    /// The running tour (Help ▸ Tours, X-1).
+    tour: Option<crate::tour::TourState>,
+    /// Measurements of Freq finished in Harmonics windows (a tour step waits for a new one).
+    harm_measures: u64,
 }
 
 /// A row of the History panel.
@@ -470,7 +483,19 @@ impl SaApp {
             confirm_open: None,
             pending_bits: Vec::new(),
             session_path: None,
+            help: Default::default(),
+            tour: None,
+            harm_measures: 0,
         };
+        if let Some(s) = &opts.show_help {
+            app.help.open_at(s);
+        }
+        if let Some((t, step)) = opts.tour {
+            app.start_tour(t);
+            if let Some(tour) = &mut app.tour {
+                tour.run_to = (step > 0).then_some(step);
+            }
+        }
         // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
         app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
         if let Some(s) = &app.screenshot {
@@ -1486,6 +1511,7 @@ impl SaApp {
                     // Sc = the last measurement in the Harmonics window (also the document's
                     // carrier, G-5).
                     if let Some((doc, fc)) = doc.map(|d| (d, carrier)) {
+                        self.harm_measures += 1;
                         self.shared.set_sc(fc);
                         if let Some(n) = self.graph.get_mut(doc) {
                             n.params
@@ -2752,6 +2778,19 @@ impl SaApp {
             }
             Command::MarkersHelp => self.show_mouse_help = true,
             Command::About => self.show_about = true,
+            Command::UserGuide => {
+                let slug = self.help.current_slug();
+                self.help.open_at(slug);
+            }
+            Command::ContextHelp => self.context_help(ctx),
+            Command::TourFirstSteps | Command::TourPsk | Command::TourFsk | Command::TourOfdm => {
+                if let Some(t) = crate::tour::TourId::ALL
+                    .into_iter()
+                    .find(|t| t.command() == cmd)
+                {
+                    self.start_tour(t);
+                }
+            }
             // View and Functions: the active sonogram window.
             _ => {
                 let Some(id) = self.active else {
@@ -2987,6 +3026,7 @@ impl SaApp {
                 .filter(|m| matches!(m, Menu::Sonogram | Menu::LowerToolbar));
             let r = self.tools_menu(ui, &env, &mut clicked, force);
             ids.push(("Tools", r.id));
+            let force_tours = self.startup_menu == Some(Menu::Tours);
             let r = ui.menu_button("Help", |ui| {
                 for c in commands::in_menu(Menu::Help) {
                     if c.sep {
@@ -2995,6 +3035,24 @@ impl SaApp {
                     if commands::menu_item(ui, c.cmd, &env) {
                         clicked = Some(c.cmd);
                     }
+                    // Help ▸ Tours ▸ … under the help items (X-1).
+                    if c.cmd != Command::ContextHelp {
+                        continue;
+                    }
+                    if force_tours {
+                        let next = ui.next_auto_id();
+                        egui::containers::menu::MenuState::from_ui(ui, |st, _| {
+                            st.open_item =
+                                Some(egui::containers::menu::SubMenu::id_from_widget_id(next));
+                        });
+                    }
+                    ui.menu_button(Menu::Tours.title(), |ui| {
+                        for c in commands::in_menu(Menu::Tours) {
+                            if commands::menu_item(ui, c.cmd, &env) {
+                                clicked = Some(c.cmd);
+                            }
+                        }
+                    });
                 }
             });
             ids.push(("Help", r.response.id));
@@ -3940,6 +3998,11 @@ impl SaApp {
             if r.inner || r.backdrop_response.clicked() {
                 self.show_mouse_help = false;
             }
+            // F1 in this modal (the shortcuts are off while it is open): its guide section.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                self.show_mouse_help = false;
+                self.help.open_topic(crate::help::Topic::Markers);
+            }
         }
         let info_id = Id::unique("signal_info_window");
         if self.mdi.take_close(info_id) {
@@ -4000,6 +4063,10 @@ impl SaApp {
             });
             if r.inner || r.backdrop_response.clicked() {
                 self.show_about = false;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                self.show_about = false;
+                self.help.open_topic(crate::help::Topic::About);
             }
         }
     }
@@ -4230,6 +4297,11 @@ fn info_grid(
 }
 
 impl eframe::App for SaApp {
+    /// The tour signals of this process are removed at exit (X-1).
+    fn on_exit(&mut self) {
+        crate::tour::cleanup();
+    }
+
     /// Runs every frame, also when the window is occluded or minimized (eframe then skips
     /// `ui`). Screenshot mode asks for the UI to run and paint anyway — a terminal or another
     /// window covering the new window must not stall the screenshot.
@@ -4247,7 +4319,14 @@ impl eframe::App for SaApp {
         let ctx = ui.ctx().clone();
         // Keyboard commands (X-2), on the windows of the last frame.
         self.mdi.begin_frame();
-        let pressed = commands::dispatch(&ctx);
+        // Widgets register their tour anchors only while a tour runs (X-1).
+        crate::tour::set_active(&ctx, self.tour.is_some());
+        // The tour callout owns the keyboard while the pointer is over it (X-1).
+        let pressed = if self.tour_owns_keyboard(&ctx) {
+            Vec::new()
+        } else {
+            commands::dispatch(&ctx)
+        };
         if !pressed.is_empty() {
             let env = self.cmd_env();
             for c in pressed {
@@ -4324,6 +4403,7 @@ impl eframe::App for SaApp {
             self.generator_action(a);
         }
         self.help_windows(&ctx);
+        self.help_frame(&ctx);
         self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
@@ -4344,6 +4424,8 @@ impl eframe::App for SaApp {
                 Err(e) => self.errors.push(format!("Export image: {e}")),
             }
         }
+        // Help ▸ Tours: the callout over everything, on this frame's windows (X-1).
+        self.tour_frame(&ctx);
 
         let computing = self.views.values().any(|v| v.sono.is_computing())
             || self.spectra.iter().any(|s| s.computing)
@@ -4387,8 +4469,14 @@ impl eframe::App for SaApp {
             // screenshot is taken at once (it shows the error).
             // The missing-source dialog of `--session` waits for the user: shown as it is.
             let asking = self.session_prompt.is_some();
+            // A tour (`--tour`): until its steps are done and its windows are settled.
+            let touring = self
+                .tour
+                .as_ref()
+                .is_some_and(|t| t.busy() || (!self.views.is_empty() && !settled));
             let loading = !self.jobs.is_empty()
                 || self.explorer.busy()
+                || touring
                 || (self.graph.len() < shot.expected_docs() && self.errors.is_empty() && !asking);
             if let Some(p) = &self.startup_export
                 && let Some(top) = self.mdi.top(&ctx)

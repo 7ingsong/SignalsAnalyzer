@@ -15,7 +15,8 @@
 //!   there, Br before/after compared) (O-20…O-23).
 //! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
 //!   double-click: lowest channel), constellation of the channel (absolute / relative, Each /
-//!   Start+), virtual shift, Sync to pilot, Auto (pilots), modulation per channel and model
+//!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
+//!   channel and model
 //!   A/B/C, channels × symbols matrix (O-30…O-36).
 //!
 //! All heavy work runs in background jobs; the triangle map / stability / spectra /
@@ -210,7 +211,7 @@ pub struct OfdmWin {
     k_selected: Option<usize>,
     /// Run List of K when ADP finishes.
     k_auto: bool,
-    /// Apply Auto (pilots) once to the next channel result (screenshot mode).
+    /// Apply Auto (pilots / service symbols) once to the next channel result (screenshot mode).
     auto_correct_once: bool,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
@@ -245,6 +246,16 @@ impl std::fmt::Debug for OfdmWin {
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
+}
+
+/// Status line of a Sync to pilot / Auto correction, with its warning (an assumption the
+/// data do not settle).
+fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String {
+    let mut t = format!("{what}: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls);
+    if let Some(w) = &s.warning {
+        t.push_str(&format!(" — {w}"));
+    }
+    t
 }
 
 /// Map an analysis result to the job value (cancellation → job cancelled).
@@ -781,13 +792,13 @@ impl OfdmWin {
         } else {
             None
         };
-        if let Some(s) = fix {
+        if let Some(s) = &fix {
             let mut q = a.params;
             q.offset_hz = s.offset_hz;
             q.ls = s.ls;
             q.rotation = s.rotation;
             self.chp = Some(q);
-            self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+            self.status = Some(sync_status("Auto", s));
         }
         self.ch = Some(Arc::new(a));
         self.spec_cache = None;
@@ -931,7 +942,10 @@ impl OfdmWin {
                 (Tab::CalcK, "Calculator K"),
                 (Tab::Channels, "Channels"),
             ] {
-                ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
+                let r = ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
+                if crate::tour::active(ui.ctx()) {
+                    crate::tour::anchor(ui, &format!("ofdm:tab:{name}"), r.rect);
+                }
             }
             ui.separator();
             if let Some(p) = running(&self.prep_job) {
@@ -1025,17 +1039,17 @@ impl OfdmWin {
                         .desired_width(140.0)
                         .show_percentage(),
                 );
-            } else if ui
-                .add_enabled(
+            } else if crate::tour::anchored(
+                ui.add_enabled(
                     self.prep.is_some(),
                     egui::Button::new(RichText::new("Find CT").strong()),
                 )
                 .on_hover_text(
-                    "2-D search over (LS, LU) of the CP correlation triangle (O-1); results \
-                     sorted by Am",
-                )
-                .clicked()
-            {
+                    "2-D search over (LS, LU) of the CP correlation triangle (O-1); \
+                         results sorted by Am",
+                ),
+                "ofdm:findct",
+            ) {
                 self.start_find_ct();
             }
             if let (Some(r), Some(t)) = (&self.ct_result, self.ct_elapsed) {
@@ -1496,16 +1510,17 @@ impl OfdmWin {
                     j.cancel();
                 }
                 ui.add(egui::ProgressBar::new(j.progress()).desired_width(140.0));
-            } else if ui
-                .add_enabled(
+            } else if crate::tour::anchored(
+                ui.add_enabled(
                     self.cand.is_some(),
                     egui::Button::new(RichText::new("ADP").strong()),
                 )
                 .on_hover_text(
-                    "Recheck CT, exact Br, frequency offset, positive triangle, channels (O-10)",
-                )
-                .clicked()
-            {
+                    "Recheck CT, exact Br, frequency offset, positive triangle, channels \
+                         (O-10)",
+                ),
+                "ofdm:adp",
+            ) {
                 self.start_adp();
             }
             ui.separator();
@@ -1716,13 +1731,13 @@ impl OfdmWin {
                     .speed(0.0005)
                     .max_decimals(4),
             );
-            if ui
+            let r = ui
                 .button(RichText::new("List of K").strong())
                 .on_hover_text(
                     "SRnew = n·Br in [SR, 2·SR]; odd LU and implausible entries removed (O-20)",
-                )
-                .clicked()
-            {
+                );
+            crate::tour::anchor(ui, "ofdm:klist", r.rect);
+            if r.clicked() {
                 self.run_k_list();
             }
             if ui.checkbox(&mut self.k_by_k, "sort by K").changed()
@@ -2060,12 +2075,18 @@ impl OfdmWin {
                 q.offset_hz = s.offset_hz;
                 q.rotation = s.rotation;
                 self.chp = Some(q);
-                self.status = Some(format!("Synced: residual {:+.4} Hz", s.residual_hz));
+                self.status = Some(sync_status("Synced", &s));
                 self.start_channels();
             }
             if ui
-                .add_enabled(!a.pilots.is_empty(), egui::Button::new("Auto (pilots)"))
-                .on_hover_text("Frequency and LS from all pilots (O-36)")
+                .add_enabled(
+                    !a.pilots.is_empty() || a.service.is_some(),
+                    egui::Button::new("Auto"),
+                )
+                .on_hover_text(
+                    "Frequency and LS from all pilots, or from the service symbols of every \
+                     channel: stops the absolute constellations (O-36)",
+                )
                 .clicked()
                 && let Some(s) = a.auto_correct()
             {
@@ -2074,7 +2095,7 @@ impl OfdmWin {
                 q.ls = s.ls;
                 q.rotation = s.rotation;
                 self.chp = Some(q);
-                self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+                self.status = Some(sync_status("Auto", &s));
                 self.start_channels();
             }
             ui.separator();
@@ -2087,7 +2108,7 @@ impl OfdmWin {
                 a.service
                     .map(|(n, s)| format!(", service symbols Each {n} Start+ {s}"))
                     .unwrap_or_default(),
-                a.model.describe()
+                a.formation.describe()
             ));
         });
         let h = ui.available_height();
@@ -2589,6 +2610,38 @@ fn br_text(br: f64, unc: f64) -> String {
         format!("{br:.6} Bd  (exact: LS snapped)")
     } else {
         format!("{br:.6} Bd  (± {unc:.1e})")
+    }
+}
+
+/// The window's buttons for the tours (X-1, "Do it for me").
+impl OfdmWin {
+    /// ADP tab ▸ ADP.
+    pub fn press_adp(&mut self) {
+        self.tab = Tab::Adp;
+        self.start_adp();
+    }
+
+    /// Calculator K ▸ List of K.
+    pub fn press_list_of_k(&mut self) {
+        self.tab = Tab::CalcK;
+        self.run_k_list();
+    }
+
+    /// Channels of the candidate (as a double-click on it).
+    pub fn press_channels(&mut self) {
+        self.chp = self.channel_params_from_candidate();
+        self.tab = Tab::Channels;
+        self.start_channels();
+    }
+
+    /// List of K has a result.
+    pub fn has_k_list(&self) -> bool {
+        self.k_list.is_some()
+    }
+
+    /// The channel analysis has a result.
+    pub fn has_channels(&self) -> bool {
+        self.ch.is_some()
     }
 }
 

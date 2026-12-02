@@ -15,6 +15,7 @@ mod export;
 mod fsk_view;
 mod gen_dialog;
 mod harmonics_view;
+mod help;
 mod hist_panel;
 mod history;
 mod info_overlay;
@@ -30,6 +31,7 @@ mod sa_icons;
 mod screenshot;
 mod sonogram_view;
 mod spectrum_view;
+mod tour;
 mod ui_kit;
 mod view_state;
 mod vmw_view;
@@ -159,9 +161,10 @@ struct Args {
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
-    /// `shortcuts` (Help › Keyboard Shortcuts) or `menu-file` / `menu-windows` /
-    /// `menu-tools` / `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` (that menu of the menu bar,
-    /// with its shortcuts). Repeatable.
+    /// `shortcuts` (Help › Keyboard Shortcuts), `help` (Help › User Guide, at
+    /// `--help-section`) or `menu-file` / `menu-windows` / `menu-tools` /
+    /// `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` / `menu-help-tours` (that
+    /// menu of the menu bar, with its shortcuts). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -176,6 +179,17 @@ struct Args {
     /// Open a saved session (File ▸ Open Session…, E-5).
     #[arg(long, value_name = "FILE")]
     session: Option<PathBuf>,
+    /// Section of Help ▸ User Guide shown by `--show help`: its anchor (e.g. `phaseplane`,
+    /// `ofdm-analysis`) as in the guide's links.
+    #[arg(long, value_name = "SLUG")]
+    help_section: Option<String>,
+    /// Start a tour of Help ▸ Tours: first-steps, psk, fsk, ofdm.
+    #[arg(long, value_name = "NAME")]
+    tour: Option<String>,
+    /// With --tour: show this step (1-based); the steps before it are done for you ("Do it
+    /// for me").
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    tour_step: usize,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -296,17 +310,20 @@ fn main() -> eframe::Result {
         (false, false, false, false);
     let (mut show_shortcuts, mut show_menu) = (false, None);
     let mut show_history = false;
+    let mut show_help = None;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
         let menu = s.strip_prefix("menu-").and_then(|m| {
             use commands::Menu;
-            Some(match m.strip_prefix("tools-").unwrap_or(m) {
+            let m = m.strip_prefix("tools-").unwrap_or(m);
+            Some(match m.strip_prefix("help-").unwrap_or(m) {
                 "file" => Menu::File,
                 "windows" => Menu::Windows,
                 "tools" => Menu::Tools,
                 "help" => Menu::Help,
                 "sonogram" => Menu::Sonogram,
                 "toolbar" | "lower-toolbar" => Menu::LowerToolbar,
+                "tours" => Menu::Tours,
                 _ => return None,
             })
         });
@@ -317,16 +334,30 @@ fn main() -> eframe::Result {
             "generator" | "gen" => show_generator = true,
             "history" => show_history = true,
             "shortcuts" | "keys" => show_shortcuts = true,
+            "help" | "guide" => {
+                show_help = Some(args.help_section.clone().unwrap_or_default());
+            }
             _ if menu.is_some() => show_menu = menu,
             _ => {
                 eprintln!(
                     "unknown --show '{s}' (popup, presets, open, generator, history, shortcuts, \
-                     menu-file, menu-windows, menu-tools, menu-tools-sonogram, menu-tools-toolbar, menu-help)"
+                     help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
+                     menu-tools-toolbar, menu-help, menu-help-tours)"
                 );
                 std::process::exit(2);
             }
         }
     }
+    let tour = match &args.tour {
+        Some(name) => match tour::TourId::parse(name) {
+            Some(t) => Some((t, args.tour_step.max(1) - 1)),
+            None => {
+                eprintln!("unknown tour '{name}' (first-steps, psk, fsk, ofdm)");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let generate = match &args.generate {
         Some(g) => match sa_gen::GenSpec::parse_args(&g.split_whitespace().collect::<Vec<_>>()) {
             Ok(s) => Some(s),
@@ -394,6 +425,8 @@ fn main() -> eframe::Result {
         generate,
         show_shortcuts,
         show_menu,
+        show_help,
+        tour,
         export_window: args.export_window,
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,

@@ -21,8 +21,9 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
 10. [Saving, sessions and undo](#saving-sessions-and-undo)
 11. [Export](#export)
 12. [Keyboard shortcuts](#keyboard-shortcuts)
-13. [Screenshot mode](#screenshot-mode)
-14. [Known limitations](#known-limitations)
+13. [Help and tours](#help-and-tours)
+14. [Screenshot mode](#screenshot-mode)
+15. [Known limitations](#known-limitations)
 
 ## Basic rules
 
@@ -486,9 +487,45 @@ has focus or a modal dialog is open.
 | ⌘L | ALC | ⌘D | 20. Shift band down |
 | ⌘/ | Keyboard Shortcuts | ⇧⌘C | 22. Copy V fragment |
 | ⌘Q | Exit | ⌘R | 23. Resample |
+| F1 or ? | Help on this window | | |
 
 SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, and ←/→
 move the OFDM marker.
+
+## Help and tours
+
+### User Guide
+
+**Help ▸ User Guide...** shows this guide in a window: the contents on the left (every
+section), the chapter on the right, and a **Search** field that keeps only the sections
+containing all the words typed and highlights them. Links between sections work; **◀ Back**
+returns to the section shown before. The guide is built into the program, so it always
+matches the version you run.
+
+**Context help**: **F1** (or **?**) opens the guide at the section about the topmost window,
+and every module window has **Help on this window** in the popup menu of its title bar
+(sonogram, WaveForm, PhasePlane, Harmonics, FSK dem, OFDM, AOF, Spectrum, Open file, Signal
+Generator...).
+
+### Tours
+
+SA's **Demo** menu replayed clips that drove the interface. **Help ▸ Tours** runs guided tours
+instead, on a test signal the tour generates when it starts (written to the temporary folder;
+no files are needed):
+
+| Tour | What it shows |
+|---|---|
+| First steps | Open the generated file, read the sonogram, V and H markers, the Info overlay, zoom |
+| PSK/QAM analysis | Envelope and ADP for Br, X^4 for the carrier, PhasePlane and Start, the ISD corrector on a multipath QAM-16 |
+| FSK/MFSK analysis | Copy, Shift band down, Resample, ADP, the phase detector, WF Sum and Count freqs, the MFSK demodulator |
+| OFDM with a cyclic prefix | Find CT, the triangle with the largest Am, ADP, List of K, Channels |
+
+Every step shows a callout next to the control it is about and highlights it. Do the step in
+the window yourself (the tour notices it and shows **Done**), or press **Do it for me**: the
+tour sets the markers, presses the toolbar function, opens the module or presses Start for
+you. **Next**, **Back**, **Skip** and **Exit** move through the tour; **Esc** ends it. The
+windows stay open when the tour ends, so you can continue from there. While the pointer is
+over the callout, the keyboard shortcuts (Space too) do not reach the application.
 
 ## Screenshot mode
 
@@ -510,7 +547,9 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
-| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `shortcuts` or a menu (`menu-file`, `menu-tools`...) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
+| `--help-section SLUG` | The section of `--show help`: its anchor, e.g. `phaseplane` or `ofdm-analysis` |
+| `--tour NAME --tour-step N` | Start a tour (`first-steps`, `psk`, `fsk`, `ofdm`) and show step N; the steps before it are done with "Do it for me" |
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |
 | `--export-window FILE` | Also export the topmost window as PNG or PDF |
 | `--session FILE` | Open a saved session |

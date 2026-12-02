@@ -47,7 +47,7 @@ jobs:
 
       - name: Test (fast suite; the OFDM sweeps run in the job below)
         shell: bash
-        run: scripts/test.sh fast
+        run: scripts/test.sh fast --no-fail-fast
 
   ofdm:
     name: OFDM suites (release)

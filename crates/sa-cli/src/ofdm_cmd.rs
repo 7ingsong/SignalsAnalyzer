@@ -823,6 +823,11 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     if a.auto
         && let Some(s) = ch.auto_correct()
     {
+        if let Some(w) = &s.warning
+            && !a.input.json
+        {
+            writeln!(out, "warning: auto: {w}")?;
+        }
         cp.offset_hz = s.offset_hz;
         cp.ls = s.ls;
         ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
@@ -883,7 +888,8 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Model {}; dominant modulation {}",
+        "Model {}; pilots: {}; dominant modulation {}",
+        ch.formation.describe(),
         ch.model.describe(),
         ch.dominant_modulation().map_or("?", |m| m.label())
     )?;
@@ -898,6 +904,14 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             p.bin as f64 * ch.shift + cp.offset_hz,
             p.coherence,
             p.boost_db
+        )?;
+    }
+    if let Some(b) = ch.dc_carrier {
+        writeln!(
+            out,
+            "DC carrier bin {} ({:.2} Hz): residual carrier at the centre, not a pilot",
+            b,
+            b as f64 * ch.shift + cp.offset_hz
         )?;
     }
     if let Some((n, s)) = ch.service {

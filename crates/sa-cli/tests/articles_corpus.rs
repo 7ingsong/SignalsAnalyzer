@@ -735,13 +735,12 @@ fn m_item142_dcf77_whole_file_demod_finishes() {
     assert!(o.is_some(), "did not finish within 30 s");
 }
 
-/// GAP (k-list): Tandeme is native at 9600 Hz (LS 315, LU 256, LG 59,
-/// K 59/256 = TANDEM Magic K), but List of K drops SRnew = 315*Br =
-/// 9599.998 < SRcurrent (no tolerance on the lower bound) and ranks 3/13
-/// with dev 0.063 above the exact 59/256 match (dev 0.000, #5 at 19200 Hz).
+/// item241 Tandeme List of K (was a gap): native at 9600 Hz (LS 315, LU 256, LG 59,
+/// K 59/256 = TANDEM Magic K). SRnew = 315*Br = 9599.998 is kept (the SR bounds have the
+/// accuracy of a measured Br) and the exact 59/256 ranks above 3/13 (dev 0.063).
 #[test]
-#[ignore = "GAP: k-list lower SR bound has no tolerance; score ranks dev>0 above exact Magic K"]
-fn gap_item241_tandeme_klist() {
+#[ignore = "corpus"]
+fn m_item241_tandeme_klist() {
     let f = need!("item241/files/tandeme.wav");
     let k = ok(&["ofdm", "k-list", &f, "--br", "30.476184", "--top", "3"]);
     let r = row1(&k);
@@ -752,12 +751,12 @@ fn gap_item241_tandeme_klist() {
     );
 }
 
-/// GAP (O-36 pilots auto-correct): on WinDrm resampled to 8061.58 Hz,
-/// `ofdm channels --auto` moves the offset from +21.87 to +12.50 Hz and
-/// keeps only 6 of the 51 channels (2 of 3 pilots).
+/// item241 WinDrm `channels --auto` (O-36, was a gap): the pilots turn by the grid rotation
+/// 2π·m·K = −π/2 per symbol (a whole-bin relabelling, not an offset); auto-correct moved the
+/// shift by Br/4 and kept 6 of 51 channels. Now 51 channels at +21.87 Hz.
 #[test]
-#[ignore = "GAP: ofdm channels --auto (pilot correction) loses the channel grid on WinDrm"]
-fn gap_item241_windrm_channels_auto() {
+#[ignore = "corpus"]
+fn m_item241_windrm_channels_auto() {
     let f = need!("item241/files/windrm.wav");
     let d = tmp("windrm");
     let rs = p(&d.join("rs.wav"));
@@ -768,12 +767,12 @@ fn gap_item241_windrm_channels_auto() {
     assert_eq!(num_after(&c, "Channels: ") as i64, 51, "{c}");
 }
 
-/// GAP (channel count threshold): OFDM-59 at 11000 Hz has 59 channels
-/// (author: CH_Down 8 ... CH_Up 66); the edge channel 66 is ~13 dB above the
-/// floor but 20 dB under the peak and is dropped -> 58.
+/// item241 OFDM-59 at 11000 Hz (was a gap): 59 channels (author: CH_Down 8 ... CH_Up 66);
+/// the edge channel 66 (20 dB under the level, 8.6 dB over its noise, continuing the
+/// roll-off) counts.
 #[test]
-#[ignore = "GAP: edge channel dropped by the occupancy threshold (58 instead of 59)"]
-fn gap_item241_ofdm59_channel_count() {
+#[ignore = "corpus"]
+fn m_item241_ofdm59_channel_count() {
     let f = need!("item241/files/ofdm_59.wav");
     let d = tmp("ofdm59");
     let rs = p(&d.join("r11000.wav"));
@@ -926,24 +925,162 @@ fn gap_item142_dcf77_clock_lock() {
     assert!(o.contains("clock locked"), "{o}");
 }
 
-/// GAP (ADP LU display): on MIL-STD-188-110A 16 tone ADP prints
-/// "LU 59 (exact 60.0000), LG 29" and then warns LU 59 fits better than 60,
-/// although the fractional LU is exactly 60 (K 7/15 at 6600 Hz).
+/// article415 ADP LU (was a gap): the integer LU / LG follow the CP fit (LU 60.0000,
+/// LG 28) where the triangle recheck preferred LU 59 by a hair.
 #[test]
-#[ignore = "GAP: ADP integer LU disagrees with its own exact LU (59 vs 60.0000)"]
-fn gap_article415_adp_lu() {
+#[ignore = "corpus"]
+fn m_article415_adp_lu() {
     let f = need!("article415/files/signal228_f1.wav");
     let o = adp(&[&f, "--lu", "60", "--lg", "28"]);
     assert_eq!(num_after(&o, "LU ") as i64, 60, "{o}");
 }
 
-/// GAP (Find CT on short fragments with a preamble): CIS-112 with the
-/// author's selection 0.063..3.523 s and Symbols 20 ranks LU 323 / LG 174
-/// first; the author (and our whole-file search) get LU 430 / LG 66.
+/// item222 CIS-112 Find CT on the author's fragment (was a gap): the first 20 symbols are
+/// a noise symbol and the tone preamble (no reliable triangle); the later windows of the
+/// fragment give LU 430 / LG 66 (author: LS 496, LG 66).
 #[test]
-#[ignore = "GAP: Find CT ranks a wrong triangle on the short CIS-112 fragment"]
-fn gap_item222_cis112_find_ct() {
+#[ignore = "corpus"]
+fn m_item222_cis112_find_ct() {
     let f = need!("item222/files/signal229_f.wav");
     let (lu, lg, _, _) = find_ct(&[&f, "--t", "0.063:3.523", "--symbols", "20"]);
     assert_eq!((lu, lg), (430, 66));
+}
+
+/// item284 CIS-45 at its native Fd 6999.87 Hz: SA model B ("mode B", BPSK in every channel);
+/// the relative orientation turns by 4·2π·K = π per channel.
+#[test]
+#[ignore = "corpus"]
+fn m_item284_cis45_model_b() {
+    let f = need!("item284/files/signal46_f1.wav");
+    let d = tmp("cis45m");
+    let sd = p(&d.join("sd.wav"));
+    let rs = p(&d.join("fd.wav"));
+    ok(&["op", "shift_down", &f, "--f", "235:3557", "-o", &sd]);
+    ok(&["op", "resample", &sd, "--sr", "6999.866", "-o", &rs]);
+    let c = ok(&[
+        "ofdm", "channels", &rs, "--t", "0.6:10.3", "--lu", "112", "--lg", "98",
+    ]);
+    assert!(c.contains("Model B (continuous carriers)"), "{c}");
+}
+
+/// item188 MIL-39 at 7014 Hz: SA model C (channels A, pilot B). The channels are model A
+/// (no turn from channel to channel); one pilot cannot be classified: "A or C".
+#[test]
+#[ignore = "corpus"]
+fn m_item188_mil39_model() {
+    let f = need!("item188/files/signal97_f.wav");
+    let d = tmp("mil39m");
+    let r = p(&d.join("r7014.wav"));
+    ok(&["op", "resample", &f, "--sr", "7014", "-o", &r]);
+    let c = ok(&[
+        "ofdm",
+        "channels",
+        &r,
+        "--t",
+        "3.2:35.328",
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+    ]);
+    assert!(c.contains("Model A or C"), "{c}");
+}
+
+/// item134 DAB: the DC null carrier (bin 1000, the centre of 1537) is a residual carrier,
+/// not a pilot.
+#[test]
+#[ignore = "corpus"]
+fn m_item134_dab_dc_carrier() {
+    let f = need!("item134/files/signal169_f.wav");
+    let c = ok(&[
+        "ofdm",
+        "channels",
+        &f,
+        "--t",
+        "0.051:0.137",
+        "--lu",
+        "4000",
+        "--lg",
+        "984",
+    ]);
+    assert!(c.contains("DC carrier bin 1000"), "{c}");
+    assert!(!c.contains("Pilot bin 1000"), "{c}");
+}
+
+/// item241 CIS-59: `channels --auto` from the service symbols (every 7th) stops the absolute
+/// constellation of channel 66 (the author's still grid): the 4th-power orientation moves
+/// < 8° per 200 symbols on average (≈ 35° without).
+#[test]
+#[ignore = "corpus"]
+fn m_item241_cis59_auto_still() {
+    let f = need!("item241/files/signal242_f.wav");
+    let drift = |auto: bool| -> f64 {
+        let mut a = vec![
+            "ofdm", "channels", &f, "--lu", "160", "--lg", "40", "--bin", "66", "--json",
+        ];
+        if auto {
+            a.push("--auto");
+        }
+        let v: serde_json::Value = serde_json::from_str(&ok(&a)).unwrap();
+        let pts = v["constellation"]["points"].as_array().unwrap();
+        let z: Vec<(f64, f64)> = pts
+            .iter()
+            .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+            .collect();
+        // 4th-power orientation of every 200-symbol window, degrees (mod 90).
+        let ang: Vec<f64> = z
+            .chunks(200)
+            .filter(|c| c.len() == 200)
+            .map(|c| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for &(x, y) in c {
+                    let (a, b) = (x * x - y * y, 2.0 * x * y);
+                    re += a * a - b * b;
+                    im += 2.0 * a * b;
+                }
+                im.atan2(re).to_degrees() / 4.0
+            })
+            .collect();
+        let steps: Vec<f64> = ang
+            .windows(2)
+            .map(|w| {
+                let d = (w[1] - w[0]).rem_euclid(90.0);
+                d.min(90.0 - d)
+            })
+            .collect();
+        steps.iter().sum::<f64>() / steps.len() as f64
+    };
+    let (before, after) = (drift(false), drift(true));
+    assert!(
+        after < 8.0 && after < before / 3.0,
+        "mean drift per 200 symbols {before:.1}° → {after:.1}°"
+    );
+}
+
+/// item188 MIL-39 at 7014 Hz: `channels --auto` keeps the ADP offset (+10.03 Hz). The pilot
+/// at bin 7 is a continuous (model-B) carrier turning by 2π·(17/64)·7 per symbol; taken for
+/// a grid rotation it moved the offset to +12.75 Hz.
+#[test]
+#[ignore = "corpus"]
+fn m_item188_mil39_channels_auto() {
+    let f = need!("item188/files/signal97_f.wav");
+    let d = tmp("mil39a");
+    let r = p(&d.join("r7014.wav"));
+    ok(&["op", "resample", &f, "--sr", "7014", "-o", &r]);
+    let args = [
+        "ofdm",
+        "channels",
+        &r,
+        "--t",
+        "3.2:35.328",
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+    ];
+    let a = num_after(&ok(&args), "offset ");
+    let mut aa = args.to_vec();
+    aa.push("--auto");
+    let b = num_after(&ok(&aa), "offset ");
+    assert_abs("offset after --auto", b, a, 0.1);
 }

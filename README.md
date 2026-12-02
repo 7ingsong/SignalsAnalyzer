@@ -11,7 +11,11 @@ symbol rate and carrier, and look inside PSK/QAM, FSK/MFSK and OFDM signals, dow
 stream for an external decoder. It is an analyzer, not a real-time receiver or protocol
 decoder. Written in Rust with egui and wgpu.
 
-![The sonogram window with V/H markers and the Info overlay (synthetic 8-FSK signal)](assets/screenshots/sonogram.jpg)
+![Sonogram of a QAM-16 signal at 1200 Bd: V/H markers on the signal, the Info overlay with the measured Br and carrier](assets/screenshots/qam16-sonogram.jpg)
+
+![PhasePlane on the same QAM-16 signal: carrier and clock locked, 16-point constellation](assets/screenshots/qam16-phaseplane.jpg)
+
+*QAM-16, 1200 Bd, carrier 1800 Hz: the sonogram with the markers and the Info overlay (Br, Sc), then PhasePlane on the marked fragment.*
 
 | | |
 |---|---|
@@ -19,8 +23,8 @@ decoder. Written in Rust with egui and wgpu.
 | PhasePlane: QAM-16 through a multipath channel, after the ISD corrector | OFDM: Find CT correlation triangle on a WinDRM-like signal |
 | ![MFSK-8 demodulator](assets/screenshots/mfsk-dem.png) | ![Open file explorer with quick preview](assets/screenshots/open-file-explorer.png) |
 | MFSK dem: phase-detector output with levels and decisions | Open file explorer: raw I/Q detected from the file name, quick preview |
-| ![Signal Generator dialog](assets/screenshots/signal-generator.png) | |
-| Signal Generator: an OFDM preset and the equivalent `sa gen` command | |
+| ![Signal Generator dialog](assets/screenshots/signal-generator.png) | ![Sonogram of an 8-FSK signal](assets/screenshots/sonogram.jpg) |
+| Signal Generator: an OFDM preset and the equivalent `sa gen` command | Sonogram of an 8-FSK signal with the waveform strip |
 
 All screenshots show synthetic signals made with `sa gen`.
 
@@ -72,6 +76,9 @@ windows); Undo / Redo of operations, closed windows, marker and sonogram edits.
 **Export**: Save As WAV / RAW with metadata (fractional sample rate, Br, carrier), window
 images as PNG / PDF, result tables as CSV, bit streams as 0/1, bytes or HEX.
 
+**Help**: the built-in user guide with search and context help (F1), and interactive tours of
+the analysis workflows on generated signals (in place of SA's Demo clips).
+
 **CLI**: every analysis is also available from the `sa` command-line tool.
 
 ## Download and install
@@ -121,8 +128,11 @@ X11 or Wayland with libxkbcommon, a Vulkan or OpenGL driver, fontconfig, and ALS
    triangle, **ADP** refines Br and counts the channels, **Channels** shows the per-channel
    constellations and pilots.
 
-**Help ▸ Keyboard Shortcuts** (⌘/) lists all shortcuts (⌘ is Ctrl on Linux and Windows). The
-[user guide](docs/USER_GUIDE.md) describes every window and function.
+**Help ▸ Tours** walks through these workflows step by step on generated signals (First steps,
+PSK/QAM, FSK/MFSK, OFDM), with **Do it for me** on every step. **Help ▸ Keyboard Shortcuts**
+(⌘/) lists all shortcuts (⌘ is Ctrl on Linux and Windows). The
+[user guide](docs/USER_GUIDE.md) describes every window and function; it is built in as
+**Help ▸ User Guide...**, and **F1** opens it at the section of the topmost window.
 
 ## Command-line tool `sa`
 

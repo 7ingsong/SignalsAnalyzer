@@ -394,29 +394,140 @@ fn local_maxima(v: &[f32], lo: usize, hi: usize) -> Vec<(usize, f64)> {
     out
 }
 
-/// O-1 Find CT on the analytic signal `z` at `sr` (see the module docs).
+/// Largest number of windows of `symbols` symbols searched by [`find_ct`] when the first one
+/// holds no reliable triangle.
+const MAX_WINDOWS: usize = 4;
+/// Am by which a later window's triangle must beat the first window's best.
+const WINDOW_MARGIN: f64 = 0.15;
+
+/// O-1 Find CT on the analytic signal `z` at `sr` (see the module docs). The `symbols`
+/// symbols are summed from `start`; when they hold no reliable triangle (best Am below
+/// [`super::adp::RELIABLE_AM`] — a preamble of tones, a noise symbol or a silent start) and
+/// the fragment has room for more windows, the following ones (up to [`MAX_WINDOWS`], a
+/// quarter of the fragment apart) are searched too and their reliable candidates merged,
+/// their apexes referred to `start` (what SA's user does with the start point of the
+/// "review": CIS-112, help item222).
 pub fn find_ct(
     z: &[Complex32],
     sr: f64,
     p: &CtParams,
     progress: Progress<'_>,
 ) -> Result<CtResult, OpError> {
-    let (ls_min, ls_max) = p.ls_bounds(sr).map_err(OpError::Invalid)?;
+    let (ls_min, _) = p.ls_bounds(sr).map_err(OpError::Invalid)?;
     if p.symbols < 2 {
         return Err(OpError::Invalid("sum at least 2 symbols".into()));
     }
     // Strong stationary carriers (CW tones in the band) are coherent at every lag: removed on
-    // a copy before the search so that they do not mask the CP.
+    // a copy before the search so that they do not mask the CP (once for all windows).
     // Only a single strong line is taken for a CW tone: several strong lines are the tones of
     // an integer-index FSK / MFSK, whose removal would leave an artificial structure.
     let mut zc = z.to_vec();
-    let mut carriers = sa_dsp::detect::remove_carriers(&mut zc, sr, (-sr / 2.0, sr / 2.0), 2);
-    let z: &[Complex32] = if carriers.len() == 1 {
-        &zc
+    let carriers = sa_dsp::detect::remove_carriers(&mut zc, sr, (-sr / 2.0, sr / 2.0), 2);
+    let (z, carriers): (&[Complex32], Vec<f64>) = if carriers.len() == 1 {
+        (&zc, carriers)
     } else {
-        carriers.clear();
-        z
+        (z, Vec::new())
     };
+    let start = p.start.min(z.len());
+    let avail = z.len() - start;
+    // Windows a quarter of the fragment apart, at least `symbols` symbols at the shortest LS
+    // (each window's search shrinks its LS range to what still fits).
+    let win = (avail / MAX_WINDOWS).max(p.symbols.max(2) * ls_min.max(1));
+    let windows = (avail / win.max(1)).clamp(1, MAX_WINDOWS);
+    // The first window reports on [0, 0.75] when more may follow (they share the rest).
+    let first_share = if windows > 1 { 0.75 } else { 1.0 };
+    let mut r = find_ct_at(z, &carriers, sr, p, 0, &stage(progress, 0.0, first_share))?;
+    let best = r.candidates.first().map_or(0.0, |c| c.am);
+    if windows < 2 || best >= super::adp::RELIABLE_AM {
+        if progress(1.0).is_break() {
+            return Err(OpError::Cancelled);
+        }
+        return Ok(r);
+    }
+    let mut from = 0usize;
+    let mut top = best;
+    for j in 1..windows {
+        let mut q = *p;
+        q.start = start + j * win;
+        let step = (1.0 - first_share) / (windows - 1) as f32;
+        let f0 = first_share + (j - 1) as f32 * step;
+        // The window's own ACF (a preamble at the start would dominate the fragment's).
+        let rj = match find_ct_at(
+            z,
+            &carriers,
+            sr,
+            &q,
+            q.start,
+            &stage(progress, f0, f0 + step),
+        ) {
+            Ok(rj) => rj,
+            Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+            // A window too short for the LS range: nothing to add.
+            Err(_) => continue,
+        };
+        r.evaluated += rj.evaluated;
+        // Only reliable triangles of a later window that summed all `symbols` symbols and beat
+        // the first window's best by WINDOW_MARGIN are taken (the maximum over windows of
+        // noise-level triangles, or of a few symbols whose Am is not calibrated, would rank
+        // noise above a weak genuine triangle of the first window: q15x25, item134; a lucky
+        // window must not make a weak signal look reliable).
+        let usable = |c: &CtCandidate| {
+            c.am >= super::adp::RELIABLE_AM.max(best + WINDOW_MARGIN) && c.symbols >= p.symbols
+        };
+        for &pk in &rj.lu_peaks {
+            if !r.lu_peaks.iter().any(|q| q.0 == pk.0) {
+                r.lu_peaks.push(pk);
+            }
+        }
+        r.ls_range = (
+            r.ls_range.0.min(rj.ls_range.0),
+            r.ls_range.1.max(rj.ls_range.1),
+        );
+        if let Some(c) = rj.candidates.iter().find(|c| usable(c))
+            && c.am > top
+        {
+            top = c.am;
+            from = q.start;
+        }
+        for mut c in rj.candidates.into_iter().filter(usable) {
+            // Apex referred to `start` (the window started j·win samples later).
+            c.apex = ((q.start - start) as f64 + c.apex).rem_euclid(c.ls_frac.max(1.0));
+            // Near duplicates (|ΔLU| ≤ 1, |ΔLS| ≤ 1) are one candidate.
+            match r
+                .candidates
+                .iter_mut()
+                .find(|d| d.lu.abs_diff(c.lu) <= 1 && d.ls.abs_diff(c.ls) <= 1)
+            {
+                Some(d) if d.am >= c.am => {}
+                Some(d) => *d = c,
+                None => r.candidates.push(c),
+            }
+        }
+    }
+    r.candidates.sort_by(|a, b| b.am.total_cmp(&a.am));
+    r.candidates.truncate(p.max_results.max(1));
+    if from > start {
+        r.warnings.push(format!(
+            "no reliable triangle in the first {} symbols (Am {best:.2}, a preamble?): the best \
+             one is {} samples later (Am {top:.2})",
+            p.symbols,
+            from - start
+        ));
+    }
+    Ok(r)
+}
+
+/// [`find_ct`] on the symbols from `p.start` only, on `z` with the stationary carrier
+/// (`carriers`) already removed; the LU candidates from the ACF of `z[acf_from..]`.
+fn find_ct_at(
+    z: &[Complex32],
+    carriers: &[f64],
+    sr: f64,
+    p: &CtParams,
+    acf_from: usize,
+    progress: Progress<'_>,
+) -> Result<CtResult, OpError> {
+    let (ls_min, ls_max) = p.ls_bounds(sr).map_err(OpError::Invalid)?;
     let (min_k, max_k) = (p.min_k.max(1e-3), p.max_k.max(p.min_k.max(1e-3)));
     let n = z.len();
     let lu_lo = ((ls_min as f64 / (1.0 + max_k)).floor() as usize).max(2);
@@ -450,9 +561,10 @@ pub fn find_ct(
         ));
     }
     // 1. LU candidates from the ACF.
-    let acf_len = n.min(ACF_MAX_SAMPLES);
+    let acf_from = acf_from.min(n);
+    let acf_len = (n - acf_from).min(ACF_MAX_SAMPLES);
     let acf = sa_dsp::correlate::acf(
-        &Samples::Complex(z[..acf_len].to_vec().into()),
+        &Samples::Complex(z[acf_from..acf_from + acf_len].to_vec().into()),
         lu_hi + 1,
         false,
         &stage(progress, 0.0, 0.15),

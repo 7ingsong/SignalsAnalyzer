@@ -430,6 +430,11 @@ const PRESETS: [(&str, SampleType); 4] = [
     ("cu8", SampleType::U8),
 ];
 
+/// Window id of the explorer (context help, X-1).
+pub fn window_id() -> egui::Id {
+    egui::Id::unique("sa_open_file")
+}
+
 /// The Open file explorer.
 pub struct Explorer {
     pub open: bool,
@@ -677,7 +682,7 @@ impl Explorer {
             (screen.height() - 60.0).clamp(480.0, 760.0),
         );
         egui::Window::new("SA Open file")
-            .id(egui::Id::unique("sa_open_file"))
+            .id(window_id())
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -832,7 +837,7 @@ impl Explorer {
         let (line, path) = self.status_lines();
         ui.label(RichText::new(line).small());
         ui.label(RichText::new(path).small().weak());
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.close();
         }
         action

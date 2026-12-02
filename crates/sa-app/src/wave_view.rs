@@ -514,8 +514,7 @@ impl WaveView {
         self.vmw.as_mut()
     }
 
-    /// `true` while the window shows the VMW mode.
-    #[cfg(test)]
+    /// `true` while the window shows the VMW mode (also: context help, X-1).
     pub fn in_vmw(&self) -> bool {
         self.vmw_mode
     }
@@ -744,10 +743,11 @@ impl WaveView {
             {
                 self.open_vmw(signal, sel);
             }
-            ui.checkbox(&mut self.sum, "Sum").on_hover_text(
+            let r = ui.checkbox(&mut self.sum, "Sum").on_hover_text(
                 "Histogram of the visible part (W-8): yellow when the values are in Hz (phase \
                  detector), green otherwise. Right-drag sets the H markers; popup → Count freqs",
             );
+            crate::tour::anchor(ui, "tool:Sum", r.rect);
             ui.checkbox(&mut self.info, "Info");
         });
     }
