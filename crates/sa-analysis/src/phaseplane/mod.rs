@@ -17,11 +17,25 @@
 //!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
 //!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
-//!    Lock is independent of the initial Fc error (tested to ±5 % of Br). Without a
-//!    significant X^M line the symbol-rate X^M at the best of 8 timing phases is tried, then
-//!    the coarse estimate if it is > 3σ from 0. **Limitation:** cross QAM-32 has no usable
-//!    4th-power line (its normalized 4th moment nearly cancels): it needs the carrier within
-//!    the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
+//!    Lock is independent of the initial Fc error (tested to ±5 % of Br).
+//!
+//!    **Without a significant X^M line** on the first block (QAM: after the de-chirp search and
+//!    a retry on 512 symbols), in this order:
+//!    1. PSK: the strongest group of periodogram bins if it passes a strict CFAR test
+//!       ([`peak_significant`], false alarm ≈ 1e-4);
+//!    2. PSK: the X^M line of the 2048-symbol block (a fragment that starts in the noise
+//!       before a burst; a weak line);
+//!    3. PSK: a peak that passes a loose test (≈ 1e-2) and is confirmed at the same frequency
+//!       (± a drift allowance) by the same test on the next, independent block;
+//!    4. the symbol-rate X^M at the best of 8 timing phases;
+//!    5. the decision-free estimate of the first 512 symbols if it is > 3σ from 0;
+//!    6. otherwise the entered carrier is kept. (fix6: the old fallback "strongest peak > 5 %
+//!       of the mean magnitude" sat below the noise maximum and pulled a GMSK burst +730 Hz in
+//!       every PLL mode; on pure noise the AFC now moves Fc by > 1 % of Br in ≤ 1 % of the
+//!       records, through steps 4–5.)
+//!
+//!    **Limitation:** cross QAM-32 has no usable 4th-power line (its normalized 4th moment
+//!    nearly cancels): it needs the carrier within the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
 //!    **Known limitation (drift):** with a carrier drift of ≈ 5 Hz/s *and* a large initial
 //!    carrier error, the comb-member pick of PSK-8/16 can rarely land exactly Br/M off while
 //!    both lock lamps are green (4 of 72 randomized runs in the M4 review); the pick does not
@@ -475,6 +489,117 @@ pub fn coarse_offset(x: &[Complex32], sr: f64) -> f64 {
     }
     acc.arg() * sr / TAU
 }
+
+/// `true` if the strongest line of `w` within ±`lim` Hz stands out of the band's noise
+/// (the AFC's strict fallback test, false alarm ≈ 1e-4 per block): a group of 3, 7 or 15
+/// adjacent periodogram bins (a line smeared by drift spreads into its neighbours, a noise
+/// peak does not) exceeds the CFAR threshold for its width over the band's bins, the mean
+/// bin power estimated robustly as median / ln 2. The periodogram is computed at the block's
+/// own length (no zero padding: independent bins; the zero-padded first version had 13–300×
+/// the false alarms whenever the length was not a power of two).
+///
+/// It guards the AFC's fallback peak (taken when Measurement of Freq found no significant
+/// line). The old fallback, a fixed 5 % of the mean magnitude, sat below the noise maximum:
+/// X^4 of matched-filtered noise is coloured, and on pure noise its strongest peak in the band
+/// is ≈ 11 % of the mean magnitude. A GMSK burst with the V marker in the noise before it
+/// pulled the carrier +730 Hz in every PLL mode (`fix6`).
+pub fn peak_significant(w: &[Complex32], sr: f64, lim: f64) -> bool {
+    band_peak(w, sr, -lim, lim, AFC_LN_PFA_STRICT).is_some()
+}
+
+/// Periodogram of `w` (FFT at its own length: no zero padding, so the bins are independent)
+/// restricted to `[lo, hi]` Hz: `(frequencies, powers)` in frequency order.
+fn band_periodogram(w: &[Complex32], sr: f64, lo: f64, hi: f64) -> (Vec<f64>, Vec<f64>) {
+    use rustfft::num_complex::Complex as C;
+    let n = w.len();
+    let mut buf: Vec<C<f64>> = w
+        .iter()
+        .map(|v| C::new(f64::from(v.re), f64::from(v.im)))
+        .collect();
+    rustfft::FftPlanner::new()
+        .plan_fft_forward(n)
+        .process(&mut buf);
+    let df = sr / n as f64;
+    let half = n / 2;
+    (0..n)
+        .map(|j| (j + n - half) % n)
+        .map(|k| {
+            let f = if k < n - half {
+                k as f64 * df
+            } else {
+                (k as f64 - n as f64) * df
+            };
+            (f, buf[k].norm_sqr())
+        })
+        .filter(|(f, _)| *f >= lo && *f <= hi)
+        .unzip()
+}
+
+/// Group widths (bins) of the CFAR line test: a stable line falls in 1–2 bins (3 holds it
+/// wherever it lies), a drifting or Doppler-smeared one spreads over more.
+const PEAK_WIDTHS: [usize; 3] = [3, 7, 15];
+
+/// The most significant group of adjacent periodogram bins of `w` in `[lo, hi]` Hz (widths
+/// [`PEAK_WIDTHS`]) if it passes a CFAR test with a false-alarm probability `e^{−ln_pfa}` over
+/// the band and all widths (see [`peak_significant`]): returns its centre frequency.
+fn band_peak(w: &[Complex32], sr: f64, lo: f64, hi: f64, ln_pfa: f64) -> Option<f64> {
+    if w.len() < 16 {
+        return None;
+    }
+    let (f, p) = band_periodogram(w, sr, lo, hi);
+    if p.len() < 8 {
+        return None;
+    }
+    let mut sorted = p.clone();
+    sorted.sort_by(f64::total_cmp);
+    let mean = sorted[sorted.len() / 2] / std::f64::consts::LN_2;
+    if mean <= 0.0 {
+        return None;
+    }
+    let widths: Vec<usize> = PEAK_WIDTHS
+        .into_iter()
+        .filter(|&k| k == PEAK_WIDTHS[0] || 4 * k <= p.len())
+        .collect();
+    // Bonferroni over the widths.
+    let ln_pfa = ln_pfa + (widths.len() as f64).ln();
+    let mut best: Option<(f64, f64)> = None;
+    for k in widths {
+        let t = group_threshold(p.len() as f64, k, ln_pfa);
+        let mut sum: f64 = p[..k].iter().sum();
+        let mut top = (sum, 0usize);
+        for i in k..p.len() {
+            sum += p[i] - p[i - k];
+            if sum > top.0 {
+                top = (sum, i + 1 - k);
+            }
+        }
+        let excess = top.0 / (t * mean);
+        if excess > 1.0 && best.is_none_or(|b| excess > b.0) {
+            best = Some((excess, f[top.1 + k / 2]));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Threshold (in mean bin powers) of the largest of `b` sums of `k` independent exponential
+/// bins for a false alarm `e^{−ln_pfa}`: per sum `P(X > t) ≈ e^{−t}·t^{k−1}/(k−1)!`, so
+/// `t = ln b + ln_pfa + (k−1)·ln t − ln (k−1)!` (fixed point).
+fn group_threshold(b: f64, k: usize, ln_pfa: f64) -> f64 {
+    let b = b.max(2.0);
+    let lnfact: f64 = (1..k).map(|i| (i as f64).ln()).sum();
+    let mut t = b.ln() + ln_pfa + k as f64;
+    for _ in 0..30 {
+        t = (b.ln() + ln_pfa + (k as f64 - 1.0) * t.ln() - lnfact).max(1.0);
+    }
+    t
+}
+
+/// `ln(1/P_fa)` of the AFC's strict fallback-peak test (P_fa ≈ 1.2e-4 per block).
+pub const AFC_LN_PFA_STRICT: f64 = 9.0;
+/// `ln(1/P_fa)` of the loose test (P_fa ≈ 1e-2), used only with a confirming second block.
+pub const AFC_LN_PFA_LOOSE: f64 = 4.6;
+/// Carrier drift (fraction of Br) allowed between the two blocks of the loose test.
+pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
 
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
 pub const AFC_PRIOR: f64 = 0.05;
@@ -1001,16 +1126,18 @@ impl SymbolSync {
             (w, ws, line) = measure_on(n_short);
             n = n_short;
         }
-        // Without a significant line (weak QAM-32 X^4, or a line smeared by Doppler):
-        // 1. the symbol-rate X^M at the best timing phase;
-        // 2. PSK: the strongest X^M peak if it holds > 5 % of the mean magnitude (as before);
-        // 3. the coarse estimate of the *first* block (the start frequency) if > 3σ from 0;
+        // Without a significant line (weak QAM-32 X^4, a line smeared by Doppler, a fragment
+        // that starts in the noise), in this order (module docs): 1. PSK strict peak; 2. PSK
+        // long block; 3. PSK loose peak confirmed by the next block; 4. the symbol-rate X^M at
+        // the best timing phase; 5. the coarse estimate of the *first* block if > 3σ from 0;
         // otherwise the entered carrier is kept.
-        let line = line.or_else(|| {
-            if self.c.kind().is_qam() {
-                return None;
-            }
-            let t = sa_dsp::measure::tone(&ws, self.out_rate, -lim, lim)?;
+        // The fallback peak of the X^M block `w` near `f0` (refined by Measurement of Freq
+        // within ±2 bins), if it holds > 5 % of the mean magnitude.
+        let out_rate = self.out_rate;
+        let peak_line = |w: &[Complex32], ws: &Samples, f0: f64| {
+            let n = w.len();
+            let df = out_rate / n as f64;
+            let t = sa_dsp::measure::tone(ws, out_rate, f0 - 2.0 * df, f0 + 2.0 * df)?;
             let mean_abs = w.iter().map(|v| f64::from(v.norm())).sum::<f64>() / n as f64;
             (t.amp > 0.05 * mean_abs).then_some(sa_dsp::measure::LineMeasurement {
                 freq: t.freq,
@@ -1020,11 +1147,44 @@ impl SymbolSync {
                 uncertainty_hz: f64::NAN,
                 samples_used: n,
                 decimation: 1,
-                duration_s: n as f64 / self.out_rate,
+                duration_s: n as f64 / out_rate,
                 status: sa_dsp::measure::LineStatus::Ok,
                 window: sa_dsp::measure::RefineWindow::Rect,
             })
+        };
+        let psk = !self.c.kind().is_qam();
+        // 1. PSK: a peak that passes the strict test (false alarm ≈ 1e-4, [`peak_significant`]).
+        let mut line = line.or_else(|| {
+            if !psk {
+                return None;
+            }
+            let f0 = band_peak(&w[..n], out_rate, -lim, lim, AFC_LN_PFA_STRICT)?;
+            peak_line(&w[..n], &ws, f0)
         });
+        // 2. PSK: the long block (e.g. the V fragment starts in the noise before a burst; a weak
+        //    line such as the X^4 line of GMSK). After the strict peak, because a drift smears
+        //    the long block's line and the comb pick can then land Br/M off (module docs).
+        if line.is_none() && psk && nc > n {
+            let (w2, ws2, l2) = measure_on(nc);
+            if l2.is_some() {
+                (w, ws, line, n) = (w2, ws2, l2, nc);
+            }
+        }
+        // 3. PSK: a weaker peak (false alarm ≈ 1e-2) of the first block, confirmed at the same
+        //    frequency (± a drift allowance) by an equally loose local test on the next,
+        //    independent block of as many samples: a noise peak practically never repeats
+        //    (≈ 1e-2 · 1e-2), a weak or drifting line does.
+        if line.is_none() && psk && self.buf.len() >= 2 * n {
+            let fa = band_peak(&w[..n], out_rate, -lim, lim, AFC_LN_PFA_LOOSE);
+            let confirmed = fa.filter(|&fa| {
+                let wb = involution::power(&self.buf[n..2 * n], m, Normalize::Magnitude);
+                let tol = 3.0 * out_rate / n as f64 + mf * AFC_CONFIRM_DRIFT * br;
+                band_peak(&wb, out_rate, fa - tol, fa + tol, AFC_LN_PFA_LOOSE).is_some()
+            });
+            if let Some(fa) = confirmed {
+                line = peak_line(&w[..n], &ws, fa);
+            }
+        }
         let Some(t) = line else {
             if let Some((df, th)) = self.symbol_rate_afc(nc, m) {
                 self.omega = TAU * df / br;

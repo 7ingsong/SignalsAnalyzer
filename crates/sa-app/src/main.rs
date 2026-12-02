@@ -121,7 +121,8 @@ struct Args {
     measure: Vec<String>,
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
     /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
-    /// spectrum, bits=1, isd=am|xn|both, isd_degree, isd_before=1, then_n=N: re-demodulate with
+    /// spectrum, bits=1, isd=am|xn|both (Run to convergence), isd_steps=N (press Auto N times),
+    /// isd_blocks, start_after_isd=1 (press Start after the ISD job), isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result, life=0|1, nonstop=0|1, run=1: press Start, the Carrier /
     /// BR fields end on the tracked values; use life=0). Also the settings of the M5 windows: wfhist lo/hi;
     /// aof block/step; fsk2/mfsk br, levels, lo, hi, threshold, map=apco25, format, pos,
