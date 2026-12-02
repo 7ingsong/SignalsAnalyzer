@@ -468,6 +468,7 @@ fn raw_iq_with_odd_sample_count() {
     assert_eq!(sig.info.len, 2);
     assert_eq!(sig.info.kind, SignalKind::Complex);
     assert_eq!(f.read().unwrap(), sig.samples);
+    drop(f); // Windows cannot delete a file with a live mapping.
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -501,6 +502,7 @@ fn raw_length_not_multiple_of_frame_size() {
     assert_eq!(f.read_signal().unwrap().info.len, 1);
     assert_eq!(f.read_range(0, u64::MAX).unwrap().len(), 1);
     assert!(f.read_range(u64::MAX, u64::MAX).unwrap().is_empty());
+    drop(f); // Shadowing would keep the mapping alive until the end of the test.
     let f = RawFile::open(&p, raw_fmt(SampleType::F64, Endianness::Big, true)).unwrap();
     assert_eq!(f.frames(), 0);
     let sig = f.read_signal().unwrap();
@@ -510,6 +512,7 @@ fn raw_length_not_multiple_of_frame_size() {
         SignalKind::Complex,
         "empty RAW I/Q signal kind"
     );
+    drop(f); // Windows cannot delete a file with a live mapping.
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -635,13 +638,31 @@ fn write_wav_file_overwrite_and_failed_write_keeps_old_file() {
 
     // Overwrite while the old file is memory-mapped by a reader: the reader keeps seeing the old
     // content (rename replaces the directory entry instead of truncating the mapped file).
+    // Windows may refuse to replace a file that has a mapped view (ERROR_USER_MAPPED_FILE /
+    // access denied; whether it does depends on the Windows version and on `fs::rename`
+    // using POSIX rename semantics). Then the write must fail cleanly: the old file and the
+    // reader are untouched, no temp file is left, and the overwrite succeeds once the map is
+    // gone. Elsewhere the replace must succeed.
     let reader = WavFile::open(&p).unwrap();
-    write_wav_file(&p, &b, 16000.0, WavSampleFormat::Pcm16).unwrap();
+    let replaced = match write_wav_file(&p, &b, 16000.0, WavSampleFormat::Pcm16) {
+        Ok(()) => true,
+        Err(e) if cfg!(windows) => {
+            eprintln!("Windows refused to replace the mapped file: {e}");
+            assert_eq!(std::fs::read(&p).unwrap(), old_bytes);
+            assert!(!dir.join("out.wav.partial").exists());
+            false
+        }
+        Err(e) => panic!("replacing a mapped file failed: {e}"),
+    };
     assert_eq!(reader.read(ChannelSelection::LEFT).unwrap(), a);
     drop(reader);
+    if !replaced {
+        write_wav_file(&p, &b, 16000.0, WavSampleFormat::Pcm16).unwrap();
+    }
     let w = WavFile::open(&p).unwrap();
     assert_eq!(w.format().sample_rate, 16000);
     assert_eq!(w.read(ChannelSelection::LEFT).unwrap(), b);
+    drop(w); // Windows cannot delete a file with a live mapping.
     let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
     assert_eq!(entries.len(), 1, "no temp files left behind");
 

@@ -377,6 +377,7 @@ mod tests {
         ] {
             assert!(RawFile::open(&p, bad).is_err(), "{bad:?}");
         }
+        drop(f); // Windows cannot delete a file with a live mapping.
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
