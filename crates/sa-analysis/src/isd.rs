@@ -180,7 +180,7 @@ pub struct IsdSession {
 }
 
 /// Cached corrected signal and the taps it was made with.
-type CorrectedCache = (Vec<C64>, Signal);
+type CorrectedCache = (Vec<C64>, Signal, f64);
 
 /// Largest number of taps.
 pub const MAX_TAPS: usize = 201;
@@ -1061,20 +1061,37 @@ impl IsdSession {
     /// The corrected signal ([`Self::output`] as a complex document at `8·Br`), computed once
     /// per set of saved taps and cached (shared by the session's clones).
     pub fn corrected_signal(&self, progress: Progress<'_>) -> Result<Signal, OpError> {
+        self.corrected_with_residual(progress).map(|(s, _)| s)
+    }
+
+    /// [`Self::corrected_signal`] and the residual carrier (Hz) the corrector's PLL measured
+    /// on the training span ([`Self::output`]).
+    pub fn corrected_with_residual(
+        &self,
+        progress: Progress<'_>,
+    ) -> Result<(Signal, f64), OpError> {
         let taps = self.saved_taps().to_vec();
         if let Ok(g) = self.corrected.lock()
-            && let Some((t, sig)) = g.as_ref()
+            && let Some((t, sig, df)) = g.as_ref()
             && *t == taps
         {
             let _ = progress(1.0);
-            return Ok(sig.clone());
+            return Ok((sig.clone(), *df));
         }
-        let (y, sr, _) = self.output(progress)?;
+        let (y, sr, df) = self.output(progress)?;
         let sig = Signal::new(y, sr, "ISD corrected");
         if let Ok(mut g) = self.corrected.lock() {
-            *g = Some((taps, sig.clone()));
+            *g = Some((taps, sig.clone(), df));
         }
-        Ok(sig)
+        Ok((sig, df))
+    }
+
+    /// The corrector's decisions are reliable: its best MER reaches `10·log10(order) + 6` dB
+    /// (the level at which the improved algorithm switches to decision-directed LMS; PSK-8
+    /// 15 dB, QAM-16 18 dB).
+    pub fn decisions_reliable(&self) -> bool {
+        !self.c.is_unmodulated()
+            && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
     }
 
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
@@ -1093,9 +1110,17 @@ impl IsdSession {
         on_track: &mut phaseplane::TrackSink<'_>,
     ) -> Result<phaseplane::DemodResult, OpError> {
         let fc0 = self.p.carrier;
-        let sig = self.corrected_signal(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
+        let (sig, df) = self.corrected_with_residual(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
         let mut q = *params;
         q.carrier = params.carrier - fc0;
+        // Once the corrector's decisions are reliable its PLL knows the residual carrier: start
+        // there and skip the coarse AFC, whose X^M search on the corrected signal can jump to
+        // a wrong line (SA article item82, AM mode: −69.9 Hz, carrier lost after the
+        // corrector had reached 19.9 dB).
+        if self.decisions_reliable() && df.is_finite() {
+            q.carrier += df;
+            q.afc = false;
+        }
         q.br = self.p.br;
         q.rrc = None;
         q.clock_recovery = false;

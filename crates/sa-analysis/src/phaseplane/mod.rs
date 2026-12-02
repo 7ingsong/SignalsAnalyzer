@@ -765,6 +765,12 @@ pub const POWER_WATCH_HIGH: f64 = 2.0;
 /// Weight β of the decision-free power anchor of the QAM AGC.
 pub const QAM_AGC_ANCHOR: f64 = 0.1;
 
+/// Strobe samples with less power than this (re the input scale) are digital silence: the
+/// AGC, its watchdog and the clock loop hold still.
+pub const SILENCE_POWER: f32 = 1e-24;
+/// Bounds of the AGC gain (×/÷), so a long weak or silent stretch cannot overflow it.
+pub const MAX_GAIN: f64 = 1e12;
+
 /// Lowest S/N reported by the decision-free M2M4 estimate (no signal), dB.
 pub const M2M4_FLOOR_DB: f64 = -10.0;
 
@@ -897,6 +903,9 @@ pub struct SymbolSync {
     stats_from: usize,
     period_sum: (f64, usize),
     rot: f32,
+    /// Symbols that were not digital silence (the lock metrics and statistics use only
+    /// those).
+    active: usize,
 }
 
 impl SymbolSync {
@@ -947,6 +956,7 @@ impl SymbolSync {
             stats_from: 0,
             period_sum: (0.0, 0),
             rot: (p.phase_offset_deg.to_radians()) as f32,
+            active: 0,
         };
         s.reset_loops();
         s
@@ -1332,7 +1342,8 @@ impl SymbolSync {
         loop {
             let half = self.sps / 2.0;
             let reach = self.t_next + if self.offset() { half } else { 0.0 } + 3.0;
-            if reach >= (self.base + self.buf.len()) as f64 {
+            // `!(reach < end)` also ends on a NaN time (never expected: `step` keeps it finite).
+            if !(reach < (self.base + self.buf.len()) as f64) {
                 break;
             }
             self.step();
@@ -1349,9 +1360,20 @@ impl SymbolSync {
     fn step(&mut self) {
         let sps = self.sps;
         let t = self.t_next;
-        let s = self.at(t);
-        let m = self.at(t - sps / 2.0);
-        if !self.gain_init {
+        let finite = |v: Complex32| if v.is_finite() { v } else { Complex32::new(0.0, 0.0) };
+        let s = finite(self.at(t));
+        let m = finite(self.at(t - sps / 2.0));
+        // Digital silence (a zero tail, an all-zero file): nothing to regulate or measure.
+        // The AGC and its power watchdog would otherwise raise the gain without bound
+        // (1 − |z|² = 1 every symbol), the timing error became 0·∞ = NaN and the strobe time
+        // NaN, so the loop never reached the end of the input (hang on DCF77 signal234_f.wav).
+        // Silent symbols are output but do not feed the loops, the lock metrics or the
+        // statistics.
+        let silent = !(s.norm_sqr() > SILENCE_POWER || m.norm_sqr() > SILENCE_POWER);
+        if !silent {
+            self.active += 1;
+        }
+        if !self.gain_init && !silent {
             // Initial AGC from the samples around the first strobe.
             let lo = (t - 2.0 * sps).max(self.base as f64) as usize - self.base;
             let hi = ((t + 2.0 * sps) as usize - self.base).min(self.buf.len());
@@ -1391,22 +1413,24 @@ impl SymbolSync {
         };
         let ew = (zw - self.c.point(self.c.decide(zw))).norm_sqr();
         let es = (z - a).norm_sqr();
-        self.err_s.add(f64::from(es));
-        self.err_w.add(f64::from(ew));
-        if pll {
-            let sym = f64::from(self.c.symmetry());
-            self.lock_c.add((sym * f64::from(e_c)).cos());
-        }
-        if self.count >= self.stats_from {
-            let r2 = f64::from(z.norm_sqr());
-            self.moments.0 += r2;
-            self.moments.1 += r2 * r2;
-            self.moments.2 += 1;
-        }
-        if self.count >= self.stats_from && pll {
-            self.sums.0 += f64::from(es);
-            self.sums.1 += f64::from(a.norm_sqr());
-            self.sums.2 += 1;
+        if !silent {
+            self.err_s.add(f64::from(es));
+            self.err_w.add(f64::from(ew));
+            if pll {
+                let sym = f64::from(self.c.symmetry());
+                self.lock_c.add((sym * f64::from(e_c)).cos());
+            }
+            if self.count >= self.stats_from {
+                let r2 = f64::from(z.norm_sqr());
+                self.moments.0 += r2;
+                self.moments.1 += r2 * r2;
+                self.moments.2 += 1;
+            }
+            if self.count >= self.stats_from && pll {
+                self.sums.0 += f64::from(es);
+                self.sums.1 += f64::from(a.norm_sqr());
+                self.sums.2 += 1;
+            }
         }
         // Carrier loop.
         if pll {
@@ -1429,19 +1453,25 @@ impl SymbolSync {
         } else {
             1.0 - f64::from(z.norm_sqr())
         };
-        let g = 1.0 + self.p.pll.agc_step() * e_g;
-        self.gain *= g.clamp(0.5, 2.0);
-        // Power watchdog: a level step (or a loud preamble that set the initial gain) leaves
-        // the mean power far from 1; re-normalize the gain from power at once instead of
-        // waiting for the slow loop.
-        self.power.add(f64::from(z.norm_sqr()));
-        self.power_n += 1;
-        if self.power_n >= POWER_WATCH_SYMBOLS
-            && !(POWER_WATCH_LOW..=POWER_WATCH_HIGH).contains(&self.power.v)
-        {
-            self.gain /= self.power.v.max(1e-12).sqrt();
-            self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
-            self.power_n = 0;
+        if !silent {
+            let g = 1.0 + self.p.pll.agc_step() * e_g;
+            self.gain *= g.clamp(0.5, 2.0);
+            // Power watchdog: a level step (or a loud preamble that set the initial gain)
+            // leaves the mean power far from 1; re-normalize the gain from power at once
+            // instead of waiting for the slow loop.
+            self.power.add(f64::from(z.norm_sqr()));
+            self.power_n += 1;
+            if self.power_n >= POWER_WATCH_SYMBOLS
+                && !(POWER_WATCH_LOW..=POWER_WATCH_HIGH).contains(&self.power.v)
+            {
+                self.gain /= self.power.v.max(1e-12).sqrt();
+                self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
+                self.power_n = 0;
+            }
+            if !self.gain.is_finite() || self.gain <= 0.0 {
+                self.gain = 1.0;
+            }
+            self.gain = self.gain.clamp(1.0 / MAX_GAIN, MAX_GAIN);
         }
         // Clock loop.
         let mut e_t = 0.0f64;
@@ -1458,7 +1488,11 @@ impl SymbolSync {
             } else {
                 f64::from(((self.prev_s - s) * m.conj()).re) * g2
             };
-            e_t = e_t.clamp(-4.0, 4.0);
+            e_t = if e_t.is_finite() && !silent {
+                e_t.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
             self.integ += self.kt.1 * e_t;
             self.integ = self.integ.clamp(-0.05, 0.05);
             v = (self.kt.0 * e_t + self.integ).clamp(-0.25, 0.25);
@@ -1499,7 +1533,13 @@ impl SymbolSync {
         self.prev_mq = mq;
         self.prev_ok = true;
         self.t_prev = Some(t);
-        self.t_next = t + sps * (1.0 + v);
+        // Always advance (v is within ±0.25; a non-finite step falls back to one symbol).
+        let next = t + sps * (1.0 + v);
+        self.t_next = if next.is_finite() && next > t {
+            next
+        } else {
+            t + sps
+        };
     }
 
     /// Statistics of the symbols after `stats_from`.
@@ -1518,7 +1558,11 @@ impl SymbolSync {
             f64::NAN
         };
         let (base_c, base_mer) = noise_baseline(&self.c);
-        let lock = (self.lock_c.mean() - base_c) / (1.0 - base_c).max(1e-6);
+        let lock = if self.active > 0 {
+            (self.lock_c.mean() - base_c) / (1.0 - base_c).max(1e-6)
+        } else {
+            0.0
+        };
         // M2M4 S/N (no decisions): S = √((2·M2² − M4)/(2 − k_a)), N = M2 − S.
         let m2m4 = if self.moments.2 > 0 {
             let n = self.moments.2 as f64;
@@ -1530,7 +1574,9 @@ impl SymbolSync {
         } else {
             f64::NAN
         };
-        let clock_db = if self.err_s.v > 0.0 {
+        let clock_db = if self.active == 0 {
+            f64::NEG_INFINITY
+        } else if self.err_s.v > 0.0 {
             10.0 * (self.err_w.v / self.err_s.v).log10()
         } else {
             f64::INFINITY
@@ -1675,7 +1721,9 @@ pub fn isd_hint(r: &DemodResult, clock_known: bool) -> Option<&'static str> {
         return None;
     }
     let (_, base) = noise_baseline(&r.constellation);
-    (r.stats.mer_db.is_finite() && r.stats.mer_db < base + ISD_HINT_MARGIN_DB).then_some(ISD_HINT)
+    // At the M2M4 floor there is no signal at all (silence): nothing to correct.
+    let m = r.stats.mer_db;
+    (m.is_finite() && m > M2M4_FLOOR_DB + 1.0 && m < base + ISD_HINT_MARGIN_DB).then_some(ISD_HINT)
 }
 
 /// Fragment of a demodulation: the V interval (whole record without V markers).
