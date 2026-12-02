@@ -44,6 +44,9 @@ const DC_NYQUIST_DB: f32 = 6.020_6;
 /// HRes time context: STFT columns taken on each side of an output column, each a window
 /// length `⌈N/hop⌉` hops further (independent noise) — see [`crate::hres`].
 const HRES_CONTEXT: usize = 4;
+/// The pool-1 HRes power cache is used only when its span of STFT columns is at most this
+/// many times the tile's own columns (bounded memory; see `compute_region_ext`).
+const HRES_CACHE_SPAN: usize = 2;
 /// Columns between cancellation checks inside one pooled output column.
 const CANCEL_EVERY: usize = 64;
 
@@ -336,20 +339,28 @@ impl Stft {
                 plan.process_with_scratch(&mut w.real_in, &mut w.spec, &mut w.scratch)
                     .expect("buffer sizes match the plan");
                 let mut peak = f32::NEG_INFINITY;
-                for (o, s) in out.iter_mut().zip(&w.spec) {
-                    *o = self.to_db(s.norm_sqr());
-                }
                 if self.params.hres {
+                    // HRes: the dB column is derived from the linear power (DC / Nyquist
+                    // ×¼ = −6.02 dB), exactly as the cached path of `compute_region_ext`
+                    // does, so both paths are bit-identical.
                     w.pow.clear();
                     w.pow.extend(w.spec.iter().map(|s| s.norm_sqr()));
                     for k in [0, n / 2] {
                         w.pow[k] *= 0.25;
                     }
-                }
-                // DC and Nyquist have no mirror image: a DC of amplitude A reads 20·log10(A).
-                for k in [0, n / 2] {
-                    if out[k] > FLOOR_DB {
-                        out[k] = (out[k] - DC_NYQUIST_DB).max(FLOOR_DB);
+                    for (o, &q) in out.iter_mut().zip(&w.pow) {
+                        *o = self.to_db(q);
+                    }
+                } else {
+                    for (o, s) in out.iter_mut().zip(&w.spec) {
+                        *o = self.to_db(s.norm_sqr());
+                    }
+                    // DC and Nyquist have no mirror image: a DC of amplitude A reads
+                    // 20·log10(A).
+                    for k in [0, n / 2] {
+                        if out[k] > FLOOR_DB {
+                            out[k] = (out[k] - DC_NYQUIST_DB).max(FLOOR_DB);
+                        }
                     }
                 }
                 for &o in out.iter().take(n / 2 + 1) {
@@ -366,13 +377,17 @@ impl Stft {
                 w.spec[avail..].fill(Complex::new(0.0, 0.0));
                 plan.process_with_scratch(&mut w.spec, &mut w.scratch);
                 let half = n / 2;
-                for (k, o) in out.iter_mut().enumerate().take(n) {
-                    *o = self.to_db(w.spec[(k + half) % n].norm_sqr());
-                }
                 if self.params.hres {
                     w.pow.clear();
                     w.pow
                         .extend((0..n).map(|k| w.spec[(k + half) % n].norm_sqr()));
+                    for (o, &q) in out.iter_mut().zip(&w.pow) {
+                        *o = self.to_db(q);
+                    }
+                } else {
+                    for (k, o) in out.iter_mut().enumerate().take(n) {
+                        *o = self.to_db(w.spec[(k + half) % n].norm_sqr());
+                    }
                 }
                 out.iter()
                     .take(n)
@@ -542,25 +557,29 @@ impl Stft {
         // power spectrum of each STFT column the tile needs once ([first − K·m, last + K·m]).
         let m = self.params.fft_size.div_ceil(self.params.hop.max(1)).max(1);
         let n_bins = self.n_bins();
-        let cache: Option<(usize, usize, Vec<f32>)> = if hres && pool == 1 && total > 0 {
-            let lo = first_col.saturating_sub(HRES_CONTEXT * m).min(total);
-            let hi = (first_col + peaks.len() + HRES_CONTEXT * m).min(total);
-            let mut pw = vec![0.0f32; (hi - lo) * n_bins];
-            pw.par_chunks_mut(n_bins).enumerate().try_for_each_init(
-                || (self.worker(), vec![0.0f32; n_bins]),
-                |(w, tmp), (i, dst)| {
-                    if i % CANCEL_EVERY == 0 && cancel() {
-                        return Err(Cancelled);
-                    }
-                    self.column_into(w, samples, lo + i, tmp);
-                    dst.copy_from_slice(&w.pow);
-                    Ok(())
-                },
-            )?;
-            Some((lo, hi, pw))
-        } else {
-            None
-        };
+        let lo = first_col.saturating_sub(HRES_CONTEXT * m).min(total);
+        let hi = (first_col + peaks.len() + HRES_CONTEXT * m).min(total);
+        // Only when the span is at most twice the tile's own columns (small hops, i.e. large m,
+        // would need (cols + 2·K·m)·bins values — gigabytes at N = 65536 with Shear 16): then
+        // the direct path computes the context columns per output column, without the cache.
+        let cache: Option<(usize, usize, Vec<f32>)> =
+            if hres && pool == 1 && total > 0 && hi - lo <= HRES_CACHE_SPAN * peaks.len().max(1) {
+                let mut pw = vec![0.0f32; (hi - lo) * n_bins];
+                pw.par_chunks_mut(n_bins).enumerate().try_for_each_init(
+                    || (self.worker(), vec![0.0f32; n_bins]),
+                    |(w, tmp), (i, dst)| {
+                        if i % CANCEL_EVERY == 0 && cancel() {
+                            return Err(Cancelled);
+                        }
+                        self.column_into(w, samples, lo + i, tmp);
+                        dst.copy_from_slice(&w.pow);
+                        Ok(())
+                    },
+                )?;
+                Some((lo, hi, pw))
+            } else {
+                None
+            };
         out.par_chunks_mut(nb)
             .zip(peaks.par_iter_mut())
             .zip(drops.par_iter_mut())

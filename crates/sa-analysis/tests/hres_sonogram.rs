@@ -458,3 +458,53 @@ fn performance_of_a_1024_column_tile() {
         "HRes {hres} s vs plain {plain} s"
     );
 }
+
+/// Small Shear (large m = ⌈N/hop⌉): the pool-1 power cache would need (cols + 8·m)·bins values
+/// (review: ≈ 4.4 GB per tile at N = 65536, Shear 16) and is used only when its span is at
+/// most twice the tile's columns; otherwise the direct path computes the context columns per
+/// output column. Both paths give bit-identical columns, peaks and medians.
+#[test]
+fn large_m_tile_is_bounded_and_identical_to_the_cached_path() {
+    let x = weak_line(1500.0, 0.02, 2600.0 * 4.0 / SR + 0.2, 61);
+    let st = Stft::new(params(1024, 4, true), sa_core::SignalKind::Real).unwrap();
+    let nb = st.n_bins();
+    let run = |first: usize, cols: usize| {
+        let mut out = vec![0.0f32; cols * nb];
+        let mut peaks = vec![0.0f32; cols];
+        let mut med = vec![[0.0f32; 2]; cols];
+        st.compute_region_ext(
+            &x,
+            first,
+            1,
+            1,
+            0..nb,
+            &mut out,
+            &mut peaks,
+            Some(&mut med),
+            &|| false,
+        )
+        .unwrap();
+        (out, peaks, med)
+    };
+    // 64 columns, m = 256: span 64 + 2048 > 2·64 → direct path.
+    let (a, pa, ma) = run(1000, 64);
+    // 2600 columns: span ≤ 2·2600 → cached path.
+    let (b, pb, mb) = run(0, 2600);
+    assert_eq!(
+        &b[1000 * nb..1064 * nb],
+        &a[..],
+        "columns differ between the paths"
+    );
+    assert_eq!(&pb[1000..1064], &pa[..]);
+    assert_eq!(&mb[1000..1064], &ma[..]);
+    // Shear 1 at N = 4096 (m = 4096): computes (direct path) without a huge allocation.
+    let st1 = Stft::new(params(4096, 1, true), sa_core::SignalKind::Real).unwrap();
+    let nb1 = st1.n_bins();
+    let mut out = vec![0.0f32; 8 * nb1];
+    let mut peaks = vec![0.0f32; 8];
+    st1.compute_region_ext(&x, 9000, 1, 1, 0..nb1, &mut out, &mut peaks, None, &|| {
+        false
+    })
+    .unwrap();
+    assert!(out.iter().all(|v| v.is_finite()));
+}
