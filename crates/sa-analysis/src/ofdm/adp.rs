@@ -1418,6 +1418,23 @@ pub fn ofdm_adp(
         }
     }
     let lu_integer = (lu_frac - lu_frac.round()).abs() < 1e-9;
+    // The integer LU of the FFT and of the report follows the CP fit when that settled on
+    // another integer than the recheck (article415: the triangle preferred LU 59 by a hair,
+    // the CP fit gives exactly 60.0000; LU and LG must not contradict LU_frac).
+    let (lu, lg) = if !lu_unknown
+        && lu_frac.is_finite()
+        && lu_frac.round() >= 2.0
+        && (lu_frac.round() - lu as f64).abs() >= 1.0
+    {
+        let nlu = lu_frac.round() as usize;
+        let nlg = (ls - lu_frac).round().max(1.0) as usize;
+        warnings.push(format!(
+            "the CP fit gives LU {lu_frac:.4}: LU {nlu}, LG {nlg} (the triangle preferred LU {lu})"
+        ));
+        (nlu, nlg)
+    } else {
+        (lu, lg)
+    };
     if progress(0.9).is_break() {
         return Err(OpError::Cancelled);
     }

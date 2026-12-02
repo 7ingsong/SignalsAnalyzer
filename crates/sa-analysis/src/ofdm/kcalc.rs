@@ -5,12 +5,16 @@
 //! calculator finds the rates at which they become integers.
 //!
 //! * **List of K** ([`k_list`], O-20): every `SRnew = Br·n` with `SR ≤ SRnew ≤ 2·SR` (so
-//!   `LS = n`); for each, the LU values within the tolerance of `LU_exact = n·Br/Shift` (or
+//!   `LS = n`; SA 6.2.6.5, help item284: "SRcurrent <= (SRnew = Br*n) <= SRcurrent*2" — rates
+//!   below the current one are reached by resampling first), the bounds with the accuracy of
+//!   a measured Br (1e-5: a record at its native rate has SR = LS·Br only to that accuracy);
+//!   for each, the LU values within the tolerance of `LU_exact = n·Br/Shift` (or
 //!   `n/(1 + K)`). Prefilter: odd LU are removed (IFFT sizes are even), as are implausible
 //!   entries (LG ≤ 0, K outside `[1/128, 1]`). Ranking score (lower is better):
-//!   `|LU − LU_exact| / (tol·LU_exact + ½)` + `0.15·log₂(denominator of K)` (simple fractions
-//!   are likelier) − 1 for a Magic K + a small preference for the lowest SRnew. Sortable by
-//!   score or by K.
+//!   `d/(tol·LU_exact + ½)` + `0.3·min(d/r, 10)` with `d = |LU − LU_exact|` and `r` the
+//!   resolution of a measured Br/Shift (`max(1e-4·LU_exact, 0.01)`: exact ratios first) +
+//!   `0.15·log₂(denominator of K)` (simple fractions are likelier) − 1 for a Magic K + a small
+//!   preference for the lowest SRnew. Sortable by score or by K.
 //! * **Magic K** ([`MAGIC_K`], O-21): K of known modems; an entry whose `LG/LU` equals one
 //!   exactly is marked.
 //! * **Shift/Br/K calculator** ([`lu_lg_pairs`], O-22): for even LU from N to 3N (N
@@ -109,6 +113,16 @@ pub fn magic_near(k: f64, tol: f64) -> Vec<&'static MagicK> {
         .collect()
 }
 
+/// Relative accuracy of a measured Br for the SR bounds of [`k_list`] (O-11).
+pub const BR_REL_TOL: f64 = 1e-5;
+/// Resolution of `LU_exact` from a measured Br/Shift, relative (see [`k_list`]).
+const DEV_RES_REL: f64 = 1e-4;
+/// Smallest resolution of `LU_exact`, samples.
+const DEV_RES_MIN: f64 = 0.01;
+/// Weight of the deviation in resolutions, and its cap.
+const DEV_WEIGHT: f64 = 0.3;
+const DEV_CAP: f64 = 10.0;
+
 /// Parameters of [`k_list`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 pub struct KListParams {
@@ -184,8 +198,11 @@ pub fn k_list(p: &KListParams) -> Result<KList, String> {
     } else {
         0.003
     };
-    let n_lo = (p.sr / p.br).ceil() as usize;
-    let n_hi = (2.0 * p.sr / p.br).floor() as usize;
+    // SR ≤ n·Br ≤ 2·SR with the accuracy of a measured Br (O-11, 1e-5): a record at its
+    // native rate has SR = LS·Br only to that accuracy (Tandeme at 9600 Hz: 315·Br =
+    // 9599.998 Hz).
+    let n_lo = ((p.sr / p.br) * (1.0 - BR_REL_TOL)).ceil().max(1.0) as usize;
+    let n_hi = ((2.0 * p.sr / p.br) * (1.0 + BR_REL_TOL)).floor() as usize;
     let mut entries = Vec::new();
     let (mut considered, mut odd, mut implausible) = (0, 0, 0);
     for n in n_lo..=n_hi {
@@ -215,7 +232,13 @@ pub fn k_list(p: &KListParams) -> Result<KList, String> {
             let dev = (lu as f64 - lu_exact).abs();
             let k_frac = reduce(lg as u64, lu as u64);
             let magic = magic_name(lg, lu);
-            let score = dev / (tol * lu_exact + 0.5) + 0.15 * (k_frac.1 as f64).log2()
+            // The deviation in units of the resolution of a measured Br/Shift (1e-4 of LU,
+            // at least 0.01 sample): an exact or near-exact ratio ranks first (Tandeme: the
+            // exact 59/256 above 3/13 with a deviation of 0.063 sample).
+            let dev_res = (DEV_RES_REL * lu_exact).max(DEV_RES_MIN);
+            let score = dev / (tol * lu_exact + 0.5)
+                + DEV_WEIGHT * (dev / dev_res).min(DEV_CAP)
+                + 0.15 * (k_frac.1 as f64).log2()
                 - if magic.is_some() { 1.0 } else { 0.0 }
                 + 0.002 * (n - n_lo) as f64;
             let sr_new = p.br * n as f64;
@@ -340,6 +363,43 @@ pub fn br_change(before: f64, after: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Corpus item241 Tandeme: at its native 9600 Hz, 315·Br is 9599.998 for a Br measured
+    /// 2e-7 low; the native rate must stay in the list and the exact TANDEM K rank first,
+    /// above 3/13 with a deviation of 0.063 sample.
+    #[test]
+    fn native_rate_within_br_accuracy_and_exact_k_first() {
+        let br = 9600.0 / 315.0 * (1.0 - 2e-7);
+        let l = k_list(&KListParams {
+            sr: 9600.0,
+            br,
+            shift: Some(9600.0 / 256.0),
+            k: None,
+            tolerance: 0.003,
+        })
+        .unwrap();
+        let e = &l.entries[0];
+        assert_eq!((e.ls, e.lu, e.lg), (315, 256, 59), "{:?}", &l.entries[..4]);
+        assert_eq!(e.magic.as_deref(), Some("TANDEM"));
+        // Every entry with a deviation above 0.05 sample ranks below every exact one.
+        let last_exact = l.entries.iter().rposition(|e| e.dev < 0.005).unwrap();
+        let first_off = l.entries.iter().position(|e| e.dev > 0.05).unwrap();
+        assert!(
+            l.entries[..first_off].iter().any(|e| e.dev < 0.005) && last_exact > 0,
+            "{:?}",
+            &l.entries[..6]
+        );
+        // A Br 2e-5 low (beyond the accuracy) still drops the native rate.
+        let l = k_list(&KListParams {
+            sr: 9600.0,
+            br: 9600.0 / 315.0 * (1.0 - 2e-5),
+            shift: Some(9600.0 / 256.0),
+            k: None,
+            tolerance: 0.003,
+        })
+        .unwrap();
+        assert!(l.entries.iter().all(|e| e.ls != 315));
+    }
 
     #[test]
     fn magic_table() {

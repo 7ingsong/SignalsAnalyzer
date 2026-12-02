@@ -15,7 +15,8 @@
 //!   there, Br before/after compared) (O-20…O-23).
 //! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
 //!   double-click: lowest channel), constellation of the channel (absolute / relative, Each /
-//!   Start+), virtual shift, Sync to pilot, Auto (pilots), modulation per channel and model
+//!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
+//!   channel and model
 //!   A/B/C, channels × symbols matrix (O-30…O-36).
 //!
 //! All heavy work runs in background jobs; the triangle map / stability / spectra /
@@ -210,7 +211,7 @@ pub struct OfdmWin {
     k_selected: Option<usize>,
     /// Run List of K when ADP finishes.
     k_auto: bool,
-    /// Apply Auto (pilots) once to the next channel result (screenshot mode).
+    /// Apply Auto (pilots / service symbols) once to the next channel result (screenshot mode).
     auto_correct_once: bool,
     /// Start the channel analysis from the triangle (LU marker) once the map of the current
     /// key is ready (screenshot mode, as a double-click on the candidate).
@@ -2064,8 +2065,14 @@ impl OfdmWin {
                 self.start_channels();
             }
             if ui
-                .add_enabled(!a.pilots.is_empty(), egui::Button::new("Auto (pilots)"))
-                .on_hover_text("Frequency and LS from all pilots (O-36)")
+                .add_enabled(
+                    !a.pilots.is_empty() || a.service.is_some(),
+                    egui::Button::new("Auto"),
+                )
+                .on_hover_text(
+                    "Frequency and LS from all pilots, or from the service symbols of every \
+                     channel: stops the absolute constellations (O-36)",
+                )
                 .clicked()
                 && let Some(s) = a.auto_correct()
             {
@@ -2087,7 +2094,7 @@ impl OfdmWin {
                 a.service
                     .map(|(n, s)| format!(", service symbols Each {n} Start+ {s}"))
                     .unwrap_or_default(),
-                a.model.describe()
+                a.formation.describe()
             ));
         });
         let h = ui.available_height();

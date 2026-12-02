@@ -883,7 +883,8 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Model {}; dominant modulation {}",
+        "Model {}; pilots: {}; dominant modulation {}",
+        ch.formation.describe(),
         ch.model.describe(),
         ch.dominant_modulation().map_or("?", |m| m.label())
     )?;
@@ -898,6 +899,14 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             p.bin as f64 * ch.shift + cp.offset_hz,
             p.coherence,
             p.boost_db
+        )?;
+    }
+    if let Some(b) = ch.dc_carrier {
+        writeln!(
+            out,
+            "DC carrier bin {} ({:.2} Hz): residual carrier at the centre, not a pilot",
+            b,
+            b as f64 * ch.shift + cp.offset_hz
         )?;
     }
     if let Some((n, s)) = ch.service {
