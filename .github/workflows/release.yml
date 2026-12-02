@@ -80,6 +80,7 @@ jobs:
             BIN="target/${T}/release"
             APP="$OUT/Signals Analyzer.app"
             mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp assets/icon/icon.icns "$APP/Contents/Resources/icon.icns"
             cp "$BIN/signals-analyzer" "$APP/Contents/MacOS/"
             cp "$BIN/sa" "$OUT/"
             printf '%s\n' \
@@ -90,6 +91,7 @@ jobs:
               '<key>CFBundleDisplayName</key><string>Signals Analyzer</string>' \
               '<key>CFBundleIdentifier</key><string>io.github.7ingsong.signalsanalyzer</string>' \
               '<key>CFBundleExecutable</key><string>signals-analyzer</string>' \
+              '<key>CFBundleIconFile</key><string>icon</string>' \
               '<key>CFBundlePackageType</key><string>APPL</string>' \
               "<key>CFBundleShortVersionString</key><string>${VER}</string>" \
               "<key>CFBundleVersion</key><string>${VER}</string>" \

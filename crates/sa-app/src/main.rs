@@ -1,3 +1,8 @@
+// Release builds on Windows are GUI-subsystem executables: no console window behind the app.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! Signals Analyzer desktop application.
 
 mod aof_view;
@@ -410,7 +415,11 @@ fn main() -> eframe::Result {
         .with_title("Signals Analyzer")
         .with_inner_size([w, h])
         .with_min_inner_size([640.0, 400.0])
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(true)
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/icon-256.png"))
+                .expect("embedded app icon is a valid PNG"),
+        );
     if shot {
         // Screenshot mode: visible, focused and on top, so the OS does not consider the window
         // occluded (the app also asks eframe to paint while hidden, see `SaApp::logic`).

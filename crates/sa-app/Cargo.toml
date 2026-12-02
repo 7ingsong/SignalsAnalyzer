@@ -31,6 +31,10 @@ cpal.workspace = true
 # File › Demo… (generated test signals).
 sa-gen.workspace = true
 
+# Windows: embed the application icon and version info into signals-analyzer.exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 # PNG export tests (E-4) decode the written file.
 png.workspace = true

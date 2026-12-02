@@ -4257,9 +4257,15 @@ impl eframe::App for SaApp {
             if self.graph.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("File › Open file... (⌘O) or drop files here")
-                            .size(18.0)
-                            .weak(),
+                        RichText::new(format!(
+                            "File › Open file... ({}) or drop files here",
+                            crate::commands::shortcut_text(
+                                ui.ctx(),
+                                crate::commands::Command::OpenFile
+                            )
+                        ))
+                        .size(18.0)
+                        .weak(),
                     );
                 });
             }
