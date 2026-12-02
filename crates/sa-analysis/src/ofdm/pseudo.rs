@@ -229,6 +229,7 @@ pub fn pseudo_ofdm(
         &crate::measure::AdpParams {
             min_br: p.min_br,
             max_br: p.max_br,
+            ..Default::default()
         },
         &stage(progress, 0.6, 1.0),
     );

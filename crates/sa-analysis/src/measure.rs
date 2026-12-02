@@ -253,6 +253,11 @@ pub struct AdpParams {
     pub min_br: Option<f64>,
     /// Highest Br to consider (default the H bandwidth, at most 0.95·sr/2).
     pub max_br: Option<f64>,
+    /// The samples are frequencies (a phase-detector output, `SignalParams::hz_scale`): the
+    /// clock is measured on the **double half-wave** `|x − mean|` (SA's way for a PD output,
+    /// article item193) and its derivative instead of the envelope of an analytic signal,
+    /// which only shows the slow wander of the frequency (APCO-25: 2.79 Bd for 4800).
+    pub hz_scale: bool,
 }
 
 /// Result of [`adp`].
@@ -595,18 +600,27 @@ fn run_detectors(
     // with tone lines can beat at multiples of Br).
     // (Only for a T-7 line of comparable strength: within 8 dB of the envelope line's
     // prominence.)
-    let env_scores: Vec<(f64, f64, f64)> = cands
+    // Not when the envelope line is confirmed by T-7 itself (`both`) and is at least as
+    // prominent as the sub-multiple: that is the clock of a linear modulation with a frame
+    // or MFSK-like sub-structure at Br/k (SA article item82: PSK-8 at 1627.32 Bd, a T-7 line
+    // at 1627.32/8 = 203.46 ranked first).
+    let env_scores: Vec<(f64, f64, f64, bool)> = cands
         .iter()
         .filter(|o| o.detector == Detector::Envelope)
-        .map(|o| (o.br, o.score_db, o.prominence_db))
+        .map(|o| (o.br, o.score_db, o.prominence_db, o.both))
         .collect();
     for o in cands
         .iter_mut()
         .filter(|o| o.detector == Detector::MfskClock)
     {
-        for &(eb, es, ep) in &env_scores {
+        for &(eb, es, ep, both) in &env_scores {
             let k = (eb / o.br).round();
-            if k >= 2.0 && (eb - k * o.br).abs() < 1e-3 * eb && o.prominence_db >= ep - 8.0 {
+            let linear_clock = both && ep >= o.prominence_db;
+            if k >= 2.0
+                && (eb - k * o.br).abs() < 1e-3 * eb
+                && o.prominence_db >= ep - 8.0
+                && !linear_clock
+            {
                 o.score_db = o.score_db.max(es + 1.0);
             }
         }
@@ -715,10 +729,17 @@ fn prefer_fundamental(cands: &mut [BrCandidate], lo: f64) {
         .skip(1)
         .filter(|(_, c)| {
             let k = (best.br / c.br).round();
+            // A linear modulation's clock confirmed by both detectors does not give way to
+            // a less prominent T-7 sub-multiple (frame structure, item82).
+            let linear_clock = best.detector == Detector::Envelope
+                && best.both
+                && c.detector == Detector::MfskClock
+                && c.prominence_db <= best.prominence_db;
             c.br >= lo
                 && k >= 2.0
                 && (best.br - k * c.br).abs() < 1e-3 * best.br
                 && c.score_db >= best.score_db - FUNDAMENTAL_PREFERENCE_DB
+                && !linear_clock
         })
         .min_by(|a, b| a.1.br.total_cmp(&b.1.br))
         .map(|(i, _)| i);
@@ -742,6 +763,57 @@ fn commensurate_with_tones(br: f64, tones: &[f64]) -> bool {
         }
     }
     false
+}
+
+/// A best Br below `OBW / LOW_BR_RATIO` triggers the second search of [`adp`] from OBW/4
+/// (no common modulation has Br that far below its bandwidth: MFSK-16 ≈ 16, JT65 ≈ 65 —
+/// those keep their low Br unless a strong unrelated line exists above OBW/4).
+pub const LOW_BR_RATIO: f64 = 50.0;
+/// Least prominence of the line found by that second search, dB.
+pub const HIGH_BR_MIN_PROMINENCE_DB: f64 = 20.0;
+
+/// `a` within 0.02 % of an integer multiple `k·b` with 1 ≤ k ≤ 64 (both are refined lines,
+/// accurate to mHz; a looser tolerance makes almost any `a` a multiple for large k).
+fn is_multiple(a: f64, b: f64) -> bool {
+    let k = (a / b).round();
+    (1.0..=64.0).contains(&k) && (a - k * b).abs() < 2e-4 * a
+}
+
+/// Occupied bandwidth of `z` inside `band` (Hz): the span of the averaged spectrum within
+/// 10 dB of its top (99.5th percentile of the in-band bins). `None` if too short.
+fn occupied_bw(z: &[sa_core::Complex32], sr: f64, band: (f64, f64)) -> Option<f64> {
+    if z.len() < 1024 {
+        return None;
+    }
+    let x: Samples = z.to_vec().into();
+    let wp = WelchParams {
+        fft_size: 4096.min(z.len().next_power_of_two() / 2).max(256),
+        zero_pad: 1,
+        window: WindowKind::Hann,
+        overlap: 0.5,
+        averaging: Averaging::Mean,
+    };
+    let s = spectrum::welch(&x, (0, z.len()), sr, &wp, &sa_dsp::no_progress).ok()?;
+    let bins: Vec<(f64, f64)> = (0..s.db.len())
+        .map(|k| (s.freq(k), f64::from(s.db[k])))
+        .filter(|(f, _)| *f >= band.0 && *f <= band.1)
+        .collect();
+    if bins.len() < 8 {
+        return None;
+    }
+    let mut lv: Vec<f64> = bins.iter().map(|b| b.1).collect();
+    lv.sort_by(f64::total_cmp);
+    let top = lv[((lv.len() as f64 * 0.995) as usize).min(lv.len() - 1)];
+    let on: Vec<f64> = bins
+        .iter()
+        .filter(|b| b.1 >= top - 10.0)
+        .map(|b| b.0)
+        .collect();
+    let (a, b) = (
+        on.iter().copied().fold(f64::INFINITY, f64::min),
+        on.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    );
+    (b > a).then_some(b - a)
 }
 
 /// Keep the first (best) of candidates within 0.1 % of each other.
@@ -775,8 +847,24 @@ pub fn adp(
     let n = b - a;
     let dur = n as f64 / sr;
     let frag: Samples = pointwise::copy_range(&sig.samples, (a, b));
-    let z0 = detect::analytic(&frag, sr, hband, None, &stage(progress, 0.0, 0.25))?;
-    let centre = detect::band_centre(&frag, sr, hband);
+    let (z0, centre) = if params.hz_scale {
+        // |z| of the mean-removed values is the double half-wave; T-7 sees the sign changes.
+        let v: Vec<f64> = match &frag {
+            Samples::Real(v) => v.iter().map(|&x| f64::from(x)).collect(),
+            Samples::Complex(v) => v.iter().map(|x| f64::from(x.re)).collect(),
+        };
+        let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let z: Vec<sa_core::Complex32> = v
+            .iter()
+            .map(|&x| sa_core::Complex32::new((x - mean) as f32, 0.0))
+            .collect();
+        (z, 0.0)
+    } else {
+        (
+            detect::analytic(&frag, sr, hband, None, &stage(progress, 0.0, 0.25))?,
+            detect::band_centre(&frag, sr, hband),
+        )
+    };
     drop(frag);
     let fft_size = n.next_power_of_two().clamp(16, spectrum::MAX_SEGMENT);
     let wp = WelchParams {
@@ -807,11 +895,19 @@ pub fn adp(
         wp,
     };
     let mut zc = z0.clone();
-    let mut carriers_removed = detect::remove_carriers(&mut zc, sr, band, 2);
+    let mut carriers_removed = if params.hz_scale {
+        Vec::new()
+    } else {
+        detect::remove_carriers(&mut zc, sr, band, 2)
+    };
     // Two or more significant stationary lines = tone lines (integer-index FSK/MFSK, or plain
     // tones): the grid of the confidence cap is built from *every* significant line, whatever
     // its share of the power (the 10 % rule only decides what is removed).
-    let mut tone_lines = detect::significant_lines(&z0, sr, band, MAX_TONE_LINES);
+    let mut tone_lines = if params.hz_scale {
+        Vec::new()
+    } else {
+        detect::significant_lines(&z0, sr, band, MAX_TONE_LINES)
+    };
     for &f in &carriers_removed {
         if tone_lines
             .iter()
@@ -834,7 +930,6 @@ pub fn adp(
         carriers_removed.is_empty(),
         &stage(progress, 0.3, 0.65),
     )?;
-    drop(z0);
     if !carriers_removed.is_empty() {
         // Two or more stationary lines are the modulation's own tone lines (integer-index
         // FSK / MFSK), not pilots: removing them leaves residual tones that beat with the
@@ -872,6 +967,30 @@ pub fn adp(
     cands.truncate(8);
     let mut candidates = dedupe(cands);
     prefer_fundamental(&mut candidates, lo);
+    // Default range only: a best Br far below the occupied bandwidth is a burst / frame rate
+    // (GSM: the TDMA burst rate 1733 Hz in a 270833 Bd, ≈ 210 kHz wide signal) — search again
+    // from OBW/4 and prefer a strong line there that is not a harmonic of the low one.
+    if params.min_br.is_none()
+        && params.max_br.is_none()
+        && let Some(b) = candidates.first().copied()
+        && let Some(obw) = occupied_bw(&z0, sr, band)
+        && b.br < obw / LOW_BR_RATIO
+    {
+        let lo2 = (obw / 4.0).max(lo);
+        if lo2 < hi {
+            let ctx2 = RunCtx { lo: lo2, ..ctx };
+            let high = run_detectors(&z0, &ctx2, true, &sa_dsp::no_progress)?;
+            if let Some(h) = high.first().copied()
+                && h.prominence_db >= HIGH_BR_MIN_PROMINENCE_DB
+                && !is_multiple(h.br, b.br)
+            {
+                candidates.insert(0, h);
+                candidates = dedupe(candidates);
+                candidates.truncate(8);
+            }
+        }
+    }
+    drop(z0);
     let best = candidates.first().copied();
     let confidence = best.map_or(0.0, |b| {
         let snr = b.snr_db.unwrap_or(b.prominence_db);

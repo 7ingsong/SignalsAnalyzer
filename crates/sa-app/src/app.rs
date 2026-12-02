@@ -980,9 +980,10 @@ impl SaApp {
             return;
         };
         let (signal, sel) = (node.signal.clone(), node.selection);
+        let hz_scale = node.params.hz_scale;
         let label = format!("ADP ({})", short_title(&node.title));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::run_adp(id, signal, sel, ctx)
+            loader::run_adp(id, signal, sel, hz_scale, ctx)
         });
         self.push_job(label, handle);
     }

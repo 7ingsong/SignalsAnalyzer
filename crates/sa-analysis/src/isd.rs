@@ -1090,8 +1090,7 @@ impl IsdSession {
     /// (the level at which the improved algorithm switches to decision-directed LMS; PSK-8
     /// 15 dB, QAM-16 18 dB).
     pub fn decisions_reliable(&self) -> bool {
-        !self.c.is_unmodulated()
-            && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+        !self.c.is_unmodulated() && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
     }
 
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
@@ -1110,7 +1109,8 @@ impl IsdSession {
         on_track: &mut phaseplane::TrackSink<'_>,
     ) -> Result<phaseplane::DemodResult, OpError> {
         let fc0 = self.p.carrier;
-        let (sig, df) = self.corrected_with_residual(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
+        let (sig, df) =
+            self.corrected_with_residual(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
         let mut q = *params;
         q.carrier = params.carrier - fc0;
         // Once the corrector's decisions are reliable its PLL knows the residual carrier: start

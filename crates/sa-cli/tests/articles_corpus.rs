@@ -677,14 +677,11 @@ fn m_item76_mixed_mode_160() {
 
 // ------------------------------------------------------------------ GAPS
 
-/// GAP (bug, hang): PhasePlane PSK/QAM demodulation never returns on digital
-/// silence. DCF77 signal234_f.wav ends with 0.58 s of zeros, so demodulating
-/// the whole file hangs (>3 min CPU); `--t 27:27.4` alone hangs too; with
-/// `--no-clock` it returns at once -> the clock-recovery loop does not
-/// advance on a zero input (suspect a 0/0 -> NaN timing step).
+/// Fixed (corpus-pp): PhasePlane PSK/QAM demodulation hung on digital silence
+/// (the AGC raised the gain without bound, 0·∞ = NaN timing step). No corpus
+/// file needed, so it is not ignored.
 #[test]
-#[ignore = "GAP: PhasePlane demod hangs on all-zero input (clock recovery)"]
-fn gap_demod_hangs_on_silence() {
+fn m_demod_finishes_on_silence() {
     let d = tmp("zeros");
     let z = d.join("zeros.wav");
     // 0.4 s of 16-bit zeros at 6000 Hz.
@@ -724,10 +721,10 @@ fn gap_demod_hangs_on_silence() {
     );
 }
 
-/// Same hang on the real record (whole DCF77 file, zero tail).
+/// Fixed (corpus-pp): the whole DCF77 file (0.58 s zero tail) demodulates.
 #[test]
-#[ignore = "GAP: demod of DCF77 signal234_f.wav hangs (zero tail)"]
-fn gap_item142_dcf77_whole_file_demod_finishes() {
+#[ignore = "corpus"]
+fn m_item142_dcf77_whole_file_demod_finishes() {
     let f = need!("item142/files/signal234_f.wav");
     let o = sa_with_timeout(
         &[
@@ -785,34 +782,43 @@ fn gap_item241_ofdm59_channel_count() {
     assert_eq!(num_after(&o, "Channels ") as i64, 59, "{o}");
 }
 
-/// GAP (H-3 auto, known): `harmonics --auto` on item101 suggests the 1668.8
-/// line instead of the carrier 1336.1 the author chose.
+/// Fixed (qam16): with the Br the author measures first (two clock methods,
+/// 1336.12 / 1336.18; our ADP 1336.053), `harmonics --auto` suggests the
+/// carrier 1336.1 at the band centre of the clock feature, not the 1668.8
+/// sideline. Without a Br it still lists both lines and warns.
 #[test]
-#[ignore = "GAP: harmonics --auto picks the wrong X^4 line (known, being fixed)"]
-fn gap_item101_harmonics_auto_carrier() {
+#[ignore = "corpus"]
+fn m_item101_harmonics_auto_carrier() {
     let f = need!("item101/files/2008_21_12_fm.wav");
-    let h = ok(&["harmonics", &f, "--auto", "--f", "331:2367"]);
+    let h = ok(&[
+        "harmonics",
+        &f,
+        "--auto",
+        "--f",
+        "331:2367",
+        "--br",
+        "1336.05",
+    ]);
     let fc = num_after(&h, "carrier ");
     assert_abs("suggested carrier", fc, 1336.14, 1.0);
 }
 
-/// GAP (B-2 ranking): on item82 fragment 3 ADP ranks an "MFSK clock" at
-/// 203.46 Bd first; the envelope clock 1627.30 (author 1627.32) is #2.
+/// Fixed (corpus-pp): ADP ranked the T-7 sub-multiple 203.46 = Br/8 above the
+/// envelope clock 1627.30 (author 1627.32) confirmed by both detectors.
 #[test]
-#[ignore = "GAP: ADP prefers an MFSK-clock subharmonic over the envelope line on PSK"]
-fn gap_item82_adp_top_candidate() {
+#[ignore = "corpus"]
+fn m_item82_adp_top_candidate() {
     let f = need!("item82/files/7970.wav");
     let a = ok(&["measure", "adp", &f, "--t", "38.6:52.9"]);
     assert_rel("Br", num_after(&a, "Br = "), 1627.32, 1e-4);
 }
 
-/// GAP (AFC after AM corrector): `demod psk --isd mode=am` on item82
-/// fragment 3 reaches MER 19.9 dB in the corrector, then the Corr-ON
-/// demodulation's coarse AFC jumps -69.9 Hz and the carrier does not lock
-/// (MER 12.6 dB). With `--no-afc` it locks at 1414.85 Hz, MER 20.0 dB.
+/// Fixed (corpus-pp): after the AM-mode corrector (MER 19.9 dB) the Corr-ON
+/// demodulation's coarse AFC jumped −69.9 Hz; it now starts from the
+/// corrector's residual carrier (AFC off once its decisions are reliable).
 #[test]
-#[ignore = "GAP: coarse AFC after AM-mode ISD jumps 70 Hz and loses the carrier"]
-fn gap_item82_isd_am_afc() {
+#[ignore = "corpus"]
+fn m_item82_isd_am_afc() {
     let f = need!("item82/files/7970.wav");
     let o = ok(&[
         "demod",
@@ -837,23 +843,21 @@ fn gap_item82_isd_am_afc() {
     assert_abs("final Fc", num_after(&o, "final Fc "), 1414.94, 0.15);
 }
 
-/// GAP (B-2 default range): GSM BTS record - default ADP returns the TDMA
-/// burst rate 1733.34 Hz instead of the symbol rate 270833 Bd; only with
-/// an explicit band and --br-range is the right line found.
+/// Fixed (corpus-pp): the default ADP returned the TDMA burst rate 1733.34;
+/// a best Br below OBW/50 now triggers a second search from OBW/4.
 #[test]
-#[ignore = "GAP: default ADP returns the GSM burst rate (1733 Hz) not the symbol rate"]
-fn gap_item281_gsm_default_adp() {
+#[ignore = "corpus"]
+fn m_item281_gsm_default_adp() {
     let f = need!("item281/files/signal153_bts_f.wav");
     let a = ok(&["measure", "adp", &f]);
     assert_rel("Br", num_after(&a, "Br = "), 270_833.33, 1e-4);
 }
 
-/// GAP (B-2 on a discriminator output): ADP on the phase-detector output of
-/// APCO-25 returns 2.79 Bd (Envelope, confidence 0) instead of 4799.6;
-/// the author measures it from the PD output via the double half-wave.
+/// Fixed (corpus-pp): ADP on the phase-detector output (hz_scale) uses the
+/// double half-wave |x − mean| as the author does (was 2.79 Bd).
 #[test]
-#[ignore = "GAP: ADP on a phase-detector (Hz) output does not find the 4799.6 Bd clock"]
-fn gap_item193_adp_on_pd_output() {
+#[ignore = "corpus"]
+fn m_item193_adp_on_pd_output() {
     let f = need!("item193/files/ap_25_1.wav");
     let d = tmp("apco-pd");
     let pd = p(&d.join("pd.wav"));
@@ -872,12 +876,14 @@ fn gap_item193_adp_on_pd_output() {
     assert_rel("Br", num_after(&a, "Br = "), 4799.635, 1e-4);
 }
 
-/// GAP (P-* π/4-DQPSK): the author demodulates APCO-25 (C4FM) as π/4-DQPSK
-/// at carrier 11607.39 / BR 4799.61 with a clean relative PSK-4; our
-/// PhasePlane neither locks carrier nor clock (with or without AFC).
+/// The author demodulates APCO-25 (C4FM) as π/4-DQPSK at carrier 11607.39 /
+/// BR 4799.61 with **RRC filter off** (screenshot item166 #1; C4FM is not
+/// RRC-shaped PSK). With the author's settings both loops lock; with the
+/// matched RRC 0.35 the AFC jumps +381 Hz (not reproduced by SA either: RRC
+/// was off there).
 #[test]
-#[ignore = "GAP: PhasePlane π/4-DQPSK does not lock on APCO-25 C4FM"]
-fn gap_item166_apco_pi4dqpsk_lock() {
+#[ignore = "corpus"]
+fn m_item166_apco_pi4dqpsk_lock() {
     let f = need!("item166/files/ap_25_1.wav");
     let o = ok(&[
         "demod",
@@ -892,6 +898,8 @@ fn gap_item166_apco_pi4dqpsk_lock() {
         "--n-ary",
         "8",
         "--pi4-dqpsk",
+        "--rrc",
+        "off",
     ]);
     assert!(
         o.contains("carrier locked") && o.contains("clock locked"),
@@ -901,7 +909,13 @@ fn gap_item166_apco_pi4dqpsk_lock() {
 
 /// GAP (clock recovery on low-index PSK): DCF77 (±15° PSK on a strong
 /// carrier) - the author's PhasePlane syncs at 645.84 Bd; ours reports
-/// "clock NOT locked" and MER -10 dB on the first 16 s.
+/// "clock NOT locked" on the first 16 s. corpus-pp: the timing now tracks
+/// (Br 645.850, was 646.31: the Gardner gain is restored by the modulation
+/// share of a carrier-dominated signal), but the lock indicator cannot
+/// confirm it — the transmitter band-limits the ±15° PM so the modulation
+/// power at the strobes is only ≈ 1 dB above half a symbol off, below the
+/// 1 dB margin a noise-safe indicator needs. MER stays at the M2M4 floor
+/// because of DCF77's second-marker amplitude dips.
 #[test]
 #[ignore = "GAP: clock recovery does not lock on DCF77 ±15° PSK-2"]
 fn gap_item142_dcf77_clock_lock() {

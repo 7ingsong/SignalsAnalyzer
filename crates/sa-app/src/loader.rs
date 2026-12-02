@@ -621,10 +621,20 @@ pub fn run_measure(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext)
     }
 }
 
-/// B-2 ADP.
-pub fn run_adp(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+/// B-2 ADP (`hz_scale`: the document is a phase-detector output, values in Hz).
+pub fn run_adp(
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    hz_scale: bool,
+    ctx: &JobContext,
+) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match measure::adp(&signal, &sel, &AdpParams::default(), &progress) {
+    let p = AdpParams {
+        hz_scale,
+        ..AdpParams::default()
+    };
+    match measure::adp(&signal, &sel, &p, &progress) {
         Ok(r) => Ok(Ok(JobResult::Adp { doc, r })),
         Err(e) => op_err("ADP", e),
     }

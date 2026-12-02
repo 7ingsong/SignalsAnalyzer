@@ -785,9 +785,14 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
             }
         }
         MeasureKind::Adp => {
+            // A phase-detector output written by SA carries hz_scale in its metadata.
+            let hz_scale = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)
+                .map(|d| d.params.hz_scale)
+                .unwrap_or(false);
             let p = measure::AdpParams {
                 min_br: a.br_range.map(|r| r.0.min(r.1)),
                 max_br: a.br_range.map(|r| r.0.max(r.1)),
+                hz_scale,
             };
             let r = measure::adp(&sig, &sel, &p, &sa_dsp::no_progress)
                 .map_err(|e| op_error("ADP", e))?;

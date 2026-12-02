@@ -765,6 +765,19 @@ pub const POWER_WATCH_HIGH: f64 = 2.0;
 /// Weight β of the decision-free power anchor of the QAM AGC.
 pub const QAM_AGC_ANCHOR: f64 = 0.1;
 
+/// The strobes' mean holds more than this share of their power: a carrier-dominated
+/// (low-index PSK) signal, whose clock lock is measured on the modulation component.
+pub const CARRIER_DOMINANT: f64 = 0.6;
+
+/// Clock-lock threshold of the modulation-component metric of carrier-dominated signals
+/// (dB of its power at the strobes over half a symbol off): DCF77's band-limited ±15° PM
+/// reads ≈ 1.7 dB at the right timing, an unmodulated carrier or a drifting clock ≈ 0 dB.
+pub const AC_CLOCK_LOCK_DB: f64 = 1.0;
+/// Symbols before the modulation share scales the timing error (its estimate settles).
+pub const AC_WARMUP_SYMBOLS: usize = 256;
+/// Largest timing-gain boost of a carrier-dominated signal.
+pub const MAX_AC_GAIN: f64 = 20.0;
+
 /// Strobe samples with less power than this (re the input scale) are digital silence: the
 /// AGC, its watchdog and the clock loop hold still.
 pub const SILENCE_POWER: f32 = 1e-24;
@@ -881,6 +894,12 @@ pub struct SymbolSync {
     lock_c: Window,
     err_s: Ema,
     err_w: Ema,
+    /// Carrier-dominated signals (low-index PSK, DCF77 ±15°): mean of the strobes (re, im)
+    /// and the power of the modulation component `z − mean` at the strobe and half a symbol
+    /// off (the clock metric of [`Self::stats`] for them).
+    ac_mean: (Ema, Ema),
+    ac_s: Ema,
+    ac_w: Ema,
     /// Output symbols.
     pub symbols: Vec<Symbol>,
     /// Trajectory points (TRAJ_PTS per symbol).
@@ -944,6 +963,9 @@ impl SymbolSync {
             power_n: 0,
             err_s: Ema::new(256.0),
             err_w: Ema::new(256.0),
+            ac_mean: (Ema::new(256.0), Ema::new(256.0)),
+            ac_s: Ema::new(256.0),
+            ac_w: Ema::new(256.0),
             symbols: Vec::new(),
             trajectory: Vec::new(),
             halves: None,
@@ -994,6 +1016,9 @@ impl SymbolSync {
         self.power_n = 0;
         self.err_s = Ema::new(256.0);
         self.err_w = Ema::new(256.0);
+        self.ac_mean = (Ema::new(256.0), Ema::new(256.0));
+        self.ac_s = Ema::new(256.0);
+        self.ac_w = Ema::new(256.0);
     }
 
     /// Start a new pass over the fragment (buffer cleared; loops reset if NonStop).
@@ -1342,8 +1367,8 @@ impl SymbolSync {
         loop {
             let half = self.sps / 2.0;
             let reach = self.t_next + if self.offset() { half } else { 0.0 } + 3.0;
-            // `!(reach < end)` also ends on a NaN time (never expected: `step` keeps it finite).
-            if !(reach < (self.base + self.buf.len()) as f64) {
+            // A NaN time also ends the loop (never expected: `step` keeps it finite).
+            if !reach.is_finite() || reach >= (self.base + self.buf.len()) as f64 {
                 break;
             }
             self.step();
@@ -1360,7 +1385,13 @@ impl SymbolSync {
     fn step(&mut self) {
         let sps = self.sps;
         let t = self.t_next;
-        let finite = |v: Complex32| if v.is_finite() { v } else { Complex32::new(0.0, 0.0) };
+        let finite = |v: Complex32| {
+            if v.is_finite() {
+                v
+            } else {
+                Complex32::new(0.0, 0.0)
+            }
+        };
         let s = finite(self.at(t));
         let m = finite(self.at(t - sps / 2.0));
         // Digital silence (a zero tail, an all-zero file): nothing to regulate or measure.
@@ -1416,6 +1447,11 @@ impl SymbolSync {
         if !silent {
             self.err_s.add(f64::from(es));
             self.err_w.add(f64::from(ew));
+            let mu = Complex32::new(self.ac_mean.0.v as f32, self.ac_mean.1.v as f32);
+            self.ac_mean.0.add(f64::from(z.re));
+            self.ac_mean.1.add(f64::from(z.im));
+            self.ac_s.add(f64::from((z - mu).norm_sqr()));
+            self.ac_w.add(f64::from((zw - mu).norm_sqr()));
             if pll {
                 let sym = f64::from(self.c.symmetry());
                 self.lock_c.add((sym * f64::from(e_c)).cos());
@@ -1488,6 +1524,13 @@ impl SymbolSync {
             } else {
                 f64::from(((self.prev_s - s) * m.conj()).re) * g2
             };
+            // Carrier-dominated (low-index PSK): only the modulation component carries the
+            // timing, so the detector's slope is its power share — restore the loop gain.
+            if let Some(share) = self.modulation_share()
+                && self.count >= AC_WARMUP_SYMBOLS
+            {
+                e_t /= share.max(1.0 / MAX_AC_GAIN);
+            }
             e_t = if e_t.is_finite() && !silent {
                 e_t.clamp(-4.0, 4.0)
             } else {
@@ -1542,6 +1585,14 @@ impl SymbolSync {
         };
     }
 
+    /// Share of the strobes' power in the modulation component, if the signal is
+    /// carrier-dominated ([`CARRIER_DOMINANT`]).
+    fn modulation_share(&self) -> Option<f64> {
+        let mean_p = self.ac_mean.0.v.powi(2) + self.ac_mean.1.v.powi(2);
+        let total = mean_p + self.ac_s.v;
+        (self.ac_s.v > 0.0 && mean_p > CARRIER_DOMINANT * total).then(|| self.ac_s.v / total)
+    }
+
     /// Statistics of the symbols after `stats_from`.
     pub fn stats(&self) -> DemodStats {
         let (e, r, n) = self.sums;
@@ -1581,7 +1632,16 @@ impl SymbolSync {
         } else {
             f64::INFINITY
         };
-        let clock_locked = clock_db > CLOCK_LOCK_THRESHOLD_DB;
+        // A carrier-dominated signal (low-index PSK: DCF77 ±15°, article item142) decides
+        // every symbol to the same point, so the decision errors at the strobe and half a
+        // symbol off are alike (≈ 0 dB) even with a correct clock. Its clock shows in the
+        // modulation component z − mean instead: it peaks at the strobes and falls between
+        // opposite symbols.
+        let ac_db = (self.active > 0 && self.modulation_share().is_some() && self.ac_w.v > 0.0)
+            .then(|| 10.0 * (self.ac_s.v / self.ac_w.v).log10());
+        let clock_locked =
+            clock_db > CLOCK_LOCK_THRESHOLD_DB || ac_db.is_some_and(|d| d > AC_CLOCK_LOCK_DB);
+        let clock_db = ac_db.map_or(clock_db, |d| clock_db.max(d));
         // The carrier lamp also needs the clock: with the timing lost the decision-directed
         // metric can stay above its threshold while few symbols are right (QAM-64, strong
         // Doppler with a large carrier error).
