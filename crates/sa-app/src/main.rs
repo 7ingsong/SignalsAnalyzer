@@ -149,7 +149,7 @@ struct Args {
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `shortcuts` (Help › Keyboard
-    /// Shortcuts) or `menu-file` / `menu-view` / `menu-functions` / `menu-windows` /
+    /// Shortcuts) or `menu-file` / `menu-windows` / `menu-tools-sonogram` / `menu-tools-toolbar` /
     /// `menu-help` (that menu of the menu bar, with its shortcuts). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
@@ -165,6 +165,19 @@ struct Args {
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
+}
+
+/// G-2: the screenshot / `--export-window` files must not be one of the opened source files.
+fn check_outputs(files: &[PathBuf], outputs: &[&std::path::Path]) -> Result<(), String> {
+    for o in outputs {
+        if let Some(src) = files.iter().find(|f| sa_io::same_file(o, f)) {
+            return Err(format!(
+                "refusing to overwrite the source file {} (sources are never modified)",
+                src.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_size(s: &str) -> Result<(f32, f32), String> {
@@ -271,9 +284,15 @@ fn main() -> eframe::Result {
     for s in &args.show {
         let s = s.to_ascii_lowercase();
         let menu = s.strip_prefix("menu-").and_then(|m| {
-            commands::Menu::ALL
-                .into_iter()
-                .find(|x| x.title().eq_ignore_ascii_case(m))
+            use commands::Menu;
+            Some(match m.strip_prefix("tools-").unwrap_or(m) {
+                "file" => Menu::File,
+                "windows" => Menu::Windows,
+                "help" => Menu::Help,
+                "sonogram" => Menu::Sonogram,
+                "toolbar" | "lower-toolbar" => Menu::LowerToolbar,
+                _ => return None,
+            })
         });
         match s.as_str() {
             "popup" | "menu" => show_popup = true,
@@ -285,7 +304,7 @@ fn main() -> eframe::Result {
             _ => {
                 eprintln!(
                     "unknown --show '{s}' (popup, presets, open, generator, shortcuts, \
-                     menu-file, menu-view, menu-functions, menu-windows, menu-help)"
+                     menu-file, menu-windows, menu-tools-sonogram, menu-tools-toolbar, menu-help)"
                 );
                 std::process::exit(2);
             }
@@ -325,6 +344,16 @@ fn main() -> eframe::Result {
         view_freq: args.view_freq,
     };
     let (w, h) = args.size.unwrap_or((1280.0, 800.0));
+    let outputs: Vec<&std::path::Path> = args
+        .screenshot
+        .iter()
+        .chain(args.export_window.iter())
+        .map(|p| p.as_path())
+        .collect();
+    if let Err(e) = check_outputs(&args.files, &outputs) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     let opts = app::StartupOptions {
         files: args.files,
         screenshot: args.screenshot.map(|path| screenshot::ScreenshotOptions {
@@ -395,6 +424,32 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_window_never_overwrites_a_source() {
+        let d = std::env::temp_dir().join(format!("sa_app_g2_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("rec.wav");
+        std::fs::write(&src, b"RIFF").unwrap();
+        let files = vec![src.clone()];
+        // The same file, also through another spelling of its path.
+        let alias = d.join(".").join("rec.wav");
+        assert!(check_outputs(&files, &[src.as_path()]).is_err());
+        assert!(check_outputs(&files, &[alias.as_path()]).is_err());
+        let out = d.join("w.png");
+        assert!(check_outputs(&files, &[out.as_path()]).is_ok());
+        let a = Args::try_parse_from([
+            "signals-analyzer",
+            "--screenshot",
+            "s.png",
+            "--export-window",
+            "w.pdf",
+            "x.wav",
+        ])
+        .unwrap();
+        assert_eq!(a.export_window, Some(PathBuf::from("w.pdf")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn arg_parsers() {

@@ -223,6 +223,80 @@ mod tests {
         assert_eq!(&px[..info.buffer_size()], &c.pixels[..]);
     }
 
+    /// Reverse the PNG row filters (PDF `/Predictor 15`) of `rows` rows of `bpr` bytes.
+    fn unfilter(data: &[u8], bpr: usize, bpp: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for (r, row) in data.chunks_exact(bpr + 1).enumerate() {
+            let (ft, row) = (row[0], &row[1..]);
+            let start = out.len();
+            for i in 0..bpr {
+                let a = if i >= bpp { out[start + i - bpp] } else { 0 };
+                let b = if r > 0 { out[start + i - bpr] } else { 0 };
+                let c = if r > 0 && i >= bpp {
+                    out[start + i - bpr - bpp]
+                } else {
+                    0
+                };
+                let pred = match ft {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    4 => {
+                        let p = i16::from(a) + i16::from(b) - i16::from(c);
+                        let (pa, pb, pc) = (
+                            (p - i16::from(a)).abs(),
+                            (p - i16::from(b)).abs(),
+                            (p - i16::from(c)).abs(),
+                        );
+                        if pa <= pb && pa <= pc {
+                            a
+                        } else if pb <= pc {
+                            b
+                        } else {
+                            c
+                        }
+                    }
+                    f => panic!("filter {f}"),
+                };
+                out.push(row[i].wrapping_add(pred));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pdf_image_round_trip() {
+        // Noise-like content makes the encoder use several filter types.
+        let (w, h) = (37, 23);
+        let mut img = gradient(w, h);
+        let mut x = 12345u32;
+        for p in img.pixels.chunks_exact_mut(4).step_by(3) {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            p[0] = (x >> 16) as u8;
+        }
+        let mut buf = Vec::new();
+        img.write_pdf(&mut buf, 72.0).unwrap();
+        let find = |n: &[u8]| buf.windows(n.len()).position(|win| win == n).unwrap();
+        let s = find(b"stream\n") + 7;
+        let len_at = find(b"/Length ") + 8;
+        let len: usize = String::from_utf8_lossy(&buf[len_at..s])
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&buf[s..s + len]).unwrap();
+        assert_eq!(raw.len(), h * (1 + 3 * w));
+        let rgb = unfilter(&raw, 3 * w, 3);
+        let want: Vec<u8> = img
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert_eq!(rgb, want);
+    }
+
     #[test]
     fn pdf_structure_is_valid() {
         let img = gradient(50, 20);

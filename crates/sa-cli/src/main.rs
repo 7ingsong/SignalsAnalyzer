@@ -333,6 +333,17 @@ pub(crate) enum TableFormat {
     Csv,
 }
 
+/// G-2: an output file (`--csv`, `--matrix`…) must not be the source file.
+pub(crate) fn guard_output(out: &std::path::Path, src: &std::path::Path) -> Result<()> {
+    if sa_io::same_file(out, src) {
+        bail!(
+            "refusing to overwrite the source file {} (sources are never modified)",
+            src.display()
+        );
+    }
+    Ok(())
+}
+
 /// Print a CSV table to `out`.
 pub(crate) fn print_csv(out: &mut impl Write, t: &sa_analysis::export::Table) -> Result<()> {
     out.write_all(t.to_csv().as_bytes())?;
@@ -702,6 +713,9 @@ fn op_error(what: &str, e: sa_analysis::OpError) -> anyhow::Error {
 
 fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
     use sa_analysis::measure;
+    if let Some(csv) = &a.csv {
+        guard_output(csv, &a.file)?;
+    }
     let sig = load_signal(&a.file, &a.raw, a.channel)?;
     let sr = sig.info.sample_rate;
     let sel = cli_selection(sr, a.time, a.freq);

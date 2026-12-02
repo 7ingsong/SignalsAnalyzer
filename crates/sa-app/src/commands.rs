@@ -53,34 +53,50 @@ pub enum Command {
     About,
 }
 
-/// Menu of a command.
+/// Menu (or Tools submenu) of a command. SA's menu bar is File / Windows / Options / Help;
+/// the commands this program adds sit in Tools ▸ Sonogram and Tools ▸ Lower toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
     File,
-    View,
-    Functions,
     Windows,
+    /// Tools ▸ Sonogram: zoom (SA functions 1–3), Play / Stop, Info, ALC.
+    Sonogram,
+    /// Tools ▸ Lower toolbar: the functions of the sonogram's lower toolbar, with SA's numbers.
+    LowerToolbar,
     Help,
 }
 
 impl Menu {
-    /// Menus in the order of the menu bar (Options and Tools sit between Windows and Help).
+    /// All menus and Tools submenus.
     pub const ALL: [Menu; 5] = [
         Menu::File,
-        Menu::View,
-        Menu::Functions,
         Menu::Windows,
+        Menu::Sonogram,
+        Menu::LowerToolbar,
         Menu::Help,
     ];
 
-    /// Menu title.
+    /// Menu (or submenu) title.
     pub fn title(self) -> &'static str {
         match self {
             Menu::File => "File",
-            Menu::View => "View",
-            Menu::Functions => "Functions",
             Menu::Windows => "Windows",
+            Menu::Sonogram => "Sonogram",
+            Menu::LowerToolbar => "Lower toolbar",
             Menu::Help => "Help",
+        }
+    }
+
+    /// The menu-bar menu this is a submenu of (`None`: a menu-bar menu itself).
+    pub fn parent(self) -> Option<&'static str> {
+        matches!(self, Menu::Sonogram | Menu::LowerToolbar).then_some("Tools")
+    }
+
+    /// Title with its parent ("Tools ▸ Sonogram").
+    pub fn path(self) -> String {
+        match self.parent() {
+            Some(p) => format!("{p} ▸ {}", self.title()),
+            None => self.title().to_string(),
         }
     }
 }
@@ -137,7 +153,6 @@ const NONE: Modifiers = Modifiers::NONE;
 
 /// The command table, in menu order.
 pub const COMMANDS: &[CommandInfo] = &[
-    // File
     CommandInfo {
         cmd: Command::OpenFile,
         label: "Open file...",
@@ -163,8 +178,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         sep: true,
         keys: &[k(SHIFT_CMD, Key::S)],
         needs: Needs::Document,
-        tip: "Save the active signal window to a new WAV (or RAW) file (E-1); the source file \
-              is never overwritten",
+        tip: "Save the active signal window to a new WAV (or RAW) file (E-1); the source file is never overwritten",
     },
     CommandInfo {
         cmd: Command::ExportImage,
@@ -173,8 +187,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         sep: false,
         keys: &[k(SHIFT_CMD, Key::E)],
         needs: Needs::Window,
-        tip: "Save the content of the topmost window as PNG or PDF (E-4); also in the popup \
-              menu of every window's title bar",
+        tip: "Save the content of the topmost window as PNG or PDF (E-4); also in the popup menu of every window's title bar",
     },
     CommandInfo {
         cmd: Command::Exit,
@@ -184,159 +197,6 @@ pub const COMMANDS: &[CommandInfo] = &[
         keys: &[k(CMD, Key::Q)],
         needs: Needs::Nothing,
         tip: "Quit Signals Analyzer",
-    },
-    // View (SA's lower-toolbar functions 1–3, 6–7 and the upper-toolbar check boxes)
-    CommandInfo {
-        cmd: Command::ZoomToMarkers,
-        label: "Zoom to markers",
-        menu: Menu::View,
-        sep: false,
-        keys: &[
-            k(CMD, Key::Equals),
-            k(CMD, Key::Plus),
-            k(SHIFT_CMD, Key::Plus),
-            k(SHIFT_CMD, Key::Equals),
-        ],
-        needs: Needs::Tool,
-        tip: "1. Zoom to the band of the H markers (and the V interval, if set)",
-    },
-    CommandInfo {
-        cmd: Command::ZoomBack,
-        label: "Zoom: step back",
-        menu: Menu::View,
-        sep: false,
-        keys: &[k(CMD, Key::Minus)],
-        needs: Needs::Tool,
-        tip: "2. Previous view",
-    },
-    CommandInfo {
-        cmd: Command::ZoomReset,
-        label: "Zoom: full reset",
-        menu: Menu::View,
-        sep: false,
-        keys: &[k(CMD, Key::Num0)],
-        needs: Needs::Sonogram,
-        tip: "3. Whole record, whole band",
-    },
-    CommandInfo {
-        cmd: Command::PlayStop,
-        label: "Play / Stop",
-        menu: Menu::View,
-        sep: true,
-        keys: &[k(NONE, Key::Space)],
-        needs: Needs::Play,
-        tip: "Stops a PhasePlane demonstration (SA: Space stops the demo), else plays the V \
-              fragment of the active window or stops the playback (6, 7)",
-    },
-    CommandInfo {
-        cmd: Command::ToggleInfo,
-        label: "Info",
-        menu: Menu::View,
-        sep: true,
-        keys: &[k(CMD, Key::I)],
-        needs: Needs::Sonogram,
-        tip: "The Info check box: the Info overlay (Br, Sc, markers) of the active window",
-    },
-    CommandInfo {
-        cmd: Command::ToggleAlc,
-        label: "ALC",
-        menu: Menu::View,
-        sep: false,
-        keys: &[k(CMD, Key::L)],
-        needs: Needs::Sonogram,
-        tip: "The ALC check box: automatic level control of the active sonogram",
-    },
-    // Functions (lower toolbar of the active sonogram)
-    CommandInfo {
-        cmd: Command::Filter,
-        label: "Filter (keep H band)",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(CMD, Key::F)],
-        needs: Needs::Tool,
-        tip: "8. Keep the band between the H markers (result in a new window)",
-    },
-    CommandInfo {
-        cmd: Command::Copy,
-        label: "Copy V fragment",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(SHIFT_CMD, Key::C)],
-        needs: Needs::Tool,
-        tip: "22. Copy the fragment between the V markers to a new window",
-    },
-    CommandInfo {
-        cmd: Command::ShiftDown,
-        label: "Shift band down",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(CMD, Key::D)],
-        needs: Needs::Tool,
-        tip: "20. Shift the H band down to 0 Hz",
-    },
-    CommandInfo {
-        cmd: Command::Resample,
-        label: "Resample (R)",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(CMD, Key::R)],
-        needs: Needs::Tool,
-        tip: "23. Resample to the frequency in field 24",
-    },
-    CommandInfo {
-        cmd: Command::PhaseDetector,
-        label: "Phase detector",
-        menu: Menu::Functions,
-        sep: true,
-        keys: &[k(SHIFT_CMD, Key::P)],
-        needs: Needs::Tool,
-        tip: "17. Phase (frequency) detector of the H band; the result opens as WaveForm",
-    },
-    CommandInfo {
-        cmd: Command::PhasePlane,
-        label: "PhasePlane",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(CMD, Key::P)],
-        needs: Needs::Tool,
-        tip: "14. Ph: PhasePlane on the V × H selection",
-    },
-    CommandInfo {
-        cmd: Command::Harmonics,
-        label: "Harmonics (St^n)",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(SHIFT_CMD, Key::X)],
-        needs: Needs::Tool,
-        tip: "13. Harmonics module (involution X^N) of the V × H selection",
-    },
-    CommandInfo {
-        cmd: Command::Ofdm,
-        label: "OFDM",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(SHIFT_CMD, Key::O)],
-        needs: Needs::Tool,
-        tip: "OFDM module on the V × H selection",
-    },
-    CommandInfo {
-        cmd: Command::Acf,
-        label: "ACF",
-        menu: Menu::Functions,
-        sep: false,
-        keys: &[k(SHIFT_CMD, Key::A)],
-        needs: Needs::Tool,
-        tip: "15. ACF of the V fragment",
-    },
-    // Windows
-    CommandInfo {
-        cmd: Command::CloseWindow,
-        label: "Close window",
-        menu: Menu::Windows,
-        sep: false,
-        keys: &[k(CMD, Key::W)],
-        needs: Needs::Window,
-        tip: "Close the topmost window",
     },
     CommandInfo {
         cmd: Command::CloseAllWindows,
@@ -348,11 +208,24 @@ pub const COMMANDS: &[CommandInfo] = &[
         tip: "Close every window and reset the session, including Br and Sc",
     },
     CommandInfo {
+        cmd: Command::CloseWindow,
+        label: "Close window",
+        menu: Menu::Windows,
+        sep: true,
+        keys: &[k(CMD, Key::W)],
+        needs: Needs::Window,
+        tip: "Close the topmost window",
+    },
+    CommandInfo {
         cmd: Command::NextWindow,
         label: "Next window",
         menu: Menu::Windows,
-        sep: true,
-        keys: &[k(CMD, Key::Backtick)],
+        sep: false,
+        keys: &[
+            k(CMD, Key::Backtick),
+            k(SHIFT_CMD, Key::CloseBracket),
+            k(SHIFT_CMD, Key::CloseCurlyBracket),
+        ],
         needs: Needs::Windows,
         tip: "Bring the next window to the front",
     },
@@ -361,7 +234,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         label: "Previous window",
         menu: Menu::Windows,
         sep: false,
-        keys: &[k(SHIFT_CMD, Key::Backtick)],
+        keys: &[
+            k(SHIFT_CMD, Key::Backtick),
+            k(SHIFT_CMD, Key::OpenBracket),
+            k(SHIFT_CMD, Key::OpenCurlyBracket),
+        ],
         needs: Needs::Windows,
         tip: "Bring the previous window to the front",
     },
@@ -392,7 +269,146 @@ pub const COMMANDS: &[CommandInfo] = &[
         needs: Needs::Document,
         tip: "Also: the button in the window title, or double-click on it",
     },
-    // Help
+    CommandInfo {
+        cmd: Command::ZoomToMarkers,
+        label: "1. Zoom to markers",
+        menu: Menu::Sonogram,
+        sep: false,
+        keys: &[
+            k(CMD, Key::Equals),
+            k(CMD, Key::Plus),
+            k(SHIFT_CMD, Key::Plus),
+            k(SHIFT_CMD, Key::Equals),
+        ],
+        needs: Needs::Tool,
+        tip: "1. Zoom to the band of the H markers (and the V interval, if set)",
+    },
+    CommandInfo {
+        cmd: Command::ZoomBack,
+        label: "2. Zoom: step back",
+        menu: Menu::Sonogram,
+        sep: false,
+        keys: &[k(CMD, Key::Minus)],
+        needs: Needs::Tool,
+        tip: "2. Previous view",
+    },
+    CommandInfo {
+        cmd: Command::ZoomReset,
+        label: "3. Zoom: full reset",
+        menu: Menu::Sonogram,
+        sep: false,
+        keys: &[k(CMD, Key::Num0)],
+        needs: Needs::Sonogram,
+        tip: "3. Whole record, whole band",
+    },
+    CommandInfo {
+        cmd: Command::PlayStop,
+        label: "6 / 7. Play / Stop",
+        menu: Menu::Sonogram,
+        sep: true,
+        keys: &[k(NONE, Key::Space)],
+        needs: Needs::Play,
+        tip: "Stops a PhasePlane demonstration (SA: Space stops the demo), else plays the V fragment of the active window or stops the playback (6, 7)",
+    },
+    CommandInfo {
+        cmd: Command::ToggleInfo,
+        label: "Info",
+        menu: Menu::Sonogram,
+        sep: true,
+        keys: &[k(CMD, Key::I)],
+        needs: Needs::Sonogram,
+        tip: "The Info check box: the Info overlay (Br, Sc, markers) of the active window",
+    },
+    CommandInfo {
+        cmd: Command::ToggleAlc,
+        label: "ALC",
+        menu: Menu::Sonogram,
+        sep: false,
+        keys: &[k(CMD, Key::L)],
+        needs: Needs::Sonogram,
+        tip: "The ALC check box: automatic level control of the active sonogram",
+    },
+    CommandInfo {
+        cmd: Command::Filter,
+        label: "8. Filter (keep H band)",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(CMD, Key::F)],
+        needs: Needs::Tool,
+        tip: "8. Keep the band between the H markers (result in a new window)",
+    },
+    CommandInfo {
+        cmd: Command::Harmonics,
+        label: "13. St^n: Harmonics",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::X)],
+        needs: Needs::Tool,
+        tip: "13. Harmonics module (involution X^N) of the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::PhasePlane,
+        label: "14. Ph: PhasePlane",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(CMD, Key::P)],
+        needs: Needs::Tool,
+        tip: "14. Ph: PhasePlane on the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::Acf,
+        label: "15. ACF",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::A)],
+        needs: Needs::Tool,
+        tip: "15. ACF of the V fragment",
+    },
+    CommandInfo {
+        cmd: Command::Ofdm,
+        label: "OFDM",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::O)],
+        needs: Needs::Tool,
+        tip: "OFDM module on the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::PhaseDetector,
+        label: "17. Phase detector",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::P)],
+        needs: Needs::Tool,
+        tip: "17. Phase (frequency) detector of the H band; the result opens as WaveForm",
+    },
+    CommandInfo {
+        cmd: Command::ShiftDown,
+        label: "20. Shift band down",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(CMD, Key::D)],
+        needs: Needs::Tool,
+        tip: "20. Shift the H band down to 0 Hz",
+    },
+    CommandInfo {
+        cmd: Command::Copy,
+        label: "22. Copy V fragment",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::C)],
+        needs: Needs::Tool,
+        tip: "22. Copy the fragment between the V markers to a new window",
+    },
+    CommandInfo {
+        cmd: Command::Resample,
+        label: "23. R: Resample",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(CMD, Key::R)],
+        needs: Needs::Tool,
+        tip: "23. Resample to the frequency in field 24",
+    },
     CommandInfo {
         cmd: Command::KeyboardShortcuts,
         label: "Keyboard Shortcuts",
@@ -546,10 +562,16 @@ pub fn menu_item(ui: &mut egui::Ui, cmd: Command, env: &CmdEnv) -> bool {
 }
 
 /// The commands whose shortcut was pressed this frame (the key events are consumed). Nothing
-/// fires while a text field has the keyboard focus.
+/// fires while a text field has the keyboard focus or a modal dialog is open; keys without a
+/// modifier (Space) not while a widget has the focus or a popup (menu, combo box) is open.
 pub fn dispatch(ctx: &egui::Context) -> Vec<Command> {
+    // A modal dialog (Save As, Correction of BR, an error…) has the keyboard to itself.
+    if ctx.memory(|m| m.top_modal_layer()).is_some() {
+        return Vec::new();
+    }
     let typing = ctx.text_edit_focused();
-    let focused = ctx.egui_wants_keyboard_input();
+    // An open popup (menu, combo box list) owns Space / arrow keys like a focused widget.
+    let focused = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
     ctx.input_mut(|i| take_commands(&mut i.events, typing, focused))
 }
 
@@ -601,8 +623,11 @@ fn find(key: Key, modifiers: Modifiers) -> Option<(Command, KeyboardShortcut)> {
 }
 
 /// Help ▸ Keyboard Shortcuts.
-pub fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
+/// Returns its content rectangle (the window registry, X-2 / E-4).
+pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> Option<egui::Rect> {
+    let mut content = None;
     egui::Window::new("Keyboard Shortcuts")
+        .id(id)
         .open(open)
         .resizable(false)
         .collapsible(false)
@@ -618,9 +643,9 @@ pub fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
             );
             ui.columns(2, |cols| {
                 for menu in &Menu::ALL {
-                    let right = matches!(menu, Menu::Functions | Menu::Help);
+                    let right = matches!(menu, Menu::LowerToolbar | Menu::Help);
                     let ui = &mut cols[usize::from(right)];
-                    ui.label(egui::RichText::new(menu.title()).strong());
+                    ui.label(egui::RichText::new(menu.path()).strong());
                     egui::Grid::new(("shortcuts", menu.title()))
                         .num_columns(2)
                         .striped(true)
@@ -648,7 +673,9 @@ pub fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
                         }
                     });
             });
+            content = Some(ui.min_rect());
         });
+    content
 }
 
 #[cfg(test)]
@@ -889,6 +916,83 @@ mod tests {
         );
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(text, " ", "the field got the space");
+    }
+
+    /// One headless frame: optionally a modal dialog / an open popup, then [`dispatch`].
+    fn frame_with(
+        ctx: &egui::Context,
+        modal: bool,
+        popup: bool,
+        events: Vec<Event>,
+    ) -> Vec<Command> {
+        let mut got = Vec::new();
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            got = dispatch(ui.ctx());
+            if modal {
+                egui::Modal::new(egui::Id::unique("test_modal")).show(ui.ctx(), |ui| {
+                    ui.label("modal");
+                });
+            }
+            let b = ui.button("combo");
+            if popup {
+                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&b));
+            }
+            egui::Popup::menu(&b).show(|ui| {
+                ui.label("item");
+            });
+        });
+        out.drop_without_applying_deltas();
+        got
+    }
+
+    #[test]
+    fn modal_and_popups_block_shortcuts() {
+        let ctx = egui::Context::default();
+        frame_with(&ctx, true, false, Vec::new());
+        frame_with(&ctx, true, false, Vec::new());
+        let got = frame_with(
+            &ctx,
+            true,
+            false,
+            vec![key(Key::W, CMD), key(Key::Space, NONE)],
+        );
+        assert!(got.is_empty(), "modal open: {got:?}");
+        // Modal gone: shortcuts work again (the keys released first, else egui reports a
+        // key repeat).
+        let up = |k: Key, m: Modifiers| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: m,
+        };
+        frame_with(
+            &ctx,
+            false,
+            false,
+            vec![up(Key::W, CMD), up(Key::Space, NONE)],
+        );
+        frame_with(&ctx, false, false, Vec::new());
+        let got = frame_with(&ctx, false, false, vec![key(Key::W, CMD)]);
+        assert_eq!(got, [Command::CloseWindow]);
+        // An open popup (menu / combo list): Space is not Play / Stop; ⌘ shortcuts still work.
+        frame_with(&ctx, false, true, Vec::new());
+        frame_with(&ctx, false, true, Vec::new());
+        let got = frame_with(
+            &ctx,
+            false,
+            true,
+            vec![key(Key::Space, NONE), key(Key::F, CMD)],
+        );
+        assert_eq!(got, [Command::Filter]);
     }
 
     #[test]

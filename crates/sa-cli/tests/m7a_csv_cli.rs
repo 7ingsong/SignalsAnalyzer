@@ -213,3 +213,43 @@ fn ofdm_tables_and_unsupported_csv() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("find-ct"));
 }
+
+/// G-2: `--csv` / `--matrix` files never overwrite the source; the command fails before
+/// writing and the source keeps its bytes.
+#[test]
+fn csv_outputs_never_overwrite_the_source() {
+    let d = dir("g2");
+    let w = p(&d, "f.wav");
+    ok(&[
+        "gen", "fsk", "--sr", "8000", "--freq", "1700", "--baud", "100", "--levels", "2",
+        "--shift", "200", "--dur", "2", "--format", "f32", "-o", &w,
+    ]);
+    let before = std::fs::read(&w).unwrap();
+    // The same file through another spelling of the path.
+    let alias = d.join(".").join("f.wav");
+    let alias = alias.to_str().unwrap();
+    for args in [
+        vec!["aof", &w, "--f", "1400:2000", "--csv", &w],
+        vec!["measure", "spectrum", &w, "--csv", alias],
+    ] {
+        let o = sa(&args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("refusing to overwrite"),
+            "{args:?}"
+        );
+        assert_eq!(std::fs::read(&w).unwrap(), before, "{args:?}");
+    }
+    let o = p(&d, "o.wav");
+    ok(&[
+        "gen", "ofdm", "--preset", "windrm", "--sr", "8000", "--dur", "3", "--format", "f32", "-o",
+        &o,
+    ]);
+    let before = std::fs::read(&o).unwrap();
+    let r = sa(&[
+        "ofdm", "channels", &o, "--lu", "171", "--lg", "42", "--matrix", &o,
+    ]);
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("refusing to overwrite"));
+    assert_eq!(std::fs::read(&o).unwrap(), before);
+}

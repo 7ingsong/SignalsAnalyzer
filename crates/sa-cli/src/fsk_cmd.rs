@@ -101,6 +101,9 @@ pub enum AofTable {
 }
 
 pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
+    if let Some(path) = &a.csv {
+        crate::guard_output(path, &a.file)?;
+    }
     let d = load_doc(&a.file, &a.raw, a.channel)?;
     let sr = d.signal.info.sample_rate;
     let sel = cli_selection(sr, a.time, Some(a.freq));

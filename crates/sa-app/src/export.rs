@@ -119,8 +119,10 @@ struct Pending {
 #[derive(Debug, Default)]
 pub struct ImageExport {
     pending: Option<Pending>,
-    /// Results of the screenshots (written by the screenshot callback).
+    /// Results of the screenshots (written by the encoding thread).
     done: Arc<Mutex<Vec<Result<PathBuf, String>>>>,
+    /// Tooltip delay to restore: tooltips are hidden while waiting for the screenshot.
+    tooltip_delay: Option<f32>,
 }
 
 impl ImageExport {
@@ -142,7 +144,15 @@ impl ImageExport {
         ctx.request_repaint();
         if p.frames > 0 {
             p.frames -= 1;
+            // No tooltips in the image (they need the pointer to rest: an infinite delay).
+            if self.tooltip_delay.is_none() {
+                self.tooltip_delay = Some(ctx.global_style().interaction.tooltip_delay);
+                ctx.all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
+            }
             return;
+        }
+        if let Some(d) = self.tooltip_delay.take() {
+            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = d);
         }
         let Some(p) = self.pending.take() else {
             return;
@@ -157,11 +167,19 @@ impl ImageExport {
         let done = Arc::clone(&self.done);
         let ctx2 = ctx.clone();
         ctx.request_screenshot(move |img| {
-            let r = save_crop(&img, rect, ppp, &p.path).map(|()| p.path.clone());
-            if let Ok(mut d) = done.lock() {
-                d.push(r);
+            // Cropping and PNG / PDF encoding off the UI thread.
+            let spawned = std::thread::Builder::new()
+                .name("export-image".into())
+                .spawn(move || {
+                    let r = save_crop(&img, rect, ppp, &p.path).map(|()| p.path.clone());
+                    if let Ok(mut d) = done.lock() {
+                        d.push(r);
+                    }
+                    ctx2.request_repaint();
+                });
+            if let Err(e) = spawned {
+                eprintln!("Export image: {e}");
             }
-            ctx2.request_repaint();
         });
     }
 

@@ -785,6 +785,9 @@ fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
 }
 
 fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
+    if let Some(path) = &a.matrix {
+        crate::guard_output(path, &a.input.file)?;
+    }
     let (_, _, pr, info) = a.input.load_with_params()?;
     let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
     let need_adp = a.timing.is_none() || a.offset.is_none() || a.ls.is_none();

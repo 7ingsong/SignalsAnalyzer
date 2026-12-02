@@ -162,14 +162,21 @@ impl Mdi {
         });
     }
 
-    /// The topmost registered window.
+    /// The topmost visible inner window, if it is a registered one. `None` when an
+    /// unregistered window (a dialog, the explorer, the Signal Generator) is on top: the
+    /// window commands then do nothing rather than act on a window behind it.
     pub fn top(&self, ctx: &egui::Context) -> Option<Id> {
-        let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
-        order
-            .iter()
-            .rev()
-            .filter(|l| l.order == egui::Order::Middle)
-            .find_map(|l| self.prev.iter().find(|w| w.id == l.id).map(|w| w.id))
+        let top = ctx.memory(|m| {
+            let areas = m.areas();
+            m.layer_ids()
+                .filter(|l| {
+                    l.order == egui::Order::Middle
+                        && areas.is_visible(l)
+                        && areas.parent_layer(*l).is_none()
+                })
+                .last()
+        })?;
+        self.prev.iter().any(|w| w.id == top.id).then_some(top.id)
     }
 
     /// The window after (`forward`) or before the topmost one, in registration order.
@@ -557,6 +564,71 @@ mod tests {
         assert_eq!(m.resize.get(&id), Some(&r.size()));
         m.forget(id);
         assert!(m.place.is_empty() && m.last.is_empty() && m.resize.is_empty());
+    }
+
+    /// ⌘W / Export image act on the topmost visible window only if it is registered: an
+    /// unregistered window on top (a dialog) makes them do nothing; a closed request clears
+    /// `open` of the registered window.
+    #[test]
+    fn top_window_ignores_hidden_and_respects_unregistered() {
+        let ctx = egui::Context::default();
+        let mut m = Mdi::default();
+        let (a, b) = (Id::unique("top-a"), Id::unique("top-b"));
+        let dialog = Id::unique("top-dialog");
+        let (mut open_a, mut open_b) = (true, true);
+        let frame = |m: &mut Mdi, open_a: &mut bool, open_b: &mut bool, dlg: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                m.begin_frame();
+                let area = Rect::from_min_size(pos2(0.0, 20.0), vec2(1000.0, 660.0));
+                for (id, open, x) in [(a, &mut *open_a, 50.0), (b, &mut *open_b, 300.0)] {
+                    m.show(
+                        ui.ctx(),
+                        id,
+                        RichText::new("w"),
+                        open,
+                        Rect::from_min_size(pos2(x, 60.0), vec2(300.0, 200.0)),
+                        [100.0, 80.0],
+                        area,
+                        false,
+                        |ui| {
+                            ui.label("x");
+                        },
+                    );
+                }
+                if dlg {
+                    egui::Window::new("Dialog").id(dialog).show(ui.ctx(), |ui| {
+                        ui.label("dialog");
+                    });
+                }
+            });
+            out.drop_without_applying_deltas();
+        };
+        for _ in 0..3 {
+            frame(&mut m, &mut open_a, &mut open_b, false);
+        }
+        assert_eq!(m.top(&ctx), Some(b), "the last window shown is on top");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, a));
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert_eq!(m.top(&ctx), Some(a));
+        // An unregistered dialog on top: no target.
+        for _ in 0..2 {
+            frame(&mut m, &mut open_a, &mut open_b, true);
+        }
+        assert_eq!(m.top(&ctx), None);
+        // The dialog closed (no longer shown): `a` is the target again.
+        for _ in 0..3 {
+            frame(&mut m, &mut open_a, &mut open_b, false);
+        }
+        assert_eq!(m.top(&ctx), Some(a));
+        m.request_close(a);
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert!(!open_a && open_b);
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert_eq!(m.top(&ctx), Some(b));
     }
 
     #[test]

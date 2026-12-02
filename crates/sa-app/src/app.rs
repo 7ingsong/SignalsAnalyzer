@@ -2677,15 +2677,16 @@ impl SaApp {
     /// Main menu (SA 6.2.x, help item215_2 / item215_3): File (Open file… — SA's own explorer
     /// with preview and Use options, 6.1.1.3+ — Demo…, Exit), Windows (CloseAllWindows; Tile,
     /// Cascade, Maximize), Options (Info by default, Size of start SA), Help; the functions
-    /// this program has beyond SA are in Tools. X-2 adds View (zoom, Play / Stop, Info, ALC)
-    /// and Functions (the lower toolbar of the active sonogram); the File / View / Functions /
-    /// Windows / Help items and their shortcuts come from [`commands::COMMANDS`].
+    /// this program has beyond SA are in Tools, which (X-2) also has the submenus Sonogram
+    /// (zoom, Play / Stop, Info, ALC) and Lower toolbar (the toolbar functions with SA's
+    /// numbers). The File / Windows / Help items, those submenus and their shortcuts come from
+    /// [`commands::COMMANDS`].
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let env = self.cmd_env();
         let mut clicked = None;
         // Screenshot mode: keep the requested menu open.
         if let Some(m) = self.startup_menu
-            && let Some(id) = self.menu_ids.get(m.title())
+            && let Some(id) = self.menu_ids.get(m.parent().unwrap_or(m.title()))
         {
             egui::Popup::open_id(ui.ctx(), id.with("popup"));
         }
@@ -2721,19 +2722,17 @@ impl SaApp {
                 }
             });
             ids.push(("File", r.response.id));
-            for m in [Menu::View, Menu::Functions, Menu::Windows] {
-                let r = ui.menu_button(m.title(), |ui| {
-                    for c in commands::in_menu(m) {
-                        if c.sep {
-                            ui.separator();
-                        }
-                        if commands::menu_item(ui, c.cmd, &env) {
-                            clicked = Some(c.cmd);
-                        }
+            let r = ui.menu_button("Windows", |ui| {
+                for c in commands::in_menu(Menu::Windows) {
+                    if c.sep {
+                        ui.separator();
                     }
-                });
-                ids.push((m.title(), r.response.id));
-            }
+                    if commands::menu_item(ui, c.cmd, &env) {
+                        clicked = Some(c.cmd);
+                    }
+                }
+            });
+            ids.push(("Windows", r.response.id));
             ui.menu_button("Options", |ui| {
                 ui.menu_button("Info by default", |ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -2779,7 +2778,9 @@ impl SaApp {
                     );
                 });
             });
-            self.tools_menu(ui);
+            let force = self.startup_menu.filter(|m| m.parent().is_some());
+            let r = self.tools_menu(ui, &env, &mut clicked, force);
+            ids.push(("Tools", r.id));
             let r = ui.menu_button("Help", |ui| {
                 for c in commands::in_menu(Menu::Help) {
                     if c.sep {
@@ -2799,8 +2800,36 @@ impl SaApp {
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).
-    fn tools_menu(&mut self, ui: &mut egui::Ui) {
+    /// The Tools ▸ Sonogram / Lower toolbar submenus come first (X-2); `force`: screenshot
+    /// mode keeps that submenu open. Returns the menu button's response.
+    fn tools_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        env: &CmdEnv,
+        clicked: &mut Option<Command>,
+        force: Option<Menu>,
+    ) -> egui::Response {
         ui.menu_button("Tools", |ui| {
+            for m in [Menu::Sonogram, Menu::LowerToolbar] {
+                if force == Some(m) {
+                    let next = ui.next_auto_id();
+                    egui::containers::menu::MenuState::from_ui(ui, |st, _| {
+                        st.open_item =
+                            Some(egui::containers::menu::SubMenu::id_from_widget_id(next));
+                    });
+                }
+                ui.menu_button(m.title(), |ui| {
+                    for c in commands::in_menu(m) {
+                        if c.sep {
+                            ui.separator();
+                        }
+                        if commands::menu_item(ui, c.cmd, env) {
+                            *clicked = Some(c.cmd);
+                        }
+                    }
+                });
+            }
+            ui.separator();
             let active = self.active;
             let has = active.is_some_and(|id| self.views.contains_key(&id));
             if ui
@@ -2895,7 +2924,8 @@ impl SaApp {
                 }
                 ui.close();
             }
-        });
+        })
+        .response
     }
 
     /// Main status bar (SA 6.0.7.0): `SamplingRate = …` | `BitPerSample = …` | the full path
@@ -3493,8 +3523,15 @@ impl SaApp {
 
     /// Help › Markers and mouse, Tools › Signal info.
     fn help_windows(&mut self, ctx: &egui::Context) {
-        if self.show_shortcuts {
-            commands::shortcuts_window(ctx, &mut self.show_shortcuts);
+        // Registered windows: ⌘W closes them, Export image saves them.
+        let keys_id = Id::unique("keyboard_shortcuts");
+        if self.mdi.take_close(keys_id) {
+            self.show_shortcuts = false;
+        }
+        if self.show_shortcuts
+            && let Some(r) = commands::shortcuts_window(ctx, keys_id, &mut self.show_shortcuts)
+        {
+            self.mdi.note(keys_id, "Keyboard Shortcuts", r);
         }
         if self.show_mouse_help {
             let r = egui::Modal::new(Id::unique("mouse_help")).show(ctx, |ui| {
@@ -3514,9 +3551,15 @@ impl SaApp {
                 self.show_mouse_help = false;
             }
         }
+        let info_id = Id::unique("signal_info_window");
+        if self.mdi.take_close(info_id) {
+            self.show_signal_info = false;
+        }
         if self.show_signal_info {
             let mut open = true;
+            let mut content = None;
             egui::Window::new("Signal info")
+                .id(info_id)
                 .open(&mut open)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -3533,7 +3576,11 @@ impl SaApp {
                             ui.label("No signal window");
                         }
                     }
+                    content = Some(ui.min_rect());
                 });
+            if let Some(r) = content {
+                self.mdi.note(info_id, "Signal info", r);
+            }
             self.show_signal_info = open;
         }
     }

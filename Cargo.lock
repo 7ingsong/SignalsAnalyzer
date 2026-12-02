@@ -3524,6 +3524,7 @@ dependencies = [
  "bytemuck",
  "egui",
  "egui-wgpu",
+ "miniz_oxide 0.8.9",
  "naga",
  "png",
  "sa-analysis",

@@ -1,12 +1,17 @@
 //! Result tables as CSV (E-4): one builder per table, shared by the app's "Export CSV…" and
 //! `sa … --format csv`, so both write the same bytes.
 //!
-//! Format: RFC 4180 CSV, `,` separator, `\n` line ends, a header row of `snake_case` column
-//! names with the unit as a suffix (`freq_hz`, `level_db`), `.` as the decimal point (Rust's
-//! `Display`, never localised). Numbers are written with the shortest representation that
-//! reads back to the same `f64` (exact round trip); a value that is not available (`None`,
-//! NaN) is an empty field. Text fields are quoted only when they contain `,`, `"` or a line
-//! break.
+//! Format:
+//! * RFC 4180 CSV with LF (`\n`) line ends (not CRLF), `,` separator, UTF-8 without a BOM;
+//! * a header row of `snake_case` column names with the unit as a suffix (`freq_hz`,
+//!   `level_db`);
+//! * numbers with `.` as the decimal point (Rust's `Display`, never localised), in the
+//!   shortest representation that reads back to the same `f64` (exact round trip);
+//! * a value that is not available (`None`, NaN) is an empty field; ±infinity is written as
+//!   `inf` / `-inf` (e.g. the SNR of a line with no measurable noise), which most CSV readers
+//!   and Rust / Python / numpy parse as infinity;
+//! * enumerations as stable names (`ok`, `no_clear_line`, …), not debug output;
+//! * text fields are quoted only when they contain `,`, `"` or a line break.
 
 use crate::fsk::aof::AofResult;
 use crate::fsk::histogram::{GridFit, HistPeak};
@@ -156,7 +161,7 @@ fn parse_records(text: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
-/// A number: shortest round-trip representation, empty if not finite-or-infinite (NaN).
+/// A number: shortest round-trip representation; empty for NaN, `inf` / `-inf` for ±∞.
 pub fn num(v: f64) -> String {
     if v.is_nan() {
         String::new()
@@ -176,6 +181,17 @@ fn int(v: impl std::fmt::Display) -> String {
 
 fn yes(b: bool) -> String {
     if b { "1" } else { "0" }.into()
+}
+
+/// Stable CSV name of a line status.
+pub fn line_status(s: sa_dsp::measure::LineStatus) -> &'static str {
+    use sa_dsp::measure::LineStatus as S;
+    match s {
+        S::Ok => "ok",
+        S::NoClearLine => "no_clear_line",
+        S::IllConditioned => "ill_conditioned",
+        S::NoSignal => "no_signal",
+    }
 }
 
 /// Measurement of Freq (C-3): one row. `sr` gives the fragment in seconds.
@@ -205,7 +221,7 @@ pub fn freq_table(m: &FreqMeasurement, sr: f64) -> Table {
         num(m.range.0 as f64 / sr),
         num(m.range.1 as f64 / sr),
         int(l.decimation),
-        format!("{:?}", l.status),
+        line_status(l.status).into(),
     ]);
     t
 }
@@ -446,6 +462,7 @@ mod tests {
             assert_eq!(s.parse::<f64>().unwrap(), v);
         }
         assert_eq!(num(f64::NAN), "");
+        assert_eq!(num(f64::NEG_INFINITY), "-inf");
         assert_eq!(opt(None), "");
     }
 
@@ -497,6 +514,7 @@ mod tests {
         let f = t.num(0, "freq_hz").unwrap();
         assert!((f - 1234.5).abs() < 0.01, "{f}");
         assert_eq!(f, m.line.freq);
+        assert_eq!(t.get(0, "status"), Some("ok"));
         assert_eq!(t.num(0, "end_s"), Some(m.range.1 as f64 / sr));
     }
 
