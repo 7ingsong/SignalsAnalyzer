@@ -166,10 +166,21 @@ pub struct IsdSession {
     /// Smallest relative step a user Step starts its line search with (see
     /// [`IsdSession::step_with`]); lowered after a rolled-back Step.
     mu_restart: f64,
+    /// Largest relative step during the current Step: after a rollback the next Step stays
+    /// at the reduced μ (otherwise ×1.25 per successful iteration would retrace the same
+    /// path); `f64::INFINITY` otherwise.
+    mu_cap: f64,
     range: (usize, usize),
     /// The source signal (shared samples, no copy) for the streamed output.
     sig: Signal,
+    /// The corrected signal of [`Self::demodulate_corrected`] and the taps it was made with
+    /// (shared by the clones that travel into the jobs: `Start` after `Start` reuses it until
+    /// a corrector step changes the taps).
+    corrected: Arc<std::sync::Mutex<Option<CorrectedCache>>>,
 }
+
+/// Cached corrected signal and the taps it was made with.
+type CorrectedCache = (Vec<C64>, Signal);
 
 /// Largest number of taps.
 pub const MAX_TAPS: usize = 201;
@@ -273,8 +284,10 @@ impl IsdSession {
             mer_before: f64::NAN,
             best: (Vec::new(), f64::NEG_INFINITY),
             mu_restart: p.mu * MU_RESTART,
+            mu_cap: f64::INFINITY,
             range,
             sig: sig.clone(),
+            corrected: Arc::default(),
         };
         session.reset();
         // Normalized like every MER of the session (comparable with PhasePlane).
@@ -341,6 +354,7 @@ impl IsdSession {
         self.w[l / 2] = C64::new(1.0, 0.0);
         self.mu = self.p.mu;
         self.mu_restart = self.p.mu * MU_RESTART;
+        self.mu_cap = f64::INFINITY;
         self.dd = false;
         self.warmup = self.xn_warmup();
         self.history.clear();
@@ -726,8 +740,9 @@ impl IsdSession {
     ///   which before `fix6` made every later press a no-op.
     /// * A Step whose MER ends more than [`ROLLBACK_DB`] below the best so far is **rolled
     ///   back** to the best taps (reported with [`IsdStep::rolled_back`]); the next Step then
-    ///   starts with a 4× smaller step, so pressing again explores a different, shorter
-    ///   path. The SA help does not say what a worsening step does; the output and the
+    ///   keeps its relative step at most 4× smaller than before for all its iterations (each
+    ///   further rollback: 4× smaller again), so pressing again takes a different, finer path
+    ///   instead of retracing the rejected one. The SA help does not say what a worsening step does; the output and the
     ///   displays already use the best taps, so the corrector state follows them. The AM
     ///   warm-up Steps of QAM in X^N mode are never rolled back (their MER may dip).
     pub fn step_with(&mut self, progress: Progress<'_>) -> Result<IsdStep, OpError> {
@@ -746,9 +761,11 @@ impl IsdSession {
             st.step.rolled_back = true;
             self.mu_restart = (self.mu_restart * 0.25).max(self.p.mu * 1e-4);
             self.mu = self.mu_restart;
+            self.mu_cap = self.mu_restart;
             st.step.mu = self.mu;
         } else {
             self.mu_restart = self.p.mu * MU_RESTART;
+            self.mu_cap = f64::INFINITY;
         }
         self.history.push(st.step);
         Ok(st.step)
@@ -850,7 +867,7 @@ impl IsdSession {
             if jc < j {
                 let k = 1.0 / p.sqrt();
                 self.w = cand.iter().map(|v| v * k).collect();
-                self.mu = (self.mu * 1.25).min(0.5);
+                self.mu = (self.mu * 1.25).min(0.5).min(self.mu_cap);
                 return;
             }
             self.mu *= 0.5;
@@ -863,6 +880,7 @@ impl IsdSession {
     /// worse than the initial spike), with a final history entry if that changed them.
     pub fn auto(&mut self, max_steps: usize, progress: Progress<'_>) -> Result<(), OpError> {
         let max_steps = max_steps.max(1);
+        self.mu_cap = f64::INFINITY;
         let mut stall = 0;
         for i in 0..max_steps {
             let p = sa_dsp::progress::stage(
@@ -1040,6 +1058,25 @@ impl IsdSession {
         }
     }
 
+    /// The corrected signal ([`Self::output`] as a complex document at `8·Br`), computed once
+    /// per set of saved taps and cached (shared by the session's clones).
+    pub fn corrected_signal(&self, progress: Progress<'_>) -> Result<Signal, OpError> {
+        let taps = self.saved_taps().to_vec();
+        if let Ok(g) = self.corrected.lock()
+            && let Some((t, sig)) = g.as_ref()
+            && *t == taps
+        {
+            let _ = progress(1.0);
+            return Ok(sig.clone());
+        }
+        let (y, sr, _) = self.output(progress)?;
+        let sig = Signal::new(y, sr, "ISD corrected");
+        if let Ok(mut g) = self.corrected.lock() {
+            *g = Some((taps, sig.clone()));
+        }
+        Ok(sig)
+    }
+
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
     /// steps "set … n-Ary … and press Start"): demodulate the **corrected** signal — the
     /// streamed output of [`Self::output`] (best taps, the whole fragment, re-timed at 8
@@ -1056,8 +1093,7 @@ impl IsdSession {
         on_track: &mut phaseplane::TrackSink<'_>,
     ) -> Result<phaseplane::DemodResult, OpError> {
         let fc0 = self.p.carrier;
-        let (y, sr, _) = self.output(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
-        let sig = Signal::new(y, sr, "ISD corrected");
+        let sig = self.corrected_signal(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
         let mut q = *params;
         q.carrier = params.carrier - fc0;
         q.br = self.p.br;

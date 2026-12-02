@@ -133,18 +133,44 @@ fn psk4_offsets_out_of_range_report_not_locked_without_wandering() {
 /// entered carrier alone in every PLL mode (the old 5 % threshold took a noise peak).
 #[test]
 fn afc_ignores_noise_peaks() {
-    let sr = 96_000.0;
-    let n = (0.3 * sr) as usize;
-    for seed in 0..6 {
-        let s = Signal::new(sa_gen::white_noise(n, 0.01, false, 7 + seed), sr, "noise");
-        for pll in PllSpeed::ALL {
-            let r = demod(&s, 24_000.0, 12_000.0, pll);
-            assert!(!r.stats.carrier_locked, "seed {seed} {pll:?}");
-            assert!(
-                r.stats.afc_offset_hz.is_none_or(|d| d.abs() < 1.0),
-                "seed {seed} {pll:?}: AFC {:?}",
-                r.stats.afc_offset_hz
-            );
+    // 96 kHz / 12000 Bd (the user's geometry) and 48 kHz / 2400 Bd, whose AFC block (512
+    // symbols at 10 samples/symbol = 5120) is not a power of two: the review of the first
+    // version found the zero-padded periodogram's false alarms 13–300× too frequent there.
+    for (sr, br, fc) in [(96_000.0, 12_000.0, 24_000.0), (48_000.0, 2_400.0, 1_800.0)] {
+        let n = (2600.0 * sr / br) as usize;
+        for seed in 0..12 {
+            let s = Signal::new(sa_gen::white_noise(n, 0.01, false, 7 + seed), sr, "noise");
+            for pll in PllSpeed::ALL {
+                let r = demod(&s, fc, br, pll);
+                assert!(!r.stats.carrier_locked, "{sr}/{br} seed {seed} {pll:?}");
+                assert!(
+                    r.stats.afc_offset_hz.is_none_or(|d| d.abs() < 0.01 * br),
+                    "{sr}/{br} seed {seed} {pll:?}: AFC {:?}",
+                    r.stats.afc_offset_hz
+                );
+            }
         }
+    }
+}
+
+/// The fallback test's false-alarm rate on complex white noise is ≈ 1e-4 per block, also
+/// for lengths that are not a power of two (no zero padding: independent bins).
+#[test]
+fn peak_test_false_alarm_rate() {
+    let trials = 3000u64;
+    for n in [4096usize, 5120, 4200] {
+        let lim = 200.0 / n as f64;
+        let hits = (0..trials)
+            .filter(|&s| {
+                let Samples::Complex(z) =
+                    sa_gen::white_noise(n, 1.0, true, 5_000 + s * 17 + n as u64)
+                else {
+                    unreachable!("complex noise")
+                };
+                phaseplane::peak_significant(&z, 1.0, lim)
+            })
+            .count();
+        // Expected ≈ 0.3–0.6 of 3000; 4 would mean a rate ≥ 1.3e-3 (the padded version: 4–90).
+        assert!(hits <= 3, "n {n}: {hits}/{trials} false alarms");
     }
 }

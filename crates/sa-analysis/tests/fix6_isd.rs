@@ -185,6 +185,13 @@ fn a_step_that_lowers_the_mer_is_rolled_back() {
         }
     }
     assert!(rolled >= 1, "no rollback");
+    // After a rollback the next Step stays at the reduced relative step for all its
+    // iterations (review: ×1.25 per success used to grow it back and retrace the path).
+    let mut ses = session(&s, false, true, 5, 10);
+    let r = ses.step();
+    assert!(r.rolled_back);
+    let next = ses.step();
+    assert!(next.mu <= r.mu + 1e-15, "μ {} grew past {}", next.mu, r.mu);
     assert!(ses.best_mer() >= before - 1e-9);
 }
 
@@ -236,4 +243,24 @@ fn start_with_corr_on_demodulates_the_corrected_signal() {
         .demodulate_corrected(&dp2, &no_progress, &mut |_| {})
         .unwrap();
     assert!((again.stats.final_carrier_hz - FC).abs() < 1.0);
+}
+
+/// The corrected signal is computed once per set of saved taps and shared by the session's
+/// clones (the app's jobs get clones): `Start` after `Start` reuses it; a step recomputes it.
+#[test]
+fn corrected_signal_is_cached_per_taps() {
+    let s = isi_qpsk(51);
+    let mut ses = session(&s, true, false, 4, 10);
+    ses.step();
+    let ptr = |sig: &Signal| match &sig.samples {
+        sa_core::Samples::Complex(c) => c.as_ptr() as usize,
+        sa_core::Samples::Real(r) => r.as_ptr() as usize,
+    };
+    let a = ses.corrected_signal(&no_progress).unwrap();
+    let clone = ses.clone();
+    let b = clone.corrected_signal(&no_progress).unwrap();
+    assert_eq!(ptr(&a), ptr(&b), "the clone reuses the cached signal");
+    ses.step();
+    let c = ses.corrected_signal(&no_progress).unwrap();
+    assert_ne!(ptr(&a), ptr(&c), "new taps: recomputed");
 }

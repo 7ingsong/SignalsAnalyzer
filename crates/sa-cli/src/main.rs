@@ -186,6 +186,12 @@ struct DemodArgs {
     /// Swap I and Q before the bit mapping (the other OQPSK lock state).
     #[arg(long)]
     swap_iq: bool,
+    /// PSK/QAM: ISD corrector first, then demodulate the corrected signal (the PhasePlane's
+    /// Auto ×N, then Start with Corr-ON). KEY=VALUE, repeatable: mode=am|xn|both (default
+    /// xn), degree=N (4), steps=N single Auto steps (5), blocks=N (30), taps=N (21),
+    /// improved=0|1 (1), training=N symbols (20000).
+    #[arg(long = "isd", value_name = "KEY=VALUE")]
+    isd: Vec<String>,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -980,6 +986,56 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// `--isd KEY=VALUE` of `sa demod`: the corrector's parameters (carrier, Br, constellation
+/// and RRC from the demodulator) and the number of single Auto steps.
+fn isd_args(
+    kv: &[String],
+    dp: &sa_analysis::phaseplane::DemodParams,
+) -> Result<(sa_analysis::isd::IsdParams, usize)> {
+    let mut p = sa_analysis::isd::IsdParams {
+        carrier: dp.carrier,
+        br: dp.br,
+        kind: dp.kind,
+        n_ary: dp.n_ary,
+        rrc: dp.rrc,
+        am: false,
+        xn: true,
+        blocks: 30,
+        ..sa_analysis::isd::IsdParams::default()
+    };
+    let mut steps = 5usize;
+    for item in kv {
+        let (k, v) = item
+            .split_once('=')
+            .with_context(|| format!("--isd expects KEY=VALUE, got '{item}'"))?;
+        let num = || {
+            v.trim()
+                .parse::<usize>()
+                .with_context(|| format!("bad --isd {k}='{v}'"))
+        };
+        match k.trim() {
+            "mode" => {
+                (p.am, p.xn) = match v.trim().to_ascii_lowercase().as_str() {
+                    "am" => (true, false),
+                    "xn" | "x^n" => (false, true),
+                    "both" | "am+xn" => (true, true),
+                    m => bail!("bad --isd mode '{m}' (am, xn, both)"),
+                }
+            }
+            "degree" | "n" => p.degree = num()? as u32,
+            "steps" => steps = num()?,
+            "blocks" => p.blocks = num()?,
+            "taps" => p.taps = num()?,
+            "training" => p.training = num()?,
+            "improved" | "b" => p.improved = v.trim() != "0",
+            other => bail!(
+                "unknown --isd key '{other}' (mode, degree, steps, blocks, taps, improved, training)"
+            ),
+        }
+    }
+    Ok((p, steps))
+}
+
 fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     use sa_analysis::phaseplane::{
         self, BitFormat, ConstellationKind, DemodParams, OffsetMode, PllSpeed,
@@ -1057,8 +1113,28 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     for w in dp.warnings(&sig) {
         eprintln!("warning: {w}");
     }
-    let r = phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
-        .map_err(|e| op_error("Demodulation", e))?;
+    let r = if a.isd.is_empty() {
+        phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
+            .map_err(|e| op_error("Demodulation", e))?
+    } else {
+        let (ip, steps) = isd_args(&a.isd, &dp)?;
+        let mut ses = sa_analysis::isd::IsdSession::new(&sig, &sel, &ip, &sa_dsp::no_progress)
+            .map_err(|e| op_error("ISD corrector", e))?;
+        for _ in 0..steps {
+            ses.step();
+            if let Some(l) = ses.status_line() {
+                eprintln!("{l}");
+            }
+        }
+        if ses.history().is_empty() {
+            phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
+                .map_err(|e| op_error("Demodulation", e))?
+        } else {
+            eprintln!("Corr-ON: demodulating the corrected signal");
+            ses.demodulate_corrected(&dp, &sa_dsp::no_progress, &mut |_| {})
+                .map_err(|e| op_error("Demodulation", e))?
+        }
+    };
     let mut idx = r.indices();
     if a.swap_iq {
         idx = phaseplane::bits::swap_iq(&idx, &r.constellation);
