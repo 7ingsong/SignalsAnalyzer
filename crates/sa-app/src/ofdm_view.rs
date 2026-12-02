@@ -931,7 +931,8 @@ impl OfdmWin {
                 (Tab::CalcK, "Calculator K"),
                 (Tab::Channels, "Channels"),
             ] {
-                ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
+                let r = ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
+                crate::tour::anchor(ui, &format!("ofdm:tab:{name}"), r.rect);
             }
             ui.separator();
             if let Some(p) = running(&self.prep_job) {
@@ -1025,17 +1026,17 @@ impl OfdmWin {
                         .desired_width(140.0)
                         .show_percentage(),
                 );
-            } else if ui
-                .add_enabled(
+            } else if crate::tour::anchored(
+                ui.add_enabled(
                     self.prep.is_some(),
                     egui::Button::new(RichText::new("Find CT").strong()),
                 )
                 .on_hover_text(
-                    "2-D search over (LS, LU) of the CP correlation triangle (O-1); results \
-                     sorted by Am",
-                )
-                .clicked()
-            {
+                    "2-D search over (LS, LU) of the CP correlation triangle (O-1); \
+                         results sorted by Am",
+                ),
+                "ofdm:findct",
+            ) {
                 self.start_find_ct();
             }
             if let (Some(r), Some(t)) = (&self.ct_result, self.ct_elapsed) {
@@ -1496,16 +1497,17 @@ impl OfdmWin {
                     j.cancel();
                 }
                 ui.add(egui::ProgressBar::new(j.progress()).desired_width(140.0));
-            } else if ui
-                .add_enabled(
+            } else if crate::tour::anchored(
+                ui.add_enabled(
                     self.cand.is_some(),
                     egui::Button::new(RichText::new("ADP").strong()),
                 )
                 .on_hover_text(
-                    "Recheck CT, exact Br, frequency offset, positive triangle, channels (O-10)",
-                )
-                .clicked()
-            {
+                    "Recheck CT, exact Br, frequency offset, positive triangle, channels \
+                         (O-10)",
+                ),
+                "ofdm:adp",
+            ) {
                 self.start_adp();
             }
             ui.separator();
@@ -1716,13 +1718,13 @@ impl OfdmWin {
                     .speed(0.0005)
                     .max_decimals(4),
             );
-            if ui
+            let r = ui
                 .button(RichText::new("List of K").strong())
                 .on_hover_text(
                     "SRnew = n·Br in [SR, 2·SR]; odd LU and implausible entries removed (O-20)",
-                )
-                .clicked()
-            {
+                );
+            crate::tour::anchor(ui, "ofdm:klist", r.rect);
+            if r.clicked() {
                 self.run_k_list();
             }
             if ui.checkbox(&mut self.k_by_k, "sort by K").changed()
@@ -2589,6 +2591,38 @@ fn br_text(br: f64, unc: f64) -> String {
         format!("{br:.6} Bd  (exact: LS snapped)")
     } else {
         format!("{br:.6} Bd  (± {unc:.1e})")
+    }
+}
+
+/// The window's buttons for the tours (X-1, "Do it for me").
+impl OfdmWin {
+    /// ADP tab ▸ ADP.
+    pub fn press_adp(&mut self) {
+        self.tab = Tab::Adp;
+        self.start_adp();
+    }
+
+    /// Calculator K ▸ List of K.
+    pub fn press_list_of_k(&mut self) {
+        self.tab = Tab::CalcK;
+        self.run_k_list();
+    }
+
+    /// Channels of the candidate (as a double-click on it).
+    pub fn press_channels(&mut self) {
+        self.chp = self.channel_params_from_candidate();
+        self.tab = Tab::Channels;
+        self.start_channels();
+    }
+
+    /// List of K has a result.
+    pub fn has_k_list(&self) -> bool {
+        self.k_list.is_some()
+    }
+
+    /// The channel analysis has a result.
+    pub fn has_channels(&self) -> bool {
+        self.ch.is_some()
     }
 }
 

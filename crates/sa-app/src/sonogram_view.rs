@@ -910,7 +910,8 @@ impl SonogramView {
                  upper-right corner. Default: Options › Info by default.",
                 Command::ToggleInfo,
             );
-            ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
+            let r = ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
+            crate::tour::anchor(ui, "sono:info", r.rect);
         });
     }
 

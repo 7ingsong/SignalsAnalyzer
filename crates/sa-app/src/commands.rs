@@ -55,6 +55,15 @@ pub enum Command {
     About,
     Undo,
     Redo,
+    /// Help ▸ User Guide… (X-1).
+    UserGuide,
+    /// F1 / ?: the User Guide at the section of the topmost window (X-1).
+    ContextHelp,
+    /// Help ▸ Tours ▸ … (X-1).
+    TourFirstSteps,
+    TourPsk,
+    TourFsk,
+    TourOfdm,
 }
 
 /// Menu (or Tools submenu) of a command. SA's menu bar is File / Windows / Options / Help;
@@ -70,17 +79,20 @@ pub enum Menu {
     /// Tools ▸ Lower toolbar: the functions of the sonogram's lower toolbar, with SA's numbers.
     LowerToolbar,
     Help,
+    /// Help ▸ Tours: the interactive tours (X-1).
+    Tours,
 }
 
 impl Menu {
     /// All menus and Tools submenus.
-    pub const ALL: [Menu; 6] = [
+    pub const ALL: [Menu; 7] = [
         Menu::File,
         Menu::Windows,
         Menu::Tools,
         Menu::Sonogram,
         Menu::LowerToolbar,
         Menu::Help,
+        Menu::Tours,
     ];
 
     /// Menu (or submenu) title.
@@ -92,12 +104,17 @@ impl Menu {
             Menu::Sonogram => "Sonogram",
             Menu::LowerToolbar => "Lower toolbar",
             Menu::Help => "Help",
+            Menu::Tours => "Tours",
         }
     }
 
     /// The menu-bar menu this is a submenu of (`None`: a menu-bar menu itself).
     pub fn parent(self) -> Option<&'static str> {
-        matches!(self, Menu::Sonogram | Menu::LowerToolbar).then_some("Tools")
+        match self {
+            Menu::Sonogram | Menu::LowerToolbar => Some("Tools"),
+            Menu::Tours => Some("Help"),
+            _ => None,
+        }
     }
 
     /// Title with its parent ("Tools ▸ Sonogram").
@@ -163,6 +180,7 @@ const ALT_CMD: Modifiers = Modifiers {
     ..Modifiers::COMMAND
 };
 const NONE: Modifiers = Modifiers::NONE;
+const SHIFT: Modifiers = Modifiers::SHIFT;
 
 /// The command table, in menu order.
 pub const COMMANDS: &[CommandInfo] = &[
@@ -459,10 +477,33 @@ pub const COMMANDS: &[CommandInfo] = &[
         tip: "23. Resample to the frequency in field 24",
     },
     CommandInfo {
+        cmd: Command::UserGuide,
+        label: "User Guide...",
+        menu: Menu::Help,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "The user guide in a window: contents, search, links between the sections",
+    },
+    CommandInfo {
+        cmd: Command::ContextHelp,
+        label: "Help on this window",
+        menu: Menu::Help,
+        sep: false,
+        keys: &[
+            k(NONE, Key::F1),
+            k(SHIFT, Key::Questionmark),
+            k(NONE, Key::Questionmark),
+        ],
+        needs: Needs::Nothing,
+        tip: "The User Guide at the section about the topmost window (also in the popup menu of \
+              every window's title bar)",
+    },
+    CommandInfo {
         cmd: Command::KeyboardShortcuts,
         label: "Keyboard Shortcuts",
         menu: Menu::Help,
-        sep: false,
+        sep: true,
         keys: &[k(CMD, Key::Slash)],
         needs: Needs::Nothing,
         tip: "All keyboard shortcuts",
@@ -484,6 +525,44 @@ pub const COMMANDS: &[CommandInfo] = &[
         keys: &[],
         needs: Needs::Nothing,
         tip: "Version and license",
+    },
+    CommandInfo {
+        cmd: Command::TourFirstSteps,
+        label: "First steps",
+        menu: Menu::Tours,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "Open a generated recording, read the sonogram, set V/H markers, the Info overlay, \
+              zoom",
+    },
+    CommandInfo {
+        cmd: Command::TourPsk,
+        label: "PSK/QAM analysis",
+        menu: Menu::Tours,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "Br by the envelope and ADP, X^N for the carrier, PhasePlane, the ISD corrector on a \
+              multipath QAM-16",
+    },
+    CommandInfo {
+        cmd: Command::TourFsk,
+        label: "FSK/MFSK analysis",
+        menu: Menu::Tours,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "Copy, shift down, resample, ADP, phase detector, WF, Count freqs, MFSK dem",
+    },
+    CommandInfo {
+        cmd: Command::TourOfdm,
+        label: "OFDM with a cyclic prefix",
+        menu: Menu::Tours,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "Find CT, the triangle with the largest Am, ADP, List of K, Channels",
     },
 ];
 
@@ -681,7 +760,8 @@ pub fn take_commands(events: &mut Vec<Event>, typing: bool, focused: bool) -> Ve
         let Some(c) = find(*key, *modifiers) else {
             return true;
         };
-        if focused && c.1.modifiers.is_none() {
+        // F1 (context help) cannot press a focused widget: it works with a focus too.
+        if focused && c.1.modifiers.is_none() && c.1.logical_key != Key::F1 {
             return true;
         }
         if !repeat || repeatable(c.0) {
@@ -728,6 +808,9 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
             );
             ui.columns(2, |cols| {
                 for menu in &Menu::ALL {
+                    if in_menu(*menu).all(|c| c.keys.is_empty()) {
+                        continue;
+                    }
                     let right = matches!(menu, Menu::LowerToolbar | Menu::Help);
                     let ui = &mut cols[usize::from(right)];
                     ui.label(egui::RichText::new(menu.path()).strong());
@@ -768,7 +851,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 34] = [
+    const ALL: [Command; 40] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -803,6 +886,12 @@ mod tests {
         Command::About,
         Command::Undo,
         Command::Redo,
+        Command::UserGuide,
+        Command::ContextHelp,
+        Command::TourFirstSteps,
+        Command::TourPsk,
+        Command::TourFsk,
+        Command::TourOfdm,
     ];
 
     /// Keys held: ⌘, Ctrl, Shift, Alt and the key.
@@ -879,6 +968,12 @@ mod tests {
             Some(Command::CloseAllWindows)
         );
         assert!(find(Key::W, SHIFT_CMD).is_none());
+        // Context help (X-1): F1 and ? (with or without Shift, by keyboard layout).
+        assert_eq!(find(Key::F1, NONE).map(|f| f.0), Some(Command::ContextHelp));
+        assert_eq!(
+            find(Key::Questionmark, SHIFT).map(|f| f.0),
+            Some(Command::ContextHelp)
+        );
         // The SA functions 1–3 and the module windows have shortcuts.
         for c in [
             Command::ZoomToMarkers,

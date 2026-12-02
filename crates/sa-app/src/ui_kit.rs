@@ -160,13 +160,18 @@ pub fn scroll_bar_at(
 }
 
 /// A compact tool button of a module's lower toolbar.
+/// Its rectangle is the tour anchor `tool:<text>` (X-1).
 pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(text).monospace()).min_size(Vec2::new(26.0, 20.0)),
-    )
-    .on_hover_text(tip)
-    .on_disabled_hover_text(tip)
+    let r = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(egui::RichText::new(text).monospace())
+                .min_size(Vec2::new(26.0, 20.0)),
+        )
+        .on_hover_text(tip)
+        .on_disabled_hover_text(tip);
+    crate::tour::anchor(ui, &format!("tool:{text}"), r.rect);
+    r
 }
 
 /// Numeric text field that commits when Enter is pressed (and, unless `enter_only`, when it

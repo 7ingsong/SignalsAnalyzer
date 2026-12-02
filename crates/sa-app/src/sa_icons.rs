@@ -117,7 +117,8 @@ const RED: Color32 = Color32::from_rgb(235, 55, 50);
 const NAVY: Color32 = Color32::from_rgb(70, 90, 210);
 
 /// A toolbar button with `icon`, the hover hint `tip` and, when disabled, `tip` plus the
-/// reason. Returns the response (clicked only when enabled).
+/// reason. Returns the response (clicked only when enabled). Its rectangle is the tour anchor
+/// `icon:<Icon>` (X-1).
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -137,6 +138,7 @@ pub fn icon_button(
         Ok(()) => resp.on_hover_text(tip),
         Err(m) => resp.on_hover_text(format!("{tip}\n\nUnavailable: {m}")),
     };
+    crate::tour::anchor(ui, &format!("icon:{icon:?}"), rect);
     if ui.is_rect_visible(rect) {
         let vis = ui.style().interact(&resp);
         let fill = if resp.hovered() && enabled {
