@@ -500,12 +500,14 @@ impl Session {
     }
 
     /// Read a session file. Relative source paths (a hand-edited or moved session) are taken
-    /// relative to the session file's directory.
+    /// relative to the session file's directory. A rooted path without a drive (`/data/a.wav`,
+    /// `\data\a.wav`) is not relative to the session: on Windows it means the current drive's
+    /// root (`Path::is_relative` is true for it there), so it is kept as written.
     pub fn load(path: &Path) -> Result<Session, SessionError> {
         let mut s = Session::parse(&std::fs::read_to_string(path)?)?;
         let dir = path.parent().unwrap_or(Path::new("."));
         for src in &mut s.sources {
-            if src.path.is_relative() {
+            if src.path.is_relative() && !src.path.has_root() {
                 src.path = dir.join(&src.path);
             }
         }

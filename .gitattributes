@@ -1,0 +1,2 @@
+# Shell scripts run under bash (Git Bash on Windows CI): always LF, never CRLF.
+*.sh text eol=lf
