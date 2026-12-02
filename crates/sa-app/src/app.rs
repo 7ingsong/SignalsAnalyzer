@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, Id, RichText};
 use sa_analysis::ops::TITLE_SEP;
 use sa_analysis::{OpKind, Operation};
 use sa_core::{DocGraph, DocId, Selection, SignalKind};
-use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, WavFormat};
+use sa_io::{ChannelSelection, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::audio::{self, Player};
@@ -97,7 +97,18 @@ pub struct StartupOptions {
     pub show_popup: bool,
     /// Screenshot mode: open the R/S preset list of the target window (`--show presets`).
     pub show_presets: bool,
+    /// `--show open`: open the Open file explorer with the first file selected (and its
+    /// preview) instead of loading the files.
+    pub show_open: bool,
+    /// `--data-start BYTES`: SA's Data start of command-line files read as data.
+    pub data_start: Option<u64>,
+    /// `--prescale X`: SA's pre-scaler of command-line files read as data.
+    pub prescale: Option<f32>,
 }
+
+/// File ▸ Open file... (⌘O / Ctrl+O).
+const OPEN_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
 /// after each of the first `MAX_PLAY_RETRIES − 1`).
@@ -158,14 +169,6 @@ struct SaveDialog {
     format: SaveFormat,
 }
 
-/// State of the "Open As Data" dialog (F-3).
-struct RawDialog {
-    path: PathBuf,
-    format: RawFormat,
-    /// What the extension / file name told (shown in the dialog).
-    hints: sa_io::RawHints,
-}
-
 /// The Signals Analyzer application.
 pub struct SaApp {
     graph: DocGraph,
@@ -173,7 +176,8 @@ pub struct SaApp {
     active: Option<DocId>,
     jobs: Vec<PendingJob>,
     channel_prompt: Option<ChannelPrompt>,
-    raw_dialog: Option<RawDialog>,
+    /// SA's Open file explorer (F-1, F-3).
+    explorer: crate::explorer::Explorer,
     errors: Vec<String>,
     show_about: bool,
     ctx: egui::Context,
@@ -237,6 +241,8 @@ pub struct SaApp {
     cli_files: Vec<PathBuf>,
     cli_raw: Option<(SampleType, bool)>,
     cli_raw_sr: Option<f64>,
+    cli_data_start: Option<u64>,
+    cli_prescale: Option<f32>,
     /// Maximize / restore / tile / cascade of the inner windows.
     mdi: crate::mdi::Mdi,
     /// Session-wide last measurements Br and Sc (Info overlay, UI-1).
@@ -313,7 +319,7 @@ impl SaApp {
             active: None,
             jobs: Vec::new(),
             channel_prompt: None,
-            raw_dialog: None,
+            explorer: crate::explorer::Explorer::new(opts.screenshot.is_none()),
             errors: Vec::new(),
             show_about: false,
             ctx: cc.egui_ctx.clone(),
@@ -321,7 +327,12 @@ impl SaApp {
             doc_area: cc.egui_ctx.content_rect(),
             opened: 0,
             screenshot: opts.screenshot.map(|o| {
-                Screenshot::new(o, opts.files.len() + usize::from(opts.op.is_some()) + extra)
+                let docs = if opts.show_open {
+                    0
+                } else {
+                    opts.files.len() + usize::from(opts.op.is_some()) + extra
+                };
+                Screenshot::new(o, docs)
             }),
             startup_view: opts.view,
             auto_iq: opts.iq,
@@ -355,6 +366,8 @@ impl SaApp {
             cli_files: opts.files.clone(),
             cli_raw: opts.raw,
             cli_raw_sr: opts.raw_sr,
+            cli_data_start: opts.data_start,
+            cli_prescale: opts.prescale,
             mdi: crate::mdi::Mdi::new_maximized(),
             shared: Shared::default(),
             info_default: true,
@@ -369,6 +382,22 @@ impl SaApp {
         if let Some(s) = &app.screenshot {
             s.start_watchdog(&app.ctx);
         }
+        app.explorer.ignore_pointer = app.screenshot.is_some();
+        if opts.show_open {
+            // Screenshot of the explorer: the first file selected, nothing loaded. Command-line
+            // RAW options switch Use options on.
+            if let Some(p) = opts.files.first() {
+                let fmt = if app.cli_has_data_options() {
+                    app.cli_data_format(p)
+                } else {
+                    None
+                };
+                app.explorer.show_file(p, fmt);
+            } else {
+                app.explorer.show();
+            }
+            return app;
+        }
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
             app.open_wav(p);
@@ -382,11 +411,45 @@ impl SaApp {
             .unwrap_or_else(|| path.display().to_string())
     }
 
-    /// Start opening a file: parse the WAV header in the background first; files with a raw
-    /// extension go to "Open As Data" (F-3, F-9).
+    /// `true` if command-line options force the command-line files (WAV too) to be read as
+    /// data: `--raw`, `--data-start`, `--prescale`. `--sr` alone only applies to RAW files.
+    fn cli_forces_data(&self) -> bool {
+        self.cli_raw.is_some() || self.cli_data_start.is_some() || self.cli_prescale.is_some()
+    }
+
+    /// `true` if command-line data options are given (RAW files then open without the
+    /// explorer; `--show open` switches Use options on).
+    fn cli_has_data_options(&self) -> bool {
+        self.cli_forces_data() || self.cli_raw_sr.is_some()
+    }
+
+    /// Data format of a command-line file for `--show open`: header / guess with the
+    /// command-line options; `None` if it cannot be read as data.
+    fn cli_data_format(&self, path: &Path) -> Option<RawFormat> {
+        let (format, wav) = sa_io::forced_data_format(path).ok()?;
+        Some(self.apply_cli_format(&format, wav))
+    }
+
+    /// Apply `--raw` / `--iq` / `--sr` / `--data-start` / `--prescale` to `format` through SA's
+    /// Use options model (a stereo WAV stays two channels).
+    fn apply_cli_format(&self, format: &RawFormat, wav: bool) -> RawFormat {
+        sa_io::DataOverrides {
+            sample_type: self.cli_raw,
+            iq: self.auto_iq,
+            sample_rate: self.cli_raw_sr,
+            data_start: self.cli_data_start,
+            prescale: self.cli_prescale,
+            ..Default::default()
+        }
+        .apply(format, wav)
+    }
+
+    /// Start opening a file: parse the WAV header in the background first; data files (raw
+    /// extension, or forced by command-line RAW options) go to the Open file explorer with
+    /// Use options (F-3, F-9).
     fn open_wav(&mut self, path: PathBuf) {
         let label = format!("Reading header of {}", Self::file_name(&path));
-        let force_raw = self.cli_raw.is_some() && self.cli_files.contains(&path);
+        let force_raw = self.cli_forces_data() && self.cli_files.contains(&path);
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
             loader::probe(path, force_raw, ctx)
         });
@@ -1303,24 +1366,21 @@ impl SaApp {
                     path,
                     mut format,
                     hints,
+                    wav,
                 })) => {
                     let cli = self.cli_files.contains(&path);
                     if cli {
-                        if let Some((t, iq)) = self.cli_raw {
-                            format.sample_type = t;
-                            format.interleaved_iq = iq || self.auto_iq;
-                        } else if self.auto_iq {
-                            format.interleaved_iq = true;
-                        }
-                        if let Some(sr) = self.cli_raw_sr {
-                            format.sample_rate = sr;
-                        }
+                        format = self.apply_cli_format(&format, wav);
                     }
-                    // Command-line / screenshot mode never shows the dialog.
-                    let direct = self.screenshot.is_some()
-                        || (cli && (self.cli_raw.is_some() || self.cli_raw_sr.is_some()));
+                    // Command-line RAW options / screenshot mode open at once; otherwise the
+                    // explorer shows the file with Use options, so the guessed format can be
+                    // checked on the preview first.
+                    let direct = self.screenshot.is_some() || (cli && self.cli_has_data_options());
                     if direct {
-                        if hints.sample_rate.is_none() && !(cli && self.cli_raw_sr.is_some()) {
+                        if !wav
+                            && hints.sample_rate.is_none()
+                            && !(cli && self.cli_raw_sr.is_some())
+                        {
                             eprintln!(
                                 "{}: no sample rate in the file name, using {} Hz (use --sr)",
                                 path.display(),
@@ -1329,11 +1389,7 @@ impl SaApp {
                         }
                         self.start_load(path, LoadSource::Raw(format));
                     } else {
-                        self.raw_dialog = Some(RawDialog {
-                            path,
-                            format,
-                            hints,
-                        });
+                        self.explorer.show_file(&path, Some(format));
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Loaded(l))) => {
@@ -2335,36 +2391,26 @@ impl SaApp {
         }
     }
 
-    /// Main menu (SA 6.2.x, help item215_2 / item215_3): File (Open file…, Open As Data…,
-    /// Demo…, Exit), Windows (CloseAllWindows; Tile, Cascade, Maximize), Options (Info by
+    /// Main menu (SA 6.2.x, help item215_2 / item215_3): File (Open file… — SA's own explorer
+    /// with preview and Use options, 6.1.1.3+ — Demo…, Exit), Windows (CloseAllWindows; Tile, Cascade, Maximize), Options (Info by
     /// default, Size of start SA), Help; the functions this program has beyond SA are in
     /// Tools.
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("Open file...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Open")
-                        .add_filter("WAV files", &["wav", "WAV"])
-                        .add_filter("SDR I/Q (raw)", &sa_io::hints::RAW_EXTENSIONS)
-                        .add_filter("All files", &["*"])
-                        .pick_file()
-                    {
-                        self.open_wav(p);
-                    }
-                }
-                if ui.button("Open As Data...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_title("Open As Data").pick_file() {
-                        // Prefill from a sidecar written by Save As (E-1), else from the SDR
-                        // file-name hints (F-9).
-                        let format = sa_io::guess_raw_format(&p);
-                        let hints = sa_io::RawHints::from_path(&p);
-                        self.raw_dialog = Some(RawDialog {
-                            path: p,
-                            format,
-                            hints,
-                        });
-                    }
+                let open = ui.add(
+                    egui::Button::new("Open file...")
+                        .shortcut_text(ui.ctx().format_shortcut(&OPEN_SHORTCUT)),
+                );
+                if open
+                    .on_hover_text(
+                        "SA's explorer: WAV files and any file as data (Use options), with a \
+                         quick preview",
+                    )
+                    .clicked()
+                {
+                    self.explorer.show();
+                    ui.close();
                 }
                 ui.menu_button("Demo...", |ui| {
                     for k in DemoKind::ALL {
@@ -3118,70 +3164,6 @@ impl SaApp {
         }
     }
 
-    fn raw_modal(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.raw_dialog else {
-            return;
-        };
-        let mut done: Option<bool> = None;
-        egui::Modal::new(Id::unique("raw_dialog")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("Open As Data");
-            ui.label(Self::file_name(&d.path));
-            if !d.hints.is_empty() {
-                ui.label(
-                    RichText::new(format!("From the file name: {}", d.hints.describe())).weak(),
-                );
-            }
-            ui.add_space(8.0);
-            egui::Grid::new("raw_grid").num_columns(2).show(ui, |ui| {
-                ui.label("Sample type");
-                egui::ComboBox::from_id_salt("raw_type")
-                    .selected_text(sample_type_label(d.format.sample_type))
-                    .show_ui(ui, |ui| {
-                        for t in SampleType::ALL {
-                            ui.selectable_value(&mut d.format.sample_type, t, sample_type_label(t));
-                        }
-                    });
-                ui.end_row();
-                ui.label("Byte order");
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut d.format.endianness,
-                        Endianness::Little,
-                        "Little-endian",
-                    );
-                    ui.radio_value(&mut d.format.endianness, Endianness::Big, "Big-endian");
-                });
-                ui.end_row();
-                ui.label("Samples");
-                ui.checkbox(&mut d.format.interleaved_iq, "Interleaved I/Q");
-                ui.end_row();
-                ui.label("Sample rate, Hz");
-                ui.add(
-                    egui::DragValue::new(&mut d.format.sample_rate)
-                        .range(1.0..=1.0e10)
-                        .speed(100.0),
-                );
-                ui.end_row();
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Open").clicked() {
-                    done = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    done = Some(false);
-                }
-            });
-        });
-        if let Some(ok) = done {
-            let d = self.raw_dialog.take().expect("dialog is open");
-            if ok {
-                self.start_load(d.path, LoadSource::Raw(d.format));
-            }
-        }
-    }
-
     /// Correction of BR (SA help item10_10): Existent Baud Rate, Required Baud Rate, "Max
     /// delta change: +/- 30%", Yes / Cancel. Yes resamples the record so that the existent
     /// rate becomes the required one (C-4).
@@ -3441,18 +3423,6 @@ fn bits_per_sample(info: &sa_core::SignalInfo) -> String {
     }
 }
 
-fn sample_type_label(t: SampleType) -> &'static str {
-    match t {
-        SampleType::U8 => "8-bit unsigned",
-        SampleType::I8 => "8-bit signed",
-        SampleType::I16 => "16-bit signed",
-        SampleType::I24 => "24-bit signed",
-        SampleType::I32 => "32-bit signed",
-        SampleType::F32 => "32-bit float",
-        SampleType::F64 => "64-bit float",
-    }
-}
-
 /// Egui id of a document window.
 fn doc_window_id(id: DocId) -> Id {
     Id::unique(("doc", id.0))
@@ -3560,6 +3530,9 @@ impl eframe::App for SaApp {
         self.poll_jobs();
         self.handle_drops(ui);
         let ctx = ui.ctx().clone();
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
+            self.explorer.show();
+        }
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
@@ -3584,7 +3557,7 @@ impl eframe::App for SaApp {
             if self.graph.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("File › Open file... or drop WAV files here")
+                        RichText::new("File › Open file... (⌘O) or drop files here")
                             .size(18.0)
                             .weak(),
                     );
@@ -3604,7 +3577,14 @@ impl eframe::App for SaApp {
         });
         self.doc_windows(&ctx);
         self.channel_modal(&ctx);
-        self.raw_modal(&ctx);
+        if let Some(a) = self.explorer.ui(&ctx) {
+            match a {
+                crate::explorer::ExplorerAction::OpenHeader(p) => self.open_wav(p),
+                crate::explorer::ExplorerAction::OpenData(p, f) => {
+                    self.start_load(p, LoadSource::Raw(f))
+                }
+            }
+        }
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
         self.help_windows(&ctx);
@@ -3651,6 +3631,7 @@ impl eframe::App for SaApp {
             // A file that failed to open never arrives: with an error shown and no job left the
             // screenshot is taken at once (it shows the error).
             let loading = !self.jobs.is_empty()
+                || self.explorer.busy()
                 || (self.graph.len() < shot.expected_docs() && self.errors.is_empty());
             shot.update(&ctx, loading, settled, !self.errors.is_empty());
         }

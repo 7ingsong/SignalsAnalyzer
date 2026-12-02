@@ -441,6 +441,7 @@ fn raw_fmt(t: SampleType, e: Endianness, iq: bool) -> RawFormat {
         endianness: e,
         interleaved_iq: iq,
         sample_rate: 48_000.0,
+        ..RawFormat::default()
     }
 }
 

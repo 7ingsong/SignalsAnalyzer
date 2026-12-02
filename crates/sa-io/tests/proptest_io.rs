@@ -57,7 +57,7 @@ proptest! {
         let mut buf = Vec::new();
         write_raw(&mut buf, &s, t, e).unwrap();
         prop_assert_eq!(buf.len(), v.len() * t.bytes());
-        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: false, sample_rate: 1.0 };
+        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: false, sample_rate: 1.0, ..RawFormat::default() };
         let back = decode_raw(&buf, &fmt).unwrap();
         let back = back.as_real().unwrap();
         prop_assert_eq!(back.len(), v.len());
@@ -74,7 +74,7 @@ proptest! {
         let s: Samples = c.clone().into();
         let mut buf = Vec::new();
         write_raw(&mut buf, &s, t, e).unwrap();
-        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: true, sample_rate: 1.0 };
+        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: true, sample_rate: 1.0, ..RawFormat::default() };
         let back = decode_raw(&buf, &fmt).unwrap();
         let back = back.as_complex().unwrap();
         prop_assert_eq!(back.len(), c.len());
@@ -89,7 +89,7 @@ proptest! {
     fn integer_codes_round_trip_exactly(t in sample_type(), e in endian(), raw in prop::collection::vec(any::<u8>(), 0..64)) {
         // decode → encode must reproduce the original bytes exactly for every integer code
         // (and every non-NaN float).
-        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: false, sample_rate: 1.0 };
+        let fmt = RawFormat { sample_type: t, endianness: e, interleaved_iq: false, sample_rate: 1.0, ..RawFormat::default() };
         let n = raw.len() / t.bytes() * t.bytes();
         let raw = &raw[..n];
         let dec = decode_raw(raw, &fmt).unwrap();

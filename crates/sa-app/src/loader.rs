@@ -52,6 +52,9 @@ pub enum JobResult {
         path: PathBuf,
         format: RawFormat,
         hints: sa_io::RawHints,
+        /// The format comes from a WAV header (forced with `--raw` / `--data-start` /
+        /// `--prescale`).
+        wav: bool,
     },
     /// Signal decoded, or produced by an operation (`Loaded::parent` set).
     Loaded(Box<Loaded>),
@@ -148,11 +151,17 @@ pub type JobBody = Result<JobValue, Cancelled>;
 pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
     if force_raw || sa_io::looks_raw(&path) {
         let hints = sa_io::RawHints::from_path(&path);
-        let format = sa_io::guess_raw_format(&path);
+        // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
+        // guess.
+        let (format, wav) = match sa_io::forced_data_format(&path) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
             hints,
+            wav,
         }));
     }
     Ok(WavFile::open(&path)
@@ -162,7 +171,7 @@ pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
         })
         .map_err(|e| {
             let hint = if sa_io::not_wav_hint(&path) {
-                " — use File ▸ Open As Data… to read it as raw samples"
+                " — use File ▸ Open file... with Use options to read it as data"
             } else {
                 ""
             };
@@ -229,6 +238,11 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                         },
                         "interleaved_iq": fmt.interleaved_iq,
                         "sample_rate": fmt.sample_rate,
+                        "data_start": fmt.data_start,
+                        "data_len": fmt.data_len,
+                        "channels": fmt.channels,
+                        "channel": fmt.channel,
+                        "prescale": fmt.prescale,
                     }),
                 ),
                 details,
@@ -864,6 +878,7 @@ pub fn save(
                     endianness: Endianness::Little,
                     interleaved_iq: matches!(samples, Samples::Complex(_)),
                     sample_rate,
+                    ..RawFormat::default()
                 },
                 m,
             )
@@ -987,6 +1002,7 @@ mod tests {
                     endianness: Endianness::Little,
                     interleaved_iq: true,
                     sample_rate: 9600.0,
+                    ..RawFormat::default()
                 }),
             ),
         ] {

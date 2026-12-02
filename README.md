@@ -43,7 +43,8 @@ cargo run --release -p sa-app -- [files.wav...]   # desktop app ("signals-analyz
 cargo run --release -p sa-cli -- info rec.wav     # CLI ("sa")
 cargo run --release -p sa-cli -- info rec.cs16 --type i16 --iq --raw-sr 2400000
 cargo run --release -p sa-cli -- info SDRuno_20251021_071515Z_14485kHz.wav_10845000HZ_48000SPS.cf32  # hints from the name
-cargo run --release -p sa-app -- rec_48000SPS.cf32           # raw I/Q opens via "Open As Data", prefilled
+cargo run --release -p sa-app -- rec_48000SPS.cf32           # raw I/Q opens in the Open file explorer, Use options prefilled
+cargo run --release -p sa-cli -- preview big.wav -o p.png     # the explorer's quick preview (bounded read)
 cargo run --release -p sa-cli -- gen bpsk --sr 8000 --freq 1800 --baud 300 --dur 5 --snr 20 -o bpsk.wav
 cargo run --release -p sa-cli -- gen qpsk --freq 1800 --baud 600 --dur 10 --amp 0.3 --add-tone 3000:0.1 --snr 25 -o q.wav
 cargo run --release -p sa-cli -- sonogram q.wav -o q.png --fft 1024 --hop 256 --win kaiser --image 50 --palette sa
@@ -140,13 +141,25 @@ Inner windows have **Maximize / Restore** and **Close** buttons in their title (
 the title toggles Maximize); a maximized window fills the main window and follows its size.
 Window ▸ Tile / Cascade arranges the signal windows.
 
+**File ▸ Open file... (⌘O)** is SA's own explorer (SA 6.1.1.3+; there is no separate "Open
+As Data"): folders, a file list with the detected type, fast search, the header info of the
+selected file ("express data": white for 16-bit mono PCM, yellow otherwise) and a quick preview
+of the whole file — envelope and a small sonogram with an automatic level — for the selected
+file and, with **Auto preview**, for the file under the pointer. The preview runs in a
+cancellable job and reads at most 16 MiB in strided chunks, so multi-GB records preview at
+once. **Use options** reads the file as data: Bits (8u/8s/16/24/32/float 32/64, cf32/cs16/cs8/
+cu8 presets), byte order A/B, Channels with `All - I/Q` / `Ch - N`, Data start, Freq rate and
+the pre-scaler; every change updates the preview. The last folder is remembered.
+
 **Raw / SDR files**: files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat
-.pcm .sigmf-data`) open in the "Open As Data" dialog (other files without a RIFF header are
-refused with a hint to use File ▸ Open As Data… / `sa … --raw`), prefilled from a Save As
-sidecar or from the file name (`_48000SPS`, `2.4Msps`, `_10845000HZ`, `_14485kHz`, gqrx
+.pcm .sigmf-data`) dropped or given on the command line open the explorer with Use options on
+(other files without a RIFF header are refused with a hint to use Use options / `sa … --raw`),
+prefilled from a Save As sidecar or from the file name (`_48000SPS`, `2.4Msps`, `_10845000HZ`, `_14485kHz`, gqrx
 names; the last frequency token is the centre, shown in Info; a `kHz`/`MHz` token is never
 taken as the sample rate). On the command line `--raw cf32
---sr 48000` opens without the dialog; screenshot mode never shows it.
+--sr 48000` (also `--data-start BYTES`, `--prescale X`) opens without the explorer; screenshot
+mode never shows it unless `--show open`. `sa` has the same `--data-start`, `--prescale`,
+`--raw-channels N`, `--raw-channel K`.
 
 ### Operations (lower toolbar, SA's T-functions)
 
@@ -203,7 +216,7 @@ WF functions open as WF windows (**Sonogram** switches the view).
 Right-click the sonogram for **Save As…** (WAV float32/PCM16 or RAW float32/int16; I/Q as stereo
 WAV or interleaved RAW). A fractional sample rate is kept exactly: WAV files get an extra `saSR`
 chunk (read back by this program; the header holds the rounded rate), RAW files a `<file>.json`
-sidecar that **Open As Data** uses to prefill its dialog. Saving over a source file is refused. **Window → History** shows the document graph; click to focus a window.
+sidecar that the explorer's **Use options** is prefilled from. Saving over a source file is refused. **Window → History** shows the document graph; click to focus a window.
 The same operations are available as `sa op <name> <file> [--t A:B] [--f LO:HI] ...`.
 
 ### PSK/QAM analysis (M4)
