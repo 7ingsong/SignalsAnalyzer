@@ -106,7 +106,7 @@ signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
 | **WinF** | Window: Kaiser (with β), Hann, Hamming, Blackman, Blackman-Harris, Flat-top, Rectangular |
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
-| **HRes** | High-resolution sonogram (SA 6.1.2.0). Not implemented: shown disabled, as in SA's layout |
+| **HRes** | High-resolution sonogram (SA 6.1.2.0): suppresses the noise floor (≈ −29 dB) and brings out spectral lines, for clock-line and harmonic search. Resource-heavy and off by default; turn it off while navigating. CLI: `sa sonogram --hres` |
 | **Info** | The Info overlay (⌘I) |
 
 Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
@@ -537,7 +537,7 @@ signals-analyzer --screenshot shot.png --size 1400x900 \
 
 ## Known limitations
 
-* **HRes** (high-resolution sonogram) is not implemented; the checkbox is shown disabled.
+* **HRes** follows SA's purpose, not its unpublished algorithm: a per-column wavelet significance mask with a time context. About 13 % of noise bins stay at full level as speckle, a weak line can lose 1–2.5 dB, and steep floor edges show a narrow ridge.
 * **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
   Quick.
 * **Double-click** on the sonogram toggles the markers instead of SA's "combine markers".

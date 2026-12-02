@@ -181,7 +181,7 @@ compares the results with the worked examples from SA's articles.
 
 Known differences:
 
-- **HRes** (high-resolution sonogram) is not implemented yet; the checkbox is shown disabled.
+- **HRes** (SA's wavelet "high resolution" sonogram) is a re-implementation: SA's exact algorithm is unpublished, so ours is a per-column wavelet significance mask with a short time context that darkens the noise floor by ~29 dB and keeps line levels.
 - **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium / Quick.
 - Double-click on the sonogram toggles the markers instead of SA's "combine markers".
 - The phase detector's default LPF is 1.5·Br (MFSK) / Br (FSK-2) instead of SA's ≈ 0.6·Br.
