@@ -36,12 +36,24 @@ const HOVER_DWELL: Duration = Duration::from_millis(120);
 /// Finished previews kept for going back and forth.
 const CACHE: usize = 24;
 /// SA's explorer colours: blue background, yellow graph, white / yellow info text.
-const BG: Color32 = Color32::from_rgb(0, 0, 120);
-const GRAPH: Color32 = Color32::from_rgb(255, 230, 0);
-const GRAPH_RMS: Color32 = Color32::from_rgb(255, 255, 160);
-const FULL_SCALE: Color32 = Color32::from_rgb(230, 30, 30);
-const INFO_STD: Color32 = Color32::WHITE;
-const INFO_WARN: Color32 = Color32::from_rgb(255, 230, 0);
+// Modern look: list and info box follow the app theme; the preview graph is a dark
+// "scope" panel (envelope in cyan, RMS lighter, full scale in red).
+const GRAPH_BG: Color32 = Color32::from_rgb(22, 24, 30);
+const GRAPH: Color32 = Color32::from_rgb(64, 190, 255);
+const GRAPH_RMS: Color32 = Color32::from_rgb(170, 225, 255);
+const FULL_SCALE: Color32 = Color32::from_rgb(235, 80, 80);
+/// Amber used for non-standard records and messages on the dark graph.
+const INFO_WARN: Color32 = Color32::from_rgb(255, 196, 60);
+const RADIUS: f32 = 6.0;
+
+/// Amber that stays readable on light and dark panels.
+fn warn_color(v: &egui::Visuals) -> Color32 {
+    if v.dark_mode {
+        INFO_WARN
+    } else {
+        Color32::from_rgb(176, 112, 0)
+    }
+}
 
 /// What a preview is computed for: a file, and the data format when Use options is on
 /// (`None`: the header / guessed format).
@@ -914,7 +926,11 @@ impl Explorer {
         }
         let mut hovered_now = None;
         let mut enter_dir = None;
-        let frame = egui::Frame::new().fill(BG).inner_margin(2.0);
+        let frame = egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(RADIUS)
+            .inner_margin(4.0);
         frame.show(ui, |ui| {
             ui.set_min_height(height - row_h - 8.0);
             let mut sa = egui::ScrollArea::vertical()
@@ -936,21 +952,18 @@ impl Explorer {
                         Sense::click(),
                     );
                     let p = ui.painter_at(rect);
+                    let v = ui.visuals();
                     if sel {
-                        p.rect_filled(rect, 0.0, Color32::from_rgb(0, 60, 200));
+                        p.rect_filled(rect, 4.0, v.selection.bg_fill);
                     } else if resp.hovered() {
-                        p.rect_filled(rect, 0.0, Color32::from_rgb(0, 30, 160));
+                        p.rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
                     }
-                    let color = if e.is_dir {
-                        Color32::from_rgb(255, 220, 120)
-                    } else if e.signal {
-                        if sel {
-                            Color32::from_rgb(120, 255, 255)
-                        } else {
-                            Color32::WHITE
-                        }
+                    let color = if sel {
+                        v.selection.stroke.color
+                    } else if e.is_dir || e.signal {
+                        v.strong_text_color()
                     } else {
-                        Color32::from_gray(170)
+                        v.weak_text_color()
                     };
                     let font = egui::FontId::proportional(13.0);
                     let mut x = rect.left() + 4.0;
@@ -1016,9 +1029,9 @@ impl Explorer {
                 }
             });
             if let Some(e) = &self.list_error {
-                ui.colored_label(INFO_WARN, e);
+                ui.colored_label(warn_color(ui.visuals()), e);
             } else if self.listing.is_some() && rows.is_empty() {
-                ui.colored_label(Color32::WHITE, "Reading the folder…");
+                ui.weak("Reading the folder…");
             }
         });
         if let Some(d) = enter_dir {
@@ -1067,18 +1080,25 @@ impl Explorer {
             Some((_, Err(e))) => (vec![e.clone()], false),
             None => (Vec::new(), true),
         };
+        let warn = warn_color(ui.visuals());
+        let text = ui.visuals().text_color();
         egui::Frame::new()
-            .fill(BG)
-            .inner_margin(6.0)
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(egui::Stroke::new(
+                1.0,
+                if standard {
+                    ui.visuals().widgets.noninteractive.bg_stroke.color
+                } else {
+                    warn
+                },
+            ))
+            .corner_radius(RADIUS)
+            .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.set_min_size(Vec2::new(ui.available_width(), 104.0));
                 ui.vertical_centered(|ui| {
                     for l in &lines {
-                        ui.label(RichText::new(l).color(if standard {
-                            INFO_STD
-                        } else {
-                            INFO_WARN
-                        }));
+                        ui.label(RichText::new(l).color(if standard { text } else { warn }));
                     }
                 });
             });
@@ -1232,9 +1252,17 @@ impl Explorer {
         let (sono_rect, sono_resp) =
             ui.allocate_exact_size(Vec2::new(w, height - env_h - 4.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(env_rect, 0.0, BG);
+        p.rect_filled(env_rect, RADIUS, GRAPH_BG);
+        // Faint zero line on the envelope panel.
+        p.line_segment(
+            [
+                egui::pos2(env_rect.left(), env_rect.center().y),
+                egui::pos2(env_rect.right(), env_rect.center().y),
+            ],
+            egui::Stroke::new(1.0, Color32::from_gray(55)),
+        );
         let [r, g, b, _] = sa_render::BACKGROUND;
-        p.rect_filled(sono_rect, 0.0, Color32::from_rgb(r, g, b));
+        p.rect_filled(sono_rect, RADIUS, Color32::from_rgb(r, g, b));
         let Some((key, Ok(d))) = shown else {
             if let Some((_, Err(e))) = self.preview.shown() {
                 p.text(
