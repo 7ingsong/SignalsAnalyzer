@@ -80,6 +80,7 @@ fn expected_png(samples: &Samples, o: &Opts<'_>) -> Vec<u8> {
         fft_size: o.fft,
         hop: o.hop,
         window,
+        hres: false,
     };
     let stft = sa_dsp::Stft::new(p, samples.kind()).unwrap();
     let cols = stft.n_columns(samples.len());
@@ -374,6 +375,7 @@ fn image_content_sanity() {
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::Hann,
+            hres: false,
         },
         sa_core::SignalKind::Real,
     )
@@ -518,6 +520,7 @@ fn weak_recording_auto_level() {
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),
+            hres: false,
         },
         samples.kind(),
     )

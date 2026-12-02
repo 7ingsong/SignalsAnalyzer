@@ -106,12 +106,17 @@ pub struct Tile {
     pub data: Vec<f32>,
     /// Per-column maximum dB over the whole spectrum.
     pub peaks: Vec<f32>,
+    /// HRes: per-column median of the tile's computed band before and after HRes
+    /// (`[plain, HRes]`, dB) for the automatic level ([`crate::levels::level_stats`]); empty
+    /// without HRes.
+    pub hres_medians: Vec<[f32; 2]>,
 }
 
 impl Tile {
     /// Memory used by the tile's values in bytes.
     pub fn bytes(&self) -> usize {
-        (self.data.len() + self.peaks.len()) * std::mem::size_of::<f32>()
+        (self.data.len() + self.peaks.len() + 2 * self.hres_medians.len())
+            * std::mem::size_of::<f32>()
     }
 
     /// Fractional local bin coordinate of frequency `f` (local bin `k` is centred at `k`).
@@ -944,6 +949,7 @@ fn compute_tiles(
     let nb = hi - lo;
     let mut data = vec![0.0f32; cols * nb];
     let mut peaks = vec![0.0f32; cols];
+    let mut drops = vec![[0.0f32; 2]; cols];
     let cancel = || {
         shared.cancel.load(Ordering::Acquire)
             || shared.cancel_in_flight.load(Ordering::Acquire)
@@ -951,7 +957,7 @@ fn compute_tiles(
     };
     layout
         .stft
-        .compute_region(
+        .compute_region_ext(
             samples,
             first_col,
             pool,
@@ -959,6 +965,7 @@ fn compute_tiles(
             lo..hi,
             &mut data,
             &mut peaks,
+            Some(&mut drops),
             &cancel,
         )
         .ok()?;
@@ -992,6 +999,11 @@ fn compute_tiles(
                     df,
                     data: d,
                     peaks: peaks.clone(),
+                    hres_medians: if layout.params.hres {
+                        drops.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect(),
@@ -1009,6 +1021,7 @@ mod tests {
             fft_size: n,
             hop,
             window: WindowKind::Hann,
+            hres: false,
         }
     }
 

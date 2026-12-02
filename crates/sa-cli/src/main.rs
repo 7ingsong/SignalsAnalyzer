@@ -407,6 +407,10 @@ struct SonogramArgs {
     /// ALC: normalize every FFT block by its strongest component.
     #[arg(long)]
     alc: bool,
+    /// HRes (SA 6.1.2.0): wavelet-based mode that lowers the noise floor and brings out
+    /// spectral lines (clock lines, harmonics); line levels are kept.
+    #[arg(long)]
+    hres: bool,
     /// Palette: sa, gray, viridis, inferno.
     #[arg(long, default_value = "sa")]
     palette: String,
@@ -1522,6 +1526,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         fft_size: a.fft,
         hop: a.hop.unwrap_or(a.fft),
         window,
+        hres: a.hres,
     };
     let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
     let sig = doc.signal;
@@ -1531,12 +1536,37 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         bail!("the signal is empty");
     }
     let pool = cols.div_ceil(a.max_width.max(1)).max(1);
-    let spec = stft.compute_all(&sig.samples, pool);
-    let factor = spec.bins.div_ceil(a.max_height.max(1)).max(1);
-    let (data, bins) = if factor > 1 {
-        pool_bins(&spec.data, spec.bins, factor)
+    let factor = stft.n_bins().div_ceil(a.max_height.max(1)).max(1);
+    // HRes works on the displayed column: pool the bins inside the STFT engine (before HRes),
+    // as the app's tiles do; the measured floor drop corrects the automatic level.
+    let (data, bins, peaks, floor_drop) = if a.hres {
+        let out_cols = cols.div_ceil(pool);
+        let nb = stft.pooled_bins(factor);
+        let mut data = vec![0.0f32; out_cols * nb];
+        let mut peaks = vec![0.0f32; out_cols];
+        let mut medians = vec![[0.0f32; 2]; out_cols];
+        stft.compute_region_ext(
+            &sig.samples,
+            0,
+            pool,
+            factor,
+            0..nb,
+            &mut data,
+            &mut peaks,
+            Some(&mut medians),
+            &|| false,
+        )
+        .map_err(|_| anyhow::anyhow!("cancelled"))?;
+        let drop = sa_analysis::levels::hres_floor_drop(medians.into_iter());
+        (data, nb, peaks, drop)
     } else {
-        (spec.data, spec.bins)
+        let spec = stft.compute_all(&sig.samples, pool);
+        let (data, bins) = if factor > 1 {
+            pool_bins(&spec.data, spec.bins, factor)
+        } else {
+            (spec.data, spec.bins)
+        };
+        (data, bins, spec.peaks, 0.0)
     };
     // Top: given, or the app's automatic level of the whole picture (not used with ALC,
     // which normalizes every column by itself).
@@ -1557,8 +1587,10 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                 }
             };
             (
-                sa_analysis::levels::auto_top_db_band(&data, bins, freq_of, band, a.image)
-                    .unwrap_or(0.0),
+                sa_analysis::levels::auto_top_db_band_with(
+                    &data, bins, freq_of, band, a.image, floor_drop,
+                )
+                .unwrap_or(0.0),
                 true,
             )
         }
@@ -1568,7 +1600,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         range_db: a.image,
         alc: a.alc,
     };
-    let img = sa_render::render_columns(&data, &spec.peaks, bins, &map, palette);
+    let img = sa_render::render_columns(&data, &peaks, bins, &map, palette);
     img.save_png(&a.output)
         .with_context(|| format!("writing {}", a.output.display()))?;
     writeln!(
@@ -1578,7 +1610,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         img.height,
         cols,
         pool,
-        spec.bins,
+        stft.n_bins(),
         factor,
         sig.info.sample_rate / a.fft as f64,
         a.output.display()
