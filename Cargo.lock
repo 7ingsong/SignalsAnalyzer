@@ -3450,6 +3450,8 @@ dependencies = [
  "sa-io",
  "sa-jobs",
  "sa-render",
+ "sa-session",
+ "serde",
  "serde_json",
 ]
 
@@ -3465,6 +3467,7 @@ dependencies = [
  "sa-gen",
  "sa-io",
  "sa-render",
+ "sa-session",
  "serde_json",
 ]
 
@@ -3529,6 +3532,20 @@ dependencies = [
  "png",
  "sa-analysis",
  "serde",
+]
+
+[[package]]
+name = "sa-session"
+version = "0.1.0"
+dependencies = [
+ "sa-analysis",
+ "sa-core",
+ "sa-dsp",
+ "sa-gen",
+ "sa-io",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

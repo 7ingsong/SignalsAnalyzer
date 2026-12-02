@@ -134,6 +134,46 @@ pub enum SonoMode {
     Harmonics,
 }
 
+/// Upper-toolbar settings of a sonogram window ([`SonogramView::settings`]).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SonoSettings {
+    /// SizeFFT.
+    pub fft_size: usize,
+    /// Shear (hop) in samples.
+    pub hop: usize,
+    /// Shear as SizeFFT / k.
+    pub hop_ratio: Option<usize>,
+    /// WinF.
+    pub window: WindowKind,
+    /// Kaiser β.
+    pub beta: f64,
+    /// Image / Top / ALC.
+    pub map: LevelMap,
+    /// Palette.
+    pub palette: Palette,
+    /// Automatic Top level.
+    pub auto_level: bool,
+    /// Edge of the band operations, Hz (`None`: automatic).
+    pub edge_hz: Option<f64>,
+}
+
+/// Session state of a sonogram window ([`SonogramView::session_state`]).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SonoState {
+    pub settings: Option<SonoSettings>,
+    /// Fixed Top level (dB) when the automatic level is off.
+    pub top_db: Option<f32>,
+    /// Visible `[t0, t1, f_lo, f_hi]` (s, Hz).
+    pub range: Option<[f64; 4]>,
+    pub info_on: Option<bool>,
+    pub show_waveform: bool,
+    /// The R/S value field.
+    pub rs_text: Option<String>,
+    /// Floating measurement labels `(t, f, text, offset)`.
+    pub labels: Vec<(f64, f64, String, [f32; 2])>,
+}
+
 /// A floating measurement label (SA help item22: "the small floating window, which can be
 /// moved by mouse, while left button is pushed. Right-mouse click removes the floating
 /// window").
@@ -334,6 +374,109 @@ impl SonogramView {
         if let Err(e) = self.model.set_params(self.params()) {
             eprintln!("invalid sonogram parameters ({e})");
         }
+    }
+
+    /// The upper-toolbar settings (SizeFFT, Shear, WinF, Image, palette, edge) — what Undo /
+    /// Redo track as "parameter edits" of the window (X-3). The automatic level's Top is a
+    /// result, not an edit: with the automatic level on it reads as 0.
+    pub fn settings(&self) -> SonoSettings {
+        let mut map = self.map;
+        if self.auto_level {
+            map.top_db = 0.0;
+        }
+        SonoSettings {
+            fft_size: self.fft_size,
+            hop: self.hop,
+            hop_ratio: self.hop_ratio,
+            window: self.window,
+            beta: self.beta,
+            map,
+            palette: self.palette,
+            auto_level: self.auto_level,
+            edge_hz: self.edge_hz,
+        }
+    }
+
+    /// Apply [`SonogramView::settings`] (Undo / Redo, session restore); invalid STFT
+    /// parameters fall back to the defaults.
+    pub fn set_settings(&mut self, s: &SonoSettings) {
+        self.fft_size = s.fft_size;
+        self.hop = s.hop.max(1);
+        self.hop_ratio = s.hop_ratio;
+        self.window = s.window;
+        self.beta = s.beta;
+        let top = self.map.top_db;
+        self.map = s.map;
+        if s.auto_level {
+            // Keep the current automatic level until it is recomputed.
+            self.map.top_db = top;
+            self.level_key = None;
+        }
+        self.palette = s.palette;
+        self.auto_level = s.auto_level;
+        self.edge_hz = s.edge_hz;
+        if self.model.set_params(self.params()).is_err() {
+            let d = StftParams::default();
+            self.fft_size = d.fft_size;
+            self.hop = d.hop;
+            self.hop_ratio = Some(1);
+            let _ = self.model.set_params(self.params());
+        }
+    }
+
+    /// Everything of the window a session stores (E-5): the settings, the zoomed range,
+    /// Info / waveform strip, the R/S field and the floating measurement labels.
+    pub fn session_state(&self) -> SonoState {
+        SonoState {
+            settings: Some(self.settings()),
+            top_db: Some(self.map.top_db),
+            range: Some([
+                self.view.r.t0,
+                self.view.r.t1,
+                self.view.r.f_lo,
+                self.view.r.f_hi,
+            ]),
+            info_on: Some(self.info_on),
+            show_waveform: self.show_waveform,
+            rs_text: Some(self.rs_text.clone()),
+            labels: self
+                .labels
+                .iter()
+                .map(|l| (l.t, l.f, l.text.clone(), [l.offset.x, l.offset.y]))
+                .collect(),
+        }
+    }
+
+    /// Restore [`SonogramView::session_state`]; fields missing in the state keep their value.
+    pub fn restore_session(&mut self, s: &SonoState) {
+        if let Some(st) = &s.settings {
+            self.set_settings(st);
+            if !st.auto_level
+                && let Some(t) = s.top_db
+            {
+                self.map.top_db = t;
+            }
+        }
+        if let Some([t0, t1, f_lo, f_hi]) = s.range {
+            self.view.restore(Range { t0, t1, f_lo, f_hi });
+        }
+        if let Some(i) = s.info_on {
+            self.info_on = i;
+        }
+        self.show_waveform = s.show_waveform;
+        if let Some(t) = &s.rs_text {
+            self.rs_text = t.clone();
+        }
+        self.labels = s
+            .labels
+            .iter()
+            .map(|(t, f, text, [dx, dy])| FloatLabel {
+                t: *t,
+                f: *f,
+                text: text.clone(),
+                offset: vec2(*dx, *dy),
+            })
+            .collect();
     }
 
     /// `true` once every visible tile of the current parameters is computed (screenshot mode).

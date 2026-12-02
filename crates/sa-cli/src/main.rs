@@ -2,6 +2,7 @@
 
 mod fsk_cmd;
 mod ofdm_cmd;
+mod session_cmd;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -67,6 +68,10 @@ enum Command {
     /// OFDM module (M6): find-ct, adp, k-list, calc, channels, pseudo.
     #[command(subcommand)]
     Ofdm(ofdm_cmd::OfdmCmd),
+    /// Sessions (E-5): `info` lists the sources, documents and windows of a .sasession file;
+    /// `replay` re-runs its operation chain and writes the derived signals.
+    #[command(subcommand)]
+    Session(session_cmd::SessionCmd),
 }
 
 #[derive(Debug, Args)]
@@ -684,6 +689,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
+        Command::Session(c) => session_cmd::run(&c, out),
     }
 }
 

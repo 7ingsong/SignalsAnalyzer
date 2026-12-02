@@ -23,6 +23,8 @@ use eframe::egui::{self, Event, Key, KeyboardShortcut, Modifiers};
 pub enum Command {
     OpenFile,
     GenerateSignal,
+    OpenSession,
+    SaveSession,
     SaveAs,
     ExportImage,
     Exit,
@@ -51,6 +53,8 @@ pub enum Command {
     KeyboardShortcuts,
     MarkersHelp,
     About,
+    Undo,
+    Redo,
 }
 
 /// Menu (or Tools submenu) of a command. SA's menu bar is File / Windows / Options / Help;
@@ -59,6 +63,8 @@ pub enum Command {
 pub enum Menu {
     File,
     Windows,
+    /// Items directly in Tools (above its submenus): Undo / Redo (X-3).
+    Tools,
     /// Tools ▸ Sonogram: zoom (SA functions 1–3), Play / Stop, Info, ALC.
     Sonogram,
     /// Tools ▸ Lower toolbar: the functions of the sonogram's lower toolbar, with SA's numbers.
@@ -68,9 +74,10 @@ pub enum Menu {
 
 impl Menu {
     /// All menus and Tools submenus.
-    pub const ALL: [Menu; 5] = [
+    pub const ALL: [Menu; 6] = [
         Menu::File,
         Menu::Windows,
+        Menu::Tools,
         Menu::Sonogram,
         Menu::LowerToolbar,
         Menu::Help,
@@ -81,6 +88,7 @@ impl Menu {
         match self {
             Menu::File => "File",
             Menu::Windows => "Windows",
+            Menu::Tools => "Tools",
             Menu::Sonogram => "Sonogram",
             Menu::LowerToolbar => "Lower toolbar",
             Menu::Help => "Help",
@@ -118,6 +126,11 @@ pub enum Needs {
     Window,
     /// Two or more inner windows.
     Windows,
+    /// Something to undo / redo (X-3).
+    Undo,
+    Redo,
+    /// Something to save in a session (E-5).
+    Session,
 }
 
 /// One row of the command table.
@@ -170,6 +183,24 @@ pub const COMMANDS: &[CommandInfo] = &[
         keys: &[k(SHIFT_CMD, Key::N)],
         needs: Needs::Nothing,
         tip: "Signal Generator (SA's OCG): PSK, QAM, FSK/MFSK, MSK/GMSK, OFDM, noise",
+    },
+    CommandInfo {
+        cmd: Command::OpenSession,
+        label: "Open Session...",
+        menu: Menu::File,
+        sep: true,
+        keys: &[k(ALT_CMD, Key::O)],
+        needs: Needs::Nothing,
+        tip: "Restore a saved session: the windows are recomputed from their source files by replaying the operations",
+    },
+    CommandInfo {
+        cmd: Command::SaveSession,
+        label: "Save Session...",
+        menu: Menu::File,
+        sep: false,
+        keys: &[k(ALT_CMD, Key::S)],
+        needs: Needs::Session,
+        tip: "Save the windows, markers, parameters and the operation history (no samples: source paths with fingerprints)",
     },
     CommandInfo {
         cmd: Command::SaveAs,
@@ -268,6 +299,24 @@ pub const COMMANDS: &[CommandInfo] = &[
         keys: &[k(SHIFT_CMD, Key::M)],
         needs: Needs::Document,
         tip: "Also: the button in the window title, or double-click on it",
+    },
+    CommandInfo {
+        cmd: Command::Undo,
+        label: "Undo",
+        menu: Menu::Tools,
+        sep: false,
+        keys: &[k(CMD, Key::Z)],
+        needs: Needs::Undo,
+        tip: "Undo the last operation (closes its window), window close (reopens it) or marker / sonogram-setting edit",
+    },
+    CommandInfo {
+        cmd: Command::Redo,
+        label: "Redo",
+        menu: Menu::Tools,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::Z)],
+        needs: Needs::Redo,
+        tip: "Redo the step undone last",
     },
     CommandInfo {
         cmd: Command::ZoomToMarkers,
@@ -438,18 +487,6 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
 ];
 
-/// Shortcuts kept free for commands of other branches (sessions / undo, X-3, E-5): no command
-/// of [`COMMANDS`] may use them; they are bound when those commands are merged. ⌘Z must, like
-/// every command, not fire while a text field has the focus (egui's text fields have their own
-/// undo) — [`dispatch`] already guarantees that.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const RESERVED: &[(&str, KeyboardShortcut)] = &[
-    ("Undo", k(CMD, Key::Z)),
-    ("Redo", k(SHIFT_CMD, Key::Z)),
-    ("Open Session...", k(ALT_CMD, Key::O)),
-    ("Save Session...", k(ALT_CMD, Key::S)),
-];
-
 /// SA's own keys, handled by the windows (shown in Help ▸ Keyboard Shortcuts).
 pub const SA_KEYS: &[(&str, &str)] = &[
     (
@@ -490,9 +527,28 @@ pub fn shortcut_text(ctx: &egui::Context, cmd: Command) -> String {
         .unwrap_or_default()
 }
 
-/// `text` with the shortcut of `cmd` appended (for tooltips).
+/// All shortcuts of `cmd` ("⌘` or ⇧⌘]"), without the variants that only exist because some
+/// keyboard layouts need Shift for the key (⇧⌘+, ⇧⌘}).
+pub fn all_shortcuts_text(ctx: &egui::Context, cmd: Command) -> String {
+    let layout_variant = |s: &KeyboardShortcut| {
+        (s.modifiers.shift && matches!(s.logical_key, Key::Plus | Key::Equals))
+            || matches!(
+                s.logical_key,
+                Key::OpenCurlyBracket | Key::CloseCurlyBracket
+            )
+    };
+    let v: Vec<String> = info(cmd)
+        .keys
+        .iter()
+        .filter(|s| !layout_variant(s))
+        .map(|s| ctx.format_shortcut(s))
+        .collect();
+    v.join(" or ")
+}
+
+/// `text` with the shortcuts of `cmd` appended (for tooltips).
 pub fn with_shortcut(ctx: &egui::Context, text: &str, cmd: Command) -> String {
-    match shortcut_text(ctx, cmd) {
+    match all_shortcuts_text(ctx, cmd) {
         s if s.is_empty() => text.to_string(),
         s => format!("{text}\nShortcut: {s}"),
     }
@@ -511,9 +567,32 @@ pub struct CmdEnv {
     pub playing: bool,
     /// Checks of the lower-toolbar functions of the active sonogram (`Needs::Tool`).
     pub tools: HashMap<Command, Result<(), String>>,
+    /// What Undo / Redo would undo / redo (`None`: nothing, or busy reopening windows).
+    pub undo: Option<String>,
+    pub redo: Option<String>,
+    /// There are windows (or closed ones) to save in a session.
+    pub session: bool,
 }
 
 impl CmdEnv {
+    /// Menu label of `cmd`: "Undo <what>" / "Redo <what>" when known.
+    pub fn label(&self, cmd: Command) -> String {
+        let l = info(cmd).label;
+        match (cmd, &self.undo, &self.redo) {
+            (Command::Undo, Some(w), _) | (Command::Redo, _, Some(w)) => {
+                // Long window titles: keep the menu narrow (one line).
+                const MAX: usize = 32;
+                let w = if w.chars().count() > MAX {
+                    format!("{}…", w.chars().take(MAX).collect::<String>())
+                } else {
+                    w.clone()
+                };
+                format!("{l} {w}")
+            }
+            _ => l.to_string(),
+        }
+    }
+
     /// `Ok` if `cmd` can run now, else why not.
     pub fn check(&self, cmd: Command) -> Result<(), String> {
         let fail = |m: &str| Err(m.to_string());
@@ -529,6 +608,12 @@ impl CmdEnv {
             Needs::Window => fail("no window"),
             Needs::Windows if self.windows > 1 => Ok(()),
             Needs::Windows => fail("only one window"),
+            Needs::Undo if self.undo.is_some() => Ok(()),
+            Needs::Undo => fail("nothing to undo"),
+            Needs::Redo if self.redo.is_some() => Ok(()),
+            Needs::Redo => fail("nothing to redo"),
+            Needs::Session if self.session => Ok(()),
+            Needs::Session => fail("no windows"),
             Needs::Tool => match self.tools.get(&cmd) {
                 Some(r) => r.clone(),
                 None if self.sonogram => fail("not available"),
@@ -546,9 +631,9 @@ pub fn menu_item(ui: &mut egui::Ui, cmd: Command, env: &CmdEnv) -> bool {
     let r = ui
         .add_enabled(
             check.is_ok(),
-            egui::Button::new(c.label).shortcut_text(shortcut_text(ui.ctx(), cmd)),
+            egui::Button::new(env.label(cmd)).shortcut_text(shortcut_text(ui.ctx(), cmd)),
         )
-        .on_hover_text(c.tip);
+        .on_hover_text(with_shortcut(ui.ctx(), c.tip, cmd));
     let r = match &check {
         Err(why) => r.on_disabled_hover_text(format!("{}\n\nNot now: {why}", c.tip)),
         Ok(()) => r,
@@ -653,7 +738,8 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
                             for c in in_menu(*menu).filter(|c| !c.keys.is_empty()) {
                                 ui.label(c.label).on_hover_text(c.tip);
                                 ui.label(
-                                    egui::RichText::new(shortcut_text(ui.ctx(), c.cmd)).monospace(),
+                                    egui::RichText::new(all_shortcuts_text(ui.ctx(), c.cmd))
+                                        .monospace(),
                                 );
                                 ui.end_row();
                             }
@@ -682,9 +768,11 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 30] = [
+    const ALL: [Command; 34] = [
         Command::OpenFile,
         Command::GenerateSignal,
+        Command::OpenSession,
+        Command::SaveSession,
         Command::SaveAs,
         Command::ExportImage,
         Command::Exit,
@@ -713,6 +801,8 @@ mod tests {
         Command::KeyboardShortcuts,
         Command::MarkersHelp,
         Command::About,
+        Command::Undo,
+        Command::Redo,
     ];
 
     /// Keys held: ⌘, Ctrl, Shift, Alt and the key.
@@ -771,11 +861,17 @@ mod tests {
             assert!(find(key, Modifiers::COMMAND).is_none(), "{key:?}");
         }
         assert!(find(Key::Space, Modifiers::COMMAND).is_none());
-        // Reserved for Undo / Redo and Open / Save Session (m7b): unbound here.
-        for (what, r) in RESERVED {
-            assert!(find(r.logical_key, r.modifiers).is_none(), "{what}");
-            assert!(!seen.contains_key(&physical(r)), "{what}");
-        }
+        // Undo / Redo / sessions (m7b) on the usual macOS keys.
+        assert_eq!(find(Key::Z, CMD).map(|f| f.0), Some(Command::Undo));
+        assert_eq!(find(Key::Z, SHIFT_CMD).map(|f| f.0), Some(Command::Redo));
+        assert_eq!(
+            find(Key::O, ALT_CMD).map(|f| f.0),
+            Some(Command::OpenSession)
+        );
+        assert_eq!(
+            find(Key::S, ALT_CMD).map(|f| f.0),
+            Some(Command::SaveSession)
+        );
         // ⌘W and ⌥⌘W are different commands; ⌘⇧W is none.
         assert_eq!(find(Key::W, CMD).map(|f| f.0), Some(Command::CloseWindow));
         assert_eq!(
@@ -1020,6 +1116,14 @@ mod tests {
         assert!(env.check(Command::NextWindow).is_err());
         env.windows = 2;
         assert!(env.check(Command::NextWindow).is_ok());
+        assert!(env.check(Command::Undo).is_err() && env.check(Command::SaveSession).is_err());
+        env.undo = Some("open ".to_string() + &"x".repeat(60));
+        env.session = true;
+        assert!(env.check(Command::Undo).is_ok() && env.check(Command::Redo).is_err());
+        assert!(env.check(Command::SaveSession).is_ok());
+        let l = env.label(Command::Undo);
+        assert!(l.starts_with("Undo open x") && l.ends_with('…') && l.chars().count() < 45);
+        assert_eq!(env.label(Command::Redo), "Redo");
     }
 
     #[test]

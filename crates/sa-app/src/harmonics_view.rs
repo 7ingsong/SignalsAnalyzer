@@ -199,9 +199,53 @@ pub struct HarmonicsWin {
     pub info_default: bool,
     /// Screenshot mode: open the popup menu once the sonogram exists.
     pub force_popup: bool,
+    /// Session restore: the (q) window's sonogram state and markers, applied to the next
+    /// (q) signal.
+    pending_sono: Option<(Option<crate::sonogram_view::SonoState>, Selection)>,
+}
+
+/// Session state of a Harmonics window (E-5); the (q) signal is recomputed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HarmState {
+    pub sel: Selection,
+    pub carrier: f64,
+    pub n: u32,
+    pub control: bool,
+    pub normalize: Normalize,
+    pub qsel: Selection,
+    /// Sonogram settings of the (q) window.
+    #[serde(default)]
+    pub sono: Option<crate::sonogram_view::SonoState>,
 }
 
 impl HarmonicsWin {
+    /// Settings a session stores ([`HarmState`]).
+    pub fn session_state(&self) -> HarmState {
+        HarmState {
+            sel: self.sel,
+            carrier: self.bar.carrier,
+            n: self.bar.n,
+            control: self.bar.control,
+            normalize: self.normalize,
+            qsel: self.qsel,
+            sono: self.sono.as_ref().map(|s| s.session_state()),
+        }
+    }
+
+    /// Restore [`HarmonicsWin::session_state`]; St^n runs again with these values. The (q)
+    /// window's sonogram settings apply once its signal is there.
+    pub fn restore_session(&mut self, st: &HarmState) {
+        self.sel = st.sel;
+        if st.carrier.is_finite() {
+            self.bar.set_carrier(st.carrier);
+        }
+        self.bar.set_n(st.n);
+        self.bar.control = st.control;
+        self.normalize = st.normalize;
+        self.pending_sono = Some((st.sono.clone(), st.qsel));
+        self.dirty = true;
+    }
+
     /// New window on `sel` of document `doc`; carrier = centre of the H markers, N = 2.
     pub fn new(id: u64, doc: DocId, title: String, sel: Selection, carrier: f64) -> HarmonicsWin {
         let mut bar = Bar {
@@ -233,6 +277,7 @@ impl HarmonicsWin {
             open: true,
             info_default: true,
             force_popup: false,
+            pending_sono: None,
         }
     }
 
@@ -283,6 +328,12 @@ impl HarmonicsWin {
             sono.force_popup = true;
         }
         self.qsel = Selection::default();
+        if let Some((st, qsel)) = self.pending_sono.take() {
+            if let Some(st) = st {
+                sono.restore_session(&st);
+            }
+            self.qsel = qsel;
+        }
         self.sono = Some(sono);
         self.q = Some(Arc::new(q));
         self.overview = Some(overview);

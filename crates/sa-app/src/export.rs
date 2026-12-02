@@ -165,6 +165,7 @@ impl ImageExport {
         };
         let ppp = ctx.pixels_per_point();
         let done = Arc::clone(&self.done);
+        let failed = Arc::clone(&self.done);
         let ctx2 = ctx.clone();
         ctx.request_screenshot(move |img| {
             // Cropping and PNG / PDF encoding off the UI thread.
@@ -177,8 +178,10 @@ impl ImageExport {
                     }
                     ctx2.request_repaint();
                 });
-            if let Err(e) = spawned {
-                eprintln!("Export image: {e}");
+            if let Err(e) = spawned
+                && let Ok(mut d) = failed.lock()
+            {
+                d.push(Err(format!("could not start the export thread: {e}")));
             }
         });
     }

@@ -69,7 +69,7 @@ pub enum OfdmAction {
 }
 
 /// Tabs of the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
     FindCt,
     Adp,
@@ -95,6 +95,46 @@ type PtsKey = (u64, i64, bool, usize, usize, (usize, usize));
 
 /// Key of the triangle map cache.
 type TriKey = (u64, usize, usize, u64, usize, usize);
+
+/// Session state of an OFDM window (E-5): the tab, the parameters of every stage and the
+/// selected (LU, LG) candidate; Find CT / ADP / Channels results are recomputed on demand.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OfdmState {
+    sel: Selection,
+    tab: Tab,
+    ct: CtParams,
+    ls_in_samples: bool,
+    sort_by_k: bool,
+    cand: Option<CtCandidate>,
+    tri_start: usize,
+    tri_symbols: usize,
+    step: usize,
+    marker: Option<f64>,
+    const_all: bool,
+    const_span: usize,
+    review_start: usize,
+    adp_block: usize,
+    adp_iterations: usize,
+    br_before: Option<f64>,
+    assume_k: Option<(u64, u64)>,
+    k_br: f64,
+    k_shift: f64,
+    k_tol: f64,
+    k_by_k: bool,
+    calc_shift: f64,
+    calc_br: f64,
+    calc_k: f64,
+    calc_use_k: bool,
+    calc_n: usize,
+    chp: Option<ChannelParams>,
+    cur_symbol: usize,
+    sel_bin: Option<i64>,
+    relative: bool,
+    each: usize,
+    start_plus: usize,
+    /// 0 amplitude, 1 phase, 2 relative phase.
+    matrix: u8,
+}
 
 /// An OFDM window.
 pub struct OfdmWin {
@@ -195,6 +235,8 @@ pub struct OfdmWin {
     pts_cache: Option<(PtsKey, Arc<[Complex32]>)>,
     pts_tex: Option<(PtsKey, TextureHandle)>,
     matrix_tex: Option<((u64, u8), TextureHandle)>,
+    /// Session restore: the candidate to select once the signal is prepared.
+    restore_cand: Option<CtCandidate>,
 }
 
 impl std::fmt::Debug for OfdmWin {
@@ -333,9 +375,106 @@ impl OfdmWin {
             pts_cache: None,
             pts_tex: None,
             matrix_tex: None,
+            restore_cand: None,
         };
         w.start_prepare();
         w
+    }
+
+    /// Settings a session stores ([`OfdmState`]).
+    pub fn session_state(&self) -> OfdmState {
+        OfdmState {
+            sel: self.sel,
+            tab: self.tab,
+            ct: self.ct,
+            ls_in_samples: self.ls_in_samples,
+            sort_by_k: self.sort_by_k,
+            cand: self.cand.or(self.restore_cand),
+            tri_start: self.tri_start,
+            tri_symbols: self.tri_symbols,
+            step: self.step,
+            marker: self.marker,
+            const_all: self.const_all,
+            const_span: self.const_span,
+            review_start: self.review_start,
+            adp_block: self.adp_block,
+            adp_iterations: self.adp_iterations,
+            br_before: self.br_before,
+            assume_k: self.assume_k,
+            k_br: self.k_br,
+            k_shift: self.k_shift,
+            k_tol: self.k_tol,
+            k_by_k: self.k_by_k,
+            calc_shift: self.calc_shift,
+            calc_br: self.calc_br,
+            calc_k: self.calc_k,
+            calc_use_k: self.calc_use_k,
+            calc_n: self.calc_n,
+            chp: self.chp,
+            cur_symbol: self.cur_symbol,
+            sel_bin: self.sel_bin,
+            relative: self.relative,
+            each: self.each,
+            start_plus: self.start_plus,
+            matrix: match self.matrix_kind {
+                MatrixKind::Amplitude => 0,
+                MatrixKind::Phase => 1,
+                MatrixKind::RelPhase => 2,
+            },
+        }
+    }
+
+    /// Restore [`OfdmWin::session_state`]. The candidate is selected once the signal is
+    /// prepared; the analyses run again when asked for.
+    pub fn restore_session(&mut self, st: &OfdmState) {
+        let sel_changed = st.sel != self.sel;
+        self.sel = st.sel;
+        self.tab = st.tab;
+        self.ct = st.ct;
+        self.ls_in_samples = st.ls_in_samples;
+        self.sort_by_k = st.sort_by_k;
+        self.tri_start = st.tri_start;
+        self.tri_symbols = st.tri_symbols.max(1);
+        self.step = st.step.max(1);
+        self.const_all = st.const_all;
+        self.const_span = st.const_span.max(1);
+        self.review_start = st.review_start;
+        self.adp_block = st.adp_block.max(1);
+        self.adp_iterations = st.adp_iterations.max(1);
+        self.br_before = st.br_before;
+        self.set_assume_k(st.assume_k);
+        self.k_br = st.k_br;
+        self.k_shift = st.k_shift;
+        self.k_tol = st.k_tol;
+        self.k_by_k = st.k_by_k;
+        self.calc_shift = st.calc_shift;
+        self.calc_br = st.calc_br;
+        self.calc_k = st.calc_k;
+        self.calc_use_k = st.calc_use_k;
+        self.calc_n = st.calc_n.max(1);
+        self.chp = st.chp;
+        self.cur_symbol = st.cur_symbol;
+        self.sel_bin = st.sel_bin;
+        self.relative = st.relative;
+        self.each = st.each.max(1);
+        self.start_plus = st.start_plus;
+        self.matrix_kind = match st.matrix {
+            1 => MatrixKind::Phase,
+            2 => MatrixKind::RelPhase,
+            _ => MatrixKind::Amplitude,
+        };
+        if sel_changed {
+            self.prep = None;
+            self.cand = None;
+            self.start_prepare();
+        }
+        self.restore_cand = st.cand;
+        self.apply_prefill();
+        if self.cand.is_some()
+            && let Some(m) = st.marker
+        {
+            self.marker = Some(m);
+        }
     }
 
     /// Run the chain up to `a` automatically.
@@ -549,6 +688,17 @@ impl OfdmWin {
     }
 
     fn apply_prefill(&mut self) {
+        if self.prep.is_some()
+            && let Some(c) = self.restore_cand.take()
+        {
+            let marker = self.marker;
+            self.select(c);
+            if marker.is_some() {
+                self.marker = marker;
+            }
+            self.prefill = None;
+            return;
+        }
         let (Some(info), Some(pr)) = (self.prefill, self.prep.as_ref()) else {
             return;
         };

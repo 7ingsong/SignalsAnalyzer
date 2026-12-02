@@ -24,6 +24,9 @@ egui_plot.workspace = true
 clap.workspace = true
 rfd.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+# Sessions and the replayable operation graph (E-5, X-3).
+sa-session.workspace = true
 cpal.workspace = true
 # File › Demo… (generated test signals).
 sa-gen.workspace = true

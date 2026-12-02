@@ -1,0 +1,21 @@
+[package]
+name = "sa-session"
+description = "Signals Analyzer sessions (E-5): the .sasession format, source fingerprints and replay of the operation graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sa-core.workspace = true
+sa-io.workspace = true
+sa-dsp.workspace = true
+sa-analysis.workspace = true
+sa-gen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

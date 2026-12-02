@@ -17,6 +17,7 @@
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
 
+pub mod demo;
 mod ofdm;
 mod progress;
 mod rng;

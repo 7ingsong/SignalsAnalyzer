@@ -11,6 +11,7 @@ mod fsk_view;
 mod gen_dialog;
 mod harmonics_view;
 mod hist_panel;
+mod history;
 mod info_overlay;
 mod loader;
 mod markers;
@@ -148,9 +149,10 @@ struct Args {
     /// `--open harmonics` of the Harmonics window), `presets` (the R / S preset list),
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
-    /// `generator` (the File › Generate signal… dialog), `shortcuts` (Help › Keyboard
-    /// Shortcuts) or `menu-file` / `menu-windows` / `menu-tools-sonogram` / `menu-tools-toolbar` /
-    /// `menu-help` (that menu of the menu bar, with its shortcuts). Repeatable.
+    /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
+    /// `shortcuts` (Help › Keyboard Shortcuts) or `menu-file` / `menu-windows` /
+    /// `menu-tools` / `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` (that menu of the menu bar,
+    /// with its shortcuts). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -162,6 +164,9 @@ struct Args {
     /// image…) to this PNG or PDF file.
     #[arg(long, value_name = "PNG|PDF")]
     export_window: Option<PathBuf>,
+    /// Open a saved session (File ▸ Open Session…, E-5).
+    #[arg(long, value_name = "FILE")]
+    session: Option<PathBuf>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -281,6 +286,7 @@ fn main() -> eframe::Result {
     let (mut show_popup, mut show_presets, mut show_open, mut show_generator) =
         (false, false, false, false);
     let (mut show_shortcuts, mut show_menu) = (false, None);
+    let mut show_history = false;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
         let menu = s.strip_prefix("menu-").and_then(|m| {
@@ -288,6 +294,7 @@ fn main() -> eframe::Result {
             Some(match m.strip_prefix("tools-").unwrap_or(m) {
                 "file" => Menu::File,
                 "windows" => Menu::Windows,
+                "tools" => Menu::Tools,
                 "help" => Menu::Help,
                 "sonogram" => Menu::Sonogram,
                 "toolbar" | "lower-toolbar" => Menu::LowerToolbar,
@@ -299,12 +306,13 @@ fn main() -> eframe::Result {
             "presets" | "rs" => show_presets = true,
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
+            "history" => show_history = true,
             "shortcuts" | "keys" => show_shortcuts = true,
             _ if menu.is_some() => show_menu = menu,
             _ => {
                 eprintln!(
-                    "unknown --show '{s}' (popup, presets, open, generator, shortcuts, \
-                     menu-file, menu-windows, menu-tools-sonogram, menu-tools-toolbar, menu-help)"
+                    "unknown --show '{s}' (popup, presets, open, generator, history, shortcuts, \
+                     menu-file, menu-windows, menu-tools, menu-tools-sonogram, menu-tools-toolbar, menu-help)"
                 );
                 std::process::exit(2);
             }
@@ -371,6 +379,8 @@ fn main() -> eframe::Result {
         data_start: args.data_start,
         prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         show_generator,
+        show_history,
+        session: args.session,
         generate,
         show_shortcuts,
         show_menu,
