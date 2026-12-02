@@ -68,7 +68,7 @@ pub enum FskAction {
 }
 
 /// Mapping preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum MapPreset {
     Natural,
     Gray,
@@ -77,7 +77,7 @@ enum MapPreset {
 }
 
 /// What the display shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum FskDisplay {
     /// SA's level display (dot clouds per symbol).
     Levels,
@@ -87,6 +87,26 @@ enum FskDisplay {
     Trace,
     /// Histogram of the values at the sync instants (D-3).
     Histogram,
+}
+
+/// Session state of an FSK-2 / MFSK window (E-5); the demodulation runs again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FskState {
+    sel: Selection,
+    params: FskDemodParams,
+    preset: MapPreset,
+    map_text: String,
+    invert: bool,
+    differential: bool,
+    format: BitFormat,
+    pos: usize,
+    span: usize,
+    bpp: usize,
+    bpp_auto: bool,
+    vzoom: f64,
+    bright: f64,
+    display: FskDisplay,
+    rrc_alpha: f64,
 }
 
 /// A demodulator window.
@@ -238,6 +258,54 @@ impl FskWin {
             input,
             pd_pending: false,
         }
+    }
+
+    /// Settings a session stores ([`FskState`]).
+    pub fn session_state(&self) -> FskState {
+        FskState {
+            sel: self.sel,
+            params: self.params.clone(),
+            preset: self.preset,
+            map_text: self.map_text.clone(),
+            invert: self.invert,
+            differential: self.differential,
+            format: self.format,
+            pos: self.pos,
+            span: self.span,
+            bpp: self.bpp,
+            bpp_auto: self.bpp_auto,
+            vzoom: self.vzoom,
+            bright: self.bright,
+            display: self.display,
+            rrc_alpha: self.rrc_alpha,
+        }
+    }
+
+    /// Restore [`FskWin::session_state`]; demodulates again (not an I/Q input).
+    pub fn restore_session(&mut self, st: &FskState) {
+        self.sel = st.sel;
+        self.params = st.params.clone();
+        self.preset = st.preset;
+        self.map_text = st.map_text.clone();
+        self.invert = st.invert;
+        self.differential = st.differential;
+        self.format = st.format;
+        self.pos = st.pos;
+        self.span = st.span.max(1);
+        self.bpp = st.bpp;
+        self.bpp_auto = st.bpp_auto;
+        if st.vzoom.is_finite() && st.vzoom > 0.0 {
+            self.vzoom = st.vzoom;
+        }
+        if st.bright.is_finite() {
+            self.bright = st.bright;
+        }
+        self.display = st.display;
+        if st.rrc_alpha.is_finite() {
+            self.rrc_alpha = st.rrc_alpha;
+        }
+        self.dirty = self.input != fsk::DemodInput::Iq;
+        self.tex_key = None;
     }
 
     /// The input check of the window (I/Q / plain real values / phase-detector output).

@@ -42,6 +42,22 @@ pub struct VmwOut {
     pub back: bool,
 }
 
+/// Session state of the VMW raster ([`VmwPanel::session_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VmwState {
+    pub t0: f64,
+    pub coarse: f64,
+    pub fine: f64,
+    pub angle_step: f64,
+    pub step: u32,
+    pub row_px: u32,
+    pub gamma: f32,
+    pub offset: f32,
+    pub contrast: f32,
+    pub start_s: f64,
+    pub as_time: bool,
+}
+
 /// VMW state of a WF window.
 pub struct VmwPanel {
     salt: u64,
@@ -127,6 +143,58 @@ impl VmwPanel {
         };
         p.set_source(signal, comp);
         p
+    }
+
+    /// Settings a session stores (E-5): line time, regulators, strobe, brightness, start.
+    pub fn session_state(&self) -> VmwState {
+        VmwState {
+            t0: self.t0,
+            coarse: self.coarse,
+            fine: self.fine,
+            angle_step: self.angle_step,
+            step: self.step,
+            row_px: self.row_px,
+            gamma: self.gamma,
+            offset: self.offset,
+            contrast: self.contrast,
+            start_s: self.start_s,
+            as_time: self.as_time,
+        }
+    }
+
+    /// Restore [`VmwPanel::session_state`] (non-finite / out-of-range values are ignored);
+    /// the raster is recomputed.
+    pub fn restore_session(&mut self, s: &VmwState) {
+        let fin = |v: f64| v.is_finite();
+        if fin(s.t0) && s.t0 * self.sr > 1.0 {
+            self.t0 = s.t0;
+        }
+        if fin(s.coarse) {
+            self.coarse = s.coarse;
+        }
+        if fin(s.fine) {
+            self.fine = s.fine;
+        }
+        if fin(s.angle_step) && s.angle_step > 0.0 {
+            self.angle_step = s.angle_step;
+        }
+        self.step = s.step.max(1);
+        self.row_px = s.row_px.max(1);
+        if s.gamma.is_finite() && s.gamma > 0.0 {
+            self.gamma = s.gamma;
+        }
+        if s.offset.is_finite() {
+            self.offset = s.offset;
+        }
+        if s.contrast.is_finite() && s.contrast > 0.0 {
+            self.contrast = s.contrast;
+        }
+        if fin(s.start_s) && s.start_s >= 0.0 {
+            self.start_s = s.start_s;
+        }
+        self.as_time = s.as_time;
+        self.tex_key = None;
+        self.raster = None;
     }
 
     /// Show component `comp` of `signal` (no-op when it is already shown). A real record is

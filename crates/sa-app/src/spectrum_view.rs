@@ -65,7 +65,51 @@ pub struct SpectrumWin {
     zoomed_once: bool,
 }
 
+/// Session state of a Spectrum window (E-5); the spectrum is recomputed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpectrumState {
+    pub sel: Selection,
+    pub params: WelchParams,
+    /// Peak list ranked by level (else by prominence).
+    pub by_level: bool,
+    pub markers: Option<(f64, f64)>,
+    pub npeaks: usize,
+    pub linear: bool,
+    pub beta: f64,
+}
+
 impl SpectrumWin {
+    /// Settings a session stores ([`SpectrumState`]).
+    pub fn session_state(&self) -> SpectrumState {
+        SpectrumState {
+            sel: self.sel,
+            params: self.params,
+            by_level: self.ranking == PeakRanking::Level,
+            markers: self.markers,
+            npeaks: self.npeaks,
+            linear: self.linear,
+            beta: self.beta,
+        }
+    }
+
+    /// Restore [`SpectrumWin::session_state`]; the spectrum is computed again.
+    pub fn restore_session(&mut self, st: &SpectrumState) {
+        self.sel = st.sel;
+        self.params = st.params;
+        self.ranking = if st.by_level {
+            PeakRanking::Level
+        } else {
+            PeakRanking::Prominence
+        };
+        self.markers = st.markers;
+        self.npeaks = st.npeaks.clamp(1, 50);
+        self.linear = st.linear;
+        if st.beta.is_finite() {
+            self.beta = st.beta;
+        }
+        self.dirty = true;
+    }
+
     /// New window for the selection `sel` of document `doc`.
     pub fn new(id: u64, doc: DocId, title: String, sel: Selection) -> SpectrumWin {
         SpectrumWin {

@@ -117,6 +117,53 @@ struct Drag {
     fixed: usize,
 }
 
+/// Session state of a WF window ([`WaveView::session_state`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WaveState {
+    /// First visible sample and samples per pixel.
+    pub view: Option<[f64; 2]>,
+    pub vzoom: f64,
+    pub vpos: f64,
+    /// I, Q, |z| traces.
+    pub show: [bool; 3],
+    pub lpf_fc: f64,
+    pub lpf_cycles: u32,
+    pub hpf_fc: f64,
+    pub rrc_alpha: f64,
+    pub sum: bool,
+    pub hist_markers: [Option<f64>; 2],
+    pub info: bool,
+    pub locked: Option<usize>,
+    pub show_peaks: bool,
+    pub fullscreen: bool,
+    pub vmw_mode: bool,
+    pub vmw: Option<crate::vmw_view::VmwState>,
+}
+
+impl Default for WaveState {
+    fn default() -> Self {
+        WaveState {
+            view: None,
+            vzoom: 1.0,
+            vpos: 0.45,
+            show: [true, false, false],
+            lpf_fc: DEFAULT_BR,
+            lpf_cycles: 1,
+            hpf_fc: 30.0,
+            rrc_alpha: 0.5,
+            sum: false,
+            hist_markers: [None, None],
+            info: true,
+            locked: None,
+            show_peaks: true,
+            fullscreen: false,
+            vmw_mode: false,
+            vmw: None,
+        }
+    }
+}
+
 /// State of one WF (or ACF) window.
 pub struct WaveView {
     salt: u64,
@@ -333,6 +380,75 @@ impl WaveView {
             let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
         }
+    }
+
+    /// Settings a session stores (E-5): horizontal / vertical zoom, traces, LPF / HPF fields,
+    /// Sum mode with its histogram markers, Info, the locked marker and the VMW mode with its
+    /// settings.
+    pub fn session_state(&self) -> WaveState {
+        WaveState {
+            view: self.view.map(|v| [v.x0, v.spp]),
+            vzoom: self.vzoom,
+            vpos: self.vpos,
+            show: [self.show_i, self.show_q, self.show_mag],
+            lpf_fc: self.lpf_fc,
+            lpf_cycles: self.lpf_cycles,
+            hpf_fc: self.hpf_fc,
+            rrc_alpha: self.rrc_alpha,
+            sum: self.sum,
+            hist_markers: self.hist.markers,
+            info: self.info,
+            locked: self.locked,
+            show_peaks: self.show_peaks,
+            fullscreen: self.fullscreen,
+            vmw_mode: self.vmw_mode,
+            vmw: self.vmw.as_ref().map(|v| v.session_state()),
+        }
+    }
+
+    /// Restore [`WaveView::session_state`] on the window's signal (`sel`: the document's
+    /// markers, used when the VMW mode is switched on).
+    pub fn restore_session(&mut self, st: &WaveState, signal: &Signal, sel: &Selection) {
+        let fin = |v: f64| v.is_finite();
+        if let Some([x0, spp]) = st.view
+            && fin(x0)
+            && fin(spp)
+            && spp > 0.0
+        {
+            self.view = Some(HView { x0, spp });
+        }
+        if fin(st.vzoom) && st.vzoom > 0.0 {
+            self.vzoom = st.vzoom;
+        }
+        if fin(st.vpos) {
+            self.vpos = st.vpos.clamp(0.0, 0.9);
+        }
+        [self.show_i, self.show_q, self.show_mag] = st.show;
+        if fin(st.lpf_fc) && st.lpf_fc > 0.0 {
+            self.lpf_fc = st.lpf_fc;
+            // The saved cut-off wins over the one copied from Br at open.
+            self.params_seen = true;
+        }
+        self.lpf_cycles = st.lpf_cycles.max(1);
+        if fin(st.hpf_fc) && st.hpf_fc > 0.0 {
+            self.hpf_fc = st.hpf_fc;
+        }
+        if fin(st.rrc_alpha) {
+            self.rrc_alpha = st.rrc_alpha;
+        }
+        self.sum = st.sum && self.mode == WaveMode::Signal;
+        self.hist.markers = st.hist_markers;
+        self.info = st.info;
+        self.locked = st.locked.filter(|&p| p <= self.len);
+        self.show_peaks = st.show_peaks;
+        self.fullscreen = st.fullscreen;
+        if st.vmw_mode {
+            self.open_vmw(signal, sel);
+        }
+        if let (Some(v), Some(vs)) = (self.vmw.as_mut(), st.vmw.as_ref()) {
+            v.restore_session(vs);
+        }
+        self.vmw_mode = st.vmw_mode && self.vmw.is_some();
     }
 
     /// LPF cut-off (Hz).

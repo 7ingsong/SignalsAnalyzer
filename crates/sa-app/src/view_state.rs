@@ -167,6 +167,18 @@ impl ViewState {
         self.clamp();
     }
 
+    /// Set the visible range as it was saved (session restore, E-5): clamped like any other
+    /// change, no zoom history.
+    pub fn restore(&mut self, r: Range) {
+        if [r.t0, r.t1, r.f_lo, r.f_hi].iter().all(|v| v.is_finite())
+            && r.t1 > r.t0
+            && r.f_hi > r.f_lo
+        {
+            self.r = r;
+            self.clamp();
+        }
+    }
+
     /// Set Fmin/Fmax (S-5); clamped to the full range. Records history.
     pub fn set_freq(&mut self, lo: f64, hi: f64) {
         if !(lo.is_finite() && hi.is_finite()) {

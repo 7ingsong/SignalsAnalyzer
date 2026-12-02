@@ -123,6 +123,51 @@ impl Mdi {
         self.fixed.remove(&id);
     }
 
+    /// Placement of a window for a session (E-5), relative to `area.min`: its normal
+    /// rectangle and whether it is maximized / collapsed. `None` for a window not shown yet.
+    pub fn placement(&self, id: Id, area: Rect) -> Option<sa_session::Placement> {
+        let maximized = self.maximized.get(&id).copied();
+        let r = maximized.or_else(|| self.last.get(&id).copied())?;
+        let size = match self.collapsed.get(&id) {
+            Some(s) => *s,
+            None => r.size(),
+        };
+        Some(sa_session::Placement {
+            rect: [r.min.x - area.min.x, r.min.y - area.min.y, size.x, size.y],
+            maximized: maximized.is_some(),
+            collapsed: self.collapsed.contains_key(&id),
+        })
+    }
+
+    /// Place a window as saved ([`Mdi::placement`]) in the next frames; the rectangle is
+    /// moved inside `area` if the main window is smaller now. Counts as shown (the "open
+    /// maximized" rule of new windows does not apply).
+    pub fn restore_placement(&mut self, id: Id, p: &sa_session::Placement, area: Rect) {
+        let [x, y, w, h] = p.rect;
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let size = vec2(w.min(area.width().max(1.0)), h.min(area.height().max(1.0)));
+        let min = pos2(
+            (area.min.x + x).clamp(area.min.x, (area.max.x - size.x).max(area.min.x)),
+            (area.min.y + y).clamp(area.min.y, (area.max.y - size.y).max(area.min.y)),
+        );
+        let r = Rect::from_min_size(min, size);
+        self.seen.insert(id);
+        self.collapsed.remove(&id);
+        self.last.insert(id, r);
+        if p.maximized && !self.fixed.contains_key(&id) {
+            self.maximized.insert(id, r);
+            self.place.remove(&id);
+        } else {
+            self.maximized.remove(&id);
+            self.place.insert(id, (r, PLACE_FRAMES));
+            if p.collapsed {
+                self.collapsed.insert(id, size);
+            }
+        }
+    }
+
     /// Placement state where new windows open maximized (UI-1).
     pub fn new_maximized() -> Self {
         Mdi {
@@ -666,6 +711,60 @@ mod tests {
 
     /// UI-1: with `open_maximized` a new window opens maximized; Restore returns its default
     /// rectangle; a reset forgets it, so it opens maximized again.
+    /// E-5: a saved placement (relative to the area) comes back on a new window — normal
+    /// rectangle, or maximized with its restore rectangle — even where new windows open
+    /// maximized; a rectangle outside a smaller area is moved inside.
+    #[test]
+    fn placement_round_trip() {
+        let id = Id::unique("mdi-test");
+        let saved = sa_session::Placement {
+            rect: [140.0, 90.0, 500.0, 300.0],
+            maximized: false,
+            collapsed: false,
+        };
+        let mut h = Harness::new_with(|m| {
+            m.open_maximized = true;
+            m.restore_placement(id, &saved, AREA);
+        });
+        h.settle();
+        let r = h.rect.unwrap();
+        let want = Rect::from_min_size(AREA.min + vec2(140.0, 90.0), vec2(500.0, 300.0));
+        assert!(close(r, want), "{r:?}");
+        let p = h.mdi.placement(id, AREA).unwrap();
+        assert!(!p.maximized);
+        assert!(
+            (p.rect[0] - 140.0).abs() < 2.0 && (p.rect[2] - 500.0).abs() < 2.0,
+            "{p:?}"
+        );
+        // Maximized: fills the area, Restore returns the saved rectangle.
+        let max = sa_session::Placement {
+            maximized: true,
+            ..saved
+        };
+        let mut h = Harness::new_with(|m| m.restore_placement(id, &max, AREA));
+        assert!(h.mdi.is_maximized(id));
+        assert!(h.mdi.placement(id, AREA).unwrap().maximized);
+        h.mdi.toggle(id);
+        h.settle();
+        assert!(close(h.rect.unwrap(), want), "{:?}", h.rect);
+        // Off-screen rectangle → clamped into the area; broken values ignored.
+        let mut m = Mdi::default();
+        let far = sa_session::Placement {
+            rect: [5000.0, 5000.0, 300.0, 200.0],
+            ..saved
+        };
+        m.restore_placement(id, &far, AREA);
+        let r = m.place[&id].0;
+        assert!(AREA.contains_rect(r), "{r:?}");
+        let mut m = Mdi::default();
+        let bad = sa_session::Placement {
+            rect: [f32::NAN, 0.0, 10.0, 10.0],
+            ..saved
+        };
+        m.restore_placement(id, &bad, AREA);
+        assert!(m.place.is_empty());
+    }
+
     #[test]
     fn new_windows_open_maximized() {
         let mut h = Harness::new_with(|m| m.open_maximized = true);

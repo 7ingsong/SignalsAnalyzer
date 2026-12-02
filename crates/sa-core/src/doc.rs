@@ -214,6 +214,52 @@ impl DocGraph {
         id
     }
 
+    /// Allocate a fresh id without inserting a node (X-3, E-5): a closed node of the history
+    /// or of a restored session gets an id of its own, so that a later
+    /// [`DocGraph::insert_with_id`] (Redo, Reopen) brings it back under the same id and its
+    /// children's `parent` links stay valid.
+    pub fn reserve_id(&mut self) -> DocId {
+        let id = DocId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Insert a node under an id that was allocated before ([`DocGraph::insert`] /
+    /// [`DocGraph::reserve_id`]) and is not in the graph now: Undo of a close, Redo of an
+    /// operation, Reopen from the history. Returns `false` (nothing inserted) for an id that is
+    /// in use or was never allocated, so ids stay unique and are never invented.
+    pub fn insert_with_id(
+        &mut self,
+        id: DocId,
+        parent: Option<DocId>,
+        op: OpRecord,
+        signal: Signal,
+        params: SignalParams,
+        title: impl Into<String>,
+    ) -> bool {
+        if id.0 >= self.next_id || self.nodes.contains_key(&id) {
+            return false;
+        }
+        self.nodes.insert(
+            id,
+            DocNode {
+                id,
+                parent,
+                op,
+                signal,
+                params,
+                selection: Selection::default(),
+                title: title.into(),
+            },
+        );
+        true
+    }
+
+    /// `true` if `id` is in the graph.
+    pub fn contains(&self, id: DocId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
     /// Node by id.
     pub fn get(&self, id: DocId) -> Option<&DocNode> {
         self.nodes.get(&id)
@@ -344,6 +390,27 @@ mod tests {
             "x",
         );
         assert!(new > c2, "ids are never reused");
+    }
+
+    #[test]
+    fn reserve_and_reinsert_keep_ids_unique() {
+        let mut g = DocGraph::new();
+        let op = || OpRecord::new("x", json!(null));
+        let a = g.insert(None, op(), sig(), SignalParams::default(), "a");
+        let r = g.reserve_id();
+        assert!(r > a);
+        assert!(!g.contains(r));
+        // A reserved id can be filled once; a used or never-allocated id cannot.
+        assert!(g.insert_with_id(r, Some(a), op(), sig(), SignalParams::default(), "r"));
+        assert!(!g.insert_with_id(r, None, op(), sig(), SignalParams::default(), "again"));
+        assert!(!g.insert_with_id(DocId(999), None, op(), sig(), SignalParams::default(), "?"));
+        assert_eq!(g.get(r).unwrap().parent, Some(a));
+        // Close and bring back under the same id (Undo of a close).
+        let node = g.remove(a).unwrap();
+        assert!(g.insert_with_id(a, None, node.op, node.signal, node.params, node.title));
+        assert_eq!(g.live_parent(r), Some(a));
+        let b = g.insert(None, op(), sig(), SignalParams::default(), "b");
+        assert!(b > r, "fresh ids stay above reserved ones");
     }
 
     #[test]
