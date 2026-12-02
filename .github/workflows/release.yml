@@ -28,7 +28,7 @@ jobs:
         include:
           # Both macOS targets in one job: free accounts get few macOS runners.
           - name: macos
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             target2: x86_64-apple-darwin
           - name: linux-x86_64
