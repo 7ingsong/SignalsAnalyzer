@@ -1009,6 +1009,7 @@ mod tests {
             fft_size: n,
             hop,
             window: WindowKind::Hann,
+            hres: false,
         }
     }
 

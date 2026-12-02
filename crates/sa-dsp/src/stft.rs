@@ -15,6 +15,8 @@
 //! * Complex signals give `N` fftshifted bins:
 //!   bin `k` is `(k − N/2)·sr/N`, i.e. `−sr/2 .. +sr/2 − sr/N`.
 //! * Every column also yields its peak (maximum dB over all bins), used by ALC.
+//! * With [`StftParams::hres`] each dB column goes through [`crate::hres::hres_column`] (HRes)
+//!   before pooling; the peak is taken after it (unchanged for lines, which HRes keeps).
 //!
 //! FFT plans are shared; per-thread scratch buffers are allocated once per rayon work item
 //! (via `map_init`), never per column.
@@ -50,6 +52,10 @@ pub struct StftParams {
     pub hop: usize,
     /// Window function.
     pub window: WindowKind,
+    /// HRes (SA 6.1.2.0): every column goes through [`crate::hres::hres_column`] before any
+    /// pooling. Off by default (resource-heavy).
+    #[serde(default)]
+    pub hres: bool,
 }
 
 impl Default for StftParams {
@@ -58,6 +64,7 @@ impl Default for StftParams {
             fft_size: 1024,
             hop: 1024,
             window: WindowKind::default(),
+            hres: false,
         }
     }
 }
@@ -179,6 +186,7 @@ struct Worker {
     scratch: Vec<Complex<f32>>,
     col: Vec<f32>,
     acc: Vec<f32>,
+    hres: crate::hres::HresScratch,
 }
 
 /// A full (or partial) spectrogram: `cols × bins` dB values, column-major.
@@ -271,6 +279,7 @@ impl Stft {
             scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             col: vec![0.0; self.n_bins()],
             acc: vec![0.0; self.n_bins()],
+            hres: crate::hres::HresScratch::default(),
         }
     }
 
@@ -300,6 +309,9 @@ impl Stft {
                         out[k] = (out[k] - DC_NYQUIST_DB).max(FLOOR_DB);
                     }
                 }
+                if self.params.hres {
+                    crate::hres::hres_column(&mut out[..n / 2 + 1], FLOOR_DB, &mut w.hres);
+                }
                 for &o in out.iter().take(n / 2 + 1) {
                     peak = peak.max(o);
                 }
@@ -314,12 +326,16 @@ impl Stft {
                 w.spec[avail..].fill(Complex::new(0.0, 0.0));
                 plan.process_with_scratch(&mut w.spec, &mut w.scratch);
                 let half = n / 2;
-                let mut peak = f32::NEG_INFINITY;
                 for (k, o) in out.iter_mut().enumerate().take(n) {
                     *o = self.to_db(w.spec[(k + half) % n].norm_sqr());
-                    peak = peak.max(*o);
                 }
-                peak
+                if self.params.hres {
+                    crate::hres::hres_column(&mut out[..n], FLOOR_DB, &mut w.hres);
+                }
+                out.iter()
+                    .take(n)
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
             }
             _ => panic!("Stft planned for {:?} got other samples", self.kind),
         }
@@ -476,6 +492,7 @@ mod tests {
             fft_size: n,
             hop,
             window,
+            hres: false,
         }
     }
 

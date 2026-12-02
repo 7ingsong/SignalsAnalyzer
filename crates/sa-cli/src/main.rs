@@ -365,6 +365,10 @@ struct SonogramArgs {
     /// ALC: normalize every FFT block by its strongest component.
     #[arg(long)]
     alc: bool,
+    /// HRes (SA 6.1.2.0): wavelet-based mode that lowers the noise floor and brings out
+    /// spectral lines (clock lines, harmonics); line levels are kept.
+    #[arg(long)]
+    hres: bool,
     /// Palette: sa, gray, viridis, inferno.
     #[arg(long, default_value = "sa")]
     palette: String,
@@ -1397,6 +1401,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         fft_size: a.fft,
         hop: a.hop.unwrap_or(a.fft),
         window,
+        hres: a.hres,
     };
     let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
     let sig = doc.signal;
@@ -1432,8 +1437,10 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                 }
             };
             (
-                sa_analysis::levels::auto_top_db_band(&data, bins, freq_of, band, a.image)
-                    .unwrap_or(0.0),
+                sa_analysis::levels::auto_top_db_band_with(
+                    &data, bins, freq_of, band, a.image, a.hres,
+                )
+                .unwrap_or(0.0),
                 true,
             )
         }

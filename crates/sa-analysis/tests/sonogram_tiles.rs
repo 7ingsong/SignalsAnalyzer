@@ -16,6 +16,7 @@ fn params(n: usize, hop: usize) -> StftParams {
         fft_size: n,
         hop,
         window: WindowKind::Hann,
+        hres: false,
     }
 }
 
@@ -222,6 +223,7 @@ fn no_stale_generation_tiles_after_param_change() {
             } else {
                 WindowKind::FlatTop
             },
+            hres: false,
         };
         m.set_params(p).unwrap();
         let g = m.generation();

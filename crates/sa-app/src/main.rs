@@ -98,6 +98,9 @@ struct Args {
     /// Turn ALC on.
     #[arg(long)]
     alc: bool,
+    /// Turn HRes on (SA 6.1.2.0 wavelet line-enhancing mode).
+    #[arg(long)]
+    hres: bool,
     /// Initial time zoom A:B seconds.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     view_time: Option<(f64, f64)>,
@@ -305,6 +308,7 @@ fn main() -> eframe::Result {
         window,
         palette,
         alc: args.alc,
+        hres: args.hres,
         show_waveform: args.waveform,
         image_db: args.image,
         top_db: args.top,

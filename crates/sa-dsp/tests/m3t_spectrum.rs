@@ -117,6 +117,7 @@ fn sp1_dc_and_nyquist_convention() {
         fft_size: 4096,
         hop: 4096,
         window: WindowKind::BlackmanHarris,
+        hres: false,
     };
     let sg = sa_dsp::stft::Stft::new(st, sa_core::SignalKind::Real)
         .unwrap()

@@ -18,6 +18,7 @@ fn params(n: usize) -> StftParams {
         fft_size: n,
         hop: n,
         window: WindowKind::Hann,
+        hres: false,
     }
 }
 

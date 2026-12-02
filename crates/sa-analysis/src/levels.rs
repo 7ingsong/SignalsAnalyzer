@@ -144,7 +144,12 @@ pub fn level_stats_values(data: &[f32]) -> Option<LevelStats> {
 /// Automatic Top level (dB) of a whole sonogram of dB values (see [`level_stats_values`],
 /// [`auto_top_db`]); `None` if no value is finite.
 pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
-    level_stats_values(data).map(|s| auto_top_db(&s, image_db))
+    auto_top_db_values_with(data, image_db, false)
+}
+
+/// [`auto_top_db_values`] with or without HRes ([`auto_top_db_with`]).
+pub fn auto_top_db_values_with(data: &[f32], image_db: f32, hres: bool) -> Option<f32> {
+    level_stats_values(data).map(|s| auto_top_db_with(&s, image_db, hres))
 }
 
 /// [`auto_top_db_values`] of column-major data (`bins` values per column) restricted to the
@@ -157,17 +162,29 @@ pub fn auto_top_db_band(
     band: Option<(f64, f64)>,
     image_db: f32,
 ) -> Option<f32> {
+    auto_top_db_band_with(data, bins, freq_of, band, image_db, false)
+}
+
+/// [`auto_top_db_band`] with or without HRes ([`auto_top_db_with`]).
+pub fn auto_top_db_band_with(
+    data: &[f32],
+    bins: usize,
+    freq_of: impl Fn(usize) -> f64,
+    band: Option<(f64, f64)>,
+    image_db: f32,
+    hres: bool,
+) -> Option<f32> {
     let keep: Vec<bool> = (0..bins)
         .map(|k| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(k))))
         .collect();
     if bins == 0 || !keep.iter().any(|&k| k) || keep.iter().all(|&k| k) {
-        return auto_top_db_values(data, image_db);
+        return auto_top_db_values_with(data, image_db, hres);
     }
     let vals: Vec<f32> = data
         .chunks(bins)
         .flat_map(|col| col.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v))
         .collect();
-    auto_top_db_values(&vals, image_db)
+    auto_top_db_values_with(&vals, image_db, hres)
 }
 
 /// The band whose statistics set the automatic level of a document made by `op` (step 4):
@@ -209,6 +226,25 @@ fn stats_of(mut vals: Vec<f32>) -> Option<LevelStats> {
 /// Reference ("Top") level for the statistics, see the module docs.
 /// `image_db` is the dynamic range of the palette (Image).
 pub fn auto_top_db(s: &LevelStats, image_db: f32) -> f32 {
+    auto_top_db_with(s, image_db, false)
+}
+
+/// [`auto_top_db`] for a sonogram with or without HRes (`sa_dsp::hres`). HRes lowers the
+/// floor on purpose (the median of a noise floor by [`sa_dsp::hres::HRES_MEDIAN_DROP_DB`]) and
+/// keeps line levels (the high percentile is unchanged): the rule is applied to the median the
+/// plain view would have, so toggling HRes keeps Top (the colours of the lines) and only the
+/// floor darkens, as in SA where HRes does not touch Image. Without the correction Top would
+/// follow the lowered median down and brighten (or saturate) every line.
+pub fn auto_top_db_with(s: &LevelStats, image_db: f32, hres: bool) -> f32 {
+    let s = &LevelStats {
+        median_db: s.median_db
+            + if hres {
+                sa_dsp::hres::HRES_MEDIAN_DROP_DB
+            } else {
+                0.0
+            },
+        ..*s
+    };
     // Upper bound: the floor FLOOR_MARGIN_DB above the bottom of the palette. The lower bound
     // gives way to it when Image is narrow, so the floor is never drawn black.
     let hi = s.median_db + image_db.max(FLOOR_MARGIN_DB + 1.0) - FLOOR_MARGIN_DB;
@@ -228,6 +264,28 @@ pub fn with_hysteresis(current: Option<f32>, new: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::sonogram::TileKey;
+
+    /// HRes: the floor's median is corrected by the known drop, so Top equals the plain view's.
+    #[test]
+    fn hres_keeps_the_plain_top() {
+        let plain = LevelStats {
+            median_db: -75.0,
+            high_db: -60.0,
+            max_db: -30.0,
+            samples: 1000,
+        };
+        let hres = LevelStats {
+            median_db: -75.0 - sa_dsp::hres::HRES_MEDIAN_DROP_DB,
+            ..plain
+        };
+        assert_eq!(auto_top_db(&plain, 50.0), -40.0);
+        assert_eq!(
+            auto_top_db_with(&hres, 50.0, true),
+            auto_top_db(&plain, 50.0)
+        );
+        // Uncorrected, Top would drop to p99.5 + 5 = −55 (every line brighter).
+        assert_eq!(auto_top_db(&hres, 50.0), -55.0);
+    }
 
     fn tile(cols: usize, bins: usize, f: impl Fn(usize, usize) -> f32) -> Arc<Tile> {
         let mut data = Vec::with_capacity(cols * bins);
