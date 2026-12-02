@@ -294,6 +294,11 @@ pub struct PhasePlaneWin {
     pub isd_more_steps: usize,
     /// Screenshot mode: press `Start` once the ISD job sequence ends.
     pub start_after_isd: bool,
+    /// The document's Br (ADP / measured) or the session's last measured Br agrees with the
+    /// BR field (for [`Self::isd_hint`]).
+    pub clock_known: bool,
+    /// The session's last measured Br (SA's global Br), set by the app every frame.
+    pub session_br: Option<f64>,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -333,6 +338,16 @@ const MAX_EYE: usize = 300;
 const TEX: usize = 320;
 /// Size of the window's content (SA's module is fixed-size).
 pub const CONTENT: Vec2 = Vec2::new(1060.0, 610.0);
+/// The document's Br (Measurement of Freq / ADP / the session's Br) is known and agrees with
+/// the BR field within 1 % (the clock line is known, for the ISD hint).
+pub fn clock_known(p: &SignalParams, br: f64) -> bool {
+    p.baud_rate
+        .is_some_and(|b| b.value > 0.0 && br > 0.0 && (b.value / br - 1.0).abs() < 0.01)
+}
+
+/// The ISD corrector's `N` list (spec §5.2: SA's shot shows 1, the help's examples 4 and 8;
+/// article item101 corrects QAM-16 at the 12th degree).
+pub const ISD_DEGREES: [u32; 6] = [1, 2, 4, 8, 12, 16];
 /// Height of the upper half.
 const UPPER_H: f32 = 290.0;
 /// Constellation side.
@@ -495,6 +510,8 @@ impl PhasePlaneWin {
             result_isd: None,
             isd_more_steps: 0,
             start_after_isd: false,
+            clock_known: false,
+            session_br: None,
         }
     }
 
@@ -575,6 +592,16 @@ impl PhasePlaneWin {
             self.pos = 0.0;
             self.erase_from = 0;
         }
+    }
+
+    /// The "try the ISD corrector" hint for the shown result
+    /// ([`sa_analysis::phaseplane::isd_hint`]); not while a corrector is on or running.
+    pub fn isd_hint(&self) -> Option<&'static str> {
+        if self.computing || self.isd.busy || self.corr_on().is_some() {
+            return None;
+        }
+        let r = self.result.as_ref()?;
+        phaseplane::isd_hint(r, self.clock_known)
     }
 
     /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
@@ -674,9 +701,13 @@ impl PhasePlaneWin {
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        _doc_params: &SignalParams,
+        doc_params: &SignalParams,
         docs: &[(DocId, String)],
     ) -> Vec<PpAction> {
+        self.clock_known = clock_known(doc_params, self.params.br)
+            || self
+                .session_br
+                .is_some_and(|b| b > 0.0 && (b / self.params.br - 1.0).abs() < 0.01);
         let mut actions = Vec::new();
         if self.sp_dirty && !self.sp_computing {
             self.sp_dirty = false;
@@ -1022,7 +1053,7 @@ impl PhasePlaneWin {
                             .width(50.0)
                             .selected_text(p.degree.to_string())
                             .show_ui(ui, |ui| {
-                                for d in [2, 4, 8, 12, 16] {
+                                for d in ISD_DEGREES {
                                     ui.selectable_value(&mut p.degree, d, d.to_string());
                                 }
                             })
@@ -1850,6 +1881,7 @@ impl PhasePlaneWin {
                 let snr = self.result.as_ref().map_or(0.0, |r| r.stats.snr_db);
                 ui.label(RichText::new(format!("{snr:.4}")).strong())
                     .on_hover_text("Relative S/N (P-20), dB");
+
                 if let Some(r) = &self.result
                     && (r.params.offset == OffsetMode::On
                         || r.offset_detection.is_some_and(|d| d.offset))
@@ -1865,6 +1897,19 @@ impl PhasePlaneWin {
                     );
                 }
             });
+            if let Some(h) = self.isd_hint() {
+                ui.label(
+                    RichText::new(h)
+                        .small()
+                        .color(Color32::from_rgb(190, 120, 20)),
+                )
+                .on_hover_text(
+                    "The clock is known but the carrier does not lock and the constellation is \
+                     near the noise cloud: intersymbol distortion of the channel. In the ISD \
+                     corrector above set Mode X^N, N = 4, 8 or 12 and press Auto a few times, \
+                     then Start (SA article item101: QAM-16 at the 12th degree).",
+                );
+            }
             ui.horizontal(|ui| {
                 let mut ang = self.display == Display::Angles;
                 if ui
@@ -2353,6 +2398,113 @@ mod tests {
         assert!(w.isd.params.xn && !w.isd.params.am);
         assert_eq!(w.isd.params.blocks, 30);
         assert!(!w.dirty);
+    }
+
+    /// QAM-16 1336 Bd at 1336 Hz (SA article item101), 8 kHz, 20 dB, with or without the
+    /// multipath channel.
+    fn qam16_signal(isi: bool) -> sa_core::Signal {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam16,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1336.0,
+            baud: 1336.0,
+            len: 60_000,
+            amp: 0.3,
+            complex: false,
+            seed: 7,
+        };
+        let e = sa_gen::ShapedExtra {
+            channel: if isi {
+                vec![(0.0, (1.0, 0.0)), (0.7, (0.6, 0.25)), (1.8, (-0.3, 0.15))]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        sa_core::Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped_with(&p, &e), 20.0, 8),
+            8000.0,
+            "q",
+        )
+    }
+
+    /// The "try the ISD corrector" hint in the S/N area: shown for a QAM demodulation that
+    /// does not lock although the clock (Br from ADP) is known, gone once it locks; never
+    /// without a known clock, and not while the corrector is on.
+    #[test]
+    fn isd_hint_until_lock() {
+        let mut params = SignalParams::default();
+        params.set_baud_rate(Some(1336.0), sa_core::ParamSource::Adp);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &params,
+            &Shared::default(),
+            1336.0,
+        );
+        w.params.carrier = 1336.0;
+        w.params.br = 1336.0;
+        w.params.kind = ConstellationKind::Qam16;
+        w.params.n_ary = 16;
+        let demod = |w: &PhasePlaneWin, s: &sa_core::Signal| {
+            phaseplane::demodulate(s, &Selection::default(), &w.params, &sa_dsp::no_progress)
+                .unwrap()
+        };
+        // The window's frame sets the clock evidence from the document's Br.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let _ = w.ui(ui, &params, &[]);
+        });
+        out.textures_delta.clear();
+        assert!(w.clock_known);
+        w.computing = false;
+        let isi = qam16_signal(true);
+        let r = demod(&w, &isi);
+        assert!(!r.stats.carrier_locked, "MER {}", r.stats.mer_db);
+        w.set_result(r);
+        assert_eq!(w.isd_hint(), Some(phaseplane::ISD_HINT));
+        // Unknown clock (no Br, or a different BR in the field): no hint unless the clock
+        // loop locked.
+        assert!(!clock_known(&SignalParams::default(), 1336.0));
+        assert!(!clock_known(&params, 1500.0));
+        w.clock_known = false;
+        if !w.result.as_ref().unwrap().stats.clock_locked {
+            assert_eq!(w.isd_hint(), None);
+        }
+        w.clock_known = true;
+        // Locked (the clean record): the hint disappears.
+        let r = demod(&w, &qam16_signal(false));
+        assert!(r.stats.carrier_locked, "MER {}", r.stats.mer_db);
+        w.set_result(r);
+        assert_eq!(w.isd_hint(), None);
+        // After the corrector (Corr-ON → Start demodulates the corrected signal) it locks.
+        let ip = IsdParams {
+            carrier: 1336.0,
+            br: 1336.0,
+            am: false,
+            xn: true,
+            degree: 12,
+            blocks: 30,
+            kind: ConstellationKind::Qam16,
+            n_ary: 16,
+            rrc: Some(0.35),
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&isi, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        for _ in 0..6 {
+            ses.step();
+        }
+        let r = ses
+            .demodulate_corrected(&w.params, &sa_dsp::no_progress, &mut |_| {})
+            .unwrap();
+        assert!(r.stats.carrier_locked, "MER {}", r.stats.mer_db);
+        w.set_result(r);
+        assert_eq!(w.isd_hint(), None);
+        assert!(ISD_DEGREES.contains(&12) && ISD_DEGREES.contains(&1));
     }
 
     /// PSK-4 1200 Bd at 1800 Hz, 8 kHz, 20 dB.

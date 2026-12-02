@@ -180,7 +180,7 @@ pub struct IsdSession {
 }
 
 /// Cached corrected signal and the taps it was made with.
-type CorrectedCache = (Vec<C64>, Signal);
+type CorrectedCache = (Vec<C64>, Signal, f64);
 
 /// Largest number of taps.
 pub const MAX_TAPS: usize = 201;
@@ -1061,20 +1061,36 @@ impl IsdSession {
     /// The corrected signal ([`Self::output`] as a complex document at `8·Br`), computed once
     /// per set of saved taps and cached (shared by the session's clones).
     pub fn corrected_signal(&self, progress: Progress<'_>) -> Result<Signal, OpError> {
+        self.corrected_with_residual(progress).map(|(s, _)| s)
+    }
+
+    /// [`Self::corrected_signal`] and the residual carrier (Hz) the corrector's PLL measured
+    /// on the training span ([`Self::output`]).
+    pub fn corrected_with_residual(
+        &self,
+        progress: Progress<'_>,
+    ) -> Result<(Signal, f64), OpError> {
         let taps = self.saved_taps().to_vec();
         if let Ok(g) = self.corrected.lock()
-            && let Some((t, sig)) = g.as_ref()
+            && let Some((t, sig, df)) = g.as_ref()
             && *t == taps
         {
             let _ = progress(1.0);
-            return Ok(sig.clone());
+            return Ok((sig.clone(), *df));
         }
-        let (y, sr, _) = self.output(progress)?;
+        let (y, sr, df) = self.output(progress)?;
         let sig = Signal::new(y, sr, "ISD corrected");
         if let Ok(mut g) = self.corrected.lock() {
-            *g = Some((taps, sig.clone()));
+            *g = Some((taps, sig.clone(), df));
         }
-        Ok(sig)
+        Ok((sig, df))
+    }
+
+    /// The corrector's decisions are reliable: its best MER reaches `10·log10(order) + 6` dB
+    /// (the level at which the improved algorithm switches to decision-directed LMS; PSK-8
+    /// 15 dB, QAM-16 18 dB).
+    pub fn decisions_reliable(&self) -> bool {
+        !self.c.is_unmodulated() && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
     }
 
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
@@ -1093,9 +1109,18 @@ impl IsdSession {
         on_track: &mut phaseplane::TrackSink<'_>,
     ) -> Result<phaseplane::DemodResult, OpError> {
         let fc0 = self.p.carrier;
-        let sig = self.corrected_signal(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
+        let (sig, df) =
+            self.corrected_with_residual(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
         let mut q = *params;
         q.carrier = params.carrier - fc0;
+        // Once the corrector's decisions are reliable its PLL knows the residual carrier: start
+        // there and skip the coarse AFC, whose X^M search on the corrected signal can jump to
+        // a wrong line (SA article item82, AM mode: −69.9 Hz, carrier lost after the
+        // corrector had reached 19.9 dB).
+        if self.decisions_reliable() && df.is_finite() {
+            q.carrier += df;
+            q.afc = false;
+        }
         q.br = self.p.br;
         q.rrc = None;
         q.clock_recovery = false;
@@ -1299,6 +1324,89 @@ pub const OUTPUT_SPS: f64 = 8.0;
 
 /// Points of the constellation displays.
 pub const MAX_SHOWN: usize = 20_000;
+
+/// Degrees tried by [`auto_degree`] (SA article item101: QAM-16 on an HF channel is
+/// corrected at the 12th degree; 4 and 8 are the usual PSK/QAM degrees).
+pub const AUTO_DEGREES: [u32; 3] = [4, 8, 12];
+/// A degree must beat a lower one by this much MER to be preferred (dB).
+pub const AUTO_DEGREE_MARGIN_DB: f64 = 0.1;
+
+/// One degree of [`auto_degree`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct DegreeTrial {
+    /// Degree N of the X^N criterion.
+    pub degree: u32,
+    /// Best MER reached ([`IsdSession::best_mer`]), dB.
+    pub best_mer: f64,
+}
+
+/// Result of [`auto_degree`].
+#[derive(Debug, Clone)]
+pub struct AutoDegree {
+    /// Every degree tried, in order.
+    pub trials: Vec<DegreeTrial>,
+    /// The degree kept.
+    pub degree: u32,
+    /// Its session (best taps kept, see [`IsdSession::keep_best`]).
+    pub session: IsdSession,
+}
+
+/// Auto-ISD: run `steps` single Steps (the `Auto` button pressed `steps` times) in X^N mode
+/// for every degree of `degrees` (default [`AUTO_DEGREES`]), each from a copy of `base`
+/// reset to the centre spike (same capture and training span; its AM / improved settings
+/// are kept, X^N is switched on), and keep the degree with the best MER — a higher degree only if it is at least
+/// [`AUTO_DEGREE_MARGIN_DB`] better. Deterministic; costs `degrees.len()` corrector runs.
+/// Cancellable through `progress`.
+pub fn auto_degree(
+    base: &IsdSession,
+    degrees: &[u32],
+    steps: usize,
+    progress: Progress<'_>,
+) -> Result<AutoDegree, OpError> {
+    let degrees: &[u32] = if degrees.is_empty() {
+        &AUTO_DEGREES
+    } else {
+        degrees
+    };
+    let steps = steps.max(1);
+    let total = (degrees.len() * steps) as f32;
+    let mut trials = Vec::with_capacity(degrees.len());
+    let mut best: Option<(u32, IsdSession)> = None;
+    for (i, &d) in degrees.iter().enumerate() {
+        let mut s = base.clone();
+        let p = *s.params();
+        s.set_mode(p.am, true, d, p.improved);
+        // From the centre spike with this degree (and the AM warm-up of QAM in X^N mode).
+        s.reset();
+        for j in 0..steps {
+            let k = (i * steps + j) as f32;
+            s.step_with(&sa_dsp::progress::stage(
+                progress,
+                k / total,
+                (k + 1.0) / total,
+            ))?;
+        }
+        s.keep_best();
+        let mer = s.best_mer();
+        trials.push(DegreeTrial {
+            degree: d,
+            best_mer: mer,
+        });
+        if best
+            .as_ref()
+            .is_none_or(|(_, b)| mer > b.best_mer() + AUTO_DEGREE_MARGIN_DB)
+        {
+            best = Some((d, s));
+        }
+    }
+    let _ = progress(1.0);
+    let (degree, session) = best.ok_or_else(|| OpError::Invalid("no degree to try".into()))?;
+    Ok(AutoDegree {
+        trials,
+        degree,
+        session,
+    })
+}
 
 fn to32(v: C64) -> Complex32 {
     Complex32::new(v.re as f32, v.im as f32)

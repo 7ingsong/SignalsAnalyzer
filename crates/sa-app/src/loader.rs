@@ -97,6 +97,8 @@ pub enum JobResult {
         request: u64,
         q: Box<sa_analysis::involution::InvolutionSignal>,
         overview: Overview,
+        /// The significant lines of the same X^N (`None` if that analysis failed).
+        lines: Option<crate::harmonics_view::HarmLines>,
     },
     /// Measurement of Freq in the Harmonics window `win` (H-3): the line `f_w` (Hz of the
     /// (q) signal of request `q_request`) and the real carrier computed from that signal.
@@ -619,10 +621,20 @@ pub fn run_measure(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext)
     }
 }
 
-/// B-2 ADP.
-pub fn run_adp(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+/// B-2 ADP (`hz_scale`: the document is a phase-detector output, values in Hz).
+pub fn run_adp(
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    hz_scale: bool,
+    ctx: &JobContext,
+) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match measure::adp(&signal, &sel, &AdpParams::default(), &progress) {
+    let p = AdpParams {
+        hz_scale,
+        ..AdpParams::default()
+    };
+    match measure::adp(&signal, &sel, &p, &progress) {
         Ok(r) => Ok(Ok(JobResult::Adp { doc, r })),
         Err(e) => op_err("ADP", e),
     }
@@ -721,7 +733,9 @@ pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContex
     }
 }
 
-/// H-1: the (q) signal of the Harmonics window (X^N relative to `carrier`) and its overview.
+/// H-1: the (q) signal of the Harmonics window (X^N relative to `carrier`) and its overview,
+/// plus the significant lines of X^N (`sa harmonics --n N [--br BR]`), with `br` the
+/// session's Br for their sidelines and the band centre.
 #[allow(clippy::too_many_arguments)]
 pub fn run_involution(
     win: u64,
@@ -731,15 +745,23 @@ pub fn run_involution(
     n: u32,
     carrier: f64,
     normalize: sa_dsp::involution::Normalize,
+    br: Option<f64>,
     ctx: &JobContext,
 ) -> JobBody {
     let progress = job_progress(ctx, 0.95);
-    let q = match sa_analysis::involution::involution_signal(
-        &signal, &sel, n, carrier, normalize, &progress,
+    let p = sa_analysis::involution::HarmonicsParams {
+        n,
+        normalize,
+        br,
+        ..sa_analysis::involution::HarmonicsParams::default()
+    };
+    let (q, lines) = match sa_analysis::involution::involution_signal_and_lines(
+        &signal, &sel, carrier, &p, &progress,
     ) {
-        Ok(q) => q,
+        Ok(v) => v,
         Err(e) => return op_err("Harmonics", e),
     };
+    let lines = lines.map(|r| crate::harmonics_view::HarmLines::from_result(&r));
     ctx.check()?;
     let overview = overview::compute(
         &q.signal.samples,
@@ -751,6 +773,7 @@ pub fn run_involution(
         request,
         q: Box::new(q),
         overview,
+        lines,
     }))
 }
 
@@ -776,9 +799,15 @@ pub fn run_q_measure(
 }
 
 /// Tools › X^N: suggest n-Ary (the automatic search of the involution module).
-pub fn run_harmonics_auto(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+pub fn run_harmonics_auto(
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    br: Option<f64>,
+    ctx: &JobContext,
+) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match sa_analysis::involution::auto(&signal, &sel, &progress) {
+    match sa_analysis::involution::auto_with(&signal, &sel, br, &progress) {
         Ok(mut a) => {
             a.result = None;
             Ok(Ok(JobResult::HarmonicsAuto {

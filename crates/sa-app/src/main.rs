@@ -143,7 +143,7 @@ struct Args {
     /// window) period (ms), detune, step, rows, start, align=1; bits width, pattern, errors;
     /// ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
     /// symbols, klist=1, autocorrect=1, bin, relative=1, each, start_plus, symbol,
-    /// matrix=amp|phase|rel.
+    /// matrix=amp|phase|rel; harmonics n (N), fc (carrier field), br (the session's Br).
     /// Repeatable.
     #[arg(long = "demod", value_name = "KEY=VALUE")]
     demod: Vec<String>,
