@@ -127,8 +127,13 @@ pub struct OfdmWin {
     /// LU marker: FFT start within the symbol, samples from `tri_start` (mod LS).
     marker: Option<f64>,
     tri_cache: Option<TriValue>,
-    /// Background job of the triangle map (one at a time; the next key starts when it ends).
+    /// Background job of the triangle map (one at a time; a job of an outdated key is
+    /// cancelled and the current key starts when it ends).
     tri_job: Job<TriValue>,
+    /// Key of the running triangle job.
+    tri_job_key: Option<TriKey>,
+    /// Exact LS of the candidate for the stability (ADP refinement), computed once per key.
+    exact_ls: Option<ExactLs>,
     /// Start sample of the Find CT search that produced `ct_result` (candidate apexes are
     /// relative to it).
     ct_start: usize,
@@ -236,7 +241,17 @@ fn take<T>(job: &mut Job<T>) -> Taken<T> {
 const MAX_TRI_SAMPLES: usize = 4_000_000;
 
 /// Triangle map and stability of a key (computed in a job).
-type TriValue = (TriKey, Option<TriangleMap>, Option<Stability>);
+type TriValue = (
+    TriKey,
+    Option<TriangleMap>,
+    Option<Stability>,
+    Option<ExactLs>,
+);
+
+/// Key of the exact-LS cache: preparation generation, LU, LG, the starting LS (`ls_frac`).
+type ExactKey = (u64, usize, usize, u64);
+/// Exact LS of a candidate from the ADP Br refinement (`None`: ADP gave none).
+type ExactLs = (ExactKey, Option<f64>);
 
 fn running<T>(job: &Job<T>) -> Option<f32> {
     job.as_ref().map(|j| j.progress())
@@ -272,6 +287,8 @@ impl OfdmWin {
             step: 1,
             marker: None,
             tri_cache: None,
+            tri_job_key: None,
+            exact_ls: None,
             tri_job: None,
             ct_start: 0,
             marker_from_tri: false,
@@ -433,7 +450,9 @@ impl OfdmWin {
             j.cancel();
         }
         let mut p = OfdmAdpParams::new(c.lu, c.lg);
-        p.ls = Some(c.ls as f64);
+        // The fractional LS of Find CT: ADP's recheck folds `symbols` symbols at it (with many
+        // symbols the integer LS smears the triangle at SR ≠ Fd).
+        p.ls = Some(c.ls_frac);
         p.block = self.adp_block;
         p.iterations = self.adp_iterations;
         p.symbols = self.ct.symbols;
@@ -482,8 +501,8 @@ impl OfdmWin {
         let tri = self
             .tri_cache
             .as_ref()
-            .filter(|(k, _, _)| k.1 == c.lu && k.4 == self.tri_start)
-            .and_then(|(_, t, _)| t.clone());
+            .filter(|(k, _, _, _)| k.1 == c.lu && k.4 == self.tri_start)
+            .and_then(|(_, t, _, _)| t.clone());
         let (ls, apex_rel) = match &tri {
             Some(t) => (t.ls, t.apex),
             None => (
@@ -705,6 +724,10 @@ impl OfdmWin {
                     self.marker_from_tri = false;
                     self.marker = Some((t.apex - (t.lg as f64 / 4.0).round()).rem_euclid(t.ls));
                 }
+                if let Some(e) = v.3 {
+                    self.exact_ls = Some(e);
+                }
+                self.tri_job_key = None;
                 self.tri_cache = Some(v);
                 if self.ch_from_tri && self.tri_cache.as_ref().map(|c| c.0) == self.tri_key() {
                     self.ch_from_tri = false;
@@ -972,11 +995,26 @@ impl OfdmWin {
         }
     }
 
+    /// [`OfdmWin::tri_ls`] is the exact LS of an ADP result (not Find CT's LS).
+    fn tri_ls_is_exact(&self) -> bool {
+        matches!((self.cand, &self.adp), (Some(c), Some(a)) if a.lu == c.lu && (a.ls - c.ls as f64).abs() < 3.0)
+    }
+
     /// LS of the triangle map: the exact (fractional) LS of ADP when it ran on this
-    /// candidate, else the candidate's integer LS.
+    /// candidate, else the candidate's fractional LS from Find CT (`ls_frac`) when the integer
+    /// LS would smear the shown symbols, else the integer LS.
     fn tri_ls(&self) -> f64 {
         match (self.cand, &self.adp) {
             (Some(c), Some(a)) if a.lu == c.lu && (a.ls - c.ls as f64).abs() < 3.0 => a.ls,
+            // Find CT's fractional LS when the integer one would smear the shown symbols by
+            // more than a sample (SR ≠ Fd); at Fd the integer (ls_frac is a hair off it).
+            (Some(c), _)
+                if c.ls_frac.is_finite()
+                    && (c.ls_frac - c.ls as f64).abs() <= 0.5
+                    && (c.ls_frac - c.ls as f64).abs() * self.tri_symbols.max(1) as f64 > 1.0 =>
+            {
+                c.ls_frac
+            }
             (Some(c), _) => c.ls as f64,
             _ => 0.0,
         }
@@ -1006,18 +1044,51 @@ impl OfdmWin {
     /// until it is ready the last map (possibly of an older key) is shown.
     fn triangle(&mut self) -> Option<(TriangleMap, Option<Stability>)> {
         let key = self.tri_key()?;
-        if self.tri_cache.as_ref().is_none_or(|(k, _, _)| *k != key)
+        let stale = self.tri_cache.as_ref().is_none_or(|(k, _, _, _)| *k != key);
+        // A job of an outdated key is cancelled (its ADP refinement can take a while).
+        if stale
+            && let (Some(j), Some(k)) = (&self.tri_job, self.tri_job_key)
+            && k != key
+        {
+            j.cancel();
+        }
+        if stale
             && self.tri_job.is_none()
-            && let Some(pr) = self.prep.clone()
+            && let (Some(pr), Some(c)) = (self.prep.clone(), self.cand)
         {
             let (lu, lg, ls, start, k) = (key.1, key.2, f64::from_bits(key.3), key.4, key.5);
-            self.tri_job = Some(sa_jobs::spawn("OFDM triangle", move |_ctx| {
+            // Stability at the exact LS, as the CLI ([`ofdm::adp::candidate_stability`]): the
+            // ADP LS of this candidate when there is one, else the ADP refinement seeded with
+            // Find CT's ls_frac (cached per candidate; the integer LS of Find CT drifts at
+            // SR ≠ Fd and makes a stable triangle look unstable).
+            let ekey: ExactKey = (self.prep_gen, c.lu, c.lg, c.ls_frac.to_bits());
+            let known: Option<Option<f64>> = if self.tri_ls_is_exact() {
+                Some(Some(ls))
+            } else {
+                self.exact_ls.filter(|(k, _)| *k == ekey).map(|(_, v)| v)
+            };
+            let seed = c.ls_frac;
+            self.tri_job_key = Some(key);
+            self.tri_job = Some(sa_jobs::spawn("OFDM triangle", move |ctx| {
                 let t = ofdm::triangle_map(&pr.z, lu, lg, ls, start, k);
-                let s = stability(&pr.z, lu, lg, ls, start, k);
-                Ok(Ok((key, t, s)))
+                let (exact, computed) = match known {
+                    Some(v) => (v, None),
+                    None => {
+                        let prog = crate::loader::job_progress(ctx, 1.0);
+                        let v = match ofdm::adp::exact_ls(
+                            &pr.z, pr.sr, pr.real, pr.band, lu, lg, seed, &prog,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => return Err(sa_jobs::Cancelled),
+                        };
+                        (v, Some((ekey, v)))
+                    }
+                };
+                let s = stability(&pr.z, lu, lg, exact.unwrap_or(ls), start, k);
+                Ok(Ok((key, t, s, computed)))
             }));
         }
-        let (_, t, s) = self.tri_cache.as_ref()?;
+        let (_, t, s, _) = self.tri_cache.as_ref()?;
         Some((t.clone()?, s.clone()))
     }
 
@@ -1083,7 +1154,8 @@ impl OfdmWin {
         ui.label(RichText::new(info).monospace().size(11.5));
         if let Some(s) = &stab {
             let txt = format!(
-                "Stability: apex spread {:.2} samples over {} tests, score {:.2} — {}",
+                "Stability (LS {:.4}): apex spread {:.2} samples over {} tests, score {:.2} — {}",
+                s.ls,
                 s.spread,
                 s.apexes.len(),
                 s.score,
@@ -2590,5 +2662,33 @@ mod tests {
     fn phase_colors_cycle() {
         assert_eq!(phase_color(0.0), phase_color(std::f32::consts::TAU));
         assert_ne!(phase_color(0.0), phase_color(std::f32::consts::PI));
+    }
+
+    /// fix5: at SR ≠ Fd (WinDRM-like at 8000 Hz, LS 213.36) with 600 symbols and Find CT only
+    /// (no ADP yet), the window finds the true LU and judges the stability at the exact LS
+    /// (stable; at the integer LS the 1200-symbol test drifted by hundreds of samples), as
+    /// the CLI does.
+    #[test]
+    fn find_ct_600_symbols_and_exact_ls_stability_at_sr_ne_fd() {
+        let mut p = sa_gen::OfdmParams::windrm(8000.0).with_duration(18.0);
+        p.seed = 3;
+        let s = Signal::new(sa_gen::add_awgn(&sa_gen::ofdm(&p), 20.0, 4), 8000.0, "drm");
+        let ls_t = p.ls() as f64 * 8000.0 / p.fd;
+        let lu_t = p.lu as f64 * 8000.0 / p.fd;
+        let mut w = OfdmWin::new(1, DocId(1), "drm", s, Selection::default());
+        w.apply_kv("symbols", "600");
+        w.set_auto(Auto::FindCt);
+        wait(&mut w);
+        let c = w.cand.expect("candidate");
+        assert!((c.lu as f64 - lu_t).abs() < 1.0, "{c:?}");
+        assert!((c.ls_frac - ls_t).abs() < 0.02, "{c:?} vs {ls_t}");
+        assert!(w.adp.is_none());
+        let _ = w.triangle();
+        wait(&mut w);
+        let (t, st) = w.triangle().expect("triangle");
+        assert!((t.ls - ls_t).abs() < 0.02, "map LS {}", t.ls);
+        let st = st.expect("stability");
+        assert!((st.ls - ls_t).abs() < 0.01, "{st:?}");
+        assert!(st.stable, "{st:?}");
     }
 }

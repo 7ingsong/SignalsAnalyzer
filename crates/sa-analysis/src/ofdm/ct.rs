@@ -43,7 +43,9 @@
 //!    every other one within 25 % of the strongest (up to 64; a dense pilot comb puts many
 //!    peaks above the CP's), in the
 //!    LU range allowed by the Br range and `K ∈ [min_k, max_k]` are taken, the 24 strongest
-//!    with their neighbours ±1 (the true LU is fractional when SR ≠ Fd).
+//!    with their neighbours ±1 (the true LU is fractional when SR ≠ Fd); also the 12
+//!    strongest of the ACF of the second half of the fragment (a strong preamble at the
+//!    start can fill the list of the whole fragment).
 //! 2. For every LU candidate, every integer LS in its range is evaluated exactly (fold +
 //!    sliding sum, `O(K·LS)` per pair, rayon over LS) when the total cost stays within
 //!    [`EXHAUSTIVE_BUDGET`] multiply-adds; otherwise (very long symbols, e.g. LS of tens of
@@ -82,6 +84,12 @@ use crate::OpError;
 /// Most multiply-adds of the exhaustive (LS, LU) evaluation before the periodogram pruning
 /// is used.
 pub const EXHAUSTIVE_BUDGET: f64 = 2.0e9;
+/// Most symbols folded coherently at an integer LS by the coarse (LS, LU) search: at SR ≠ Fd
+/// the integer LS drifts by up to ½ sample per symbol, so a longer fold smears the triangle
+/// (a real 44.64 Bd modem at 6000 Hz, LS 134.398, LG 27: with 600 symbols the true pair fell
+/// out of the candidate list). More symbols are scored as the mean Am of blocks of this many
+/// symbols, and the refinement reaches the full count at the fractional LS step by step.
+pub const COARSE_BLOCK_SYMBOLS: usize = super::DEFAULT_SYMBOLS;
 /// LU candidates taken from the ACF.
 const ACF_PEAKS: usize = 24;
 /// Most ACF peaks taken (see `find_ct`).
@@ -310,6 +318,38 @@ pub(crate) fn triangle_score(f: &[C64], fp: &[f64], fg: &[f64], w: usize, k: usi
 /// symbol is weighted by the inverse of its power (a burst or a transient in one symbol
 /// cannot dominate the sum).
 fn eval_pair(pl: &[C64], pw: &[f64], pg: &[f64], ls: usize, lu: usize, len: usize) -> Eval {
+    let block = COARSE_BLOCK_SYMBOLS * ls;
+    // Blocks of COARSE_BLOCK_SYMBOLS symbols (the last one takes the remainder, if it is
+    // shorter than half a block): Am is their length-weighted mean, apex and window sum are
+    // those of the first block (relative to the start).
+    let nb = if len > block {
+        (len as f64 / block as f64).round().max(1.0) as usize
+    } else {
+        1
+    };
+    if nb == 1 {
+        return eval_block(pl, pw, pg, ls, lu, len);
+    }
+    let mut first = None;
+    let (mut acc, mut wsum) = (0.0f64, 0.0f64);
+    for b in 0..nb {
+        let a = b * block;
+        let e = if b + 1 == nb { len } else { a + block };
+        let ev = eval_block(&pl[a..e], &pw[a..e], &pg[a..e], ls, lu, e - a);
+        let w = (e - a) as f64;
+        acc += ev.am * w;
+        wsum += w;
+        first.get_or_insert(ev);
+    }
+    let f = first.expect("at least one block");
+    Eval {
+        am: if wsum > 0.0 { acc / wsum } else { 0.0 },
+        ..f
+    }
+}
+
+/// [`eval_pair`] on one coherent block of `len` samples.
+fn eval_block(pl: &[C64], pw: &[f64], pg: &[f64], ls: usize, lu: usize, len: usize) -> Eval {
     let lg = ls - lu;
     let mut f = vec![C64::new(0.0, 0.0); ls];
     let mut fp = vec![0.0f64; ls];
@@ -442,6 +482,27 @@ pub fn find_ct(
         })
         .filter(|&l| l >= lu_lo && l <= lu_hi)
         .collect();
+    // The strongest peaks of the second half of the fragment too (with ±1): a strong
+    // preamble (tones, coherent at every lag) at the start can fill the list of the whole
+    // fragment and keep the true LU out.
+    if acf_len >= 8 * (lu_hi + 1) {
+        let half = sa_dsp::correlate::acf(
+            &Samples::Complex(z[acf_len / 2..acf_len].to_vec().into()),
+            lu_hi + 1,
+            false,
+            &sa_dsp::no_progress,
+        )?;
+        for (l, _) in local_maxima(&half, lu_lo, lu_hi)
+            .into_iter()
+            .take(ACF_PEAKS / 2)
+        {
+            lus.extend(
+                [l.saturating_sub(1), l, l + 1]
+                    .into_iter()
+                    .filter(|&x| x >= lu_lo && x <= lu_hi),
+            );
+        }
+    }
     lus.sort_unstable();
     lus.dedup();
     let ls_of = |lu: usize| -> (usize, usize) {
@@ -567,7 +628,7 @@ pub fn find_ct(
     // that LG replaces the representative when it was evaluated and fits nearly as well.
     for g in kept.iter_mut() {
         let (lu, ls, e, k) = *g;
-        let Some(w) = cp_width(z, lu, ls, start, k, e.apex) else {
+        let Some(w) = cp_width(z, lu, ls, start, k.min(COARSE_BLOCK_SYMBOLS), e.apex) else {
             continue;
         };
         let lg_w = w.round() as usize;
@@ -692,31 +753,54 @@ fn cp_width(
 ///   a tone or carrier is equally coherent at every lag and is not penalized.
 /// * **Unique CP window** ([`unique_window`]): `Am ← Am·(1 − a₂/a)`.
 pub(crate) fn refine_candidate(z: &[Complex32], start: usize, c: &mut CtCandidate) {
-    let am_at = |ls: f64| triangle_map(z, c.lu, c.lg, ls, start, c.symbols).map_or(0.0, |t| t.am);
-    let (mut a, mut b) = (c.ls as f64 - 0.5, c.ls as f64 + 0.5);
-    let g = (5f64.sqrt() - 1.0) / 2.0;
-    let (mut x1, mut x2) = (b - g * (b - a), a + g * (b - a));
-    let (mut f1, mut f2) = (am_at(x1), am_at(x2));
-    for _ in 0..14 {
-        if f1 > f2 {
-            b = x2;
-            x2 = x1;
-            f2 = f1;
-            x1 = b - g * (b - a);
-            f1 = am_at(x1);
-        } else {
-            a = x1;
-            x1 = x2;
-            f1 = f2;
-            x2 = a + g * (b - a);
-            f2 = am_at(x2);
+    let am_k = |ls: f64, k: usize| triangle_map(z, c.lu, c.lg, ls, start, k).map_or(0.0, |t| t.am);
+    // Fractional LS over [LS − ½, LS + ½] with at most COARSE_BLOCK_SYMBOLS symbols, then (for
+    // more symbols) with twice the symbols at a time in a window that shrinks with them: the
+    // peak of Am over LS is ≈ LG/K wide, too narrow for one search over a whole sample.
+    let k0 = c.symbols.min(COARSE_BLOCK_SYMBOLS);
+    // First stage: mean Am of the blocks of k0 symbols (as the coarse search), so that a
+    // block of preamble or of silence at the start does not decide the LS.
+    let nb = (c.symbols / k0).max(1);
+    let am_blocks = |x: f64| {
+        (0..nb)
+            .map(|b| {
+                let s0 = start + (b as f64 * k0 as f64 * x).round() as usize;
+                triangle_map(z, c.lu, c.lg, x, s0, k0).map_or(0.0, |t| t.am)
+            })
+            .sum::<f64>()
+            / nb as f64
+    };
+    let (mut ls_f, mut am_f) = if nb > 1 {
+        golden_max(c.ls as f64 - 0.5, c.ls as f64 + 0.5, am_blocks)
+    } else {
+        golden_max(c.ls as f64 - 0.5, c.ls as f64 + 0.5, |x| am_k(x, k0))
+    };
+    if c.symbols > k0 {
+        // Every stage's LS is judged with the full count of symbols and the best is kept (a
+        // later, narrower stage can miss the peak when an earlier estimate was off).
+        let mut stages = vec![ls_f];
+        let mut k = k0;
+        while k < c.symbols {
+            let h = (c.lg as f64 / (2.0 * k as f64)).clamp(1e-3, 0.5);
+            k = (2 * k).min(c.symbols);
+            ls_f = golden_max(ls_f - h, ls_f + h, |x| am_k(x, k)).0;
+            stages.push(ls_f);
         }
+        (ls_f, am_f) = stages.into_iter().map(|x| (x, am_k(x, c.symbols))).fold(
+            (ls_f, f64::NEG_INFINITY),
+            |b, v| if v.1 > b.1 { v } else { b },
+        );
     }
-    let (ls_f, am_f) = if f1 > f2 { (x1, f1) } else { (x2, f2) };
-    let (ls_f, am_f) = if am_f > c.am {
+    // The integer LS when it is as good (with the full count of symbols).
+    let base = if c.symbols > k0 {
+        am_k(c.ls as f64, c.symbols)
+    } else {
+        c.am
+    };
+    let (ls_f, am_f) = if am_f > base {
         (ls_f, am_f)
     } else {
-        (c.ls as f64, c.am)
+        (c.ls as f64, base)
     };
     c.ls_frac = ls_f;
     // LU ± 1 at the same LS (the true LU is fractional at SR ≠ Fd and the neighbour
@@ -784,7 +868,12 @@ pub(crate) fn refine_candidate(z: &[Complex32], start: usize, c: &mut CtCandidat
             if lag < 1 {
                 return 0.0;
             }
-            let fo = fold(z, lag, ls_f, start, c.symbols, 1);
+            // As many symbols as fit at the fractional LS (`fold` does not check).
+            let k = fit_symbols(z.len(), lag, ls_f, start, c.symbols);
+            if k == 0 {
+                return 0.0;
+            }
+            let fo = fold(z, lag, ls_f, start, k, 1);
             let e: f64 = fo.fp.iter().sum();
             if e > 0.0 {
                 fo.f.iter().sum::<C64>().norm() / e
@@ -804,6 +893,29 @@ pub(crate) fn refine_candidate(z: &[Complex32], start: usize, c: &mut CtCandidat
     } else {
         0.0
     };
+}
+
+/// Golden-section search for the maximum of `f` on `[a, b]` (14 steps): `(x, f(x))`.
+fn golden_max(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    let (mut x1, mut x2) = (b - g * (b - a), a + g * (b - a));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..14 {
+        if f1 > f2 {
+            b = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = b - g * (b - a);
+            f1 = f(x1);
+        } else {
+            a = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = a + g * (b - a);
+            f2 = f(x2);
+        }
+    }
+    if f1 > f2 { (x1, f1) } else { (x2, f2) }
 }
 
 /// Uniqueness of the CP window within the symbol: `1 − a₂/a` (clamped to `[0, 1]`) with `a`
@@ -1166,10 +1278,16 @@ pub struct Stability {
     pub score: f64,
     /// The triangle is stable (spread ≤ max(1, LG/10) samples).
     pub stable: bool,
+    /// Symbol length the triangles were folded with, samples.
+    pub ls: f64,
 }
 
 /// O-5: stability of the triangle of `(lu, lg, ls)` at `start` with `symbols` symbols.
-/// Tests: steps of +1, +2, +3 symbols, and `symbols/2`, `2·symbols` symbols.
+/// Tests: steps of +1, +2, +3 symbols, and `symbols/2`, `2·symbols` symbols. `ls` must be the
+/// exact (fractional) symbol length: at SR ≠ Fd the integer LS of Find CT drifts by its
+/// fraction every symbol and moves the apex of the longer tests (a real 44.64 Bd modem at
+/// 6000 Hz, LS 134.398: spread 9.3 samples at LS 134, 0.23 at the exact LS). Use
+/// [`super::adp::candidate_stability`] for a Find CT candidate.
 pub fn stability(
     z: &[Complex32],
     lu: usize,
@@ -1210,6 +1328,7 @@ pub fn stability(
         stable: spread <= (lg as f64 / 10.0).max(1.0),
         apexes,
         spread,
+        ls,
     })
 }
 
