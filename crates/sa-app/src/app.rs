@@ -3970,6 +3970,11 @@ impl SaApp {
             if r.inner || r.backdrop_response.clicked() {
                 self.show_mouse_help = false;
             }
+            // F1 in this modal (the shortcuts are off while it is open): its guide section.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                self.show_mouse_help = false;
+                self.help.open_topic(crate::help::Topic::Markers);
+            }
         }
         let info_id = Id::unique("signal_info_window");
         if self.mdi.take_close(info_id) {
@@ -4030,6 +4035,10 @@ impl SaApp {
             });
             if r.inner || r.backdrop_response.clicked() {
                 self.show_about = false;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                self.show_about = false;
+                self.help.open_topic(crate::help::Topic::About);
             }
         }
     }
@@ -4263,6 +4272,11 @@ impl eframe::App for SaApp {
     /// Runs every frame, also when the window is occluded or minimized (eframe then skips
     /// `ui`). Screenshot mode asks for the UI to run and paint anyway — a terminal or another
     /// window covering the new window must not stall the screenshot.
+    /// The tour signals of this process are removed at exit (X-1).
+    fn on_exit(&mut self) {
+        crate::tour::cleanup();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.screenshot.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
@@ -4277,6 +4291,8 @@ impl eframe::App for SaApp {
         let ctx = ui.ctx().clone();
         // Keyboard commands (X-2), on the windows of the last frame.
         self.mdi.begin_frame();
+        // Widgets register their tour anchors only while a tour runs (X-1).
+        crate::tour::set_active(&ctx, self.tour.is_some());
         // The tour callout owns the keyboard while the pointer is over it (X-1).
         let pressed = if self.tour_owns_keyboard(&ctx) {
             Vec::new()

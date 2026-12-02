@@ -18,30 +18,16 @@ use crate::tour::{self, Anchor, CalloutView, D, Nav, Task, TourId, TourState, Wi
 
 /// Frames after "Do it for me" before the callout says that it is still waiting.
 const STALL_FRAMES: u32 = 600;
+/// Idle frames after "Do it for me" without the step being done before the button is free
+/// again.
+const IDLE_FRAMES: u32 = 40;
 
 impl SaApp {
     /// Start a tour (a running one ends; its windows stay).
     pub(super) fn start_tour(&mut self, id: TourId) {
-        // A file of an earlier run that is still open is never written over (G-2): the next
-        // free name.
-        let dir = tour::tour_dir();
-        let base = id.file_name();
-        let open = |p: &std::path::Path| {
-            self.graph.iter().any(|n| {
-                n.signal
-                    .info
-                    .source_path
-                    .as_deref()
-                    .is_some_and(|s| sa_io::same_file(s, p))
-            })
-        };
-        let mut path = dir.join(&base);
-        let mut k = 2;
-        while open(&path) {
-            path = dir.join(base.replace(".wav", &format!("_{k}.wav")));
-            k += 1;
-        }
-        self.tour = Some(TourState::start(id, path));
+        // A new name in this process's folder: a file an earlier run still has open is never
+        // written over (G-2).
+        self.tour = Some(TourState::start(id, tour::claim_path(id)));
     }
 
     /// The tour callout has the keyboard: the pointer is over it or one of its buttons has the
@@ -75,15 +61,64 @@ impl SaApp {
             && let Some(p) = t.path.clone()
         {
             t.opened = true;
+            t.open_failed = false;
+            t.errors_at = self.errors.len();
             self.open_wav(p);
         }
         self.track_tour_source(&mut t);
+        // Opening failed (an error, nothing loading): "Do it for me" opens it again.
+        if t.id.auto_open()
+            && t.opened
+            && !t.open_failed
+            && t.doc("src").is_none()
+            && self.errors.len() > t.errors_at
+            && self.jobs.is_empty()
+        {
+            t.open_failed = true;
+            t.error =
+                Some("Could not open the tour's recording: press Do it for me to try again".into());
+        }
+        if t.baseline().is_none() {
+            let b = tour::Baseline {
+                doc: self.graph.ids().iter().map(|d| d.0).max().unwrap_or(0),
+                win: self.next_win,
+                sc: self.shared.sc,
+            };
+            if let Some(slot) = t.baselines.get_mut(t.step) {
+                *slot = Some(b);
+            }
+        }
         let task = t.current().task;
         // Ready once the signal is written (and, for the tours that open it, open).
         t.loading = t.preparing() || (t.id.auto_open() && t.doc("src").is_none());
         t.done = !t.loading && self.task_done(&mut t, task);
         if t.doing && !t.done {
             t.doing_frames += 1;
+            // A failed job (a new error message) or a result that does not pass the check: the
+            // button is free again.
+            if self.errors.len() > t.errors_at {
+                t.doing = false;
+                t.error = self.errors.last().cloned();
+                t.run_to = None;
+            }
+            t.idle_frames = if self.tour_idle() {
+                t.idle_frames + 1
+            } else {
+                0
+            };
+            if t.doing && t.idle_frames > IDLE_FRAMES {
+                t.doing = false;
+                t.error = Some(
+                    "The result does not complete the step yet: check the window, adjust and try \
+                     again"
+                        .into(),
+                );
+                t.run_to = None;
+            }
+        }
+        // Repaint while something runs on its own (the preparation job is not an app job).
+        if t.busy() || t.doing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         // Fast-forward: "Do it for me" on every step before `run_to`.
         if let Some(to) = t.run_to {
@@ -97,10 +132,10 @@ impl SaApp {
             }
         }
         let mut nav = None;
-        let esc_free = !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer()).is_none()
-            && !ctx.text_edit_focused();
-        if esc_free && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // Esc ends the tour unless something else had the keyboard in the last frame (egui has
+        // already cleared the focus / closed the popup, and the explorer closed itself, by now).
+        let blocked = t.esc_blocked || self.esc_owner(ctx, t.callout_focus);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) && !blocked {
             nav = Some(Nav::Exit);
         }
         if self.screenshot.is_none() || t.run_to.is_none() {
@@ -125,16 +160,17 @@ impl SaApp {
                 }
             };
             let steps = t.id.steps().len();
+            let text = tour::expand(ctx, step.text);
             let view = CalloutView {
                 tour: t.id.title(),
                 step: t.step,
                 steps,
                 title: step.title,
-                text: step.text,
+                text: &text,
                 status,
                 error: t.error.as_deref(),
-                can_do: step.task != Task::Read,
-                doing: t.doing || t.loading,
+                can_do: step.task != Task::Read || t.open_failed,
+                doing: (t.doing || t.loading) && !t.open_failed,
                 can_next: !t.loading && (t.done || step.task == Task::Read),
                 last: t.is_last(),
                 target,
@@ -156,10 +192,52 @@ impl SaApp {
                 let prev = t.step.saturating_sub(1);
                 t.go(prev);
             }
+            Some(Nav::DoIt) if t.open_failed => {
+                t.opened = false;
+                t.open_failed = false;
+                t.error = None;
+            }
             Some(Nav::DoIt) => self.tour_do(&mut t, task),
             None => {}
         }
+        t.esc_blocked = self.esc_owner(ctx, t.callout_focus);
         self.tour = Some(t);
+    }
+
+    /// Something other than the tour owns Esc now: a popup, a modal, a focused widget, the
+    /// explorer, the generator or a modal-like dialog (a focused callout button does not
+    /// count: `callout_focus`).
+    fn esc_owner(&self, ctx: &egui::Context, callout_focus: bool) -> bool {
+        egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+            || (ctx.memory(|m| m.focused().is_some()) && !callout_focus)
+            || self.explorer.open
+            || self.generator.open
+            || self.show_mouse_help
+            || self.show_about
+            || self.save_dialog.is_some()
+            || self.correct_br.is_some()
+            || !self.errors.is_empty()
+    }
+
+    /// No job runs and the module windows have nothing pending ("Do it for me" waits for
+    /// this before it gives up on a result that does not complete the step).
+    fn tour_idle(&mut self) -> bool {
+        self.jobs.is_empty()
+            && self
+                .phaseplanes
+                .iter()
+                .all(|w| !w.computing && !w.dirty && !w.isd.busy)
+            && self
+                .harmonics
+                .iter()
+                .all(|h| !h.computing && !h.dirty && !h.measuring)
+            && self.ofdms.iter_mut().all(|w| w.is_settled())
+            && self.fsks.iter_mut().all(|w| w.is_settled())
+            && self
+                .views
+                .values_mut()
+                .all(|v| v.wave.as_mut().is_none_or(|w| w.is_settled()))
     }
 
     /// The generated file's document is the tour's `src` (opened by the tour or the user).
@@ -213,6 +291,7 @@ impl SaApp {
                 .is_some_and(|(lo, hi)| lo <= must.0 && hi >= must.1 && hi - lo <= max)
         };
         let doc = |d: D| self.tour_doc(t, d);
+        let base = t.baseline().unwrap_or_default();
         match task {
             Task::Read => true,
             Task::OpenFile => doc("src").is_some(),
@@ -235,22 +314,37 @@ impl SaApp {
                 lo || hi || v.sono.view.span_t() < 0.9 * v.sono.view.duration()
             }),
             Task::Tool { doc: d, op, out } => {
-                let Some(c) = doc(d).and_then(|id| self.child_by_op(id, op.name(), None)) else {
-                    return false;
-                };
-                t.set_doc(out, c);
-                true
-            }
-            Task::Resample { doc: d, sr, out } => {
-                let Some(c) = doc(d).and_then(|id| self.child_by_op(id, "resample", Some(sr)))
+                let Some(c) = doc(d)
+                    .and_then(|id| self.child_by_op(id, op.name(), None))
+                    .filter(|c| c.0 > base.doc)
                 else {
                     return false;
                 };
                 t.set_doc(out, c);
                 true
             }
-            Task::Adp { br, tol, .. } => {
-                self.shared.br_set && (self.shared.br - br).abs() <= tol * br
+            Task::Resample { doc: d, sr, out } => {
+                let Some(c) = doc(d)
+                    .and_then(|id| self.child_by_op(id, "resample", Some(sr)))
+                    .filter(|c| c.0 > base.doc)
+                else {
+                    return false;
+                };
+                t.set_doc(out, c);
+                true
+            }
+            // An ADP of this step on the document (its result window), and the session's Br.
+            Task::Adp {
+                doc: d, br, tol, ..
+            } => {
+                doc(d).is_some_and(|id| {
+                    self.results.iter().any(|r| {
+                        r.id > base.win
+                            && r.doc == id
+                            && matches!(r.kind, crate::results::ResultKind::Adp(_))
+                    })
+                }) && self.shared.br_set
+                    && (self.shared.br - br).abs() <= tol * br
             }
             Task::Harmonics { doc: d } => {
                 doc(d).is_some_and(|id| self.harmonics.iter().any(|h| h.doc == id))
@@ -263,8 +357,10 @@ impl SaApp {
                         && h.q.as_ref().is_some_and(|q| q.n == n)
                 })
             }),
+            // Sc measured in this step (it changed), near the carrier.
             Task::HarmMeasure { carrier, tol, .. } => {
-                self.shared.sc.is_some_and(|sc| (sc - carrier).abs() <= tol)
+                self.shared.sc != base.sc
+                    && self.shared.sc.is_some_and(|sc| (sc - carrier).abs() <= tol)
             }
             Task::PhasePlane { doc: d } => {
                 doc(d).is_some_and(|id| self.phaseplanes.iter().any(|w| w.doc == id))
@@ -353,6 +449,8 @@ impl SaApp {
     /// "Do it for me": perform `task` (a failure is shown in the callout).
     fn tour_do(&mut self, t: &mut TourState, task: Task) {
         t.error = None;
+        t.errors_at = self.errors.len();
+        t.idle_frames = 0;
         match self.tour_action(t, task) {
             Ok(()) => {
                 t.doing = true;
@@ -1072,6 +1170,80 @@ mod tests {
         assert!(a.tour.is_none());
     }
 
+    /// Esc that cancels a field edit, closes a popup or the explorer does not end the tour;
+    /// then Esc does.
+    #[test]
+    fn esc_of_fields_popups_and_the_explorer_keeps_the_tour() {
+        let mut a = app();
+        a.start_tour(TourId::FirstSteps);
+        let t0 = Instant::now();
+        while a.tour.as_ref().unwrap().loading {
+            frame(&mut a, Vec::new());
+            assert!(t0.elapsed() < Duration::from_secs(30));
+        }
+        let esc = |a: &mut SaApp| key(a, egui::Key::Escape, egui::Modifiers::NONE, None);
+        // A text field being edited (the User Guide's search).
+        a.help.open_at("aof");
+        frame(&mut a, Vec::new());
+        a.ctx
+            .memory_mut(|m| m.request_focus(crate::help::search_id()));
+        frame(&mut a, Vec::new());
+        frame(&mut a, Vec::new());
+        assert!(a.ctx.text_edit_focused());
+        esc(&mut a);
+        assert!(a.tour.is_some(), "Esc in a text field");
+        a.help.open = false;
+        frame(&mut a, Vec::new());
+        // An open popup (the File menu).
+        a.startup_menu = Some(crate::commands::Menu::File);
+        frame(&mut a, Vec::new());
+        frame(&mut a, Vec::new());
+        assert!(egui::Popup::is_any_open(&a.ctx));
+        a.startup_menu = None;
+        esc(&mut a);
+        assert!(a.tour.is_some(), "Esc in a popup");
+        frame(&mut a, Vec::new());
+        // The explorer: Esc closes it, the tour goes on.
+        a.explorer.show();
+        frame(&mut a, Vec::new());
+        esc(&mut a);
+        assert!(!a.explorer.open, "Esc closes the explorer");
+        assert!(a.tour.is_some(), "and not the tour");
+        frame(&mut a, Vec::new());
+        esc(&mut a);
+        assert!(a.tour.is_none(), "now Esc ends the tour");
+    }
+
+    /// "Do it for me" whose result never completes the step frees the button again once the
+    /// app is idle; a new error message does it at once.
+    #[test]
+    fn do_it_is_free_again_after_a_failure() {
+        let mut a = app();
+        a.start_tour(TourId::FirstSteps);
+        let t0 = Instant::now();
+        while a.tour.as_ref().unwrap().loading {
+            frame(&mut a, Vec::new());
+            assert!(t0.elapsed() < Duration::from_secs(30));
+        }
+        // Waiting for a file that never opens (nothing was asked to open it).
+        a.tour.as_mut().unwrap().doing = true;
+        for _ in 0..(IDLE_FRAMES + 5) {
+            frame(&mut a, Vec::new());
+        }
+        let t = a.tour.as_ref().unwrap();
+        assert!(!t.doing && t.error.is_some(), "{t:?}");
+        // A failed job: its message frees the button and shows in the callout.
+        let t = a.tour.as_mut().unwrap();
+        t.doing = true;
+        t.error = None;
+        t.errors_at = a.errors.len();
+        a.errors.push("Open: no such file".into());
+        frame(&mut a, Vec::new());
+        let t = a.tour.as_ref().unwrap();
+        assert!(!t.doing);
+        assert_eq!(t.error.as_deref(), Some("Open: no such file"));
+    }
+
     /// F1 opens the guide at the section of the topmost window, for every window kind; the
     /// title-bar item "Help on this window" goes the same way.
     #[test]
@@ -1143,6 +1315,38 @@ mod tests {
             let w = a.next_win;
             frame(&mut a, Vec::new());
             check(&mut a, Id::unique((kind, w)), topic);
+        }
+        // The bit viewer and a result window (Measurement of Freq).
+        let w = a.win_id();
+        a.bitwins.push(crate::bits_view::BitWin::new(
+            w,
+            "bits",
+            vec![0, 1, 1, 0, 1, 0, 0, 1],
+        ));
+        frame(&mut a, Vec::new());
+        check(&mut a, Id::unique(("bits", w)), Topic::BitViewer);
+        a.handle_action(id, ViewAction::MeasureFreq);
+        let t0 = Instant::now();
+        while a.results.is_empty() {
+            frame(&mut a, Vec::new());
+            assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", a.errors);
+        }
+        frame(&mut a, Vec::new());
+        let r = a.results[0].id;
+        check(&mut a, Id::unique(("result", r)), Topic::Measurement);
+        // The Markers and mouse / About modals take F1 themselves.
+        for (open, topic) in [
+            (Command::MarkersHelp, Topic::Markers),
+            (Command::About, Topic::About),
+        ] {
+            a.help.open = false;
+            let ctx = a.ctx.clone();
+            a.run_command(&ctx, open);
+            frame(&mut a, Vec::new());
+            key(&mut a, egui::Key::F1, egui::Modifiers::NONE, None);
+            assert!(a.help.open, "{topic:?}");
+            assert_eq!(a.help.current_slug(), topic.slug());
+            assert!(!a.show_mouse_help && !a.show_about, "the modal closed");
         }
         // The explorer and the generator (egui title bars).
         a.explorer.show();

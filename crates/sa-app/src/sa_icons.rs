@@ -138,7 +138,9 @@ pub fn icon_button(
         Ok(()) => resp.on_hover_text(tip),
         Err(m) => resp.on_hover_text(format!("{tip}\n\nUnavailable: {m}")),
     };
-    crate::tour::anchor(ui, &format!("icon:{icon:?}"), rect);
+    if crate::tour::active(ui.ctx()) {
+        crate::tour::anchor(ui, &format!("icon:{icon:?}"), rect);
+    }
     if ui.is_rect_visible(rect) {
         let vis = ui.style().interact(&resp);
         let fill = if resp.hovered() && enabled {

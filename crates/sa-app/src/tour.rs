@@ -245,7 +245,7 @@ const FIRST_STEPS: &[Step] = &[
     step(
         "Open the recording",
         "The tour has written a test recording, tour_first_steps.wav (a QPSK signal at 1800 Hz, \
-         1200 Bd, 10 s), to the temporary folder. File ▸ Open file... (⌘O) opens SA's \
+         1200 Bd, 10 s), to the temporary folder. File ▸ Open file... ({OpenFile}) opens SA's \
          explorer: select the file and press Open. The source file is never modified; every \
          operation works on a copy and opens a new window.",
         Anchor::Menu("File"),
@@ -288,7 +288,7 @@ const FIRST_STEPS: &[Step] = &[
     ),
     step(
         "Read the Info overlay",
-        "The Info check box (⌘I) shows the semi-transparent block in the upper-right corner: \
+        "The Info check box ({ToggleInfo}) shows the semi-transparent block in the upper-right corner: \
          Fu, Fc, Fl and dF of the H markers, t1, t2, dT and S of the V markers, Br (the last \
          clock measurement, 33.33 until you measure one) and Sc. Fc should read about 1800 Hz.",
         Anchor::Control(SRC, "sono:info"),
@@ -296,9 +296,9 @@ const FIRST_STEPS: &[Step] = &[
     ),
     step(
         "Zoom to the markers",
-        "Press 1 (Zoom to markers, ⌘=) in the lower toolbar: the view zooms to the V × H \
-         rectangle. 2 (⌘-) steps back, 3 (⌘0) shows the whole record. Wheel or two-finger \
-         scroll pans, ⌘ + wheel or pinch zooms the time axis, ⌥ + wheel the frequency axis.",
+        "Press 1 (Zoom to markers, {ZoomToMarkers}) in the lower toolbar: the view zooms to the V × H \
+         rectangle. 2 ({ZoomBack}) steps back, 3 ({ZoomReset}) shows the whole record. Wheel or two-finger \
+         scroll pans, {cmd} + wheel or pinch zooms the time axis, {alt} + wheel the frequency axis.",
         Anchor::Control(SRC, "icon:ZoomIn"),
         Task::ZoomIn { doc: "src" },
     ),
@@ -369,7 +369,7 @@ const PSK: &[Step] = &[
     ),
     step(
         "X^N: the Harmonics window",
-        "Press 13 (St^n, ⇧⌘X) on the source window. The Harmonics window raises the V × H \
+        "Press 13 (St^n, {Harmonics}) on the source window. The Harmonics window raises the V × H \
          selection to the power N relative to the carrier field; its frequencies are \
          \"complex\": N·(f − carrier).",
         Anchor::Control(SRC, "icon:Xn"),
@@ -398,7 +398,7 @@ const PSK: &[Step] = &[
     ),
     step(
         "PhasePlane",
-        "Click the source window and press 14 (Ph, ⌘P). PhasePlane opens with Carrier = Sc and \
+        "Click the source window and press 14 (Ph, {PhasePlane}). PhasePlane opens with Carrier = Sc and \
          BR = Br from the measurements.",
         Anchor::Control(SRC, "icon:Ph"),
         Task::PhasePlane { doc: "src" },
@@ -470,7 +470,7 @@ const FSK: &[Step] = &[
     ),
     step(
         "Copy the fragment",
-        "Press 22 (Copy V fragment, ⇧⌘C): the fragment opens in a new window, sample-exact. \
+        "Press 22 (Copy V fragment, {Copy}): the fragment opens in a new window, sample-exact. \
          Work on the copy; the original stays untouched for comparison.",
         Anchor::Control(SRC, "icon:Copy"),
         Task::Tool {
@@ -493,7 +493,7 @@ const FSK: &[Step] = &[
     ),
     step(
         "Shift the band down",
-        "Press 20 (Shift band down, ⌘D): the H band moves to just above 0 Hz, so a much lower \
+        "Press 20 (Shift band down, {ShiftDown}): the H band moves to just above 0 Hz, so a much lower \
          sample rate can hold it.",
         Anchor::Control(Win::Doc("copy"), "icon:ShiftDown"),
         Task::Tool {
@@ -504,7 +504,7 @@ const FSK: &[Step] = &[
     ),
     step(
         "Lower the sample rate",
-        "Type 3000 in the value field (24) and press 23 (R: Resample, ⌘R). A sample rate of \
+        "Type 3000 in the value field (24) and press 23 (R: Resample, {Resample}). A sample rate of \
          about 2.5–4 times the bandwidth is enough for the analysis and makes every following \
          step faster.",
         Anchor::Control(Win::Doc("shift"), "icon:Resample"),
@@ -529,7 +529,7 @@ const FSK: &[Step] = &[
     ),
     step(
         "Phase detector",
-        "Press 17 (Phase detector, ⇧⌘P) on the H band. The result is the instantaneous \
+        "Press 17 (Phase detector, {PhaseDetector}) on the H band. The result is the instantaneous \
          frequency in Hz and opens as a WaveForm (WF) window; the measured Br switches on its \
          Gaussian low-pass, so the four levels are flat.",
         Anchor::Control(Win::Doc("rs"), "icon:PhaseDet"),
@@ -595,7 +595,7 @@ const OFDM: &[Step] = &[
     ),
     step(
         "The OFDM module",
-        "Press OFDM (⇧⌘O) in the lower toolbar: the OFDM window opens on the V × H selection.",
+        "Press OFDM ({Ofdm}) in the lower toolbar: the OFDM window opens on the V × H selection.",
         Anchor::Control(SRC, "icon:Ofdm"),
         Task::Ofdm { doc: "src" },
     ),
@@ -664,7 +664,27 @@ fn anchors_id() -> Id {
     Id::unique("tour_anchors")
 }
 
+fn active_id() -> Id {
+    Id::unique("tour_anchors_on")
+}
+
+/// Turn the anchor registry on or off (on while a tour runs; the app sets it every frame).
+pub fn set_active(ctx: &egui::Context, on: bool) {
+    if active(ctx) != on {
+        ctx.data_mut(|d| d.insert_temp(active_id(), on));
+        if !on {
+            ctx.data_mut(|d| d.remove::<Anchors>(anchors_id()));
+        }
+    }
+}
+
+/// A tour runs: widgets register their anchors.
+pub fn active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(active_id()).unwrap_or(false))
+}
+
 /// Register the rectangle of a control under a stable `name` (a tour step can point at it).
+/// Nothing happens while no tour runs.
 pub fn anchor(ui: &egui::Ui, name: &str, rect: Rect) {
     register(ui.ctx(), ui.layer_id(), name, rect);
 }
@@ -676,6 +696,9 @@ pub fn anchored(r: egui::Response, name: &str) -> bool {
 }
 
 fn register(ctx: &egui::Context, layer: LayerId, name: &str, rect: Rect) {
+    if !active(ctx) {
+        return;
+    }
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         let a = d.get_temp_mut_or_default::<Anchors>(anchors_id());
@@ -742,6 +765,30 @@ pub struct TourState {
     pub doing_frames: u32,
     /// The signal is being written or the tour's recording opened (set by the app).
     pub loading: bool,
+    /// The app state when a step was first entered (by step): its checks only count what
+    /// happened afterwards.
+    pub baselines: Vec<Option<Baseline>>,
+    /// Number of error messages when "Do it for me" was pressed (a new one = it failed).
+    pub errors_at: usize,
+    /// Frames the app has been idle (no job, windows settled) while `doing`.
+    pub idle_frames: u32,
+    /// Opening the tour's recording failed ("Do it for me" opens it again).
+    pub open_failed: bool,
+    /// Esc must not end the tour in this frame: in the last frame a popup, a modal, a focused
+    /// widget, the explorer or the generator had it (egui has handled Esc before the tour
+    /// sees it).
+    pub esc_blocked: bool,
+}
+
+/// The app state at the start of a step.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Baseline {
+    /// Largest document id then (results of the step have larger ones).
+    pub doc: u64,
+    /// Next window id then (windows of the step have larger ones).
+    pub win: u64,
+    /// The session's Sc then.
+    pub sc: Option<f64>,
 }
 
 impl TourState {
@@ -765,7 +812,17 @@ impl TourState {
             callout_focus: false,
             doing_frames: 0,
             loading: true,
+            baselines: vec![None; id.steps().len()],
+            errors_at: 0,
+            idle_frames: 0,
+            open_failed: false,
+            esc_blocked: false,
         }
+    }
+
+    /// Baseline of the current step.
+    pub fn baseline(&self) -> Option<Baseline> {
+        self.baselines.get(self.step).copied().flatten()
     }
 
     /// The current step.
@@ -821,12 +878,81 @@ impl TourState {
         self.done = false;
         self.error = None;
         self.doing_frames = 0;
+        self.idle_frames = 0;
     }
 }
 
-/// Folder of the tour signals (in the temporary folder).
+/// Folder of the tour signals: a folder of this process in the temporary folder (removed at
+/// exit by [`cleanup`]).
 pub fn tour_dir() -> PathBuf {
-    std::env::temp_dir().join("signals-analyzer-tours")
+    std::env::temp_dir()
+        .join("signals-analyzer-tours")
+        .join(std::process::id().to_string())
+}
+
+/// Remove the tour signals of this process (at exit).
+pub fn cleanup() {
+    let _ = std::fs::remove_dir_all(tour_dir());
+}
+
+/// Remove what other processes left in the tours folder more than a day ago (a crash or a
+/// test run skips [`cleanup`]).
+fn prune_stale() {
+    let Some(root) = tour_dir().parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if old && e.path() != tour_dir() {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+        }
+    }
+}
+
+/// File names given to tours in this process: a name is never written twice (a file that
+/// another window still reads is never replaced; parallel tours never share one).
+fn claimed() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The first free file name for tour `id` in [`tour_dir`] (`tour_psk.wav`, `tour_psk_2.wav`
+/// …): not given to a tour of this process before and not an existing file.
+pub fn claim_path(id: TourId) -> PathBuf {
+    static PRUNED: std::sync::Once = std::sync::Once::new();
+    PRUNED.call_once(prune_stale);
+    let dir = tour_dir();
+    let base = id.file_name();
+    let mut c = claimed().lock().unwrap_or_else(|e| e.into_inner());
+    let mut k = 1;
+    loop {
+        let name = if k == 1 {
+            base.clone()
+        } else {
+            base.replace(".wav", &format!("_{k}.wav"))
+        };
+        let p = dir.join(name);
+        if !c.contains(&p) && !p.exists() {
+            c.insert(p.clone());
+            return p;
+        }
+        k += 1;
+    }
 }
 
 /// Generate the tour's signal and write it as a float WAV to `path` (through a temporary
@@ -839,21 +965,62 @@ fn write_signal(id: TourId, path: &Path, ctx: &sa_jobs::JobContext) -> Result<Pa
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    // A name of its own per write (two tours of one process may write at the same time).
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let k = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{k}.part", std::process::id()));
-    sa_io::write_wav_file_meta(
+    let tmp = path.with_extension("wav.part");
+    if let Err(e) = sa_io::write_wav_file_meta(
         &tmp,
         &g.samples,
         g.sample_rate,
         sa_io::WavSampleFormat::Float32,
         None,
-    )
-    .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path.to_path_buf())
+    ) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    // The name is new ([`claim_path`]); should the rename still fail (Windows: a file of that
+    // name held open elsewhere), the next free name.
+    let mut target = path.to_path_buf();
+    for _ in 0..8 {
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => return Ok(target),
+            Err(_) => target = claim_path(id),
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("{}: cannot write the tour signal", path.display()))
 }
+
+/// The step text with the shortcuts of this platform: `{Command}` (a [`Command`] variant
+/// name) becomes its shortcut, `{cmd}` / `{alt}` the modifier (⌘ / ⌥ on macOS, Ctrl / Alt
+/// elsewhere).
+pub fn expand(ctx: &egui::Context, text: &str) -> String {
+    let mac = ctx.os().is_mac();
+    let mut s = text
+        .replace("{cmd}", if mac { "⌘" } else { "Ctrl" })
+        .replace("{alt}", if mac { "⌥" } else { "Alt" });
+    for c in SHORTCUTS {
+        let key = format!("{{{c:?}}}");
+        if s.contains(&key) {
+            s = s.replace(&key, &crate::commands::shortcut_text(ctx, c));
+        }
+    }
+    s
+}
+
+/// The commands whose shortcuts the step texts name.
+const SHORTCUTS: [Command; 12] = [
+    Command::OpenFile,
+    Command::ToggleInfo,
+    Command::ZoomToMarkers,
+    Command::ZoomBack,
+    Command::ZoomReset,
+    Command::Harmonics,
+    Command::PhasePlane,
+    Command::Copy,
+    Command::ShiftDown,
+    Command::Resample,
+    Command::PhaseDetector,
+    Command::Ofdm,
+];
 
 // ------------------------------------------------------------------------------- callout
 
@@ -899,7 +1066,13 @@ pub fn callout(
             Order::Foreground,
             Id::unique("tour_highlight"),
         ));
-        let pulse = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
+        // The highlight pulses (20 fps) only while the window has the focus.
+        let focused = ctx.input(|i| i.focused);
+        let pulse = if focused {
+            (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5
+        } else {
+            1.0
+        };
         let a = (140.0 + 115.0 * pulse) as u8;
         let c = Color32::from_rgba_unmultiplied(255, 196, 40, a);
         let r = t.expand(3.0).intersect(screen.shrink(1.0));
@@ -910,7 +1083,9 @@ pub fn callout(
             let to = closest_point(r, from);
             p.arrow(from, to - from, Stroke::new(2.0, c));
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if focused {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
     let mut nav = None;
     let mut focus = false;
@@ -1087,6 +1262,22 @@ mod tests {
             }
         }
         assert_eq!(TourId::parse("QAM"), Some(TourId::Psk));
+        // Shortcuts come from the command table: no hardcoded modifier, every placeholder
+        // known.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        for t in TourId::ALL {
+            for s in t.steps() {
+                assert!(
+                    !s.text.contains('⌘') && !s.text.contains('⌥'),
+                    "{}",
+                    s.title
+                );
+                let e = expand(&ctx, s.text);
+                assert!(!e.contains('{') && !e.contains('}'), "{}: {e}", s.title);
+            }
+        }
         assert_eq!(TourId::parse("nope"), None);
     }
 
@@ -1114,6 +1305,7 @@ mod tests {
     #[test]
     fn anchors_are_found_by_name_and_window() {
         let ctx = egui::Context::default();
+        set_active(&ctx, true);
         let mut found = None;
         for _ in 0..2 {
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1126,5 +1318,14 @@ mod tests {
         assert!(found.is_some());
         assert!(find_anchor(&ctx, "test:x", Some(LayerId::debug())).is_none());
         assert!(find_anchor(&ctx, "nope", None).is_none());
+        // Off without a tour: nothing is registered (and the old anchors are gone).
+        set_active(&ctx, false);
+        assert!(find_anchor(&ctx, "test:x", None).is_none());
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = ui.button("x");
+            anchor(ui, "test:x", r.rect);
+        });
+        out.drop_without_applying_deltas();
+        assert!(find_anchor(&ctx, "test:x", None).is_none());
     }
 }

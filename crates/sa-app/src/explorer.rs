@@ -837,7 +837,7 @@ impl Explorer {
         let (line, path) = self.status_lines();
         ui.label(RichText::new(line).small());
         ui.label(RichText::new(path).small().weak());
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.close();
         }
         action

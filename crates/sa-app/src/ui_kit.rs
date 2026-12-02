@@ -170,7 +170,9 @@ pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Re
         )
         .on_hover_text(tip)
         .on_disabled_hover_text(tip);
-    crate::tour::anchor(ui, &format!("tool:{text}"), r.rect);
+    if crate::tour::active(ui.ctx()) {
+        crate::tour::anchor(ui, &format!("tool:{text}"), r.rect);
+    }
     r
 }
 

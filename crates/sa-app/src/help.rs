@@ -27,6 +27,11 @@ pub fn window_id() -> egui::Id {
     egui::Id::unique("help_user_guide")
 }
 
+/// Id of the search field.
+pub fn search_id() -> egui::Id {
+    egui::Id::unique("help_search")
+}
+
 /// A run of text with one style.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Span {
@@ -525,12 +530,16 @@ pub enum Topic {
     OpenFile,
     Generator,
     Shortcuts,
+    /// Help ▸ Markers and mouse.
+    Markers,
+    /// Help ▸ About: the start of the guide.
+    About,
 }
 
 impl Topic {
     /// Every topic.
     #[cfg(test)]
-    pub const ALL: [Topic; 15] = [
+    pub const ALL: [Topic; 17] = [
         Topic::Contents,
         Topic::Sonogram,
         Topic::WaveForm,
@@ -546,6 +555,8 @@ impl Topic {
         Topic::OpenFile,
         Topic::Generator,
         Topic::Shortcuts,
+        Topic::Markers,
+        Topic::About,
     ];
 
     /// Anchor of the guide section about this window.
@@ -565,6 +576,8 @@ impl Topic {
             Topic::OpenFile => "the-open-file-explorer",
             Topic::Generator => "signal-generator",
             Topic::Shortcuts => "keyboard-shortcuts",
+            Topic::Markers => "mouse-and-trackpad",
+            Topic::About => "signals-analyzer-user-guide",
         }
     }
 }
@@ -657,6 +670,7 @@ impl HelpWindow {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
+                            .id(search_id())
                             .hint_text("Search")
                             .desired_width(170.0),
                     );

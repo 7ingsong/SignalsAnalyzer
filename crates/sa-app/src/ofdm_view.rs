@@ -932,7 +932,9 @@ impl OfdmWin {
                 (Tab::Channels, "Channels"),
             ] {
                 let r = ui.selectable_value(&mut self.tab, t, RichText::new(name).strong());
-                crate::tour::anchor(ui, &format!("ofdm:tab:{name}"), r.rect);
+                if crate::tour::active(ui.ctx()) {
+                    crate::tour::anchor(ui, &format!("ofdm:tab:{name}"), r.rect);
+                }
             }
             ui.separator();
             if let Some(p) = running(&self.prep_job) {
