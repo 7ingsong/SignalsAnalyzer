@@ -787,8 +787,8 @@ pub struct Baseline {
     pub doc: u64,
     /// Next window id then (windows of the step have larger ones).
     pub win: u64,
-    /// The session's Sc then.
-    pub sc: Option<f64>,
+    /// Measurements of Freq finished in Harmonics windows then.
+    pub harm_measures: u64,
 }
 
 impl TourState {

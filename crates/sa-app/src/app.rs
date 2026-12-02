@@ -313,6 +313,8 @@ pub struct SaApp {
     help: crate::help::HelpWindow,
     /// The running tour (Help ▸ Tours, X-1).
     tour: Option<crate::tour::TourState>,
+    /// Measurements of Freq finished in Harmonics windows (a tour step waits for a new one).
+    harm_measures: u64,
 }
 
 /// A row of the History panel.
@@ -483,6 +485,7 @@ impl SaApp {
             session_path: None,
             help: Default::default(),
             tour: None,
+            harm_measures: 0,
         };
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
@@ -1490,6 +1493,7 @@ impl SaApp {
                     // Sc = the last measurement in the Harmonics window (also the document's
                     // carrier, G-5).
                     if let Some((doc, fc)) = doc.map(|d| (d, carrier)) {
+                        self.harm_measures += 1;
                         self.shared.set_sc(fc);
                         if let Some(n) = self.graph.get_mut(doc) {
                             n.params
@@ -4269,14 +4273,14 @@ fn info_grid(
 }
 
 impl eframe::App for SaApp {
-    /// Runs every frame, also when the window is occluded or minimized (eframe then skips
-    /// `ui`). Screenshot mode asks for the UI to run and paint anyway — a terminal or another
-    /// window covering the new window must not stall the screenshot.
     /// The tour signals of this process are removed at exit (X-1).
     fn on_exit(&mut self) {
         crate::tour::cleanup();
     }
 
+    /// Runs every frame, also when the window is occluded or minimized (eframe then skips
+    /// `ui`). Screenshot mode asks for the UI to run and paint anyway — a terminal or another
+    /// window covering the new window must not stall the screenshot.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.screenshot.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);

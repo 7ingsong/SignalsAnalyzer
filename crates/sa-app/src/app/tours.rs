@@ -82,7 +82,7 @@ impl SaApp {
             let b = tour::Baseline {
                 doc: self.graph.ids().iter().map(|d| d.0).max().unwrap_or(0),
                 win: self.next_win,
-                sc: self.shared.sc,
+                harm_measures: self.harm_measures,
             };
             if let Some(slot) = t.baselines.get_mut(t.step) {
                 *slot = Some(b);
@@ -357,9 +357,10 @@ impl SaApp {
                         && h.q.as_ref().is_some_and(|q| q.n == n)
                 })
             }),
-            // Sc measured in this step (it changed), near the carrier.
+            // A Measurement of Freq of the (q) window finished in this step (the same value as
+            // an earlier run counts too), and Sc is near the carrier.
             Task::HarmMeasure { carrier, tol, .. } => {
-                self.shared.sc != base.sc
+                self.harm_measures > base.harm_measures
                     && self.shared.sc.is_some_and(|sc| (sc - carrier).abs() <= tol)
             }
             Task::PhasePlane { doc: d } => {
@@ -951,12 +952,18 @@ mod tests {
     /// the screenshot mode does. Returns the app at the last step.
     fn run_tour(id: TourId) -> SaApp {
         let mut a = app();
+        run_tour_in(&mut a, id);
+        a
+    }
+
+    /// [`run_tour`] in an existing app.
+    fn run_tour_in(a: &mut SaApp, id: TourId) {
         a.start_tour(id);
         let n = id.steps().len();
         a.tour.as_mut().unwrap().run_to = Some(n - 1);
         let t0 = Instant::now();
         loop {
-            frame(&mut a, Vec::new());
+            frame(a, Vec::new());
             let t = a
                 .tour
                 .as_ref()
@@ -989,9 +996,28 @@ mod tests {
         }
         // Let the jobs of the last steps finish (playback, tiles).
         for _ in 0..20 {
-            frame(&mut a, Vec::new());
+            frame(a, Vec::new());
         }
-        a
+    }
+
+    /// A second PSK tour in the same session completes too (the same signal gives the same
+    /// Sc: the step waits for a new measurement, not a new value).
+    #[test]
+    fn tour_psk_twice_in_one_session() {
+        let mut a = app();
+        run_tour_in(&mut a, TourId::Psk);
+        let first = a.shared.sc;
+        let src1 = src(&a);
+        run_tour_in(&mut a, TourId::Psk);
+        let src2 = src(&a);
+        assert_ne!(src1, src2, "the second tour has its own file and window");
+        assert_eq!(a.shared.sc, first, "the same Sc again");
+        let w = a
+            .phaseplanes
+            .iter()
+            .find(|w| w.doc == src2)
+            .expect("PhasePlane");
+        assert!(w.corr_on().is_some());
     }
 
     /// Press and release `k` (with the pointer at `at`).
