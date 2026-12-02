@@ -252,6 +252,9 @@ struct MeasureArgs {
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
+    /// Output: text, json, or csv (freq: one row; adp: the candidates; spectrum: the peaks).
+    #[arg(long = "format", value_enum, default_value_t = TableFormat::Text)]
+    out_format: TableFormat,
 }
 
 #[derive(Debug, Args)]
@@ -312,6 +315,28 @@ enum SaveFormat {
     RawF32,
     /// Headerless little-endian int16.
     RawI16,
+}
+
+/// Output of the commands that print a result table (E-4): `text` (default), `json` (same as
+/// `--json`) or `csv` — the table the app's "Export CSV…" writes (header row, `.` decimal
+/// point; see `sa_analysis::export`), printed to stdout. One scheme for every command:
+/// `measure freq|adp|spectrum`, `aof` (`--table points|histogram|tones`), `count-freqs`,
+/// `ofdm find-ct`, `ofdm channels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub(crate) enum TableFormat {
+    /// Human-readable text.
+    #[default]
+    Text,
+    /// JSON (as --json).
+    Json,
+    /// CSV of the result table.
+    Csv,
+}
+
+/// Print a CSV table to `out`.
+pub(crate) fn print_csv(out: &mut impl Write, t: &sa_analysis::export::Table) -> Result<()> {
+    out.write_all(t.to_csv().as_bytes())?;
+    Ok(())
 }
 
 fn parse_pair(s: &str) -> Result<(f64, f64), String> {
@@ -647,7 +672,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
-        Command::Ofdm(c) => ofdm_cmd::run(&c, out),
+        Command::Ofdm(c) => ofdm_cmd::run(c, out),
     }
 }
 
@@ -687,11 +712,16 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
         r1 as f64 / sr,
         r1 - r0
     );
+    let json = a.json || a.out_format == TableFormat::Json;
+    let csv = a.out_format == TableFormat::Csv;
     match a.what {
         MeasureKind::Freq => {
             let m = measure::measure_freq(&sig, &sel, &sa_dsp::no_progress)
                 .map_err(|e| op_error("Measurement of Freq", e))?;
-            if a.json {
+            if csv {
+                return print_csv(out, &sa_analysis::export::freq_table(&m, sr));
+            }
+            if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&m)?)?;
                 return Ok(());
             }
@@ -725,7 +755,10 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
             };
             let r = measure::adp(&sig, &sel, &p, &sa_dsp::no_progress)
                 .map_err(|e| op_error("ADP", e))?;
-            if a.json {
+            if csv {
+                return print_csv(out, &sa_analysis::export::adp_table(&r));
+            }
+            if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
                 return Ok(());
             }
@@ -793,7 +826,9 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                     f64::NEG_INFINITY,
                 ),
             };
-            if a.json {
+            if csv {
+                print_csv(out, &sa_analysis::export::spectrum_peaks_table(&peaks))?;
+            } else if json {
                 let v = serde_json::json!({
                     "fft_len": s.fft_len,
                     "seg_len": s.seg_len,

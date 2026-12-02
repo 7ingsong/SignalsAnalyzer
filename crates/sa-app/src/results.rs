@@ -223,6 +223,10 @@ impl ResultWin {
                         ui.ctx().copy_text(format!("{:.6}", l.freq));
                         self.note = Some("Copied".into());
                     }
+                    let sr = self.sr;
+                    crate::export::csv_button(ui, "measurement_of_freq", || {
+                        sa_analysis::export::freq_table(&m, sr)
+                    });
                 });
             }
             ResultKind::Adp(r) => {
@@ -317,6 +321,7 @@ impl ResultWin {
                         ui.ctx().copy_text(self.text());
                         self.note = Some("Copied".into());
                     }
+                    crate::export::csv_button(ui, "adp", || sa_analysis::export::adp_table(&r));
                 });
             }
         }

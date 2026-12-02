@@ -3441,6 +3441,7 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "egui_plot",
+ "png",
  "rfd",
  "sa-analysis",
  "sa-core",

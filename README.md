@@ -83,6 +83,10 @@ cargo run --release -p sa-cli -- fsk-params gmsk_pd.wav [--br 500]             #
 cargo run --release -p sa-cli -- bits view b.txt [--width 120] [--pattern 0x5575F5] [--format text|hex|bytes]
 cargo run --release -p sa-cli -- bits search b.txt --pattern 0x5575F5 --errors 1
 cargo run --release -p sa-cli -- gen c4fm --sr 48000 --freq 12000 --dur 3 -o c4fm.wav   # also: gen gfsk --h 0.65 --bt 0.5
+# Result tables as CSV (E-4): --format text|json|csv prints the table the app's "Export CSV..." writes
+# (measure freq|adp|spectrum, aof [--table points|histogram|tones], count-freqs, ofdm find-ct, ofdm channels)
+cargo run --release -p sa-cli -- measure adp q.wav --f 1200:2400 --format csv > adp.csv
+cargo run --release -p sa-cli -- ofdm find-ct w.wav --f 200:2900 --format csv > ct.csv
 cargo test --workspace
 cargo bench -p sa-dsp      # STFT throughput;  cargo bench -p sa-analysis: first-screen time
 ```

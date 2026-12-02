@@ -4,6 +4,10 @@
 //! front; Restore returns the previous rectangle. Window ▸ Tile / Cascade arrange the document
 //! windows.
 //!
+//! The windows shown in a frame are registered ([`Mdi::windows`]: id, title, content area) for
+//! the keyboard commands (X-2: Close window, Next / Previous window) and the image export
+//! (E-4); the title bar has a popup menu with `Export image...` and `Close`.
+//!
 //! Positions are applied through `egui::Window::fixed_rect` for one frame (egui then keeps the
 //! rectangle — position and `Resize` state — in its own memory), or every frame while
 //! maximized. The tests drive a real headless `egui::Context` with pointer events.
@@ -38,9 +42,25 @@ pub struct Mdi {
     seen: HashSet<Id>,
     /// Fixed-size windows (SA's PhasePlane): not resizable, not maximizable.
     fixed: HashMap<Id, Vec2>,
+    /// Windows shown in this frame and in the last complete frame (in drawing-call order).
+    shown: Vec<WinInfo>,
+    prev: Vec<WinInfo>,
+    /// Windows to close in the next frame (⌘W).
+    close_req: HashSet<Id>,
+    /// "Export image..." chosen in a title-bar popup menu.
+    export_req: Option<Id>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
+}
+
+/// An inner window shown in a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WinInfo {
+    pub id: Id,
+    pub title: String,
+    /// Content area (below the title bar), points.
+    pub content: Rect,
 }
 
 impl Mdi {
@@ -123,6 +143,68 @@ impl Mdi {
         self.fixed.remove(&id);
     }
 
+    /// Start a frame: the windows registered so far become [`Mdi::windows`].
+    pub fn begin_frame(&mut self) {
+        self.prev = std::mem::take(&mut self.shown);
+    }
+
+    /// Windows shown in the last complete frame.
+    pub fn windows(&self) -> &[WinInfo] {
+        &self.prev
+    }
+
+    /// Register a window shown without [`Mdi::show`] (e.g. a result window).
+    pub fn note(&mut self, id: Id, title: &str, content: Rect) {
+        self.shown.push(WinInfo {
+            id,
+            title: title.to_string(),
+            content,
+        });
+    }
+
+    /// The topmost registered window.
+    pub fn top(&self, ctx: &egui::Context) -> Option<Id> {
+        let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        order
+            .iter()
+            .rev()
+            .filter(|l| l.order == egui::Order::Middle)
+            .find_map(|l| self.prev.iter().find(|w| w.id == l.id).map(|w| w.id))
+    }
+
+    /// The window after (`forward`) or before the topmost one, in registration order.
+    pub fn cycle(&self, ctx: &egui::Context, forward: bool) -> Option<Id> {
+        let n = self.prev.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = self
+            .top(ctx)
+            .and_then(|t| self.prev.iter().position(|w| w.id == t));
+        let k = match (cur, forward) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        Some(self.prev[k].id)
+    }
+
+    /// Close a window in the next frame ([`Mdi::show`] clears its `open`; other windows call
+    /// [`Mdi::take_close`]).
+    pub fn request_close(&mut self, id: Id) {
+        self.close_req.insert(id);
+    }
+
+    /// `true` once if closing `id` was requested.
+    pub fn take_close(&mut self, id: Id) -> bool {
+        self.close_req.remove(&id)
+    }
+
+    /// The window whose title-bar popup asked for "Export image...".
+    pub fn take_export(&mut self) -> Option<Id> {
+        self.export_req.take()
+    }
+
     /// Placement state where new windows open maximized (UI-1).
     pub fn new_maximized() -> Self {
         Mdi {
@@ -174,6 +256,10 @@ impl Mdi {
         force_max: bool,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<Option<R>>> {
+        if self.close_req.remove(&id) && *open {
+            *open = false;
+            self.forget(id);
+        }
         if !*open {
             return None;
         }
@@ -223,6 +309,8 @@ impl Mdi {
         let mut toggle = false;
         let mut collapse = false;
         let mut close = false;
+        let mut export = false;
+        let mut content = Rect::NOTHING;
         let mut bar_rect = Rect::NOTHING;
         let resp = w.show(ctx, |ui| {
             // The double-click target is registered first, so the title-bar buttons (added
@@ -234,6 +322,20 @@ impl Mdi {
             if hdr.double_clicked() && !force_max && fixed.is_none() {
                 toggle = true;
             }
+            hdr.context_menu(|ui| {
+                if ui
+                    .button("Export image...")
+                    .on_hover_text("Save the content of this window as PNG or PDF")
+                    .clicked()
+                {
+                    export = true;
+                    ui.close();
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                    ui.close();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.set_min_height(row_h);
                 if !force_max {
@@ -277,15 +379,20 @@ impl Mdi {
                 });
             });
             if collapsed {
+                content = bar;
                 return None;
             }
             ui.separator();
+            let top = ui.cursor().min.y;
             if maximized {
                 // Fill the whole area even when the content is small (otherwise the window
                 // shrinks to the content height).
                 ui.set_min_size(ui.available_size());
             }
-            Some(add(ui))
+            let r = add(ui);
+            let all = ui.max_rect().union(ui.min_rect());
+            content = Rect::from_min_max(pos2(all.left(), top), all.max);
+            Some(r)
         });
         #[cfg(test)]
         self.bars.insert(id, bar_rect);
@@ -299,6 +406,12 @@ impl Mdi {
             && !collapsed
         {
             self.last.insert(id, r.response.rect);
+        }
+        if resp.is_some() {
+            self.note(id, title.text(), content);
+        }
+        if export {
+            self.export_req = Some(id);
         }
         if toggle {
             self.toggle(id);

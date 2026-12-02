@@ -1,0 +1,933 @@
+//! Central command table (X-2): every menu command with its label, menu, keyboard shortcut and
+//! enabling rule. The menus, the global shortcut dispatch, the tooltips that show a shortcut
+//! and Help ▸ Keyboard Shortcuts are all built from [`COMMANDS`], so they cannot disagree.
+//!
+//! Shortcuts use egui's `COMMAND` modifier: ⌘ on macOS, Ctrl on Linux / Windows. They are
+//! matched exactly (⌘W does not fire on ⌥⌘W) and never while a text field (a `TextEdit`, or a
+//! number field being typed into) has the keyboard focus; keys without a modifier (Space)
+//! also not while any widget has the keyboard focus (Space would press it).
+//!
+//! SA's own keys stay where SA has them (help 6.2.x, see [`SA_KEYS`]): Enter commits a typed
+//! Br, Space stops the demonstration (PhasePlane playback), ← / → move the OFDM channel
+//! marker. They are handled by the windows themselves.
+//!
+//! Avoided on purpose: ⌘C / ⌘X / ⌘V (egui turns them into clipboard events), ⌘H and ⌘M
+//! (macOS: Hide, Minimize), ⌘Tab, ⌘Space and ⌘, (system / Preferences).
+
+use std::collections::HashMap;
+
+use eframe::egui::{self, Event, Key, KeyboardShortcut, Modifiers};
+
+/// A menu command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Command {
+    OpenFile,
+    GenerateSignal,
+    SaveAs,
+    ExportImage,
+    Exit,
+    ZoomToMarkers,
+    ZoomBack,
+    ZoomReset,
+    PlayStop,
+    ToggleInfo,
+    ToggleAlc,
+    Filter,
+    Copy,
+    ShiftDown,
+    Resample,
+    PhaseDetector,
+    PhasePlane,
+    Harmonics,
+    Ofdm,
+    Acf,
+    CloseWindow,
+    CloseAllWindows,
+    NextWindow,
+    PrevWindow,
+    Tile,
+    Cascade,
+    Maximize,
+    KeyboardShortcuts,
+    MarkersHelp,
+    About,
+}
+
+/// Menu of a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    File,
+    View,
+    Functions,
+    Windows,
+    Help,
+}
+
+impl Menu {
+    /// Menus in the order of the menu bar (Options and Tools sit between Windows and Help).
+    pub const ALL: [Menu; 5] = [
+        Menu::File,
+        Menu::View,
+        Menu::Functions,
+        Menu::Windows,
+        Menu::Help,
+    ];
+
+    /// Menu title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Menu::File => "File",
+            Menu::View => "View",
+            Menu::Functions => "Functions",
+            Menu::Windows => "Windows",
+            Menu::Help => "Help",
+        }
+    }
+}
+
+/// What a command needs to be enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// Always enabled.
+    Nothing,
+    /// An active signal window.
+    Document,
+    /// The active signal window shows a sonogram.
+    Sonogram,
+    /// A lower-toolbar function of the active sonogram (its own check: markers, signal kind).
+    Tool,
+    /// Something playing, or a sonogram to play.
+    Play,
+    /// An inner window (the topmost one is the target).
+    Window,
+    /// Two or more inner windows.
+    Windows,
+}
+
+/// One row of the command table.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandInfo {
+    pub cmd: Command,
+    /// Menu label (SA's term where SA has one).
+    pub label: &'static str,
+    pub menu: Menu,
+    /// A separator above this item.
+    pub sep: bool,
+    /// Shortcuts; the first is shown in the menus.
+    pub keys: &'static [KeyboardShortcut],
+    pub needs: Needs,
+    /// Tooltip.
+    pub tip: &'static str,
+}
+
+const fn k(modifiers: Modifiers, key: Key) -> KeyboardShortcut {
+    KeyboardShortcut::new(modifiers, key)
+}
+
+const CMD: Modifiers = Modifiers::COMMAND;
+const SHIFT_CMD: Modifiers = Modifiers {
+    shift: true,
+    ..Modifiers::COMMAND
+};
+const ALT_CMD: Modifiers = Modifiers {
+    alt: true,
+    ..Modifiers::COMMAND
+};
+const NONE: Modifiers = Modifiers::NONE;
+
+/// The command table, in menu order.
+pub const COMMANDS: &[CommandInfo] = &[
+    // File
+    CommandInfo {
+        cmd: Command::OpenFile,
+        label: "Open file...",
+        menu: Menu::File,
+        sep: false,
+        keys: &[k(CMD, Key::O)],
+        needs: Needs::Nothing,
+        tip: "SA's explorer: WAV files and any file as data (Use options), with a quick preview",
+    },
+    CommandInfo {
+        cmd: Command::GenerateSignal,
+        label: "Generate signal...",
+        menu: Menu::File,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::N)],
+        needs: Needs::Nothing,
+        tip: "Signal Generator (SA's OCG): PSK, QAM, FSK/MFSK, MSK/GMSK, OFDM, noise",
+    },
+    CommandInfo {
+        cmd: Command::SaveAs,
+        label: "Save as WaveFile...",
+        menu: Menu::File,
+        sep: true,
+        keys: &[k(SHIFT_CMD, Key::S)],
+        needs: Needs::Document,
+        tip: "Save the active signal window to a new WAV (or RAW) file (E-1); the source file \
+              is never overwritten",
+    },
+    CommandInfo {
+        cmd: Command::ExportImage,
+        label: "Export image...",
+        menu: Menu::File,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::E)],
+        needs: Needs::Window,
+        tip: "Save the content of the topmost window as PNG or PDF (E-4); also in the popup \
+              menu of every window's title bar",
+    },
+    CommandInfo {
+        cmd: Command::Exit,
+        label: "Exit",
+        menu: Menu::File,
+        sep: true,
+        keys: &[k(CMD, Key::Q)],
+        needs: Needs::Nothing,
+        tip: "Quit Signals Analyzer",
+    },
+    // View (SA's lower-toolbar functions 1–3, 6–7 and the upper-toolbar check boxes)
+    CommandInfo {
+        cmd: Command::ZoomToMarkers,
+        label: "Zoom to markers",
+        menu: Menu::View,
+        sep: false,
+        keys: &[
+            k(CMD, Key::Equals),
+            k(CMD, Key::Plus),
+            k(SHIFT_CMD, Key::Plus),
+            k(SHIFT_CMD, Key::Equals),
+        ],
+        needs: Needs::Tool,
+        tip: "1. Zoom to the band of the H markers (and the V interval, if set)",
+    },
+    CommandInfo {
+        cmd: Command::ZoomBack,
+        label: "Zoom: step back",
+        menu: Menu::View,
+        sep: false,
+        keys: &[k(CMD, Key::Minus)],
+        needs: Needs::Tool,
+        tip: "2. Previous view",
+    },
+    CommandInfo {
+        cmd: Command::ZoomReset,
+        label: "Zoom: full reset",
+        menu: Menu::View,
+        sep: false,
+        keys: &[k(CMD, Key::Num0)],
+        needs: Needs::Sonogram,
+        tip: "3. Whole record, whole band",
+    },
+    CommandInfo {
+        cmd: Command::PlayStop,
+        label: "Play / Stop",
+        menu: Menu::View,
+        sep: true,
+        keys: &[k(NONE, Key::Space)],
+        needs: Needs::Play,
+        tip: "Stops a PhasePlane demonstration (SA: Space stops the demo), else plays the V \
+              fragment of the active window or stops the playback (6, 7)",
+    },
+    CommandInfo {
+        cmd: Command::ToggleInfo,
+        label: "Info",
+        menu: Menu::View,
+        sep: true,
+        keys: &[k(CMD, Key::I)],
+        needs: Needs::Sonogram,
+        tip: "The Info check box: the Info overlay (Br, Sc, markers) of the active window",
+    },
+    CommandInfo {
+        cmd: Command::ToggleAlc,
+        label: "ALC",
+        menu: Menu::View,
+        sep: false,
+        keys: &[k(CMD, Key::L)],
+        needs: Needs::Sonogram,
+        tip: "The ALC check box: automatic level control of the active sonogram",
+    },
+    // Functions (lower toolbar of the active sonogram)
+    CommandInfo {
+        cmd: Command::Filter,
+        label: "Filter (keep H band)",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(CMD, Key::F)],
+        needs: Needs::Tool,
+        tip: "8. Keep the band between the H markers (result in a new window)",
+    },
+    CommandInfo {
+        cmd: Command::Copy,
+        label: "Copy V fragment",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::C)],
+        needs: Needs::Tool,
+        tip: "22. Copy the fragment between the V markers to a new window",
+    },
+    CommandInfo {
+        cmd: Command::ShiftDown,
+        label: "Shift band down",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(CMD, Key::D)],
+        needs: Needs::Tool,
+        tip: "20. Shift the H band down to 0 Hz",
+    },
+    CommandInfo {
+        cmd: Command::Resample,
+        label: "Resample (R)",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(CMD, Key::R)],
+        needs: Needs::Tool,
+        tip: "23. Resample to the frequency in field 24",
+    },
+    CommandInfo {
+        cmd: Command::PhaseDetector,
+        label: "Phase detector",
+        menu: Menu::Functions,
+        sep: true,
+        keys: &[k(SHIFT_CMD, Key::P)],
+        needs: Needs::Tool,
+        tip: "17. Phase (frequency) detector of the H band; the result opens as WaveForm",
+    },
+    CommandInfo {
+        cmd: Command::PhasePlane,
+        label: "PhasePlane",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(CMD, Key::P)],
+        needs: Needs::Tool,
+        tip: "14. Ph: PhasePlane on the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::Harmonics,
+        label: "Harmonics (St^n)",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::X)],
+        needs: Needs::Tool,
+        tip: "13. Harmonics module (involution X^N) of the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::Ofdm,
+        label: "OFDM",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::O)],
+        needs: Needs::Tool,
+        tip: "OFDM module on the V × H selection",
+    },
+    CommandInfo {
+        cmd: Command::Acf,
+        label: "ACF",
+        menu: Menu::Functions,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::A)],
+        needs: Needs::Tool,
+        tip: "15. ACF of the V fragment",
+    },
+    // Windows
+    CommandInfo {
+        cmd: Command::CloseWindow,
+        label: "Close window",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[k(CMD, Key::W)],
+        needs: Needs::Window,
+        tip: "Close the topmost window",
+    },
+    CommandInfo {
+        cmd: Command::CloseAllWindows,
+        label: "CloseAllWindows",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[k(ALT_CMD, Key::W)],
+        needs: Needs::Nothing,
+        tip: "Close every window and reset the session, including Br and Sc",
+    },
+    CommandInfo {
+        cmd: Command::NextWindow,
+        label: "Next window",
+        menu: Menu::Windows,
+        sep: true,
+        keys: &[k(CMD, Key::Backtick)],
+        needs: Needs::Windows,
+        tip: "Bring the next window to the front",
+    },
+    CommandInfo {
+        cmd: Command::PrevWindow,
+        label: "Previous window",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::Backtick)],
+        needs: Needs::Windows,
+        tip: "Bring the previous window to the front",
+    },
+    CommandInfo {
+        cmd: Command::Tile,
+        label: "Tile",
+        menu: Menu::Windows,
+        sep: true,
+        keys: &[],
+        needs: Needs::Document,
+        tip: "Arrange the signal windows in a grid",
+    },
+    CommandInfo {
+        cmd: Command::Cascade,
+        label: "Cascade",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Document,
+        tip: "Arrange the signal windows in a cascade",
+    },
+    CommandInfo {
+        cmd: Command::Maximize,
+        label: "Maximize / Restore active window",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::M)],
+        needs: Needs::Document,
+        tip: "Also: the button in the window title, or double-click on it",
+    },
+    // Help
+    CommandInfo {
+        cmd: Command::KeyboardShortcuts,
+        label: "Keyboard Shortcuts",
+        menu: Menu::Help,
+        sep: false,
+        keys: &[k(CMD, Key::Slash)],
+        needs: Needs::Nothing,
+        tip: "All keyboard shortcuts",
+    },
+    CommandInfo {
+        cmd: Command::MarkersHelp,
+        label: "Markers and mouse",
+        menu: Menu::Help,
+        sep: false,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "How to use the markers and the mouse",
+    },
+    CommandInfo {
+        cmd: Command::About,
+        label: "About",
+        menu: Menu::Help,
+        sep: true,
+        keys: &[],
+        needs: Needs::Nothing,
+        tip: "Version and license",
+    },
+];
+
+/// Shortcuts kept free for commands of other branches (sessions / undo, X-3, E-5): no command
+/// of [`COMMANDS`] may use them; they are bound when those commands are merged. ⌘Z must, like
+/// every command, not fire while a text field has the focus (egui's text fields have their own
+/// undo) — [`dispatch`] already guarantees that.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RESERVED: &[(&str, KeyboardShortcut)] = &[
+    ("Undo", k(CMD, Key::Z)),
+    ("Redo", k(SHIFT_CMD, Key::Z)),
+    ("Open Session...", k(ALT_CMD, Key::O)),
+    ("Save Session...", k(ALT_CMD, Key::S)),
+];
+
+/// SA's own keys, handled by the windows (shown in Help ▸ Keyboard Shortcuts).
+pub const SA_KEYS: &[(&str, &str)] = &[
+    (
+        "Enter",
+        "Commit a typed value: Br in the FSK dem, Br / Sc in the Info overlay, number fields",
+    ),
+    (
+        "Space",
+        "Stop the demonstration (PhasePlane playback); otherwise Play / Stop",
+    ),
+    (
+        "← / →",
+        "OFDM: move the green channel marker (pointer over the triangle panel)",
+    ),
+    ("Esc", "Cancel typing in a field; close a popup menu"),
+];
+
+/// Table row of `cmd`.
+pub fn info(cmd: Command) -> &'static CommandInfo {
+    COMMANDS
+        .iter()
+        .find(|c| c.cmd == cmd)
+        .expect("every command is in the table")
+}
+
+/// Commands of `menu`, in menu order.
+pub fn in_menu(menu: Menu) -> impl Iterator<Item = &'static CommandInfo> {
+    COMMANDS.iter().filter(move |c| c.menu == menu)
+}
+
+/// The shortcut of `cmd` as shown on this platform (⌘⇧S on macOS, Ctrl+Shift+S elsewhere),
+/// empty if none.
+pub fn shortcut_text(ctx: &egui::Context, cmd: Command) -> String {
+    info(cmd)
+        .keys
+        .first()
+        .map(|s| ctx.format_shortcut(s))
+        .unwrap_or_default()
+}
+
+/// `text` with the shortcut of `cmd` appended (for tooltips).
+pub fn with_shortcut(ctx: &egui::Context, text: &str, cmd: Command) -> String {
+    match shortcut_text(ctx, cmd) {
+        s if s.is_empty() => text.to_string(),
+        s => format!("{text}\nShortcut: {s}"),
+    }
+}
+
+/// State the enabling rules look at, collected once per frame.
+#[derive(Debug, Default, Clone)]
+pub struct CmdEnv {
+    /// An active signal window.
+    pub document: bool,
+    /// The active signal window shows a sonogram.
+    pub sonogram: bool,
+    /// Inner windows shown in the last frame.
+    pub windows: usize,
+    /// Playback or a PhasePlane demonstration is running.
+    pub playing: bool,
+    /// Checks of the lower-toolbar functions of the active sonogram (`Needs::Tool`).
+    pub tools: HashMap<Command, Result<(), String>>,
+}
+
+impl CmdEnv {
+    /// `Ok` if `cmd` can run now, else why not.
+    pub fn check(&self, cmd: Command) -> Result<(), String> {
+        let fail = |m: &str| Err(m.to_string());
+        match info(cmd).needs {
+            Needs::Nothing => Ok(()),
+            Needs::Document if self.document => Ok(()),
+            Needs::Document => fail("no signal window"),
+            Needs::Sonogram if self.sonogram => Ok(()),
+            Needs::Sonogram => fail("the active window shows no sonogram"),
+            Needs::Play if self.playing || self.sonogram => Ok(()),
+            Needs::Play => fail("nothing to play"),
+            Needs::Window if self.windows > 0 => Ok(()),
+            Needs::Window => fail("no window"),
+            Needs::Windows if self.windows > 1 => Ok(()),
+            Needs::Windows => fail("only one window"),
+            Needs::Tool => match self.tools.get(&cmd) {
+                Some(r) => r.clone(),
+                None if self.sonogram => fail("not available"),
+                None => fail("the active window shows no sonogram"),
+            },
+        }
+    }
+}
+
+/// A menu item for `cmd`: label, shortcut, tooltip, disabled with the reason. `true` when
+/// clicked (the menu is closed).
+pub fn menu_item(ui: &mut egui::Ui, cmd: Command, env: &CmdEnv) -> bool {
+    let c = info(cmd);
+    let check = env.check(cmd);
+    let r = ui
+        .add_enabled(
+            check.is_ok(),
+            egui::Button::new(c.label).shortcut_text(shortcut_text(ui.ctx(), cmd)),
+        )
+        .on_hover_text(c.tip);
+    let r = match &check {
+        Err(why) => r.on_disabled_hover_text(format!("{}\n\nNot now: {why}", c.tip)),
+        Ok(()) => r,
+    };
+    if r.clicked() {
+        ui.close();
+        true
+    } else {
+        false
+    }
+}
+
+/// The commands whose shortcut was pressed this frame (the key events are consumed). Nothing
+/// fires while a text field has the keyboard focus.
+pub fn dispatch(ctx: &egui::Context) -> Vec<Command> {
+    let typing = ctx.text_edit_focused();
+    let focused = ctx.egui_wants_keyboard_input();
+    ctx.input_mut(|i| take_commands(&mut i.events, typing, focused))
+}
+
+/// [`dispatch`] on a list of events: `typing` — a text field has the focus (nothing fires);
+/// `focused` — some widget has the focus (keys without a modifier do not fire).
+pub fn take_commands(events: &mut Vec<Event>, typing: bool, focused: bool) -> Vec<Command> {
+    let mut out = Vec::new();
+    if typing {
+        return out;
+    }
+    events.retain(|e| {
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = e
+        else {
+            return true;
+        };
+        let Some(c) = find(*key, *modifiers) else {
+            return true;
+        };
+        if focused && c.1.modifiers.is_none() {
+            return true;
+        }
+        if !repeat || repeatable(c.0) {
+            out.push(c.0);
+        }
+        false
+    });
+    out
+}
+
+/// Held-down keys repeat only the zoom steps.
+fn repeatable(cmd: Command) -> bool {
+    matches!(cmd, Command::ZoomBack | Command::ZoomToMarkers)
+}
+
+/// The command with exactly this shortcut.
+fn find(key: Key, modifiers: Modifiers) -> Option<(Command, KeyboardShortcut)> {
+    COMMANDS.iter().find_map(|c| {
+        c.keys
+            .iter()
+            .find(|s| s.logical_key == key && modifiers.matches_exact(s.modifiers))
+            .map(|s| (c.cmd, *s))
+    })
+}
+
+/// Help ▸ Keyboard Shortcuts.
+pub fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
+    egui::Window::new("Keyboard Shortcuts")
+        .open(open)
+        .resizable(false)
+        .collapsible(false)
+        .default_pos(ctx.content_rect().center() - egui::vec2(260.0, 300.0))
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(if ctx.os().is_mac() {
+                    "Not while typing into a field."
+                } else {
+                    "Not while typing into a field. (⌘ on macOS = Ctrl here.)"
+                })
+                .weak(),
+            );
+            ui.columns(2, |cols| {
+                for menu in &Menu::ALL {
+                    let right = matches!(menu, Menu::Functions | Menu::Help);
+                    let ui = &mut cols[usize::from(right)];
+                    ui.label(egui::RichText::new(menu.title()).strong());
+                    egui::Grid::new(("shortcuts", menu.title()))
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for c in in_menu(*menu).filter(|c| !c.keys.is_empty()) {
+                                ui.label(c.label).on_hover_text(c.tip);
+                                ui.label(
+                                    egui::RichText::new(shortcut_text(ui.ctx(), c.cmd)).monospace(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+                let ui = &mut cols[1];
+                ui.label(egui::RichText::new("SA keys (in the windows)").strong());
+                egui::Grid::new("shortcuts_sa")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (key, what) in SA_KEYS {
+                            ui.label(egui::RichText::new(*key).monospace());
+                            ui.add(egui::Label::new(*what).wrap());
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Command; 30] = [
+        Command::OpenFile,
+        Command::GenerateSignal,
+        Command::SaveAs,
+        Command::ExportImage,
+        Command::Exit,
+        Command::ZoomToMarkers,
+        Command::ZoomBack,
+        Command::ZoomReset,
+        Command::PlayStop,
+        Command::ToggleInfo,
+        Command::ToggleAlc,
+        Command::Filter,
+        Command::Copy,
+        Command::ShiftDown,
+        Command::Resample,
+        Command::PhaseDetector,
+        Command::PhasePlane,
+        Command::Harmonics,
+        Command::Ofdm,
+        Command::Acf,
+        Command::CloseWindow,
+        Command::CloseAllWindows,
+        Command::NextWindow,
+        Command::PrevWindow,
+        Command::Tile,
+        Command::Cascade,
+        Command::Maximize,
+        Command::KeyboardShortcuts,
+        Command::MarkersHelp,
+        Command::About,
+    ];
+
+    /// Keys held: ⌘, Ctrl, Shift, Alt and the key.
+    type Chord = (bool, bool, bool, bool, Key);
+
+    /// The keys a shortcut is pressed with on macOS and on Linux / Windows.
+    fn physical(s: &KeyboardShortcut) -> [Chord; 2] {
+        let m = s.modifiers;
+        [
+            (
+                m.command || m.mac_cmd,
+                m.ctrl,
+                m.shift,
+                m.alt,
+                s.logical_key,
+            ),
+            (false, m.command || m.ctrl, m.shift, m.alt, s.logical_key),
+        ]
+    }
+
+    #[test]
+    fn every_command_is_in_a_menu_once_with_a_label() {
+        for c in ALL {
+            let rows: Vec<_> = COMMANDS.iter().filter(|r| r.cmd == c).collect();
+            assert_eq!(rows.len(), 1, "{c:?}");
+            assert!(!rows[0].label.trim().is_empty(), "{c:?} has no label");
+            assert!(!rows[0].tip.trim().is_empty(), "{c:?} has no tooltip");
+            assert!(Menu::ALL.contains(&rows[0].menu));
+        }
+        assert_eq!(COMMANDS.len(), ALL.len());
+        // Every menu has items; labels are unique within a menu.
+        for m in Menu::ALL {
+            let labels: Vec<_> = in_menu(m).map(|c| c.label).collect();
+            assert!(!labels.is_empty(), "{m:?}");
+            let mut u = labels.clone();
+            u.sort();
+            u.dedup();
+            assert_eq!(u.len(), labels.len(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn no_duplicate_or_reserved_shortcuts() {
+        let mut seen: HashMap<[Chord; 2], Command> = HashMap::new();
+        for c in COMMANDS {
+            for s in c.keys {
+                if let Some(o) = seen.insert(physical(s), c.cmd) {
+                    panic!("{:?} and {o:?} share {s:?}", c.cmd);
+                }
+                // Exact matching: the shortcut finds its own command.
+                assert_eq!(find(s.logical_key, s.modifiers).map(|f| f.0), Some(c.cmd));
+            }
+        }
+        // Clipboard keys (egui sends Copy / Cut / Paste events), macOS Hide / Minimize.
+        for key in [Key::C, Key::X, Key::V, Key::H, Key::M, Key::Comma, Key::Tab] {
+            assert!(find(key, Modifiers::COMMAND).is_none(), "{key:?}");
+        }
+        assert!(find(Key::Space, Modifiers::COMMAND).is_none());
+        // Reserved for Undo / Redo and Open / Save Session (m7b): unbound here.
+        for (what, r) in RESERVED {
+            assert!(find(r.logical_key, r.modifiers).is_none(), "{what}");
+            assert!(!seen.contains_key(&physical(r)), "{what}");
+        }
+        // ⌘W and ⌥⌘W are different commands; ⌘⇧W is none.
+        assert_eq!(find(Key::W, CMD).map(|f| f.0), Some(Command::CloseWindow));
+        assert_eq!(
+            find(Key::W, ALT_CMD).map(|f| f.0),
+            Some(Command::CloseAllWindows)
+        );
+        assert!(find(Key::W, SHIFT_CMD).is_none());
+        // The SA functions 1–3 and the module windows have shortcuts.
+        for c in [
+            Command::ZoomToMarkers,
+            Command::ZoomBack,
+            Command::ZoomReset,
+            Command::PlayStop,
+            Command::Filter,
+            Command::Copy,
+            Command::ShiftDown,
+            Command::Resample,
+            Command::PhaseDetector,
+            Command::PhasePlane,
+            Command::Harmonics,
+            Command::Ofdm,
+            Command::Acf,
+            Command::NextWindow,
+            Command::PrevWindow,
+            Command::CloseWindow,
+            Command::CloseAllWindows,
+            Command::SaveAs,
+            Command::GenerateSignal,
+            Command::OpenFile,
+        ] {
+            assert!(!info(c).keys.is_empty(), "{c:?}");
+        }
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn dispatch_consumes_only_matching_keys() {
+        let mut ev = vec![
+            key(Key::W, CMD),
+            key(Key::W, ALT_CMD),
+            key(Key::K, CMD),
+            Event::Text("a".into()),
+            key(Key::Space, NONE),
+        ];
+        let got = take_commands(&mut ev, false, false);
+        assert_eq!(
+            got,
+            [
+                Command::CloseWindow,
+                Command::CloseAllWindows,
+                Command::PlayStop
+            ]
+        );
+        assert_eq!(ev.len(), 2, "unmatched events stay: {ev:?}");
+        // A focused button: Space belongs to it, ⌘ shortcuts still work.
+        let mut ev = vec![key(Key::Space, NONE), key(Key::F, CMD)];
+        assert_eq!(take_commands(&mut ev, false, true), [Command::Filter]);
+        assert_eq!(ev.len(), 1);
+        // Typing into a field: nothing fires, nothing is consumed.
+        let mut ev = vec![key(Key::Space, NONE), key(Key::W, CMD)];
+        assert!(take_commands(&mut ev, true, true).is_empty());
+        assert_eq!(ev.len(), 2);
+        // Key repeat: only the zoom steps repeat.
+        let rep = |k: Key| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: CMD,
+        };
+        let mut ev = vec![rep(Key::Minus), rep(Key::W)];
+        assert_eq!(take_commands(&mut ev, false, false), [Command::ZoomBack]);
+        assert!(ev.is_empty());
+    }
+
+    /// Runs a frame of a headless egui context with a text field; `focus` gives it the focus.
+    fn frame(
+        ctx: &egui::Context,
+        text: &mut String,
+        focus: bool,
+        events: Vec<Event>,
+    ) -> Vec<Command> {
+        let mut got = Vec::new();
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            got = dispatch(ui.ctx());
+            let r = ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("field")));
+            if focus {
+                r.request_focus();
+            }
+        });
+        out.drop_without_applying_deltas();
+        got
+    }
+
+    #[test]
+    fn shortcuts_are_ignored_while_a_text_edit_has_focus() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        // No focus: ⌘W and Space fire.
+        frame(&ctx, &mut text, false, Vec::new());
+        let got = frame(
+            &ctx,
+            &mut text,
+            false,
+            vec![key(Key::W, CMD), key(Key::Space, NONE)],
+        );
+        assert_eq!(got, [Command::CloseWindow, Command::PlayStop]);
+        // Focus the field; then the same keys do nothing and reach the field.
+        frame(&ctx, &mut text, true, Vec::new());
+        frame(&ctx, &mut text, true, Vec::new());
+        assert!(ctx.text_edit_focused());
+        let got = frame(
+            &ctx,
+            &mut text,
+            true,
+            vec![
+                key(Key::W, CMD),
+                key(Key::Space, NONE),
+                Event::Text(" ".into()),
+            ],
+        );
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(text, " ", "the field got the space");
+    }
+
+    #[test]
+    fn enabling_rules() {
+        let mut env = CmdEnv::default();
+        assert!(env.check(Command::OpenFile).is_ok());
+        assert!(env.check(Command::CloseAllWindows).is_ok());
+        assert!(env.check(Command::SaveAs).is_err());
+        assert!(env.check(Command::Filter).is_err());
+        assert!(env.check(Command::PlayStop).is_err());
+        assert!(env.check(Command::CloseWindow).is_err());
+        env.document = true;
+        env.sonogram = true;
+        env.windows = 1;
+        env.tools
+            .insert(Command::Filter, Err("set the H markers".into()));
+        env.tools.insert(Command::Copy, Ok(()));
+        assert_eq!(
+            env.check(Command::Filter),
+            Err("set the H markers".to_string())
+        );
+        assert!(env.check(Command::Copy).is_ok());
+        assert!(env.check(Command::PlayStop).is_ok());
+        assert!(env.check(Command::CloseWindow).is_ok());
+        assert!(env.check(Command::NextWindow).is_err());
+        env.windows = 2;
+        assert!(env.check(Command::NextWindow).is_ok());
+    }
+
+    #[test]
+    fn shortcut_texts() {
+        let ctx = egui::Context::default();
+        // Fonts exist after the first frame.
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert!(shortcut_text(&ctx, Command::Tile).is_empty());
+        let s = shortcut_text(&ctx, Command::SaveAs);
+        assert!(s.contains('S'), "{s}");
+        let t = with_shortcut(&ctx, "Filter", Command::Filter);
+        assert!(t.starts_with("Filter\nShortcut: "), "{t}");
+    }
+}

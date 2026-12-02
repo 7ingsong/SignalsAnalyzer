@@ -9,7 +9,8 @@ use sa_analysis::fsk::{self, BitMapping, FskDemodParams, aof, bitview, demod, hi
 use sa_analysis::phaseplane::BitFormat;
 use sa_core::{OpRecord, Signal, SignalParams};
 
-use crate::{RawArgs, cli_selection, load_signal, op_error, parse_pair};
+use crate::{RawArgs, TableFormat, cli_selection, load_signal, op_error, parse_pair, print_csv};
+use sa_analysis::export;
 
 /// A loaded file with the Signals Analyzer metadata it carries (Save As / `sa op`).
 pub struct Doc {
@@ -74,12 +75,29 @@ pub struct AofArgs {
     /// histogram peaks are listed too.
     #[arg(long)]
     hist: bool,
-    /// Write the points as CSV (t_s,f_hz,q).
+    /// Write the points as CSV (t_s,f_hz,q,good) to this file.
     #[arg(long, value_name = "CSV")]
     csv: Option<PathBuf>,
     /// Print the result as JSON (without the points).
     #[arg(long)]
     json: bool,
+    /// Output: text, json, or csv (the table chosen by --table).
+    #[arg(long = "format", value_enum, default_value_t = TableFormat::Text)]
+    out_format: TableFormat,
+    /// Table printed by --format csv: points, histogram (bins with points) or tones.
+    #[arg(long, value_enum, default_value_t = AofTable::Points)]
+    table: AofTable,
+}
+
+/// Table of `sa aof --format csv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AofTable {
+    /// Every block: t_s, f_hz, q, good.
+    Points,
+    /// Histogram bins with points: f_lo_hz, f_hi_hz, f_hz, count.
+    Histogram,
+    /// Tones of the histogram mode: tone_hz, points, spacing_hz.
+    Tones,
 }
 
 pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
@@ -98,13 +116,17 @@ pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
     p.min_quality = a.min_quality;
     let r = aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
     if let Some(path) = &a.csv {
-        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(w, "t_s,f_hz,q")?;
-        for pt in &r.points {
-            writeln!(w, "{:.6},{:.4},{:.4}", pt.t, pt.f, pt.q)?;
-        }
+        std::fs::write(path, export::aof_points_table(&r).to_csv())?;
     }
-    if a.json {
+    if a.out_format == TableFormat::Csv {
+        let t = match a.table {
+            AofTable::Points => export::aof_points_table(&r),
+            AofTable::Histogram => export::aof_histogram_table(&r),
+            AofTable::Tones => export::aof_tones_table(&r),
+        };
+        return print_csv(out, &t);
+    }
+    if a.json || a.out_format == TableFormat::Json {
         let v = serde_json::json!({
             "points": r.points.len(),
             "block": r.params.block,
@@ -181,6 +203,9 @@ pub struct CountFreqsArgs {
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
+    /// Output: text, json, or csv (the grid: one row per line, occupied, peak).
+    #[arg(long = "format", value_enum, default_value_t = TableFormat::Text)]
+    out_format: TableFormat,
 }
 
 pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
@@ -194,7 +219,11 @@ pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
     let (s0, s1) = sel.time_clamped(x.len()).unwrap_or((0, x.len()));
     let hz = a.hz || d.params.hz_scale;
     let r = histogram::count_freqs_values(&x[s0..s1], a.lo, a.hi);
-    if a.json {
+    if a.out_format == TableFormat::Csv {
+        let c = r.map_err(|e| anyhow::anyhow!("Count freqs: {e}"))?;
+        return print_csv(out, &export::count_freqs_table(&c.grid, &c.peaks, hz));
+    }
+    if a.json || a.out_format == TableFormat::Json {
         let v = match &r {
             Ok(c) => serde_json::json!({
                 "ok": true, "grid": c.grid.n, "step": c.grid.step, "hz_scale": hz,

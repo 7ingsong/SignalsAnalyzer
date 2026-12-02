@@ -13,7 +13,10 @@ use sa_core::{Selection, Signal};
 use sa_gen::{OfdmModulation, OfdmPreset, OfdmSpec};
 
 use crate::fsk_cmd::load_doc;
-use crate::{RawArgs, SaveFormat, cli_selection, op_error, parse_pair, save_signal};
+use crate::{
+    RawArgs, SaveFormat, TableFormat, cli_selection, op_error, parse_pair, print_csv, save_signal,
+};
+use sa_analysis::export;
 
 /// OFDM subcommands.
 #[derive(Debug, Subcommand)]
@@ -54,6 +57,9 @@ pub struct Input {
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
+    /// Output: text, json, or csv (find-ct: the candidates; channels: one row per channel).
+    #[arg(long = "format", value_enum, default_value_t = TableFormat::Text)]
+    out_format: TableFormat,
 }
 
 impl Input {
@@ -288,7 +294,31 @@ pub struct PseudoArgs {
 }
 
 /// Run an OFDM subcommand.
-pub fn run(cmd: &OfdmCmd, out: &mut impl Write) -> Result<()> {
+pub fn run(mut cmd: OfdmCmd, out: &mut impl Write) -> Result<()> {
+    let input = match &mut cmd {
+        OfdmCmd::FindCt(a) => Some(&mut a.input),
+        OfdmCmd::Adp(a) => Some(&mut a.input),
+        OfdmCmd::KList(a) => Some(&mut a.input),
+        OfdmCmd::Calc(_) => None,
+        OfdmCmd::Channels(a) => Some(&mut a.input),
+        OfdmCmd::Pseudo(a) => Some(&mut a.input),
+    };
+    if let Some(i) = input {
+        i.json |= i.out_format == TableFormat::Json;
+    }
+    let csv_ok = matches!(cmd, OfdmCmd::FindCt(_) | OfdmCmd::Channels(_));
+    let csv = match &cmd {
+        OfdmCmd::FindCt(a) => a.input.out_format == TableFormat::Csv,
+        OfdmCmd::Adp(a) => a.input.out_format == TableFormat::Csv,
+        OfdmCmd::KList(a) => a.input.out_format == TableFormat::Csv,
+        OfdmCmd::Calc(_) => false,
+        OfdmCmd::Channels(a) => a.input.out_format == TableFormat::Csv,
+        OfdmCmd::Pseudo(a) => a.input.out_format == TableFormat::Csv,
+    };
+    if csv && !csv_ok {
+        bail!("--format csv: only `ofdm find-ct` and `ofdm channels` print a CSV table");
+    }
+    let cmd = &cmd;
     match cmd {
         OfdmCmd::FindCt(a) => find_ct(a, out),
         OfdmCmd::Adp(a) => adp(a, out),
@@ -362,6 +392,10 @@ fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
         None => (None, false),
     };
     let stab_ls = stab.as_ref().map(|s| s.ls);
+    if a.input.out_format == TableFormat::Csv {
+        let n = r.candidates.len().min(a.top);
+        return print_csv(out, &export::ct_table(&r.candidates[..n]));
+    }
     if a.input.json {
         let mut v = serde_json::to_value(&r)?;
         v["elapsed_s"] = serde_json::json!(elapsed);
@@ -806,6 +840,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     let pts = a
         .bin
         .map(|b| ch.constellation(b, a.relative, a.each, a.start_plus, None));
+    if a.input.out_format == TableFormat::Csv {
+        return print_csv(out, &export::channels_table(&ch));
+    }
     if a.input.json {
         let mut v = serde_json::to_value(&ch)?;
         if let Some(p) = &pts {

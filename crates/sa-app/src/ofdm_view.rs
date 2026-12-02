@@ -930,6 +930,7 @@ impl OfdmWin {
         }
         let mut clicked: Option<(CtCandidate, bool)> = None;
         let mut sort = None;
+        crate::export::csv_button(ui, "find_ct", || sa_analysis::export::ct_table(&rows));
         egui::ScrollArea::vertical()
             .id_salt(("ofdm_results", self.id))
             .max_height(h)
@@ -2189,6 +2190,9 @@ impl OfdmWin {
         if let Some(h) = a.dominant_modulation().and_then(ChannelMod::hint) {
             ui.label(RichText::new(format!("Hint: {h}")).color(YELLOW));
         }
+        crate::export::csv_button(ui, "ofdm_channels", || {
+            sa_analysis::export::channels_table(a)
+        });
         let mut pick = None;
         egui::ScrollArea::vertical()
             .id_salt(("ofdm_mod", self.id))

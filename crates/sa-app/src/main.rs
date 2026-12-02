@@ -4,7 +4,9 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod commands;
 mod explorer;
+mod export;
 mod fsk_view;
 mod gen_dialog;
 mod harmonics_view;
@@ -146,7 +148,9 @@ struct Args {
     /// `--open harmonics` of the Harmonics window), `presets` (the R / S preset list),
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
-    /// `generator` (the File › Generate signal… dialog). Repeatable.
+    /// `generator` (the File › Generate signal… dialog), `shortcuts` (Help › Keyboard
+    /// Shortcuts) or `menu-file` / `menu-view` / `menu-functions` / `menu-windows` /
+    /// `menu-help` (that menu of the menu bar, with its shortcuts). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -154,6 +158,10 @@ struct Args {
     /// (whitespace-separated, no quoting).
     #[arg(long, value_name = "SA GEN ARGS", allow_hyphen_values = true)]
     generate: Option<String>,
+    /// Screenshot mode: also save the content of the topmost window (as File › Export
+    /// image…) to this PNG or PDF file.
+    #[arg(long, value_name = "PNG|PDF")]
+    export_window: Option<PathBuf>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -259,14 +267,26 @@ fn main() -> eframe::Result {
     let _ = args.maximize;
     let (mut show_popup, mut show_presets, mut show_open, mut show_generator) =
         (false, false, false, false);
+    let (mut show_shortcuts, mut show_menu) = (false, None);
     for s in &args.show {
-        match s.to_ascii_lowercase().as_str() {
+        let s = s.to_ascii_lowercase();
+        let menu = s.strip_prefix("menu-").and_then(|m| {
+            commands::Menu::ALL
+                .into_iter()
+                .find(|x| x.title().eq_ignore_ascii_case(m))
+        });
+        match s.as_str() {
             "popup" | "menu" => show_popup = true,
             "presets" | "rs" => show_presets = true,
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
+            "shortcuts" | "keys" => show_shortcuts = true,
+            _ if menu.is_some() => show_menu = menu,
             _ => {
-                eprintln!("unknown --show '{s}' (popup, presets, open, generator)");
+                eprintln!(
+                    "unknown --show '{s}' (popup, presets, open, generator, shortcuts, \
+                     menu-file, menu-view, menu-functions, menu-windows, menu-help)"
+                );
                 std::process::exit(2);
             }
         }
@@ -323,6 +343,9 @@ fn main() -> eframe::Result {
         prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         show_generator,
         generate,
+        show_shortcuts,
+        show_menu,
+        export_window: args.export_window,
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,
