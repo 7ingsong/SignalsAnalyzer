@@ -6,7 +6,8 @@
 //!
 //! The windows shown in a frame are registered ([`Mdi::windows`]: id, title, content area) for
 //! the keyboard commands (X-2: Close window, Next / Previous window) and the image export
-//! (E-4); the title bar has a popup menu with `Export image...` and `Close`.
+//! (E-4); the title bar has a popup menu with `Help on this window` (X-1), `Export image...`
+//! and `Close`.
 //!
 //! Positions are applied through `egui::Window::fixed_rect` for one frame (egui then keeps the
 //! rectangle — position and `Resize` state — in its own memory), or every frame while
@@ -49,6 +50,8 @@ pub struct Mdi {
     close_req: HashSet<Id>,
     /// "Export image..." chosen in a title-bar popup menu.
     export_req: Option<Id>,
+    /// "Help on this window" chosen in a title-bar popup menu (X-1).
+    help_req: Option<Id>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
@@ -212,6 +215,17 @@ impl Mdi {
         self.export_req.take()
     }
 
+    /// The window whose title-bar popup asked for "Help on this window" (X-1).
+    pub fn take_help(&mut self) -> Option<Id> {
+        self.help_req.take()
+    }
+
+    /// Ask for the help of window `id` (as its title-bar popup item does).
+    #[cfg(test)]
+    pub fn request_help(&mut self, id: Id) {
+        self.help_req = Some(id);
+    }
+
     /// Placement of a window for a session (E-5), relative to `area.min`: its normal
     /// rectangle and whether it is maximized / collapsed. `None` for a window not shown yet.
     pub fn placement(&self, id: Id, area: Rect) -> Option<sa_session::Placement> {
@@ -362,6 +376,7 @@ impl Mdi {
         let mut collapse = false;
         let mut close = false;
         let mut export = false;
+        let mut help = false;
         let mut content = Rect::NOTHING;
         let mut bar_rect = Rect::NOTHING;
         let resp = w.show(ctx, |ui| {
@@ -375,6 +390,14 @@ impl Mdi {
                 toggle = true;
             }
             hdr.context_menu(|ui| {
+                if ui
+                    .button("Help on this window")
+                    .on_hover_text("The User Guide at the section about this window (F1)")
+                    .clicked()
+                {
+                    help = true;
+                    ui.close();
+                }
                 if ui
                     .button("Export image...")
                     .on_hover_text("Save the content of this window as PNG or PDF")
@@ -464,6 +487,9 @@ impl Mdi {
         }
         if export {
             self.export_req = Some(id);
+        }
+        if help {
+            self.help_req = Some(id);
         }
         if toggle {
             self.toggle(id);

@@ -76,6 +76,9 @@ windows); Undo / Redo of operations, closed windows, marker and sonogram edits.
 **Export**: Save As WAV / RAW with metadata (fractional sample rate, Br, carrier), window
 images as PNG / PDF, result tables as CSV, bit streams as 0/1, bytes or HEX.
 
+**Help**: the built-in user guide with search and context help (F1), and interactive tours of
+the analysis workflows on generated signals (in place of SA's Demo clips).
+
 **CLI**: every analysis is also available from the `sa` command-line tool.
 
 ## Download and install
@@ -125,8 +128,11 @@ X11 or Wayland with libxkbcommon, a Vulkan or OpenGL driver, fontconfig, and ALS
    triangle, **ADP** refines Br and counts the channels, **Channels** shows the per-channel
    constellations and pilots.
 
-**Help ▸ Keyboard Shortcuts** (⌘/) lists all shortcuts (⌘ is Ctrl on Linux and Windows). The
-[user guide](docs/USER_GUIDE.md) describes every window and function.
+**Help ▸ Tours** walks through these workflows step by step on generated signals (First steps,
+PSK/QAM, FSK/MFSK, OFDM), with **Do it for me** on every step. **Help ▸ Keyboard Shortcuts**
+(⌘/) lists all shortcuts (⌘ is Ctrl on Linux and Windows). The
+[user guide](docs/USER_GUIDE.md) describes every window and function; it is built in as
+**Help ▸ User Guide...**, and **F1** opens it at the section of the topmost window.
 
 ## Command-line tool `sa`
 

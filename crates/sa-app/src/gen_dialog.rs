@@ -22,6 +22,11 @@ pub enum GenAction {
     SaveAs(GenSpec, SaveFormat),
 }
 
+/// Window id of the Signal Generator (context help, X-1).
+pub fn window_id() -> egui::Id {
+    egui::Id::unique("signal_generator")
+}
+
 /// State of the Signal Generator dialog (kept while the app runs, so the last settings are
 /// shown again).
 #[derive(Debug, Clone)]
@@ -89,6 +94,7 @@ impl GenDialog {
         let mut open = true;
         let mut action = None;
         egui::Window::new("Signal Generator")
+            .id(window_id())
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
