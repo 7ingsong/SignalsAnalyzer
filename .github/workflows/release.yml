@@ -26,12 +26,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
+          # Both macOS targets in one job: free accounts get few macOS runners.
+          - name: macos
             os: macos-latest
             target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
+            target2: x86_64-apple-darwin
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -56,7 +55,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}${{ matrix.target2 && format(',{0}', matrix.target2) || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -65,40 +64,47 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p sa-app -p sa-cli
 
-      - name: Package (macOS .app bundle + CLI)
+      - name: Build (second macOS target)
+        if: matrix.target2
+        run: cargo build --release --locked --target ${{ matrix.target2 }} -p sa-app -p sa-cli
+
+      - name: Package (macOS .app bundles + CLI)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           VER="${TAG#v}"
-          OUT="SignalsAnalyzer-${TAG}-${{ matrix.name }}"
-          BIN="target/${{ matrix.target }}/release"
-          APP="$OUT/Signals Analyzer.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "$BIN/signals-analyzer" "$APP/Contents/MacOS/"
-          cp "$BIN/sa" "$OUT/"
-          cat > "$APP/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>Signals Analyzer</string>
-            <key>CFBundleDisplayName</key><string>Signals Analyzer</string>
-            <key>CFBundleIdentifier</key><string>io.github.7ingsong.signalsanalyzer</string>
-            <key>CFBundleExecutable</key><string>signals-analyzer</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${VER}</string>
-            <key>CFBundleVersion</key><string>${VER}</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
-          cp README.md "$OUT/"
-          # Ad-hoc signature (not notarized): first launch needs right-click > Open.
-          codesign --force --deep --sign - "$APP"
-          codesign --force --sign - "$OUT/sa"
-          ditto -c -k --keepParent "$OUT" "$OUT.zip"
-          echo "ASSET=$OUT.zip" >> "$GITHUB_ENV"
+          : > assets.txt
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            T="${pair%%:*}"; NAME="${pair##*:}"
+            OUT="SignalsAnalyzer-${TAG}-${NAME}"
+            BIN="target/${T}/release"
+            APP="$OUT/Signals Analyzer.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "$BIN/signals-analyzer" "$APP/Contents/MacOS/"
+            cp "$BIN/sa" "$OUT/"
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0"><dict>' \
+              '<key>CFBundleName</key><string>Signals Analyzer</string>' \
+              '<key>CFBundleDisplayName</key><string>Signals Analyzer</string>' \
+              '<key>CFBundleIdentifier</key><string>io.github.7ingsong.signalsanalyzer</string>' \
+              '<key>CFBundleExecutable</key><string>signals-analyzer</string>' \
+              '<key>CFBundlePackageType</key><string>APPL</string>' \
+              "<key>CFBundleShortVersionString</key><string>${VER}</string>" \
+              "<key>CFBundleVersion</key><string>${VER}</string>" \
+              '<key>LSMinimumSystemVersion</key><string>11.0</string>' \
+              '<key>NSHighResolutionCapable</key><true/>' \
+              '</dict></plist>' > "$APP/Contents/Info.plist"
+            plutil -lint "$APP/Contents/Info.plist"
+            cp README.md "$OUT/"
+            # Ad-hoc signature (not notarized): first launch needs right-click > Open.
+            codesign --force --deep --sign - "$APP"
+            codesign --force --sign - "$OUT/sa"
+            ditto -c -k --keepParent "$OUT" "$OUT.zip"
+            echo "$OUT.zip" >> assets.txt
+          done
+          echo "ASSET<<EOF" >> "$GITHUB_ENV"; cat assets.txt >> "$GITHUB_ENV"; echo "EOF" >> "$GITHUB_ENV"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'

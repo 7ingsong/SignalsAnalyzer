@@ -5,7 +5,7 @@
 #   scripts/test.sh all                      everything (~16 min on an idle machine)
 # Always -j 4. Run one at a time on the machine.
 set -e
-. "$HOME/.cargo/env"
+if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 mode=${1:-fast}; shift 2>/dev/null || true
 targets() { for f in crates/*/tests/*.rs; do n=$(basename "$f" .rs); case $n in m6*) [ "$1" = ofdm ] && printf ' --test %s' "$n";; *) [ "$1" = fast ] && printf ' --test %s' "$n";; esac; done; }
 case $mode in
