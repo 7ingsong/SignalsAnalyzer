@@ -586,6 +586,10 @@ pub struct Derived {
     pub params: SignalParams,
 }
 
+/// Largest deviation of a Filter / Remove band DC gain from 1 for its output to keep the
+/// phase detector's Hz scale (0.1 % of the absolute frequency).
+const DC_KEPT_TOL: f64 = 1e-3;
+
 /// Separator between a parent title and the operation label.
 pub const TITLE_SEP: &str = " ▸ ";
 
@@ -1386,13 +1390,17 @@ impl Operation {
                 || (parent.hz_scale
                     && (matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)
                         || (sig.info.kind == SignalKind::Real
-                            && sel.freq.is_some_and(|(lo, hi)| {
-                                let has_dc = lo.min(hi) <= 0.0;
-                                match self.kind {
-                                    OpKind::Filter => has_dc,
-                                    OpKind::RemoveBand => !has_dc,
-                                    _ => false,
-                                }
+                            && matches!(self.kind, OpKind::Filter | OpKind::RemoveBand)
+                            && sel.freq.is_some_and(|band| {
+                                // 0 Hz kept: the filter's DC gain is 1 (a band starting at 0
+                                // or within a fraction of the transition width of it).
+                                let g = spectral::real_dc_gain(
+                                    sig.info.sample_rate,
+                                    band,
+                                    self.kind == OpKind::Filter,
+                                    &p.band_spec(),
+                                );
+                                (g - 1.0).abs() < DC_KEPT_TOL
                             })))),
             // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
             // are tagged with their sample rate, so after Resample they are not used as they

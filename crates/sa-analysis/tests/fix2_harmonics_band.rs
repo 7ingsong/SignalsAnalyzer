@@ -139,3 +139,65 @@ fn auto_psk8_wide_band() {
         }
     }
 }
+
+/// QPSK with an adjacent carrier 10 dB below it inside the H band: the carrier pulls the
+/// decision-free centroid, but the strongest line N·Fc, whose triplet clearly dominates,
+/// stays a candidate and wins. (At N = 8 the carrier's own products in z^8 are stronger than
+/// the 8-PSK line, so the H band must exclude it — not tested.)
+#[test]
+fn adjacent_carrier_does_not_move_the_line() {
+    let mut bad = Vec::new();
+    for complex in [false, true] {
+        let fc = if complex { 250.5 } else { 1750.5 };
+        for (c, n) in [(Constellation::Qpsk, 4u32)] {
+            let s = signal(c, complex, fc);
+            let p_sig = sa_gen::power(&s.samples);
+            for off in [-1100.0, -900.0, 700.0, 900.0, 1100.0] {
+                // A carrier 10 dB below the PSK's power.
+                let amp_db = 10.0 * (p_sig / 10.0).log10();
+                let tone = if complex {
+                    sa_gen::complex_tone(SR, 40_000, fc + off, 10f64.powf(amp_db / 20.0))
+                } else {
+                    sa_gen::tone(
+                        SR,
+                        40_000,
+                        fc + off,
+                        (2.0f64).sqrt() * 10f64.powf(amp_db / 20.0),
+                        0.3,
+                    )
+                };
+                let x: sa_core::Samples = match (&s.samples, &tone) {
+                    (sa_core::Samples::Real(a), sa_core::Samples::Real(b)) => a
+                        .iter()
+                        .zip(b.iter())
+                        .map(|(a, b)| a + b)
+                        .collect::<Vec<f32>>()
+                        .into(),
+                    (sa_core::Samples::Complex(a), sa_core::Samples::Complex(b)) => a
+                        .iter()
+                        .zip(b.iter())
+                        .map(|(a, b)| a + b)
+                        .collect::<Vec<_>>()
+                        .into(),
+                    _ => unreachable!(),
+                };
+                let sig = Signal::new(x, SR, "psk+carrier");
+                let half = off.abs() + 200.0;
+                let sel = Selection::default().with_freq(fc - half, fc + half);
+                let hp = HarmonicsParams {
+                    n,
+                    ..HarmonicsParams::default()
+                };
+                let r = involution::harmonics(&sig, &sel, &hp, &no_progress).unwrap();
+                let e = r.line.map_or(f64::NAN, |l| l.carrier - fc);
+                if e.is_nan() || e.abs() > 0.01 {
+                    bad.push(format!(
+                        "{} N {n} carrier {off:+} Hz: Fc err {e:+.3} Hz",
+                        if complex { "I/Q" } else { "real" }
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

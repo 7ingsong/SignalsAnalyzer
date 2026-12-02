@@ -381,19 +381,27 @@ pub fn analyse(
             let w = x.as_complex().unwrap_or(&[]);
             // comb_centre looks at ±3 members: centre its search on the member nearest the
             // decision-free estimate N·coarse (the most prominent peak of a flat PSK-16 comb
-            // can be 4 members out with a tight H band).
-            let anchor = m0.freq + ((f64::from(n) * coarse - m0.freq) / d).round() * d;
-            // Measured there: m0 + k·d carries k times the error of d, enough to land on a
-            // null of the line's DTFT for k = 4 over a few seconds.
-            let anchor = if anchor.abs() <= reach && (anchor - m0.freq).abs() > 0.5 * d {
+            // can be 4 members out with a tight H band). The anchor is measured there (m0 +
+            // k·d carries k times the error of d, enough to land on a null of the line's
+            // DTFT for k = 4 over a few seconds) and used only if the measurement is Ok and
+            // the strongest line m0 does not clearly dominate it: an adjacent interferer can
+            // pull the centroid several Br away, and m0 must then stay a candidate.
+            let guess = m0.freq + ((f64::from(n) * coarse - m0.freq) / d).round() * d;
+            let anchor = if guess.abs() <= reach && (guess - m0.freq).abs() > 0.5 * d {
                 measure::line(
                     &x,
                     (0, len),
                     prep.sr_w,
-                    (anchor - 0.25 * d, anchor + 0.25 * d),
+                    (guess - 0.25 * d, guess + 0.25 * d),
                     &sa_dsp::no_progress,
                 )?
-                .map_or(anchor, |l| l.freq)
+                .filter(|l| l.status.is_ok())
+                .map(|l| l.freq)
+                .filter(|&a| {
+                    triplet(w, prep.sr_w, m0.freq, d)
+                        < crate::phaseplane::COMB_CLEAR_RATIO * triplet(w, prep.sr_w, a, d)
+                })
+                .unwrap_or(m0.freq)
             } else {
                 m0.freq
             };
