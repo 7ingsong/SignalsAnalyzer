@@ -1,3 +1,8 @@
+// Release builds on Windows are GUI-subsystem executables: no console window behind the app.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! Signals Analyzer desktop application.
 
 mod aof_view;
@@ -100,6 +105,9 @@ struct Args {
     /// Turn ALC on.
     #[arg(long)]
     alc: bool,
+    /// Turn HRes on (SA 6.1.2.0 wavelet line-enhancing mode).
+    #[arg(long)]
+    hres: bool,
     /// Initial time zoom A:B seconds.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     view_time: Option<(f64, f64)>,
@@ -346,6 +354,7 @@ fn main() -> eframe::Result {
         window,
         palette,
         alc: args.alc,
+        hres: args.hres,
         show_waveform: args.waveform,
         image_db: args.image,
         top_db: args.top,
@@ -406,7 +415,11 @@ fn main() -> eframe::Result {
         .with_title("Signals Analyzer")
         .with_inner_size([w, h])
         .with_min_inner_size([640.0, 400.0])
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(true)
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/icon-256.png"))
+                .expect("embedded app icon is a valid PNG"),
+        );
     if shot {
         // Screenshot mode: visible, focused and on top, so the OS does not consider the window
         // occluded (the app also asks eframe to paint while hidden, see `SaApp::logic`).

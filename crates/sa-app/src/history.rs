@@ -474,6 +474,28 @@ mod tests {
         }
     }
 
+    /// HRes is part of the sonogram settings: Undo / Redo and the session file keep it, and
+    /// sessions saved before it existed load with HRes off.
+    #[test]
+    fn hres_round_trips_and_defaults_off() {
+        let mut on = settings(1024);
+        on.hres = true;
+        let j = serde_json::to_value(on).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SonoSettings>(j.clone()).unwrap(),
+            on
+        );
+        let mut old = j;
+        old.as_object_mut().unwrap().remove("hres");
+        let back: SonoSettings = serde_json::from_value(old).unwrap();
+        assert!(!back.hres);
+        assert_ne!(
+            settings(1024),
+            on,
+            "an HRes toggle is a settings change (Undo)"
+        );
+    }
+
     fn settings(fft: usize) -> SonoSettings {
         SonoSettings {
             fft_size: fft,
@@ -485,6 +507,7 @@ mod tests {
             palette: sa_render::Palette::default(),
             auto_level: true,
             edge_hz: None,
+            hres: false,
         }
     }
 

@@ -122,6 +122,8 @@ pub struct StartupView {
     pub view_time: Option<(f64, f64)>,
     /// Zoom to this frequency range (Hz).
     pub view_freq: Option<(f64, f64)>,
+    /// HRes on.
+    pub hres: bool,
 }
 
 /// Which window the sonogram body belongs to (popup menu and lower toolbar).
@@ -155,6 +157,9 @@ pub struct SonoSettings {
     pub auto_level: bool,
     /// Edge of the band operations, Hz (`None`: automatic).
     pub edge_hz: Option<f64>,
+    /// HRes (SA 6.1.2.0); absent in sessions saved before it existed (off).
+    #[serde(default)]
+    pub hres: bool,
 }
 
 /// Session state of a sonogram window ([`SonogramView::session_state`]).
@@ -366,6 +371,7 @@ impl SonogramView {
         };
         self.window = o.window;
         self.beta = o.beta;
+        self.hres = o.hres;
         self.map = o.map;
         self.palette = o.palette;
         self.info_on = o.info_on;
@@ -394,6 +400,7 @@ impl SonogramView {
             palette: self.palette,
             auto_level: self.auto_level,
             edge_hz: self.edge_hz,
+            hres: self.hres,
         }
     }
 
@@ -415,6 +422,7 @@ impl SonogramView {
         self.palette = s.palette;
         self.auto_level = s.auto_level;
         self.edge_hz = s.edge_hz;
+        self.hres = s.hres;
         if self.model.set_params(self.params()).is_err() {
             let d = StftParams::default();
             self.fft_size = d.fft_size;
@@ -513,6 +521,7 @@ impl SonogramView {
             self.palette = p;
         }
         self.map.alc |= st.alc;
+        self.hres |= st.hres;
         self.show_waveform |= st.show_waveform;
         if let Some(i) = st.image_db {
             self.map.range_db = i;
@@ -552,6 +561,7 @@ impl SonogramView {
                 WindowKind::Kaiser { .. } => WindowKind::Kaiser { beta: self.beta },
                 w => w,
             },
+            hres: self.hres,
         }
     }
 
@@ -877,11 +887,22 @@ impl SonogramView {
             );
             ui.checkbox(&mut self.map.alc, "").on_hover_text(tip);
             ui.label("HRes");
-            ui.add_enabled(false, egui::Checkbox::without_text(&mut self.hres))
-                .on_disabled_hover_text(
-                    "HRes (high-resolution sonogram, SA 6.1.2.0) is not implemented in this \
-                     version",
-                );
+            if ui
+                .checkbox(&mut self.hres, "")
+                .on_hover_text(
+                    "HRes (HighResolution, SA 6.1.2.0): a wavelet-based mode that strongly \
+                     lowers the noise level of the sonogram and brings out spectral lines — for \
+                     finding clock lines and studying harmonics (also speech, FSK/MFSK). Line \
+                     levels are kept; the floor, broadband energy and leakage are dimmed by up \
+                     to 30 dB.\n\nSA's warning: the high detail often overwhelms with small \
+                     details more than it helps, so it is not for everyday use. It is \
+                     resource-heavy: turn it off while navigating the file. Off by default.",
+                )
+                .changed()
+                && let Err(e) = self.model.set_params(self.params())
+            {
+                eprintln!("invalid sonogram parameters ({e})");
+            }
             ui.label("Info");
             let tip = crate::commands::with_shortcut(
                 ui.ctx(),

@@ -4,3 +4,7 @@
 /.claude/settings.local.json
 *.exe
 /testdata/local/
+
+# Notes and screenshots from the original program's help (not redistributed)
+/docs/SA_UI_SPEC.md
+/docs/sa_help_img/

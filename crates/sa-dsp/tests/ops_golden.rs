@@ -125,6 +125,7 @@ fn filter_on_noise_via_stft() {
         fft_size: 1024,
         hop: 512,
         window: WindowKind::BlackmanHarris,
+        hres: false,
     };
     let stft = Stft::new(p, sa_core::SignalKind::Real).unwrap();
     let avg = |s: &Samples| {

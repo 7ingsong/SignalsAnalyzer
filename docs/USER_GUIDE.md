@@ -1,0 +1,557 @@
+# Signals Analyzer user guide
+
+This guide describes the desktop application `signals-analyzer`. The same operations are
+available from the command line, see [CLI.md](CLI.md). The original program's help
+(signals.radioscanner.ru) remains the reference for the method; this guide covers how this
+re-implementation works and where it differs.
+
+Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
+
+## Contents
+
+1. [Basic rules](#basic-rules)
+2. [Opening files](#opening-files)
+3. [The sonogram window](#the-sonogram-window)
+4. [Signal preparation](#signal-preparation)
+5. [Measuring Br and the carrier](#measuring-br-and-the-carrier)
+6. [PSK/QAM analysis](#pskqam-analysis)
+7. [FSK/MFSK analysis](#fskmfsk-analysis)
+8. [OFDM analysis](#ofdm-analysis)
+9. [Signal generator](#signal-generator)
+10. [Saving, sessions and undo](#saving-sessions-and-undo)
+11. [Export](#export)
+12. [Keyboard shortcuts](#keyboard-shortcuts)
+13. [Screenshot mode](#screenshot-mode)
+14. [Known limitations](#known-limitations)
+
+## Basic rules
+
+* **Source files are never modified.** They are opened read-only, and saving over a source
+  file is refused (this also applies to CSV, image and screenshot outputs).
+* **Every operation opens a new window.** The result is a new document titled with its
+  provenance, for example `q.wav ▸ Filter 1500–2100 Hz`, so you can compare "before" and
+  "after" side by side. **Tools ▸ History** shows the document graph; click a node to focus
+  its window.
+* **Long operations run in the background.** The status bar shows progress and a **Stop**
+  button; the interface stays responsive.
+* **Markers are the input.** The V markers (time) and H markers (frequency) of the active
+  window are the input of every function. Buttons that need markers are disabled until you
+  set them, and their tooltip says what is missing.
+* **Measured parameters propagate.** Br, the carrier and n-Ary measured in one window are
+  passed on to the derived documents and to PhasePlane, the demodulators and the OFDM module.
+
+## Opening files
+
+### The Open file explorer
+
+**File ▸ Open file...** (⌘O) is SA's own explorer (SA 6.1.1.3 and later; there is no separate
+"Open As Data"). It has:
+
+* the folder tree and a file list with the detected type, and a fast search;
+* the header information of the selected file ("express data": white for 16-bit mono PCM,
+  yellow otherwise);
+* a **quick preview** of the whole file: the envelope and a small sonogram with an automatic
+  level, for the selected file and, with **Auto preview**, for the file under the pointer.
+
+The preview runs in a cancellable job and reads at most 16 MiB in strided chunks, so
+multi-gigabyte recordings preview at once. The last folder is remembered.
+
+**Use options** reads the file as raw data:
+
+* **Bits**: 8u / 8s / 16 / 24 / 32 / float 32 / float 64, with presets cf32, cs16, cs8, cu8;
+* **byte order** A / B;
+* **Channels**: `All - I/Q` or `Ch - N`;
+* **Data start** (bytes to skip), **Freq rate** (sample rate) and the **pre-scaler** (gain).
+
+Every change updates the preview.
+
+### WAV files
+
+WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
+WAVE_FORMAT_EXTENSIBLE. Stereo files load channel L, or both channels as I/Q.
+
+### Raw and SDR files
+
+Files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm .sigmf-data`)
+that are dropped on the window or given on the command line open the explorer with **Use
+options** switched on. Other files without a RIFF header are refused, with a hint to use
+Use options (or `sa ... --raw` on the command line).
+
+The options are prefilled from:
+
+* a Save As sidecar (`<file>.json`), or
+* the file name: `_48000SPS`, `2.4Msps`, `_10845000HZ`, `_14485kHz` and gqrx names. The last
+  frequency token is taken as the centre frequency and shown in Info. A `kHz` / `MHz` token
+  is never taken as the sample rate.
+
+On the command line, `--raw cf32 --sr 48000` (and optionally `--data-start BYTES`,
+`--prescale X`) opens a raw file without the explorer:
+
+```sh
+signals-analyzer rec_48000SPS.cf32               # explorer with Use options prefilled
+signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
+```
+
+## The sonogram window
+
+### Upper toolbar
+
+`SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info`
+
+| Control | Meaning |
+|---|---|
+| **SizeFFT** | FFT size (default 1024) |
+| **Shear** | Step between FFT blocks; quick choices Size, Size/2, Size/4, Size/8 |
+| **Image** | Dynamic range shown below **Top**; this combo also holds the automatic level and the Top value |
+| **WinF** | Window: Kaiser (with β), Hann, Hamming, Blackman, Blackman-Harris, Flat-top, Rectangular |
+| **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
+| **ALC** | Automatic level control |
+| **HRes** | High-resolution sonogram (SA 6.1.2.0): suppresses the noise floor (≈ −29 dB) and brings out spectral lines, for clock-line and harmonic search. Resource-heavy and off by default; turn it off while navigating. CLI: `sa sonogram --hres` |
+| **Info** | The Info overlay (⌘I) |
+
+Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
+sonogram tiles in the background while the old image stays visible.
+
+The sonogram is max-pooled in time and in frequency to the screen resolution, so short bursts
+and narrow lines stay visible even at SizeFFT 65536; zooming in shows the full resolution.
+Areas without data (before the start or after the end of the file) are dark blue.
+
+**Automatic level.** By default the display level is automatic: Top = the 99.5th percentile
+of the visible sonogram + 5 dB, kept between median + 35 dB and median + Image − 6 dB. It is
+recomputed when the view, SizeFFT, Shear, WinF or Image change (not on every frame). The
+bottom of the palette is Top − Image. For a Filter result the statistics come only from the
+kept band (otherwise the stop band would be the median and the pass band would saturate).
+Typing a Top value switches the automatic level off (`--top DB` on the command line).
+`sa sonogram` uses the same automatic level unless `--top` is given.
+
+### Info overlay
+
+The semi-transparent block in the upper-right corner shows:
+
+* **Fu, Fc, Fl, dF**: the H markers (upper, centre, lower, width);
+* **t1, t2, dT, S**: the V markers (`dT` as `MM:SS.mmm.uuu`);
+* **Br**: the last Measurement of Freq / ADP / any Br measurement in a working window
+  (33.33 by default, as in SA);
+* **Sc**: the last Measurement of Freq in the Harmonics window (the window's Fc until
+  measured).
+
+Br and Sc are session-wide, as in SA: modules take them as defaults when they open, and
+**Windows ▸ CloseAllWindows** resets them. **Options ▸ Info by default** turns the overlay on
+or off in every sonogram window.
+
+### Mouse and trackpad
+
+| Action | Effect |
+|---|---|
+| Drag one of the four marker lines (±5 px, resize cursor on hover) | Move only that line |
+| Left-drag in an empty area | New V markers (time); the H markers stay |
+| Shift + left-drag or right-drag in the sonogram; left-drag on the frequency axis | New H markers (frequency); the V markers stay |
+| ⌘/Ctrl + left-drag | New V × H rectangle (both pairs) |
+| Left-drag on the time axis | New V markers |
+| Double-click | Hide the markers / show them again (replaces SA's "combine markers" double-click) |
+| Wheel, two-finger scroll | Pan time |
+| ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
+| ⌥/Alt + wheel or pinch | Zoom frequency around the pointer |
+| Middle-drag | Pan time |
+| Right click (no drag) | Popup menu: Save as ▸, Wave Form module, Measurement of Freq, Auto define params, Correction of BR |
+| Scroll bar under the sonogram | Drag or click to move through the file |
+
+The same scheme is shown as a hint line under every sonogram, also in derived windows, and
+in **Help ▸ Markers and mouse**.
+
+### Lower toolbar
+
+The lower toolbar has SA's functions in SA's order. The tooltip of each button reads
+"N. name", and a disabled button says what it needs.
+
+| # | Button | # | Button |
+|---|---|---|---|
+| 1 | Zoom to the H band (and V interval) | 14 | Ph: PhasePlane |
+| 2 | Zoom: step back | 15 | ACF |
+| 3 | Zoom: full reset | 16 | AOF |
+| 4 | Process indicator | – | CCF, OFDM |
+| 5 | Stop (cancels the running jobs and the sonogram) | 17 | Phase detector (FreqDet) |
+| 6 | ▶ Play V | 18 | Hard limiter |
+| 7 | ■ Stop playback | 19 | I/Q → Real |
+| 8 | Filter (keep the H band) | 20 | Shift band down (direct translation) |
+| 9 | Remove V × H rectangle | 21 | Shift band down with inversion |
+| 10 | Remove H band | – | In-band inversion |
+| – | Double half-wave detector | 22 | Copy V fragment |
+| 11 | Quadrature amplitude detector (AmpDet) | 23 | R: Resample |
+| 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional) |
+| – | dT (derivative) | 25 | S: Shift spectrum |
+| 13 | xⁿ: Harmonics | | |
+
+The functions that SA's panel does not have are in the **Tools** menu: Spectrum, X^N: suggest
+n-Ary, Edge, Waveform strip, Palette, Signal info, History, Open bit stream..., and the
+submenus **Tools ▸ Sonogram** and **Tools ▸ Lower toolbar** (every toolbar function with its
+SA number and shortcut).
+
+### Windows
+
+Inner windows have **Maximize / Restore** and **Close** buttons in their title bar;
+double-clicking the title toggles Maximize. A maximized window fills the main window and
+follows its size. **Windows ▸ Tile / Cascade** arranges the signal windows; several
+PhasePlane windows can be open at the same time.
+
+## Signal preparation
+
+Every operation runs in the background and opens its result in a new window; the source
+window is never changed. The lower toolbar shows short labels; the table uses the full names.
+
+| Operation | Toolbar | What it does | Needs |
+|---|---|---|---|
+| Filter | 8 | Keep the H band: steep zero-phase FIR, edges outside the band, ≥ 90 dB stop band | H |
+| Remove band | 10 | Cut the H band (same filter) | H |
+| Remove rectangle | 9 | Cut the H band between the V markers only (5 ms crossfades) | V + H |
+| Shift band down | 20 | Move the H band to just above 0 Hz (guard: 5 % of the bandwidth) | H |
+| Shift band down (inv.) | 21 | The same with spectrum inversion | H |
+| Invert spectrum | in-band inversion | Mirror inside the H band, or the whole spectrum without H markers | – |
+| I/Q → Real | 19 | Complex at SR → real at 2·SR, f → f + SR/2 | I/Q |
+| Limiter | 18 | Ideal (hard) limiter | – |
+| Derivative | dT | Sample-to-sample derivative | – |
+| Copy fragment | 22 | The V fragment, sample-exact | V |
+| Resample | 23 + value | Fractional target SR (e.g. 8061.58); polyphase windowed sinc, ≥ 90 dB | – |
+| Shift spectrum | 25 + value | Shift by a fractional Δf (real signals via the analytic signal) | – |
+| Play | 6 / 7 | Play the V fragment or the whole file on the default audio device; any other action stops it | – |
+
+**Edge** (Tools ▸ Edge) sets the transition width of the band operations. The default, *auto*,
+is 2 × the sonogram bin width (`2·SR/SizeFFT`); the tooltip shows the resulting filter length.
+
+Results larger than 2³¹ samples or half of the physical memory are refused with a message.
+
+## Measuring Br and the carrier
+
+| Function | Where | Result |
+|---|---|---|
+| Envelope (quadrature amplitude detector) | 11 | \|z\| of the analytic signal of the H band (the whole band without H), V fragment or whole record, mean removed. Its spectrum shows a line at Br for PSK/QAM |
+| MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
+| ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (lag, 1/lag) |
+| CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
+| Spectrum | Tools ▸ Spectrum | Averaged spectrum: SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Right-click → Measurement of Freq of the Fl–Fu range |
+| Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
+| Measurement of Freq | popup menu | The strongest line in V × H, better than 0.01 Hz on clean tones, with SNR and accuracy; **Set as Br / Set as Carrier / Copy** |
+| Correction of BR | popup menu | Resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) |
+
+Every window has a **Params bar** with the current **Br** and **Carrier** and their source
+(measured, ADP or manual). Typing a value makes it manual. Derived windows inherit the
+parameters, and the History panel shows them.
+
+### WaveForm window
+
+Open it with the popup menu → **Wave Form module**. It is a min/max-decimated time plot (I, Q
+and |z| for I/Q signals) with:
+
+* left-drag to set the V markers (shared with the sonogram), with the F/G/D/E readout;
+* Zoom to V, Full, Auto Y or Scale / Offset, Full screen;
+* **LPF** (cut-off, cycles), **HPF** / DC block;
+* Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
+  of Freq, Spectrum, Save As.
+
+Results of the WF functions open as WF windows; **Sonogram** switches the view.
+
+## PSK/QAM analysis
+
+### Harmonics (X^N)
+
+Toolbar 13 (⇧⌘X), needs V × H. The window shows the spectrum of the selection raised to the
+power N (normalized as `z^N/|z|^(N−1)` by default) with a marker at N·Fc:
+
+* ◀ / ▶ change N; the Carrier field has ±1 / ±0.1 / ±0.01 Hz steps; click in the plot to
+  move the marker;
+* **Measurement of Freq** of the line (the result is divided by N), **Set as Carrier**,
+  **Set n-Ary**, **PhasePlane**.
+
+The first run searches N = 2, 4, 8, 16 and suggests the smallest N with a clear line (a weak
+line at N = 4 hints at QAM). The sidelines N·Fc ± Br give Br. A pair of lines without a
+centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing). For
+PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid
+of the signal.
+
+### PhasePlane
+
+Toolbar 14 (⌘P), needs V × H; several PhasePlane windows can be open.
+
+**Settings.** Mode *Spectrum* or *Phase plane*. Br, Carrier and n-Ary are bound to the Params
+bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-DQPSK, or
+QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
+PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
+Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+
+**Displays.** Points (density heatmap), Transitions, Trajectory, Angles (with histogram and
+peak list), Eye (I and Q); Absolute or Relative; ▶ Start / ■ Stop with speed, delay (tail
+length), brightness and Erase.
+
+**Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
+baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
+warnings (for example a real signal whose carrier is too close to 0 Hz).
+
+**Bits.** 0/1, bytes, HEX with `x`, or the code map (32 symbols, 64 for QAM-64); differential
+decoding (phase steps); Swap I/Q (the other OQPSK lock state); Copy / Save.... The signal
+selector loads another window's document.
+
+### ISD corrector
+
+A panel inside PhasePlane: a blind, fractionally spaced equalizer.
+
+* Criterion: AM and/or X^N, degree; **Improved** (decision-directed after convergence);
+  blocks, taps.
+* **Step / Auto / Stop / Reset**; a convergence plot (MER and cost per step); the X^N
+  spectrum of the corrected signal with the expected lines; Before / After constellation.
+* **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
+  PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
+
+The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
+to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
+
+## FSK/MFSK analysis
+
+### Phase detector
+
+Toolbar 17 (⇧⌘P), needs H. Output: the instantaneous frequency of the H band in **Hz**.
+
+* Exact phase difference about the band centre: linear over the whole band; soft band edges,
+  so keyed signals do not ring.
+* At low SNR, clicks are held and the output is limited to the band ±25 %.
+* A V fragment is processed with margins as long as the filters' reach.
+* **A Br stored in the document** (Params bar, ADP, a saved file's metadata, or `br=`)
+  **switches on the automatic LPF**: Gaussian, −6 dB at 1.5·Br for MFSK, or at Br when the
+  document's n-Ary is 2 (no overshoot). `fc=...` sets the cut-off, `lpf=off` disables it.
+* For FSK the lowest implementation loss comes from a tight H band: the tones ± Br/2 (the
+  demodulator shows this tip).
+
+The result opens as a WF window whose values are marked as Hz (kept by Copy, LPF, Resample
+and in saved files).
+
+### WF window: Sum and Count freqs
+
+* **Sum** shows the level histogram (green on a Hz scale, light blue otherwise) with two H
+  markers (left-drag; right-click a marker's triangle to fix it, one at a time), Hz/px zoom
+  0.5…0.01 and a pan slider.
+* **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
+  correction. When another grid fits about as well it says **Ambiguous** and lists the
+  alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
+  may be 2N−1" is shown when weak peaks sit on the midlines of the grid. Moving a marker or the
+  V fragment clears the result.
+* **Set n-Ary** writes n-Ary and Shift.
+* **FSK-2 / MFSK** send the V fragment to a demodulator (the histogram markers become its
+  level markers); **VMW** opens the raster.
+
+### FSK-2 / MFSK demodulator
+
+* Br (Enter), levels 2…256.
+* **Auto phase sync** (default): the clock line of the transitions with a coarse Br search
+  ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br" when it
+  is not clear. Or a coarse phase slider, plus a fine phase.
+* Integrate-and-dump decisions. Default: the central half symbol for FSK-2, a point sample for
+  MFSK (the window would average in the transitions of close levels; C4FM gains from 0.5 at low
+  SNR). The level display always shows point samples, that is the true levels.
+* **Double half-wave detector**: the centre c is frozen at the middle of the markers when it
+  is switched on and can be edited; the markers then sit on the folded levels.
+* The signal plot shows the zero-beat lines (boundaries), the decision instants, the
+  extreme-level markers (red), the inner level lines (blue) and the decision line (yellow), all
+  draggable; an eye diagram and the histogram of the values at the sync instants (C4FM shows its
+  four levels).
+* Bits: Natural / Gray / APCO-25 / custom map, Invert, Differential; 0/1, bytes, HEX `x` or
+  code map; an inversion check (run lengths); Copy / Save / **Bit viewer**.
+
+### AOF
+
+Toolbar 16, needs V × H. L and S (samples), Start / Stop / progress; a time × frequency scatter
+(low-quality blocks in grey); a histogram with the tones, their spacing and the recommended L
+(⅓ of the shortest element; *Use L = ...*); Set n-Ary / Set Shift.
+
+### VMW
+
+Rows of length T (the V-marker Δt), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
+0.1° steps), stroboscopic step 1…1000, row height 2…10 px, γ / offset / contrast, a start
+slider and the wheel. Right-drag along a slanted feature corrects T. **Auto align** measures the
+period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
+frame is enough, with about 1e-7 relative accuracy.
+
+### Bit viewer
+
+Opened from PhasePlane, the demodulators, or **Tools ▸ Open bit stream...**:
+
+* rows of adjustable width with suggested widths (FFT autocorrelation pooled over the
+  multiples of a period, computed in the background, block-wise in O(max period) memory;
+  frames up to 16 384 bits);
+* sync word search (0/1 or `0x...`, error tolerance, inverted; background job);
+* Invert / Differential (the periods are recomputed);
+* the file format is guessed or chosen (0/1, HEX with `x` / `0x`, bytes).
+
+## OFDM analysis
+
+The **OFDM** toolbar button (⇧⌘O) opens the OFDM window on the V × H selection. It has four
+tabs:
+
+* **Find CT**: MinBr / MaxBr (or LS in samples), Symbols (red below 40), Find CT / Stop. The
+  2-D LS/LU search of the correlation triangle fills a results table (sortable by Am or K;
+  double-click opens the channel analysis) and a triangle map (auto-scaled, positive part only,
+  a yellow LU marker on the rising side: click or drag to move it, ←/→ step it). Stepping by
+  counts and by symbols, the Symbols slider and a stability readout; a review monitor (1024
+  samples with a start slider, the cyclic prefix of every symbol shaded).
+* **ADP**: block size and iterations; the exact Br, the number of channels, the frequency
+  offset, LU / LG / LS (fractional LU), Shift and K. **Set Params** writes Br, Shift and LU/LG
+  into the document; **Shift to the optimal position** makes a new document; **Use virtual
+  shift**.
+* **Calculator K**: the List of K with the Magic K matches highlighted, the reference table,
+  the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
+  CT and ADP are repeated and Br before / after is compared).
+* **Channels**: the FFT spectrum of the current symbol with the channel strip (click: channel,
+  double-click: lowest channel); the constellation of the channel (absolute or relative, Each /
+  Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
+  modulation per channel and model A / B / C; the channels × symbols matrix.
+
+Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`. All heavy
+work runs in background jobs.
+
+## Signal generator
+
+**File ▸ Generate signal...** (⇧⌘N) opens the generator dialog; **File ▸ Demo...** opens
+ready-made 20 s, 8000 Hz test signals. The dialog has the same settings as `sa gen` (every
+control is a CLI flag, and the equivalent command is shown in the dialog):
+
+* PSK-N and QAM-16/32/64 with rectangular, RRC (α) or Gaussian (B·T) pulses, plus OQPSK,
+  multipath and Doppler; π/4-DQPSK;
+* MSK / GMSK (B·T), FSK / MFSK-N (shift, levels), GFSK (h, B·T), C4FM;
+* OFDM with a cyclic prefix (N channels, spacing Fd/LU, Br = Fd/(LU+LG), pilots, service
+  symbols, offset), with the presets `windrm`, `mil39`, `cis12`, `drm` and `test2`;
+  pseudo-OFDM;
+* tones and noise; any signal with added tones and white Gaussian noise at a given SNR (the
+  full-band SNR, not Es/N0).
+
+Generation runs as a background job; the result records `op = generate` with its parameters.
+
+## Saving, sessions and undo
+
+### Save As
+
+Right-click the sonogram → **Save as ▸ WaveFile / DataFile** (⇧⌘S): WAV float32 / PCM16, or RAW
+float32 / int16; I/Q as stereo WAV or interleaved RAW.
+
+* A fractional sample rate is kept exactly: WAV files get an extra `saSR` chunk (read back by
+  this program; the header holds the rounded rate), RAW files a `<file>.json` sidecar that the
+  explorer's Use options is prefilled from.
+* **The document's metadata is kept**: WAV files get an `saOP` chunk (JSON: the operation, Br /
+  carrier / n-Ary with their sources, demodulation hints), RAW files a `"meta"` entry in the
+  sidecar. Reopening restores the parameters, and a reopened ISD output opens PhasePlane with
+  clock sync and RRC off.
+* Saving over a source file is refused.
+
+### Sessions
+
+**File ▸ Save Session...** (⌥⌘S) and **Open Session...** (⌥⌘O) store and restore a
+`.sasession` file (JSON, no samples): the sources (absolute path, how they were opened, and a
+fingerprint), the operation graph with its parameters, the markers, the window layout and the
+session's Br / Sc. Opening a session re-runs the operation chain in the background (cancellable,
+with progress); missing sources are reported in a dialog. `sa session info` / `sa session
+replay` do the same on the command line.
+
+### Undo and redo
+
+**Tools ▸ Undo** (⌘Z) / **Redo** (⇧⌘Z) cover the operation graph (new windows, reopen), closing
+windows (one or a branch), moving the V/H markers and the sonogram settings (SizeFFT, Shear,
+WinF, Image and so on). Br, Sc, the carrier and n-Ary are not undone: they are written by the
+program (measurements, ADP) and tied to the session-wide Br / Sc.
+
+## Export
+
+* **Images**: **File ▸ Export image...** (⇧⌘E) or the window title menu saves the content of
+  a window as PNG or single-page PDF.
+* **Tables**: the **Export CSV...** buttons write result tables (Measurement of Freq, ADP,
+  Spectrum peaks, AOF, Count freqs, OFDM Find CT and Channels) as CSV: RFC 4180 with LF line
+  ends, UTF-8 without BOM, a dot as the decimal separator, ±∞ as `inf` / `-inf`. `sa ...
+  --format csv` writes exactly the same bytes.
+* **Bit streams**: from PhasePlane, the FSK/MFSK demodulators and the bit viewer (0/1, bytes,
+  HEX with `x`, or code-map symbols).
+
+## Keyboard shortcuts
+
+**Help ▸ Keyboard Shortcuts** (⌘/) lists all of them. Shortcuts do not fire while a text field
+has focus or a modal dialog is open.
+
+| Shortcut | Command | Shortcut | Command |
+|---|---|---|---|
+| ⌘O | Open file... | ⌘= | 1. Zoom to markers |
+| ⇧⌘N | Generate signal... | ⌘- | 2. Zoom: step back |
+| ⌥⌘O / ⌥⌘S | Open / Save Session... | ⌘0 | 3. Zoom: full reset |
+| ⇧⌘S | Save as WaveFile... | Space | 6 / 7. Play / Stop |
+| ⇧⌘E | Export image... | ⌘F | 8. Filter |
+| ⌘W / ⌥⌘W | Close window / CloseAllWindows | ⇧⌘X | 13. Harmonics |
+| ⌘\` / ⇧⌘\` | Next / previous window | ⌘P | 14. PhasePlane |
+| ⇧⌘M | Maximize / Restore | ⇧⌘A | 15. ACF |
+| ⌘Z / ⇧⌘Z | Undo / Redo | ⇧⌘O | OFDM |
+| ⌘I | Info overlay | ⇧⌘P | 17. Phase detector |
+| ⌘L | ALC | ⌘D | 20. Shift band down |
+| ⌘/ | Keyboard Shortcuts | ⇧⌘C | 22. Copy V fragment |
+| ⌘Q | Exit | ⌘R | 23. Resample |
+
+SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, and ←/→
+move the OFDM marker.
+
+## Screenshot mode
+
+For visual checks and documentation the app can render a window, save a PNG and exit:
+
+```sh
+signals-analyzer --screenshot out.png --size 1400x900 [options] files...
+```
+
+| Option | Meaning |
+|---|---|
+| `--size WxH` | Window size in logical points |
+| `--iq`, `--raw cf32 --sr 48000`, `--data-start`, `--prescale` | How to read the files |
+| `--fft`, `--hop`, `--win`, `--beta`, `--palette`, `--image`, `--top`, `--alc`, `--waveform` | Sonogram settings |
+| `--view-time A:B`, `--view-freq LO:HI` | Initial zoom |
+| `--select-time A:B`, `--select-freq LO:HI` | V and H markers |
+| `--op NAME --op-arg KEY=VALUE` | Apply an operation to the first file (with the `--select-*` markers) |
+| `--derived-select-time`, `--derived-select-freq` | Markers on the `--op` result |
+| `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm |
+| `--measure freq\|adp` | Run a measurement |
+| `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `shortcuts` or a menu (`menu-file`, `menu-tools`...) |
+| `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |
+| `--export-window FILE` | Also export the topmost window as PNG or PDF |
+| `--session FILE` | Open a saved session |
+| `--timeout S` | Timeout in seconds (default 30) |
+
+`--open` and `--measure` act on the `--op` result (with the `--derived-select-*` markers) or,
+without `--op`, on the file.
+
+The program waits until the files are loaded and the visible sonogram tiles are computed (or
+the timeout expires), saves the PNG in physical pixels and quits. Stereo files load channel L,
+or I/Q with `--iq`. The explorer is never shown in screenshot mode unless `--show open` is
+given. A file that fails to open is shot at once with the error. A watchdog thread exits the
+process 15 s after the timeout if no frame could be rendered, so it never hangs.
+
+Exit codes: 0 = saved, 1 = the PNG could not be written, 3 = no frame was rendered.
+
+Example (the main window with an Info overlay on a generated QPSK signal):
+
+```sh
+sa gen qpsk --freq 1800 --baud 600 --dur 10 --snr 25 -o qpsk.wav
+signals-analyzer --screenshot shot.png --size 1400x900 \
+    --select-time 2:6 --select-freq 1400:2200 qpsk.wav
+```
+
+## Known limitations
+
+* **HRes** follows SA's purpose, not its unpublished algorithm: a per-column wavelet significance mask with a time context. About 13 % of noise bins stay at full level as speckle, a weak line can lose 1–2.5 dB, and steep floor edges show a narrow ridge.
+* **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
+  Quick.
+* **Double-click** on the sonogram toggles the markers instead of SA's "combine markers".
+* **PhasePlane AFC**: with about 5 Hz/s carrier drift plus a large carrier error, PSK-8/16 can
+  rarely (4 of 72 runs) lock exactly Br/M off with both lamps green; see the `phaseplane`
+  module documentation.
+* **GMSK/MSK/GFSK helper** (`fsk-params`) handles binary FSK only (a rectangular-pulse signal
+  with 3 or more levels is an error). Below about 20 dB Es/N0 the label says "low confidence".
+  GMSK B·T 0.2 at 20 dB without LPF reads about 0.165 (−18 %).
+* **Count freqs** at 10 dB in-band SNR with 128 or more lines can still pick a wrong grid
+  without an "Ambiguous" flag (2 of 108 cases in the test matrix); at 15 dB and above, none.
+* **AOF**: the frequencies of the extreme tones are biased by up to about 2 Hz with very short
+  blocks (L ≈ ⅓ symbol); the spacing stays within ±1 Hz.
+* **Phase detector LPF**: the default is 1.5·Br for MFSK and Br for n-Ary 2 (Gaussian) instead
+  of SA's ≈ 0.6·Br. The lower cut-off leaves inter-symbol interference on MFSK with large level
+  jumps and gains nothing for FSK-2 with integrate-and-dump decisions (measured, see
+  `sa_analysis::fsk::AUTO_LPF_BR_FACTOR`).

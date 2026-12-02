@@ -1,0 +1,167 @@
+name: Release
+
+# Builds release binaries for macOS (Apple Silicon and Intel), Linux and Windows
+# when a version tag (v*) is pushed, and publishes them as a GitHub release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Both macOS targets in one job: free accounts get few macOS runners.
+          - name: macos
+            os: macos-latest
+            target: aarch64-apple-darwin
+            target2: x86_64-apple-darwin
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Linux system packages (eframe/wgpu/winit/rfd, cpal/ALSA)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libvulkan-dev libfontconfig1-dev libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}${{ matrix.target2 && format(',{0}', matrix.target2) || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sa-app -p sa-cli
+
+      - name: Build (second macOS target)
+        if: matrix.target2
+        run: cargo build --release --locked --target ${{ matrix.target2 }} -p sa-app -p sa-cli
+
+      - name: Package (macOS .app bundles + CLI)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          : > assets.txt
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            T="${pair%%:*}"; NAME="${pair##*:}"
+            OUT="SignalsAnalyzer-${TAG}-${NAME}"
+            BIN="target/${T}/release"
+            APP="$OUT/Signals Analyzer.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp assets/icon/icon.icns "$APP/Contents/Resources/icon.icns"
+            cp "$BIN/signals-analyzer" "$APP/Contents/MacOS/"
+            cp "$BIN/sa" "$OUT/"
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0"><dict>' \
+              '<key>CFBundleName</key><string>Signals Analyzer</string>' \
+              '<key>CFBundleDisplayName</key><string>Signals Analyzer</string>' \
+              '<key>CFBundleIdentifier</key><string>io.github.7ingsong.signalsanalyzer</string>' \
+              '<key>CFBundleExecutable</key><string>signals-analyzer</string>' \
+              '<key>CFBundleIconFile</key><string>icon</string>' \
+              '<key>CFBundlePackageType</key><string>APPL</string>' \
+              "<key>CFBundleShortVersionString</key><string>${VER}</string>" \
+              "<key>CFBundleVersion</key><string>${VER}</string>" \
+              '<key>LSMinimumSystemVersion</key><string>11.0</string>' \
+              '<key>NSHighResolutionCapable</key><true/>' \
+              '</dict></plist>' > "$APP/Contents/Info.plist"
+            plutil -lint "$APP/Contents/Info.plist"
+            cp README.md "$OUT/"
+            # Ad-hoc signature (not notarized): first launch needs right-click > Open.
+            codesign --force --deep --sign - "$APP"
+            codesign --force --sign - "$OUT/sa"
+            ditto -c -k --keepParent "$OUT" "$OUT.zip"
+            echo "$OUT.zip" >> assets.txt
+          done
+          echo "ASSET<<EOF" >> "$GITHUB_ENV"; cat assets.txt >> "$GITHUB_ENV"; echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          OUT="SignalsAnalyzer-${TAG}-${{ matrix.name }}"
+          BIN="target/${{ matrix.target }}/release"
+          mkdir -p "$OUT"
+          cp "$BIN/signals-analyzer" "$BIN/sa" README.md "$OUT/"
+          tar -czf "$OUT.tar.gz" "$OUT"
+          echo "ASSET=$OUT.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "SignalsAnalyzer-$env:TAG-${{ matrix.name }}"
+          $bin = "target/${{ matrix.target }}/release"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "$bin/signals-analyzer.exe", "$bin/sa.exe", README.md -Destination $out
+          Compress-Archive -Path $out -DestinationPath "$out.zip"
+          "ASSET=$out.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Signals Analyzer ${{ env.TAG }}
+          generate_release_notes: true
+          body: |
+            Offline analyzer of recorded radio signals (a modern clone of Signals Analyzer 6.2.6.7).
+
+            Downloads:
+            - macOS (Apple Silicon / Intel): `Signals Analyzer.app` plus the `sa` command-line tool. The app is ad-hoc signed and not notarized: on first launch right-click the app and choose Open.
+            - Linux x86_64: `signals-analyzer` and `sa` (needs X11/Wayland, Vulkan or OpenGL, ALSA).
+            - Windows x86_64: `signals-analyzer.exe` and `sa.exe`.
+
+            Verify downloads with `SHA256SUMS.txt`.
+          files: dist/*
