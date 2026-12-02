@@ -835,13 +835,30 @@ pub fn save(
     ctx: &JobContext,
 ) -> JobBody {
     ctx.check()?;
-    let m = meta.as_deref();
+    Ok(
+        write_signal(&path, &samples, sample_rate, format, meta.as_deref())
+            .map(|()| JobResult::Saved(path.clone())),
+    )
+}
+
+/// Write `samples` to `path` in `format` with the Signals Analyzer metadata `meta` (WAV saOP
+/// chunk / RAW sidecar); the error is a user-facing message.
+fn write_signal(
+    path: &std::path::Path,
+    samples: &Samples,
+    sample_rate: f64,
+    format: SaveFormat,
+    meta: Option<&str>,
+) -> Result<(), String> {
+    // Readers open the file as I/Q when its metadata says so.
+    let meta = meta.map(|m| sa_core::DocMeta::with_iq(m, matches!(samples, Samples::Complex(_))));
+    let meta = meta.as_deref();
     let r = match format {
         SaveFormat::WavF32 => {
-            sa_io::write_wav_file_meta(&path, &samples, sample_rate, WavSampleFormat::Float32, m)
+            sa_io::write_wav_file_meta(path, samples, sample_rate, WavSampleFormat::Float32, meta)
         }
         SaveFormat::WavPcm16 => {
-            sa_io::write_wav_file_meta(&path, &samples, sample_rate, WavSampleFormat::Pcm16, m)
+            sa_io::write_wav_file_meta(path, samples, sample_rate, WavSampleFormat::Pcm16, meta)
         }
         SaveFormat::RawF32 | SaveFormat::RawI16 => (|| {
             use std::io::Write;
@@ -850,24 +867,119 @@ pub fn save(
             } else {
                 SampleType::I16
             };
-            let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
-            sa_io::write_raw(&mut w, &samples, t, Endianness::Little)?;
+            let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+            sa_io::write_raw(&mut w, samples, t, Endianness::Little)?;
             w.flush()?;
             // Sidecar with the exact SR and format; Open As Data prefills from it.
             sa_io::write_sidecar_meta(
-                &path,
+                path,
                 &RawFormat {
                     sample_type: t,
                     endianness: Endianness::Little,
                     interleaved_iq: matches!(samples, Samples::Complex(_)),
                     sample_rate,
                 },
-                m,
+                meta,
             )
         })(),
     };
-    Ok(r.map(|()| JobResult::Saved(path.clone()))
-        .map_err(|e| format!("{}: {e}", path.display())))
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Where File › Generate signal… puts the generated signal (GEN-2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenTarget {
+    /// A new document window without a file.
+    Open,
+    /// Write the file, then open it.
+    Save { path: PathBuf, format: SaveFormat },
+}
+
+/// File › Generate signal… (GEN-1, GEN-2): synthesize `spec` (the same `sa_gen::generate` as
+/// `sa gen`) and open it as a new document, or save it with its settings in the file's
+/// metadata and open the file.
+pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, if target == GenTarget::Open { 0.9 } else { 0.7 });
+    let g = match sa_gen::generate(&spec, &progress) {
+        Ok(g) => g,
+        Err(sa_gen::GenError::Cancelled) => return Err(Cancelled),
+        Err(e) => return Ok(Err(format!("Generate signal: {e}"))),
+    };
+    let op = OpRecord::new(sa_gen::spec::GENERATE_OP, spec.op_params());
+    let title = spec.title();
+    let cli = spec.cli_line();
+    match target {
+        GenTarget::Open => {
+            ctx.check()?;
+            let signal = Signal::new(g.samples, g.sample_rate, title.clone());
+            let overview =
+                overview::compute(&signal.samples, g.sample_rate, overview::DEFAULT_BUCKETS);
+            Ok(Ok(JobResult::Loaded(Box::new(Loaded {
+                title,
+                signal,
+                overview,
+                op,
+                details: vec![
+                    ("Generated".into(), spec.kind.label().into()),
+                    ("Command".into(), cli),
+                ],
+                parent: None,
+                params: SignalParams::default(),
+                open_as: OpenAs::Sonogram,
+            }))))
+        }
+        GenTarget::Save { path, format } => {
+            ctx.check()?;
+            let clipped = if matches!(format, SaveFormat::WavPcm16 | SaveFormat::RawI16) {
+                pcm16_clip_count(&g.samples)
+            } else {
+                0
+            };
+            let meta = sa_analysis::ops::doc_meta(&op, &SignalParams::default()).to_json();
+            if let Err(e) = write_signal(&path, &g.samples, g.sample_rate, format, Some(&meta)) {
+                return Ok(Err(e));
+            }
+            let complex = matches!(g.samples, Samples::Complex(_));
+            drop(g);
+            let source = match format {
+                SaveFormat::WavF32 | SaveFormat::WavPcm16 => LoadSource::Wav(if complex {
+                    ChannelSelection::IQ
+                } else {
+                    ChannelSelection::Single(0)
+                }),
+                SaveFormat::RawF32 | SaveFormat::RawI16 => {
+                    LoadSource::Raw(sa_io::guess_raw_format(&path))
+                }
+            };
+            let mut r = load(path, source, ctx)?;
+            if let Ok(JobResult::Loaded(l)) = &mut r {
+                l.details.push(("Command".into(), cli));
+                if clipped > 0 {
+                    l.details.push((
+                        "Clipped (16-bit)".into(),
+                        format!("{clipped} sample values; lower the amplitude"),
+                    ));
+                }
+            }
+            Ok(r)
+        }
+    }
+}
+
+/// Number of sample components (I and Q counted separately) that clip when quantized to
+/// 16 bits (same rounding as the writers).
+pub fn pcm16_clip_count(s: &Samples) -> usize {
+    let clips = |v: f32| {
+        let q = (f64::from(v) * 32768.0).round();
+        !(-32768.0..=32767.0).contains(&q)
+    };
+    match s {
+        Samples::Real(v) => v.iter().filter(|&&x| clips(x)).count(),
+        Samples::Complex(v) => v
+            .iter()
+            .map(|c| usize::from(clips(c.re)) + usize::from(clips(c.im)))
+            .sum(),
+    }
 }
 
 /// Prepare the playback buffer (T-2): query the output device, then resample.

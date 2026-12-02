@@ -1437,6 +1437,7 @@ pub fn doc_meta(op: &OpRecord, params: &SignalParams) -> sa_core::DocMeta {
         op,
         params: *params,
         hints,
+        iq: false,
     }
 }
 

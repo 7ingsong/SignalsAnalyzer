@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod bits_view;
 mod fsk_view;
+mod gen_dialog;
 mod harmonics_view;
 mod hist_panel;
 mod info_overlay;
@@ -132,10 +133,15 @@ struct Args {
     #[arg(long, hide = true)]
     maximize: bool,
     /// Screenshot mode: also show `popup` (the popup menu of the target window; with
-    /// `--open harmonics` of the Harmonics window) or `presets` (the R / S preset list).
-    /// Repeatable.
+    /// `--open harmonics` of the Harmonics window), `presets` (the R / S preset list) or
+    /// `generator` (the File › Generate signal… dialog). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
+    /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
+    /// arguments, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800 --pulse rrc"`
+    /// (whitespace-separated, no quoting).
+    #[arg(long, value_name = "SA GEN ARGS", allow_hyphen_values = true)]
+    generate: Option<String>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
@@ -239,17 +245,28 @@ fn main() -> eframe::Result {
         });
     }
     let _ = args.maximize;
-    let (mut show_popup, mut show_presets) = (false, false);
+    let (mut show_popup, mut show_presets, mut show_generator) = (false, false, false);
     for s in &args.show {
         match s.to_ascii_lowercase().as_str() {
             "popup" | "menu" => show_popup = true,
             "presets" | "rs" => show_presets = true,
+            "generator" | "gen" => show_generator = true,
             _ => {
-                eprintln!("unknown --show '{s}' (popup, presets)");
+                eprintln!("unknown --show '{s}' (popup, presets, generator)");
                 std::process::exit(2);
             }
         }
     }
+    let generate = match &args.generate {
+        Some(g) => match sa_gen::GenSpec::parse_args(&g.split_whitespace().collect::<Vec<_>>()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("--generate: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let mut measure = Vec::new();
     for m in &args.measure {
         measure.push(match m.to_ascii_lowercase().as_str() {
@@ -287,6 +304,8 @@ fn main() -> eframe::Result {
         raw: args.raw,
         show_popup,
         show_presets,
+        show_generator,
+        generate,
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,

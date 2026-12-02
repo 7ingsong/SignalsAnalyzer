@@ -18,14 +18,20 @@
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
 
 mod ofdm;
+mod progress;
 mod rng;
+pub mod spec;
 
 use std::f64::consts::{PI, TAU};
 
 use sa_core::{Complex32, Samples};
 
 pub use ofdm::{OfdmModulation, OfdmParams, PseudoOfdmParams, ofdm, ofdm_data, pseudo_ofdm};
+pub use progress::{Cancelled, Progress, no_progress};
 pub use rng::Rng;
+pub use spec::{GenError, GenKind, GenSpec, Generated, OfdmPreset, OfdmSpec, PulseKind, generate};
+
+use progress::{Ticker, uncancelled};
 
 /// Real sine `amp * sin(2π f t + phase)` with `n` samples at `sample_rate`.
 ///
@@ -37,15 +43,25 @@ pub fn tone(sample_rate: f64, n: usize, freq: f64, amp: f64, phase: f64) -> Samp
 
 /// Sum of real sines; each tone is `(freq_hz, amplitude, phase_rad)`.
 pub fn multitone(sample_rate: f64, n: usize, tones: &[(f64, f64, f64)]) -> Samples {
-    (0..n)
+    uncancelled(multitone_impl(sample_rate, n, tones, &Ticker::none()))
+}
+
+pub(crate) fn multitone_impl(
+    sample_rate: f64,
+    n: usize,
+    tones: &[(f64, f64, f64)],
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
+    Ok((0..n)
         .map(|i| {
-            tones
+            t.tick(i)?;
+            Ok(tones
                 .iter()
                 .map(|&(f, a, p)| a * (cycle_phase(i, f, sample_rate) + p).sin())
-                .sum::<f64>() as f32
+                .sum::<f64>() as f32)
         })
-        .collect::<Vec<f32>>()
-        .into()
+        .collect::<Result<Vec<f32>, Cancelled>>()?
+        .into())
 }
 
 /// Phase `2π·frac(i·f/sr)` of sample `i` of a tone at `f` Hz, in `[0, 2π)` (`(-2π, 0]` for
@@ -64,31 +80,70 @@ pub fn symbol_index(i: usize, sample_rate: f64, baud: f64) -> u64 {
 
 /// Complex exponential `amp * exp(j 2π f t)`; negative `freq` gives a tone below DC.
 pub fn complex_tone(sample_rate: f64, n: usize, freq: f64, amp: f64) -> Samples {
-    (0..n)
+    uncancelled(complex_tone_impl(
+        sample_rate,
+        n,
+        freq,
+        amp,
+        &Ticker::none(),
+    ))
+}
+
+pub(crate) fn complex_tone_impl(
+    sample_rate: f64,
+    n: usize,
+    freq: f64,
+    amp: f64,
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
+    Ok((0..n)
         .map(|i| {
+            t.tick(i)?;
             let ph = cycle_phase(i, freq, sample_rate);
-            Complex32::new((amp * ph.cos()) as f32, (amp * ph.sin()) as f32)
+            Ok(Complex32::new(
+                (amp * ph.cos()) as f32,
+                (amp * ph.sin()) as f32,
+            ))
         })
-        .collect::<Vec<_>>()
-        .into()
+        .collect::<Result<Vec<_>, Cancelled>>()?
+        .into())
 }
 
 /// White Gaussian noise with the given RMS. Complex noise has `rms` total
 /// (`rms / √2` per component).
 pub fn white_noise(n: usize, rms: f64, complex: bool, seed: u64) -> Samples {
+    uncancelled(white_noise_impl(n, rms, complex, seed, &Ticker::none()))
+}
+
+pub(crate) fn white_noise_impl(
+    n: usize,
+    rms: f64,
+    complex: bool,
+    seed: u64,
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
     let mut rng = Rng::new(seed);
-    if complex {
+    Ok(if complex {
         let s = rms / 2f64.sqrt();
         (0..n)
-            .map(|_| Complex32::new((rng.gaussian() * s) as f32, (rng.gaussian() * s) as f32))
-            .collect::<Vec<_>>()
+            .map(|i| {
+                t.tick(i)?;
+                Ok(Complex32::new(
+                    (rng.gaussian() * s) as f32,
+                    (rng.gaussian() * s) as f32,
+                ))
+            })
+            .collect::<Result<Vec<_>, Cancelled>>()?
             .into()
     } else {
         (0..n)
-            .map(|_| (rng.gaussian() * rms) as f32)
-            .collect::<Vec<f32>>()
+            .map(|i| {
+                t.tick(i)?;
+                Ok((rng.gaussian() * rms) as f32)
+            })
+            .collect::<Result<Vec<f32>, Cancelled>>()?
             .into()
-    }
+    })
 }
 
 /// Mean power (mean |x|²) of a signal, accumulated in `f64`.
@@ -110,15 +165,25 @@ pub fn power(samples: &Samples) -> f64 {
 /// The noise is real or complex to match `samples`. A zero-power (silent or empty) signal gets
 /// zero noise and is returned unchanged.
 pub fn add_awgn(samples: &Samples, snr_db: f64, seed: u64) -> Samples {
+    uncancelled(add_awgn_impl(samples, snr_db, seed, &Ticker::none()))
+}
+
+pub(crate) fn add_awgn_impl(
+    samples: &Samples,
+    snr_db: f64,
+    seed: u64,
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
     let p = power(samples);
     let rms = (p / 10f64.powf(snr_db / 10.0)).sqrt();
-    let noise = white_noise(
+    let noise = white_noise_impl(
         samples.len(),
         rms,
         matches!(samples, Samples::Complex(_)),
         seed,
-    );
-    match (samples, &noise) {
+        t,
+    )?;
+    Ok(match (samples, &noise) {
         (Samples::Real(s), Samples::Real(n)) => s
             .iter()
             .zip(n.iter())
@@ -132,7 +197,7 @@ pub fn add_awgn(samples: &Samples, snr_db: f64, seed: u64) -> Samples {
             .collect::<Vec<Complex32>>()
             .into(),
         _ => unreachable!("noise kind matches signal kind"),
-    }
+    })
 }
 
 /// PSK modulation order.
@@ -185,6 +250,10 @@ pub struct PskParams {
 /// PSK with rectangular pulses and random symbols: symbol `k` occupies
 /// `t ∈ [k/baud, (k+1)/baud)`, with symbol timing computed in `f64` (exact fractional Br).
 pub fn psk(p: &PskParams) -> Samples {
+    uncancelled(psk_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn psk_impl(p: &PskParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     let mut rng = Rng::new(p.seed);
     let order = p.modulation.order();
     let mut sym_index = u64::MAX;
@@ -192,6 +261,7 @@ pub fn psk(p: &PskParams) -> Samples {
     let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
     let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
     for i in 0..p.len {
+        t.tick(i)?;
         let k = symbol_index(i, p.sample_rate, p.baud);
         // Draw one symbol per symbol period (also covers periods shorter than a sample).
         while sym_index == u64::MAX || sym_index < k {
@@ -210,11 +280,11 @@ pub fn psk(p: &PskParams) -> Samples {
             out_re.push((p.amp * th.cos()) as f32);
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// Error function, |error| < 1.2e-7 (Numerical Recipes `erfcc`, Chebyshev fit).
@@ -436,6 +506,10 @@ pub struct ShapedParams {
 /// random symbols `a_k` from the constellation. Symbol `k` is centred at `(k + ½)/Br`
 /// (rectangular pulses: exactly `[k/Br, (k+1)/Br)`, as [`psk`]).
 pub fn shaped(p: &ShapedParams) -> Samples {
+    uncancelled(shaped_impl(p, &Ticker::none()))
+}
+
+fn shaped_impl(p: &ShapedParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     let mut rng = Rng::new(p.seed);
     let order = p.constellation.order();
     let half = p.pulse.half_span();
@@ -449,6 +523,7 @@ pub fn shaped(p: &ShapedParams) -> Samples {
     let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
     let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
     for i in 0..p.len {
+        t.tick(i)?;
         let (bi, bq) = if p.pulse == Pulse::Rect {
             syms[symbol_index(i, p.sample_rate, p.baud) as usize]
         } else {
@@ -473,11 +548,11 @@ pub fn shaped(p: &ShapedParams) -> Samples {
             out_re.push((p.amp * re) as f32);
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// Indices of the random symbols that [`shaped`] (and [`shaped_with`] without explicit
@@ -533,8 +608,16 @@ pub struct ShapedExtra {
 /// [`shaped`] with the options of [`ShapedExtra`] (explicit symbols, OQPSK, carrier drift,
 /// multipath). With `ShapedExtra::default()` the output is identical to [`shaped`].
 pub fn shaped_with(p: &ShapedParams, extra: &ShapedExtra) -> Samples {
+    uncancelled(shaped_with_impl(p, extra, &Ticker::none()))
+}
+
+pub(crate) fn shaped_with_impl(
+    p: &ShapedParams,
+    extra: &ShapedExtra,
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
     if extra == &ShapedExtra::default() {
-        return shaped(p);
+        return shaped_impl(p, t);
     }
     let half = p.pulse.half_span();
     let n_sym = shaped_symbol_count(p);
@@ -567,6 +650,7 @@ pub fn shaped_with(p: &ShapedParams, extra: &ShapedExtra) -> Samples {
     let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
     let qd = if extra.q_offset { 0.5 } else { 0.0 };
     for i in 0..p.len {
+        t.tick(i)?;
         let tau = i as f64 * p.baud / p.sample_rate;
         let (mut bi, mut bq) = (0.0, 0.0);
         for &(d, (hr, hi)) in &channel {
@@ -587,11 +671,11 @@ pub fn shaped_with(p: &ShapedParams, extra: &ShapedExtra) -> Samples {
             out_re.push((p.amp * re) as f32);
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// Parameters of a continuous-phase binary signal (MSK / GMSK).
@@ -619,6 +703,10 @@ pub struct MskParams {
 /// `±Br/4`, phase `π/2 · Σ a_k q(t·Br − k − ½)` with the exact integral `q` of the frequency
 /// pulse (no accumulation error), `a_k ∈ {±1}` random.
 pub fn msk(p: &MskParams) -> Samples {
+    uncancelled(msk_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn msk_impl(p: &MskParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     let mut rng = Rng::new(p.seed);
     let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
     let bits: Vec<f64> = (0..n_sym)
@@ -640,6 +728,7 @@ pub fn msk(p: &MskParams) -> Samples {
     let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
     let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
     for i in 0..p.len {
+        t.tick(i)?;
         let tau = i as f64 * p.baud / p.sample_rate;
         // Symbols fully in the past contribute a_k each; those in reach contribute a_k·q.
         let k0 = ((tau - 0.5 - half).ceil().max(0.0) as usize).min(n_sym);
@@ -660,11 +749,11 @@ pub fn msk(p: &MskParams) -> Samples {
             out_re.push((p.amp * th.cos()) as f32);
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// Parameters of a continuous-phase FSK / MFSK signal.
@@ -699,6 +788,10 @@ pub fn fsk_tone(p: &FskParams, s: u32) -> f64 {
 /// (exactly `[k/Br, (k+1)/Br)`) the frequency is [`fsk_tone`]; the phase is continuous at
 /// symbol boundaries and computed in closed form from the symbol history (no drift).
 pub fn fsk(p: &FskParams) -> Samples {
+    uncancelled(fsk_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn fsk_impl(p: &FskParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     let m = p.levels.max(1);
     let mut rng = Rng::new(p.seed);
     let n_sym = ((p.len as f64 * p.baud / p.sample_rate).ceil() as usize) + 2;
@@ -713,6 +806,7 @@ pub fn fsk(p: &FskParams) -> Samples {
     let mut out_re = Vec::with_capacity(if p.complex { 0 } else { p.len });
     let mut out_c = Vec::with_capacity(if p.complex { p.len } else { 0 });
     for i in 0..p.len {
+        t.tick(i)?;
         let k = symbol_index(i, p.sample_rate, p.baud) as usize;
         let into = i as f64 / p.sample_rate - k as f64 / p.baud;
         let dev_cycles = p.shift * (cum[k] / p.baud + dev[k] * into);
@@ -727,11 +821,11 @@ pub fn fsk(p: &FskParams) -> Samples {
             out_re.push((p.amp * th.cos()) as f32);
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// Random symbols of [`fsk`] with the same parameters (`0 ≤ s < M`, symbol `k` covers
@@ -830,6 +924,14 @@ pub struct FmParams {
 /// sample with the midpoint rule in `f64` (exact for rectangular pulses away from symbol
 /// boundaries, error ≪ 1e-9 cycles per sample for the smooth pulses).
 pub fn fm_symbols(p: &FmParams, dev: &[f64]) -> Samples {
+    uncancelled(fm_symbols_impl(p, dev, &Ticker::none()))
+}
+
+pub(crate) fn fm_symbols_impl(
+    p: &FmParams,
+    dev: &[f64],
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
     let half = p.pulse.half_span();
     let freq = |t_sym: f64| -> f64 {
         // Symbols whose centre k + ½ is within `half` of t_sym.
@@ -846,6 +948,7 @@ pub fn fm_symbols(p: &FmParams, dev: &[f64]) -> Samples {
     // Deviation phase in cycles (kept in [0, 1)).
     let mut cyc = 0.0f64;
     for i in 0..p.len {
+        t.tick(i)?;
         let cycles = cyc + (i as f64 * p.carrier / p.sample_rate).fract();
         let th = TAU * cycles;
         if p.complex {
@@ -859,11 +962,11 @@ pub fn fm_symbols(p: &FmParams, dev: &[f64]) -> Samples {
         let mid = (i as f64 + 0.5) * p.baud / p.sample_rate;
         cyc = (cyc + freq(mid) / p.sample_rate).rem_euclid(1.0);
     }
-    if p.complex {
+    Ok(if p.complex {
         out_c.into()
     } else {
         out_re.into()
-    }
+    })
 }
 
 /// APCO-25 C4FM deviation of a dibit (`b1 b0` as 0…3): 01 → +1800 Hz, 00 → +600 Hz,
@@ -882,6 +985,24 @@ pub fn c4fm_deviation(dibit: u8) -> f64 {
 /// standard is omitted, so the frequency equals the level exactly at the symbol centres).
 /// Returns the signal and the dibits (one per symbol, a few more than the signal contains).
 pub fn c4fm(sample_rate: f64, carrier: f64, len: usize, amp: f64, seed: u64) -> (Samples, Vec<u8>) {
+    uncancelled(c4fm_impl(
+        sample_rate,
+        carrier,
+        len,
+        amp,
+        seed,
+        &Ticker::none(),
+    ))
+}
+
+pub(crate) fn c4fm_impl(
+    sample_rate: f64,
+    carrier: f64,
+    len: usize,
+    amp: f64,
+    seed: u64,
+    t: &Ticker<'_>,
+) -> Result<(Samples, Vec<u8>), Cancelled> {
     let baud = 4800.0;
     let mut rng = Rng::new(seed);
     let n_sym = ((len as f64 * baud / sample_rate).ceil() as usize) + 10;
@@ -896,7 +1017,7 @@ pub fn c4fm(sample_rate: f64, carrier: f64, len: usize, amp: f64, seed: u64) -> 
         pulse: FreqPulse::RaisedCosine { alpha: 0.2 },
         complex: false,
     };
-    (fm_symbols(&p, &dev), dibits)
+    Ok((fm_symbols_impl(&p, &dev, t)?, dibits))
 }
 
 #[cfg(test)]
