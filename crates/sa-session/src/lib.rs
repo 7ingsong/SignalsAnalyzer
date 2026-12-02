@@ -296,6 +296,48 @@ pub struct NodeRecord {
     pub view: serde_json::Value,
 }
 
+/// Depth of every node in the parent graph (0 for a root, or a node whose parent is not in
+/// the graph), in linear time: each node is walked once (white → on the path → done).
+/// `Err(id)` names a node on a parent cycle.
+pub(crate) fn depths(
+    nodes: impl Iterator<Item = (u64, Option<u64>)>,
+) -> Result<std::collections::HashMap<u64, usize>, u64> {
+    use std::collections::HashMap;
+    let parent: HashMap<u64, Option<u64>> = nodes.collect();
+    let mut depth: HashMap<u64, usize> = HashMap::with_capacity(parent.len());
+    let mut on_path: std::collections::HashSet<u64> = Default::default();
+    for &start in parent.keys() {
+        if depth.contains_key(&start) {
+            continue;
+        }
+        // Walk up until a node with a known depth, a root, or the path itself (cycle).
+        let mut path = Vec::new();
+        let mut cur = Some(start);
+        let mut base = 0usize;
+        while let Some(id) = cur {
+            if let Some(&d) = depth.get(&id) {
+                base = d + 1;
+                break;
+            }
+            if !on_path.insert(id) {
+                return Err(id);
+            }
+            path.push(id);
+            cur = parent
+                .get(&id)
+                .copied()
+                .flatten()
+                .filter(|p| parent.contains_key(p));
+        }
+        // Assign from the top of the path down.
+        for (k, id) in path.iter().rev().enumerate() {
+            depth.insert(*id, base + k);
+            on_path.remove(id);
+        }
+    }
+    Ok(depth)
+}
+
 fn yes() -> bool {
     true
 }
@@ -432,18 +474,8 @@ impl Session {
                 return Err(format!("duplicate document id {}", n.id));
             }
         }
-        let parent: std::collections::HashMap<u64, Option<u64>> =
-            self.nodes.iter().map(|n| (n.id, n.parent)).collect();
-        for n in &self.nodes {
-            let mut cur = n.parent;
-            let mut steps = 0;
-            while let Some(p) = cur {
-                if p == n.id || steps > self.nodes.len() {
-                    return Err(format!("document {} is its own ancestor", n.id));
-                }
-                steps += 1;
-                cur = parent.get(&p).copied().flatten();
-            }
+        if let Err(id) = depths(self.nodes.iter().map(|n| (n.id, n.parent))) {
+            return Err(format!("document {id} is its own ancestor"));
         }
         for n in &self.nodes {
             match &n.recipe {
@@ -659,6 +691,26 @@ mod tests {
         bad.nodes[0].parent = Some(3);
         let e = Session::parse(&bad.to_json()).unwrap_err().to_string();
         assert!(e.contains("own ancestor"), "{e}");
+    }
+
+    /// Follow-up 4: depths in one pass; a long chain is linear, a cycle is named.
+    #[test]
+    fn depths_linear_and_cycles() {
+        let d = depths([(0, None), (1, Some(0)), (2, Some(1)), (3, Some(9))].into_iter()).unwrap();
+        assert_eq!((d[&0], d[&1], d[&2], d[&3]), (0, 1, 2, 0));
+        let n = 200_000u64;
+        let chain = (0..n).map(|i| (i, i.checked_sub(1)));
+        let t = std::time::Instant::now();
+        let d = depths(chain).unwrap();
+        assert_eq!(d[&(n - 1)], (n - 1) as usize);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        let e = depths([(0, Some(2)), (1, Some(0)), (2, Some(1)), (3, None)].into_iter());
+        assert!(matches!(e, Err(0..=2)), "{e:?}");
+        assert_eq!(depths([(7, Some(7))].into_iter()), Err(7));
     }
 
     #[test]

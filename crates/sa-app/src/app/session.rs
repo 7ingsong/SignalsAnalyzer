@@ -592,9 +592,13 @@ impl SaApp {
         // Only the documents asked for are reported; an ancestor that stopped them is named
         // in their reason ("parent … not available (…)"). Records keep their `open` flag, so
         // a window that could not be restored is still open in the next Save Session.
+        // A stopped job is not an error; ids no longer in the history (a newer session or
+        // CloseAllWindows meanwhile) are not reported.
         let not_back: Vec<&(DocId, String)> = failed
             .iter()
-            .filter(|(id, _)| wanted.contains(id))
+            .filter(|(id, m)| {
+                wanted.contains(id) && m != "cancelled" && self.history.closed.contains_key(id)
+            })
             .collect();
         for (id, m) in &not_back {
             let title = self
@@ -871,14 +875,14 @@ impl SaApp {
                     .copied()
                     .filter(|d| self.graph.contains(*d))
                     .collect();
-                if !live.is_empty() {
+                !live.is_empty() && {
                     self.close_docs(&live, None);
                     self.history.push_redo(UndoEntry::Created {
                         docs: live,
                         label: label.clone(),
                     });
+                    true
                 }
-                true
             }
             UndoEntry::Closed { docs, label } => {
                 let back: Vec<DocId> = docs

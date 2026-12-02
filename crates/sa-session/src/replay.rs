@@ -114,8 +114,14 @@ pub fn replay(
     // Parents first, as in the graph.
     let by_id: HashMap<u64, &NodeRecord> = nodes.iter().map(|n| (n.id, n)).collect();
     let pos: HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
-    out.nodes
-        .sort_by_key(|n| (depth(n.id, &by_id), pos.get(&n.id).copied()));
+    // A broken file with a parent cycle keeps the graph order.
+    let depth = crate::depths(by_id.values().map(|n| (n.id, n.parent))).unwrap_or_default();
+    out.nodes.sort_by_key(|n| {
+        (
+            depth.get(&n.id).copied().unwrap_or(0),
+            pos.get(&n.id).copied(),
+        )
+    });
     Ok(out)
 }
 
@@ -229,22 +235,6 @@ pub fn replay_each(
     let mut f: Vec<(u64, String)> = failed.into_iter().collect();
     f.sort_by_key(|(id, _)| *id);
     Ok(f)
-}
-
-/// Depth of `id` in the derivation graph (0 for a root).
-fn depth(id: u64, by_id: &HashMap<u64, &NodeRecord>) -> usize {
-    let mut d = 0;
-    let mut cur = by_id.get(&id).and_then(|n| n.parent);
-    let mut guard = 0;
-    while let Some(p) = cur {
-        d += 1;
-        guard += 1;
-        if guard > by_id.len() {
-            break;
-        }
-        cur = by_id.get(&p).and_then(|n| n.parent);
-    }
-    d
 }
 
 /// Reorder so that every node comes after the parent it is computed from.

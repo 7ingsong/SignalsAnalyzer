@@ -112,6 +112,8 @@ pub enum StepDir {
 #[derive(Debug, Clone)]
 pub struct PendingStep {
     pub token: u64,
+    /// [`History`]'s step generation when the step was parked.
+    pub generation: u64,
     pub entry: UndoEntry,
     pub dir: StepDir,
 }
@@ -190,6 +192,8 @@ pub struct History {
     /// Steps waiting for a reopen job.
     pub pending: Vec<PendingStep>,
     next_token: u64,
+    /// Incremented by every new step ([`History::push`]).
+    generation: u64,
     /// The last undo step must not absorb further edits (an Undo / Redo happened since).
     sealed: bool,
 }
@@ -209,6 +213,7 @@ impl Default for History {
             seq: 0,
             pending: Vec::new(),
             next_token: 0,
+            generation: 0,
             sealed: false,
         }
     }
@@ -236,6 +241,7 @@ impl History {
     /// on the same window within [`COALESCE_SECS`], keeps at most `max_entries` steps.
     pub fn push(&mut self, e: UndoEntry) {
         self.redo.clear();
+        self.generation += 1;
         if let UndoEntry::Edit {
             doc,
             kind,
@@ -327,6 +333,7 @@ impl History {
         self.next_token += 1;
         self.pending.push(PendingStep {
             token: self.next_token,
+            generation: self.generation,
             entry,
             dir,
         });
@@ -341,6 +348,13 @@ impl History {
             return;
         };
         let p = self.pending.remove(i);
+        self.sealed = true;
+        // A new step was recorded while the job ran: an undone / redone step can no longer go
+        // back in order (Redo was cleared by it, and Undo has newer steps on top): dropped. A
+        // History ▸ Reopen is itself a new step and is recorded when it completes.
+        if p.dir != StepDir::New && p.generation != self.generation {
+            return;
+        }
         let none_back = !p.entry.docs().iter().any(|d| reopened.contains(d));
         let back = p.entry.with_docs(reopened);
         match (p.dir, none_back) {
@@ -351,7 +365,6 @@ impl History {
             (StepDir::New, false) => self.push(back),
             (StepDir::New, true) => {}
         }
-        self.sealed = true;
     }
 
     /// Roll back every pending step (its job ended without a result).
@@ -628,6 +641,37 @@ mod tests {
         assert_eq!(h.depth(), (1, 0));
         h.finish(t2, &[DocId(3)]); // unknown token: ignored
         assert_eq!(h.depth(), (1, 0));
+    }
+
+    /// Follow-up 2: a step parked for a reopen is dropped (not put behind newer steps) when a
+    /// new step was recorded meanwhile.
+    #[test]
+    fn pending_step_dropped_after_a_newer_step() {
+        let mut h = History::default();
+        h.push(UndoEntry::Closed {
+            docs: vec![DocId(1)],
+            label: "close".into(),
+        });
+        let e = h.pop_undo().unwrap();
+        let t = h.begin(e.clone(), StepDir::Undo);
+        h.push(UndoEntry::Created {
+            docs: vec![DocId(5)],
+            label: "op".into(),
+        });
+        h.finish(t, &[DocId(1)]);
+        assert_eq!(h.depth(), (1, 0), "not on Redo after a new step");
+        let t = h.begin(e, StepDir::Undo);
+        h.push(UndoEntry::Created {
+            docs: vec![DocId(6)],
+            label: "op2".into(),
+        });
+        h.finish(t, &[]);
+        assert_eq!(
+            h.depth(),
+            (2, 0),
+            "a failed undo does not go back under the newer step"
+        );
+        assert_eq!(h.undo_label(), Some("op2"));
     }
 
     /// Kept copies stay within the budget, oldest dropped first; a document that cannot be
