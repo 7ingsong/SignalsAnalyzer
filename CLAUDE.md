@@ -15,4 +15,10 @@ For each task (one milestone step / set of requirement IDs):
 4. **tester** writes golden/edge-case/workflow tests against the requirements and runs the suite; bugs go back to **developer**.
 5. The task is done when the reviewer approves and the tester's suite passes. Then summarize to the user and commit (only when the user agrees).
 
+## Testing rules (keep runs short)
+- `scripts/test.sh fast` (~5 min): every test except the OFDM sweeps (`m6*`). Developers run it, or only the touched packages (`cargo test -j 4 -p <crate>`), after each change.
+- `scripts/test.sh ofdm` (~12 min): only when code under `sa-analysis/src/ofdm`, `sa-gen/src/ofdm.rs` or `sa-cli/src/ofdm_cmd.rs` changed, and once before a milestone commit.
+- `scripts/test.sh all` (~16 min): the lead runs it once when merging branches. Subagents do not run the full suite.
+- Only one test run on the machine at a time. Wait on your own process (PID or output file), never on `pgrep cargo`, which matches other agents' runs.
+
 Give every subagent the requirement IDs and the list of relevant files; they start without this conversation's context.
