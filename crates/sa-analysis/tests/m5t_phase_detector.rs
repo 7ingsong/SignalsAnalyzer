@@ -298,6 +298,30 @@ fn hz_scale_after_later_operations() {
             Some(false),
         ),
         (
+            "filter 0–400 Hz",
+            Operation::new(OpKind::Filter),
+            Selection::default().with_freq(0.0, 400.0),
+            Some(true),
+        ),
+        (
+            "filter 0.5–400 Hz",
+            Operation::new(OpKind::Filter),
+            Selection::default().with_freq(0.5, 400.0),
+            Some(true),
+        ),
+        (
+            "filter 50–400 Hz",
+            Operation::new(OpKind::Filter),
+            Selection::default().with_freq(50.0, 400.0),
+            Some(false),
+        ),
+        (
+            "remove 1–2 kHz",
+            Operation::new(OpKind::RemoveBand),
+            Selection::default().with_freq(1000.0, 2000.0),
+            Some(true),
+        ),
+        (
             "derivative",
             Operation::new(OpKind::Derivative),
             sel_all,

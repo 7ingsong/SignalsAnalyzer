@@ -32,10 +32,22 @@ fn stats_range(
     n: usize,
     t: Option<(f64, f64)>,
 ) -> sa_analysis::levels::LevelStats {
+    stats_view(x, sr, n, t, None)
+}
+
+/// Stats of the view, frequencies restricted to `band` (the app's Filter provenance rule).
+fn stats_view(
+    x: Samples,
+    sr: f64,
+    n: usize,
+    t: Option<(f64, f64)>,
+    band: Option<(f64, f64)>,
+) -> sa_analysis::levels::LevelStats {
     let m = SonogramModel::new(x, sr, params(n)).unwrap();
     let l = m.layout();
     let (t0, t1) = t.unwrap_or((l.col_to_time(0.0), l.col_to_time(l.n_cols as f64)));
     let (f_lo, f_hi) = l.full_freq_range();
+    let (f_lo, f_hi) = band.map_or((f_lo, f_hi), |(a, b)| (f_lo.max(a), f_hi.min(b)));
     let start = Instant::now();
     let v = loop {
         let v = m.tiles_for_view(t0, t1, l.n_cols as f32 * 2.0);
@@ -211,4 +223,79 @@ fn stable_under_small_changes() {
     // Hysteresis boundaries.
     assert_eq!(with_hysteresis(Some(-40.0), -40.0 - HYSTERESIS_DB), -41.5);
     assert_eq!(with_hysteresis(Some(-40.0), -41.49), -40.0);
+}
+
+/// Filter (function 8) result: a QPSK of ±6 kHz in noise, kept band ±8 kHz of an I/Q record
+/// at 48 kHz (≈ 33 % of the view); the stop band is ≈ 100 dB down and would be the median.
+/// With the statistics of the kept band (the document's provenance, `levels::level_band`)
+/// the pass band keeps its texture: the in-band median well inside the palette, almost
+/// nothing saturated; the whole-view statistics would cap Top at the stop band.
+#[test]
+fn filtered_band_is_not_saturated() {
+    let sr = 48_000.0;
+    let p = sa_gen::ShapedParams {
+        constellation: sa_gen::Constellation::Qpsk,
+        pulse: sa_gen::Pulse::rrc(0.35),
+        sample_rate: sr,
+        carrier: 0.0,
+        baud: 9_000.0,
+        len: 48_000 * 2,
+        amp: 0.01,
+        complex: true,
+        seed: 3,
+    };
+    let x = sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 4);
+    let y = sa_dsp::spectral::filter_band(
+        &x,
+        sr,
+        (-8_000.0, 8_000.0),
+        true,
+        &sa_dsp::spectral::BandSpec::default(),
+        &sa_dsp::no_progress,
+    )
+    .unwrap();
+    let n = 512;
+    let whole = stats(y.clone(), sr, n);
+    assert!(
+        whole.median_db < whole.high_db - 60.0,
+        "the whole-view median is the stop band: {whole:?}"
+    );
+    let op = sa_core::OpRecord::new("filter", serde_json::json!({"band": [-8000.0, 8000.0]}));
+    let band = sa_analysis::levels::level_band(&op);
+    let s = stats_view(y.clone(), sr, n, None, band);
+    let top = auto_top_db(&s, IMAGE);
+    assert!(
+        top >= s.high_db + 5.0 - 1e-3,
+        "pass band not saturated: {top} {s:?}"
+    );
+    assert!(
+        auto_top_db(&whole, IMAGE) < top - 20.0,
+        "whole view would cap Top at the stop band"
+    );
+    // In-band values (|f| < 5 kHz) through the STFT of the filtered signal.
+    let stft = sa_dsp::Stft::new(params(n), y.kind()).unwrap();
+    let spec = stft.compute_all(&y, 1);
+    let df = sr / n as f64;
+    let mut inband: Vec<f32> = Vec::new();
+    for c in 0..spec.cols {
+        for (k, &v) in spec.column(c).iter().enumerate() {
+            // Bins are ordered −sr/2 … sr/2 for complex signals.
+            let f = (k as f64 - (spec.bins / 2) as f64) * df;
+            if f.abs() < 5_000.0 {
+                inband.push(v);
+            }
+        }
+    }
+    inband.sort_by(f32::total_cmp);
+    let med = inband[inband.len() / 2];
+    let sat = inband.iter().filter(|&&v| v >= top).count() as f32 / inband.len() as f32;
+    assert!(
+        med < top - 6.0 && med > top - IMAGE,
+        "in-band median {med} not inside the palette (top {top})"
+    );
+    assert!(
+        sat < 0.02,
+        "{:.1} % of the pass band saturated",
+        100.0 * sat
+    );
 }

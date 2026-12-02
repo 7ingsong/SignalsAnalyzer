@@ -144,6 +144,66 @@ pub fn envelope(
     Ok(e)
 }
 
+/// Double half-wave detector (SA 6.2.1.2): full-wave rectification `|v − c|` of a real
+/// signal — usually not a radio signal but the "voltage of manipulation" after an FSK / FM /
+/// AM detector (e.g. the phase detector's output or a discriminator recording). With a band
+/// (Hz, H markers) `v` is first the band-filtered signal (real part of [`analytic`]),
+/// otherwise the samples themselves. The centre `c` is the midpoint `(p5 + p95)/2` of the
+/// levels, not the mean: with unbalanced data (70 % of one symbol) the mean moves towards the
+/// majority level and the two levels would rectify to different heights, adding the data's
+/// own spectrum around the clock line. The bipolar keying wave becomes a train of dips at the
+/// symbol transitions, i.e. a spectral line at the clock Br (FSK-2, C4FM…); SA: fast, narrow
+/// use, works where the clock is otherwise hard to get. `remove_dc` subtracts the output's
+/// mean. Same length and sample rate as `x`.
+pub fn double_half_wave(
+    x: &[f32],
+    sr: f64,
+    band: Option<(f64, f64)>,
+    remove_dc: bool,
+    transition_hz: Option<f64>,
+    progress: Progress<'_>,
+) -> Result<Vec<f32>, Cancelled> {
+    let mut v: Vec<f32> = match sorted(band) {
+        Some(b) => analytic(
+            &Samples::Real(x.to_vec().into()),
+            sr,
+            Some(b),
+            transition_hz,
+            progress,
+        )?
+        .iter()
+        .map(|c| c.re)
+        .collect(),
+        None => x.to_vec(),
+    };
+    let c = level_midpoint(&v);
+    for s in v.iter_mut() {
+        *s = (f64::from(*s) - c).abs() as f32;
+    }
+    if remove_dc {
+        remove_mean(&mut v);
+    }
+    let _ = progress(1.0);
+    Ok(v)
+}
+
+/// `(p5 + p95)/2` of the finite values of `v` (decimated to ≤ 2¹⁷ values); 0 if none.
+fn level_midpoint(v: &[f32]) -> f64 {
+    let step = v.len().div_ceil(1 << 17).max(1);
+    let mut s: Vec<f32> = v
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|x| x.is_finite())
+        .collect();
+    if s.is_empty() {
+        return 0.0;
+    }
+    s.sort_by(f32::total_cmp);
+    let q = |f: f64| f64::from(s[((s.len() - 1) as f64 * f).round() as usize]);
+    0.5 * (q(0.05) + q(0.95))
+}
+
 /// Default smoothing cut-off of [`mfsk_clock`]: half the H bandwidth, or `sr/8` without a band
 /// (clamped to `[sr·1e-4, 0.45·sr]`).
 pub fn default_smooth_hz(sr: f64, band: Option<(f64, f64)>) -> f64 {
@@ -318,6 +378,115 @@ fn strip_lines(
 mod tests {
     use super::*;
     use crate::progress::no_progress;
+
+    /// |DFT| of `x` at `f` (normalized by the length).
+    fn line(x: &[f32], sr: f64, f: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, &v) in x.iter().enumerate() {
+            let ph = std::f64::consts::TAU * f * n as f64 / sr;
+            re += f64::from(v) * ph.cos();
+            im -= f64::from(v) * ph.sin();
+        }
+        (re * re + im * im).sqrt() / x.len() as f64
+    }
+
+    /// The keying wave of FSK-2 after a discriminator (random ±1 at Br 100 Bd, smoothed, with a
+    /// DC offset) has no line at Br; its double half-wave detection has a clear one.
+    #[test]
+    fn double_half_wave_gives_the_clock_line() {
+        let (sr, br) = (8000.0, 100.0);
+        let sps = (sr / br) as usize;
+        let mut rng = 0x1234_5678_u64;
+        let mut sym = Vec::new();
+        for _ in 0..400 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let v = if rng & 1 == 0 { 1.0f32 } else { -1.0 };
+            sym.extend(std::iter::repeat_n(v, sps));
+        }
+        // Moving average over a quarter symbol (finite transitions), offset 0.3.
+        let w = sps / 4;
+        let x: Vec<f32> = (0..sym.len())
+            .map(|i| {
+                let a = i.saturating_sub(w / 2);
+                let b = (i + w / 2).min(sym.len());
+                0.3 + sym[a..b].iter().sum::<f32>() / (b - a) as f32
+            })
+            .collect();
+        let near = |y: &[f32]| {
+            [br - 7.0, br - 4.0, br + 4.0, br + 7.0]
+                .iter()
+                .map(|&f| line(y, sr, f))
+                .fold(0.0, f64::max)
+        };
+        // No clock line before.
+        assert!(
+            line(&x, sr, br) < 3.0 * near(&x),
+            "input already has a line"
+        );
+        let y = double_half_wave(&x, sr, None, true, None, &no_progress).unwrap();
+        assert_eq!(y.len(), x.len());
+        let (l, n) = (line(&y, sr, br), near(&y));
+        assert!(l > 10.0 * n, "clock line {l} vs neighbourhood {n}");
+        // Mean removed; all values were |·| ≥ 0 before.
+        let m = y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64;
+        assert!(m.abs() < 1e-4, "{m}");
+        // With a band: the same line.
+        let y = double_half_wave(&x, sr, Some((0.0, 1000.0)), true, None, &no_progress).unwrap();
+        let (l, n) = (
+            line(&y[400..y.len() - 400], sr, br),
+            near(&y[400..y.len() - 400]),
+        );
+        assert!(l > 10.0 * n, "band: clock line {l} vs neighbourhood {n}");
+    }
+
+    /// Unbalanced data (70 % +1, 30 % −1): the mean is 0.4 and would rectify the two levels
+    /// to 0.6 / 1.4 (data spectrum around the clock); the level midpoint keeps them equal and
+    /// the clock line clean.
+    #[test]
+    fn double_half_wave_unbalanced_70_30() {
+        let (sr, br) = (8000.0, 100.0);
+        let sps = (sr / br) as usize;
+        let mut rng = 0x9e37_79b9_u64;
+        let mut sym = Vec::new();
+        for _ in 0..600 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let v = if rng % 10 < 7 { 1.0f32 } else { -1.0 };
+            sym.extend(std::iter::repeat_n(v, sps));
+        }
+        let w = sps / 4;
+        let x: Vec<f32> = (0..sym.len())
+            .map(|i| {
+                let a = i.saturating_sub(w / 2);
+                let b = (i + w / 2).min(sym.len());
+                sym[a..b].iter().sum::<f32>() / (b - a) as f32
+            })
+            .collect();
+        let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
+        assert!(mean > 0.3, "unbalanced: mean {mean}");
+        assert!(level_midpoint(&x).abs() < 0.05, "{}", level_midpoint(&x));
+        let near = |y: &[f32]| {
+            [br - 7.0, br - 4.0, br + 4.0, br + 7.0]
+                .iter()
+                .map(|&f| line(y, sr, f))
+                .fold(0.0, f64::max)
+        };
+        let y = double_half_wave(&x, sr, None, true, None, &no_progress).unwrap();
+        let (l, n) = (line(&y, sr, br), near(&y));
+        assert!(l > 10.0 * n, "clock line {l} vs neighbourhood {n}");
+        // The two levels rectify to the same height (the steady parts of the symbols).
+        let steady: Vec<f32> = (0..sym.len())
+            .filter(|i| i % sps == sps / 2)
+            .map(|i| y[i])
+            .collect();
+        let (lo, hi) = steady
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(hi - lo < 0.05, "levels rectify to {lo}…{hi}");
+    }
 
     #[test]
     fn analytic_of_real_tone_is_complex_exponential() {

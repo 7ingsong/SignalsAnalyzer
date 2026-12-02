@@ -20,7 +20,7 @@ pub mod shape;
 pub mod vmw;
 
 pub use aof::{AofParams, AofResult, aof};
-pub use demod::{BitMapping, FskDemodParams, FskDemodResult, demodulate};
+pub use demod::{BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate};
 pub use histogram::{CountFreqs, CountFreqsError, Histogram, count_freqs, count_freqs_values};
 pub use shape::{FskShape, fsk_shape};
 

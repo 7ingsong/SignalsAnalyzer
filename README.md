@@ -119,8 +119,10 @@ The same scheme is shown as a hint line under every sonogram (also in derived wi
 **Top / auto** (upper toolbar): by default the display level is automatic — Top = 99.5th
 percentile of the visible sonogram + 5 dB, kept between median + 35 dB and median + Image − 6 dB
 (`sa_analysis::levels`), recomputed when the view, SizeFFT/Shear/WinF or Image change (not per
-frame); the bottom of the palette is Top − Image. Typing a Top value switches *auto* off
-(`--top DB` on the command line).
+frame); the bottom of the palette is Top − Image. For a Filter result the statistics come from
+the kept band only (its stop band would otherwise be the median and saturate the pass band). Typing a Top value
+switches *auto* off (`--top DB` on the command line). `sa sonogram` uses the same automatic
+level unless `--top` is given.
 
 **Lower panel — SA's functions 1–25 in SA's order** (tooltip "N. name — needs: …"; disabled
 buttons say what is missing): 1 Zoom H · 2 Back · 3 Full · 4 process indicator · 5 Stop (cancels

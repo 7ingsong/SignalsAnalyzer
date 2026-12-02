@@ -111,9 +111,10 @@ struct PendingJob {
     audio: bool,
     /// Spectrum job of this Spectrum window.
     spectrum: Option<(u64, u64)>,
-    /// OFDM window to open on the document this job loads (Resample / Shift from an OFDM
-    /// window); dropped with the job when it fails or is cancelled.
-    follow: Option<OfdmFollow>,
+    /// Window to open on the document this job loads (OFDM: Resample / Shift from an OFDM
+    /// window; FSK dem: its phase-detector button); dropped with the job when it fails or is
+    /// cancelled.
+    follow: Option<Follow>,
     /// Job of a PhasePlane / Harmonics window.
     win: Option<(u64, WinJob)>,
 }
@@ -286,6 +287,19 @@ struct OfdmFollow {
     assume_k: Option<(u64, u64)>,
 }
 
+/// A window to open on the document a job loads.
+#[derive(Debug, Clone)]
+enum Follow {
+    Ofdm(OfdmFollow),
+    /// FSK dem with these levels and BR; `replace`: the FSK window that asked for it (closed
+    /// once the new one opens).
+    Fsk {
+        levels: u32,
+        br: f64,
+        replace: u64,
+    },
+}
+
 impl SaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: StartupOptions) -> Self {
         let render_state = cc.wgpu_render_state.clone();
@@ -412,6 +426,7 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
+        let level_band = sa_analysis::levels::level_band(&op);
         let id = self.graph.insert(parent, op, signal, params, title);
         // Results of WF functions (LPF / HPF / Copy … from a WF window) open as WF: `<==`
         // walks back through these only.
@@ -419,6 +434,7 @@ impl SaApp {
             self.wf_made.insert(id);
         }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
+        sono.level_band = level_band;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
         if parent.is_none()
@@ -554,6 +570,14 @@ impl SaApp {
                                     w.apply_kv(k, v);
                                 }
                             }
+                        }
+                        // `pd=1`: press "Phase detector on the selection" (I/Q input).
+                        if kv.iter().any(|(k, v)| k == "pd" && v != "0")
+                            && let Some(w) = self.fsks.last()
+                            && w.input() != sa_analysis::fsk::DemodInput::PhaseDetector
+                        {
+                            let (win, levels, br) = (w.id, w.params.levels, w.params.br);
+                            self.fsk_phase_detector(id, win, levels, br);
                         }
                         if o == StartupOpen::Bits {
                             self.startup_bits = true;
@@ -762,13 +786,13 @@ impl SaApp {
         self.start_op_follow(id, op, open_as, None);
     }
 
-    /// [`Self::start_op`] that opens an OFDM window on the result (`follow`).
+    /// [`Self::start_op`] that opens an OFDM / FSK dem window on the result (`follow`).
     fn start_op_follow(
         &mut self,
         id: DocId,
         op: Operation,
         open_as: OpenAs,
-        follow: Option<OfdmFollow>,
+        follow: Option<Follow>,
     ) {
         let Some(node) = self.graph.get(id) else {
             return;
@@ -795,6 +819,45 @@ impl SaApp {
             win: None,
             follow,
         });
+    }
+
+    /// FSK dem's "Phase detector on the selection": the Phase detector (function 17) on the
+    /// document's current V × H selection; the FSK dem window `win` is replaced by one on
+    /// its output (in Hz) once it is loaded. The window's BR feeds the detector's LPF (SA's
+    /// default 33.33 Bd is not a measurement and is not passed).
+    fn fsk_phase_detector(&mut self, doc: DocId, win: u64, levels: u32, br: f64) {
+        let mut op = Operation::new(OpKind::PhaseDetector);
+        if br.is_finite() && br > 0.0 && (br - crate::info_overlay::DEFAULT_BR).abs() > 1e-9 {
+            op.params.br = Some(br);
+            op.params.n_ary = Some(levels);
+        }
+        let follow = Follow::Fsk {
+            levels,
+            br,
+            replace: win,
+        };
+        self.start_op_follow(doc, op, OpenAs::Wave, Some(follow));
+    }
+
+    /// Open the FSK dem on the phase-detector output `id` (follow-up of
+    /// [`Self::fsk_phase_detector`]), closing the window `replace` that asked for it.
+    fn open_fsk_on_pd(&mut self, id: DocId, levels: u32, br: f64, replace: u64) {
+        self.handle_action(
+            id,
+            ViewAction::FskDemod {
+                levels,
+                markers: None,
+            },
+        );
+        if let Some(w) = self.fsks.last_mut()
+            && w.doc == id
+        {
+            w.params.br = br;
+        }
+        if let Some(w) = self.fsks.iter_mut().find(|w| w.id == replace) {
+            w.open = false;
+        }
+        self.fsks.retain(|w| w.open);
     }
 
     /// Stop playback and cancel a playback preparation in progress (T-2).
@@ -1042,6 +1105,13 @@ impl SaApp {
             }
         });
         for (label, spectrum, win, follow, outcome) in finished {
+            // The FSK dem's phase detector ended without a document: its button is free again.
+            if let Some(Follow::Fsk { replace, .. }) = &follow
+                && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
+                && let Some(w) = self.fsks.iter_mut().find(|w| w.id == *replace)
+            {
+                w.pd_pending = false;
+            }
             if let Some((w, kind)) = win
                 && !matches!(outcome, JobOutcome::Done(Ok(_)))
             {
@@ -1268,8 +1338,17 @@ impl SaApp {
                 }
                 JobOutcome::Done(Ok(JobResult::Loaded(l))) => {
                     self.add_document(*l);
-                    if let (Some(f), Some(id)) = (follow, self.active) {
-                        self.open_ofdm(id, Some(f));
+                    match (follow, self.active) {
+                        (Some(Follow::Ofdm(f)), Some(id)) => self.open_ofdm(id, Some(f)),
+                        (
+                            Some(Follow::Fsk {
+                                levels,
+                                br,
+                                replace,
+                            }),
+                            Some(id),
+                        ) => self.open_fsk_on_pd(id, levels, br, replace),
+                        _ => {}
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Saved(p))) => {
@@ -1973,7 +2052,7 @@ impl SaApp {
                         tab: crate::ofdm_view::Tab::Adp,
                         assume_k: None,
                     };
-                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
+                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(Follow::Ofdm(follow)));
                 }
                 OfdmAction::Resample {
                     sr,
@@ -2001,7 +2080,7 @@ impl SaApp {
                         tab: crate::ofdm_view::Tab::Adp,
                         assume_k,
                     };
-                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(follow));
+                    self.start_op_follow(doc, op, OpenAs::Sonogram, Some(Follow::Ofdm(follow)));
                 }
             }
         }
@@ -2072,6 +2151,7 @@ impl SaApp {
                 continue;
             };
             let params = node.params;
+            let sel = node.selection;
             let resp = self.mdi.show(
                 ctx,
                 Id::unique(("fsk", w.id)),
@@ -2082,8 +2162,8 @@ impl SaApp {
                 area,
                 false,
                 |ui| {
-                    for a in w.ui(ui, &params) {
-                        fsk_actions.push((w.doc, a));
+                    for a in w.ui(ui, &params, &sel) {
+                        fsk_actions.push((w.doc, w.id, a));
                     }
                 },
             );
@@ -2097,7 +2177,7 @@ impl SaApp {
             w.open = open;
         }
         self.fsks.retain(|w| w.open);
-        for (doc, a) in fsk_actions {
+        for (doc, win, a) in fsk_actions {
             match a {
                 crate::fsk_view::FskAction::BitViewer(bits, title) => {
                     let w = self.win_id();
@@ -2106,6 +2186,9 @@ impl SaApp {
                     self.bitwins.push(b);
                 }
                 crate::fsk_view::FskAction::Save(data, ext) => self.save_bytes(data, ext),
+                crate::fsk_view::FskAction::PhaseDetector { levels, br } => {
+                    self.fsk_phase_detector(doc, win, levels, br)
+                }
             }
         }
         for (k, w) in self.bitwins.iter_mut().enumerate() {

@@ -62,6 +62,9 @@ pub enum FskAction {
     BitViewer(Vec<u8>, String),
     /// Save data to a file chosen by the user (`ext` suggestion).
     Save(Vec<u8>, &'static str),
+    /// Run the Phase detector (function 17) on the document's current V × H selection and
+    /// open an FSK dem with `levels` (and BR `br`) on its output, replacing this window.
+    PhaseDetector { levels: u32, br: f64 },
 }
 
 /// Mapping preset.
@@ -137,6 +140,12 @@ pub struct FskWin {
     disp_w: usize,
     /// RRC roll-off of SA's input filter group (not available: shown disabled, cut-off blank).
     rrc_alpha: f64,
+    /// What the window was opened on: an I/Q document is not demodulated (SA's FSK dem works
+    /// on the phase-detector output in Hz).
+    input: fsk::DemodInput,
+    /// "Phase detector on the selection" was pressed and its job runs (the button is
+    /// disabled: one click, one detector and one new window).
+    pub pd_pending: bool,
 }
 
 /// Key of the bit cache: result generation, mapping preset, custom map, invert,
@@ -185,6 +194,7 @@ impl FskWin {
     ) -> FskWin {
         let br = shared.br_at_open(params).unwrap_or(DEFAULT_BR);
         let levels = levels.clamp(2, demod::MAX_LEVELS);
+        let input = fsk::DemodInput::of(&signal, params);
         // Default markers: the 2 % / 98 % quantiles of a decimated copy.
         let (lo, hi) = markers.unwrap_or_else(|| quantiles(&signal, &sel));
         let p = FskDemodParams::new(br, levels, lo, hi);
@@ -204,7 +214,9 @@ impl FskWin {
             job: None,
             result: None,
             error: None,
-            dirty: true,
+            // An I/Q input is never demodulated (the window shows why and offers the phase
+            // detector).
+            dirty: input != fsk::DemodInput::Iq,
             pos: 0,
             span: 24,
             bpp: 0,
@@ -223,7 +235,14 @@ impl FskWin {
             lv_wanted: None,
             disp_w: 600,
             rrc_alpha: 0.5,
+            input,
+            pd_pending: false,
         }
+    }
+
+    /// The input check of the window (I/Q / plain real values / phase-detector output).
+    pub fn input(&self) -> fsk::DemodInput {
+        self.input
     }
 
     /// No job running.
@@ -415,7 +434,13 @@ impl FskWin {
 
     /// Draw the window. The document's parameters are not followed after the window opened
     /// (SA copies Br only at module start, spec §3.3).
-    pub fn ui(&mut self, ui: &mut egui::Ui, _doc_params: &SignalParams) -> Vec<FskAction> {
+    /// `doc_sel`: the document's current V × H selection (for the phase-detector button).
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        _doc_params: &SignalParams,
+        doc_sel: &Selection,
+    ) -> Vec<FskAction> {
         self.poll();
         let mut actions = Vec::new();
         let before = self.params.clone();
@@ -423,6 +448,10 @@ impl FskWin {
         if self.params != before {
             self.dirty = true;
         }
+        if self.input == fsk::DemodInput::Iq {
+            self.dirty = false;
+        }
+        let _ = self.input_banner(ui, doc_sel, &mut actions);
         // Keep custom lines consistent with the level count.
         if let Some(l) = &self.params.level_lines
             && l.len() != self.params.levels as usize
@@ -443,6 +472,73 @@ impl FskWin {
         });
         self.bottom_bar(ui, &mut actions);
         actions
+    }
+
+    /// The input warning (not a phase-detector output) with the one-click phase detector.
+    /// Returns the button's rectangle (tests).
+    fn input_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc_sel: &Selection,
+        actions: &mut Vec<FskAction>,
+    ) -> Option<Rect> {
+        let msg = self.input.warning()?;
+        let mut rect = None;
+        let iq = self.input == fsk::DemodInput::Iq;
+        let check = sa_analysis::ops::Operation::new(sa_analysis::ops::OpKind::PhaseDetector)
+            .check(&self.signal, doc_sel);
+        egui::Frame::new()
+            .fill(if iq {
+                Color32::from_rgb(90, 20, 10)
+            } else {
+                Color32::from_rgb(60, 50, 10)
+            })
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(msg)
+                            .color(if iq {
+                                Color32::from_rgb(255, 150, 110)
+                            } else {
+                                Color32::from_rgb(250, 220, 120)
+                            })
+                            .strong(),
+                    );
+                    let b = ui
+                        .add_enabled(
+                            check.is_ok() && !self.pd_pending,
+                            egui::Button::new(if self.pd_pending {
+                                "Phase detector running…"
+                            } else {
+                                "Phase detector on the selection"
+                            }),
+                        )
+                        .on_hover_text(
+                            "Run the Phase detector (function 17) on the document's V × H \
+                             selection (H markers on the signal band) and open the FSK dem on \
+                             its output in Hz",
+                        );
+                    let b = match &check {
+                        _ if self.pd_pending => b.on_disabled_hover_text(
+                            "The phase detector runs; the FSK dem opens on its output",
+                        ),
+                        Err(e) => b.on_disabled_hover_text(format!(
+                            "Set the H markers on the signal band first ({e})"
+                        )),
+                        Ok(()) => b,
+                    };
+                    rect = Some(b.rect);
+                    if b.clicked() {
+                        self.pd_pending = true;
+                        actions.push(FskAction::PhaseDetector {
+                            levels: self.params.levels,
+                            br: self.params.br,
+                        });
+                    }
+                });
+            });
+        rect
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<FskAction>) {
@@ -1243,11 +1339,8 @@ impl FskWin {
                 let b = (t1.max(0.0) as usize + 2).min(v.len());
                 v[a.min(b)..b].to_vec()
             }
-            sa_core::Samples::Complex(v) => {
-                let a = t0.max(0.0) as usize;
-                let b = (t1.max(0.0) as usize + 2).min(v.len());
-                v[a.min(b)..b].iter().map(|c| c.re).collect()
-            }
+            // Never demodulated (no result to plot).
+            sa_core::Samples::Complex(_) => Vec::new(),
         };
         let base = t0.max(0.0).floor();
         let centre = r.params.rect_centre();
@@ -1515,7 +1608,7 @@ fn level_image(
     let get = |i: usize| -> Option<f64> {
         let v = match &signal.samples {
             sa_core::Samples::Real(x) => f64::from(*x.get(i)?),
-            sa_core::Samples::Complex(x) => f64::from(x.get(i)?.re),
+            sa_core::Samples::Complex(_) => return None,
         };
         Some(if rect { (v - centre).abs() } else { v })
     };
@@ -1574,15 +1667,16 @@ fn level_image(
 
 /// 2 % / 98 % quantiles of the V fragment (decimated to ≤ 200k values).
 fn quantiles(signal: &Signal, sel: &Selection) -> (f64, f64) {
+    let sa_core::Samples::Real(x) = &signal.samples else {
+        // I/Q is not demodulated.
+        return (-1.0, 1.0);
+    };
     let len = signal.info.len;
     let (a, b) = sel.time_clamped(len).unwrap_or((0, len));
     let step = ((b - a) / 200_000).max(1);
     let mut v: Vec<f32> = (a..b)
         .step_by(step)
-        .map(|i| match &signal.samples {
-            sa_core::Samples::Real(x) => x[i],
-            sa_core::Samples::Complex(x) => x[i].re,
-        })
+        .map(|i| x[i])
         .filter(|v| v.is_finite())
         .collect();
     if v.is_empty() {
@@ -1733,10 +1827,84 @@ mod tests {
         sh.set_br(600.0);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            w.ui(ui, &p);
+            w.ui(ui, &p, &Selection::default());
         });
         out.textures_delta.clear();
         assert_eq!(w.params.br, 1199.9);
+    }
+
+    /// An I/Q document is not demodulated: the window says so and offers the phase detector
+    /// on the document's V × H selection (enabled only with H markers).
+    #[test]
+    fn iq_input_is_not_demodulated() {
+        use crate::ui_kit::harness::Harness;
+        use egui::PointerButton;
+        let p = sa_gen::FskParams {
+            sample_rate: 8000.0,
+            carrier: 300.0,
+            shift: 200.0,
+            levels: 2,
+            baud: 100.0,
+            len: 16_000,
+            amp: 0.5,
+            complex: true,
+            seed: 5,
+        };
+        let s = Signal::new(sa_gen::fsk(&p), 8000.0, "iq");
+        let mut sh = Shared::default();
+        sh.set_br(100.0);
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "iq",
+            s,
+            Selection::default(),
+            &SignalParams::default(),
+            &sh,
+            2,
+            None,
+        );
+        assert_eq!(w.input(), fsk::DemodInput::Iq);
+        let mut h = Harness::new();
+        let mut acts = Vec::new();
+        // The window never demodulates the I/Q input.
+        let none = Selection::default();
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut |ui| {
+                acts.extend(w.ui(ui, &SignalParams::default(), &none));
+            });
+        }
+        assert!(acts.is_empty(), "{acts:?}");
+        assert!(w.job.is_none() && w.result.is_none(), "never demodulated");
+        assert!(w.is_settled());
+        // The banner's button: disabled without H markers.
+        let mut rect = None;
+        h.frame(Vec::new(), &mut |ui| {
+            rect = w.input_banner(ui, &none, &mut acts);
+        });
+        let r = rect.expect("banner with the button");
+        h.click(r.center(), PointerButton::Primary, &mut |ui| {
+            w.input_banner(ui, &none, &mut acts);
+        });
+        assert!(acts.is_empty(), "{acts:?}");
+        // With the H band: one click asks for the phase detector with the window's BR.
+        let band = Selection::default().with_freq(100.0, 500.0);
+        h.click(r.center(), PointerButton::Primary, &mut |ui| {
+            w.input_banner(ui, &band, &mut acts);
+        });
+        assert!(
+            matches!(acts.as_slice(), [FskAction::PhaseDetector { levels: 2, br }] if *br == 100.0),
+            "{acts:?}"
+        );
+        // A second (double) click does nothing while the detector runs.
+        assert!(w.pd_pending);
+        for _ in 0..2 {
+            h.click(r.center(), PointerButton::Primary, &mut |ui| {
+                w.input_banner(ui, &band, &mut acts);
+            });
+        }
+        assert_eq!(acts.len(), 1, "{acts:?}");
+        assert!(w.job.is_none() && w.result.is_none());
     }
 
     /// The level display puts the two FSK-2 bands in the upper and lower half.

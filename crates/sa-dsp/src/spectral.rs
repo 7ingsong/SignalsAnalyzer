@@ -192,6 +192,19 @@ pub fn filter_band(
     })
 }
 
+/// Gain at 0 Hz of the real-signal filter of [`filter_band`] (`keep`: Filter, else Remove
+/// band) for the band `lo..hi` — whether the operation keeps a signal's DC (its mean). The
+/// mask is flat to `w/4` outside the band, so a band starting slightly above 0 Hz (within a
+/// fraction of the transition width) still passes DC.
+pub fn real_dc_gain(sr: f64, (lo, hi): (f64, f64), keep: bool, spec: &BandSpec) -> f64 {
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let w = spec.transition(sr);
+    let gain = |g: f64| if keep { g } else { 1.0 - g };
+    spec.design(sr, |f| gain(band_gain(f.abs(), lo, hi, w)))
+        .response(0.0)
+        .re
+}
+
 /// T-5 Remove rectangle: remove the band `lo..hi` only inside the samples `[start, end)`,
 /// with raised-cosine crossfades of `fade` samples outside the range. The rest of the signal
 /// is unchanged bit-for-bit. Bands as in [`filter_band`] (same panics).
@@ -486,6 +499,26 @@ pub fn invert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DC gain of Filter / Remove band: 1 when the kept band starts at (or within the flat
+    /// part of the mask just above) 0 Hz, 0 when 0 Hz is well outside it.
+    #[test]
+    fn real_dc_gain_of_bands() {
+        let spec = BandSpec::default();
+        let sr = 8000.0;
+        let w = spec.transition(sr);
+        let g = |lo: f64, keep: bool| real_dc_gain(sr, (lo, 400.0), keep, &spec);
+        assert!((g(0.0, true) - 1.0).abs() < 1e-3, "{}", g(0.0, true));
+        assert!(
+            (g(0.05 * w, true) - 1.0).abs() < 1e-3,
+            "{}",
+            g(0.05 * w, true)
+        );
+        assert!(g(2.0 * w, true).abs() < 1e-3, "{}", g(2.0 * w, true));
+        // Remove band: the complement.
+        assert!((g(2.0 * w, false) - 1.0).abs() < 1e-3);
+        assert!(g(0.0, false).abs() < 1e-3);
+    }
     use crate::progress::no_progress;
 
     #[test]

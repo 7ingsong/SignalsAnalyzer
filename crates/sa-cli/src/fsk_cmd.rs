@@ -185,6 +185,10 @@ pub struct CountFreqsArgs {
 
 pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
     let d = load_doc(&a.file, &a.raw, a.channel)?;
+    if d.signal.samples.kind() == sa_core::SignalKind::Complex {
+        // Not the I component's histogram: Count freqs works on the phase detector's output.
+        bail!("Count freqs: {}", fsk::demod::IQ_INPUT_MSG);
+    }
     let x = real_values(&d.signal);
     let sel = cli_selection(d.signal.info.sample_rate, a.time, None);
     let (s0, s1) = sel.time_clamped(x.len()).unwrap_or((0, x.len()));

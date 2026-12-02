@@ -17,6 +17,13 @@
 //!    (never black, never bright) and the signals in the upper part; a single very strong
 //!    carrier (60–90 dB above the floor in 16-bit SDR recordings) saturates instead of
 //!    pushing everything else to black.
+//! 4. **Filter results** (function 8): the stop band is 80–100 dB down and, when it covers
+//!    most of the view, it is the median — the upper bound would put Top far below the pass
+//!    band (solid saturated red over a dark stop band). The statistics are therefore taken
+//!    over the kept band only ([`level_band`], the provenance of the document: its operation
+//!    record), so the pass band's own floor and signals set the level, with the same rules.
+//!    The picture's statistics alone cannot tell a stop band from the noise floor of a
+//!    wideband recording with one strong wide signal, so no shape-based switch is used.
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -117,6 +124,66 @@ pub fn level_stats(
             k += n;
         }
     }
+    stats_of(vals)
+}
+
+/// Statistics of a whole sonogram given as plain dB values (e.g. the CLI's rendered
+/// columns, `sa sonogram`): the same sub-sampling and statistics as [`level_stats`], so the
+/// CLI and the app pick the same automatic level. `None` if no value is finite.
+pub fn level_stats_values(data: &[f32]) -> Option<LevelStats> {
+    let stride = data.len().div_ceil(MAX_SAMPLES).max(1);
+    let vals: Vec<f32> = data
+        .iter()
+        .step_by(stride)
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    stats_of(vals)
+}
+
+/// Automatic Top level (dB) of a whole sonogram of dB values (see [`level_stats_values`],
+/// [`auto_top_db`]); `None` if no value is finite.
+pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
+    level_stats_values(data).map(|s| auto_top_db(&s, image_db))
+}
+
+/// [`auto_top_db_values`] of column-major data (`bins` values per column) restricted to the
+/// bins whose centre frequency `freq_of(bin)` lies in `band` (step 4; `None` → all bins, or
+/// all bins if none is inside the band).
+pub fn auto_top_db_band(
+    data: &[f32],
+    bins: usize,
+    freq_of: impl Fn(usize) -> f64,
+    band: Option<(f64, f64)>,
+    image_db: f32,
+) -> Option<f32> {
+    let keep: Vec<bool> = (0..bins)
+        .map(|k| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(k))))
+        .collect();
+    if bins == 0 || !keep.iter().any(|&k| k) || keep.iter().all(|&k| k) {
+        return auto_top_db_values(data, image_db);
+    }
+    let vals: Vec<f32> = data
+        .chunks(bins)
+        .flat_map(|col| col.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v))
+        .collect();
+    auto_top_db_values(&vals, image_db)
+}
+
+/// The band whose statistics set the automatic level of a document made by `op` (step 4):
+/// the kept band of Filter (function 8); `None` for every other operation.
+pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
+    if op.name != "filter" {
+        return None;
+    }
+    let b = op.params.get("band")?.as_array()?;
+    let (lo, hi) = (b.first()?.as_f64()?, b.get(1)?.as_f64()?);
+    (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+}
+
+/// Median / high percentile / maximum of finite dB values (digital silence left out unless
+/// everything is silent).
+fn stats_of(mut vals: Vec<f32>) -> Option<LevelStats> {
     if vals.is_empty() {
         return None;
     }
@@ -317,6 +384,108 @@ mod tests {
         let s = level_stats(&[t], 0.0, 10.0, -0.5, 9.5).unwrap();
         assert_eq!(s.median_db, -300.0);
         assert!(auto_top_db(&s, 50.0).is_finite());
+    }
+
+    /// The plain-values entry point (CLI `sa sonogram`) gives the same statistics and level
+    /// as the tile one for the same data.
+    #[test]
+    fn plain_values_match_tiles() {
+        let f = |c: usize, k: usize| {
+            if k == 7 {
+                -60.0
+            } else {
+                -110.0 + ((c * 31 + k * 17) % 9) as f32
+            }
+        };
+        let t = tile(200, 64, f);
+        let a = level_stats(std::slice::from_ref(&t), 0.0, 200.0, -0.5, 63.5).unwrap();
+        let b = level_stats_values(&t.data).unwrap();
+        assert_eq!(a, b);
+        let top = auto_top_db_values(&t.data, 50.0).unwrap();
+        assert_eq!(top, auto_top_db(&a, 50.0));
+        assert!(top > -70.0 && top < -40.0, "{top}");
+        assert!(auto_top_db_values(&[f32::NEG_INFINITY; 4], 50.0).is_none());
+        assert!(auto_top_db_values(&[], 50.0).is_none());
+    }
+
+    /// A wideband picture with one wide strong signal (0…10 % of the bins), weak signals on
+    /// 1 % and a floor: the floor never falls out of the palette, the weak signals stay well
+    /// above the bottom and Top does not jump with the share (no switch while scrolling).
+    #[test]
+    fn wide_strong_signal_keeps_floor_and_weak_signals() {
+        let (bins, cols) = (1024usize, 400usize);
+        let mut prev: Option<f32> = None;
+        for i in 0..=20 {
+            let frac = 0.005 * f64::from(i);
+            let nb = (bins as f64 * frac) as usize;
+            let mut r: u64 = 7;
+            let mut rnd = || {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                (r % 1000) as f32 / 1000.0
+            };
+            let mut d = Vec::with_capacity(bins * cols);
+            for _ in 0..cols {
+                for k in 0..bins {
+                    d.push(if k < nb {
+                        -50.0 - 20.0 * rnd()
+                    } else if k % 100 == 50 {
+                        -80.0 + 3.0 * rnd()
+                    } else {
+                        -110.0 + 6.0 * rnd()
+                    });
+                }
+            }
+            let s = level_stats_values(&d).unwrap();
+            let top = auto_top_db(&s, 50.0);
+            let bottom = top - 50.0;
+            assert!(
+                s.median_db >= bottom + FLOOR_MARGIN_DB - 1e-3,
+                "share {frac}: floor {} black (bottom {bottom})",
+                s.median_db
+            );
+            assert!(
+                -80.0 >= bottom + 25.0,
+                "share {frac}: weak signals near the bottom"
+            );
+            // Once the strong signal holds the 99.5th percentile (share > 0.5 %), Top does not
+            // jump with the share (no shape-based switch).
+            if frac >= 0.01 {
+                if let Some(p) = prev {
+                    assert!((top - p).abs() < 3.0, "share {frac}: Top jumps {p} → {top}");
+                }
+                prev = Some(top);
+            }
+        }
+    }
+
+    /// Filter results: statistics of the kept band only; other operations: the whole view.
+    #[test]
+    fn filter_band_restricts_the_statistics() {
+        let op = sa_core::OpRecord::new("filter", serde_json::json!({"band": [-9967.0, 9895.0]}));
+        assert_eq!(level_band(&op), Some((-9967.0, 9895.0)));
+        let cp = sa_core::OpRecord::new("copy", serde_json::json!({"time": [0, 10]}));
+        assert_eq!(level_band(&cp), None);
+        // 100 bins at 1 Hz from 0: stop band −150 on 60 %, pass band 40..80 at −100…−60.
+        let (bins, cols) = (100usize, 50usize);
+        let mut d = Vec::new();
+        for c in 0..cols {
+            for k in 0..bins {
+                d.push(if (40..80).contains(&k) {
+                    -100.0 + ((c * 7 + k * 3) % 41) as f32
+                } else {
+                    -150.0
+                });
+            }
+        }
+        let all = auto_top_db_values(&d, 50.0).unwrap();
+        let band = auto_top_db_band(&d, bins, |k| k as f64, Some((40.0, 79.0)), 50.0).unwrap();
+        assert!(all < -100.0, "stop-band median caps Top: {all}");
+        assert!(band > -60.0, "pass band sets Top: {band}");
+        // No bin in the band, or a band covering everything: the whole picture.
+        let none = auto_top_db_band(&d, bins, |k| k as f64, Some((500.0, 600.0)), 50.0);
+        assert_eq!(none, Some(all));
     }
 
     #[test]
