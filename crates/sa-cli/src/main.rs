@@ -1412,6 +1412,12 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     }
     let pool = cols.div_ceil(a.max_width.max(1)).max(1);
     let spec = stft.compute_all(&sig.samples, pool);
+    // HRes: the measured median drop of the columns (automatic level, as the app).
+    let floor_drop = if spec.floor_drops.is_empty() {
+        0.0
+    } else {
+        spec.floor_drops.iter().sum::<f32>() / spec.floor_drops.len() as f32
+    };
     let factor = spec.bins.div_ceil(a.max_height.max(1)).max(1);
     let (data, bins) = if factor > 1 {
         pool_bins(&spec.data, spec.bins, factor)
@@ -1438,7 +1444,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             };
             (
                 sa_analysis::levels::auto_top_db_band_with(
-                    &data, bins, freq_of, band, a.image, a.hres,
+                    &data, bins, freq_of, band, a.image, floor_drop,
                 )
                 .unwrap_or(0.0),
                 true,

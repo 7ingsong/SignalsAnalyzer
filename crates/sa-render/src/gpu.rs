@@ -508,6 +508,7 @@ mod tests {
             df: 10.0,
             data: Vec::new(),
             peaks: Vec::new(),
+            floor_drops: Vec::new(),
         }
     }
 

@@ -693,7 +693,7 @@ impl SonogramView {
             _ => (r.f_lo, r.f_hi),
         };
         if let Some(st) = sa_analysis::levels::level_stats(tiles, r.t0, r.t1, f_lo, f_hi) {
-            let top = sa_analysis::levels::auto_top_db_with(&st, self.map.range_db, self.hres);
+            let top = sa_analysis::levels::auto_top_db(&st, self.map.range_db);
             let cur = self.level_done.then_some(self.map.top_db);
             self.map.top_db = sa_analysis::levels::with_hysteresis(cur, top);
             self.level_done = true;

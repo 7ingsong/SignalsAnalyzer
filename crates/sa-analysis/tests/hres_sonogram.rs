@@ -1,7 +1,9 @@
 //! HRes (SA 6.1.2.0, `sa_dsp::hres`): the wavelet mode of the sonogram must raise the
-//! line-to-floor contrast of a weak line in noise, keep line frequencies and levels, be
-//! deterministic and cancellable, give the same picture through the tile model, keep the ALC
-//! peaks, and stay within a performance bound on a 1024-column tile.
+//! line-to-floor contrast of a weak line in noise while keeping its level, keep line
+//! frequencies and levels, work the same on zoomed-out (time-pooled) and frequency-pooled
+//! views, let the automatic level see the plain floor (measured drop, any window), keep the
+//! ridge along a filter edge small, be deterministic and cancellable, give the same picture
+//! through the tile model, keep the ALC peaks, and stay within a performance bound.
 
 use std::time::Instant;
 
@@ -55,41 +57,56 @@ fn line_and_floor(spec: &sa_dsp::stft::Spectrogram, k: usize) -> (f64, f64) {
     (line / spec.cols as f64, floor / spec.cols as f64)
 }
 
-/// A weak clock-like line (≈ 5 dB over the floor's mean at N = 2048, barely visible) gains
-/// ≥ 6 dB of line-to-floor contrast (measured 4.6 → 12.0 dB); being only partly significant
-/// per column it loses some level itself (measured 9.8 dB, bound 12 dB). A clear line (+20 dB) keeps its level within
-/// 0.5 dB while the floor drops ≥ 12 dB.
+/// A weak clock-like line (≈ 5 dB over the floor's mean at N = 2048, barely visible): its
+/// own level — the line bin's median over the columns and its mean power — drops by ≤ 3 dB
+/// (time context + soft gain; measured 0.0 and 0.4 dB) while the floor drops ≥ 10 dB, so
+/// the line-to-floor contrast (strongest of the 3 line bins vs the floor's mean) rises by
+/// ≥ 6 dB. Residual: in the ≈ 1 in 5 columns where the line sinks into the noise it is
+/// dimmed too. A clear line keeps its level within 0.5 dB.
 #[test]
 fn weak_line_contrast_increases() {
-    let x = weak_line(1200.0, 0.006, 8.0, 11);
     let k = (1200.0 / (SR / 2048.0)).round() as usize;
-    let mut res = Vec::new();
-    for hres in [false, true] {
-        let st = Stft::new(params(2048, 512, hres), sa_core::SignalKind::Real).unwrap();
-        res.push(line_and_floor(&st.compute_all(&x, 1), k));
-    }
-    let ((l0, f0), (l1, f1)) = (res[0], res[1]);
+    let run = |amp: f64, seed: u64| {
+        let x = weak_line(1200.0, amp, 8.0, seed);
+        [false, true].map(|hres| {
+            Stft::new(params(2048, 512, hres), sa_core::SignalKind::Real)
+                .unwrap()
+                .compute_all(&x, 1)
+        })
+    };
+    let own = |s: &sa_dsp::stft::Spectrogram| {
+        let mut v: Vec<f32> = (0..s.cols).map(|c| s.column(c)[k]).collect();
+        let p = v
+            .iter()
+            .map(|&d| 10f64.powf(f64::from(d) / 10.0))
+            .sum::<f64>()
+            / v.len() as f64;
+        v.sort_by(f32::total_cmp);
+        (f64::from(v[v.len() / 2]), 10.0 * p.log10())
+    };
+    let [a, b] = run(0.006, 11);
+    let ((l0, f0), (l1, f1)) = (line_and_floor(&a, k), line_and_floor(&b, k));
+    let ((m0, p0), (m1, p1)) = (own(&a), own(&b));
     println!(
-        "weak line: plain line {l0:.1} dB floor {f0:.1} dB contrast {:.1} dB | HRes line {l1:.1} \
-         dB floor {f1:.1} dB contrast {:.1} dB",
+        "weak line: plain contrast {:.1} dB, HRes contrast {:.1} dB; floor {:+.1} dB; line bin \
+         median {:+.1} dB, mean power {:+.1} dB",
         l0 - f0,
-        l1 - f1
+        l1 - f1,
+        f1 - f0,
+        m1 - m0,
+        p1 - p0
     );
-    assert!(l1 - l0 > -12.0, "weak line lost {} dB", l0 - l1);
+    assert!(m0 - m1 <= 3.0, "weak line median lost {:.1} dB", m0 - m1);
+    assert!(p0 - p1 <= 3.0, "weak line power lost {:.1} dB", p0 - p1);
+    assert!(f0 - f1 >= 10.0, "floor dropped only {:.1} dB", f0 - f1);
     assert!(
         (l1 - f1) >= (l0 - f0) + 6.0,
         "contrast {:.1} → {:.1} dB",
         l0 - f0,
         l1 - f1
     );
-    // A clear line.
-    let x = weak_line(1200.0, 0.06, 8.0, 12);
-    let mut res = Vec::new();
-    for hres in [false, true] {
-        let st = Stft::new(params(2048, 512, hres), sa_core::SignalKind::Real).unwrap();
-        res.push(line_and_floor(&st.compute_all(&x, 1), k));
-    }
-    let ((l0, f0), (l1, f1)) = (res[0], res[1]);
+    let [a, b] = run(0.06, 12);
+    let ((l0, f0), (l1, f1)) = (line_and_floor(&a, k), line_and_floor(&b, k));
     println!(
         "clear line: plain line {l0:.1} dB floor {f0:.1} dB contrast {:.1} dB | HRes line \
          {l1:.1} dB floor {f1:.1} dB contrast {:.1} dB",
@@ -97,11 +114,163 @@ fn weak_line_contrast_increases() {
         l1 - f1
     );
     assert!((l1 - l0).abs() < 0.5, "clear line level moved {l0} → {l1}");
-    assert!(f0 - f1 >= 12.0, "floor dropped only {} dB", f0 - f1);
+    assert!(f0 - f1 >= 10.0, "floor dropped only {} dB", f0 - f1);
+}
+
+/// Zoomed-out (time max-pooled, LOD) and frequency-pooled views: HRes runs on the displayed
+/// column, so the floor still drops (review: applied before the max-pooling it dropped ≈ 1 dB
+/// at pool 4 and 0 at 16 or 8×8) and the line keeps its level.
+#[test]
+fn pooled_views_keep_the_effect() {
+    let x = weak_line(1200.0, 0.03, 40.0, 21);
+    let st0 = Stft::new(params(1024, 256, false), sa_core::SignalKind::Real).unwrap();
+    let st1 = Stft::new(params(1024, 256, true), sa_core::SignalKind::Real).unwrap();
+    let total = st0.n_columns(x.len());
+    for (pool, bin_pool) in [(4usize, 1usize), (16, 1), (1, 4), (8, 8)] {
+        let cols = total / pool;
+        let nb = st0.pooled_bins(bin_pool);
+        let run = |st: &Stft| {
+            let mut out = vec![0.0f32; cols * nb];
+            let mut peaks = vec![0.0f32; cols];
+            let mut drops = vec![0.0f32; cols];
+            st.compute_region_ext(
+                &x,
+                0,
+                pool,
+                bin_pool,
+                0..nb,
+                &mut out,
+                &mut peaks,
+                Some(&mut drops),
+                &|| false,
+            )
+            .unwrap();
+            (out, drops)
+        };
+        let ((a, _), (b, drops)) = (run(&st0), run(&st1));
+        let med = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let kl = ((1200.0 / (SR / 1024.0)) / bin_pool as f64).round() as usize;
+        let line = |v: &[f32]| {
+            (0..cols)
+                .map(|c| {
+                    let r = &v[c * nb..(c + 1) * nb];
+                    f64::from(r[kl - 1].max(r[kl]).max(r[kl + 1]))
+                })
+                .sum::<f64>()
+                / cols as f64
+        };
+        let drop = med(&a) - med(&b);
+        let mdrop = drops.iter().sum::<f32>() / cols as f32;
+        println!(
+            "pool {pool}×{bin_pool}: floor median drop {drop:.1} dB (measured per column \
+             {mdrop:.1}), line {:+.2} dB",
+            line(&b) - line(&a)
+        );
+        assert!(
+            drop >= 8.0,
+            "pool {pool}×{bin_pool}: floor dropped only {drop} dB"
+        );
+        assert!(
+            (line(&b) - line(&a)).abs() < 1.0,
+            "pool {pool}×{bin_pool}: line moved"
+        );
+        assert!(
+            (mdrop - drop).abs() < 1.5,
+            "measured drop {mdrop} vs {drop}"
+        );
+    }
+}
+
+/// The automatic level sees the plain floor for every window: the tiles' measured median
+/// drop (review: a fixed 21 dB was right for Kaiser 8 only — Rect 26.5, Hann 22.9, BH 18.3,
+/// FlatTop 14.0 dB) brings Top within 2 dB of the plain view's (the high percentile moves a
+/// little where leakage skirts are dimmed: Rectangular ≈ 1.6 dB).
+#[test]
+fn automatic_level_uses_the_measured_drop() {
+    let x = weak_line(1500.0, 0.02, 6.0, 31);
+    for w in [
+        WindowKind::Rectangular,
+        WindowKind::Hann,
+        WindowKind::Kaiser { beta: 8.0 },
+        WindowKind::BlackmanHarris,
+        WindowKind::FlatTop,
+    ] {
+        let mut tops = Vec::new();
+        for hres in [false, true] {
+            let p = StftParams {
+                window: w,
+                ..params(1024, 256, hres)
+            };
+            let m = SonogramModel::new(x.clone(), SR, p).unwrap();
+            let dur = x.len() as f64 / SR;
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            let tiles = loop {
+                let v = m.tiles_for_view(0.0, dur, 400.0);
+                if v.missing == 0 {
+                    break v;
+                }
+                assert!(Instant::now() < deadline, "tiles not ready");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let st =
+                sa_analysis::levels::level_stats(&tiles.tiles, 0.0, dur, 0.0, SR / 2.0).unwrap();
+            tops.push(sa_analysis::levels::auto_top_db(&st, 50.0));
+        }
+        println!("{w:?}: Top plain {:.1} dB, HRes {:.1} dB", tops[0], tops[1]);
+        assert!((tops[0] - tops[1]).abs() < 2.0, "{w:?}: {tops:?}");
+    }
+}
+
+/// A steep floor step (low-pass filtered noise, edge at 2 kHz): the passband floor drops
+/// away from the edge, and the band left at full level along the edge stays ≤ 16 bins (the
+/// coarse scales see a step as structure; they only count where finer structure is found).
+#[test]
+fn filter_edge_ridge_is_small() {
+    let n = (8.0 * SR) as usize;
+    let Samples::Real(w) = sa_gen::white_noise(n, 0.1, false, 41) else {
+        unreachable!("real noise")
+    };
+    let h = sa_dsp::fir::lowpass(2000.0 / SR, 100.0 / SR, 80.0);
+    let mut y = vec![0.0f32; n];
+    for (i, o) in y.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for (j, &c) in h.iter().enumerate() {
+            if let Some(&v) = i.checked_sub(j).and_then(|k| w.get(k)) {
+                acc += c * f64::from(v);
+            }
+        }
+        *o = acc as f32;
+    }
+    let x = add(
+        &Samples::Real(y.into()),
+        &sa_gen::white_noise(n, 1e-4, false, 42),
+    );
+    let st0 = Stft::new(params(1024, 256, false), sa_core::SignalKind::Real).unwrap();
+    let st1 = Stft::new(params(1024, 256, true), sa_core::SignalKind::Real).unwrap();
+    let (a, b) = (st0.compute_all(&x, 1), st1.compute_all(&x, 1));
+    let att: Vec<f64> = (0..a.bins)
+        .map(|k| {
+            (0..a.cols)
+                .map(|c| f64::from(a.column(c)[k] - b.column(c)[k]))
+                .sum::<f64>()
+                / a.cols as f64
+        })
+        .collect();
+    let ke = (2000.0 / (SR / 1024.0)) as usize;
+    let pass = att[40..ke - 60].iter().sum::<f64>() / (ke - 100) as f64;
+    let ridge = (ke - 60..ke + 5).filter(|&k| att[k] < 0.3 * pass).count();
+    println!("filter edge: passband attenuation {pass:.1} dB, ridge {ridge} bins");
+    assert!(pass >= 8.0, "passband floor dropped only {pass} dB");
+    assert!(ridge <= 16, "ridge of {ridge} bins along the edge");
 }
 
 /// Line frequencies are not shifted: for MFSK-like tones the strongest bin of every column is
-/// the same with and without HRes, and a line's level is kept exactly.
+/// the same with and without HRes, and a line's level is kept exactly. (On a weak line the
+/// brightest bin can move by one bin — see `sa_dsp::hres`.)
 #[test]
 fn line_frequencies_and_levels_are_kept() {
     let n = (4.0 * SR) as usize;
@@ -240,27 +409,4 @@ fn performance_of_a_1024_column_tile() {
         hres < 20.0 * plain + 0.05,
         "HRes {hres} s vs plain {plain} s"
     );
-}
-
-/// The median of a white-noise sonogram drops by `HRES_MEDIAN_DROP_DB` (± 1 dB) for every
-/// SizeFFT and its high percentile is unchanged: the automatic level relies on both.
-#[test]
-fn noise_median_drop_matches_the_level_correction() {
-    for (n, seed) in [(256usize, 1u64), (2048, 3), (8192, 4)] {
-        let x = sa_gen::white_noise((4.0 * SR) as usize, 0.1, false, seed);
-        let mut st = Vec::new();
-        for hres in [false, true] {
-            let s = Stft::new(params(n, n / 4, hres), sa_core::SignalKind::Real)
-                .unwrap()
-                .compute_all(&x, 1);
-            st.push(sa_analysis::levels::level_stats_values(&s.data).unwrap());
-        }
-        let drop = st[0].median_db - st[1].median_db;
-        println!("N {n}: median drop {drop:.1} dB");
-        assert!(
-            (drop - sa_dsp::hres::HRES_MEDIAN_DROP_DB).abs() < 1.0,
-            "N {n}: {drop}"
-        );
-        assert!((st[0].high_db - st[1].high_db).abs() < 0.5);
-    }
 }

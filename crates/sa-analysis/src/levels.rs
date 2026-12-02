@@ -24,6 +24,11 @@
 //!    record), so the pass band's own floor and signals set the level, with the same rules.
 //!    The picture's statistics alone cannot tell a stop band from the noise floor of a
 //!    wideband recording with one strong wide signal, so no shape-based switch is used.
+//! 5. **HRes** (`sa_dsp::hres`) lowers the floor on purpose and keeps line levels. The tiles
+//!    carry each column's measured median drop (plain − HRes); [`level_stats`] adds the
+//!    visible columns' mean drop back to the median, so the rule sees the plain floor and
+//!    toggling HRes keeps Top (the colours of the lines) — only the floor darkens. The drop
+//!    depends on the window and the zoom (14–27 dB), so it is measured, not assumed.
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -105,6 +110,22 @@ pub fn level_stats(
     if total == 0 {
         return None;
     }
+    // HRes: the measured drop of the median of the visible columns (plain − HRes), so the
+    // level rule sees the floor the plain view would have (step 5 of the module docs).
+    let (mut drop_sum, mut drop_n) = (0.0f64, 0usize);
+    for (t, ((c0, c1), _)) in tiles.iter().zip(&ranges) {
+        if t.floor_drops.len() == t.cols {
+            for d in &t.floor_drops[*c0..*c1] {
+                drop_sum += f64::from(*d);
+                drop_n += 1;
+            }
+        }
+    }
+    let floor_drop = if drop_n > 0 {
+        (drop_sum / drop_n as f64) as f32
+    } else {
+        0.0
+    };
     let stride = total.div_ceil(MAX_SAMPLES).max(1);
     let mut vals = Vec::with_capacity(total.min(MAX_SAMPLES) + 1);
     let mut k = 0usize;
@@ -124,7 +145,10 @@ pub fn level_stats(
             k += n;
         }
     }
-    stats_of(vals)
+    stats_of(vals).map(|mut st| {
+        st.median_db += floor_drop;
+        st
+    })
 }
 
 /// Statistics of a whole sonogram given as plain dB values (e.g. the CLI's rendered
@@ -144,12 +168,16 @@ pub fn level_stats_values(data: &[f32]) -> Option<LevelStats> {
 /// Automatic Top level (dB) of a whole sonogram of dB values (see [`level_stats_values`],
 /// [`auto_top_db`]); `None` if no value is finite.
 pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
-    auto_top_db_values_with(data, image_db, false)
+    auto_top_db_values_with(data, image_db, 0.0)
 }
 
-/// [`auto_top_db_values`] with or without HRes ([`auto_top_db_with`]).
-pub fn auto_top_db_values_with(data: &[f32], image_db: f32, hres: bool) -> Option<f32> {
-    level_stats_values(data).map(|s| auto_top_db_with(&s, image_db, hres))
+/// [`auto_top_db_values`] of an HRes sonogram: `floor_drop_db` is its measured median drop
+/// (`sa_dsp::stft::Spectrogram::floor_drops`, mean), added back to the median (step 5).
+pub fn auto_top_db_values_with(data: &[f32], image_db: f32, floor_drop_db: f32) -> Option<f32> {
+    level_stats_values(data).map(|mut s| {
+        s.median_db += floor_drop_db;
+        auto_top_db(&s, image_db)
+    })
 }
 
 /// [`auto_top_db_values`] of column-major data (`bins` values per column) restricted to the
@@ -162,29 +190,30 @@ pub fn auto_top_db_band(
     band: Option<(f64, f64)>,
     image_db: f32,
 ) -> Option<f32> {
-    auto_top_db_band_with(data, bins, freq_of, band, image_db, false)
+    auto_top_db_band_with(data, bins, freq_of, band, image_db, 0.0)
 }
 
-/// [`auto_top_db_band`] with or without HRes ([`auto_top_db_with`]).
+/// [`auto_top_db_band`] of an HRes sonogram with the measured median drop `floor_drop_db`
+/// ([`auto_top_db_values_with`]).
 pub fn auto_top_db_band_with(
     data: &[f32],
     bins: usize,
     freq_of: impl Fn(usize) -> f64,
     band: Option<(f64, f64)>,
     image_db: f32,
-    hres: bool,
+    floor_drop_db: f32,
 ) -> Option<f32> {
     let keep: Vec<bool> = (0..bins)
         .map(|k| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(k))))
         .collect();
     if bins == 0 || !keep.iter().any(|&k| k) || keep.iter().all(|&k| k) {
-        return auto_top_db_values_with(data, image_db, hres);
+        return auto_top_db_values_with(data, image_db, floor_drop_db);
     }
     let vals: Vec<f32> = data
         .chunks(bins)
         .flat_map(|col| col.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v))
         .collect();
-    auto_top_db_values_with(&vals, image_db, hres)
+    auto_top_db_values_with(&vals, image_db, floor_drop_db)
 }
 
 /// The band whose statistics set the automatic level of a document made by `op` (step 4):
@@ -226,25 +255,11 @@ fn stats_of(mut vals: Vec<f32>) -> Option<LevelStats> {
 /// Reference ("Top") level for the statistics, see the module docs.
 /// `image_db` is the dynamic range of the palette (Image).
 pub fn auto_top_db(s: &LevelStats, image_db: f32) -> f32 {
-    auto_top_db_with(s, image_db, false)
+    auto_top_rule(s, image_db)
 }
 
-/// [`auto_top_db`] for a sonogram with or without HRes (`sa_dsp::hres`). HRes lowers the
-/// floor on purpose (the median of a noise floor by [`sa_dsp::hres::HRES_MEDIAN_DROP_DB`]) and
-/// keeps line levels (the high percentile is unchanged): the rule is applied to the median the
-/// plain view would have, so toggling HRes keeps Top (the colours of the lines) and only the
-/// floor darkens, as in SA where HRes does not touch Image. Without the correction Top would
-/// follow the lowered median down and brighten (or saturate) every line.
-pub fn auto_top_db_with(s: &LevelStats, image_db: f32, hres: bool) -> f32 {
-    let s = &LevelStats {
-        median_db: s.median_db
-            + if hres {
-                sa_dsp::hres::HRES_MEDIAN_DROP_DB
-            } else {
-                0.0
-            },
-        ..*s
-    };
+/// Shared rule of [`auto_top_db`] (the statistics' median already corrected for HRes).
+fn auto_top_rule(s: &LevelStats, image_db: f32) -> f32 {
     // Upper bound: the floor FLOOR_MARGIN_DB above the bottom of the palette. The lower bound
     // gives way to it when Image is narrow, so the floor is never drawn black.
     let hi = s.median_db + image_db.max(FLOOR_MARGIN_DB + 1.0) - FLOOR_MARGIN_DB;
@@ -265,26 +280,23 @@ mod tests {
     use super::*;
     use crate::sonogram::TileKey;
 
-    /// HRes: the floor's median is corrected by the known drop, so Top equals the plain view's.
+    /// HRes: tiles carry the measured median drop; the statistics' median is corrected by
+    /// the visible columns' mean drop, so Top equals the plain view's.
     #[test]
-    fn hres_keeps_the_plain_top() {
-        let plain = LevelStats {
-            median_db: -75.0,
-            high_db: -60.0,
-            max_db: -30.0,
-            samples: 1000,
-        };
-        let hres = LevelStats {
-            median_db: -75.0 - sa_dsp::hres::HRES_MEDIAN_DROP_DB,
-            ..plain
-        };
-        assert_eq!(auto_top_db(&plain, 50.0), -40.0);
+    fn hres_floor_drop_corrects_the_median() {
+        let mut t = (*tile(10, 20, |_, k| -80.0 + k as f32)).clone();
+        let plain = level_stats(&[Arc::new(t.clone())], 0.0, 10.0, -1e9, 1e9).unwrap();
+        t.floor_drops = vec![12.5; 10];
+        let hres = level_stats(&[Arc::new(t)], 0.0, 10.0, -1e9, 1e9).unwrap();
+        assert!((hres.median_db - plain.median_db - 12.5).abs() < 1e-4);
+        assert_eq!(hres.high_db, plain.high_db);
         assert_eq!(
-            auto_top_db_with(&hres, 50.0, true),
-            auto_top_db(&plain, 50.0)
+            auto_top_db_values_with(&[-90.0, -60.0], 50.0, 10.0),
+            level_stats_values(&[-90.0, -60.0]).map(|mut s| {
+                s.median_db += 10.0;
+                auto_top_db(&s, 50.0)
+            })
         );
-        // Uncorrected, Top would drop to p99.5 + 5 = −55 (every line brighter).
-        assert_eq!(auto_top_db(&hres, 50.0), -55.0);
     }
 
     fn tile(cols: usize, bins: usize, f: impl Fn(usize, usize) -> f32) -> Arc<Tile> {
@@ -314,6 +326,7 @@ mod tests {
             f0: 0.0,
             df: 1.0,
             peaks: vec![0.0; cols],
+            floor_drops: Vec::new(),
             data,
         })
     }
