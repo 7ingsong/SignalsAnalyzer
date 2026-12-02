@@ -32,6 +32,7 @@ use sa_core::{Selection, Signal, SignalInfo};
 use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
+use crate::commands::Command;
 use crate::info_overlay::{self, Shared};
 use crate::markers::{self, Drag, LinePos, Zone};
 use crate::overview::Overview;
@@ -869,8 +870,12 @@ impl SonogramView {
                 self.view.set_freq(lo, hi);
             }
             ui.label("ALC");
-            ui.checkbox(&mut self.map.alc, "")
-                .on_hover_text("ALC: normalize every FFT block by its strongest component");
+            let tip = crate::commands::with_shortcut(
+                ui.ctx(),
+                "ALC: normalize every FFT block by its strongest component",
+                Command::ToggleAlc,
+            );
+            ui.checkbox(&mut self.map.alc, "").on_hover_text(tip);
             ui.label("HRes");
             ui.add_enabled(false, egui::Checkbox::without_text(&mut self.hres))
                 .on_disabled_hover_text(
@@ -878,10 +883,13 @@ impl SonogramView {
                      version",
                 );
             ui.label("Info");
-            ui.checkbox(&mut self.info_on, "").on_hover_text(
+            let tip = crate::commands::with_shortcut(
+                ui.ctx(),
                 "Info: show the measurements (Fu, Fc, Fl, dF, t1, t2, dT, S, Br, Sc) in the \
                  upper-right corner. Default: Options › Info by default.",
+                Command::ToggleInfo,
             );
+            ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
         });
     }
 
@@ -1651,6 +1659,126 @@ impl SonogramView {
         (edge, tip)
     }
 
+    /// R (23): resample to the value of field 24, and whether it can run.
+    fn resample_op(&self, signal: &Signal, sel: &Selection) -> (Operation, Result<(), String>) {
+        let value = info_overlay::parse_value(&self.rs_text);
+        let mut rs = Operation::new(OpKind::Resample);
+        rs.params.sr = value;
+        let check = match value {
+            None => Err("type a number into field 24 (or pick from its list)".to_string()),
+            Some(v) if v > 0.0 => rs.check(signal, sel),
+            Some(_) => Err("the new sample rate must be > 0".into()),
+        };
+        (rs, check)
+    }
+
+    /// A lower-toolbar function run by its menu command / shortcut (X-2): the same operation
+    /// and the same check as the button. `Ok(None)`: a zoom step, done by
+    /// [`SonogramView::run_command`]. `None`: `cmd` is not a toolbar function.
+    fn command_op(
+        &self,
+        cmd: Command,
+        signal: &Signal,
+        sel: &Selection,
+    ) -> Option<Result<Option<ViewAction>, String>> {
+        let (edge, _) = self.edge();
+        let vh = || -> Result<(), String> {
+            if sel.time.is_none() || sel.freq.is_none() {
+                Err("set the V and H markers (time and band of the signal) first".into())
+            } else {
+                Ok(())
+            }
+        };
+        let op = |kind: OpKind, edge_param: bool| {
+            let mut op = Operation::new(kind);
+            if edge_param {
+                op.params.transition_hz = Some(edge);
+            }
+            op.check(signal, sel).map(|()| Some(ViewAction::Op(op)))
+        };
+        Some(match cmd {
+            Command::ZoomToMarkers => {
+                if sel.freq.is_some() || sel.time.is_some() {
+                    Ok(None)
+                } else {
+                    Err("set the H markers (and/or V markers) first".into())
+                }
+            }
+            Command::ZoomBack => {
+                if self.view.can_go_back() {
+                    Ok(None)
+                } else {
+                    Err("nothing to go back to".into())
+                }
+            }
+            Command::Filter => op(OpKind::Filter, true),
+            Command::ShiftDown => op(OpKind::ShiftDown, true),
+            Command::Copy => op(OpKind::Copy, false),
+            Command::Acf => op(OpKind::Acf, false),
+            Command::PhaseDetector => {
+                let pd = Operation::new(OpKind::PhaseDetector);
+                pd.check(signal, sel).map(|()| Some(ViewAction::OpWave(pd)))
+            }
+            Command::Resample => {
+                let (rs, check) = self.resample_op(signal, sel);
+                check.map(|()| Some(ViewAction::Op(rs)))
+            }
+            Command::PhasePlane => vh().map(|()| Some(ViewAction::PhasePlane)),
+            Command::Harmonics => vh().map(|()| Some(ViewAction::Harmonics)),
+            Command::Ofdm => vh().map(|()| Some(ViewAction::Ofdm)),
+            _ => return None,
+        })
+    }
+
+    /// Whether the toolbar function `cmd` can run now (`None`: not a toolbar function).
+    pub fn command_check(
+        &self,
+        cmd: Command,
+        signal: &Signal,
+        sel: &Selection,
+    ) -> Option<Result<(), String>> {
+        self.command_op(cmd, signal, sel).map(|r| r.map(|_| ()))
+    }
+
+    /// Run a View command (zoom, Info, ALC) on this window, or return the action of a
+    /// toolbar function (X-2). Nothing happens when the function cannot run now.
+    pub fn run_command(
+        &mut self,
+        cmd: Command,
+        signal: &Signal,
+        sel: &Selection,
+    ) -> Option<ViewAction> {
+        match cmd {
+            Command::ZoomReset => {
+                self.view.reset();
+                return None;
+            }
+            Command::ToggleInfo => {
+                self.info_on = !self.info_on;
+                return None;
+            }
+            Command::ToggleAlc => {
+                self.map.alc = !self.map.alc;
+                return None;
+            }
+            _ => {}
+        }
+        match self.command_op(cmd, signal, sel)? {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => {
+                match cmd {
+                    Command::ZoomToMarkers => {
+                        self.view.zoom_to_selection(sel, self.sr());
+                    }
+                    Command::ZoomBack => self.view.back(),
+                    _ => {}
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Lower-toolbar functions 1–5 shared by the document and Harmonics windows: zoom to the
     /// H band, step back, full reset, the process indicator and Stop.
     pub fn zoom_tools(
@@ -1666,13 +1794,16 @@ impl SonogramView {
         } else {
             Err("set the H markers (and/or V markers) first".to_string())
         };
-        if tool(
+        // The shortcuts act on the active signal window, not on the Harmonics window.
+        let key = |c: Command| (self.mode == SonoMode::Main).then_some(c);
+        if tool_key(
             ui,
             Icon::ZoomIn,
             Some(1),
             "Zoom to the band of the H markers (and the V interval, if set)",
             "H markers",
             markers_ok,
+            key(Command::ZoomToMarkers),
         ) {
             self.view.zoom_to_selection(sel, self.sr());
         }
@@ -1681,23 +1812,25 @@ impl SonogramView {
         } else {
             Err("nothing to go back to".to_string())
         };
-        if tool(
+        if tool_key(
             ui,
             Icon::ZoomBack,
             Some(2),
             "Zoom: step back (previous view)",
             "",
             back_ok,
+            key(Command::ZoomBack),
         ) {
             self.view.back();
         }
-        if tool(
+        if tool_key(
             ui,
             Icon::ZoomReset,
             Some(3),
             "Zoom: full reset (whole record, whole band)",
             "",
             Ok(()),
+            key(Command::ZoomReset),
         ) {
             self.view.reset();
         }
@@ -1990,15 +2123,7 @@ impl SonogramView {
         let need = |v: Option<f64>| -> Result<f64, String> {
             v.ok_or_else(|| "type a number into field 24 (or pick from its list)".to_string())
         };
-        let mut rs = Operation::new(OpKind::Resample);
-        rs.params.sr = value;
-        let rs_check = need(value).and_then(|v| {
-            if v > 0.0 {
-                rs.check(signal, sel)
-            } else {
-                Err("the new sample rate must be > 0".into())
-            }
-        });
+        let (rs, rs_check) = self.resample_op(signal, sel);
         if tool(
             ui,
             Icon::Resample,
@@ -2185,6 +2310,19 @@ fn tool(
     needs: &str,
     check: Result<(), String>,
 ) -> bool {
+    tool_key(ui, icon, n, name, needs, check, icon_command(icon))
+}
+
+/// [`tool`] whose tooltip shows the shortcut of `cmd` (X-2).
+fn tool_key(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    n: Option<u32>,
+    name: &str,
+    needs: &str,
+    check: Result<(), String>,
+    cmd: Option<Command>,
+) -> bool {
     let mut tip = match n {
         Some(n) => format!("{n}. {name}"),
         None => name.to_string(),
@@ -2192,7 +2330,28 @@ fn tool(
     if !needs.is_empty() {
         tip.push_str(&format!(" — needs: {needs}"));
     }
+    if let Some(c) = cmd {
+        tip = crate::commands::with_shortcut(ui.ctx(), &tip, c);
+    }
     icon_button(ui, icon, &tip, check).clicked()
+}
+
+/// The menu command of a lower-toolbar icon of the document window (its shortcut is shown
+/// in the tooltip).
+fn icon_command(icon: Icon) -> Option<Command> {
+    Some(match icon {
+        Icon::Play | Icon::StopPlay => Command::PlayStop,
+        Icon::KeepBand => Command::Filter,
+        Icon::Xn => Command::Harmonics,
+        Icon::Ph => Command::PhasePlane,
+        Icon::Acf => Command::Acf,
+        Icon::Ofdm => Command::Ofdm,
+        Icon::PhaseDet => Command::PhaseDetector,
+        Icon::ShiftDown => Command::ShiftDown,
+        Icon::Copy => Command::Copy,
+        Icon::Resample => Command::Resample,
+        _ => return None,
+    })
 }
 
 /// The view must be unchanged this long (s) before the automatic level is recomputed.

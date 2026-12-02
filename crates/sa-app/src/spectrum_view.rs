@@ -442,6 +442,11 @@ impl SpectrumWin {
                     .on_hover_text("Peaks are listed inside the H band of the source");
             }
         });
+        if !self.peaks.is_empty() {
+            crate::export::csv_button(ui, "spectrum_peaks", || {
+                sa_analysis::export::spectrum_peaks_table(&self.peaks)
+            });
+        }
         let bin = self
             .result
             .as_ref()

@@ -4,7 +4,9 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod commands;
 mod explorer;
+mod export;
 mod fsk_view;
 mod gen_dialog;
 mod harmonics_view;
@@ -148,8 +150,10 @@ struct Args {
     /// `--open harmonics` of the Harmonics window), `presets` (the R / S preset list),
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
-    /// `generator` (the File › Generate signal… dialog) or `history` (the History panel).
-    /// Repeatable.
+    /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
+    /// `shortcuts` (Help › Keyboard Shortcuts) or `menu-file` / `menu-windows` /
+    /// `menu-tools` / `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` (that menu of the menu bar,
+    /// with its shortcuts). Repeatable.
     #[arg(long = "show", value_name = "WHAT")]
     show: Vec<String>,
     /// Open a generated signal (File › Generate signal… › Open) with these `sa gen`
@@ -157,12 +161,29 @@ struct Args {
     /// (whitespace-separated, no quoting).
     #[arg(long, value_name = "SA GEN ARGS", allow_hyphen_values = true)]
     generate: Option<String>,
+    /// Screenshot mode: also save the content of the topmost window (as File › Export
+    /// image…) to this PNG or PDF file.
+    #[arg(long, value_name = "PNG|PDF")]
+    export_window: Option<PathBuf>,
     /// Open a saved session (File ▸ Open Session…, E-5).
     #[arg(long, value_name = "FILE")]
     session: Option<PathBuf>,
     /// Screenshot timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
     timeout: f64,
+}
+
+/// G-2: the screenshot / `--export-window` files must not be one of the opened source files.
+fn check_outputs(files: &[PathBuf], outputs: &[&std::path::Path]) -> Result<(), String> {
+    for o in outputs {
+        if let Some(src) = files.iter().find(|f| sa_io::same_file(o, f)) {
+            return Err(format!(
+                "refusing to overwrite the source file {} (sources are never modified)",
+                src.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_size(s: &str) -> Result<(f32, f32), String> {
@@ -265,16 +286,35 @@ fn main() -> eframe::Result {
     let _ = args.maximize;
     let (mut show_popup, mut show_presets, mut show_open, mut show_generator) =
         (false, false, false, false);
+    let (mut show_shortcuts, mut show_menu) = (false, None);
     let mut show_history = false;
     for s in &args.show {
-        match s.to_ascii_lowercase().as_str() {
+        let s = s.to_ascii_lowercase();
+        let menu = s.strip_prefix("menu-").and_then(|m| {
+            use commands::Menu;
+            Some(match m.strip_prefix("tools-").unwrap_or(m) {
+                "file" => Menu::File,
+                "windows" => Menu::Windows,
+                "tools" => Menu::Tools,
+                "help" => Menu::Help,
+                "sonogram" => Menu::Sonogram,
+                "toolbar" | "lower-toolbar" => Menu::LowerToolbar,
+                _ => return None,
+            })
+        });
+        match s.as_str() {
             "popup" | "menu" => show_popup = true,
             "presets" | "rs" => show_presets = true,
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
             "history" => show_history = true,
+            "shortcuts" | "keys" => show_shortcuts = true,
+            _ if menu.is_some() => show_menu = menu,
             _ => {
-                eprintln!("unknown --show '{s}' (popup, presets, open, generator, history)");
+                eprintln!(
+                    "unknown --show '{s}' (popup, presets, open, generator, history, shortcuts, \
+                     menu-file, menu-windows, menu-tools, menu-tools-sonogram, menu-tools-toolbar, menu-help)"
+                );
                 std::process::exit(2);
             }
         }
@@ -313,6 +353,16 @@ fn main() -> eframe::Result {
         view_freq: args.view_freq,
     };
     let (w, h) = args.size.unwrap_or((1280.0, 800.0));
+    let outputs: Vec<&std::path::Path> = args
+        .screenshot
+        .iter()
+        .chain(args.export_window.iter())
+        .map(|p| p.as_path())
+        .collect();
+    if let Err(e) = check_outputs(&args.files, &outputs) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     let opts = app::StartupOptions {
         files: args.files,
         screenshot: args.screenshot.map(|path| screenshot::ScreenshotOptions {
@@ -333,6 +383,9 @@ fn main() -> eframe::Result {
         show_history,
         session: args.session,
         generate,
+        show_shortcuts,
+        show_menu,
+        export_window: args.export_window,
         raw_sr: args.sr.filter(|v| v.is_finite() && *v > 0.0),
         op,
         open,
@@ -382,6 +435,32 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_window_never_overwrites_a_source() {
+        let d = std::env::temp_dir().join(format!("sa_app_g2_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("rec.wav");
+        std::fs::write(&src, b"RIFF").unwrap();
+        let files = vec![src.clone()];
+        // The same file, also through another spelling of its path.
+        let alias = d.join(".").join("rec.wav");
+        assert!(check_outputs(&files, &[src.as_path()]).is_err());
+        assert!(check_outputs(&files, &[alias.as_path()]).is_err());
+        let out = d.join("w.png");
+        assert!(check_outputs(&files, &[out.as_path()]).is_ok());
+        let a = Args::try_parse_from([
+            "signals-analyzer",
+            "--screenshot",
+            "s.png",
+            "--export-window",
+            "w.pdf",
+            "x.wav",
+        ])
+        .unwrap();
+        assert_eq!(a.export_window, Some(PathBuf::from("w.pdf")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn arg_parsers() {

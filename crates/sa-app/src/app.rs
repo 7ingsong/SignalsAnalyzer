@@ -12,6 +12,7 @@ use sa_io::{ChannelSelection, RawFormat, SampleType, WavFormat};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::audio::{self, Player};
+use crate::commands::{self, CmdEnv, Command, Menu};
 use crate::harmonics_view::{HarmonicsAction, HarmonicsWin};
 use crate::info_overlay::Shared;
 use crate::loader::{
@@ -110,15 +111,18 @@ pub struct StartupOptions {
     pub show_generator: bool,
     /// Open a generated signal (`--generate "<sa gen args>"`).
     pub generate: Option<sa_gen::GenSpec>,
+    /// Show Help ▸ Keyboard Shortcuts (`--show shortcuts`).
+    pub show_shortcuts: bool,
+    /// Open this menu (or Tools submenu) of the menu bar (`--show menu-file`, `menu-tools-sonogram` …).
+    pub show_menu: Option<Menu>,
+    /// Screenshot mode: also export the topmost window's content to this PNG / PDF
+    /// (`--export-window`), through the same path as File ▸ Export image….
+    pub export_window: Option<PathBuf>,
     /// Open a saved session (`--session FILE`, E-5).
     pub session: Option<PathBuf>,
     /// Show the History panel (`--show history`).
     pub show_history: bool,
 }
-
-/// File ▸ Open file... (⌘O / Ctrl+O).
-const OPEN_SHORTCUT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
 /// after each of the first `MAX_PLAY_RETRIES − 1`).
@@ -275,6 +279,15 @@ pub struct SaApp {
     startup_presets: bool,
     /// File › Generate signal… (GEN-1, GEN-2).
     generator: crate::gen_dialog::GenDialog,
+    /// Help › Keyboard Shortcuts (X-2).
+    show_shortcuts: bool,
+    /// Screenshot mode: the menu to open, and the ids of the menu buttons.
+    startup_menu: Option<Menu>,
+    menu_ids: HashMap<&'static str, Id>,
+    /// File › Export image… / title-bar popup (E-4).
+    image_export: crate::export::ImageExport,
+    /// Screenshot mode: export the topmost window here.
+    startup_export: Option<PathBuf>,
     /// Undo / Redo, closed documents and the recipes of all documents (X-3, E-5).
     history: crate::history::History,
     /// The missing-source dialog of Open Session… (E-5).
@@ -447,12 +460,19 @@ impl SaApp {
                 g.open = opts.show_generator;
                 g
             },
+            show_shortcuts: opts.show_shortcuts,
+            startup_menu: opts.show_menu,
+            menu_ids: HashMap::new(),
+            image_export: Default::default(),
+            startup_export: opts.export_window,
             history: Default::default(),
             session_prompt: None,
             confirm_open: None,
             pending_bits: Vec::new(),
             session_path: None,
         };
+        // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
+        app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
         if let Some(s) = &app.screenshot {
             s.start_watchdog(&app.ctx);
         }
@@ -2574,19 +2594,210 @@ impl SaApp {
         else {
             return;
         };
-        let src: Vec<PathBuf> = self
-            .graph
+        self.write_export(&path, &data);
+    }
+
+    /// `path` is one of the source files of the open documents (G-2: never written).
+    fn is_source(&self, path: &Path) -> bool {
+        self.graph
             .iter()
-            .filter_map(|n| n.signal.info.source_path.clone())
-            .collect();
-        if src.iter().any(|s| sa_io::same_file(&path, s)) {
+            .filter_map(|n| n.signal.info.source_path.as_ref())
+            .any(|s| sa_io::same_file(path, s))
+    }
+
+    /// Write an exported file (bit stream, CSV); never over a source file (G-2).
+    fn write_export(&mut self, path: &Path, data: &[u8]) {
+        if self.is_source(path) {
             self.errors
                 .push("Refusing to overwrite a source file".into());
             return;
         }
-        match std::fs::write(&path, data) {
+        match std::fs::write(path, data) {
             Ok(()) => self.status_msg = Some(format!("Saved {}", path.display())),
             Err(e) => self.errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// CSV exports asked for by the windows this frame (E-4).
+    fn csv_exports(&mut self, ctx: &egui::Context) {
+        for r in crate::export::take_csv_requests(ctx) {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Export CSV")
+                .add_filter("CSV", &["csv"])
+                .set_file_name(format!("{}.csv", r.name))
+                .save_file()
+            else {
+                continue;
+            };
+            let path = if path.extension().is_none() {
+                path.with_extension("csv")
+            } else {
+                path
+            };
+            self.write_export(&path, r.csv.as_bytes());
+        }
+    }
+
+    /// File › Export image… of window `id`: ask for the file, raise the window and save its
+    /// content in a few frames (E-4).
+    fn export_image(&mut self, ctx: &egui::Context, id: Id) {
+        let title = self.mdi.windows().iter().find(|w| w.id == id).map_or_else(
+            || "window".to_string(),
+            |w| short_title(&w.title).to_string(),
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export image")
+            .add_filter("PNG image", &["png"])
+            .add_filter("PDF document", &["pdf"])
+            .set_file_name(format!("{}.png", crate::export::sanitize(&title)))
+            .save_file()
+        else {
+            return;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("png")
+        } else {
+            path
+        };
+        if self.is_source(&path) {
+            self.errors
+                .push("Refusing to overwrite a source file".into());
+            return;
+        }
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        self.image_export.start(id, path);
+    }
+
+    /// Per-frame state of the command enabling rules (X-2).
+    fn cmd_env(&self) -> CmdEnv {
+        let mut env = CmdEnv {
+            windows: self.mdi.windows().len(),
+            playing: self.player.is_some()
+                || self.play_req.is_some()
+                || self.phaseplanes.iter().any(|w| w.playing),
+            session: !self.graph.is_empty() || !self.history.closed.is_empty(),
+            ..CmdEnv::default()
+        };
+        // Off while windows are being reopened.
+        if !self.history.busy() {
+            (env.undo, env.redo) = self.undo_redo_labels();
+        }
+        if let Some(id) = self.active
+            && let (Some(node), Some(v)) = (self.graph.get(id), self.views.get(&id))
+        {
+            env.document = true;
+            env.sonogram = v.body == OpenAs::Sonogram;
+            if env.sonogram {
+                for c in commands::COMMANDS
+                    .iter()
+                    .filter(|c| c.needs == commands::Needs::Tool)
+                {
+                    if let Some(r) = v.sono.command_check(c.cmd, &node.signal, &node.selection) {
+                        env.tools.insert(c.cmd, r);
+                    }
+                }
+            }
+        }
+        env
+    }
+
+    /// Run a menu command / shortcut (X-2). The caller checked it with [`CmdEnv::check`].
+    fn run_command(&mut self, ctx: &egui::Context, cmd: Command) {
+        match cmd {
+            Command::OpenFile => self.explorer.show(),
+            Command::GenerateSignal => self.generator.open = true,
+            Command::SaveAs => {
+                if let Some(id) = self.active {
+                    self.handle_action(id, ViewAction::SaveAs);
+                }
+            }
+            Command::ExportImage => {
+                if let Some(id) = self.mdi.top(ctx) {
+                    self.export_image(ctx, id);
+                }
+            }
+            Command::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Command::PlayStop => self.play_stop(),
+            Command::CloseWindow => {
+                if let Some(id) = self.mdi.top(ctx) {
+                    self.mdi.request_close(id);
+                }
+            }
+            Command::CloseAllWindows => self.close_all(),
+            Command::NextWindow | Command::PrevWindow => {
+                if let Some(id) = self.mdi.cycle(ctx, cmd == Command::NextWindow) {
+                    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+                }
+            }
+            Command::Tile | Command::Cascade => {
+                let ids: Vec<Id> = self.graph.ids().into_iter().map(doc_window_id).collect();
+                if cmd == Command::Tile {
+                    self.mdi.tile(&ids, self.doc_area);
+                } else {
+                    self.mdi.cascade(&ids, self.doc_area);
+                }
+            }
+            Command::Maximize => {
+                if let Some(id) = self.active {
+                    self.mdi.toggle(doc_window_id(id));
+                }
+            }
+            Command::KeyboardShortcuts => self.show_shortcuts = true,
+            Command::Undo => {
+                self.undo();
+            }
+            Command::Redo => {
+                self.redo();
+            }
+            Command::OpenSession => self.open_session_dialog(),
+            Command::SaveSession => {
+                self.save_session_dialog();
+            }
+            Command::MarkersHelp => self.show_mouse_help = true,
+            Command::About => self.show_about = true,
+            // View and Functions: the active sonogram window.
+            _ => {
+                let Some(id) = self.active else {
+                    return;
+                };
+                let (Some(node), Some(v)) = (self.graph.get(id), self.views.get_mut(&id)) else {
+                    return;
+                };
+                if v.body != OpenAs::Sonogram {
+                    return;
+                }
+                if let Some(a) = v.sono.run_command(cmd, &node.signal, &node.selection) {
+                    self.handle_action(id, a);
+                }
+            }
+        }
+    }
+
+    /// Space: stop a PhasePlane demonstration (SA: "Space stops the demo"); otherwise stop
+    /// the playback, or play the V fragment of the active window.
+    fn play_stop(&mut self) {
+        let demo = self.phaseplanes.iter().any(|w| w.playing);
+        let mut acts = Vec::new();
+        for w in self.phaseplanes.iter_mut().filter(|w| w.playing) {
+            let mut a = Vec::new();
+            w.press_break(&mut a);
+            acts.extend(a.into_iter().map(|a| (w.id, a)));
+        }
+        for (w, a) in acts {
+            self.handle_pp(w, a);
+        }
+        if demo {
+            return;
+        }
+        if self.player.is_some() || self.play_req.is_some() {
+            self.stop_playback();
+        } else if let Some(id) = self.active
+            && self
+                .views
+                .get(&id)
+                .is_some_and(|v| v.body == OpenAs::Sonogram)
+        {
+            self.handle_action(id, ViewAction::Play);
         }
     }
 
@@ -2671,128 +2882,64 @@ impl SaApp {
     }
 
     /// Main menu (SA 6.2.x, help item215_2 / item215_3): File (Open file… — SA's own explorer
-    /// with preview and Use options, 6.1.1.3+ — Demo…, Exit), Windows (CloseAllWindows; Tile, Cascade, Maximize), Options (Info by
-    /// default, Size of start SA), Help; the functions this program has beyond SA are in
-    /// Tools.
+    /// with preview and Use options, 6.1.1.3+ — Demo…, Exit), Windows (CloseAllWindows; Tile,
+    /// Cascade, Maximize), Options (Info by default, Size of start SA), Help; the functions
+    /// this program has beyond SA are in Tools, which (X-2) also has the submenus Sonogram
+    /// (zoom, Play / Stop, Info, ALC) and Lower toolbar (the toolbar functions with SA's
+    /// numbers). The File / Windows / Help items, those submenus and their shortcuts come from
+    /// [`commands::COMMANDS`].
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let env = self.cmd_env();
+        let mut clicked = None;
+        // Screenshot mode: keep the requested menu open.
+        if let Some(m) = self.startup_menu
+            && let Some(id) = self.menu_ids.get(m.parent().unwrap_or(m.title()))
+        {
+            egui::Popup::open_id(ui.ctx(), id.with("popup"));
+        }
+        let mut ids = Vec::new();
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                let open = ui.add(
-                    egui::Button::new("Open file...")
-                        .shortcut_text(ui.ctx().format_shortcut(&OPEN_SHORTCUT)),
-                );
-                if open
-                    .on_hover_text(
-                        "SA's explorer: WAV files and any file as data (Use options), with a \
-                         quick preview",
-                    )
-                    .clicked()
-                {
-                    self.explorer.show();
-                    ui.close();
-                }
-                if ui
-                    .button("Generate signal...")
-                    .on_hover_text(
-                        "Signal Generator (SA's OCG): PSK, QAM, FSK/MFSK, MSK/GMSK, OFDM, noise",
-                    )
-                    .clicked()
-                {
-                    self.generator.open = true;
-                    ui.close();
-                }
-                ui.menu_button("Demo...", |ui| {
-                    for k in DemoKind::ALL {
-                        if ui
-                            .button(k.label())
-                            .on_hover_text("Open a generated test signal (20 s, 8000 Hz)")
-                            .clicked()
-                        {
-                            let label = format!("Demo: {}", k.label());
-                            let h =
-                                sa_jobs::spawn(label.clone(), move |ctx| loader::run_demo(k, ctx));
-                            self.push_job(label, h);
-                            ui.close();
-                        }
+            let r = ui.menu_button("File", |ui| {
+                for c in commands::in_menu(Menu::File) {
+                    if c.sep {
+                        ui.separator();
                     }
-                });
-                ui.separator();
-                if ui
-                    .button("Open Session...")
-                    .on_hover_text(
-                        "Restore a saved session: the windows are recomputed from their source \
-                         files by replaying the operations",
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.open_session_dialog();
-                }
-                if ui
-                    .add_enabled(
-                        !self.graph.is_empty() || !self.history.closed.is_empty(),
-                        egui::Button::new("Save Session..."),
-                    )
-                    .on_hover_text(
-                        "Save the windows, markers, parameters and the operation history \
-                         (no samples: source paths with fingerprints)",
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.save_session_dialog();
-                }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    if commands::menu_item(ui, c.cmd, &env) {
+                        clicked = Some(c.cmd);
+                    }
+                    if c.cmd != Command::GenerateSignal {
+                        continue;
+                    }
+                    ui.menu_button("Demo...", |ui| {
+                        for k in DemoKind::ALL {
+                            if ui
+                                .button(k.label())
+                                .on_hover_text("Open a generated test signal (20 s, 8000 Hz)")
+                                .clicked()
+                            {
+                                let label = format!("Demo: {}", k.label());
+                                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                                    loader::run_demo(k, ctx)
+                                });
+                                self.push_job(label, h);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
-            ui.menu_button("Windows", |ui| {
-                if ui
-                    .button("CloseAllWindows")
-                    .on_hover_text("Close every window and reset the session, including Br and Sc")
-                    .clicked()
-                {
-                    self.close_all();
-                    ui.close();
-                }
-                ui.separator();
-                let ids: Vec<Id> = self.graph.ids().into_iter().map(doc_window_id).collect();
-                if ui
-                    .add_enabled(!ids.is_empty(), egui::Button::new("Tile"))
-                    .on_hover_text("Arrange the signal windows in a grid")
-                    .clicked()
-                {
-                    self.mdi.tile(&ids, self.doc_area);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(!ids.is_empty(), egui::Button::new("Cascade"))
-                    .on_hover_text("Arrange the signal windows in a cascade")
-                    .clicked()
-                {
-                    self.mdi.cascade(&ids, self.doc_area);
-                    ui.close();
-                }
-                let active = self.active.map(doc_window_id);
-                let max = active.is_some_and(|a| self.mdi.is_maximized(a));
-                if ui
-                    .add_enabled(
-                        active.is_some(),
-                        egui::Button::new(if max {
-                            "Restore active window"
-                        } else {
-                            "Maximize active window"
-                        }),
-                    )
-                    .on_hover_text("Also: the button in the window title, or double-click on it")
-                    .clicked()
-                    && let Some(a) = active
-                {
-                    self.mdi.toggle(a);
-                    ui.close();
+            ids.push(("File", r.response.id));
+            let r = ui.menu_button("Windows", |ui| {
+                for c in commands::in_menu(Menu::Windows) {
+                    if c.sep {
+                        ui.separator();
+                    }
+                    if commands::menu_item(ui, c.cmd, &env) {
+                        clicked = Some(c.cmd);
+                    }
                 }
             });
+            ids.push(("Windows", r.response.id));
             ui.menu_button("Options", |ui| {
                 ui.menu_button("Info by default", |ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -2838,55 +2985,65 @@ impl SaApp {
                     );
                 });
             });
-            self.tools_menu(ui);
-            ui.menu_button("Help", |ui| {
-                if ui.button("Markers and mouse").clicked() {
-                    self.show_mouse_help = true;
-                    ui.close();
-                }
-                if ui.button("About").clicked() {
-                    self.show_about = true;
-                    ui.close();
+            let force = self
+                .startup_menu
+                .filter(|m| matches!(m, Menu::Sonogram | Menu::LowerToolbar));
+            let r = self.tools_menu(ui, &env, &mut clicked, force);
+            ids.push(("Tools", r.id));
+            let r = ui.menu_button("Help", |ui| {
+                for c in commands::in_menu(Menu::Help) {
+                    if c.sep {
+                        ui.separator();
+                    }
+                    if commands::menu_item(ui, c.cmd, &env) {
+                        clicked = Some(c.cmd);
+                    }
                 }
             });
+            ids.push(("Help", r.response.id));
         });
+        self.menu_ids.extend(ids);
+        if let Some(c) = clicked {
+            self.run_command(&ui.ctx().clone(), c);
+        }
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).
-    fn tools_menu(&mut self, ui: &mut egui::Ui) {
+    /// The Tools ▸ Sonogram / Lower toolbar submenus come first (X-2); `force`: screenshot
+    /// mode keeps that submenu open. Returns the menu button's response.
+    fn tools_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        env: &CmdEnv,
+        clicked: &mut Option<Command>,
+        force: Option<Menu>,
+    ) -> egui::Response {
         ui.menu_button("Tools", |ui| {
-            // X-3 (SA has no undo): operations, closed windows, marker / setting edits. Off
-            // while windows are being reopened.
-            let (u, r) = self.undo_redo_labels();
-            let (u, r) = if self.history.busy() {
-                (None, None)
-            } else {
-                (u, r)
-            };
-            if ui
-                .add_enabled(
-                    u.is_some(),
-                    egui::Button::new(u.map_or("Undo".to_string(), |l| format!("Undo {l}"))),
-                )
-                .on_hover_text(
-                    "Undo the last operation (closes its window), window close (reopens it) or \
-                     marker / sonogram-setting edit",
-                )
-                .clicked()
-            {
-                self.undo();
-                ui.close();
+            // X-3 (SA has no undo): operations, closed windows, marker / setting edits.
+            for c in commands::in_menu(Menu::Tools) {
+                if commands::menu_item(ui, c.cmd, env) {
+                    *clicked = Some(c.cmd);
+                }
             }
-            if ui
-                .add_enabled(
-                    r.is_some(),
-                    egui::Button::new(r.map_or("Redo".to_string(), |l| format!("Redo {l}"))),
-                )
-                .on_hover_text("Redo the step undone last")
-                .clicked()
-            {
-                self.redo();
-                ui.close();
+            ui.separator();
+            for m in [Menu::Sonogram, Menu::LowerToolbar] {
+                if force == Some(m) {
+                    let next = ui.next_auto_id();
+                    egui::containers::menu::MenuState::from_ui(ui, |st, _| {
+                        st.open_item =
+                            Some(egui::containers::menu::SubMenu::id_from_widget_id(next));
+                    });
+                }
+                ui.menu_button(m.title(), |ui| {
+                    for c in commands::in_menu(m) {
+                        if c.sep {
+                            ui.separator();
+                        }
+                        if commands::menu_item(ui, c.cmd, env) {
+                            *clicked = Some(c.cmd);
+                        }
+                    }
+                });
             }
             ui.separator();
             let active = self.active;
@@ -2986,7 +3143,8 @@ impl SaApp {
                 }
                 ui.close();
             }
-        });
+        })
+        .response
     }
 
     /// Main status bar (SA 6.0.7.0): `SamplingRate = …` | `BitPerSample = …` | the full path
@@ -3335,15 +3493,24 @@ impl SaApp {
         let mut res_actions = Vec::new();
         for (k, r) in self.results.iter_mut().enumerate() {
             let off = 48.0 * (k % 6) as f32;
-            let mut open = r.open;
+            let wid = Id::unique(("result", r.id));
+            let mut open = r.open && !self.mdi.take_close(wid);
+            let mut content = None;
             egui::Window::new(r.title())
-                .id(Id::unique(("result", r.id)))
+                .id(wid)
                 .open(&mut open)
                 .default_pos(area.right_top() + egui::vec2(-470.0 - 2.0 * off, 40.0 + off))
                 .default_width(420.0)
                 .resizable(false)
                 .collapsible(true)
-                .show(ctx, |ui| res_actions.extend(r.ui(ui)));
+                .show(ctx, |ui| {
+                    res_actions.extend(r.ui(ui));
+                    content = Some(ui.min_rect());
+                });
+            // Close window (⌘W), Next window and Export image know the result windows too.
+            if let Some(c) = content {
+                self.mdi.note(wid, r.title(), c);
+            }
             r.open = open;
         }
         self.results.retain(|r| r.open);
@@ -3749,6 +3916,16 @@ impl SaApp {
 
     /// Help › Markers and mouse, Tools › Signal info.
     fn help_windows(&mut self, ctx: &egui::Context) {
+        // Registered windows: ⌘W closes them, Export image saves them.
+        let keys_id = Id::unique("keyboard_shortcuts");
+        if self.mdi.take_close(keys_id) {
+            self.show_shortcuts = false;
+        }
+        if self.show_shortcuts
+            && let Some(r) = commands::shortcuts_window(ctx, keys_id, &mut self.show_shortcuts)
+        {
+            self.mdi.note(keys_id, "Keyboard Shortcuts", r);
+        }
         if self.show_mouse_help {
             let r = egui::Modal::new(Id::unique("mouse_help")).show(ctx, |ui| {
                 ui.set_max_width(460.0);
@@ -3767,9 +3944,15 @@ impl SaApp {
                 self.show_mouse_help = false;
             }
         }
+        let info_id = Id::unique("signal_info_window");
+        if self.mdi.take_close(info_id) {
+            self.show_signal_info = false;
+        }
         if self.show_signal_info {
             let mut open = true;
+            let mut content = None;
             egui::Window::new("Signal info")
+                .id(info_id)
                 .open(&mut open)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -3786,7 +3969,11 @@ impl SaApp {
                             ui.label("No signal window");
                         }
                     }
+                    content = Some(ui.min_rect());
                 });
+            if let Some(r) = content {
+                self.mdi.note(info_id, "Signal info", r);
+            }
             self.show_signal_info = open;
         }
     }
@@ -4061,8 +4248,16 @@ impl eframe::App for SaApp {
         self.sweep_pending_steps();
         self.handle_drops(ui);
         let ctx = ui.ctx().clone();
-        if ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) {
-            self.explorer.show();
+        // Keyboard commands (X-2), on the windows of the last frame.
+        self.mdi.begin_frame();
+        let pressed = commands::dispatch(&ctx);
+        if !pressed.is_empty() {
+            let env = self.cmd_env();
+            for c in pressed {
+                if env.check(c).is_ok() {
+                    self.run_command(&ctx, c);
+                }
+            }
         }
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
@@ -4129,6 +4324,23 @@ impl eframe::App for SaApp {
         self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
+        // Exports (E-4): CSV asked for by the windows, images of a window.
+        self.csv_exports(&ctx);
+        if let Some(id) = self.mdi.take_export() {
+            self.export_image(&ctx, id);
+        }
+        {
+            let wins = self.mdi.windows().to_vec();
+            self.image_export.update(&ctx, |id| {
+                wins.iter().find(|w| w.id == id).map(|w| w.content)
+            });
+        }
+        for r in self.image_export.take_results() {
+            match r {
+                Ok(p) => self.status_msg = Some(format!("Saved {}", p.display())),
+                Err(e) => self.errors.push(format!("Export image: {e}")),
+            }
+        }
 
         let computing = self.views.values().any(|v| v.sono.is_computing())
             || self.spectra.iter().any(|s| s.computing)
@@ -4175,6 +4387,12 @@ impl eframe::App for SaApp {
             let loading = !self.jobs.is_empty()
                 || self.explorer.busy()
                 || (self.graph.len() < shot.expected_docs() && self.errors.is_empty() && !asking);
+            if let Some(p) = &self.startup_export
+                && let Some(top) = self.mdi.top(&ctx)
+                && let Some(w) = self.mdi.windows().iter().find(|w| w.id == top)
+            {
+                shot.set_window_export(p.clone(), w.content, ctx.pixels_per_point());
+            }
             shot.update(&ctx, loading, settled, !self.errors.is_empty() || asking);
         }
     }

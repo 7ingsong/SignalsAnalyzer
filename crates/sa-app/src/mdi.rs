@@ -4,6 +4,10 @@
 //! front; Restore returns the previous rectangle. Window ▸ Tile / Cascade arrange the document
 //! windows.
 //!
+//! The windows shown in a frame are registered ([`Mdi::windows`]: id, title, content area) for
+//! the keyboard commands (X-2: Close window, Next / Previous window) and the image export
+//! (E-4); the title bar has a popup menu with `Export image...` and `Close`.
+//!
 //! Positions are applied through `egui::Window::fixed_rect` for one frame (egui then keeps the
 //! rectangle — position and `Resize` state — in its own memory), or every frame while
 //! maximized. The tests drive a real headless `egui::Context` with pointer events.
@@ -38,9 +42,25 @@ pub struct Mdi {
     seen: HashSet<Id>,
     /// Fixed-size windows (SA's PhasePlane): not resizable, not maximizable.
     fixed: HashMap<Id, Vec2>,
+    /// Windows shown in this frame and in the last complete frame (in drawing-call order).
+    shown: Vec<WinInfo>,
+    prev: Vec<WinInfo>,
+    /// Windows to close in the next frame (⌘W).
+    close_req: HashSet<Id>,
+    /// "Export image..." chosen in a title-bar popup menu.
+    export_req: Option<Id>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
+}
+
+/// An inner window shown in a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WinInfo {
+    pub id: Id,
+    pub title: String,
+    /// Content area (below the title bar), points.
+    pub content: Rect,
 }
 
 impl Mdi {
@@ -121,6 +141,75 @@ impl Mdi {
         self.last.remove(&id);
         self.seen.remove(&id);
         self.fixed.remove(&id);
+    }
+
+    /// Start a frame: the windows registered so far become [`Mdi::windows`].
+    pub fn begin_frame(&mut self) {
+        self.prev = std::mem::take(&mut self.shown);
+    }
+
+    /// Windows shown in the last complete frame.
+    pub fn windows(&self) -> &[WinInfo] {
+        &self.prev
+    }
+
+    /// Register a window shown without [`Mdi::show`] (e.g. a result window).
+    pub fn note(&mut self, id: Id, title: &str, content: Rect) {
+        self.shown.push(WinInfo {
+            id,
+            title: title.to_string(),
+            content,
+        });
+    }
+
+    /// The topmost visible inner window, if it is a registered one. `None` when an
+    /// unregistered window (a dialog, the explorer, the Signal Generator) is on top: the
+    /// window commands then do nothing rather than act on a window behind it.
+    pub fn top(&self, ctx: &egui::Context) -> Option<Id> {
+        let top = ctx.memory(|m| {
+            let areas = m.areas();
+            m.layer_ids()
+                .filter(|l| {
+                    l.order == egui::Order::Middle
+                        && areas.is_visible(l)
+                        && areas.parent_layer(*l).is_none()
+                })
+                .last()
+        })?;
+        self.prev.iter().any(|w| w.id == top.id).then_some(top.id)
+    }
+
+    /// The window after (`forward`) or before the topmost one, in registration order.
+    pub fn cycle(&self, ctx: &egui::Context, forward: bool) -> Option<Id> {
+        let n = self.prev.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = self
+            .top(ctx)
+            .and_then(|t| self.prev.iter().position(|w| w.id == t));
+        let k = match (cur, forward) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        Some(self.prev[k].id)
+    }
+
+    /// Close a window in the next frame ([`Mdi::show`] clears its `open`; other windows call
+    /// [`Mdi::take_close`]).
+    pub fn request_close(&mut self, id: Id) {
+        self.close_req.insert(id);
+    }
+
+    /// `true` once if closing `id` was requested.
+    pub fn take_close(&mut self, id: Id) -> bool {
+        self.close_req.remove(&id)
+    }
+
+    /// The window whose title-bar popup asked for "Export image...".
+    pub fn take_export(&mut self) -> Option<Id> {
+        self.export_req.take()
     }
 
     /// Placement of a window for a session (E-5), relative to `area.min`: its normal
@@ -219,6 +308,10 @@ impl Mdi {
         force_max: bool,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<Option<R>>> {
+        if self.close_req.remove(&id) && *open {
+            *open = false;
+            self.forget(id);
+        }
         if !*open {
             return None;
         }
@@ -268,6 +361,8 @@ impl Mdi {
         let mut toggle = false;
         let mut collapse = false;
         let mut close = false;
+        let mut export = false;
+        let mut content = Rect::NOTHING;
         let mut bar_rect = Rect::NOTHING;
         let resp = w.show(ctx, |ui| {
             // The double-click target is registered first, so the title-bar buttons (added
@@ -279,6 +374,20 @@ impl Mdi {
             if hdr.double_clicked() && !force_max && fixed.is_none() {
                 toggle = true;
             }
+            hdr.context_menu(|ui| {
+                if ui
+                    .button("Export image...")
+                    .on_hover_text("Save the content of this window as PNG or PDF")
+                    .clicked()
+                {
+                    export = true;
+                    ui.close();
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                    ui.close();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.set_min_height(row_h);
                 if !force_max {
@@ -322,15 +431,20 @@ impl Mdi {
                 });
             });
             if collapsed {
+                content = bar;
                 return None;
             }
             ui.separator();
+            let top = ui.cursor().min.y;
             if maximized {
                 // Fill the whole area even when the content is small (otherwise the window
                 // shrinks to the content height).
                 ui.set_min_size(ui.available_size());
             }
-            Some(add(ui))
+            let r = add(ui);
+            let all = ui.max_rect().union(ui.min_rect());
+            content = Rect::from_min_max(pos2(all.left(), top), all.max);
+            Some(r)
         });
         #[cfg(test)]
         self.bars.insert(id, bar_rect);
@@ -344,6 +458,12 @@ impl Mdi {
             && !collapsed
         {
             self.last.insert(id, r.response.rect);
+        }
+        if resp.is_some() {
+            self.note(id, title.text(), content);
+        }
+        if export {
+            self.export_req = Some(id);
         }
         if toggle {
             self.toggle(id);
@@ -489,6 +609,71 @@ mod tests {
         assert_eq!(m.resize.get(&id), Some(&r.size()));
         m.forget(id);
         assert!(m.place.is_empty() && m.last.is_empty() && m.resize.is_empty());
+    }
+
+    /// ⌘W / Export image act on the topmost visible window only if it is registered: an
+    /// unregistered window on top (a dialog) makes them do nothing; a closed request clears
+    /// `open` of the registered window.
+    #[test]
+    fn top_window_ignores_hidden_and_respects_unregistered() {
+        let ctx = egui::Context::default();
+        let mut m = Mdi::default();
+        let (a, b) = (Id::unique("top-a"), Id::unique("top-b"));
+        let dialog = Id::unique("top-dialog");
+        let (mut open_a, mut open_b) = (true, true);
+        let frame = |m: &mut Mdi, open_a: &mut bool, open_b: &mut bool, dlg: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                m.begin_frame();
+                let area = Rect::from_min_size(pos2(0.0, 20.0), vec2(1000.0, 660.0));
+                for (id, open, x) in [(a, &mut *open_a, 50.0), (b, &mut *open_b, 300.0)] {
+                    m.show(
+                        ui.ctx(),
+                        id,
+                        RichText::new("w"),
+                        open,
+                        Rect::from_min_size(pos2(x, 60.0), vec2(300.0, 200.0)),
+                        [100.0, 80.0],
+                        area,
+                        false,
+                        |ui| {
+                            ui.label("x");
+                        },
+                    );
+                }
+                if dlg {
+                    egui::Window::new("Dialog").id(dialog).show(ui.ctx(), |ui| {
+                        ui.label("dialog");
+                    });
+                }
+            });
+            out.drop_without_applying_deltas();
+        };
+        for _ in 0..3 {
+            frame(&mut m, &mut open_a, &mut open_b, false);
+        }
+        assert_eq!(m.top(&ctx), Some(b), "the last window shown is on top");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, a));
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert_eq!(m.top(&ctx), Some(a));
+        // An unregistered dialog on top: no target.
+        for _ in 0..2 {
+            frame(&mut m, &mut open_a, &mut open_b, true);
+        }
+        assert_eq!(m.top(&ctx), None);
+        // The dialog closed (no longer shown): `a` is the target again.
+        for _ in 0..3 {
+            frame(&mut m, &mut open_a, &mut open_b, false);
+        }
+        assert_eq!(m.top(&ctx), Some(a));
+        m.request_close(a);
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert!(!open_a && open_b);
+        frame(&mut m, &mut open_a, &mut open_b, false);
+        assert_eq!(m.top(&ctx), Some(b));
     }
 
     #[test]

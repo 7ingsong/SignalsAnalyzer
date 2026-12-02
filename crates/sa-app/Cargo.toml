@@ -31,5 +31,9 @@ cpal.workspace = true
 # File › Demo… (generated test signals).
 sa-gen.workspace = true
 
+[dev-dependencies]
+# PNG export tests (E-4) decode the written file.
+png.workspace = true
+
 [lints]
 workspace = true

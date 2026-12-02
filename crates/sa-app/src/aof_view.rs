@@ -208,6 +208,25 @@ impl AofWin {
             }
             ui.checkbox(&mut self.show_hist, "Histogram");
             ui.checkbox(&mut self.good_only, "Good blocks only");
+            if let Some(r) = &self.result {
+                ui.menu_button("Export CSV...", |ui| {
+                    use sa_analysis::export as ex;
+                    type MakeTable = fn(&AofResult) -> ex::Table;
+                    let items: [(&str, &str, MakeTable); 3] = [
+                        ("Points", "aof_points", ex::aof_points_table),
+                        ("Histogram", "aof_histogram", ex::aof_histogram_table),
+                        ("Tones", "aof_tones", ex::aof_tones_table),
+                    ];
+                    for (label, name, f) in items {
+                        if ui.button(label).clicked() {
+                            crate::export::request_csv(ui.ctx(), name, &f(r));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Save the points, the histogram or the tones as CSV");
+            }
             let (a, b) = self
                 .sel
                 .time_clamped(self.signal.info.len)

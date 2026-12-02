@@ -524,6 +524,24 @@ impl HistPanel {
                                         self.correct(g.n + 1);
                                     }
                                     if ui
+                                        .small_button("CSV")
+                                        .on_hover_text(
+                                            "Export the grid (lines, occupied channels, peaks) \
+                                             as CSV",
+                                        )
+                                        .clicked()
+                                    {
+                                        let peaks = match &self.result {
+                                            Some(Ok(c)) => c.peaks.clone(),
+                                            _ => Vec::new(),
+                                        };
+                                        crate::export::request_csv(
+                                            ui.ctx(),
+                                            "count_freqs",
+                                            &sa_analysis::export::count_freqs_table(&g, &peaks, hz),
+                                        );
+                                    }
+                                    if ui
                                         .small_button("Set n-Ary")
                                         .on_hover_text(
                                             "n-Ary (and Shift = Δf on a Hz scale) of the document",
