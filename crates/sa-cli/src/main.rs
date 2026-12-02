@@ -86,9 +86,14 @@ struct HarmonicsArgs {
     /// Power N.
     #[arg(long, default_value_t = 4)]
     n: u32,
-    /// Try N = 2, 4, 8, 16 and suggest n-Ary (smallest N with a clear line).
+    /// Try N = 2, 4, 8, 12, 16 and suggest n-Ary (smallest N with a clear line).
     #[arg(long)]
     auto: bool,
+    /// Known Br (Bd, e.g. from `sa measure adp`): spacing of the sidelines N·Fc ± Br listed
+    /// for every line, and the cyclic frequency of the band centre. Default: the measured
+    /// sidelines.
+    #[arg(long)]
+    br: Option<f64>,
     /// Amplitude normalization before powering: magnitude (z^N/|z|^(N−1)), phase, none.
     #[arg(long, default_value = "magnitude")]
     normalize: String,
@@ -194,7 +199,8 @@ struct DemodArgs {
     /// PSK/QAM: ISD corrector first, then demodulate the corrected signal (the PhasePlane's
     /// Auto ×N, then Start with Corr-ON). KEY=VALUE, repeatable: mode=am|xn|both (default
     /// xn), degree=N (4), steps=N single Auto steps (5), blocks=N (30), taps=N (21),
-    /// improved=0|1 (1), training=N symbols (20000).
+    /// improved=0|1 (1), training=N symbols (20000); `auto` (or degree=auto): try the
+    /// degrees 4, 8 and 12 with `steps` steps each and keep the best MER.
     #[arg(long = "isd", value_name = "KEY=VALUE")]
     isd: Vec<String>,
     /// Print the result as JSON.
@@ -927,22 +933,35 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         };
+    let br = a.br.filter(|b| b.is_finite() && *b > 0.0);
+    if a.br.is_some() && br.is_none() {
+        bail!("--br must be a positive number of Bd");
+    }
     if a.auto {
-        let r = involution::auto(&sig, &sel, &sa_dsp::no_progress)
+        let r = involution::auto_with(&sig, &sel, br, &sa_dsp::no_progress)
             .map_err(|e| op_error("Harmonics", e))?;
         if a.json {
             let v = serde_json::json!({
-                "n_ary": r.n_ary, "carrier": r.carrier, "qam_hint": r.qam_hint,
+                "n_ary": r.n_ary, "order": r.order, "carrier": r.carrier,
+                "qam_hint": r.qam_hint,
                 "msk_like": r.msk_like,
                 "orders": r.orders,
                 "br": r.result.as_ref().and_then(|x| x.br),
                 "sidelines": r.result.as_ref().and_then(|x| x.sidelines),
+                "advice": r.advice(),
             });
             writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             return Ok(());
         }
         for o in &r.orders {
             print_line(out, o.n, &o.line)?;
+            print_candidates(
+                out,
+                o.n,
+                &o.candidates,
+                o.centre.filter(|_| o.centre_clock),
+                o.br_used,
+            )?;
         }
         match r.n_ary {
             Some(n) => writeln!(
@@ -963,11 +982,15 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
         if let Some(br) = r.result.as_ref().and_then(|x| x.br) {
             writeln!(out, "Sidelines: Br = {br:.6} Bd")?;
         }
+        if let Some(adv) = r.advice() {
+            writeln!(out, "{adv}")?;
+        }
         return Ok(());
     }
     let p = HarmonicsParams {
         n: a.n.max(1),
         normalize,
+        br,
         ..HarmonicsParams::default()
     };
     let r = involution::harmonics(&sig, &sel, &p, &sa_dsp::no_progress)
@@ -989,6 +1012,82 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
     if let (Some((lo, hi)), Some(br)) = (r.sidelines, r.br) {
         writeln!(out, "  sidelines {lo:.4} / {hi:.4} Hz → Br = {br:.6} Bd")?;
     }
+    print_candidates(
+        out,
+        r.n,
+        &r.candidates,
+        r.centre.filter(|_| r.centre_clock),
+        r.br_used,
+    )?;
+    if r.several_lines {
+        writeln!(out, "  Several lines: the strongest may not be the carrier")?;
+        if !r.centre_clock {
+            writeln!(
+                out,
+                "  Give --br (e.g. from `sa measure adp`) to find the line at the band centre"
+            )?;
+        }
+    }
+    if let Some(c) = r.candidates.iter().find(|c| c.at_centre && !c.chosen) {
+        writeln!(
+            out,
+            "  The line at the band centre gives Fc {:.4} Hz (not the chosen line)",
+            c.carrier
+        )?;
+    }
+    Ok(())
+}
+
+/// The significant lines of one order N (Harmonics candidates).
+fn print_candidates(
+    out: &mut dyn Write,
+    n: u32,
+    cands: &[sa_analysis::involution::LineCandidate],
+    centre: Option<f64>,
+    br: Option<f64>,
+) -> Result<()> {
+    if cands.is_empty() {
+        return Ok(());
+    }
+    let mut head = format!("  X^{n} lines (strongest first");
+    if let Some(b) = br {
+        head.push_str(&format!("; sidelines N·Fc ± Br, Br {b:.3}"));
+    }
+    if let Some(c) = centre {
+        head.push_str(&format!("; band centre {c:.1} Hz"));
+    }
+    writeln!(out, "{head}):")?;
+    for (i, c) in cands.iter().enumerate() {
+        let mut tags = Vec::new();
+        if i == 0 {
+            tags.push("strongest");
+        }
+        if c.chosen {
+            tags.push("chosen");
+        }
+        if c.at_centre {
+            tags.push("band centre");
+        }
+        if c.clear {
+            tags.push("clear");
+        }
+        writeln!(
+            out,
+            "    {:>11.3} Hz → Fc {:>10.4} Hz  prominence {:5.1} dB, SNR {:5.1} dB{}{}",
+            c.freq_n,
+            c.carrier,
+            c.prominence_db,
+            c.snr_db,
+            c.side_db
+                .map(|(lo, hi)| format!(", sidelines −Br {lo:5.1} / +Br {hi:5.1} dB"))
+                .unwrap_or_default(),
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", tags.join(", "))
+            }
+        )?;
+    }
     Ok(())
 }
 
@@ -997,7 +1096,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
 fn isd_args(
     kv: &[String],
     dp: &sa_analysis::phaseplane::DemodParams,
-) -> Result<(sa_analysis::isd::IsdParams, usize)> {
+) -> Result<(sa_analysis::isd::IsdParams, usize, bool)> {
     let mut p = sa_analysis::isd::IsdParams {
         carrier: dp.carrier,
         br: dp.br,
@@ -1010,10 +1109,15 @@ fn isd_args(
         ..sa_analysis::isd::IsdParams::default()
     };
     let mut steps = 5usize;
+    let mut auto = false;
     for item in kv {
+        if item.trim().eq_ignore_ascii_case("auto") {
+            auto = true;
+            continue;
+        }
         let (k, v) = item
             .split_once('=')
-            .with_context(|| format!("--isd expects KEY=VALUE, got '{item}'"))?;
+            .with_context(|| format!("--isd expects KEY=VALUE or auto, got '{item}'"))?;
         let num = || {
             v.trim()
                 .parse::<usize>()
@@ -1028,6 +1132,7 @@ fn isd_args(
                     m => bail!("bad --isd mode '{m}' (am, xn, both)"),
                 }
             }
+            "degree" | "n" if v.trim().eq_ignore_ascii_case("auto") => auto = true,
             "degree" | "n" => p.degree = num()? as u32,
             "steps" => steps = num()?,
             "blocks" => p.blocks = num()?,
@@ -1039,7 +1144,10 @@ fn isd_args(
             ),
         }
     }
-    Ok((p, steps))
+    if auto && !p.xn {
+        bail!("--isd auto tries the X^N degrees: use mode=xn or mode=both");
+    }
+    Ok((p, steps, auto))
 }
 
 fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
@@ -1123,13 +1231,35 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
             .map_err(|e| op_error("Demodulation", e))?
     } else {
-        let (ip, steps) = isd_args(&a.isd, &dp)?;
+        let (ip, steps, auto) = isd_args(&a.isd, &dp)?;
         let mut ses = sa_analysis::isd::IsdSession::new(&sig, &sel, &ip, &sa_dsp::no_progress)
             .map_err(|e| op_error("ISD corrector", e))?;
-        for _ in 0..steps {
-            ses.step();
-            if let Some(l) = ses.status_line() {
-                eprintln!("{l}");
+        if auto {
+            let r = sa_analysis::isd::auto_degree(
+                &ses,
+                &sa_analysis::isd::AUTO_DEGREES,
+                steps,
+                &sa_dsp::no_progress,
+            )
+            .map_err(|e| op_error("ISD corrector", e))?;
+            let tried: Vec<String> = r
+                .trials
+                .iter()
+                .map(|t| format!("X^{} {:.2} dB", t.degree, t.best_mer))
+                .collect();
+            eprintln!(
+                "ISD auto ({steps} steps per degree, MER before {:.2} dB): {} → X^{}",
+                ses.mer_before(),
+                tried.join(", "),
+                r.degree
+            );
+            ses = r.session;
+        } else {
+            for _ in 0..steps {
+                ses.step();
+                if let Some(l) = ses.status_line() {
+                    eprintln!("{l}");
+                }
             }
         }
         if ses.history().is_empty() {
@@ -1173,6 +1303,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "bits": bits.len(),
             "truncated": r.truncated,
             "warnings": dp.warnings(&sig),
+            "hint": if a.isd.is_empty() { phaseplane::isd_hint(&r, true) } else { None },
             // SA's tracked Carrier / BR fields: entered → final values of the loops.
             "tracked": {
                 "entered_carrier_hz": dp.carrier,
@@ -1230,6 +1361,12 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         st.final_br,
         (st.final_br / dp.br - 1.0) * 1e6
     )?;
+    // The PhasePlane's hint: the clock is known here (--br is entered).
+    if let Some(h) = phaseplane::isd_hint(&r, true)
+        && a.isd.is_empty()
+    {
+        writeln!(out, "  {h}; e.g. --isd mode=xn --isd auto")?;
+    }
     if let Some(d) = r.offset_detection {
         writeln!(
             out,

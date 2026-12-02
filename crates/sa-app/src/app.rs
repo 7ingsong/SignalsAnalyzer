@@ -698,7 +698,23 @@ impl SaApp {
                         self.handle_action(id, ViewAction::PhasePlane);
                         self.apply_startup_demod();
                     }
-                    StartupOpen::Harmonics => self.handle_action(id, ViewAction::Harmonics),
+                    StartupOpen::Harmonics => {
+                        // Screenshot mode: --demod n=N / fc=HZ set the lower bar, br=BD the
+                        // session's Br (as typed into the Info overlay).
+                        let kv = self.startup_demod.clone();
+                        let get = |k: &str| {
+                            kv.iter()
+                                .find(|(a, _)| a == k)
+                                .and_then(|(_, v)| v.parse::<f64>().ok())
+                        };
+                        if let Some(b) = get("br") {
+                            self.shared.set_br(b);
+                        }
+                        self.handle_action(id, ViewAction::Harmonics);
+                        if let Some(h) = self.harmonics.last_mut() {
+                            h.set_bar(get("fc"), get("n").map(|n| n as u32));
+                        }
+                    }
                     StartupOpen::WaveHist => {
                         self.open_wave(id);
                         let kv = self.startup_demod.clone();
@@ -1421,12 +1437,13 @@ impl SaApp {
                     request,
                     q,
                     overview,
+                    lines,
                 })) => {
                     let mut old_model = None;
                     if let Some(w) = self.harmonics.iter_mut().find(|w| w.id == win)
                         && w.request == request
                     {
-                        old_model = w.set_result(*q, overview, &self.ctx);
+                        old_model = w.set_result(*q, overview, lines, &self.ctx);
                     }
                     if let Some(m) = old_model {
                         self.forget_model(m);
@@ -1456,6 +1473,7 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::HarmonicsAuto { doc, auto })) => {
+                    let advice = auto.advice();
                     let msg = match (auto.n_ary, auto.carrier) {
                         (Some(n), Some(fc)) => {
                             if let Some(node) = self.graph.get_mut(doc) {
@@ -1479,7 +1497,10 @@ impl SaApp {
                             None => "X^N auto: no clear line for N = 2…16".to_string(),
                         },
                     };
-                    self.status_msg = Some(msg);
+                    self.status_msg = Some(match advice {
+                        Some(a) => format!("{msg}. {a}"),
+                        None => msg,
+                    });
                 }
                 JobOutcome::Done(Ok(JobResult::Measured { doc, m })) => {
                     // Br = the last Measurement of Freq (SA 6.0.6.3), shown as a floating
@@ -2093,9 +2114,10 @@ impl SaApp {
                     return;
                 };
                 let signal = node.signal.clone();
+                let br = self.shared.br_at_open(&node.params);
                 let label = format!("Harmonics X^{n} ({})", short_title(&node.title));
                 let hd = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_involution(win, req, signal, sel, n, carrier, normalize, ctx)
+                    loader::run_involution(win, req, signal, sel, n, carrier, normalize, br, ctx)
                 });
                 self.push_win_job(label, hd, win, WinJob::Harmonics);
             }
@@ -2127,6 +2149,7 @@ impl SaApp {
         let under = ctx.pointer_hover_pos().and_then(|p| ctx.layer_id_at(p));
         let top = ctx.top_layer_id();
         let mut pp_actions = Vec::new();
+        let shared_br = self.shared.br_set.then_some(self.shared.br);
         for (k, w) in self.phaseplanes.iter_mut().enumerate() {
             let off = 24.0 * (k % 6) as f32;
             let mut open = w.open;
@@ -2157,6 +2180,7 @@ impl SaApp {
                         .id_salt(("pp_scroll", w.id))
                         .auto_shrink([true, true])
                         .show(ui, |ui| {
+                            w.session_br = shared_br;
                             for a in w.ui(ui, &node.params, &docs) {
                                 pp_actions.push((w.id, a));
                             }
@@ -2882,17 +2906,20 @@ impl SaApp {
             if ui
                 .add_enabled(has, egui::Button::new("X^N: suggest n-Ary"))
                 .on_hover_text(
-                    "Try N = 2, 4, 8, 16 on the V × H selection and suggest the n-Ary (smallest \
-                     N with a clear line); sets the document's n-Ary for PhasePlane",
+                    "Try N = 2, 4, 8, 12, 16 on the V × H selection and suggest the n-Ary \
+                     (smallest N with a clear line; a first line at 12 means QAM); sets the \
+                     document's n-Ary for PhasePlane. Uses the measured Br for the band centre \
+                     and warns when several lines compete for the carrier",
                 )
                 .clicked()
                 && let Some(id) = active
                 && let Some(node) = self.graph.get(id)
             {
                 let (signal, sel) = (node.signal.clone(), node.selection);
+                let br = self.shared.br_at_open(&node.params);
                 let label = format!("X^N auto ({})", short_title(&node.title));
                 let h = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_harmonics_auto(id, signal, sel, ctx)
+                    loader::run_harmonics_auto(id, signal, sel, br, ctx)
                 });
                 self.push_job(label, h);
                 ui.close();

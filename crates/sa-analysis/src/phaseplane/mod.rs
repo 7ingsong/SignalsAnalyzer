@@ -1654,6 +1654,30 @@ pub struct DemodResult {
     pub track: Vec<TrackPoint>,
 }
 
+/// Text of the PhasePlane hint of [`isd_hint`].
+pub const ISD_HINT: &str = "Not locked: try the ISD corrector (X^N, N = 4…12, Auto)";
+/// [`isd_hint`]: the MER is "near the noise cloud" when it is less than this far above the
+/// constellation's noise baseline ([`noise_baseline`]: QPSK 3.9 dB, QAM-16 8.5 dB, QAM-64
+/// 13.2 dB), dB. The QAM-16 recording of SA article item101 reads 11.0 dB before and 17.5 dB
+/// after the ISD corrector.
+pub const ISD_HINT_MARGIN_DB: f64 = 6.0;
+
+/// PhasePlane hint (SA article item101 workflow): a PSK (n-Ary ≥ 2) or QAM demodulation whose
+/// carrier is not locked although the clock is known — `clock_known` (Br from ADP /
+/// Measurement of Freq agrees with the window's BR) or the clock loop locked (`Synch BR`) —
+/// and whose MER stays within [`ISD_HINT_MARGIN_DB`] of the noise cloud: the intersymbol
+/// distortion of the channel hides the constellation and the ISD corrector is the next step.
+/// `None` once the carrier locks (or for n-Ary 1, π/4-DQPSK, a high MER, an unknown clock).
+pub fn isd_hint(r: &DemodResult, clock_known: bool) -> Option<&'static str> {
+    let k = r.params.kind;
+    let psk_or_qam = k.is_qam() || (k == ConstellationKind::Psk && r.params.n_ary >= 2);
+    if !psk_or_qam || r.stats.carrier_locked || !(clock_known || r.stats.clock_locked) {
+        return None;
+    }
+    let (_, base) = noise_baseline(&r.constellation);
+    (r.stats.mer_db.is_finite() && r.stats.mer_db < base + ISD_HINT_MARGIN_DB).then_some(ISD_HINT)
+}
+
 /// Fragment of a demodulation: the V interval (whole record without V markers).
 pub fn demod_range(sig: &Signal, sel: &Selection) -> (usize, usize) {
     selection_range(sig, sel)

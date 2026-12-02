@@ -32,6 +32,69 @@ pub const MAX_N: u32 = 64;
 /// Model ids of the Harmonics sonograms (kept apart from the document ids).
 const MODEL_BASE: u64 = 1 << 48;
 
+/// The significant lines of the window's X^N (`sa harmonics --n N`): shown under the bar so
+/// the user sees every carrier candidate, not only the strongest line (SA article item101:
+/// X^4 of a QAM-16 shows lines for 1667 and 1336 Hz, the carrier is ≈ 1336 Hz).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarmLines {
+    /// Power N.
+    pub n: u32,
+    /// Candidates, strongest first.
+    pub candidates: Vec<sa_analysis::involution::LineCandidate>,
+    /// Several comparable lines: the strongest may not be the carrier.
+    pub several: bool,
+    /// Band centre (Hz).
+    pub centre: Option<f64>,
+    /// Br of the sidelines.
+    pub br: Option<f64>,
+}
+
+impl HarmLines {
+    /// From an analysis result.
+    pub fn from_result(r: &sa_analysis::involution::HarmonicsResult) -> Self {
+        HarmLines {
+            n: r.n,
+            candidates: r.candidates.clone(),
+            several: r.several_lines,
+            centre: r.centre.filter(|_| r.centre_clock),
+            br: r.br_used,
+        }
+    }
+
+    /// Tooltip: every candidate with its line, prominence and sidelines.
+    pub fn details(&self) -> String {
+        let mut s = format!(
+            "Significant lines of X^{} (strongest first){}{}:\n",
+            self.n,
+            self.br
+                .map(|b| format!(", sidelines N·Fc ± Br with Br {}", info_overlay::num(b, 3)))
+                .unwrap_or_default(),
+            self.centre
+                .map(|c| format!(", band centre {} Hz", info_overlay::num(c, 1)))
+                .unwrap_or_default(),
+        );
+        for c in &self.candidates {
+            s.push_str(&format!(
+                "Fc {} Hz (line {} Hz): {:.1} dB{}{}{}\n",
+                info_overlay::num(c.carrier, 3),
+                info_overlay::num(c.freq_n, 2),
+                c.prominence_db,
+                c.side_db
+                    .map(|(a, b)| format!(", sidelines −Br {a:.1} / +Br {b:.1} dB"))
+                    .unwrap_or_default(),
+                if c.at_centre { ", band centre" } else { "" },
+                if c.clear { ", clear" } else { "" },
+            ));
+        }
+        s.push_str(
+            "The strongest line is not necessarily the carrier: a line whose carrier sits at \
+             the centre of the band, with both sidelines, is the better candidate. Click a \
+             frequency to put it into the carrier field.",
+        );
+        s
+    }
+}
+
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarmonicsAction {
@@ -202,6 +265,8 @@ pub struct HarmonicsWin {
     /// Session restore: the (q) window's sonogram state and markers, applied to the next
     /// (q) signal.
     pending_sono: Option<(Option<crate::sonogram_view::SonoState>, Selection)>,
+    /// Significant lines of the current X^N.
+    pub lines: Option<HarmLines>,
 }
 
 /// Session state of a Harmonics window (E-5); the (q) signal is recomputed.
@@ -278,10 +343,21 @@ impl HarmonicsWin {
             info_default: true,
             force_popup: false,
             pending_sono: None,
+            lines: None,
         }
     }
 
     /// `(N, carrier, normalization)` of the next calculation.
+    /// Set the carrier field and N (screenshot mode / scripting).
+    pub fn set_bar(&mut self, carrier: Option<f64>, n: Option<u32>) {
+        if let Some(c) = carrier.filter(|c| c.is_finite()) {
+            self.bar.set_carrier(c);
+        }
+        if let Some(n) = n {
+            self.bar.set_n(n);
+        }
+    }
+
     pub fn params(&self) -> (u32, f64, Normalize) {
         (self.bar.n, self.bar.carrier, self.normalize)
     }
@@ -310,8 +386,10 @@ impl HarmonicsWin {
         &mut self,
         q: InvolutionSignal,
         overview: Overview,
+        lines: Option<HarmLines>,
         ctx: &egui::Context,
     ) -> Option<u64> {
+        self.lines = lines;
         self.computing = false;
         self.q_request = self.request;
         self.error = None;
@@ -446,6 +524,9 @@ impl HarmonicsWin {
                 });
             }
         }
+        if let Some(l) = &self.lines {
+            lines_row(ui, l, &mut self.bar);
+        }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(Color32::LIGHT_RED));
         }
@@ -454,6 +535,52 @@ impl HarmonicsWin {
         }
         out
     }
+}
+
+/// The candidates under the bar: each carrier is a link that sets the carrier field.
+fn lines_row(ui: &mut egui::Ui, l: &HarmLines, bar: &mut Bar) {
+    let tip = l.details();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new(format!("X^{} lines → Fc:", l.n))
+                .small()
+                .weak(),
+        )
+        .on_hover_text(&tip);
+        if l.candidates.is_empty() {
+            ui.label(RichText::new("none").small().weak());
+        }
+        for c in l.candidates.iter().take(4) {
+            let mut t = RichText::new(format!(
+                "{}{}",
+                info_overlay::num(c.carrier, 2),
+                if c.at_centre { " (centre)" } else { "" }
+            ))
+            .small();
+            if c.at_centre {
+                t = t.strong();
+            }
+            if ui
+                .link(t)
+                .on_hover_text(format!(
+                    "Put {} Hz into the carrier field (then Stⁿ)\n\n{tip}",
+                    info_overlay::num(c.carrier, 3)
+                ))
+                .clicked()
+            {
+                bar.set_carrier((c.carrier * 100.0).round() / 100.0);
+            }
+        }
+        if l.several {
+            ui.label(
+                RichText::new("several lines: the strongest may not be the carrier")
+                    .small()
+                    .color(Color32::from_rgb(190, 120, 20)),
+            )
+            .on_hover_text(&tip);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -480,6 +607,44 @@ mod tests {
 
     /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
     /// new sonogram; one of the current signal is.
+    /// The lines row lists every candidate with its implied carrier; a click puts it into
+    /// the carrier field (SA article item101: X^4 lines for 1667 and 1336 Hz).
+    #[test]
+    fn lines_row_and_carrier_link() {
+        let c = |carrier: f64, at_centre: bool, chosen: bool, prom: f64| {
+            sa_analysis::involution::LineCandidate {
+                freq_n: 4.0 * carrier,
+                carrier,
+                prominence_db: prom,
+                snr_db: 20.0,
+                clear: false,
+                side_db: Some((7.5, 12.1)),
+                at_centre,
+                chosen,
+            }
+        };
+        let l = HarmLines {
+            n: 4,
+            candidates: vec![c(1668.8, false, true, 17.0), c(1336.15, true, false, 16.6)],
+            several: true,
+            centre: Some(1369.6),
+            br: Some(1336.05),
+        };
+        let d = l.details();
+        assert!(d.contains("1668.8") && d.contains("1336.15") && d.contains("band centre"));
+        let mut w = HarmonicsWin::new(1, DocId(1), "t(q)".into(), Selection::default(), 1500.0);
+        w.set_bar(Some(1336.15), Some(12));
+        assert_eq!(w.params().0, 12);
+        assert!((w.params().1 - 1336.15).abs() < 1e-9);
+        // The row draws (labels, links, the warning) without a (q) signal yet.
+        w.lines = Some(l);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            lines_row(ui, w.lines.as_ref().unwrap(), &mut w.bar);
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn stale_measurement_is_not_labelled() {
         let ctx = egui::Context::default();
@@ -498,12 +663,12 @@ mod tests {
         };
         w.request = 1;
         let ov = crate::overview::compute(&q(1500.0).signal.samples, 4000.0, 16);
-        w.set_result(q(1500.0), ov.clone(), &ctx);
+        w.set_result(q(1500.0), ov.clone(), None, &ctx);
         assert_eq!(w.q_request, 1);
         // Measurement started on request 1, then St^n (request 2) finished first.
         w.measuring = true;
         w.request = 2;
-        w.set_result(q(1510.0), ov, &ctx);
+        w.set_result(q(1510.0), ov, None, &ctx);
         assert!(!w.measured(1, 20.0, 1510.0));
         assert!(!w.measuring);
         assert!(w.sono.as_ref().unwrap().labels.is_empty());
