@@ -17,6 +17,7 @@ sa-jobs = { path = "crates/sa-jobs" }
 sa-dsp = { path = "crates/sa-dsp" }
 sa-analysis = { path = "crates/sa-analysis" }
 sa-render = { path = "crates/sa-render", default-features = false }
+sa-session = { path = "crates/sa-session" }
 
 num-complex = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }

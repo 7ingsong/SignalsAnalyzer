@@ -37,6 +37,15 @@ pub struct AofWin {
     good_only: bool,
 }
 
+/// Session state of an AOF window ([`AofWin::session_state`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AofState {
+    pub sel: Selection,
+    pub params: aof::AofParams,
+    pub show_hist: bool,
+    pub good_only: bool,
+}
+
 impl std::fmt::Debug for AofWin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AofWin")
@@ -72,6 +81,28 @@ impl AofWin {
         };
         w.start();
         w
+    }
+
+    /// Settings a session stores (E-5); the AOF points are recomputed.
+    pub fn session_state(&self) -> AofState {
+        AofState {
+            sel: self.sel,
+            params: self.params,
+            show_hist: self.show_hist,
+            good_only: self.good_only,
+        }
+    }
+
+    /// Restore [`AofWin::session_state`] and run again.
+    pub fn restore_session(&mut self, st: &AofState) {
+        self.sel = st.sel;
+        self.params = st.params;
+        self.show_hist = st.show_hist;
+        self.good_only = st.good_only;
+        if let Some(h) = &self.job {
+            h.cancel();
+        }
+        self.start();
     }
 
     /// No job running.

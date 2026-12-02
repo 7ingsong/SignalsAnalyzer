@@ -17,6 +17,8 @@ use sa_io::{
 use sa_jobs::{Cancelled, JobContext};
 use serde_json::json;
 
+use sa_session::Recipe;
+
 use crate::overview::{self, Overview};
 use crate::plot_util::Pyramid;
 
@@ -115,6 +117,20 @@ pub enum JobResult {
         session: Box<sa_analysis::isd::IsdSession>,
         view: Box<IsdView>,
     },
+    /// File ▸ Open Session…: the session read and its sources checked (E-5).
+    SessionChecked {
+        path: PathBuf,
+        session: Box<sa_session::Session>,
+        status: Vec<sa_session::SourceStatus>,
+    },
+    /// File ▸ Save Session… written.
+    SessionSaved(PathBuf),
+    /// Documents recomputed for Undo / Redo / Reopen / a session (X-3, E-5), parents first.
+    Reopened {
+        docs: Vec<(DocId, Signal, Overview)>,
+        failed: Vec<(DocId, String)>,
+        purpose: ReopenPurpose,
+    },
     /// CCF of the fragment `frag` of document `doc` (overlay of its WF window).
     Ccf {
         doc: DocId,
@@ -122,6 +138,95 @@ pub enum JobResult {
         values: std::sync::Arc<[f32]>,
         pyr: Pyramid,
     },
+}
+
+/// Why documents are recomputed (messages, and what follows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenPurpose {
+    /// Undo of a close / Redo of an operation.
+    UndoRedo,
+    /// History ▸ Reopen.
+    History,
+    /// File ▸ Open Session…: then the active window of the session.
+    Session { active: Option<DocId> },
+}
+
+/// Inputs of [`run_reopen`]: the history's records (live and closed documents), the sources
+/// and what to read for each, the signals in memory (live documents, kept copies) and the
+/// documents wanted.
+#[derive(Debug, Clone)]
+pub struct ReopenInput {
+    pub nodes: Vec<sa_session::NodeRecord>,
+    pub sources: Vec<sa_session::SourceRecord>,
+    pub choices: Vec<sa_session::SourceChoice>,
+    pub available: std::collections::HashMap<u64, Signal>,
+    pub wanted: Vec<DocId>,
+    pub purpose: ReopenPurpose,
+}
+
+/// Recompute documents (replay of their recipes, E-5 / X-3) and their overviews.
+pub fn run_reopen(input: ReopenInput, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 0.9);
+    let wanted: Vec<u64> = input.wanted.iter().map(|d| d.0).collect();
+    let out = sa_session::replay(
+        &input.nodes,
+        &input.sources,
+        &input.choices,
+        &input.available,
+        &wanted,
+        &progress,
+    )
+    .map_err(|_| Cancelled)?;
+    let mut docs = Vec::with_capacity(out.nodes.len());
+    for n in out.nodes {
+        ctx.check()?;
+        let ov = overview::compute(
+            &n.signal.samples,
+            n.signal.info.sample_rate,
+            overview::DEFAULT_BUCKETS,
+        );
+        docs.push((DocId(n.id), n.signal, ov));
+    }
+    Ok(Ok(JobResult::Reopened {
+        docs,
+        failed: out
+            .failed
+            .into_iter()
+            .map(|(id, m)| (DocId(id), m))
+            .collect(),
+        purpose: input.purpose,
+    }))
+}
+
+/// File ▸ Open Session…: read the session and check its sources' fingerprints (reads ≤ 2 MiB
+/// per source).
+pub fn run_session_check(path: PathBuf, _ctx: &JobContext) -> JobBody {
+    match sa_session::Session::load(&path) {
+        Ok(s) => {
+            let status = s.check_sources();
+            Ok(Ok(JobResult::SessionChecked {
+                path,
+                session: Box::new(s),
+                status,
+            }))
+        }
+        Err(e) => Ok(Err(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// File ▸ Save Session…: fingerprint the sources (a source that cannot be read now keeps
+/// the fingerprint it had), then write the file.
+pub fn run_session_save(path: PathBuf, mut s: sa_session::Session, ctx: &JobContext) -> JobBody {
+    for src in &mut s.sources {
+        ctx.check()?;
+        if let Ok(f) = sa_session::Fingerprint::of(&src.path) {
+            src.fingerprint = Some(f);
+        }
+    }
+    match s.save(&path) {
+        Ok(()) => Ok(Ok(JobResult::SessionSaved(path))),
+        Err(e) => Ok(Err(format!("{}: {e}", path.display()))),
+    }
 }
 
 /// A decoded signal ready to become a document.
@@ -139,6 +244,20 @@ pub struct Loaded {
     pub params: SignalParams,
     /// Initial view of the window.
     pub open_as: OpenAs,
+    /// How to recompute the document (X-3 Redo / Reopen, E-5 sessions); `None` for a file
+    /// (see `source`).
+    pub recipe: Option<Recipe>,
+    /// The file and how it was opened, for a document read from a file.
+    pub source: Option<SourceSpec>,
+    /// Insert under this (previously allocated) id: Redo, Reopen, session restore.
+    pub reuse_id: Option<DocId>,
+}
+
+/// A source file and how it was opened (E-5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceSpec {
+    pub path: PathBuf,
+    pub open: sa_session::OpenSpec,
 }
 
 /// Value of a finished job; `Err` is a user-facing error message.
@@ -181,6 +300,13 @@ pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
 
 /// Decode a file and compute its overview.
 pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
+    let spec = SourceSpec {
+        path: std::path::absolute(&path).unwrap_or_else(|_| path.clone()),
+        open: match source {
+            LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
+            LoadSource::Raw(f) => sa_session::OpenSpec::raw(&f),
+        },
+    };
     // Decoding is ~90 % of the work; the overview the rest.
     let mut progress = |f: f32| {
         ctx.set_progress(0.9 * f);
@@ -289,6 +415,9 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         parent: None,
         params,
         open_as: OpenAs::Sonogram,
+        recipe: None,
+        source: Some(spec),
+        reuse_id: None,
     }))))
 }
 
@@ -353,6 +482,13 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         } else {
             input.open_as
         },
+        recipe: Some(Recipe::Op {
+            operation: op,
+            selection: input.selection,
+            params: input.params,
+        }),
+        source: None,
+        reuse_id: None,
     }))))
 }
 
@@ -619,43 +755,8 @@ pub fn run_harmonics_auto(doc: DocId, signal: Signal, sel: Selection, ctx: &JobC
 /// File › Demo…: a generated test signal (sa-gen) as a new document.
 pub fn run_demo(kind: DemoKind, ctx: &JobContext) -> JobBody {
     ctx.set_progress(0.1);
-    let sr = 8000.0;
-    let len = (sr * 20.0) as usize;
-    let samples = match kind {
-        DemoKind::Qpsk => {
-            let p = sa_gen::ShapedParams {
-                constellation: sa_gen::Constellation::Qpsk,
-                pulse: sa_gen::Pulse::rrc(0.35),
-                sample_rate: sr,
-                carrier: 1800.0,
-                baud: 1200.0,
-                len,
-                amp: 0.3,
-                complex: false,
-                seed: 1,
-            };
-            sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 2)
-        }
-        DemoKind::Fsk2 => {
-            let p = sa_gen::FskParams {
-                sample_rate: sr,
-                carrier: 1925.0,
-                shift: 850.0,
-                levels: 2,
-                baud: 100.0,
-                len,
-                amp: 0.3,
-                complex: false,
-                seed: 3,
-            };
-            sa_gen::add_awgn(&sa_gen::fsk(&p), 25.0, 4)
-        }
-        DemoKind::Tones => sa_gen::add_awgn(
-            &sa_gen::multitone(sr, len, &[(1000.0, 0.2, 0.0), (2500.0, 0.1, 0.0)]),
-            20.0,
-            5,
-        ),
-    };
+    let sr = sa_gen::demo::DEMO_SR;
+    let samples = kind.samples();
     ctx.check()?;
     let signal = Signal::new(samples, sr, format!("Demo: {}", kind.label()));
     let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);
@@ -663,38 +764,22 @@ pub fn run_demo(kind: DemoKind, ctx: &JobContext) -> JobBody {
         title: format!("Demo — {}", kind.label()),
         signal,
         overview,
-        op: OpRecord::new("demo", json!({ "kind": kind.label() })),
+        op: OpRecord::new(sa_session::DEMO_OP, json!({ "kind": kind.label() })),
         details: vec![("Generated".into(), kind.label().into())],
         parent: None,
         params: SignalParams::default(),
         open_as: OpenAs::Sonogram,
+        recipe: Some(Recipe::Demo {
+            name: kind.label().to_string(),
+        }),
+        source: None,
+        reuse_id: None,
     }))))
 }
 
-/// Demo signals of File › Demo….
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DemoKind {
-    /// QPSK 1200 Bd at 1800 Hz, RRC 0.35, 25 dB SNR.
-    Qpsk,
-    /// FSK-2 100 Bd, 1500 / 2350 Hz.
-    Fsk2,
-    /// Two tones in noise.
-    Tones,
-}
-
-impl DemoKind {
-    /// All demos.
-    pub const ALL: [DemoKind; 3] = [DemoKind::Qpsk, DemoKind::Fsk2, DemoKind::Tones];
-
-    /// Menu label.
-    pub fn label(self) -> &'static str {
-        match self {
-            DemoKind::Qpsk => "QPSK 1200 Bd, 1800 Hz",
-            DemoKind::Fsk2 => "FSK-2 100 Bd, 1500/2350 Hz",
-            DemoKind::Tones => "Tones 1000 + 2500 Hz in noise",
-        }
-    }
-}
+/// Demo signals of File › Demo… (the synthesis is in `sa-gen`, so sessions replay them from
+/// the CLI too).
+pub use sa_gen::demo::DemoKind;
 
 /// What an ISD job does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -813,6 +898,13 @@ pub fn run_isd_output(
         parent: Some(parent),
         params,
         open_as: OpenAs::Sonogram,
+        recipe: Some(Recipe::Unavailable {
+            reason: "ISD corrector output (an interactive session): run the ISD corrector \
+                     again in PhasePlane"
+                .into(),
+        }),
+        source: None,
+        reuse_id: None,
     }))))
 }
 
@@ -957,6 +1049,11 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                 parent: None,
                 params: SignalParams::default(),
                 open_as: OpenAs::Sonogram,
+                recipe: Some(Recipe::Generate {
+                    spec: Box::new(spec.clone()),
+                }),
+                source: None,
+                reuse_id: None,
             }))))
         }
         GenTarget::Save { path, format } => {

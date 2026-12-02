@@ -1,0 +1,1400 @@
+//! Sessions (E-5) and the document side of Undo / Redo / Reopen (X-3) for [`SaApp`].
+//!
+//! * Save Session… writes a [`Session`]: the sources (path, how opened, fingerprint), every
+//!   document of the history (live and closed) with its recipe, parameters, markers and the
+//!   view state of its window, the module windows with their settings and placements, Br/Sc.
+//! * Open Session… checks the sources (the missing-source dialog offers Locate…, Skip, Open
+//!   anyway), closes everything, loads the documents into the history as closed nodes under
+//!   new ids and reopens the open ones: one cancellable replay job recomputes them from the
+//!   sources, then the windows are restored.
+//! * Undo of a close / Redo of an operation / History ▸ Reopen use the same reopen path.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Id, RichText};
+use sa_core::{DocId, Signal};
+use sa_session::{
+    NodeRecord, Placement, Recipe, Session, SharedValues, SourceChoice, SourceStatus, WindowRecord,
+};
+use serde_json::{Value, json};
+
+use super::{OpenAs, SaApp, doc_window_id, short_title, wave_window_id};
+use crate::history::{ClosedDoc, DocState, UndoEntry};
+use crate::loader::{self, Loaded, ReopenInput, ReopenPurpose};
+
+/// What the user decided for a source that needs attention.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Decision {
+    /// Not decided yet.
+    Pending,
+    /// Read it from this path (Locate…).
+    Located(PathBuf),
+    /// Do not restore the documents made from it.
+    Skip,
+    /// Use the file at the saved path although its fingerprint differs.
+    OpenAnyway,
+}
+
+/// One source row of the missing-source dialog.
+#[derive(Debug, Clone)]
+pub(crate) struct PromptRow {
+    pub status: SourceStatus,
+    pub decision: Decision,
+}
+
+/// The missing-source dialog of Open Session….
+#[derive(Debug)]
+pub(crate) struct SourcePrompt {
+    pub path: PathBuf,
+    pub session: Session,
+    pub rows: Vec<PromptRow>,
+}
+
+impl SourcePrompt {
+    /// All sources that need attention are decided.
+    pub fn ready(&self) -> bool {
+        self.rows
+            .iter()
+            .all(|r| !r.status.needs_attention() || r.decision != Decision::Pending)
+    }
+
+    /// The session with located paths, and what to read per source.
+    pub fn resolve(mut self) -> (Session, Vec<SourceChoice>) {
+        let mut choices = Vec::new();
+        for (src, row) in self.session.sources.iter_mut().zip(&self.rows) {
+            choices.push(match &row.decision {
+                Decision::Skip => SourceChoice::Skip,
+                Decision::Located(p) => {
+                    src.path = p.clone();
+                    SourceChoice::Use(p.clone())
+                }
+                Decision::OpenAnyway | Decision::Pending => SourceChoice::Use(src.path.clone()),
+            });
+        }
+        (self.session, choices)
+    }
+}
+
+/// Kind names of the module windows in a session.
+const SPECTRUM: &str = "spectrum";
+const PHASEPLANE: &str = "phaseplane";
+const HARMONICS: &str = "harmonics";
+const AOF: &str = "aof";
+const FSK: &str = "fsk";
+const BITS: &str = "bits";
+const OFDM: &str = "ofdm";
+
+fn to_value<T: serde::Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
+    serde_json::from_value(v.clone()).ok()
+}
+
+fn body_name(b: OpenAs) -> &'static str {
+    match b {
+        OpenAs::Sonogram => "sonogram",
+        OpenAs::Wave => "wave",
+        OpenAs::Lag => "lag",
+    }
+}
+
+fn body_of(v: &Value) -> OpenAs {
+    match v.get("body").and_then(Value::as_str) {
+        Some("wave") => OpenAs::Wave,
+        Some("lag") => OpenAs::Lag,
+        _ => OpenAs::Sonogram,
+    }
+}
+
+impl SaApp {
+    // ---------------------------------------------------------------- records
+
+    /// The tracked state of a live document window (markers, parameters, sonogram settings).
+    pub(crate) fn doc_state(&self, id: DocId) -> Option<DocState> {
+        let node = self.graph.get(id)?;
+        let view = self.views.get(&id)?;
+        Some(DocState {
+            selection: node.selection,
+            params: node.params,
+            sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
+        })
+    }
+
+    /// View state of a document window (sonogram, WF / VMW, placements).
+    fn doc_view_state(&self, id: DocId) -> Value {
+        let Some(v) = self.views.get(&id) else {
+            return Value::Null;
+        };
+        let area = self.doc_area;
+        json!({
+            "body": body_name(v.body),
+            "sono": to_value(&v.sono.session_state()),
+            "wave": v.wave.as_ref().map(|w| to_value(&w.session_state())),
+            "wave_open": v.wave_open,
+            "placement": self.mdi.placement(doc_window_id(id), area).map(|p| to_value(&p)),
+            "wave_placement": self.mdi.placement(wave_window_id(id), area).map(|p| to_value(&p)),
+            "wf_made": self.wf_made.contains(&id),
+        })
+    }
+
+    /// Record of a live document.
+    pub(crate) fn node_record(&self, id: DocId) -> Option<NodeRecord> {
+        let n = self.graph.get(id)?;
+        Some(NodeRecord {
+            id: id.0,
+            parent: n.parent.map(|p| p.0),
+            title: n.title.clone(),
+            op: n.op.clone(),
+            recipe: self
+                .history
+                .recipes
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| Recipe::Unavailable {
+                    reason: "no record of how this document was made".into(),
+                }),
+            params: n.params,
+            selection: n.selection,
+            open: true,
+            view: self.doc_view_state(id),
+        })
+    }
+
+    /// The module windows (of document `doc`, or all), with settings and placements.
+    pub(crate) fn window_records(&self, doc: Option<DocId>) -> Vec<WindowRecord> {
+        let area = self.doc_area;
+        let on = |d: DocId| doc.is_none_or(|x| x == d);
+        let place = |kind: &str, w: u64| self.mdi.placement(Id::unique((kind, w)), area);
+        let mut out = Vec::new();
+        let mut rec = |kind: &str, d: DocId, w: u64, state: Value| {
+            out.push(WindowRecord {
+                kind: kind.to_string(),
+                doc: d.0,
+                placement: place(kind, w),
+                state,
+            })
+        };
+        for w in self.spectra.iter().filter(|w| on(w.doc)) {
+            rec(SPECTRUM, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.phaseplanes.iter().filter(|w| on(w.doc)) {
+            rec(PHASEPLANE, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.harmonics.iter().filter(|w| on(w.doc)) {
+            rec(HARMONICS, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.aofs.iter().filter(|w| on(w.doc)) {
+            rec(AOF, w.doc, w.id, to_value(&w.session_state()));
+        }
+        // FSK windows before the bit viewers: a viewer reopens on the FSK window before it.
+        for w in self.fsks.iter().filter(|w| on(w.doc)) {
+            rec(FSK, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.bitwins.iter() {
+            if let Some(d) = w.doc.filter(|d| on(*d)) {
+                rec(BITS, d, w.id, to_value(&w.session_state()));
+            }
+        }
+        for w in self.ofdms.iter().filter(|w| on(w.doc)) {
+            rec(OFDM, w.doc, w.id, to_value(&w.session_state()));
+        }
+        out
+    }
+
+    /// The whole state as a session (no fingerprints yet: the save job adds them).
+    pub(crate) fn session_snapshot(&self) -> Session {
+        let mut s = Session::new();
+        s.sources = self.history.sources.clone();
+        let mut nodes: Vec<NodeRecord> = self
+            .graph
+            .ids()
+            .into_iter()
+            .filter_map(|id| self.node_record(id))
+            .collect();
+        for (id, c) in &self.history.closed {
+            if !self.graph.contains(*id) {
+                let mut r = c.record.clone();
+                r.id = id.0;
+                r.open = false;
+                nodes.push(r);
+            }
+        }
+        nodes.sort_by_key(|n| n.id);
+        // Operations whose parent is gone from the history entirely cannot be replayed.
+        let ids: std::collections::HashSet<u64> = nodes.iter().map(|n| n.id).collect();
+        for n in &mut nodes {
+            if matches!(n.recipe, Recipe::Op { .. }) && n.parent.is_none_or(|p| !ids.contains(&p)) {
+                n.recipe = Recipe::Unavailable {
+                    reason: "its parent document is no longer in the history".into(),
+                };
+            }
+        }
+        s.nodes = nodes;
+        s.windows = self.window_records(None);
+        // Windows of closed documents too: History ▸ Reopen brings them back with them.
+        for (id, c) in &self.history.closed {
+            if !self.graph.contains(*id) {
+                s.windows.extend(c.windows.iter().cloned());
+            }
+        }
+        s.shared = SharedValues {
+            br: self.shared.br,
+            br_set: self.shared.br_set,
+            sc: self.shared.sc,
+        };
+        s.active = self.active.map(|a| a.0);
+        s.ui = json!({
+            "info_default": self.info_default,
+            "open_maximized": self.mdi.open_maximized,
+            "show_history": self.show_history,
+        });
+        s
+    }
+
+    // ---------------------------------------------------------------- save / open
+
+    /// File ▸ Save Session…: ask for a path, then save in the background.
+    pub(crate) fn save_session_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new()
+            .set_title("Save Session")
+            .add_filter("Signals Analyzer session", &[sa_session::EXTENSION]);
+        d = match &self.session_path {
+            Some(p) => d.set_file_name(
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            None => d.set_file_name(format!("session.{}", sa_session::EXTENSION)),
+        };
+        if let Some(mut path) = d.save_file() {
+            if path.extension().is_none() {
+                path.set_extension(sa_session::EXTENSION);
+            }
+            self.save_session(path);
+        }
+    }
+
+    /// Save the current state to `path` (fingerprints and writing in a job).
+    pub(crate) fn save_session(&mut self, path: PathBuf) {
+        let s = self.session_snapshot();
+        let label = format!("Saving session {}", SaApp::file_name(&path));
+        let h = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_session_save(path, s, ctx)
+        });
+        self.push_job(label, h);
+    }
+
+    /// File ▸ Open Session…: ask for a file, then read and check it in the background.
+    pub(crate) fn open_session_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Session")
+            .add_filter("Signals Analyzer session", &[sa_session::EXTENSION])
+            .pick_file()
+        {
+            self.open_session(path);
+        }
+    }
+
+    /// Read and check a session file in the background (then restore, or ask about sources).
+    pub(crate) fn open_session(&mut self, path: PathBuf) {
+        let label = format!("Reading session {}", SaApp::file_name(&path));
+        let h = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_session_check(path, ctx)
+        });
+        self.push_job(label, h);
+    }
+
+    /// The session was read: restore at once, or show the missing-source dialog.
+    pub(crate) fn session_checked(
+        &mut self,
+        path: PathBuf,
+        session: Session,
+        status: Vec<SourceStatus>,
+    ) {
+        if status.iter().any(SourceStatus::needs_attention) {
+            self.session_prompt = Some(SourcePrompt {
+                path,
+                session,
+                rows: status
+                    .into_iter()
+                    .map(|status| PromptRow {
+                        status,
+                        decision: Decision::Pending,
+                    })
+                    .collect(),
+            });
+            return;
+        }
+        let choices = session
+            .sources
+            .iter()
+            .map(|s| SourceChoice::Use(s.path.clone()))
+            .collect();
+        self.session_path = Some(path);
+        self.restore_session(session, choices);
+    }
+
+    /// Replace the current state by `s`: everything is closed, the session's documents enter
+    /// the history as closed nodes under new ids, the open ones are recomputed in a job and
+    /// their windows restored when it finishes.
+    pub(crate) fn restore_session(&mut self, s: Session, choices: Vec<SourceChoice>) {
+        self.close_all();
+        // New ids, parents first (so a parent's id is known when its child is mapped).
+        let mut map: HashMap<u64, DocId> = HashMap::new();
+        for n in &s.nodes {
+            map.insert(n.id, self.graph.reserve_id());
+        }
+        self.history.sources = s.sources.clone();
+        self.history.skipped = choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == SourceChoice::Skip)
+            .map(|(i, _)| i)
+            .collect();
+        let mut wins: HashMap<u64, Vec<WindowRecord>> = HashMap::new();
+        for w in &s.windows {
+            if let Some(d) = map.get(&w.doc) {
+                let mut w = w.clone();
+                w.doc = d.0;
+                wins.entry(d.0).or_default().push(w);
+            }
+        }
+        let mut open = Vec::new();
+        for n in &s.nodes {
+            let id = map[&n.id];
+            let mut r = n.clone();
+            r.id = id.0;
+            r.parent = n.parent.and_then(|p| map.get(&p)).map(|p| p.0);
+            if r.open {
+                open.push(id);
+            }
+            self.history.recipes.insert(id, r.recipe.clone());
+            self.history.add_closed(
+                id,
+                ClosedDoc {
+                    windows: wins.remove(&id.0).unwrap_or_default(),
+                    details: vec![("Restored from".into(), "session".into())],
+                    record: r,
+                    kept: None,
+                    seq: 0,
+                },
+            );
+        }
+        self.shared.br = s.shared.br;
+        self.shared.br_set = s.shared.br_set;
+        self.shared.sc = s.shared.sc;
+        if let Some(v) = s.ui.get("info_default").and_then(Value::as_bool) {
+            self.info_default = v;
+        }
+        if let Some(v) = s.ui.get("open_maximized").and_then(Value::as_bool) {
+            self.mdi.open_maximized = v;
+        }
+        if let Some(v) = s.ui.get("show_history").and_then(Value::as_bool) {
+            self.show_history = v;
+        }
+        let active = s.active.and_then(|a| map.get(&a)).copied();
+        self.status_msg = Some(format!(
+            "Session: {} document(s), {} to recompute",
+            s.nodes.len(),
+            open.len()
+        ));
+        self.start_reopen_with(open, choices, ReopenPurpose::Session { active });
+    }
+
+    // ---------------------------------------------------------------- reopen
+
+    /// What to read for each source now (skipped ones stay skipped).
+    fn source_choices(&self) -> Vec<SourceChoice> {
+        self.history
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if self.history.skipped.contains(&i) {
+                    SourceChoice::Skip
+                } else {
+                    SourceChoice::Use(s.path.clone())
+                }
+            })
+            .collect()
+    }
+
+    /// Reopen closed documents (Undo of a close, Redo, History ▸ Reopen) in a job.
+    pub(crate) fn start_reopen(&mut self, ids: Vec<DocId>, purpose: ReopenPurpose) {
+        let choices = self.source_choices();
+        self.start_reopen_with(ids, choices, purpose);
+    }
+
+    fn start_reopen_with(
+        &mut self,
+        ids: Vec<DocId>,
+        choices: Vec<SourceChoice>,
+        purpose: ReopenPurpose,
+    ) {
+        let ids: Vec<DocId> = ids
+            .into_iter()
+            .filter(|id| !self.graph.contains(*id) && self.history.closed.contains_key(id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut nodes: Vec<NodeRecord> = self
+            .history
+            .closed
+            .iter()
+            .map(|(id, c)| {
+                let mut r = c.record.clone();
+                r.id = id.0;
+                r
+            })
+            .collect();
+        let mut available: HashMap<u64, Signal> = HashMap::new();
+        for n in self.graph.iter() {
+            available.insert(n.id.0, n.signal.clone());
+            nodes.push(NodeRecord {
+                id: n.id.0,
+                parent: n.parent.map(|p| p.0),
+                title: n.title.clone(),
+                op: n.op.clone(),
+                recipe: Recipe::Unavailable {
+                    reason: "live".into(),
+                },
+                params: n.params,
+                selection: n.selection,
+                open: true,
+                view: Value::Null,
+            });
+        }
+        for (id, c) in &self.history.closed {
+            if let Some(s) = &c.kept {
+                available.insert(id.0, s.clone());
+            }
+        }
+        let names: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.history.closed.get(id))
+            .map(|c| short_title(&c.record.title).to_string())
+            .collect();
+        let label = match purpose {
+            ReopenPurpose::Session { .. } => format!("Restoring session ({} windows)", ids.len()),
+            _ => format!("Reopening {}", names.join(", ")),
+        };
+        let input = ReopenInput {
+            nodes,
+            sources: self.history.sources.clone(),
+            choices,
+            available,
+            wanted: ids,
+            purpose,
+        };
+        let h = sa_jobs::spawn(label.clone(), move |ctx| loader::run_reopen(input, ctx));
+        self.push_job(label, h);
+    }
+
+    /// Recomputed documents arrived: open their windows with the saved state.
+    pub(crate) fn finish_reopen(
+        &mut self,
+        docs: Vec<(DocId, Signal, crate::overview::Overview)>,
+        failed: Vec<(DocId, String)>,
+        purpose: ReopenPurpose,
+    ) {
+        for (id, signal, overview) in docs {
+            if self.graph.contains(id) {
+                continue;
+            }
+            let Some(c) = self.history.closed.remove(&id) else {
+                continue;
+            };
+            let r = c.record;
+            let l = Loaded {
+                signal,
+                overview,
+                op: r.op.clone(),
+                title: r.title.clone(),
+                details: c.details,
+                parent: r.parent.map(DocId),
+                params: r.params,
+                open_as: body_of(&r.view),
+                recipe: None,
+                source: None,
+                reuse_id: Some(id),
+            };
+            self.add_document(l);
+            if !self.graph.contains(id) {
+                continue;
+            }
+            self.apply_doc_record(id, &r);
+            for w in &c.windows {
+                self.restore_window(id, w);
+            }
+            // Opening modules may push the session's Br / Sc into the document: the saved
+            // parameters win.
+            if let Some(n) = self.graph.get_mut(id) {
+                n.params = r.params;
+                n.selection = r.selection;
+            }
+            if let Some(s) = self.doc_state(id) {
+                self.history.set_committed(id, s);
+            }
+        }
+        for (id, m) in &failed {
+            let rec = self.history.closed.get(id).map(|c| &c.record);
+            // A session reports the windows it could not restore (closed ancestors replayed
+            // only for them are named in their reason).
+            if !matches!(purpose, ReopenPurpose::Session { .. }) || rec.is_some_and(|r| r.open) {
+                let title = rec.map_or(String::new(), |r| r.title.clone());
+                self.errors
+                    .push(format!("Could not reopen {title} {id}: {m}"));
+            }
+        }
+        if let ReopenPurpose::Session { active } = purpose {
+            for c in self.history.closed.values_mut() {
+                c.record.open = false;
+            }
+            if let Some(a) = active.filter(|a| self.graph.contains(*a)) {
+                self.active = Some(a);
+                self.focus = Some(a);
+            }
+            self.status_msg = Some(format!(
+                "Session restored: {} window(s){}",
+                self.graph.len(),
+                if failed.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} not restored", failed.len())
+                }
+            ));
+        }
+    }
+
+    /// Apply a record's markers, parameters and window view state to a live document.
+    fn apply_doc_record(&mut self, id: DocId, r: &NodeRecord) {
+        if let Some(n) = self.graph.get_mut(id) {
+            n.selection = r.selection;
+            n.params = r.params;
+        }
+        let area = self.doc_area;
+        let v = &r.view;
+        if v.get("wf_made").and_then(Value::as_bool) == Some(true) {
+            self.wf_made.insert(id);
+        }
+        if let Some(p) = v.get("placement").and_then(from_value::<Placement>) {
+            self.mdi.restore_placement(doc_window_id(id), &p, area);
+        }
+        let (Some(node), Some(view)) = (self.graph.get(id), self.views.get_mut(&id)) else {
+            return;
+        };
+        if let Some(st) = v
+            .get("sono")
+            .and_then(from_value::<crate::sonogram_view::SonoState>)
+        {
+            view.sono.restore_session(&st);
+        }
+        if let Some(st) = v
+            .get("wave")
+            .and_then(from_value::<crate::wave_view::WaveState>)
+        {
+            let w = view.wave.get_or_insert_with(|| {
+                crate::wave_view::WaveView::new(
+                    id.0,
+                    &node.signal,
+                    crate::wave_view::WaveMode::Signal,
+                )
+            });
+            w.restore_session(&st, &node.signal, &node.selection);
+            if view.body == OpenAs::Sonogram {
+                view.wave_open = v.get("wave_open").and_then(Value::as_bool) == Some(true);
+            }
+        }
+        if let Some(p) = v.get("wave_placement").and_then(from_value::<Placement>) {
+            self.mdi.restore_placement(wave_window_id(id), &p, area);
+        }
+    }
+
+    /// Open a module window of a session / closed document on live document `doc`.
+    fn restore_window(&mut self, doc: DocId, w: &WindowRecord) {
+        let area = self.doc_area;
+        let before = self.next_win;
+        let st = &w.state;
+        let new_id = match w.kind.as_str() {
+            SPECTRUM => {
+                self.open_spectrum(doc);
+                let s = from_value(st);
+                self.spectra.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    if let Some(s) = s {
+                        x.restore_session(&s);
+                    }
+                    x.id
+                })
+            }
+            PHASEPLANE => {
+                self.open_phaseplane(doc);
+                let s = from_value(st);
+                self.phaseplanes
+                    .last_mut()
+                    .filter(|x| x.doc == doc)
+                    .map(|x| {
+                        if let Some(s) = s {
+                            x.restore_session(&s);
+                        }
+                        x.id
+                    })
+            }
+            HARMONICS => {
+                let s: Option<crate::harmonics_view::HarmState> = from_value(st);
+                self.open_harmonics(doc, s.as_ref().map(|s| s.sel));
+                self.harmonics.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    if let Some(s) = s {
+                        x.restore_session(&s);
+                    }
+                    x.id
+                })
+            }
+            AOF => {
+                self.handle_action(doc, crate::sonogram_view::ViewAction::Aof);
+                let s = from_value(st);
+                self.aofs.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    if let Some(s) = s {
+                        x.restore_session(&s);
+                    }
+                    x.id
+                })
+            }
+            FSK => {
+                self.handle_action(
+                    doc,
+                    crate::sonogram_view::ViewAction::FskDemod {
+                        levels: 2,
+                        markers: None,
+                    },
+                );
+                let s = from_value(st);
+                self.fsks.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    if let Some(s) = s {
+                        x.restore_session(&s);
+                    }
+                    x.id
+                })
+            }
+            BITS => {
+                // On the newest FSK window of the document, once it has bits.
+                if let (Some(f), Some(s)) = (
+                    self.fsks.iter().rev().find(|f| f.doc == doc).map(|f| f.id),
+                    from_value(st),
+                ) {
+                    self.pending_bits.push((f, s, w.placement));
+                }
+                None
+            }
+            OFDM => {
+                self.open_ofdm(doc, None);
+                let s = from_value(st);
+                self.ofdms.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    if let Some(s) = s {
+                        x.restore_session(&s);
+                    }
+                    x.id
+                })
+            }
+            _ => None,
+        };
+        if let (Some(id), Some(p)) = (new_id.filter(|i| *i > before), &w.placement) {
+            self.mdi
+                .restore_placement(Id::unique((w.kind.as_str(), id)), p, area);
+        }
+    }
+
+    /// Bit viewers of a restored session / closed document: open them once their FSK
+    /// window has bits.
+    pub(crate) fn poll_pending_bits(&mut self) {
+        if self.pending_bits.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_bits);
+        for (fsk, st, placement) in pending {
+            let Some(f) = self.fsks.iter_mut().find(|f| f.id == fsk) else {
+                continue; // the FSK window was closed: drop it
+            };
+            if !f.is_settled() {
+                self.pending_bits.push((fsk, st, placement));
+                continue;
+            }
+            let Some(bits) = f.bits_for_viewer() else {
+                continue;
+            };
+            let (title, doc) = (f.title(), f.doc);
+            let id = self.win_id();
+            let mut b = crate::bits_view::BitWin::new(id, &title, bits);
+            b.doc = Some(doc);
+            b.restore_session(&st);
+            self.bitwins.push(b);
+            if let Some(p) = placement {
+                let area = self.doc_area;
+                self.mdi.restore_placement(Id::unique((BITS, id)), &p, area);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- closing / undo
+
+    /// Close documents (the window's Close button, History ▸ Close branch, Undo of an
+    /// operation): each is kept in the history as a closed node; `undo`: record one step.
+    pub(crate) fn close_docs(&mut self, ids: &[DocId], undo: Option<String>) {
+        let ids: Vec<DocId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.graph.contains(*id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for &id in &ids {
+            if let Some(mut record) = self.node_record(id) {
+                record.open = false;
+                let windows = self.window_records(Some(id));
+                let details = self
+                    .views
+                    .get(&id)
+                    .map(|v| v.details.clone())
+                    .unwrap_or_default();
+                let kept = self.graph.get(id).map(|n| n.signal.clone());
+                self.history.add_closed(
+                    id,
+                    ClosedDoc {
+                        record,
+                        windows,
+                        details,
+                        kept,
+                        seq: 0,
+                    },
+                );
+            }
+            self.history.forget_committed(id);
+            self.remove_doc(id);
+        }
+        if let Some(label) = undo {
+            self.history.push(UndoEntry::Closed { docs: ids, label });
+        }
+    }
+
+    /// `id` and its live descendants (children first is not needed: each is kept).
+    pub(crate) fn branch(&self, id: DocId) -> Vec<DocId> {
+        let mut out = vec![id];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i];
+            for c in self.graph.children(cur) {
+                if self.graph.contains(c) && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Undo the last step (X-3). Returns `false` if there is nothing to undo.
+    pub(crate) fn undo(&mut self) -> bool {
+        while let Some(e) = self.history.pop_undo() {
+            let done = match &e {
+                UndoEntry::Created { doc, .. } => {
+                    let live = self.graph.contains(*doc);
+                    if live {
+                        self.close_docs(&[*doc], None);
+                    }
+                    live
+                }
+                UndoEntry::Closed { docs, .. } => {
+                    let back: Vec<DocId> = docs
+                        .iter()
+                        .copied()
+                        .filter(|d| self.history.closed.contains_key(d))
+                        .collect();
+                    let any = !back.is_empty();
+                    self.start_reopen(back, ReopenPurpose::UndoRedo);
+                    any
+                }
+                UndoEntry::Edit { doc, before, .. } => self.apply_state(*doc, before),
+            };
+            if done {
+                self.status_msg = Some(format!("Undo {}", e.label()));
+                self.history.push_redo(e);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Redo the last undone step (X-3). Returns `false` if there is nothing to redo.
+    pub(crate) fn redo(&mut self) -> bool {
+        while let Some(e) = self.history.pop_redo() {
+            let done = match &e {
+                UndoEntry::Created { doc, .. } => {
+                    let can = self.history.closed.contains_key(doc);
+                    self.start_reopen(vec![*doc], ReopenPurpose::UndoRedo);
+                    can
+                }
+                UndoEntry::Closed { docs, .. } => {
+                    let live: Vec<DocId> = docs
+                        .iter()
+                        .copied()
+                        .filter(|d| self.graph.contains(*d))
+                        .collect();
+                    self.close_docs(&live, None);
+                    !live.is_empty()
+                }
+                UndoEntry::Edit { doc, after, .. } => self.apply_state(*doc, after),
+            };
+            if done {
+                self.status_msg = Some(format!("Redo {}", e.label()));
+                self.history.push_undone(e);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Text of the step Undo would undo / Redo would redo.
+    pub(crate) fn undo_redo_labels(&self) -> (Option<String>, Option<String>) {
+        (
+            self.history.undo_label().map(str::to_string),
+            self.history.redo_label().map(str::to_string),
+        )
+    }
+
+    /// Write a tracked state into a document (live; or the record of a closed one).
+    fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
+        if let (Some(n), Some(v)) = (self.graph.get_mut(doc), self.views.get_mut(&doc)) {
+            n.selection = s.selection;
+            n.params = s.params;
+            if let Some(st) = &s.sono {
+                v.sono.set_settings(st);
+            }
+            self.history.set_committed(doc, s.clone());
+            self.focus = Some(doc);
+            return true;
+        }
+        if let Some(c) = self.history.closed.get_mut(&doc) {
+            c.record.selection = s.selection;
+            c.record.params = s.params;
+            return true;
+        }
+        false
+    }
+
+    /// Commit the edits of the document windows (markers, parameters, sonogram settings) as
+    /// undo steps once no mouse button is down (a drag is one step).
+    pub(crate) fn track_edits(&mut self, ctx: &egui::Context) {
+        let (down, now) = ctx.input(|i| (i.pointer.any_down(), i.time));
+        if down {
+            return;
+        }
+        for id in self.graph.ids() {
+            if let Some(s) = self.doc_state(id) {
+                let title = self
+                    .graph
+                    .get(id)
+                    .map(|n| short_title(&n.title).to_string())
+                    .unwrap_or_default();
+                self.history.track(id, s, &title, now);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    /// The missing-source dialog of Open Session….
+    pub(crate) fn session_prompt_modal(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.session_prompt else {
+            return;
+        };
+        let mut restore = false;
+        let mut cancel = false;
+        let mut locate: Option<usize> = None;
+        egui::Modal::new(Id::unique("session_sources")).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.heading("Session sources");
+            ui.label(format!(
+                "{}: some source files are missing or are not the files the session was \
+                 saved with. Locate each file, skip it (the windows made from it are not \
+                 restored) or open it anyway.",
+                SaApp::file_name(&p.path)
+            ));
+            ui.add_space(6.0);
+            let ok_color = egui::Color32::from_rgb(110, 190, 110);
+            let bad_color = egui::Color32::from_rgb(230, 90, 80);
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.6)
+                .show(ui, |ui| {
+                    for (i, (src, row)) in p.session.sources.iter().zip(&mut p.rows).enumerate() {
+                        let path = match &row.decision {
+                            Decision::Located(np) => np.clone(),
+                            _ => src.path.clone(),
+                        };
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("[{i}]")).weak());
+                                ui.label(RichText::new(SaApp::file_name(&path)).strong());
+                                ui.label(RichText::new(src.open.describe()).weak());
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(path.display().to_string())
+                                        .monospace()
+                                        .small(),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path.display().to_string());
+                            let (text, color) = match (&row.decision, &row.status) {
+                                (Decision::Skip, _) => (
+                                    "Skipped: its windows are not restored".to_string(),
+                                    ui.visuals().weak_text_color(),
+                                ),
+                                (Decision::OpenAnyway, _) => (
+                                    "Open anyway (results may differ from the saved session)"
+                                        .to_string(),
+                                    egui::Color32::from_rgb(220, 170, 60),
+                                ),
+                                (Decision::Located(_), st) => (
+                                    format!("Located: {}", st.describe()),
+                                    if st.needs_attention() {
+                                        bad_color
+                                    } else {
+                                        ok_color
+                                    },
+                                ),
+                                (_, st) if st.needs_attention() => (st.describe(), bad_color),
+                                (_, st) => (st.describe(), ok_color),
+                            };
+                            ui.label(RichText::new(text).color(color));
+                            if row.status.needs_attention()
+                                || matches!(row.decision, Decision::Located(_))
+                            {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Locate...")
+                                        .on_hover_text("Choose where the file is now")
+                                        .clicked()
+                                    {
+                                        locate = Some(i);
+                                    }
+                                    if ui
+                                        .button("Skip")
+                                        .on_hover_text("Do not restore the windows made from it")
+                                        .clicked()
+                                    {
+                                        row.decision = Decision::Skip;
+                                    }
+                                    let exists = matches!(row.status, SourceStatus::Changed(_));
+                                    if ui
+                                        .add_enabled(exists, egui::Button::new("Open anyway"))
+                                        .on_hover_text(
+                                            "Use this file although its size or content \
+                                             differs (the results may differ from the saved \
+                                             session)",
+                                        )
+                                        .clicked()
+                                    {
+                                        row.decision = Decision::OpenAnyway;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                restore = ui
+                    .add_enabled(p.ready(), egui::Button::new("Restore session"))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(i) = locate
+            && self.screenshot.is_none()
+            && let Some(file) = rfd::FileDialog::new()
+                .set_title("Locate source file")
+                .pick_file()
+            && let Some(p) = &mut self.session_prompt
+        {
+            let saved = p.session.sources[i].fingerprint.clone();
+            let st = SourceStatus::check(&file, saved.as_ref());
+            p.rows[i].status = st;
+            p.rows[i].decision = Decision::Located(file);
+        }
+        if cancel {
+            self.session_prompt = None;
+        } else if restore && let Some(p) = self.session_prompt.take() {
+            self.session_path = Some(p.path.clone());
+            let (session, choices) = p.resolve();
+            self.restore_session(session, choices);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::LoadSource;
+    use sa_analysis::{OpKind, Operation};
+    use sa_core::{ParamSource, Selection};
+    use std::time::{Duration, Instant};
+
+    fn app() -> SaApp {
+        SaApp::with_context(egui::Context::default(), None, Default::default())
+    }
+
+    /// Run the app's job loop until `done` (or fail after 60 s).
+    fn pump(a: &mut SaApp, what: &str, done: impl Fn(&SaApp) -> bool) {
+        let t0 = Instant::now();
+        loop {
+            a.poll_jobs();
+            if done(a) && a.jobs.is_empty() {
+                return;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "{what}: timed out; errors {:?}",
+                a.errors
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sa-app-m7b-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A QPSK recording from sa-gen, written as a WAV.
+    fn source(d: &std::path::Path) -> PathBuf {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 24_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        let x = sa_gen::add_awgn(&sa_gen::shaped(&p), 30.0, 6);
+        let path = d.join("qpsk.wav");
+        sa_io::write_wav_file_meta(&path, &x, 8000.0, sa_io::WavSampleFormat::Float32, None)
+            .unwrap();
+        path
+    }
+
+    fn open(a: &mut SaApp, path: &std::path::Path) -> DocId {
+        let n = a.graph.len();
+        a.start_load(
+            path.to_path_buf(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+        );
+        pump(a, "open", |a| a.graph.len() == n + 1);
+        *a.graph.ids().last().unwrap()
+    }
+
+    fn run_op(a: &mut SaApp, parent: DocId, op: Operation) -> DocId {
+        let n = a.graph.len();
+        a.start_op(parent, op, OpenAs::Sonogram);
+        pump(a, "op", |a| a.graph.len() == n + 1);
+        *a.graph.ids().last().unwrap()
+    }
+
+    fn by_title(a: &SaApp, title: &str) -> DocId {
+        a.graph
+            .iter()
+            .find(|n| n.title == title)
+            .map(|n| n.id)
+            .unwrap_or_else(|| panic!("no window '{title}'"))
+    }
+
+    /// Source → Filter → Shift → Resample with markers, parameters, a PhasePlane window and a
+    /// closed middle document. Returns the app and the four ids.
+    fn chain(d: &std::path::Path) -> (SaApp, [DocId; 4]) {
+        let mut a = app();
+        let src = source(d);
+        let root = open(&mut a, &src);
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1100.0, 2500.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        let mut s = Operation::new(OpKind::Shift);
+        s.params.hz = Some(-412.5);
+        let sh = run_op(&mut a, f, s);
+        let mut r = Operation::new(OpKind::Resample);
+        r.params.sr = Some(9600.0);
+        let rs = run_op(&mut a, sh, r);
+        let n = a.graph.get_mut(rs).unwrap();
+        n.selection = Selection::default()
+            .with_time(1200, 20_000)
+            .with_freq(1000.0, 2000.0);
+        n.params.set_baud_rate(Some(1200.0), ParamSource::Manual);
+        n.params.n_ary = Some(4);
+        a.open_phaseplane(rs);
+        let pp = a.phaseplanes.last_mut().unwrap();
+        pp.params.br = 1200.0;
+        pp.params.carrier = 1387.5;
+        pp.params.n_ary = 4;
+        pp.params.rrc = Some(0.25);
+        pp.display = crate::phaseplane_view::Display::Transitions;
+        pp.relative = true;
+        a.shared.set_br(1199.75);
+        let mut st = a.views[&rs].sono.settings();
+        st.fft_size = 2048;
+        st.map.range_db = 65.0;
+        a.views.get_mut(&rs).unwrap().sono.set_settings(&st);
+        (a, [root, f, sh, rs])
+    }
+
+    fn save(a: &mut SaApp, path: &std::path::Path) {
+        a.save_session(path.to_path_buf());
+        pump(a, "save", |_| path.exists());
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+    }
+
+    /// E-5 round trip: the replayed documents are sample-identical, markers, parameters,
+    /// sonogram settings, the PhasePlane window, Br and the closed history node come back.
+    #[test]
+    fn session_round_trip() {
+        let d = tmp("roundtrip");
+        let (mut a, [root, f, sh, rs]) = chain(&d);
+        // The Shift window is closed: it stays in the history and is replayed for Resample.
+        let label = "close shift".to_string();
+        a.close_docs(&[sh], Some(label));
+        assert!(a.history.closed.contains_key(&sh));
+        let file = d.join("s.sasession");
+        save(&mut a, &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"version\": 1") && text.contains("\"fingerprint\""));
+        assert!(
+            !text.contains("\"samples\""),
+            "no sample data in the session"
+        );
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 3);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(b.session_prompt.is_none());
+        for id in [root, f, rs] {
+            let n1 = a.graph.get(id).unwrap();
+            let id2 = by_title(&b, &n1.title);
+            let n2 = b.graph.get(id2).unwrap();
+            assert_eq!(n2.signal.samples, n1.signal.samples, "{}", n1.title);
+            assert_eq!(n2.signal.info.sample_rate, n1.signal.info.sample_rate);
+            assert_eq!(n2.selection, n1.selection, "{}", n1.title);
+            assert_eq!(n2.params, n1.params, "{}", n1.title);
+            assert_eq!(n2.op, n1.op);
+            assert_eq!(
+                b.views[&id2].sono.settings(),
+                a.views[&id].sono.settings(),
+                "{}",
+                n1.title
+            );
+        }
+        let rs2 = by_title(&b, &a.graph.get(rs).unwrap().title);
+        // Parent links survive the renumbering; the closed Shift is a history node.
+        let sh2 = b.graph.get(rs2).unwrap().parent.unwrap();
+        assert!(!b.graph.contains(sh2));
+        assert_eq!(
+            b.history.closed[&sh2].record.title,
+            a.history.closed[&sh].record.title
+        );
+        // PhasePlane with its parameters.
+        assert_eq!(b.phaseplanes.len(), 1);
+        let (p1, p2) = (&a.phaseplanes[0], &b.phaseplanes[0]);
+        assert_eq!(p2.doc, rs2);
+        assert_eq!(p2.params, p1.params);
+        assert_eq!(p2.display, p1.display);
+        assert_eq!(p2.relative, p1.relative);
+        assert_eq!(b.shared, a.shared);
+        // Reopen the closed Shift from the history: identical to the original.
+        b.start_reopen(vec![sh2], ReopenPurpose::History);
+        pump(&mut b, "reopen", |b| b.graph.contains(sh2));
+        assert_eq!(
+            b.graph.get(sh2).unwrap().signal.samples,
+            a.history.closed[&sh].kept.as_ref().unwrap().samples
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A missing source opens the dialog; Locate… restores from the new place, Skip restores
+    /// nothing from it (with a message), and a different file is detected by its fingerprint.
+    #[test]
+    fn missing_and_changed_sources() {
+        let d = tmp("missing");
+        let (mut a, [_, _, _, rs]) = chain(&d);
+        let file = d.join("s.sasession");
+        save(&mut a, &file);
+        let want = a.graph.get(rs).unwrap().signal.samples.clone();
+        let src = d.join("qpsk.wav");
+        let moved = d.join("elsewhere.wav");
+        std::fs::rename(&src, &moved).unwrap();
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "check", |b| b.session_prompt.is_some());
+        {
+            let p = b.session_prompt.as_mut().unwrap();
+            assert_eq!(p.rows[0].status, SourceStatus::Missing);
+            assert!(!p.ready());
+            // Locate…
+            let st = SourceStatus::check(&moved, p.session.sources[0].fingerprint.as_ref());
+            assert_eq!(st, SourceStatus::Ok, "same content at the new place");
+            p.rows[0].status = st;
+            p.rows[0].decision = Decision::Located(moved.clone());
+            assert!(p.ready());
+        }
+        let p = b.session_prompt.take().unwrap();
+        let (s, choices) = p.resolve();
+        assert_eq!(s.sources[0].path, moved);
+        b.restore_session(s, choices);
+        pump(&mut b, "restore", |b| b.graph.len() == 4);
+        let rs2 = by_title(&b, &a.graph.get(rs).unwrap().title);
+        assert_eq!(b.graph.get(rs2).unwrap().signal.samples, want);
+        // The located path is what the next save stores.
+        assert_eq!(b.history.sources[0].path, moved);
+
+        // Skip: nothing restored, the user is told why.
+        let mut c = app();
+        c.open_session(file.clone());
+        pump(&mut c, "check", |c| c.session_prompt.is_some());
+        c.session_prompt.as_mut().unwrap().rows[0].decision = Decision::Skip;
+        let (s, choices) = c.session_prompt.take().unwrap().resolve();
+        c.restore_session(s, choices);
+        pump(&mut c, "restore", |c| !c.errors.is_empty());
+        assert!(c.graph.is_empty());
+        assert!(
+            c.errors.iter().any(|e| e.contains("skipped")),
+            "{:?}",
+            c.errors
+        );
+        assert_eq!(c.history.closed.len(), 4, "still in the history");
+
+        // A different file at the saved path: fingerprint mismatch → dialog; Open anyway.
+        let other = sa_gen::multitone(8000.0, 24_000, &[(700.0, 0.3, 0.0)]);
+        sa_io::write_wav_file_meta(&src, &other, 8000.0, sa_io::WavSampleFormat::Float32, None)
+            .unwrap();
+        let mut e = app();
+        e.open_session(file.clone());
+        pump(&mut e, "check", |e| e.session_prompt.is_some());
+        let p = e.session_prompt.as_mut().unwrap();
+        assert!(
+            matches!(&p.rows[0].status, SourceStatus::Changed(d) if !d.is_empty()),
+            "{:?}",
+            p.rows[0].status
+        );
+        p.rows[0].decision = Decision::OpenAnyway;
+        let (s, choices) = e.session_prompt.take().unwrap().resolve();
+        e.restore_session(s, choices);
+        pump(&mut e, "restore", |e| e.graph.len() == 4);
+        let rs3 = by_title(&e, &a.graph.get(rs).unwrap().title);
+        assert_ne!(e.graph.get(rs3).unwrap().signal.samples, want);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// X-3: Undo / Redo of operations and of a window close (also after the kept copy was
+    /// dropped: replayed), and of a marker edit.
+    #[test]
+    fn undo_redo_sequences() {
+        let d = tmp("undo");
+        let mut a = app();
+        let src = source(&d);
+        let root = open(&mut a, &src);
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1200.0, 2400.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        let want = a.graph.get(f).unwrap().signal.samples.clone();
+        assert_eq!(
+            a.history.undo_label(),
+            Some(short_title(&a.graph.get(f).unwrap().title))
+        );
+
+        // Close the Filter window (the Close button path), then Undo: reopened, same id.
+        a.close_docs(&[f], Some("close filter".into()));
+        assert!(!a.graph.contains(f));
+        assert_eq!(a.history.undo_label(), Some("close filter"));
+        assert!(a.undo());
+        pump(&mut a, "undo close", |a| a.graph.contains(f));
+        assert_eq!(a.graph.get(f).unwrap().signal.samples, want);
+        assert_eq!(a.graph.live_parent(f), Some(root));
+        // Redo closes it again; Undo reopens again.
+        assert!(a.redo());
+        assert!(!a.graph.contains(f));
+        assert!(a.undo());
+        pump(&mut a, "undo close 2", |a| a.graph.contains(f));
+
+        // Undo the operation itself: its window closes; Redo replays it (kept copy dropped).
+        assert!(a.undo());
+        assert!(!a.graph.contains(f));
+        a.history.keep_budget = 0;
+        a.history.add_closed(f, a.history.closed[&f].clone());
+        assert!(a.history.closed[&f].kept.is_none());
+        assert!(a.redo());
+        pump(&mut a, "redo op", |a| a.graph.contains(f));
+        assert_eq!(a.graph.get(f).unwrap().signal.samples, want, "replayed");
+
+        // Marker edit: one step (as after a drag), undone and redone.
+        let before = a.graph.get(f).unwrap().selection;
+        a.history.set_committed(f, a.doc_state(f).unwrap());
+        a.graph.get_mut(f).unwrap().selection = before.with_time(100, 900);
+        a.history.track(f, a.doc_state(f).unwrap(), "filter", 10.0);
+        a.graph.get_mut(f).unwrap().selection = before.with_time(100, 1500);
+        a.history.track(f, a.doc_state(f).unwrap(), "filter", 10.4);
+        assert!(a.undo());
+        assert_eq!(
+            a.graph.get(f).unwrap().selection,
+            before,
+            "drag + nudge = one step"
+        );
+        assert!(a.redo());
+        assert_eq!(
+            a.graph.get(f).unwrap().selection,
+            before.with_time(100, 1500)
+        );
+        // Sonogram settings are undoable too.
+        let s0 = a.views[&f].sono.settings();
+        let mut s1 = s0;
+        s1.fft_size = 4096;
+        a.views.get_mut(&f).unwrap().sono.set_settings(&s1);
+        a.history.track(f, a.doc_state(f).unwrap(), "filter", 20.0);
+        assert!(a.undo());
+        assert_eq!(a.views[&f].sono.settings(), s0);
+
+        // Undo back past the open: the root window closes; Redo reopens it.
+        while a.undo() {}
+        pump(&mut a, "undo all", |_| true);
+        assert!(a.graph.is_empty(), "{:?}", a.graph.ids());
+        assert!(a.redo());
+        pump(&mut a, "redo open", |a| a.graph.contains(root));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// History ▸ Close branch closes a window and its descendants in one step.
+    #[test]
+    fn close_branch_is_one_step() {
+        let d = tmp("branch");
+        let (mut a, [root, f, sh, rs]) = chain(&d);
+        let b = a.branch(f);
+        assert_eq!(b, vec![f, sh, rs]);
+        a.close_docs(&b, Some("close branch".into()));
+        assert_eq!(a.graph.ids(), vec![root]);
+        assert!(a.phaseplanes.is_empty());
+        assert!(a.undo());
+        pump(&mut a, "undo branch", |a| a.graph.len() == 4);
+        assert_eq!(
+            a.phaseplanes.len(),
+            1,
+            "module windows come back with their document"
+        );
+        assert_eq!(a.phaseplanes[0].params.rrc, Some(0.25));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

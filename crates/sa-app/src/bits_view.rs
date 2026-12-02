@@ -73,6 +73,19 @@ impl std::fmt::Debug for BitWin {
     }
 }
 
+/// Session state of a bit viewer ([`BitWin::session_state`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BitsState {
+    pub invert: bool,
+    pub differential: bool,
+    pub width: usize,
+    pub auto_width: bool,
+    pub cell: u32,
+    pub first_row: usize,
+    pub pattern: String,
+    pub errors: usize,
+}
+
 impl BitWin {
     /// New viewer of `bits` (0/1 per byte).
     pub fn new(id: u64, title: &str, bits: Vec<u8>) -> BitWin {
@@ -116,6 +129,40 @@ impl BitWin {
         w.file = Some(Arc::new(data));
         w.format = Some(fmt);
         w
+    }
+
+    /// Settings a session stores (E-5). The bits themselves are not stored: the viewer of a
+    /// demodulator reopens on the demodulator's new result.
+    pub fn session_state(&self) -> BitsState {
+        BitsState {
+            invert: self.invert,
+            differential: self.differential,
+            width: self.width,
+            auto_width: self.auto_width,
+            cell: self.cell,
+            first_row: self.first_row,
+            pattern: self.pattern.clone(),
+            errors: self.errors,
+        }
+    }
+
+    /// Restore [`BitWin::session_state`].
+    pub fn restore_session(&mut self, st: &BitsState) {
+        let restream = st.invert != self.invert || st.differential != self.differential;
+        self.invert = st.invert;
+        self.differential = st.differential;
+        self.width = st.width.max(1);
+        self.auto_width = st.auto_width;
+        self.cell = st.cell.max(1);
+        self.first_row = st.first_row;
+        self.pattern = st.pattern.clone();
+        self.errors = st.errors;
+        if restream {
+            self.restart_stream();
+        } else {
+            self.search();
+        }
+        self.tex_key = None;
     }
 
     /// No job running (screenshot mode).

@@ -25,6 +25,8 @@ use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
 use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
+mod session;
+
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupOpen {
@@ -108,6 +110,10 @@ pub struct StartupOptions {
     pub show_generator: bool,
     /// Open a generated signal (`--generate "<sa gen args>"`).
     pub generate: Option<sa_gen::GenSpec>,
+    /// Open a saved session (`--session FILE`, E-5).
+    pub session: Option<PathBuf>,
+    /// Show the History panel (`--show history`).
+    pub show_history: bool,
 }
 
 /// File ▸ Open file... (⌘O / Ctrl+O).
@@ -269,6 +275,36 @@ pub struct SaApp {
     startup_presets: bool,
     /// File › Generate signal… (GEN-1, GEN-2).
     generator: crate::gen_dialog::GenDialog,
+    /// Undo / Redo, closed documents and the recipes of all documents (X-3, E-5).
+    history: crate::history::History,
+    /// The missing-source dialog of Open Session… (E-5).
+    session_prompt: Option<session::SourcePrompt>,
+    /// Bit viewers of a restored session waiting for their FSK window's bits.
+    pending_bits: Vec<(
+        u64,
+        crate::bits_view::BitsState,
+        Option<sa_session::Placement>,
+    )>,
+    /// Last session file saved or opened (default name of Save Session…).
+    session_path: Option<PathBuf>,
+}
+
+/// A row of the History panel.
+struct HistNode {
+    id: DocId,
+    parent: Option<DocId>,
+    title: String,
+    op: sa_core::OpRecord,
+    summary: String,
+    live: bool,
+    replayable: bool,
+}
+
+/// What a click in the History panel asks for.
+enum HistAct {
+    Focus(DocId),
+    Close(Vec<DocId>, String),
+    Reopen(Vec<DocId>),
 }
 
 /// The window the main status bar describes.
@@ -317,7 +353,15 @@ enum Follow {
 
 impl SaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: StartupOptions) -> Self {
-        let render_state = cc.wgpu_render_state.clone();
+        Self::with_context(cc.egui_ctx.clone(), cc.wgpu_render_state.clone(), opts)
+    }
+
+    /// The app on an egui context (`render_state` is `None` without a GPU: headless tests).
+    fn with_context(
+        egui_ctx: egui::Context,
+        render_state: Option<egui_wgpu::RenderState>,
+        opts: StartupOptions,
+    ) -> Self {
         if let Some(rs) = &render_state {
             sa_render::gpu::SonogramRenderer::install(rs);
         }
@@ -331,9 +375,9 @@ impl SaApp {
             explorer: crate::explorer::Explorer::new(opts.screenshot.is_none()),
             errors: Vec::new(),
             show_about: false,
-            ctx: cc.egui_ctx.clone(),
+            ctx: egui_ctx.clone(),
             render_state,
-            doc_area: cc.egui_ctx.content_rect(),
+            doc_area: egui_ctx.content_rect(),
             opened: 0,
             screenshot: opts.screenshot.map(|o| {
                 let docs = if opts.show_open {
@@ -342,6 +386,7 @@ impl SaApp {
                     opts.files.len()
                         + usize::from(opts.op.is_some())
                         + usize::from(opts.generate.is_some())
+                        + usize::from(opts.session.is_some())
                         + extra
                 };
                 Screenshot::new(o, docs)
@@ -349,7 +394,7 @@ impl SaApp {
             startup_view: opts.view,
             auto_iq: opts.iq,
             save_dialog: None,
-            show_history: false,
+            show_history: opts.show_history,
             focus: None,
             wf_made: Default::default(),
             player: None,
@@ -400,6 +445,10 @@ impl SaApp {
                 g.open = opts.show_generator;
                 g
             },
+            history: Default::default(),
+            session_prompt: None,
+            pending_bits: Vec::new(),
+            session_path: None,
         };
         if let Some(s) = &app.screenshot {
             s.start_watchdog(&app.ctx);
@@ -426,6 +475,9 @@ impl SaApp {
         }
         if let Some(spec) = opts.generate {
             app.start_generate(spec, loader::GenTarget::Open);
+        }
+        if let Some(p) = opts.session {
+            app.open_session(p);
         }
         app
     }
@@ -511,11 +563,44 @@ impl SaApp {
             parent,
             params,
             open_as,
+            recipe,
+            source,
+            reuse_id,
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         let level_band = sa_analysis::levels::level_band(&op);
-        let id = self.graph.insert(parent, op, signal, params, title);
+        let id = match reuse_id {
+            // Redo / Reopen / session: back under its own id (no new undo step).
+            Some(id) => {
+                if !self
+                    .graph
+                    .insert_with_id(id, parent, op, signal, params, title)
+                {
+                    return;
+                }
+                id
+            }
+            None => {
+                let label = match &op.name {
+                    n if n.starts_with("open_") => format!("open {}", short_title(&title)),
+                    _ => short_title(&title).to_string(),
+                };
+                let id = self.graph.insert(parent, op, signal, params, title);
+                let recipe = match source {
+                    Some(src) => Some(sa_session::Recipe::Open {
+                        source: self.history.source_index(&src.path, &src.open),
+                    }),
+                    None => recipe,
+                };
+                if let Some(r) = recipe {
+                    self.history.recipes.insert(id, r);
+                }
+                self.history
+                    .push(crate::history::UndoEntry::Created { doc: id, label });
+                id
+            }
+        };
         // Results of WF functions (LPF / HPF / Copy … from a WF window) open as WF: `<==`
         // walks back through these only.
         if parent.is_some() && open_as == OpenAs::Wave {
@@ -1483,6 +1568,20 @@ impl SaApp {
                 JobOutcome::Done(Ok(JobResult::Saved(p))) => {
                     self.status_msg = Some(format!("Saved {}", p.display()));
                 }
+                JobOutcome::Done(Ok(JobResult::SessionSaved(p))) => {
+                    self.status_msg = Some(format!("Session saved: {}", p.display()));
+                    self.session_path = Some(p);
+                }
+                JobOutcome::Done(Ok(JobResult::SessionChecked {
+                    path,
+                    session,
+                    status,
+                })) => self.session_checked(path, *session, status),
+                JobOutcome::Done(Ok(JobResult::Reopened {
+                    docs,
+                    failed,
+                    purpose,
+                })) => self.finish_reopen(docs, failed, purpose),
                 JobOutcome::Done(Ok(JobResult::Audio {
                     doc,
                     generation,
@@ -2463,6 +2562,9 @@ impl SaApp {
         self.top_win = None;
         self.correct_br = None;
         self.wf_made.clear();
+        // SA's full reset: the history (closed documents, Undo / Redo) goes too.
+        self.history.clear();
+        self.pending_bits.clear();
         reset_session(&mut self.shared, &mut self.mdi);
     }
 
@@ -2524,6 +2626,32 @@ impl SaApp {
                         }
                     }
                 });
+                ui.separator();
+                if ui
+                    .button("Open Session...")
+                    .on_hover_text(
+                        "Restore a saved session: the windows are recomputed from their source \
+                         files by replaying the operations",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_session_dialog();
+                }
+                if ui
+                    .add_enabled(
+                        !self.graph.is_empty() || !self.history.closed.is_empty(),
+                        egui::Button::new("Save Session..."),
+                    )
+                    .on_hover_text(
+                        "Save the windows, markers, parameters and the operation history \
+                         (no samples: source paths with fingerprints)",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.save_session_dialog();
+                }
                 ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2637,6 +2765,34 @@ impl SaApp {
     /// Tools: the functions of this program that SA does not have (on the active window).
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Tools", |ui| {
+            // X-3 (SA has no undo): operations, closed windows, marker / parameter edits.
+            let (u, r) = self.undo_redo_labels();
+            if ui
+                .add_enabled(
+                    u.is_some(),
+                    egui::Button::new(u.map_or("Undo".to_string(), |l| format!("Undo {l}"))),
+                )
+                .on_hover_text(
+                    "Undo the last operation (closes its window), window close (reopens it) or \
+                     marker / parameter edit",
+                )
+                .clicked()
+            {
+                self.undo();
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    r.is_some(),
+                    egui::Button::new(r.map_or("Redo".to_string(), |l| format!("Redo {l}"))),
+                )
+                .on_hover_text("Redo the step undone last")
+                .clicked()
+            {
+                self.redo();
+                ui.close();
+            }
+            ui.separator();
             let active = self.active;
             let has = active.is_some_and(|id| self.views.contains_key(&id));
             if ui
@@ -2974,42 +3130,54 @@ impl SaApp {
             .map(|(&id, _)| id)
             .collect();
         for id in closed {
-            if self.play_req.is_some_and(|(d, _)| d == id) {
-                self.stop_playback();
+            // Kept in the history as a closed node (X-3): Undo / History ▸ Reopen bring it
+            // back.
+            let label = self
+                .graph
+                .get(id)
+                .map(|n| format!("close {}", short_title(&n.title)))
+                .unwrap_or_default();
+            self.close_docs(&[id], Some(label));
+        }
+    }
+
+    /// Remove a document and everything shown for it (its window was closed).
+    fn remove_doc(&mut self, id: DocId) {
+        if self.play_req.is_some_and(|(d, _)| d == id) {
+            self.stop_playback();
+        }
+        self.views.remove(&id);
+        self.mdi.forget(doc_window_id(id));
+        self.mdi.forget(wave_window_id(id));
+        self.graph.remove(id);
+        self.forget_gpu(id);
+        let gone: Vec<u64> = self
+            .spectra
+            .iter()
+            .filter(|s| s.doc == id)
+            .map(|s| s.id)
+            .collect();
+        for w in gone {
+            self.cancel_spectrum_jobs(w);
+        }
+        self.spectra.retain(|s| s.doc != id);
+        for w in self.phaseplanes.iter().filter(|w| w.doc == id) {
+            self.cancel_window_jobs(w.id);
+        }
+        for h in self.harmonics.iter().filter(|h| h.doc == id) {
+            self.cancel_window_jobs(h.id);
+            if let Some(m) = h.model_id() {
+                self.forget_model(m);
             }
-            self.views.remove(&id);
-            self.mdi.forget(doc_window_id(id));
-            self.mdi.forget(wave_window_id(id));
-            self.graph.remove(id);
-            self.forget_gpu(id);
-            let gone: Vec<u64> = self
-                .spectra
-                .iter()
-                .filter(|s| s.doc == id)
-                .map(|s| s.id)
-                .collect();
-            for w in gone {
-                self.cancel_spectrum_jobs(w);
-            }
-            self.spectra.retain(|s| s.doc != id);
-            for w in self.phaseplanes.iter().filter(|w| w.doc == id) {
-                self.cancel_window_jobs(w.id);
-            }
-            for h in self.harmonics.iter().filter(|h| h.doc == id) {
-                self.cancel_window_jobs(h.id);
-                if let Some(m) = h.model_id() {
-                    self.forget_model(m);
-                }
-            }
-            self.phaseplanes.retain(|w| w.doc != id);
-            self.harmonics.retain(|h| h.doc != id);
-            self.aofs.retain(|w| w.doc != id);
-            self.fsks.retain(|w| w.doc != id);
-            self.ofdms.retain(|w| w.doc != id);
-            self.results.retain(|r| r.doc != id);
-            if self.active == Some(id) {
-                self.active = self.graph.ids().last().copied();
-            }
+        }
+        self.phaseplanes.retain(|w| w.doc != id);
+        self.harmonics.retain(|h| h.doc != id);
+        self.aofs.retain(|w| w.doc != id);
+        self.fsks.retain(|w| w.doc != id);
+        self.ofdms.retain(|w| w.doc != id);
+        self.results.retain(|r| r.doc != id);
+        if self.active == Some(id) {
+            self.active = self.graph.ids().last().copied();
         }
     }
 
@@ -3085,36 +3253,116 @@ impl SaApp {
         }
     }
 
-    /// History panel (X-3 groundwork): the document graph, parent → children.
+    /// History panel (X-3): the graph "window → derived window" of the live and the closed
+    /// documents. Click: bring the window to the front; context menu: Close, Close branch,
+    /// Reopen (closed nodes), Reopen branch. Undo / Redo at the top.
     fn history_panel(&mut self, ui: &mut egui::Ui) {
         // Long titles are truncated (full text on hover) so the panel can be narrowed.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        ui.heading("History");
+        ui.horizontal(|ui| {
+            ui.heading("History");
+            let (u, r) = self.undo_redo_labels();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(r.is_some(), egui::Button::new("Redo").small())
+                    .on_hover_text(r.map_or("Nothing to redo".into(), |l| format!("Redo {l}")))
+                    .clicked()
+                {
+                    self.redo();
+                }
+                if ui
+                    .add_enabled(u.is_some(), egui::Button::new("Undo").small())
+                    .on_hover_text(u.map_or("Nothing to undo".into(), |l| format!("Undo {l}")))
+                    .clicked()
+                {
+                    self.undo();
+                }
+            });
+        });
         ui.separator();
+        let nodes = self.history_nodes();
+        let mut act = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.graph.is_empty() {
+                if nodes.is_empty() {
                     ui.label(RichText::new("No windows").weak());
                 }
-                let mut clicked = None;
-                for root in self.graph.roots() {
-                    self.history_node(ui, root, 0, &mut clicked);
-                }
-                if let Some(id) = clicked {
-                    self.focus = Some(id);
+                let ids: std::collections::HashSet<DocId> = nodes.iter().map(|n| n.id).collect();
+                for n in nodes
+                    .iter()
+                    .filter(|n| n.parent.is_none_or(|p| !ids.contains(&p)))
+                {
+                    self.history_node(ui, &nodes, n.id, 0, &mut act);
                 }
             });
+        match act {
+            Some(HistAct::Focus(id)) => self.focus = Some(id),
+            Some(HistAct::Close(ids, label)) => self.close_docs(&ids, Some(label)),
+            Some(HistAct::Reopen(ids)) => {
+                for &id in &ids {
+                    self.history.push(crate::history::UndoEntry::Created {
+                        doc: id,
+                        label: format!(
+                            "reopen {}",
+                            self.history
+                                .closed
+                                .get(&id)
+                                .map_or("", |c| short_title(&c.record.title))
+                        ),
+                    });
+                }
+                self.start_reopen(ids, loader::ReopenPurpose::History);
+            }
+            None => {}
+        }
+    }
+
+    /// Live and closed documents for the History panel, in id order.
+    fn history_nodes(&self) -> Vec<HistNode> {
+        let mut v: Vec<HistNode> = self
+            .graph
+            .iter()
+            .map(|n| HistNode {
+                id: n.id,
+                parent: n.parent,
+                title: n.title.clone(),
+                op: n.op.clone(),
+                summary: n.params.summary(),
+                live: true,
+                replayable: true,
+            })
+            .collect();
+        for (id, c) in &self.history.closed {
+            if !self.graph.contains(*id) {
+                v.push(HistNode {
+                    id: *id,
+                    parent: c.record.parent.map(DocId),
+                    title: c.record.title.clone(),
+                    op: c.record.op.clone(),
+                    summary: c.record.params.summary(),
+                    live: false,
+                    replayable: c.kept.is_some()
+                        || !matches!(
+                            self.history.recipes.get(id),
+                            None | Some(sa_session::Recipe::Unavailable { .. })
+                        ),
+                });
+            }
+        }
+        v.sort_by_key(|n| n.id);
+        v
     }
 
     fn history_node(
         &self,
         ui: &mut egui::Ui,
+        nodes: &[HistNode],
         id: DocId,
         depth: usize,
-        clicked: &mut Option<DocId>,
+        act: &mut Option<HistAct>,
     ) {
-        let Some(node) = self.graph.get(id) else {
+        let Some(node) = nodes.iter().find(|n| n.id == id) else {
             return;
         };
         let text = if depth == 0 {
@@ -3122,22 +3370,38 @@ impl SaApp {
         } else {
             short_title(&node.title).to_string()
         };
+        let children: Vec<DocId> = nodes
+            .iter()
+            .filter(|n| n.parent == Some(id))
+            .map(|n| n.id)
+            .collect();
         ui.horizontal(|ui| {
             ui.add_space(14.0 * depth as f32);
             if depth > 0 {
                 ui.label(RichText::new("└").weak());
             }
-            let summary = node.params.summary();
+            let summary = &node.summary;
             let label = if summary.is_empty() {
                 format!("{text}  {id}")
             } else {
                 format!("{text}  {id}\n    {summary}")
             };
+            let mut rt = RichText::new(label);
+            if !node.live {
+                rt = rt.italics().weak();
+            }
             let r = ui
-                .selectable_label(self.active == Some(id), label)
+                .selectable_label(node.live && self.active == Some(id), rt)
                 .on_hover_text(format!(
-                    "{}\nop: {}\nparams: {}{}",
+                    "{}{}\nop: {}\nparams: {}{}",
                     node.title,
+                    if node.live {
+                        ""
+                    } else if node.replayable {
+                        "\n(closed — right-click › Reopen)"
+                    } else {
+                        "\n(closed — cannot be recomputed)"
+                    },
                     node.op.name,
                     node.op.params,
                     if summary.is_empty() {
@@ -3146,15 +3410,78 @@ impl SaApp {
                         format!("\nsignal parameters: {summary}")
                     }
                 ));
-            if r.clicked() {
-                *clicked = Some(id);
+            if r.clicked() && node.live {
+                *act = Some(HistAct::Focus(id));
             }
+            r.context_menu(|ui| {
+                if node.live {
+                    if ui.button("Bring to front").clicked() {
+                        *act = Some(HistAct::Focus(id));
+                        ui.close();
+                    }
+                    if ui.button("Close").clicked() {
+                        *act = Some(HistAct::Close(
+                            vec![id],
+                            format!("close {}", short_title(&node.title)),
+                        ));
+                        ui.close();
+                    }
+                    let branch = self.branch(id);
+                    if ui
+                        .add_enabled(branch.len() > 1, egui::Button::new("Close branch"))
+                        .on_hover_text("Close this window and every window derived from it")
+                        .clicked()
+                    {
+                        *act = Some(HistAct::Close(
+                            branch,
+                            format!("close branch {}", short_title(&node.title)),
+                        ));
+                        ui.close();
+                    }
+                } else {
+                    if ui
+                        .add_enabled(node.replayable, egui::Button::new("Reopen"))
+                        .on_hover_text("Recompute the document by replaying its operation")
+                        .clicked()
+                    {
+                        *act = Some(HistAct::Reopen(vec![id]));
+                        ui.close();
+                    }
+                    let closed: Vec<DocId> = self.closed_branch(nodes, id);
+                    if ui
+                        .add_enabled(
+                            node.replayable && closed.len() > 1,
+                            egui::Button::new("Reopen branch"),
+                        )
+                        .on_hover_text("Reopen it and the closed windows derived from it")
+                        .clicked()
+                    {
+                        *act = Some(HistAct::Reopen(closed));
+                        ui.close();
+                    }
+                }
+            });
         });
-        for child in self.graph.children(id) {
-            if self.graph.live_parent(child) == Some(id) {
-                self.history_node(ui, child, depth + 1, clicked);
-            }
+        for child in children {
+            self.history_node(ui, nodes, child, depth + 1, act);
         }
+    }
+
+    /// `id` and its closed descendants (through closed nodes only).
+    fn closed_branch(&self, nodes: &[HistNode], id: DocId) -> Vec<DocId> {
+        let mut out = vec![id];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i];
+            out.extend(
+                nodes
+                    .iter()
+                    .filter(|n| n.parent == Some(cur) && !n.live)
+                    .map(|n| n.id),
+            );
+            i += 1;
+        }
+        out
     }
 
     fn save_modal(&mut self, ctx: &egui::Context) {
@@ -3678,6 +4005,8 @@ impl eframe::App for SaApp {
             }
         });
         self.doc_windows(&ctx);
+        self.poll_pending_bits();
+        self.track_edits(&ctx);
         self.channel_modal(&ctx);
         if let Some(a) = self.explorer.ui(&ctx) {
             match a {
@@ -3694,6 +4023,7 @@ impl eframe::App for SaApp {
             self.generator_action(a);
         }
         self.help_windows(&ctx);
+        self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
 
         let computing = self.views.values().any(|v| v.sono.is_computing())
@@ -3736,10 +4066,12 @@ impl eframe::App for SaApp {
                 && !self.startup_bits;
             // A file that failed to open never arrives: with an error shown and no job left the
             // screenshot is taken at once (it shows the error).
+            // The missing-source dialog of `--session` waits for the user: shown as it is.
+            let asking = self.session_prompt.is_some();
             let loading = !self.jobs.is_empty()
                 || self.explorer.busy()
-                || (self.graph.len() < shot.expected_docs() && self.errors.is_empty());
-            shot.update(&ctx, loading, settled, !self.errors.is_empty());
+                || (self.graph.len() < shot.expected_docs() && self.errors.is_empty() && !asking);
+            shot.update(&ctx, loading, settled, !self.errors.is_empty() || asking);
         }
     }
 }

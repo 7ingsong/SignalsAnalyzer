@@ -92,7 +92,7 @@ pub enum PpAction {
 }
 
 /// What the upper graph shows (P-1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PpMode {
     /// The high-resolution spectrum of the signal.
     Spectrum,
@@ -101,7 +101,7 @@ pub enum PpMode {
 }
 
 /// What the phase plane shows (P-15, P-17, P-24).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Display {
     /// Points (density heatmap).
     Points,
@@ -161,6 +161,32 @@ pub struct IsdPanel {
     pub show_after: bool,
     /// Incremented with every ISD result (invalidates the cached views).
     pub generation: u64,
+}
+
+/// Session state of a PhasePlane window (E-5): the demodulator and ISD parameters and the
+/// display settings; the constellation itself is recomputed (Start).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PpState {
+    pub sel: Selection,
+    pub params: DemodParams,
+    pub mode: PpMode,
+    pub display: Display,
+    pub relative: bool,
+    pub speed: f64,
+    pub tail: usize,
+    pub brightness: f32,
+    pub continuous: bool,
+    pub life: bool,
+    pub show_bits: bool,
+    pub bit_format: BitFormat,
+    pub differential: bool,
+    pub swap_iq: bool,
+    pub vectors: bool,
+    pub scale_pos: f64,
+    pub then_n_ary: Option<u32>,
+    pub isd_show: bool,
+    pub isd_params: IsdParams,
+    pub isd_show_after: bool,
 }
 
 /// State of one PhasePlane window.
@@ -310,6 +336,65 @@ const CYAN: Color32 = Color32::from_rgb(40, 200, 220);
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
 
 impl PhasePlaneWin {
+    /// Settings a session stores ([`PpState`]).
+    pub fn session_state(&self) -> PpState {
+        PpState {
+            sel: self.sel,
+            params: self.params,
+            mode: self.mode,
+            display: self.display,
+            relative: self.relative,
+            speed: self.speed,
+            tail: self.tail,
+            brightness: self.brightness,
+            continuous: self.continuous,
+            life: self.life,
+            show_bits: self.show_bits,
+            bit_format: self.bit_format,
+            differential: self.differential,
+            swap_iq: self.swap_iq,
+            vectors: self.vectors,
+            scale_pos: self.scale_pos,
+            then_n_ary: self.then_n_ary,
+            isd_show: self.isd.show,
+            isd_params: self.isd.params,
+            isd_show_after: self.isd.show_after,
+        }
+    }
+
+    /// Restore [`PhasePlaneWin::session_state`]; the demodulation runs again on Start.
+    pub fn restore_session(&mut self, st: &PpState) {
+        self.sel = st.sel;
+        self.params = st.params;
+        self.mode = st.mode;
+        self.display = st.display;
+        self.relative = st.relative;
+        if st.speed.is_finite() && st.speed > 0.0 {
+            self.speed = st.speed;
+        }
+        self.tail = st.tail;
+        if st.brightness.is_finite() {
+            self.brightness = st.brightness;
+        }
+        self.continuous = st.continuous;
+        self.life = st.life;
+        self.show_bits = st.show_bits;
+        self.bit_format = st.bit_format;
+        self.differential = st.differential;
+        self.swap_iq = st.swap_iq;
+        self.vectors = st.vectors;
+        if st.scale_pos.is_finite() {
+            self.scale_pos = st.scale_pos.clamp(0.0, 0.9);
+        }
+        self.then_n_ary = st.then_n_ary;
+        self.isd.show = st.isd_show;
+        self.isd.params = st.isd_params;
+        self.isd.show_after = st.isd_show_after;
+        self.dirty = true;
+        self.sp_dirty = true;
+        self.tex_dirty();
+    }
+
     /// New window on document `doc` with selection `sel`. Carrier and BR are copied from the
     /// global Sc / Br (spec §3.3) here only; later measurements do not change the window.
     pub fn new(
