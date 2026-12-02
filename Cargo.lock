@@ -3495,6 +3495,8 @@ version = "0.1.0"
 dependencies = [
  "num-complex",
  "sa-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

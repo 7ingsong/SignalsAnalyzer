@@ -199,6 +199,14 @@ pub fn num_field_with(
     let mut text: String = ui
         .data_mut(|d| d.get_temp::<String>(id.with("txt")))
         .unwrap_or_else(|| fmt(*value));
+    // Never cut the value off: widen the field to its text (e.g. "12000.00367").
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, egui::Color32::WHITE)
+        .size()
+        .x;
+    let width = width.max(text_w + 2.0 * ui.spacing().button_padding.x + 4.0);
     let mut te = egui::TextEdit::singleline(&mut text)
         .id(id)
         .desired_width(width)

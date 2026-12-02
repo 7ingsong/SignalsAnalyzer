@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sa_core::Samples;
-use sa_gen::{Psk, PskParams};
 use sa_io::{
     ChannelSelection, Endianness, RawFile, RawFormat, SampleType, WavFile, WavSampleFormat,
 };
@@ -31,7 +30,8 @@ enum Command {
     /// sonogram as a PNG. RAW options (--type, --raw-sr, --data-start, --prescale…) are SA's
     /// "Use options".
     Preview(PreviewArgs),
-    /// Generate a test signal into a WAV file.
+    /// Signal generator (GEN-1, the OCG equivalent): a test signal into a WAV or RAW file;
+    /// the app's File ▸ Generate signal… dialog has the same settings.
     Gen(GenArgs),
     /// Render a sonogram PNG (same STFT and palettes as the app).
     Sonogram(SonogramArgs),
@@ -419,8 +419,12 @@ struct RawArgs {
     #[arg(long, value_enum)]
     endian: Option<Endian>,
     /// RAW samples are interleaved I/Q (WAV: load channels L/R as I/Q).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_iq")]
     iq: bool,
+    /// WAV: load one channel (--channel) even if the file's metadata says it holds I/Q (as
+    /// written by Save As / `sa gen --complex`).
+    #[arg(long)]
+    no_iq: bool,
     /// RAW sample rate in Hz (default: from the file name or the sidecar, else 8000).
     #[arg(long = "raw-sr", value_name = "HZ", allow_negative_numbers = true)]
     raw_sr: Option<f64>,
@@ -471,6 +475,11 @@ enum GenKind {
     Tone,
     /// White Gaussian noise with RMS --amp.
     Noise,
+    /// PSK-N (--order N = 2…256, default 4) at carrier --freq and symbol rate --baud, pulse
+    /// shape --pulse.
+    Psk,
+    /// QAM-16/32/64 (--order, default 16), pulse shape --pulse.
+    Qam,
     /// BPSK at carrier --freq and symbol rate --baud.
     Bpsk,
     /// QPSK at carrier --freq and symbol rate --baud.
@@ -511,10 +520,18 @@ enum PulseKind {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutFormat {
-    /// 16-bit PCM.
+    /// WAV, 16-bit PCM.
+    #[value(alias = "wav-pcm16")]
     Pcm16,
-    /// 32-bit float.
+    /// WAV, 32-bit float.
+    #[value(alias = "wav-f32")]
     F32,
+    /// Headerless little-endian float32 (I/Q: interleaved, i.e. cf32) with a sidecar.
+    #[value(alias = "cf32")]
+    RawF32,
+    /// Headerless little-endian int16 (I/Q: interleaved, i.e. cs16) with a sidecar.
+    #[value(alias = "cs16")]
+    RawI16,
 }
 
 #[derive(Debug, Args)]
@@ -541,13 +558,16 @@ struct GenArgs {
     /// Amplitude (RMS for noise).
     #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
     amp: f64,
-    /// Generate complex I/Q (written as stereo L = I, R = Q).
+    /// Generate complex I/Q (written as stereo L = I, R = Q, or interleaved I/Q RAW).
     #[arg(long)]
     complex: bool,
+    /// Constellation order of psk (2…256, default 4) and qam (16, 32, 64; default 16).
+    #[arg(long)]
+    order: Option<u32>,
     /// Add a real (or, with --complex, complex) tone FREQ:AMP on top of the signal; repeatable.
     #[arg(long = "add-tone", value_name = "FREQ:AMP", value_parser = parse_tone, allow_hyphen_values = true)]
     add_tone: Vec<(f64, f64)>,
-    /// Pulse shape for bpsk/qpsk/psk8/qam16.
+    /// Pulse shape for psk/qam/bpsk/qpsk/psk8/qam16/pi4-dqpsk.
     #[arg(long, value_enum, default_value_t = PulseKind::Rect)]
     pulse: PulseKind,
     /// RRC roll-off α.
@@ -579,10 +599,12 @@ struct GenArgs {
     seed: u64,
     #[command(flatten)]
     ofdm: ofdm_cmd::OfdmGenArgs,
-    /// Output sample format.
+    /// Output format: pcm16 / f32 (WAV) or raw-f32 / raw-i16 (headerless, I/Q interleaved,
+    /// with a .json sidecar). The generator settings are stored in the file (saOP chunk /
+    /// sidecar) and shown when it is opened.
     #[arg(long, value_enum, default_value_t = OutFormat::Pcm16)]
     format: OutFormat,
-    /// Output WAV file.
+    /// Output file (WAV or RAW, see --format).
     #[arg(short, long)]
     output: PathBuf,
 }
@@ -1234,6 +1256,9 @@ fn save_signal(
     meta: Option<&str>,
 ) -> Result<()> {
     let ctx = || format!("writing {}", path.display());
+    // Readers open the file as I/Q when its metadata says so.
+    let meta = meta.map(|m| sa_core::DocMeta::with_iq(m, matches!(s, Samples::Complex(_))));
+    let meta = meta.as_deref();
     match f {
         SaveFormat::WavF32 => {
             sa_io::write_wav_file_meta(path, s, sr, WavSampleFormat::Float32, meta)
@@ -1315,7 +1340,18 @@ fn open_wav(file: &std::path::Path) -> Result<WavFile> {
     })
 }
 
-/// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq).
+/// A stereo WAV whose Signals Analyzer metadata says it holds I/Q.
+fn wav_is_iq(w: &WavFile) -> bool {
+    let f = w.format();
+    f.channels >= 2
+        && f.sa_meta
+            .as_deref()
+            .and_then(sa_core::DocMeta::parse)
+            .is_some_and(|m| m.is_iq())
+}
+
+/// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq, or
+/// when the file's metadata says I/Q, unless --no-iq).
 fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
     if r.is_raw(file) {
         let f = RawFile::open(file, raw_format(file, r)?)
@@ -1323,7 +1359,7 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
         return Ok(f.read_signal()?);
     }
     let w = open_wav(file)?;
-    let sel = if r.iq {
+    let sel = if r.iq || (!r.no_iq && wav_is_iq(&w)) {
         ChannelSelection::IQ
     } else {
         ChannelSelection::Single(channel)
@@ -1615,16 +1651,25 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         )?;
     }
     writeln!(out, "Channels: {}", f.channels)?;
-    // A WAV is loaded as real (one channel) unless the user picks "Load all samples as I/Q".
-    writeln!(
-        out,
-        "Kind: real{}",
-        if f.channels >= 2 {
-            " (stereo: can be loaded as complex I/Q)"
-        } else {
-            ""
-        }
-    )?;
+    // A WAV is loaded as real (one channel) unless the user picks "Load all samples as I/Q"
+    // or its metadata says I/Q.
+    let iq = wav_is_iq(&w);
+    if iq && !a.raw.no_iq {
+        writeln!(
+            out,
+            "Kind: complex (I/Q, L = I, R = Q; from the file's metadata)"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Kind: real{}",
+            if f.channels >= 2 {
+                " (stereo: can be loaded as complex I/Q)"
+            } else {
+                ""
+            }
+        )?;
+    }
     writeln!(out, "Bits per sample: {}", f.bits_per_sample)?;
     writeln!(out, "Sample rate: {} Hz", f.sample_rate)?;
     writeln!(out, "Frames: {}", f.frames)?;
@@ -1665,178 +1710,57 @@ fn pcm16_clip_count(s: &Samples) -> usize {
     }
 }
 
-/// Element-wise sum of two signals of the same kind and length.
-fn add_samples(a: &Samples, b: &Samples) -> Samples {
-    match (a, b) {
-        (Samples::Real(x), Samples::Real(y)) => x
-            .iter()
-            .zip(y.iter())
-            .map(|(p, q)| p + q)
-            .collect::<Vec<f32>>()
-            .into(),
-        (Samples::Complex(x), Samples::Complex(y)) => x
-            .iter()
-            .zip(y.iter())
-            .map(|(p, q)| p + q)
-            .collect::<Vec<_>>()
-            .into(),
-        _ => a.clone(),
+impl GenArgs {
+    /// The generator settings of these flags (the same [`sa_gen::GenSpec`] the app's Signal
+    /// Generator dialog edits, GEN-2 CLI parity).
+    fn spec(&self) -> Result<sa_gen::GenSpec> {
+        let kind = sa_gen::GenKind::parse(
+            self.kind
+                .to_possible_value()
+                .expect("no skipped kinds")
+                .get_name(),
+        )
+        .expect("every CLI kind is a generator kind");
+        let mut s = sa_gen::GenSpec::new(kind);
+        s.sr = self.sr;
+        s.dur = self.dur;
+        s.freq = self.freq;
+        s.baud = self.baud;
+        s.amp = self.amp;
+        s.complex = self.complex;
+        s.snr = self.snr;
+        s.seed = self.seed;
+        s.order = self.order;
+        s.pulse = match self.pulse {
+            PulseKind::Rect => sa_gen::PulseKind::Rect,
+            PulseKind::Rrc => sa_gen::PulseKind::Rrc,
+            PulseKind::Gauss => sa_gen::PulseKind::Gauss,
+        };
+        s.alpha = self.alpha;
+        s.bt = self.bt;
+        s.shift = self.shift;
+        s.levels = self.levels;
+        s.h = self.h;
+        s.multipath = self.multipath;
+        s.oqpsk = self.oqpsk;
+        s.doppler = self.doppler;
+        s.add_tone = self.add_tone.clone();
+        s.ofdm = self.ofdm.spec()?;
+        Ok(s)
     }
 }
 
 fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
-    if !(a.sr.is_finite() && a.sr > 0.0) {
-        bail!("--sr must be positive");
-    }
-    if !(a.dur.is_finite() && a.dur >= 0.0) {
-        bail!("--dur must be non-negative");
-    }
-    let mut n = (a.sr * a.dur).round() as usize;
-    let mut sr = a.sr;
-    if let GenKind::Ofdm = a.kind {
-        let p = a.ofdm.params(a.sr, a.dur, a.amp, a.complex, a.seed)?;
-        sr = p.sample_rate;
-        n = p.len();
-    }
-    let mut s = match a.kind {
-        GenKind::Ofdm => sa_gen::ofdm(&a.ofdm.params(a.sr, a.dur, a.amp, a.complex, a.seed)?),
-        GenKind::PseudoOfdm => sa_gen::pseudo_ofdm(&sa_gen::PseudoOfdmParams {
-            sample_rate: a.sr,
-            tones: a.ofdm.tones(),
-            spacing: a.shift,
-            first_freq: a.freq,
-            baud: a.baud,
-            len: n,
-            amp: a.amp,
-            complex: a.complex,
-            seed: a.seed,
-        }),
-        GenKind::Tone if a.complex => sa_gen::complex_tone(a.sr, n, a.freq, a.amp),
-        GenKind::Tone => sa_gen::tone(a.sr, n, a.freq, a.amp, 0.0),
-        GenKind::Noise => sa_gen::white_noise(n, a.amp, a.complex, a.seed),
-        _ if !(a.baud.is_finite() && a.baud > 0.0) => bail!("--baud must be positive"),
-        GenKind::Psk8 | GenKind::Qam16 | GenKind::Bpsk | GenKind::Qpsk | GenKind::Pi4Dqpsk
-            if !matches!(a.pulse, PulseKind::Rect)
-                || matches!(a.kind, GenKind::Psk8 | GenKind::Qam16 | GenKind::Pi4Dqpsk)
-                || a.multipath
-                || a.oqpsk
-                || a.doppler != 0.0 =>
-        {
-            let p = sa_gen::ShapedParams {
-                constellation: match a.kind {
-                    GenKind::Bpsk => sa_gen::Constellation::Bpsk,
-                    GenKind::Qpsk => sa_gen::Constellation::Qpsk,
-                    GenKind::Psk8 | GenKind::Pi4Dqpsk => sa_gen::Constellation::Psk8,
-                    _ => sa_gen::Constellation::Qam16,
-                },
-                pulse: match a.pulse {
-                    PulseKind::Rect => sa_gen::Pulse::Rect,
-                    PulseKind::Rrc => sa_gen::Pulse::rrc(a.alpha),
-                    PulseKind::Gauss => sa_gen::Pulse::gaussian(a.bt),
-                },
-                sample_rate: a.sr,
-                carrier: a.freq,
-                baud: a.baud,
-                len: n,
-                amp: a.amp,
-                complex: a.complex,
-                seed: a.seed,
-            };
-            let symbols = matches!(a.kind, GenKind::Pi4Dqpsk)
-                .then(|| sa_gen::pi4_dqpsk_points(sa_gen::shaped_symbol_count(&p), a.seed).0);
-            let extra = sa_gen::ShapedExtra {
-                symbols,
-                q_offset: a.oqpsk,
-                carrier_rate: a.doppler,
-                channel: if a.multipath {
-                    vec![
-                        (0.0, (1.0, 0.0)),
-                        (1.0, (0.4 * 0.7f64.cos(), 0.4 * 0.7f64.sin())),
-                        (2.0, (-0.2, 0.0)),
-                    ]
-                } else {
-                    Vec::new()
-                },
-            };
-            sa_gen::shaped_with(&p, &extra)
-        }
-        GenKind::Msk | GenKind::Gmsk => sa_gen::msk(&sa_gen::MskParams {
-            sample_rate: a.sr,
-            carrier: a.freq,
-            baud: a.baud,
-            len: n,
-            amp: a.amp,
-            bt: matches!(a.kind, GenKind::Gmsk).then_some(a.bt),
-            complex: a.complex,
-            seed: a.seed,
-        }),
-        GenKind::Fsk => sa_gen::fsk(&sa_gen::FskParams {
-            sample_rate: a.sr,
-            carrier: a.freq,
-            shift: a.shift,
-            levels: a.levels.max(2),
-            baud: a.baud,
-            len: n,
-            amp: a.amp,
-            complex: a.complex,
-            seed: a.seed,
-        }),
-        GenKind::C4fm => sa_gen::c4fm(a.sr, a.freq, n, a.amp, a.seed).0,
-        GenKind::Gfsk => {
-            let mut rng = sa_gen::Rng::new(a.seed);
-            let nsym = (n as f64 * a.baud / a.sr).ceil() as usize + 8;
-            let dev: Vec<f64> = (0..nsym)
-                .map(|_| {
-                    let d = a.h * a.baud / 2.0;
-                    if rng.next_u64() & 1 == 1 { d } else { -d }
-                })
-                .collect();
-            sa_gen::fm_symbols(
-                &sa_gen::FmParams {
-                    sample_rate: a.sr,
-                    carrier: a.freq,
-                    baud: a.baud,
-                    len: n,
-                    amp: a.amp,
-                    pulse: sa_gen::FreqPulse::Gaussian { bt: a.bt },
-                    complex: a.complex,
-                },
-                &dev,
-            )
-        }
-        GenKind::Bpsk | GenKind::Qpsk | GenKind::Psk8 | GenKind::Qam16 | GenKind::Pi4Dqpsk => {
-            sa_gen::psk(&PskParams {
-                modulation: if matches!(a.kind, GenKind::Bpsk) {
-                    Psk::Bpsk
-                } else {
-                    Psk::Qpsk
-                },
-                sample_rate: a.sr,
-                carrier: a.freq,
-                baud: a.baud,
-                len: n,
-                amp: a.amp,
-                complex: a.complex,
-                seed: a.seed,
-            })
-        }
-    };
-    for &(f, amp) in &a.add_tone {
-        let t = if a.complex {
-            sa_gen::complex_tone(sr, n, f, amp)
-        } else {
-            sa_gen::tone(sr, n, f, amp, 0.0)
-        };
-        s = add_samples(&s, &t);
-    }
-    if let Some(snr) = a.snr {
-        s = sa_gen::add_awgn(&s, snr, a.seed.wrapping_add(0x5EED));
-    }
+    let spec = a.spec()?;
+    let g = sa_gen::generate(&spec, &sa_gen::no_progress).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (s, sr) = (g.samples, g.sample_rate);
     let fmt = match a.format {
-        OutFormat::Pcm16 => WavSampleFormat::Pcm16,
-        OutFormat::F32 => WavSampleFormat::Float32,
+        OutFormat::Pcm16 => SaveFormat::WavPcm16,
+        OutFormat::F32 => SaveFormat::WavF32,
+        OutFormat::RawF32 => SaveFormat::RawF32,
+        OutFormat::RawI16 => SaveFormat::RawI16,
     };
-    if fmt == WavSampleFormat::Pcm16 {
+    if matches!(fmt, SaveFormat::WavPcm16 | SaveFormat::RawI16) {
         let clipped = pcm16_clip_count(&s);
         if clipped > 0 {
             eprintln!(
@@ -1845,8 +1769,16 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
             );
         }
     }
-    sa_io::write_wav_file(&a.output, &s, sr, fmt)
-        .with_context(|| format!("writing {}", a.output.display()))?;
+    // The settings go into the file (saOP chunk / sidecar), as the app's Save As does.
+    let meta = sa_core::DocMeta {
+        writer: format!("Signals Analyzer {}", env!("CARGO_PKG_VERSION")),
+        op: sa_core::OpRecord::new(sa_gen::spec::GENERATE_OP, spec.op_params()),
+        params: sa_core::SignalParams::default(),
+        hints: sa_core::DemodHints::default(),
+        iq: spec.complex,
+    }
+    .to_json();
+    save_signal(&a.output, &s, sr, fmt, Some(&meta))?;
     writeln!(
         out,
         "Wrote {} samples ({:.3} s at {} Hz) to {}",
@@ -2069,7 +2001,10 @@ mod tests {
         .unwrap();
         let text = run(&["info", ps]).unwrap();
         assert!(text.contains("Channels: 2"), "{text}");
-        assert!(text.contains("Kind: real (stereo"), "{text}");
+        // The generator's metadata marks it I/Q (M7: reopens as I/Q); --no-iq: real stereo.
+        assert!(text.contains("Kind: complex (I/Q"), "{text}");
+        let t2 = run(&["info", ps, "--no-iq"]).unwrap();
+        assert!(t2.contains("Kind: real (stereo"), "{t2}");
         assert!(text.contains("IEEE float 32-bit"), "{text}");
         assert!(text.contains("channel R: peak"), "{text}");
 

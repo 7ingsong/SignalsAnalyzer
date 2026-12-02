@@ -37,10 +37,12 @@ use std::f64::consts::{PI, TAU};
 use num_complex::Complex64;
 use sa_core::{Complex32, Samples};
 
+use crate::progress::{Cancelled, Ticker, uncancelled};
 use crate::{Constellation, Rng};
 
 /// Modulation of the data channels of [`ofdm`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OfdmModulation {
     /// BPSK (absolute).
     Bpsk,
@@ -78,6 +80,43 @@ impl OfdmModulation {
                 _ => return None,
             },
         )
+    }
+
+    /// All modulations (UI order).
+    pub const ALL: [OfdmModulation; 7] = [
+        OfdmModulation::Bpsk,
+        OfdmModulation::Qpsk,
+        OfdmModulation::Psk8,
+        OfdmModulation::Qam16,
+        OfdmModulation::Dbpsk,
+        OfdmModulation::Dqpsk,
+        OfdmModulation::Pi4Dqpsk,
+    ];
+
+    /// CLI name (accepted by [`OfdmModulation::parse`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            OfdmModulation::Bpsk => "bpsk",
+            OfdmModulation::Qpsk => "qpsk",
+            OfdmModulation::Psk8 => "psk8",
+            OfdmModulation::Qam16 => "qam16",
+            OfdmModulation::Dbpsk => "dbpsk",
+            OfdmModulation::Dqpsk => "dqpsk",
+            OfdmModulation::Pi4Dqpsk => "pi4dqpsk",
+        }
+    }
+
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            OfdmModulation::Bpsk => "BPSK",
+            OfdmModulation::Qpsk => "QPSK",
+            OfdmModulation::Psk8 => "8-PSK",
+            OfdmModulation::Qam16 => "QAM-16",
+            OfdmModulation::Dbpsk => "DBPSK",
+            OfdmModulation::Dqpsk => "DQPSK",
+            OfdmModulation::Pi4Dqpsk => "π/4-DQPSK",
+        }
     }
 
     /// Differential modulation.
@@ -301,6 +340,10 @@ pub fn ofdm_data(p: &OfdmParams) -> Vec<Vec<Complex64>> {
 /// # Panics
 /// If `lu`, `fd` or `sample_rate` is zero / not finite.
 pub fn ofdm(p: &OfdmParams) -> Samples {
+    uncancelled(ofdm_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     assert!(
         p.lu > 0 && p.fd.is_finite() && p.fd > 0.0,
         "bad OFDM parameters"
@@ -341,6 +384,7 @@ pub fn ofdm(p: &OfdmParams) -> Samples {
         if i0 >= n {
             break;
         }
+        t.report(i0)?;
         let mut i1 = ((k + 1) as f64 * ls / ratio).ceil() as usize;
         while i1 > i0 && sym(i1 - 1) > k {
             i1 -= 1;
@@ -376,14 +420,14 @@ pub fn ofdm(p: &OfdmParams) -> Samples {
                 Complex64::from_polar(1.0, TAU * (i as f64 * p.offset_hz / p.sample_rate).fract());
         }
     }
-    if p.complex {
+    Ok(if p.complex {
         out.iter()
             .map(|v| Complex32::new(v.re as f32, v.im as f32))
             .collect::<Vec<_>>()
             .into()
     } else {
         out.iter().map(|v| v.re as f32).collect::<Vec<f32>>().into()
-    }
+    })
 }
 
 /// Parameters of [`pseudo_ofdm`].
@@ -428,6 +472,10 @@ impl PseudoOfdmParams {
 
 /// Pseudo-OFDM without a cyclic prefix (see the module docs).
 pub fn pseudo_ofdm(p: &PseudoOfdmParams) -> Samples {
+    uncancelled(pseudo_ofdm_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn pseudo_ofdm_impl(p: &PseudoOfdmParams, t: &Ticker<'_>) -> Result<Samples, Cancelled> {
     let nsym = (p.len as f64 * p.baud / p.sample_rate).ceil() as usize + 1;
     let mut rng = Rng::new(p.seed);
     let mut bits = vec![vec![1.0f64; p.tones]; nsym];
@@ -446,6 +494,7 @@ pub fn pseudo_ofdm(p: &PseudoOfdmParams) -> Samples {
     let scale = p.amp / pw.sqrt();
     let out: Vec<Complex64> = (0..p.len)
         .map(|i| {
+            t.tick(i)?;
             let tb = i as f64 * p.baud / p.sample_rate;
             let k = tb.floor() as usize;
             let env = (PI * tb.fract()).sin();
@@ -454,17 +503,17 @@ pub fn pseudo_ofdm(p: &PseudoOfdmParams) -> Samples {
                 let f = p.first_freq + c as f64 * p.spacing;
                 s += Complex64::from_polar(b, TAU * (i as f64 * f / p.sample_rate).fract());
             }
-            s * env * scale
+            Ok(s * env * scale)
         })
-        .collect();
-    if p.complex {
+        .collect::<Result<_, Cancelled>>()?;
+    Ok(if p.complex {
         out.iter()
             .map(|v| Complex32::new(v.re as f32, v.im as f32))
             .collect::<Vec<_>>()
             .into()
     } else {
         out.iter().map(|v| v.re as f32).collect::<Vec<f32>>().into()
-    }
+    })
 }
 
 #[cfg(test)]

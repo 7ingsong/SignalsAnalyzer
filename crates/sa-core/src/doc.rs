@@ -31,6 +31,10 @@ pub struct DocMeta {
     /// already matched-filtered (RRC off), and its constellation.
     #[serde(default)]
     pub hints: DemodHints,
+    /// The samples are complex I/Q (a stereo WAV holds L = I, R = Q): readers open it as I/Q
+    /// by default. Set by the writers from the samples (see [`DocMeta::with_iq`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub iq: bool,
 }
 
 /// Demodulation hints of [`DocMeta`].
@@ -55,11 +59,54 @@ impl DocMeta {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
+
+    /// `true` if the file holds complex I/Q samples: [`DocMeta::iq`], or (files written before
+    /// that field) a generated signal (`op = generate`) with `spec.complex`.
+    pub fn is_iq(&self) -> bool {
+        self.iq
+            || (self.op.name == "generate"
+                && self.op.params["spec"]["complex"].as_bool() == Some(true))
+    }
+
+    /// The metadata text `meta` with [`DocMeta::iq`] set to `iq` (writers call this with the
+    /// kind of the samples they write); text that is not a `DocMeta` is returned unchanged.
+    pub fn with_iq(meta: &str, iq: bool) -> String {
+        match DocMeta::parse(meta) {
+            Some(mut m) => {
+                m.iq = iq;
+                m.to_json()
+            }
+            None => meta.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod meta_tests {
     use super::*;
+
+    #[test]
+    fn iq_flag_and_generated_fallback() {
+        let m = DocMeta {
+            writer: "w".into(),
+            op: OpRecord::new("copy", serde_json::json!({})),
+            params: crate::SignalParams::default(),
+            hints: DemodHints::default(),
+            iq: false,
+        };
+        assert!(!m.is_iq());
+        // `iq: false` is not written (older readers see the same text as before).
+        assert!(!m.to_json().contains("\"iq\""));
+        let t = DocMeta::with_iq(&m.to_json(), true);
+        assert!(DocMeta::parse(&t).unwrap().is_iq());
+        assert_eq!(DocMeta::with_iq("not json", true), "not json");
+        // Files from before the field: a generated complex signal.
+        let g = DocMeta {
+            op: OpRecord::new("generate", serde_json::json!({"spec": {"complex": true}})),
+            ..m
+        };
+        assert!(g.is_iq());
+    }
 
     #[test]
     fn doc_meta_round_trip() {
@@ -76,6 +123,7 @@ mod meta_tests {
                 rrc_off: true,
                 constellation: Some("qam16".into()),
             },
+            iq: true,
         };
         assert_eq!(DocMeta::parse(&m.to_json()), Some(m));
         assert_eq!(DocMeta::parse("{}"), None);

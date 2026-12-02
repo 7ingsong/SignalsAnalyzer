@@ -104,6 +104,10 @@ pub struct StartupOptions {
     pub data_start: Option<u64>,
     /// `--prescale X`: SA's pre-scaler of command-line files read as data.
     pub prescale: Option<f32>,
+    /// Show the Signal Generator dialog (`--show generator`).
+    pub show_generator: bool,
+    /// Open a generated signal (`--generate "<sa gen args>"`).
+    pub generate: Option<sa_gen::GenSpec>,
 }
 
 /// File ▸ Open file... (⌘O / Ctrl+O).
@@ -263,6 +267,8 @@ pub struct SaApp {
     /// Screenshot mode: popup menu / R-S preset list of the target window.
     startup_popup: bool,
     startup_presets: bool,
+    /// File › Generate signal… (GEN-1, GEN-2).
+    generator: crate::gen_dialog::GenDialog,
 }
 
 /// The window the main status bar describes.
@@ -278,6 +284,9 @@ struct CorrectBrDialog {
     existent: String,
     required: String,
 }
+
+/// Label prefix of the Signal Generator jobs.
+const GENERATING: &str = "Generating";
 
 /// Largest relative change of Correction of BR ("Max delta change: +/- 30%").
 const CORRECT_BR_MAX_DELTA: f64 = 0.3;
@@ -330,7 +339,10 @@ impl SaApp {
                 let docs = if opts.show_open {
                     0
                 } else {
-                    opts.files.len() + usize::from(opts.op.is_some()) + extra
+                    opts.files.len()
+                        + usize::from(opts.op.is_some())
+                        + usize::from(opts.generate.is_some())
+                        + extra
                 };
                 Screenshot::new(o, docs)
             }),
@@ -378,6 +390,16 @@ impl SaApp {
             top_win: None,
             startup_popup: opts.show_popup,
             startup_presets: opts.show_presets,
+            generator: {
+                // `--generate` also preselects the dialog (screenshots of its settings).
+                let mut g = opts
+                    .generate
+                    .clone()
+                    .map(crate::gen_dialog::GenDialog::new)
+                    .unwrap_or_default();
+                g.open = opts.show_generator;
+                g
+            },
         };
         if let Some(s) = &app.screenshot {
             s.start_watchdog(&app.ctx);
@@ -401,6 +423,9 @@ impl SaApp {
         // Files given on the command line are opened like dropped files.
         for p in opts.files {
             app.open_wav(p);
+        }
+        if let Some(spec) = opts.generate {
+            app.start_generate(spec, loader::GenTarget::Open);
         }
         app
     }
@@ -1155,6 +1180,48 @@ impl SaApp {
         });
     }
 
+    /// Signal Generator: Open, or Save As… (choose the file first).
+    fn generator_action(&mut self, a: crate::gen_dialog::GenAction) {
+        use crate::gen_dialog::GenAction;
+        match a {
+            GenAction::Open(spec) => self.start_generate(spec, loader::GenTarget::Open),
+            GenAction::SaveAs(spec, format) => {
+                let name = format!("{}.{}", sanitize(&spec.title()), format.extension());
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save generated signal")
+                    .set_file_name(name)
+                    .save_file()
+                else {
+                    return;
+                };
+                // G-2: never overwrite an original recording.
+                if let Some(src) = self
+                    .graph
+                    .iter()
+                    .filter_map(|n| n.signal.info.source_path.clone())
+                    .find(|s| sa_io::same_file(&path, s))
+                {
+                    self.errors.push(format!(
+                        "Refusing to overwrite the source file {} — source files are never \
+                         modified. Choose another name.",
+                        src.display()
+                    ));
+                    return;
+                }
+                self.start_generate(spec, loader::GenTarget::Save { path, format });
+            }
+        }
+    }
+
+    /// Generate a signal in a background job (GEN-1, GEN-2).
+    fn start_generate(&mut self, spec: sa_gen::GenSpec, target: loader::GenTarget) {
+        let label = format!("{GENERATING} {}", spec.title());
+        let h = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_generate(spec, target, ctx)
+        });
+        self.push_job(label, h);
+    }
+
     fn poll_jobs(&mut self) {
         let mut finished = Vec::new();
         self.jobs.retain_mut(|j| {
@@ -1349,7 +1416,13 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Probed { path, format })) => {
-                    if format.channels >= 2 && self.auto_iq {
+                    // `--iq`, or Signals Analyzer metadata saying I/Q (Save As, generator).
+                    let meta_iq = format
+                        .sa_meta
+                        .as_deref()
+                        .and_then(sa_core::DocMeta::parse)
+                        .is_some_and(|m| m.is_iq());
+                    if format.channels >= 2 && (self.auto_iq || meta_iq) {
                         self.start_load(path, LoadSource::Wav(ChannelSelection::IQ));
                     } else if format.channels == 1 || self.screenshot.is_some() {
                         // Screenshot mode never asks: channel L.
@@ -2426,6 +2499,16 @@ impl SaApp {
                     self.explorer.show();
                     ui.close();
                 }
+                if ui
+                    .button("Generate signal...")
+                    .on_hover_text(
+                        "Signal Generator (SA's OCG): PSK, QAM, FSK/MFSK, MSK/GMSK, OFDM, noise",
+                    )
+                    .clicked()
+                {
+                    self.generator.open = true;
+                    ui.close();
+                }
                 ui.menu_button("Demo...", |ui| {
                     for k in DemoKind::ALL {
                         if ui
@@ -3004,20 +3087,24 @@ impl SaApp {
 
     /// History panel (X-3 groundwork): the document graph, parent → children.
     fn history_panel(&mut self, ui: &mut egui::Ui) {
+        // Long titles are truncated (full text on hover) so the panel can be narrowed.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         ui.heading("History");
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.graph.is_empty() {
-                ui.label(RichText::new("No windows").weak());
-            }
-            let mut clicked = None;
-            for root in self.graph.roots() {
-                self.history_node(ui, root, 0, &mut clicked);
-            }
-            if let Some(id) = clicked {
-                self.focus = Some(id);
-            }
-        });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.graph.is_empty() {
+                    ui.label(RichText::new("No windows").weak());
+                }
+                let mut clicked = None;
+                for root in self.graph.roots() {
+                    self.history_node(ui, root, 0, &mut clicked);
+                }
+                if let Some(id) = clicked {
+                    self.focus = Some(id);
+                }
+            });
     }
 
     fn history_node(
@@ -3554,6 +3641,7 @@ impl eframe::App for SaApp {
             egui::Panel::left("history")
                 .resizable(true)
                 .default_size(260.0)
+                .size_range(80.0..=900.0)
                 .show(ui, |ui| self.history_panel(ui));
         }
         if self.player.as_ref().is_some_and(|(_, p)| p.is_finished()) {
@@ -3601,6 +3689,10 @@ impl eframe::App for SaApp {
         }
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
+        let busy = self.jobs.iter().any(|j| j.label.starts_with(GENERATING));
+        if let Some(a) = self.generator.show(&ctx, busy) {
+            self.generator_action(a);
+        }
         self.help_windows(&ctx);
         self.message_modals(&ctx);
 

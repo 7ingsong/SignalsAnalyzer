@@ -10,7 +10,7 @@ use sa_analysis::ofdm::channels::{MatrixKind, angle_clusters};
 use sa_analysis::ofdm::{self, CtParams, KListParams, OfdmAdpParams, Prepared, kcalc};
 use sa_analysis::{OpKind, Operation};
 use sa_core::{Selection, Signal};
-use sa_gen::{OfdmModulation, OfdmParams};
+use sa_gen::{OfdmModulation, OfdmPreset, OfdmSpec};
 
 use crate::fsk_cmd::load_doc;
 use crate::{RawArgs, SaveFormat, cli_selection, op_error, parse_pair, save_signal};
@@ -974,80 +974,40 @@ pub struct OfdmGenArgs {
 }
 
 impl OfdmGenArgs {
-    /// Number of pseudo-OFDM tones.
-    pub fn tones(&self) -> usize {
-        self.tones
-    }
-
-    /// OFDM parameters for output rate `sr`, `dur` seconds.
-    pub fn params(
-        &self,
-        sr: f64,
-        dur: f64,
-        amp: f64,
-        complex: bool,
-        seed: u64,
-    ) -> Result<OfdmParams> {
-        let mut p = match self
-            .preset
-            .to_ascii_lowercase()
-            .replace(['-', '_'], "")
-            .as_str()
-        {
-            "windrm" => OfdmParams::windrm(sr),
-            "mil39" | "mil188110b39" => OfdmParams::mil39(sr),
-            "cis12" => OfdmParams::cis12(sr),
-            "drm" => OfdmParams::drm(sr),
-            "test2" | "custom" => {
-                let mut p = OfdmParams::test2();
-                p.sample_rate = sr;
-                p
-            }
-            other => bail!("unknown OFDM preset '{other}' (windrm, mil39, cis12, drm, test2)"),
+    /// The OFDM part of the generator settings ([`sa_gen::OfdmSpec`]).
+    pub fn spec(&self) -> Result<OfdmSpec> {
+        let preset = OfdmPreset::parse(&self.preset).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown OFDM preset '{}' (windrm, mil39, cis12, drm, test2)",
+                self.preset.to_ascii_lowercase().replace(['-', '_'], "")
+            )
+        })?;
+        let modulation = match &self.modulation {
+            Some(m) => Some(
+                OfdmModulation::parse(m)
+                    .ok_or_else(|| anyhow::anyhow!("unknown modulation '{m}'"))?,
+            ),
+            None => None,
         };
-        if let Some(v) = self.channels {
-            p.channels = v;
-        }
-        if let Some(v) = self.lu {
-            p.lu = v;
-        }
-        if let Some(v) = self.lg {
-            p.lg = v;
-        }
-        if let Some(v) = self.fd {
-            p.fd = v;
-        }
-        if let Some(v) = self.first_bin {
-            p.first_bin = v;
-        }
-        if let Some(m) = &self.modulation {
-            p.modulation = OfdmModulation::parse(m)
-                .ok_or_else(|| anyhow::anyhow!("unknown modulation '{m}'"))?;
-        }
-        if let Some(s) = &self.pilots {
-            p.pilots = s
-                .split(',')
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| t.trim().parse::<usize>())
-                .collect::<Result<_, _>>()?;
-        }
-        if let Some(b) = self.pilot_boost {
-            p.pilot_boost = b;
-        }
-        if let Some(n) = self.sync_every {
-            p.sync_every = n;
-        }
-        if p.lu == 0 || p.fd.is_nan() || p.fd <= 0.0 {
-            bail!("LU and Fd must be positive");
-        }
-        p.offset_hz = self.offset;
-        p.amp = amp;
-        p.complex = complex;
-        p.seed = seed;
-        if self.at_fd {
-            p.sample_rate = p.fd;
-        }
-        Ok(p.with_duration(dur))
+        let pilots = match &self.pilots {
+            Some(s) => Some(sa_gen::spec::parse_list(s).map_err(anyhow::Error::msg)?),
+            None => None,
+        };
+        Ok(OfdmSpec {
+            preset,
+            at_fd: self.at_fd,
+            channels: self.channels,
+            lu: self.lu,
+            lg: self.lg,
+            fd: self.fd,
+            first_bin: self.first_bin,
+            modulation,
+            pilots,
+            pilot_boost: self.pilot_boost,
+            sync_every: self.sync_every,
+            offset: self.offset,
+            tones: self.tones,
+        })
     }
 }
 
