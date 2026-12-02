@@ -341,7 +341,8 @@ pub struct Symbol {
     pub phase_err: f32,
     /// Timing error (normalized Gardner output).
     pub timing_err: f32,
-    /// Carrier frequency estimate, Hz (document frequency).
+    /// Carrier frequency estimate, Hz (document frequency; the tracked carrier of
+    /// [`SymbolSync::tracked`]).
     pub freq_hz: f32,
 }
 
@@ -869,7 +870,13 @@ impl SymbolSync {
         self.t_next = self.sps * (1.0 + ph);
         self.t_prev = None;
         self.prev_ok = false;
-        if self.p.non_stop || self.count == 0 {
+        if self.p.non_stop && self.count > 0 && self.count <= self.p.max_symbols {
+            // AutoReset: the tracked values step back to the entered ones (the value before
+            // the reset at the same symbol, so the record shows a step, not a ramp).
+            self.track.push(self.tracked());
+            self.reset_loops();
+            self.track.push(self.tracked());
+        } else if self.p.non_stop || self.count == 0 {
             self.reset_loops();
         }
     }
@@ -1321,7 +1328,7 @@ impl SymbolSync {
                 index: idx as u8,
                 phase_err: e_c,
                 timing_err: e_t as f32,
-                freq_hz: (self.carrier0 + self.omega * self.p.br / TAU) as f32,
+                freq_hz: self.tracked().carrier_hz as f32,
             });
         }
         self.count += 1;
@@ -2023,5 +2030,32 @@ mod tests {
         );
         assert_eq!(r.tracked_final().carrier_hz, dp.carrier);
         assert!((r.tracked_final().br - 1200.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn autoreset_steps_back_to_the_entered_values() {
+        let s = psk4(60_000);
+        let dp = DemodParams {
+            passes: 2,
+            non_stop: true,
+            ..off_params()
+        };
+        let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let b = r.pass_starts[1];
+        let before = r.tracked_at(b - 1);
+        assert!((before.carrier_hz - 1800.0).abs() < 1.0, "{before:?}");
+        let at = r.tracked_at(b);
+        assert_eq!((at.carrier_hz, at.br), (dp.carrier, dp.br));
+        // Without AutoReset the loops carry over: no step.
+        let dp = DemodParams {
+            non_stop: false,
+            ..dp
+        };
+        let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let at = r.tracked_at(r.pass_starts[1]);
+        assert!((at.carrier_hz - 1800.0).abs() < 1.0, "{at:?}");
+        // The symbols' frequency estimate is the tracked carrier.
+        let last = r.symbols.last().unwrap();
+        assert!((f64::from(last.freq_hz) - 1800.0).abs() < 1.0);
     }
 }
