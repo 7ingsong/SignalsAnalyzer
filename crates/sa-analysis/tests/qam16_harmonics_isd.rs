@@ -95,9 +95,13 @@ fn harmonics_lists_the_true_carrier_at_the_band_centre() {
             // Sidelines N·Fc ± Br stand out of the noise (≥ 6 dB).
             let (lo, hi) = c.side_db.expect("Br known");
             assert!(lo.max(hi) >= 6.0, "X^{n}: sidelines {lo} / {hi}");
-            // The band centre is the clock feature's: within 3 % of Br of the carrier.
+            // The band centre is the clock feature's: within the flag's tolerance
+            // (min(Br/(2N), 0.06·Br)) of the carrier.
             let ctr = r.centre.unwrap();
-            assert!((ctr - FC).abs() < 0.03 * BR, "X^{n}: centre {ctr}");
+            assert!(
+                (ctr - FC).abs() < involution::centre_tol(BR, n),
+                "X^{n}: centre {ctr}"
+            );
             // With the known Br the chosen line is the carrier and nothing to warn about.
             if br.is_some() {
                 let l = r.line.unwrap();

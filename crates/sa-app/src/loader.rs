@@ -738,27 +738,21 @@ pub fn run_involution(
     br: Option<f64>,
     ctx: &JobContext,
 ) -> JobBody {
-    let progress = job_progress(ctx, 0.6);
-    let q = match sa_analysis::involution::involution_signal(
-        &signal, &sel, n, carrier, normalize, &progress,
-    ) {
-        Ok(q) => q,
-        Err(e) => return op_err("Harmonics", e),
-    };
-    ctx.check()?;
+    let progress = job_progress(ctx, 0.95);
     let p = sa_analysis::involution::HarmonicsParams {
         n,
         normalize,
         br,
         ..sa_analysis::involution::HarmonicsParams::default()
     };
-    let full = job_progress(ctx, 1.0);
-    let lp = sa_dsp::progress::stage(&full, 0.6, 0.95);
-    let lines = match sa_analysis::involution::harmonics(&signal, &sel, &p, &lp) {
-        Ok(r) => Some(crate::harmonics_view::HarmLines::from_result(&r)),
-        Err(OpError::Cancelled) => return Err(Cancelled),
-        Err(_) => None,
+    let (q, lines) = match sa_analysis::involution::involution_signal_and_lines(
+        &signal, &sel, carrier, &p, &progress,
+    ) {
+        Ok(v) => v,
+        Err(e) => return op_err("Harmonics", e),
     };
+    let lines = lines.map(|r| crate::harmonics_view::HarmLines::from_result(&r));
+    ctx.check()?;
     let overview = overview::compute(
         &q.signal.samples,
         q.signal.info.sample_rate,

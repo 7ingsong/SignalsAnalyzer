@@ -201,3 +201,107 @@ fn adjacent_carrier_does_not_move_the_line() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Review of qam16: `sa gen` record (the reviewer's sweep `s_8_12_rect_0_1`) — 8-PSK with
+/// rectangular pulses at 12 dB, full band. Rect pulses have a cyclic feature at 2·Br too,
+/// and the band edges biased the band centre; `auto` then moved the line to Fc + Br/4
+/// (2100 Hz). The fundamental Br and edge-free bins keep 1800.
+fn generated(args: &[&str]) -> Signal {
+    let spec = sa_gen::GenSpec::parse_args(args).unwrap();
+    let g = sa_gen::generate(&spec, &|_| std::ops::ControlFlow::Continue(())).unwrap();
+    Signal::new(g.samples, g.sample_rate, "gen")
+}
+
+#[test]
+fn rect_psk8_12db_full_band_auto() {
+    for seed in ["1", "2", "3"] {
+        let s = generated(&[
+            "psk", "--sr", "8000", "--dur", "3", "--amp", "0.5", "--seed", seed, "--snr", "12",
+            "--freq", "1800", "--baud", "1200", "--order", "8", "--pulse", "rect",
+        ]);
+        let a = involution::auto(&s, &Selection::default(), &no_progress).unwrap();
+        assert_eq!(a.n_ary, Some(8), "seed {seed}: {a:?}");
+        let fc = a.carrier.unwrap();
+        assert!((fc - 1800.0).abs() < 0.05, "seed {seed}: Fc {fc}");
+        // The band centre is the clock feature at the fundamental Br, near Fc.
+        let o = a.chosen().unwrap();
+        if o.centre_clock {
+            let b = o.br_used.unwrap();
+            assert!((b - BR).abs() < 1.0, "seed {seed}: Br {b}");
+            assert!((o.centre.unwrap() - 1800.0).abs() < 0.03 * BR);
+        }
+    }
+}
+
+/// A known Br (the session's Br) that is wrong (2·Br, 0.75·Br) is not used as the comb
+/// spacing unless the signal confirms it: QPSK through the generator's multipath channel.
+#[test]
+fn wrong_known_br_falls_back_to_the_measured_spacing() {
+    let s = generated(&[
+        "qpsk",
+        "--pulse",
+        "rrc",
+        "--freq",
+        "1800",
+        "--baud",
+        "1200",
+        "--dur",
+        "10",
+        "--amp",
+        "0.3",
+        "--snr",
+        "20",
+        "--multipath",
+    ]);
+    let sel = Selection::default().with_freq(1000.0, 2600.0);
+    for br in [2400.0, 900.0, 1200.0] {
+        let r = involution::harmonics(
+            &s,
+            &sel,
+            &HarmonicsParams {
+                n: 4,
+                br: Some(br),
+                ..HarmonicsParams::default()
+            },
+            &no_progress,
+        )
+        .unwrap();
+        let fc = r.line.unwrap().carrier;
+        assert!((fc - 1800.0).abs() < 0.05, "br {br}: Fc {fc}");
+        if br != 1200.0 {
+            assert_ne!(r.br_used, Some(br), "br {br} accepted");
+        }
+        // Exactly one chosen candidate, at the chosen line (within 2 bins).
+        let ch: Vec<_> = r.candidates.iter().filter(|c| c.chosen).collect();
+        assert_eq!(ch.len(), 1, "br {br}");
+        assert!((ch[0].freq_n - r.line.unwrap().freq_n).abs() <= 2.0 * r.spectrum.df * 2.0);
+        let a = involution::auto_with(&s, &sel, Some(br), &no_progress).unwrap();
+        assert!(
+            (a.carrier.unwrap() - 1800.0).abs() < 0.05,
+            "auto br {br}: {a:?}"
+        );
+    }
+}
+
+/// A tiny Br must not hang (`next_power_of_two` overflow) or be used.
+#[test]
+fn tiny_known_br_finishes() {
+    let s = signal(Constellation::Qpsk, false, 1750.5);
+    let z: Vec<sa_core::Complex32> = vec![sa_core::Complex32::new(1.0, 0.0); 50_000];
+    for br in [1e-300, 1e-9, 0.5] {
+        assert_eq!(involution::clock_centre(&z, SR, br, 1000.0), None);
+        let r = involution::harmonics(
+            &s,
+            &Selection::default(),
+            &HarmonicsParams {
+                n: 4,
+                br: Some(br),
+                ..HarmonicsParams::default()
+            },
+            &no_progress,
+        )
+        .unwrap();
+        assert!(r.line.is_some());
+        assert_ne!(r.br_used, Some(br));
+    }
+}
