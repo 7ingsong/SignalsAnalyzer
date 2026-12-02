@@ -1069,6 +1069,15 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "bits": bits.len(),
             "truncated": r.truncated,
             "warnings": dp.warnings(&sig),
+            // SA's tracked Carrier / BR fields: entered → final values of the loops.
+            "tracked": {
+                "entered_carrier_hz": dp.carrier,
+                "entered_br": dp.br,
+                "carrier_hz": st.final_carrier_hz,
+                "br": st.final_br,
+                "carrier_delta_hz": st.final_carrier_hz - dp.carrier,
+                "br_delta_ppm": (st.final_br / dp.br - 1.0) * 1e6,
+            },
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         return Ok(());
@@ -1106,6 +1115,16 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             .map(|f| format!(" (AFC {f:+.3} Hz)"))
             .unwrap_or_default(),
         st.final_br
+    )?;
+    writeln!(
+        out,
+        "  tracked: Carrier {:.2} -> {:.2} Hz ({:+.2} Hz), BR {:.2} -> {:.2} Bd ({:+.0} ppm)",
+        dp.carrier,
+        st.final_carrier_hz,
+        st.final_carrier_hz - dp.carrier,
+        dp.br,
+        st.final_br,
+        (st.final_br / dp.br - 1.0) * 1e6
     )?;
     if let Some(d) = r.offset_detection {
         writeln!(

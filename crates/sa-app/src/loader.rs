@@ -497,17 +497,30 @@ pub struct IsdView {
     pub spectrum: Option<(PowerSpectrum, [f64; 3])>,
 }
 
-/// Demodulate for a PhasePlane window.
+/// Demodulate for a PhasePlane window, writing the running carrier / BR estimates to `live`
+/// (the window's tracked `Carrier` / `BR` fields read it once per frame).
 pub fn run_demod(
     win: u64,
     request: u64,
     signal: Signal,
     sel: Selection,
     params: sa_analysis::phaseplane::DemodParams,
+    live: crate::phaseplane_view::LiveTrack,
     ctx: &JobContext,
 ) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match sa_analysis::phaseplane::demodulate(&signal, &sel, &params, &progress) {
+    let mut on_track = |t| {
+        if let Ok(mut g) = live.lock() {
+            *g = Some(t);
+        }
+    };
+    match sa_analysis::phaseplane::demodulate_tracked(
+        &signal,
+        &sel,
+        &params,
+        &progress,
+        &mut on_track,
+    ) {
         Ok(r) => Ok(Ok(JobResult::Demod {
             win,
             request,

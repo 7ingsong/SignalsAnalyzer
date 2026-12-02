@@ -16,7 +16,8 @@
 //! **Lower half — phase viewer.** The constellation (density heatmap P-25, transitions,
 //! trajectory or eye diagram P-24 from its popup) with the image-scale scroll bar; the group
 //! `Carrier` / `BR` (copied from the global Sc / Br when the window opens, spec §3.3; Enter
-//! commits) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
+//! commits; while a `Start` run goes they follow the demodulator's carrier PLL and clock loop,
+//! see below) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
 //! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick / Hard, `AutoReset`,
 //! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode, playback speed); then S/N
 //! with `Offset mode detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the
@@ -27,14 +28,31 @@
 //! Our flow opens the window on the V × H selection directly in the phase-plane mode (SA
 //! opens it as a spectrum viewer and switches on `LoadFile`): the signal spectrum lives in the
 //! upper graph instead. Demodulation, spectra and every ISD step run as background jobs.
+//!
+//! **Tracked Carrier / BR.** In SA the `Carrier` and `BR` fields of a running PhasePlane show
+//! the demodulator's generators: the carrier PLL (with the AFC) and, with `Synch BR`, the
+//! clock loop pull them from the entered values to the signal's, and the last values stay in
+//! the fields, so the next `Start` starts from them (user report against SA 6.2.6.7; the help
+//! only says that `AutoReset` returns "internal generators and PLL loops into initial
+//! states" at the end of the file in `NonStop`). Here, from `Start` until the run ends: while
+//! the job runs the fields show its streamed snapshots ([`LiveTrack`]); during the `Life`
+//! playback they show the record [`DemodResult::tracked_at`] at the playback position (so
+//! they move with the constellation, also in `NonStop`); when the run ends (end of the
+//! playback, `Break`, or at once with `Life` off) the shown values become the parameters
+//! without a new demodulation. The next `Start` then re-demodulates from them. Demodulations
+//! that are not a `Start` run (window opening, parameter edits) leave the fields alone. While
+//! a run goes the two fields are read-only (`Break` to edit). The ISD corrector keeps the
+//! Carrier / BR it was set up with when a run takes over tracked values (SA continues the
+//! corrector with `Auto` after `Start`, help item29); `Reset` starts it from the fields.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoints};
 use sa_analysis::isd::{IsdParams, IsdSession};
 use sa_analysis::phaseplane::{
     self, BitFormat, ConstellationKind, DemodParams, DemodResult, OffsetMode, PllSpeed, TRAJ_PTS,
+    TrackPoint,
 };
 use sa_core::{Complex32, DocId, Selection, SignalParams};
 use sa_dsp::spectrum::PowerSpectrum;
@@ -42,6 +60,11 @@ use sa_dsp::spectrum::PowerSpectrum;
 use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::loader::{IsdTask, IsdView};
 use crate::ui_kit;
+
+/// Latest running carrier / BR snapshot of a demodulation job (written by the job, read by
+/// the window once per frame). Every job gets its own, so a cancelled job cannot overwrite
+/// the snapshot of the next one.
+pub type LiveTrack = Arc<Mutex<Option<TrackPoint>>>;
 
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -223,6 +246,19 @@ pub struct PhasePlaneWin {
     pub then_n_ary: Option<u32>,
     /// Cursor read-out of the upper graph.
     hover: String,
+    /// Running snapshot of the current demodulation job.
+    pub live: LiveTrack,
+    /// A `Start` run is going: `Carrier` / `BR` show the tracked values.
+    pub track_run: bool,
+    /// Tracked values to take over at the end of this frame (`Break`).
+    stopped_at: Option<TrackPoint>,
+    /// `Start` asked for a new demodulation: the playback restarts with its result.
+    restart_on_result: bool,
+    /// Carrier / BR of the ISD corrector when a run's tracked values were taken over: the
+    /// corrector keeps working with what it was set up with (`None`: it follows the fields).
+    /// In SA the corrector is used again with `Auto` after `Start` (help item29); a user
+    /// edit, a peak click or `Reset` makes it follow the fields again.
+    isd_cb: Option<(f64, f64)>,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -356,6 +392,11 @@ impl PhasePlaneWin {
             status: None,
             then_n_ary: None,
             hover: String::new(),
+            live: LiveTrack::default(),
+            track_run: false,
+            stopped_at: None,
+            restart_on_result: false,
+            isd_cb: None,
         }
     }
 
@@ -371,7 +412,108 @@ impl PhasePlaneWin {
 
     /// `true` when nothing is pending (screenshot mode).
     pub fn is_settled(&self) -> bool {
-        !self.computing && !self.dirty && !self.isd.busy && !self.sp_computing && !self.sp_dirty
+        !self.computing
+            && !self.dirty
+            && !self.isd.busy
+            && !self.sp_computing
+            && !self.sp_dirty
+            && !self.track_run
+            && self.stopped_at.is_none()
+    }
+
+    /// The tracked carrier / BR shown in the fields, while a `Start` run goes: the job's
+    /// latest snapshot while it runs, else the record at the playback position (the final
+    /// values after a full playback). `None`: the fields show the parameters.
+    pub fn shown_tracked(&self) -> Option<TrackPoint> {
+        if !self.track_run {
+            return None;
+        }
+        if self.computing {
+            return self.live.lock().ok().and_then(|g| *g);
+        }
+        let r = self.result.as_ref()?;
+        Some(r.tracked_at(self.shown_range(r.symbols.len()).1))
+    }
+
+    /// The values in the `Carrier` / `BR` fields: tracked while a `Start` run goes, else the
+    /// parameters.
+    pub fn shown_carrier_br(&self) -> (f64, f64) {
+        self.shown_tracked()
+            .map_or((self.params.carrier, self.params.br), |t| {
+                (t.carrier_hz, t.br)
+            })
+    }
+
+    /// `Start`: demodulate (again if the result is not from the current Carrier / BR, e.g.
+    /// after the previous run left its tracked values in them) and, with `Life`, play the
+    /// symbols back; the fields follow the tracked values until the run ends.
+    pub fn press_start(&mut self) {
+        let stale = self.computing || !self.result.as_ref().is_some_and(|r| self.is_current(r));
+        if stale {
+            self.dirty = true;
+            self.restart_on_result = self.life;
+        }
+        self.track_run = true;
+        self.stopped_at = None;
+        if self.life {
+            self.playing = true;
+            self.pos = 0.0;
+            self.erase_from = 0;
+        }
+    }
+
+    /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
+    /// in the result).
+    fn is_current(&self, r: &DemodResult) -> bool {
+        let mut q = r.params;
+        if self.params.offset == OffsetMode::Auto {
+            q.offset = OffsetMode::Auto;
+        }
+        q == self.params
+    }
+
+    /// `Break`: stop the playback and a running demodulation; the values shown now stay in
+    /// the fields (taken over at the end of the frame).
+    pub fn press_break(&mut self, actions: &mut Vec<PpAction>) {
+        self.stopped_at = self.shown_tracked();
+        self.track_run = false;
+        self.restart_on_result = false;
+        self.playing = false;
+        if self.computing {
+            self.computing = false;
+            actions.push(PpAction::CancelDemod);
+        }
+    }
+
+    /// End of a `Start` run: the tracked values become Carrier / BR (no new demodulation:
+    /// called after the change detection of [`PhasePlaneWin::ui`]).
+    fn finish_run(&mut self) {
+        // No result to run on (the parameters were refused, or the job failed): the run ends.
+        if self.track_run && self.result.is_none() && !self.computing && !self.dirty {
+            self.track_run = false;
+            self.playing = false;
+            self.restart_on_result = false;
+        }
+        let t = match self.stopped_at.take() {
+            Some(t) => Some(t),
+            None if self.track_run && !self.playing && !self.computing && !self.dirty => {
+                let t = self.shown_tracked();
+                self.track_run = false;
+                t
+            }
+            None => None,
+        };
+        if let Some(t) = t
+            && t.carrier_hz.is_finite()
+            && t.br.is_finite()
+            && t.br > 0.0
+        {
+            if self.isd_cb.is_none() && self.isd.session.is_some() {
+                self.isd_cb = Some((self.params.carrier, self.params.br));
+            }
+            self.params.carrier = t.carrier_hz;
+            self.params.br = t.br;
+        }
     }
 
     /// A demodulation finished.
@@ -391,6 +533,16 @@ impl PhasePlaneWin {
         if let Some(n) = self.then_n_ary.take() {
             self.params.n_ary = n;
             self.dirty = true;
+        }
+        // The run `Start` asked for (not an older job, nor one already superseded by an
+        // edit): play it back from its beginning.
+        let current = self.result.as_ref().is_some_and(|r| self.is_current(r));
+        if self.restart_on_result && !self.dirty && current {
+            self.restart_on_result = false;
+            if self.playing {
+                self.pos = 0.0;
+                self.erase_from = 0;
+            }
         }
     }
 
@@ -435,7 +587,8 @@ impl PhasePlaneWin {
             self.computing = true;
             actions.push(PpAction::Demod);
         }
-        if self.playing {
+        self.finish_run();
+        if self.playing || self.track_run {
             ui.ctx().request_repaint();
         }
         actions
@@ -497,7 +650,7 @@ impl PhasePlaneWin {
             match isd_spec {
                 Some((s, l)) => (Some(s), vec![(l[0], RED), (l[1], CYAN), (l[2], CYAN)], true),
                 None => {
-                    let (fc, br) = (self.params.carrier, self.params.br);
+                    let (fc, br) = self.shown_carrier_br();
                     let l = if self.isd.params.am && !self.isd.params.xn {
                         vec![(fc, RED), (fc + br, CYAN), (fc - br, CYAN)]
                     } else {
@@ -607,6 +760,7 @@ impl PhasePlaneWin {
                     .max_by(|&a, &b| s.db[a].total_cmp(&s.db[b]))
                     .unwrap_or(lo);
                 self.params.carrier = s.f0 + s.df * k as f64;
+                self.isd_cb = None;
             }
         }
         resp.context_menu(|ui| {
@@ -697,8 +851,7 @@ impl PhasePlaneWin {
         let busy = self.isd.busy;
         let has = self.isd.session.is_some();
         let mut params = self.isd.params;
-        params.carrier = self.params.carrier;
-        params.br = self.params.br;
+        (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
         params.kind = self.params.kind;
         params.n_ary = self.params.n_ary;
         params.rrc = self.params.rrc;
@@ -825,6 +978,10 @@ impl PhasePlaneWin {
                         self.isd.session = None;
                         self.isd.view = IsdView::default();
                         self.isd.show = false;
+                        // Reset: a new session with the fields' (possibly tracked) values.
+                        self.isd_cb = None;
+                        let mut params = params;
+                        (params.carrier, params.br) = (self.params.carrier, self.params.br);
                         actions.push(PpAction::Isd(IsdTask::New(params)));
                     }
                     ui.menu_button("More ▾", |ui| {
@@ -990,13 +1147,16 @@ impl PhasePlaneWin {
 
     // ---------------------------------------------------------------- lower half
 
-    /// Symbols currently shown: `[a, b)`, advancing the playback.
-    fn visible(&mut self, n: usize, dt: f64) -> (usize, usize) {
-        if self.playing {
+    /// Symbols currently shown: `[a, b)`, advancing the playback. `NonStop` loops back to
+    /// `wrap` (the start of the last pass when the loops carry over, so the tracked values
+    /// do not jump back to the entered ones; 0 with `AutoReset`).
+    fn visible(&mut self, n: usize, dt: f64, wrap: usize) -> (usize, usize) {
+        // Waiting for the run `Start` asked for: hold the playback at its beginning.
+        if self.playing && !(self.computing && self.restart_on_result) {
             self.pos += self.speed * dt;
             if self.pos >= n as f64 {
                 if self.continuous {
-                    self.pos = 0.0;
+                    self.pos = if wrap < n { wrap as f64 } else { 0.0 };
                     self.erase_from = 0;
                 } else {
                     self.pos = n as f64;
@@ -1075,7 +1235,12 @@ impl PhasePlaneWin {
             return;
         };
         let dt = ui.input(|i| f64::from(i.stable_dt).min(0.1));
-        let (a, b) = self.visible(r.symbols.len(), dt);
+        let wrap = if r.params.non_stop {
+            0
+        } else {
+            r.pass_starts.last().copied().unwrap_or(0)
+        };
+        let (a, b) = self.visible(r.symbols.len(), dt, wrap);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -1298,35 +1463,57 @@ impl PhasePlaneWin {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(170.0);
+                        let (shown_fc, shown_br) = self.shown_carrier_br();
+                        // Read-only while a run shows the tracked values: a focus change must
+                        // not commit a value frozen at the moment of the click.
+                        let editable = !self.track_run;
                         ui.horizontal(|ui| {
-                            let mut fc = self.params.carrier;
-                            let (ch, r) = ui_kit::num_field(
-                                ui,
-                                ("pp_fc", self.id),
-                                &mut fc,
-                                |v| format!("{v:.2}"),
-                                80.0,
-                                false,
+                            let mut fc = shown_fc;
+                            let (ch, r) = ui
+                                .add_enabled_ui(editable, |ui| {
+                                    ui_kit::num_field(
+                                        ui,
+                                        ("pp_fc", self.id),
+                                        &mut fc,
+                                        |v| format!("{v:.2}"),
+                                        80.0,
+                                        false,
+                                    )
+                                })
+                                .inner;
+                            r.on_hover_text(
+                                "Carrier, Hz (copied from Sc when the window opens). While \
+                                 running it follows the carrier PLL (read-only; Break to edit); \
+                                 the last value stays",
                             );
-                            r.on_hover_text("Carrier, Hz (copied from Sc when the window opens)");
                             if ch {
                                 self.params.carrier = fc;
+                                self.isd_cb = None;
                             }
                             ui.label("Carrier");
                         });
                         ui.horizontal(|ui| {
-                            let mut br = self.params.br;
-                            let (ch, r) = ui_kit::num_field(
-                                ui,
-                                ("pp_br", self.id),
-                                &mut br,
-                                |v| format!("{v:.2}"),
-                                80.0,
-                                false,
+                            let mut br = shown_br;
+                            let (ch, r) = ui
+                                .add_enabled_ui(editable, |ui| {
+                                    ui_kit::num_field(
+                                        ui,
+                                        ("pp_br", self.id),
+                                        &mut br,
+                                        |v| format!("{v:.2}"),
+                                        80.0,
+                                        false,
+                                    )
+                                })
+                                .inner;
+                            r.on_hover_text(
+                                "BR, Bd (copied from Br when the window opens). While running \
+                                 with Synch BR it follows the clock loop (read-only; Break to \
+                                 edit); the last value stays",
                             );
-                            r.on_hover_text("BR, Bd (copied from Br when the window opens)");
                             if ch && br > 0.0 {
                                 self.params.br = br;
+                                self.isd_cb = None;
                             }
                             ui.label("BR");
                         });
@@ -1626,20 +1813,9 @@ impl PhasePlaneWin {
             {
                 if running {
                     // Break: stop the playback and cancel a running demodulation.
-                    self.playing = false;
-                    if self.computing {
-                        self.computing = false;
-                        actions.push(PpAction::CancelDemod);
-                    }
+                    self.press_break(actions);
                 } else {
-                    if self.result.is_none() {
-                        self.dirty = true;
-                    }
-                    if self.life {
-                        self.playing = true;
-                        self.pos = 0.0;
-                        self.erase_from = 0;
-                    }
+                    self.press_start();
                 }
             }
             if ui
@@ -2022,5 +2198,264 @@ mod tests {
         assert!(w.isd.params.xn && !w.isd.params.am);
         assert_eq!(w.isd.params.blocks, 30);
         assert!(!w.dirty);
+    }
+
+    /// PSK-4 1200 Bd at 1800 Hz, 8 kHz, 20 dB.
+    fn psk4_signal(len: usize) -> sa_core::Signal {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        sa_core::Signal::new(sa_gen::add_awgn(&sa_gen::shaped(&p), 20.0, 55), 8000.0, "t")
+    }
+
+    /// One frame of the window; a requested demodulation runs at once as the app's job would
+    /// (writing the window's live snapshot). Returns whether a demodulation was requested.
+    fn frame(w: &mut PhasePlaneWin, s: &sa_core::Signal) -> bool {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            actions = w.ui(ui, &SignalParams::default(), &[]);
+        });
+        out.textures_delta.clear();
+        if actions.contains(&PpAction::Spectrum) {
+            w.sp_computing = false;
+        }
+        let demod = actions.contains(&PpAction::Demod);
+        if demod {
+            w.live = LiveTrack::default();
+            let live = w.live.clone();
+            let r = phaseplane::demodulate_tracked(
+                s,
+                &Selection::default(),
+                &w.params,
+                &sa_dsp::no_progress,
+                &mut |t| *live.lock().unwrap() = Some(t),
+            )
+            .unwrap();
+            // While the job runs the fields show its snapshot.
+            let t = live.lock().unwrap().unwrap();
+            if w.track_run {
+                assert_eq!(w.shown_carrier_br(), (t.carrier_hz, t.br));
+            }
+            w.set_result(r);
+        }
+        demod
+    }
+
+    /// The user's SA report: on Start the Carrier / BR fields move from the entered values to
+    /// the tracked ones and keep them; the next Start starts from them.
+    #[test]
+    fn start_shows_tracked_carrier_and_br_in_the_fields() {
+        let s = psk4_signal(120_000);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0 * 1.003);
+        sh.set_sc(1800.0 - 37.3);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &sh,
+            0.0,
+        );
+        w.params.pll = PllSpeed::Fast;
+        let entered = (w.params.carrier, w.params.br);
+        // Opening demodulates at once, but the fields keep the entered values (no Start yet).
+        assert!(frame(&mut w, &s));
+        assert!(!frame(&mut w, &s));
+        assert_eq!(w.shown_carrier_br(), entered);
+        assert_eq!((w.params.carrier, w.params.br), entered);
+
+        // Start (Life on): the result is fresh, the playback starts at the entered values.
+        w.press_start();
+        assert!(w.playing && w.track_run);
+        let n = w.result.as_ref().unwrap().symbols.len();
+        assert_eq!(w.shown_carrier_br(), entered);
+        // Mid playback: already near the truth.
+        w.pos = n as f64 / 2.0;
+        let (fc, br) = w.shown_carrier_br();
+        assert!(
+            (fc - 1800.0).abs() < 1.0 && (br - 1200.0).abs() < 0.5,
+            "{fc} {br}"
+        );
+        // The playback ends: the final tracked values become the parameters, no new job.
+        w.speed = 1e9;
+        assert!(!frame(&mut w, &s));
+        assert!(!w.playing && !w.track_run && !w.dirty);
+        let fin = w.result.as_ref().unwrap().tracked_final();
+        assert_eq!((w.params.carrier, w.params.br), (fin.carrier_hz, fin.br));
+        assert_eq!(w.shown_carrier_br(), (fin.carrier_hz, fin.br));
+        assert!((fin.carrier_hz - 1800.0).abs() < 0.3, "{fin:?}");
+        assert!((fin.br - 1200.0).abs() < 0.05, "{fin:?}");
+        assert!(
+            !frame(&mut w, &s),
+            "taking the tracked values over does not re-demodulate"
+        );
+
+        // The next Start demodulates from the tracked values.
+        w.speed = 2000.0;
+        w.press_start();
+        assert!(frame(&mut w, &s));
+        let r = w.result.clone().unwrap();
+        assert_eq!((r.params.carrier, r.params.br), (fin.carrier_hz, fin.br));
+        assert!(
+            w.playing && w.pos < 100.0,
+            "the new run plays from its start"
+        );
+        let first = w.shown_carrier_br();
+        assert!((first.0 - 1800.0).abs() < 0.3 && (first.1 - 1200.0).abs() < 0.05);
+
+        // Break mid playback: the values shown at that moment stay.
+        w.pos = n as f64 / 3.0;
+        let shown = w.shown_carrier_br();
+        let mut actions = Vec::new();
+        w.press_break(&mut actions);
+        assert!(actions.is_empty(), "nothing to cancel");
+        assert!(!frame(&mut w, &s));
+        assert_eq!((w.params.carrier, w.params.br), shown);
+        assert_eq!(w.shown_carrier_br(), shown);
+        assert!(w.is_settled());
+
+        // Life off: Start takes the tracked values over at once (here: from a new job).
+        w.life = false;
+        w.press_start();
+        assert!(frame(&mut w, &s));
+        assert!(w.track_run, "the result arrived after this frame");
+        assert!(!frame(&mut w, &s));
+        let fin = w.result.as_ref().unwrap().tracked_final();
+        assert_eq!((w.params.carrier, w.params.br), (fin.carrier_hz, fin.br));
+        assert!(!w.track_run);
+    }
+
+    /// During a run the fields show the tracked values (read-only); after Break an edit
+    /// commits the typed value, which the fields show.
+    #[test]
+    fn fields_show_tracked_values_then_edits() {
+        let s = psk4_signal(40_000);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        sh.set_sc(1790.0);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &sh,
+            0.0,
+        );
+        assert!(frame(&mut w, &s));
+        w.press_start();
+        w.pos = 1000.0;
+        assert_ne!(w.shown_carrier_br().0, 1790.0);
+        // Break, then a committed edit.
+        let mut actions = Vec::new();
+        w.press_break(&mut actions);
+        w.stopped_at = None;
+        w.params.carrier = 1805.0;
+        assert_eq!(w.shown_carrier_br(), (1805.0, 1200.0));
+    }
+
+    /// Review: Start during a running job, or with a result of other parameters, asks for a
+    /// new demodulation; only the result of the current parameters restarts the playback.
+    #[test]
+    fn start_restarts_only_with_the_current_result() {
+        let s = psk4_signal(40_000);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        sh.set_sc(1795.0);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &sh,
+            0.0,
+        );
+        assert!(frame(&mut w, &s));
+        let old =
+            phaseplane::demodulate(&s, &Selection::default(), &w.params, &sa_dsp::no_progress)
+                .unwrap();
+        // A job is running: Start asks for another one.
+        w.computing = true;
+        w.press_start();
+        assert!(w.dirty && w.restart_on_result);
+        // An old result (another n-Ary) arrives: no restart, the request stays.
+        w.params.n_ary = 2;
+        w.pos = 500.0;
+        w.set_result(old);
+        assert!(w.restart_on_result && w.pos == 500.0);
+        // The current one restarts the playback.
+        w.dirty = false;
+        let cur =
+            phaseplane::demodulate(&s, &Selection::default(), &w.params, &sa_dsp::no_progress)
+                .unwrap();
+        w.set_result(cur);
+        assert!(!w.restart_on_result && w.pos == 0.0);
+        // Any other parameter (not only Carrier / BR) makes the result stale for Start.
+        w.playing = false;
+        w.track_run = false;
+        w.params.pll = PllSpeed::Slow;
+        w.press_start();
+        assert!(w.dirty);
+    }
+
+    /// Review: Start with parameters the demodulator refuses ends the run (the window settles,
+    /// screenshot mode does not hang).
+    #[test]
+    fn refused_start_settles() {
+        let s = psk4_signal(20_000);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &Shared::default(),
+            1800.0,
+        );
+        w.press_start();
+        assert!(w.playing && w.track_run && w.dirty);
+        // What the app does when `params.check` fails: no job, an error, no result.
+        w.dirty = false;
+        w.computing = false;
+        w.error = Some("refused".into());
+        let _ = frame(&mut w, &s);
+        assert!(!w.playing && !w.track_run);
+        assert!(w.is_settled() || w.sp_computing);
+    }
+
+    /// NonStop without AutoReset loops the playback over the last pass (the loops carry
+    /// over, so the fields do not jump back to the entered values); with AutoReset from 0.
+    #[test]
+    fn nonstop_playback_wraps_to_the_last_pass() {
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &Shared::default(),
+            0.0,
+        );
+        w.continuous = true;
+        w.playing = true;
+        w.pos = 999.0;
+        w.speed = 100.0;
+        let _ = w.visible(1000, 0.1, 500);
+        assert_eq!(w.pos, 500.0);
+        w.pos = 999.0;
+        let _ = w.visible(1000, 0.1, 0);
+        assert_eq!(w.pos, 0.0);
     }
 }

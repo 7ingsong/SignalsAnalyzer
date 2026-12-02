@@ -1586,6 +1586,7 @@ impl SaApp {
             return;
         };
         let mut isd_task = None;
+        let mut start = false;
         for (k, v) in kv {
             let num = v.parse::<f64>().ok();
             match k.as_str() {
@@ -1637,10 +1638,20 @@ impl SaApp {
                 "isd_degree" | "degree" => w.isd.params.degree = num.map_or(4, |n| n as u32),
                 "isd_before" => w.isd.show_after = v == "0",
                 "then_n" | "then_n_ary" => w.then_n_ary = num.map(|n| n as u32),
+                "life" => w.life = v != "0" && v != "off",
+                "nonstop" => {
+                    w.continuous = v != "0" && v != "off";
+                    w.params.passes = if w.continuous { 2 } else { 1 };
+                }
+                "run" => start = v != "0" && v != "off",
                 _ => eprintln!("unknown --demod key '{k}'"),
             }
         }
         w.dirty = true;
+        if start {
+            // As the Start button: the Carrier / BR fields end on the tracked values.
+            w.press_start();
+        }
         if isd_task.is_some() {
             let mut p = w.isd.params;
             p.carrier = w.params.carrier;
@@ -1658,6 +1669,9 @@ impl SaApp {
             return;
         };
         w.request += 1;
+        // A fresh snapshot slot per job: a cancelled job cannot write into the next one's.
+        w.live = crate::phaseplane_view::LiveTrack::default();
+        let live = w.live.clone();
         let (req, sel, params, doc) = (w.request, w.sel, w.params, w.doc);
         let Some(node) = self.graph.get(doc) else {
             return;
@@ -1671,7 +1685,7 @@ impl SaApp {
         let signal = node.signal.clone();
         let label = format!("PhasePlane ({})", short_title(&node.title));
         let h = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::run_demod(win, req, signal, sel, params, ctx)
+            loader::run_demod(win, req, signal, sel, params, live, ctx)
         });
         self.push_win_job(label, h, win, WinJob::Demod);
     }
