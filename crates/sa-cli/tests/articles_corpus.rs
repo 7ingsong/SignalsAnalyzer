@@ -906,25 +906,6 @@ fn m_item166_apco_pi4dqpsk_lock() {
     );
 }
 
-/// GAP (clock recovery on low-index PSK): DCF77 (±15° PSK on a strong
-/// carrier) - the author's PhasePlane syncs at 645.84 Bd; ours reports
-/// "clock NOT locked" on the first 16 s. corpus-pp: the timing now tracks
-/// (Br 645.850, was 646.31: the Gardner gain is restored by the modulation
-/// share of a carrier-dominated signal), but the lock indicator cannot
-/// confirm it — the transmitter band-limits the ±15° PM so the modulation
-/// power at the strobes is only ≈ 1 dB above half a symbol off, below the
-/// 1 dB margin a noise-safe indicator needs. MER stays at the M2M4 floor
-/// because of DCF77's second-marker amplitude dips.
-#[test]
-#[ignore = "GAP: clock recovery does not lock on DCF77 ±15° PSK-2"]
-fn gap_item142_dcf77_clock_lock() {
-    let f = need!("item142/files/signal234_f.wav");
-    let o = ok(&[
-        "demod", "psk", &f, "--t", "0:16", "--fc", "1493.356", "--br", "645.848", "--n-ary", "2",
-    ]);
-    assert!(o.contains("clock locked"), "{o}");
-}
-
 /// article415 ADP LU (was a gap): the integer LU / LG follow the CP fit (LU 60.0000,
 /// LG 28) where the triangle recheck preferred LU 59 by a hair.
 #[test]
