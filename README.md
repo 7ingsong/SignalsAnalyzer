@@ -1,6 +1,6 @@
 # Signals Analyzer
 
-[![CI](https://github.com/7ingsong/SignalsAnalyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/7ingsong/SignalsAnalyzer/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/check-runs/7ingsong/SignalsAnalyzer/main?label=CI)](https://github.com/7ingsong/SignalsAnalyzer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/7ingsong/SignalsAnalyzer)](https://github.com/7ingsong/SignalsAnalyzer/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
