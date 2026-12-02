@@ -26,3 +26,5 @@ workspace = true
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
+# PDF round-trip test (E-4): inflate the image stream. Already in the tree (png → flate2).
+miniz_oxide = "0.8"

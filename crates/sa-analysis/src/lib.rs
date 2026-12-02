@@ -23,11 +23,14 @@
 //!   K, Magic K, Shift/Br/K calculator, Fd), channel analysis (spectrum, constellations,
 //!   pilots, sync to pilot, modulation ID, model A/B/C, matrix), pseudo-OFDM (O-1…O-36).
 //!
+//! * [`export`]: result tables as CSV (E-4), shared by the app and `sa … --format csv`.
+//!
 //! * [`preview`]: quick whole-file preview (envelope, quick sonogram, automatic level) of the
 //!   Open file explorer.
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
+pub mod export;
 pub mod fsk;
 pub mod involution;
 pub mod isd;

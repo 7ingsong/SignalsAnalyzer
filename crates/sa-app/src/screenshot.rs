@@ -59,6 +59,9 @@ pub struct Screenshot {
     closing: bool,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
+    /// `--export-window`: also save this content rectangle (points, at the given pixels per
+    /// point) of the same screenshot, as File ▸ Export image… does (E-4).
+    window: Option<(PathBuf, egui::Rect, f32)>,
 }
 
 impl Screenshot {
@@ -75,6 +78,7 @@ impl Screenshot {
             closing: false,
             done,
             result: Arc::new(Mutex::new(None)),
+            window: None,
         }
     }
 
@@ -114,6 +118,11 @@ impl Screenshot {
                 }
             })
             .ok();
+    }
+
+    /// Export the window content `rect` to `path` with the screenshot (`--export-window`).
+    pub fn set_window_export(&mut self, path: PathBuf, rect: egui::Rect, ppp: f32) {
+        self.window = Some((path, rect, ppp));
     }
 
     /// Number of documents to wait for.
@@ -175,7 +184,14 @@ impl Screenshot {
             let done = Arc::clone(&self.done);
             let result = Arc::clone(&self.result);
             let ctx2 = ctx.clone();
+            let window = self.window.clone();
             ctx.request_screenshot(move |img| {
+                if let Some((p, rect, ppp)) = &window {
+                    match crate::export::save_crop(&img, *rect, *ppp, p) {
+                        Ok(()) => eprintln!("Window image saved to {}", p.display()),
+                        Err(e) => eprintln!("Window image failed: {e}"),
+                    }
+                }
                 let [w, h] = img.size;
                 let pixels = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                 let rgba = sa_render::RgbaImage {
