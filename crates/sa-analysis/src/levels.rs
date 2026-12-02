@@ -25,10 +25,13 @@
 //!    The picture's statistics alone cannot tell a stop band from the noise floor of a
 //!    wideband recording with one strong wide signal, so no shape-based switch is used.
 //! 5. **HRes** (`sa_dsp::hres`) lowers the floor on purpose and keeps line levels. The tiles
-//!    carry each column's measured median drop (plain − HRes); [`level_stats`] adds the
-//!    visible columns' mean drop back to the median, so the rule sees the plain floor and
+//!    carry each column's median before and after HRes, over the tile's computed band;
+//!    [`level_stats`] adds the visible columns' drop back ([`hres_floor_drop`]: median of the
+//!    plain medians − median of the HRes medians), so the rule sees the plain floor and
 //!    toggling HRes keeps Top (the colours of the lines) — only the floor darkens. The drop
-//!    depends on the window and the zoom (14–27 dB), so it is measured, not assumed.
+//!    depends on the window and the zoom, so it is measured, not assumed. (The tile band can
+//!    be wider than the visible band; the drop is a property of the noise floor, nearly the
+//!    same across a band.)
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -110,22 +113,17 @@ pub fn level_stats(
     if total == 0 {
         return None;
     }
-    // HRes: the measured drop of the median of the visible columns (plain − HRes), so the
-    // level rule sees the floor the plain view would have (step 5 of the module docs).
-    let (mut drop_sum, mut drop_n) = (0.0f64, 0usize);
-    for (t, ((c0, c1), _)) in tiles.iter().zip(&ranges) {
-        if t.floor_drops.len() == t.cols {
-            for d in &t.floor_drops[*c0..*c1] {
-                drop_sum += f64::from(*d);
-                drop_n += 1;
-            }
-        }
-    }
-    let floor_drop = if drop_n > 0 {
-        (drop_sum / drop_n as f64) as f32
-    } else {
-        0.0
-    };
+    // HRes: the measured drop of the floor over the visible columns (median of the plain
+    // medians − median of the HRes medians), so the level rule sees the floor the plain view
+    // would have (step 5 of the module docs).
+    let floor_drop = hres_floor_drop(tiles.iter().zip(&ranges).flat_map(|(t, ((c0, c1), _))| {
+        let m: &[[f32; 2]] = if t.hres_medians.len() == t.cols {
+            &t.hres_medians[*c0..*c1]
+        } else {
+            &[]
+        };
+        m.iter().copied()
+    }));
     let stride = total.div_ceil(MAX_SAMPLES).max(1);
     let mut vals = Vec::with_capacity(total.min(MAX_SAMPLES) + 1);
     let mut k = 0usize;
@@ -171,8 +169,26 @@ pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
     auto_top_db_values_with(data, image_db, 0.0)
 }
 
-/// [`auto_top_db_values`] of an HRes sonogram: `floor_drop_db` is its measured median drop
-/// (`sa_dsp::stft::Spectrogram::floor_drops`, mean), added back to the median (step 5).
+/// HRes floor drop of columns given as `[plain, HRes]` medians: the median of the plain
+/// medians minus the median of the HRes medians (0 for no columns). Medians, not a mean of
+/// per-column differences: pooled columns' differences are skewed (a mean ran 1–2 dB low).
+pub fn hres_floor_drop(medians: impl Iterator<Item = [f32; 2]>) -> f32 {
+    let (mut a, mut b): (Vec<f32>, Vec<f32>) = medians
+        .filter(|m| m[0] > SILENCE_DB && m[1] > SILENCE_DB)
+        .map(|m| (m[0], m[1]))
+        .unzip();
+    if a.is_empty() {
+        return 0.0;
+    }
+    let mid = a.len() / 2;
+    let pa = *a.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let pb = *b.select_nth_unstable_by(mid, f32::total_cmp).1;
+    pa - pb
+}
+
+/// [`auto_top_db_values`] of an HRes sonogram: `floor_drop_db` is its measured floor drop
+/// ([`hres_floor_drop`] of `sa_dsp::stft::Spectrogram::medians`), added back to the median
+/// (step 5).
 pub fn auto_top_db_values_with(data: &[f32], image_db: f32, floor_drop_db: f32) -> Option<f32> {
     level_stats_values(data).map(|mut s| {
         s.median_db += floor_drop_db;
@@ -280,23 +296,23 @@ mod tests {
     use super::*;
     use crate::sonogram::TileKey;
 
-    /// HRes: tiles carry the measured median drop; the statistics' median is corrected by
-    /// the visible columns' mean drop, so Top equals the plain view's.
+    /// HRes: tiles carry each column's plain and HRes medians; the statistics' median is
+    /// corrected by median(plain) − median(HRes) of the visible columns.
     #[test]
     fn hres_floor_drop_corrects_the_median() {
         let mut t = (*tile(10, 20, |_, k| -80.0 + k as f32)).clone();
         let plain = level_stats(&[Arc::new(t.clone())], 0.0, 10.0, -1e9, 1e9).unwrap();
-        t.floor_drops = vec![12.5; 10];
+        t.hres_medians = (0..10)
+            .map(|c| [-70.0 + c as f32, -82.5 + c as f32])
+            .collect();
         let hres = level_stats(&[Arc::new(t)], 0.0, 10.0, -1e9, 1e9).unwrap();
         assert!((hres.median_db - plain.median_db - 12.5).abs() < 1e-4);
         assert_eq!(hres.high_db, plain.high_db);
         assert_eq!(
-            auto_top_db_values_with(&[-90.0, -60.0], 50.0, 10.0),
-            level_stats_values(&[-90.0, -60.0]).map(|mut s| {
-                s.median_db += 10.0;
-                auto_top_db(&s, 50.0)
-            })
+            hres_floor_drop([[-50.0, -60.0], [-40.0, -45.0], [-30.0, -50.0]].into_iter()),
+            10.0
         );
+        assert_eq!(hres_floor_drop(std::iter::empty()), 0.0);
     }
 
     fn tile(cols: usize, bins: usize, f: impl Fn(usize, usize) -> f32) -> Arc<Tile> {
@@ -326,7 +342,7 @@ mod tests {
             f0: 0.0,
             df: 1.0,
             peaks: vec![0.0; cols],
-            floor_drops: Vec::new(),
+            hres_medians: Vec::new(),
             data,
         })
     }

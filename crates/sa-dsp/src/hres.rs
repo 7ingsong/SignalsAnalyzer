@@ -7,21 +7,26 @@
 //! The column's power in dB, `L[k]`, is decomposed with the **undecimated (à trous) B3-spline
 //! wavelet transform** into details `d_1 … d_J` (J = [`HRES_LEVELS`], largest scale 32 bins)
 //! and a smooth approximation (the background). In dB the periodogram's noise is additive
-//! with a constant spread, so one noise scale fits the column: `σ = MAD(d_1)/0.6745/ν_1`
-//! (`ν_j`: the transform's noise factors; the MAD is taken over the bins above the floor only,
-//! so digital silence does not make it 0). The significant positive structure is
+//! with a constant spread. Each level's threshold uses its **own measured** noise scale
+//! `σ_j = MAD(d_j)/0.6745`, the MAD taken over the bins above the floor only (digital silence
+//! does not make it 0). Measured per level because neighbouring periodogram bins are
+//! correlated through the window's main lobe: white-noise factors would underestimate the
+//! coarser levels' noise and keep noise (the review's 42 % of kept noise bins). Lines are
+//! sparse, so the MAD stays a noise estimate. The significant positive structure is
 //!
-//! * fine: `r_f[k] = Σ_{j ≤ 3} d_j[k]·[d_j[k] > κ_j·σ·ν_j]` (κ_1 = [`HRES_KAPPA_FINE`],
+//! * fine: `r_f[k] = Σ_{j ≤ 3} d_j[k]·[d_j[k] > κ_j·σ_j]` (κ_1 = [`HRES_KAPPA_FINE`],
 //!   κ_j = [`HRES_KAPPA`] for scales ≥ 2) — lines and tones (a Kaiser-8 main lobe is ≈ 6 bins);
 //! * coarse scales (16, 32 bins) add their significant detail only where `r_f > 0`: a line's
 //!   full excess counts, but the plateau next to a steep floor step (a filter edge), which the
 //!   coarse scales alone see as "structure", does not (the ridge left along such an edge
 //!   shrank from ≈ 38 to ≈ 11 bins in the prototype);
-//! * `r = max(r(L), r(L_ctx))`, `L_ctx` the power mean of the column's STFT columns and of one
-//!   STFT column a window length (`⌈N/hop⌉` hops, independent noise) before and after them (the
-//!   time context): a weak *stationary* line (a clock line) is consistent over time and stands
-//!   out of the averaged noise, transients (MFSK symbols, speech) keep their own column's
-//!   resolution. The context is recomputed from the samples (no state across tiles).
+//! * `r = max(r(L), r_ctx·σ/σ_ctx)`: `r_ctx` the same analysis of `L_ctx`, the power mean of
+//!   the column's STFT columns and of 4 STFT columns on each side spaced by a window length
+//!   (`⌈N/hop⌉` hops: independent noise) — the time context — at the threshold
+//!   [`HRES_KAPPA_CTX`] in its own measured noise units, rescaled to the column's units. A weak
+//!   *stationary* line (a clock line) is consistent over time and stands out of the averaged
+//!   noise; transients (MFSK symbols, speech) keep their own column's resolution. The context
+//!   is recomputed from the samples (no state across tiles).
 //!
 //! Each bin is attenuated by `A[k] = G·clamp(1 − r[k]/F, 0, 1)²` dB (G = [`HRES_ATTEN_DB`],
 //! F = [`HRES_FULL_DB`]): bins with an excess ≥ F keep their level **exactly**; the noise
@@ -36,15 +41,19 @@
 //! median is returned with the tile, and the automatic display level adds it back (it depends
 //! on the window and the pooling: 14–27 dB).
 //!
-//! **Measured** (sa-analysis `hres_sonogram` tests, Kaiser 8): a weak line ≈ 5 dB over the
-//! floor's mean keeps its level (median and mean power of its bin within 0.4 dB) while the
-//! floor drops ≈ 11 dB (contrast 4.6 → 11.6 dB); in the ≈ 1 in 5 columns where it sinks into
-//! the noise it is dimmed too. A clear line keeps its level exactly (contrast 22.6 → 34.3 dB).
-//! Zoomed out (pool 4…16, bin pool 4, 8×8) the floor drops 12–25 dB. **Limitations:** on a
-//! weak line the brightest bin can move by one bin (its neighbours are attenuated
-//! differently); a steep floor step (a filter edge) keeps a ridge of ≈ 12 bins at full level
-//! on its high side (coarse scales see the step as structure; gating by the fine scales
-//! shrank it from ≈ 38 bins).
+//! **Measured** (sa-analysis `hres_sonogram` tests, Kaiser 8): white noise — the floor median
+//! drops ≈ 29 dB at every zoom (pool 1…16, bin pool 4, 8×8), ≈ 13 % of the noise bins keep
+//! their level (the time context's false keeps). A weak line ≈ 5 dB over the floor's mean:
+//! contrast 4.6 → 21.4 dB, its bin's median −2.5 dB and mean power −1.3 dB (in the columns
+//! where the context does not confirm it, it is dimmed too). A clear line keeps its level
+//! exactly. **Trade-off:** κ_ctx sets weak-line keep vs noise keep — 2.0: noise 5 %, the weak
+//! line lost in most columns; 1.5: noise 13 %, the line kept in most; a longer context (8 per
+//! side) helps little for twice the cost. **Limitations:** on a weak line the brightest bin
+//! can move by one bin (its neighbours are attenuated differently); a steep floor step (a
+//! filter edge) keeps a ridge of ≈ 12 bins at full level on its high side (coarse scales see
+//! the step as structure; gating by the fine scales shrank it from ≈ 38 bins). Cost: the
+//! context's 8 extra FFTs per column dominate at pool 1 (≈ 15–20× the plain STFT there; the
+//! extra is 8 FFTs per *output* column, small for zoomed-out views).
 //!
 //! Prototype comparison: a reassigned spectrogram / synchrosqueezing was rejected — it
 //! concentrates stable lines but keeps the floor and turns noise into bright speckle; plain
@@ -54,20 +63,19 @@
 pub const HRES_LEVELS: usize = 5;
 /// Levels whose significant detail always counts (finer structure: lines, tones).
 pub const HRES_FINE_LEVELS: usize = 3;
-/// Significance threshold of the finest detail, in noise standard deviations.
-pub const HRES_KAPPA_FINE: f32 = 2.0;
-/// Significance threshold of the details at scales ≥ 2.
-pub const HRES_KAPPA: f32 = 1.5;
+/// Significance threshold of the column's finest detail, in noise standard deviations.
+pub const HRES_KAPPA_FINE: f32 = 2.5;
+/// Significance threshold of the column's details at scales ≥ 2.
+pub const HRES_KAPPA: f32 = 2.5;
+/// Significance threshold of the time context's details (all scales), in the context's own
+/// noise standard deviations.
+pub const HRES_KAPPA_CTX: f32 = 1.5;
 /// Attenuation of insignificant bins (noise floor, broadband, leakage), dB.
 pub const HRES_ATTEN_DB: f32 = 30.0;
 /// Significant excess above which a bin keeps its full level, dB.
-pub const HRES_FULL_DB: f32 = 2.0;
+pub const HRES_FULL_DB: f32 = 3.0;
 /// Smallest noise scale (dB): a noiseless column (synthetic tones) has MAD 0.
 const MIN_SIGMA_DB: f32 = 0.05;
-
-/// Noise factors `ν_j` of the B3-spline à trous transform for white Gaussian noise (the
-/// standard deviation of `d_j` for unit noise; Starck & Murtagh).
-const NOISE_FACTORS: [f32; 6] = [0.889, 0.200, 0.086, 0.041, 0.020, 0.010];
 
 /// B3-spline smoothing kernel.
 const B3: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
@@ -106,16 +114,17 @@ pub fn hres_column(
     if hres_levels(n) == 0 {
         return;
     }
-    significance(col, floor_db, scratch);
+    let sigma_own = significance(col, floor_db, HRES_KAPPA_FINE, HRES_KAPPA, scratch);
     let mut r = std::mem::take(&mut scratch.r);
     if let Some(ctx) = context.filter(|c| c.len() == n) {
-        let own = std::mem::take(&mut r);
-        significance(ctx, floor_db, scratch);
-        r = std::mem::take(&mut scratch.r);
-        for (a, b) in r.iter_mut().zip(&own) {
-            *a = a.max(*b);
+        // The context's significant excess at a higher threshold in its own noise units (its
+        // averaged noise has a smaller spread σ_ctx), rescaled to the column's units — so its
+        // ordinary ripple neither clears the threshold nor reaches F.
+        let sigma_ctx = significance(ctx, floor_db, HRES_KAPPA_CTX, HRES_KAPPA_CTX, scratch);
+        let k = sigma_own / sigma_ctx.max(1e-6);
+        for (a, &b) in r.iter_mut().zip(scratch.r.iter()) {
+            *a = a.max(b * k);
         }
-        scratch.tmp = own;
     }
     for (v, &rk) in col.iter_mut().zip(r.iter()) {
         if *v <= floor_db {
@@ -127,8 +136,15 @@ pub fn hres_column(
     scratch.r = r;
 }
 
-/// The significant positive structure `r` of the dB column `l` into `scratch.r`.
-fn significance(l: &[f32], floor_db: f32, scratch: &mut HresScratch) {
+/// The significant positive structure `r` of the dB column `l` into `scratch.r`; returns the
+/// noise scale σ (dB).
+fn significance(
+    l: &[f32],
+    floor_db: f32,
+    kappa_fine: f32,
+    kappa_coarse: f32,
+    scratch: &mut HresScratch,
+) -> f32 {
     let n = l.len();
     let levels = hres_levels(n);
     let HresScratch {
@@ -150,24 +166,28 @@ fn significance(l: &[f32], floor_db: f32, scratch: &mut HresScratch) {
     for j in 0..levels {
         let step = 1usize << j;
         smooth(c, s, step);
+        // Noise scale of this level, measured (MAD of the details of the bins above the
+        // floor): neighbouring periodogram bins are correlated through the window's main
+        // lobe, so the white-noise factors would underestimate the coarser levels' noise.
+        tmp.clear();
+        tmp.extend(
+            c.iter()
+                .zip(s.iter())
+                .zip(l)
+                .filter(|(_, v)| **v > floor_db)
+                .map(|((a, b), _)| (a - b).abs()),
+        );
+        let sigma_j = if tmp.len() >= 8 {
+            let mid = tmp.len() / 2;
+            (*tmp.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.6745).max(MIN_SIGMA_DB)
+        } else {
+            MIN_SIGMA_DB
+        };
         if j == 0 {
-            // Noise scale from the finest detail of the bins above the floor.
-            tmp.clear();
-            tmp.extend(
-                c.iter()
-                    .zip(s.iter())
-                    .zip(l)
-                    .filter(|(_, v)| **v > floor_db)
-                    .map(|((a, b), _)| (a - b).abs()),
-            );
-            if tmp.len() >= 8 {
-                let mid = tmp.len() / 2;
-                let m = *tmp.select_nth_unstable_by(mid, f32::total_cmp).1;
-                sigma = (m / 0.6745 / NOISE_FACTORS[0]).max(MIN_SIGMA_DB);
-            }
+            sigma = sigma_j;
         }
-        let kappa = if j == 0 { HRES_KAPPA_FINE } else { HRES_KAPPA };
-        let t = kappa * sigma * NOISE_FACTORS[j.min(NOISE_FACTORS.len() - 1)];
+        let kappa = if j == 0 { kappa_fine } else { kappa_coarse };
+        let t = kappa * sigma_j;
         let acc = if j < HRES_FINE_LEVELS {
             &mut *fine
         } else {
@@ -187,6 +207,7 @@ fn significance(l: &[f32], floor_db: f32, scratch: &mut HresScratch) {
             .zip(coarse.iter())
             .map(|(&f, &g)| if f > 0.0 { f + g } else { 0.0 }),
     );
+    sigma
 }
 
 /// Median of the values above `floor_db` (`floor_db` if there are none), using `tmp`.

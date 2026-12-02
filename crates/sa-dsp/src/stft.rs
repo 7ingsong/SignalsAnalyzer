@@ -42,8 +42,8 @@ pub const FLOOR_DB: f32 = -300.0;
 /// Correction applied to the DC and Nyquist bins of a real signal (`20·log10(2)`).
 const DC_NYQUIST_DB: f32 = 6.020_6;
 /// HRes time context: STFT columns taken on each side of an output column, each a window
-/// length `⌈N/hop⌉` hops further (independent noise).
-const HRES_CONTEXT: usize = 1;
+/// length `⌈N/hop⌉` hops further (independent noise) — see [`crate::hres`].
+const HRES_CONTEXT: usize = 4;
 /// Columns between cancellation checks inside one pooled output column.
 const CANCEL_EVERY: usize = 64;
 
@@ -193,6 +193,9 @@ struct Worker {
     hres: crate::hres::HresScratch,
     /// HRes time context: power sum of the columns around an output column.
     ctx: Vec<f64>,
+    /// HRes: linear power (`|X|²`, DC/Nyquist corrected) of the last column of
+    /// [`Stft::column_into`], for the time context without a `powf` per bin.
+    pow: Vec<f32>,
     ctx_db: Vec<f32>,
     med: Vec<f32>,
     /// HRes: the displayed (frequency-pooled) column and its context.
@@ -224,9 +227,9 @@ pub struct Spectrogram {
     pub data: Vec<f32>,
     /// Per-column maximum dB.
     pub peaks: Vec<f32>,
-    /// HRes: per-column drop of the median (plain − HRes, dB) — the level correction of the
-    /// automatic display level; empty without HRes.
-    pub floor_drops: Vec<f32>,
+    /// HRes: per-column median before and after HRes (`[plain, HRes]`, dB) — the automatic
+    /// display level's correction; empty without HRes.
+    pub medians: Vec<[f32; 2]>,
 }
 
 impl Spectrogram {
@@ -308,6 +311,7 @@ impl Stft {
             acc: vec![0.0; self.n_bins()],
             hres: crate::hres::HresScratch::default(),
             ctx: Vec::new(),
+            pow: Vec::new(),
             ctx_db: Vec::new(),
             med: Vec::new(),
             disp: Vec::new(),
@@ -335,6 +339,13 @@ impl Stft {
                 for (o, s) in out.iter_mut().zip(&w.spec) {
                     *o = self.to_db(s.norm_sqr());
                 }
+                if self.params.hres {
+                    w.pow.clear();
+                    w.pow.extend(w.spec.iter().map(|s| s.norm_sqr()));
+                    for k in [0, n / 2] {
+                        w.pow[k] *= 0.25;
+                    }
+                }
                 // DC and Nyquist have no mirror image: a DC of amplitude A reads 20·log10(A).
                 for k in [0, n / 2] {
                     if out[k] > FLOOR_DB {
@@ -358,6 +369,11 @@ impl Stft {
                 for (k, o) in out.iter_mut().enumerate().take(n) {
                     *o = self.to_db(w.spec[(k + half) % n].norm_sqr());
                 }
+                if self.params.hres {
+                    w.pow.clear();
+                    w.pow
+                        .extend((0..n).map(|k| w.spec[(k + half) % n].norm_sqr()));
+                }
                 out.iter()
                     .take(n)
                     .copied()
@@ -365,6 +381,53 @@ impl Stft {
             }
             _ => panic!("Stft planned for {:?} got other samples", self.kind),
         }
+    }
+
+    /// HRes output of one displayed column: the max-pooled dB column `acc` (all bins) and its
+    /// time context (power sum of `count` columns) are frequency-pooled, HRes is applied, the
+    /// band is written to `o`, the peak to `p` and the band's medians before / after to `dr`.
+    #[allow(clippy::too_many_arguments)]
+    fn hres_output(
+        &self,
+        w: &mut Worker,
+        acc: &[f32],
+        ctx: &[f64],
+        count: f64,
+        bin_pool: usize,
+        bin_range: &std::ops::Range<usize>,
+        o: &mut [f32],
+        p: &mut f32,
+        dr: &mut [f32; 2],
+    ) {
+        let mut ctx_db = std::mem::take(&mut w.ctx_db);
+        ctx_db.clear();
+        let off = f64::from(self.offset_db);
+        ctx_db.extend(ctx.iter().map(|&s| {
+            if s > 0.0 {
+                ((10.0 * (s / count).log10() + off) as f32).max(FLOOR_DB)
+            } else {
+                FLOOR_DB
+            }
+        }));
+        // The displayed column: frequency max-pooling first, then HRes (after HRes the
+        // pooling would pick the surviving noise peaks).
+        let mut disp = std::mem::take(&mut w.disp);
+        let mut disp_ctx = std::mem::take(&mut w.disp_ctx);
+        pool_bins_max(acc, bin_pool, &mut disp);
+        pool_bins_max(&ctx_db, bin_pool, &mut disp_ctx);
+        // Medians over the band computed (the tile's band: what the automatic level looks
+        // at), before and after HRes.
+        let mut med = std::mem::take(&mut w.med);
+        let before = crate::hres::median_above(&disp[bin_range.clone()], FLOOR_DB, &mut med);
+        crate::hres::hres_column(&mut disp, Some(&disp_ctx), FLOOR_DB, &mut w.hres);
+        let after = crate::hres::median_above(&disp[bin_range.clone()], FLOOR_DB, &mut med);
+        *dr = [before, after];
+        *p = disp.iter().copied().fold(FLOOR_DB, f32::max);
+        o.copy_from_slice(&disp[bin_range.clone()]);
+        w.ctx_db = ctx_db;
+        w.med = med;
+        w.disp = disp;
+        w.disp_ctx = disp_ctx;
     }
 
     #[inline]
@@ -431,11 +494,11 @@ impl Stft {
         )
     }
 
-    /// [`Stft::compute_region`] that also returns, with HRes, the per-output-column drop of
-    /// the median (plain − HRes, over all bins; dB) in `floor_drops` (`peaks.len()` values;
-    /// 0 without HRes). HRes is applied to the displayed column — after the max-pooling of
+    /// [`Stft::compute_region`] that also returns, with HRes, each output column's median over
+    /// `bin_range` before and after HRes (`[plain, HRes]`, dB) in `medians` (`peaks.len()`
+    /// pairs; [`FLOOR_DB`] without HRes) — the automatic level's correction. HRes is applied to the displayed column — after the max-pooling of
     /// `pool` STFT columns and of `bin_pool` bins — with the power mean of the group's STFT
-    /// columns and of the two columns a window length `m = ⌈N/hop⌉` before and after it
+    /// columns and of [`HRES_CONTEXT`] columns on each side spaced by `m = ⌈N/hop⌉` hops
     /// (independent noise) as its time context (see [`crate::hres`]).
     #[allow(clippy::too_many_arguments)]
     pub fn compute_region_ext(
@@ -447,18 +510,18 @@ impl Stft {
         bin_range: std::ops::Range<usize>,
         out: &mut [f32],
         peaks: &mut [f32],
-        floor_drops: Option<&mut [f32]>,
+        medians: Option<&mut [[f32; 2]]>,
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), Cancelled> {
-        let mut own_drops;
-        let drops: &mut [f32] = match floor_drops {
+        let mut own_medians;
+        let drops: &mut [[f32; 2]] = match medians {
             Some(d) => {
-                assert_eq!(d.len(), peaks.len(), "floor_drops/peaks size mismatch");
+                assert_eq!(d.len(), peaks.len(), "medians/peaks size mismatch");
                 d
             }
             None => {
-                own_drops = vec![0.0f32; peaks.len()];
-                &mut own_drops
+                own_medians = vec![[0.0f32; 2]; peaks.len()];
+                &mut own_medians
             }
         };
         let hres = self.params.hres;
@@ -475,6 +538,29 @@ impl Stft {
             return if cancel() { Err(Cancelled) } else { Ok(()) };
         }
         let src = bin_range.start * bin_pool..(bin_range.end * bin_pool).min(self.n_bins());
+        // HRes at pool 1: every context column is also a neighbour's own column — compute the
+        // power spectrum of each STFT column the tile needs once ([first − K·m, last + K·m]).
+        let m = self.params.fft_size.div_ceil(self.params.hop.max(1)).max(1);
+        let n_bins = self.n_bins();
+        let cache: Option<(usize, usize, Vec<f32>)> = if hres && pool == 1 && total > 0 {
+            let lo = first_col.saturating_sub(HRES_CONTEXT * m).min(total);
+            let hi = (first_col + peaks.len() + HRES_CONTEXT * m).min(total);
+            let mut pw = vec![0.0f32; (hi - lo) * n_bins];
+            pw.par_chunks_mut(n_bins).enumerate().try_for_each_init(
+                || (self.worker(), vec![0.0f32; n_bins]),
+                |(w, tmp), (i, dst)| {
+                    if i % CANCEL_EVERY == 0 && cancel() {
+                        return Err(Cancelled);
+                    }
+                    self.column_into(w, samples, lo + i, tmp);
+                    dst.copy_from_slice(&w.pow);
+                    Ok(())
+                },
+            )?;
+            Some((lo, hi, pw))
+        } else {
+            None
+        };
         out.par_chunks_mut(nb)
             .zip(peaks.par_iter_mut())
             .zip(drops.par_iter_mut())
@@ -485,7 +571,7 @@ impl Stft {
                     if cancel() {
                         return Err(Cancelled);
                     }
-                    *dr = 0.0;
+                    *dr = [FLOOR_DB; 2];
                     let c0 = first_col + j * pool;
                     let c1 = (c0 + pool).min(total);
                     if c0 >= c1 {
@@ -496,20 +582,45 @@ impl Stft {
                     let mut col = std::mem::take(&mut w.col);
                     let mut acc = std::mem::take(&mut w.acc);
                     let mut ctx = std::mem::take(&mut w.ctx);
+                    if let Some((lo, hi, pw)) = &cache {
+                        // Pool 1 from the cached power spectra: the column and its context.
+                        let row = |c: usize| &pw[(c - lo) * n_bins..(c - lo + 1) * n_bins];
+                        for (a, &q) in acc.iter_mut().zip(row(c0)) {
+                            *a = self.to_db(q);
+                        }
+                        *p = acc.iter().copied().fold(FLOOR_DB, f32::max);
+                        ctx.clear();
+                        ctx.extend(row(c0).iter().map(|&q| f64::from(q)));
+                        let mut count = 1.0;
+                        for i in 1..=HRES_CONTEXT {
+                            let after = c0 + i * m;
+                            for c in [c0.checked_sub(i * m), Some(after)].into_iter().flatten() {
+                                if c >= *lo && c < *hi {
+                                    for (a, &q) in ctx.iter_mut().zip(row(c)) {
+                                        *a += f64::from(q);
+                                    }
+                                    count += 1.0;
+                                }
+                            }
+                        }
+                        self.hres_output(w, &acc, &ctx, count, bin_pool, &bin_range, o, p, dr);
+                        w.ctx = ctx;
+                        w.col = col;
+                        w.acc = acc;
+                        return Ok(());
+                    }
                     // With HRes the whole column is pooled (HRes works on the full column).
                     let pool_bins = if hres { 0..self.n_bins() } else { src.clone() };
                     let add_ctx = |ctx: &mut Vec<f64>, v: &[f32]| {
                         for (a, &b) in ctx.iter_mut().zip(v) {
-                            if b > FLOOR_DB {
-                                *a += 10f64.powf(f64::from(b) / 10.0);
-                            }
+                            *a += f64::from(b);
                         }
                     };
                     *p = self.column_into(w, samples, c0, &mut acc);
                     if hres {
                         ctx.clear();
                         ctx.resize(self.n_bins(), 0.0);
-                        add_ctx(&mut ctx, &acc);
+                        add_ctx(&mut ctx, &w.pow);
                     }
                     for c in c0 + 1..c1 {
                         if (c - c0) % CANCEL_EVERY == 0 && cancel() {
@@ -526,14 +637,14 @@ impl Stft {
                             *a = a.max(b);
                         }
                         if hres {
-                            add_ctx(&mut ctx, &col);
+                            add_ctx(&mut ctx, &w.pow);
                         }
                         *p = p.max(pk);
                     }
                     if hres {
-                        // Time context: one STFT column a window length (rounded up to
-                        // whole hops) before the group and one after it — independent noise.
-                        let m = self.params.fft_size.div_ceil(self.params.hop.max(1)).max(1);
+                        // Time context: HRES_CONTEXT STFT columns before the group and after it,
+                        // spaced by a window length `m` (rounded up to whole hops): independent
+                        // noise.
                         let mut count = (c1 - c0) as f64;
                         let around = (1..=HRES_CONTEXT).flat_map(|i| {
                             let after = c1 - 1 + i * m;
@@ -541,35 +652,10 @@ impl Stft {
                         });
                         for c in around.flatten() {
                             self.column_into(w, samples, c, &mut col);
-                            add_ctx(&mut ctx, &col);
+                            add_ctx(&mut ctx, &w.pow);
                             count += 1.0;
                         }
-                        let mut ctx_db = std::mem::take(&mut w.ctx_db);
-                        ctx_db.clear();
-                        ctx_db.extend(ctx.iter().map(|&s| {
-                            if s > 0.0 {
-                                ((10.0 * (s / count).log10()) as f32).max(FLOOR_DB)
-                            } else {
-                                FLOOR_DB
-                            }
-                        }));
-                        // The displayed column: frequency max-pooling first, then HRes (after
-                        // HRes the pooling would pick the surviving noise peaks).
-                        let mut disp = std::mem::take(&mut w.disp);
-                        let mut disp_ctx = std::mem::take(&mut w.disp_ctx);
-                        pool_bins_max(&acc, bin_pool, &mut disp);
-                        pool_bins_max(&ctx_db, bin_pool, &mut disp_ctx);
-                        let mut med = std::mem::take(&mut w.med);
-                        let before = crate::hres::median_above(&disp, FLOOR_DB, &mut med);
-                        crate::hres::hres_column(&mut disp, Some(&disp_ctx), FLOOR_DB, &mut w.hres);
-                        let after = crate::hres::median_above(&disp, FLOOR_DB, &mut med);
-                        *dr = before - after;
-                        *p = disp.iter().copied().fold(FLOOR_DB, f32::max);
-                        o.copy_from_slice(&disp[bin_range.clone()]);
-                        w.ctx_db = ctx_db;
-                        w.med = med;
-                        w.disp = disp;
-                        w.disp_ctx = disp_ctx;
+                        self.hres_output(w, &acc, &ctx, count, bin_pool, &bin_range, o, p, dr);
                     } else if bin_pool == 1 {
                         o.copy_from_slice(&acc[src.clone()]);
                     } else {
@@ -591,7 +677,7 @@ impl Stft {
         let cols = self.n_columns(samples.len()).div_ceil(pool.max(1));
         let mut data = vec![0.0; cols * bins];
         let mut peaks = vec![0.0; cols];
-        let mut drops = vec![0.0; cols];
+        let mut drops = vec![[0.0; 2]; cols];
         self.compute_region_ext(
             samples,
             0,
@@ -609,7 +695,7 @@ impl Stft {
             cols,
             data,
             peaks,
-            floor_drops: if self.params.hres { drops } else { Vec::new() },
+            medians: if self.params.hres { drops } else { Vec::new() },
         }
     }
 }
