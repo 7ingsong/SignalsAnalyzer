@@ -498,7 +498,10 @@ pub struct IsdView {
 }
 
 /// Demodulate for a PhasePlane window, writing the running carrier / BR estimates to `live`
-/// (the window's tracked `Carrier` / `BR` fields read it once per frame).
+/// (the window's tracked `Carrier` / `BR` fields read it once per frame). With `corrected`
+/// (the ISD corrector is on, `Corr-ON`) the corrected signal is demodulated instead
+/// ([`sa_analysis::isd::IsdSession::demodulate_corrected`]).
+#[allow(clippy::too_many_arguments)]
 pub fn run_demod(
     win: u64,
     request: u64,
@@ -506,6 +509,7 @@ pub fn run_demod(
     sel: Selection,
     params: sa_analysis::phaseplane::DemodParams,
     live: crate::phaseplane_view::LiveTrack,
+    corrected: Option<Box<sa_analysis::isd::IsdSession>>,
     ctx: &JobContext,
 ) -> JobBody {
     let progress = job_progress(ctx, 1.0);
@@ -514,13 +518,17 @@ pub fn run_demod(
             *g = Some(t);
         }
     };
-    match sa_analysis::phaseplane::demodulate_tracked(
-        &signal,
-        &sel,
-        &params,
-        &progress,
-        &mut on_track,
-    ) {
+    let r = match &corrected {
+        Some(ses) => ses.demodulate_corrected(&params, &progress, &mut on_track),
+        None => sa_analysis::phaseplane::demodulate_tracked(
+            &signal,
+            &sel,
+            &params,
+            &progress,
+            &mut on_track,
+        ),
+    };
+    match r {
         Ok(r) => Ok(Ok(JobResult::Demod {
             win,
             request,
@@ -744,10 +752,10 @@ pub fn run_isd(
             Err(e) => return op_err("ISD corrector", e),
         },
     }
-    let degree = ses.params().degree.max(1);
+    // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum.
     let view = IsdView {
         after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
-        spectrum: ses.xn_spectrum(degree).ok(),
+        spectrum: ses.mode_spectrum().ok(),
     };
     Ok(Ok(JobResult::Isd {
         win,

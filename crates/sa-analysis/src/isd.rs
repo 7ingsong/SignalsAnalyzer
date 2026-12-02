@@ -137,6 +137,9 @@ pub struct IsdStep {
     pub dd: bool,
     /// Relative step size μ after the step.
     pub mu: f64,
+    /// The step lowered the MER below the best so far and was undone: the taps are the best
+    /// ones again (a user Step, [`IsdSession::step_with`]; `mer_db` is then their MER).
+    pub rolled_back: bool,
 }
 
 /// State of an ISD corrector run (Step / Stop / Reset / Auto, P-32).
@@ -160,6 +163,9 @@ pub struct IsdSession {
     mer_before: f64,
     /// Best taps so far and their MER (the initial spike to start with).
     best: (Vec<C64>, f64),
+    /// Smallest relative step a user Step starts its line search with (see
+    /// [`IsdSession::step_with`]); lowered after a rolled-back Step.
+    mu_restart: f64,
     range: (usize, usize),
     /// The source signal (shared samples, no copy) for the streamed output.
     sig: Signal,
@@ -175,6 +181,19 @@ const XN_HALF_WINDOW: usize = 32;
 /// X^N criterion of QAM needs a roughly open eye for its phase reference (without it 5 of 12
 /// records of the §13.2 channel stalled at ≈ 10 dB).
 pub const QAM_XN_WARMUP_STEPS: usize = 2;
+
+/// A user Step that ends this many dB below the best MER so far is rolled back.
+pub const ROLLBACK_DB: f64 = 0.1;
+
+/// A user Step's line search starts from at least this fraction of the initial μ.
+const MU_RESTART: f64 = 0.25;
+
+/// A Step's metrics and whether it was an AM warm-up Step.
+#[derive(Debug, Clone, Copy)]
+struct InnerStep {
+    step: IsdStep,
+    dd_warm: bool,
+}
 
 /// Margin (symbols) captured beyond the training span.
 const TRAIN_MARGIN: usize = 64;
@@ -253,6 +272,7 @@ impl IsdSession {
             before: Arc::from(Vec::new()),
             mer_before: f64::NAN,
             best: (Vec::new(), f64::NEG_INFINITY),
+            mu_restart: p.mu * MU_RESTART,
             range,
             sig: sig.clone(),
         };
@@ -307,9 +327,11 @@ impl IsdSession {
             })
             .collect();
         self.p.taps = l;
-        let mut spike = vec![C64::new(0.0, 0.0); l];
-        spike[l / 2] = C64::new(1.0, 0.0);
-        self.best = (spike, self.mer_before);
+        // The zero-padded (or trimmed) current taps are the reference now: with more taps the
+        // response is the same, so a later rollback must not fall back to the initial spike.
+        let y = normalized(&self.outputs(&self.w));
+        let (_, mer) = self.track(&y);
+        self.best = (self.w.clone(), mer);
     }
 
     /// Back to the centre-spike taps (history cleared).
@@ -318,6 +340,7 @@ impl IsdSession {
         self.w = vec![C64::new(0.0, 0.0); l];
         self.w[l / 2] = C64::new(1.0, 0.0);
         self.mu = self.p.mu;
+        self.mu_restart = self.p.mu * MU_RESTART;
         self.dd = false;
         self.warmup = self.xn_warmup();
         self.history.clear();
@@ -606,6 +629,18 @@ impl IsdSession {
             }
             e
         };
+        // The cost is evaluated on the power-normalized output ŷ = y/σ: its exact gradient
+        // uses e'ₖ = eₖ − c·ŷₖ, c = mean Re(ēₖ·ŷₖ) (dσ/σ = mean Re(ŷ̄ₖ·dyₖ)). Without the
+        // projection the step has a component along R·w (R the autocorrelation of the
+        // coloured T/2 input) that is not a mere scaling: on a constant-envelope signal
+        // (GMSK) it dominated, no step lowered the cost and every Auto press was a no-op.
+        let c = e
+            .iter()
+            .zip(y)
+            .map(|(ek, yk)| (ek.conj() * yk).re)
+            .sum::<f64>()
+            / n;
+        let e: Vec<C64> = e.iter().zip(y).map(|(ek, yk)| ek - yk * c).collect();
         let l = self.w.len();
         let h = l / 2;
         let mut g = vec![C64::new(0.0, 0.0); l];
@@ -674,7 +709,8 @@ impl IsdSession {
         (rot, mer, omega)
     }
 
-    /// Run one Step ([`IsdParams::blocks`] iterations); returns its metrics.
+    /// Run one Step ([`IsdParams::blocks`] iterations); returns its metrics. Same as
+    /// [`Self::step_with`] (a user Step).
     pub fn step(&mut self) -> IsdStep {
         match self.step_with(&sa_dsp::no_progress) {
             Ok(st) => st,
@@ -682,8 +718,44 @@ impl IsdSession {
         }
     }
 
-    /// [`Self::step`] that can be stopped between iterations (the iterations done are kept).
+    /// One user Step (SA's `Auto` button: "a single step"; repeated presses keep improving),
+    /// stoppable between iterations (the iterations done are kept).
+    ///
+    /// * It continues from the current taps, and its line search restarts from at least
+    ///   `μ₀/4` (μ₀ = [`IsdParams::mu`]): a Step at a (local) optimum leaves μ at its floor,
+    ///   which before `fix6` made every later press a no-op.
+    /// * A Step whose MER ends more than [`ROLLBACK_DB`] below the best so far is **rolled
+    ///   back** to the best taps (reported with [`IsdStep::rolled_back`]); the next Step then
+    ///   starts with a 4× smaller step, so pressing again explores a different, shorter
+    ///   path. The SA help does not say what a worsening step does; the output and the
+    ///   displays already use the best taps, so the corrector state follows them. The AM
+    ///   warm-up Steps of QAM in X^N mode are never rolled back (their MER may dip).
     pub fn step_with(&mut self, progress: Progress<'_>) -> Result<IsdStep, OpError> {
+        self.mu = self.mu.max(self.mu_restart);
+        let dd_before = self.dd;
+        let mut st = self.step_inner(progress)?;
+        let best = self.best.1;
+        if !st.dd_warm && st.step.mer_db < best - ROLLBACK_DB && !self.best.0.is_empty() {
+            self.w = self.best.0.clone();
+            self.dd = dd_before;
+            let y = normalized(&self.outputs(&self.w));
+            let (_, mer) = self.track(&y);
+            st.step.mer_db = mer;
+            st.step.cost_db = 10.0 * self.cost(&y).max(1e-30).log10();
+            st.step.dd = self.dd;
+            st.step.rolled_back = true;
+            self.mu_restart = (self.mu_restart * 0.25).max(self.p.mu * 1e-4);
+            self.mu = self.mu_restart;
+            st.step.mu = self.mu;
+        } else {
+            self.mu_restart = self.p.mu * MU_RESTART;
+        }
+        self.history.push(st.step);
+        Ok(st.step)
+    }
+
+    /// The iterations of one Step and its metrics (not yet in the history).
+    fn step_inner(&mut self, progress: Progress<'_>) -> Result<InnerStep, OpError> {
         let n = self.p.blocks;
         for i in 0..n {
             if progress(i as f32 / n as f32).is_break() {
@@ -708,15 +780,52 @@ impl IsdSession {
             self.best = (self.w.clone(), mer);
         }
         let cost = self.cost(&y);
-        let st = IsdStep {
-            step: self.history.len() + 1,
-            cost_db: 10.0 * cost.max(1e-30).log10(),
-            mer_db: mer,
-            dd: self.dd || was_warm && self.warmup == 0,
-            mu: self.mu,
-        };
-        self.history.push(st);
-        Ok(st)
+        Ok(InnerStep {
+            step: IsdStep {
+                step: self.history.len() + 1,
+                cost_db: 10.0 * cost.max(1e-30).log10(),
+                mer_db: mer,
+                dd: self.dd || was_warm && self.warmup == 0,
+                mu: self.mu,
+                rolled_back: false,
+            },
+            dd_warm: was_warm,
+        })
+    }
+
+    /// One line of the corrector's state for the output window and the CLI: the last Step's
+    /// MER against the MER before correction and the best so far, its cost, and whether it was
+    /// rolled back or changed nothing (converged for this criterion).
+    pub fn status_line(&self) -> Option<String> {
+        let l = self.history.last()?;
+        let prev = self.history.len().checked_sub(2).map(|i| self.history[i]);
+        let mut t = format!(
+            "ISD step {} ({}): MER {:.1} dB (before {:.1}, best {:.1}), cost {:.2} dB{}",
+            l.step,
+            self.p.mode_label(),
+            l.mer_db,
+            self.mer_before,
+            self.best.1.max(l.mer_db),
+            l.cost_db,
+            if l.dd { ", DD" } else { "" }
+        );
+        if l.rolled_back {
+            t.push_str(
+                " - rolled back: the step lowered the MER; the best taps are kept, the \
+                        next step is shorter",
+            );
+        } else if prev.is_some_and(|p| {
+            (l.mer_db - p.mer_db).abs() < 0.05 && (l.cost_db - p.cost_db).abs() < 0.05
+        }) || prev.is_none()
+            && (l.mer_db - self.mer_before).abs() < 0.05
+            && l.cost_db > -0.05
+        {
+            t.push_str(
+                " - no further improvement with this criterion (try the other Mode, N or \
+                        more taps)",
+            );
+        }
+        Some(t)
     }
 
     fn iterate(&mut self) {
@@ -762,7 +871,8 @@ impl IsdSession {
                 (i + 1) as f32 / max_steps as f32,
             );
             let prev = self.history.last().copied();
-            let st = self.step_with(&p)?;
+            let st = self.step_inner(&p)?.step;
+            self.history.push(st);
             let better = prev.is_none_or(|p| {
                 st.dd != p.dd || st.mer_db > p.mer_db + 0.05 || st.cost_db < p.cost_db - 0.05
             });
@@ -794,6 +904,7 @@ impl IsdSession {
                 mer_db: mer,
                 dd: self.dd,
                 mu: self.mu,
+                rolled_back: false,
             });
         }
     }
@@ -863,13 +974,9 @@ impl IsdSession {
         Ok((y.into(), OUTPUT_SPS * br, df))
     }
 
-    /// Spectrum of `y^N` of the corrected training fragment (4 samples per symbol for the plot) for the
-    /// P-30 display, with the expected lines `(N·Δf, N·Δf ± Br)` in Hz relative to the
-    /// carrier.
-    pub fn xn_spectrum(
-        &self,
-        n: u32,
-    ) -> Result<(sa_dsp::spectrum::PowerSpectrum, [f64; 3]), OpError> {
+    /// The corrected training fragment at 4 samples per symbol (the best taps' T/2 outputs,
+    /// interpolated ×2) and its PLL frequency (rad/symbol).
+    fn corrected_4sps(&self) -> Result<(Vec<Complex32>, f64), OpError> {
         let (k0, k1) = self.train_range();
         let taps = self.saved_taps();
         let y = normalized(&self.outputs_range(taps, k0, k1));
@@ -891,23 +998,107 @@ impl IsdSession {
         let br = self.p.br;
         let r = Resampler::new(2.0 * br, 4.0 * br, &ResampleParams::default());
         let y4 = r.process_complex(&y2, &sa_dsp::no_progress)?;
-        let w = sa_dsp::involution::power(&y4, n, sa_dsp::involution::Normalize::Magnitude);
-        let x: Samples = w.into();
-        let len = x.len();
-        let wp = sa_dsp::spectrum::WelchParams {
-            fft_size: len.next_power_of_two().clamp(256, 1 << 14),
-            ..Default::default()
-        };
-        let spec = sa_dsp::spectrum::welch(&x, (0, len), 4.0 * br, &wp, &sa_dsp::no_progress)
-            .map_err(|e| match e {
-                sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
-                sa_dsp::spectrum::SpectrumError::Invalid(m) => OpError::Invalid(m),
-            })?;
         let (_, _, om) = self.track_full(&y);
+        Ok((y4, om))
+    }
+
+    /// Spectrum of `y^N` of the corrected training fragment (4 samples per symbol for the plot) for the
+    /// P-30 display, with the expected lines `(N·Δf, N·Δf ± Br)` in Hz relative to the
+    /// carrier.
+    pub fn xn_spectrum(
+        &self,
+        n: u32,
+    ) -> Result<(sa_dsp::spectrum::PowerSpectrum, [f64; 3]), OpError> {
+        let (y4, om) = self.corrected_4sps()?;
+        let br = self.p.br;
+        let w = sa_dsp::involution::power(&y4, n, sa_dsp::involution::Normalize::Magnitude);
+        let spec = welch_of(w.into(), 4.0 * br)?;
         let df = om * br / TAU;
         let nf = f64::from(n) * df;
         Ok((spec, [nf, nf - br, nf + br]))
     }
+
+    /// AM mode's display (P-30, SA help item25: "one line of the clock frequency for AM
+    /// mode"): the spectrum of the envelope `|y|²` of the corrected training fragment, 0…2·Br,
+    /// with the lines `(0, Br, Br)` (DC, the clock line twice: the display draws one red and
+    /// two cyan lines). The clock line grows as the corrector restores the symbol shape.
+    pub fn clock_spectrum(&self) -> Result<(sa_dsp::spectrum::PowerSpectrum, [f64; 3]), OpError> {
+        let (y4, _) = self.corrected_4sps()?;
+        let br = self.p.br;
+        let e: Vec<f32> = y4.iter().map(|v| v.norm_sqr()).collect();
+        let spec = welch_of(Samples::Real(e.into()), 4.0 * br)?;
+        Ok((spec, [0.0, br, br]))
+    }
+
+    /// The display of the corrector's mode: [`Self::clock_spectrum`] in AM mode, else
+    /// [`Self::xn_spectrum`] of degree N.
+    pub fn mode_spectrum(&self) -> Result<(sa_dsp::spectrum::PowerSpectrum, [f64; 3]), OpError> {
+        if self.p.am && !self.p.xn {
+            self.clock_spectrum()
+        } else {
+            self.xn_spectrum(self.p.degree.max(1))
+        }
+    }
+
+    /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto
+    /// steps "set … n-Ary … and press Start"): demodulate the **corrected** signal — the
+    /// streamed output of [`Self::output`] (best taps, the whole fragment, re-timed at 8
+    /// samples per symbol) — with `params` (document Carrier / BR, n-Ary, PLL …). The
+    /// corrected signal is at baseband of the session's carrier and already matched-filtered
+    /// and re-timed, so it is demodulated with the carrier `params.carrier − session carrier`,
+    /// the session's Br, RRC and clock recovery off. Everything reported (the tracked values,
+    /// the final carrier, the symbols' frequency, `params`) is mapped back to the document:
+    /// carrier + session carrier, BR = the session's Br. `on_track` gets the mapped values.
+    pub fn demodulate_corrected(
+        &self,
+        params: &DemodParams,
+        progress: Progress<'_>,
+        on_track: &mut phaseplane::TrackSink<'_>,
+    ) -> Result<phaseplane::DemodResult, OpError> {
+        let fc0 = self.p.carrier;
+        let (y, sr, _) = self.output(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
+        let sig = Signal::new(y, sr, "ISD corrected");
+        let mut q = *params;
+        q.carrier = params.carrier - fc0;
+        q.br = self.p.br;
+        q.rrc = None;
+        q.clock_recovery = false;
+        let mut cb = |mut t: phaseplane::TrackPoint| {
+            t.carrier_hz += fc0;
+            on_track(t);
+        };
+        let mut r = phaseplane::demodulate_tracked(
+            &sig,
+            &Selection::default(),
+            &q,
+            &sa_dsp::progress::stage(progress, 0.5, 1.0),
+            &mut cb,
+        )?;
+        let offset = r.params.offset;
+        r.params = *params;
+        r.params.offset = offset;
+        r.stats.final_carrier_hz += fc0;
+        for t in &mut r.track {
+            t.carrier_hz += fc0;
+        }
+        for s in &mut r.symbols {
+            s.freq_hz = (f64::from(s.freq_hz) + fc0) as f32;
+        }
+        Ok(r)
+    }
+}
+
+/// Welch spectrum (FFT up to 2¹⁴) of a display stream.
+fn welch_of(x: Samples, sr: f64) -> Result<sa_dsp::spectrum::PowerSpectrum, OpError> {
+    let len = x.len();
+    let wp = sa_dsp::spectrum::WelchParams {
+        fft_size: len.next_power_of_two().clamp(256, 1 << 14),
+        ..Default::default()
+    };
+    sa_dsp::spectrum::welch(&x, (0, len), sr, &wp, &sa_dsp::no_progress).map_err(|e| match e {
+        sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
+        sa_dsp::spectrum::SpectrumError::Invalid(m) => OpError::Invalid(m),
+    })
 }
 
 /// Streaming fractionally spaced equalizer followed by a ×4 interpolator (2 → 8 samples

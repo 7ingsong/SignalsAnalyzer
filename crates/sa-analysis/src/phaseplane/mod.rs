@@ -18,8 +18,10 @@
 //!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
 //!    Lock is independent of the initial Fc error (tested to ±5 % of Br). Without a
-//!    significant X^M line the symbol-rate X^M at the best of 8 timing phases is tried, then
-//!    the coarse estimate if it is > 3σ from 0. **Limitation:** cross QAM-32 has no usable
+//!    significant X^M line (PSK: also on the 2048-symbol block) a PSK peak that passes
+//!    [`peak_significant`] is tried, then the symbol-rate X^M at the best of 8 timing phases,
+//!    then the coarse estimate if it is > 3σ from 0; otherwise the entered carrier is kept (a fragment
+//!    that starts in the noise before a burst no longer moves Fc by hundreds of Hz, fix6). **Limitation:** cross QAM-32 has no usable
 //!    4th-power line (its normalized 4th moment nearly cancels): it needs the carrier within
 //!    the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
 //!    **Known limitation (drift):** with a carrier drift of ≈ 5 Hz/s *and* a large initial
@@ -474,6 +476,70 @@ pub fn coarse_offset(x: &[Complex32], sr: f64) -> f64 {
         acc += C64::new(f64::from(v.re), f64::from(v.im));
     }
     acc.arg() * sr / TAU
+}
+
+/// `true` if the strongest line of `w` within ±`lim` Hz stands out of the band's noise: the
+/// largest power of three adjacent periodogram bins (a line smeared by Doppler or off-bin
+/// spreads into its neighbours, a noise peak does not) exceeds the threshold `t·mean` for a
+/// false alarm ≈ e⁻⁹ ≈ 1e-4 per block over the `B` bins of the band (mean bin power
+/// estimated robustly as median / ln 2). Measured margins: pure noise ≤ 16.7·mean and the
+/// user's GMSK fragment 12.2·mean against `t` ≈ 20.5 (B ≈ 400); PSK-16 at 5 Hz/s drift
+/// ≥ 29·mean against `t` ≈ 22 (B ≈ 1600).
+///
+/// This guards the AFC's fallback peak (taken when Measurement of Freq found no significant
+/// line). Its old test, a fixed 5 % of the mean magnitude, sat below the noise maximum: X^4
+/// of matched-filtered noise is coloured, and on pure noise its strongest peak in the band is
+/// ≈ 11 % of the mean magnitude. A GMSK burst with the V marker in the noise before it pulled
+/// the carrier +730 Hz in every PLL mode (`fix6`).
+pub fn peak_significant(w: &[Complex32], sr: f64, lim: f64) -> bool {
+    let n = w.len();
+    if n < 16 {
+        return false;
+    }
+    let len = n.next_power_of_two();
+    let mut buf: Vec<rustfft::num_complex::Complex<f64>> = w
+        .iter()
+        .map(|v| rustfft::num_complex::Complex::new(f64::from(v.re), f64::from(v.im)))
+        .chain(std::iter::repeat(rustfft::num_complex::Complex::new(
+            0.0, 0.0,
+        )))
+        .take(len)
+        .collect();
+    rustfft::FftPlanner::new()
+        .plan_fft_forward(len)
+        .process(&mut buf);
+    let df = sr / len as f64;
+    // Band bins in frequency order (negative frequencies first).
+    let mut band: Vec<f64> = (0..len)
+        .map(|j| (j + len / 2) % len)
+        .filter(|&k| {
+            let f = if k <= len / 2 {
+                k as f64 * df
+            } else {
+                (k as f64 - len as f64) * df
+            };
+            f.abs() <= lim
+        })
+        .map(|k| buf[k].norm_sqr())
+        .collect();
+    let p3 = band
+        .windows(3)
+        .map(|w| w[0] + w[1] + w[2])
+        .fold(0.0, f64::max);
+    if band.len() < 8 {
+        return false;
+    }
+    band.sort_by(f64::total_cmp);
+    let mean = band[band.len() / 2] / std::f64::consts::LN_2;
+    // Zero padding makes neighbouring bins dependent: count the independent ones.
+    let b = (band.len() as f64 * n as f64 / len as f64).max(2.0);
+    // Sum of 3 exponential bins: P(X > t) ≈ e^{−t}·t²/2; the maximum over B bins exceeds t
+    // with probability ≈ e⁻⁹ when t = ln B + 9 + 2·ln t − ln 2 (fixed point).
+    let mut t = b.ln() + 9.0;
+    for _ in 0..8 {
+        t = b.ln() + 9.0 + 2.0 * t.ln() - std::f64::consts::LN_2;
+    }
+    mean > 0.0 && p3 > t * mean
 }
 
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
@@ -1003,7 +1069,8 @@ impl SymbolSync {
         }
         // Without a significant line (weak QAM-32 X^4, or a line smeared by Doppler):
         // 1. the symbol-rate X^M at the best timing phase;
-        // 2. PSK: the strongest X^M peak if it holds > 5 % of the mean magnitude (as before);
+        // 2. PSK: the strongest X^M peak if it holds > 5 % of the mean magnitude and stands out
+        //    of the band's periodogram ([`peak_significant`]; a noise peak must not move Fc);
         // 3. the coarse estimate of the *first* block (the start frequency) if > 3σ from 0;
         // otherwise the entered carrier is kept.
         let line = line.or_else(|| {
@@ -1012,19 +1079,32 @@ impl SymbolSync {
             }
             let t = sa_dsp::measure::tone(&ws, self.out_rate, -lim, lim)?;
             let mean_abs = w.iter().map(|v| f64::from(v.norm())).sum::<f64>() / n as f64;
-            (t.amp > 0.05 * mean_abs).then_some(sa_dsp::measure::LineMeasurement {
-                freq: t.freq,
-                amp: t.amp,
-                snr_db: f64::NAN,
-                noise_bw_hz: 0.0,
-                uncertainty_hz: f64::NAN,
-                samples_used: n,
-                decimation: 1,
-                duration_s: n as f64 / self.out_rate,
-                status: sa_dsp::measure::LineStatus::Ok,
-                window: sa_dsp::measure::RefineWindow::Rect,
-            })
+            (t.amp > 0.05 * mean_abs && peak_significant(&w[..n], self.out_rate, lim)).then_some(
+                sa_dsp::measure::LineMeasurement {
+                    freq: t.freq,
+                    amp: t.amp,
+                    snr_db: f64::NAN,
+                    noise_bw_hz: 0.0,
+                    uncertainty_hz: f64::NAN,
+                    samples_used: n,
+                    decimation: 1,
+                    duration_s: n as f64 / self.out_rate,
+                    status: sa_dsp::measure::LineStatus::Ok,
+                    window: sa_dsp::measure::RefineWindow::Rect,
+                },
+            )
         });
+        // PSK: neither a significant line nor a significant peak on the first 512 symbols
+        // (e.g. the V fragment starts in the noise before a burst; a weak line such as the X^4
+        // line of GMSK): the long block. Last, because a drift smears its line and the comb
+        // pick can then land Br/M off (see the module docs).
+        let mut line = line;
+        if line.is_none() && !self.c.kind().is_qam() && nc > n {
+            let (w2, ws2, l2) = measure_on(nc);
+            if l2.is_some() {
+                (w, ws, line, n) = (w2, ws2, l2, nc);
+            }
+        }
         let Some(t) = line else {
             if let Some((df, th)) = self.symbol_rate_afc(nc, m) {
                 self.omega = TAU * df / br;

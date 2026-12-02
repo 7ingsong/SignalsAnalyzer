@@ -18,7 +18,7 @@
 //! `Carrier` / `BR` (copied from the global Sc / Br when the window opens, spec §3.3; Enter
 //! commits; while a `Start` run goes they follow the demodulator's carrier PLL and clock loop,
 //! see below) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
-//! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick / Hard, `AutoReset`,
+//! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
 //! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode, playback speed); then S/N
 //! with `Offset mode detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the
 //! sliders `Trimming` / `Delay` / `Points...` / `Contrast`, progress; buttons `Start`
@@ -259,6 +259,15 @@ pub struct PhasePlaneWin {
     /// In SA the corrector is used again with `Auto` after `Start` (help item29); a user
     /// edit, a peak click or `Reset` makes it follow the fields again.
     isd_cb: Option<(f64, f64)>,
+    /// ISD generation of the corrected signal the running demodulation job uses (`None`: the
+    /// document itself).
+    pub demod_isd: Option<u64>,
+    /// ISD generation of the corrected signal [`Self::result`] was demodulated from.
+    result_isd: Option<u64>,
+    /// Screenshot mode: more single `Auto` steps to run after the current ISD job.
+    pub isd_more_steps: usize,
+    /// Screenshot mode: press `Start` once the ISD job sequence ends.
+    pub start_after_isd: bool,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -397,7 +406,23 @@ impl PhasePlaneWin {
             stopped_at: None,
             restart_on_result: false,
             isd_cb: None,
+            demod_isd: None,
+            result_isd: None,
+            isd_more_steps: 0,
+            start_after_isd: false,
         }
+    }
+
+    /// `Corr-ON`: the corrector has made at least one step since its last Reset. Its
+    /// generation (changes with every step) when on: `Start` then demodulates the corrected
+    /// signal (SA help item29: after the Auto steps, set n-Ary and press Start; `Reset` turns
+    /// the corrector off).
+    pub fn corr_on(&self) -> Option<u64> {
+        self.isd
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.history().is_empty())
+            .then_some(self.isd.generation)
     }
 
     /// Force the heatmap to be rebuilt (new ISD result).
@@ -448,6 +473,11 @@ impl PhasePlaneWin {
     /// after the previous run left its tracked values in them) and, with `Life`, play the
     /// symbols back; the fields follow the tracked values until the run ends.
     pub fn press_start(&mut self) {
+        // With the corrector on, the plane shows the demodulation of the corrected signal
+        // (not the corrector's training symbols).
+        if self.corr_on().is_some() {
+            self.isd.show = false;
+        }
         let stale = self.computing || !self.result.as_ref().is_some_and(|r| self.is_current(r));
         if stale {
             self.dirty = true;
@@ -463,13 +493,14 @@ impl PhasePlaneWin {
     }
 
     /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
-    /// in the result).
+    /// in the result) from the current signal (the corrected one while `Corr-ON`, after the
+    /// last corrector step).
     fn is_current(&self, r: &DemodResult) -> bool {
         let mut q = r.params;
         if self.params.offset == OffsetMode::Auto {
             q.offset = OffsetMode::Auto;
         }
-        q == self.params
+        q == self.params && self.result_isd == self.corr_on()
     }
 
     /// `Break`: stop the playback and a running demodulation; the values shown now stay in
@@ -525,6 +556,7 @@ impl PhasePlaneWin {
             self.pos = r.symbols.len() as f64;
         }
         self.result = Some(Arc::new(r));
+        self.result_isd = self.demod_isd;
         // Everything derived from the previous result is stale (also what was cached while
         // the new job ran, when `request` had already been bumped).
         self.result_gen += 1;
@@ -737,7 +769,14 @@ impl PhasePlaneWin {
         p.text(
             rect.left_top() + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
-            if is_isd {
+            if is_isd
+                && self.isd.session.as_ref().is_some_and(|s| {
+                    let q = s.params();
+                    q.am && !q.xn
+                })
+            {
+                "AM: envelope of the corrected signal (cyan: clock line at Br)"
+            } else if is_isd {
                 "X^N of the corrected signal"
             } else {
                 "Click on the peak of the carrier"
@@ -901,11 +940,7 @@ impl PhasePlaneWin {
                     });
                     ui.checkbox(&mut self.isd.params.improved, "(B)")
                         .on_hover_text("Improved algorithm: decision-directed once reliable");
-                    let on = self
-                        .isd
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| !s.history().is_empty());
+                    let on = self.corr_on().is_some();
                     ui.label(if on {
                         RichText::new("Corr-ON")
                             .strong()
@@ -942,7 +977,11 @@ impl PhasePlaneWin {
                             run_ok,
                             egui::Button::new("Auto").min_size(Vec2::new(64.0, 0.0)),
                         )
-                        .on_hover_text("One correction step (repeat 4–5 times)")
+                        .on_hover_text(
+                        "One correction step from the current taps; repeat to keep improving. A \
+                         step that lowers the MER is rolled back. Then Start demodulates the \
+                         corrected signal (Corr-ON).",
+                    )
                         .on_disabled_hover_text(
                             "Press Reset to apply the changed carrier / Br / RRC / constellation",
                         )
@@ -972,7 +1011,10 @@ impl PhasePlaneWin {
                             !busy,
                             egui::Button::new("Reset").min_size(Vec2::new(64.0, 0.0)),
                         )
-                        .on_hover_text("Corrector off (a new session with the current parameters)")
+                        .on_hover_text(
+                            "Corrector off (Corr-OFF): Start demodulates the original signal \
+                             again; a new session with the current parameters",
+                        )
                         .clicked()
                     {
                         self.isd.session = None;
@@ -1055,17 +1097,18 @@ impl PhasePlaneWin {
                 text.push_str(&format!("! {w}\n"));
             }
         }
-        if let Some(s) = &self.isd.session
-            && let Some(l) = s.history().last()
-        {
-            text.push_str(&format!(
-                "ISD step {}: MER {:.1} dB (before {:.1}), cost {:.1} dB{}\n",
-                l.step,
-                l.mer_db,
-                s.mer_before(),
-                l.cost_db,
-                if l.dd { ", DD" } else { "" }
-            ));
+        if let Some(line) = self.isd.session.as_ref().and_then(|s| s.status_line()) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if self.corr_on().is_some() {
+            text.push_str(
+                if self.result_isd.is_some() && self.result_isd == self.corr_on() {
+                    "Constellation: the corrected signal\n"
+                } else {
+                    "Corr-ON: Start demodulates the corrected signal\n"
+                },
+            );
         }
         if !self.angle_marks.is_empty() {
             text.push_str("No.  angle   diff\n");
@@ -1546,18 +1589,39 @@ impl PhasePlaneWin {
                     });
                     ui.vertical(|ui| {
                         group(ui, "PLL", |ui| {
-                            for (s, l) in [
-                                (PllSpeed::Slow, "Slow"),
-                                (PllSpeed::Medium, "Medium"),
-                                (PllSpeed::Fast, "Quick"),
+                            // SA 6.2.6.3 also shows a fourth button, `Hard`; the help never
+                            // describes it (fix6: help items 11/25/29/40/276/279/289 and the
+                            // 6.2.6.x update notes), so it is not offered rather than shown
+                            // as a dead control.
+                            for (s, l, tip) in [
+                                (
+                                    PllSpeed::Slow,
+                                    "Slow",
+                                    "Narrow loops (carrier B_n·T 0.002, clock 0.001): precise, \
+                                     slow to acquire; makes almost no effort to follow the \
+                                     signal and does not run away on strong differences \
+                                     (SA help, 6.0.4.8)",
+                                ),
+                                (
+                                    PllSpeed::Medium,
+                                    "Medium",
+                                    "Carrier B_n·T 0.01, clock 0.004",
+                                ),
+                                (
+                                    PllSpeed::Fast,
+                                    "Quick",
+                                    "Wide loops (carrier B_n·T 0.04, clock 0.01): fast \
+                                     acquisition, follows Doppler; noisier estimates",
+                                ),
                             ] {
-                                ui.radio_value(&mut self.params.pll, s, l);
+                                ui.radio_value(&mut self.params.pll, s, l)
+                                    .on_hover_text(tip);
                             }
-                            ui.add_enabled(false, egui::RadioButton::new(false, "Hard"))
-                                .on_disabled_hover_text(
-                                    "SA 6.2.6.3 \"Hard\" loop: not available in this engine",
-                                );
-                        });
+                        })
+                        .on_hover_text(
+                            "Time constant of the carrier PLL, the clock loop and the AGC. The \
+                             initial carrier comes from the X^N line (AFC) in every mode.",
+                        );
                         // P-19 mapping: NonStop = continuous (two passes), AutoReset = reset
                         // of the generators and the PLL before every pass.
                         if !self.continuous {
@@ -2408,6 +2472,101 @@ mod tests {
         w.params.pll = PllSpeed::Slow;
         w.press_start();
         assert!(w.dirty);
+    }
+
+    /// fix6: with the corrector on (Corr-ON) `Start` demodulates the corrected signal and
+    /// the plane shows it (not the corrector's training symbols); after another corrector step
+    /// the result is stale and the next `Start` demodulates again; `Reset` (corrector off)
+    /// makes `Start` use the original signal. The job is emulated as `start_demod` +
+    /// `loader::run_demod` run it.
+    #[test]
+    fn start_with_corr_on_demodulates_the_corrected_signal() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        let s = psk4_signal(60_000);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        sh.set_sc(1800.0);
+        let mut w = PhasePlaneWin::new(
+            1,
+            DocId(1),
+            "t".into(),
+            Selection::default(),
+            &SignalParams::default(),
+            &sh,
+            0.0,
+        );
+        w.life = false;
+        let job = |w: &mut PhasePlaneWin| {
+            let ctx = egui::Context::default();
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                actions = w.ui(ui, &SignalParams::default(), &[]);
+            });
+            out.textures_delta.clear();
+            w.sp_computing = false;
+            if !actions.contains(&PpAction::Demod) {
+                return false;
+            }
+            w.demod_isd = w.corr_on();
+            let r = match w.demod_isd.and(w.isd.session.as_ref()) {
+                Some(ses) => ses
+                    .demodulate_corrected(&w.params, &sa_dsp::no_progress, &mut |_| {})
+                    .unwrap(),
+                None => phaseplane::demodulate(
+                    &s,
+                    &Selection::default(),
+                    &w.params,
+                    &sa_dsp::no_progress,
+                )
+                .unwrap(),
+            };
+            w.set_result(r);
+            true
+        };
+        assert!(job(&mut w));
+        assert!(w.corr_on().is_none());
+        // Two Auto steps: Corr-ON, the plane shows the training symbols.
+        let ip = IsdParams {
+            carrier: w.params.carrier,
+            br: w.params.br,
+            training: 3000,
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&s, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        ses.step();
+        w.isd.session = Some(ses.clone());
+        w.isd.generation += 1;
+        w.isd.show = true;
+        let g1 = w.corr_on().expect("Corr-ON");
+        // Start: the old (uncorrected) result is stale → a new demodulation of the corrected
+        // signal; the plane leaves the training symbols.
+        w.press_start();
+        assert!(!w.isd.show);
+        assert!(job(&mut w), "Start must demodulate again");
+        assert_eq!(w.result_isd, Some(g1));
+        assert!(w.result.as_ref().is_some_and(|r| w.is_current(r)));
+        // The run ends: the tracked values (document units) become the fields; nothing more.
+        assert!(!job(&mut w));
+        assert!(
+            (w.params.carrier - 1800.0).abs() < 2.0,
+            "{}",
+            w.params.carrier
+        );
+        // Another step: the result is stale again; Start re-demodulates.
+        ses.step();
+        w.isd.session = Some(ses);
+        w.isd.generation += 1;
+        w.press_start();
+        assert!(job(&mut w));
+        assert_eq!(w.result_isd, w.corr_on());
+        assert!(!job(&mut w));
+        // Reset: corrector off → Start uses the original signal.
+        w.isd.session = None;
+        w.isd.generation += 1;
+        w.press_start();
+        assert!(job(&mut w));
+        assert_eq!(w.result_isd, None);
     }
 
     /// Review: Start with parameters the demodulator refuses ends the run (the window settles,

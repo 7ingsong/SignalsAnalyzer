@@ -1296,6 +1296,7 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Isd { win, session, view })) => {
+                    let mut more = false;
                     if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
                         w.isd.busy = false;
                         w.isd.error = None;
@@ -1303,6 +1304,17 @@ impl SaApp {
                         w.isd.view = *view;
                         w.isd.generation += 1;
                         w.tex_dirty();
+                        // Screenshot mode: further single steps, then Start.
+                        if w.isd_more_steps > 0 {
+                            w.isd_more_steps -= 1;
+                            more = true;
+                        } else if w.start_after_isd {
+                            w.start_after_isd = false;
+                            w.press_start();
+                        }
+                    }
+                    if more {
+                        self.start_isd(win, crate::loader::IsdTask::Step);
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Involution {
@@ -1659,6 +1671,7 @@ impl SaApp {
             return;
         };
         let mut isd_task = None;
+        let mut isd_steps: Option<usize> = None;
         let mut start = false;
         for (k, v) in kv {
             let num = v.parse::<f64>().ok();
@@ -1709,6 +1722,9 @@ impl SaApp {
                     isd_task = Some(true);
                 }
                 "isd_degree" | "degree" => w.isd.params.degree = num.map_or(4, |n| n as u32),
+                "isd_steps" => isd_steps = num.map(|n| n as usize),
+                "isd_blocks" => w.isd.params.blocks = num.map_or(30, |n| n as usize),
+                "start_after_isd" => w.start_after_isd = v != "0" && v != "off",
                 "isd_before" => w.isd.show_after = v == "0",
                 "then_n" | "then_n_ary" => w.then_n_ary = num.map(|n| n as u32),
                 "life" => w.life = v != "0" && v != "off",
@@ -1725,7 +1741,14 @@ impl SaApp {
             // As the Start button: the Carrier / BR fields end on the tracked values.
             w.press_start();
         }
-        if isd_task.is_some() {
+        if let Some(n) = isd_steps {
+            // As pressing `Auto` n times (single steps), not "Run to convergence".
+            w.isd_more_steps = n.saturating_sub(1);
+            if w.isd.params.am == w.isd.params.xn && isd_task.is_none() {
+                (w.isd.params.am, w.isd.params.xn) = (false, true);
+            }
+        }
+        if isd_task.is_some() || isd_steps.is_some() {
             let mut p = w.isd.params;
             p.carrier = w.params.carrier;
             p.br = w.params.br;
@@ -1733,7 +1756,14 @@ impl SaApp {
             p.n_ary = w.params.n_ary;
             p.rrc = w.params.rrc;
             let id = w.id;
-            self.start_isd(id, crate::loader::IsdTask::NewAuto(p, 40));
+            self.start_isd(
+                id,
+                if isd_steps.is_some() {
+                    crate::loader::IsdTask::NewStep(p)
+                } else {
+                    crate::loader::IsdTask::NewAuto(p, 40)
+                },
+            );
         }
     }
 
@@ -1746,6 +1776,13 @@ impl SaApp {
         w.live = crate::phaseplane_view::LiveTrack::default();
         let live = w.live.clone();
         let (req, sel, params, doc) = (w.request, w.sel, w.params, w.doc);
+        // Corr-ON: demodulate the corrected signal (the session is cheap to clone: shared
+        // samples and the training span).
+        w.demod_isd = w.corr_on();
+        let corrected = w
+            .demod_isd
+            .and(w.isd.session.as_ref())
+            .map(|s| Box::new(s.clone()));
         let Some(node) = self.graph.get(doc) else {
             return;
         };
@@ -1756,9 +1793,13 @@ impl SaApp {
             return;
         }
         let signal = node.signal.clone();
-        let label = format!("PhasePlane ({})", short_title(&node.title));
+        let label = if corrected.is_some() {
+            format!("PhasePlane, ISD corrected ({})", short_title(&node.title))
+        } else {
+            format!("PhasePlane ({})", short_title(&node.title))
+        };
         let h = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::run_demod(win, req, signal, sel, params, live, ctx)
+            loader::run_demod(win, req, signal, sel, params, live, corrected, ctx)
         });
         self.push_win_job(label, h, win, WinJob::Demod);
     }
