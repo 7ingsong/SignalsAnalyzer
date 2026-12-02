@@ -114,6 +114,9 @@ const EDGE_EXT_SNR_DB: f32 = 6.0;
 const EDGE_EXT_STEP_DB: f32 = 6.0;
 const EDGE_EXT_BELOW_DB: f32 = 26.0;
 
+/// Largest LS correction (samples per symbol) Sync to pilot / Auto takes as plausible.
+const MAX_LS_STEP: f64 = 0.05;
+
 /// Smallest separation (rad) of the model-A and model-B predictions for the formation test.
 const FORMATION_MIN_SEP: f64 = 0.15;
 
@@ -575,8 +578,10 @@ pub(crate) fn occupancy_from(
     // copies are removed below.
     if let Some(v) = snr_ok {
         let ok = |i: usize, j: usize| {
+            let b = bin0 + i as i64;
             inband.get(i).copied().unwrap_or(true)
-                && (!real || bin0 + i as i64 > 0)
+                // Real records: not 0 Hz nor SR/2 (the `edge` rule above).
+                && (!real || (b > 0 && b != power_db.len() as i64 / 2))
                 && v[i].is_finite()
                 && v[i] >= EDGE_EXT_SNR_DB
                 && power_db[i] > level_db - EDGE_EXT_BELOW_DB
@@ -871,7 +876,7 @@ impl PilotModel {
 }
 
 /// Residual correction from a pilot (O-33) or all pilots (O-36).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PilotSync {
     /// New virtual shift (current + residual), Hz.
     pub offset_hz: f64,
@@ -881,6 +886,10 @@ pub struct PilotSync {
     pub ls: f64,
     /// Rotation that puts the pilot at phase 0, rad.
     pub rotation: f64,
+    /// The correction rests on a choice the data do not settle (pilot model, or a residual
+    /// equal to the grid rotation of a whole-bin shift): what was assumed and the alternative.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// Result of [`analyze_channels`].
@@ -1618,17 +1627,6 @@ impl ChannelAnalysis {
         }
     }
 
-    /// The part of a channel's rotation per symbol `omega` that is a fine frequency offset.
-    /// A shift of m whole bins rotates every channel by `2π·m·Shift·LS/SR = 2π·m·(1 + K) ≡
-    /// 2π·m·K` per symbol (the grid rotation, [`ChannelParams::symbol_rotation`]): it is a
-    /// relabelling of the bins, not an offset. With the grid rotation known it is removed;
-    /// otherwise the smallest residual `ω − 2π·m·K` (|m| ≤ ⌈1/K⌉) is taken, i.e. a residual
-    /// beyond ±Br·K/2 is not told from a bin shift (WinDRM, K 1/4, pilots at −π/2 per symbol:
-    /// auto-correct moved the shift by Br/4 = 9.37 Hz and lost 45 of 51 channels).
-    fn fine_rotation(&self, omega: f64) -> f64 {
-        self.fine_rotation_n(omega, 1.0)
-    }
-
     /// SA's formation model from the data. Data channels: `z_b = mean (u_k·u*_{k−1})⁴` of the
     /// unit relative values (service symbols left out; the 4th power removes BPSK / QPSK /
     /// π/4-DQPSK steps and keeps a QAM's mean). Model A predicts the same orientation in
@@ -1647,7 +1645,8 @@ impl ChannelAnalysis {
         if !(k.is_finite() && k > 0.0) || self.nsym < 16 {
             return FormationModel::Undetermined;
         }
-        let pilot_bins: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        let mut pilot_bins: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        pilot_bins.extend(self.dc_carrier);
         let svc = |kk: usize| self.is_service(kk);
         let rel4 = |b: i64| -> Option<C64> {
             let v = self.channel(b);
@@ -1693,12 +1692,6 @@ impl ChannelAnalysis {
                 super::wrap(s_hat - s_b, TAU).abs(),
             );
             let sep = s_b.abs();
-            if std::env::var_os("SA_DBG").is_some() {
-                eprintln!(
-                    "DBG formation K {k:.5} s_b {s_b:.3} s_hat {s_hat:.3} r {r:.2} se {se:.3} n {}",
-                    ds.len()
-                );
-            }
             if r < 0.7 || se > sep / 6.0 {
                 None
             } else if da <= sep / 3.0 && db >= 2.0 * sep / 3.0 {
@@ -1709,8 +1702,9 @@ impl ChannelAnalysis {
                 None
             }
         };
-        // Pilot pairs: equal rotation (A) or 2π·K·(b₂ − b₁) apart (B).
-        let mut pilot_b: Option<bool> = None;
+        // Pilot pairs: equal rotation (A) or 2π·K·(b₂ − b₁) apart (B); every decisive pair
+        // votes, mixed votes decide nothing.
+        let (mut votes_a, mut votes_b) = (0usize, 0usize);
         for (i, p1) in self.pilots.iter().enumerate() {
             for p2 in &self.pilots[i + 1..] {
                 let pred = super::wrap(TAU * k * (p2.bin - p1.bin) as f64, TAU);
@@ -1720,23 +1714,170 @@ impl ChannelAnalysis {
                 let d = p2.omega - p1.omega;
                 let (da, db) = (super::wrap(d, TAU).abs(), super::wrap(d - pred, TAU).abs());
                 if da <= pred.abs() / 3.0 && db >= 2.0 * pred.abs() / 3.0 {
-                    pilot_b = Some(pilot_b.unwrap_or(false));
+                    votes_a += 1;
                 } else if db <= pred.abs() / 3.0 && da >= 2.0 * pred.abs() / 3.0 {
-                    pilot_b = Some(true);
+                    votes_b += 1;
                 }
             }
         }
-        match (data_model, pilot_b, self.pilots.len()) {
-            (Some(FormationModel::A), Some(true), _) => FormationModel::C,
-            (Some(FormationModel::A), None, 1) => FormationModel::AOrC,
-            (Some(m), _, _) => m,
-            (None, Some(false), _) => FormationModel::Undetermined,
-            (None, Some(true), _) => FormationModel::Undetermined,
-            (None, None, _) => FormationModel::Undetermined,
+        let pilot_b = match (votes_a, votes_b) {
+            (0, 0) => None,
+            (_, 0) => Some(false),
+            (0, _) => Some(true),
+            _ => return FormationModel::Undetermined,
+        };
+        match (data_model, pilot_b) {
+            (Some(FormationModel::A), Some(true)) => FormationModel::C,
+            (Some(FormationModel::A), Some(false)) => FormationModel::A,
+            // Pilots whose model the data do not show (one pilot, or every pair skipped).
+            (Some(FormationModel::A), None) if !self.pilots.is_empty() => FormationModel::AOrC,
+            (Some(m), _) => m,
+            (None, _) => FormationModel::Undetermined,
         }
     }
 
-    /// O-33 sync to the pilot in bin `b` (any channel; meaningful for a pilot).
+    /// K = LG/LU at this SR (from the fractional LS and LU).
+    fn k_now(&self) -> f64 {
+        let luf = self.params.lu_frac.unwrap_or(self.params.lu as f64);
+        (self.params.ls - luf) / luf
+    }
+
+    /// Fit of channel rotations per symbol `pts` = (bin, ω, weight), each already free of the
+    /// known rotations: wrapped relative to their weighted circular mean (no split at ±π),
+    /// then `ω_b = α + β·b` by weighted least squares. Returns (α wrapped to ±π, β, resultant
+    /// of the residuals).
+    fn fit_rotations(pts: &[(f64, f64, f64)]) -> (f64, f64, f64) {
+        let mean = pts
+            .iter()
+            .map(|p| C64::from_polar(p.2, p.1))
+            .sum::<C64>()
+            .arg();
+        let y: Vec<(f64, f64, f64)> = pts
+            .iter()
+            .map(|p| (p.0, mean + super::wrap(p.1 - mean, TAU), p.2))
+            .collect();
+        let sw: f64 = y.iter().map(|p| p.2).sum::<f64>().max(1e-300);
+        let mx = y.iter().map(|p| p.2 * p.0).sum::<f64>() / sw;
+        let my = y.iter().map(|p| p.2 * p.1).sum::<f64>() / sw;
+        let sxx: f64 = y.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
+        let beta = if sxx > 0.0 && y.len() >= 2 {
+            y.iter().map(|p| p.2 * (p.0 - mx) * (p.1 - my)).sum::<f64>() / sxx
+        } else {
+            0.0
+        };
+        let alpha = my - beta * mx;
+        let res = y
+            .iter()
+            .map(|p| C64::from_polar(p.2, p.1 - alpha - beta * p.0))
+            .sum::<C64>()
+            .norm()
+            / sw;
+        (super::wrap(alpha, TAU), beta, res)
+    }
+
+    /// Correction from pilots `(bin, ω, coherence)`. Known rotations are removed from every
+    /// pilot before the fit: the grid rotation [`ChannelParams::symbol_rotation`] (a whole-bin
+    /// shift turns every channel by 2π·m·K per symbol; unknown: m = 0 — no guessed bin shift)
+    /// and, for a model-B pilot, its own turn 2π·K·b. The pilot model is the formation's (A:
+    /// no turn; B / C: the turn); when the formation does not tell (A or C, undecided), both are
+    /// fitted and the one with the smaller residual taken, with a warning naming the other
+    /// (WinDRM: the three pilots at −π/2 per symbol are 2π·K·b for K 1/4; MIL-39: the pilot's
+    /// −0.880 rad is 2π·(17/64)·7). With ≥ 2 pilots the slope gives the LS error.
+    fn pilot_correction(&self, pilots: &[(i64, f64, f64)], phase: f64) -> PilotSync {
+        let k = self.k_now();
+        let r0 = self.params.symbol_rotation.unwrap_or(0.0);
+        let hyps: &[bool] = match self.formation {
+            FormationModel::A => &[false],
+            FormationModel::B | FormationModel::C => &[true],
+            FormationModel::AOrC | FormationModel::Undetermined => &[false, true],
+        };
+        let fits: Vec<(bool, (f64, f64, f64))> = hyps
+            .iter()
+            .map(|&b_model| {
+                let pts: Vec<(f64, f64, f64)> = pilots
+                    .iter()
+                    .map(|&(b, w, c)| {
+                        let turn = if b_model && k.is_finite() {
+                            TAU * k * b as f64
+                        } else {
+                            0.0
+                        };
+                        (b as f64, super::wrap(w - r0 - turn, TAU), c)
+                    })
+                    .collect();
+                (b_model, Self::fit_rotations(&pts))
+            })
+            .collect();
+        // A hypothesis fits when the pilots agree with it (resultant ≥ 0.9) and the LS error it
+        // implies is plausible (≤ MAX_LS_STEP: ADP's LS is far better; the wrong pilot model
+        // turns the pilots linearly in b, which the slope would absorb as an LS error of up to
+        // LG samples). Fitting ones first, then the smaller residual.
+        let lu = self.params.lu as f64;
+        let fits_ok =
+            |f: &(bool, (f64, f64, f64))| f.1.2 >= 0.9 && (f.1.1 * lu / TAU).abs() <= MAX_LS_STEP;
+        let pick = fits
+            .iter()
+            .max_by(|a, b| {
+                let key = |f: &(bool, (f64, f64, f64))| (fits_ok(f), -f.1.0.abs());
+                let (ka, kb) = (key(a), key(b));
+                ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+            })
+            .copied()
+            .unwrap_or((false, (0.0, 0.0, 0.0)));
+        let (b_model, (alpha, beta, _)) = pick;
+        let to_hz = |a: f64| a * self.sr / (TAU * self.params.ls);
+        let residual = to_hz(alpha);
+        let mut warning = None;
+        // The other pilot model is named only when it fits the pilots as well.
+        if let Some(other) = fits.iter().find(|f| f.0 != b_model)
+            && fits_ok(other)
+            && super::wrap(other.1.0 - alpha, TAU).abs() > 0.05
+        {
+            warning = Some(format!(
+                "pilots taken as model {} (residual {:+.4} Hz); as model {} it would be {:+.4} Hz",
+                if b_model { "B" } else { "A" },
+                residual,
+                if b_model { "A" } else { "B" },
+                to_hz(other.1.0)
+            ));
+        }
+        if self.params.symbol_rotation.is_none() && k.is_finite() && k > 1e-3 && alpha.abs() > 0.15
+        {
+            // The residual equals the grid rotation of a shift by m whole bins: a relabelling
+            // of the bins, or a real offset — the data do not tell (no guessed m).
+            let m_max = (1.0 / k).ceil().min(256.0) as i64;
+            if let Some(m) = (-m_max..=m_max)
+                .filter(|&m| m != 0)
+                .find(|&m| super::wrap(alpha - TAU * m as f64 * k, TAU).abs() < 0.1)
+            {
+                warning = Some(format!(
+                    "the residual {residual:+.4} Hz is the turn of a shift by {m} whole bin(s) \
+                     (2π·{m}·K per symbol): a relabelling of the bins or a real offset — with an \
+                     exact K (ADP) the grid rotation is known"
+                ));
+            }
+        }
+        // An implausible LS step is not applied.
+        let eps = -beta * lu / TAU;
+        let ls = if eps.abs() <= MAX_LS_STEP {
+            self.params.ls + eps
+        } else {
+            warning.get_or_insert_with(|| {
+                format!("the pilots do not fit one model (LS step {eps:+.3} samples): LS unchanged")
+            });
+            self.params.ls
+        };
+        PilotSync {
+            offset_hz: self.params.offset_hz + residual,
+            residual_hz: residual,
+            ls,
+            rotation: super::wrap(self.params.rotation + phase, TAU),
+            warning,
+        }
+    }
+
+    /// O-33 sync to the pilot in bin `b` (any channel; meaningful for a pilot): the residual
+    /// frequency of its rotation per symbol (see [`ChannelAnalysis::pilot_correction`]).
     pub fn sync_to_pilot(&self, b: i64) -> Option<PilotSync> {
         let w: Vec<C64> = self
             .channel(b)
@@ -1746,14 +1887,10 @@ impl ChannelAnalysis {
         if w.len() < 4 {
             return None;
         }
-        let (_, omega, phase) = coherence(&w);
-        let residual = self.fine_rotation(omega) * self.sr / (TAU * self.params.ls);
-        Some(PilotSync {
-            offset_hz: self.params.offset_hz + residual,
-            residual_hz: residual,
-            ls: self.params.ls,
-            rotation: super::wrap(self.params.rotation + phase, TAU),
-        })
+        let (c, omega, phase) = coherence(&w);
+        let mut s = self.pilot_correction(&[(b, omega, c)], phase);
+        s.ls = self.params.ls;
+        Some(s)
     }
 
     /// O-36 automatic frequency (and, with ≥ 2 pilots, LS) correction from all pilots; with
@@ -1769,127 +1906,97 @@ impl ChannelAnalysis {
             0 => None,
             1 => self.sync_to_pilot(self.pilots[0].bin),
             _ => {
-                // ω_b = α + β·b (weighted by coherence).
-                let pts: Vec<(f64, f64, f64)> = self
+                let pts: Vec<(i64, f64, f64)> = self
                     .pilots
                     .iter()
-                    .map(|p| (p.bin as f64, p.omega, p.coherence))
+                    .map(|p| (p.bin, p.omega, p.coherence))
                     .collect();
-                let sw: f64 = pts.iter().map(|p| p.2).sum();
-                let mx = pts.iter().map(|p| p.2 * p.0).sum::<f64>() / sw;
-                let my = pts.iter().map(|p| p.2 * p.1).sum::<f64>() / sw;
-                let sxx: f64 = pts.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
-                let beta = if sxx > 0.0 {
-                    pts.iter()
-                        .map(|p| p.2 * (p.0 - mx) * (p.1 - my))
-                        .sum::<f64>()
-                        / sxx
-                } else {
-                    0.0
-                };
-                let alpha = my - beta * mx;
-                let residual = self.fine_rotation(alpha) * self.sr / (TAU * self.params.ls);
-                let eps = -beta * self.params.lu as f64 / TAU;
-                let p0 = self.pilots[0];
-                Some(PilotSync {
-                    offset_hz: self.params.offset_hz + residual,
-                    residual_hz: residual,
-                    ls: self.params.ls + eps,
-                    rotation: super::wrap(self.params.rotation + p0.phase, TAU),
-                })
+                Some(self.pilot_correction(&pts, self.pilots[0].phase))
             }
         }
     }
 
     /// O-36 from the service symbols (SA: "synchronize the point on an absolute plane,
     /// through signal shift by frequency", help item241): the values of a channel at the
-    /// service symbols `k ≡ s (mod N)` repeat, so their rotation over N symbols, less the
-    /// whole-bin grid rotation, is `N·ω_b` with `ω_b` the channel's residual rotation per
-    /// symbol. Unwrapped across the bins and fitted as `ω_b = α + β·b` (weighted by the
-    /// coherence², channels with coherence ≥ 0.5): α gives the frequency correction (aliased
-    /// beyond ±Br/(2N)), β the LS error (an SR error rotates the channels in proportion to
-    /// their bin: "an exact setup of the signal shift at the channel change is necessary, it
-    /// compensates the sampling frequency error"). `None` without service symbols or with
+    /// service symbols `k ≡ s (mod N)` repeat, so their rotation over N symbols is `N·ω_b`.
+    /// The known rotations are removed per channel (N times the grid rotation if known; for a
+    /// model-B signal N·2π·K·b), the values unwrapped across the bins and fitted as
+    /// `N·ω_b = a + c·b` (weights coherence², channels with coherence ≥ 0.5); only then is the
+    /// intercept folded once: α = wrap(a)/N (aliased beyond ±Br/(2N)), β = c/N the LS error
+    /// (an SR error rotates the channels in proportion to their bin: "an exact setup of the
+    /// signal shift at the channel change is necessary, it compensates the sampling frequency
+    /// error"). Pilots and the DC carrier are left out. `None` without service symbols or with
     /// fewer than 3 coherent channels.
     pub fn service_correct(&self) -> Option<PilotSync> {
         let (n, s0) = self.service?;
         if n < 2 {
             return None;
         }
-        let pilots: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        let mut skip: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        skip.extend(self.dc_carrier);
         let nf = n as f64;
-        let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let k = self.k_now();
+        let r0 = self.params.symbol_rotation.unwrap_or(0.0);
+        let mut pts: Vec<(f64, f64, f64)> = Vec::new();
         for &b in &self.channel_bins {
-            if pilots.contains(&b) {
+            if skip.contains(&b) {
                 continue;
             }
             let w: Vec<C64> = self
                 .channel(b)
                 .into_iter()
                 .enumerate()
-                .filter(|(k, _)| k % n == s0)
+                .filter(|(kk, _)| kk % n == s0)
                 .map(|(_, v)| unit_pow(v, 1))
                 .collect();
             if w.len() < 6 {
                 continue;
             }
-            let (coh, omega_n, phase) = coherence(&w);
+            let (coh, omega_n, _) = coherence(&w);
             if coh < 0.5 {
                 continue;
             }
-            // Per symbol: the smallest residual of N·ω against the grid rotation N·2π·m·K.
-            pts.push((b as f64, self.fine_rotation_n(omega_n, nf) / nf, coh, phase));
+            let turn = if self.formation == FormationModel::B && k.is_finite() {
+                TAU * k * b as f64
+            } else {
+                0.0
+            };
+            pts.push((
+                b as f64,
+                super::wrap(omega_n - nf * (r0 + turn), TAU),
+                coh * coh,
+            ));
         }
         if pts.len() < 3 {
             return None;
         }
-        // Unwrap across the bins (per symbol, the alias step is 2π/N).
-        let step = TAU / nf;
+        // Raw N·ω unwrapped across the bins (the LS slope per bin is small), fitted, folded once.
         for i in 1..pts.len() {
-            let d = super::wrap(pts[i].1 - pts[i - 1].1, step);
+            let d = super::wrap(pts[i].1 - pts[i - 1].1, TAU);
             pts[i].1 = pts[i - 1].1 + d;
         }
-        let wsum: f64 = pts.iter().map(|p| p.2 * p.2).sum();
-        let mx = pts.iter().map(|p| p.2 * p.2 * p.0).sum::<f64>() / wsum;
-        let my = pts.iter().map(|p| p.2 * p.2 * p.1).sum::<f64>() / wsum;
-        let sxx: f64 = pts.iter().map(|p| p.2 * p.2 * (p.0 - mx).powi(2)).sum();
-        let beta = if sxx > 0.0 {
+        let sw: f64 = pts.iter().map(|p| p.2).sum();
+        let mx = pts.iter().map(|p| p.2 * p.0).sum::<f64>() / sw;
+        let my = pts.iter().map(|p| p.2 * p.1).sum::<f64>() / sw;
+        let sxx: f64 = pts.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
+        let c = if sxx > 0.0 {
             pts.iter()
-                .map(|p| p.2 * p.2 * (p.0 - mx) * (p.1 - my))
+                .map(|p| p.2 * (p.0 - mx) * (p.1 - my))
                 .sum::<f64>()
                 / sxx
         } else {
             0.0
         };
-        let alpha = my - beta * mx;
-        // Bring α into ±π/N (a whole alias step is an unknown multiple of Br/N).
-        let alpha = super::wrap(alpha, step);
+        let alpha = super::wrap(my - c * mx, TAU) / nf;
+        let beta = c / nf;
         let residual = alpha * self.sr / (TAU * self.params.ls);
-        let eps = -beta * self.params.lu as f64 / TAU;
         Some(PilotSync {
             offset_hz: self.params.offset_hz + residual,
             residual_hz: residual,
-            ls: self.params.ls + eps,
+            ls: self.params.ls - beta * self.params.lu as f64 / TAU,
             rotation: self.params.rotation,
+            warning: None,
         })
-    }
-
-    /// [`ChannelAnalysis::fine_rotation`] of a rotation `omega_n` over `n` symbols (the grid
-    /// rotation over n symbols is `n·2π·m·K`).
-    fn fine_rotation_n(&self, omega_n: f64, n: f64) -> f64 {
-        if let Some(r) = self.params.symbol_rotation {
-            return super::wrap(omega_n - n * r, TAU);
-        }
-        let luf = self.params.lu_frac.unwrap_or(self.params.lu as f64);
-        let k = (self.params.ls - luf) / luf;
-        if !(k.is_finite() && k > 1e-3) {
-            return super::wrap(omega_n, TAU);
-        }
-        let m_max = (1.0 / k).ceil().min(256.0) as i64;
-        (-m_max..=m_max)
-            .map(|m| super::wrap(omega_n - n * TAU * m as f64 * k, TAU))
-            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-            .unwrap_or(omega_n)
     }
 
     /// O-36 matrix channels × symbols: rows = stored bins (`bin_lo` up), columns = symbols.
@@ -2522,31 +2629,88 @@ mod tests {
         assert_eq!(o.last_bin, 65);
     }
 
-    /// Corpus item241 WinDRM: a whole-bin shift turns every channel by 2π·m·K per symbol;
-    /// Sync to pilot / Auto must not take it for a frequency offset (it moved the shift by
-    /// Br/4 and lost the grid).
+    /// A whole-bin shift turns every channel by 2π·m·K per symbol. With the grid rotation
+    /// known (ADP with an exact K) Auto removes it; unknown, no bin shift m is guessed: the
+    /// residual stays Br·K with a warning that it may be a relabelling of the bins.
     #[test]
-    fn auto_ignores_the_grid_rotation_of_a_bin_shift() {
+    fn auto_and_the_grid_rotation_of_a_bin_shift() {
         let mut p = OfdmParams::windrm(8061.58152).with_duration(8.0);
         p.sample_rate = p.fd;
         // One whole bin up: the analysis grid is unchanged, every channel turns by 2π·K.
         p.offset_hz = p.shift();
         let x = add_awgn(&ofdm(&p), 25.0, 4);
         let z = analytic(&x, p.sample_rate);
-        let c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
         let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
         assert_eq!(a.pilots.len(), 3, "{:?}", a.pilots);
-        // The pilots turn by −π/2 (K = 1/4) …
+        // The pilots turn by π/2 per symbol (K = 1/4, one bin).
+        let w = a.pilots[0].omega;
         assert!(
             a.pilots
                 .iter()
-                .all(|q| (q.omega.abs() - TAU / 4.0).abs() < 0.05)
+                .all(|q| (q.omega - w).abs() < 0.05 && (w.abs() - TAU / 4.0).abs() < 0.05)
         );
-        // … and the correction is ≈ 0 Hz, not ±Br/4 = 9.37 Hz.
+        let br = p.sample_rate / p.ls() as f64;
         let s = a.auto_correct().unwrap();
-        assert!(s.residual_hz.abs() < 0.05, "{s:?}");
+        assert!((s.residual_hz.abs() - br / 4.0).abs() < 0.05, "{s:?}");
+        assert!(
+            s.warning
+                .as_deref()
+                .is_some_and(|t| t.contains("whole bin")),
+            "{s:?}"
+        );
+        // Known grid rotation: removed.
+        c.symbol_rotation = Some(w.signum() * TAU / 4.0);
+        let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+        let s = a.auto_correct().unwrap();
+        assert!(s.residual_hz.abs() < 0.05 && s.warning.is_none(), "{s:?}");
         let s = a.sync_to_pilot(a.pilots[0].bin).unwrap();
         assert!(s.residual_hz.abs() < 0.05, "{s:?}");
+    }
+
+    /// Continuous (model-B) pilots: each turns by 2π·K·b per symbol at its own bin (WinDRM's
+    /// three pilots all at −π/2, MIL-39's at −0.88 rad): Auto removes that turn and finds the
+    /// small real residual (and says when it assumed model-B pilots).
+    #[test]
+    fn auto_with_model_b_pilots() {
+        let mut p = OfdmParams::mil39(8000.0).with_duration(10.0);
+        p.sample_rate = p.fd;
+        p.modulation = OfdmModulation::Qpsk;
+        p.pilots = vec![3, 20, 31];
+        p.pilot_boost = 2f64.sqrt();
+        p.offset_hz = 0.03;
+        let x = add_awgn(&ofdm(&p), 25.0, 7);
+        let z = analytic(&x, p.sample_rate);
+        let c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        let mut a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+        assert_eq!(a.pilots.len(), 3);
+        // Make the pilots model B: add 2π·K·b per symbol to their measured rotation (what a
+        // continuous carrier at that bin shows).
+        let k = p.lg as f64 / p.lu as f64;
+        for q in a.pilots.iter_mut() {
+            q.omega = crate::ofdm::wrap(q.omega + TAU * k * q.bin as f64, TAU);
+        }
+        a.formation = FormationModel::AOrC;
+        // Three pilots: model A would need an LS error of LG samples — not plausible.
+        let s = a.auto_correct().unwrap();
+        assert!(
+            (s.residual_hz - 0.03).abs() < 0.01 && s.warning.is_none(),
+            "{s:?}"
+        );
+        // One pilot fits both models: the smaller residual, and a warning naming the other.
+        let s = a.sync_to_pilot(a.pilots[1].bin).unwrap();
+        assert!((s.residual_hz - 0.03).abs() < 0.01, "{s:?}");
+        assert!(
+            s.warning.as_deref().is_some_and(|t| t.contains("model B")),
+            "{s:?}"
+        );
+        a.formation = FormationModel::C;
+        let s = a.auto_correct().unwrap();
+        assert!(
+            (s.residual_hz - 0.03).abs() < 0.01 && s.warning.is_none(),
+            "{s:?}"
+        );
+        assert!((s.ls - p.ls() as f64).abs() < 0.01, "{s:?}");
     }
 
     /// O-36 from the service symbols (no pilots): a residual offset of 0.04 Hz and an LS error
@@ -2560,14 +2724,32 @@ mod tests {
         p.offset_hz = 0.04;
         let x = add_awgn(&ofdm(&p), 20.0, 5);
         let z = analytic(&x, p.sample_rate);
-        let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64 + 0.003, p.lg as f64);
-        c.symbol_rotation = Some(0.0);
-        let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
-        assert!(a.pilots.is_empty());
-        assert_eq!(a.service.map(|s| s.0), Some(7));
-        let s = a.auto_correct().unwrap();
-        assert!((s.offset_hz - 0.04).abs() < 0.005, "{s:?}");
-        assert!((s.ls - p.ls() as f64).abs() < 0.001, "{s:?}");
+        for rot in [Some(0.0), None] {
+            let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64 + 0.003, p.lg as f64);
+            c.symbol_rotation = rot;
+            let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+            assert!(a.pilots.is_empty());
+            assert_eq!(a.service.map(|s| s.0), Some(7));
+            let s = a.auto_correct().unwrap();
+            assert!((s.offset_hz - 0.04).abs() < 0.005, "{rot:?}: {s:?}");
+            assert!((s.ls - p.ls() as f64).abs() < 0.001, "{rot:?}: {s:?}");
+        }
+    }
+
+    /// The edge extension adds nothing on noise: OFDM of 20 symbols at 10 dB gets no bin right
+    /// next to its channels.
+    #[test]
+    fn edge_extension_on_short_noisy_records() {
+        let mut p = OfdmParams::mil39(8000.0);
+        p.sample_rate = p.fd;
+        p.symbols = 20;
+        let a = run(&p, Some(10.0), 0.0);
+        let (lo, hi) = (p.first_bin, p.first_bin + p.channels as i64 - 1);
+        assert!(
+            !a.channel_bins.contains(&(lo - 1)) && !a.channel_bins.contains(&(hi + 1)),
+            "{:?}",
+            a.channel_bins
+        );
     }
 
     /// DAB-like: a weak coherent carrier at the centre of a wide span is the DC null carrier's

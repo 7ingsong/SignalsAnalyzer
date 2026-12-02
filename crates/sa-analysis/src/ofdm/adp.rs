@@ -1421,7 +1421,9 @@ pub fn ofdm_adp(
     // The integer LU of the FFT and of the report follows the CP fit when that settled on
     // another integer than the recheck (article415: the triangle preferred LU 59 by a hair,
     // the CP fit gives exactly 60.0000; LU and LG must not contradict LU_frac).
+    // Only when the fit is sharp (σ < 0.25 sample) or LU was snapped.
     let (lu, lg) = if !lu_unknown
+        && (snap_eps.is_some() || (sigma.is_finite() && sigma < 0.25))
         && lu_frac.is_finite()
         && lu_frac.round() >= 2.0
         && (lu_frac.round() - lu as f64).abs() >= 1.0

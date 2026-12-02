@@ -823,6 +823,11 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     if a.auto
         && let Some(s) = ch.auto_correct()
     {
+        if let Some(w) = &s.warning
+            && !a.input.json
+        {
+            writeln!(out, "warning: auto: {w}")?;
+        }
         cp.offset_hz = s.offset_hz;
         cp.ls = s.ls;
         ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)

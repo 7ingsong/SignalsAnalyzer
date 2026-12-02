@@ -1042,3 +1042,31 @@ fn m_item241_cis59_auto_still() {
         "mean drift per 200 symbols {before:.1}° → {after:.1}°"
     );
 }
+
+/// item188 MIL-39 at 7014 Hz: `channels --auto` keeps the ADP offset (+10.03 Hz). The pilot
+/// at bin 7 is a continuous (model-B) carrier turning by 2π·(17/64)·7 per symbol; taken for
+/// a grid rotation it moved the offset to +12.75 Hz.
+#[test]
+#[ignore = "corpus"]
+fn m_item188_mil39_channels_auto() {
+    let f = need!("item188/files/signal97_f.wav");
+    let d = tmp("mil39a");
+    let r = p(&d.join("r7014.wav"));
+    ok(&["op", "resample", &f, "--sr", "7014", "-o", &r]);
+    let args = [
+        "ofdm",
+        "channels",
+        &r,
+        "--t",
+        "3.2:35.328",
+        "--lu",
+        "128",
+        "--lg",
+        "34",
+    ];
+    let a = num_after(&ok(&args), "offset ");
+    let mut aa = args.to_vec();
+    aa.push("--auto");
+    let b = num_after(&ok(&aa), "offset ");
+    assert_abs("offset after --auto", b, a, 0.1);
+}

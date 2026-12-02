@@ -248,6 +248,16 @@ impl std::fmt::Debug for OfdmWin {
     }
 }
 
+/// Status line of a Sync to pilot / Auto correction, with its warning (an assumption the
+/// data do not settle).
+fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String {
+    let mut t = format!("{what}: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls);
+    if let Some(w) = &s.warning {
+        t.push_str(&format!(" — {w}"));
+    }
+    t
+}
+
 /// Map an analysis result to the job value (cancellation → job cancelled).
 fn job_value<T>(r: Result<T, OpError>) -> Result<Result<T, String>, sa_jobs::Cancelled> {
     match r {
@@ -782,13 +792,13 @@ impl OfdmWin {
         } else {
             None
         };
-        if let Some(s) = fix {
+        if let Some(s) = &fix {
             let mut q = a.params;
             q.offset_hz = s.offset_hz;
             q.ls = s.ls;
             q.rotation = s.rotation;
             self.chp = Some(q);
-            self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+            self.status = Some(sync_status("Auto", s));
         }
         self.ch = Some(Arc::new(a));
         self.spec_cache = None;
@@ -2061,7 +2071,7 @@ impl OfdmWin {
                 q.offset_hz = s.offset_hz;
                 q.rotation = s.rotation;
                 self.chp = Some(q);
-                self.status = Some(format!("Synced: residual {:+.4} Hz", s.residual_hz));
+                self.status = Some(sync_status("Synced", &s));
                 self.start_channels();
             }
             if ui
@@ -2081,7 +2091,7 @@ impl OfdmWin {
                 q.ls = s.ls;
                 q.rotation = s.rotation;
                 self.chp = Some(q);
-                self.status = Some(format!("Auto: {:+.4} Hz, LS {:.4}", s.residual_hz, s.ls));
+                self.status = Some(sync_status("Auto", &s));
                 self.start_channels();
             }
             ui.separator();

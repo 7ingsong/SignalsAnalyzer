@@ -384,11 +384,7 @@ mod tests {
         // Every entry with a deviation above 0.05 sample ranks below every exact one.
         let last_exact = l.entries.iter().rposition(|e| e.dev < 0.005).unwrap();
         let first_off = l.entries.iter().position(|e| e.dev > 0.05).unwrap();
-        assert!(
-            l.entries[..first_off].iter().any(|e| e.dev < 0.005) && last_exact > 0,
-            "{:?}",
-            &l.entries[..6]
-        );
+        assert!(last_exact < first_off, "{:?}", &l.entries[..8]);
         // A Br 2e-5 low (beyond the accuracy) still drops the native rate.
         let l = k_list(&KListParams {
             sr: 9600.0,
