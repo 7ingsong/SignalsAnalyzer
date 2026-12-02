@@ -979,7 +979,12 @@ pub fn adp(
         let lo2 = (obw / 4.0).max(lo);
         if lo2 < hi {
             let ctx2 = RunCtx { lo: lo2, ..ctx };
-            let high = run_detectors(&z0, &ctx2, true, &sa_dsp::no_progress)?;
+            let high = run_detectors(
+                &z0,
+                &ctx2,
+                carriers_removed.is_empty(),
+                &sa_dsp::no_progress,
+            )?;
             if let Some(h) = high.first().copied()
                 && h.prominence_db >= HIGH_BR_MIN_PROMINENCE_DB
                 && !is_multiple(h.br, b.br)

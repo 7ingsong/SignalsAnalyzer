@@ -738,7 +738,10 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
     if let Some(csv) = &a.csv {
         guard_output(csv, &a.file)?;
     }
-    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    // The document (signal and SA metadata): ADP needs `hz_scale` of a phase-detector output.
+    let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
+    let hz_scale = doc.params.hz_scale;
+    let sig = doc.signal;
     let sr = sig.info.sample_rate;
     let sel = cli_selection(sr, a.time, a.freq);
     let (r0, r1) = measure::selection_range(&sig, &sel);
@@ -785,10 +788,6 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
             }
         }
         MeasureKind::Adp => {
-            // A phase-detector output written by SA carries hz_scale in its metadata.
-            let hz_scale = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)
-                .map(|d| d.params.hz_scale)
-                .unwrap_or(false);
             let p = measure::AdpParams {
                 min_br: a.br_range.map(|r| r.0.min(r.1)),
                 max_br: a.br_range.map(|r| r.0.max(r.1)),

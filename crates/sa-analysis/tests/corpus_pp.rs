@@ -359,3 +359,29 @@ fn low_index_psk_clock_tracks() {
         r.stats.final_br
     );
 }
+
+/// Review of corpus-pp: an unmodulated carrier must not report a clock lock (a
+/// modulation-component metric read ≈ 2 dB on a pure tone and locked; it was removed).
+#[test]
+fn pure_tone_does_not_lock_the_clock() {
+    for (sr, br) in [(48_000.0, 2400.0), (8000.0, 1200.0)] {
+        for seed in 1..=4u64 {
+            let len = (sr * 1.25) as usize;
+            let x = sa_gen::add_awgn(&sa_gen::tone(sr, len, 1803.0, 0.3, 0.0), 40.0, seed);
+            let s = Signal::new(x, sr, "tone");
+            let dp = DemodParams {
+                carrier: 1800.0,
+                br,
+                n_ary: 2,
+                trajectory_symbols: 0,
+                ..DemodParams::default()
+            };
+            let r = phaseplane::demodulate(&s, &Selection::default(), &dp, &no_progress).unwrap();
+            assert!(
+                !r.stats.clock_locked,
+                "{sr} Hz / {br} Bd seed {seed}: {:?}",
+                r.stats
+            );
+        }
+    }
+}
