@@ -3,8 +3,8 @@
 //! 12 dB, a preamble of tones before the OFDM and noise after it, analysed with the H band
 //! 250…2550 Hz:
 //! * Find CT ranks the true LU first with 40 and with 600 symbols (the integer-LS fold of 600
-//!   symbols drifted by ≈ 240 samples and lost the triangle), also with 0.3 s of the preamble
-//!   in the 600 symbols;
+//!   symbols drifted by ≈ 240 samples and lost the triangle), also with 0.3 s or all 1.5 s
+//!   of the preamble in the 600 symbols;
 //! * the stability of the triangle is judged at the exact LS (stable), not at Find CT's
 //!   integer LS (where it drifts);
 //! * ADP gives the same K (snapped 1/4), LU and offset with and without the H band (the
@@ -178,6 +178,15 @@ fn find_ct_ranks_the_true_lu_first_with_40_and_600_symbols() {
             40,
             &format!("seed {seed}, preamble, 40 from 2100"),
         );
+        // The whole record, 1.5 s of preamble included (≈ 11 % of 600 symbols): the ACF of
+        // the second half supplies the LU, the block-averaged first refinement stage the LS.
+        let pr = prepared_from(seed, (PRE * SR) as usize, true);
+        assert_ranked_first(
+            &pr,
+            0,
+            600,
+            &format!("seed {seed}, whole record, 600 symbols"),
+        );
     }
 }
 
@@ -188,18 +197,11 @@ fn stability_is_judged_at_the_exact_ls() {
     // From inside the OFDM (the fragment starts ≈ 2 symbols ahead of it).
     let c = r.candidates[0];
     assert!(true_pair(c.lu, c.lg), "{c:?}");
-    let s = ofdm::adp::candidate_stability(
-        &pr.z,
-        pr.sr,
-        pr.real,
-        pr.band,
-        c.lu,
-        c.lg,
-        c.ls as f64,
-        3000,
-        40,
+    let (s, from_adp) = ofdm::adp::candidate_stability(
+        &pr.z, pr.sr, pr.real, pr.band, c.lu, c.lg, c.ls_frac, 3000, 40,
     )
     .unwrap();
+    assert!(from_adp);
     let (_, ls_t) = lu_ls();
     assert!((s.ls - ls_t).abs() < 0.01, "{s:?}");
     assert!(s.stable, "{s:?}");
@@ -208,41 +210,47 @@ fn stability_is_judged_at_the_exact_ls() {
     assert!(!si.stable && si.spread > 3.0 * s.spread.max(1.0), "{si:?}");
 }
 
+/// Offset the CP estimator should report: the power-weighted Doppler centroid of the
+/// two-path channel, `OFFSET + a²·ν/(1 + a²)` (a = 0.6, ν = 0.25 Hz), not the bare carrier.
+fn effective_offset() -> f64 {
+    let (a, nu) = (0.6f64, 0.25);
+    OFFSET + a * a * nu / (1.0 + a * a)
+}
+
+/// The H band of the V × H selection must not cost the K snap. Seeds whose fit without the
+/// H band edge channels differs from the fit over all channels by more than ≈ σ: 45bfa12
+/// (one window `4·hypot(σ, lu_sys)` around the inner fit) refused the unique K = 1/4 here
+/// (offset ±0.8…1.1 Hz instead of ±0.1 Hz).
 #[test]
 fn adp_agrees_with_and_without_the_h_band() {
-    for seed in [4, 5] {
+    for seed in [2, 5, 7, 9] {
         let r: Vec<_> = [false, true]
             .into_iter()
             .map(|band| {
                 let pr = prepared(seed, band);
-                let r = ofdm::find_ct(&pr.z, pr.sr, &CtParams::default(), &no_progress).unwrap();
-                let c = r.candidates[0];
-                let mut p = OfdmAdpParams::new(c.lu, c.lg);
-                p.ls = Some(c.ls_frac);
+                let (_, ls_t) = lu_ls();
+                let mut p = OfdmAdpParams::new(107, 27);
+                p.ls = Some(ls_t);
                 p.band = pr.band;
                 ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &no_progress).unwrap()
             })
             .collect();
         let (lu_t, _) = lu_ls();
-        for a in &r {
-            assert_eq!(a.k_frac, Some((1, 4)), "seed {seed}: {a:?}");
+        for (a, band) in r.iter().zip([false, true]) {
+            let tag = format!("seed {seed} band {band}");
+            assert_eq!(a.k_frac, Some((1, 4)), "{tag}: {a:?}");
+            assert!((a.lu_frac - lu_t).abs() < 0.01, "{tag}: {}", a.lu_frac);
+            // U (k = 2) covers the error.
+            let e = (a.offset_hz - effective_offset()).abs();
             assert!(
-                (a.lu_frac - lu_t).abs() < 0.01,
-                "seed {seed}: {}",
-                a.lu_frac
-            );
-            assert!(
-                // (the moving two-path channel biases the CP value a little: 1.5 × the k = 2
-                // uncertainty)
-                (a.offset_hz - OFFSET).abs() < 1.5 * a.offset_unc_hz.max(0.05),
-                "seed {seed}: {:+.4} ± {:.4} ({})",
+                e <= a.offset_unc_hz && a.offset_unc_hz < 0.2,
+                "{tag}: {:+.4} ± {:.4} ({}), want {:+.4}",
                 a.offset_hz,
                 a.offset_unc_hz,
-                a.offset_method
+                a.offset_method,
+                effective_offset()
             );
         }
-        // The H band changes neither the method nor (beyond the uncertainty) the value.
-        assert_eq!(r[0].offset_method, r[1].offset_method, "seed {seed}");
         assert!(
             (r[0].offset_hz - r[1].offset_hz).abs() < r[0].offset_unc_hz.min(r[1].offset_unc_hz),
             "seed {seed}: {:+.4} vs {:+.4}",

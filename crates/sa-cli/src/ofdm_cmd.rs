@@ -357,12 +357,17 @@ fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
             &pr.z, pr.sr, pr.real, pr.band, c.lu, c.lg, c.ls_frac, a.start, a.symbols,
         )
     });
+    let (stab, from_adp) = match stab {
+        Some((s, f)) => (Some(s), f),
+        None => (None, false),
+    };
     let stab_ls = stab.as_ref().map(|s| s.ls);
     if a.input.json {
         let mut v = serde_json::to_value(&r)?;
         v["elapsed_s"] = serde_json::json!(elapsed);
         v["stability"] = serde_json::to_value(&stab)?;
         v["stability_ls"] = serde_json::json!(stab_ls);
+        v["stability_ls_from_adp"] = serde_json::json!(from_adp);
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         return Ok(());
     }
@@ -391,8 +396,13 @@ fn find_ct(a: &FindCtArgs, out: &mut impl Write) -> Result<()> {
     if let Some(s) = stab {
         writeln!(
             out,
-            "Stability of #1 (LS {:.4} from ADP): apex spread {:.2} samples, score {:.2} — {}",
+            "Stability of #1 (LS {:.4} {}): apex spread {:.2} samples, score {:.2} — {}",
             stab_ls.unwrap_or(0.0),
+            if from_adp {
+                "from ADP"
+            } else {
+                "from Find CT, ADP failed"
+            },
             s.spread,
             s.score,
             if s.stable { "stable" } else { "UNSTABLE" }

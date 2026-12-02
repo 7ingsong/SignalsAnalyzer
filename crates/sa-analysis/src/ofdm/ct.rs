@@ -43,7 +43,9 @@
 //!    every other one within 25 % of the strongest (up to 64; a dense pilot comb puts many
 //!    peaks above the CP's), in the
 //!    LU range allowed by the Br range and `K ∈ [min_k, max_k]` are taken, the 24 strongest
-//!    with their neighbours ±1 (the true LU is fractional when SR ≠ Fd).
+//!    with their neighbours ±1 (the true LU is fractional when SR ≠ Fd); also the 12
+//!    strongest of the ACF of the second half of the fragment (a strong preamble at the
+//!    start can fill the list of the whole fragment).
 //! 2. For every LU candidate, every integer LS in its range is evaluated exactly (fold +
 //!    sliding sum, `O(K·LS)` per pair, rayon over LS) when the total cost stays within
 //!    [`EXHAUSTIVE_BUDGET`] multiply-adds; otherwise (very long symbols, e.g. LS of tens of
@@ -480,6 +482,27 @@ pub fn find_ct(
         })
         .filter(|&l| l >= lu_lo && l <= lu_hi)
         .collect();
+    // The strongest peaks of the second half of the fragment too (with ±1): a strong
+    // preamble (tones, coherent at every lag) at the start can fill the list of the whole
+    // fragment and keep the true LU out.
+    if acf_len >= 8 * (lu_hi + 1) {
+        let half = sa_dsp::correlate::acf(
+            &Samples::Complex(z[acf_len / 2..acf_len].to_vec().into()),
+            lu_hi + 1,
+            false,
+            &sa_dsp::no_progress,
+        )?;
+        for (l, _) in local_maxima(&half, lu_lo, lu_hi)
+            .into_iter()
+            .take(ACF_PEAKS / 2)
+        {
+            lus.extend(
+                [l.saturating_sub(1), l, l + 1]
+                    .into_iter()
+                    .filter(|&x| x >= lu_lo && x <= lu_hi),
+            );
+        }
+    }
     lus.sort_unstable();
     lus.dedup();
     let ls_of = |lu: usize| -> (usize, usize) {
@@ -735,12 +758,38 @@ pub(crate) fn refine_candidate(z: &[Complex32], start: usize, c: &mut CtCandidat
     // more symbols) with twice the symbols at a time in a window that shrinks with them: the
     // peak of Am over LS is ≈ LG/K wide, too narrow for one search over a whole sample.
     let k0 = c.symbols.min(COARSE_BLOCK_SYMBOLS);
-    let (mut ls_f, mut am_f) = golden_max(c.ls as f64 - 0.5, c.ls as f64 + 0.5, |x| am_k(x, k0));
-    let mut k = k0;
-    while k < c.symbols {
-        let h = (c.lg as f64 / (2.0 * k as f64)).clamp(1e-3, 0.5);
-        k = (2 * k).min(c.symbols);
-        (ls_f, am_f) = golden_max(ls_f - h, ls_f + h, |x| am_k(x, k));
+    // First stage: mean Am of the blocks of k0 symbols (as the coarse search), so that a
+    // block of preamble or of silence at the start does not decide the LS.
+    let nb = (c.symbols / k0).max(1);
+    let am_blocks = |x: f64| {
+        (0..nb)
+            .map(|b| {
+                let s0 = start + (b as f64 * k0 as f64 * x).round() as usize;
+                triangle_map(z, c.lu, c.lg, x, s0, k0).map_or(0.0, |t| t.am)
+            })
+            .sum::<f64>()
+            / nb as f64
+    };
+    let (mut ls_f, mut am_f) = if nb > 1 {
+        golden_max(c.ls as f64 - 0.5, c.ls as f64 + 0.5, am_blocks)
+    } else {
+        golden_max(c.ls as f64 - 0.5, c.ls as f64 + 0.5, |x| am_k(x, k0))
+    };
+    if c.symbols > k0 {
+        // Every stage's LS is judged with the full count of symbols and the best is kept (a
+        // later, narrower stage can miss the peak when an earlier estimate was off).
+        let mut stages = vec![ls_f];
+        let mut k = k0;
+        while k < c.symbols {
+            let h = (c.lg as f64 / (2.0 * k as f64)).clamp(1e-3, 0.5);
+            k = (2 * k).min(c.symbols);
+            ls_f = golden_max(ls_f - h, ls_f + h, |x| am_k(x, k)).0;
+            stages.push(ls_f);
+        }
+        (ls_f, am_f) = stages.into_iter().map(|x| (x, am_k(x, c.symbols))).fold(
+            (ls_f, f64::NEG_INFINITY),
+            |b, v| if v.1 > b.1 { v } else { b },
+        );
     }
     // The integer LS when it is as good (with the full count of symbols).
     let base = if c.symbols > k0 {

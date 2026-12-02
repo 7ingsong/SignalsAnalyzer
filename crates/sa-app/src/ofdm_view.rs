@@ -127,8 +127,13 @@ pub struct OfdmWin {
     /// LU marker: FFT start within the symbol, samples from `tri_start` (mod LS).
     marker: Option<f64>,
     tri_cache: Option<TriValue>,
-    /// Background job of the triangle map (one at a time; the next key starts when it ends).
+    /// Background job of the triangle map (one at a time; a job of an outdated key is
+    /// cancelled and the current key starts when it ends).
     tri_job: Job<TriValue>,
+    /// Key of the running triangle job.
+    tri_job_key: Option<TriKey>,
+    /// Exact LS of the candidate for the stability (ADP refinement), computed once per key.
+    exact_ls: Option<ExactLs>,
     /// Start sample of the Find CT search that produced `ct_result` (candidate apexes are
     /// relative to it).
     ct_start: usize,
@@ -236,7 +241,17 @@ fn take<T>(job: &mut Job<T>) -> Taken<T> {
 const MAX_TRI_SAMPLES: usize = 4_000_000;
 
 /// Triangle map and stability of a key (computed in a job).
-type TriValue = (TriKey, Option<TriangleMap>, Option<Stability>);
+type TriValue = (
+    TriKey,
+    Option<TriangleMap>,
+    Option<Stability>,
+    Option<ExactLs>,
+);
+
+/// Key of the exact-LS cache: preparation generation, LU, LG, the starting LS (`ls_frac`).
+type ExactKey = (u64, usize, usize, u64);
+/// Exact LS of a candidate from the ADP Br refinement (`None`: ADP gave none).
+type ExactLs = (ExactKey, Option<f64>);
 
 fn running<T>(job: &Job<T>) -> Option<f32> {
     job.as_ref().map(|j| j.progress())
@@ -272,6 +287,8 @@ impl OfdmWin {
             step: 1,
             marker: None,
             tri_cache: None,
+            tri_job_key: None,
+            exact_ls: None,
             tri_job: None,
             ct_start: 0,
             marker_from_tri: false,
@@ -484,8 +501,8 @@ impl OfdmWin {
         let tri = self
             .tri_cache
             .as_ref()
-            .filter(|(k, _, _)| k.1 == c.lu && k.4 == self.tri_start)
-            .and_then(|(_, t, _)| t.clone());
+            .filter(|(k, _, _, _)| k.1 == c.lu && k.4 == self.tri_start)
+            .and_then(|(_, t, _, _)| t.clone());
         let (ls, apex_rel) = match &tri {
             Some(t) => (t.ls, t.apex),
             None => (
@@ -707,6 +724,10 @@ impl OfdmWin {
                     self.marker_from_tri = false;
                     self.marker = Some((t.apex - (t.lg as f64 / 4.0).round()).rem_euclid(t.ls));
                 }
+                if let Some(e) = v.3 {
+                    self.exact_ls = Some(e);
+                }
+                self.tri_job_key = None;
                 self.tri_cache = Some(v);
                 if self.ch_from_tri && self.tri_cache.as_ref().map(|c| c.0) == self.tri_key() {
                     self.ch_from_tri = false;
@@ -1023,28 +1044,51 @@ impl OfdmWin {
     /// until it is ready the last map (possibly of an older key) is shown.
     fn triangle(&mut self) -> Option<(TriangleMap, Option<Stability>)> {
         let key = self.tri_key()?;
-        if self.tri_cache.as_ref().is_none_or(|(k, _, _)| *k != key)
+        let stale = self.tri_cache.as_ref().is_none_or(|(k, _, _, _)| *k != key);
+        // A job of an outdated key is cancelled (its ADP refinement can take a while).
+        if stale
+            && let (Some(j), Some(k)) = (&self.tri_job, self.tri_job_key)
+            && k != key
+        {
+            j.cancel();
+        }
+        if stale
             && self.tri_job.is_none()
-            && let Some(pr) = self.prep.clone()
+            && let (Some(pr), Some(c)) = (self.prep.clone(), self.cand)
         {
             let (lu, lg, ls, start, k) = (key.1, key.2, f64::from_bits(key.3), key.4, key.5);
-            // Stability at the exact LS, as the CLI: the ADP LS of this candidate when there
-            // is one, else the same ADP refinement run here (the integer LS of Find CT drifts
-            // at SR ≠ Fd and makes a stable triangle look unstable).
-            let exact = self.tri_ls_is_exact();
-            self.tri_job = Some(sa_jobs::spawn("OFDM triangle", move |_ctx| {
+            // Stability at the exact LS, as the CLI ([`ofdm::adp::candidate_stability`]): the
+            // ADP LS of this candidate when there is one, else the ADP refinement seeded with
+            // Find CT's ls_frac (cached per candidate; the integer LS of Find CT drifts at
+            // SR ≠ Fd and makes a stable triangle look unstable).
+            let ekey: ExactKey = (self.prep_gen, c.lu, c.lg, c.ls_frac.to_bits());
+            let known: Option<Option<f64>> = if self.tri_ls_is_exact() {
+                Some(Some(ls))
+            } else {
+                self.exact_ls.filter(|(k, _)| *k == ekey).map(|(_, v)| v)
+            };
+            let seed = c.ls_frac;
+            self.tri_job_key = Some(key);
+            self.tri_job = Some(sa_jobs::spawn("OFDM triangle", move |ctx| {
                 let t = ofdm::triangle_map(&pr.z, lu, lg, ls, start, k);
-                let s = if exact {
-                    stability(&pr.z, lu, lg, ls, start, k)
-                } else {
-                    ofdm::adp::candidate_stability(
-                        &pr.z, pr.sr, pr.real, pr.band, lu, lg, ls, start, k,
-                    )
+                let (exact, computed) = match known {
+                    Some(v) => (v, None),
+                    None => {
+                        let prog = crate::loader::job_progress(ctx, 1.0);
+                        let v = match ofdm::adp::exact_ls(
+                            &pr.z, pr.sr, pr.real, pr.band, lu, lg, seed, &prog,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => return Err(sa_jobs::Cancelled),
+                        };
+                        (v, Some((ekey, v)))
+                    }
                 };
-                Ok(Ok((key, t, s)))
+                let s = stability(&pr.z, lu, lg, exact.unwrap_or(ls), start, k);
+                Ok(Ok((key, t, s, computed)))
             }));
         }
-        let (_, t, s) = self.tri_cache.as_ref()?;
+        let (_, t, s, _) = self.tri_cache.as_ref()?;
         Some((t.clone()?, s.clone()))
     }
 
