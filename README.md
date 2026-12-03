@@ -239,7 +239,7 @@ the first screen.
 
 ## License
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
 The original Signals Analyzer is the work of its authors at radioscanner.ru. This project is an
 independent re-implementation and is not affiliated with them. It contains none of their code
