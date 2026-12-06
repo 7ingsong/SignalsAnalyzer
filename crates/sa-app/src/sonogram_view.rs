@@ -2790,3 +2790,7 @@ mod tests {
         assert_eq!(p[3].1, Some(1000.0));
     }
 }
+
+/// QA of GitHub issue #4: session compatibility of the level scale (tester's tests).
+#[cfg(test)]
+mod qa_issue4;
