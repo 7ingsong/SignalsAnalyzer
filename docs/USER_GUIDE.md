@@ -204,7 +204,7 @@ or off in every sonogram window.
 | Action | Effect |
 |---|---|
 | Drag one of the four marker lines (±5 px, resize cursor on hover) | Move only that line |
-| Left-drag in an empty area | The dragged time × frequency rectangle sets the V and the H markers in one motion. An axis moved 12 points or less (or less than 0.15 × the other axis) keeps its markers: a horizontal drag sets only V, a vertical one only H, a click nothing |
+| Left-drag in an empty area | The dragged time × frequency rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing; small and narrow rectangles set both |
 | Shift + left-drag or right-drag in the sonogram; left-drag on the frequency axis | New H markers (frequency); the V markers stay |
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time axis | New V markers |

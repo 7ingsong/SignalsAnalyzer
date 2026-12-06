@@ -5,9 +5,10 @@
 //! Mouse scheme (shown in the hint line under every sonogram):
 //! * drag a marker line (within [`PICK_PX`] px, resize cursor on hover) → moves only that line;
 //! * left-drag in an empty area → the dragged time × frequency rectangle sets the V and the H
-//!   markers in one motion; an axis is set only when the pointer moved more than
-//!   `max(MIN_RECT_PX, 0.15 × the other axis)` along it, else it keeps its markers (a
-//!   horizontal drag sets only V, a vertical one only H, a click nothing);
+//!   markers in one motion; an axis is set when the pointer moved more than [`MIN_RECT_PX`]
+//!   along it, else it keeps its markers (a flat drag sets only V, a thin vertical one only
+//!   H, a click nothing). Small or narrow rectangles (e.g. a narrow band over a long time)
+//!   set both pairs;
 //! * Shift + left-drag, or right-drag → new H pair (frequency);
 //! * Cmd/Ctrl + left-drag → the same rectangle;
 //! * drag on the frequency axis → H pair, on the time axis → V pair;
@@ -20,10 +21,8 @@ use sa_core::Selection;
 /// Pick distance of a marker line in points.
 pub const PICK_PX: f32 = 5.0;
 /// A rectangle drag sets the markers of an axis only when the pointer moved more than this
-/// (points) along it, and more than [`RECT_RATIO`] × its motion along the other axis.
-pub const MIN_RECT_PX: f32 = 12.0;
-/// See [`MIN_RECT_PX`].
-pub const RECT_RATIO: f64 = 0.15;
+/// (points) along it — just above hand jitter, so small selections still work.
+pub const MIN_RECT_PX: f32 = 3.0;
 
 /// One of the four marker lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +124,8 @@ pub enum Drag {
 
 impl Drag {
     /// A rectangle drag ([`Drag::Rect`]) on a plot with `pt_per_sample` / `pt_per_hz` points
-    /// per sample / Hz: an axis changes only past [`MIN_RECT_PX`] and [`RECT_RATIO`] × the
-    /// other axis. Other drags are returned unchanged.
+    /// per sample / Hz: an axis changes only past [`MIN_RECT_PX`].
+    /// Other drags are returned unchanged.
     pub fn with_scale(self, pt_per_sample: f64, pt_per_hz: f64) -> Drag {
         match self {
             Drag::Rect { s0, f0, orig, .. } => Drag::Rect {
@@ -237,7 +236,7 @@ pub fn update_moved(
                 None => (ds > 0.0, df > 0.0),
                 Some((dx, dy)) => {
                     let min = f64::from(MIN_RECT_PX);
-                    (dx > min.max(RECT_RATIO * dy), dy > min.max(RECT_RATIO * dx))
+                    (dx > min, dy > min)
                 }
             };
             if set_t {
@@ -418,13 +417,13 @@ mod tests {
 
     /// User request: one left-drag sets the V and the H markers to the dragged rectangle; an
     /// axis moved less than the minimum extent keeps its markers (a click without a drag
-    /// never makes a zero-size selection, a sloppy horizontal drag sets only V); moving back
+    /// never makes a zero-size selection, a flat drag sets only V); moving back
     /// inside the minimum restores the markers of the press.
     #[test]
     fn drag_sets_the_rectangle() {
         let old = sel();
         let m = Mods::default();
-        // 25 samples / 5 Hz per point: MIN_RECT_PX = 300 samples / 60 Hz.
+        // 25 samples / 5 Hz per point: MIN_RECT_PX = 75 samples / 15 Hz.
         let d =
             begin(&old, Zone::Plot, None, Button::Primary, m, 3000, 1000.0).with_scale(0.04, 0.2);
         let r = update(d, old, 4000, 1500.0);
@@ -444,11 +443,20 @@ mod tests {
         // Mostly vertical: only H.
         let r = update(d, old, 3050, 400.0);
         assert_eq!((r.time, r.freq), (old.time, Some((400.0, 1000.0))));
-        // Steep diagonal (13 pt across, 100 pt up): the small axis is below 0.15 × the other.
-        let r2 = update(d, old, 3325, 1500.0);
-        assert_eq!((r2.time, r2.freq), (old.time, Some((1000.0, 1500.0))));
-        // Less than 12 points: not set.
-        let r2 = update(d, old, 3250, 1500.0);
+        // A narrow band over a long time (200 pt across, 6 pt up) sets both pairs.
+        let r2 = update(d, old, 8000, 1030.0);
+        assert_eq!(
+            (r2.time, r2.freq),
+            (Some((3000, 8000)), Some((1000.0, 1030.0)))
+        );
+        // A small rectangle (5 × 5 pt) sets both pairs too.
+        let r2 = update(d, old, 3125, 1025.0);
+        assert_eq!(
+            (r2.time, r2.freq),
+            (Some((3000, 3125)), Some((1000.0, 1025.0)))
+        );
+        // Less than 3 points: not set.
+        let r2 = update(d, old, 3050, 1500.0);
         assert_eq!(r2.time, old.time);
         // Back at the press point: the selection of the press.
         assert_eq!(update(d, r, 3000, 1000.0), old);
@@ -483,6 +491,6 @@ mod tests {
         // Without the screen motion the scale says 0.4 pt: nothing.
         assert_eq!(update(d, e, 1000, 100.0), e);
         // Small screen motion: nothing, whatever the values.
-        assert_eq!(update_moved(d, e, 1000, 500.0, Some((5.0, 8.0))), e);
+        assert_eq!(update_moved(d, e, 1000, 500.0, Some((2.0, 2.5))), e);
     }
 }

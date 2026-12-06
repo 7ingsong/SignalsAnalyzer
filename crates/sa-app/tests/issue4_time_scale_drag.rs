@@ -7,7 +7,7 @@
 //!   would be below the 16-sample minimum, a later Shear change (the zoom-out limit follows),
 //!   resizing (seconds per point kept).
 //! * Left-drag rectangle thresholds (`markers::Drag::with_scale`): an axis is set only when
-//!   the pointer moved more than `max(12 pt, 0.15 × the other axis)` along it — checked on a
+//!   the pointer moved more than 3 pt along it — checked on a
 //!   grid of motions, in all four directions, with I/Q (negative) frequencies.
 //!
 //! `sa-app` is a binary crate, so the modules are included by path.
@@ -20,7 +20,7 @@ mod view_state;
 #[path = "../src/markers.rs"]
 mod markers;
 
-use markers::{Button, Drag, MIN_RECT_PX, Mods, RECT_RATIO, Zone, begin, update};
+use markers::{Button, Drag, MIN_RECT_PX, Mods, Zone, begin, update};
 use sa_core::Selection;
 use view_state::ViewState;
 
@@ -154,13 +154,12 @@ fn very_short_files() {
 
 fn expected(dx: f64, dy: f64) -> (bool, bool) {
     let min = f64::from(MIN_RECT_PX);
-    (dx > min.max(RECT_RATIO * dy), dy > min.max(RECT_RATIO * dx))
+    (dx > min, dy > min)
 }
 
 #[test]
 fn drag_threshold_grid() {
-    assert_eq!(MIN_RECT_PX, 12.0);
-    assert_eq!(RECT_RATIO, 0.15);
+    assert_eq!(MIN_RECT_PX, 3.0);
     let old = Selection::default()
         .with_time(100_000, 120_000)
         .with_freq(-700.0, -300.0);
@@ -172,10 +171,10 @@ fn drag_threshold_grid() {
     assert!(matches!(d, Drag::Rect { .. }));
     let mut n = 0;
     for dx in [
-        0.0f64, 5.0, 11.9, 12.0, 12.1, 13.0, 15.0, 30.0, 80.0, 100.0, 300.0, 1000.0,
+        0.0f64, 2.9, 3.0, 3.1, 5.0, 11.9, 12.0, 15.0, 30.0, 80.0, 100.0, 300.0, 1000.0,
     ] {
         for dy in [
-            0.0f64, 1.0, 11.0, 12.5, 14.0, 20.0, 45.0, 80.0, 100.0, 300.0, 1000.0,
+            0.0f64, 1.0, 2.5, 3.5, 11.0, 20.0, 45.0, 80.0, 100.0, 300.0, 1000.0,
         ] {
             for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                 let s = (s0 as f64 + sx * dx / ps).round() as usize;
