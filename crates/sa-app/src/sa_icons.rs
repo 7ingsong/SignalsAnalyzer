@@ -69,6 +69,8 @@ pub enum Icon {
     Resample,
     /// 25. Shift (S).
     Shift,
+    /// Shift & resample to the H band (step down + R; not an SA function).
+    ShiftResample,
     /// Harmonics window: start the calculation (Stⁿ).
     Stn,
 }
@@ -76,7 +78,7 @@ pub enum Icon {
 impl Icon {
     /// Every icon (tests).
     #[cfg(test)]
-    pub const ALL: [Icon; 29] = [
+    pub const ALL: [Icon; 30] = [
         Icon::Stn,
         Icon::ZoomIn,
         Icon::ZoomBack,
@@ -106,6 +108,7 @@ impl Icon {
         Icon::Copy,
         Icon::Resample,
         Icon::Shift,
+        Icon::ShiftResample,
     ];
 }
 
@@ -442,6 +445,11 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
         Icon::Resample => text(c, "R", 15.0, blue),
         Icon::Shift => {
             text(c, "S", 15.0, blue);
+        }
+        Icon::ShiftResample => {
+            let pts = vec![at(0.05, 0.15), at(0.3, 0.15), at(0.3, 0.85), at(0.5, 0.85)];
+            p.add(Shape::line(pts, s(1.6, blue)));
+            text(at(0.76, 0.5), "R", 12.0, blue);
         }
         Icon::Stn => {
             text(at(0.4, 0.58), "St", 13.0, blue);

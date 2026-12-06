@@ -397,6 +397,7 @@ impl HarmonicsWin {
         let model = MODEL_BASE + (self.id << 16) + (self.request & 0xffff);
         let mut sono = SonogramView::new(model, q.signal.samples.clone(), info, ctx);
         sono.mode = SonoMode::Harmonics;
+        sono.harm_map = Some((q.carrier, q.n));
         sono.info_on = self.info_default;
         let old = self.sono.take();
         if let Some(o) = &old {
@@ -525,7 +526,8 @@ impl HarmonicsWin {
             }
         }
         if let Some(l) = &self.lines {
-            lines_row(ui, l, &mut self.bar);
+            let axis = self.q.as_ref().map(|q| (q.carrier, q.n));
+            lines_row(ui, l, axis, &mut self.bar);
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(Color32::LIGHT_RED));
@@ -538,10 +540,29 @@ impl HarmonicsWin {
 }
 
 /// The candidates under the bar: each carrier is a link that sets the carrier field.
-fn lines_row(ui: &mut egui::Ui, l: &HarmLines, bar: &mut Bar) {
+/// `axis`: `(carrier, N)` of the shown (q) signal, explained at the start of the row (its 0 Hz
+/// is the carrier field, its frequencies are N times the offset from it).
+fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &mut Bar) {
     let tip = l.details();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        if let Some((c, n)) = axis {
+            ui.label(
+                RichText::new(format!(
+                    "Axis: {n}·(f − {c}), 0 Hz = carrier field  ·",
+                    c = info_overlay::num(c, 2),
+                ))
+                .small()
+                .weak(),
+            )
+            .on_hover_text(
+                "The (q) window shows the selection raised to the power N relative to the \
+                 carrier field: a component at f of the signal appears at N·(f − carrier), so \
+                 the carrier field is at 0 Hz and every offset is N times larger. The Info \
+                 overlay and the cursor read-out also show the original frequency \
+                 (carrier + f/N); Measurement of Freq gives the real carrier.",
+            );
+        }
         ui.label(
             RichText::new(format!("X^{} lines → Fc:", l.n))
                 .small()
@@ -638,7 +659,7 @@ mod tests {
         w.lines = Some(l);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            lines_row(ui, w.lines.as_ref().unwrap(), &mut w.bar);
+            lines_row(ui, w.lines.as_ref().unwrap(), Some((1500.0, 4)), &mut w.bar);
         });
         out.textures_delta.clear();
     }

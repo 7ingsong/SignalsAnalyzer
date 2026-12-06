@@ -92,6 +92,10 @@ pub enum OpKind {
     Resample,
     /// T-20 Shift the spectrum by ±Δf.
     Shift,
+    /// Shift & resample to the H band: the band between the H markers fills the whole
+    /// frequency axis of the result, the lower marker at its bottom edge
+    /// ([`resample::band_to_full`]).
+    ShiftResampleBand,
     /// T-6 Quadrature amplitude detector (envelope) of the record or the V fragment.
     Envelope,
     /// T-7 Modified amplitude detector for the MFSK clock.
@@ -130,7 +134,7 @@ impl OpKind {
     /// The M2 signal-preparation operations (T-*) of the sonogram's lower toolbar, in toolbar
     /// order. The M3 measurement operations are in [`OpKind::ANALYSIS`]; [`OpKind::every`]
     /// iterates over both.
-    pub const ALL: [OpKind; 12] = [
+    pub const ALL: [OpKind; 13] = [
         OpKind::Filter,
         OpKind::RemoveBand,
         OpKind::RemoveRect,
@@ -143,6 +147,7 @@ impl OpKind {
         OpKind::Copy,
         OpKind::Resample,
         OpKind::Shift,
+        OpKind::ShiftResampleBand,
     ];
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
@@ -180,6 +185,7 @@ impl OpKind {
             OpKind::Copy => "copy",
             OpKind::Resample => "resample",
             OpKind::Shift => "shift",
+            OpKind::ShiftResampleBand => "shift_resample",
             OpKind::Envelope => "envelope",
             OpKind::MfskClock => "mfsk_clock",
             OpKind::Acf => "acf",
@@ -224,6 +230,7 @@ impl OpKind {
             OpKind::Copy => "Copy fragment",
             OpKind::Resample => "Resample",
             OpKind::Shift => "Shift spectrum",
+            OpKind::ShiftResampleBand => "Shift & resample to H band",
             OpKind::Envelope => "Envelope",
             OpKind::MfskClock => "MFSK clock",
             OpKind::Acf => "ACF",
@@ -273,6 +280,12 @@ impl OpKind {
                  high-quality polyphase resampler."
             }
             OpKind::Shift => "Shift the spectrum by ±Δf Hz (fractional values allowed).",
+            OpKind::ShiftResampleBand => {
+                "Shift & resample to H band: the band between the H markers fills the whole \
+                 frequency axis of the result, the lower marker at the bottom edge. Real: \
+                 shifted to 0…Δf at SR = 2·Δf; I/Q: centred at SR = Δf (lower marker at \
+                 −SR/2). The SR is rounded up to whole hertz."
+            }
             OpKind::Envelope => {
                 "Quadrature amplitude detector: envelope |z| of the analytic signal of the H band \
                  (or the whole band), for the V fragment or the whole record, mean removed. The \
@@ -333,9 +346,10 @@ impl OpKind {
         let (time, freq, complex) = match self {
             OpKind::Filter | OpKind::RemoveBand => (false, true, false),
             OpKind::RemoveRect => (true, true, false),
-            OpKind::ShiftDown | OpKind::ShiftDownInverted | OpKind::PhaseDetector => {
-                (false, true, false)
-            }
+            OpKind::ShiftDown
+            | OpKind::ShiftDownInverted
+            | OpKind::PhaseDetector
+            | OpKind::ShiftResampleBand => (false, true, false),
             OpKind::Copy | OpKind::Ccf => (true, false, false),
             OpKind::IqToReal => (false, false, true),
             _ => (false, false, false),
@@ -712,6 +726,19 @@ impl Operation {
                 let n = resample::resampled_len(len, sr, target);
                 (n, (n as u64).checked_mul(width)?)
             }
+            // The mixed complex copy of the input, then the (smaller) result.
+            OpKind::ShiftResampleBand => {
+                let (lo, hi) = self.band(sig, sel).ok()?;
+                let complex = sig.info.kind == SignalKind::Complex;
+                let n_c = resample::resampled_len(len, sr, resample::band_rate(lo, hi, true));
+                let n = if complex { n_c } else { n_c.checked_mul(2)? };
+                (
+                    n,
+                    (len as u64)
+                        .checked_mul(8)?
+                        .checked_add((n_c as u64).checked_mul(8 * 2)?)?,
+                )
+            }
             // Complex ×2 interpolation, then the real result.
             OpKind::IqToReal => {
                 let n = len.checked_mul(2)?;
@@ -1064,6 +1091,32 @@ impl Operation {
                         "Shift {}{} Hz",
                         if hz >= 0.0 { "+" } else { "" },
                         num(hz, 6)
+                    ),
+                )
+            }
+            OpKind::ShiftResampleBand => {
+                let (f1, f2) = self.band(sig, sel).map_err(OpError::Invalid)?;
+                let (y, sr2) =
+                    resample::band_to_full(x, sr, (f1, f2), progress).map_err(|e| match e {
+                        resample::ResampleError::Cancelled => OpError::Cancelled,
+                        e => OpError::Invalid(e.to_string()),
+                    })?;
+                out_sr = sr2;
+                rec.insert("band".into(), json!([f1, f2]));
+                rec.insert("sr_in".into(), json!(sr));
+                rec.insert("sr_out".into(), json!(sr2));
+                // f → f − f1 (real) or f − f1 − sr2/2 (complex) inside the band.
+                let off = match sig.info.kind {
+                    SignalKind::Real => f1,
+                    SignalKind::Complex => f1 + sr2 / 2.0,
+                };
+                carrier = Box::new(move |c| (c >= f1 && c <= f2).then_some(c - off));
+                (
+                    y,
+                    format!(
+                        "Shift & resample {} → SR {}",
+                        band_text(f1, f2),
+                        num(sr2, 6)
                     ),
                 )
             }
@@ -1744,6 +1797,45 @@ mod tests {
             .apply(&c, &Selection::default(), &parent, &no_progress)
             .unwrap();
         assert_eq!(d.params.carrier.unwrap().value, -3700.0);
+    }
+
+    /// Shift & resample to H band: real → 0…Δ at 2Δ, complex → −Δ/2…Δ/2 at Δ; the carrier
+    /// follows; the H markers are required.
+    #[test]
+    fn shift_resample_band() {
+        let parent = SignalParams {
+            carrier: Some(Param::new(1800.0, ParamSource::Manual)),
+            ..Default::default()
+        };
+        let op = Operation::new(OpKind::ShiftResampleBand);
+        let s = sig();
+        assert!(op.check(&s, &Selection::default()).is_err());
+        let sel = Selection::default().with_freq(1500.0, 2100.0);
+        let d = op.apply(&s, &sel, &parent, &no_progress).unwrap();
+        assert_eq!(d.signal.info.sample_rate, 1200.0);
+        assert_eq!(d.signal.info.kind, SignalKind::Real);
+        assert_eq!(d.params.carrier.unwrap().value, 300.0);
+        assert_eq!(d.record.name, "shift_resample");
+        assert_eq!(d.record.params["sr_out"], json!(1200.0));
+        let (n, _) = op.output_size(&s, &sel).unwrap();
+        assert_eq!(n, d.signal.info.len);
+        let c = Signal::new(
+            sa_gen::complex_tone(8000.0, 8000, 1800.0, 0.5),
+            8000.0,
+            "iq",
+        );
+        let d = op.apply(&c, &sel, &parent, &no_progress).unwrap();
+        assert_eq!(d.signal.info.sample_rate, 600.0);
+        assert_eq!(d.signal.info.kind, SignalKind::Complex);
+        assert_eq!(d.params.carrier.unwrap().value, 0.0);
+        assert_eq!(op.output_size(&c, &sel).unwrap().0, d.signal.info.len);
+        // A carrier outside the band is dropped.
+        let out = SignalParams {
+            carrier: Some(Param::new(3000.0, ParamSource::Manual)),
+            ..Default::default()
+        };
+        let d = op.apply(&s, &sel, &out, &no_progress).unwrap();
+        assert_eq!(d.params.carrier, None);
     }
 
     #[test]

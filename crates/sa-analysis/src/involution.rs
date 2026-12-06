@@ -64,10 +64,11 @@ use serde::Serialize;
 use crate::measure::{full_band, selection_band, selection_range};
 use crate::ops::OpError;
 
-/// Orders tried by [`auto`]. 12 is SA's X^N degree for QAM-16 (article item101: the ISD
-/// corrector at the 12th degree); 6 is not tried (no common constellation has its first
-/// line at 6, and every extra order costs time and a chance of a false line).
-pub const AUTO_ORDERS: [u32; 5] = [2, 4, 8, 12, 16];
+/// Orders tried by [`auto`]. 3 finds the odd PSK-3 (z³ has no line for BPSK / QPSK / PSK-8 /
+/// QAM, so it does not change their result); 12 is SA's X^N degree for QAM-16 (article
+/// item101: the ISD corrector at the 12th degree); 6 is not tried (no common constellation
+/// has its first line at 6, and every extra order costs time and a chance of a false line).
+pub const AUTO_ORDERS: [u32; 6] = [2, 3, 4, 8, 12, 16];
 /// Line share at N = 4 below which the signal is probably QAM rather than QPSK.
 pub const QAM_SHARE: f64 = 0.12;
 /// Longest fragment analysed (samples after resampling to `sr_w`).
@@ -1338,7 +1339,9 @@ pub fn auto_with(
             centre_clock: r.centre_clock,
             br_used: r.br_used,
         });
-        if n <= 4
+        // The MSK line pair is an X² / X⁴ feature (frequency deviation ±Br/4).
+        if n % 2 == 0
+            && n <= 4
             && let Some(pr) = r.pair
         {
             msk = Some(pr);

@@ -1,0 +1,133 @@
+//! Golden tests of the X^N carrier (H-1…H-3, user report "fix7"): PSK-2/3/4/8, real and
+//! complex (I/Q, also at a negative carrier), N = 2, 3, 4, 8. The carrier is `f_line / N`
+//! (no factor 2, no real/complex mix-up), and the Harmonics window's (q) signal is complex
+//! with its axis `±sr_w/2` holding the line at `N·(Fc − fc)`, which maps back to Fc.
+
+use sa_analysis::involution::{self, HarmonicsParams};
+use sa_analysis::measure;
+use sa_core::{Complex32, Samples, Selection, Signal, SignalKind};
+use sa_dsp::involution::Normalize;
+use sa_dsp::no_progress;
+use sa_gen::{Constellation, Pulse, ShapedParams};
+
+const SR: f64 = 8000.0;
+const BR: f64 = 600.0;
+
+/// PSK-M (M = 2, 4, 8 shaped by sa-gen; M = 3 rectangular, built here) at `fc`.
+fn psk(m: u32, fc: f64, complex: bool) -> Signal {
+    let x = if m == 3 {
+        // Rectangular PSK-3 at BR, phases 2πk/3 from a fixed LCG.
+        let sps = (SR / BR) as usize;
+        let mut state = 12345u32;
+        let len = 80_000;
+        let mut ph = 0.0;
+        let z: Vec<Complex32> = (0..len)
+            .map(|i| {
+                if i % sps == 0 {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    ph = std::f64::consts::TAU * f64::from((state >> 16) % 3) / 3.0;
+                }
+                let a = std::f64::consts::TAU * (fc * i as f64 / SR).fract() + ph;
+                Complex32::from_polar(0.3, a as f32)
+            })
+            .collect();
+        if complex {
+            Samples::from(z)
+        } else {
+            Samples::from(z.iter().map(|c| c.re).collect::<Vec<f32>>())
+        }
+    } else {
+        let p = ShapedParams {
+            constellation: match m {
+                2 => Constellation::Bpsk,
+                4 => Constellation::Qpsk,
+                _ => Constellation::Psk8,
+            },
+            pulse: Pulse::rrc(0.35),
+            sample_rate: SR,
+            carrier: fc,
+            baud: BR,
+            len: 80_000,
+            amp: 0.3,
+            complex,
+            seed: 11,
+        };
+        sa_gen::shaped(&p)
+    };
+    Signal::new(sa_gen::add_awgn(&x, 30.0, 12), SR, "psk")
+}
+
+#[test]
+fn carrier_from_xn_real_and_complex() {
+    // (M, N): N a multiple of M (the line exists).
+    let cases = [(2, 2), (2, 4), (3, 3), (4, 4), (4, 8), (8, 8)];
+    for (m, n) in cases {
+        for (complex, fc) in [(false, 1800.37), (true, 1200.37), (true, -1200.37)] {
+            let s = psk(m, fc, complex);
+            let half = if m == 3 { 900.0 } else { 0.7 * BR };
+            let sel = Selection::default().with_freq(fc - half, fc + half);
+            let what = format!("PSK-{m} X^{n} complex {complex} Fc {fc}");
+
+            // The analysis (Tools ▸ X^N, `sa harmonics --n`): line at N·Fc.
+            let p = HarmonicsParams {
+                n,
+                ..HarmonicsParams::default()
+            };
+            let r = involution::harmonics(&s, &sel, &p, &no_progress).unwrap();
+            let l = r.line.unwrap_or_else(|| panic!("{what}: no line"));
+            assert!(l.clear, "{what}: line not clear {l:?}");
+            assert!((l.freq_n - f64::from(n) * fc).abs() < 0.5, "{what}: {l:?}");
+            assert!(
+                (l.carrier - fc).abs() < 0.05,
+                "{what}: carrier {}",
+                l.carrier
+            );
+
+            // The Harmonics window: (q) relative to a guess 7 Hz below the carrier.
+            let guess = fc - 7.0;
+            let q = involution::involution_signal(
+                &s,
+                &sel,
+                n,
+                guess,
+                Normalize::Magnitude,
+                &no_progress,
+            )
+            .unwrap();
+            assert_eq!(q.signal.info.kind, SignalKind::Complex, "{what}");
+            let sr_w = q.signal.info.sample_rate;
+            let full = measure::full_band(&q.signal);
+            assert_eq!(full, (-sr_w / 2.0, sr_w / 2.0), "{what}");
+            let at = 7.0 * f64::from(n);
+            assert!(
+                at + BR * f64::from(n) / 2.0 < sr_w / 2.0,
+                "{what}: axis {sr_w}"
+            );
+            let qsel = Selection::default().with_freq(at - 20.0, at + 20.0);
+            let mq = measure::measure_freq(&q.signal, &qsel, &no_progress).unwrap();
+            assert!(
+                (mq.line.freq - at).abs() < 0.2,
+                "{what}: (q) line {}",
+                mq.line.freq
+            );
+            let c = q.carrier_of(mq.line.freq);
+            assert!((c - fc).abs() < 0.05, "{what}: (q) carrier {c}");
+            // The real read-out of the window maps the (q) frequency back.
+            assert!((involution::carrier_of_line(guess, n, at) - fc).abs() < 1e-9);
+        }
+    }
+}
+
+/// X^3 of QPSK / BPSK has no line: the odd order added to the automatic search does not
+/// change their result.
+#[test]
+fn auto_with_odd_order() {
+    for (m, want) in [(2u32, 2u32), (3, 3), (4, 4)] {
+        let s = psk(m, 1800.37, false);
+        let half = if m == 3 { 900.0 } else { 0.7 * BR };
+        let sel = Selection::default().with_freq(1800.37 - half, 1800.37 + half);
+        let a = involution::auto(&s, &sel, &no_progress).unwrap();
+        assert_eq!(a.order, Some(want), "PSK-{m}: {:?}", a.orders);
+        assert!((a.carrier.unwrap() - 1800.37).abs() < 0.05);
+    }
+}

@@ -233,14 +233,27 @@ pub fn auto_top_db_band_with(
 }
 
 /// The band whose statistics set the automatic level of a document made by `op` (step 4):
-/// the kept band of Filter (function 8); `None` for every other operation.
+/// the kept band of Filter (function 8), and the original band `±sr_in/2` of an
+/// **up**-sampling Resample (function 23): above the old Nyquist the result is empty (the
+/// resampler's 100 dB stop band), and when that covers most of the view (8 kHz → 48 kHz:
+/// 5/6 of it) its median put Top ~60 dB down and drew the signal solid red. `None` for
+/// every other operation.
 pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
-    if op.name != "filter" {
-        return None;
+    let f = |k: &str| op.params.get(k).and_then(|v| v.as_f64());
+    match op.name.as_str() {
+        "filter" => {
+            let b = op.params.get("band")?.as_array()?;
+            let (lo, hi) = (b.first()?.as_f64()?, b.get(1)?.as_f64()?);
+            (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+        }
+        "resample" => {
+            let (a, b) = (f("sr_in")?, f("sr_out")?);
+            // A few % up (a fractional correction) leaves too little empty band to matter.
+            (a.is_finite() && b.is_finite() && a > 0.0 && b > 1.1 * a)
+                .then_some((-a / 2.0, a / 2.0))
+        }
+        _ => None,
     }
-    let b = op.params.get("band")?.as_array()?;
-    let (lo, hi) = (b.first()?.as_f64()?, b.get(1)?.as_f64()?);
-    (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
 }
 
 /// Median / high percentile / maximum of finite dB values (digital silence left out unless

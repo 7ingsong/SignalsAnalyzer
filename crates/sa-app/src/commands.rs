@@ -38,6 +38,8 @@ pub enum Command {
     Copy,
     ShiftDown,
     Resample,
+    /// Shift & resample to H band: the H band fills the result's frequency axis.
+    ShiftResampleBand,
     PhaseDetector,
     PhasePlane,
     Harmonics,
@@ -477,6 +479,17 @@ pub const COMMANDS: &[CommandInfo] = &[
         tip: "23. Resample to the frequency in field 24",
     },
     CommandInfo {
+        cmd: Command::ShiftResampleBand,
+        label: "Shift & resample to H band",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::R)],
+        needs: Needs::Tool,
+        tip: "Shift the H band down and resample it to its width: the band between the H \
+              markers fills the whole frequency axis of the result, the lower marker at the \
+              bottom edge",
+    },
+    CommandInfo {
         cmd: Command::UserGuide,
         label: "User Guide...",
         menu: Menu::Help,
@@ -851,7 +864,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 40] = [
+    const ALL: [Command; 41] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -869,6 +882,7 @@ mod tests {
         Command::Copy,
         Command::ShiftDown,
         Command::Resample,
+        Command::ShiftResampleBand,
         Command::PhaseDetector,
         Command::PhasePlane,
         Command::Harmonics,

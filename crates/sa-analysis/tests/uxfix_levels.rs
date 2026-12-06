@@ -300,3 +300,83 @@ fn filtered_band_is_not_saturated() {
         100.0 * sat
     );
 }
+
+/// Up-sampling Resample (function 23) of a QPSK in noise, real 8 kHz → 48 kHz and I/Q
+/// 8 kHz → 48 kHz: 5/6 of the result is the resampler's empty stop band, whose median
+/// capped Top ~60 dB below the signal (the user's "bright red signal after the resampler").
+/// With the statistics of the original band (`levels::level_band` of the resample record)
+/// the signal keeps its texture; the result is finite and keeps the input's RMS.
+#[test]
+fn upsampled_signal_is_not_saturated() {
+    use sa_analysis::{OpKind, Operation};
+    for complex in [false, true] {
+        let sr = 8000.0;
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: if complex { -1000.0 } else { 1800.0 },
+            baud: 1200.0,
+            len: 8000 * 3,
+            amp: 0.3,
+            complex,
+            seed: 5,
+        };
+        let x = sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 6);
+        let sig = sa_core::Signal::new(x.clone(), sr, "q");
+        let mut op = Operation::new(OpKind::Resample);
+        op.params.sr = Some(48_000.0);
+        let d = op
+            .apply(
+                &sig,
+                &sa_core::Selection::default(),
+                &sa_core::SignalParams::default(),
+                &sa_dsp::no_progress,
+            )
+            .unwrap();
+        let y = d.signal.samples.clone();
+        assert_eq!(y.kind(), x.kind(), "complex {complex}: kind kept");
+        let rms = |s: &Samples, a: f64, b: f64| -> f64 {
+            let n = s.len();
+            let (i0, i1) = ((a * n as f64) as usize, (b * n as f64) as usize);
+            let e: f64 = match s {
+                Samples::Real(v) => v[i0..i1].iter().map(|v| f64::from(*v).powi(2)).sum(),
+                Samples::Complex(v) => v[i0..i1].iter().map(|v| f64::from(v.norm_sqr())).sum(),
+            };
+            (e / (i1 - i0) as f64).sqrt()
+        };
+        let (rx, ry) = (rms(&x, 0.1, 0.9), rms(&y, 0.1, 0.9));
+        assert!(
+            (ry / rx - 1.0).abs() < 0.01,
+            "complex {complex}: RMS {rx} → {ry}"
+        );
+        let finite = match &y {
+            Samples::Real(v) => v.iter().all(|v| v.is_finite()),
+            Samples::Complex(v) => v.iter().all(|v| v.re.is_finite() && v.im.is_finite()),
+        };
+        assert!(finite);
+        let band = sa_analysis::levels::level_band(&d.record);
+        assert_eq!(band, Some((-4000.0, 4000.0)));
+        let n = 512;
+        let whole = stats(y.clone(), 48_000.0, n);
+        let s = stats_view(y.clone(), 48_000.0, n, None, band);
+        let top = auto_top_db(&s, IMAGE);
+        assert!(
+            top >= s.high_db + 5.0 - 1e-3,
+            "complex {complex}: signal not saturated: {top} {s:?}"
+        );
+        assert!(
+            auto_top_db(&whole, IMAGE) < top - 20.0,
+            "complex {complex}: the whole view would cap Top at the empty band"
+        );
+    }
+    // A down-sampling (or a small correction) keeps the whole-view rule.
+    let rec = |a: f64, b: f64| {
+        sa_core::OpRecord::new("resample", serde_json::json!({"sr_in": a, "sr_out": b}))
+    };
+    assert_eq!(
+        sa_analysis::levels::level_band(&rec(48_000.0, 8000.0)),
+        None
+    );
+    assert_eq!(sa_analysis::levels::level_band(&rec(8000.0, 8061.58)), None);
+}

@@ -114,7 +114,7 @@ the app, unless `--top DB` is given.
 operation recorded in the file's metadata). Operations: `filter`, `remove_band`,
 `remove_rect`, `shift_down`, `shift_down_inv`, `invert`, `iq_to_real`, `limiter`,
 `derivative`, `copy`, `resample`, `shift`; `envelope`, `mfsk_clock`, `acf`, `ccf`,
-`correct_br`, `lowpass` / `highpass` (`--param fc=...`, `--param cycles=...`),
+`correct_br`, `shift_resample`, `lowpass` / `highpass` (`--param fc=...`, `--param cycles=...`),
 `phase_detector`, `isd_correct`, `double_half_wave` (alias `dhw`). Dashes and underscores are
 interchangeable. Further parameters are given as `--param KEY=VALUE` or as bare `KEY=VALUE`
 arguments.
@@ -127,7 +127,12 @@ sa op correct-br q.wav --param measured=2373 --param nominal=2400 -o c.wav
 ```
 
 `shift --hz DF` shifts the spectrum, `shift_down` / `shift_down_inv` move the H band down to
-just above 0 Hz.
+just above 0 Hz. `shift_resample` makes the H band fill the whole axis: real input → real
+at SR = 2·⌈Δf⌉ with the band at 0…Δf, I/Q → I/Q at SR = ⌈Δf⌉ with the lower marker at −SR/2:
+
+```sh
+sa op shift-resample q.wav --f 1500:2100 -o band.wav      # real, 1200 Hz, band 0…600 Hz
+```
 
 ## Measurements: Br and carrier
 

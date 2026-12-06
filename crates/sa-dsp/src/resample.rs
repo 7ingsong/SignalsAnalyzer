@@ -613,10 +613,217 @@ pub fn iq_to_real(
     Ok((y, 2.0 * sr))
 }
 
+/// Passband edge of [`band_to_full`] (fraction of the output Nyquist): the band edges keep
+/// their level up to 1 % of the band from the edge.
+pub const BAND_CUTOFF: f64 = 0.98;
+
+/// Sample rate of [`band_to_full`] for the band `(f1, f2)`: `⌈Δ⌉` for complex output and
+/// `2·⌈Δ⌉` for real output (`Δ = f2 − f1`). Rounded **up** to whole hertz (SA keeps integer
+/// sample rates, and a WAV header stores one), so the result's axis is at most 1 Hz wider
+/// than the band; at least 1 Hz. Values within 1e-6 Hz of an integer are not rounded up.
+pub fn band_rate(f1: f64, f2: f64, complex: bool) -> f64 {
+    let d = (f2 - f1).abs();
+    let c = (d - 1e-6).ceil().max(1.0);
+    if complex { c } else { 2.0 * c }
+}
+
+/// "Shift & resample to H band": the band `[f1, f2]` of `x` (at `sr`) fills the whole
+/// frequency axis of the result, `f1` at its bottom edge.
+///
+/// * **Real** `x` → real output at `sr_out = 2·⌈Δ⌉` ([`band_rate`]): `f → f − f1`, i.e. the
+///   band occupies `0…Δ` of the display `0…sr_out/2`.
+/// * **Complex** `x` → complex output at `sr_out = ⌈Δ⌉`: `f → f − f1 − sr_out/2`, i.e. `f1`
+///   at `−sr_out/2` and the band (centre ≈ 0) fills `−sr_out/2…sr_out/2`.
+///
+/// Method: mix by `m = f1 + ⌈Δ⌉/2` (phase from the sample index in `f64`; a real input is
+/// doubled so that `A·cos` becomes `A·e^{jωt}`), resample the complex result to `⌈Δ⌉` with
+/// [`Resampler`] (its low-pass removes everything outside the band, including the mirror
+/// image of a real input; integer pre-decimation for large ratios), and for a real input
+/// convert it with [`iq_to_real`] (`f → f + ⌈Δ⌉/2`). Amplitudes are preserved in the band
+/// (passband edge [`BAND_CUTOFF`] of the Nyquist, ≥ 100 dB stop band); the time base is
+/// unchanged (output sample `k` at `k/sr_out` s). Returns the samples and `sr_out`.
+///
+/// # Panics
+/// If `sr` is not positive and finite or `f2 ≤ f1`.
+pub fn band_to_full(
+    x: &Samples,
+    sr: f64,
+    (f1, f2): (f64, f64),
+    progress: Progress<'_>,
+) -> Result<(Samples, f64), ResampleError> {
+    assert!(sr.is_finite() && sr > 0.0, "sample rate must be positive");
+    assert!(f2 > f1, "empty band {f1}..{f2}");
+    let complex = matches!(x, Samples::Complex(_));
+    let sr_c = band_rate(f1, f2, true);
+    let m = f1 + sr_c / 2.0;
+    let mix = |n: usize| crate::spectral::phasor(n, -m, sr);
+    let z: Vec<Complex32> = match x {
+        Samples::Real(v) => {
+            let mut z = alloc::<Complex32>(v.len())?;
+            z.par_iter_mut().enumerate().for_each(|(n, o)| {
+                let p = mix(n) * (2.0 * f64::from(v[n]));
+                *o = Complex32::new(p.re as f32, p.im as f32);
+            });
+            z
+        }
+        Samples::Complex(v) => {
+            let mut z = alloc::<Complex32>(v.len())?;
+            z.par_iter_mut().enumerate().for_each(|(n, o)| {
+                let a = v[n];
+                let p = mix(n) * crate::fir::C64::new(f64::from(a.re), f64::from(a.im));
+                *o = Complex32::new(p.re as f32, p.im as f32);
+            });
+            z
+        }
+    };
+    if progress(0.1).is_break() {
+        return Err(ResampleError::Cancelled);
+    }
+    let params = ResampleParams {
+        cutoff: BAND_CUTOFF,
+        ..Default::default()
+    };
+    let r = Resampler::new(sr, sr_c, &params);
+    let span = if complex { 1.0 } else { 0.85 };
+    let y = r.try_process_complex(&z, &stage(progress, 0.1, span))?;
+    drop(z);
+    if complex {
+        return Ok((y.into(), sr_c));
+    }
+    let (y, sr_out) = iq_to_real(&y, sr_c, BAND_CUTOFF, &stage(progress, 0.85, 1.0))?;
+    Ok((y.into(), sr_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::progress::no_progress;
+    use std::f64::consts::TAU;
+
+    /// Amplitude and frequency of the strongest component near `f` (single-bin DFT
+    /// correlation over the middle of the record, `f64`).
+    fn tone_amp(x: &Samples, sr: f64, f: f64) -> f64 {
+        let n = x.len();
+        let (a, b) = (n / 8, n - n / 8);
+        let mut acc = crate::fir::C64::new(0.0, 0.0);
+        for k in a..b {
+            let v = match x {
+                Samples::Real(v) => crate::fir::C64::new(f64::from(v[k]), 0.0),
+                Samples::Complex(v) => crate::fir::C64::new(f64::from(v[k].re), f64::from(v[k].im)),
+            };
+            acc += v * crate::spectral::phasor(k, -f, sr);
+        }
+        let amp = acc.norm() / (b - a) as f64;
+        if matches!(x, Samples::Real(_)) {
+            2.0 * amp
+        } else {
+            amp
+        }
+    }
+
+    #[test]
+    fn band_rate_rounding() {
+        assert_eq!(band_rate(1000.0, 1600.0, false), 1200.0);
+        assert_eq!(band_rate(1000.0, 1600.0, true), 600.0);
+        assert_eq!(band_rate(1000.0, 1600.4, true), 601.0);
+        assert_eq!(band_rate(1000.0, 1600.0000001, true), 600.0);
+        assert_eq!(band_rate(0.0, 0.2, true), 1.0);
+    }
+
+    /// Real: band [f1, f2] → 0…Δ at 2Δ; a tone at f1 + 0.3Δ lands at 0.3Δ with its amplitude,
+    /// tones outside the band are suppressed.
+    #[test]
+    fn band_to_full_real() {
+        let (sr, f1, f2) = (8000.0, 1500.0, 2100.0);
+        let d = f2 - f1;
+        let x: Vec<f32> = (0..40_000)
+            .map(|i| {
+                let t = i as f64 / sr;
+                (0.5 * (TAU * (f1 + 0.3 * d) * t).cos()
+                    + 0.3 * (TAU * 1000.0 * t).cos()
+                    + 0.3 * (TAU * 2500.0 * t).cos()
+                    + 0.3 * (TAU * 3000.0 * t).cos()) as f32
+            })
+            .collect();
+        let (y, sr_out) = band_to_full(&x.into(), sr, (f1, f2), &no_progress).unwrap();
+        assert_eq!(sr_out, 2.0 * d);
+        assert!(matches!(y, Samples::Real(_)));
+        assert_eq!(y.len(), 40_000 * 1200 / 8000);
+        let a = tone_amp(&y, sr_out, 0.3 * d);
+        assert!((a - 0.5).abs() < 0.005, "in-band amplitude {a}");
+        // The out-of-band tones (1000, 2500, 3000 Hz and the mirror images) are gone: all
+        // the power is the in-band tone's (0.5²/2).
+        let v = y.as_real().unwrap();
+        let p = v[600..5400]
+            .iter()
+            .map(|s| f64::from(*s).powi(2))
+            .sum::<f64>()
+            / 4800.0;
+        assert!((p - 0.125).abs() < 0.002, "power {p}");
+        assert!(y.as_real().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    /// Complex: band [f1, f2] → −Δ/2…Δ/2 at Δ; a tone at f1 + 0.3Δ lands at −0.2Δ, tones at
+    /// both signs outside the band are suppressed, nothing is mirrored.
+    #[test]
+    fn band_to_full_complex() {
+        let (sr, f1, f2) = (48_000.0, -3000.0, 1000.0);
+        let d = f2 - f1;
+        let tone = |f: f64, a: f64, i: usize| {
+            Complex32::from_polar(a as f32, (TAU * (f * i as f64 / sr).fract()) as f32)
+        };
+        let x: Vec<Complex32> = (0..96_000)
+            .map(|i| {
+                tone(f1 + 0.3 * d, 0.5, i)
+                    + tone(5000.0, 0.3, i)
+                    + tone(-9000.0, 0.3, i)
+                    + tone(-f1 - 0.3 * d, 0.0, i)
+            })
+            .collect();
+        let (y, sr_out) = band_to_full(&x.into(), sr, (f1, f2), &no_progress).unwrap();
+        assert_eq!(sr_out, d);
+        assert!(matches!(y, Samples::Complex(_)));
+        assert_eq!(y.len(), 8000);
+        let a = tone_amp(&y, sr_out, -0.2 * d);
+        assert!((a - 0.5).abs() < 0.005, "in-band amplitude {a}");
+        // No mirror at +0.2Δ, the out-of-band tones are gone (they would alias anywhere).
+        assert!(tone_amp(&y, sr_out, 0.2 * d) < 3e-4);
+        let total: f64 = match &y {
+            Samples::Complex(v) => {
+                v[1000..7000]
+                    .iter()
+                    .map(|c| f64::from(c.norm_sqr()))
+                    .sum::<f64>()
+                    / 6000.0
+            }
+            _ => unreachable!(),
+        };
+        // All power is the in-band tone (0.25).
+        assert!((total - 0.25).abs() < 0.005, "power {total}");
+    }
+
+    /// Resampling a complex signal keeps positive and negative frequencies apart (no mirror,
+    /// no conversion to real) up and down, and keeps the in-band level.
+    #[test]
+    fn complex_resample_keeps_sign_and_level() {
+        let sr = 8000.0;
+        let x: Vec<Complex32> = (0..32_000)
+            .map(|i| {
+                let ph = |f: f64| (TAU * (f * i as f64 / sr).fract()) as f32;
+                Complex32::from_polar(0.5, ph(1000.0)) + Complex32::from_polar(0.25, ph(-700.0))
+            })
+            .collect();
+        let xs: Samples = x.into();
+        for out in [48_000.0, 3000.0, 8061.58] {
+            let y = resample(&xs, sr, out, &ResampleParams::default(), &no_progress).unwrap();
+            assert!(matches!(y, Samples::Complex(_)));
+            assert_eq!(y.len(), resampled_len(32_000, sr, out));
+            assert!((tone_amp(&y, out, 1000.0) - 0.5).abs() < 0.003, "{out}");
+            assert!((tone_amp(&y, out, -700.0) - 0.25).abs() < 0.003, "{out}");
+            assert!(tone_amp(&y, out, -1000.0) < 1e-4, "{out} mirror");
+            assert!(tone_amp(&y, out, 700.0) < 1e-4, "{out} mirror");
+        }
+    }
 
     #[test]
     fn output_length() {
