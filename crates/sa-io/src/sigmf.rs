@@ -1123,7 +1123,11 @@ impl Recording {
 /// Byte ranges of the capture segments: capture `i` starts after the headers of captures
 /// `0..=i` at its `core:sample_start` and runs to the next capture's start (the last one to
 /// the end of the `data_len` sample bytes).
-fn capture_segments(meta: &Meta, start: u64, data_len: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
+fn capture_segments(
+    meta: &Meta,
+    start: u64,
+    data_len: u64,
+) -> std::result::Result<Vec<(u64, u64)>, String> {
     let fb = meta.frame_bytes() as u64;
     let frames = data_len / fb;
     let mut out = Vec::with_capacity(meta.captures.len());

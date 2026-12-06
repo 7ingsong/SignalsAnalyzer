@@ -476,6 +476,12 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
             obj.insert("meta".into(), v);
         }
     }
+    // A SigMF recording's RF centre (captures[0] core:frequency) follows the document.
+    if op.name == "open_sigmf"
+        && let Some(f) = op.params.get("frequency").and_then(|f| f.as_f64())
+    {
+        params.rf_centre = Some(f);
+    }
     Ok(Ok(JobResult::Loaded(Box::new(Loaded {
         signal,
         overview,
@@ -1145,11 +1151,10 @@ fn write_signal(
             )
         })(),
         SaveFormat::Sigmf => {
-            // The centre frequency is kept for the opened recording itself.
+            // The RF centre of the document (kept / moved by its operations, F-11).
             let frequency = meta
                 .and_then(sa_core::DocMeta::parse)
-                .filter(|m| m.op.name == "open_sigmf")
-                .and_then(|m| m.op.params.get("frequency").and_then(|f| f.as_f64()));
+                .and_then(|m| m.params.rf_centre);
             let opts = sa_io::sigmf::WriteOptions {
                 frequency,
                 sa_meta: meta,

@@ -499,8 +499,8 @@ float32 / int16, or SigMF; I/Q as stereo WAV, interleaved RAW or `cf32_le` SigMF
 
 * **SigMF** writes `<name>.sigmf-meta` + `<name>.sigmf-data` (`cf32_le` for I/Q, `rf32_le` for
   real; `core:version` 1.2.0, `core:recorder` "Signals Analyzer"). The document's metadata
-  goes into the `sa:meta` key of the `sa` extension namespace; a copy of an opened SigMF
-  recording keeps its centre frequency. Neither file may be a file of an open recording.
+  goes into the `sa:meta` key of the `sa` extension namespace. For a document made from a
+  SigMF recording, the RF centre frequency (`captures[0] core:frequency`) follows the operations: kept by Copy, the filters, Remove rectangle, Limiter, Derivative, Resample, LPF / HPF; moved by Shift, Shift band down, Shift & resample and I/Q → Real (an RF component stays at its RF); dropped by the inversions, Correction of BR and the detectors. Neither file may be a file of an open recording.
 
 * A fractional sample rate is kept exactly: WAV files get an extra `saSR` chunk (read back by
   this program; the header holds the rounded rate), RAW files a `<file>.json` sidecar that the

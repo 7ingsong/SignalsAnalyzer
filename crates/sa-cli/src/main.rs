@@ -1597,11 +1597,10 @@ fn save_signal(
             Ok(())
         }
         SaveFormat::Sigmf => {
-            // The centre frequency is kept for a copy of an opened SigMF recording.
+            // The RF centre of the document (kept / moved by its operations, F-11).
             let frequency = meta
                 .and_then(sa_core::DocMeta::parse)
-                .filter(|m| m.op.name == "open_sigmf")
-                .and_then(|m| m.op.params.get("frequency").and_then(|f| f.as_f64()));
+                .and_then(|m| m.params.rf_centre);
             let opts = sa_io::sigmf::WriteOptions {
                 frequency,
                 sa_meta: meta,
@@ -1902,8 +1901,13 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
 /// `sa preview`: the explorer's preview (probe → bounded strided read → envelope + quick
 /// sonogram) without the UI.
 fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
-    let probe = sa_io::FileProbe::probe(&a.file)
-        .with_context(|| format!("opening {}", a.file.display()))?;
+    // A SigMF archive: the recording of --recording.
+    let probe = if a.raw.is_sigmf(&a.file) {
+        sa_io::FileProbe::probe_sigmf(&a.file, a.raw.recording_index()?)
+    } else {
+        sa_io::FileProbe::probe(&a.file)
+    }
+    .with_context(|| format!("opening {}", a.file.display()))?;
     writeln!(out, "File: {}", a.file.display())?;
     writeln!(out, "Detected: {}", probe.format_line())?;
     if let Some(n) = &probe.note {
@@ -2056,32 +2060,50 @@ fn print_component_stats(out: &mut impl Write, label: &str, st: &[(f32, f32)]) -
 /// (a multi-GB recording is never decoded as a whole).
 fn sigmf_channel_stats(rec: &sa_io::sigmf::Recording, channel: u16) -> Result<Vec<(f32, f32)>> {
     const BLOCK: u64 = 1 << 20;
-    let f = RawFile::open(&rec.data_path, rec.format(channel))
-        .with_context(|| format!("opening {}", rec.data_path.display()))?;
     let comps = if rec.meta.datatype.complex { 2 } else { 1 };
     let (mut peak, mut sum) = (vec![0f32; comps], vec![0f64; comps]);
-    let frames = f.frames();
-    let mut start = 0;
-    while start < frames {
-        match f.read_range(start, BLOCK)? {
-            Samples::Real(v) => {
-                for &x in v.iter() {
-                    peak[0] = peak[0].max(x.abs());
-                    sum[0] += f64::from(x) * f64::from(x);
+    // The capture segments (headers between them are not samples), or the whole data.
+    let base = rec.format(channel);
+    let formats: Vec<RawFormat> = if rec.segments.is_empty() {
+        vec![base]
+    } else {
+        rec.segments
+            .iter()
+            .map(|&(s, l)| RawFormat {
+                data_start: s,
+                data_len: Some(l),
+                ..base
+            })
+            .collect()
+    };
+    let mut total = 0u64;
+    for fmt in formats {
+        let f = RawFile::open(&rec.data_path, fmt)
+            .with_context(|| format!("opening {}", rec.data_path.display()))?;
+        let frames = f.frames();
+        total += frames;
+        let mut start = 0;
+        while start < frames {
+            match f.read_range(start, BLOCK)? {
+                Samples::Real(v) => {
+                    for &x in v.iter() {
+                        peak[0] = peak[0].max(x.abs());
+                        sum[0] += f64::from(x) * f64::from(x);
+                    }
+                }
+                Samples::Complex(v) => {
+                    for z in v.iter() {
+                        peak[0] = peak[0].max(z.re.abs());
+                        peak[1] = peak[1].max(z.im.abs());
+                        sum[0] += f64::from(z.re) * f64::from(z.re);
+                        sum[1] += f64::from(z.im) * f64::from(z.im);
+                    }
                 }
             }
-            Samples::Complex(v) => {
-                for z in v.iter() {
-                    peak[0] = peak[0].max(z.re.abs());
-                    peak[1] = peak[1].max(z.im.abs());
-                    sum[0] += f64::from(z.re) * f64::from(z.re);
-                    sum[1] += f64::from(z.im) * f64::from(z.im);
-                }
-            }
+            start += BLOCK;
         }
-        start += BLOCK;
     }
-    let n = frames.max(1) as f64;
+    let n = total.max(1) as f64;
     Ok(peak
         .into_iter()
         .zip(sum)

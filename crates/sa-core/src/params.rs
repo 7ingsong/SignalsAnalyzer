@@ -75,6 +75,12 @@ pub struct SignalParams {
     /// subcarrier spacing Shift are in [`SignalParams::baud_rate`] / [`SignalParams::shift`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ofdm: Option<OfdmInfo>,
+    /// RF frequency of 0 Hz of the frequency axis (SigMF `captures[0] core:frequency`, F-11),
+    /// Hz: an RF component at `rf_centre + f` is at `f` in this signal. Kept by operations
+    /// that keep the frequency axis (Copy, filters, Resample…), moved by the shifts, dropped
+    /// by those that mirror or scale it (inversions, Correction of BR, detectors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rf_centre: Option<f64>,
 }
 
 /// OFDM structure of a signal (M6): useful length LU and guard interval LG in samples, valid at
@@ -173,6 +179,7 @@ mod tests {
                 channels: Some(51),
                 offset_hz: Some(-2.5),
             }),
+            rf_centre: Some(8428.19e6),
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: SignalParams = serde_json::from_str(&json).unwrap();

@@ -231,7 +231,11 @@ mod tests {
                             x ^= x >> 7;
                             x ^= x << 17;
                             let b = x as u8;
-                            if t.is_float() && exp_byte(i) { b & 0xBF } else { b }
+                            if t.is_float() && exp_byte(i) {
+                                b & 0xBF
+                            } else {
+                                b
+                            }
                         })
                         .collect();
                     let got = decode(&bytes, &fmt, &mut |_| ControlFlow::Continue(())).unwrap();
