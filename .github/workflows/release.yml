@@ -142,10 +142,34 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          VER="${TAG#v}"
+          awk -v v="$VER" '
+            /^## \[/ { if (on) exit; if (index($0, "## [" v "]") == 1) { on = 1; next } }
+            on { print }
+          ' src/CHANGELOG.md > notes.md
+          {
+            cat notes.md
+            echo
+            echo "### Downloads"
+            echo "- macOS (Apple Silicon / Intel): \`Signals Analyzer.app\` plus the \`sa\` command-line tool. The app is ad-hoc signed and not notarized: on first launch right-click the app and choose Open."
+            echo "- Linux x86_64: \`signals-analyzer\` and \`sa\` (needs X11/Wayland, Vulkan or OpenGL, ALSA)."
+            echo "- Windows x86_64: \`signals-analyzer.exe\` and \`sa.exe\`."
+            echo
+            echo "Verify downloads with \`SHA256SUMS.txt\`."
+          } > body.md
+          cat body.md
 
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
@@ -155,13 +179,5 @@ jobs:
           tag_name: ${{ env.TAG }}
           name: Signals Analyzer ${{ env.TAG }}
           generate_release_notes: true
-          body: |
-            Offline analyzer of recorded radio signals (a modern clone of Signals Analyzer 6.2.6.7).
-
-            Downloads:
-            - macOS (Apple Silicon / Intel): `Signals Analyzer.app` plus the `sa` command-line tool. The app is ad-hoc signed and not notarized: on first launch right-click the app and choose Open.
-            - Linux x86_64: `signals-analyzer` and `sa` (needs X11/Wayland, Vulkan or OpenGL, ALSA).
-            - Windows x86_64: `signals-analyzer.exe` and `sa.exe`.
-
-            Verify downloads with `SHA256SUMS.txt`.
+          body_path: body.md
           files: dist/*

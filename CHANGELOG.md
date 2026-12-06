@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.3.0] - 2026-12-06
+
+### Added
+- **SigMF support** (F-11). Open `.sigmf-meta` / `.sigmf-data` pairs and `.sigmf` archives directly, with no parameter dialog.
+  - **Datatypes:** every SigMF datatype (complex and real; f64, f32, i32, i16, i8, u32, u16, u8; little and big endian).
+  - **Recordings and channels:** multi-channel recordings, with a Recording / Channel picker in the Open file window.
+  - **Metadata shown:** centre frequency, date/time, description, author, captures, annotations, and every extension key (in a collapsible "Metadata" section).
+  - **Save As SigMF:** writes `cf32_le` / `rf32_le` and keeps the operation history in the `sa:meta` namespace.
+  - **RF centre frequency:** follows the operations. Copy, filters and resampling keep it; shifts move it; inversions drop it.
+  - **CLI:** `sa info`, `sa preview`, `sa sonogram`, `sa op --format sigmf`, `sa gen --format sigmf`, `--recording`, `--channel`.
+  - **Large files:** decoded in parallel (a 1.8 GB `ci16` recording opens in about 3.5 s).
+- **Shift & resample to H band** (T-24). The band between the H markers fills the whole result, with the lower marker at the bottom edge. Real input gives a real result at SR = 2Δ; I/Q input gives I/Q at SR = Δ. Available as the last button of the lower toolbar, ⇧⌘R, and `sa op shift-resample`.
+- **Colour control** at the right of every sonogram:
+  - a dB scale with a histogram of the visible levels;
+  - draggable Top / Bottom lines;
+  - Auto (or double-click) for automatic levels;
+  - a right-click palette menu: SA, Gray, Viridis, Inferno, Green.
+- **Select both marker pairs in one drag.** A left-drag in the sonogram sets the V and H markers to the dragged time × frequency rectangle.
+- **Odd X^N powers:**
+  - PhasePlane ISD N from 1 to 32, as in SA;
+  - n-Ary 3, 5, 6, 7;
+  - automatic X^N search tries N = 2, 3, 4, 6, 8, 12, 16 (PSK-3 and PSK-6 are recognised).
+- **Triangular window** in WinF.
+
+### Changed
+- **Sonogram levels use SA's scale:** 20·log10(|X|/N + 1) on the 16-bit scale, where 0 dB is silence and about 96 dB is 16-bit full scale. This applies to the display, the automatic levels, the cursor read-out, `sa sonogram` and `sa preview`. `sa sonogram --scale dbfs` gives the old scale.
+- **Sonogram windows are symmetric**, as in SA.
+- **HRes is SA's method:** a sharpening filter along frequency, computed in the background over the real neighbouring bins, with no edge brightening. (#4)
+- **Smoother sonogram at low SizeFFT** (#1). A stretched sonogram is drawn with bicubic interpolation; when compressed, the maximum is kept.
+- **Time scale as in SA:** one FFT column per screen point. Changing SizeFFT or Shear changes the visible time span, and the scroll bar moves through the signal. The area past the end of the signal is black.
+- **SizeFFT and Shear lists match SA:**
+  - SizeFFT 64 … 16384, plus 32768 / 65536;
+  - Shear Size … Size/64.
+- **Harmonics (q) window:** the Info overlay shows each value both on the X^N axis and as the original frequency (e.g. `Fc = 0 → 1750`), and the axis is labelled N·(f − carrier).
+- **Explorer quick view** uses the SA level scale.
+
+### Fixed
+- **Bright red sonogram after resampling up.** The automatic level is now taken from the original band. The fix also covers copies of the result and files saved and reopened.
+- **X^N automatic search:**
+  - QPSK with I/Q imbalance is no longer taken for BPSK at 0 Hz;
+  - a genuine carrier at 0 Hz on I/Q with an echo channel is no longer rejected;
+  - MSK with a tight H band is no longer reported as BPSK.
+- **Sc in the Harmonics window** no longer shows 0 before the first measurement.
+- **Undo** no longer records automatic level changes as edits.
+
+## [0.2.0] and earlier
+
+See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
+
+[0.3.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.2.0...v0.3.0
