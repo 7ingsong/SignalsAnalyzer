@@ -345,11 +345,9 @@ pub fn clock_known(p: &SignalParams, br: f64) -> bool {
         .is_some_and(|b| b.value > 0.0 && br > 0.0 && (b.value / br - 1.0).abs() < 0.01)
 }
 
-/// The ISD corrector's `N` list (spec §5.2: SA's shot shows 1, the help's examples 4 and 8;
-/// article item101 corrects QAM-16 at the 12th degree). Odd degrees are offered as in SA's
-/// Harmonics window (`<` / `>` step N by one): N = 3, 5, 7 remove the modulation of PSK-3 /
-/// 5 / 7 and N = 6 of PSK-3 and BPSK.
-pub const ISD_DEGREES: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16];
+/// The ISD corrector's `N` list: every N from 1 to 32, as in SA 6.2.6.7's `N` combo
+/// (article item101 corrects QAM-16 at the 12th degree; odd N remove PSK-3 / 5 / 7).
+pub const ISD_DEGREES: std::ops::RangeInclusive<u32> = 1..=32;
 /// Height of the upper half.
 const UPPER_H: f32 = 290.0;
 /// Constellation side.
@@ -1055,7 +1053,7 @@ impl PhasePlaneWin {
                             .width(50.0)
                             .selected_text(p.degree.to_string())
                             .show_ui(ui, |ui| {
-                                for d in ISD_DEGREES {
+                                for d in ISD_DEGREES.clone() {
                                     ui.selectable_value(&mut p.degree, d, d.to_string());
                                 }
                             })
@@ -2506,8 +2504,8 @@ mod tests {
         assert!(r.stats.carrier_locked, "MER {}", r.stats.mer_db);
         w.set_result(r);
         assert_eq!(w.isd_hint(), None);
-        assert!(ISD_DEGREES.contains(&12) && ISD_DEGREES.contains(&1));
-        assert!([3, 5, 7].iter().all(|d| ISD_DEGREES.contains(d)));
+        assert_eq!((*ISD_DEGREES.start(), *ISD_DEGREES.end()), (1, 32));
+        assert!([3, 5, 7, 12].iter().all(|d| ISD_DEGREES.contains(d)));
     }
 
     /// PSK-4 1200 Bd at 1800 Hz, 8 kHz, 20 dB.
