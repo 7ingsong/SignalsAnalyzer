@@ -72,7 +72,7 @@ fn hres_tile_sharpens_lines_and_darkens_the_floor() {
     let len =
         sa_dsp::hres::hres_kernel_bins(sa_dsp::hres::hres_kernel_px(513.0, 513.0), 513.0 / 513.0);
     assert_eq!(len, 35);
-    let h = hres_tile(t, len, k, 1);
+    let h = hres_tile(t, len, 0..t.bins, k, 1);
     assert_eq!(h.key.variant, 1);
     assert_eq!(h.key.index, t.key.index);
     assert_eq!(
@@ -146,11 +146,70 @@ fn hres_tile_is_cheap() {
         df: 1.0,
         data,
         peaks: vec![-67.0; cols],
+        apron: 0,
+        apron_data: Vec::new(),
+        apron_peaks: Vec::new(),
     };
     let start = Instant::now();
-    let h = hres_tile(&t, 35, 6000.0, 7);
+    let h = hres_tile(&t, 35, 0..bins, 6000.0, 7);
     let dt = start.elapsed().as_secs_f64();
     println!("512 × 2049 HRes tile: {:.1} ms", dt * 1e3);
     assert!(dt < 0.5, "{dt} s");
     assert!(h.data.iter().all(|v| v.is_finite()));
+}
+
+/// SA's column is the displayed one: HRes over the visible bins only, rescaled to the visible
+/// maximum (a stronger signal outside the view does not dim it); bins outside are untouched.
+#[test]
+fn hres_tile_uses_the_visible_column() {
+    let (cols, bins) = (2, 64);
+    let k = 16384.0f32;
+    let data: Vec<f32> = (0..cols * bins)
+        .map(|i| match i % bins {
+            10 => -10.0, // strong, outside the view
+            40 => -40.0, // the visible maximum
+            _ => -90.0,
+        })
+        .collect();
+    let t = Tile {
+        key: sa_analysis::sonogram::TileKey {
+            generation: 0,
+            level: 0,
+            blevel: 0,
+            index: 0,
+            band: 0,
+            variant: 0,
+        },
+        first_col: 0,
+        pool: 1,
+        cols,
+        bins,
+        bin_pool: 1,
+        bin0: 0,
+        t_start: 0.0,
+        t_end: 1.0,
+        col_dt: 0.5,
+        f0: 0.0,
+        df: 1.0,
+        data: data.clone(),
+        peaks: vec![-10.0; cols],
+        apron: 1,
+        apron_data: data[..2 * bins].to_vec(),
+        apron_peaks: vec![-10.0; 2],
+    };
+    let h = hres_tile(&t, 9, 30..64, k, 3);
+    for c in 0..cols {
+        let col = &h.data[c * bins..(c + 1) * bins];
+        assert_eq!(
+            &col[..30],
+            &data[c * bins..c * bins + 30],
+            "outside untouched"
+        );
+        let vis_max = sa_level(-40.0, k);
+        assert!((sa_level(col[40], k) - (vis_max + 1.0)).abs() < 0.01);
+        assert!((sa_level(h.peaks[c], k) - (vis_max + 1.0)).abs() < 0.01);
+    }
+    // The apron columns get the same processing.
+    assert_eq!(h.apron_data.len(), 2 * bins);
+    assert!((sa_level(h.apron_data[40], k) - (sa_level(-40.0, k) + 1.0)).abs() < 0.01);
 }

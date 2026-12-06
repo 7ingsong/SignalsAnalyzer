@@ -388,6 +388,9 @@ mod tests {
             f0: 0.0,
             df: 1.0,
             peaks: vec![0.0; cols],
+            apron: 0,
+            apron_data: Vec::new(),
+            apron_peaks: Vec::new(),
             data,
         })
     }

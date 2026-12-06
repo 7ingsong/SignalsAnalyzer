@@ -1693,6 +1693,16 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         (spec.data, spec.bins)
     };
     let k = sa_dsp::level::sa_level_k(&params, sig.samples.kind()) as f32;
+    if let Some(t) = a.top
+        && sa_scale
+        && !a.alc
+        && t < 0.0
+    {
+        eprintln!(
+            "warning: --top {t} is below 0 dB, but on SA's scale (--scale sa) 0 dB is silence; \
+             a dBFS value needs --scale dbfs"
+        );
+    }
     // Levels come from the plain picture (HRes distorts them), as in the app.
     let (top_db, range_db, auto) = match a.top {
         Some(t) => (t, a.image.unwrap_or(50.0), false),
@@ -1899,13 +1909,13 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
     }
     writeln!(
         out,
-        "Level: floor {:.1} dB, top {:.1} dB",
+        "Level (SA dB): floor {:.1} dB, top {:.1} dB",
         pv.floor_db, pv.top_db
     )?;
     if let Some(o) = &a.output
         && pv.cols > 0
     {
-        let img = sa_render::render_columns(
+        let img = sa_render::render_columns_scaled(
             &pv.sono,
             &pv.peaks,
             pv.bins,
@@ -1915,6 +1925,7 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
                 alc: false,
             },
             sa_render::Palette::Sa,
+            pv.level_k,
         );
         img.save_png(o)
             .with_context(|| format!("writing {}", o.display()))?;

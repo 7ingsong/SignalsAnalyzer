@@ -123,7 +123,7 @@ pub fn preview_job(
         )
         .map_err(|_| Cancelled)?;
         if pv.cols > 0 {
-            data.image = Some(sa_render::render_columns(
+            data.image = Some(sa_render::render_columns_scaled(
                 &pv.sono,
                 &pv.peaks,
                 pv.bins,
@@ -133,6 +133,7 @@ pub fn preview_job(
                     alc: false,
                 },
                 sa_render::Palette::Sa,
+                pv.level_k,
             ));
         }
         data.preview = Some(pv);

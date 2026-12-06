@@ -10,8 +10,9 @@
 //! * a quick sonogram — per column the bin-wise maximum of the Hann-windowed spectra of the
 //!   chunk (one FFT per [`PreviewParams::fft_size`] samples, no overlap), complex signals
 //!   centred on 0 Hz;
-//! * an automatic display level (the same median / 99.5 % rule as the sonogram window,
-//!   [`crate::levels::auto_top_db`]).
+//! * automatic display levels on SA's scale `20·log10(|X|/N + 1)` (0 dB = silence), the same
+//!   rule as the sonogram window ([`crate::levels::auto_levels`]); `sono` stays in dBFS and
+//!   [`FilePreview::level_k`] converts it (`sa_dsp::level::sa_level`).
 //!
 //! When the file was read only in parts, the envelope and the sonogram show those parts
 //! (`FilePreview::whole == false`): bursts between chunks can be missed, which is the price of
@@ -28,16 +29,16 @@ use crate::levels::{self, LevelStats};
 pub struct PreviewParams {
     /// FFT size of the quick sonogram (power of two recommended).
     pub fft_size: usize,
-    /// Dynamic range of the automatic level (dB), like Image.
-    pub image_db: f32,
+    /// Fixed range (dB) below the automatic Top, like Image; `None`: automatic range.
+    pub image_db: Option<f32>,
 }
 
 impl Default for PreviewParams {
-    /// 512-point FFT, 50 dB.
+    /// 512-point FFT, automatic range.
     fn default() -> Self {
         PreviewParams {
             fft_size: 512,
-            image_db: 50.0,
+            image_db: None,
         }
     }
 }
@@ -72,12 +73,14 @@ pub struct FilePreview {
     pub peaks: Vec<f32>,
     /// FFT size used.
     pub fft_size: usize,
-    /// Automatic Top level (dB).
+    /// Automatic Top level (SA dB).
     pub top_db: f32,
     /// Range below Top (dB).
     pub range_db: f32,
-    /// Median of the sonogram (≈ noise floor, dB).
+    /// Median of the sonogram (≈ noise floor, SA dB).
     pub floor_db: f32,
+    /// SA level factor of `sono` (`sa_dsp::level::sa_level_k`).
+    pub level_k: f32,
 }
 
 impl FilePreview {
@@ -96,7 +99,7 @@ impl FilePreview {
     }
 
     /// The strongest bin over the whole preview (ignoring DC of real signals), as
-    /// `(frequency Hz, dB)`; `None` if empty.
+    /// `(frequency Hz, SA dB)`; `None` if empty.
     pub fn strongest(&self) -> Option<(f64, f32)> {
         let skip = usize::from(self.kind == SignalKind::Real);
         let mut best: Option<(usize, f32)> = None;
@@ -108,7 +111,7 @@ impl FilePreview {
                 }
             }
         }
-        best.map(|(k, v)| (self.bin_freq(k), v))
+        best.map(|(k, v)| (self.bin_freq(k), sa_dsp::level::sa_level(v, self.level_k)))
     }
 }
 
@@ -128,15 +131,13 @@ pub fn compute(
 ) -> Result<FilePreview, Cancelled> {
     let kind = chunks.first().map_or(SignalKind::Real, Samples::kind);
     let fft = p.fft_size.max(8);
-    let stft = Stft::new(
-        StftParams {
-            fft_size: fft,
-            hop: fft,
-            window: WindowKind::Hann,
-        },
-        kind,
-    )
-    .expect("valid STFT parameters");
+    let sp = StftParams {
+        fft_size: fft,
+        hop: fft,
+        window: WindowKind::Hann,
+    };
+    let stft = Stft::new(sp, kind).expect("valid STFT parameters");
+    let level_k = sa_dsp::level::sa_level_k(&sp, kind) as f32;
     let bins = stft.n_bins();
     let cols = chunks.len();
     type Col = (f32, f32, f32, Vec<f32>, f32);
@@ -177,9 +178,10 @@ pub fn compute(
         bins,
         peaks: Vec::with_capacity(cols),
         fft_size: fft,
-        top_db: 0.0,
-        range_db: p.image_db,
-        floor_db: sa_dsp::FLOOR_DB,
+        top_db: 80.0,
+        range_db: p.image_db.unwrap_or(60.0),
+        floor_db: 0.0,
+        level_k,
     };
     for (lo, hi, rms, col, peak) in per_col {
         pv.env_min.push(lo);
@@ -189,8 +191,11 @@ pub fn compute(
         pv.sono.extend_from_slice(&col);
         pv.peaks.push(peak);
     }
-    if let Some(st) = stats(&pv.sono) {
-        pv.top_db = levels::auto_top_db(&st, p.image_db);
+    if let Some(st) = stats(&pv.sono, level_k) {
+        (pv.top_db, pv.range_db) = match p.image_db {
+            Some(r) => (levels::auto_top_db(&st, r), r),
+            None => levels::auto_levels(&st),
+        };
         pv.floor_db = st.median_db;
     }
     Ok(pv)
@@ -231,36 +236,17 @@ fn envelope(s: &Samples) -> (f32, f32, f32) {
     }
 }
 
-/// Median / 99.5 % / max of the sonogram values (sub-sampled), digital silence left out
-/// unless everything is silent.
-fn stats(v: &[f32]) -> Option<LevelStats> {
+/// Level statistics of the sonogram values (sub-sampled) on SA's scale (`k`), digital
+/// silence left out unless everything is silent ([`levels::sa_values`], [`levels::stats_sa`]).
+fn stats(v: &[f32], k: f32) -> Option<LevelStats> {
     let stride = v.len().div_ceil(levels::MAX_SAMPLES).max(1);
-    let mut vals: Vec<f32> = v
+    let vals: Vec<f32> = v
         .iter()
         .step_by(stride)
         .copied()
         .filter(|x| x.is_finite())
         .collect();
-    if vals.is_empty() {
-        return None;
-    }
-    if vals.iter().any(|&x| x > levels::SILENCE_DB) {
-        vals.retain(|&x| x > levels::SILENCE_DB);
-    }
-    let n = vals.len();
-    let mut pick = |q: f64| {
-        let i = ((q * (n - 1) as f64).round() as usize).min(n - 1);
-        *vals.select_nth_unstable_by(i, f32::total_cmp).1
-    };
-    let median_db = pick(0.5);
-    let high_db = pick(levels::HIGH_PERCENTILE);
-    let max_db = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    Some(LevelStats {
-        median_db,
-        high_db,
-        max_db,
-        samples: n,
-    })
+    levels::stats_sa(levels::sa_values(vals, k))
 }
 
 #[cfg(test)]

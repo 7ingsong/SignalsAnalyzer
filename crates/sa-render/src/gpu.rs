@@ -222,7 +222,23 @@ impl SonogramRenderer {
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tile: &Tile) -> GpuTile {
-        let cols = tile.cols.max(1);
+        // Rows: the apron columns before the tile, the tile, the apron columns after it.
+        let a = apron_of(tile);
+        let (data, peaks): (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) = if a > 0 {
+            let half = a * tile.bins;
+            let mut d = Vec::with_capacity(tile.data.len() + 2 * half);
+            d.extend_from_slice(&tile.apron_data[..half]);
+            d.extend_from_slice(&tile.data);
+            d.extend_from_slice(&tile.apron_data[half..]);
+            let mut p = Vec::with_capacity(tile.peaks.len() + 2 * a);
+            p.extend_from_slice(&tile.apron_peaks[..a]);
+            p.extend_from_slice(&tile.peaks);
+            p.extend_from_slice(&tile.apron_peaks[a..]);
+            (d.into(), p.into())
+        } else {
+            ((&tile.data[..]).into(), (&tile.peaks[..]).into())
+        };
+        let cols = (tile.cols + 2 * a).max(1);
         let make_tex = |label: &str, w: usize, h: usize| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -242,7 +258,7 @@ impl SonogramRenderer {
         let peak = make_tex("sonogram_peaks", cols, 1);
         queue.write_texture(
             peak.as_image_copy(),
-            bytemuck::cast_slice(&tile.peaks),
+            bytemuck::cast_slice(&peaks),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(cols as u32 * 4),
@@ -259,7 +275,7 @@ impl SonogramRenderer {
             let tex = make_tex("sonogram_tile", bins, cols);
             queue.write_texture(
                 tex.as_image_copy(),
-                bytemuck::cast_slice(&tile.data),
+                bytemuck::cast_slice(&data),
                 wgpu::TexelCopyBufferLayout {
                     offset: (bin0 * 4) as u64,
                     bytes_per_row: Some((tile.bins * 4) as u32),
@@ -394,8 +410,24 @@ impl SonogramCallback {
                 if self.map.alc { 1.0 } else { 0.0 },
                 self.palette.index() as f32,
             ],
-            scale: [self.scale_k, if self.interp { 1.0 } else { 0.0 }, 0.0, 0.0],
+            scale: [
+                self.scale_k,
+                if self.interp { 1.0 } else { 0.0 },
+                apron_of(tile) as f32,
+                0.0,
+            ],
         })
+    }
+}
+
+/// Apron columns of `tile` uploaded on each side (0 if its apron data is incomplete).
+fn apron_of(tile: &Tile) -> usize {
+    if tile.apron_data.len() == 2 * tile.apron * tile.bins
+        && tile.apron_peaks.len() == 2 * tile.apron
+    {
+        tile.apron
+    } else {
+        0
     }
 }
 
@@ -519,6 +551,9 @@ mod tests {
             df: 10.0,
             data: Vec::new(),
             peaks: Vec::new(),
+            apron: 0,
+            apron_data: Vec::new(),
+            apron_peaks: Vec::new(),
         }
     }
 
@@ -551,6 +586,12 @@ mod tests {
         assert!((i.foot[1] - 1.024).abs() < 1e-6);
         assert_eq!(i.map[3], 2.0);
         assert_eq!(i.scale, [6000.0, 1.0, 0.0, 0.0]);
+        // A tile with an apron passes its width to the shader.
+        let mut t = tile();
+        t.apron = 2;
+        t.apron_data = vec![0.0; 4 * t.bins];
+        t.apron_peaks = vec![0.0; 4];
+        assert_eq!(cb().instance(&t, 0, 513).unwrap().scale[2], 2.0);
         // Tile outside the view: no instance.
         let mut c = cb();
         c.t0 = 20.0;

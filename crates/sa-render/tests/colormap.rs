@@ -252,7 +252,7 @@ fn shader_matches_cpu_mapping() {
     let gpu: String = GPU_RS.split_whitespace().collect::<Vec<_>>().join(" ");
     for needle in [
         "self.map.top_db, self.map.range_db, if self.map.alc { 1.0 } else { 0.0 }, self.palette.index() as f32,",
-        "scale: [self.scale_k, if self.interp { 1.0 } else { 0.0 }, 0.0, 0.0],",
+        "scale: [ self.scale_k, if self.interp { 1.0 } else { 0.0 }, apron_of(tile) as f32, 0.0, ],",
         "&all_luts(),",
         "let rows = Palette::ALL.len() as u32;",
         "include_str!(\"sonogram.wgsl\")",

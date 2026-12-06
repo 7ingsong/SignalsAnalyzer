@@ -241,22 +241,32 @@ impl SaApp {
     }
 
     /// The generated file's document is the tour's `src` (opened by the tour or the user).
-    fn track_tour_source(&self, t: &mut TourState) {
+    /// Its sonogram shows the whole record (not SA's 1 column per pixel), so the steps' times
+    /// (e.g. "drag from 2 s to 6 s") are wide enough to drag.
+    fn track_tour_source(&mut self, t: &mut TourState) {
         if t.doc("src").is_some_and(|d| self.graph.contains(d)) {
             return;
         }
         let Some(path) = &t.path else {
             return;
         };
-        if let Some(n) = self.graph.iter().find(|n| {
-            n.parent.is_none()
-                && n.signal
-                    .info
-                    .source_path
-                    .as_deref()
-                    .is_some_and(|p| sa_io::same_file(p, path))
-        }) {
-            t.set_doc("src", n.id);
+        if let Some(id) = self
+            .graph
+            .iter()
+            .find(|n| {
+                n.parent.is_none()
+                    && n.signal
+                        .info
+                        .source_path
+                        .as_deref()
+                        .is_some_and(|p| sa_io::same_file(p, path))
+            })
+            .map(|n| n.id)
+        {
+            t.set_doc("src", id);
+            if let Some(v) = self.views.get_mut(&id) {
+                v.sono.show_whole_record();
+            }
         }
     }
 

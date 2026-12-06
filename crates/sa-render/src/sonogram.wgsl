@@ -8,7 +8,9 @@
 //     lost when zoomed out (SA: maximum hold when compressing);
 //   * stretching (< 1 texel per pixel) with interpolation on (GitHub issue #1): bicubic
 //     Catmull-Rom through the 4 nearest texels, clamped to the two middle ones (no overshoot:
-//     no level appears that is not between its neighbours). Display only.
+//     no level appears that is not between its neighbours). Display only. The texture holds
+//     `apron` columns of the neighbouring tiles on each side (texture row = column + apron),
+//     so the cubic taps read across the tile edge and tiles join without a seam.
 //
 // Level (mirrors `colormap::LevelMap::level` / `normalize_level`):
 //   k > 0 (SA scale, issue #4): level = 20·log10(k·10^(db/20) + 1)  (0 dB = silence)
@@ -23,7 +25,7 @@ struct Inst {
     @location(1) uv: vec4<f32>,    // u0, u1, v0 (bottom), v1 (top)
     @location(2) foot: vec4<f32>,  // texels per pixel (u, v), dims (cols, bins)
     @location(3) map: vec4<f32>,   // top_db, range_db, alc (0/1), palette row
-    @location(4) scale: vec4<f32>, // k (≤ 0: dBFS), interpolation (0/1), unused, unused
+    @location(4) scale: vec4<f32>, // k (≤ 0: dBFS), interpolation (0/1), apron, unused
 };
 
 struct VsOut {
@@ -34,8 +36,8 @@ struct VsOut {
     @location(3) @interpolate(flat) scale: vec4<f32>,
 };
 
-@group(0) @binding(0) var data_tex: texture_2d<f32>;  // width = bins in chunk, height = cols
-@group(0) @binding(1) var peak_tex: texture_2d<f32>;  // width = cols, height = 1
+@group(0) @binding(0) var data_tex: texture_2d<f32>;  // width = bins in chunk, height = cols + 2·apron
+@group(0) @binding(1) var peak_tex: texture_2d<f32>;  // width = cols + 2·apron, height = 1
 @group(0) @binding(2) var lut_tex: texture_2d<f32>;   // 256 × palettes
 
 // 20·log10(x) and 10^(x/20).
@@ -108,6 +110,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let alc = in.map.z > 0.5;
     let k = in.scale.x;
     let interp = in.scale.y > 0.5;
+    let apron = in.scale.z;
     let top = select(top_db, 0.0, alc);
 
     // Taps along u (columns) and v (bins): index (−1 = skip) and weight; `*_max`: max-pool.
@@ -120,7 +123,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let i0 = floor(x);
         let w = cubic_weights(x - i0);
         for (var j = 0; j < 4; j = j + 1) {
-            ui[j] = i32(clamp(i0 + f32(j - 1), 0.0, cols - 1.0));
+            ui[j] = i32(clamp(i0 + f32(j - 1), -apron, cols - 1.0 + apron) + apron);
             uw[j] = w[j];
         }
         un = 4;
@@ -128,7 +131,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         un = i32(clamp(ceil(fu), 1.0, 8.0));
         for (var j = 0; j < un; j = j + 1) {
             let u = in.uv.x - 0.5 * fu + (f32(j) + 0.5) * fu / f32(un);
-            ui[j] = i32(clamp(floor(u), 0.0, cols - 1.0));
+            ui[j] = i32(clamp(floor(u), 0.0, cols - 1.0) + apron);
             uw[j] = 1.0;
         }
     }

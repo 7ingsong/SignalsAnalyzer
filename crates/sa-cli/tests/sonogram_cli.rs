@@ -629,5 +629,11 @@ fn sa_scale_is_the_default() {
         "differs from the library pipeline"
     );
     assert!(fails(&["sonogram", s(&wav), "-o", s(&png), "--scale", "x"]).contains("scale"));
+    // A negative --top on SA's scale is probably an old dBFS value: a warning, still drawn.
+    let o = sa(&["sonogram", s(&wav), "-o", s(&png), "--top", "-20"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--scale dbfs"));
+    let o = sa(&["sonogram", s(&wav), "-o", s(&png), "--top", "60"]);
+    assert!(String::from_utf8_lossy(&o.stderr).is_empty());
     std::fs::remove_dir_all(&d).unwrap();
 }

@@ -32,6 +32,7 @@
 
 pub mod export;
 pub mod fsk;
+pub mod hres_view;
 pub mod involution;
 pub mod isd;
 pub mod levels;

@@ -55,6 +55,9 @@ const MIN_TOP_BINS: usize = 64;
 pub const SINGLE_BAND_MAX: usize = 4096;
 /// Output bins per band when the spectrum is split.
 pub const BAND_BINS: usize = 2048;
+/// Columns of the neighbouring tiles kept on each side of a tile ([`Tile::apron`]): the
+/// bicubic display needs 2.
+pub const TILE_APRON: usize = 2;
 /// Upper bound on fallback tiles returned for one view.
 const MAX_FALLBACK: usize = 256;
 
@@ -109,12 +112,21 @@ pub struct Tile {
     pub data: Vec<f32>,
     /// Per-column maximum dB over the whole spectrum.
     pub peaks: Vec<f32>,
+    /// Columns of the neighbouring tiles kept on each side (the display's bicubic
+    /// interpolation reads across the tile edge, GitHub issue #1); 0: none.
+    pub apron: usize,
+    /// The apron columns: `apron` columns before the tile, then `apron` after it
+    /// (`bins` values each; beyond the ends of the signal the edge column is repeated).
+    pub apron_data: Vec<f32>,
+    /// Peaks of the apron columns, in the same order.
+    pub apron_peaks: Vec<f32>,
 }
 
 impl Tile {
     /// Memory used by the tile's values in bytes.
     pub fn bytes(&self) -> usize {
-        (self.data.len() + self.peaks.len()) * std::mem::size_of::<f32>()
+        (self.data.len() + self.peaks.len() + self.apron_data.len() + self.apron_peaks.len())
+            * std::mem::size_of::<f32>()
     }
 
     /// Fractional local bin coordinate of frequency `f` (local bin `k` is centred at `k`).
@@ -967,6 +979,54 @@ fn compute_tiles(
             &cancel,
         )
         .ok()?;
+    // Apron: TILE_APRON columns on each side (bicubic display across tile edges); beyond the
+    // ends of the signal the edge column is repeated.
+    let a = TILE_APRON;
+    let total = layout.n_cols;
+    let mut ap_data = vec![0.0f32; 2 * a * nb];
+    let mut ap_peaks = vec![0.0f32; 2 * a];
+    if cols > 0 {
+        if first_col >= a * pool {
+            layout
+                .stft
+                .compute_region(
+                    samples,
+                    first_col - a * pool,
+                    pool,
+                    bin_pool,
+                    lo..hi,
+                    &mut ap_data[..a * nb],
+                    &mut ap_peaks[..a],
+                    &cancel,
+                )
+                .ok()?;
+        } else {
+            for j in 0..a {
+                ap_data[j * nb..(j + 1) * nb].copy_from_slice(&data[..nb]);
+                ap_peaks[j] = peaks[0];
+            }
+        }
+        layout
+            .stft
+            .compute_region(
+                samples,
+                first_col + cols * pool,
+                pool,
+                bin_pool,
+                lo..hi,
+                &mut ap_data[a * nb..],
+                &mut ap_peaks[a..],
+                &cancel,
+            )
+            .ok()?;
+        for j in 0..a {
+            if first_col + (cols + j) * pool >= total {
+                ap_data[(a + j) * nb..(a + j + 1) * nb]
+                    .copy_from_slice(&data[(cols - 1) * nb..cols * nb]);
+                ap_peaks[a + j] = peaks[cols - 1];
+            }
+        }
+    }
     let t_start = layout.col_to_time(first_col as f64);
     let t_end = layout
         .col_to_time((first_col + cols * pool) as f64)
@@ -997,40 +1057,74 @@ fn compute_tiles(
                     df,
                     data: d,
                     peaks: peaks.clone(),
+                    apron: if cols > 0 { a } else { 0 },
+                    apron_data: if cols > 0 {
+                        ap_data
+                            .chunks(nb)
+                            .flat_map(|row| row[b0 - lo..b0 - lo + n].iter().copied())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    apron_peaks: if cols > 0 {
+                        ap_peaks.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect(),
     )
 }
 
-/// HRes (SA's method, [`sa_dsp::hres`]) of a tile, a display post-process: every column is
+/// HRes (SA's method, [`sa_dsp::hres`]) of a tile, a display post-process: in every column
+/// (and apron column) the bins `bins` — the visible part, SA's displayed column — are
 /// converted to SA's level ([`sa_dsp::level::sa_level`] with factor `k`), sharpened along
-/// frequency with an odd kernel of `len_bins` of the tile's (pooled) bins, and converted back
-/// to the dBFS-equivalent level ([`sa_dsp::level::dbfs_from_sa_level`]) so the display maps
-/// it like any other tile; levels ≤ 0 become digital silence. The peaks are the new column
-/// maxima (ALC). The result's key has `variant` (non-zero) so caches keep it apart from the
-/// plain tile.
+/// frequency with an odd kernel of `len_bins` of the tile's (pooled) bins (zero outside the
+/// range), rescaled to the visible maximum, and converted back to the dBFS-equivalent level
+/// ([`sa_dsp::level::dbfs_from_sa_level`]) so the display maps it like any other tile; levels
+/// ≤ 0 become digital silence. Bins outside `bins` keep their plain level (not displayed).
+/// The peaks are the new maxima of the visible range (the ALC reference). The result's key has
+/// `variant` (non-zero) so caches keep it apart from the plain tile.
 ///
-/// Each tile band is processed as its own column (zero outside it): with more than
-/// [`SINGLE_BAND_MAX`] pooled bins (deep frequency zoom at large SizeFFT) SA's column, the
-/// whole visible band, is split at the band edges.
-pub fn hres_tile(tile: &Tile, len_bins: usize, k: f32, variant: u32) -> Tile {
+/// With more than [`SINGLE_BAND_MAX`] pooled bins (deep frequency zoom at large SizeFFT) the
+/// visible column spans several tile bands, each processed (and rescaled) on its own.
+pub fn hres_tile(
+    tile: &Tile,
+    len_bins: usize,
+    bins: std::ops::Range<usize>,
+    k: f32,
+    variant: u32,
+) -> Tile {
     use rayon::prelude::*;
-    let bins = tile.bins.max(1);
+    let n = tile.bins.max(1);
+    let range = bins.start.min(n)..bins.end.min(n).max(bins.start.min(n));
+    let process = |col: &mut [f32], scratch: &mut Vec<f64>| -> f32 {
+        let vis = &mut col[range.clone()];
+        for v in vis.iter_mut() {
+            *v = sa_dsp::level::sa_level(*v, k);
+        }
+        sa_dsp::hres::hres_column(vis, len_bins, scratch);
+        let mut peak = sa_dsp::FLOOR_DB;
+        for v in vis.iter_mut() {
+            *v = sa_dsp::level::dbfs_from_sa_level(*v, k);
+            peak = peak.max(*v);
+        }
+        peak
+    };
     let mut data = tile.data.clone();
     let mut peaks = vec![sa_dsp::FLOOR_DB; tile.cols];
-    data.par_chunks_mut(bins)
+    data.par_chunks_mut(n)
         .zip(peaks.par_iter_mut())
         .for_each_init(Vec::new, |scratch, (col, peak)| {
-            for v in col.iter_mut() {
-                *v = sa_dsp::level::sa_level(*v, k);
-            }
-            sa_dsp::hres::hres_column(col, len_bins, scratch);
-            for v in col.iter_mut() {
-                *v = sa_dsp::level::dbfs_from_sa_level(*v, k);
-                *peak = peak.max(*v);
-            }
+            *peak = process(col, scratch)
         });
+    let mut apron_data = tile.apron_data.clone();
+    let mut scratch = Vec::new();
+    let apron_peaks: Vec<f32> = apron_data
+        .chunks_mut(n)
+        .map(|col| process(col, &mut scratch))
+        .collect();
     Tile {
         key: TileKey {
             variant,
@@ -1049,6 +1143,9 @@ pub fn hres_tile(tile: &Tile, len_bins: usize, k: f32, variant: u32) -> Tile {
         df: tile.df,
         data,
         peaks,
+        apron: tile.apron,
+        apron_data,
+        apron_peaks,
     }
 }
 
@@ -1139,6 +1236,45 @@ mod tests {
         assert_eq!(l.band_range(0, 31), (31 * 2048, 2048));
         assert_eq!((l.band_count(4), l.band_size(4)), (1, 4096));
         assert_eq!(l.max_blevel, 10);
+    }
+
+    /// The apron of a tile holds the neighbouring tiles' edge columns (bicubic display
+    /// without seams); at the ends of the signal the edge column is repeated.
+    #[test]
+    fn tile_aprons_hold_the_neighbour_columns() {
+        let sr = 8000.0;
+        // A chirp: every column differs.
+        let n = 8000 * 40;
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr;
+                (2.0 * std::f64::consts::PI * (200.0 * t + 40.0 * t * t)).sin() as f32
+            })
+            .collect();
+        let m = SonogramModel::new(Samples::from(x), sr, params(256, 256)).unwrap();
+        // 1250 columns at pool 1: three tiles.
+        let v = settle(&m, 0.0, 40.0, 2000.0);
+        let mut tiles = v.tiles.clone();
+        tiles.sort_by_key(|t| t.key.index);
+        assert!(tiles.len() >= 2 && tiles[0].pool == 1, "{}", tiles.len());
+        let a = TILE_APRON;
+        for w in tiles.windows(2) {
+            let (l, r) = (&w[0], &w[1]);
+            let b = l.bins;
+            assert_eq!((l.apron, l.apron_data.len()), (a, 2 * a * b));
+            // Right apron of l = first columns of r; left apron of r = last columns of l.
+            assert_eq!(&l.apron_data[a * b..], &r.data[..a * b]);
+            assert_eq!(&r.apron_data[..a * b], &l.data[(l.cols - a) * b..]);
+            assert_eq!(&l.apron_peaks[a..], &r.peaks[..a]);
+        }
+        let first = &tiles[0];
+        let b = first.bins;
+        assert_eq!(&first.apron_data[..b], &first.data[..b]);
+        let last = tiles.last().unwrap();
+        assert_eq!(
+            &last.apron_data[(2 * a - 1) * b..],
+            &last.data[(last.cols - 1) * b..]
+        );
     }
 
     #[test]

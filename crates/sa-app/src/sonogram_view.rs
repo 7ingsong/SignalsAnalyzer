@@ -30,14 +30,13 @@
 //! its start. Resizing the window keeps the scale. Cmd+wheel zoom, the zoom buttons and a
 //! restored session still set any scale.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, RichText, Sense,
     Stroke, Vec2, pos2, vec2,
 };
-use sa_analysis::{OpKind, Operation, SonogramModel, Tile, TileKey};
+use sa_analysis::{OpKind, Operation, SonogramModel, Tile};
 use sa_core::format::{
     format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
@@ -268,8 +267,10 @@ pub struct SonogramView {
     pub info_on: bool,
     /// HRes checkbox (SA's sharpening along frequency, a display post-process).
     hres: bool,
-    /// HRes tiles of the last frame (`TileKey::variant` = kernel length in bins).
-    hres_tiles: HashMap<TileKey, Arc<Tile>>,
+    /// HRes tiles, computed on their own thread.
+    hres_worker: sa_analysis::hres_view::HresWorker,
+    /// HRes tiles of the last frame not computed yet.
+    hres_missing: usize,
     /// Smooth (bicubic) drawing of stretched images.
     pub interp: bool,
     /// The automatic levels set the range too (else the Image value stays).
@@ -353,6 +354,9 @@ impl SonogramView {
         let level_k = sa_dsp::level::sa_level_k(&params, info.kind) as f32;
         let model = SonogramModel::new(samples, info.sample_rate, params)
             .expect("default STFT parameters are valid");
+        let hres_worker = sa_analysis::hres_view::HresWorker::new();
+        let c = ctx.clone();
+        hres_worker.set_notify(move || c.request_repaint());
         let ctx = ctx.clone();
         model.set_notify(move || ctx.request_repaint());
         let layout = model.layout();
@@ -380,7 +384,8 @@ impl SonogramView {
             show_waveform: false,
             info_on: true,
             hres: false,
-            hres_tiles: HashMap::new(),
+            hres_worker,
+            hres_missing: 0,
             interp: true,
             range_auto: true,
             level_k,
@@ -458,6 +463,10 @@ impl SonogramView {
         let mut map = self.map;
         if self.auto_level {
             map.top_db = 0.0;
+            if self.range_auto {
+                // The automatic range is a result too (it follows the view).
+                map.range_db = 0.0;
+            }
         }
         SonoSettings {
             fft_size: self.fft_size,
@@ -484,11 +493,14 @@ impl SonogramView {
         self.hop_ratio = s.hop_ratio;
         self.window = s.window;
         self.beta = s.beta;
-        let top = self.map.top_db;
+        let (top, range) = (self.map.top_db, self.map.range_db);
         self.map = s.map;
         if s.auto_level {
             // Keep the current automatic level until it is recomputed.
             self.map.top_db = top;
+            if s.range_auto {
+                self.map.range_db = range;
+            }
             self.level_key = None;
         }
         self.palette = s.palette;
@@ -582,10 +594,21 @@ impl SonogramView {
             .collect();
     }
 
+    /// Show the whole record and band instead of SA's time scale (the tours' files); Cmd+wheel,
+    /// the zoom buttons and a Shear change work as usual afterwards.
+    pub fn show_whole_record(&mut self) {
+        self.view.reset();
+        self.fit_hop = Some(self.hop);
+    }
+
     /// `true` once every visible tile of the current parameters is computed (screenshot mode).
     pub fn is_settled(&self) -> bool {
         // An empty signal (0 samples) has no tiles to wait for.
-        self.info.len == 0 || (self.missing == 0 && self.total > 0 && !self.model.is_busy())
+        self.info.len == 0
+            || (self.missing == 0
+                && self.hres_missing == 0
+                && self.total > 0
+                && !self.model.is_busy())
     }
 
     /// `true` while tiles for the visible range are being computed.
@@ -1305,13 +1328,13 @@ impl SonogramView {
                     .flatten();
                 let s = self.t_to_sample(self.x_to_t(plot, p.x));
                 let f = self.clamp_f(self.y_to_f(plot, p.y));
-                // A rectangle changes an axis only past MIN_RECT_PX points of motion.
-                let px = f64::from(markers::MIN_RECT_PX);
-                let min_ds = (px * self.view.span_t() * self.sr() / f64::from(plot.width())).round()
-                    as usize;
-                let min_df = px * (self.view.r.f_hi - self.view.r.f_lo) / f64::from(plot.height());
+                // A rectangle changes an axis only past markers::MIN_RECT_PX points.
+                let pt_per_sample =
+                    f64::from(plot.width()) / (self.view.span_t() * self.sr()).max(1e-9);
+                let pt_per_hz =
+                    f64::from(plot.height()) / (self.view.r.f_hi - self.view.r.f_lo).max(1e-9);
                 let d = markers::begin(sel, zone, hit, button, mods, s, f)
-                    .with_min_extent(min_ds, min_df);
+                    .with_scale(pt_per_sample, pt_per_hz);
                 if d != Drag::Pan {
                     self.stash = None;
                 }
@@ -1473,9 +1496,17 @@ impl SonogramView {
         // Levels and histogram from the plain tiles (HRes distorts the levels).
         self.update_levels(ui, &tiles.tiles, tiles.missing);
         let shown = if self.hres {
-            self.hres_view(&tiles.tiles, plot.height())
+            let still =
+                ui.input(|i| i.time) - self.level_key_time >= LEVEL_SETTLE_S && self.drag.is_none();
+            if !still {
+                // Request the HRes tiles once the view is still.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(LEVEL_SETTLE_S));
+            }
+            self.hres_view(&tiles.tiles, plot.height(), still)
         } else {
-            self.hres_tiles.clear();
+            self.hres_worker.clear();
+            self.hres_missing = 0;
             tiles.tiles
         };
         if render_ok && !shown.is_empty() {
@@ -1520,35 +1551,33 @@ impl SonogramView {
 
     /// HRes tiles of `tiles` for a plot `height` points high (SA's method,
     /// [`sa_analysis::sonogram::hres_tile`]): the kernel `L` of SA's formula for the visible
-    /// bins, converted to each tile's (pooled) bins. Tiles are reused while their kernel
-    /// stays the same; the others are recomputed (cheap: O(bins) per column).
-    fn hres_view(&mut self, tiles: &[Arc<Tile>], height: f32) -> Vec<Arc<Tile>> {
+    /// bins, converted to each tile's (pooled) bins and quantized
+    /// ([`sa_analysis::hres_view::quantize_len`]), over the tile's visible bins. Computed on the
+    /// HRes thread; only requested once the view is `still` (no work per frame while zooming);
+    /// meanwhile the previous HRes tile (or the plain one) is drawn.
+    fn hres_view(&mut self, tiles: &[Arc<Tile>], height: f32, still: bool) -> Vec<Arc<Tile>> {
+        use sa_analysis::hres_view::{HresRequest, quantize_len};
         let r = self.view.r;
         let h = f64::from(height.max(1.0));
         let hz_per_px = (r.f_hi - r.f_lo) / h;
         let bin_hz = self.sr() / self.fft_size as f64;
         let l_px = sa_dsp::hres::hres_kernel_px(h, (r.f_hi - r.f_lo) / bin_hz);
-        let mut old = std::mem::take(&mut self.hres_tiles);
-        let out: Vec<Arc<Tile>> = tiles
+        let reqs: Vec<HresRequest> = tiles
             .iter()
             .map(|t| {
-                let len = sa_dsp::hres::hres_kernel_bins(l_px, t.df / hz_per_px);
-                let key = TileKey {
-                    variant: u32::try_from(len).unwrap_or(u32::MAX),
-                    ..t.key
-                };
-                let ht = old.remove(&key).unwrap_or_else(|| {
-                    Arc::new(sa_analysis::sonogram::hres_tile(
-                        t,
-                        len,
-                        self.level_k,
-                        key.variant,
-                    ))
-                });
-                self.hres_tiles.insert(key, ht.clone());
-                ht
+                let len = quantize_len(sa_dsp::hres::hres_kernel_bins(l_px, t.df / hz_per_px));
+                let b = |f: f64| (t.freq_to_bin(f) + 0.5).clamp(0.0, t.bins as f64);
+                let (b0, b1) = (b(r.f_lo).floor() as usize, b(r.f_hi).ceil() as usize);
+                HresRequest {
+                    tile: t.clone(),
+                    len,
+                    bins: b0..b1.max(b0),
+                    k: self.level_k,
+                }
             })
             .collect();
+        let (out, missing) = self.hres_worker.view(&reqs, still);
+        self.hres_missing = missing;
         out
     }
 
@@ -2705,6 +2734,33 @@ mod tests {
         assert_eq!((v.r.t0, v.r.t1), (2.0, 8.4));
         v.set_time_scale(v.r.t0, fit_span(800.0, 1024, 8000.0));
         assert_eq!((v.r.t0, v.r.t1), (0.0, 102.4));
+    }
+
+    /// Automatic levels are results, not edits: their Top and range never make
+    /// `settings()` differ (no Undo steps while panning), and applying settings keeps them.
+    #[test]
+    fn automatic_levels_are_not_settings_edits() {
+        let sig = Signal::new(sa_gen::tone(8000.0, 8000, 1000.0, 0.5, 0.0), 8000.0, "t");
+        let mut v = SonogramView::new(1, sig.samples, sig.info, &egui::Context::default());
+        assert!(v.auto_level && v.range_auto);
+        let s0 = v.settings();
+        v.map.top_db = 71.5;
+        v.map.range_db = 47.0;
+        assert_eq!(
+            v.settings(),
+            s0,
+            "automatic Top / range changed the settings"
+        );
+        v.set_settings(&s0);
+        assert_eq!((v.map.top_db, v.map.range_db), (71.5, 47.0));
+        // A chosen Image (fixed range) is an edit; so is a manual Top.
+        v.range_auto = false;
+        let s1 = v.settings();
+        assert_eq!(s1.map.range_db, 47.0);
+        v.map.range_db = 60.0;
+        assert_ne!(v.settings(), s1);
+        v.auto_level = false;
+        assert_eq!(v.settings().map.top_db, 71.5);
     }
 
     #[test]

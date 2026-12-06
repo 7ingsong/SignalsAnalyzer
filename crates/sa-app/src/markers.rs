@@ -5,8 +5,9 @@
 //! Mouse scheme (shown in the hint line under every sonogram):
 //! * drag a marker line (within [`PICK_PX`] px, resize cursor on hover) → moves only that line;
 //! * left-drag in an empty area → the dragged time × frequency rectangle sets the V and the H
-//!   markers in one motion; an axis the pointer moved less than [`MIN_RECT_PX`] along keeps
-//!   its markers (a horizontal drag sets only V, a vertical one only H, a click nothing);
+//!   markers in one motion; an axis is set only when the pointer moved more than
+//!   `max(MIN_RECT_PX, 0.15 × the other axis)` along it, else it keeps its markers (a
+//!   horizontal drag sets only V, a vertical one only H, a click nothing);
 //! * Shift + left-drag, or right-drag → new H pair (frequency);
 //! * Cmd/Ctrl + left-drag → the same rectangle;
 //! * drag on the frequency axis → H pair, on the time axis → V pair;
@@ -19,8 +20,10 @@ use sa_core::Selection;
 /// Pick distance of a marker line in points.
 pub const PICK_PX: f32 = 5.0;
 /// A rectangle drag sets the markers of an axis only when the pointer moved more than this
-/// (points) along it.
-pub const MIN_RECT_PX: f32 = 4.0;
+/// (points) along it, and more than [`RECT_RATIO`] × its motion along the other axis.
+pub const MIN_RECT_PX: f32 = 12.0;
+/// See [`MIN_RECT_PX`].
+pub const RECT_RATIO: f64 = 0.15;
 
 /// One of the four marker lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,14 +109,13 @@ pub enum Drag {
     /// H markers: the other end stays at this frequency (Hz).
     H(f64),
     /// New V × H rectangle from the corner `(s0, f0)`. `orig`: the selection at the press,
-    /// kept on an axis the pointer has not moved more than `min_ds` samples / `min_df` Hz
-    /// along ([`Drag::with_min_extent`]).
+    /// kept on an axis the pointer has not moved far enough along. `scale`: points per
+    /// sample and per Hz ([`Drag::with_scale`]); `None`: any motion counts.
     Rect {
         s0: usize,
         f0: f64,
         orig: Selection,
-        min_ds: usize,
-        min_df: f64,
+        scale: Option<(f64, f64)>,
     },
     /// Panning the time axis.
     Pan,
@@ -122,17 +124,16 @@ pub enum Drag {
 }
 
 impl Drag {
-    /// A rectangle drag ([`Drag::Rect`]) that changes the markers of an axis only past
-    /// `min_ds` samples / `min_df` Hz (e.g. [`MIN_RECT_PX`] converted to the plot's scale);
-    /// other drags are returned unchanged.
-    pub fn with_min_extent(self, min_ds: usize, min_df: f64) -> Drag {
+    /// A rectangle drag ([`Drag::Rect`]) on a plot with `pt_per_sample` / `pt_per_hz` points
+    /// per sample / Hz: an axis changes only past [`MIN_RECT_PX`] and [`RECT_RATIO`] × the
+    /// other axis. Other drags are returned unchanged.
+    pub fn with_scale(self, pt_per_sample: f64, pt_per_hz: f64) -> Drag {
         match self {
             Drag::Rect { s0, f0, orig, .. } => Drag::Rect {
                 s0,
                 f0,
                 orig,
-                min_ds,
-                min_df: min_df.max(0.0),
+                scale: Some((pt_per_sample.abs(), pt_per_hz.abs())),
             },
             d => d,
         }
@@ -187,8 +188,7 @@ pub fn begin(
         s0: s,
         f0: f,
         orig: *sel,
-        min_ds: 0,
-        min_df: 0.0,
+        scale: None,
     };
     match button {
         Button::Secondary => Drag::H(f),
@@ -207,16 +207,24 @@ pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
             s0,
             f0,
             orig,
-            min_ds,
-            min_df,
+            scale,
         } => {
             let mut r = sel;
             r.time = orig.time;
             r.freq = orig.freq;
-            if s.abs_diff(s0) > min_ds {
+            let (ds, df) = (s.abs_diff(s0) as f64, (f - f0).abs());
+            let (set_t, set_f) = match scale {
+                None => (ds > 0.0, df > 0.0),
+                Some((ps, pf)) => {
+                    let (dx, dy) = (ds * ps, df * pf);
+                    let min = f64::from(MIN_RECT_PX);
+                    (dx > min.max(RECT_RATIO * dy), dy > min.max(RECT_RATIO * dx))
+                }
+            };
+            if set_t {
                 r = r.with_time(s0, s);
             }
-            if (f - f0).abs() > min_df {
+            if set_f {
                 r = r.with_freq(f0, f);
             }
             r
@@ -397,9 +405,9 @@ mod tests {
     fn drag_sets_the_rectangle() {
         let old = sel();
         let m = Mods::default();
-        // 100 samples / 20 Hz per MIN_RECT_PX.
-        let d = begin(&old, Zone::Plot, None, Button::Primary, m, 3000, 1000.0)
-            .with_min_extent(100, 20.0);
+        // 25 samples / 5 Hz per point: MIN_RECT_PX = 300 samples / 60 Hz.
+        let d =
+            begin(&old, Zone::Plot, None, Button::Primary, m, 3000, 1000.0).with_scale(0.04, 0.2);
         let r = update(d, old, 4000, 1500.0);
         assert_eq!(
             (r.time, r.freq),
@@ -417,11 +425,17 @@ mod tests {
         // Mostly vertical: only H.
         let r = update(d, old, 3050, 400.0);
         assert_eq!((r.time, r.freq), (old.time, Some((400.0, 1000.0))));
+        // Steep diagonal (13 pt across, 100 pt up): the small axis is below 0.15 × the other.
+        let r2 = update(d, old, 3325, 1500.0);
+        assert_eq!((r2.time, r2.freq), (old.time, Some((1000.0, 1500.0))));
+        // Less than 12 points: not set.
+        let r2 = update(d, old, 3250, 1500.0);
+        assert_eq!(r2.time, old.time);
         // Back at the press point: the selection of the press.
         assert_eq!(update(d, r, 3000, 1000.0), old);
         // Without markers: a click-sized move creates nothing.
         let e = Selection::default();
-        let d = begin(&e, Zone::Plot, None, Button::Primary, m, 10, 10.0).with_min_extent(5, 1.0);
+        let d = begin(&e, Zone::Plot, None, Button::Primary, m, 10, 10.0).with_scale(1.0, 1.0);
         assert_eq!(update(d, e, 12, 10.5), e);
         // Grabbing a line still moves only that line; other drags ignore the extent.
         let d = begin(
@@ -433,7 +447,7 @@ mod tests {
             2000,
             0.0,
         )
-        .with_min_extent(100, 20.0);
+        .with_scale(0.04, 0.2);
         assert_eq!(d, Drag::V(1000));
     }
 }
