@@ -12,6 +12,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Colours per file:** every opened file and all windows made from it share a frame colour (colour-blind-friendly palette), also shown in the History panel. Options ▸ Colour windows by file turns it off.
   - **Screenshot mode:** `--layout cascade|tile|tile-h|tile-v|minimize`, `--new-windows`, `--theme light|dark`.
 
+### Changed
+- **Kaiser 4 / 6 / 8 in the sonogram** use SA's own I0 series (truncated after x^20, with SA's divisor), for bit-level agreement with SA (#4). The difference from the exact window is at most 6e-4 (0.006 dB).
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

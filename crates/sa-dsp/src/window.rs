@@ -147,6 +147,25 @@ pub fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+/// I0 exactly as SA 6.2.6.7 computes it for its Kaiser 4 / 6 / 8 sonogram windows: the power
+/// series `Σ x^(2k) / (4^k·(k!)²)` truncated after the x^20 term, whose divisor SA has as
+/// 1.3807847e18 instead of 4^10·(10!)² = 1.3807847e19 (found by ANgazu, GitHub issue #4). Kept
+/// for bit-level compatibility with SA; at β = 8 the window differs from the exact one by at
+/// most 6e-4 (0.006 dB on a full-scale tone).
+pub fn sa_bessel_i0(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = 1.0; // x^(2k)
+    let mut sum = 1.0;
+    let mut d = 1.0; // 4^k·(k!)²
+    for k in 1..=10u32 {
+        p *= x2;
+        let kf = f64::from(k);
+        d *= 4.0 * kf * kf;
+        sum += p / if k == 10 { 1.380_784_7e18 } else { d };
+    }
+    sum
+}
+
 /// A generated window with its figures of merit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
@@ -181,7 +200,15 @@ impl Window {
                 i as f64 / (n - 1) as f64
             }
         };
-        Self::from_coeffs(kind, (0..n).map(|i| kind.eval(pos(i))).collect())
+        let eval = |x: f64| match kind {
+            // SA's Kaiser: its own truncated I0 series (see `sa_bessel_i0`).
+            WindowKind::Kaiser { beta } => {
+                let r = 2.0 * x - 1.0;
+                sa_bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / sa_bessel_i0(beta)
+            }
+            _ => kind.eval(x),
+        };
+        Self::from_coeffs(kind, (0..n).map(|i| eval(pos(i))).collect())
     }
 
     fn from_coeffs(kind: WindowKind, coeffs: Vec<f64>) -> Window {
@@ -223,6 +250,35 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
+
+    /// SA's truncated I0 with its x^20 divisor 10× too small (issue #4).
+    #[test]
+    fn sa_kaiser_series_matches_sa() {
+        // Below the x^20 term the series is the exact one (x = 2: x^20 term ~1e-12).
+        assert!((sa_bessel_i0(2.0) - bessel_i0(2.0)).abs() < 1e-9);
+        // At β = 8 the bug adds 9 × the x^20 term of the exact series.
+        let exact_term = 8f64.powi(20) / 13_807_847_410_237_440_000.0;
+        let trunc: f64 = (0..=10)
+            .map(|k: i32| {
+                let f: f64 = (1..=k).map(f64::from).product();
+                8f64.powi(2 * k) / (4f64.powi(k) * f * f)
+            })
+            .sum();
+        assert!((sa_bessel_i0(8.0) - (trunc + 9.0 * exact_term)).abs() < 1e-9 * trunc);
+        // The symmetric Kaiser 8 differs from the exact one by < 1e-3.
+        let n = 1024;
+        let sa = Window::new_symmetric(WindowKind::Kaiser { beta: 8.0 }, n);
+        let exact: Vec<f64> = (0..n)
+            .map(|i| WindowKind::Kaiser { beta: 8.0 }.eval(i as f64 / (n - 1) as f64))
+            .collect();
+        let err = sa
+            .coeffs
+            .iter()
+            .zip(&exact)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(err > 1e-4 && err < 1e-3, "{err}");
+    }
     use super::*;
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
