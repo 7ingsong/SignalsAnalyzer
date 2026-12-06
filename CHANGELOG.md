@@ -39,6 +39,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 - **Explorer quick view** uses the SA level scale.
 
 ### Fixed
+- **Windows: silent crash at start-up on some Intel integrated graphics** (#3). The Intel Vulkan driver (`igvk64.dll`) crashed while the GPU was being initialised. Windows now uses DirectX 12, with OpenGL as a fallback. Set `WGPU_BACKEND=vulkan` (or `dx12` / `gl`) to override.
 - **Bright red sonogram after resampling up.** The automatic level is now taken from the original band. The fix also covers copies of the result and files saved and reopened.
 - **X^N automatic search:**
   - QPSK with I/Q imbalance is no longer taken for BPSK at 0 Hz;

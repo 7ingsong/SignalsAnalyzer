@@ -478,6 +478,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let r = eframe::run_native(
@@ -493,8 +494,46 @@ fn main() -> eframe::Result {
     r
 }
 
+/// The GPU setup. On Windows the default backends are DirectX 12 with OpenGL as the fallback,
+/// not Vulkan: several Intel integrated-graphics Vulkan drivers (`igvk64.dll`) crash the process
+/// silently while wgpu enumerates adapters, before any window opens (GitHub issue #3).
+/// `WGPU_BACKEND=vulkan|dx12|gl` still overrides the choice on every platform.
+fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+    let mut cfg = egui_wgpu::WgpuConfiguration::default();
+    if let egui_wgpu::WgpuSetup::CreateNew(create) = &mut cfg.wgpu_setup {
+        create.instance_descriptor.backends = default_backends();
+    }
+    cfg
+}
+
+/// [`wgpu_options`]' backends: `WGPU_BACKEND` if set, else the platform default.
+fn default_backends() -> egui_wgpu::wgpu::Backends {
+    use egui_wgpu::wgpu::Backends;
+    Backends::from_env().unwrap_or(if cfg!(target_os = "windows") {
+        Backends::DX12 | Backends::GL
+    } else {
+        Backends::PRIMARY | Backends::GL
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// Issue #3: no Vulkan by default on Windows (Intel `igvk64.dll` crashes at start-up).
+    #[test]
+    fn windows_backends_skip_vulkan() {
+        use egui_wgpu::wgpu::Backends;
+        if std::env::var_os("WGPU_BACKEND").is_some() {
+            return;
+        }
+        let b = default_backends();
+        if cfg!(target_os = "windows") {
+            assert!(!b.contains(Backends::VULKAN) && b.contains(Backends::DX12));
+        } else {
+            assert!(b.contains(Backends::PRIMARY));
+        }
+        assert!(b.contains(Backends::GL));
+    }
     use super::*;
 
     #[test]
