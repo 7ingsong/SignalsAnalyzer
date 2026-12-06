@@ -23,15 +23,23 @@ pub struct Doc {
 
 /// Load a file and its metadata (`saOP` chunk / RAW sidecar).
 pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
-    let signal = load_signal(file, raw, channel)?;
-    let meta = if raw.is_sigmf(file) {
-        crate::open_sigmf(file, raw)?.meta.sa_meta
-    } else if raw.is_raw(file) {
-        sa_io::read_sidecar_meta(file)
+    let (signal, meta) = if raw.is_sigmf(file) {
+        // One open: samples and metadata.
+        let rec = crate::open_sigmf(file, raw)?;
+        let s = rec
+            .read_signal(channel)
+            .with_context(|| format!("reading {}", file.display()))?;
+        (s, rec.meta.sa_meta)
     } else {
-        sa_io::WavFile::open(file)
-            .ok()
-            .and_then(|w| w.format().sa_meta.clone())
+        let s = load_signal(file, raw, channel)?;
+        let meta = if raw.is_raw(file) {
+            sa_io::read_sidecar_meta(file)
+        } else {
+            sa_io::WavFile::open(file)
+                .ok()
+                .and_then(|w| w.format().sa_meta.clone())
+        };
+        (s, meta)
     };
     let m = meta.as_deref().and_then(sa_core::DocMeta::parse);
     Ok(Doc {

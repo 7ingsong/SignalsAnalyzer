@@ -13,6 +13,7 @@
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
 
+mod decode;
 pub mod error;
 pub mod hints;
 pub mod probe;

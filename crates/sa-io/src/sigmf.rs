@@ -88,12 +88,35 @@ pub fn has_sigmf_extension(path: &Path) -> bool {
 }
 
 /// The files that make up the recording at `path`: both files of a pair (whichever was
-/// given), else `path` itself. Save As refuses to write over any of them (G-2).
+/// given) and the data file named by `core:dataset` of a non-conforming dataset, else `path`
+/// itself. Save As refuses to write over any of them (G-2). Reads the metadata file (at most
+/// [`MAX_META_BYTES`]) when it exists.
 pub fn companion_paths(path: &Path) -> Vec<PathBuf> {
     match ext(path).as_str() {
-        META_EXT | DATA_EXT => vec![path.with_extension(META_EXT), path.with_extension(DATA_EXT)],
+        META_EXT | DATA_EXT => {
+            let meta = path.with_extension(META_EXT);
+            let mut v = vec![meta.clone(), path.with_extension(DATA_EXT)];
+            if let Some(d) = dataset_of(&meta) {
+                v.push(meta.with_file_name(d));
+            }
+            v
+        }
         _ => vec![path.to_path_buf()],
     }
+}
+
+/// `global.core:dataset` of the metadata file `meta`, if any (also when the rest of the
+/// metadata is invalid).
+fn dataset_of(meta: &Path) -> Option<String> {
+    if std::fs::metadata(meta).ok()?.len() > MAX_META_BYTES {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(meta).ok()?).ok()?;
+    v.get("global")?
+        .get("core:dataset")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// A SigMF `core:datatype`: sample encoding, byte order and real / complex.
@@ -623,17 +646,24 @@ pub fn archive_recordings(path: &Path) -> Result<Vec<ArchiveEntry>> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     let members = tar_members(&mut f, len)?;
+    // Data members by name (the first of duplicates, as in archive order).
+    let mut data: std::collections::HashMap<&str, &TarMember> = std::collections::HashMap::new();
+    for m in &members {
+        if m.name.ends_with(&format!(".{DATA_EXT}")) {
+            data.entry(m.name.as_str()).or_insert(m);
+        }
+    }
     let mut out = Vec::new();
     for m in &members {
         let Some(stem) = m.name.strip_suffix(&format!(".{META_EXT}")) else {
             continue;
         };
         let data_name = format!("{stem}.{DATA_EXT}");
-        if let Some(d) = members.iter().find(|d| d.name == data_name) {
+        if let Some(d) = data.get(data_name.as_str()) {
             out.push(ArchiveEntry {
                 name: stem.rsplit('/').next().unwrap_or(stem).to_string(),
                 meta: m.clone(),
-                data: d.clone(),
+                data: (*d).clone(),
             });
         }
     }
@@ -785,8 +815,15 @@ impl Recording {
         index: usize,
         archive_names: Vec<String>,
     ) -> Result<Recording> {
+        // The first capture's header is skipped; the headers of later captures stay in the
+        // stream (read as samples, see the note in `Meta::parse`) but are not samples, so
+        // the sample count and the size check leave all of them out.
         let header = meta.captures.first().map_or(0, |c| c.header_bytes);
-        let skip = header.saturating_add(meta.trailing_bytes);
+        let headers = meta
+            .captures
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.header_bytes));
+        let skip = headers.saturating_add(meta.trailing_bytes);
         if skip > len {
             return Err(invalid(format!(
                 "{}: data of {len} bytes is shorter than its header / trailing bytes ({skip})",
@@ -981,7 +1018,10 @@ impl Recording {
         let sr = self.meta.sample_rate;
         let t0 = a.sample_start as f64 / sr;
         let mut s = match a.sample_count {
-            Some(n) => format!("{t0:.6} … {:.6} s", (a.sample_start + n) as f64 / sr),
+            Some(n) => format!(
+                "{t0:.6} … {:.6} s",
+                a.sample_start.saturating_add(n) as f64 / sr
+            ),
             None => format!("from {t0:.6} s"),
         };
         if let (Some(lo), Some(hi)) = (a.freq_lower_edge, a.freq_upper_edge) {
@@ -1417,6 +1457,69 @@ mod tests {
         std::fs::write(&p, meta_text("cf32_le", r#", "core:trailing_bytes": 4"#)).unwrap();
         let r = Recording::open(&p, 0).unwrap();
         assert_eq!(r.frames(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Headers of all captures are left out of the sample count and the size check; only
+    /// the first is skipped in the stream (the note says so).
+    #[test]
+    fn header_bytes_of_all_captures() {
+        let d = tmp("hdr");
+        let p = d.join("h.sigmf-meta");
+        std::fs::write(
+            &p,
+            r#"{"global": {"core:datatype": "ri16_le", "core:sample_rate": 8000},
+               "captures": [{"core:sample_start": 0, "core:header_bytes": 3},
+                            {"core:sample_start": 2, "core:header_bytes": 5}]}"#,
+        )
+        .unwrap();
+        // 3 header bytes, 2 samples, 5 header bytes, 2 samples.
+        let mut b = vec![9u8; 3];
+        b.extend(enc(SampleType::I16, Endianness::Little, &[0.5, -0.5]));
+        b.extend([9u8; 5]);
+        b.extend(enc(SampleType::I16, Endianness::Little, &[0.25, -0.25]));
+        std::fs::write(p.with_extension(DATA_EXT), &b).unwrap();
+        let r = Recording::open(&p, 0).unwrap();
+        assert_eq!(r.frames(), 4);
+        assert_eq!(r.data_start, 3);
+        assert!(r.meta.notes.iter().any(|n| n.contains("header_bytes")));
+        let s = r.read_signal(0).unwrap();
+        assert_eq!(&s.samples.as_real().unwrap()[..2], &[0.5, -0.5]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A non-conforming dataset's data file is one of the recording's files (G-2 guard).
+    #[test]
+    fn companion_paths_include_the_dataset() {
+        let d = tmp("ncd");
+        let p = d.join("n.sigmf-meta");
+        std::fs::write(&p, meta_text("ru8", r#", "core:dataset": "capture.bin""#)).unwrap();
+        std::fs::write(d.join("capture.bin"), [128u8, 192]).unwrap();
+        let r = Recording::open(&p, 0).unwrap();
+        assert_eq!(r.data_path, d.join("capture.bin"));
+        let c = companion_paths(&p);
+        assert!(c.contains(&d.join("capture.bin")), "{c:?}");
+        assert!(c.contains(&d.join("n.sigmf-data")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn annotation_text_does_not_overflow() {
+        let d = tmp("ann");
+        let p = d.join("a.sigmf-meta");
+        std::fs::write(&p, meta_text("ru8", "")).unwrap();
+        std::fs::write(p.with_extension(DATA_EXT), [0u8; 4]).unwrap();
+        let r = Recording::open(&p, 0).unwrap();
+        let a = Annotation {
+            sample_start: u64::MAX - 1,
+            sample_count: Some(u64::MAX),
+            freq_lower_edge: Some(14_069_000.0),
+            freq_upper_edge: Some(14_071_000.0),
+            label: Some("x".into()),
+            ..Default::default()
+        };
+        let t = r.annotation_text(&a);
+        assert!(t.contains("-1000 … 1000 Hz from the centre"), "{t}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

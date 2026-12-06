@@ -3511,6 +3511,7 @@ dependencies = [
  "hound",
  "memmap2",
  "proptest",
+ "rayon",
  "sa-core",
  "same-file",
  "serde_json",

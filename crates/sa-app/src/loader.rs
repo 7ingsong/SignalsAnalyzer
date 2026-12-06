@@ -506,8 +506,8 @@ fn sigmf_details(r: &sa_io::sigmf::Recording, channel: u16) -> Vec<(String, Stri
             (
                 "Channel".to_string(),
                 format!(
-                    "{} of {} (core:num_channels; another channel: File ▸ Open file... with \
-                     Use options)",
+                    "{} of {} (core:num_channels; another channel: File ▸ Open file..., \
+                     Channel under the info box)",
                     channel + 1,
                     r.meta.num_channels
                 ),
@@ -1500,6 +1500,59 @@ mod tests {
         assert_eq!(rec.read_signal(0).unwrap().samples, l.signal.samples);
         let m = sa_core::DocMeta::parse(rec.meta.sa_meta.as_deref().unwrap()).unwrap();
         assert_eq!(m.op.name, "open_sigmf");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-11: complex channel 2 of a multi-channel SigMF opens by its metadata (the picker's
+    /// LoadSource), with its session spec.
+    #[test]
+    fn sigmf_complex_channel_2() {
+        let dir = std::env::temp_dir().join(format!("sa-app-sigmf-ch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("two.sigmf-meta");
+        std::fs::write(
+            &meta,
+            r#"{"global": {"core:datatype": "cf32_le", "core:sample_rate": 1000,
+                "core:num_channels": 2, "core:version": "1.2.0"},
+               "captures": [{"core:sample_start": 0, "core:frequency": 1e6}]}"#,
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        for i in 0..100 {
+            for v in [i as f32, 0.5, -(i as f32), -0.5] {
+                data.extend_from_slice(&(v * 0.001).to_le_bytes());
+            }
+        }
+        std::fs::write(meta.with_extension("sigmf-data"), &data).unwrap();
+        let src = LoadSource::Sigmf {
+            recording: 0,
+            channel: 1,
+        };
+        let p = meta.clone();
+        let h = sa_jobs::spawn("load", move |ctx| load(p, src, ctx));
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("load failed");
+        };
+        let v = l.signal.samples.as_complex().unwrap();
+        assert_eq!(v.len(), 100);
+        assert_eq!(v[3], sa_core::Complex32::new(-0.003, -0.0005));
+        assert_eq!(
+            l.signal.info.source_format.as_deref(),
+            Some("SigMF cf32_le ch 2/2")
+        );
+        assert!(
+            l.details
+                .iter()
+                .any(|(k, v)| k == "Channel" && v.starts_with("2 of 2"))
+        );
+        assert_eq!(
+            l.source.unwrap().open,
+            sa_session::OpenSpec::Sigmf {
+                recording: 0,
+                channel: 1
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

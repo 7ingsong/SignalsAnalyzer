@@ -62,7 +62,7 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 * **Bits**: 8u / 8s / 16 / 16u / 24 / 32 / 32u / float 32 / float 64, with presets cf32,
   cs16, cs8, cu8;
 * **byte order** A / B;
-* **Channels**: `All - I/Q` or `Ch - N`;
+* **Channels**: `All - I/Q`, `I/Q - K` (pair K of multi-channel I/Q data) or `Ch - N`;
 * **Data start** (bytes to skip), **Freq rate** (sample rate) and the **pre-scaler** (gain).
 
 Every change updates the preview.
@@ -89,10 +89,16 @@ or a `.sigmf` archive.
   each capture of a multi-capture recording, the annotations (time span, band relative to the
   centre, label, comment) and, in the collapsed **Metadata** section, every extension key of
   the file (`tracker:doppler`, `vrt:rx_gain`…).
-* A multi-channel recording (`core:num_channels` > 1) opens channel 1; for another channel
-  switch **Use options** on and pick `Ch - N` (the options are prefilled from the metadata).
-* An archive with several recordings opens the first one; the others are listed in Signal
-  info (`sa ... --recording K` reads another one).
+* A multi-channel recording (`core:num_channels` > 1) and an archive with several recordings
+  show a **Channel** / **Recording** picker under the info box: the preview follows it and
+  Ok opens that channel / recording by its metadata (centre frequency, annotations and the
+  session entry are kept). Dropped files and command-line files open channel 1 of the first
+  recording; the others are listed in Signal info (`sa ... --recording K --channel N` on the
+  command line).
+* **Use options** read the samples as plain data instead (prefilled from the metadata; I/Q
+  channel K of a multi-channel recording is `I/Q - K`). They describe at most 16 interleaved
+  values per frame, so a recording with more than 8 I/Q channels opens only through the
+  picker.
 * Invalid metadata (missing `core:datatype` / `core:sample_rate`, an unknown datatype, a data
   file whose size is not a whole number of samples) is reported with what is wrong; a
   `.sigmf-data` with broken metadata can still be read with Use options.

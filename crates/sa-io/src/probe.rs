@@ -151,6 +151,19 @@ impl FileProbe {
         })
     }
 
+    /// Probe recording `recording` (0-based) of the SigMF file `path` (an archive may hold
+    /// several; a pair has only recording 0).
+    pub fn probe_sigmf(path: &Path, recording: usize) -> Result<FileProbe> {
+        let file_len = std::fs::metadata(path)?.len();
+        let r = Recording::open(path, recording)?;
+        Ok(FileProbe {
+            path: path.to_path_buf(),
+            file_len,
+            kind: ProbeKind::Sigmf(Box::new(r)),
+            note: None,
+        })
+    }
+
     /// `true` for a WAV file.
     pub fn is_wav(&self) -> bool {
         matches!(self.kind, ProbeKind::Wav(_))
@@ -353,21 +366,25 @@ pub fn wav_as_data(f: &WavFormat) -> Option<RawFormat> {
     (usize::from(f.block_align) == fmt.frame_bytes()).then_some(fmt)
 }
 
-/// SA's channel choice: all channels as I/Q (`All - I/Q`), or one channel (`Ch - N`).
+/// SA's channel choice: all channels as I/Q (`All - I/Q`), or one channel (`Ch - N`); for
+/// multi-channel I/Q data (SigMF `core:num_channels`) also another I/Q pair (`I/Q - K`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelPick {
     /// Channel pairs (1,2), (3,4)… as I/Q; the first pair is read. With an odd number of
     /// channels this is channel 1.
     AllIq,
+    /// I/Q pair `k` (0-based: channels `2k+1`, `2k+2`); pair 0 is `AllIq`.
+    IqPair(u16),
     /// One channel, 0-based.
     Ch(u16),
 }
 
 impl ChannelPick {
-    /// SA's label: `All - I/Q`, `Ch - 1`, `Ch - 2`…
+    /// SA's label: `All - I/Q`, `I/Q - 2`, `Ch - 1`, `Ch - 2`…
     pub fn label(self) -> String {
         match self {
             ChannelPick::AllIq => "All - I/Q".into(),
+            ChannelPick::IqPair(k) => format!("I/Q - {}", k + 1),
             ChannelPick::Ch(c) => format!("Ch - {}", c + 1),
         }
     }
@@ -400,24 +417,35 @@ pub struct DataOptions {
 
 impl Default for DataOptions {
     fn default() -> Self {
-        DataOptions::from_format(&RawFormat::default())
+        DataOptions::from_format(&RawFormat::default()).expect("the default format fits")
     }
 }
 
 impl DataOptions {
-    /// Options describing `f` (I/Q streams become two channels, `All - I/Q`).
-    pub fn from_format(f: &RawFormat) -> DataOptions {
+    /// Options describing `f` (an I/Q stream becomes two channels, `All - I/Q`; I/Q channel
+    /// `k` of a multi-channel stream `I/Q - k+1`). An error if the options cannot describe
+    /// it: more than [`MAX_CHANNELS`] interleaved values per frame (e.g. 9 I/Q channels),
+    /// never silently another layout.
+    pub fn from_format(f: &RawFormat) -> Result<DataOptions> {
         let (channels, pick) = if f.interleaved_iq {
-            let n = (f.channels.max(1) * 2).min(MAX_CHANNELS);
+            let n = u32::from(f.channels.max(1)) * 2;
+            if n > u32::from(MAX_CHANNELS) {
+                return Err(Error::InvalidParameter(format!(
+                    "{} I/Q channels are {n} interleaved values per frame; Use options read at \
+                     most {MAX_CHANNELS}",
+                    f.channels
+                )));
+            }
+            let n = n as u16;
             if f.channel == 0 {
                 (n, ChannelPick::AllIq)
             } else {
-                (n, ChannelPick::Ch((f.channel * 2).min(n - 1)))
+                (n, ChannelPick::IqPair(f.channel.min(n / 2 - 1)))
             }
         } else {
             (f.channels.max(1), ChannelPick::Ch(f.channel))
         };
-        DataOptions {
+        Ok(DataOptions {
             sample_type: f.sample_type,
             endianness: f.endianness,
             channels,
@@ -426,7 +454,7 @@ impl DataOptions {
             data_start: f.data_start,
             data_len: f.data_len,
             prescale: f.prescale,
-        }
+        })
     }
 
     /// The [`RawFormat`] these options read.
@@ -435,6 +463,8 @@ impl DataOptions {
         let (channels, channel, iq) = match self.pick {
             ChannelPick::AllIq if n % 2 == 0 => (n / 2, 0, true),
             ChannelPick::AllIq => (n, 0, false),
+            ChannelPick::IqPair(k) if n % 2 == 0 => (n / 2, k.min(n / 2 - 1), true),
+            ChannelPick::IqPair(_) => (n, 0, false),
             ChannelPick::Ch(c) => (n, c.min(n - 1), false),
         };
         RawFormat {
@@ -450,11 +480,26 @@ impl DataOptions {
         }
     }
 
-    /// The channel choices for the current channel count: `All - I/Q`, `Ch - 1` … `Ch - N`.
+    /// The channel choices for the current channel count: `All - I/Q`, `I/Q - 2` … (an even
+    /// count of 4 or more), `Ch - 1` … `Ch - N`.
     pub fn channel_choices(&self) -> Vec<ChannelPick> {
+        let n = self.channels.clamp(1, MAX_CHANNELS);
+        let pairs = if n % 2 == 0 { n / 2 } else { 0 };
         std::iter::once(ChannelPick::AllIq)
-            .chain((0..self.channels.clamp(1, MAX_CHANNELS)).map(ChannelPick::Ch))
+            .chain((1..pairs).map(ChannelPick::IqPair))
+            .chain((0..n).map(ChannelPick::Ch))
             .collect()
+    }
+
+    /// Bring the pick back into range after the channel count changed (`Ch - N` past the
+    /// last channel → the last one, an I/Q pair that no longer exists → `All - I/Q`).
+    pub fn fix_pick(&mut self) {
+        let n = self.channels.clamp(1, MAX_CHANNELS);
+        match self.pick {
+            ChannelPick::Ch(c) if c >= n => self.pick = ChannelPick::Ch(n - 1),
+            ChannelPick::IqPair(k) if n % 2 == 1 || k >= n / 2 => self.pick = ChannelPick::AllIq,
+            _ => {}
+        }
     }
 
     /// Apply `new` and reset the pre-scaler to 1 if the channel, the data format (type,
@@ -495,8 +540,9 @@ pub struct DataOverrides {
 impl DataOverrides {
     /// `base` with the overrides. `base_is_wav`: the base comes from a WAV header, whose
     /// channel count is real and kept; a guessed data layout is replaced by an explicit type.
-    pub fn apply(&self, base: &RawFormat, base_is_wav: bool) -> RawFormat {
-        let mut o = DataOptions::from_format(base);
+    /// An error if `base` cannot be described by Use options ([`DataOptions::from_format`]).
+    pub fn apply(&self, base: &RawFormat, base_is_wav: bool) -> Result<RawFormat> {
+        let mut o = DataOptions::from_format(base)?;
         if let Some((t, iq_kind)) = self.sample_type {
             o.sample_type = t;
             if !base_is_wav {
@@ -509,7 +555,7 @@ impl DataOverrides {
                 if o.channels % 2 == 1 {
                     o.channels = (o.channels + 1).min(MAX_CHANNELS);
                 }
-            } else if o.pick == ChannelPick::AllIq {
+            } else if matches!(o.pick, ChannelPick::AllIq | ChannelPick::IqPair(_)) {
                 o.pick = ChannelPick::Ch(0);
             }
         } else if self.iq {
@@ -520,10 +566,10 @@ impl DataOverrides {
         }
         if let Some(n) = self.channels {
             o.channels = n;
-            if let ChannelPick::Ch(c) = o.pick
-                && c >= n
-            {
-                o.pick = ChannelPick::Ch(0);
+            match o.pick {
+                ChannelPick::Ch(c) if c >= n => o.pick = ChannelPick::Ch(0),
+                ChannelPick::IqPair(k) if n % 2 == 1 || k >= n / 2 => o.pick = ChannelPick::AllIq,
+                _ => {}
             }
         }
         if let Some(k) = self.channel {
@@ -554,7 +600,7 @@ impl DataOverrides {
         {
             f.channels = n;
         }
-        f
+        Ok(f)
     }
 }
 
@@ -723,6 +769,54 @@ mod tests {
         d
     }
 
+    /// Multi-channel I/Q in Use options: I/Q channel k is `I/Q - k+1` and reads the same
+    /// layout back; more than 8 I/Q channels cannot be described and are refused.
+    #[test]
+    fn multi_channel_iq_options() {
+        let f = RawFormat {
+            sample_type: SampleType::F32,
+            interleaved_iq: true,
+            channels: 3,
+            channel: 2,
+            ..RawFormat::default()
+        };
+        let o = DataOptions::from_format(&f).unwrap();
+        assert_eq!((o.channels, o.pick), (6, ChannelPick::IqPair(2)));
+        assert_eq!(o.pick.label(), "I/Q - 3");
+        assert_eq!(o.to_format(), f);
+        assert_eq!(
+            o.channel_choices(),
+            vec![
+                ChannelPick::AllIq,
+                ChannelPick::IqPair(1),
+                ChannelPick::IqPair(2),
+                ChannelPick::Ch(0),
+                ChannelPick::Ch(1),
+                ChannelPick::Ch(2),
+                ChannelPick::Ch(3),
+                ChannelPick::Ch(4),
+                ChannelPick::Ch(5),
+            ]
+        );
+        let mut fewer = DataOptions { channels: 4, ..o };
+        fewer.fix_pick();
+        assert_eq!(fewer.pick, ChannelPick::AllIq);
+        let nine = RawFormat {
+            channels: 9,
+            channel: 0,
+            ..f
+        };
+        let e = DataOptions::from_format(&nine).unwrap_err().to_string();
+        assert!(e.contains("18 interleaved values"), "{e}");
+        assert!(DataOverrides::default().apply(&nine, false).is_err());
+        let eight = RawFormat {
+            channels: 8,
+            channel: 7,
+            ..f
+        };
+        assert_eq!(DataOptions::from_format(&eight).unwrap().to_format(), eight);
+    }
+
     /// F-11: a SigMF pair probes as SigMF from either file; its format reads the
     /// .sigmf-data; forcing "data" on the metadata is refused, on the data file allowed.
     #[test]
@@ -883,7 +977,7 @@ mod tests {
             sample_rate: 48000.0,
             ..RawFormat::default()
         };
-        let o = DataOptions::from_format(&cf32);
+        let o = DataOptions::from_format(&cf32).unwrap();
         assert_eq!((o.channels, o.pick), (2, ChannelPick::AllIq));
         assert_eq!(o.to_format(), cf32);
         // Ch - 2 of the same file: the Q values as a real signal.
@@ -923,7 +1017,8 @@ mod tests {
             sample_type: Some((SampleType::I16, false)),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 0, false));
         assert_eq!(f.frames_in(32044), 8000);
         // --raw-channel 2 alone: R.
@@ -931,7 +1026,8 @@ mod tests {
             channel: Some(2),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 1, false));
         assert!(f.validate().is_ok());
         // Out of range is reported, not clamped.
@@ -939,14 +1035,16 @@ mod tests {
             channel: Some(3),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert!(f.validate().is_err());
         // cs16 on a guessed mono data file: I/Q.
         let f = DataOverrides {
             sample_type: Some((SampleType::I16, true)),
             ..Default::default()
         }
-        .apply(&RawFormat::default(), false);
+        .apply(&RawFormat::default(), false)
+        .unwrap();
         assert!(f.interleaved_iq);
         assert_eq!((f.channels, f.channel), (1, 0));
         // f32 on a .cf32 guess: the whole stream as real values.
@@ -959,7 +1057,8 @@ mod tests {
             sample_type: Some((SampleType::F32, false)),
             ..Default::default()
         }
-        .apply(&cf32, false);
+        .apply(&cf32, false)
+        .unwrap();
         assert_eq!((f.channels, f.interleaved_iq), (1, false));
         // 4 channels of I/Q pairs.
         let f = DataOverrides {
@@ -970,7 +1069,8 @@ mod tests {
             prescale: Some(2.0),
             ..Default::default()
         }
-        .apply(&RawFormat::default(), false);
+        .apply(&RawFormat::default(), false)
+        .unwrap();
         assert_eq!(
             (f.channels, f.channel, f.data_start, f.prescale),
             (4, 2, 10, 2.0)

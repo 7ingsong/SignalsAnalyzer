@@ -563,12 +563,12 @@ impl SaApp {
     /// command-line options; `None` if it cannot be read as data.
     fn cli_data_format(&self, path: &Path) -> Option<RawFormat> {
         let (format, wav) = sa_io::forced_data_format(path).ok()?;
-        Some(self.apply_cli_format(&format, wav))
+        self.apply_cli_format(&format, wav).ok()
     }
 
     /// Apply `--raw` / `--iq` / `--sr` / `--data-start` / `--prescale` to `format` through SA's
     /// Use options model (a stereo WAV stays two channels).
-    fn apply_cli_format(&self, format: &RawFormat, wav: bool) -> RawFormat {
+    fn apply_cli_format(&self, format: &RawFormat, wav: bool) -> sa_io::Result<RawFormat> {
         sa_io::DataOverrides {
             sample_type: self.cli_raw,
             iq: self.auto_iq,
@@ -1639,7 +1639,13 @@ impl SaApp {
                 })) => {
                     let cli = self.cli_files.contains(&path);
                     if cli {
-                        format = self.apply_cli_format(&format, wav);
+                        format = match self.apply_cli_format(&format, wav) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                self.errors.push(format!("{}: {e}", path.display()));
+                                continue;
+                            }
+                        };
                     }
                     // Command-line RAW options / screenshot mode open at once; otherwise the
                     // explorer shows the file with Use options, so the guessed format can be
@@ -4469,6 +4475,11 @@ impl eframe::App for SaApp {
                 crate::explorer::ExplorerAction::OpenData(p, f) => {
                     self.start_load(p, LoadSource::Raw(f))
                 }
+                crate::explorer::ExplorerAction::OpenSigmf {
+                    path,
+                    recording,
+                    channel,
+                } => self.start_load(path, LoadSource::Sigmf { recording, channel }),
             }
         }
         self.save_modal(&ctx);

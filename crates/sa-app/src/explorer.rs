@@ -61,6 +61,9 @@ fn warn_color(v: &egui::Visuals) -> Color32 {
 pub struct PreviewKey {
     pub path: PathBuf,
     pub format: Option<RawFormat>,
+    /// SigMF: the recording of an archive and the channel to preview (`None`: the first
+    /// recording, channel 1).
+    pub sigmf: Option<(usize, u16)>,
 }
 
 /// A finished preview.
@@ -81,21 +84,31 @@ pub struct PreviewData {
 pub type PreviewResult = Result<Arc<PreviewData>, String>;
 
 /// Probe `path`, read a bounded strided preview with `format` (else the header / guessed
-/// format) and build the envelope and quick sonogram. Runs in a job; cancellable between
-/// chunks and columns.
+/// format; a SigMF recording / channel `sigmf`) and build the envelope and quick sonogram.
+/// Runs in a job; cancellable between chunks and columns.
 pub fn preview_job(
     path: &Path,
     format: Option<RawFormat>,
+    sigmf: Option<(usize, u16)>,
     plan: &ReadPlan,
     ctx: &JobContext,
 ) -> Result<PreviewResult, Cancelled> {
     let t0 = Instant::now();
-    let probe = match FileProbe::probe(path) {
+    let probe = match sigmf {
+        Some((r, _)) => FileProbe::probe_sigmf(path, r),
+        None => FileProbe::probe(path),
+    };
+    let probe = match probe {
         Ok(p) => p,
         Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
     };
     ctx.check()?;
-    let fmt = format.or_else(|| probe.default_format());
+    let fmt = format.or_else(|| match (&probe.kind, sigmf) {
+        (sa_io::ProbeKind::Sigmf(rec), Some((_, c))) if c < rec.meta.num_channels => {
+            Some(rec.format(c))
+        }
+        _ => probe.default_format(),
+    });
     let mut data = PreviewData {
         probe,
         format: fmt,
@@ -197,9 +210,9 @@ impl PreviewCtl {
 
     /// [`PreviewCtl::want_with`] with [`preview_job`].
     pub fn want(&mut self, key: PreviewKey) {
-        let (path, fmt) = (key.path.clone(), key.format);
+        let (path, fmt, sigmf) = (key.path.clone(), key.format, key.sigmf);
         self.want_with(key, move |ctx| {
-            preview_job(&path, fmt, &ReadPlan::default(), ctx)
+            preview_job(&path, fmt, sigmf, &ReadPlan::default(), ctx)
         });
     }
 
@@ -231,6 +244,7 @@ impl PreviewCtl {
                     {
                         let alias = PreviewKey {
                             path: key.path.clone(),
+                            sigmf: key.sigmf,
                             format: Some(f),
                         };
                         self.cache.retain(|(k, _)| *k != alias);
@@ -415,11 +429,19 @@ fn save_last_dir(dir: &Path) {
 
 /// What the user chose.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::enum_variant_names)] // SA's Open… actions.
 pub enum ExplorerAction {
     /// Open by the header (WAV: channel question for stereo) — Use options off.
     OpenHeader(PathBuf),
     /// Open as data with this format (Use options on, or a data file).
     OpenData(PathBuf, RawFormat),
+    /// Open a SigMF recording by its metadata: recording of an archive and channel
+    /// (0-based), from the SigMF picker under the info box.
+    OpenSigmf {
+        path: PathBuf,
+        recording: usize,
+        channel: u16,
+    },
 }
 
 /// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
@@ -483,6 +505,8 @@ pub struct Explorer {
     persist: bool,
     /// Scroll the list to the selected row once.
     scroll_to_selected: bool,
+    /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
+    pub sigmf_pick: (usize, u16),
 }
 
 impl std::fmt::Debug for Explorer {
@@ -529,6 +553,7 @@ impl Explorer {
             tex: None,
             persist,
             scroll_to_selected: false,
+            sigmf_pick: (0, 0),
         }
     }
 
@@ -549,9 +574,11 @@ impl Explorer {
         self.refresh();
         self.select(file.clone());
         self.scroll_to_selected = true;
-        if let Some(f) = opts {
+        if let Some(f) = opts
+            && let Ok(o) = DataOptions::from_format(&f)
+        {
             self.use_options = true;
-            self.opts = DataOptions::from_format(&f);
+            self.opts = o;
             self.opts_for = Some(file);
             self.opts_from_wav = false;
         }
@@ -585,6 +612,7 @@ impl Explorer {
     fn select(&mut self, path: PathBuf) {
         if self.selected.as_ref() != Some(&path) {
             self.selected = Some(path);
+            self.sigmf_pick = (0, 0);
             // SA: the pre-scaler goes back to 1 for another record.
             self.opts.prescale = 1.0;
         }
@@ -606,13 +634,20 @@ impl Explorer {
         {
             return Some(PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: None,
             });
         }
         let path = self.selected.clone()?;
         let format = (self.use_options && self.opts_for.as_ref() == Some(&path))
             .then(|| self.opts.to_format());
-        Some(PreviewKey { path, format })
+        // The SigMF picker (recording / channel) when it is not the default.
+        let sigmf = (format.is_none() && self.sigmf_pick != (0, 0)).then_some(self.sigmf_pick);
+        Some(PreviewKey {
+            path,
+            format,
+            sigmf,
+        })
     }
 
     /// Prefill the options for the selected file from its preview (header / guess), or keep
@@ -631,8 +666,13 @@ impl Explorer {
             return;
         }
         let same_kind = self.keeps_options(&sel, d.probe.opens_by_header());
-        if !same_kind && let Some(f) = d.format {
-            self.opts = DataOptions::from_format(&f);
+        // A layout Use options cannot describe (more than 8 I/Q channels) keeps the options;
+        // such a SigMF recording opens by its channel picker.
+        if !same_kind
+            && let Some(f) = d.format
+            && let Ok(o) = DataOptions::from_format(&f)
+        {
+            self.opts = o;
         }
         self.opts_from_wav = d.probe.opens_by_header();
         self.opts.prescale = 1.0;
@@ -728,38 +768,29 @@ impl Explorer {
     /// The choice for Ok on the selected file.
     fn choice(&self) -> Option<ExplorerAction> {
         let path = self.selected.clone()?;
-        // The file the samples are read from: the .sigmf-data of a SigMF pair (whose
-        // metadata may be the selected file), else the file itself.
-        let data_of = |p: &Path| {
-            if sa_io::sigmf::is_sigmf(p) {
-                FileProbe::probe(p).map_or(p.to_path_buf(), |pr| pr.data_path().to_path_buf())
-            } else {
-                p.to_path_buf()
-            }
-        };
-        if self.use_options && self.opts_for.as_ref() == Some(&path) {
-            return Some(ExplorerAction::OpenData(
-                data_of(&path),
-                self.opts.to_format(),
-            ));
-        }
-        // What the file is: from its preview, else a quick header probe (Ok / Enter before
-        // the preview arrived).
-        let (by_header, default, data) = match self.preview.shown() {
+        // What the file is: from its preview, else (Ok / Enter before the preview arrived)
+        // a quick header probe. `data`: the file the samples are read from (the .sigmf-data
+        // of a SigMF pair whose metadata is selected).
+        let (by_header, default, data, sigmf) = match self.preview.shown() {
             Some((k, Ok(d))) if k.path == path => (
                 d.probe.opens_by_header(),
                 d.format,
                 d.probe.data_path().to_path_buf(),
+                matches!(d.probe.kind, sa_io::ProbeKind::Sigmf(_)),
             ),
             _ => match FileProbe::probe(&path) {
                 Ok(p) => (
                     p.opens_by_header(),
                     p.default_format(),
                     p.data_path().to_path_buf(),
+                    matches!(p.kind, sa_io::ProbeKind::Sigmf(_)),
                 ),
                 Err(_) => return Some(ExplorerAction::OpenHeader(path)),
             },
         };
+        if self.use_options && self.opts_for.as_ref() == Some(&path) {
+            return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
+        }
         if self.use_options {
             if self.keeps_options(&path, by_header) {
                 return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
@@ -767,6 +798,14 @@ impl Explorer {
             if let Some(f) = default {
                 return Some(ExplorerAction::OpenData(data, f));
             }
+        }
+        if sigmf {
+            let (recording, channel) = self.sigmf_pick;
+            return Some(ExplorerAction::OpenSigmf {
+                path,
+                recording,
+                channel,
+            });
         }
         // A data file (no WAV header / SigMF metadata) opens with its guessed format.
         match default {
@@ -1110,6 +1149,64 @@ impl Explorer {
         action
     }
 
+    /// SigMF picker under the info box: the recording of an archive with several and the
+    /// channel of a multi-channel recording; Ok opens that one by its metadata (centre
+    /// frequency, annotations, session spec kept). Previewed as chosen.
+    fn sigmf_picker(&mut self, ui: &mut egui::Ui) {
+        let Some((names, channels)) = (match self.preview.shown() {
+            Some((k, Ok(d))) if Some(&k.path) == self.selected.as_ref() => match &d.probe.kind {
+                sa_io::ProbeKind::Sigmf(r) => Some((r.archive_names.clone(), r.meta.num_channels)),
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            return;
+        };
+        if names.len() < 2 && channels < 2 {
+            return;
+        }
+        let (mut rec, mut ch) = self.sigmf_pick;
+        ui.add_enabled_ui(!self.use_options, |ui| {
+            egui::Grid::new("explorer_sigmf")
+                .num_columns(2)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    if names.len() > 1 {
+                        ui.label("Recording");
+                        egui::ComboBox::from_id_salt("explorer_sigmf_recording")
+                            .width(150.0)
+                            .selected_text(names.get(rec).map_or("?", String::as_str))
+                            .show_ui(ui, |ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    ui.selectable_value(&mut rec, i, n);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Recording of the SigMF archive to open");
+                        ui.end_row();
+                    }
+                    if channels > 1 {
+                        ui.label("Channel");
+                        egui::ComboBox::from_id_salt("explorer_sigmf_channel")
+                            .width(80.0)
+                            .selected_text(format!("{} of {channels}", ch + 1))
+                            .show_ui(ui, |ui| {
+                                for c in 0..channels {
+                                    ui.selectable_value(&mut ch, c, (c + 1).to_string());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Channel of the SigMF recording (core:num_channels)");
+                        ui.end_row();
+                    }
+                });
+        });
+        if rec != self.sigmf_pick.0 {
+            ch = 0;
+        }
+        self.sigmf_pick = (rec, ch);
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
         let mut action = None;
         // Express data of the file.
@@ -1141,6 +1238,7 @@ impl Explorer {
                 });
             });
         ui.add_space(4.0);
+        self.sigmf_picker(ui);
         let can = self.selected.is_some();
         let r = ui.add_enabled(
             can,
@@ -1252,11 +1350,7 @@ impl Explorer {
                     ui.end_row();
                 });
         });
-        if let ChannelPick::Ch(c) = new.pick
-            && c >= new.channels
-        {
-            new.pick = ChannelPick::Ch(new.channels - 1);
-        }
+        new.fix_pick();
         if new != before {
             self.opts.set_keep_prescale(new);
         }
@@ -1507,6 +1601,7 @@ fn date_text(t: SystemTime) -> String {
 mod tests {
     use super::*;
     use sa_core::SignalKind;
+    use sa_io::ProbeKind;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn tmp(name: &str) -> PathBuf {
@@ -1560,6 +1655,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: None,
             },
         );
@@ -1577,10 +1673,12 @@ mod tests {
         let started = ctl.started;
         ctl.want(PreviewKey {
             path: d.join("other.wav"),
+            sigmf: None,
             format: None,
         });
         ctl.want(PreviewKey {
             path: p.clone(),
+            sigmf: None,
             format: None,
         });
         assert_eq!(ctl.started, started + 1);
@@ -1602,6 +1700,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: None,
             },
         );
@@ -1612,12 +1711,13 @@ mod tests {
         assert!((f - 12_000.0).abs() <= 200.0, "line at {f}");
         let fmt = base.format.unwrap();
         // Use options: another Freq rate scales the line and the duration.
-        let mut o = DataOptions::from_format(&fmt);
+        let mut o = DataOptions::from_format(&fmt).unwrap();
         o.sample_rate = 48_000.0;
         let r = run(
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: Some(o.to_format()),
             },
         );
@@ -1630,6 +1730,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: Some(o.to_format()),
             },
         );
@@ -1642,6 +1743,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: Some(o.to_format()),
             },
         );
@@ -1651,6 +1753,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: Some(RawFormat {
                     sample_type: SampleType::I16,
                     ..fmt
@@ -1662,6 +1765,7 @@ mod tests {
         let started = ctl.started;
         ctl.want(PreviewKey {
             path: p.clone(),
+            sigmf: None,
             format: Some(fmt),
         });
         assert_eq!(ctl.started, started);
@@ -1676,6 +1780,7 @@ mod tests {
         ctl.want_with(
             PreviewKey {
                 path: "/a".into(),
+                sigmf: None,
                 format: None,
             },
             move |ctx| {
@@ -1691,6 +1796,7 @@ mod tests {
         ctl.want_with(
             PreviewKey {
                 path: "/b".into(),
+                sigmf: None,
                 format: None,
             },
             |_| Ok(Err("b".into())),
@@ -1718,6 +1824,7 @@ mod tests {
             &mut ctl,
             PreviewKey {
                 path: p.clone(),
+                sigmf: None,
                 format: None,
             },
         );
@@ -1815,7 +1922,7 @@ mod tests {
     fn preview_of(p: &Path) -> Arc<PreviewData> {
         let p = p.to_path_buf();
         match sa_jobs::spawn("t", move |ctx| {
-            preview_job(&p, None, &ReadPlan::default(), ctx)
+            preview_job(&p, None, None, &ReadPlan::default(), ctx)
         })
         .join()
         {
@@ -1916,7 +2023,7 @@ mod tests {
         assert_eq!((f.sample_rate, f.interleaved_iq), (50_000.0, true));
         // Use options set on `a` carry over to `b` (same kind) …
         ex.use_options = true;
-        ex.opts = DataOptions::from_format(&f);
+        ex.opts = DataOptions::from_format(&f).unwrap();
         ex.opts.sample_rate = 12_345.0;
         ex.opts_for = Some(a.clone());
         let Some(ExplorerAction::OpenData(_, f)) = ex.choice() else {
@@ -1932,6 +2039,54 @@ mod tests {
         assert!(f.data_start >= 44);
         ex.use_options = false;
         assert_eq!(ex.choice(), Some(ExplorerAction::OpenHeader(w)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// F-11: the SigMF picker previews and opens the chosen channel by its metadata; Use
+    /// options open the .sigmf-data (not the metadata) as data.
+    #[test]
+    fn sigmf_picker_choice_and_preview() {
+        let d = tmp("sigmf_pick");
+        let meta = d.join("two.sigmf-meta");
+        std::fs::write(
+            &meta,
+            r#"{"global": {"core:datatype": "ci16_le", "core:sample_rate": 8000,
+                "core:num_channels": 2, "core:version": "1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("two.sigmf-data"), vec![0u8; 8 * 4000]).unwrap();
+        let (kind, signal) = file_kind(&meta);
+        assert_eq!((kind.as_str(), signal), ("SigMF meta", true));
+        let mut ex = Explorer::new(false);
+        ex.select(meta.clone());
+        ex.sigmf_pick = (0, 1);
+        let key = ex.wanted().unwrap();
+        assert_eq!(key.sigmf, Some((0, 1)));
+        let pv = run(&mut ex.preview, key);
+        let ProbeKind::Sigmf(r) = &pv.probe.kind else {
+            panic!("not SigMF")
+        };
+        assert_eq!(r.meta.num_channels, 2);
+        assert_eq!(pv.format.unwrap().channel, 1);
+        assert_eq!(
+            ex.choice(),
+            Some(ExplorerAction::OpenSigmf {
+                path: meta.clone(),
+                recording: 0,
+                channel: 1
+            })
+        );
+        ex.use_options = true;
+        // Use options prefilled from the previewed channel: I/Q pair 2.
+        ex.opts = DataOptions::from_format(&pv.format.unwrap()).unwrap();
+        assert_eq!(ex.opts.pick, ChannelPick::IqPair(1));
+        ex.opts_for = Some(meta.clone());
+        let Some(ExplorerAction::OpenData(p, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!(p, d.join("two.sigmf-data"));
+        assert!(f.interleaved_iq);
+        assert_eq!((f.channels, f.channel), (2, 1));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

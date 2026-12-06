@@ -1653,7 +1653,9 @@ fn raw_format(file: &std::path::Path, r: &RawArgs) -> Result<RawFormat> {
         channels: r.raw_channels,
         channel: r.raw_channel,
     };
-    let f = ov.apply(&base, wav);
+    let f = ov
+        .apply(&base, wav)
+        .with_context(|| format!("opening {}", file.display()))?;
     if r.raw_sr.is_none()
         && !wav
         && sa_io::read_sidecar(file).is_none()
@@ -2028,21 +2030,63 @@ fn dbfs(v: f32) -> String {
 }
 
 fn print_stats(out: &mut impl Write, label: &str, s: &Samples) -> Result<()> {
-    let labels: &[&str] = match s {
-        Samples::Real(_) => &[""],
-        Samples::Complex(_) => &[" I", " Q"],
-    };
-    for (st, l) in s.component_stats().iter().zip(labels) {
+    let st: Vec<(f32, f32)> = s
+        .component_stats()
+        .iter()
+        .map(|c| (c.peak, c.rms))
+        .collect();
+    print_component_stats(out, label, &st)
+}
+
+/// Peak / RMS lines: one component (real) or two (I, Q).
+fn print_component_stats(out: &mut impl Write, label: &str, st: &[(f32, f32)]) -> Result<()> {
+    let labels: &[&str] = if st.len() == 2 { &[" I", " Q"] } else { &[""] };
+    for (&(peak, rms), l) in st.iter().zip(labels) {
         writeln!(
             out,
-            "  {label}{l}: peak {:.6} ({}), RMS {:.6} ({})",
-            st.peak,
-            dbfs(st.peak),
-            st.rms,
-            dbfs(st.rms)
+            "  {label}{l}: peak {peak:.6} ({}), RMS {rms:.6} ({})",
+            dbfs(peak),
+            dbfs(rms)
         )?;
     }
     Ok(())
+}
+
+/// Peak and RMS of each component of channel `channel` of a SigMF recording, read in blocks
+/// (a multi-GB recording is never decoded as a whole).
+fn sigmf_channel_stats(rec: &sa_io::sigmf::Recording, channel: u16) -> Result<Vec<(f32, f32)>> {
+    const BLOCK: u64 = 1 << 20;
+    let f = RawFile::open(&rec.data_path, rec.format(channel))
+        .with_context(|| format!("opening {}", rec.data_path.display()))?;
+    let comps = if rec.meta.datatype.complex { 2 } else { 1 };
+    let (mut peak, mut sum) = (vec![0f32; comps], vec![0f64; comps]);
+    let frames = f.frames();
+    let mut start = 0;
+    while start < frames {
+        match f.read_range(start, BLOCK)? {
+            Samples::Real(v) => {
+                for &x in v.iter() {
+                    peak[0] = peak[0].max(x.abs());
+                    sum[0] += f64::from(x) * f64::from(x);
+                }
+            }
+            Samples::Complex(v) => {
+                for z in v.iter() {
+                    peak[0] = peak[0].max(z.re.abs());
+                    peak[1] = peak[1].max(z.im.abs());
+                    sum[0] += f64::from(z.re) * f64::from(z.re);
+                    sum[1] += f64::from(z.im) * f64::from(z.im);
+                }
+            }
+        }
+        start += BLOCK;
+    }
+    let n = frames.max(1) as f64;
+    Ok(peak
+        .into_iter()
+        .zip(sum)
+        .map(|(p, s)| (p, (s / n).sqrt() as f32))
+        .collect())
 }
 
 fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
@@ -2079,8 +2123,8 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         }
         writeln!(out, "Statistics:")?;
         for c in 0..m.num_channels {
-            let s = rec.read_signal(c)?;
-            print_stats(out, &format!("channel {}", c + 1), &s.samples)?;
+            let st = sigmf_channel_stats(&rec, c)?;
+            print_component_stats(out, &format!("channel {}", c + 1), &st)?;
         }
         return Ok(());
     }
