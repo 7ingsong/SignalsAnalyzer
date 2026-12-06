@@ -25,11 +25,11 @@ fn endian() -> impl Strategy<Value = Endianness> {
 fn tolerance(t: SampleType) -> f32 {
     match t {
         SampleType::U8 | SampleType::I8 => 0.5 / 128.0,
-        SampleType::I16 => 0.5 / 32768.0,
+        SampleType::I16 | SampleType::U16 => 0.5 / 32768.0,
         SampleType::I24 => 0.5 / 8_388_608.0,
         // i32 → f32 conversion loses precision below ~6e-8 relative; half-LSB of 2^-31 is
         // swamped by f32 rounding of the decoded value.
-        SampleType::I32 => 1.0e-7,
+        SampleType::I32 | SampleType::U32 => 1.0e-7,
         SampleType::F32 | SampleType::F64 => 0.0,
     }
 }
@@ -38,9 +38,9 @@ fn tolerance(t: SampleType) -> f32 {
 fn max_rep(t: SampleType) -> f32 {
     match t {
         SampleType::U8 | SampleType::I8 => 127.0 / 128.0,
-        SampleType::I16 => 32767.0 / 32768.0,
+        SampleType::I16 | SampleType::U16 => 32767.0 / 32768.0,
         SampleType::I24 => 8_388_607.0 / 8_388_608.0,
-        SampleType::I32 | SampleType::F32 | SampleType::F64 => 1.0,
+        SampleType::I32 | SampleType::U32 | SampleType::F32 | SampleType::F64 => 1.0,
     }
 }
 
@@ -101,13 +101,18 @@ proptest! {
         }
         let mut buf = Vec::new();
         write_raw(&mut buf, &dec, t, e).unwrap();
-        if t == SampleType::I32 {
+        if t == SampleType::I32 || t == SampleType::U32 {
             // f32 has 24 bits of mantissa: only check within 2^8 codes.
+            let unsigned = t == SampleType::U32;
             for (a, b) in raw.chunks_exact(4).zip(buf.chunks_exact(4)) {
-                let f = |x: &[u8]| if e == Endianness::Little {
-                    i64::from(i32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-                } else {
-                    i64::from(i32::from_be_bytes([x[0], x[1], x[2], x[3]]))
+                let f = |x: &[u8]| {
+                    let b4 = [x[0], x[1], x[2], x[3]];
+                    match (unsigned, e == Endianness::Little) {
+                        (false, true) => i64::from(i32::from_le_bytes(b4)),
+                        (false, false) => i64::from(i32::from_be_bytes(b4)),
+                        (true, true) => i64::from(u32::from_le_bytes(b4)),
+                        (true, false) => i64::from(u32::from_be_bytes(b4)),
+                    }
                 };
                 prop_assert!((f(a) - f(b)).abs() <= 128, "{} vs {}", f(a), f(b));
             }

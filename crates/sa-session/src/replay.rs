@@ -73,6 +73,8 @@ fn open_source_inner(
         OpenHow::Raw(fmt) => {
             sa_io::RawFile::open(path, fmt).and_then(|r| r.read_signal_with_progress(&mut p))
         }
+        OpenHow::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(path, recording)
+            .and_then(|r| r.read_signal_with_progress(channel, &mut p)),
     };
     r.map_err(|e| match e {
         sa_io::Error::Cancelled => StepError::Cancelled,
@@ -389,6 +391,34 @@ mod tests {
             std::env::temp_dir().join(format!("sa-session-replay-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A SigMF source is re-read by its metadata (F-11, E-5).
+    #[test]
+    fn sigmf_source_replays() {
+        let dir = tmpdir("sigmf");
+        let x = sa_gen::multitone(8000.0, 4000, &[(1000.0, 0.3, 0.0)]);
+        let meta = sa_io::sigmf::write_sigmf(
+            &dir.join("rec"),
+            &x,
+            8000.0,
+            &sa_io::sigmf::WriteOptions::default(),
+        )
+        .unwrap();
+        let spec = OpenSpec::Sigmf {
+            recording: 0,
+            channel: 0,
+        };
+        let s = open_source(&meta, &spec, &|_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(s.samples, x);
+        assert_eq!(s.info.sample_rate, 8000.0);
+        assert_eq!(s.info.source_format.as_deref(), Some("SigMF rf32_le"));
+        let bad = OpenSpec::Sigmf {
+            recording: 0,
+            channel: 1,
+        };
+        assert!(open_source(&meta, &bad, &|_| ControlFlow::Continue(())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Filter → Shift → Resample from a WAV: identical to running the operations directly;

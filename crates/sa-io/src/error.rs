@@ -33,6 +33,9 @@ pub enum Error {
     /// The operation was cancelled through its progress callback.
     #[error("cancelled")]
     Cancelled,
+    /// A SigMF recording that cannot be read (metadata, archive or data size).
+    #[error("invalid SigMF recording: {0}")]
+    InvalidSigmf(String),
     /// Invalid parameters (RAW format, writer arguments, ...).
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),

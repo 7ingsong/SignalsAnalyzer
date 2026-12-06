@@ -35,8 +35,10 @@ All screenshots show synthetic signals made with `sa gen`.
   WinF, Image, automatic level, ALC, palettes.
 - V markers (time) and H markers (frequency) as the input of every function, with SA's Info
   overlay (Fu, Fc, Fl, dF, t1, t2, dT, Br, Sc).
-- WAV (PCM 8–32 bit, float) and raw I/Q (cf32, cs16, cs8, cu8 and more) with SA's Open file
-  explorer, quick preview, Use options and SDR file-name hints.
+- WAV (PCM 8–32 bit, float), SigMF recordings (`.sigmf-meta` / `.sigmf-data` pairs and
+  `.sigmf` archives, every datatype, metadata and annotations in the file info) and raw I/Q
+  (cf32, cs16, cs8, cu8 and more) with SA's Open file explorer, quick preview, Use options and
+  SDR file-name hints. Save As WAV, RAW or SigMF.
 
 **Signal preparation** (each result opens in a new window; the source is never modified)
 - Filter, Remove band, Remove rectangle, Shift band down (direct or inverted), Invert spectrum.

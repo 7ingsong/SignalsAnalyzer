@@ -41,7 +41,14 @@ pub enum LoadSource {
     Wav(ChannelSelection),
     /// Headerless samples ("Open As Data").
     Raw(RawFormat),
+    /// A SigMF recording (F-11): recording `recording` of an archive (0 for a pair), channel
+    /// `channel` (0-based).
+    Sigmf { recording: usize, channel: u16 },
 }
+
+/// Prefix of the info-panel lines that go into the collapsible "Metadata" section (SigMF
+/// extension keys): `"Metadata\u{1f}tracker:doppler"`.
+pub const METADATA_KEY: &str = "Metadata\u{1f}";
 
 /// Result of a background job.
 #[derive(Debug)]
@@ -298,8 +305,19 @@ pub type JobValue = Result<JobResult, String>;
 /// Return type of a job closure: `Err(Cancelled)` on cancellation.
 pub type JobBody = Result<JobValue, Cancelled>;
 
-/// Parse a WAV header.
-pub fn probe(path: PathBuf, force_raw: bool, _ctx: &JobContext) -> JobBody {
+/// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
+/// recording of an archive; the others are listed in the file info).
+pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
+    if !force_raw && sa_io::sigmf::is_sigmf(&path) {
+        return load(
+            path,
+            LoadSource::Sigmf {
+                recording: 0,
+                channel: 0,
+            },
+            ctx,
+        );
+    }
     if force_raw || sa_io::looks_raw(&path) {
         let hints = sa_io::RawHints::from_path(&path);
         // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
@@ -337,6 +355,9 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         open: match source {
             LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
             LoadSource::Raw(f) => sa_session::OpenSpec::raw(&f),
+            LoadSource::Sigmf { recording, channel } => {
+                sa_session::OpenSpec::Sigmf { recording, channel }
+            }
         },
     };
     // Decoding is ~90 % of the work; the overview the rest.
@@ -407,6 +428,23 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                 meta,
             ))
         }),
+        LoadSource::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(&path, recording)
+            .and_then(|r| {
+                let details = sigmf_details(&r, channel);
+                let sig = r.read_signal_with_progress(channel, &mut progress)?;
+                let op = OpRecord::new(
+                    "open_sigmf",
+                    json!({
+                        "path": path,
+                        "recording": recording,
+                        "channel": channel,
+                        "datatype": r.meta.datatype.name(),
+                        "sample_rate": r.meta.sample_rate,
+                        "frequency": r.meta.centre_frequency(),
+                    }),
+                );
+                Ok((sig, op, details, r.meta.sa_meta.clone()))
+            }),
     };
     let (signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
@@ -451,6 +489,37 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         source: Some(spec),
         reuse_id: None,
     }))))
+}
+
+/// Info-panel lines of a SigMF recording: the metadata summary, which channel / recording is
+/// shown, and the extension keys (under [`METADATA_KEY`]).
+fn sigmf_details(r: &sa_io::sigmf::Recording, channel: u16) -> Vec<(String, String)> {
+    // Sample rate and samples are rows of the info panel already.
+    let mut d: Vec<(String, String)> = r
+        .info_lines(50)
+        .into_iter()
+        .filter(|(k, _)| k != "Sample rate" && k != "Samples")
+        .collect();
+    if r.meta.num_channels > 1 {
+        d.insert(
+            0,
+            (
+                "Channel".to_string(),
+                format!(
+                    "{} of {} (core:num_channels; another channel: File ▸ Open file... with \
+                     Use options)",
+                    channel + 1,
+                    r.meta.num_channels
+                ),
+            ),
+        );
+    }
+    d.extend(
+        r.extension_lines()
+            .into_iter()
+            .map(|(k, v)| (format!("{METADATA_KEY}{k}"), v)),
+    );
+    d
 }
 
 /// Progress callback for `sa-dsp` that forwards to a job (scaled to `[0, scale]`) and
@@ -987,14 +1056,17 @@ pub enum SaveFormat {
     RawF32,
     /// RAW little-endian int16.
     RawI16,
+    /// SigMF pair (`.sigmf-meta` + `.sigmf-data`, `cf32_le` / `rf32_le`; F-11).
+    Sigmf,
 }
 
 impl SaveFormat {
-    pub const ALL: [SaveFormat; 4] = [
+    pub const ALL: [SaveFormat; 5] = [
         SaveFormat::WavF32,
         SaveFormat::WavPcm16,
         SaveFormat::RawF32,
         SaveFormat::RawI16,
+        SaveFormat::Sigmf,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1003,6 +1075,7 @@ impl SaveFormat {
             SaveFormat::WavPcm16 => "WAV, 16-bit PCM",
             SaveFormat::RawF32 => "RAW, 32-bit float (little-endian)",
             SaveFormat::RawI16 => "RAW, 16-bit signed (little-endian)",
+            SaveFormat::Sigmf => "SigMF, 32-bit float (.sigmf-meta + .sigmf-data)",
         }
     }
 
@@ -1010,6 +1083,7 @@ impl SaveFormat {
         match self {
             SaveFormat::WavF32 | SaveFormat::WavPcm16 => "wav",
             SaveFormat::RawF32 | SaveFormat::RawI16 => "raw",
+            SaveFormat::Sigmf => "sigmf-meta",
         }
     }
 }
@@ -1024,21 +1098,19 @@ pub fn save(
     ctx: &JobContext,
 ) -> JobBody {
     ctx.check()?;
-    Ok(
-        write_signal(&path, &samples, sample_rate, format, meta.as_deref())
-            .map(|()| JobResult::Saved(path.clone())),
-    )
+    Ok(write_signal(&path, &samples, sample_rate, format, meta.as_deref()).map(JobResult::Saved))
 }
 
 /// Write `samples` to `path` in `format` with the Signals Analyzer metadata `meta` (WAV saOP
-/// chunk / RAW sidecar); the error is a user-facing message.
+/// chunk / RAW sidecar / SigMF `sa:meta`); returns the file written (SigMF: the
+/// `.sigmf-meta`); the error is a user-facing message.
 fn write_signal(
     path: &std::path::Path,
     samples: &Samples,
     sample_rate: f64,
     format: SaveFormat,
     meta: Option<&str>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     // Readers open the file as I/Q when its metadata says so.
     let meta = meta.map(|m| sa_core::DocMeta::with_iq(m, matches!(samples, Samples::Complex(_))));
     let meta = meta.as_deref();
@@ -1072,8 +1144,27 @@ fn write_signal(
                 meta,
             )
         })(),
+        SaveFormat::Sigmf => {
+            // The centre frequency is kept for the opened recording itself.
+            let frequency = meta
+                .and_then(sa_core::DocMeta::parse)
+                .filter(|m| m.op.name == "open_sigmf")
+                .and_then(|m| m.op.params.get("frequency").and_then(|f| f.as_f64()));
+            let opts = sa_io::sigmf::WriteOptions {
+                frequency,
+                sa_meta: meta,
+                ..Default::default()
+            };
+            sa_io::sigmf::write_sigmf(path, samples, sample_rate, &opts).map(|_| ())
+        }
     };
-    r.map_err(|e| format!("{}: {e}", path.display()))
+    let written = if format == SaveFormat::Sigmf {
+        sa_io::sigmf::output_paths(path).0
+    } else {
+        path.to_path_buf()
+    };
+    r.map(|()| written)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Where File › Generate signal… puts the generated signal (GEN-2).
@@ -1131,9 +1222,10 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                 0
             };
             let meta = sa_analysis::ops::doc_meta(&op, &SignalParams::default()).to_json();
-            if let Err(e) = write_signal(&path, &g.samples, g.sample_rate, format, Some(&meta)) {
-                return Ok(Err(e));
-            }
+            let path = match write_signal(&path, &g.samples, g.sample_rate, format, Some(&meta)) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
             let complex = matches!(g.samples, Samples::Complex(_));
             drop(g);
             let source = match format {
@@ -1145,6 +1237,10 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                 SaveFormat::RawF32 | SaveFormat::RawI16 => {
                     LoadSource::Raw(sa_io::guess_raw_format(&path))
                 }
+                SaveFormat::Sigmf => LoadSource::Sigmf {
+                    recording: 0,
+                    channel: 0,
+                },
             };
             let mut r = load(path, source, ctx)?;
             if let Ok(JobResult::Loaded(l)) = &mut r {
@@ -1294,6 +1390,14 @@ mod tests {
                     ..RawFormat::default()
                 }),
             ),
+            (
+                "isd.sigmf-meta",
+                SaveFormat::Sigmf,
+                LoadSource::Sigmf {
+                    recording: 0,
+                    channel: 0,
+                },
+            ),
         ] {
             let path = dir.join(name);
             let (p2, x2, m2) = (path.clone(), x.clone(), Some(meta.clone()));
@@ -1312,6 +1416,90 @@ mod tests {
             assert!(hints.clock_off && hints.rrc_off, "{name}: {hints:?}");
             assert_eq!(hints.constellation.as_deref(), Some("qam16"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-11: a SigMF pair opens by its metadata (also from the .sigmf-data) with the centre
+    /// frequency, the extension keys under "Metadata" and a session spec; Save As SigMF of
+    /// the opened recording keeps the centre frequency and the op history.
+    #[test]
+    fn sigmf_opens_by_metadata_and_saves() {
+        let dir = std::env::temp_dir().join(format!("sa-app-sigmf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("rec_2.00Msps.sigmf-meta");
+        std::fs::write(
+            &meta,
+            r#"{"global": {"core:datatype": "ci16_le", "core:sample_rate": 48000,
+                "core:version": "1.0.0", "core:description": "Probe", "tracker:doppler": -54.5},
+               "captures": [{"core:sample_start": 0, "core:frequency": 8428190000,
+                "core:datetime": "2026-01-01T00:00:00Z", "vrt:frac_frequency": 0.002}],
+               "annotations": [{"core:sample_start": 10, "core:sample_count": 20,
+                "core:label": "burst"}]}"#,
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        for i in 0..1000i16 {
+            data.extend_from_slice(&(i * 16).to_le_bytes());
+            data.extend_from_slice(&(-i * 16).to_le_bytes());
+        }
+        let data_path = meta.with_extension("sigmf-data");
+        std::fs::write(&data_path, &data).unwrap();
+        let p = data_path.clone();
+        let h = sa_jobs::spawn("probe", move |ctx| probe(p, false, ctx));
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+            panic!("probe of a .sigmf-data did not load it");
+        };
+        assert_eq!(l.signal.info.sample_rate, 48000.0);
+        assert_eq!(l.signal.samples.len(), 1000);
+        assert_eq!(l.title, "rec_2.00Msps");
+        assert_eq!(l.op.name, "open_sigmf");
+        assert_eq!(l.op.params["frequency"], 8428190000.0);
+        let get = |k: &str| {
+            l.details
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            get("Centre frequency").as_deref(),
+            Some("8428.19 MHz (8428190000 Hz)")
+        );
+        assert_eq!(get("Description").as_deref(), Some("Probe"));
+        assert!(get("Annotation 1").unwrap().contains("burst"));
+        assert_eq!(
+            get(&format!("{METADATA_KEY}tracker:doppler")).as_deref(),
+            Some("-54.5")
+        );
+        assert!(get(&format!("{METADATA_KEY}captures[0] vrt:frac_frequency")).is_some());
+        assert!(
+            get("Sample rate").is_none(),
+            "no duplicate of the info rows"
+        );
+        assert_eq!(
+            l.source.as_ref().map(|s| s.open.clone()),
+            Some(sa_session::OpenSpec::Sigmf {
+                recording: 0,
+                channel: 0
+            })
+        );
+        // Save As SigMF of the opened recording.
+        let docmeta = sa_analysis::ops::doc_meta(&l.op, &l.params).to_json();
+        let out = dir.join("copy");
+        let (o2, x2) = (out.clone(), l.signal.samples.clone());
+        let h = sa_jobs::spawn("save", move |ctx| {
+            save(o2, x2, 48000.0, SaveFormat::Sigmf, Some(docmeta), ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Saved(written)))) = h.join() else {
+            panic!("save failed");
+        };
+        assert_eq!(written, dir.join("copy.sigmf-meta"));
+        let rec = sa_io::sigmf::Recording::open(&written, 0).unwrap();
+        assert_eq!(rec.meta.centre_frequency(), Some(8428190000.0));
+        assert_eq!(rec.meta.datatype.name(), "cf32_le");
+        assert_eq!(rec.read_signal(0).unwrap().samples, l.signal.samples);
+        let m = sa_core::DocMeta::parse(rec.meta.sa_meta.as_deref().unwrap()).unwrap();
+        assert_eq!(m.op.name, "open_sigmf");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

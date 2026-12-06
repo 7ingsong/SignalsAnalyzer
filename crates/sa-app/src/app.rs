@@ -123,6 +123,10 @@ pub struct StartupOptions {
     pub session: Option<PathBuf>,
     /// Show the History panel (`--show history`).
     pub show_history: bool,
+    /// Show the Signal info window (`--show info`); with `--show metadata` also its
+    /// Metadata section expanded.
+    pub show_info: bool,
+    pub show_metadata: bool,
     /// Show Help ▸ User Guide at this section (`--show help`, `--help-section SLUG`; empty:
     /// the start).
     pub show_help: Option<String>,
@@ -276,6 +280,11 @@ pub struct SaApp {
     show_mouse_help: bool,
     /// Tools › Signal info.
     show_signal_info: bool,
+    /// The Metadata section of Signal info starts expanded (`--show metadata`).
+    metadata_open: bool,
+    /// Screenshot mode with `--show info` / `metadata`: Signal info stays above the
+    /// (maximized) document windows.
+    info_on_top: bool,
     /// Window under the pointer in the last frame (status bar), else the topmost module
     /// window (Spectrum, Harmonics, PhasePlane, AOF, FSK dem, Bits of a demodulator, OFDM),
     /// if it is above the document windows. A module window stands for its document.
@@ -458,7 +467,9 @@ impl SaApp {
             info_default: true,
             correct_br: None,
             show_mouse_help: false,
-            show_signal_info: false,
+            show_signal_info: opts.show_info || opts.show_metadata,
+            metadata_open: opts.show_metadata,
+            info_on_top: opts.show_info || opts.show_metadata,
             hovered: None,
             top_win: None,
             startup_popup: opts.show_popup,
@@ -1324,12 +1335,7 @@ impl SaApp {
             return;
         };
         // G-2: never overwrite an original recording (of this or any open window).
-        let sources: Vec<std::path::PathBuf> = self
-            .graph
-            .iter()
-            .filter_map(|n| n.signal.info.source_path.clone())
-            .collect();
-        if let Some(src) = sources.iter().find(|s| sa_io::same_file(&path, s)) {
+        if let Some(src) = self.source_hit(&save_targets(&path, format)) {
             self.errors.push(format!(
                 "Refusing to overwrite the source file {} — source files are never modified. \
                  Choose another name.",
@@ -1376,12 +1382,7 @@ impl SaApp {
                     return;
                 };
                 // G-2: never overwrite an original recording.
-                if let Some(src) = self
-                    .graph
-                    .iter()
-                    .filter_map(|n| n.signal.info.source_path.clone())
-                    .find(|s| sa_io::same_file(&path, s))
-                {
+                if let Some(src) = self.source_hit(&save_targets(&path, format)) {
                     self.errors.push(format!(
                         "Refusing to overwrite the source file {} — source files are never \
                          modified. Choose another name.",
@@ -2146,7 +2147,8 @@ impl SaApp {
                     let src: Vec<PathBuf> = self
                         .graph
                         .iter()
-                        .filter_map(|n| n.signal.info.source_path.clone())
+                        .filter_map(|n| n.signal.info.source_path.as_deref())
+                        .flat_map(sa_io::sigmf::companion_paths)
                         .collect();
                     if src.iter().any(|s| sa_io::same_file(&path, s)) {
                         self.errors
@@ -2642,10 +2644,17 @@ impl SaApp {
 
     /// `path` is one of the source files of the open documents (G-2: never written).
     fn is_source(&self, path: &Path) -> bool {
+        self.source_hit(&[path.to_path_buf()]).is_some()
+    }
+
+    /// The source file of an open document (both files of a SigMF pair count) that one of
+    /// `targets` would overwrite (G-2).
+    fn source_hit(&self, targets: &[PathBuf]) -> Option<PathBuf> {
         self.graph
             .iter()
-            .filter_map(|n| n.signal.info.source_path.as_ref())
-            .any(|s| sa_io::same_file(path, s))
+            .filter_map(|n| n.signal.info.source_path.as_deref())
+            .flat_map(sa_io::sigmf::companion_paths)
+            .find(|s| targets.iter().any(|t| sa_io::same_file(t, s)))
     }
 
     /// Write an exported file (bit stream, CSV); never over a source file (G-2).
@@ -3275,7 +3284,9 @@ impl SaApp {
                     .unwrap_or_else(|| info.source.clone());
                 let r = ui.label(path);
                 let details = self.views.get(&node.id).map(|v| v.details.clone());
-                r.on_hover_ui(|ui| info_grid(ui, node.id, info, details.as_deref().unwrap_or(&[])));
+                r.on_hover_ui(|ui| {
+                    info_grid(ui, node.id, info, details.as_deref().unwrap_or(&[]), false)
+                });
             } else {
                 ui.label("SamplingRate =");
                 ui.separator();
@@ -4043,7 +4054,8 @@ impl SaApp {
                                 .get(&node.id)
                                 .map(|v| v.details.clone())
                                 .unwrap_or_default();
-                            info_grid(ui, node.id, &node.signal.info, &details);
+                            let open = self.metadata_open;
+                            info_grid(ui, node.id, &node.signal.info, &details, open);
                         }
                         None => {
                             ui.label("No signal window");
@@ -4053,6 +4065,9 @@ impl SaApp {
                 });
             if let Some(r) = content {
                 self.mdi.note(info_id, "Signal info", r);
+            }
+            if self.info_on_top && self.screenshot.is_some() {
+                ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, info_id));
             }
             self.show_signal_info = open;
         }
@@ -4277,11 +4292,22 @@ fn sanitize(s: &str) -> String {
     if t.is_empty() { "signal".into() } else { t }
 }
 
+/// The files Save As writes for `path` in `format` (a SigMF pair is two).
+fn save_targets(path: &Path, format: SaveFormat) -> Vec<PathBuf> {
+    if format == SaveFormat::Sigmf {
+        let (m, d) = sa_io::sigmf::output_paths(path);
+        vec![m, d]
+    } else {
+        vec![path.to_path_buf()]
+    }
+}
+
 fn info_grid(
     ui: &mut egui::Ui,
     id: DocId,
     info: &sa_core::SignalInfo,
     details: &[(String, String)],
+    metadata_open: bool,
 ) {
     egui::Grid::new(("grid", id.0))
         .num_columns(2)
@@ -4311,9 +4337,38 @@ fn info_grid(
                 },
             );
             for (k, v) in details {
-                row(k, v.clone());
+                if !k.starts_with(loader::METADATA_KEY) {
+                    row(k, v.clone());
+                }
             }
         });
+    // Extension keys of the file (SigMF `vrt:…`, `tracker:…`), collapsed by default.
+    let meta: Vec<(&str, &String)> = details
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix(loader::METADATA_KEY).map(|k| (k, v)))
+        .collect();
+    if !meta.is_empty() {
+        egui::CollapsingHeader::new(format!("Metadata ({})", meta.len()))
+            .id_salt(("metadata", id.0))
+            .default_open(metadata_open)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .min_scrolled_height(240.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("metadata_grid", id.0))
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (k, v) in meta {
+                                    ui.label(k);
+                                    ui.label(v.as_str());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+    }
 }
 
 impl eframe::App for SaApp {

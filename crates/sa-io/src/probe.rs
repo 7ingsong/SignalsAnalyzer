@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::hints::{RawHints, has_raw_extension, has_riff_header};
 use crate::raw::{MAX_CHANNELS, RawFormat, decode_raw, read_sidecar};
 use crate::sample::{Endianness, SampleType};
+use crate::sigmf::{self, Recording};
 use crate::wav::{TAG_PCM, WavFile, WavFormat};
 
 /// Where the format of a data file came from.
@@ -51,6 +52,9 @@ impl GuessSource {
 pub enum ProbeKind {
     /// A WAV container (by its RIFF header, whatever the extension).
     Wav(WavFormat),
+    /// A SigMF recording (`.sigmf-meta` / `.sigmf-data` pair or `.sigmf` archive; F-11):
+    /// opened by its metadata, like a WAV by its header. The first recording of an archive.
+    Sigmf(Box<Recording>),
     /// Headerless data with the guessed format.
     Data {
         /// Guessed format (sidecar, else file-name hints applied to SA's default).
@@ -83,6 +87,24 @@ impl FileProbe {
     pub fn probe(path: &Path) -> Result<FileProbe> {
         let file_len = std::fs::metadata(path)?.len();
         let mut note = None;
+        if sigmf::is_sigmf(path) {
+            match Recording::open(path, 0) {
+                Ok(r) => {
+                    return Ok(FileProbe {
+                        path: path.to_path_buf(),
+                        file_len,
+                        kind: ProbeKind::Sigmf(Box::new(r)),
+                        note: None,
+                    });
+                }
+                // A data file with broken metadata is still data; metadata or an archive is
+                // nothing else.
+                Err(e) if path.extension().is_some_and(|x| x == sigmf::DATA_EXT) => {
+                    note = Some(format!("{e}: read as data"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if has_riff_header(path) {
             match WavFile::open(path) {
                 Ok(w) => {
@@ -134,6 +156,21 @@ impl FileProbe {
         matches!(self.kind, ProbeKind::Wav(_))
     }
 
+    /// `true` if the file opens by its own description (WAV header, SigMF metadata) rather
+    /// than as data with a format to check.
+    pub fn opens_by_header(&self) -> bool {
+        matches!(self.kind, ProbeKind::Wav(_) | ProbeKind::Sigmf(_))
+    }
+
+    /// The file whose bytes [`FileProbe::default_format`] reads: the `.sigmf-data` of a SigMF
+    /// pair (also when the `.sigmf-meta` was chosen), else the file itself.
+    pub fn data_path(&self) -> &Path {
+        match &self.kind {
+            ProbeKind::Sigmf(r) => &r.data_path,
+            _ => &self.path,
+        }
+    }
+
     /// SA shows standard records (WAV, format tag 1, 16 bit, mono) in white and everything
     /// else in yellow, as "potentially problem" records that need attention.
     pub fn is_standard(&self) -> bool {
@@ -141,7 +178,7 @@ impl FileProbe {
             ProbeKind::Wav(f) => {
                 f.format_tag == TAG_PCM && f.bits_per_sample == 16 && f.channels == 1
             }
-            ProbeKind::Data { .. } => false,
+            ProbeKind::Data { .. } | ProbeKind::Sigmf(_) => false,
         }
     }
 
@@ -152,6 +189,7 @@ impl FileProbe {
         match &self.kind {
             ProbeKind::Wav(f) => wav_as_data(f),
             ProbeKind::Data { guess, .. } => Some(*guess),
+            ProbeKind::Sigmf(r) => Some(r.format(0)),
         }
     }
 
@@ -172,6 +210,28 @@ impl FileProbe {
                 }
                 if f.truncated {
                     s.push_str(", truncated");
+                }
+                s
+            }
+            ProbeKind::Sigmf(r) => {
+                let m = &r.meta;
+                let mut s = format!(
+                    "{}, {} Hz, {}",
+                    r.short_description(0),
+                    num(m.sample_rate),
+                    hms(r.duration_secs())
+                );
+                if m.num_channels > 1 {
+                    s.push_str(&format!(", {} channels (opens channel 1)", m.num_channels));
+                }
+                if let Some(c) = m.centre_frequency() {
+                    s.push_str(&format!(", centre {}", sigmf::hz_text(c)));
+                }
+                if r.archive_names.len() > 1 {
+                    s.push_str(&format!(
+                        ", {} recordings in the archive (opens the first)",
+                        r.archive_names.len()
+                    ));
                 }
                 s
             }
@@ -213,6 +273,26 @@ impl FileProbe {
                 if f.format_tag != f.raw_format_tag {
                     v.push(format!("Sub-format = {} ({})", f.format_tag, f.codec));
                 }
+                v
+            }
+            ProbeKind::Sigmf(r) => {
+                let mut v = vec![format!(
+                    "SigMF {}",
+                    r.meta.version.as_deref().unwrap_or("?")
+                )];
+                v.extend(
+                    r.info_lines(3)
+                        .into_iter()
+                        .filter(|(k, _)| k != "SigMF version")
+                        .map(|(k, s)| {
+                            if k.is_empty() {
+                                s
+                            } else {
+                                format!("{k} = {s}")
+                            }
+                        }),
+                );
+                v.push(format!("Data size = {}", r.data_len));
                 v
             }
             ProbeKind::Data {
@@ -490,8 +570,17 @@ pub fn forced_data_format(path: &Path) -> Result<(RawFormat, bool)> {
             path.display(),
             f.short_description()
         ))),
+        // The format of a SigMF pair describes its .sigmf-data, not the metadata.
+        (ProbeKind::Sigmf(r), _) if !crate::writer::same_file(&r.data_path, path) => {
+            Err(Error::InvalidParameter(format!(
+                "{}: SigMF metadata — to read the samples as data, open {}",
+                path.display(),
+                r.data_path.display()
+            )))
+        }
         (_, Some(fmt)) => Ok((fmt, probe.is_wav())),
         (ProbeKind::Data { guess, .. }, None) => Ok((*guess, false)),
+        (ProbeKind::Sigmf(r), None) => Ok((r.format(0), false)),
     }
 }
 
@@ -632,6 +721,47 @@ mod tests {
         let d = std::env::temp_dir().join(format!("sa-io-probe-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// F-11: a SigMF pair probes as SigMF from either file; its format reads the
+    /// .sigmf-data; forcing "data" on the metadata is refused, on the data file allowed.
+    #[test]
+    fn sigmf_pair_probe() {
+        let d = tmp("sigmf");
+        let meta = d.join("r.sigmf-meta");
+        std::fs::write(
+            &meta,
+            r#"{"global": {"core:datatype": "cf32_le", "core:sample_rate": 1000,
+                "core:version": "1.2.0"},
+               "captures": [{"core:sample_start": 0, "core:frequency": 1e8}]}"#,
+        )
+        .unwrap();
+        let data = d.join("r.sigmf-data");
+        std::fs::write(&data, [0u8; 8 * 600]).unwrap();
+        for p in [&meta, &data] {
+            let pr = FileProbe::probe(p).unwrap();
+            assert!(matches!(pr.kind, ProbeKind::Sigmf(_)), "{p:?}");
+            assert!(pr.opens_by_header() && !pr.is_wav() && !pr.is_standard());
+            assert_eq!(pr.data_path(), data.as_path());
+            let f = pr.default_format().unwrap();
+            assert!(f.interleaved_iq);
+            assert_eq!(f.sample_type, SampleType::F32);
+            assert_eq!(f.frames_in(8 * 600), 600);
+            assert!(pr.format_line().starts_with("SigMF cf32_le, 1000 Hz"));
+            assert!(pr.format_line().contains("centre 100 MHz"));
+            assert!(pr.express_lines().contains(&"SigMF 1.2.0".to_string()));
+            let r = read_strided(pr.data_path(), &f, &ReadPlan::default(), &|| false).unwrap();
+            assert_eq!(r.total_frames, 600);
+        }
+        assert!(forced_data_format(&meta).is_err());
+        assert!(forced_data_format(&data).unwrap().0.interleaved_iq);
+        // Broken metadata: the data file is still data, the metadata file an error.
+        std::fs::write(&meta, "{").unwrap();
+        let pr = FileProbe::probe(&data).unwrap();
+        assert!(matches!(pr.kind, ProbeKind::Data { .. }));
+        assert!(pr.note.unwrap().contains("not valid JSON"));
+        assert!(FileProbe::probe(&meta).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

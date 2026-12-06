@@ -39,11 +39,12 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 | `--channel N` | WAV channel to load (0 = L) |
 | `--iq` | Load a stereo WAV as I/Q (RAW: interleaved I/Q) |
 | `--raw` | Read the file as headerless samples (SA's "Use options"); implied by `--type` and by a raw extension |
-| `--type T` | RAW sample type: `u8 i8 i16 i24 i32 f32 f64`, or the I/Q types `cf32 cf64 cs16 cs8 cu8` (imply `--iq`) |
+| `--type T` | RAW sample type: `u8 i8 i16 u16 i24 i32 u32 f32 f64`, or the I/Q types `cf32 cf64 cs16 cs8 cu8` (imply `--iq`) |
 | `--raw-sr HZ` | RAW sample rate (default: from the file name or the sidecar, else 8000) |
 | `--endian little\|big` | RAW byte order |
 | `--data-start BYTES`, `--prescale X` | SA's Data start and pre-scaler |
 | `--raw-channels N`, `--raw-channel K` | Multi-channel RAW data: number of channels, channel to load |
+| `--recording K` | SigMF archive (`.sigmf`): the recording to read, 1-based (default 1) |
 | `--json` | Print the result as JSON (most analysis commands) |
 | `--format text\|json\|csv` | Output format of the result tables (see [CSV and JSON output](#csv-and-json-output)) |
 
@@ -53,7 +54,7 @@ Raw files are recognised by their extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bi
 `_14485kHz`, gqrx names) unless given explicitly. Other files without a RIFF header are
 refused with a hint to use `--raw`.
 
-## Files: info, preview, raw I/Q
+## Files: info, preview, raw I/Q, SigMF
 
 ```sh
 sa gen qpsk --freq 1800 --baud 600 --dur 10 --amp 0.3 --add-tone 3000:0.1 --snr 25 -o q.wav
@@ -78,6 +79,23 @@ A file name such as `SDRuno_20251021_071515Z_14485kHz.wav_10845000HZ_48000SPS.cf
 the sample rate (48000) and the centre frequency (the last frequency token, 10845000 Hz); a
 `kHz` / `MHz` token is never taken as the sample rate.
 
+SigMF recordings are read by their metadata — every command accepts the `.sigmf-meta`, the
+`.sigmf-data` (when its `.sigmf-meta` is next to it) or a `.sigmf` archive:
+
+```sh
+sa gen qpsk --complex --sr 48000 --freq 5000 --baud 2400 --dur 2 --format sigmf -o rec.sigmf-meta
+sa info rec.sigmf-data            # datatype, rate, centre frequency, date, annotations, extension keys
+sa sonogram rec.sigmf-meta -o s.png
+sa info set.sigmf --recording 2   # the second recording of an archive
+sa info multi.sigmf-meta --channel 1   # channel 2 of a multi-channel recording (0-based)
+```
+
+All SigMF datatypes are read (`cf64 cf32 ci32 ci16 ci8 cu32 cu16 cu8` and the real `r…`
+types, `_le` / `_be`); integers are scaled to ±1, unsigned types are offset binary. Invalid
+metadata (no `core:datatype` or `core:sample_rate`, an unknown datatype, a data size that is
+not a whole number of samples) stops with a message saying what is wrong. Data options
+(`--type`, `--raw`…) read a `.sigmf-data` as plain RAW instead.
+
 ## Generator
 
 `sa gen KIND` writes a test signal (the app's **File ▸ Generate signal...** dialog has the
@@ -85,7 +103,7 @@ same settings). Kinds: `tone noise psk qam bpsk qpsk psk8 qam16 pi4-dqpsk msk gm
 gfsk ofdm pseudo-ofdm`. Useful options: `--sr`, `--freq`, `--baud`, `--dur`, `--snr` (full-band
 SNR, not Es/N0), `--amp`, `--complex`, `--order`, `--pulse rect|rrc|gauss` with `--alpha` /
 `--bt`, `--shift`, `--levels`, `--h`, `--multipath`, `--oqpsk`, `--doppler`, `--add-tone
-FREQ:AMP`, `--seed`, `--format pcm16|f32|raw-f32|raw-i16`. OFDM: `--preset
+FREQ:AMP`, `--seed`, `--format pcm16|f32|raw-f32|raw-i16|sigmf`. OFDM: `--preset
 windrm|mil39|cis12|drm|test2` with overrides (`--channels`, `--lu`, `--lg`, `--fd`,
 `--first-bin`, `--modulation`, `--pilots`, `--pilot-boost`, `--sync-every`, `--offset`,
 `--at-fd`).
@@ -114,7 +132,10 @@ frequency).
 ## Operations
 
 `sa op NAME FILE -o OUT` applies one of the app's operations and writes the result (with the
-operation recorded in the file's metadata). Operations: `filter`, `remove_band`,
+operation recorded in the file's metadata). `--format wav-f32|wav-pcm16|raw-f32|raw-i16|sigmf`
+chooses the output: `sigmf` writes `OUT.sigmf-meta` + `OUT.sigmf-data` (`cf32_le` / `rf32_le`,
+SigMF 1.2.0, the operation in the `sa:meta` extension key; a copy of an opened SigMF recording
+keeps its centre frequency). Operations: `filter`, `remove_band`,
 `remove_rect`, `shift_down`, `shift_down_inv`, `invert`, `iq_to_real`, `limiter`,
 `derivative`, `copy`, `resample`, `shift`; `envelope`, `mfsk_clock`, `acf`, `ccf`,
 `correct_br`, `shift_resample`, `lowpass` / `highpass` (`--param fc=...`, `--param cycles=...`),

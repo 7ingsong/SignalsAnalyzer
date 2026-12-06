@@ -106,7 +106,8 @@ pub fn preview_job(
     };
     if let Some(fmt) = fmt {
         let cancel = || ctx.is_cancelled();
-        let read = match sa_io::read_strided(path, &fmt, plan, &cancel) {
+        // A SigMF pair's samples are in its .sigmf-data.
+        let read = match sa_io::read_strided(data.probe.data_path(), &fmt, plan, &cancel) {
             Ok(r) => r,
             Err(sa_io::Error::Cancelled) => return Err(Cancelled),
             Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
@@ -301,6 +302,15 @@ pub fn file_kind(path: &Path) -> (String, bool) {
     if sa_io::has_riff_header(path) {
         return ("wav".into(), true);
     }
+    if sa_io::sigmf::has_sigmf_extension(path) {
+        let k = match ext.as_str() {
+            sa_io::sigmf::ARCHIVE_EXT => "SigMF archive",
+            sa_io::sigmf::META_EXT => "SigMF meta",
+            _ if sa_io::sigmf::is_sigmf(path) => "SigMF data",
+            _ => "data .sigmf-data",
+        };
+        return (k.into(), true);
+    }
     if sa_io::has_raw_extension(path) {
         let k = match sa_io::parse_raw_kind(&ext) {
             Some((t, true)) => format!("{t} I/Q"),
@@ -413,12 +423,14 @@ pub enum ExplorerAction {
 }
 
 /// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
-const BITS: [(SampleType, &str); 7] = [
+const BITS: [(SampleType, &str); 9] = [
     (SampleType::U8, "8 (unsigned)"),
     (SampleType::I8, "8 (signed)"),
     (SampleType::I16, "16"),
+    (SampleType::U16, "16 (unsigned)"),
     (SampleType::I24, "24"),
     (SampleType::I32, "32"),
+    (SampleType::U32, "32 (unsigned)"),
     (SampleType::F32, "float 32"),
     (SampleType::F64, "float 64"),
 ];
@@ -618,11 +630,11 @@ impl Explorer {
         if k.path != sel {
             return;
         }
-        let same_kind = self.keeps_options(&sel, d.probe.is_wav());
+        let same_kind = self.keeps_options(&sel, d.probe.opens_by_header());
         if !same_kind && let Some(f) = d.format {
             self.opts = DataOptions::from_format(&f);
         }
-        self.opts_from_wav = d.probe.is_wav();
+        self.opts_from_wav = d.probe.opens_by_header();
         self.opts.prescale = 1.0;
         self.opts_for = Some(sel);
     }
@@ -716,29 +728,49 @@ impl Explorer {
     /// The choice for Ok on the selected file.
     fn choice(&self) -> Option<ExplorerAction> {
         let path = self.selected.clone()?;
+        // The file the samples are read from: the .sigmf-data of a SigMF pair (whose
+        // metadata may be the selected file), else the file itself.
+        let data_of = |p: &Path| {
+            if sa_io::sigmf::is_sigmf(p) {
+                FileProbe::probe(p).map_or(p.to_path_buf(), |pr| pr.data_path().to_path_buf())
+            } else {
+                p.to_path_buf()
+            }
+        };
         if self.use_options && self.opts_for.as_ref() == Some(&path) {
-            return Some(ExplorerAction::OpenData(path, self.opts.to_format()));
+            return Some(ExplorerAction::OpenData(
+                data_of(&path),
+                self.opts.to_format(),
+            ));
         }
         // What the file is: from its preview, else a quick header probe (Ok / Enter before
         // the preview arrived).
-        let (is_wav, default) = match self.preview.shown() {
-            Some((k, Ok(d))) if k.path == path => (d.probe.is_wav(), d.format),
+        let (by_header, default, data) = match self.preview.shown() {
+            Some((k, Ok(d))) if k.path == path => (
+                d.probe.opens_by_header(),
+                d.format,
+                d.probe.data_path().to_path_buf(),
+            ),
             _ => match FileProbe::probe(&path) {
-                Ok(p) => (p.is_wav(), p.default_format()),
+                Ok(p) => (
+                    p.opens_by_header(),
+                    p.default_format(),
+                    p.data_path().to_path_buf(),
+                ),
                 Err(_) => return Some(ExplorerAction::OpenHeader(path)),
             },
         };
         if self.use_options {
-            if self.keeps_options(&path, is_wav) {
-                return Some(ExplorerAction::OpenData(path, self.opts.to_format()));
+            if self.keeps_options(&path, by_header) {
+                return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
             }
             if let Some(f) = default {
-                return Some(ExplorerAction::OpenData(path, f));
+                return Some(ExplorerAction::OpenData(data, f));
             }
         }
-        // A data file (no WAV header) opens with its guessed format.
+        // A data file (no WAV header / SigMF metadata) opens with its guessed format.
         match default {
-            Some(f) if !is_wav => Some(ExplorerAction::OpenData(path, f)),
+            Some(f) if !by_header => Some(ExplorerAction::OpenData(data, f)),
             _ => Some(ExplorerAction::OpenHeader(path)),
         }
     }

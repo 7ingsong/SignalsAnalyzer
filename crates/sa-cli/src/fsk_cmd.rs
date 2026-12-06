@@ -24,7 +24,9 @@ pub struct Doc {
 /// Load a file and its metadata (`saOP` chunk / RAW sidecar).
 pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
     let signal = load_signal(file, raw, channel)?;
-    let meta = if raw.is_raw(file) {
+    let meta = if raw.is_sigmf(file) {
+        crate::open_sigmf(file, raw)?.meta.sa_meta
+    } else if raw.is_raw(file) {
         sa_io::read_sidecar_meta(file)
     } else {
         sa_io::WavFile::open(file)

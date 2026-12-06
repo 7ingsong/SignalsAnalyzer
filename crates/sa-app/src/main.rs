@@ -166,6 +166,8 @@ struct Args {
     /// `open` (the Open file explorer with the first file selected and previewed; RAW options
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
+    /// `info` (the Signal info window), `metadata` (Signal info with its Metadata section
+    /// expanded),
     /// `shortcuts` (Help › Keyboard Shortcuts), `help` (Help › User Guide, at
     /// `--help-section`) or `menu-file` / `menu-windows` / `menu-tools` /
     /// `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` / `menu-help-tours` (that
@@ -315,6 +317,8 @@ fn main() -> eframe::Result {
         (false, false, false, false);
     let (mut show_shortcuts, mut show_menu) = (false, None);
     let mut show_history = false;
+    let mut show_info = false;
+    let mut show_metadata = false;
     let mut show_help = None;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
@@ -338,6 +342,8 @@ fn main() -> eframe::Result {
             "open" | "explorer" => show_open = true,
             "generator" | "gen" => show_generator = true,
             "history" => show_history = true,
+            "info" => show_info = true,
+            "metadata" => show_metadata = true,
             "shortcuts" | "keys" => show_shortcuts = true,
             "help" | "guide" => {
                 show_help = Some(args.help_section.clone().unwrap_or_default());
@@ -345,7 +351,8 @@ fn main() -> eframe::Result {
             _ if menu.is_some() => show_menu = menu,
             _ => {
                 eprintln!(
-                    "unknown --show '{s}' (popup, presets, open, generator, history, shortcuts, \
+                    "unknown --show '{s}' (popup, presets, open, generator, history, info, metadata, \
+                     shortcuts, \
                      help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
                      menu-tools-toolbar, menu-help, menu-help-tours)"
                 );
@@ -427,6 +434,8 @@ fn main() -> eframe::Result {
         prescale: args.prescale.filter(|v| v.is_finite() && *v > 0.0),
         show_generator,
         show_history,
+        show_info,
+        show_metadata,
         session: args.session,
         generate,
         show_shortcuts,

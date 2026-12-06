@@ -313,8 +313,8 @@ struct OpArgs {
     /// for isd-correct; br=… carrier=… if not measured).
     #[arg(value_name = "KEY=VALUE")]
     kv: Vec<String>,
-    /// Output format: wav-f32 (default, lossless), wav-pcm16, raw-f32, raw-i16
-    /// (I/Q → stereo WAV or interleaved RAW).
+    /// Output format: wav-f32 (default, lossless), wav-pcm16, raw-f32, raw-i16, sigmf
+    /// (I/Q → stereo WAV or interleaved RAW / cf32_le SigMF).
     #[arg(long, value_enum, default_value_t = SaveFormat::WavF32)]
     format: SaveFormat,
     /// Output file.
@@ -332,6 +332,8 @@ enum SaveFormat {
     RawF32,
     /// Headerless little-endian int16.
     RawI16,
+    /// SigMF pair: .sigmf-meta + .sigmf-data (cf32_le / rf32_le).
+    Sigmf,
 }
 
 /// Output of the commands that print a result table (E-4): `text` (default), `json` (same as
@@ -503,19 +505,46 @@ struct RawArgs {
     /// Channel to read from a multi-channel data file, 1-based (SA's `Ch - N`).
     #[arg(long = "raw-channel", value_name = "K")]
     raw_channel: Option<u16>,
+    /// SigMF archive (.sigmf): recording to read, 1-based (default: the first).
+    #[arg(long, value_name = "K", default_value_t = 1)]
+    recording: usize,
 }
 
 impl RawArgs {
-    /// `true` if `file` is read as headerless data.
-    fn is_raw(&self, file: &std::path::Path) -> bool {
+    /// `true` if explicit data options force reading the file as headerless data.
+    fn forced_raw(&self) -> bool {
         self.raw
             || self.sample_type.is_some()
             || self.data_start.is_some()
             || self.prescale.is_some()
             || self.raw_channels.is_some()
             || self.raw_channel.is_some()
-            || sa_io::looks_raw(file)
     }
+
+    /// `true` if `file` is read as headerless data (a `.sigmf-data` with its metadata is
+    /// SigMF unless data options are given).
+    fn is_raw(&self, file: &std::path::Path) -> bool {
+        self.forced_raw() || (sa_io::looks_raw(file) && !sa_io::sigmf::is_sigmf(file))
+    }
+
+    /// `true` if `file` is read as a SigMF recording (by its metadata).
+    fn is_sigmf(&self, file: &std::path::Path) -> bool {
+        !self.forced_raw() && sa_io::sigmf::is_sigmf(file)
+    }
+
+    /// 0-based index of the SigMF archive recording.
+    fn recording_index(&self) -> Result<usize> {
+        if self.recording == 0 {
+            bail!("--recording is 1-based");
+        }
+        Ok(self.recording - 1)
+    }
+}
+
+/// Open the SigMF recording `file` (`--recording`).
+fn open_sigmf(file: &std::path::Path, r: &RawArgs) -> Result<sa_io::sigmf::Recording> {
+    sa_io::sigmf::Recording::open(file, r.recording_index()?)
+        .with_context(|| format!("opening {}", file.display()))
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -526,7 +555,7 @@ enum Endian {
 
 fn parse_sample_type(s: &str) -> Result<(SampleType, bool), String> {
     sa_io::parse_raw_kind(s).ok_or_else(|| {
-        format!("unknown sample type '{s}' (u8, i8, i16, i24, i32, f32, f64, cf32, cs16, cs8, cu8)")
+        format!("unknown sample type '{s}' (u8, i8, i16, u16, i24, i32, u32, f32, f64, cf32, cs16, cs8, cu8)")
     })
 }
 
@@ -593,6 +622,8 @@ enum OutFormat {
     /// Headerless little-endian int16 (I/Q: interleaved, i.e. cs16) with a sidecar.
     #[value(alias = "cs16")]
     RawI16,
+    /// SigMF pair (.sigmf-meta + .sigmf-data, cf32_le / rf32_le).
+    Sigmf,
 }
 
 #[derive(Debug, Args)]
@@ -1471,12 +1502,7 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
         kv.push((k.into(), v.into()));
     }
     let op = Operation::parse(&a.name, &kv).map_err(anyhow::Error::msg)?;
-    if sa_io::same_file(&a.output, &a.file) {
-        bail!(
-            "refusing to overwrite the source file {} (sources are never modified)",
-            a.file.display()
-        );
-    }
+    guard_save(&a.output, a.format, &a.file)?;
     // Parameters (Br, Hz scale…) of a file written by Signals Analyzer carry over (G-5).
     let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
     let sig = doc.signal;
@@ -1570,7 +1596,42 @@ fn save_signal(
             sa_io::write_sidecar_meta(path, &fmt, meta).with_context(ctx)?;
             Ok(())
         }
+        SaveFormat::Sigmf => {
+            // The centre frequency is kept for a copy of an opened SigMF recording.
+            let frequency = meta
+                .and_then(sa_core::DocMeta::parse)
+                .filter(|m| m.op.name == "open_sigmf")
+                .and_then(|m| m.op.params.get("frequency").and_then(|f| f.as_f64()));
+            let opts = sa_io::sigmf::WriteOptions {
+                frequency,
+                sa_meta: meta,
+                ..Default::default()
+            };
+            sa_io::sigmf::write_sigmf(path, s, sr, &opts).with_context(ctx)?;
+            Ok(())
+        }
     }
+}
+
+/// G-2 for Save As: none of the files written for `out` in `f` (both files of a SigMF pair)
+/// may be one of the files of the source `src` (both files of a SigMF pair).
+pub(crate) fn guard_save(
+    out: &std::path::Path,
+    f: SaveFormat,
+    src: &std::path::Path,
+) -> Result<()> {
+    let targets = if matches!(f, SaveFormat::Sigmf) {
+        let (m, d) = sa_io::sigmf::output_paths(out);
+        vec![m, d]
+    } else {
+        vec![out.to_path_buf()]
+    };
+    for s in sa_io::sigmf::companion_paths(src) {
+        for t in &targets {
+            guard_output(t, &s)?;
+        }
+    }
+    Ok(())
 }
 
 /// RAW format of `file`: a WAV from its header (an error for codecs that cannot be read as
@@ -1636,6 +1697,13 @@ fn wav_is_iq(w: &WavFile) -> bool {
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq, or
 /// when the file's metadata says I/Q, unless --no-iq).
 fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
+    if r.is_sigmf(file) {
+        // SigMF: `channel` is the channel of a multi-channel recording (0-based).
+        let rec = open_sigmf(file, r)?;
+        return rec
+            .read_signal(channel)
+            .with_context(|| format!("reading {}", file.display()));
+    }
     if r.is_raw(file) {
         let f = RawFile::open(file, raw_format(file, r)?)
             .with_context(|| format!("opening {}", file.display()))?;
@@ -1871,7 +1939,13 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
         budget_bytes: a.budget_mb.max(1) << 20,
     };
     let t0 = std::time::Instant::now();
-    let read = sa_io::read_strided(&a.file, &fmt, &plan, &|| false)
+    // Use options read the given file; a SigMF pair's own format its .sigmf-data.
+    let data_path = if use_options {
+        a.file.as_path()
+    } else {
+        probe.data_path()
+    };
+    let read = sa_io::read_strided(data_path, &fmt, &plan, &|| false)
         .with_context(|| format!("reading {}", a.file.display()))?;
     let pv = sa_analysis::preview::compute(
         &read.chunks,
@@ -1973,6 +2047,43 @@ fn print_stats(out: &mut impl Write, label: &str, s: &Samples) -> Result<()> {
 
 fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "File: {}", a.file.display())?;
+    if a.raw.is_sigmf(&a.file) {
+        let rec = open_sigmf(&a.file, &a.raw)?;
+        let m = &rec.meta;
+        writeln!(out, "Format: SigMF {}", m.datatype)?;
+        writeln!(
+            out,
+            "Kind: {}",
+            if m.datatype.complex {
+                "complex (I/Q)"
+            } else {
+                "real"
+            }
+        )?;
+        writeln!(out, "Data file: {}", rec.data_path.display())?;
+        writeln!(out, "Data size: {} bytes", rec.data_len)?;
+        writeln!(out, "Duration: {:.6} s", rec.duration_secs())?;
+        for (k, v) in rec.info_lines(usize::MAX) {
+            if k.is_empty() {
+                writeln!(out, "  {v}")?;
+            } else {
+                writeln!(out, "{k}: {v}")?;
+            }
+        }
+        let ext = rec.extension_lines();
+        if !ext.is_empty() {
+            writeln!(out, "Metadata:")?;
+            for (k, v) in ext {
+                writeln!(out, "  {k} = {v}")?;
+            }
+        }
+        writeln!(out, "Statistics:")?;
+        for c in 0..m.num_channels {
+            let s = rec.read_signal(c)?;
+            print_stats(out, &format!("channel {}", c + 1), &s.samples)?;
+        }
+        return Ok(());
+    }
     if a.raw.is_raw(&a.file) {
         let fmt = raw_format(&a.file, &a.raw)?;
         if let Some(c) = sa_io::RawHints::from_path(&a.file).center_hz {
@@ -2126,6 +2237,7 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
         OutFormat::F32 => SaveFormat::WavF32,
         OutFormat::RawF32 => SaveFormat::RawF32,
         OutFormat::RawI16 => SaveFormat::RawI16,
+        OutFormat::Sigmf => SaveFormat::Sigmf,
     };
     if matches!(fmt, SaveFormat::WavPcm16 | SaveFormat::RawI16) {
         let clipped = pcm16_clip_count(&s);
@@ -2333,6 +2445,82 @@ mod tests {
         .unwrap();
         let text = run(&["info", out.to_str().unwrap()]).unwrap();
         assert!(text.contains("Sample rate: 48000 Hz"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-11: SigMF in `info`, `preview`, `op` (read and `--format sigmf`), `gen`; the source
+    /// pair is never overwritten; archives pick a recording with `--recording`.
+    #[test]
+    fn sigmf_commands() {
+        let dir = std::env::temp_dir().join(format!("sa-cli-sigmf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("g.sigmf-meta");
+        let gs = g.to_str().unwrap();
+        run(&[
+            "gen", "psk", "--order", "2", "--baud", "1200", "--freq", "1800", "--sr", "9600",
+            "--dur", "0.5", "--format", "sigmf", "-o", gs,
+        ])
+        .unwrap();
+        assert!(dir.join("g.sigmf-data").is_file());
+        let data = dir.join("g.sigmf-data");
+        let text = run(&["info", data.to_str().unwrap()]).unwrap();
+        assert!(text.contains("Format: SigMF rf32_le"), "{text}");
+        assert!(text.contains("Sample rate: 9600 Hz"), "{text}");
+        assert!(text.contains("Samples: 4800"), "{text}");
+        assert!(text.contains("SigMF version: 1.2.0"), "{text}");
+        assert!(text.contains("Recorder: Signals Analyzer"), "{text}");
+        let text = run(&["preview", gs]).unwrap();
+        assert!(text.contains("Detected: SigMF rf32_le, 9600 Hz"), "{text}");
+        assert!(text.contains("Frames: 4800"), "{text}");
+        // An operation reads it; the output may not be the source pair.
+        let e = run(&[
+            "op",
+            "copy",
+            gs,
+            "--format",
+            "sigmf",
+            "-o",
+            data.to_str().unwrap(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        let e = run(&["op", "copy", gs, "-o", data.to_str().unwrap()])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        let out = dir.join("c");
+        run(&[
+            "op",
+            "copy",
+            gs,
+            "--t",
+            "0:0.25",
+            "--format",
+            "sigmf",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let text = run(&["info", dir.join("c.sigmf-meta").to_str().unwrap()]).unwrap();
+        assert!(text.contains("Samples: 2400"), "{text}");
+        // Forced data options read the .sigmf-data as RAW.
+        let text = run(&[
+            "info",
+            data.to_str().unwrap(),
+            "--type",
+            "f32",
+            "--raw-sr",
+            "9600",
+        ])
+        .unwrap();
+        assert!(text.contains("Format: RAW f32"), "{text}");
+        // Malformed metadata: a clear error.
+        std::fs::write(&g, r#"{"global": {"core:sample_rate": 1}}"#).unwrap();
+        let e = format!("{:#}", run(&["info", gs]).unwrap_err());
+        assert!(e.contains("core:datatype is missing"), "{e}");
+        assert!(run(&["info", gs, "--recording", "2"]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
