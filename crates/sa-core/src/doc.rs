@@ -35,6 +35,32 @@ pub struct DocMeta {
     /// by default. Set by the writers from the samples (see [`DocMeta::with_iq`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub iq: bool,
+    /// Band (Hz) whose statistics set the automatic sonogram level of this document, carried
+    /// along the chain of operations (an up-sampled record and its Copy: the original band,
+    /// `sa_analysis::levels`). Absent in older files (then derived from `op`). Read
+    /// leniently: a malformed or non-finite value is ignored (`None`) instead of making the
+    /// whole metadata unreadable; a non-finite band is never written.
+    #[serde(
+        default,
+        skip_serializing_if = "no_band",
+        deserialize_with = "lenient_band"
+    )]
+    pub level_band: Option<(f64, f64)>,
+}
+
+/// A band that is not written: none, or not finite / empty.
+fn no_band(b: &Option<(f64, f64)>) -> bool {
+    !b.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite() && hi > lo)
+}
+
+/// [`DocMeta::level_band`] from any JSON value: `[lo, hi]` finite with `hi > lo`, else `None`.
+fn lenient_band<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<(f64, f64)>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| {
+        let a = v.as_array()?;
+        let (lo, hi) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
+        (a.len() == 2 && lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+    }))
 }
 
 /// Demodulation hints of [`DocMeta`].
@@ -93,8 +119,10 @@ mod meta_tests {
             params: crate::SignalParams::default(),
             hints: DemodHints::default(),
             iq: false,
+            level_band: None,
         };
         assert!(!m.is_iq());
+        assert!(!m.to_json().contains("level_band"));
         // `iq: false` is not written (older readers see the same text as before).
         assert!(!m.to_json().contains("\"iq\""));
         let t = DocMeta::with_iq(&m.to_json(), true);
@@ -124,9 +152,27 @@ mod meta_tests {
                 constellation: Some("qam16".into()),
             },
             iq: true,
+            level_band: Some((-4000.0, 4000.0)),
         };
-        assert_eq!(DocMeta::parse(&m.to_json()), Some(m));
+        assert_eq!(DocMeta::parse(&m.to_json()), Some(m.clone()));
         assert_eq!(DocMeta::parse("{}"), None);
+        // A bad level band neither breaks the metadata nor is written.
+        let mut v: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
+        for bad in [
+            serde_json::json!([null, 1.0]),
+            serde_json::json!("x"),
+            serde_json::json!([5.0, 1.0]),
+        ] {
+            v["level_band"] = bad;
+            let back = DocMeta::parse(&v.to_string()).expect("metadata still readable");
+            assert_eq!(back.level_band, None);
+            assert_eq!(back.params, m.params);
+        }
+        let nan = DocMeta {
+            level_band: Some((f64::NAN, 1.0)),
+            ..m
+        };
+        assert!(!nan.to_json().contains("level_band"));
     }
 }
 

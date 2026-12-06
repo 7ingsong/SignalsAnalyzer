@@ -17,6 +17,8 @@ pub struct Doc {
     pub signal: Signal,
     pub params: SignalParams,
     pub op: Option<OpRecord>,
+    /// Level band of the file (saved, or of its operation; `sa_analysis::levels`).
+    pub level_band: Option<(f64, f64)>,
 }
 
 /// Load a file and its metadata (`saOP` chunk / RAW sidecar).
@@ -33,6 +35,7 @@ pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
     Ok(Doc {
         signal,
         params: m.as_ref().map(|m| m.params).unwrap_or_default(),
+        level_band: m.as_ref().and_then(sa_analysis::levels::level_band_of_meta),
         op: m.map(|m| m.op),
     })
 }

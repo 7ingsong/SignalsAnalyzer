@@ -346,8 +346,10 @@ pub fn clock_known(p: &SignalParams, br: f64) -> bool {
 }
 
 /// The ISD corrector's `N` list (spec §5.2: SA's shot shows 1, the help's examples 4 and 8;
-/// article item101 corrects QAM-16 at the 12th degree).
-pub const ISD_DEGREES: [u32; 6] = [1, 2, 4, 8, 12, 16];
+/// article item101 corrects QAM-16 at the 12th degree). Odd degrees are offered as in SA's
+/// Harmonics window (`<` / `>` step N by one): N = 3, 5, 7 remove the modulation of PSK-3 /
+/// 5 / 7 and N = 6 of PSK-3 and BPSK.
+pub const ISD_DEGREES: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16];
 /// Height of the upper half.
 const UPPER_H: f32 = 290.0;
 /// Constellation side.
@@ -1837,7 +1839,7 @@ impl PhasePlaneWin {
             .width(80.0)
             .selected_text(text)
             .show_ui(ui, |ui| {
-                for n in [1u32, 2, 4, 8, 16, 32] {
+                for n in [1u32, 2, 3, 4, 5, 6, 7, 8, 16, 32] {
                     if ui
                         .selectable_label(
                             self.params.kind == ConstellationKind::Psk && self.params.n_ary == n,
@@ -2505,6 +2507,7 @@ mod tests {
         w.set_result(r);
         assert_eq!(w.isd_hint(), None);
         assert!(ISD_DEGREES.contains(&12) && ISD_DEGREES.contains(&1));
+        assert!([3, 5, 7].iter().all(|d| ISD_DEGREES.contains(d)));
     }
 
     /// PSK-4 1200 Bd at 1800 Hz, 8 kHz, 20 dB.

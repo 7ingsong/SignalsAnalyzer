@@ -64,10 +64,12 @@ use serde::Serialize;
 use crate::measure::{full_band, selection_band, selection_range};
 use crate::ops::OpError;
 
-/// Orders tried by [`auto`]. 12 is SA's X^N degree for QAM-16 (article item101: the ISD
-/// corrector at the 12th degree); 6 is not tried (no common constellation has its first
-/// line at 6, and every extra order costs time and a chance of a false line).
-pub const AUTO_ORDERS: [u32; 5] = [2, 4, 8, 12, 16];
+/// Orders tried by [`auto`]. 3 finds the odd PSK-3 and 6 the PSK-6 (z³ / z⁶ have no line
+/// for BPSK / QPSK / PSK-8 / QAM — BPSK and QPSK stop earlier anyway — so they do not change
+/// their result; without 6 a PSK-6 had its first line at 12 and was reported as QAM, n-Ary
+/// 4); 12 is SA's X^N degree for QAM-16 (article item101: the ISD corrector at the 12th
+/// degree).
+pub const AUTO_ORDERS: [u32; 7] = [2, 3, 4, 6, 8, 12, 16];
 /// Line share at N = 4 below which the signal is probably QAM rather than QPSK.
 pub const QAM_SHARE: f64 = 0.12;
 /// Longest fragment analysed (samples after resampling to `sr_w`).
@@ -157,8 +159,9 @@ pub struct LinePair {
     pub br: f64,
 }
 
-/// Two comparable peaks (levels within 6 dB, the next one ≥ 10 dB less prominent) at least
-/// `lo` apart, with nothing at their midpoint within 15 dB of their prominence.
+/// Two comparable peaks (the strongest two by level, within 6 dB) at least `lo` apart, no
+/// third peak comparable to them (level within 15 dB and prominence within 10 dB), and
+/// nothing at their midpoint within 15 dB of their prominence.
 fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64) -> Option<(f64, f64)> {
     let pk = spec.peaks_by(
         6,
@@ -171,16 +174,25 @@ fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64) -> Option<(f64, f64)> {
         .iter()
         .map(|p| p.level_db)
         .fold(f64::NEG_INFINITY, f64::max);
-    let pk: Vec<_> = pk
+    // The two strongest by level: a band that fits the signal tightly (H band = ±Br) adds
+    // weak but very prominent lines of the band edges (±3·Br/2 of z², 30 dB down), which
+    // must not displace the pair in a ranking by prominence.
+    let mut pk: Vec<_> = pk
         .into_iter()
         .filter(|p| p.level_db >= top - 40.0)
         .collect();
+    pk.sort_by(|a, b| b.level_db.total_cmp(&a.level_db));
     let (p1, p2) = (pk.first()?, pk.get(1)?);
     if (p1.level_db - p2.level_db).abs() > 6.0 || (p1.freq - p2.freq).abs() < lo {
         return None;
     }
     let weaker = p1.prominence_db.min(p2.prominence_db);
-    if pk.get(2).is_some_and(|p3| p3.prominence_db > weaker - 10.0) {
+    let weaker_level = p1.level_db.min(p2.level_db);
+    // A third line comparable to the pair (level within 15 dB, similar prominence): a comb.
+    if pk[2..]
+        .iter()
+        .any(|p3| p3.level_db > weaker_level - 15.0 && p3.prominence_db > weaker - 10.0)
+    {
         return None;
     }
     // No line at the midpoint (the continuous hump there may stand a few dB above its
@@ -1287,6 +1299,101 @@ fn near_band_centre(r: &HarmonicsResult) -> bool {
     }
 }
 
+/// A line of `z^N` this close to 0 Hz is a DC line ([`dc_artefact_possible`]).
+const DC_LINE_HZ: f64 = 1.0;
+/// Longest stretch of the V fragment examined by [`dc_artefact_possible`] (samples).
+const DC_CHECK_SAMPLES: usize = 1 << 20;
+/// Power ratio of the two sides of 0 Hz above which a DC line of `z^N` is an artefact, dB.
+const DC_ASYMMETRY_DB: f64 = 10.0;
+
+/// A DC line of `z^N` of a complex (I/Q) record may be a receiver artefact rather than a
+/// carrier at 0 Hz: an I/Q gain / phase imbalance adds a mirror image `b·s̄` of the signal,
+/// and `z² = (a·s + b·s̄)²` then holds `2ab·|s|²` — a line at 0 Hz (with its clock lines at
+/// ±k·Br) for any PSK; a DC offset `d` gives `d²`. It is an artefact when the signal is not
+/// around 0 Hz: the power of the selection in `[0, B]` and `[−B, 0]` (`B` = 0.4 × the H band
+/// width; the DC bins excluded) differs by more than [`DC_ASYMMETRY_DB`]. A carrier at 0 Hz has (nearly)
+/// symmetric sides even through an echo channel, which tilts the spectrum by a few dB
+/// (and moves its centroid by ~Br/4, so the centroid is no criterion).
+fn dc_artefact_possible(sig: &Signal, sel: &Selection) -> bool {
+    if sig.info.kind != sa_core::SignalKind::Complex {
+        return false;
+    }
+    let band = selection_band(sig, sel)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| full_band(sig));
+    let b = 0.4 * (band.1 - band.0);
+    // At most DC_CHECK_SAMPLES around the middle of the V fragment: a quick, uninterruptible
+    // estimate even on very long I/Q selections.
+    let (a, b0) = selection_range(sig, sel);
+    let len = (b0 - a).min(DC_CHECK_SAMPLES);
+    let start = a + (b0 - a - len) / 2;
+    let range = (start, start + len);
+    let wp = WelchParams {
+        fft_size: len.next_power_of_two().clamp(256, 4096),
+        ..WelchParams::default()
+    };
+    let Ok(spec) = spectrum::welch(
+        &sig.samples,
+        range,
+        sig.info.sample_rate,
+        &wp,
+        &sa_dsp::no_progress,
+    ) else {
+        return false;
+    };
+    // The DC bins themselves (a DC offset and its window leakage, ±5 bins) count on neither
+    // side: an offset is not a signal around 0 Hz.
+    let dc = 5.0 * spec.df;
+    let (mut pos, mut neg) = (0.0f64, 0.0f64);
+    for (k, &db) in spec.db.iter().enumerate() {
+        let f = spec.freq(k);
+        let p = 10f64.powf(f64::from(db) / 10.0);
+        if f > dc && f <= b {
+            pos += p;
+        } else if f < -dc && f >= -b {
+            neg += p;
+        }
+    }
+    if pos <= 0.0 || neg <= 0.0 {
+        return pos != neg;
+    }
+    (10.0 * (pos / neg).log10()).abs() > DC_ASYMMETRY_DB
+}
+
+/// The DC line of `r` was rejected as an artefact: the next clear line of the same order
+/// that is comparable to it (prominence within 10 dB; the artefact's own clock lines at
+/// ±k·Br are much weaker), re-measured as a [`HarmonicLine`]; `None` if there is none.
+fn next_line(sig: &Signal, sel: &Selection, r: &HarmonicsResult) -> Option<HarmonicsResult> {
+    let p0 = r
+        .candidates
+        .iter()
+        .filter(|c| c.freq_n.abs() < DC_LINE_HZ)
+        .map(|c| c.prominence_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let c = r
+        .candidates
+        .iter()
+        .find(|c| c.clear && c.freq_n.abs() >= DC_LINE_HZ && c.prominence_db >= p0 - 10.0)?;
+    let d = (0.01 * (r.band.1 - r.band.0)).max(5.0);
+    let l = measure_line(
+        sig,
+        sel,
+        r.n,
+        Normalize::Magnitude,
+        (c.freq_n - d, c.freq_n + d),
+        &sa_dsp::no_progress,
+    )
+    .ok()
+    .filter(|l| l.clear)?;
+    let mut out = r.clone();
+    out.line = Some(l);
+    for k in &mut out.candidates {
+        k.chosen = k.freq_n == c.freq_n;
+    }
+    near_band_centre(&out).then_some(out)
+}
+
 /// Suggested n-Ary (module docs, step 7).
 pub fn auto(
     sig: &Signal,
@@ -1308,6 +1415,8 @@ pub fn auto_with(
     let mut chosen = None;
     let mut last = None;
     let mut msk = None;
+    // Whether a DC line of z^N may be an I/Q artefact (computed on the first DC line).
+    let mut artefact: Option<bool> = None;
     for (i, &n) in AUTO_ORDERS.iter().enumerate() {
         let p = HarmonicsParams {
             n,
@@ -1338,7 +1447,9 @@ pub fn auto_with(
             centre_clock: r.centre_clock,
             br_used: r.br_used,
         });
-        if n <= 4
+        // The MSK line pair is an X² / X⁴ feature (frequency deviation ±Br/4).
+        if n % 2 == 0
+            && n <= 4
             && let Some(pr) = r.pair
         {
             msk = Some(pr);
@@ -1346,8 +1457,17 @@ pub fn auto_with(
             break;
         }
         if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) {
-            chosen = Some(r);
-            break;
+            let dc = r.line.is_some_and(|l| l.freq_n.abs() < DC_LINE_HZ)
+                && *artefact.get_or_insert_with(|| dc_artefact_possible(sig, sel));
+            if !dc {
+                chosen = Some(r);
+                break;
+            }
+            // The DC line is a receiver artefact: another line of the same order, else on.
+            if let Some(r2) = next_line(sig, sel, &r) {
+                chosen = Some(r2);
+                break;
+            }
         }
         last = Some(r);
     }

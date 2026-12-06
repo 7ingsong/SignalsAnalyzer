@@ -238,6 +238,7 @@ window is never changed. The lower toolbar shows short labels; the table uses th
 | Copy fragment | 22 | The V fragment, sample-exact | V |
 | Resample | 23 + value | Fractional target SR (e.g. 8061.58); polyphase windowed sinc, ≥ 90 dB | – |
 | Shift spectrum | 25 + value | Shift by a fractional Δf (real signals via the analytic signal) | – |
+| Shift & resample to H band | step + R icon (⇧⌘R) | The H band fills the whole axis of the result, lower marker at the bottom edge: real → 0…Δf at SR = 2·Δf, I/Q → −Δf/2…Δf/2 at SR = Δf (SR rounded up to whole Hz) | H |
 | Play | 6 / 7 | Play the V fragment or the whole file on the default audio device; any other action stops it | – |
 
 **Edge** (Tools ▸ Edge) sets the transition width of the band operations. The default, *auto*,
@@ -287,7 +288,13 @@ power N (normalized as `z^N/|z|^(N−1)` by default) with a marker at N·Fc:
 * **Measurement of Freq** of the line (the result is divided by N), **Set as Carrier**,
   **Set n-Ary**, **PhasePlane**.
 
-The first run searches N = 2, 4, 8, 16 and suggests the smallest N with a clear line (a weak
+The (q) window is complex and its axis is relative to the Carrier field: a component at f of
+the signal appears at N·(f − Carrier), so 0 Hz is the Carrier field and every offset is N
+times larger (as in SA). The Info overlay shows each marker also as the original frequency
+(`100 → 1800` = Carrier + f/N), the cursor read-out adds it as well, and Measurement of Freq
+gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
+
+The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
 line at N = 4 hints at QAM). The sidelines N·Fc ± Br give Br. A pair of lines without a
 centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing). For
 PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid
@@ -511,7 +518,7 @@ has focus or a modal dialog is open.
 | ⌘L | ALC | ⌘D | 20. Shift band down |
 | ⌘/ | Keyboard Shortcuts | ⇧⌘C | 22. Copy V fragment |
 | ⌘Q | Exit | ⌘R | 23. Resample |
-| F1 or ? | Help on this window | | |
+| F1 or ? | Help on this window | ⇧⌘R | Shift & resample to H band |
 
 SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, and ←/→
 move the OFDM marker.

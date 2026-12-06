@@ -103,7 +103,7 @@ fn harmonics_candidates_and_auto_orders() {
     assert_eq!(v["qam_hint"], true);
     assert!(v["orders"][0]["candidates"].is_array());
     let (help, _) = run(&["harmonics", "--help"]);
-    assert!(help.contains("2, 4, 8, 12, 16"), "{help}");
+    assert!(help.contains("2, 3, 4, 6, 8, 12, 16"), "{help}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

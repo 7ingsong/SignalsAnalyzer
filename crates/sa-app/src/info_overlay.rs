@@ -245,6 +245,38 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
     out
 }
 
+/// The overlay lines of the Harmonics window `(q)` (X^N of `n` relative to `carrier`): its
+/// frequencies are "complex" `N·(f − carrier)` (SA help item95), so `Fu`, `Fc`, `Fl` also
+/// show the frequency of the original they come from, `carrier + f/N` (`200 → 1800.00`),
+/// and `dF` the original band `dF/N`. Without a measurement `Sc` is the real frequency of
+/// `Fc` (with the H markers off: the carrier field), not the `(q)` centre 0 Hz.
+pub fn harmonics_lines(
+    sel: &Selection,
+    sr: f64,
+    full: (f64, f64),
+    shared: &Shared,
+    carrier: f64,
+    n: u32,
+) -> Vec<(Line, String)> {
+    let real = |f: f64| sa_analysis::involution::carrier_of_line(carrier, n, f);
+    let (lo, hi) = sel.freq.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or(full);
+    let nf = f64::from(n.max(1));
+    lines(sel, sr, full, shared)
+        .into_iter()
+        .map(|(l, v)| {
+            let v = match l {
+                Line::Fu => format!("{v} → {}", num(real(hi), 2)),
+                Line::Fc => format!("{v} → {}", num(real((lo + hi) / 2.0), 2)),
+                Line::Fl => format!("{v} → {}", num(real(lo), 2)),
+                Line::DF => format!("{v} → {}", num((hi - lo) / nf, 2)),
+                Line::Sc => num(shared.sc.unwrap_or(real((lo + hi) / 2.0)), 2),
+                _ => v,
+            };
+            (l, v)
+        })
+        .collect()
+}
+
 /// Background of the Info block.
 const PANEL_BG: Color32 = Color32::from_black_alpha(110);
 
@@ -307,6 +339,34 @@ mod tests {
         assert_eq!(num(f64::NAN, 2), "-");
         assert_eq!(time_ms(8.64), "00:08.640");
         assert_eq!(time_ms(57.664), "00:57.664");
+    }
+
+    #[test]
+    fn harmonics_overlay_shows_original_frequencies() {
+        // X^2 relative to 1750 Hz; H markers around the line 2·(1800 − 1750) = 100 Hz.
+        let sel = Selection::default().with_freq(80.0, 120.0);
+        let sh = Shared::default();
+        let l = harmonics_lines(&sel, 2750.0, (-1375.0, 1375.0), &sh, 1750.0, 2);
+        let get = |k: Line| l.iter().find(|(a, _)| *a == k).unwrap().1.clone();
+        assert_eq!(get(Line::Fc), "100 → 1800");
+        assert_eq!(get(Line::Fu), "120 → 1810");
+        assert_eq!(get(Line::Fl), "80 → 1790");
+        assert_eq!(get(Line::DF), "40 → 20");
+        // Sc before a measurement: the real frequency of Fc, not the (q) centre.
+        assert_eq!(get(Line::Sc), "1800");
+        let none = harmonics_lines(
+            &Selection::default(),
+            2750.0,
+            (-1375.0, 1375.0),
+            &sh,
+            1750.0,
+            2,
+        );
+        assert_eq!(none.iter().find(|(a, _)| *a == Line::Sc).unwrap().1, "1750");
+        let mut sh = sh;
+        sh.set_sc(1801.5);
+        let l = harmonics_lines(&sel, 2750.0, (-1375.0, 1375.0), &sh, 1750.0, 2);
+        assert_eq!(l.iter().find(|(a, _)| *a == Line::Sc).unwrap().1, "1801.5");
     }
 
     #[test]
