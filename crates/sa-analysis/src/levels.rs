@@ -269,6 +269,12 @@ pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
 /// (Copy, Remove band / rectangle, in-band Invert, Derivative, LPF / HPF, a further Resample)
 /// inherit the parent's band, Shift moves it by Δf; an up-sampling Resample of such a child
 /// keeps the narrower of the two. So a Copy of an up-sampled record does not saturate either.
+///
+/// Not carried (the result uses the operation's own rule, i.e. none for these): Shift band
+/// down (20 / 21) keeps only the H band, moved to the low range, so the parent's empty part
+/// is gone (its own stop band is not handled here, as before); Limiter spreads harmonics over
+/// the whole axis; I/Q → Real doubles the rate and fills `0…sr` with the band and its mirror;
+/// the detectors (envelope, MFSK clock, phase detector…) and correlations change the axis.
 pub fn level_band_inherited(
     op: &sa_core::OpRecord,
     parent: Option<(f64, f64)>,

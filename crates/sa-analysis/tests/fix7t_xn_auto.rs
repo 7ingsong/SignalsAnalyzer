@@ -323,5 +323,47 @@ fn iq_carrier_near_zero_is_not_an_artefact() {
             }
         }
     }
+    // Through an echo channel (`--multipath`, tilted spectrum: its centroid moves ~Br/4),
+    // rect and RRC pulses, carrier exactly 0 Hz (review repro: BPSK rect ±900 became
+    // "X^12 QAM @ 100 Hz").
+    // (QPSK RRC through this channel has no clear X^4 line on main either — the comb pick
+    // of harmonics(), not the DC rule — so it is not part of this check.)
+    for (kind, m, pulses) in [
+        ("bpsk", 2u32, &["rect", "rrc"][..]),
+        ("qpsk", 4, &["rect"][..]),
+    ] {
+        for &pulse in pulses {
+            let s = make(&[
+                kind,
+                "--freq",
+                "0",
+                "--complex",
+                "--baud",
+                "1200",
+                "--pulse",
+                pulse,
+                "--snr",
+                "20",
+                "--dur",
+                "3",
+                "--multipath",
+            ]);
+            for half in [900.0, 1200.0] {
+                let a = auto(&s, Some((-half, half)));
+                eprintln!(
+                    "I/Q {kind} {pulse} multipath ±{half}: order {:?} carrier {:?}",
+                    a.order, a.carrier
+                );
+                if a.order != Some(m) || a.carrier.is_none_or(|c| c.abs() > 0.1) {
+                    fails.push(format!(
+                        "{kind} {pulse} multipath ±{half}: order {:?} carrier {:?}; {}",
+                        a.order,
+                        a.carrier,
+                        summary(&a)
+                    ));
+                }
+            }
+        }
+    }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }

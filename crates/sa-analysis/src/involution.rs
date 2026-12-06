@@ -1299,24 +1299,90 @@ fn near_band_centre(r: &HarmonicsResult) -> bool {
     }
 }
 
-/// The chosen line of a complex (I/Q) record is the DC line of `z^N` while the signal sits
-/// away from 0 Hz: an artefact of the receiver, not a carrier. An I/Q gain / phase imbalance
-/// adds a mirror image `b·s̄` of the signal, and `z² = (a·s + b·s̄)²` then holds
-/// `2ab·|s|²` — a line at 0 Hz for any PSK (the same for a DC offset `d`: `d²`). Such a
-/// line implies the carrier 0 Hz although the spectral centre of the band is elsewhere
-/// (more than a tenth of the band width, at least 1 Hz).
-fn dc_artefact(sig: &Signal, sel: &Selection, r: &HarmonicsResult) -> bool {
+/// A line of `z^N` this close to 0 Hz is a DC line ([`dc_artefact_possible`]).
+const DC_LINE_HZ: f64 = 1.0;
+/// Power ratio of the two sides of 0 Hz above which a DC line of `z^N` is an artefact, dB.
+const DC_ASYMMETRY_DB: f64 = 10.0;
+
+/// A DC line of `z^N` of a complex (I/Q) record may be a receiver artefact rather than a
+/// carrier at 0 Hz: an I/Q gain / phase imbalance adds a mirror image `b·s̄` of the signal,
+/// and `z² = (a·s + b·s̄)²` then holds `2ab·|s|²` — a line at 0 Hz (with its clock lines at
+/// ±k·Br) for any PSK; a DC offset `d` gives `d²`. It is an artefact when the signal is not
+/// around 0 Hz: the power of the selection in `[0, B]` and `[−B, 0]` (`B` = 0.4 × the H band
+/// width) differs by more than [`DC_ASYMMETRY_DB`]. A carrier at 0 Hz has (nearly)
+/// symmetric sides even through an echo channel, which tilts the spectrum by a few dB
+/// (and moves its centroid by ~Br/4, so the centroid is no criterion).
+fn dc_artefact_possible(sig: &Signal, sel: &Selection) -> bool {
     if sig.info.kind != sa_core::SignalKind::Complex {
         return false;
     }
-    let (Some(l), Some(c)) = (r.line, r.centre) else {
-        return false;
-    };
     let band = selection_band(sig, sel)
         .ok()
         .flatten()
         .unwrap_or_else(|| full_band(sig));
-    l.freq_n.abs() < 1.0 && c.abs() > (0.1 * (band.1 - band.0)).max(1.0)
+    let b = 0.4 * (band.1 - band.0);
+    let range = selection_range(sig, sel);
+    let len = range.1 - range.0;
+    let wp = WelchParams {
+        fft_size: len.next_power_of_two().clamp(256, 4096),
+        ..WelchParams::default()
+    };
+    let Ok(spec) = spectrum::welch(
+        &sig.samples,
+        range,
+        sig.info.sample_rate,
+        &wp,
+        &sa_dsp::no_progress,
+    ) else {
+        return false;
+    };
+    let (mut pos, mut neg) = (0.0f64, 0.0f64);
+    for (k, &db) in spec.db.iter().enumerate() {
+        let f = spec.freq(k);
+        let p = 10f64.powf(f64::from(db) / 10.0);
+        if f > 0.0 && f <= b {
+            pos += p;
+        } else if f < 0.0 && f >= -b {
+            neg += p;
+        }
+    }
+    if pos <= 0.0 || neg <= 0.0 {
+        return pos != neg;
+    }
+    (10.0 * (pos / neg).log10()).abs() > DC_ASYMMETRY_DB
+}
+
+/// The DC line of `r` was rejected as an artefact: the next clear line of the same order
+/// that is comparable to it (prominence within 10 dB; the artefact's own clock lines at
+/// ±k·Br are much weaker), re-measured as a [`HarmonicLine`]; `None` if there is none.
+fn next_line(sig: &Signal, sel: &Selection, r: &HarmonicsResult) -> Option<HarmonicsResult> {
+    let p0 = r
+        .candidates
+        .iter()
+        .filter(|c| c.freq_n.abs() < DC_LINE_HZ)
+        .map(|c| c.prominence_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let c = r
+        .candidates
+        .iter()
+        .find(|c| c.clear && c.freq_n.abs() >= DC_LINE_HZ && c.prominence_db >= p0 - 10.0)?;
+    let d = (0.01 * (r.band.1 - r.band.0)).max(5.0);
+    let l = measure_line(
+        sig,
+        sel,
+        r.n,
+        Normalize::Magnitude,
+        (c.freq_n - d, c.freq_n + d),
+        &sa_dsp::no_progress,
+    )
+    .ok()
+    .filter(|l| l.clear)?;
+    let mut out = r.clone();
+    out.line = Some(l);
+    for k in &mut out.candidates {
+        k.chosen = k.freq_n == c.freq_n;
+    }
+    near_band_centre(&out).then_some(out)
 }
 
 /// Suggested n-Ary (module docs, step 7).
@@ -1340,6 +1406,8 @@ pub fn auto_with(
     let mut chosen = None;
     let mut last = None;
     let mut msk = None;
+    // Whether a DC line of z^N may be an I/Q artefact (computed on the first DC line).
+    let mut artefact: Option<bool> = None;
     for (i, &n) in AUTO_ORDERS.iter().enumerate() {
         let p = HarmonicsParams {
             n,
@@ -1379,9 +1447,18 @@ pub fn auto_with(
             last = Some(r);
             break;
         }
-        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) && !dc_artefact(sig, sel, &r) {
-            chosen = Some(r);
-            break;
+        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) {
+            let dc = r.line.is_some_and(|l| l.freq_n.abs() < DC_LINE_HZ)
+                && *artefact.get_or_insert_with(|| dc_artefact_possible(sig, sel));
+            if !dc {
+                chosen = Some(r);
+                break;
+            }
+            // The DC line is a receiver artefact: another line of the same order, else on.
+            if let Some(r2) = next_line(sig, sel, &r) {
+                chosen = Some(r2);
+                break;
+            }
         }
         last = Some(r);
     }
