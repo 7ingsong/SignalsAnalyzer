@@ -208,7 +208,8 @@ impl Stft {
     pub fn new(params: StftParams, kind: SignalKind) -> Result<Stft, StftError> {
         params.validate()?;
         let n = params.fft_size;
-        let window = Window::new(params.window, n);
+        // Symmetric, as SA's sonogram (positions i/(N−1)).
+        let window = Window::new_symmetric(params.window, n);
         // Amplitude of a bin-centred tone after windowing: A·Σw/2 (real), A·Σw (complex).
         let ref_amp = match kind {
             SignalKind::Real => window.sum() / 2.0,
@@ -692,7 +693,9 @@ mod tests {
         let stft = Stft::new(params(n, n, WindowKind::Hann), SignalKind::Real).unwrap();
         let s = stft.compute_all(&dc, 1);
         assert!((s.column(0)[0] - 20.0 * 0.5f32.log10()).abs() < 0.01);
-        assert!((s.peaks[0] - s.column(0)[0]).abs() < 1e-6);
+        // The symmetric Hann leaks DC into bin 1 at about the corrected DC level.
+        let d = s.peaks[0] - s.column(0)[0];
+        assert!((0.0..0.2).contains(&d), "{d}");
         let ny: Samples = (0..n * 2)
             .map(|i| if i % 2 == 0 { 0.25f32 } else { -0.25 })
             .collect::<Vec<f32>>()

@@ -5,6 +5,9 @@
 //! scalloping loss, and the coherent gain / ENBW values match the classic tables
 //! (Harris 1978, "On the use of windows for harmonic analysis with the DFT").
 //!
+//! The sonogram uses the *symmetric* form `w[n] = f(n / (N − 1))` ([`Window::new_symmetric`]),
+//! as SA does (positions `i/(N−1)`); its levels are normalized by the window sum either way.
+//!
 //! Coefficients are computed in `f64`.
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,8 @@ pub enum WindowKind {
     /// Flat-top (MATLAB `flattopwin` coefficients): amplitude error < 0.02 dB anywhere between
     /// bins, at the cost of a wide main lobe (ENBW ≈ 3.77 bins).
     FlatTop,
+    /// Triangular (Bartlett, SA's "Triangular"): `2x` rising, mirrored.
+    Triangular,
     /// Kaiser window with shape parameter β (SA default β = 8).
     Kaiser {
         /// Shape parameter β (0 = rectangular; larger = lower side lobes, wider main lobe).
@@ -40,10 +45,11 @@ impl Default for WindowKind {
 
 impl WindowKind {
     /// Window kinds in the order shown in the WinF combo; Kaiser with the default β.
-    pub const ALL: [WindowKind; 7] = [
+    pub const ALL: [WindowKind; 8] = [
         WindowKind::Kaiser { beta: 8.0 },
         WindowKind::Hann,
         WindowKind::Hamming,
+        WindowKind::Triangular,
         WindowKind::Blackman,
         WindowKind::BlackmanHarris,
         WindowKind::FlatTop,
@@ -59,12 +65,14 @@ impl WindowKind {
             WindowKind::Blackman => "Blackman",
             WindowKind::BlackmanHarris => "Blackman-Harris",
             WindowKind::FlatTop => "Flat-top",
+            WindowKind::Triangular => "Triangular",
             WindowKind::Kaiser { .. } => "Kaiser",
         }
     }
 
     /// Parse a CLI name (`kaiser`, `hann`, `hamming`, `blackman`, `blackman-harris`/`bh`,
-    /// `flattop`/`flat-top`, `rect`/`rectangular`). Kaiser gets β = `beta`.
+    /// `flattop`/`flat-top`, `triangular`/`tri`/`bartlett`, `rect`/`rectangular`). Kaiser gets
+    /// β = `beta`.
     pub fn parse(s: &str, beta: f64) -> Option<WindowKind> {
         Some(match s.to_ascii_lowercase().as_str() {
             "kaiser" => WindowKind::Kaiser { beta },
@@ -73,6 +81,7 @@ impl WindowKind {
             "blackman" => WindowKind::Blackman,
             "blackman-harris" | "blackmanharris" | "bh" => WindowKind::BlackmanHarris,
             "flattop" | "flat-top" => WindowKind::FlatTop,
+            "triangular" | "tri" | "bartlett" => WindowKind::Triangular,
             "rect" | "rectangular" | "none" => WindowKind::Rectangular,
             _ => return None,
         })
@@ -97,6 +106,7 @@ impl WindowKind {
         };
         match self {
             WindowKind::Rectangular => 1.0,
+            WindowKind::Triangular => 1.0 - (2.0 * x - 1.0).abs(),
             WindowKind::Hann => cos_sum(&[0.5, 0.5]),
             WindowKind::Hamming => cos_sum(&[0.54, 0.46]),
             WindowKind::Blackman => cos_sum(&[0.42, 0.5, 0.08]),
@@ -154,7 +164,28 @@ impl Window {
     /// Generate a periodic window of length `n` (`n ≥ 1`).
     pub fn new(kind: WindowKind, n: usize) -> Window {
         let n = n.max(1);
-        let coeffs: Vec<f64> = (0..n).map(|i| kind.eval(i as f64 / n as f64)).collect();
+        Self::from_coeffs(
+            kind,
+            (0..n).map(|i| kind.eval(i as f64 / n as f64)).collect(),
+        )
+    }
+
+    /// Generate a symmetric window of length `n` (`n ≥ 1`): positions `i / (N − 1)`, as SA's
+    /// sonogram (`n = 1`: the centre value).
+    pub fn new_symmetric(kind: WindowKind, n: usize) -> Window {
+        let n = n.max(1);
+        let pos = |i: usize| {
+            if n == 1 {
+                0.5
+            } else {
+                i as f64 / (n - 1) as f64
+            }
+        };
+        Self::from_coeffs(kind, (0..n).map(|i| kind.eval(pos(i))).collect())
+    }
+
+    fn from_coeffs(kind: WindowKind, coeffs: Vec<f64>) -> Window {
+        let n = coeffs.len();
         let sum: f64 = coeffs.iter().sum();
         let sum_sq: f64 = coeffs.iter().map(|w| w * w).sum();
         Window {
@@ -280,5 +311,38 @@ mod tests {
         assert!(WindowKind::Kaiser { beta: 1.0 }.same_kind(WindowKind::default()));
         assert!(!WindowKind::Hann.same_kind(WindowKind::Hamming));
         assert_eq!(Window::new(WindowKind::Hann, 0).len(), 1);
+    }
+
+    /// SA's sonogram windows: symmetric (`w[0] = w[N−1]`), Triangular `2i/(N−1)` mirrored.
+    #[test]
+    fn symmetric_windows_and_triangular() {
+        let n = 9;
+        for kind in WindowKind::ALL {
+            let w = Window::new_symmetric(kind, n);
+            for i in 0..n {
+                assert!(
+                    close(w.coeffs[i], w.coeffs[n - 1 - i], 1e-12),
+                    "{kind:?} {i}"
+                );
+            }
+        }
+        let t = Window::new_symmetric(WindowKind::Triangular, n);
+        let want = [0.0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25, 0.0];
+        for (a, b) in t.coeffs.iter().zip(want) {
+            assert!(close(*a, b, 1e-12));
+        }
+        assert!(close(
+            Window::new_symmetric(WindowKind::Hamming, n).coeffs[0],
+            0.08,
+            1e-12
+        ));
+        assert_eq!(Window::new_symmetric(WindowKind::Hann, 1).coeffs, vec![1.0]);
+        assert_eq!(WindowKind::parse("tri", 8.0), Some(WindowKind::Triangular));
+        // Periodic triangular: coherent gain 1/2.
+        assert!(close(
+            Window::new(WindowKind::Triangular, 4096).coherent_gain,
+            0.5,
+            1e-9
+        ));
     }
 }

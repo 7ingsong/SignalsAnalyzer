@@ -90,7 +90,7 @@ fn sa_column(x: &Samples, p: StftParams) -> Vec<f32> {
 /// direct f64 DFT (the window coefficients are the clone's, so only the level chain is tested).
 /// Complex: bins in the STFT's fftshifted order.
 fn direct_sa_column(x: &Samples, n: usize, window: WindowKind) -> Vec<f64> {
-    let w: Vec<f64> = Window::new(window, n)
+    let w: Vec<f64> = Window::new_symmetric(window, n)
         .coeffs_f32()
         .iter()
         .map(|&c| f64::from(c))
@@ -144,7 +144,7 @@ fn full_scale_tone_matches_the_closed_form() {
         let bin = n / 8;
         let f = bin as f64 * sr / n as f64;
         for (name, w) in sa_windows() {
-            let win = Window::new(w, n);
+            let win = Window::new_symmetric(w, n);
             for kind in [SignalKind::Real, SignalKind::Complex] {
                 let (x, half) = match kind {
                     SignalKind::Real => (

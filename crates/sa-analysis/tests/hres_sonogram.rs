@@ -158,8 +158,9 @@ fn hres_tile_is_cheap() {
     assert!(h.data.iter().all(|v| v.is_finite()));
 }
 
-/// SA's column is the displayed one: HRes over the visible bins only, rescaled to the visible
-/// maximum (a stronger signal outside the view does not dim it); bins outside are untouched.
+/// The rescale uses the visible maximum (a stronger signal outside the view does not dim
+/// it); the kernel runs over the real neighbours beyond the view, so the floor at the view's
+/// edges is the same as inside (SA 6.2.6.7 shows no edge brightening).
 #[test]
 fn hres_tile_uses_the_visible_column() {
     let (cols, bins) = (2, 64);
@@ -200,12 +201,12 @@ fn hres_tile_uses_the_visible_column() {
     let h = hres_tile(&t, 9, 30..64, k, 3);
     for c in 0..cols {
         let col = &h.data[c * bins..(c + 1) * bins];
-        assert_eq!(
-            &col[..30],
-            &data[c * bins..c * bins + 30],
-            "outside untouched"
-        );
         let vis_max = sa_level(-40.0, k);
+        // Floor flat up to the view's lower edge (bin 30) and the column end.
+        let fl = sa_level(col[50], k);
+        for b in [30, 31, 63] {
+            assert!((sa_level(col[b], k) - fl).abs() < 1e-3, "bin {b}");
+        }
         assert!((sa_level(col[40], k) - (vis_max + 1.0)).abs() < 0.01);
         assert!((sa_level(h.peaks[c], k) - (vis_max + 1.0)).abs() < 0.01);
     }

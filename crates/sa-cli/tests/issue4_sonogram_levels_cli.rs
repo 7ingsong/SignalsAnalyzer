@@ -304,7 +304,8 @@ fn hres_uses_plain_levels_and_sa_kernel() {
         for v in col.iter_mut() {
             *v = sa_level(*v, k);
         }
-        sa_dsp::hres::hres_column(col, len, &mut scratch);
+        // The display rule: whole column visible, edges repeated at the spectrum ends.
+        sa_dsp::hres::hres_view_column(col, len, 0..bins, &mut scratch);
         for v in col.iter_mut() {
             *v = dbfs_from_sa_level(*v, k);
         }

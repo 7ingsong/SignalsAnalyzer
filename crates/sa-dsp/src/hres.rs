@@ -14,6 +14,14 @@
 //! * Rescaling: `y` is multiplied by `(max(x) + 1) / max(y)`, so the strongest signal of the
 //!   column keeps its level (+1); values ≤ 0 go to the bottom of the scale (0).
 //!
+//! **The display** ([`hres_view_column`]) does not cut the column at the plot edges: real SA
+//! 6.2.6.7 (a frequency-zoomed HRes view of a test file) shows the floor uniformly dark right
+//! up to the edges, while zero padding at the view's edges would brighten the edge rows. So
+//! the kernel runs over the real neighbouring bins beyond the view (the whole spectrum
+//! column), with the edge value repeated only at the true spectrum ends, and the rescale uses
+//! the **visible** maxima — strong signals outside the view do not darken it. [`hres_column`]
+//! is the literal zero-padded formula on a whole column.
+//!
 //! SA applies it to the colour indices, after its gamma table and the interpolation to
 //! pixels. Here it acts on SA's level in dB ([`crate::level::sa_level`], 0 = silence) of the
 //! displayed (frequency max-pooled) column, with `L` converted from pixels to the column's
@@ -82,6 +90,58 @@ pub fn hres_column(x: &mut [f32], len: usize, scratch: &mut Vec<f64>) {
     };
     for v in x.iter_mut() {
         *v = ((f64::from(*v) * scale) as f32).max(0.0);
+    }
+}
+
+/// HRes for the display: the kernel of `len` taps runs over the whole column `x` (SA levels,
+/// dB ≥ 0) with the edge values repeated beyond its ends (the true spectrum ends), and the
+/// result is rescaled by `(max(x[vis]) + 1) / max(y[vis])` — the visible maxima — then
+/// clipped at 0. Every value of `x` is replaced (outside `vis` too, consistently scaled).
+/// Columns of ≤ 1 value, `len ≤ 1` or an empty `vis` are left unchanged.
+pub fn hres_view_column(
+    x: &mut [f32],
+    len: usize,
+    vis: std::ops::Range<usize>,
+    scratch: &mut Vec<f64>,
+) {
+    let n = x.len();
+    let vis = vis.start.min(n)..vis.end.min(n);
+    if n <= 1 || len <= 1 || vis.is_empty() {
+        return;
+    }
+    let half = (len - 1) / 2;
+    let l = (2 * half + 1) as f64;
+    scratch.clear();
+    scratch.reserve(n + 1);
+    scratch.push(0.0);
+    let mut acc = 0.0f64;
+    for &v in x.iter() {
+        acc += f64::from(v);
+        scratch.push(acc);
+    }
+    let max_x = x[vis.clone()]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let (first, last) = (f64::from(x[0]), f64::from(x[n - 1]));
+    let mut y = Vec::with_capacity(n);
+    for (k, &v) in x.iter().enumerate() {
+        let a = k as isize - half as isize;
+        let b = k + half + 1;
+        let below = (-a).max(0) as f64;
+        let above = b.saturating_sub(n) as f64;
+        let (a, b) = (a.max(0) as usize, b.min(n));
+        let sum = scratch[b] - scratch[a] + below * first + above * last;
+        y.push((l + 1.0) * f64::from(v) - sum);
+    }
+    let max_y = y[vis].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let scale = if max_y > 0.0 {
+        (f64::from(max_x) + 1.0) / max_y
+    } else {
+        0.0
+    };
+    for (v, yk) in x.iter_mut().zip(y) {
+        *v = ((yk * scale) as f32).max(0.0);
     }
 }
 
@@ -180,5 +240,53 @@ mod tests {
         hres_column(&mut x, 101, &mut Vec::new());
         assert!(x.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!((x[1] - 10.0).abs() < 1e-4);
+    }
+
+    /// The display variant: no edge brightening at the view's edges (real neighbours), none
+    /// at the spectrum ends (repeated edge), and the visible maximum sets the scale.
+    #[test]
+    fn view_column_uses_neighbours_and_visible_maximum() {
+        // Flat floor 20 dB, a strong tone outside the view (bin 10), a weaker one inside (100).
+        let mut x = vec![20.0f32; 300];
+        x[10] = 80.0;
+        x[100] = 50.0;
+        let vis = 60..160;
+        let mut v = x.clone();
+        hres_view_column(&mut v, 21, vis.clone(), &mut Vec::new());
+        // The visible line keeps its level + 1 (the stronger tone outside does not dim it).
+        assert!((v[100] - 51.0).abs() < 1e-3, "{}", v[100]);
+        // The floor inside the view is flat up to its edges (no brightening at 60 / 159).
+        let floor = v[130];
+        for k in [60, 61, 62, 157, 158, 159] {
+            assert!((v[k] - floor).abs() < 1e-3, "bin {k}: {} vs {floor}", v[k]);
+        }
+        // Flat column, whole view: the true ends do not brighten either.
+        let mut f = vec![20.0f32; 50];
+        f[25] = 40.0;
+        hres_view_column(&mut f, 11, 0..50, &mut Vec::new());
+        assert!((f[0] - f[10]).abs() < 1e-3 && (f[49] - f[40]).abs() < 1e-3);
+        assert!((f[25] - 41.0).abs() < 1e-3);
+        // Against a direct evaluation with repeated edges.
+        let x0 = [3.0f32, 9.0, 1.0, 4.0, 7.0, 2.0];
+        let mut d = [0.0f64; 6];
+        for k in 0..6 {
+            let mut s = 5.0 * f64::from(x0[k]);
+            for j in -2i32..=2 {
+                if j != 0 {
+                    s -= f64::from(x0[(k as i32 + j).clamp(0, 5) as usize]);
+                }
+            }
+            d[k] = s;
+        }
+        let my = d[1..4].iter().copied().fold(f64::MIN, f64::max);
+        let sc = (9.0 + 1.0) / my;
+        let mut g = x0;
+        hres_view_column(&mut g, 5, 1..4, &mut Vec::new());
+        for k in 0..6 {
+            assert!((g[k] - (d[k] * sc).max(0.0) as f32).abs() < 1e-4, "k {k}");
+        }
+        let mut u = x0;
+        hres_view_column(&mut u, 5, 3..3, &mut Vec::new());
+        assert_eq!(u, x0);
     }
 }

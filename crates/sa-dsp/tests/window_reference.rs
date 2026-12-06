@@ -38,6 +38,7 @@ fn reference(kind: WindowKind, n: usize) -> Vec<f64> {
     (0..n)
         .map(|i| match kind {
             WindowKind::Rectangular => 1.0,
+            WindowKind::Triangular => 1.0 - (2.0 * i as f64 / n as f64 - 1.0).abs(),
             WindowKind::Hann => 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos(),
             WindowKind::Hamming => 0.54 - 0.46 * (2.0 * PI * i as f64 / n as f64).cos(),
             WindowKind::Blackman => cosine_sum(&[0.42, 0.5, 0.08], n, i),

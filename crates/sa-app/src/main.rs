@@ -67,7 +67,7 @@ struct Args {
     /// Initial Shear (samples).
     #[arg(long)]
     hop: Option<usize>,
-    /// Initial WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, rect.
+    /// Initial WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, triangular, rect.
     #[arg(long)]
     win: Option<String>,
     /// Kaiser β for --win kaiser.

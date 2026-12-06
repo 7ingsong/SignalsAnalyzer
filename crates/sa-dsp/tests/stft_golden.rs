@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 use sa_core::{Complex32, Samples, SignalKind};
 use sa_dsp::{FLOOR_DB, Stft, StftParams, Window, WindowKind};
 
-const ALL: [WindowKind; 7] = WindowKind::ALL;
+const ALL: [WindowKind; 8] = WindowKind::ALL;
 
 fn params(n: usize, hop: usize, window: WindowKind) -> StftParams {
     StftParams {
@@ -160,7 +160,7 @@ fn matches_direct_dft() {
     let n = 64;
     let mut rng = Lcg(3);
     for window in [WindowKind::Hann, WindowKind::default(), WindowKind::FlatTop] {
-        let w = Window::new(window, n);
+        let w = Window::new_symmetric(window, n);
         // Real.
         let x: Vec<f32> = (0..n * 2).map(|_| (rng.next() - 0.5) as f32).collect();
         let stft = Stft::new(params(n, 32, window), SignalKind::Real).unwrap();

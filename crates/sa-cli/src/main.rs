@@ -394,7 +394,7 @@ struct SonogramArgs {
     /// Shear (step between FFT blocks in samples); default = SizeFFT.
     #[arg(long)]
     hop: Option<usize>,
-    /// WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, rect.
+    /// WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, triangular, rect.
     #[arg(long, default_value = "kaiser")]
     win: String,
     /// Kaiser β.
@@ -1775,7 +1775,8 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             for v in col.iter_mut() {
                 *v = sa_dsp::level::sa_level(*v, k);
             }
-            sa_dsp::hres::hres_column(col, len, &mut scratch);
+            let n = col.len();
+            sa_dsp::hres::hres_view_column(col, len, 0..n, &mut scratch);
             *pk = sa_dsp::FLOOR_DB;
             for v in col.iter_mut() {
                 *v = sa_dsp::level::dbfs_from_sa_level(*v, k);

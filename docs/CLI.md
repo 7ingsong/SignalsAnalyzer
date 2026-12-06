@@ -105,7 +105,7 @@ sa sonogram q.wav -o q.png --fft 1024 --hop 256 --win kaiser --image 50 --palett
 ```
 
 Windows: `kaiser` (with `--beta`), `hann`, `hamming`, `blackman`, `blackman-harris`,
-`flattop`, `rect`. Palettes: `sa`, `gray`, `viridis`, `inferno`, `green`. Levels are on SA's
+`flattop`, `triangular`, `rect`. Palettes: `sa`, `gray`, `viridis`, `inferno`, `green`. Levels are on SA's
 scale `20·log10(|X|/N + 1)` (0 dB = silence, ≈ 96 dB = 16-bit range; `--scale dbfs` for 0 dBFS =
 full-scale tone). Top and the range (`--image`) are automatic, as in the app's colour control,
 unless `--top DB` / `--image DB` are given. `--hres` applies SA's HRes (sharpening along

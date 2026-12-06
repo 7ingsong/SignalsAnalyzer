@@ -38,7 +38,7 @@ pub const ALC_PEAK: f64 = 2900.0;
 /// `|X|/N` (16-bit scale) of a bin at `L` dBFS is `k·10^(L/20)`.
 pub fn sa_level_k(params: &StftParams, kind: SignalKind) -> f64 {
     let n = params.fft_size.max(1);
-    let w = Window::new(params.window, n);
+    let w = Window::new_symmetric(params.window, n);
     let tone_gain = match kind {
         SignalKind::Real => w.sum() / 2.0,
         SignalKind::Complex => w.sum(),

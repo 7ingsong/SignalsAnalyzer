@@ -976,14 +976,9 @@ impl SonogramView {
                 .response
                 .on_hover_text("Shear: step between the FFT blocks");
             ui.label("Image");
-            let image_text = format!(
-                "- {} db{}",
-                info_overlay::num(f64::from(self.map.range_db), 1),
-                if self.auto_level && !self.map.alc {
-                    ", auto"
-                } else {
-                    ""
-                }
+            let image_text = image_label(
+                self.map.range_db,
+                self.auto_level && self.range_auto && !self.map.alc,
             );
             egui::ComboBox::from_id_salt(("image", id))
                 .width(88.0)
@@ -1357,7 +1352,10 @@ impl SonogramView {
                 _ => {
                     let s = self.t_to_sample(self.x_to_t(plot, p.x));
                     let f = self.clamp_f(self.y_to_f(plot, p.y));
-                    *sel = markers::update(d, *sel, s, f);
+                    let moved = ui
+                        .input(|i| i.pointer.press_origin())
+                        .map(|o| (p.x - o.x, p.y - o.y));
+                    *sel = markers::update_moved(d, *sel, s, f, moved);
                 }
             }
         }
@@ -2658,6 +2656,22 @@ fn icon_command(icon: Icon) -> Option<Command> {
     })
 }
 
+/// Text of the Image combo: SA's "- 50 db" for a chosen range, "auto (61 db)" when the
+/// automatic levels set it.
+fn image_label(range_db: f32, auto_range: bool) -> String {
+    let r = (range_db * 10.0).round() / 10.0;
+    let r = if r.fract() == 0.0 || auto_range {
+        format!("{r:.0}")
+    } else {
+        format!("{r:.1}")
+    };
+    if auto_range {
+        format!("auto ({r} db)")
+    } else {
+        format!("- {r} db")
+    }
+}
+
 /// Time span (s) of a plot `plot_w` points wide at SA's scale: one FFT column (`hop`
 /// samples at `sr`) per point.
 fn fit_span(plot_w: f32, hop: usize, sr: f64) -> f64 {
@@ -2769,6 +2783,13 @@ mod tests {
         assert_ne!(v.settings(), s1);
         v.auto_level = false;
         assert_eq!(v.settings().map.top_db, 71.5);
+    }
+
+    #[test]
+    fn image_combo_label() {
+        assert_eq!(image_label(50.0, false), "- 50 db");
+        assert_eq!(image_label(61.3, false), "- 61.3 db");
+        assert_eq!(image_label(61.3, true), "auto (61 db)");
     }
 
     #[test]

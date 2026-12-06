@@ -104,7 +104,7 @@ signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
 | **SizeFFT** | FFT size (default 1024) |
 | **Shear** | Step between FFT blocks; quick choices Size, Size/2, Size/4, Size/8 |
 | **Image** | Dynamic range shown below **Top**; this combo also holds the automatic level and the Top value |
-| **WinF** | Window: Kaiser (with β), Hann, Hamming, Blackman, Blackman-Harris, Flat-top, Rectangular |
+| **WinF** | Window: Kaiser (with β), Hann, Hamming, Triangular, Blackman, Blackman-Harris, Flat-top, Rectangular; symmetric (positions i/(N−1)) as in SA |
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
 | **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |

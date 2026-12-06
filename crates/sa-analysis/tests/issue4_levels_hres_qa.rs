@@ -290,36 +290,6 @@ fn digital_silence_does_not_move_auto_levels() {
 // HRes on tiles
 // ---------------------------------------------------------------------------------------------
 
-fn direct_hres(x: &[f32], len: usize) -> Vec<f32> {
-    let n = x.len();
-    if n <= 1 || len <= 1 {
-        return x.to_vec();
-    }
-    let half = (len - 1) / 2;
-    let y: Vec<f64> = (0..n)
-        .map(|k| {
-            let mut s = (2 * half + 1) as f64 * f64::from(x[k]);
-            for j in 1..=half {
-                if k >= j {
-                    s -= f64::from(x[k - j]);
-                }
-                if k + j < n {
-                    s -= f64::from(x[k + j]);
-                }
-            }
-            s
-        })
-        .collect();
-    let mx = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let my = y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let s = if my > 0.0 {
-        (f64::from(mx) + 1.0) / my
-    } else {
-        0.0
-    };
-    y.iter().map(|&v| ((v * s) as f32).max(0.0)).collect()
-}
-
 fn random_tile(rng: &mut Rng, cols: usize, bins: usize, apron: usize) -> Tile {
     let mut col = || -> Vec<f32> {
         let floor = -110.0 + 30.0 * rng.uni() as f32;
@@ -369,7 +339,10 @@ fn random_tile(rng: &mut Rng, cols: usize, bins: usize, apron: usize) -> Tile {
     }
 }
 
-/// Check one column of an HRes tile against the spec reference; returns the reference peak.
+/// Check one column of an HRes tile against the reference of the display rule: the kernel
+/// over the whole column with the edge values repeated beyond its ends (real neighbours
+/// beyond the visible range, as SA 6.2.6.7 shows no brightening at the plot edges), rescaled
+/// by `(max visible x + 1) / max visible y`, clipped at 0. Direct O(n·L) evaluation.
 fn check_column(
     plain: &[f32],
     got: &[f32],
@@ -378,33 +351,37 @@ fn check_column(
     k: f32,
     ctx: &str,
 ) {
-    let sa: Vec<f32> = plain[vis.clone()].iter().map(|&d| sa_level(d, k)).collect();
-    let want = direct_hres(&sa, len);
-    for (i, b) in vis.clone().enumerate() {
+    let n = plain.len();
+    let sa: Vec<f64> = plain.iter().map(|&d| f64::from(sa_level(d, k))).collect();
+    let h = (len as i64 - 1) / 2;
+    let y: Vec<f64> = (0..n as i64)
+        .map(|i| {
+            let mut s = (2 * h + 1) as f64 * sa[i as usize];
+            for j in -h..=h {
+                if j != 0 {
+                    s -= sa[(i + j).clamp(0, n as i64 - 1) as usize];
+                }
+            }
+            s
+        })
+        .collect();
+    let mx = sa[vis.clone()].iter().copied().fold(f64::MIN, f64::max);
+    let my = y[vis.clone()].iter().copied().fold(f64::MIN, f64::max);
+    let scale = if my > 0.0 { (mx + 1.0) / my } else { 0.0 };
+    for b in 0..n {
+        let want = (y[b] * scale).max(0.0) as f32;
         let g = sa_level(got[b], k);
         assert!(
-            (g - want[i]).abs() < 0.01,
-            "{ctx}: bin {b}: SA {g} vs reference {}",
-            want[i]
+            (g - want).abs() < 0.01 + 1e-4 * want,
+            "{ctx}: bin {b}: SA {g} vs reference {want}"
         );
-        if want[i] <= 0.0 {
+        if want <= 0.0 {
             assert_eq!(got[b], FLOOR_DB, "{ctx}: bin {b} ≤ 0 must be silence");
         }
     }
-    for b in (0..plain.len()).filter(|b| !vis.contains(b)) {
-        assert_eq!(
-            got[b], plain[b],
-            "{ctx}: bin {b} outside the visible range changed"
-        );
-    }
 }
 
-// The reference zero-pads at the edges of the *visible* range (the first implementation).
-// Real SA shows no edge brightening under frequency zoom; HRes is being changed to use the
-// real neighbouring bins beyond the visible range (padding only at the true spectrum ends),
-// rescaled to the visible maximum. Update `check_column` to that rule, then remove the ignore.
 #[test]
-#[ignore = "UPDATE: HRes changes to real neighbour bins beyond the visible range (no edge brightening)"]
 fn hres_tile_matches_the_spec_reference() {
     let mut rng = Rng(0xabc);
     let k = sa_level_k(&sono_params(), SignalKind::Real) as f32;

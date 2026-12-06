@@ -1077,14 +1077,16 @@ fn compute_tiles(
     )
 }
 
-/// HRes (SA's method, [`sa_dsp::hres`]) of a tile, a display post-process: in every column
-/// (and apron column) the bins `bins` — the visible part, SA's displayed column — are
-/// converted to SA's level ([`sa_dsp::level::sa_level`] with factor `k`), sharpened along
-/// frequency with an odd kernel of `len_bins` of the tile's (pooled) bins (zero outside the
-/// range), rescaled to the visible maximum, and converted back to the dBFS-equivalent level
+/// HRes (SA's method, [`sa_dsp::hres`]) of a tile, a display post-process: every column (and
+/// apron column) is converted to SA's level ([`sa_dsp::level::sa_level`] with factor `k`),
+/// sharpened along frequency with an odd kernel of `len_bins` of the tile's (pooled) bins
+/// over the whole column — real neighbours beyond the view, the edge repeated at the ends
+/// ([`sa_dsp::hres::hres_view_column`], as SA 6.2.6.7 shows no brightening at the plot
+/// edges) — rescaled to the maximum of the visible bins `bins` (strong signals outside the
+/// view do not darken it), and converted back to the dBFS-equivalent level
 /// ([`sa_dsp::level::dbfs_from_sa_level`]) so the display maps it like any other tile; levels
-/// ≤ 0 become digital silence. Bins outside `bins` keep their plain level (not displayed).
-/// The peaks are the new maxima of the visible range (the ALC reference). The result's key has
+/// ≤ 0 become digital silence. The peaks are the maxima of the visible range (the ALC
+/// reference). The result's key has
 /// `variant` (non-zero) so caches keep it apart from the plain tile.
 ///
 /// With more than [`SINGLE_BAND_MAX`] pooled bins (deep frequency zoom at large SizeFFT) the
@@ -1100,17 +1102,17 @@ pub fn hres_tile(
     let n = tile.bins.max(1);
     let range = bins.start.min(n)..bins.end.min(n).max(bins.start.min(n));
     let process = |col: &mut [f32], scratch: &mut Vec<f64>| -> f32 {
-        let vis = &mut col[range.clone()];
-        for v in vis.iter_mut() {
+        for v in col.iter_mut() {
             *v = sa_dsp::level::sa_level(*v, k);
         }
-        sa_dsp::hres::hres_column(vis, len_bins, scratch);
-        let mut peak = sa_dsp::FLOOR_DB;
-        for v in vis.iter_mut() {
+        sa_dsp::hres::hres_view_column(col, len_bins, range.clone(), scratch);
+        for v in col.iter_mut() {
             *v = sa_dsp::level::dbfs_from_sa_level(*v, k);
-            peak = peak.max(*v);
         }
-        peak
+        col[range.clone()]
+            .iter()
+            .copied()
+            .fold(sa_dsp::FLOOR_DB, f32::max)
     };
     let mut data = tile.data.clone();
     let mut peaks = vec![sa_dsp::FLOOR_DB; tile.cols];

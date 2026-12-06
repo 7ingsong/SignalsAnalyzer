@@ -199,7 +199,22 @@ pub fn begin(
 }
 
 /// Selection while the pointer is at sample `s` / frequency `f`.
+// The app passes the screen motion (`update_moved`); the tests use the plain form.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
+    update_moved(drag, sel, s, f, None)
+}
+
+/// [`update`] with the pointer's motion since the press in screen points `(dx, dy)`, measured
+/// before the position is clamped to the signal: dragging into the empty area past a short
+/// signal still counts as motion. Only [`Drag::Rect`] uses it (instead of its scale).
+pub fn update_moved(
+    drag: Drag,
+    sel: Selection,
+    s: usize,
+    f: f64,
+    moved: Option<(f32, f32)>,
+) -> Selection {
     match drag {
         Drag::V(fixed) => sel.with_time(fixed, s),
         Drag::H(fixed) => sel.with_freq(fixed, f),
@@ -213,10 +228,14 @@ pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
             r.time = orig.time;
             r.freq = orig.freq;
             let (ds, df) = (s.abs_diff(s0) as f64, (f - f0).abs());
-            let (set_t, set_f) = match scale {
+            let motion = match (moved, scale) {
+                (Some((dx, dy)), _) => Some((f64::from(dx.abs()), f64::from(dy.abs()))),
+                (None, Some((ps, pf))) => Some((ds * ps, df * pf)),
+                (None, None) => None,
+            };
+            let (set_t, set_f) = match motion {
                 None => (ds > 0.0, df > 0.0),
-                Some((ps, pf)) => {
-                    let (dx, dy) = (ds * ps, df * pf);
+                Some((dx, dy)) => {
                     let min = f64::from(MIN_RECT_PX);
                     (dx > min.max(RECT_RATIO * dy), dy > min.max(RECT_RATIO * dx))
                 }
@@ -449,5 +468,21 @@ mod tests {
         )
         .with_scale(0.04, 0.2);
         assert_eq!(d, Drag::V(1000));
+    }
+
+    /// Motion in screen points counts, not the clamped signal position: past the end of a
+    /// short signal the sample stays at the end, but a 40-point drag still sets V.
+    #[test]
+    fn motion_is_measured_before_clamping() {
+        let e = Selection::default();
+        let m = Mods::default();
+        let d = begin(&e, Zone::Plot, None, Button::Primary, m, 990, 100.0).with_scale(0.04, 0.2);
+        // Clamped at sample 1000 (10 samples = 0.4 pt by the scale), but 40 pt on screen.
+        let r = update_moved(d, e, 1000, 100.0, Some((40.0, 0.0)));
+        assert_eq!((r.time, r.freq), (Some((990, 1000)), None));
+        // Without the screen motion the scale says 0.4 pt: nothing.
+        assert_eq!(update(d, e, 1000, 100.0), e);
+        // Small screen motion: nothing, whatever the values.
+        assert_eq!(update_moved(d, e, 1000, 500.0, Some((5.0, 8.0))), e);
     }
 }
