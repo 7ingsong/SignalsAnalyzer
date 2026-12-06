@@ -601,6 +601,18 @@ impl SaApp {
         });
     }
 
+    /// Level band of document `id` along its chain of operations (an up-sampled record and
+    /// its children; a re-opened file: the band saved with it). `sa_analysis::levels`.
+    fn level_band_of(&self, id: DocId) -> Option<(f64, f64)> {
+        let mut chain = Vec::new();
+        let mut p = Some(id);
+        while let Some(node) = p.and_then(|id| self.graph.get(id)) {
+            chain.push(&node.op);
+            p = node.parent;
+        }
+        sa_analysis::levels::level_band_chain(chain.into_iter().rev())
+    }
+
     fn add_document(&mut self, l: Loaded) {
         let Loaded {
             signal,
@@ -617,7 +629,12 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
-        let level_band = sa_analysis::levels::level_band(&op);
+        // The level band follows the chain of operations (a Copy of an up-sampled record
+        // keeps the original band).
+        let level_band = sa_analysis::levels::level_band_inherited(
+            &op,
+            parent.and_then(|p| self.level_band_of(p)),
+        );
         // An operation result whose parent vanished (CloseAllWindows / a new session while it
         // ran) is stale: dropped.
         if reuse_id.is_none()
@@ -1326,7 +1343,10 @@ impl SaApp {
         let samples = node.signal.samples.clone();
         let sr = node.signal.info.sample_rate;
         // E-1 / G-5: the document's operation, parameters and demodulation hints go along.
-        let meta = Some(sa_analysis::ops::doc_meta(&node.op, &node.params).to_json());
+        let mut meta = sa_analysis::ops::doc_meta(&node.op, &node.params);
+        // The level band follows the chain of operations (re-opened copies keep it).
+        meta.level_band = self.level_band_of(node.id);
+        let meta = Some(meta.to_json());
         let label = format!("Saving {}", Self::file_name(&path));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
             loader::save(path, samples, sr, format, meta, ctx)
@@ -3118,7 +3138,7 @@ impl SaApp {
             if ui
                 .add_enabled(has, egui::Button::new("X^N: suggest n-Ary"))
                 .on_hover_text(
-                    "Try N = 2, 4, 8, 12, 16 on the V × H selection and suggest the n-Ary \
+                    "Try N = 2, 3, 4, 6, 8, 12, 16 on the V × H selection and suggest the n-Ary \
                      (smallest N with a clear line; a first line at 12 means QAM); sets the \
                      document's n-Ary for PhasePlane. Uses the measured Br for the band centre \
                      and warns when several lines compete for the carrier",

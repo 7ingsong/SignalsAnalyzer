@@ -233,14 +233,109 @@ pub fn auto_top_db_band_with(
 }
 
 /// The band whose statistics set the automatic level of a document made by `op` (step 4):
-/// the kept band of Filter (function 8); `None` for every other operation.
+/// the kept band of Filter (function 8), and the original band `±sr_in/2` of an
+/// **up**-sampling Resample (function 23): above the old Nyquist the result is empty (the
+/// resampler's 100 dB stop band), and when that covers most of the view (8 kHz → 48 kHz:
+/// 5/6 of it) its median put Top ~60 dB down and drew the signal solid red. `None` for
+/// every other operation. A document opened from a file written by this program (its
+/// metadata under `op.params["meta"]`) takes the band saved there ([`level_band_of_meta`]).
 pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
-    if op.name != "filter" {
-        return None;
+    let f = |k: &str| op.params.get(k).and_then(|v| v.as_f64());
+    if let Some(m) = op
+        .params
+        .get("meta")
+        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
+    {
+        return level_band_of_meta(&m);
     }
-    let b = op.params.get("band")?.as_array()?;
-    let (lo, hi) = (b.first()?.as_f64()?, b.get(1)?.as_f64()?);
-    (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+    match op.name.as_str() {
+        "filter" => {
+            let b = op.params.get("band")?.as_array()?;
+            let (lo, hi) = (b.first()?.as_f64()?, b.get(1)?.as_f64()?);
+            (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+        }
+        "resample" => {
+            let (a, b) = (f("sr_in")?, f("sr_out")?);
+            // A few % up (a fractional correction) leaves too little empty band to matter.
+            (a.is_finite() && b.is_finite() && a > 0.0 && b > 1.1 * a)
+                .then_some((-a / 2.0, a / 2.0))
+        }
+        _ => None,
+    }
+}
+
+/// [`level_band`] of a document made by `op` from a parent whose level band is `parent`:
+/// operations that keep the frequency axis and do not fill the empty part of the spectrum
+/// (Copy, Remove band / rectangle, in-band Invert, Derivative, LPF / HPF, a further Resample)
+/// inherit the parent's band, Shift moves it by Δf; an up-sampling Resample of such a child
+/// keeps the narrower of the two. So a Copy of an up-sampled record does not saturate either.
+///
+/// Not carried (the result uses the operation's own rule, i.e. none for these): Shift band
+/// down (20 / 21) keeps only the H band, moved to the low range, so the parent's empty part
+/// is gone (its own stop band is not handled here, as before); Limiter spreads harmonics over
+/// the whole axis; I/Q → Real doubles the rate and fills `0…sr` with the band and its mirror;
+/// the detectors (envelope, MFSK clock, phase detector…) and correlations change the axis.
+pub fn level_band_inherited(
+    op: &sa_core::OpRecord,
+    parent: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let own = level_band(op);
+    let Some((lo, hi)) = parent else {
+        return own;
+    };
+    match op.name.as_str() {
+        "resample" => Some(match own {
+            Some((a, b)) => (a.max(lo), b.min(hi)),
+            None => (lo, hi),
+        })
+        .filter(|(a, b)| b > a),
+        "copy" | "remove_band" | "remove_rect" | "derivative" | "lowpass" | "highpass" => {
+            own.or(Some((lo, hi)))
+        }
+        "invert" if op.params.get("band").is_some_and(|b| !b.is_null()) => Some((lo, hi)),
+        "shift" => {
+            let hz = op.params.get("hz").and_then(|v| v.as_f64())?;
+            Some((lo + hz, hi + hz))
+        }
+        // Shift & resample to H band: the band moves with the H band onto the new axis
+        // (real: f − f1 on 0…sr/2; I/Q: f − f1 − sr/2 on ±sr/2) and is clipped to it; an
+        // H band partly outside the parent's band keeps the rest of the axis out.
+        "shift_resample" => {
+            let b = op.params.get("band")?.as_array()?;
+            let f1 = b.first()?.as_f64()?;
+            let sr = op.params.get("sr_out")?.as_f64()?;
+            let iq = op
+                .params
+                .get("iq")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (off, min) = if iq {
+                (f1 + sr / 2.0, -sr / 2.0)
+            } else {
+                (f1, 0.0)
+            };
+            let (a, b) = ((lo - off).max(min), (hi - off).min(sr / 2.0));
+            // Covering the whole new axis (the usual case: the H band lies in the parent's
+            // band) is no restriction.
+            let whole = a <= min + 1e-9 && b >= sr / 2.0 - 1e-9;
+            (b > a && !whole).then_some((a, b))
+        }
+        _ => own,
+    }
+}
+
+/// The level band of a saved document: the band stored in its metadata, else the band of its
+/// operation (files written before [`sa_core::DocMeta::level_band`]).
+pub fn level_band_of_meta(m: &sa_core::DocMeta) -> Option<(f64, f64)> {
+    m.level_band.or_else(|| level_band(&m.op))
+}
+
+/// [`level_band_inherited`] along a chain of operations, root first.
+pub fn level_band_chain<'a>(
+    ops: impl IntoIterator<Item = &'a sa_core::OpRecord>,
+) -> Option<(f64, f64)> {
+    ops.into_iter()
+        .fold(None, |band, op| level_band_inherited(op, band))
 }
 
 /// Median / high percentile / maximum of finite dB values (digital silence left out unless

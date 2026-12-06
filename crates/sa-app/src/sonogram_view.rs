@@ -277,6 +277,9 @@ pub struct SonogramView {
     label_drag: Option<usize>,
     /// Horizontal marker line (Hz of this window): the Harmonics window's `Control`.
     pub control_hz: Option<f64>,
+    /// Harmonics window: `(carrier, N)` of its `(q)` signal; the Info overlay and the cursor
+    /// read-out also show the original frequency `carrier + f/N` of a `(q)` frequency `f`.
+    pub harm_map: Option<(f64, u32)>,
     /// Measurement of Freq of the popup is disabled for this reason (Harmonics window while
     /// Stⁿ calculates or a measurement runs).
     pub measure_block: Option<String>,
@@ -348,6 +351,7 @@ impl SonogramView {
             label_rects: Vec::new(),
             label_drag: None,
             control_hz: None,
+            harm_map: None,
             measure_block: None,
             force_popup: false,
             force_presets: false,
@@ -1011,6 +1015,12 @@ impl SonogramView {
                 format_hz(f, 1),
                 level
             ));
+            if let Some((carrier, n)) = self.harm_map
+                && let Some(r) = &mut self.readout
+            {
+                let real = sa_analysis::involution::carrier_of_line(carrier, n, f);
+                r.push_str(&format!("   (X^{n} of {})", format_hz(real, 2)));
+            }
         }
         // Cursor: resize over a marker line (and while dragging one), crosshair elsewhere.
         let cursor = match self.drag {
@@ -1399,10 +1409,24 @@ impl SonogramView {
             self.edit = None;
             return;
         }
-        let lines = info_overlay::lines(sel, self.sr(), self.view.full_freq(), shared);
+        let lines = match self.harm_map {
+            Some((carrier, n)) => info_overlay::harmonics_lines(
+                sel,
+                self.sr(),
+                self.view.full_freq(),
+                shared,
+                carrier,
+                n,
+            ),
+            None => info_overlay::lines(sel, self.sr(), self.view.full_freq(), shared),
+        };
         let font = FontId::proportional(13.0);
         let row_h = 16.0;
-        let width = 168.0;
+        let width = if self.harm_map.is_some() {
+            236.0
+        } else {
+            168.0
+        };
         let Some(rect) = info_overlay::panel(
             &ui.painter_at(plot),
             plot,
@@ -1735,6 +1759,7 @@ impl SonogramView {
             }
             Command::Filter => op(OpKind::Filter, true),
             Command::ShiftDown => op(OpKind::ShiftDown, true),
+            Command::ShiftResampleBand => op(OpKind::ShiftResampleBand, false),
             Command::Copy => op(OpKind::Copy, false),
             Command::Acf => op(OpKind::Acf, false),
             Command::PhaseDetector => {
@@ -2128,6 +2153,17 @@ impl SonogramView {
             );
             // 23–25: R · value · S (T-19, T-20).
             self.rs_controls(ui, sel, signal, edge, actions);
+            // Not an SA function (user request): Shift & resample to the H band, at the end.
+            ui.add_space(6.0);
+            self.op_tool(
+                ui,
+                Icon::ShiftResample,
+                None,
+                Operation::new(OpKind::ShiftResampleBand),
+                signal,
+                sel,
+                actions,
+            );
         });
     }
 
@@ -2372,6 +2408,7 @@ fn icon_command(icon: Icon) -> Option<Command> {
         Icon::ShiftDown => Command::ShiftDown,
         Icon::Copy => Command::Copy,
         Icon::Resample => Command::Resample,
+        Icon::ShiftResample => Command::ShiftResampleBand,
         _ => return None,
     })
 }
