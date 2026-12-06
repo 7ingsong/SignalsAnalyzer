@@ -132,6 +132,44 @@ fn auto_with_odd_order() {
     }
 }
 
+/// A strong DC offset of an I/Q record (receiver LO leakage) makes the DC line the strongest
+/// line of z² (`(s + d)²` holds `d²`), while the BPSK sits at 600 Hz: the DC line is
+/// rejected as an artefact and the BPSK line of the same order is taken (`next_line`).
+#[test]
+fn dc_offset_line_is_rejected_for_the_next_line() {
+    let fc = 600.0;
+    let p = ShapedParams {
+        constellation: Constellation::Bpsk,
+        pulse: Pulse::rrc(0.35),
+        sample_rate: SR,
+        carrier: fc,
+        baud: 300.0,
+        len: 80_000,
+        amp: 0.3,
+        complex: true,
+        seed: 31,
+    };
+    let x = sa_gen::shaped(&p);
+    let d = Complex32::new(0.5, 0.2);
+    let y: Vec<Complex32> = x.as_complex().unwrap().iter().map(|z| z + d).collect();
+    let s = Signal::new(sa_gen::add_awgn(&Samples::from(y), 30.0, 32), SR, "iq");
+    let sel = Selection::default().with_freq(-300.0, 1100.0);
+    // harmonics() alone picks the DC line at X².
+    let p2 = HarmonicsParams {
+        n: 2,
+        ..HarmonicsParams::default()
+    };
+    let r = involution::harmonics(&s, &sel, &p2, &no_progress).unwrap();
+    let l = r.line.unwrap();
+    assert!(l.freq_n.abs() < 1.0, "the DC line is the strongest: {l:?}");
+    // auto() rejects it and takes the BPSK line of the same order.
+    let a = involution::auto(&s, &sel, &no_progress).unwrap();
+    assert_eq!(a.order, Some(2), "{:?}", a.orders);
+    assert!((a.carrier.unwrap() - fc).abs() < 0.05, "{:?}", a.carrier);
+    assert_eq!(a.orders.len(), 1, "decided at X² (same order)");
+    assert!(a.orders[0].line.is_some_and(|l| l.freq_n.abs() < 1.0));
+}
+
 /// I/Q imbalance (1 dB gain, 5° phase) adds a mirror image of the QPSK at −Fc (≈ −25 dB)
 /// that overlaps the band; z³ still has no line, so the automatic search (with N = 3) keeps
 /// order 4 and the carrier, with and without a known Br.

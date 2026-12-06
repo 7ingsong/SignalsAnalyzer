@@ -1301,6 +1301,8 @@ fn near_band_centre(r: &HarmonicsResult) -> bool {
 
 /// A line of `z^N` this close to 0 Hz is a DC line ([`dc_artefact_possible`]).
 const DC_LINE_HZ: f64 = 1.0;
+/// Longest stretch of the V fragment examined by [`dc_artefact_possible`] (samples).
+const DC_CHECK_SAMPLES: usize = 1 << 20;
 /// Power ratio of the two sides of 0 Hz above which a DC line of `z^N` is an artefact, dB.
 const DC_ASYMMETRY_DB: f64 = 10.0;
 
@@ -1309,7 +1311,7 @@ const DC_ASYMMETRY_DB: f64 = 10.0;
 /// and `z² = (a·s + b·s̄)²` then holds `2ab·|s|²` — a line at 0 Hz (with its clock lines at
 /// ±k·Br) for any PSK; a DC offset `d` gives `d²`. It is an artefact when the signal is not
 /// around 0 Hz: the power of the selection in `[0, B]` and `[−B, 0]` (`B` = 0.4 × the H band
-/// width) differs by more than [`DC_ASYMMETRY_DB`]. A carrier at 0 Hz has (nearly)
+/// width; the DC bins excluded) differs by more than [`DC_ASYMMETRY_DB`]. A carrier at 0 Hz has (nearly)
 /// symmetric sides even through an echo channel, which tilts the spectrum by a few dB
 /// (and moves its centroid by ~Br/4, so the centroid is no criterion).
 fn dc_artefact_possible(sig: &Signal, sel: &Selection) -> bool {
@@ -1321,8 +1323,12 @@ fn dc_artefact_possible(sig: &Signal, sel: &Selection) -> bool {
         .flatten()
         .unwrap_or_else(|| full_band(sig));
     let b = 0.4 * (band.1 - band.0);
-    let range = selection_range(sig, sel);
-    let len = range.1 - range.0;
+    // At most DC_CHECK_SAMPLES around the middle of the V fragment: a quick, uninterruptible
+    // estimate even on very long I/Q selections.
+    let (a, b0) = selection_range(sig, sel);
+    let len = (b0 - a).min(DC_CHECK_SAMPLES);
+    let start = a + (b0 - a - len) / 2;
+    let range = (start, start + len);
     let wp = WelchParams {
         fft_size: len.next_power_of_two().clamp(256, 4096),
         ..WelchParams::default()
@@ -1336,13 +1342,16 @@ fn dc_artefact_possible(sig: &Signal, sel: &Selection) -> bool {
     ) else {
         return false;
     };
+    // The DC bins themselves (a DC offset and its window leakage, ±5 bins) count on neither
+    // side: an offset is not a signal around 0 Hz.
+    let dc = 5.0 * spec.df;
     let (mut pos, mut neg) = (0.0f64, 0.0f64);
     for (k, &db) in spec.db.iter().enumerate() {
         let f = spec.freq(k);
         let p = 10f64.powf(f64::from(db) / 10.0);
-        if f > 0.0 && f <= b {
+        if f > dc && f <= b {
             pos += p;
-        } else if f < 0.0 && f >= -b {
+        } else if f < -dc && f >= -b {
             neg += p;
         }
     }
