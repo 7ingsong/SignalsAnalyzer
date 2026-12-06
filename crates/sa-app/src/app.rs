@@ -26,6 +26,8 @@ use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
 use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
+#[cfg(test)]
+mod g10_tests;
 mod session;
 mod tours;
 
