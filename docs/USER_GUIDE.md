@@ -107,7 +107,7 @@ signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
 | **WinF** | Window: Kaiser (with β), Hann, Hamming, Blackman, Blackman-Harris, Flat-top, Rectangular |
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
-| **HRes** | High-resolution sonogram (SA 6.1.2.0): suppresses the noise floor (≈ −29 dB) and brings out spectral lines, for clock-line and harmonic search. Resource-heavy and off by default; turn it off while navigating. CLI: `sa sonogram --hres` |
+| **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |
 | **Info** | The Info overlay (⌘I) |
 
 Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
@@ -117,10 +117,34 @@ The sonogram is max-pooled in time and in frequency to the screen resolution, so
 and narrow lines stay visible even at SizeFFT 65536; zooming in shows the full resolution.
 Areas without data (before the start or after the end of the file) are dark blue.
 
+**Levels (SA's scale).** The sonogram shows SA's level `20·log10(|X|/N + 1)` of the FFT of
+16-bit samples: 0 dB is digital silence, the 16-bit range is ≈ 96 dB (a full-scale tone reads
+≈ 77 dB with Kaiser 8, 84 dB without a window). The cursor readout uses the same dB.
+
+**Colour control.** A narrow strip at the right of every sonogram: a dB axis, the histogram
+of the visible levels, and two lines — Bottom (blue, first palette colour) and Top (orange,
+last colour), linear in dB between. Drag a line to move it, between them to move both,
+elsewhere to scroll the axis; the wheel zooms the axis. **Auto** (or a double-click) sets
+automatic levels; right-click chooses the palette (SA, Gray, Viridis, Inferno, Green) and the
+smooth (bicubic) drawing of stretched images. With ALC Top is the column peak (0 dB) and only
+the range changes.
+
 **Automatic level.** By default the display level is automatic: Top = the 99.5th percentile
-of the visible sonogram + 5 dB, kept between median + 35 dB and median + Image − 6 dB. It is
-recomputed when the view, SizeFFT, Shear, WinF or Image change (not on every frame). The
-bottom of the palette is Top − Image. For a Filter result the statistics come only from the
+of the visible sonogram + 5 dB, at least median + 35 dB, and the range (Image) such that the
+noise floor sits 6 dB above Bottom (30–120 dB); after choosing an Image value only Top is
+automatic (kept below median + Image − 6 dB). It is recomputed when the view, SizeFFT, Shear,
+WinF or Image change (not on every frame). The bottom of the palette is Top − Image.
+
+**Time scale.** As in SA every FFT column is one pixel (one point): on open and after each
+Shear / SizeFFT change the window shows `width × Shear` samples from its left edge. A larger
+Shear fits more signal into the window; a smaller one makes the signal wider than the window
+and the scroll bar under it moves through the file. A signal shorter than the window is drawn
+from the left edge. ⌘ + wheel still zooms time freely.
+
+**Interpolation.** Where the image is stretched (few bins or columns on many pixels) it is
+drawn with bicubic interpolation instead of blocks (display only, no level outside its
+neighbours); where it is compressed every pixel keeps the maximum, so narrow lines never
+disappear. For a Filter result the statistics come only from the
 kept band (otherwise the stop band would be the median and the pass band would saturate).
 Typing a Top value switches the automatic level off (`--top DB` on the command line).
 `sa sonogram` uses the same automatic level unless `--top` is given.
@@ -145,9 +169,9 @@ or off in every sonogram window.
 | Action | Effect |
 |---|---|
 | Drag one of the four marker lines (±5 px, resize cursor on hover) | Move only that line |
-| Left-drag in an empty area | New V markers (time); the H markers stay |
+| Left-drag in an empty area | The dragged time × frequency rectangle sets the V and the H markers in one motion. An axis moved less than 4 points keeps its markers: a horizontal drag sets only V, a vertical one only H, a click nothing |
 | Shift + left-drag or right-drag in the sonogram; left-drag on the frequency axis | New H markers (frequency); the V markers stay |
-| ⌘/Ctrl + left-drag | New V × H rectangle (both pairs) |
+| ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time axis | New V markers |
 | Double-click | Hide the markers / show them again (replaces SA's "combine markers" double-click) |
 | Wheel, two-finger scroll | Pan time |
@@ -539,7 +563,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 |---|---|
 | `--size WxH` | Window size in logical points |
 | `--iq`, `--raw cf32 --sr 48000`, `--data-start`, `--prescale` | How to read the files |
-| `--fft`, `--hop`, `--win`, `--beta`, `--palette`, `--image`, `--top`, `--alc`, `--waveform` | Sonogram settings |
+| `--fft`, `--hop`, `--win`, `--beta`, `--palette`, `--image`, `--top`, `--alc`, `--hres`, `--no-interp`, `--waveform` | Sonogram settings (`--top` in SA's dB, 0 = silence) |
 | `--view-time A:B`, `--view-freq LO:HI` | Initial zoom |
 | `--select-time A:B`, `--select-freq LO:HI` | V and H markers |
 | `--op NAME --op-arg KEY=VALUE` | Apply an operation to the first file (with the `--select-*` markers) |
@@ -576,7 +600,7 @@ signals-analyzer --screenshot shot.png --size 1400x900 \
 
 ## Known limitations
 
-* **HRes** follows SA's purpose, not its unpublished algorithm: a per-column wavelet significance mask with a time context. About 13 % of noise bins stay at full level as speckle, a weak line can lose 1–2.5 dB, and steep floor edges show a narrow ridge.
+* **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
 * **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
   Quick.
 * **Double-click** on the sonogram toggles the markers instead of SA's "combine markers".

@@ -1,265 +1,87 @@
-//! HRes ("HighResolution", SA 6.1.2.0): the wavelet-based sonogram mode that strongly lowers
-//! the overall noise level and brings out spectral lines — SA: "a relative increase of
-//! resolution … indispensable when looking for clock lines and studying harmonics", also for
-//! speech and FSK/MFSK; resource-heavy, off by default.
+//! HRes ("HighResolution", SA 6.1.2.0) — SA's method (SA 6.2.6.7, GitHub issue #4).
 //!
-//! # Algorithm (per displayed column, along frequency)
-//! The column's power in dB, `L[k]`, is decomposed with the **undecimated (à trous) B3-spline
-//! wavelet transform** into details `d_1 … d_J` (J = [`HRES_LEVELS`], largest scale 32 bins)
-//! and a smooth approximation (the background). In dB the periodogram's noise is additive
-//! with a constant spread. Each level's threshold uses its **own measured** noise scale
-//! `σ_j = MAD(d_j)/0.6745`, the MAD taken over the bins above the floor only (digital silence
-//! does not make it 0). Measured per level because neighbouring periodogram bins are
-//! correlated through the window's main lobe: white-noise factors would underestimate the
-//! coarser levels' noise and keep noise (the review's 42 % of kept noise bins). Lines are
-//! sparse, so the MAD stays a noise estimate. The significant positive structure is
+//! HRes is a **sharpening (unsharp-mask) filter along the frequency axis** of every displayed
+//! column. It adds no real frequency resolution: traces get narrower and the floor darker
+//! and flatter, with small artefacts where two signals share a column. Each column is
+//! rescaled to its own strongest signal, so relative levels are distorted — levels must not
+//! be measured with HRes on.
 //!
-//! * fine: `r_f[k] = Σ_{j ≤ 3} d_j[k]·[d_j[k] > κ_j·σ_j]` (κ_1 = [`HRES_KAPPA_FINE`],
-//!   κ_j = [`HRES_KAPPA`] for scales ≥ 2) — lines and tones (a Kaiser-8 main lobe is ≈ 6 bins);
-//! * coarse scales (16, 32 bins) add their significant detail only where `r_f > 0`: a line's
-//!   full excess counts, but the plateau next to a steep floor step (a filter edge), which the
-//!   coarse scales alone see as "structure", does not (the ridge left along such an edge
-//!   shrank from ≈ 38 to ≈ 11 bins in the prototype);
-//! * `r = max(r(L), r_ctx·σ/σ_ctx)`: `r_ctx` the same analysis of `L_ctx`, the power mean of
-//!   the column's STFT columns and of 4 STFT columns on each side spaced by a window length
-//!   (`⌈N/hop⌉` hops: independent noise) — the time context — at the threshold
-//!   [`HRES_KAPPA_CTX`] in its own measured noise units, rescaled to the column's units. A weak
-//!   *stationary* line (a clock line) is consistent over time and stands out of the averaged
-//!   noise; transients (MFSK symbols, speech) keep their own column's resolution. The context
-//!   is recomputed from the samples (no state across tiles).
+//! * Kernel length in pixels, for a plot of height `H` showing `B` bins
+//!   ([`hres_kernel_px`]): `L = (round(H/B) + 1)·18`, limited to `H/2 − 1`, made odd.
+//! * Kernel: −1 at every tap and `L` at the centre (sum = 1). Zero-phase convolution along
+//!   the column, zero outside it ([`hres_column`]):
+//!   `y[k] = L·x[k] − Σ x[k+j]`, `0 < |j| ≤ (L−1)/2`.
+//! * Rescaling: `y` is multiplied by `(max(x) + 1) / max(y)`, so the strongest signal of the
+//!   column keeps its level (+1); values ≤ 0 go to the bottom of the scale (0).
 //!
-//! Each bin is attenuated by `A[k] = G·clamp(1 − r[k]/F, 0, 1)²` dB (G = [`HRES_ATTEN_DB`],
-//! F = [`HRES_FULL_DB`]): bins with an excess ≥ F keep their level **exactly**; the noise
-//! floor, broadband energy and the leakage skirts of lines drop by up to G — the floor darkens,
-//! broadband blocks are dimmed to a texture, lines look thinner, as in SA's comparison shots
-//! (help item158).
-//!
-//! HRes is applied to the **displayed** column — after the time and frequency max-pooling of
-//! the zoomed-out LOD levels (`sa_dsp::stft::Stft::compute_region_ext`) — so it works at every
-//! zoom: applied before a max-pooling, the pooling would pick the surviving noise peaks and
-//! undo it. The look therefore follows the displayed resolution. The per-column drop of the
-//! median is returned with the tile, and the automatic display level adds it back (it depends
-//! on the window and the pooling: 14–27 dB).
-//!
-//! **Measured** (sa-analysis `hres_sonogram` tests, Kaiser 8): white noise — the floor median
-//! drops ≈ 29 dB at every zoom (pool 1…16, bin pool 4, 8×8), ≈ 13 % of the noise bins keep
-//! their level (the time context's false keeps). A weak line ≈ 5 dB over the floor's mean:
-//! contrast 4.6 → 21.4 dB, its bin's median −2.5 dB and mean power −1.3 dB (in the columns
-//! where the context does not confirm it, it is dimmed too). A clear line keeps its level
-//! exactly. **Trade-off:** κ_ctx sets weak-line keep vs noise keep — 2.0: noise 5 %, the weak
-//! line lost in most columns; 1.5: noise 13 %, the line kept in most; a longer context (8 per
-//! side) helps little for twice the cost. **Limitations:** on a weak line the brightest bin
-//! can move by one bin (its neighbours are attenuated differently); a steep floor step (a
-//! filter edge) keeps a ridge of ≈ 12 bins at full level on its high side (coarse scales see
-//! the step as structure; gating by the fine scales shrank it from ≈ 38 bins). Cost: the
-//! context's 8 extra FFTs per column dominate at pool 1 (≈ 15–20× the plain STFT there; the
-//! extra is 8 FFTs per *output* column, small for zoomed-out views).
-//!
-//! Prototype comparison: a reassigned spectrogram / synchrosqueezing was rejected — it
-//! concentrates stable lines but keeps the floor and turns noise into bright speckle; plain
-//! wavelet shrinkage in the power domain wiped weak harmonics and blackened the floor.
+//! SA applies it to the colour indices, after its gamma table and the interpolation to
+//! pixels. Here it acts on SA's level in dB ([`crate::level::sa_level`], 0 = silence) of the
+//! displayed (frequency max-pooled) column, with `L` converted from pixels to the column's
+//! bins with the current pixels per bin ([`hres_kernel_bins`]); the picture is recomputed
+//! when HRes, the plot height or the frequency zoom change. Cost: O(bins) per column (prefix
+//! sums), independent of `L`.
 
-/// Wavelet levels (largest scale `2^J` bins); fewer for short columns.
-pub const HRES_LEVELS: usize = 5;
-/// Levels whose significant detail always counts (finer structure: lines, tones).
-pub const HRES_FINE_LEVELS: usize = 3;
-/// Significance threshold of the column's finest detail, in noise standard deviations.
-pub const HRES_KAPPA_FINE: f32 = 2.5;
-/// Significance threshold of the column's details at scales ≥ 2.
-pub const HRES_KAPPA: f32 = 2.5;
-/// Significance threshold of the time context's details (all scales), in the context's own
-/// noise standard deviations.
-pub const HRES_KAPPA_CTX: f32 = 1.5;
-/// Attenuation of insignificant bins (noise floor, broadband, leakage), dB.
-pub const HRES_ATTEN_DB: f32 = 30.0;
-/// Significant excess above which a bin keeps its full level, dB.
-pub const HRES_FULL_DB: f32 = 3.0;
-/// Smallest noise scale (dB): a noiseless column (synthetic tones) has MAD 0.
-const MIN_SIGMA_DB: f32 = 0.05;
+/// Pixels per step of the kernel length (`L = (round(H/B) + 1)·18`).
+pub const HRES_STEP_PX: usize = 18;
 
-/// B3-spline smoothing kernel.
-const B3: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
-
-/// Reusable buffers for [`hres_column`] (one per worker thread).
-#[derive(Debug, Default, Clone)]
-pub struct HresScratch {
-    c: Vec<f32>,
-    s: Vec<f32>,
-    fine: Vec<f32>,
-    coarse: Vec<f32>,
-    r: Vec<f32>,
-    tmp: Vec<f32>,
-}
-
-/// Levels used for a column of `n` bins: the largest scale must fit the column
-/// (`4·2^(J−1) < n`); 0 for columns shorter than 8 bins (left unchanged).
-pub fn hres_levels(n: usize) -> usize {
-    let mut j = 0;
-    while j < HRES_LEVELS && 4 * (1usize << j) < n {
-        j += 1;
+/// SA's kernel length in pixels for a plot `height_px` high showing `bins` bins:
+/// `(round(H/B) + 1)·18`, limited to `H/2 − 1`, made odd (decremented when even), ≥ 1.
+pub fn hres_kernel_px(height_px: f64, bins: f64) -> usize {
+    if !(height_px.is_finite() && bins.is_finite() && height_px > 0.0 && bins > 0.0) {
+        return 1;
     }
-    if n < 8 { 0 } else { j }
+    let ppb = (height_px / bins).round().min(1e6) as usize;
+    let cap = ((height_px / 2.0).floor() as usize).saturating_sub(1);
+    let l = ((ppb + 1) * HRES_STEP_PX).min(cap).max(1);
+    if l % 2 == 0 { l - 1 } else { l }
 }
 
-/// Apply HRes to one column of dB values in place (see the module docs). `context`: the
-/// time-context column (same length, dB), if any. Values at or below `floor_db` (digital
-/// silence) are left as they are; results never go below `floor_db`.
-pub fn hres_column(
-    col: &mut [f32],
-    context: Option<&[f32]>,
-    floor_db: f32,
-    scratch: &mut HresScratch,
-) {
-    let n = col.len();
-    if hres_levels(n) == 0 {
+/// The kernel length `l_px` (pixels) in bins of a column drawn with `px_per_bin` pixels per
+/// bin: `round(l_px / px_per_bin)`, made odd, ≥ 1.
+pub fn hres_kernel_bins(l_px: usize, px_per_bin: f64) -> usize {
+    if !(px_per_bin.is_finite() && px_per_bin > 0.0) {
+        return 1;
+    }
+    let l = (l_px as f64 / px_per_bin).round().clamp(1.0, 1e7) as usize;
+    if l % 2 == 0 { l + 1 } else { l }
+}
+
+/// Apply HRes with an odd kernel of `len` taps to one column of SA levels (dB ≥ 0) in place;
+/// `scratch` holds the prefix sums. Columns of ≤ 1 value and `len ≤ 1` are left unchanged.
+pub fn hres_column(x: &mut [f32], len: usize, scratch: &mut Vec<f64>) {
+    let n = x.len();
+    if n <= 1 || len <= 1 {
         return;
     }
-    let sigma_own = significance(col, floor_db, HRES_KAPPA_FINE, HRES_KAPPA, scratch);
-    let mut r = std::mem::take(&mut scratch.r);
-    if let Some(ctx) = context.filter(|c| c.len() == n) {
-        // The context's significant excess at a higher threshold in its own noise units (its
-        // averaged noise has a smaller spread σ_ctx), rescaled to the column's units — so its
-        // ordinary ripple neither clears the threshold nor reaches F.
-        let sigma_ctx = significance(ctx, floor_db, HRES_KAPPA_CTX, HRES_KAPPA_CTX, scratch);
-        let k = sigma_own / sigma_ctx.max(1e-6);
-        for (a, &b) in r.iter_mut().zip(scratch.r.iter()) {
-            *a = a.max(b * k);
-        }
+    let half = (len - 1) / 2;
+    let l = (2 * half + 1) as f64;
+    // Prefix sums: s[i] = Σ x[0..i].
+    scratch.clear();
+    scratch.reserve(n + 1);
+    scratch.push(0.0);
+    let mut acc = 0.0f64;
+    let mut max_x = f32::NEG_INFINITY;
+    for &v in x.iter() {
+        acc += f64::from(v);
+        scratch.push(acc);
+        max_x = max_x.max(v);
     }
-    for (v, &rk) in col.iter_mut().zip(r.iter()) {
-        if *v <= floor_db {
-            continue;
-        }
-        let x = (1.0 - rk / HRES_FULL_DB).clamp(0.0, 1.0);
-        *v = (*v - HRES_ATTEN_DB * x * x).max(floor_db);
+    // y[k] = L·x[k] − (Σ_{|j| ≤ half} x[k+j] − x[k]) = (L + 1)·x[k] − window sum.
+    let mut max_y = f64::NEG_INFINITY;
+    for (k, v) in x.iter_mut().enumerate() {
+        let a = k.saturating_sub(half);
+        let b = (k + half + 1).min(n);
+        let y = (l + 1.0) * f64::from(*v) - (scratch[b] - scratch[a]);
+        max_y = max_y.max(y);
+        *v = y as f32;
     }
-    scratch.r = r;
-}
-
-/// The significant positive structure `r` of the dB column `l` into `scratch.r`; returns the
-/// noise scale σ (dB).
-fn significance(
-    l: &[f32],
-    floor_db: f32,
-    kappa_fine: f32,
-    kappa_coarse: f32,
-    scratch: &mut HresScratch,
-) -> f32 {
-    let n = l.len();
-    let levels = hres_levels(n);
-    let HresScratch {
-        c,
-        s,
-        fine,
-        coarse,
-        r,
-        tmp,
-    } = scratch;
-    c.clear();
-    c.extend_from_slice(l);
-    s.resize(n, 0.0);
-    fine.clear();
-    fine.resize(n, 0.0);
-    coarse.clear();
-    coarse.resize(n, 0.0);
-    let mut sigma = MIN_SIGMA_DB;
-    for j in 0..levels {
-        let step = 1usize << j;
-        smooth(c, s, step);
-        // Noise scale of this level, measured (MAD of the details of the bins above the
-        // floor): neighbouring periodogram bins are correlated through the window's main
-        // lobe, so the white-noise factors would underestimate the coarser levels' noise.
-        tmp.clear();
-        tmp.extend(
-            c.iter()
-                .zip(s.iter())
-                .zip(l)
-                .filter(|(_, v)| **v > floor_db)
-                .map(|((a, b), _)| (a - b).abs()),
-        );
-        let sigma_j = if tmp.len() >= 8 {
-            let mid = tmp.len() / 2;
-            (*tmp.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.6745).max(MIN_SIGMA_DB)
-        } else {
-            MIN_SIGMA_DB
-        };
-        if j == 0 {
-            sigma = sigma_j;
-        }
-        let kappa = if j == 0 { kappa_fine } else { kappa_coarse };
-        let t = kappa * sigma_j;
-        let acc = if j < HRES_FINE_LEVELS {
-            &mut *fine
-        } else {
-            &mut *coarse
-        };
-        for ((o, &a), &b) in acc.iter_mut().zip(c.iter()).zip(s.iter()) {
-            let d = a - b;
-            if d > t {
-                *o += d;
-            }
-        }
-        std::mem::swap(c, s);
-    }
-    r.clear();
-    r.extend(
-        fine.iter()
-            .zip(coarse.iter())
-            .map(|(&f, &g)| if f > 0.0 { f + g } else { 0.0 }),
-    );
-    sigma
-}
-
-/// Median of the values above `floor_db` (`floor_db` if there are none), using `tmp`.
-pub fn median_above(v: &[f32], floor_db: f32, tmp: &mut Vec<f32>) -> f32 {
-    tmp.clear();
-    tmp.extend(v.iter().copied().filter(|&x| x > floor_db));
-    if tmp.is_empty() {
-        return floor_db;
-    }
-    let mid = tmp.len() / 2;
-    *tmp.select_nth_unstable_by(mid, f32::total_cmp).1
-}
-
-/// `out = c * h_step` (B3 kernel with holes of `step`, mirror boundary).
-fn smooth(c: &[f32], out: &mut [f32], step: usize) {
-    let n = c.len();
-    let reach = 2 * step;
-    let mirror = |i: isize| -> f32 {
-        // Mirror without repeating the edge sample (period 2n − 2).
-        let p = 2 * (n as isize - 1);
-        let mut i = i.rem_euclid(p.max(1));
-        if i >= n as isize {
-            i = p - i;
-        }
-        c[i as usize]
+    let scale = if max_y > 0.0 {
+        (f64::from(max_x) + 1.0) / max_y
+    } else {
+        0.0
     };
-    let edge = |k: usize| -> f32 {
-        let k = k as isize;
-        let st = step as isize;
-        B3.iter()
-            .enumerate()
-            .map(|(m, &h)| h * mirror(k + (m as isize - 2) * st))
-            .sum()
-    };
-    if n <= 2 * reach {
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = edge(k);
-        }
-        return;
-    }
-    for (k, o) in out.iter_mut().enumerate().take(reach) {
-        *o = edge(k);
-    }
-    for k in reach..n - reach {
-        out[k] = B3[0] * c[k - reach]
-            + B3[1] * c[k - step]
-            + B3[2] * c[k]
-            + B3[3] * c[k + step]
-            + B3[4] * c[k + reach];
-    }
-    for (k, o) in out.iter_mut().enumerate().skip(n - reach) {
-        *o = edge(k);
+    for v in x.iter_mut() {
+        *v = ((f64::from(*v) * scale) as f32).max(0.0);
     }
 }
 
@@ -267,69 +89,96 @@ fn smooth(c: &[f32], out: &mut [f32], step: usize) {
 mod tests {
     use super::*;
 
-    /// Deterministic pseudo-random dB noise column of a periodogram (exponential power).
-    fn noise_col(n: usize, seed: u64, level_db: f32) -> Vec<f32> {
-        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let u = ((x >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-                level_db + (10.0 * (-u.ln()).log10()) as f32
-            })
-            .collect()
+    #[test]
+    fn kernel_length_in_pixels() {
+        // 900 px showing 513 bins: round(1.75) = 2 → 54 → odd 53.
+        assert_eq!(hres_kernel_px(900.0, 513.0), 53);
+        // Zoomed out (many bins per pixel): round → 0 → 18 → 17.
+        assert_eq!(hres_kernel_px(900.0, 8193.0), 17);
+        // Zoomed in: 10 px per bin → 198 → 197.
+        assert_eq!(hres_kernel_px(1000.0, 100.0), 197);
+        // Limited to H/2 − 1 (made odd): 100 px, 10 px per bin → 198 → cap 49.
+        assert_eq!(hres_kernel_px(100.0, 10.0), 49);
+        assert_eq!(hres_kernel_px(102.0, 10.0), 49); // cap 50 → 49
+        assert_eq!(hres_kernel_px(0.0, 10.0), 1);
+        assert_eq!(hres_kernel_px(3.0, 10.0), 1);
+        assert!(hres_kernel_px(1234.0, 77.0) % 2 == 1);
     }
 
     #[test]
-    fn levels_fit_the_column() {
-        assert_eq!(hres_levels(4), 0);
-        assert_eq!(hres_levels(9), 2);
-        assert_eq!(hres_levels(513), HRES_LEVELS);
+    fn kernel_length_in_bins() {
+        assert_eq!(hres_kernel_bins(53, 1.0), 53);
+        assert_eq!(hres_kernel_bins(53, 2.0), 27); // 26.5 → 27 (odd)
+        assert_eq!(hres_kernel_bins(17, 0.5), 35); // 34 → 35
+        assert_eq!(hres_kernel_bins(197, 10.0), 21); // 19.7 → 20 → 21
+        assert_eq!(hres_kernel_bins(1, 100.0), 1);
+        assert_eq!(hres_kernel_bins(17, 0.0), 1);
     }
 
-    /// A line keeps its level; the floor around it drops by ≈ G dB.
+    /// The defining formula on a small column, against a direct evaluation.
     #[test]
-    fn line_kept_floor_attenuated() {
-        let mut col = noise_col(1024, 3, -80.0);
-        for (k, v) in [(499, -60.0), (500, -50.0), (501, -60.0)] {
-            col[k] = v;
+    fn unsharp_mask_formula_and_rescale() {
+        let x0 = [0.0f32, 10.0, 20.0, 50.0, 20.0, 10.0, 0.0, 5.0];
+        let len = 3;
+        let mut direct = [0.0f64; 8];
+        for k in 0..8 {
+            let mut s = 3.0 * f64::from(x0[k]);
+            for j in [-1i32, 1] {
+                let i = k as i32 + j;
+                if (0..8).contains(&i) {
+                    s -= f64::from(x0[i as usize]);
+                }
+            }
+            direct[k] = s;
         }
-        let before = col.clone();
-        hres_column(&mut col, None, -300.0, &mut HresScratch::default());
-        assert_eq!(col[500], before[500], "line level kept exactly");
-        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-        let drop = mean(&before[100..400]) - mean(&col[100..400]);
-        assert!(drop > 0.3 * HRES_ATTEN_DB, "floor dropped by {drop} dB");
-    }
-
-    /// Digital silence in part of the column (a filtered or zero-padded band) does not break
-    /// the noise scale: the noisy part is still processed.
-    #[test]
-    fn partial_silence_keeps_the_noise_scale() {
-        let mut col = noise_col(1024, 5, -80.0);
-        for v in &mut col[600..] {
-            *v = -300.0;
+        let max_y = direct.iter().copied().fold(f64::MIN, f64::max);
+        let scale = (50.0 + 1.0) / max_y;
+        let mut x = x0;
+        hres_column(&mut x, len, &mut Vec::new());
+        for k in 0..8 {
+            let want = (direct[k] * scale).max(0.0) as f32;
+            assert!((x[k] - want).abs() < 1e-4, "k {k}: {} vs {want}", x[k]);
         }
-        let before = col.clone();
-        hres_column(&mut col, None, -300.0, &mut HresScratch::default());
-        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-        assert!(mean(&before[100..500]) - mean(&col[100..500]) > 5.0);
-        assert!(col[600..].iter().all(|&v| v == -300.0));
+        // The strongest signal keeps its level + 1; the shoulders are pushed down.
+        assert!((x[3] - 51.0).abs() < 1e-4);
+        assert!(x[2] < x0[2] && x[0] == 0.0 && x[6] == 0.0);
     }
 
-    /// Silence stays silence; the result never goes below the floor; deterministic.
+    /// A line over a flat floor: the line keeps its level (+1), the floor goes to 0, the
+    /// trace gets narrower; kernel sum = 1, so a flat column far from the edges is unchanged
+    /// before rescaling.
     #[test]
-    fn silence_and_determinism() {
-        let mut z = vec![-300.0f32; 64];
-        hres_column(&mut z, None, -300.0, &mut HresScratch::default());
-        assert!(z.iter().all(|&v| v == -300.0));
-        let a0 = noise_col(777, 9, -40.0);
-        let (mut a, mut b) = (a0.clone(), a0);
-        let mut s = HresScratch::default();
-        hres_column(&mut a, None, -300.0, &mut s);
-        hres_column(&mut b, None, -300.0, &mut HresScratch::default());
-        assert_eq!(a, b);
-        assert!(a.iter().all(|&v| v >= -300.0));
+    fn line_over_flat_floor() {
+        let mut x = vec![20.0f32; 200];
+        for (k, v) in [(99, 40.0), (100, 60.0), (101, 40.0)] {
+            x[k] = v;
+        }
+        hres_column(&mut x, 17, &mut Vec::new());
+        assert!((x[100] - 61.0).abs() < 1e-3, "{}", x[100]);
+        assert!(x[99] < 0.7 * 61.0, "shoulder {}", x[99]);
+        // Floor away from the line and the edges: the kernel sums to 1, so y = floor = 20
+        // before the rescale 61 / max(y).
+        let y_peak = 18.0 * 60.0 - (2.0 * 40.0 + 14.0 * 20.0 + 60.0);
+        let want = 20.0 * 61.0 / y_peak;
+        assert!((x[50] - want as f32).abs() < 1e-3, "{} vs {want}", x[50]);
+        assert!(x.iter().all(|&v| v >= 0.0));
+    }
+
+    #[test]
+    fn degenerate_columns() {
+        let mut x = vec![0.0f32; 10];
+        hres_column(&mut x, 5, &mut Vec::new());
+        assert!(x.iter().all(|&v| v == 0.0), "silence stays silence");
+        let mut one = vec![7.0f32];
+        hres_column(&mut one, 5, &mut Vec::new());
+        assert_eq!(one, [7.0]);
+        let mut x = vec![1.0f32, 2.0, 3.0];
+        hres_column(&mut x, 1, &mut Vec::new());
+        assert_eq!(x, [1.0, 2.0, 3.0]);
+        // Kernel longer than the column: still finite and non-negative.
+        let mut x = vec![1.0f32, 9.0, 1.0];
+        hres_column(&mut x, 101, &mut Vec::new());
+        assert!(x.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!((x[1] - 10.0).abs() < 1e-4);
     }
 }

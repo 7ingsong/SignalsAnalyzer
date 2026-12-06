@@ -14,6 +14,7 @@ default = ["gpu"]
 gpu = ["dep:egui", "dep:egui-wgpu", "dep:bytemuck", "dep:sa-analysis"]
 
 [dependencies]
+sa-dsp.workspace = true
 serde.workspace = true
 png.workspace = true
 sa-analysis = { workspace = true, optional = true }

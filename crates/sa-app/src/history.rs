@@ -508,6 +508,9 @@ mod tests {
             auto_level: true,
             edge_hz: None,
             hres: false,
+            level_scale: crate::sonogram_view::LEVEL_SCALE_SA,
+            range_auto: true,
+            interp: true,
         }
     }
 

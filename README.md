@@ -116,8 +116,9 @@ X11 or Wayland with libxkbcommon, a Vulkan or OpenGL driver, fontconfig, and ALS
    recordings tick **Use options** and set Bits, Channels (`All - I/Q`) and Freq rate; names
    such as `rec_48000SPS.cf32` are recognised automatically. No recording at hand? Try
    **File ▸ Demo...** or **File ▸ Generate signal...** (⇧⌘N).
-2. **Place the markers.** Left-drag on the sonogram sets the V markers (time); Shift-drag or
-   right-drag sets the H markers (frequency band); ⌘-drag sets both. ⌘= zooms to the
+2. **Place the markers.** Left-drag a rectangle on the sonogram to set the V markers (time)
+   and the H markers (frequency band) at once (a horizontal drag sets only V); Shift-drag or
+   right-drag sets only the H markers. ⌘= zooms to the
    markers, ⌘0 resets the zoom, Space plays the fragment.
 3. **Measure Br.** Right-click → **Auto define params** (ADP) on a few seconds of the signal.
    The result goes to Br in the Info overlay and to every module opened next.
@@ -191,7 +192,7 @@ compares the results with the worked examples from SA's articles.
 
 Known differences:
 
-- **HRes** (SA's wavelet "high resolution" sonogram) is a re-implementation: SA's exact algorithm is unpublished, so ours is a per-column wavelet significance mask with a short time context that darkens the noise floor by ~29 dB and keeps line levels.
+- **HRes** uses SA's method (an unsharp mask along frequency) on SA's dB levels of the displayed column rather than on SA's colour indices.
 - **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium / Quick.
 - Double-click on the sonogram toggles the markers instead of SA's "combine markers".
 - The phase detector's default LPF is 1.5·Br (MFSK) / Br (FSK-2) instead of SA's ≈ 0.6·Br.

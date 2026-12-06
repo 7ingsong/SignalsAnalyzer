@@ -5,7 +5,9 @@
 //!   (S-1…S-6, S-8; the automatic level and Top live in the Image combo, Kaiser β in WinF);
 //! * the GPU sonogram with axes, V/H markers (S-7, M-1), the semi-transparent Info overlay
 //!   (Fu, Fc, Fl, dF, t1, t2, dT, S, Br, Sc — see [`crate::info_overlay`]), the cursor readout
-//!   (M-3) and floating measurement labels;
+//!   (M-3) and floating measurement labels; levels on SA's scale `20·log10(|X|/N + 1)`
+//!   (0 dB = silence, GitHub issue #4), stretched images drawn bicubic (issue #1);
+//! * the colour control at the right of the plot ([`crate::color_strip`]);
 //! * the time scroll bar;
 //! * the lower toolbar: one row of icon buttons in SA's order (6.0.2 numbering 1–25 plus the
 //!   6.2.x additions where the 6.2.5.8 toolbar has them; see [`SonogramView::sa_toolbar`]),
@@ -19,12 +21,23 @@
 //! Mouse scheme: see [`crate::markers`] (Help › Markers and mouse).
 //! Wheel / two-finger scroll → pan time; Cmd/Ctrl+wheel or pinch → zoom time;
 //! Alt/Option+wheel or Alt+pinch → zoom frequency.
+//!
+//! Time scale (SA, S-1/S-2): every FFT column is one pixel — one logical point, so a window
+//! shows as much signal as SA's window of the same size on a 100 % Windows display — on open
+//! and after every Shear change (SizeFFT with Shear = Size/k), keeping the left edge. A larger
+//! hop fits more signal into the window; a smaller one makes the signal wider than the
+//! window and the scroll bar moves through it. A signal shorter than the window is shown from
+//! its start. Resizing the window keeps the scale. Cmd+wheel zoom, the zoom buttons and a
+//! restored session still set any scale.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, RichText, Sense,
     Stroke, Vec2, pos2, vec2,
 };
-use sa_analysis::{OpKind, Operation, SonogramModel};
+use sa_analysis::{OpKind, Operation, SonogramModel, Tile, TileKey};
 use sa_core::format::{
     format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
@@ -32,6 +45,7 @@ use sa_core::{Selection, Signal, SignalInfo};
 use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
+use crate::color_strip::{self, ColorStrip};
 use crate::commands::Command;
 use crate::info_overlay::{self, Shared};
 use crate::markers::{self, Drag, LinePos, Zone};
@@ -124,6 +138,8 @@ pub struct StartupView {
     pub view_freq: Option<(f64, f64)>,
     /// HRes on.
     pub hres: bool,
+    /// Blocky (nearest) drawing of stretched images instead of bicubic.
+    pub no_interp: bool,
 }
 
 /// Which window the sonogram body belongs to (popup menu and lower toolbar).
@@ -160,7 +176,25 @@ pub struct SonoSettings {
     /// HRes (SA 6.1.2.0); absent in sessions saved before it existed (off).
     #[serde(default)]
     pub hres: bool,
+    /// Scale of the levels in `map`: 1 = SA's `20·log10(|X|/N + 1)`; 0 (sessions saved
+    /// before it existed) = dBFS, converted on load.
+    #[serde(default)]
+    pub level_scale: u8,
+    /// The automatic levels set the range too (colour control); `false` (and sessions saved
+    /// before it existed): the range is the Image value.
+    #[serde(default)]
+    pub range_auto: bool,
+    /// Smooth (bicubic) drawing of stretched images (GitHub issue #1); on by default.
+    #[serde(default = "yes")]
+    pub interp: bool,
 }
+
+fn yes() -> bool {
+    true
+}
+
+/// [`SonoSettings::level_scale`] of SA's scale.
+pub const LEVEL_SCALE_SA: u8 = 1;
 
 /// Session state of a sonogram window ([`SonogramView::session_state`]).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -232,8 +266,22 @@ pub struct SonogramView {
     pub show_waveform: bool,
     /// Info overlay on (the Info checkbox).
     pub info_on: bool,
-    /// HRes checkbox (not implemented: shown disabled, as in SA's layout).
+    /// HRes checkbox (SA's sharpening along frequency, a display post-process).
     hres: bool,
+    /// HRes tiles of the last frame (`TileKey::variant` = kernel length in bins).
+    hres_tiles: HashMap<TileKey, Arc<Tile>>,
+    /// Smooth (bicubic) drawing of stretched images.
+    pub interp: bool,
+    /// The automatic levels set the range too (else the Image value stays).
+    range_auto: bool,
+    /// SA level factor `k` of the current STFT parameters (`sa_dsp::level::sa_level_k`).
+    level_k: f32,
+    /// The colour control.
+    strip: ColorStrip,
+    /// Hop for which SA's time scale (1 FFT column per point) was set; `None`: not yet.
+    fit_hop: Option<usize>,
+    /// Plot width (points) of the last frame: resizing keeps the time scale.
+    last_plot_w: Option<f32>,
     /// Popup menu and lower toolbar variant.
     pub mode: SonoMode,
     /// Markers hidden by a double-click.
@@ -302,6 +350,7 @@ impl SonogramView {
         ctx: &egui::Context,
     ) -> Self {
         let params = StftParams::default();
+        let level_k = sa_dsp::level::sa_level_k(&params, info.kind) as f32;
         let model = SonogramModel::new(samples, info.sample_rate, params)
             .expect("default STFT parameters are valid");
         let ctx = ctx.clone();
@@ -320,12 +369,24 @@ impl SonogramView {
             hop_ratio: Some(1),
             window: params.window,
             beta: 8.0,
-            map: LevelMap::default(),
+            // SA's scale; the automatic levels replace it with the first image.
+            map: LevelMap {
+                top_db: 80.0,
+                range_db: 60.0,
+                alc: false,
+            },
             palette: Palette::default(),
             view,
             show_waveform: false,
             info_on: true,
             hres: false,
+            hres_tiles: HashMap::new(),
+            interp: true,
+            range_auto: true,
+            level_k,
+            strip: ColorStrip::default(),
+            fit_hop: None,
+            last_plot_w: None,
             mode: SonoMode::Main,
             stash: None,
             drag: None,
@@ -374,12 +435,20 @@ impl SonogramView {
         self.hres = o.hres;
         self.map = o.map;
         self.palette = o.palette;
+        self.interp = o.interp;
+        self.range_auto = o.range_auto;
         self.info_on = o.info_on;
         self.auto_level = o.auto_level;
         self.show_waveform = o.show_waveform;
         if let Err(e) = self.model.set_params(self.params()) {
             eprintln!("invalid sonogram parameters ({e})");
         }
+        self.update_level_k();
+    }
+
+    /// Recompute [`SonogramView::level_k`] for the current STFT parameters.
+    fn update_level_k(&mut self) {
+        self.level_k = sa_dsp::level::sa_level_k(&self.params(), self.info.kind) as f32;
     }
 
     /// The upper-toolbar settings (SizeFFT, Shear, WinF, Image, palette, edge) — what Undo /
@@ -401,6 +470,9 @@ impl SonogramView {
             auto_level: self.auto_level,
             edge_hz: self.edge_hz,
             hres: self.hres,
+            level_scale: LEVEL_SCALE_SA,
+            range_auto: self.range_auto,
+            interp: self.interp,
         }
     }
 
@@ -423,12 +495,29 @@ impl SonogramView {
         self.auto_level = s.auto_level;
         self.edge_hz = s.edge_hz;
         self.hres = s.hres;
+        self.range_auto = s.range_auto;
+        self.interp = s.interp;
         if self.model.set_params(self.params()).is_err() {
             let d = StftParams::default();
             self.fft_size = d.fft_size;
             self.hop = d.hop;
             self.hop_ratio = Some(1);
             let _ = self.model.set_params(self.params());
+        }
+        self.update_level_k();
+        if s.level_scale != LEVEL_SCALE_SA && !s.auto_level {
+            // A fixed Top saved in dBFS: the same level on SA's scale.
+            self.map.top_db = self.top_from_dbfs(s.map.top_db);
+        }
+    }
+
+    /// A dBFS level (sessions saved before SA's scale) on SA's scale; ALC keeps its relative
+    /// Top.
+    fn top_from_dbfs(&self, db: f32) -> f32 {
+        if self.map.alc {
+            db
+        } else {
+            sa_dsp::level::sa_level(db, self.level_k)
         }
     }
 
@@ -462,11 +551,17 @@ impl SonogramView {
             if !st.auto_level
                 && let Some(t) = s.top_db
             {
-                self.map.top_db = t;
+                self.map.top_db = if st.level_scale == LEVEL_SCALE_SA {
+                    t
+                } else {
+                    self.top_from_dbfs(t)
+                };
             }
         }
         if let Some([t0, t1, f_lo, f_hi]) = s.range {
             self.view.restore(Range { t0, t1, f_lo, f_hi });
+            // The saved range wins over SA's time scale.
+            self.fit_hop = Some(self.hop);
         }
         if let Some(i) = s.info_on {
             self.info_on = i;
@@ -522,9 +617,11 @@ impl SonogramView {
         }
         self.map.alc |= st.alc;
         self.hres |= st.hres;
+        self.interp &= !st.no_interp;
         self.show_waveform |= st.show_waveform;
         if let Some(i) = st.image_db {
             self.map.range_db = i;
+            self.range_auto = false;
         }
         if let Some(t) = st.top_db {
             self.map.top_db = t;
@@ -551,6 +648,15 @@ impl SonogramView {
             // Keep the toolbar and the model in sync (defaults are always valid).
             let _ = self.model.set_params(self.params());
         }
+        self.update_level_k();
+        if let Some(k) = self.hop_ratio {
+            // As the toolbar does every frame: Shear = SizeFFT / k.
+            self.hop = (self.fft_size / k).max(1);
+        }
+        if st.view_time.is_some() {
+            // An explicit time range wins over SA's time scale.
+            self.fit_hop = Some(self.hop);
+        }
     }
 
     fn params(&self) -> StftParams {
@@ -561,7 +667,6 @@ impl SonogramView {
                 WindowKind::Kaiser { .. } => WindowKind::Kaiser { beta: self.beta },
                 w => w,
             },
-            hres: self.hres,
         }
     }
 
@@ -611,13 +716,22 @@ impl SonogramView {
         let avail = ui.available_size();
         let plot_h = (avail.y - self.bottom_h).max(120.0);
         let (outer, _) = ui.allocate_exact_size(vec2(avail.x.max(200.0), plot_h), Sense::hover());
+        let strip_w = color_strip::STRIP_W + color_strip::STRIP_GAP;
         let plot = Rect::from_min_max(
             pos2(outer.left() + AXIS_W, outer.top()),
-            pos2(outer.right(), outer.bottom() - AXIS_H),
+            pos2(outer.right() - strip_w, outer.bottom() - AXIS_H),
         );
         let faxis = Rect::from_min_max(outer.left_top(), pos2(plot.left(), plot.bottom()));
-        let taxis = Rect::from_min_max(pos2(plot.left(), plot.bottom()), outer.right_bottom());
+        let taxis = Rect::from_min_max(
+            pos2(plot.left(), plot.bottom()),
+            pos2(plot.right(), outer.bottom()),
+        );
+        let strip_rect = Rect::from_min_max(
+            pos2(plot.right() + color_strip::STRIP_GAP, plot.top()),
+            pos2(outer.right(), plot.bottom()),
+        );
 
+        self.time_scale(plot.width());
         self.handle_input(ui, plot, faxis, taxis, sel);
         self.popup_menu(ui, plot, &mut actions);
         self.paint_plot(ui, plot, render_ok);
@@ -626,6 +740,25 @@ impl SonogramView {
         self.paint_axes(ui, plot, faxis, taxis);
         self.overlay(ui, plot, sel, shared, &mut actions);
         self.paint_readout(ui, plot);
+        let auto_on = self.auto_level && !self.map.alc;
+        let strip = self.strip.ui(
+            ui,
+            strip_rect,
+            Id::unique(("color_strip", self.model_id)),
+            &mut self.map,
+            &mut self.palette,
+            &mut self.interp,
+            auto_on,
+        );
+        if strip.manual {
+            self.auto_level = false;
+        }
+        if strip.auto {
+            self.auto_level = true;
+            self.range_auto = true;
+            self.level_key = None;
+            self.level_done = false;
+        }
         if self.show_waveform {
             ui.add_space(2.0);
             let (r, _) = ui.allocate_exact_size(vec2(avail.x, WAVE_H - 2.0), Sense::hover());
@@ -644,6 +777,7 @@ impl SonogramView {
                 // Should not happen: the toolbar only offers valid values.
                 eprintln!("invalid sonogram parameters: {e}");
             }
+            self.update_level_k();
             self.model.resume();
         } else if self.view.r != before.0 {
             self.model.resume();
@@ -651,20 +785,47 @@ impl SonogramView {
         actions
     }
 
-    /// Automatic Top level (S-3): recomputed from the visible tiles when the view or the STFT
-    /// parameters changed — at once for the first image, otherwise once the new view's tiles
-    /// are complete — with hysteresis, so it never flickers per frame.
-    fn update_auto_level(
+    /// SA's time scale (see the module docs): after open and every Shear change one FFT
+    /// column per point of the plot width `plot_w`, keeping the left edge; a resize keeps the
+    /// seconds per point.
+    fn time_scale(&mut self, plot_w: f32) {
+        let w = f64::from(plot_w.max(1.0));
+        if self.fit_hop != Some(self.hop) {
+            let t0 = if self.fit_hop.is_some() {
+                self.view.r.t0.max(0.0)
+            } else {
+                0.0
+            };
+            self.view
+                .set_time_scale(t0, fit_span(plot_w, self.hop, self.sr()));
+            self.fit_hop = Some(self.hop);
+        } else if let Some(w0) = self.last_plot_w
+            && (w0 - plot_w).abs() > 0.5
+            && w0 > 1.0
+        {
+            let span = self.view.span_t() * w / f64::from(w0);
+            self.view.set_time_scale(self.view.r.t0, span);
+        }
+        self.last_plot_w = Some(plot_w);
+    }
+
+    /// Automatic levels (S-3, colour control) and the strip's histogram: recomputed from the
+    /// visible (plain) tiles when the view or the STFT parameters changed — at once for the
+    /// first image, otherwise once the new view's tiles are complete — with hysteresis, so it
+    /// never flickers per frame. Levels on SA's scale ([`sa_analysis::levels::sa_values`]).
+    fn update_levels(
         &mut self,
         ui: &egui::Ui,
         tiles: &[std::sync::Arc<sa_analysis::Tile>],
         missing: usize,
     ) {
-        if !self.auto_level || self.map.alc {
-            return;
-        }
         let now = ui.input(|i| i.time);
-        let key = (self.view.r, self.params(), self.map.range_db.to_bits());
+        let range_key = if self.range_auto {
+            0
+        } else {
+            self.map.range_db.to_bits()
+        };
+        let key = (self.view.r, self.params(), range_key);
         if self.level_key != Some(key) {
             self.level_key = Some(key);
             self.level_key_time = now;
@@ -687,20 +848,50 @@ impl SonogramView {
             }
             LevelDue::Now => {}
         }
+        use sa_analysis::levels;
         let r = self.view.r;
+        let k = self.level_k;
+        // Histogram of the visible levels (none with ALC: relative per column).
+        self.strip.hist = if self.map.alc {
+            None
+        } else {
+            levels::visible_values(tiles, r.t0, r.t1, r.f_lo, r.f_hi)
+                .and_then(|v| levels::histogram(&levels::sa_values(v, k), levels::HISTOGRAM_BIN_DB))
+        };
+        // A partial first image is refined once complete.
+        self.level_pending = missing > 0;
+        if !self.auto_level || self.map.alc {
+            // Only the histogram: later views wait for their tiles (no per-frame work).
+            self.level_done = true;
+            return;
+        }
         // A Filter result: the kept band only (its stop band would cap the level).
         let (f_lo, f_hi) = match self.level_band {
             Some((a, b)) if r.f_lo.max(a) < r.f_hi.min(b) => (r.f_lo.max(a), r.f_hi.min(b)),
             _ => (r.f_lo, r.f_hi),
         };
-        if let Some(st) = sa_analysis::levels::level_stats(tiles, r.t0, r.t1, f_lo, f_hi) {
-            let top = sa_analysis::levels::auto_top_db(&st, self.map.range_db);
-            let cur = self.level_done.then_some(self.map.top_db);
-            self.map.top_db = sa_analysis::levels::with_hysteresis(cur, top);
-            self.level_done = true;
-            // A partial first image is refined once complete.
-            self.level_pending = missing > 0;
+        let Some(st) = levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi)
+            .and_then(|v| levels::stats_sa(levels::sa_values(v, k)))
+        else {
+            return;
+        };
+        let (top, range) = if self.range_auto {
+            levels::auto_levels(&st)
+        } else {
+            (
+                levels::auto_top_db(&st, self.map.range_db),
+                self.map.range_db,
+            )
+        };
+        let cur = self.level_done.then_some(self.map.top_db);
+        let new_top = levels::with_hysteresis(cur, top);
+        if !self.level_done || new_top != self.map.top_db {
+            self.map.range_db = range;
+        } else {
+            self.map.range_db = levels::with_hysteresis(Some(self.map.range_db), range);
         }
+        self.map.top_db = new_top;
+        self.level_done = true;
     }
 
     /// `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info` (SA 6.2.x).
@@ -779,7 +970,13 @@ impl SonogramView {
                 .selected_text(image_text)
                 .show_ui(ui, |ui| {
                     for db in IMAGE_DB {
-                        ui.selectable_value(&mut self.map.range_db, db, format!("- {db} db"));
+                        if ui
+                            .selectable_value(&mut self.map.range_db, db, format!("- {db} db"))
+                            .clicked()
+                        {
+                            // A chosen Image is kept; the automatic level sets Top only.
+                            self.range_auto = false;
+                        }
                     }
                     ui.separator();
                     let r = ui
@@ -789,9 +986,10 @@ impl SonogramView {
                         )
                         .on_hover_text(
                             "Automatic level: Top = 99.5th percentile of the visible sonogram \
-                             + 5 dB, kept between median + 35 dB and median + Image − 6 dB \
-                             (the noise floor is never black); recomputed when the view or \
-                             Image changes",
+                             + 5 dB, at least median + 35 dB; the range (Image) automatic too \
+                             (the noise floor 6 dB above Bottom) unless an Image value was \
+                             chosen; recomputed when the view or SizeFFT, Shear, WinF change. \
+                             Levels in SA's dB: 20·log10(|X|/N + 1), 0 dB = silence.",
                         );
                     if r.changed() {
                         self.level_key = None;
@@ -803,7 +1001,7 @@ impl SonogramView {
                             .add_enabled(
                                 !self.map.alc,
                                 egui::DragValue::new(&mut self.map.top_db)
-                                    .range(-250.0..=50.0)
+                                    .range(color_strip::LEVEL_DB.0..=color_strip::LEVEL_DB.1)
                                     .speed(0.5)
                                     .max_decimals(1)
                                     .suffix(" dB"),
@@ -818,12 +1016,17 @@ impl SonogramView {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Range");
-                        ui.add(
-                            egui::DragValue::new(&mut self.map.range_db)
-                                .range(5.0..=200.0)
-                                .speed(0.5)
-                                .suffix(" dB"),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.map.range_db)
+                                    .range(color_strip::RANGE_DB.0..=color_strip::RANGE_DB.1)
+                                    .speed(0.5)
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            self.range_auto = false;
+                        }
                     });
                 })
                 .response
@@ -887,22 +1090,15 @@ impl SonogramView {
             );
             ui.checkbox(&mut self.map.alc, "").on_hover_text(tip);
             ui.label("HRes");
-            if ui
-                .checkbox(&mut self.hres, "")
-                .on_hover_text(
-                    "HRes (HighResolution, SA 6.1.2.0): a wavelet-based mode that strongly \
-                     lowers the noise level of the sonogram and brings out spectral lines — for \
-                     finding clock lines and studying harmonics (also speech, FSK/MFSK). Line \
-                     levels are kept; the floor, broadband energy and leakage are dimmed by up \
-                     to 30 dB.\n\nSA's warning: the high detail often overwhelms with small \
-                     details more than it helps, so it is not for everyday use. It is \
-                     resource-heavy: turn it off while navigating the file. Off by default.",
-                )
-                .changed()
-                && let Err(e) = self.model.set_params(self.params())
-            {
-                eprintln!("invalid sonogram parameters ({e})");
-            }
+            ui.checkbox(&mut self.hres, "").on_hover_text(
+                "HRes (HighResolution, SA 6.1.2.0): SA's sharpening (unsharp mask) along the \
+                 frequency axis of every displayed column — narrower traces, a darker and \
+                 flatter floor, for finding clock lines and studying harmonics. It adds no \
+                 real frequency resolution, and each column is rescaled to its own strongest \
+                 signal: do not measure levels with HRes on. Kernel (L·x − neighbours) of \
+                 (round(pixels per bin) + 1)·18 pixels; recomputed when the plot height or \
+                 the frequency zoom change. Off by default.",
+            );
             ui.label("Info");
             let tip = crate::commands::with_shortcut(
                 ui.ctx(),
@@ -1003,7 +1199,7 @@ impl SonogramView {
             let level = self
                 .model
                 .level_at(t, f)
-                .map(|l| format!("{l:.1} dB"))
+                .map(|l| format!("{:.1} dB", sa_dsp::level::sa_level(l, self.level_k)))
                 .unwrap_or_else(|| "-".into());
             self.readout = Some(format!(
                 "t {}   f {}   level {}",
@@ -1016,7 +1212,7 @@ impl SonogramView {
         let cursor = match self.drag {
             Some(Drag::V(_)) => Some(CursorIcon::ResizeHorizontal),
             Some(Drag::H(_)) => Some(CursorIcon::ResizeVertical),
-            Some(Drag::Rect(..)) => Some(CursorIcon::Crosshair),
+            Some(Drag::Rect { .. }) => Some(CursorIcon::Crosshair),
             Some(Drag::Pan) => Some(CursorIcon::Grabbing),
             Some(Drag::Thumb(_)) => None,
             None if self.label_drag.is_some() => Some(CursorIcon::Grabbing),
@@ -1109,7 +1305,13 @@ impl SonogramView {
                     .flatten();
                 let s = self.t_to_sample(self.x_to_t(plot, p.x));
                 let f = self.clamp_f(self.y_to_f(plot, p.y));
-                let d = markers::begin(sel, zone, hit, button, mods, s, f);
+                // A rectangle changes an axis only past MIN_RECT_PX points of motion.
+                let px = f64::from(markers::MIN_RECT_PX);
+                let min_ds = (px * self.view.span_t() * self.sr() / f64::from(plot.width())).round()
+                    as usize;
+                let min_df = px * (self.view.r.f_hi - self.view.r.f_lo) / f64::from(plot.height());
+                let d = markers::begin(sel, zone, hit, button, mods, s, f)
+                    .with_min_extent(min_ds, min_df);
                 if d != Drag::Pan {
                     self.stash = None;
                 }
@@ -1268,13 +1470,20 @@ impl SonogramView {
             .tiles_for_view_2d(v.t0, v.t1, width_px, v.f_lo, v.f_hi, height_px);
         self.missing = tiles.missing;
         self.total = tiles.total;
-        self.update_auto_level(ui, &tiles.tiles, tiles.missing);
-        if render_ok && !tiles.tiles.is_empty() {
+        // Levels and histogram from the plain tiles (HRes distorts the levels).
+        self.update_levels(ui, &tiles.tiles, tiles.missing);
+        let shown = if self.hres {
+            self.hres_view(&tiles.tiles, plot.height())
+        } else {
+            self.hres_tiles.clear();
+            tiles.tiles
+        };
+        if render_ok && !shown.is_empty() {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 plot,
                 sa_render::gpu::SonogramCallback {
                     model_id: self.model_id,
-                    tiles: tiles.tiles,
+                    tiles: shown,
                     t0: v.t0,
                     t1: v.t1,
                     f_lo: v.f_lo,
@@ -1282,6 +1491,8 @@ impl SonogramView {
                     size_px: [plot.width() * ppp, plot.height() * ppp],
                     map: self.map,
                     palette: self.palette,
+                    scale_k: self.level_k,
+                    interp: self.interp,
                     frame: ui.ctx().cumulative_frame_nr(),
                 },
             ));
@@ -1305,6 +1516,40 @@ impl SonogramView {
                 );
             }
         }
+    }
+
+    /// HRes tiles of `tiles` for a plot `height` points high (SA's method,
+    /// [`sa_analysis::sonogram::hres_tile`]): the kernel `L` of SA's formula for the visible
+    /// bins, converted to each tile's (pooled) bins. Tiles are reused while their kernel
+    /// stays the same; the others are recomputed (cheap: O(bins) per column).
+    fn hres_view(&mut self, tiles: &[Arc<Tile>], height: f32) -> Vec<Arc<Tile>> {
+        let r = self.view.r;
+        let h = f64::from(height.max(1.0));
+        let hz_per_px = (r.f_hi - r.f_lo) / h;
+        let bin_hz = self.sr() / self.fft_size as f64;
+        let l_px = sa_dsp::hres::hres_kernel_px(h, (r.f_hi - r.f_lo) / bin_hz);
+        let mut old = std::mem::take(&mut self.hres_tiles);
+        let out: Vec<Arc<Tile>> = tiles
+            .iter()
+            .map(|t| {
+                let len = sa_dsp::hres::hres_kernel_bins(l_px, t.df / hz_per_px);
+                let key = TileKey {
+                    variant: u32::try_from(len).unwrap_or(u32::MAX),
+                    ..t.key
+                };
+                let ht = old.remove(&key).unwrap_or_else(|| {
+                    Arc::new(sa_analysis::sonogram::hres_tile(
+                        t,
+                        len,
+                        self.level_k,
+                        key.variant,
+                    ))
+                });
+                self.hres_tiles.insert(key, ht.clone());
+                ht
+            })
+            .collect();
+        out
     }
 
     fn paint_markers(&self, ui: &egui::Ui, plot: Rect, sel: &Selection) {
@@ -2376,6 +2621,12 @@ fn icon_command(icon: Icon) -> Option<Command> {
     })
 }
 
+/// Time span (s) of a plot `plot_w` points wide at SA's scale: one FFT column (`hop`
+/// samples at `sr`) per point.
+fn fit_span(plot_w: f32, hop: usize, sr: f64) -> f64 {
+    f64::from(plot_w.max(1.0)) * hop.max(1) as f64 / if sr > 0.0 { sr } else { 1.0 }
+}
+
 /// The view must be unchanged this long (s) before the automatic level is recomputed.
 const LEVEL_SETTLE_S: f64 = 0.15;
 
@@ -2431,6 +2682,29 @@ mod tests {
             level_due(true, true, 0, LEVEL_SETTLE_S, false),
             LevelDue::Now
         );
+    }
+
+    /// SA's time scale: one FFT column per point, so Size / Shear change the time span.
+    #[test]
+    fn size_and_shear_set_the_time_span() {
+        // 1000 points, hop 1024 at 8 kHz: 128 s; Size/4 of 1024: 32 s; hop 64: 8 s.
+        assert_eq!(fit_span(1000.0, 1024, 8000.0), 128.0);
+        assert_eq!(fit_span(1000.0, 256, 8000.0), 32.0);
+        assert_eq!(fit_span(1000.0, 64, 8000.0), 8.0);
+        // Doubling SizeFFT with Shear = Size doubles the span.
+        assert_eq!(
+            fit_span(800.0, 2048, 48_000.0),
+            2.0 * fit_span(800.0, 1024, 48_000.0)
+        );
+        assert!(fit_span(0.0, 0, 0.0) > 0.0);
+        // In the view: a 10 s signal at hop 64 is wider than an 800-point window (6.4 s) and
+        // keeps its left edge; at hop 1024 it is shown from the start.
+        let mut v = ViewState::new(10.0, 8000.0, (0.0, 4000.0));
+        v.set_t0(2.0);
+        v.set_time_scale(v.r.t0, fit_span(800.0, 64, 8000.0));
+        assert_eq!((v.r.t0, v.r.t1), (2.0, 8.4));
+        v.set_time_scale(v.r.t0, fit_span(800.0, 1024, 8000.0));
+        assert_eq!((v.r.t0, v.r.t1), (0.0, 102.4));
     }
 
     #[test]

@@ -5,6 +5,15 @@
 //! clamped to `[0, 1]`, LUT index `⌊t·255 + 0.5⌋`. The WGSL shader (`sonogram.wgsl`)
 //! implements exactly the same formula on the same 256-entry LUTs, so `sa sonogram` PNGs
 //! match the on-screen image.
+//!
+//! **SA scale** (GitHub issue #4, `sa_dsp::level`): with a scale factor `k > 0` the dBFS
+//! values are first converted to SA's level `20·log10(|X|/N + 1)` (0 dB = silence), with ALC
+//! to SA's ALC level relative to the column peak (Top = 0 dB); see [`LevelMap::level`].
+//! Bottom (`top − range`) is the first palette colour, Top the last, linear in dB between.
+//!
+//! [`display_resample`] is the CPU reference of the shader's frequency / time resampling
+//! (GitHub issue #1): maximum hold when compressing, clamped Catmull-Rom (bicubic) when
+//! stretching.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +36,18 @@ pub enum Palette {
     Viridis,
     /// Matplotlib inferno (perceptually uniform).
     Inferno,
+    /// Black → green (phosphor screen).
+    Green,
 }
 
 impl Palette {
     /// All palettes, in LUT-row order.
-    pub const ALL: [Palette; 4] = [
+    pub const ALL: [Palette; 5] = [
         Palette::Sa,
         Palette::Grayscale,
         Palette::Viridis,
         Palette::Inferno,
+        Palette::Green,
     ];
 
     /// Row of this palette in [`all_luts`].
@@ -45,6 +57,7 @@ impl Palette {
             Palette::Grayscale => 1,
             Palette::Viridis => 2,
             Palette::Inferno => 3,
+            Palette::Green => 4,
         }
     }
 
@@ -55,16 +68,18 @@ impl Palette {
             Palette::Grayscale => "Grayscale",
             Palette::Viridis => "Viridis",
             Palette::Inferno => "Inferno",
+            Palette::Green => "Green",
         }
     }
 
-    /// Parse a CLI name (`sa`, `gray`/`grayscale`, `viridis`, `inferno`).
+    /// Parse a CLI name (`sa`, `gray`/`grayscale`, `viridis`, `inferno`, `green`).
     pub fn parse(s: &str) -> Option<Palette> {
         Some(match s.to_ascii_lowercase().as_str() {
             "sa" => Palette::Sa,
             "gray" | "grey" | "grayscale" | "greyscale" => Palette::Grayscale,
             "viridis" => Palette::Viridis,
             "inferno" => Palette::Inferno,
+            "green" => Palette::Green,
             _ => return None,
         })
     }
@@ -85,6 +100,16 @@ impl Palette {
             )
             .map(|c| c / 255.0),
             Palette::Grayscale => [t, t, t],
+            // Black → green → pale green (a phosphor screen).
+            Palette::Green => piecewise(
+                &[
+                    (0.00, [0.0, 0.0, 0.0]),
+                    (0.70, [0.0, 200.0, 40.0]),
+                    (1.00, [190.0, 255.0, 170.0]),
+                ],
+                t,
+            )
+            .map(|c| c / 255.0),
             // Polynomial fits of the matplotlib colormaps (sRGB), by Matt Zucconi (CC0).
             Palette::Viridis => poly(
                 &[
@@ -237,6 +262,45 @@ impl LevelMap {
         ((db - (top - range)) / range).clamp(0.0, 1.0)
     }
 
+    /// The level drawn for a value `db` (dBFS) in a column whose peak is `peak_db`, on the
+    /// scale `k` (`sa_dsp::level::sa_level_k`; `k ≤ 0`: dBFS): SA's level
+    /// (`sa_dsp::level::sa_level`), with ALC SA's ALC level relative to the peak
+    /// (`sa_dsp::level::sa_level_alc`); dBFS: `db`, with ALC `db − peak_db`.
+    #[inline]
+    pub fn level(&self, db: f32, peak_db: f32, k: f32) -> f32 {
+        match (k > 0.0, self.alc) {
+            (true, true) => sa_dsp::level::sa_level_alc(db, peak_db),
+            (true, false) => sa_dsp::level::sa_level(db, k),
+            (false, true) => db - peak_db,
+            (false, false) => db,
+        }
+    }
+
+    /// Level at the top of the palette: `top_db`, with ALC 0 (relative to the column peak).
+    #[inline]
+    pub fn top(&self) -> f32 {
+        if self.alc { 0.0 } else { self.top_db }
+    }
+
+    /// Level at the bottom of the palette (`top − range`).
+    #[inline]
+    pub fn bottom(&self) -> f32 {
+        self.top() - self.range_db.max(0.1)
+    }
+
+    /// Normalized `t ∈ [0, 1]` of a displayed level ([`LevelMap::level`]).
+    #[inline]
+    pub fn normalize_level(&self, level: f32) -> f32 {
+        let range = self.range_db.max(0.1);
+        ((level - (self.top() - range)) / range).clamp(0.0, 1.0)
+    }
+
+    /// [`LevelMap::normalize`] on the scale `k` ([`LevelMap::level`]).
+    #[inline]
+    pub fn normalize_scaled(&self, db: f32, peak_db: f32, k: f32) -> f32 {
+        self.normalize_level(self.level(db, peak_db, k))
+    }
+
     /// LUT index for `t ∈ [0, 1]`.
     #[inline]
     pub fn lut_index(t: f32) -> usize {
@@ -274,13 +338,27 @@ impl RgbaImage {
 }
 
 /// Render `cols × bins` column-major dB data (with per-column peaks) on the CPU: one pixel per
-/// value, time left → right, frequency bottom → top (bin 0 at the bottom row).
+/// value, time left → right, frequency bottom → top (bin 0 at the bottom row). dBFS levels;
+/// [`render_columns_scaled`] for SA's scale.
 pub fn render_columns(
     data: &[f32],
     peaks: &[f32],
     bins: usize,
     map: &LevelMap,
     palette: Palette,
+) -> RgbaImage {
+    render_columns_scaled(data, peaks, bins, map, palette, 0.0)
+}
+
+/// [`render_columns`] on the level scale `scale_k` ([`LevelMap::level`]; `k ≤ 0`: dBFS, exactly
+/// [`LevelMap::normalize`]).
+pub fn render_columns_scaled(
+    data: &[f32],
+    peaks: &[f32],
+    bins: usize,
+    map: &LevelMap,
+    palette: Palette,
+    scale_k: f32,
 ) -> RgbaImage {
     let cols = peaks.len();
     assert_eq!(data.len(), cols * bins, "data size mismatch");
@@ -289,7 +367,12 @@ pub fn render_columns(
     for c in 0..cols {
         let col = &data[c * bins..(c + 1) * bins];
         for (k, &db) in col.iter().enumerate() {
-            let rgba = lut[LevelMap::lut_index(map.normalize(db, peaks[c]))];
+            let t = if scale_k > 0.0 {
+                map.normalize_scaled(db, peaks[c], scale_k)
+            } else {
+                map.normalize(db, peaks[c])
+            };
+            let rgba = lut[LevelMap::lut_index(t)];
             let y = bins - 1 - k;
             let o = (y * cols + c) * 4;
             pixels[o..o + 4].copy_from_slice(&rgba);
@@ -300,6 +383,51 @@ pub fn render_columns(
         height: bins,
         pixels,
     }
+}
+
+/// Catmull-Rom weights of the taps −1, 0, 1, 2 at fraction `t` (as `cubic_weights` in the
+/// shader).
+pub fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        0.5 * (-t3 + 2.0 * t2 - t),
+        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+        0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+        0.5 * (t3 - t2),
+    ]
+}
+
+/// CPU reference of the shader's resampling of one axis: `values` (texel `i` covering
+/// `[i, i+1)`) drawn on `n_out` pixels. Compressing (≥ 1 texel per pixel) or `interp` off:
+/// the maximum of up to 8 samples under each pixel's footprint (maximum hold: a one-texel
+/// line never disappears). Stretching with `interp`: Catmull-Rom through the 4 nearest
+/// texels, clamped to the two middle ones (no overshoot).
+pub fn display_resample(values: &[f32], n_out: usize, interp: bool) -> Vec<f32> {
+    let n = values.len();
+    if n == 0 || n_out == 0 {
+        return Vec::new();
+    }
+    let foot = n as f32 / n_out as f32;
+    let at = |i: f32| values[i.clamp(0.0, (n - 1) as f32) as usize];
+    (0..n_out)
+        .map(|p| {
+            let u = (p as f32 + 0.5) * foot;
+            if interp && foot < 1.0 {
+                let x = u - 0.5;
+                let i0 = x.floor();
+                let w = cubic_weights(x - i0);
+                let taps = [at(i0 - 1.0), at(i0), at(i0 + 1.0), at(i0 + 2.0)];
+                let v: f32 = taps.iter().zip(w).map(|(a, b)| a * b).sum();
+                v.clamp(taps[1].min(taps[2]), taps[1].max(taps[2]))
+            } else {
+                let m = foot.ceil().clamp(1.0, 8.0) as usize;
+                (0..m)
+                    .map(|j| at((u - 0.5 * foot + (j as f32 + 0.5) * foot / m as f32).floor()))
+                    .fold(f32::NEG_INFINITY, f32::max)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -338,7 +466,11 @@ mod tests {
         assert!(v[0][2] > v[0][1] && v[255][0] > 230 && v[255][1] > 200);
         let i = Palette::Inferno.lut();
         assert!(i[0].iter().take(3).all(|&x| x < 10) && i[255][0] > 240);
-        assert_eq!(all_luts().len(), 4 * 256 * 4);
+        assert_eq!(all_luts().len(), Palette::ALL.len() * 256 * 4);
+        let g = Palette::Green.lut();
+        assert_eq!(g[0], [0, 0, 0, 255]);
+        assert!(g[150][1] > 120 && g[150][0] < 40);
+        assert_eq!(Palette::parse("green"), Some(Palette::Green));
         assert_ne!(BACKGROUND, sa[0]);
         assert_eq!(Palette::parse("Gray"), Some(Palette::Grayscale));
         assert_eq!(Palette::parse("x"), None);
@@ -361,5 +493,75 @@ mod tests {
         let mut png = Vec::new();
         img.write_png(&mut png).unwrap();
         assert_eq!(&png[1..4], b"PNG");
+    }
+
+    /// SA scale: silence is the bottom colour, Top the last; ALC is relative to the peak.
+    #[test]
+    fn sa_scale_mapping() {
+        let k = 16384.0;
+        let m = LevelMap {
+            top_db: 80.0,
+            range_db: 60.0,
+            alc: false,
+        };
+        assert_eq!(m.normalize_scaled(-300.0, 0.0, k), 0.0);
+        // 0 dBFS (rect window) = 84.3 dB > Top → 1; −30 dBFS ≈ 54.3 dB → (54.3 − 20)/60.
+        assert_eq!(m.normalize_scaled(0.0, 0.0, k), 1.0);
+        let t = m.normalize_scaled(-30.0, 0.0, k);
+        assert!((t - (54.29 - 20.0) / 60.0).abs() < 1e-3, "{t}");
+        let alc = LevelMap { alc: true, ..m };
+        assert_eq!(alc.top(), 0.0);
+        assert_eq!(alc.normalize_scaled(-10.0, -10.0, k), 1.0);
+        assert!((alc.normalize_scaled(-40.0, -10.0, k) - 0.5).abs() < 0.01);
+        // k ≤ 0: exactly the dBFS mapping.
+        for db in [-90.0f32, -40.0, -3.0] {
+            assert_eq!(m.normalize_scaled(db, -5.0, 0.0), m.normalize(db, -5.0));
+            assert_eq!(alc.normalize_scaled(db, -5.0, 0.0), alc.normalize(db, -5.0));
+        }
+        let a = render_columns_scaled(&[-300.0, 0.0], &[0.0], 2, &m, Palette::Grayscale, k);
+        assert_eq!((a.pixels[0], a.pixels[4]), (255, 0));
+    }
+
+    /// Issue #1: stretching is smooth (no blocks) without overshoot; compressing keeps the
+    /// maximum (a one-bin line survives any compression).
+    #[test]
+    fn display_resample_stretch_and_compress() {
+        // 4 texels stretched to 40 pixels.
+        let v = [0.0f32, 10.0, 40.0, 10.0];
+        let nearest = display_resample(&v, 40, false);
+        let smooth = display_resample(&v, 40, true);
+        // Nearest: blocks of 10 equal pixels.
+        assert!(nearest[..10].iter().all(|&x| x == 0.0));
+        let steps = |s: &[f32]| s.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(steps(&nearest), 3);
+        assert!(steps(&smooth) > 20, "smooth: {smooth:?}");
+        // Largest jump between neighbouring pixels: 30 dB nearest, a few dB bicubic.
+        let jump = |s: &[f32]| {
+            s.windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(jump(&smooth) < 6.0, "{}", jump(&smooth));
+        // Texel centres are exact (pixel 25 is at u = 2.55: near the centre of texel 2); no
+        // value outside the data's range.
+        assert!(smooth[25] > 39.0, "{}", smooth[25]);
+        assert!(smooth.iter().all(|&x| (0.0..=40.0).contains(&x)));
+        // Compressing 80 texels to 10 pixels (the LOD tiles keep the footprint ≤ 8 texels per
+        // pixel): the one-texel line keeps its level.
+        let mut w = vec![-90.0f32; 80];
+        w[37] = -20.0;
+        for interp in [false, true] {
+            let c = display_resample(&w, 10, interp);
+            assert_eq!(c[4], -20.0, "interp {interp}");
+            assert!(c.iter().enumerate().all(|(i, &x)| i == 4 || x == -90.0));
+        }
+        // Mild compression (1.5 texels per pixel): max hold of the covered texels.
+        let c = display_resample(&[1.0, 5.0, 2.0], 2, true);
+        assert_eq!(c, vec![5.0, 5.0]);
+        assert!(display_resample(&[], 5, true).is_empty());
+        // Catmull-Rom weights sum to 1.
+        for t in [0.0f32, 0.3, 0.5, 0.99] {
+            assert!((cubic_weights(t).iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        }
     }
 }

@@ -19,7 +19,6 @@ fn bench_stft(c: &mut Criterion) {
                 fft_size: n,
                 hop: n,
                 window: WindowKind::default(),
-                hres: false,
             };
             let stft = Stft::new(params, kind).unwrap();
             let bins = stft.n_bins();

@@ -233,12 +233,16 @@ fn shader_matches_cpu_mapping() {
     let norm: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
     for needle in [
         "let range = max(in.map.y, 0.1);",
-        "let top = select(top_db, peak, alc);",
-        "(db - (top - range)) / range",
+        "let top = select(top_db, 0.0, alc);",
+        "if (alc) { return db - peak; } return db;",
+        "(acc_u - (top - range)) / range",
         "let t = clamp(best, 0.0, 1.0);",
         "let idx = min(i32(floor(t * 255.0 + 0.5)), 255);",
-        "textureLoad(lut_tex, vec2<i32>(idx, i32(in.map.w)), 0)",
+        "let row = i32(in.map.w);",
+        "textureLoad(lut_tex, vec2<i32>(idx, row), 0)",
         "let alc = in.map.z > 0.5;",
+        "let k = in.scale.x;",
+        "let interp = in.scale.y > 0.5;",
     ] {
         assert!(norm.contains(needle), "shader lacks `{needle}`");
     }
@@ -248,6 +252,7 @@ fn shader_matches_cpu_mapping() {
     let gpu: String = GPU_RS.split_whitespace().collect::<Vec<_>>().join(" ");
     for needle in [
         "self.map.top_db, self.map.range_db, if self.map.alc { 1.0 } else { 0.0 }, self.palette.index() as f32,",
+        "scale: [self.scale_k, if self.interp { 1.0 } else { 0.0 }, 0.0, 0.0],",
         "&all_luts(),",
         "let rows = Palette::ALL.len() as u32;",
         "include_str!(\"sonogram.wgsl\")",
@@ -266,9 +271,14 @@ fn shader_matches_cpu_mapping() {
         for peak in [-40.0f32, 0.0, 3.0] {
             for k in 0..20_000 {
                 let db = -200.0 + k as f32 * 0.0125;
-                let top = if map.alc { peak } else { map.top_db };
+                // dBFS (k ≤ 0): level = db (ALC: db − peak), top = top_db (ALC: 0).
+                let (lv, top) = if map.alc {
+                    (db - peak, 0.0)
+                } else {
+                    (db, map.top_db)
+                };
                 let range = map.range_db.max(0.1);
-                let best = (-1.0f32).max((db - (top - range)) / range);
+                let best = (-1.0f32).max((lv - (top - range)) / range);
                 let t = best.clamp(0.0, 1.0);
                 let idx = ((t * 255.0 + 0.5).floor() as i32).min(255) as usize;
                 assert_eq!(

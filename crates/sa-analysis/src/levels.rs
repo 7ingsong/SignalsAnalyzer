@@ -24,14 +24,16 @@
 //!    record), so the pass band's own floor and signals set the level, with the same rules.
 //!    The picture's statistics alone cannot tell a stop band from the noise floor of a
 //!    wideband recording with one strong wide signal, so no shape-based switch is used.
-//! 5. **HRes** (`sa_dsp::hres`) lowers the floor on purpose and keeps line levels. The tiles
-//!    carry each column's median before and after HRes, over the tile's computed band;
-//!    [`level_stats`] adds the visible columns' drop back ([`hres_floor_drop`]: median of the
-//!    plain medians − median of the HRes medians), so the rule sees the plain floor and
-//!    toggling HRes keeps Top (the colours of the lines) — only the floor darkens. The drop
-//!    depends on the window and the zoom, so it is measured, not assumed. (The tile band can
-//!    be wider than the visible band; the drop is a property of the noise floor, nearly the
-//!    same across a band.)
+//! 5. **SA levels** (GitHub issue #4): the sonogram shows SA's level
+//!    `20·log10(|X|/N + 1)` (`sa_dsp::level`, 0 dB = silence, ≈ 96 dB = 16-bit range). The
+//!    same statistics are taken on those levels ([`sa_values`], [`stats_sa`]) and
+//!    [`auto_levels`] sets **both** Top and the range: `Top = p99.5 + 5 dB`, at least
+//!    median + 35 dB, the range 30–120 dB so that the noise floor (median) sits 6 dB above
+//!    Bottom. An **empty band** (median on SA's floor, ≤ [`EMPTY_FLOOR_DB`], with signals
+//!    more than 30 dB above it — e.g. a band outside a filter's pass band) takes the floor from
+//!    the occupied values. [`histogram`] gives the distribution of the visible levels for the
+//!    colour control. HRes (`sa_dsp::hres`) is a display post-process: the levels are taken
+//!    from the plain tiles, so toggling it keeps Top and the range.
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -91,6 +93,18 @@ pub fn level_stats(
     f_lo: f64,
     f_hi: f64,
 ) -> Option<LevelStats> {
+    visible_values(tiles, t0, t1, f_lo, f_hi).and_then(stats_of)
+}
+
+/// The finite dB values of the tiles inside `[t0, t1] × [f_lo, f_hi]`, uniformly
+/// sub-sampled to at most [`MAX_SAMPLES`]; `None` if nothing is visible.
+pub fn visible_values(
+    tiles: &[Arc<Tile>],
+    t0: f64,
+    t1: f64,
+    f_lo: f64,
+    f_hi: f64,
+) -> Option<Vec<f32>> {
     // Visible column / bin ranges per tile.
     let ranges: Vec<((usize, usize), (usize, usize))> = tiles
         .iter()
@@ -113,17 +127,6 @@ pub fn level_stats(
     if total == 0 {
         return None;
     }
-    // HRes: the measured drop of the floor over the visible columns (median of the plain
-    // medians − median of the HRes medians), so the level rule sees the floor the plain view
-    // would have (step 5 of the module docs).
-    let floor_drop = hres_floor_drop(tiles.iter().zip(&ranges).flat_map(|(t, ((c0, c1), _))| {
-        let m: &[[f32; 2]] = if t.hres_medians.len() == t.cols {
-            &t.hres_medians[*c0..*c1]
-        } else {
-            &[]
-        };
-        m.iter().copied()
-    }));
     let stride = total.div_ceil(MAX_SAMPLES).max(1);
     let mut vals = Vec::with_capacity(total.min(MAX_SAMPLES) + 1);
     let mut k = 0usize;
@@ -143,10 +146,7 @@ pub fn level_stats(
             k += n;
         }
     }
-    stats_of(vals).map(|mut st| {
-        st.median_db += floor_drop;
-        st
-    })
+    Some(vals)
 }
 
 /// Statistics of a whole sonogram given as plain dB values (e.g. the CLI's rendered
@@ -166,34 +166,7 @@ pub fn level_stats_values(data: &[f32]) -> Option<LevelStats> {
 /// Automatic Top level (dB) of a whole sonogram of dB values (see [`level_stats_values`],
 /// [`auto_top_db`]); `None` if no value is finite.
 pub fn auto_top_db_values(data: &[f32], image_db: f32) -> Option<f32> {
-    auto_top_db_values_with(data, image_db, 0.0)
-}
-
-/// HRes floor drop of columns given as `[plain, HRes]` medians: the median of the plain
-/// medians minus the median of the HRes medians (0 for no columns). Medians, not a mean of
-/// per-column differences: pooled columns' differences are skewed (a mean ran 1–2 dB low).
-pub fn hres_floor_drop(medians: impl Iterator<Item = [f32; 2]>) -> f32 {
-    let (mut a, mut b): (Vec<f32>, Vec<f32>) = medians
-        .filter(|m| m[0] > SILENCE_DB && m[1] > SILENCE_DB)
-        .map(|m| (m[0], m[1]))
-        .unzip();
-    if a.is_empty() {
-        return 0.0;
-    }
-    let mid = a.len() / 2;
-    let pa = *a.select_nth_unstable_by(mid, f32::total_cmp).1;
-    let pb = *b.select_nth_unstable_by(mid, f32::total_cmp).1;
-    pa - pb
-}
-
-/// [`auto_top_db_values`] of an HRes sonogram: `floor_drop_db` is its measured floor drop
-/// ([`hres_floor_drop`] of `sa_dsp::stft::Spectrogram::medians`), added back to the median
-/// (step 5).
-pub fn auto_top_db_values_with(data: &[f32], image_db: f32, floor_drop_db: f32) -> Option<f32> {
-    level_stats_values(data).map(|mut s| {
-        s.median_db += floor_drop_db;
-        auto_top_db(&s, image_db)
-    })
+    level_stats_values(data).map(|s| auto_top_db(&s, image_db))
 }
 
 /// [`auto_top_db_values`] of column-major data (`bins` values per column) restricted to the
@@ -206,30 +179,17 @@ pub fn auto_top_db_band(
     band: Option<(f64, f64)>,
     image_db: f32,
 ) -> Option<f32> {
-    auto_top_db_band_with(data, bins, freq_of, band, image_db, 0.0)
-}
-
-/// [`auto_top_db_band`] of an HRes sonogram with the measured median drop `floor_drop_db`
-/// ([`auto_top_db_values_with`]).
-pub fn auto_top_db_band_with(
-    data: &[f32],
-    bins: usize,
-    freq_of: impl Fn(usize) -> f64,
-    band: Option<(f64, f64)>,
-    image_db: f32,
-    floor_drop_db: f32,
-) -> Option<f32> {
     let keep: Vec<bool> = (0..bins)
         .map(|k| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(k))))
         .collect();
     if bins == 0 || !keep.iter().any(|&k| k) || keep.iter().all(|&k| k) {
-        return auto_top_db_values_with(data, image_db, floor_drop_db);
+        return auto_top_db_values(data, image_db);
     }
     let vals: Vec<f32> = data
         .chunks(bins)
         .flat_map(|col| col.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v))
         .collect();
-    auto_top_db_values_with(&vals, image_db, floor_drop_db)
+    auto_top_db_values(&vals, image_db)
 }
 
 /// The band whose statistics set the automatic level of a document made by `op` (step 4):
@@ -274,7 +234,7 @@ pub fn auto_top_db(s: &LevelStats, image_db: f32) -> f32 {
     auto_top_rule(s, image_db)
 }
 
-/// Shared rule of [`auto_top_db`] (the statistics' median already corrected for HRes).
+/// Shared rule of [`auto_top_db`].
 fn auto_top_rule(s: &LevelStats, image_db: f32) -> f32 {
     // Upper bound: the floor FLOOR_MARGIN_DB above the bottom of the palette. The lower bound
     // gives way to it when Image is narrow, so the floor is never drawn black.
@@ -291,29 +251,114 @@ pub fn with_hysteresis(current: Option<f32>, new: f32) -> f32 {
     }
 }
 
+/// SA levels below this (dB) are SA's floor (less than ≈ 1.4 16-bit steps per bin): an empty
+/// band (step 5).
+pub const EMPTY_FLOOR_DB: f32 = 3.0;
+/// Signals this far above an empty band's floor make it "empty" rather than a quiet view.
+pub const EMPTY_SIGNAL_DB: f32 = 30.0;
+/// Range of the automatic levels (dB).
+pub const AUTO_RANGE_DB: (f32, f32) = (30.0, 120.0);
+
+/// dBFS values (e.g. [`visible_values`]) converted to SA levels with factor `k`
+/// (`sa_dsp::level::sa_level`); digital silence (≤ [`SILENCE_DB`]) is left out unless
+/// everything is silent.
+pub fn sa_values(mut vals: Vec<f32>, k: f32) -> Vec<f32> {
+    if vals.iter().any(|&v| v > SILENCE_DB) {
+        vals.retain(|&v| v > SILENCE_DB);
+    }
+    for v in &mut vals {
+        *v = sa_dsp::level::sa_level(*v, k);
+    }
+    vals
+}
+
+/// Statistics of SA levels ([`sa_values`]) with the empty-band rule of step 5: when the median
+/// is on SA's floor (≤ [`EMPTY_FLOOR_DB`]) and the high percentile is more than
+/// [`EMPTY_SIGNAL_DB`] above it, the median is taken over the occupied values (> the floor).
+pub fn stats_sa(vals: Vec<f32>) -> Option<LevelStats> {
+    let occupied: Vec<f32> = vals
+        .iter()
+        .copied()
+        .filter(|&v| v > EMPTY_FLOOR_DB)
+        .collect();
+    let mut st = stats_of(vals)?;
+    if st.median_db <= EMPTY_FLOOR_DB
+        && st.high_db > st.median_db + EMPTY_SIGNAL_DB
+        && let Some(o) = stats_of(occupied)
+    {
+        st.median_db = o.median_db;
+    }
+    Some(st)
+}
+
+/// Automatic levels of the colour control, `(top, range)` in dB (step 5):
+/// `top = p99.5 + 5 dB`, at least median + [`MIN_ABOVE_FLOOR_DB`]; the range puts the median
+/// [`FLOOR_MARGIN_DB`] above Bottom, limited to [`AUTO_RANGE_DB`] (Top comes down when the
+/// range is at its maximum).
+pub fn auto_levels(s: &LevelStats) -> (f32, f32) {
+    let (rmin, rmax) = AUTO_RANGE_DB;
+    let top = (s.high_db + HEADROOM_DB)
+        .max(s.median_db + MIN_ABOVE_FLOOR_DB)
+        .min(s.median_db + rmax - FLOOR_MARGIN_DB);
+    let range = (top - s.median_db + FLOOR_MARGIN_DB).clamp(rmin, rmax);
+    (top, range)
+}
+
+/// Histogram of levels (dB) for the colour control.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    /// Lower edge of bin 0 (dB).
+    pub lo_db: f32,
+    /// Bin width (dB).
+    pub bin_db: f32,
+    /// Values per bin.
+    pub counts: Vec<u32>,
+}
+
+impl Histogram {
+    /// Largest count (0 when empty).
+    pub fn max_count(&self) -> u32 {
+        self.counts.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// Bin width of the colour control's histogram (dB).
+pub const HISTOGRAM_BIN_DB: f32 = 0.5;
+
+/// Histogram of the finite `vals` in bins of `bin_db` from the lowest value (aligned to a
+/// multiple of `bin_db`) to the highest; at most 4096 bins (wider bins beyond). `None` if no
+/// value is finite.
+pub fn histogram(vals: &[f32], bin_db: f32) -> Option<Histogram> {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &v in vals.iter().filter(|v| v.is_finite()) {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if !lo.is_finite() {
+        return None;
+    }
+    let mut bin = bin_db.max(1e-3);
+    while (hi - lo) / bin > 4096.0 {
+        bin *= 2.0;
+    }
+    let lo_db = (lo / bin).floor() * bin;
+    let n = (((hi - lo_db) / bin).floor() as usize + 1).max(1);
+    let mut counts = vec![0u32; n];
+    for &v in vals.iter().filter(|v| v.is_finite()) {
+        let i = (((v - lo_db) / bin).floor().max(0.0) as usize).min(n - 1);
+        counts[i] += 1;
+    }
+    Some(Histogram {
+        lo_db,
+        bin_db: bin,
+        counts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sonogram::TileKey;
-
-    /// HRes: tiles carry each column's plain and HRes medians; the statistics' median is
-    /// corrected by median(plain) − median(HRes) of the visible columns.
-    #[test]
-    fn hres_floor_drop_corrects_the_median() {
-        let mut t = (*tile(10, 20, |_, k| -80.0 + k as f32)).clone();
-        let plain = level_stats(&[Arc::new(t.clone())], 0.0, 10.0, -1e9, 1e9).unwrap();
-        t.hres_medians = (0..10)
-            .map(|c| [-70.0 + c as f32, -82.5 + c as f32])
-            .collect();
-        let hres = level_stats(&[Arc::new(t)], 0.0, 10.0, -1e9, 1e9).unwrap();
-        assert!((hres.median_db - plain.median_db - 12.5).abs() < 1e-4);
-        assert_eq!(hres.high_db, plain.high_db);
-        assert_eq!(
-            hres_floor_drop([[-50.0, -60.0], [-40.0, -45.0], [-30.0, -50.0]].into_iter()),
-            10.0
-        );
-        assert_eq!(hres_floor_drop(std::iter::empty()), 0.0);
-    }
 
     fn tile(cols: usize, bins: usize, f: impl Fn(usize, usize) -> f32) -> Arc<Tile> {
         let mut data = Vec::with_capacity(cols * bins);
@@ -329,6 +374,7 @@ mod tests {
                 blevel: 0,
                 index: 0,
                 band: 0,
+                variant: 0,
             },
             first_col: 0,
             pool: 1,
@@ -342,7 +388,6 @@ mod tests {
             f0: 0.0,
             df: 1.0,
             peaks: vec![0.0; cols],
-            hres_medians: Vec::new(),
             data,
         })
     }
@@ -580,5 +625,60 @@ mod tests {
         assert_eq!(with_hysteresis(None, -40.0), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -40.9), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -42.0), -42.0);
+    }
+
+    /// SA levels: silence is dropped, the strong values map 1:1 in dB, the automatic levels
+    /// put the floor 6 dB above Bottom.
+    #[test]
+    fn sa_levels_and_auto_range() {
+        let k = 16384.0; // rectangular window, real signal
+        let floor = -100.0f32; // ≈ 0.25 16-bit steps → ≈ 1.9 dB SA
+        let mut vals = vec![floor; 990];
+        vals.extend(std::iter::repeat_n(-20.0f32, 10));
+        vals.extend(std::iter::repeat_n(sa_dsp::FLOOR_DB, 500));
+        let sa = sa_values(vals, k);
+        assert_eq!(sa.len(), 1000, "silence dropped");
+        let st = stats_sa(sa.clone()).unwrap();
+        // The floor (≈ 1.9 dB) with strong signals ≈ 64 dB: an empty band, the occupied values
+        // set the median.
+        assert!(st.median_db > 60.0, "{st:?}");
+        // A quiet view without strong signals keeps its own floor.
+        let quiet: Vec<f32> = sa.iter().copied().filter(|&v| v < 10.0).collect();
+        let st = stats_sa(quiet).unwrap();
+        assert!(st.median_db < 3.0, "{st:?}");
+
+        // A normal view: floor 30 dB, lines at 70 dB.
+        let mut v = vec![30.0f32; 990];
+        v.extend(std::iter::repeat_n(70.0f32, 10));
+        let st = stats_sa(v).unwrap();
+        let (top, range) = auto_levels(&st);
+        assert!((top - 75.0).abs() < 1e-3, "{top}");
+        assert!((range - 51.0).abs() < 1e-3, "{range}");
+        assert!((top - range - (st.median_db - FLOOR_MARGIN_DB)).abs() < 1e-3);
+        // Noise only: Top 35 dB above the floor, range 41 dB.
+        let st = stats_sa(vec![30.0; 100]).unwrap();
+        assert_eq!(auto_levels(&st), (65.0, 41.0));
+        // A huge carrier: range capped at 120 dB, Top comes down so the floor stays visible.
+        let mut v = vec![0.5f32; 990];
+        v.extend(std::iter::repeat_n(300.0f32, 10));
+        let st = stats_of(v).unwrap();
+        let (top, range) = auto_levels(&st);
+        assert_eq!(range, 120.0);
+        assert!((top - (0.5 + 114.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn histogram_bins() {
+        let h = histogram(&[0.0, 0.2, 0.6, 2.4, f32::NAN], 0.5).unwrap();
+        assert_eq!((h.lo_db, h.bin_db), (0.0, 0.5));
+        assert_eq!(h.counts, vec![2, 1, 0, 0, 1]);
+        assert_eq!(h.max_count(), 2);
+        assert!(histogram(&[f32::NAN], 0.5).is_none());
+        let h = histogram(&[-3.3, 5.0], 0.5).unwrap();
+        assert_eq!(h.lo_db, -3.5);
+        assert_eq!(h.counts.iter().sum::<u32>(), 2);
+        // Very wide spread: bins widen, at most 4096 of them.
+        let h = histogram(&[-300.0, 3000.0], 0.5).unwrap();
+        assert!(h.counts.len() <= 4097 && h.bin_db > 0.5);
     }
 }

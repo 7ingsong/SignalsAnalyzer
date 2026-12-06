@@ -2,7 +2,8 @@
 //!
 //! * [`window`]: window functions (WinF) with coherent gain and ENBW.
 //! * [`stft`]: the sonogram STFT engine (SizeFFT, Shear, WinF, per-column peak for ALC).
-//! * [`hres`]: HRes (SA 6.1.2.0), the wavelet-based line-enhancing sonogram mode.
+//! * [`level`]: SA's sonogram level scale `20·log10(|X|/N + 1)` (0 dB = silence) and ALC.
+//! * [`hres`]: HRes (SA 6.1.2.0), SA's unsharp-mask sharpening along frequency.
 //! * [`fir`]: FIR design (Kaiser windowed sinc, frequency sampling) and zero-phase FFT
 //!   overlap-save filtering.
 //! * [`spectral`]: band filters (T-3, T-4, T-5), frequency shift (T-20), band translation
@@ -32,6 +33,7 @@ pub mod hres;
 pub mod iir;
 pub mod interp;
 pub mod involution;
+pub mod level;
 pub mod measure;
 pub mod pointwise;
 pub mod progress;

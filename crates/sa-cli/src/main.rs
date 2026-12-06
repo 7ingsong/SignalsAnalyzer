@@ -400,24 +400,28 @@ struct SonogramArgs {
     /// Kaiser β.
     #[arg(long, default_value_t = 8.0)]
     beta: f64,
-    /// Image: dynamic range in dB.
-    #[arg(long, default_value_t = 50.0)]
-    image: f32,
-    /// Level at the top of the palette, dBFS. Default: the automatic level of the app's
-    /// sonogram (Top = 99.5th percentile + 5 dB, kept between median + 35 dB and
-    /// median + Image − 6 dB), so weak recordings (e.g. −60 dBFS) are not drawn black. Give a
-    /// value (e.g. `--top 0`) to fix it. For a Filter result (Signals Analyzer metadata) the
-    /// level comes from the kept band, as in the app.
+    /// Image: dynamic range (Top − Bottom) in dB. Default: automatic with the SA scale (as the
+    /// app's colour control: the noise floor 6 dB above Bottom, 30–120 dB), 50 dB with dBFS.
+    #[arg(long)]
+    image: Option<f32>,
+    /// Level at the top of the palette, in dB of `--scale`. Default: the automatic level of
+    /// the app's sonogram (Top = 99.5th percentile + 5 dB, at least median + 35 dB), so weak
+    /// recordings are not drawn black. Give a value to fix it. For a Filter result (Signals
+    /// Analyzer metadata) the level comes from the kept band, as in the app.
     #[arg(long, allow_negative_numbers = true)]
     top: Option<f32>,
+    /// Level scale: `sa` — SA's 20·log10(|X|/N + 1) on the 16-bit scale (0 dB = silence,
+    /// ≈ 96 dB = 16-bit range), as the app; `dbfs` — 0 dBFS = full-scale tone.
+    #[arg(long, default_value = "sa")]
+    scale: String,
     /// ALC: normalize every FFT block by its strongest component.
     #[arg(long)]
     alc: bool,
-    /// HRes (SA 6.1.2.0): wavelet-based mode that lowers the noise floor and brings out
-    /// spectral lines (clock lines, harmonics); line levels are kept.
+    /// HRes (SA 6.1.2.0): SA's sharpening (unsharp mask) along frequency — narrower traces,
+    /// darker floor; each column is rescaled to its strongest signal (do not measure levels).
     #[arg(long)]
     hres: bool,
-    /// Palette: sa, gray, viridis, inferno.
+    /// Palette: sa, gray, viridis, inferno, green.
     #[arg(long, default_value = "sa")]
     palette: String,
     /// Maximum image width; FFT columns are max-pooled to fit.
@@ -1663,11 +1667,15 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         .with_context(|| format!("unknown window '{}'", a.win))?;
     let palette = sa_render::Palette::parse(&a.palette)
         .with_context(|| format!("unknown palette '{}'", a.palette))?;
+    let sa_scale = match a.scale.to_ascii_lowercase().as_str() {
+        "sa" => true,
+        "dbfs" => false,
+        other => bail!("unknown scale '{other}' (sa, dbfs)"),
+    };
     let params = sa_dsp::StftParams {
         fft_size: a.fft,
         hop: a.hop.unwrap_or(a.fft),
         window,
-        hres: a.hres,
     };
     let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
     let sig = doc.signal;
@@ -1678,42 +1686,17 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     }
     let pool = cols.div_ceil(a.max_width.max(1)).max(1);
     let factor = stft.n_bins().div_ceil(a.max_height.max(1)).max(1);
-    // HRes works on the displayed column: pool the bins inside the STFT engine (before HRes),
-    // as the app's tiles do; the measured floor drop corrects the automatic level.
-    let (data, bins, peaks, floor_drop) = if a.hres {
-        let out_cols = cols.div_ceil(pool);
-        let nb = stft.pooled_bins(factor);
-        let mut data = vec![0.0f32; out_cols * nb];
-        let mut peaks = vec![0.0f32; out_cols];
-        let mut medians = vec![[0.0f32; 2]; out_cols];
-        stft.compute_region_ext(
-            &sig.samples,
-            0,
-            pool,
-            factor,
-            0..nb,
-            &mut data,
-            &mut peaks,
-            Some(&mut medians),
-            &|| false,
-        )
-        .map_err(|_| anyhow::anyhow!("cancelled"))?;
-        let drop = sa_analysis::levels::hres_floor_drop(medians.into_iter());
-        (data, nb, peaks, drop)
+    let spec = stft.compute_all(&sig.samples, pool);
+    let (data, bins) = if factor > 1 {
+        pool_bins(&spec.data, spec.bins, factor)
     } else {
-        let spec = stft.compute_all(&sig.samples, pool);
-        let (data, bins) = if factor > 1 {
-            pool_bins(&spec.data, spec.bins, factor)
-        } else {
-            (spec.data, spec.bins)
-        };
-        (data, bins, spec.peaks, 0.0)
+        (spec.data, spec.bins)
     };
-    // Top: given, or the app's automatic level of the whole picture (not used with ALC,
-    // which normalizes every column by itself).
-    let (top_db, auto) = match a.top {
-        Some(t) => (t, false),
-        None if a.alc => (0.0, false),
+    let k = sa_dsp::level::sa_level_k(&params, sig.samples.kind()) as f32;
+    // Levels come from the plain picture (HRes distorts them), as in the app.
+    let (top_db, range_db, auto) = match a.top {
+        Some(t) => (t, a.image.unwrap_or(50.0), false),
+        None if a.alc => (0.0, a.image.unwrap_or(50.0), false),
         None => {
             // A Filter result: the kept band only (as the app, `levels::level_band`).
             let band = doc.op.as_ref().and_then(sa_analysis::levels::level_band);
@@ -1727,21 +1710,85 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                     b * sr / n
                 }
             };
-            (
-                sa_analysis::levels::auto_top_db_band_with(
-                    &data, bins, freq_of, band, a.image, floor_drop,
+            if sa_scale {
+                let keep: Vec<bool> = (0..bins)
+                    .map(|i| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(i))))
+                    .collect();
+                let all = !keep.iter().any(|&x| x);
+                let vals: Vec<f32> = data
+                    .chunks(bins.max(1))
+                    .flat_map(|col| {
+                        col.iter()
+                            .zip(&keep)
+                            .filter(|(_, k)| all || **k)
+                            .map(|(v, _)| *v)
+                    })
+                    .collect();
+                let stride = vals.len().div_ceil(sa_analysis::levels::MAX_SAMPLES).max(1);
+                let vals: Vec<f32> = vals
+                    .into_iter()
+                    .step_by(stride)
+                    .filter(|v| v.is_finite())
+                    .collect();
+                match sa_analysis::levels::stats_sa(sa_analysis::levels::sa_values(vals, k)) {
+                    Some(st) => {
+                        let (top, range) = sa_analysis::levels::auto_levels(&st);
+                        match a.image {
+                            // A given range keeps the floor rule of the Image box.
+                            Some(r) => (sa_analysis::levels::auto_top_db(&st, r), r, true),
+                            None => (top, range, true),
+                        }
+                    }
+                    None => (80.0, a.image.unwrap_or(80.0), true),
+                }
+            } else {
+                let image = a.image.unwrap_or(50.0);
+                (
+                    sa_analysis::levels::auto_top_db_band(&data, bins, freq_of, band, image)
+                        .unwrap_or(0.0),
+                    image,
+                    true,
                 )
-                .unwrap_or(0.0),
-                true,
-            )
+            }
         }
+    };
+    // HRes (SA's method) on the displayed columns: one image pixel per pooled bin.
+    let (data, peaks) = if a.hres {
+        let len = sa_dsp::hres::hres_kernel_bins(
+            sa_dsp::hres::hres_kernel_px(bins as f64, bins as f64),
+            1.0,
+        );
+        let mut d = data;
+        let mut p = spec.peaks;
+        let mut scratch = Vec::new();
+        for (col, pk) in d.chunks_mut(bins.max(1)).zip(p.iter_mut()) {
+            for v in col.iter_mut() {
+                *v = sa_dsp::level::sa_level(*v, k);
+            }
+            sa_dsp::hres::hres_column(col, len, &mut scratch);
+            *pk = sa_dsp::FLOOR_DB;
+            for v in col.iter_mut() {
+                *v = sa_dsp::level::dbfs_from_sa_level(*v, k);
+                *pk = pk.max(*v);
+            }
+        }
+        (d, p)
+    } else {
+        (data, spec.peaks)
     };
     let map = sa_render::LevelMap {
         top_db,
-        range_db: a.image,
+        range_db,
         alc: a.alc,
     };
-    let img = sa_render::render_columns(&data, &peaks, bins, &map, palette);
+    let img = sa_render::render_columns_scaled(
+        &data,
+        &peaks,
+        bins,
+        &map,
+        palette,
+        if sa_scale { k } else { 0.0 },
+    );
     img.save_png(&a.output)
         .with_context(|| format!("writing {}", a.output.display()))?;
     writeln!(
@@ -1759,9 +1806,9 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     if !a.alc {
         writeln!(
             out,
-            "  Top {top_db:.1} dBFS{}, Image {} dB",
+            "  Top {top_db:.1} {}{}, Image {range_db:.1} dB",
+            if sa_scale { "dB (SA)" } else { "dBFS" },
             if auto { " (auto)" } else { "" },
-            a.image
         )?;
     }
     Ok(())

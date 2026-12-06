@@ -3532,6 +3532,7 @@ dependencies = [
  "naga",
  "png",
  "sa-analysis",
+ "sa-dsp",
  "serde",
 ]
 

@@ -262,9 +262,9 @@ const FIRST_STEPS: &[Step] = &[
     ),
     step(
         "Set the V markers (time)",
-        "Left-drag in an empty area of the sonogram from about 2 s to 6 s. The two vertical \
-         V markers select a time fragment: it is the input of Copy, ACF, ADP and the modules. \
-         Drag a marker line to move only that line.",
+        "Left-drag horizontally in the sonogram from about 2 s to 6 s. The two vertical V \
+         markers select a time fragment, the input of Copy, ACF, ADP and the modules. Drag a \
+         line to move it; a diagonal drag sets V and H at once.",
         Anchor::Win(SRC),
         Task::VMarkers {
             doc: "src",

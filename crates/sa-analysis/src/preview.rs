@@ -133,7 +133,6 @@ pub fn compute(
             fft_size: fft,
             hop: fft,
             window: WindowKind::Hann,
-            hres: false,
         },
         kind,
     )

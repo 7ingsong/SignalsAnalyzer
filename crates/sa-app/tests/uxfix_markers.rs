@@ -121,7 +121,7 @@ fn each_line_independently_and_past_the_opposite() {
 #[test]
 fn new_pairs() {
     let empty = Selection::default();
-    // Left drag: new V pair, H untouched (None).
+    // Left drag: the V × H rectangle (both pairs in one motion).
     let r = drag(
         empty,
         Zone::Plot,
@@ -131,6 +131,18 @@ fn new_pairs() {
         300,
         10.0,
         &[(100, 99.0)],
+    );
+    assert_eq!((r.time, r.freq), (Some((100, 300)), Some((10.0, 99.0))));
+    // A horizontal left drag: new V pair, H untouched (None).
+    let r = drag(
+        empty,
+        Zone::Plot,
+        None,
+        Button::Primary,
+        NONE,
+        300,
+        10.0,
+        &[(100, 10.0)],
     );
     assert_eq!((r.time, r.freq), (Some((100, 300)), None));
     // Shift-drag / right-drag: new H pair, keeps existing V.
@@ -166,7 +178,7 @@ fn new_pairs() {
             1,
             1.0
         ),
-        Drag::Rect(..)
+        Drag::Rect { .. }
     ));
     // Right-drag + Cmd: still H (right button = H pair).
     assert_eq!(
@@ -185,7 +197,7 @@ fn new_pairs() {
         &[(7000, 0.0)],
     );
     assert_eq!((r.time, r.freq), (Some((5000, 7000)), sel().freq));
-    // Zero-length drag: degenerate but valid.
+    // Zero-length drag: no zero-size selection.
     let r = drag(
         empty,
         Zone::Plot,
@@ -196,7 +208,7 @@ fn new_pairs() {
         0.0,
         &[(42, 0.0)],
     );
-    assert_eq!(r.time, Some((42, 42)));
+    assert_eq!(r, empty);
 }
 
 #[test]

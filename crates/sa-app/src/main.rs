@@ -9,6 +9,7 @@ mod aof_view;
 mod app;
 mod audio;
 mod bits_view;
+mod color_strip;
 mod commands;
 mod explorer;
 mod export;
@@ -72,13 +73,14 @@ struct Args {
     /// Kaiser β for --win kaiser.
     #[arg(long, default_value_t = 8.0)]
     beta: f64,
-    /// Initial palette: sa, gray, viridis, inferno.
+    /// Initial palette: sa, gray, viridis, inferno, green.
     #[arg(long)]
     palette: Option<String>,
     /// Initial Image (dynamic range, dB).
     #[arg(long)]
     image: Option<f32>,
-    /// Fixed Top level in dB (default: automatic level from the visible sonogram).
+    /// Fixed Top level in SA's dB (0 = silence; default: automatic levels from the visible
+    /// sonogram).
     #[arg(long, allow_negative_numbers = true)]
     top: Option<f32>,
     /// Load stereo files given on the command line as I/Q without asking (RAW: interleaved
@@ -107,9 +109,12 @@ struct Args {
     /// Turn ALC on.
     #[arg(long)]
     alc: bool,
-    /// Turn HRes on (SA 6.1.2.0 wavelet line-enhancing mode).
+    /// Turn HRes on (SA 6.1.2.0: sharpening along frequency).
     #[arg(long)]
     hres: bool,
+    /// Draw stretched sonograms blocky (nearest) instead of bicubic.
+    #[arg(long)]
+    no_interp: bool,
     /// Initial time zoom A:B seconds.
     #[arg(long, value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     view_time: Option<(f64, f64)>,
@@ -386,6 +391,7 @@ fn main() -> eframe::Result {
         palette,
         alc: args.alc,
         hres: args.hres,
+        no_interp: args.no_interp,
         show_waveform: args.waveform,
         image_db: args.image,
         top_db: args.top,

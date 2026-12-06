@@ -13,5 +13,8 @@ pub mod colormap;
 pub mod gpu;
 pub mod image;
 
-pub use colormap::{BACKGROUND, LevelMap, Palette, RgbaImage, render_columns};
+pub use colormap::{
+    BACKGROUND, LevelMap, Palette, RgbaImage, display_resample, render_columns,
+    render_columns_scaled,
+};
 pub use image::ImageFormat;

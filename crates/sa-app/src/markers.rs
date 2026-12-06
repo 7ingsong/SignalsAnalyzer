@@ -4,9 +4,11 @@
 //!
 //! Mouse scheme (shown in the hint line under every sonogram):
 //! * drag a marker line (within [`PICK_PX`] px, resize cursor on hover) → moves only that line;
-//! * left-drag in an empty area → new V pair (time);
+//! * left-drag in an empty area → the dragged time × frequency rectangle sets the V and the H
+//!   markers in one motion; an axis the pointer moved less than [`MIN_RECT_PX`] along keeps
+//!   its markers (a horizontal drag sets only V, a vertical one only H, a click nothing);
 //! * Shift + left-drag, or right-drag → new H pair (frequency);
-//! * Cmd/Ctrl + left-drag → new V × H rectangle (both pairs at once);
+//! * Cmd/Ctrl + left-drag → the same rectangle;
 //! * drag on the frequency axis → H pair, on the time axis → V pair;
 //! * middle-drag, wheel / two-finger scroll → pan time;
 //! * double-click → all markers off; double-click again → back on;
@@ -16,6 +18,9 @@ use sa_core::Selection;
 
 /// Pick distance of a marker line in points.
 pub const PICK_PX: f32 = 5.0;
+/// A rectangle drag sets the markers of an axis only when the pointer moved more than this
+/// (points) along it.
+pub const MIN_RECT_PX: f32 = 4.0;
 
 /// One of the four marker lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,12 +105,38 @@ pub enum Drag {
     V(usize),
     /// H markers: the other end stays at this frequency (Hz).
     H(f64),
-    /// New V × H rectangle from this corner.
-    Rect(usize, f64),
+    /// New V × H rectangle from the corner `(s0, f0)`. `orig`: the selection at the press,
+    /// kept on an axis the pointer has not moved more than `min_ds` samples / `min_df` Hz
+    /// along ([`Drag::with_min_extent`]).
+    Rect {
+        s0: usize,
+        f0: f64,
+        orig: Selection,
+        min_ds: usize,
+        min_df: f64,
+    },
     /// Panning the time axis.
     Pan,
     /// Dragging the scroll-bar thumb; offset of the grab point from `t0` in seconds.
     Thumb(f64),
+}
+
+impl Drag {
+    /// A rectangle drag ([`Drag::Rect`]) that changes the markers of an axis only past
+    /// `min_ds` samples / `min_df` Hz (e.g. [`MIN_RECT_PX`] converted to the plot's scale);
+    /// other drags are returned unchanged.
+    pub fn with_min_extent(self, min_ds: usize, min_df: f64) -> Drag {
+        match self {
+            Drag::Rect { s0, f0, orig, .. } => Drag::Rect {
+                s0,
+                f0,
+                orig,
+                min_ds,
+                min_df: min_df.max(0.0),
+            },
+            d => d,
+        }
+    }
 }
 
 /// Start a drag at sample `s` / frequency `f` (the press position), with `hit` the marker
@@ -152,11 +183,18 @@ pub fn begin(
             }
         }
     }
+    let rect = Drag::Rect {
+        s0: s,
+        f0: f,
+        orig: *sel,
+        min_ds: 0,
+        min_df: 0.0,
+    };
     match button {
         Button::Secondary => Drag::H(f),
-        _ if mods.command => Drag::Rect(s, f),
+        _ if mods.command => rect,
         _ if mods.shift => Drag::H(f),
-        _ => Drag::V(s),
+        _ => rect,
     }
 }
 
@@ -165,7 +203,24 @@ pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
     match drag {
         Drag::V(fixed) => sel.with_time(fixed, s),
         Drag::H(fixed) => sel.with_freq(fixed, f),
-        Drag::Rect(s0, f0) => sel.with_time(s0, s).with_freq(f0, f),
+        Drag::Rect {
+            s0,
+            f0,
+            orig,
+            min_ds,
+            min_df,
+        } => {
+            let mut r = sel;
+            r.time = orig.time;
+            r.freq = orig.freq;
+            if s.abs_diff(s0) > min_ds {
+                r = r.with_time(s0, s);
+            }
+            if (f - f0).abs() > min_df {
+                r = r.with_freq(f0, f);
+            }
+            r
+        }
         Drag::Pan | Drag::Thumb(_) => sel,
     }
 }
@@ -181,8 +236,9 @@ pub fn toggle(sel: &mut Selection, stash: &mut Option<Selection>) {
 }
 
 /// One-line help shown under the sonogram.
-pub const HINT: &str = "Drag: V markers · Shift-drag / right-drag: H markers · ⌘/Ctrl-drag: \
-                        V×H · drag a line to move it · double-click: markers off/on";
+pub const HINT: &str = "Drag: V×H rectangle (horizontal drag: V, vertical: H) · Shift-drag / \
+                        right-drag: H markers · drag a line to move it · double-click: markers \
+                        off/on";
 
 #[cfg(test)]
 mod tests {
@@ -270,10 +326,13 @@ mod tests {
     fn new_selections() {
         let s = Selection::default();
         let m = Mods::default();
+        // Plain drag: rectangle; an axis without motion keeps its markers.
         let d = begin(&s, Zone::Plot, None, Button::Primary, m, 10, 50.0);
-        assert_eq!(d, Drag::V(10));
-        let r = update(d, s, 40, 99.0);
+        assert!(matches!(d, Drag::Rect { s0: 10, .. }));
+        let r = update(d, s, 40, 50.0);
         assert_eq!((r.time, r.freq), (Some((10, 40)), None));
+        let r = update(d, s, 40, 99.0);
+        assert_eq!((r.time, r.freq), (Some((10, 40)), Some((50.0, 99.0))));
         // Shift-drag and right-drag: H pair.
         let shift = Mods { shift: true, ..m };
         assert_eq!(
@@ -309,7 +368,7 @@ mod tests {
             begin(&s, Zone::TimeAxis, None, Button::Primary, m, 3, 7.0),
             Drag::V(3)
         );
-        // A new V pair keeps existing H markers (and vice versa).
+        // A horizontal drag is a new V pair that keeps the existing H markers.
         let d = begin(&sel(), Zone::Plot, None, Button::Primary, m, 5000, 0.0);
         let r = update(d, sel(), 6000, 0.0);
         assert_eq!((r.time, r.freq), (Some((5000, 6000)), sel().freq));
@@ -328,5 +387,53 @@ mod tests {
         let mut e = Selection::default();
         toggle(&mut e, &mut stash);
         assert_eq!(e, Selection::default());
+    }
+
+    /// User request: one left-drag sets the V and the H markers to the dragged rectangle; an
+    /// axis moved less than the minimum extent keeps its markers (a click without a drag
+    /// never makes a zero-size selection, a sloppy horizontal drag sets only V); moving back
+    /// inside the minimum restores the markers of the press.
+    #[test]
+    fn drag_sets_the_rectangle() {
+        let old = sel();
+        let m = Mods::default();
+        // 100 samples / 20 Hz per MIN_RECT_PX.
+        let d = begin(&old, Zone::Plot, None, Button::Primary, m, 3000, 1000.0)
+            .with_min_extent(100, 20.0);
+        let r = update(d, old, 4000, 1500.0);
+        assert_eq!(
+            (r.time, r.freq),
+            (Some((3000, 4000)), Some((1000.0, 1500.0)))
+        );
+        // Any direction.
+        let r = update(d, old, 2000, 800.0);
+        assert_eq!(
+            (r.time, r.freq),
+            (Some((2000, 3000)), Some((800.0, 1000.0)))
+        );
+        // Mostly horizontal: only V; the H markers of the press stay.
+        let r = update(d, r, 4000, 1010.0);
+        assert_eq!((r.time, r.freq), (Some((3000, 4000)), old.freq));
+        // Mostly vertical: only H.
+        let r = update(d, old, 3050, 400.0);
+        assert_eq!((r.time, r.freq), (old.time, Some((400.0, 1000.0))));
+        // Back at the press point: the selection of the press.
+        assert_eq!(update(d, r, 3000, 1000.0), old);
+        // Without markers: a click-sized move creates nothing.
+        let e = Selection::default();
+        let d = begin(&e, Zone::Plot, None, Button::Primary, m, 10, 10.0).with_min_extent(5, 1.0);
+        assert_eq!(update(d, e, 12, 10.5), e);
+        // Grabbing a line still moves only that line; other drags ignore the extent.
+        let d = begin(
+            &old,
+            Zone::Plot,
+            Some(Line::VEnd),
+            Button::Primary,
+            m,
+            2000,
+            0.0,
+        )
+        .with_min_extent(100, 20.0);
+        assert_eq!(d, Drag::V(1000));
     }
 }

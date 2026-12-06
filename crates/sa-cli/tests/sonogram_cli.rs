@@ -80,7 +80,6 @@ fn expected_png(samples: &Samples, o: &Opts<'_>) -> Vec<u8> {
         fft_size: o.fft,
         hop: o.hop,
         window,
-        hres: false,
     };
     let stft = sa_dsp::Stft::new(p, samples.kind()).unwrap();
     let cols = stft.n_columns(samples.len());
@@ -142,6 +141,9 @@ fn run_case(input: &Path, iq: bool, samples: &Samples, o: &Opts<'_>, out: &Path)
         &mw,
         "--max-height",
         &mh,
+        // The library pipeline below is the dBFS mapping (`render_columns`).
+        "--scale",
+        "dbfs",
     ];
     if o.alc {
         args.push("--alc");
@@ -375,7 +377,6 @@ fn image_content_sanity() {
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::Hann,
-            hres: false,
         },
         sa_core::SignalKind::Real,
     )
@@ -520,7 +521,6 @@ fn weak_recording_auto_level() {
             fft_size: 1024,
             hop: 1024,
             window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),
-            hres: false,
         },
         samples.kind(),
     )
@@ -554,7 +554,7 @@ fn weak_recording_auto_level() {
 
     // CLI without --top: byte-identical to the automatic level, reported as auto.
     let png = d.join("auto.png");
-    let text = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    let text = ok(&["sonogram", s(&wav), "-o", s(&png), "--scale", "dbfs"]);
     assert!(text.contains("(auto)"), "{text}");
     assert!(
         std::fs::read(&png).unwrap() == expected_png(&samples, &o(top)),
@@ -563,8 +563,71 @@ fn weak_recording_auto_level() {
     keep(&png, "weak_auto.png");
     // --top overrides.
     let png0 = d.join("top0.png");
-    let text = ok(&["sonogram", s(&wav), "-o", s(&png0), "--top", "0"]);
+    let text = ok(&[
+        "sonogram",
+        s(&wav),
+        "-o",
+        s(&png0),
+        "--top",
+        "0",
+        "--scale",
+        "dbfs",
+    ]);
     assert!(!text.contains("(auto)"), "{text}");
     assert!(std::fs::read(&png0).unwrap() == expected_png(&samples, &o(0.0)));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The default scale is SA's (`20·log10(|X|/N + 1)`, GitHub issue #4): the PNG equals the
+/// library pipeline with `render_columns_scaled` and the automatic `(top, range)` of the
+/// colour control; the report names the scale.
+#[test]
+fn sa_scale_is_the_default() {
+    let d = dir("sa_scale");
+    let sr = 8000.0;
+    let n = 8000 * 2;
+    let samples = sa_gen::tone(sr, n, 1000.0, 0.1, 0.0);
+    let wav = d.join("tone.wav");
+    write_wav_file(&wav, &samples, sr, WavSampleFormat::Float32).unwrap();
+    let png = d.join("sa.png");
+    let text = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    assert!(text.contains("dB (SA) (auto)"), "{text}");
+    let p = sa_dsp::StftParams {
+        fft_size: 1024,
+        hop: 1024,
+        window: sa_dsp::WindowKind::parse("kaiser", 8.0).unwrap(),
+    };
+    let stft = sa_dsp::Stft::new(p, samples.kind()).unwrap();
+    let spec = stft.compute_all(&samples, 1);
+    let k = sa_dsp::level::sa_level_k(&p, samples.kind()) as f32;
+    let vals: Vec<f32> = spec
+        .data
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let st = sa_analysis::levels::stats_sa(sa_analysis::levels::sa_values(vals, k)).unwrap();
+    let (top, range) = sa_analysis::levels::auto_levels(&st);
+    // The tone (−20 dBFS) reads ≈ 57 dB in SA's scale: Top above it.
+    assert!(top > 55.0 && top < 75.0, "top {top}");
+    let img = sa_render::render_columns_scaled(
+        &spec.data,
+        &spec.peaks,
+        spec.bins,
+        &sa_render::LevelMap {
+            top_db: top,
+            range_db: range,
+            alc: false,
+        },
+        sa_render::Palette::Sa,
+        k,
+    );
+    let mut v = Vec::new();
+    img.write_png(&mut v).unwrap();
+    assert!(
+        std::fs::read(&png).unwrap() == v,
+        "differs from the library pipeline"
+    );
+    assert!(fails(&["sonogram", s(&wav), "-o", s(&png), "--scale", "x"]).contains("scale"));
     std::fs::remove_dir_all(&d).unwrap();
 }

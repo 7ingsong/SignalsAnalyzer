@@ -3,8 +3,10 @@
 //! Tiles from [`sa_analysis::SonogramModel`] are uploaded once as `R32Float` textures
 //! (width = bins, height = columns; bins split into chunks no wider than the device's
 //! `max_texture_dimension_2d`) plus a `cols × 1` peak texture for ALC, and kept in a GPU-side
-//! LRU cache keyed by `(model id, tile key)`. Image / ALC / palette are per-instance shader
-//! parameters, so changing them never re-uploads or recomputes anything.
+//! LRU cache keyed by `(model id, tile key)`. Image / ALC / palette, the level scale (SA's
+//! `20·log10(|X|/N + 1)` or dBFS) and the interpolation are per-instance shader parameters, so
+//! changing them never re-uploads or recomputes anything. HRes tiles (display post-process)
+//! have their own key (`TileKey::variant`).
 //!
 //! Usage: call [`SonogramRenderer::install`] once with the eframe `RenderState`, then each frame
 //! add `egui_wgpu::Callback::new_paint_callback(rect, SonogramCallback { .. })` to the painter.
@@ -29,6 +31,7 @@ struct Instance {
     uv: [f32; 4],
     foot: [f32; 4],
     map: [f32; 4],
+    scale: [f32; 4],
 }
 
 struct GpuChunk {
@@ -110,7 +113,8 @@ impl SonogramRenderer {
                     array_stride: std::mem::size_of::<Instance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4
+                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
+                        4 => Float32x4
                     ],
                 })],
             },
@@ -335,6 +339,11 @@ pub struct SonogramCallback {
     pub map: LevelMap,
     /// Palette.
     pub palette: Palette,
+    /// Level scale: SA's factor `k` (`sa_dsp::level::sa_level_k`), `≤ 0` for dBFS.
+    pub scale_k: f32,
+    /// Smooth (bicubic) interpolation where the image is stretched (GitHub issue #1);
+    /// compressing always keeps the maximum.
+    pub interp: bool,
     /// Frame number (e.g. `egui::Context::cumulative_frame_nr`); the GPU tile LRU never
     /// evicts tiles used in the current frame.
     pub frame: u64,
@@ -385,6 +394,7 @@ impl SonogramCallback {
                 if self.map.alc { 1.0 } else { 0.0 },
                 self.palette.index() as f32,
             ],
+            scale: [self.scale_k, if self.interp { 1.0 } else { 0.0 }, 0.0, 0.0],
         })
     }
 }
@@ -494,6 +504,7 @@ mod tests {
                 blevel: 0,
                 index: 0,
                 band: 0,
+                variant: 0,
             },
             first_col: 0,
             pool: 1,
@@ -508,7 +519,6 @@ mod tests {
             df: 10.0,
             data: Vec::new(),
             peaks: Vec::new(),
-            hres_medians: Vec::new(),
         }
     }
 
@@ -523,6 +533,8 @@ mod tests {
             size_px: [1000.0, 500.0],
             map: LevelMap::default(),
             palette: Palette::Viridis,
+            scale_k: 6000.0,
+            interp: true,
             frame: 1,
         }
     }
@@ -538,6 +550,7 @@ mod tests {
         assert!((i.foot[0] - 0.1).abs() < 1e-6); // 50 columns on 500 px
         assert!((i.foot[1] - 1.024).abs() < 1e-6);
         assert_eq!(i.map[3], 2.0);
+        assert_eq!(i.scale, [6000.0, 1.0, 0.0, 0.0]);
         // Tile outside the view: no instance.
         let mut c = cb();
         c.t0 = 20.0;

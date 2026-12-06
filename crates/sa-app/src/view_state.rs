@@ -27,6 +27,9 @@ pub struct ViewState {
     min_span_f: f64,
     /// "Zoom back" stack.
     history: Vec<Range>,
+    /// Largest time span set by [`ViewState::set_time_scale`] (a signal shorter than the
+    /// window at SA's scale); 0 = none.
+    fit_span: f64,
 }
 
 /// Fraction of the view that may be scrolled past either end of the file (the area without
@@ -56,6 +59,7 @@ impl ViewState {
             min_span_t: 16.0 / sr,
             min_span_f: (full_f.1 - full_f.0) / 32768.0,
             history: Vec::new(),
+            fit_span: 0.0,
         }
     }
 
@@ -83,15 +87,23 @@ impl ViewState {
         self.r.t1 - self.r.t0
     }
 
+    /// Largest time span: 1.5 × the duration, or the span of SA's scale for a signal shorter
+    /// than the window ([`ViewState::set_time_scale`]).
+    fn max_span_t(&self) -> f64 {
+        (self.duration * MAX_SPAN).max(self.fit_span)
+    }
+
     fn clamp(&mut self) {
         // Time: span limits, then position limits with overscroll.
-        let span = self
-            .span_t()
-            .clamp(self.min_span_t, self.duration * MAX_SPAN);
+        let span = self.span_t().clamp(self.min_span_t, self.max_span_t());
         let lo = -OVERSCROLL * span.min(self.duration);
         let hi = self.duration + OVERSCROLL * span.min(self.duration);
         let mut t0 = self.r.t0;
-        if span > hi - lo {
+        if span > self.duration * MAX_SPAN * (1.0 + 1e-9) {
+            // Only SA's scale gets here (a short signal at 1 FFT column per pixel): the signal
+            // from the left edge, the rest of the window without data (S-7).
+            t0 = 0.0;
+        } else if span > hi - lo {
             t0 = (lo + hi) / 2.0 - span / 2.0;
         } else {
             t0 = t0.clamp(lo, hi - span);
@@ -148,7 +160,7 @@ impl ViewState {
             return;
         }
         let a = (anchor - self.r.t0) / self.span_t();
-        let span = (self.span_t() / factor).clamp(self.min_span_t, self.duration * MAX_SPAN);
+        let span = (self.span_t() / factor).clamp(self.min_span_t, self.max_span_t());
         self.r.t0 = anchor - a * span;
         self.r.t1 = self.r.t0 + span;
         self.clamp();
@@ -164,6 +176,21 @@ impl ViewState {
         let new = (span / factor).clamp(self.min_span_f, self.full_f.1 - self.full_f.0);
         self.r.f_lo = anchor - a * new;
         self.r.f_hi = self.r.f_lo + new;
+        self.clamp();
+    }
+
+    /// SA's time scale (S-1, S-2): the window shows `span` seconds from `t0` — the caller
+    /// passes `span = width · hop / sr` for one FFT column per pixel, so a larger Shear fits
+    /// more signal into the window and a smaller one makes it wider than the window (the
+    /// scroll bar moves through it). A signal shorter than the window is shown from its
+    /// start, the rest without data. No zoom history.
+    pub fn set_time_scale(&mut self, t0: f64, span: f64) {
+        if !(t0.is_finite() && span.is_finite() && span > 0.0) {
+            return;
+        }
+        self.fit_span = span.max(self.duration * MAX_SPAN);
+        self.r.t0 = t0;
+        self.r.t1 = t0 + span;
         self.clamp();
     }
 
@@ -348,5 +375,33 @@ mod tests {
         v.set_freq(-100.0, 100.0);
         assert_eq!((v.r.f_lo, v.r.f_hi), (-100.0, 100.0));
         assert_eq!(v.full_freq(), (-500.0, 500.0));
+    }
+
+    /// SA's scale: the span follows the hop (one FFT column per pixel), keeps the left edge,
+    /// scrolls within the file; a signal shorter than the window starts at the left edge.
+    #[test]
+    fn time_scale_of_size_and_shear() {
+        let mut v = vs(); // 10 s at 8 kHz
+        // 1000 px, hop 1024 → 1000 · 1024 / 8000 = 128 s > 10 s: the whole signal from the
+        // left edge, the rest of the window without data.
+        v.set_time_scale(0.0, 1000.0 * 1024.0 / 8000.0);
+        assert_eq!((v.r.t0, v.r.t1), (0.0, 128.0));
+        // Panning cannot move it; zooming in works again.
+        v.pan_time(5.0);
+        assert_eq!(v.r.t0, 0.0);
+        // hop 16 → 2 s: the signal is wider than the window, the scroll bar moves.
+        v.set_time_scale(3.0, 1000.0 * 16.0 / 8000.0);
+        assert_eq!((v.r.t0, v.r.t1), (3.0, 5.0));
+        v.set_t0(8.5);
+        assert_eq!((v.r.t0, v.r.t1), (8.5, 10.5));
+        // Keeping the left edge is clamped like any pan (at most 1/4 window past the end).
+        v.set_time_scale(9.9, 2.0);
+        assert!((v.r.t1 - 10.5).abs() < 1e-12, "{:?}", v.r);
+        // Cmd+wheel zoom keeps working.
+        v.zoom_time(2.0, v.r.t0);
+        assert!((v.span_t() - 1.0).abs() < 1e-12);
+        v.set_time_scale(f64::NAN, 1.0);
+        v.set_time_scale(0.0, 0.0);
+        assert!((v.span_t() - 1.0).abs() < 1e-12);
     }
 }

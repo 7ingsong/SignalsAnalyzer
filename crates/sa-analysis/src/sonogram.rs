@@ -71,6 +71,9 @@ pub struct TileKey {
     pub index: u64,
     /// Band index along the frequency axis at this `blevel`.
     pub band: u32,
+    /// 0 for the tiles of the model; a display post-process of a tile (HRes,
+    /// [`hres_tile`]) gets a non-zero variant so caches keep both apart.
+    pub variant: u32,
 }
 
 /// A computed tile: `cols × bins` dB values (column-major) plus per-column peaks (ALC).
@@ -106,17 +109,12 @@ pub struct Tile {
     pub data: Vec<f32>,
     /// Per-column maximum dB over the whole spectrum.
     pub peaks: Vec<f32>,
-    /// HRes: per-column median of the tile's computed band before and after HRes
-    /// (`[plain, HRes]`, dB) for the automatic level ([`crate::levels::level_stats`]); empty
-    /// without HRes.
-    pub hres_medians: Vec<[f32; 2]>,
 }
 
 impl Tile {
     /// Memory used by the tile's values in bytes.
     pub fn bytes(&self) -> usize {
-        (self.data.len() + self.peaks.len() + 2 * self.hres_medians.len())
-            * std::mem::size_of::<f32>()
+        (self.data.len() + self.peaks.len()) * std::mem::size_of::<f32>()
     }
 
     /// Fractional local bin coordinate of frequency `f` (local bin `k` is centred at `k`).
@@ -676,6 +674,7 @@ impl SonogramModel {
             blevel,
             index: i as u64,
             band: b as u32,
+            variant: 0,
         };
 
         let mut exact = Vec::new();
@@ -825,6 +824,7 @@ impl SonogramModel {
                     blevel,
                     index: (c / layout.tile_span(level) as f64) as u64,
                     band,
+                    variant: 0,
                 };
                 if let Some(tile) = st.touch(&key) {
                     return tile.level_at(t, f);
@@ -949,7 +949,6 @@ fn compute_tiles(
     let nb = hi - lo;
     let mut data = vec![0.0f32; cols * nb];
     let mut peaks = vec![0.0f32; cols];
-    let mut drops = vec![[0.0f32; 2]; cols];
     let cancel = || {
         shared.cancel.load(Ordering::Acquire)
             || shared.cancel_in_flight.load(Ordering::Acquire)
@@ -957,7 +956,7 @@ fn compute_tiles(
     };
     layout
         .stft
-        .compute_region_ext(
+        .compute_region(
             samples,
             first_col,
             pool,
@@ -965,7 +964,6 @@ fn compute_tiles(
             lo..hi,
             &mut data,
             &mut peaks,
-            Some(&mut drops),
             &cancel,
         )
         .ok()?;
@@ -999,15 +997,59 @@ fn compute_tiles(
                     df,
                     data: d,
                     peaks: peaks.clone(),
-                    hres_medians: if layout.params.hres {
-                        drops.clone()
-                    } else {
-                        Vec::new()
-                    },
                 }
             })
             .collect(),
     )
+}
+
+/// HRes (SA's method, [`sa_dsp::hres`]) of a tile, a display post-process: every column is
+/// converted to SA's level ([`sa_dsp::level::sa_level`] with factor `k`), sharpened along
+/// frequency with an odd kernel of `len_bins` of the tile's (pooled) bins, and converted back
+/// to the dBFS-equivalent level ([`sa_dsp::level::dbfs_from_sa_level`]) so the display maps
+/// it like any other tile; levels ≤ 0 become digital silence. The peaks are the new column
+/// maxima (ALC). The result's key has `variant` (non-zero) so caches keep it apart from the
+/// plain tile.
+///
+/// Each tile band is processed as its own column (zero outside it): with more than
+/// [`SINGLE_BAND_MAX`] pooled bins (deep frequency zoom at large SizeFFT) SA's column, the
+/// whole visible band, is split at the band edges.
+pub fn hres_tile(tile: &Tile, len_bins: usize, k: f32, variant: u32) -> Tile {
+    use rayon::prelude::*;
+    let bins = tile.bins.max(1);
+    let mut data = tile.data.clone();
+    let mut peaks = vec![sa_dsp::FLOOR_DB; tile.cols];
+    data.par_chunks_mut(bins)
+        .zip(peaks.par_iter_mut())
+        .for_each_init(Vec::new, |scratch, (col, peak)| {
+            for v in col.iter_mut() {
+                *v = sa_dsp::level::sa_level(*v, k);
+            }
+            sa_dsp::hres::hres_column(col, len_bins, scratch);
+            for v in col.iter_mut() {
+                *v = sa_dsp::level::dbfs_from_sa_level(*v, k);
+                *peak = peak.max(*v);
+            }
+        });
+    Tile {
+        key: TileKey {
+            variant,
+            ..tile.key
+        },
+        first_col: tile.first_col,
+        pool: tile.pool,
+        cols: tile.cols,
+        bins: tile.bins,
+        bin_pool: tile.bin_pool,
+        bin0: tile.bin0,
+        t_start: tile.t_start,
+        t_end: tile.t_end,
+        col_dt: tile.col_dt,
+        f0: tile.f0,
+        df: tile.df,
+        data,
+        peaks,
+    }
 }
 
 #[cfg(test)]
@@ -1021,7 +1063,6 @@ mod tests {
             fft_size: n,
             hop,
             window: WindowKind::Hann,
-            hres: false,
         }
     }
 
