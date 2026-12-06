@@ -1117,6 +1117,7 @@ impl Operation {
                     })?;
                 out_sr = sr2;
                 rec.insert("band".into(), json!([f1, f2]));
+                rec.insert("iq".into(), json!(sig.info.kind == SignalKind::Complex));
                 rec.insert("sr_in".into(), json!(sr));
                 rec.insert("sr_out".into(), json!(sr2));
                 // f → f − f1 (real) or f − f1 − sr2/2 (complex) inside the band.
@@ -1542,15 +1543,20 @@ pub fn mark_intrinsic(op_name: &str, params: &mut SignalParams) -> bool {
 ///
 /// A document reopened from such a file has its metadata under `op.params["meta"]`: the
 /// operation recorded is then the original one (never the nested metadata), so repeated
-/// Save As / open cycles do not grow the record.
+/// Save As / open cycles do not grow the record. The level band is the one saved with the
+/// original, else the operation's own ([`crate::levels::level_band`]); a caller that knows
+/// the chain of operations (an inherited band) sets [`sa_core::DocMeta::level_band`] itself.
 pub fn doc_meta(op: &OpRecord, params: &SignalParams) -> sa_core::DocMeta {
     let hints = demod_hints(op);
     let original = op
         .params
         .get("meta")
-        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
-        .map(|m| m.op);
-    let op = original.unwrap_or_else(|| {
+        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok());
+    let level_band = match &original {
+        Some(m) => crate::levels::level_band_of_meta(m),
+        None => crate::levels::level_band(op),
+    };
+    let op = original.map(|m| m.op).unwrap_or_else(|| {
         let mut o = op.clone();
         if let Some(obj) = o.params.as_object_mut() {
             obj.remove("meta");
@@ -1563,6 +1569,7 @@ pub fn doc_meta(op: &OpRecord, params: &SignalParams) -> sa_core::DocMeta {
         params: *params,
         hints,
         iq: false,
+        level_band,
     }
 }
 

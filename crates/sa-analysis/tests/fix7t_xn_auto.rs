@@ -1,5 +1,5 @@
 //! Tester, fix7 (H-1…H-3, odd X^N powers): the automatic X^N search (`involution::auto`,
-//! AUTO_ORDERS = 2, 3, 4, 8, 12, 16) on signals made exactly as `sa gen` makes them
+//! AUTO_ORDERS = 2, 3, 4, 6, 8, 12, 16) on signals made exactly as `sa gen` makes them
 //! (`GenSpec` + `generate`), with noise (full-band SNR 15 dB) and carrier offsets, real and
 //! I/Q (also negative carriers):
 //!

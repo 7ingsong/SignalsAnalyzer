@@ -86,7 +86,7 @@ struct HarmonicsArgs {
     /// Power N.
     #[arg(long, default_value_t = 4)]
     n: u32,
-    /// Try N = 2, 4, 8, 12, 16 and suggest n-Ary (smallest N with a clear line).
+    /// Try N = 2, 3, 4, 6, 8, 12, 16 and suggest n-Ary (smallest N with a clear line).
     #[arg(long)]
     auto: bool,
     /// Known Br (Bd, e.g. from `sa measure adp`): spacing of the sidelines N·Fc ± Br listed
@@ -1484,7 +1484,10 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", op.kind.name()),
         })?;
     let y = &d.signal;
-    let meta = sa_analysis::ops::doc_meta(&d.record, &d.params).to_json();
+    let mut meta = sa_analysis::ops::doc_meta(&d.record, &d.params);
+    // The level band follows the chain (e.g. a Copy of an up-sampled file).
+    meta.level_band = sa_analysis::levels::level_band_inherited(&d.record, doc.level_band);
+    let meta = meta.to_json();
     save_signal(
         &a.output,
         &y.samples,
@@ -1715,8 +1718,9 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         Some(t) => (t, false),
         None if a.alc => (0.0, false),
         None => {
-            // A Filter result: the kept band only (as the app, `levels::level_band`).
-            let band = doc.op.as_ref().and_then(sa_analysis::levels::level_band);
+            // A Filter / up-sampling result (or a child of one): the band saved with the
+            // file (as the app, `levels::level_band_of_meta`).
+            let band = doc.level_band;
             let (sr, n) = (sig.info.sample_rate, a.fft as f64);
             let complex = sig.samples.kind() == sa_core::SignalKind::Complex;
             let freq_of = |k: usize| {
@@ -2080,6 +2084,7 @@ fn gen_signal(a: &GenArgs, out: &mut impl Write) -> Result<()> {
         params: sa_core::SignalParams::default(),
         hints: sa_core::DemodHints::default(),
         iq: spec.complex,
+        level_band: None,
     }
     .to_json();
     save_signal(&a.output, &s, sr, fmt, Some(&meta))?;

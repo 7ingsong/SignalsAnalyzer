@@ -35,6 +35,11 @@ pub struct DocMeta {
     /// by default. Set by the writers from the samples (see [`DocMeta::with_iq`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub iq: bool,
+    /// Band (Hz) whose statistics set the automatic sonogram level of this document, carried
+    /// along the chain of operations (an up-sampled record and its Copy: the original band,
+    /// `sa_analysis::levels`). Absent in older files (then derived from `op`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_band: Option<(f64, f64)>,
 }
 
 /// Demodulation hints of [`DocMeta`].
@@ -93,8 +98,10 @@ mod meta_tests {
             params: crate::SignalParams::default(),
             hints: DemodHints::default(),
             iq: false,
+            level_band: None,
         };
         assert!(!m.is_iq());
+        assert!(!m.to_json().contains("level_band"));
         // `iq: false` is not written (older readers see the same text as before).
         assert!(!m.to_json().contains("\"iq\""));
         let t = DocMeta::with_iq(&m.to_json(), true);
@@ -124,6 +131,7 @@ mod meta_tests {
                 constellation: Some("qam16".into()),
             },
             iq: true,
+            level_band: Some((-4000.0, 4000.0)),
         };
         assert_eq!(DocMeta::parse(&m.to_json()), Some(m));
         assert_eq!(DocMeta::parse("{}"), None);

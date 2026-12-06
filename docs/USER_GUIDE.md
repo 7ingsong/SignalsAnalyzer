@@ -270,7 +270,7 @@ times larger (as in SA). The Info overlay shows each marker also as the original
 (`100 → 1800` = Carrier + f/N), the cursor read-out adds it as well, and Measurement of Freq
 gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
-The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 8, 12, 16 and suggests the smallest N with a clear line (a weak
+The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
 line at N = 4 hints at QAM). The sidelines N·Fc ± Br give Br. A pair of lines without a
 centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing). For
 PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid

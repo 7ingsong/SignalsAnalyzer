@@ -406,4 +406,35 @@ fn upsampled_level_band_is_inherited() {
     assert_eq!(level_band_chain([&up, &up2]), b);
     assert_eq!(level_band_chain([&up, &down]), b);
     assert_eq!(level_band_inherited(&copy, None), None);
+    // Shift & resample: the band moves onto the new axis and is clipped; inside the parent's
+    // band it is the whole axis (no restriction).
+    let sr_real = OpRecord::new(
+        "shift_resample",
+        json!({"band": [3000.0, 5000.0], "sr_out": 4000.0, "iq": false}),
+    );
+    assert_eq!(level_band_chain([&up, &sr_real]), Some((0.0, 1000.0)));
+    let sr_iq = OpRecord::new(
+        "shift_resample",
+        json!({"band": [3000.0, 5000.0], "sr_out": 2000.0, "iq": true}),
+    );
+    assert_eq!(level_band_chain([&up, &sr_iq]), Some((-1000.0, 0.0)));
+    let inside = OpRecord::new(
+        "shift_resample",
+        json!({"band": [1000.0, 2000.0], "sr_out": 1000.0, "iq": true}),
+    );
+    assert_eq!(level_band_chain([&up, &inside]), None);
+    // Saved with the file: an opened document takes the band from its metadata.
+    let meta = sa_core::DocMeta {
+        writer: "t".into(),
+        op: copy.clone(),
+        params: Default::default(),
+        hints: Default::default(),
+        iq: true,
+        level_band: Some((-4000.0, 4000.0)),
+    };
+    let open = OpRecord::new(
+        "open_wav",
+        json!({"meta": serde_json::to_value(&meta).unwrap()}),
+    );
+    assert_eq!(level_band_chain([&open, &copy]), b);
 }

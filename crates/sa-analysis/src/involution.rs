@@ -64,11 +64,12 @@ use serde::Serialize;
 use crate::measure::{full_band, selection_band, selection_range};
 use crate::ops::OpError;
 
-/// Orders tried by [`auto`]. 3 finds the odd PSK-3 (z³ has no line for BPSK / QPSK / PSK-8 /
-/// QAM, so it does not change their result); 12 is SA's X^N degree for QAM-16 (article
-/// item101: the ISD corrector at the 12th degree); 6 is not tried (no common constellation
-/// has its first line at 6, and every extra order costs time and a chance of a false line).
-pub const AUTO_ORDERS: [u32; 6] = [2, 3, 4, 8, 12, 16];
+/// Orders tried by [`auto`]. 3 finds the odd PSK-3 and 6 the PSK-6 (z³ / z⁶ have no line
+/// for BPSK / QPSK / PSK-8 / QAM — BPSK and QPSK stop earlier anyway — so they do not change
+/// their result; without 6 a PSK-6 had its first line at 12 and was reported as QAM, n-Ary
+/// 4); 12 is SA's X^N degree for QAM-16 (article item101: the ISD corrector at the 12th
+/// degree).
+pub const AUTO_ORDERS: [u32; 7] = [2, 3, 4, 6, 8, 12, 16];
 /// Line share at N = 4 below which the signal is probably QAM rather than QPSK.
 pub const QAM_SHARE: f64 = 0.12;
 /// Longest fragment analysed (samples after resampling to `sr_w`).
@@ -158,8 +159,9 @@ pub struct LinePair {
     pub br: f64,
 }
 
-/// Two comparable peaks (levels within 6 dB, the next one ≥ 10 dB less prominent) at least
-/// `lo` apart, with nothing at their midpoint within 15 dB of their prominence.
+/// Two comparable peaks (the strongest two by level, within 6 dB) at least `lo` apart, no
+/// third peak comparable to them (level within 15 dB and prominence within 10 dB), and
+/// nothing at their midpoint within 15 dB of their prominence.
 fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64) -> Option<(f64, f64)> {
     let pk = spec.peaks_by(
         6,
@@ -172,16 +174,25 @@ fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64) -> Option<(f64, f64)> {
         .iter()
         .map(|p| p.level_db)
         .fold(f64::NEG_INFINITY, f64::max);
-    let pk: Vec<_> = pk
+    // The two strongest by level: a band that fits the signal tightly (H band = ±Br) adds
+    // weak but very prominent lines of the band edges (±3·Br/2 of z², 30 dB down), which
+    // must not displace the pair in a ranking by prominence.
+    let mut pk: Vec<_> = pk
         .into_iter()
         .filter(|p| p.level_db >= top - 40.0)
         .collect();
+    pk.sort_by(|a, b| b.level_db.total_cmp(&a.level_db));
     let (p1, p2) = (pk.first()?, pk.get(1)?);
     if (p1.level_db - p2.level_db).abs() > 6.0 || (p1.freq - p2.freq).abs() < lo {
         return None;
     }
     let weaker = p1.prominence_db.min(p2.prominence_db);
-    if pk.get(2).is_some_and(|p3| p3.prominence_db > weaker - 10.0) {
+    let weaker_level = p1.level_db.min(p2.level_db);
+    // A third line comparable to the pair (level within 15 dB, similar prominence): a comb.
+    if pk[2..]
+        .iter()
+        .any(|p3| p3.level_db > weaker_level - 15.0 && p3.prominence_db > weaker - 10.0)
+    {
         return None;
     }
     // No line at the midpoint (the continuous hump there may stand a few dB above its

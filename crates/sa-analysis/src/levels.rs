@@ -237,9 +237,17 @@ pub fn auto_top_db_band_with(
 /// **up**-sampling Resample (function 23): above the old Nyquist the result is empty (the
 /// resampler's 100 dB stop band), and when that covers most of the view (8 kHz → 48 kHz:
 /// 5/6 of it) its median put Top ~60 dB down and drew the signal solid red. `None` for
-/// every other operation.
+/// every other operation. A document opened from a file written by this program (its
+/// metadata under `op.params["meta"]`) takes the band saved there ([`level_band_of_meta`]).
 pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
     let f = |k: &str| op.params.get(k).and_then(|v| v.as_f64());
+    if let Some(m) = op
+        .params
+        .get("meta")
+        .and_then(|m| serde_json::from_value::<sa_core::DocMeta>(m.clone()).ok())
+    {
+        return level_band_of_meta(&m);
+    }
     match op.name.as_str() {
         "filter" => {
             let b = op.params.get("band")?.as_array()?;
@@ -283,8 +291,37 @@ pub fn level_band_inherited(
             let hz = op.params.get("hz").and_then(|v| v.as_f64())?;
             Some((lo + hz, hi + hz))
         }
+        // Shift & resample to H band: the band moves with the H band onto the new axis
+        // (real: f − f1 on 0…sr/2; I/Q: f − f1 − sr/2 on ±sr/2) and is clipped to it; an
+        // H band partly outside the parent's band keeps the rest of the axis out.
+        "shift_resample" => {
+            let b = op.params.get("band")?.as_array()?;
+            let f1 = b.first()?.as_f64()?;
+            let sr = op.params.get("sr_out")?.as_f64()?;
+            let iq = op
+                .params
+                .get("iq")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (off, min) = if iq {
+                (f1 + sr / 2.0, -sr / 2.0)
+            } else {
+                (f1, 0.0)
+            };
+            let (a, b) = ((lo - off).max(min), (hi - off).min(sr / 2.0));
+            // Covering the whole new axis (the usual case: the H band lies in the parent's
+            // band) is no restriction.
+            let whole = a <= min + 1e-9 && b >= sr / 2.0 - 1e-9;
+            (b > a && !whole).then_some((a, b))
+        }
         _ => own,
     }
+}
+
+/// The level band of a saved document: the band stored in its metadata, else the band of its
+/// operation (files written before [`sa_core::DocMeta::level_band`]).
+pub fn level_band_of_meta(m: &sa_core::DocMeta) -> Option<(f64, f64)> {
+    m.level_band.or_else(|| level_band(&m.op))
 }
 
 /// [`level_band_inherited`] along a chain of operations, root first.
