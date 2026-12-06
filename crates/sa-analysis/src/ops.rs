@@ -944,6 +944,9 @@ impl Operation {
         let mut out_sr = sr;
         let mut isd_carrier: Option<f64> = None;
         let mut isd_br: Option<Param> = None;
+        // Every frequency moves by this (Shift, Shift band down, Shift & resample, I/Q → Real):
+        // the RF centre (F-11) moves the other way.
+        let mut freq_move = 0.0;
         let (samples, label) = match self.kind {
             OpKind::Filter | OpKind::RemoveBand => {
                 let band = self.band(sig, sel).map_err(OpError::Invalid)?;
@@ -991,6 +994,7 @@ impl Operation {
                 rec.insert("guard_hz".into(), json!(guard));
                 rec.insert("shift_hz".into(), json!(s));
                 let y = spectral::translate_down(x, sr, band, guard, inverted, &spec, progress)?;
+                freq_move = s;
                 carrier = Box::new(move |c| {
                     (c >= band.0 && c <= band.1).then_some(if inverted { s - c } else { c + s })
                 });
@@ -1034,6 +1038,7 @@ impl Operation {
                 let (y, sr2) = resample::iq_to_real(v, sr, cutoff, progress)?;
                 out_sr = sr2;
                 rec.insert("sr_out".into(), json!(sr2));
+                freq_move = sr / 2.0;
                 carrier = Box::new(move |c| Some(c + sr / 2.0));
                 (y.into(), "I/Q → Real".to_string())
             }
@@ -1089,6 +1094,7 @@ impl Operation {
             OpKind::Shift => {
                 let hz = p.hz.unwrap_or(0.0);
                 let y = spectral::shift(x, sr, hz, &spec, progress)?;
+                freq_move = hz;
                 carrier = match sig.info.kind {
                     // Real: content leaving (0, sr/2) is removed.
                     SignalKind::Real => {
@@ -1125,6 +1131,7 @@ impl Operation {
                     SignalKind::Real => f1,
                     SignalKind::Complex => f1 + sr2 / 2.0,
                 };
+                freq_move = -off;
                 carrier = Box::new(move |c| (c >= f1 && c <= f2).then_some(c - off));
                 (
                     y,
@@ -1435,6 +1442,25 @@ impl Operation {
                     .and_then(|c| carrier(c.value).map(|v| Param::new(v, c.source))),
             },
             n_ary: parent.n_ary,
+            rf_centre: parent.rf_centre.and_then(|c| match self.kind {
+                // The frequency axis is kept…
+                OpKind::Filter
+                | OpKind::RemoveBand
+                | OpKind::RemoveRect
+                | OpKind::Copy
+                | OpKind::Limiter
+                | OpKind::Derivative
+                | OpKind::Resample
+                | OpKind::Lowpass
+                | OpKind::Highpass
+                // … or moved by `freq_move`.
+                | OpKind::Shift
+                | OpKind::ShiftDown
+                | OpKind::ShiftResampleBand
+                | OpKind::IqToReal => Some(c - freq_move),
+                // Mirrored, scaled, or not a spectrum any more.
+                _ => None,
+            }),
             // The tone spacing follows frequency-scaling operations and is meaningless for the
             // lag / detector outputs.
             shift: match self.kind {
@@ -1796,6 +1822,45 @@ mod tests {
             op.check(&s, &Selection::default().with_freq(1000.0, 1040.0))
                 .is_ok()
         );
+    }
+
+    /// F-11: the RF centre is kept by axis-preserving operations, moved against the shift
+    /// (an RF component stays at the same RF), dropped by inversions and Correction of BR.
+    #[test]
+    fn rf_centre_follows_the_frequency_axis() {
+        let parent = SignalParams {
+            rf_centre: Some(8428.19e6),
+            ..Default::default()
+        };
+        let c = Signal::new(sa_gen::complex_tone(8000.0, 4000, 100.0, 0.5), 8000.0, "iq");
+        let run = |op: &Operation, sel: &Selection| {
+            op.apply(&c, sel, &parent, &no_progress)
+                .unwrap()
+                .params
+                .rf_centre
+        };
+        let all = Selection::default();
+        for k in [OpKind::Copy, OpKind::Filter, OpKind::Resample] {
+            let sel = Selection::default()
+                .with_time(0, 2000)
+                .with_freq(-1000.0, 1000.0);
+            let mut op = Operation::new(k);
+            op.params.sr = Some(6000.0);
+            assert_eq!(run(&op, &sel), Some(8428.19e6), "{k:?}");
+        }
+        let mut shift = Operation::new(OpKind::Shift);
+        shift.params.hz = Some(800.0);
+        // The 100 Hz tone (RF centre + 100) is at 900 Hz after the shift: centre − 800.
+        assert_eq!(run(&shift, &all), Some(8428.19e6 - 800.0));
+        let band = Selection::default().with_freq(0.0, 1000.0);
+        let sr = Operation::new(OpKind::ShiftResampleBand)
+            .apply(&c, &band, &parent, &no_progress)
+            .unwrap();
+        // f → f − f1 − sr2/2: RF centre + (f1 + sr2/2).
+        let sr2 = sr.signal.info.sample_rate;
+        assert_eq!(sr.params.rf_centre, Some(8428.19e6 + sr2 / 2.0));
+        assert_eq!(run(&Operation::new(OpKind::Invert), &all), None);
+        assert_eq!(run(&Operation::new(OpKind::Envelope), &band), None);
     }
 
     #[test]

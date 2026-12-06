@@ -12,8 +12,9 @@ pub enum Endianness {
 
 /// Encoding of a single sample value.
 ///
-/// Integers are normalized to `[-1, 1)` by dividing by `2^(bits-1)`; `U8` is offset binary
-/// (`(x - 128) / 128`); floats are passed through unchanged.
+/// Integers are normalized to `[-1, 1)` by dividing by `2^(bits-1)`; unsigned types are offset
+/// binary (`U8`: `(x - 128) / 128`, `U16`: `(x - 32768) / 32768`, `U32`: `(x - 2^31) / 2^31`);
+/// floats are passed through unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SampleType {
     /// Unsigned 8-bit (offset binary, as in 8-bit WAV and rtl_sdr `.cu8`).
@@ -22,10 +23,14 @@ pub enum SampleType {
     I8,
     /// Signed 16-bit.
     I16,
+    /// Unsigned 16-bit (offset binary, SigMF `ru16` / `cu16`).
+    U16,
     /// Signed 24-bit packed in 3 bytes.
     I24,
     /// Signed 32-bit.
     I32,
+    /// Unsigned 32-bit (offset binary, SigMF `ru32` / `cu32`).
+    U32,
     /// IEEE 754 single precision.
     F32,
     /// IEEE 754 double precision.
@@ -34,12 +39,14 @@ pub enum SampleType {
 
 impl SampleType {
     /// All sample types, for UI pickers.
-    pub const ALL: [SampleType; 7] = [
+    pub const ALL: [SampleType; 9] = [
         SampleType::U8,
         SampleType::I8,
         SampleType::I16,
+        SampleType::U16,
         SampleType::I24,
         SampleType::I32,
+        SampleType::U32,
         SampleType::F32,
         SampleType::F64,
     ];
@@ -48,9 +55,9 @@ impl SampleType {
     pub fn bytes(self) -> usize {
         match self {
             SampleType::U8 | SampleType::I8 => 1,
-            SampleType::I16 => 2,
+            SampleType::I16 | SampleType::U16 => 2,
             SampleType::I24 => 3,
-            SampleType::I32 | SampleType::F32 => 4,
+            SampleType::I32 | SampleType::U32 | SampleType::F32 => 4,
             SampleType::F64 => 8,
         }
     }
@@ -61,8 +68,10 @@ impl SampleType {
             SampleType::U8 => "u8",
             SampleType::I8 => "i8",
             SampleType::I16 => "i16",
+            SampleType::U16 => "u16",
             SampleType::I24 => "i24",
             SampleType::I32 => "i32",
+            SampleType::U32 => "u32",
             SampleType::F32 => "f32",
             SampleType::F64 => "f64",
         }
@@ -88,6 +97,20 @@ impl SampleType {
             (SampleType::I8, _) => |b| f32::from(b[0] as i8) / 128.0,
             (SampleType::I16, Little) => |b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
             (SampleType::I16, Big) => |b| f32::from(i16::from_be_bytes([b[0], b[1]])) / 32768.0,
+            (SampleType::U16, Little) => {
+                |b| (f32::from(u16::from_le_bytes([b[0], b[1]])) - 32768.0) / 32768.0
+            }
+            (SampleType::U16, Big) => {
+                |b| (f32::from(u16::from_be_bytes([b[0], b[1]])) - 32768.0) / 32768.0
+            }
+            (SampleType::U32, Little) => |b| {
+                ((f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])) - 2_147_483_648.0)
+                    / 2_147_483_648.0) as f32
+            },
+            (SampleType::U32, Big) => |b| {
+                ((f64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])) - 2_147_483_648.0)
+                    / 2_147_483_648.0) as f32
+            },
             (SampleType::I24, Little) => {
                 |b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0
             }
@@ -127,6 +150,15 @@ impl SampleType {
             SampleType::I8 => out.push(q(v, 128.0, -128.0, 127.0) as i8 as u8),
             SampleType::I16 => {
                 let x = q(v, 32768.0, -32768.0, 32767.0) as i16;
+                out.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() });
+            }
+            SampleType::U16 => {
+                let x = (q(v, 32768.0, -32768.0, 32767.0) + 32768.0) as u16;
+                out.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() });
+            }
+            SampleType::U32 => {
+                let x = (q(v, 2_147_483_648.0, -2_147_483_648.0, 2_147_483_647.0) + 2_147_483_648.0)
+                    as u32;
                 out.extend_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() });
             }
             SampleType::I24 => {
@@ -177,6 +209,17 @@ mod tests {
         assert_eq!(d(&[0x40, 0x00, 0x00]), 0.5);
         let d = SampleType::I32.decoder(Endianness::Little);
         assert_eq!(d(&[0, 0, 0, 0x80]), -1.0);
+        let d = SampleType::U16.decoder(Endianness::Little);
+        assert_eq!(d(&[0x00, 0x80]), 0.0);
+        assert_eq!(d(&[0x00, 0x00]), -1.0);
+        assert_eq!(d(&[0x00, 0xC0]), 0.5);
+        let d = SampleType::U16.decoder(Endianness::Big);
+        assert_eq!(d(&[0xC0, 0x00]), 0.5);
+        let d = SampleType::U32.decoder(Endianness::Little);
+        assert_eq!(d(&[0, 0, 0, 0x80]), 0.0);
+        assert_eq!(d(&[0, 0, 0, 0]), -1.0);
+        let d = SampleType::U32.decoder(Endianness::Big);
+        assert_eq!(d(&[0x40, 0, 0, 0]), -0.5);
     }
 
     #[test]

@@ -7,15 +7,19 @@
 //! * [`hints`]: raw-file detection and SDR file-name hints (`.cf32`, `_48000SPS`, `_14485kHz`).
 //! * [`probe`]: content-based file detection, SA's "Use options" ([`DataOptions`]) and
 //!   bounded strided reads for the Open file explorer preview.
+//! * [`sigmf`]: SigMF recordings (`.sigmf-meta` + `.sigmf-data` pairs, `.sigmf` archives):
+//!   metadata, decoding through the RAW reader, Save As SigMF (F-11).
 //! * [`writer`]: WAV/RAW writers used by Save As (E-1) and `sa-gen`.
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
 
+mod decode;
 pub mod error;
 pub mod hints;
 pub mod probe;
 pub mod raw;
 pub mod sample;
+pub mod sigmf;
 mod source;
 pub mod wav;
 pub mod writer;

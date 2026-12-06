@@ -90,6 +90,14 @@ pub enum OpenSpec {
         /// Pre-scaler.
         prescale: f32,
     },
+    /// By its SigMF metadata (F-11): recording `recording` of an archive (0 for a pair),
+    /// channel `channel` (0-based).
+    Sigmf {
+        #[serde(default)]
+        recording: usize,
+        #[serde(default)]
+        channel: u16,
+    },
 }
 
 /// A decoded [`OpenSpec`].
@@ -99,6 +107,8 @@ pub enum OpenHow {
     Wav(ChannelSelection),
     /// Headerless data in this format.
     Raw(RawFormat),
+    /// A SigMF recording: (recording index, channel).
+    Sigmf { recording: usize, channel: u16 },
 }
 
 impl OpenSpec {
@@ -168,6 +178,10 @@ impl OpenSpec {
                 channel: *channel,
                 prescale: *prescale,
             }),
+            OpenSpec::Sigmf { recording, channel } => OpenHow::Sigmf {
+                recording: *recording,
+                channel: *channel,
+            },
         })
     }
 
@@ -191,6 +205,16 @@ impl OpenSpec {
                     String::new()
                 }
             ),
+            Ok(OpenHow::Sigmf { recording, channel }) => {
+                let mut s = "SigMF".to_string();
+                if recording > 0 {
+                    s.push_str(&format!(", recording {}", recording + 1));
+                }
+                if channel > 0 {
+                    s.push_str(&format!(", channel {}", channel + 1));
+                }
+                s
+            }
             Err(e) => format!("invalid ({e})"),
         }
     }
@@ -767,6 +791,29 @@ mod tests {
             prescale: 1.0,
         };
         assert!(bad.how().is_err());
+        // SigMF: recording / channel default to 0 (older-style minimal JSON).
+        let spec = OpenSpec::Sigmf {
+            recording: 1,
+            channel: 2,
+        };
+        let back: OpenSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+        assert_eq!(
+            spec.how(),
+            Ok(OpenHow::Sigmf {
+                recording: 1,
+                channel: 2
+            })
+        );
+        assert_eq!(spec.describe(), "SigMF, recording 2, channel 3");
+        let min: OpenSpec = serde_json::from_str(r#"{"kind": "sigmf"}"#).unwrap();
+        assert_eq!(
+            min,
+            OpenSpec::Sigmf {
+                recording: 0,
+                channel: 0
+            }
+        );
     }
 
     #[test]

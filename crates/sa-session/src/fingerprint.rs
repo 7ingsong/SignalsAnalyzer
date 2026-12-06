@@ -39,8 +39,45 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 impl Fingerprint {
-    /// Fingerprint of the file at `path` (reads at most 2 MiB).
+    /// Fingerprint of the source at `path` (reads at most 2 MiB per file). A SigMF pair
+    /// (`.sigmf-meta` / `.sigmf-data`, F-11) is all of its files — metadata, samples and a
+    /// `core:dataset` file — combined: sizes summed, hashes of the per-file hashes, the latest
+    /// modification time; changing the samples of a session's `.sigmf-meta` source is
+    /// noticed.
     pub fn of(path: &Path) -> std::io::Result<Fingerprint> {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != sa_io::sigmf::META_EXT && ext != sa_io::sigmf::DATA_EXT {
+            return Self::of_file(path);
+        }
+        let own = Self::of_file(path)?;
+        let files: Vec<_> = sa_io::sigmf::companion_paths(path)
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        if files.len() < 2 {
+            return Ok(own);
+        }
+        let parts = files
+            .iter()
+            .map(|p| Self::of_file(p))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let join = |f: &dyn Fn(&Fingerprint) -> &str| {
+            let s: String = parts.iter().map(f).collect::<Vec<_>>().join(":");
+            format!("{:016x}", fnv1a(s.as_bytes()))
+        };
+        Ok(Fingerprint {
+            size: parts.iter().map(|p| p.size).sum(),
+            mtime_ns: parts.iter().filter_map(|p| p.mtime_ns).max(),
+            head: join(&|p| p.head.as_str()),
+            tail: join(&|p| p.tail.as_str()),
+        })
+    }
+
+    /// Fingerprint of one file.
+    fn of_file(path: &Path) -> std::io::Result<Fingerprint> {
         let mut f = std::fs::File::open(path)?;
         let meta = f.metadata()?;
         let size = meta.len();

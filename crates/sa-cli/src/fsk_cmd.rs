@@ -23,18 +23,37 @@ pub struct Doc {
 
 /// Load a file and its metadata (`saOP` chunk / RAW sidecar).
 pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
-    let signal = load_signal(file, raw, channel)?;
-    let meta = if raw.is_raw(file) {
-        sa_io::read_sidecar_meta(file)
+    let mut centre = None;
+    let (signal, meta) = if raw.is_sigmf(file) {
+        // One open: samples and metadata.
+        let rec = crate::open_sigmf(file, raw)?;
+        let s = rec
+            .read_signal(channel)
+            .with_context(|| format!("reading {}", file.display()))?;
+        centre = rec.meta.centre_frequency();
+        (s, rec.meta.sa_meta)
     } else {
-        sa_io::WavFile::open(file)
-            .ok()
-            .and_then(|w| w.format().sa_meta.clone())
+        let s = load_signal(file, raw, channel)?;
+        let meta = if raw.is_raw(file) {
+            sa_io::read_sidecar_meta(file)
+        } else {
+            sa_io::WavFile::open(file)
+                .ok()
+                .and_then(|w| w.format().sa_meta.clone())
+        };
+        (s, meta)
     };
     let m = meta.as_deref().and_then(sa_core::DocMeta::parse);
     Ok(Doc {
         signal,
-        params: m.as_ref().map(|m| m.params).unwrap_or_default(),
+        params: {
+            let mut p = m.as_ref().map(|m| m.params).unwrap_or_default();
+            // The recording's RF centre (F-11) follows the operations.
+            if centre.is_some() {
+                p.rf_centre = centre;
+            }
+            p
+        },
         level_band: m.as_ref().and_then(sa_analysis::levels::level_band_of_meta),
         op: m.map(|m| m.op),
     })

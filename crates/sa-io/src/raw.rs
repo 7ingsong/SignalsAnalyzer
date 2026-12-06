@@ -3,12 +3,11 @@
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use sa_core::{Complex32, Samples, Signal, SignalInfo};
+use sa_core::{Samples, Signal, SignalInfo};
 
 use crate::error::{Error, Result};
 use crate::sample::{Endianness, SampleType};
 use crate::source::SourceBytes;
-use crate::wav::collect_frames;
 
 /// Most interleaved channels of a headerless stream / multi-channel WAV read as data (SA's
 /// loader: "maximum quantity of channels from which it is possible to select any is 16").
@@ -151,32 +150,15 @@ pub fn decode_raw(bytes: &[u8], fmt: &RawFormat) -> Result<Samples> {
     decode_raw_with_progress(bytes, fmt, &mut |_| ControlFlow::Continue(()))
 }
 
-/// [`decode_raw`] with block-wise progress, decoding in one pass into a single allocation.
+/// [`decode_raw`] with block-wise progress: parallel blocks into a single allocation
+/// (`crate::decode`).
 fn decode_raw_with_progress(
     bytes: &[u8],
     fmt: &RawFormat,
     progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
 ) -> Result<Samples> {
     fmt.validate()?;
-    let n = fmt.sample_type.bytes();
-    let dec = fmt.sample_type.decoder(fmt.endianness);
-    let fb = fmt.frame_bytes();
-    let off = usize::from(fmt.channel) * fmt.channel_bytes();
-    let g = fmt.prescale;
-    let range = (0, bytes.len() / fb);
-    Ok(if fmt.interleaved_iq {
-        Samples::Complex(collect_frames(bytes, fb, range, progress, |f| {
-            Complex32::new(dec(&f[off..]) * g, dec(&f[off + n..]) * g)
-        })?)
-    } else if g == 1.0 {
-        Samples::Real(collect_frames(bytes, fb, range, progress, |f| {
-            dec(&f[off..])
-        })?)
-    } else {
-        Samples::Real(collect_frames(bytes, fb, range, progress, |f| {
-            dec(&f[off..]) * g
-        })?)
-    })
+    crate::decode::decode(bytes, fmt, progress)
 }
 
 /// A file opened read-only for "Open As Data".
@@ -273,6 +255,7 @@ impl RawFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sa_core::Complex32;
 
     #[test]
     fn real_i16_be() {

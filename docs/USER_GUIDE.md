@@ -59,9 +59,10 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 
 **Use options** reads the file as raw data:
 
-* **Bits**: 8u / 8s / 16 / 24 / 32 / float 32 / float 64, with presets cf32, cs16, cs8, cu8;
+* **Bits**: 8u / 8s / 16 / 16u / 24 / 32 / 32u / float 32 / float 64, with presets cf32,
+  cs16, cs8, cu8;
 * **byte order** A / B;
-* **Channels**: `All - I/Q` or `Ch - N`;
+* **Channels**: `All - I/Q`, `I/Q - K` (pair K of multi-channel I/Q data) or `Ch - N`;
 * **Data start** (bytes to skip), **Freq rate** (sample rate) and the **pre-scaler** (gain).
 
 Every change updates the preview.
@@ -71,10 +72,44 @@ Every change updates the preview.
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
 WAVE_FORMAT_EXTENSIBLE. Stereo files load channel L, or both channels as I/Q.
 
+### SigMF recordings
+
+[SigMF](https://github.com/sigmf/SigMF) recordings open by their metadata, without any
+question: choose (or drop, or give on the command line) the `.sigmf-meta`, the `.sigmf-data`
+or a `.sigmf` archive.
+
+* The sample rate, real / I/Q and the sample format come from `core:datatype` and
+  `core:sample_rate`. Every SigMF datatype is read (`cf32_le`, `ci16_le`, `cu8`, `rf64_be`…);
+  integers are scaled to ±1, unsigned types are offset binary. The data is memory-mapped and
+  previewed in a fraction of a second whatever its size.
+* The explorer's info box shows the SigMF version, datatype, sample rate, samples, centre
+  frequency (`captures[0] core:frequency`), date / time, description, author and the number of
+  annotations.
+* **Signal info** (Tools ▸ Signal info, or hover the path in the status bar) lists the same,
+  each capture of a multi-capture recording, the annotations (time span, band relative to the
+  centre, label, comment) and, in the collapsed **Metadata** section, every extension key of
+  the file (`tracker:doppler`, `vrt:rx_gain`…).
+* A multi-channel recording (`core:num_channels` > 1) and an archive with several recordings
+  show a **Channel** / **Recording** picker under the info box: the preview follows it and
+  Ok opens that channel / recording by its metadata (centre frequency, annotations and the
+  session entry are kept). Dropped files and command-line files open channel 1 of the first
+  recording; the others are listed in Signal info (`sa ... --recording K --channel N` on the
+  command line).
+* **Use options** read the samples as plain data instead (prefilled from the metadata; I/Q
+  channel K of a multi-channel recording is `I/Q - K`). They describe at most 16 interleaved
+  values per frame, so a recording with more than 8 I/Q channels opens only through the
+  picker.
+* Invalid metadata (missing `core:datatype` / `core:sample_rate`, an unknown datatype, a data
+  file whose size is not a whole number of samples) is reported with what is wrong; a
+  `.sigmf-data` with broken metadata can still be read with Use options.
+
+The sonogram's frequency axis stays baseband (relative to the centre); the RF centre
+frequency is shown in the file info.
+
 ### Raw and SDR files
 
-Files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm .sigmf-data`)
-that are dropped on the window or given on the command line open the explorer with **Use
+Files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm`, and a
+`.sigmf-data` without its `.sigmf-meta`) that are dropped on the window or given on the command line open the explorer with **Use
 options** switched on. Other files without a RIFF header are refused, with a hint to use
 Use options (or `sa ... --raw` on the command line).
 
@@ -459,8 +494,13 @@ Generation runs as a background job; the result records `op = generate` with its
 
 ### Save As
 
-Right-click the sonogram → **Save as ▸ WaveFile / DataFile** (⇧⌘S): WAV float32 / PCM16, or RAW
-float32 / int16; I/Q as stereo WAV or interleaved RAW.
+Right-click the sonogram → **Save as ▸ WaveFile / DataFile** (⇧⌘S): WAV float32 / PCM16, RAW
+float32 / int16, or SigMF; I/Q as stereo WAV, interleaved RAW or `cf32_le` SigMF.
+
+* **SigMF** writes `<name>.sigmf-meta` + `<name>.sigmf-data` (`cf32_le` for I/Q, `rf32_le` for
+  real; `core:version` 1.2.0, `core:recorder` "Signals Analyzer"). The document's metadata
+  goes into the `sa:meta` key of the `sa` extension namespace. For a document made from a
+  SigMF recording, the RF centre frequency (`captures[0] core:frequency`) follows the operations: kept by Copy, the filters, Remove rectangle, Limiter, Derivative, Resample, LPF / HPF; moved by Shift, Shift band down, Shift & resample and I/Q → Real (an RF component stays at its RF); dropped by the inversions, Correction of BR and the detectors. Neither file may be a file of an open recording.
 
 * A fractional sample rate is kept exactly: WAV files get an extra `saSR` chunk (read back by
   this program; the header holds the rounded rate), RAW files a `<file>.json` sidecar that the
@@ -578,7 +618,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
-| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
 | `--help-section SLUG` | The section of `--show help`: its anchor, e.g. `phaseplane` or `ofdm-analysis` |
 | `--tour NAME --tour-step N` | Start a tour (`first-steps`, `psk`, `fsk`, `ofdm`) and show step N; the steps before it are done with "Do it for me" |
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |

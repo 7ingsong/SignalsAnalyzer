@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::hints::{RawHints, has_raw_extension, has_riff_header};
 use crate::raw::{MAX_CHANNELS, RawFormat, decode_raw, read_sidecar};
 use crate::sample::{Endianness, SampleType};
+use crate::sigmf::{self, Recording};
 use crate::wav::{TAG_PCM, WavFile, WavFormat};
 
 /// Where the format of a data file came from.
@@ -51,6 +52,9 @@ impl GuessSource {
 pub enum ProbeKind {
     /// A WAV container (by its RIFF header, whatever the extension).
     Wav(WavFormat),
+    /// A SigMF recording (`.sigmf-meta` / `.sigmf-data` pair or `.sigmf` archive; F-11):
+    /// opened by its metadata, like a WAV by its header. The first recording of an archive.
+    Sigmf(Box<Recording>),
     /// Headerless data with the guessed format.
     Data {
         /// Guessed format (sidecar, else file-name hints applied to SA's default).
@@ -83,6 +87,24 @@ impl FileProbe {
     pub fn probe(path: &Path) -> Result<FileProbe> {
         let file_len = std::fs::metadata(path)?.len();
         let mut note = None;
+        if sigmf::is_sigmf(path) {
+            match Recording::open(path, 0) {
+                Ok(r) => {
+                    return Ok(FileProbe {
+                        path: path.to_path_buf(),
+                        file_len,
+                        kind: ProbeKind::Sigmf(Box::new(r)),
+                        note: None,
+                    });
+                }
+                // A data file with broken metadata is still data; metadata or an archive is
+                // nothing else.
+                Err(e) if path.extension().is_some_and(|x| x == sigmf::DATA_EXT) => {
+                    note = Some(format!("{e}: read as data"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if has_riff_header(path) {
             match WavFile::open(path) {
                 Ok(w) => {
@@ -129,9 +151,37 @@ impl FileProbe {
         })
     }
 
+    /// Probe recording `recording` (0-based) of the SigMF file `path` (an archive may hold
+    /// several; a pair has only recording 0).
+    pub fn probe_sigmf(path: &Path, recording: usize) -> Result<FileProbe> {
+        let file_len = std::fs::metadata(path)?.len();
+        let r = Recording::open(path, recording)?;
+        Ok(FileProbe {
+            path: path.to_path_buf(),
+            file_len,
+            kind: ProbeKind::Sigmf(Box::new(r)),
+            note: None,
+        })
+    }
+
     /// `true` for a WAV file.
     pub fn is_wav(&self) -> bool {
         matches!(self.kind, ProbeKind::Wav(_))
+    }
+
+    /// `true` if the file opens by its own description (WAV header, SigMF metadata) rather
+    /// than as data with a format to check.
+    pub fn opens_by_header(&self) -> bool {
+        matches!(self.kind, ProbeKind::Wav(_) | ProbeKind::Sigmf(_))
+    }
+
+    /// The file whose bytes [`FileProbe::default_format`] reads: the `.sigmf-data` of a SigMF
+    /// pair (also when the `.sigmf-meta` was chosen), else the file itself.
+    pub fn data_path(&self) -> &Path {
+        match &self.kind {
+            ProbeKind::Sigmf(r) => &r.data_path,
+            _ => &self.path,
+        }
     }
 
     /// SA shows standard records (WAV, format tag 1, 16 bit, mono) in white and everything
@@ -141,7 +191,7 @@ impl FileProbe {
             ProbeKind::Wav(f) => {
                 f.format_tag == TAG_PCM && f.bits_per_sample == 16 && f.channels == 1
             }
-            ProbeKind::Data { .. } => false,
+            ProbeKind::Data { .. } | ProbeKind::Sigmf(_) => false,
         }
     }
 
@@ -152,6 +202,7 @@ impl FileProbe {
         match &self.kind {
             ProbeKind::Wav(f) => wav_as_data(f),
             ProbeKind::Data { guess, .. } => Some(*guess),
+            ProbeKind::Sigmf(r) => Some(r.format(0)),
         }
     }
 
@@ -172,6 +223,28 @@ impl FileProbe {
                 }
                 if f.truncated {
                     s.push_str(", truncated");
+                }
+                s
+            }
+            ProbeKind::Sigmf(r) => {
+                let m = &r.meta;
+                let mut s = format!(
+                    "{}, {} Hz, {}",
+                    r.short_description(0),
+                    num(m.sample_rate),
+                    hms(r.duration_secs())
+                );
+                if m.num_channels > 1 {
+                    s.push_str(&format!(", {} channels (opens channel 1)", m.num_channels));
+                }
+                if let Some(c) = m.centre_frequency() {
+                    s.push_str(&format!(", centre {}", sigmf::hz_text(c)));
+                }
+                if r.archive_names.len() > 1 {
+                    s.push_str(&format!(
+                        ", {} recordings in the archive (opens the first)",
+                        r.archive_names.len()
+                    ));
                 }
                 s
             }
@@ -213,6 +286,26 @@ impl FileProbe {
                 if f.format_tag != f.raw_format_tag {
                     v.push(format!("Sub-format = {} ({})", f.format_tag, f.codec));
                 }
+                v
+            }
+            ProbeKind::Sigmf(r) => {
+                let mut v = vec![format!(
+                    "SigMF {}",
+                    r.meta.version.as_deref().unwrap_or("?")
+                )];
+                v.extend(
+                    r.info_lines(3)
+                        .into_iter()
+                        .filter(|(k, _)| k != "SigMF version")
+                        .map(|(k, s)| {
+                            if k.is_empty() {
+                                s
+                            } else {
+                                format!("{k} = {s}")
+                            }
+                        }),
+                );
+                v.push(format!("Data size = {}", r.data_len));
                 v
             }
             ProbeKind::Data {
@@ -273,21 +366,25 @@ pub fn wav_as_data(f: &WavFormat) -> Option<RawFormat> {
     (usize::from(f.block_align) == fmt.frame_bytes()).then_some(fmt)
 }
 
-/// SA's channel choice: all channels as I/Q (`All - I/Q`), or one channel (`Ch - N`).
+/// SA's channel choice: all channels as I/Q (`All - I/Q`), or one channel (`Ch - N`); for
+/// multi-channel I/Q data (SigMF `core:num_channels`) also another I/Q pair (`I/Q - K`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelPick {
     /// Channel pairs (1,2), (3,4)… as I/Q; the first pair is read. With an odd number of
     /// channels this is channel 1.
     AllIq,
+    /// I/Q pair `k` (0-based: channels `2k+1`, `2k+2`); pair 0 is `AllIq`.
+    IqPair(u16),
     /// One channel, 0-based.
     Ch(u16),
 }
 
 impl ChannelPick {
-    /// SA's label: `All - I/Q`, `Ch - 1`, `Ch - 2`…
+    /// SA's label: `All - I/Q`, `I/Q - 2`, `Ch - 1`, `Ch - 2`…
     pub fn label(self) -> String {
         match self {
             ChannelPick::AllIq => "All - I/Q".into(),
+            ChannelPick::IqPair(k) => format!("I/Q - {}", k + 1),
             ChannelPick::Ch(c) => format!("Ch - {}", c + 1),
         }
     }
@@ -320,24 +417,35 @@ pub struct DataOptions {
 
 impl Default for DataOptions {
     fn default() -> Self {
-        DataOptions::from_format(&RawFormat::default())
+        DataOptions::from_format(&RawFormat::default()).expect("the default format fits")
     }
 }
 
 impl DataOptions {
-    /// Options describing `f` (I/Q streams become two channels, `All - I/Q`).
-    pub fn from_format(f: &RawFormat) -> DataOptions {
+    /// Options describing `f` (an I/Q stream becomes two channels, `All - I/Q`; I/Q channel
+    /// `k` of a multi-channel stream `I/Q - k+1`). An error if the options cannot describe
+    /// it: more than [`MAX_CHANNELS`] interleaved values per frame (e.g. 9 I/Q channels),
+    /// never silently another layout.
+    pub fn from_format(f: &RawFormat) -> Result<DataOptions> {
         let (channels, pick) = if f.interleaved_iq {
-            let n = (f.channels.max(1) * 2).min(MAX_CHANNELS);
+            let n = u32::from(f.channels.max(1)) * 2;
+            if n > u32::from(MAX_CHANNELS) {
+                return Err(Error::InvalidParameter(format!(
+                    "{} I/Q channels are {n} interleaved values per frame; Use options read at \
+                     most {MAX_CHANNELS}",
+                    f.channels
+                )));
+            }
+            let n = n as u16;
             if f.channel == 0 {
                 (n, ChannelPick::AllIq)
             } else {
-                (n, ChannelPick::Ch((f.channel * 2).min(n - 1)))
+                (n, ChannelPick::IqPair(f.channel.min(n / 2 - 1)))
             }
         } else {
             (f.channels.max(1), ChannelPick::Ch(f.channel))
         };
-        DataOptions {
+        Ok(DataOptions {
             sample_type: f.sample_type,
             endianness: f.endianness,
             channels,
@@ -346,7 +454,7 @@ impl DataOptions {
             data_start: f.data_start,
             data_len: f.data_len,
             prescale: f.prescale,
-        }
+        })
     }
 
     /// The [`RawFormat`] these options read.
@@ -355,6 +463,8 @@ impl DataOptions {
         let (channels, channel, iq) = match self.pick {
             ChannelPick::AllIq if n % 2 == 0 => (n / 2, 0, true),
             ChannelPick::AllIq => (n, 0, false),
+            ChannelPick::IqPair(k) if n % 2 == 0 => (n / 2, k.min(n / 2 - 1), true),
+            ChannelPick::IqPair(_) => (n, 0, false),
             ChannelPick::Ch(c) => (n, c.min(n - 1), false),
         };
         RawFormat {
@@ -370,11 +480,26 @@ impl DataOptions {
         }
     }
 
-    /// The channel choices for the current channel count: `All - I/Q`, `Ch - 1` … `Ch - N`.
+    /// The channel choices for the current channel count: `All - I/Q`, `I/Q - 2` … (an even
+    /// count of 4 or more), `Ch - 1` … `Ch - N`.
     pub fn channel_choices(&self) -> Vec<ChannelPick> {
+        let n = self.channels.clamp(1, MAX_CHANNELS);
+        let pairs = if n % 2 == 0 { n / 2 } else { 0 };
         std::iter::once(ChannelPick::AllIq)
-            .chain((0..self.channels.clamp(1, MAX_CHANNELS)).map(ChannelPick::Ch))
+            .chain((1..pairs).map(ChannelPick::IqPair))
+            .chain((0..n).map(ChannelPick::Ch))
             .collect()
+    }
+
+    /// Bring the pick back into range after the channel count changed (`Ch - N` past the
+    /// last channel → the last one, an I/Q pair that no longer exists → `All - I/Q`).
+    pub fn fix_pick(&mut self) {
+        let n = self.channels.clamp(1, MAX_CHANNELS);
+        match self.pick {
+            ChannelPick::Ch(c) if c >= n => self.pick = ChannelPick::Ch(n - 1),
+            ChannelPick::IqPair(k) if n % 2 == 1 || k >= n / 2 => self.pick = ChannelPick::AllIq,
+            _ => {}
+        }
     }
 
     /// Apply `new` and reset the pre-scaler to 1 if the channel, the data format (type,
@@ -415,8 +540,9 @@ pub struct DataOverrides {
 impl DataOverrides {
     /// `base` with the overrides. `base_is_wav`: the base comes from a WAV header, whose
     /// channel count is real and kept; a guessed data layout is replaced by an explicit type.
-    pub fn apply(&self, base: &RawFormat, base_is_wav: bool) -> RawFormat {
-        let mut o = DataOptions::from_format(base);
+    /// An error if `base` cannot be described by Use options ([`DataOptions::from_format`]).
+    pub fn apply(&self, base: &RawFormat, base_is_wav: bool) -> Result<RawFormat> {
+        let mut o = DataOptions::from_format(base)?;
         if let Some((t, iq_kind)) = self.sample_type {
             o.sample_type = t;
             if !base_is_wav {
@@ -429,7 +555,7 @@ impl DataOverrides {
                 if o.channels % 2 == 1 {
                     o.channels = (o.channels + 1).min(MAX_CHANNELS);
                 }
-            } else if o.pick == ChannelPick::AllIq {
+            } else if matches!(o.pick, ChannelPick::AllIq | ChannelPick::IqPair(_)) {
                 o.pick = ChannelPick::Ch(0);
             }
         } else if self.iq {
@@ -440,10 +566,10 @@ impl DataOverrides {
         }
         if let Some(n) = self.channels {
             o.channels = n;
-            if let ChannelPick::Ch(c) = o.pick
-                && c >= n
-            {
-                o.pick = ChannelPick::Ch(0);
+            match o.pick {
+                ChannelPick::Ch(c) if c >= n => o.pick = ChannelPick::Ch(0),
+                ChannelPick::IqPair(k) if n % 2 == 1 || k >= n / 2 => o.pick = ChannelPick::AllIq,
+                _ => {}
             }
         }
         if let Some(k) = self.channel {
@@ -474,7 +600,7 @@ impl DataOverrides {
         {
             f.channels = n;
         }
-        f
+        Ok(f)
     }
 }
 
@@ -490,8 +616,17 @@ pub fn forced_data_format(path: &Path) -> Result<(RawFormat, bool)> {
             path.display(),
             f.short_description()
         ))),
+        // The format of a SigMF pair describes its .sigmf-data, not the metadata.
+        (ProbeKind::Sigmf(r), _) if !crate::writer::same_file(&r.data_path, path) => {
+            Err(Error::InvalidParameter(format!(
+                "{}: SigMF metadata — to read the samples as data, open {}",
+                path.display(),
+                r.data_path.display()
+            )))
+        }
         (_, Some(fmt)) => Ok((fmt, probe.is_wav())),
         (ProbeKind::Data { guess, .. }, None) => Ok((*guess, false)),
+        (ProbeKind::Sigmf(r), None) => Ok((r.format(0), false)),
     }
 }
 
@@ -634,6 +769,95 @@ mod tests {
         d
     }
 
+    /// Multi-channel I/Q in Use options: I/Q channel k is `I/Q - k+1` and reads the same
+    /// layout back; more than 8 I/Q channels cannot be described and are refused.
+    #[test]
+    fn multi_channel_iq_options() {
+        let f = RawFormat {
+            sample_type: SampleType::F32,
+            interleaved_iq: true,
+            channels: 3,
+            channel: 2,
+            ..RawFormat::default()
+        };
+        let o = DataOptions::from_format(&f).unwrap();
+        assert_eq!((o.channels, o.pick), (6, ChannelPick::IqPair(2)));
+        assert_eq!(o.pick.label(), "I/Q - 3");
+        assert_eq!(o.to_format(), f);
+        assert_eq!(
+            o.channel_choices(),
+            vec![
+                ChannelPick::AllIq,
+                ChannelPick::IqPair(1),
+                ChannelPick::IqPair(2),
+                ChannelPick::Ch(0),
+                ChannelPick::Ch(1),
+                ChannelPick::Ch(2),
+                ChannelPick::Ch(3),
+                ChannelPick::Ch(4),
+                ChannelPick::Ch(5),
+            ]
+        );
+        let mut fewer = DataOptions { channels: 4, ..o };
+        fewer.fix_pick();
+        assert_eq!(fewer.pick, ChannelPick::AllIq);
+        let nine = RawFormat {
+            channels: 9,
+            channel: 0,
+            ..f
+        };
+        let e = DataOptions::from_format(&nine).unwrap_err().to_string();
+        assert!(e.contains("18 interleaved values"), "{e}");
+        assert!(DataOverrides::default().apply(&nine, false).is_err());
+        let eight = RawFormat {
+            channels: 8,
+            channel: 7,
+            ..f
+        };
+        assert_eq!(DataOptions::from_format(&eight).unwrap().to_format(), eight);
+    }
+
+    /// F-11: a SigMF pair probes as SigMF from either file; its format reads the
+    /// .sigmf-data; forcing "data" on the metadata is refused, on the data file allowed.
+    #[test]
+    fn sigmf_pair_probe() {
+        let d = tmp("sigmf");
+        let meta = d.join("r.sigmf-meta");
+        std::fs::write(
+            &meta,
+            r#"{"global": {"core:datatype": "cf32_le", "core:sample_rate": 1000,
+                "core:version": "1.2.0"},
+               "captures": [{"core:sample_start": 0, "core:frequency": 1e8}]}"#,
+        )
+        .unwrap();
+        let data = d.join("r.sigmf-data");
+        std::fs::write(&data, [0u8; 8 * 600]).unwrap();
+        for p in [&meta, &data] {
+            let pr = FileProbe::probe(p).unwrap();
+            assert!(matches!(pr.kind, ProbeKind::Sigmf(_)), "{p:?}");
+            assert!(pr.opens_by_header() && !pr.is_wav() && !pr.is_standard());
+            assert_eq!(pr.data_path(), data.as_path());
+            let f = pr.default_format().unwrap();
+            assert!(f.interleaved_iq);
+            assert_eq!(f.sample_type, SampleType::F32);
+            assert_eq!(f.frames_in(8 * 600), 600);
+            assert!(pr.format_line().starts_with("SigMF cf32_le, 1000 Hz"));
+            assert!(pr.format_line().contains("centre 100 MHz"));
+            assert!(pr.express_lines().contains(&"SigMF 1.2.0".to_string()));
+            let r = read_strided(pr.data_path(), &f, &ReadPlan::default(), &|| false).unwrap();
+            assert_eq!(r.total_frames, 600);
+        }
+        assert!(forced_data_format(&meta).is_err());
+        assert!(forced_data_format(&data).unwrap().0.interleaved_iq);
+        // Broken metadata: the data file is still data, the metadata file an error.
+        std::fs::write(&meta, "{").unwrap();
+        let pr = FileProbe::probe(&data).unwrap();
+        assert!(matches!(pr.kind, ProbeKind::Data { .. }));
+        assert!(pr.note.unwrap().contains("not valid JSON"));
+        assert!(FileProbe::probe(&meta).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn wav_detected_by_content_whatever_the_extension() {
         let d = tmp("ext");
@@ -753,7 +977,7 @@ mod tests {
             sample_rate: 48000.0,
             ..RawFormat::default()
         };
-        let o = DataOptions::from_format(&cf32);
+        let o = DataOptions::from_format(&cf32).unwrap();
         assert_eq!((o.channels, o.pick), (2, ChannelPick::AllIq));
         assert_eq!(o.to_format(), cf32);
         // Ch - 2 of the same file: the Q values as a real signal.
@@ -793,7 +1017,8 @@ mod tests {
             sample_type: Some((SampleType::I16, false)),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 0, false));
         assert_eq!(f.frames_in(32044), 8000);
         // --raw-channel 2 alone: R.
@@ -801,7 +1026,8 @@ mod tests {
             channel: Some(2),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert_eq!((f.channels, f.channel, f.interleaved_iq), (2, 1, false));
         assert!(f.validate().is_ok());
         // Out of range is reported, not clamped.
@@ -809,14 +1035,16 @@ mod tests {
             channel: Some(3),
             ..Default::default()
         }
-        .apply(&stereo, true);
+        .apply(&stereo, true)
+        .unwrap();
         assert!(f.validate().is_err());
         // cs16 on a guessed mono data file: I/Q.
         let f = DataOverrides {
             sample_type: Some((SampleType::I16, true)),
             ..Default::default()
         }
-        .apply(&RawFormat::default(), false);
+        .apply(&RawFormat::default(), false)
+        .unwrap();
         assert!(f.interleaved_iq);
         assert_eq!((f.channels, f.channel), (1, 0));
         // f32 on a .cf32 guess: the whole stream as real values.
@@ -829,7 +1057,8 @@ mod tests {
             sample_type: Some((SampleType::F32, false)),
             ..Default::default()
         }
-        .apply(&cf32, false);
+        .apply(&cf32, false)
+        .unwrap();
         assert_eq!((f.channels, f.interleaved_iq), (1, false));
         // 4 channels of I/Q pairs.
         let f = DataOverrides {
@@ -840,7 +1069,8 @@ mod tests {
             prescale: Some(2.0),
             ..Default::default()
         }
-        .apply(&RawFormat::default(), false);
+        .apply(&RawFormat::default(), false)
+        .unwrap();
         assert_eq!(
             (f.channels, f.channel, f.data_start, f.prescale),
             (4, 2, 10, 2.0)
