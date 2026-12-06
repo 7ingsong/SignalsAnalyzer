@@ -10,7 +10,6 @@
 //! its thread.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::sonogram::{Tile, TileKey, hres_tile};
@@ -28,16 +27,13 @@ pub struct HresRequest {
     pub k: f32,
 }
 
+/// Exact identity of an HRes tile: plain tile key, kernel length, visible bin range.
+pub type HresKey = (TileKey, usize, usize, usize);
+
 impl HresRequest {
-    /// Key of the HRes tile: the plain key with a non-zero variant derived from the kernel
-    /// length and the bin range.
-    pub fn key(&self) -> TileKey {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.len, self.bins.start, self.bins.end).hash(&mut h);
-        TileKey {
-            variant: (h.finish() as u32) | 1,
-            ..self.tile.key
-        }
+    /// Cache key of the HRes tile ([`HresKey`]).
+    pub fn key(&self) -> HresKey {
+        (self.tile.key, self.len, self.bins.start, self.bins.end)
     }
 }
 
@@ -54,11 +50,14 @@ pub fn quantize_len(len: usize) -> usize {
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<(TileKey, HresRequest)>,
-    in_flight: Option<TileKey>,
-    done: HashMap<TileKey, Arc<Tile>>,
+    queue: VecDeque<(HresKey, HresRequest)>,
+    in_flight: Option<HresKey>,
+    done: HashMap<HresKey, Arc<Tile>>,
     /// Last HRes tile drawn for each plain tile key.
-    shown: HashMap<TileKey, Arc<Tile>>,
+    shown: HashMap<TileKey, (HresKey, Arc<Tile>)>,
+    /// `TileKey::variant` of the next HRes tile (unique per worker, never 0): the GPU caches
+    /// tiles by `TileKey`.
+    next_variant: u32,
     shutdown: bool,
 }
 
@@ -129,7 +128,7 @@ impl HresWorker {
             keys.insert(hk);
             plain.insert(r.tile.key);
             if let Some(t) = st.done.get(&hk).cloned() {
-                st.shown.insert(r.tile.key, t.clone());
+                st.shown.insert(r.tile.key, (hk, t.clone()));
                 out.push(t);
                 continue;
             }
@@ -140,7 +139,7 @@ impl HresWorker {
             out.push(
                 st.shown
                     .get(&r.tile.key)
-                    .cloned()
+                    .map(|(_, t)| t.clone())
                     .unwrap_or_else(|| r.tile.clone()),
             );
         }
@@ -149,7 +148,7 @@ impl HresWorker {
         }
         // Keep what this view uses (and what it still shows) only.
         st.shown.retain(|k, _| plain.contains(k));
-        let shown: HashSet<TileKey> = st.shown.values().map(|t| t.key).collect();
+        let shown: HashSet<HresKey> = st.shown.values().map(|(k, _)| *k).collect();
         st.done.retain(|k, _| keys.contains(k) || shown.contains(k));
         drop(st);
         self.shared.wake.notify_one();
@@ -174,20 +173,21 @@ impl Drop for HresWorker {
 
 fn worker_loop(shared: &Shared) {
     loop {
-        let (hk, req) = {
+        let (hk, req, variant) = {
             let mut st = shared.lock();
             loop {
                 if st.shutdown {
                     return;
                 }
-                if let Some(job) = st.queue.pop_front() {
-                    st.in_flight = Some(job.0);
-                    break job;
+                if let Some((hk, req)) = st.queue.pop_front() {
+                    st.in_flight = Some(hk);
+                    st.next_variant = st.next_variant.wrapping_add(1).max(1);
+                    break (hk, req, st.next_variant);
                 }
                 st = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let t = hres_tile(&req.tile, req.len, req.bins.clone(), req.k, hk.variant);
+        let t = hres_tile(&req.tile, req.len, req.bins.clone(), req.k, variant);
         {
             let mut st = shared.lock();
             st.in_flight = None;
@@ -268,7 +268,8 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(2));
         };
-        assert_eq!(h9.key, req(&t, 9).key());
+        assert_eq!(req(&t, 9).key(), (t.key, 9, 0, 64));
+        assert_eq!(h9.key.index, t.key.index);
         assert_ne!(h9.key.variant, 0);
         assert_ne!(h9.data, t.data);
         // Another kernel length: the previous HRes tile is shown until the new one is ready.

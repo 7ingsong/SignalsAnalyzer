@@ -1905,7 +1905,7 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(out, "Envelope peak: {:.6} ({})", pv.peak, dbfs(pv.peak))?;
     if let Some((f, db)) = pv.strongest() {
-        writeln!(out, "Strongest line: {f:.1} Hz ({db:.1} dB)")?;
+        writeln!(out, "Strongest line: {f:.1} Hz, {db:.1} dB (SA dB)")?;
     }
     writeln!(
         out,

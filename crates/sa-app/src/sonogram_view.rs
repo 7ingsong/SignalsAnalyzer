@@ -267,8 +267,8 @@ pub struct SonogramView {
     pub info_on: bool,
     /// HRes checkbox (SA's sharpening along frequency, a display post-process).
     hres: bool,
-    /// HRes tiles, computed on their own thread.
-    hres_worker: sa_analysis::hres_view::HresWorker,
+    /// HRes tiles, computed on their own thread (started on the first use of HRes).
+    hres_worker: Option<sa_analysis::hres_view::HresWorker>,
     /// HRes tiles of the last frame not computed yet.
     hres_missing: usize,
     /// Smooth (bicubic) drawing of stretched images.
@@ -354,9 +354,6 @@ impl SonogramView {
         let level_k = sa_dsp::level::sa_level_k(&params, info.kind) as f32;
         let model = SonogramModel::new(samples, info.sample_rate, params)
             .expect("default STFT parameters are valid");
-        let hres_worker = sa_analysis::hres_view::HresWorker::new();
-        let c = ctx.clone();
-        hres_worker.set_notify(move || c.request_repaint());
         let ctx = ctx.clone();
         model.set_notify(move || ctx.request_repaint());
         let layout = model.layout();
@@ -384,7 +381,7 @@ impl SonogramView {
             show_waveform: false,
             info_on: true,
             hres: false,
-            hres_worker,
+            hres_worker: None,
             hres_missing: 0,
             interp: true,
             range_auto: true,
@@ -1503,9 +1500,17 @@ impl SonogramView {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs_f64(LEVEL_SETTLE_S));
             }
+            if self.hres_worker.is_none() {
+                let w = sa_analysis::hres_view::HresWorker::new();
+                let c = ui.ctx().clone();
+                w.set_notify(move || c.request_repaint());
+                self.hres_worker = Some(w);
+            }
             self.hres_view(&tiles.tiles, plot.height(), still)
         } else {
-            self.hres_worker.clear();
+            if let Some(w) = &self.hres_worker {
+                w.clear();
+            }
             self.hres_missing = 0;
             tiles.tiles
         };
@@ -1576,7 +1581,10 @@ impl SonogramView {
                 }
             })
             .collect();
-        let (out, missing) = self.hres_worker.view(&reqs, still);
+        let Some(w) = &self.hres_worker else {
+            return tiles.to_vec();
+        };
+        let (out, missing) = w.view(&reqs, still);
         self.hres_missing = missing;
         out
     }
