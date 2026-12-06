@@ -217,13 +217,21 @@ mod tests {
                         ..RawFormat::default()
                     };
                     let len = frames * fmt.frame_bytes() + fmt.frame_bytes() - 1;
+                    // Full-range random bytes (negative integers, upper-half unsigned
+                    // values, negative floats); for floats one exponent bit of every value
+                    // is cleared so no NaN / Inf appears (NaN != NaN).
+                    let n = t.bytes();
+                    let exp_byte = |i: usize| match e {
+                        Endianness::Little => i % n == n - 1,
+                        Endianness::Big => i % n == 0,
+                    };
                     let bytes: Vec<u8> = (0..len)
-                        .map(|_| {
+                        .map(|i| {
                             x ^= x << 13;
                             x ^= x >> 7;
                             x ^= x << 17;
-                            // Avoid NaN floats (NaN != NaN).
-                            (x as u8) & 0x7E
+                            let b = x as u8;
+                            if t.is_float() && exp_byte(i) { b & 0xBF } else { b }
                         })
                         .collect();
                     let got = decode(&bytes, &fmt, &mut |_| ControlFlow::Continue(())).unwrap();

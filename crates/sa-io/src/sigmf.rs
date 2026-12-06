@@ -416,7 +416,9 @@ impl Meta {
         annotations.sort_by_key(|a| a.sample_start);
         if captures.iter().skip(1).any(|c| c.header_bytes > 0) {
             notes.push(
-                "core:header_bytes of later captures are not skipped (read as samples)".into(),
+                "core:header_bytes inside the data: the captures are read as separate \
+                 segments; the explorer preview and Use options read the headers as samples"
+                    .into(),
             );
         }
         Ok(Meta {
@@ -698,6 +700,10 @@ pub struct Recording {
     pub index: usize,
     /// Names of all recordings of the archive (empty for a pair).
     pub archive_names: Vec<String>,
+    /// Byte ranges `(start, len)` of the capture segments in `data_path` when later
+    /// captures have `core:header_bytes` (the headers sit between the segments); empty when
+    /// the samples are one contiguous range.
+    pub segments: Vec<(u64, u64)>,
 }
 
 /// Read a metadata text of at most [`MAX_META_BYTES`] bytes.
@@ -815,9 +821,8 @@ impl Recording {
         index: usize,
         archive_names: Vec<String>,
     ) -> Result<Recording> {
-        // The first capture's header is skipped; the headers of later captures stay in the
-        // stream (read as samples, see the note in `Meta::parse`) but are not samples, so
-        // the sample count and the size check leave all of them out.
+        // Headers are not samples: the sample count and the size check leave all of them
+        // out. The first is skipped by `data_start`; later ones split the data into segments.
         let header = meta.captures.first().map_or(0, |c| c.header_bytes);
         let headers = meta
             .captures
@@ -845,6 +850,16 @@ impl Recording {
                 }
             )));
         }
+        let segments = if meta.captures.iter().skip(1).any(|c| c.header_bytes > 0) {
+            capture_segments(&meta, start, data_len).map_err(|why| {
+                invalid(format!(
+                    "{}: captures do not fit the data ({why})",
+                    data_path.display()
+                ))
+            })?
+        } else {
+            Vec::new()
+        };
         Ok(Recording {
             path: path.to_path_buf(),
             name,
@@ -854,6 +869,7 @@ impl Recording {
             data_len,
             index,
             archive_names,
+            segments,
         })
     }
 
@@ -909,11 +925,59 @@ impl Recording {
                 channels: self.meta.num_channels,
             });
         }
-        let raw = RawFile::open(&self.data_path, self.format(channel))?;
-        let mut sig = raw.read_signal_with_progress(progress)?;
+        let mut sig = if self.segments.is_empty() {
+            RawFile::open(&self.data_path, self.format(channel))?
+                .read_signal_with_progress(progress)?
+        } else {
+            self.read_segments(channel, progress)?
+        };
         sig.info.source = self.name.clone();
         sig.info.source_path = Some(self.path.clone());
         sig.info.source_format = Some(self.short_description(channel));
+        Ok(sig)
+    }
+
+    /// Decode the capture segments one by one and concatenate them (headers between them
+    /// skipped).
+    fn read_segments(
+        &self,
+        channel: u16,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<Signal> {
+        let total = self.data_len.max(1) as f32;
+        let mut done = 0u64;
+        let mut parts = Vec::with_capacity(self.segments.len());
+        let mut first: Option<Signal> = None;
+        for &(s, l) in &self.segments {
+            let fmt = RawFormat {
+                data_start: s,
+                data_len: Some(l),
+                ..self.format(channel)
+            };
+            let base = done as f32 / total;
+            let w = l as f32 / total;
+            let sig = RawFile::open(&self.data_path, fmt)?
+                .read_signal_with_progress(&mut |f| progress(base + w * f))?;
+            done += l;
+            parts.push(sig.samples.clone());
+            first.get_or_insert(sig);
+        }
+        let mut sig = first.ok_or_else(|| invalid("no capture segment"))?;
+        sig.samples = match &sig.samples {
+            Samples::Real(_) => Samples::Real(
+                parts
+                    .iter()
+                    .flat_map(|p| p.as_real().unwrap_or(&[]).iter().copied())
+                    .collect(),
+            ),
+            Samples::Complex(_) => Samples::Complex(
+                parts
+                    .iter()
+                    .flat_map(|p| p.as_complex().unwrap_or(&[]).iter().copied())
+                    .collect(),
+            ),
+        };
+        sig.info.len = sig.samples.len();
         Ok(sig)
     }
 
@@ -1054,6 +1118,32 @@ impl Recording {
         }
         v
     }
+}
+
+/// Byte ranges of the capture segments: capture `i` starts after the headers of captures
+/// `0..=i` at its `core:sample_start` and runs to the next capture's start (the last one to
+/// the end of the `data_len` sample bytes).
+fn capture_segments(meta: &Meta, start: u64, data_len: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
+    let fb = meta.frame_bytes() as u64;
+    let frames = data_len / fb;
+    let mut out = Vec::with_capacity(meta.captures.len());
+    let mut headers = 0u64;
+    for (i, c) in meta.captures.iter().enumerate() {
+        headers = headers.saturating_add(c.header_bytes);
+        let end = meta.captures.get(i + 1).map_or(frames, |n| n.sample_start);
+        if c.sample_start > end || end > frames {
+            return Err(format!(
+                "capture {} covers samples {}…{end} of {frames}",
+                i + 1,
+                c.sample_start
+            ));
+        }
+        let s = start
+            .saturating_add(headers)
+            .saturating_add(c.sample_start.saturating_mul(fb));
+        out.push((s, (end - c.sample_start) * fb));
+    }
+    Ok(out)
 }
 
 /// `ci16_le (complex int16, little-endian)`.
@@ -1483,8 +1573,20 @@ mod tests {
         assert_eq!(r.frames(), 4);
         assert_eq!(r.data_start, 3);
         assert!(r.meta.notes.iter().any(|n| n.contains("header_bytes")));
+        assert_eq!(r.segments, vec![(3, 4), (12, 4)]);
         let s = r.read_signal(0).unwrap();
-        assert_eq!(&s.samples.as_real().unwrap()[..2], &[0.5, -0.5]);
+        assert_eq!(s.samples.as_real().unwrap(), &[0.5, -0.5, 0.25, -0.25]);
+        assert_eq!(s.info.len, 4);
+        // A capture past the data is an error, not garbage.
+        std::fs::write(
+            &p,
+            r#"{"global": {"core:datatype": "ri16_le", "core:sample_rate": 8000},
+               "captures": [{"core:sample_start": 0, "core:header_bytes": 3},
+                            {"core:sample_start": 9, "core:header_bytes": 5}]}"#,
+        )
+        .unwrap();
+        let e = Recording::open(&p, 0).unwrap_err().to_string();
+        assert!(e.contains("captures do not fit"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
