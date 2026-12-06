@@ -33,7 +33,7 @@ pub struct ViewState {
 }
 
 /// Fraction of the view that may be scrolled past either end of the file (the area without
-/// data is drawn dark blue, S-7).
+/// data is drawn black, S-7).
 const OVERSCROLL: f64 = 0.25;
 /// Largest time span relative to the duration.
 const MAX_SPAN: f64 = 1.5;

@@ -106,8 +106,11 @@ fn lut_endpoints_and_shape() {
     for p in Palette::ALL {
         let lut = p.lut();
         assert!(lut.iter().all(|c| c[3] == 255), "{p:?} alpha");
-        // Neither end of any palette equals the "no data" background (S-7).
-        assert_ne!(lut[0], BACKGROUND, "{p:?}");
+        // The "no data" background (S-7, black as in SA) differs from both ends of the SA
+        // palette and from the top of every palette.
+        if p == Palette::Sa {
+            assert_ne!(lut[0], BACKGROUND, "{p:?}");
+        }
         assert_ne!(lut[255], BACKGROUND, "{p:?}");
         // Adjacent entries change smoothly (no jumps > 1/8 of the range per channel).
         for w in lut.windows(2) {

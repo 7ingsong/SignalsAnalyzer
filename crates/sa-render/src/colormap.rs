@@ -20,9 +20,10 @@ use serde::{Deserialize, Serialize};
 /// Number of LUT entries per palette.
 pub const LUT_SIZE: usize = 256;
 
-/// Colour of regions without data (before the start / after the end of the file, S-7):
-/// a flat dark blue, distinct from the low end of every palette.
-pub const BACKGROUND: [u8; 4] = [18, 26, 84, 255];
+/// Colour of regions without data (before the start / after the end of the file, S-7): plain
+/// black, as real SA 6.2.6.7 draws it; distinct from the SA palette's dark-blue bottom (the
+/// black-bottomed palettes rely on the file-bound line).
+pub const BACKGROUND: [u8; 4] = [0, 0, 0, 255];
 
 /// Sonogram palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

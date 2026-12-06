@@ -170,9 +170,8 @@ fn full_scale_tone_matches_the_closed_form() {
                     (got - want).abs() < 0.01,
                     "N {n} {name} {kind:?}: {got} vs {want}"
                 );
-                // The periodic window of the clone vs SA's symmetric one: < 0.15 dB at N = 64,
-                // < 0.01 dB from N = 1024.
-                let tol = if n < 1024 { 0.15 } else { 0.01 };
+                // The clone's window is symmetric, as SA's.
+                let tol = 0.01;
                 assert!(
                     (got - sa_sym).abs() < tol,
                     "N {n} {name} {kind:?}: {got} vs SA {sa_sym}"

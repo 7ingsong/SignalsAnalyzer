@@ -200,7 +200,7 @@ pub fn begin(
 
 /// Selection while the pointer is at sample `s` / frequency `f`.
 // The app passes the screen motion (`update_moved`); the tests use the plain form.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn update(drag: Drag, sel: Selection, s: usize, f: f64) -> Selection {
     update_moved(drag, sel, s, f, None)
 }

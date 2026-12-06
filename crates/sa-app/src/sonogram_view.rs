@@ -875,11 +875,17 @@ impl SonogramView {
         use sa_analysis::levels;
         let r = self.view.r;
         let k = self.level_k;
+        // A Filter / up-sampling result (or a child of one): the kept band only, for the
+        // automatic levels and the histogram (its empty or stop band would cap the level).
+        let (f_lo, f_hi) = match self.level_band {
+            Some((a, b)) if r.f_lo.max(a) < r.f_hi.min(b) => (r.f_lo.max(a), r.f_hi.min(b)),
+            _ => (r.f_lo, r.f_hi),
+        };
         // Histogram of the visible levels (none with ALC: relative per column).
         self.strip.hist = if self.map.alc {
             None
         } else {
-            levels::visible_values(tiles, r.t0, r.t1, r.f_lo, r.f_hi)
+            levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi)
                 .and_then(|v| levels::histogram(&levels::sa_values(v, k), levels::HISTOGRAM_BIN_DB))
         };
         // A partial first image is refined once complete.
@@ -889,11 +895,6 @@ impl SonogramView {
             self.level_done = true;
             return;
         }
-        // A Filter result: the kept band only (its stop band would cap the level).
-        let (f_lo, f_hi) = match self.level_band {
-            Some((a, b)) if r.f_lo.max(a) < r.f_hi.min(b) => (r.f_lo.max(a), r.f_hi.min(b)),
-            _ => (r.f_lo, r.f_hi),
-        };
         let Some(st) = levels::visible_values(tiles, r.t0, r.t1, f_lo, f_hi)
             .and_then(|v| levels::stats_sa(levels::sa_values(v, k)))
         else {

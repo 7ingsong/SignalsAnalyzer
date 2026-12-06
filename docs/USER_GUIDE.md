@@ -115,7 +115,7 @@ sonogram tiles in the background while the old image stays visible.
 
 The sonogram is max-pooled in time and in frequency to the screen resolution, so short bursts
 and narrow lines stay visible even at SizeFFT 65536; zooming in shows the full resolution.
-Areas without data (before the start or after the end of the file) are dark blue.
+Areas without data (before the start or after the end of the file) are black, as in SA.
 
 **Levels (SA's scale).** The sonogram shows SA's level `20·log10(|X|/N + 1)` of the FFT of
 16-bit samples: 0 dB is digital silence, the 16-bit range is ≈ 96 dB (a full-scale tone reads
