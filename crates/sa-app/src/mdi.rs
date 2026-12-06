@@ -162,6 +162,16 @@ pub struct Mdi {
     pub multi_viewport: bool,
     /// The floating window whose OS window has the keyboard focus.
     focused_float: Option<Id>,
+    /// The floating window focused last; kept when the main window takes the focus (to open
+    /// the Windows menu), cleared by a click into a docked window (Pop out / Dock window).
+    last_float: Option<Id>,
+    /// The main window has a modal dialog or a tour owns the keyboard (set by the application
+    /// every frame): floating windows ignore shortcuts and their content is disabled.
+    pub float_blocked: bool,
+    /// The MDI area of the last frame (docking keeps a window inside it).
+    area: Option<Rect>,
+    /// Minimum size of every window shown (tiling keeps cells at least this large).
+    min_sizes: HashMap<Id, Vec2>,
     /// Runs on the input of every floating window (its keyboard input is its own): the
     /// application's shortcut dispatch (X-2).
     pub float_input: Option<fn(&egui::Context)>,
@@ -292,12 +302,53 @@ impl Mdi {
         if self.focused_float == Some(id) {
             self.focused_float = None;
         }
+        if self.last_float == Some(id) {
+            self.last_float = None;
+        }
         if !self.maximized.contains_key(&id)
-            && let Some(r) = self.last.get(&id)
+            && let Some(r) = self.last.get(&id).copied()
         {
-            self.place.insert(id, (*r, PLACE_FRAMES));
+            // Back inside the area, also if the main window got smaller meanwhile.
+            let r = match self.area {
+                Some(a) if a.is_positive() => clamp_into(r, a),
+                _ => r,
+            };
+            self.last.insert(id, r);
+            self.place.insert(id, (r, PLACE_FRAMES));
         }
         self.raise.insert(id);
+    }
+
+    /// Windows ▸ Dock all floating windows.
+    pub fn dock_all(&mut self) {
+        let ids: Vec<Id> = self.floating.keys().copied().collect();
+        for id in ids {
+            self.dock(id);
+        }
+    }
+
+    /// Any window floating (or meant to, where native windows are available).
+    pub fn any_floating(&self) -> bool {
+        !self.floating.is_empty()
+    }
+
+    /// The target of Windows ▸ Pop out / Dock window: the floating window used last (the
+    /// menu takes the focus from it), else the topmost window.
+    pub fn float_target(&self, ctx: &egui::Context) -> Option<Id> {
+        self.last_float
+            .filter(|f| self.floating.contains_key(f))
+            .or_else(|| self.top(ctx))
+    }
+
+    /// Windows ▸ Maximize / Restore: a floating window's OS window is maximized / restored.
+    pub fn toggle_max(&mut self, ctx: &egui::Context, id: Id) {
+        if self.floats_now(id) {
+            let vid = float_viewport(id);
+            let max = ctx.input(|i| i.raw.viewports.get(&vid).and_then(|v| v.maximized));
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Maximized(max != Some(true)));
+        } else {
+            self.toggle(id);
+        }
     }
 
     /// Pop out a docked window or dock a floating one.
@@ -410,6 +461,10 @@ impl Mdi {
         if self.focused_float == Some(id) {
             self.focused_float = None;
         }
+        if self.last_float == Some(id) {
+            self.last_float = None;
+        }
+        self.min_sizes.remove(&id);
     }
 
     /// Start a frame: the windows registered so far become [`Mdi::windows`].
@@ -479,7 +534,11 @@ impl Mdi {
 
     /// `true` once if closing `id` was requested.
     pub fn take_close(&mut self, id: Id) -> bool {
-        self.close_req.remove(&id)
+        let closed = self.close_req.remove(&id);
+        if closed {
+            self.forget(id);
+        }
+        closed
     }
 
     /// The window whose title-bar popup asked for "Export image...".
@@ -588,6 +647,7 @@ impl Mdi {
             open_maximized: self.open_maximized,
             multi_viewport: self.multi_viewport,
             float_input: self.float_input,
+            float_blocked: self.float_blocked,
             ..Mdi::default()
         };
     }
@@ -630,13 +690,22 @@ impl Mdi {
 
     /// Arrange `ids` in a grid over `area` (restores maximized / collapsed ones).
     pub fn tile(&mut self, ids: &[Id], area: Rect) {
-        self.arrange(ids, tile_rects(ids.len(), area));
+        let min = self.largest_min(ids);
+        self.arrange(ids, tile_rects_min(ids.len(), area, min));
+    }
+
+    /// The largest minimum size of `ids` (tiled cells are at least this large).
+    fn largest_min(&self, ids: &[Id]) -> Vec2 {
+        ids.iter()
+            .filter_map(|id| self.fixed.get(id).or(self.min_sizes.get(id)))
+            .fold(Vec2::ZERO, |a, b| a.max(*b))
     }
 
     /// Windows ▸ Tile horizontally (`horizontal`: wide windows one above the other) or Tile
     /// vertically (tall windows side by side), see [`tile_strips`].
     pub fn tile_strips(&mut self, ids: &[Id], area: Rect, horizontal: bool) {
-        self.arrange(ids, tile_strips(ids.len(), area, horizontal));
+        let min = self.largest_min(ids);
+        self.arrange(ids, tile_strips(ids.len(), area, horizontal, min));
     }
 
     /// Cascade `ids` over `area` (restores maximized / collapsed ones); the last is on top.
@@ -723,6 +792,8 @@ impl Mdi {
             return None;
         }
         let float = self.floats_now(id);
+        self.area = Some(area);
+        self.min_sizes.insert(id, vec2(min_size[0], min_size[1]));
         if self.seen.insert(id)
             && self.open_maximized
             && !force_max
@@ -876,6 +947,15 @@ impl Mdi {
         {
             self.last.insert(id, r.response.rect);
         }
+        // A click into a docked window: Pop out / Dock window acts on the windows here again.
+        // (Only on the window itself: not on a menu or popup over it.)
+        if resp.is_some()
+            && ctx.input(|i| i.pointer.any_pressed())
+            && ctx.pointer_interact_pos().and_then(|p| ctx.layer_id_at(p))
+                == Some(egui::LayerId::new(egui::Order::Middle, id))
+        {
+            self.last_float = None;
+        }
         if resp.is_some() {
             self.shown.push(WinInfo {
                 id,
@@ -927,7 +1007,16 @@ impl Mdi {
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<Option<R>>> {
         let f = *self.floating.get(&id)?;
+        // A saved position is kept near the main window's monitor (a monitor that is gone).
+        let f = match ctx.input(|i| i.viewport().monitor_size) {
+            Some(m) if f.now.is_none() => Floating {
+                pos: f.pos.map(|p| clamp_to_monitor(p, f.size, m)),
+                ..f
+            },
+            _ => f,
+        };
         let fixed = self.fixed.get(&id).copied();
+        let blocked = self.float_blocked;
         let mut b = egui::ViewportBuilder::default()
             .with_title(format!("{} - Signals Analyzer", title.text()))
             .with_inner_size(fixed.map_or(f.size, |s| s + vec2(0.0, 32.0)))
@@ -954,7 +1043,9 @@ impl Mdi {
                     .zip(v.inner_rect)
                     .map(|(o, i)| Rect::from_min_size(o.min, i.size()));
             });
-            if let Some(f) = float_input {
+            if let Some(f) = float_input
+                && !blocked
+            {
                 f(&vctx);
             }
             egui::Panel::top(id.with("float_bar")).show(ui, |ui| {
@@ -984,6 +1075,10 @@ impl Mdi {
                 });
             });
             egui::CentralPanel::default().show(ui, |ui| {
+                // A dialog of the main window owns the input.
+                if blocked {
+                    ui.disable();
+                }
                 let top = ui.cursor().min.y;
                 let r = add.take().map(|a| a(ui));
                 let all = ui.max_rect();
@@ -993,6 +1088,7 @@ impl Mdi {
         });
         if focused {
             self.focused_float = Some(id);
+            self.last_float = Some(id);
         } else if self.focused_float == Some(id) {
             self.focused_float = None;
         }
@@ -1085,46 +1181,101 @@ fn title_menu(ui: &mut egui::Ui, c: &mut BarClicks, float: Option<bool>) {
 }
 
 /// Grid of `n` rectangles over `area`: `cols = ceil(sqrt(n))`, 4 points of gap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tile_rects(n: usize, area: Rect) -> Vec<Rect> {
+    tile_rects_min(n, area, Vec2::ZERO)
+}
+
+/// [`tile_rects`] with cells at least `min` large: with many windows the grid gets fewer
+/// columns / rows and the windows beyond it are stacked on its cells, offset like a cascade.
+pub fn tile_rects_min(n: usize, area: Rect, min: Vec2) -> Vec<Rect> {
     if n == 0 {
         return Vec::new();
     }
     let cols = (n as f64).sqrt().ceil() as usize;
-    grid(n, area, cols, n.div_ceil(cols), false)
+    grid(n, area, cols, n.div_ceil(cols), false, min)
 }
 
 /// Windows ▸ Tile horizontally / vertically: `horizontal` — wide windows one above the other
 /// (up to 3 rows per column, then more columns, filled top to bottom); else tall windows side
 /// by side (up to 3 columns per row, then more rows, filled left to right). 4 points of gap.
-pub fn tile_strips(n: usize, area: Rect, horizontal: bool) -> Vec<Rect> {
+/// Cells are at least `min` large, as in [`tile_rects_min`].
+pub fn tile_strips(n: usize, area: Rect, horizontal: bool, min: Vec2) -> Vec<Rect> {
     if n == 0 {
         return Vec::new();
     }
     let major = n.div_ceil(3);
     let minor = n.div_ceil(major);
     if horizontal {
-        grid(n, area, major, minor, true)
+        grid(n, area, major, minor, true, min)
     } else {
-        grid(n, area, minor, major, false)
+        grid(n, area, minor, major, false, min)
     }
 }
 
+/// Offset of the windows stacked on a full grid's cells, points.
+const STACK_STEP: f32 = 24.0;
+
 /// `n` cells of a `cols × rows` grid over `area`, row by row (`by_column`: column by column),
-/// shrunk by half the gap.
-fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool) -> Vec<Rect> {
+/// shrunk by half the gap. Columns / rows are dropped until a cell is at least `min` (plus
+/// the gap) large; windows beyond the cells are stacked on them, offset by [`STACK_STEP`].
+fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool, min: Vec2) -> Vec<Rect> {
+    let fit = |len: f32, m: f32, k: usize| {
+        if m <= 0.0 {
+            k
+        } else {
+            k.min(((len / (m + GAP)).floor() as usize).max(1))
+        }
+    };
+    let (cols, rows) = (
+        fit(area.width(), min.x, cols),
+        fit(area.height(), min.y, rows),
+    );
+    let cells = cols * rows;
     let w = area.width() / cols as f32;
     let h = area.height() / rows as f32;
     (0..n)
         .map(|k| {
+            let (layer, k) = (k / cells, k % cells);
             let (c, r) = if by_column {
                 (k / rows, k % rows)
             } else {
                 (k % cols, k / cols)
             };
-            Rect::from_min_size(area.min + vec2(c as f32 * w, r as f32 * h), vec2(w, h))
-                .shrink(GAP / 2.0)
+            let cell = Rect::from_min_size(area.min + vec2(c as f32 * w, r as f32 * h), vec2(w, h))
+                .shrink(GAP / 2.0);
+            if layer == 0 {
+                cell
+            } else {
+                clamp_into(cell.translate(Vec2::splat(STACK_STEP * layer as f32)), area)
+            }
         })
         .collect()
+}
+
+/// `r` moved (and shrunk if needed) to lie inside `area`.
+pub fn clamp_into(r: Rect, area: Rect) -> Rect {
+    let size = r.size().min(area.size());
+    let min = pos2(
+        r.min
+            .x
+            .clamp(area.min.x, (area.max.x - size.x).max(area.min.x)),
+        r.min
+            .y
+            .clamp(area.min.y, (area.max.y - size.y).max(area.min.y)),
+    );
+    Rect::from_min_size(min, size)
+}
+
+/// A saved OS-window position kept within reach of a monitor of size `monitor` (points): at
+/// least 100 points of the window stay on the monitor or on one of the same size to its left
+/// or right (a second monitor), and its title bar never goes above the top.
+pub fn clamp_to_monitor(p: Pos2, size: Vec2, monitor: Vec2) -> Pos2 {
+    let keep = 100.0_f32.min(size.x);
+    pos2(
+        p.x.clamp(-monitor.x - size.x + keep, 2.0 * monitor.x - keep),
+        p.y.clamp(0.0, (monitor.y - 40.0).max(0.0)),
+    )
 }
 
 /// `n` rectangles of 75 % of `area`, offset by up to 28 points each (wrapping after 8), all
@@ -1723,29 +1874,29 @@ mod tests {
     /// columns, top to bottom); Tile vertically — tall windows side by side.
     #[test]
     fn tile_strips_geometry() {
-        assert!(tile_strips(0, area(), true).is_empty());
-        let h = tile_strips(3, area(), true);
+        assert!(tile_strips(0, area(), true, Vec2::ZERO).is_empty());
+        let h = tile_strips(3, area(), true, Vec2::ZERO);
         no_overlaps_inside(&h, area());
         assert!(h.iter().all(|r| r.width() > 1190.0));
         assert!(h[0].top() < h[1].top() && h[1].top() < h[2].top());
         assert!((h[0].height() - 800.0 / 3.0).abs() < 5.0);
-        let v = tile_strips(3, area(), false);
+        let v = tile_strips(3, area(), false, Vec2::ZERO);
         no_overlaps_inside(&v, area());
         assert!(v.iter().all(|r| r.height() > 790.0));
         assert!(v[0].left() < v[1].left() && v[1].left() < v[2].left());
         // 5 windows: 2 columns of up to 3 rows, filled top to bottom; and the transpose.
-        let h = tile_strips(5, area(), true);
+        let h = tile_strips(5, area(), true, Vec2::ZERO);
         no_overlaps_inside(&h, area());
         assert_eq!(h[0].left(), h[2].left());
         assert!(h[3].left() > h[2].right() && h[3].top() == h[0].top());
-        let v = tile_strips(5, area(), false);
+        let v = tile_strips(5, area(), false, Vec2::ZERO);
         no_overlaps_inside(&v, area());
         assert_eq!(v[0].top(), v[2].top());
         assert!(v[3].top() > v[2].bottom() && v[3].left() == v[0].left());
         // Many windows still fit.
         for n in [1, 2, 7, 12, 20] {
-            no_overlaps_inside(&tile_strips(n, area(), true), area());
-            no_overlaps_inside(&tile_strips(n, area(), false), area());
+            no_overlaps_inside(&tile_strips(n, area(), true, Vec2::ZERO), area());
+            no_overlaps_inside(&tile_strips(n, area(), false, Vec2::ZERO), area());
             no_overlaps_inside(&tile_rects(n, area()), area());
         }
         // The cascade offsets each title bar.
@@ -2000,5 +2151,112 @@ mod tests {
         h.mdi.set_tint(h.id, Some(FILE_PALETTE[2]));
         h.mdi.forget(h.id);
         assert_eq!(h.mdi.tint(h.id), None);
+        // A window closed by ⌘W (take_close) drops its colour too.
+        h.mdi.set_tint(h.id, Some(FILE_PALETTE[2]));
+        h.mdi.request_close(h.id);
+        assert!(h.mdi.take_close(h.id));
+        assert_eq!(h.mdi.tint(h.id), None);
+    }
+
+    /// Tiling many windows keeps every cell at least the windows' minimum size: fewer columns
+    /// / rows, the rest stacked on the cells (offset), all inside the area.
+    #[test]
+    fn tiles_respect_the_minimum_size() {
+        let min = vec2(480.0, 320.0);
+        for n in [1, 4, 9, 16, 30] {
+            let r = tile_rects_min(n, area(), min);
+            assert_eq!(r.len(), n);
+            for x in &r {
+                assert!(area().contains_rect(*x), "{x:?}");
+                assert!(
+                    x.width() >= min.x - 0.01 && x.height() >= min.y - 0.01,
+                    "{n}: {x:?}"
+                );
+            }
+            for horizontal in [true, false] {
+                let r = tile_strips(n, area(), horizontal, min);
+                assert!(r.iter().all(|x| area().contains_rect(*x)
+                    && x.width() >= min.x - 0.01
+                    && x.height() >= min.y - 0.01));
+            }
+        }
+        // 1200 × 800 with 480 × 320 cells: a 2 × 2 grid; window 5 is stacked on cell 1.
+        let r = tile_rects_min(5, area(), min);
+        assert_eq!(r[4].min, r[0].min + Vec2::splat(STACK_STEP));
+        // Without a minimum the grid is as before.
+        assert_eq!(tile_rects_min(9, area(), Vec2::ZERO), tile_rects(9, area()));
+    }
+
+    #[test]
+    fn clamping() {
+        let a = area();
+        let r = clamp_into(
+            Rect::from_min_size(pos2(1100.0, 700.0), vec2(300.0, 200.0)),
+            a,
+        );
+        assert!(
+            a.contains_rect(r) && r.size() == vec2(300.0, 200.0),
+            "{r:?}"
+        );
+        let big = clamp_into(
+            Rect::from_min_size(pos2(-50.0, -50.0), vec2(5000.0, 90.0)),
+            a,
+        );
+        assert_eq!(big, Rect::from_min_size(a.min, vec2(a.width(), 90.0)));
+        let m = vec2(1512.0, 982.0);
+        let size = vec2(800.0, 500.0);
+        // On the monitor, or on a second one to the left / right: kept.
+        for p in [pos2(100.0, 100.0), pos2(1700.0, 200.0), pos2(-1200.0, 50.0)] {
+            assert_eq!(clamp_to_monitor(p, size, m), p);
+        }
+        // Far away (a monitor that is gone) or above the top: brought back within reach.
+        let p = clamp_to_monitor(pos2(9000.0, -300.0), size, m);
+        assert!(p.x <= 2.0 * m.x - 100.0 && p.y == 0.0, "{p:?}");
+        let p = clamp_to_monitor(pos2(-9000.0, 5000.0), size, m);
+        assert!(
+            p.x + size.x >= -m.x + 100.0 - 0.01 && p.y <= m.y - 40.0,
+            "{p:?}"
+        );
+    }
+
+    /// Pop out / Dock window from the menu: the floating window used last is the target even
+    /// after the main window took the focus; Dock all docks every floating window, inside the
+    /// area even if it shrank.
+    #[test]
+    fn float_target_and_dock_all() {
+        let mut h = Harness::new_with(|m| m.multi_viewport = true);
+        let ctx = h.ctx.clone();
+        h.mdi.pop_out(&ctx, h.id);
+        h.settle();
+        assert!(h.mdi.any_floating());
+        // Its OS window had the focus once; the main window has it now.
+        h.mdi.last_float = Some(h.id);
+        h.mdi.focused_float = None;
+        assert_eq!(h.mdi.float_target(&ctx), Some(h.id));
+        h.mdi.toggle_float(&ctx, h.id);
+        assert!(!h.mdi.any_floating());
+        assert_eq!(h.mdi.last_float, None);
+        h.settle();
+        // Not floating any more: the target is the topmost docked window.
+        assert_eq!(h.mdi.float_target(&ctx), Some(h.id));
+        // Dock all, with a smaller area than the window's rectangle.
+        h.mdi.pop_out(&ctx, h.id);
+        h.settle();
+        let small = Rect::from_min_size(pos2(0.0, 30.0), vec2(400.0, 300.0));
+        h.mdi.area = Some(small);
+        h.mdi.last.insert(
+            h.id,
+            Rect::from_min_size(pos2(300.0, 200.0), vec2(600.0, 400.0)),
+        );
+        h.mdi.dock_all();
+        assert!(!h.mdi.any_floating());
+        let r = h.mdi.place[&h.id].0;
+        assert!(small.contains_rect(r), "{r:?}");
+        // A click into a docked window clears the floating target.
+        h.mdi.last_float = Some(Id::unique("gone"));
+        h.settle();
+        let p = h.title();
+        h.click(p);
+        assert_eq!(h.mdi.last_float, None);
     }
 }

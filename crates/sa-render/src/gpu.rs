@@ -360,8 +360,9 @@ pub struct SonogramCallback {
     /// Smooth (bicubic) interpolation where the image is stretched (GitHub issue #1);
     /// compressing always keeps the maximum.
     pub interp: bool,
-    /// Frame number (e.g. `egui::Context::cumulative_frame_nr`); the GPU tile LRU never
-    /// evicts tiles used in the current frame.
+    /// Application-wide frame number (the root viewport's `cumulative_frame_nr`, the same for
+    /// every viewport painted in that frame); the GPU tile LRU never evicts tiles used in the
+    /// current frame.
     pub frame: u64,
 }
 

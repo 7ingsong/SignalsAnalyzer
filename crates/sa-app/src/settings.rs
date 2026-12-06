@@ -69,13 +69,18 @@ impl Settings {
         }
     }
 
-    /// Write the options to `path`, creating its directory.
+    /// Write the options to `path`, creating its directory. Atomic: written to a temporary
+    /// file next to it and renamed, so a crash never leaves a half-written file.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -94,6 +99,13 @@ mod tests {
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);
+        // Saving again replaces the file; no temporary file is left behind.
+        s.save_to(&f).unwrap();
+        let names: Vec<_> = std::fs::read_dir(f.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
         // Missing fields take their defaults, unknown ones are ignored; broken files too.
         std::fs::write(&f, r#"{"file_colors": false, "future": 1}"#).unwrap();
         assert_eq!(

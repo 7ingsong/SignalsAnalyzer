@@ -248,6 +248,8 @@ pub type LowerBar<'a> = dyn FnMut(&mut SonogramView, &mut egui::Ui, &Selection, 
 
 /// Sonogram state of one window.
 pub struct SonogramView {
+    /// The lower toolbar is narrow: compact process indicator and value field.
+    compact_bar: bool,
     model: SonogramModel,
     model_id: u64,
     info: SignalInfo,
@@ -418,6 +420,7 @@ impl SonogramView {
             measure_block: None,
             force_popup: false,
             force_presets: false,
+            compact_bar: false,
             info,
         }
     }
@@ -1550,7 +1553,9 @@ impl SonogramView {
                     palette: self.palette,
                     scale_k: self.level_k,
                     interp: self.interp,
-                    frame: ui.ctx().cumulative_frame_nr(),
+                    // The root window's frame number: views in floating windows (other
+                    // viewports, G-10) share one LRU clock with the main window's.
+                    frame: ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT),
                 },
             ));
         }
@@ -2188,14 +2193,15 @@ impl SonogramView {
             Some((text, p)) => ui
                 .add(
                     egui::ProgressBar::new(p)
-                        .desired_width(80.0)
+                        .desired_width(if self.compact_bar { 48.0 } else { 80.0 })
                         .desired_height(16.0)
                         .text(RichText::new(short_label(text)).size(10.0)),
                 )
                 .on_hover_text(format!("4. Process indicator — {text}")),
             None => {
                 // An empty sunken field, as SA's idle indicator.
-                let (r, resp) = ui.allocate_exact_size(vec2(80.0, 16.0), Sense::hover());
+                let w = if self.compact_bar { 48.0 } else { 80.0 };
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
                 ui.painter()
                     .rect_filled(r, 3.0, ui.visuals().extreme_bg_color);
                 ui.painter().rect_stroke(
@@ -2255,7 +2261,15 @@ impl SonogramView {
                 Ok(())
             }
         };
-        ui.horizontal_wrapped(|ui| {
+        // One row, as in SA: narrow windows use a compact indicator and value field, and the
+        // row scrolls sideways if it still does not fit.
+        self.compact_bar = ui.available_width() < 1250.0;
+        let id = Id::unique(("sa_lower_bar", self.model_id));
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.zoom_tools(ui, sel, busy, actions);
             // 6–7: playback (T-2).
@@ -2457,7 +2471,8 @@ impl SonogramView {
                 sel,
                 actions,
             );
-        });
+        })
+            });
     }
 
     /// `R · [value ▾] · S` (SA 6.2.1.8+): an editable combo whose list fills the value from
@@ -2497,7 +2512,7 @@ impl SonogramView {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.rs_text)
                             .id(id.with("text"))
-                            .desired_width(96.0)
+                            .desired_width(if self.compact_bar { 64.0 } else { 96.0 })
                             .frame(egui::Frame::NONE)
                             .font(FontId::monospace(13.0)),
                     )

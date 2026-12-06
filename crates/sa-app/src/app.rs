@@ -335,8 +335,13 @@ pub struct SaApp {
     colors: crate::mdi::FileColors,
     /// Options ▸ Colour windows by file (G-10).
     file_colors_on: bool,
+    /// What the window colours were last computed for (`update_tints`).
+    tint_sig: Option<u64>,
     /// Options are remembered between runs (not in screenshot mode and tests).
     persist_settings: bool,
+    /// The remembered options as last loaded / chosen in the Options menu (command-line
+    /// overrides such as `--new-windows` are not written back).
+    settings: crate::settings::Settings,
     /// Screenshot mode: arrange the windows once the documents are open (`--layout`).
     startup_layout: Option<Command>,
     /// Frames to wait after that arrangement (its placements take two frames).
@@ -516,7 +521,9 @@ impl SaApp {
             harm_measures: 0,
             colors: Default::default(),
             file_colors_on: true,
+            tint_sig: None,
             persist_settings: false,
+            settings: Default::default(),
             startup_layout: opts.layout,
             layout_wait: 0,
         };
@@ -529,6 +536,7 @@ impl SaApp {
         };
         app.mdi.open_maximized = settings.new_windows_maximized && !opts.new_windows_cascaded;
         app.file_colors_on = settings.file_colors;
+        app.settings = settings;
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
         }
@@ -2770,6 +2778,7 @@ impl SaApp {
                 || self.play_req.is_some()
                 || self.phaseplanes.iter().any(|w| w.playing),
             session: !self.graph.is_empty() || !self.history.closed.is_empty(),
+            floating: self.mdi.any_floating(),
             ..CmdEnv::default()
         };
         // Off while windows are being reopened.
@@ -2844,13 +2853,14 @@ impl SaApp {
                 }
             }
             Command::FloatWindow => {
-                if let Some(id) = self.mdi.top(ctx) {
+                if let Some(id) = self.mdi.float_target(ctx) {
                     self.mdi.toggle_float(ctx, id);
                 }
             }
+            Command::DockAll => self.mdi.dock_all(),
             Command::Maximize => {
                 if let Some(id) = self.active {
-                    self.mdi.toggle(doc_window_id(id));
+                    self.mdi.toggle_max(ctx, doc_window_id(id));
                 }
             }
             Command::KeyboardShortcuts => self.show_shortcuts = true,
@@ -2992,6 +3002,7 @@ impl SaApp {
         self.pending_bits.clear();
         reset_session(&mut self.shared, &mut self.mdi);
         self.colors.clear();
+        self.tint_sig = None;
     }
 
     /// Release the GPU tiles of a closed document.
@@ -3223,6 +3234,7 @@ impl SaApp {
                     .clicked()
                 {
                     self.mdi.open_maximized = max;
+                    self.settings.new_windows_maximized = max;
                     changed = true;
                     ui.close();
                 }
@@ -3236,14 +3248,11 @@ impl SaApp {
             )
             .changed()
         {
+            self.settings.file_colors = self.file_colors_on;
             changed = true;
         }
         if changed && self.persist_settings {
-            crate::settings::Settings {
-                new_windows_maximized: self.mdi.open_maximized,
-                file_colors: self.file_colors_on,
-            }
-            .save();
+            self.settings.save();
         }
         ui.separator();
     }
@@ -3547,6 +3556,86 @@ impl SaApp {
     /// Give every open file a colour (new ones the least used) and colour the frames of all
     /// windows of its chain: document, WF, and the module windows (G-10).
     fn update_tints(&mut self) {
+        // Only when the windows, the history or the option changed.
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.file_colors_on.hash(&mut h);
+            self.graph.ids().hash(&mut h);
+            let mut closed: Vec<u64> = self.history.closed.keys().map(|d| d.0).collect();
+            closed.sort_unstable();
+            closed.hash(&mut h);
+            let w =
+                |h: &mut std::collections::hash_map::DefaultHasher, tag: u8, v: &[(u64, u64)]| {
+                    tag.hash(h);
+                    v.hash(h);
+                };
+            w(
+                &mut h,
+                1,
+                &self
+                    .spectra
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            w(
+                &mut h,
+                2,
+                &self
+                    .phaseplanes
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            w(
+                &mut h,
+                3,
+                &self
+                    .harmonics
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            w(
+                &mut h,
+                4,
+                &self
+                    .aofs
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            w(
+                &mut h,
+                5,
+                &self
+                    .fsks
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            let bits: Vec<(u64, u64)> = self
+                .bitwins
+                .iter()
+                .map(|x| (x.id, x.doc.map_or(u64::MAX, |d| d.0)))
+                .collect();
+            w(&mut h, 6, &bits);
+            w(
+                &mut h,
+                7,
+                &self
+                    .ofdms
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
+            h.finish()
+        };
+        if self.tint_sig == Some(sig) {
+            return;
+        }
+        self.tint_sig = Some(sig);
         let mut roots: Vec<u64> = Vec::new();
         for id in self.graph.ids() {
             let r = self.root_doc(id).0;
@@ -4667,6 +4756,10 @@ impl eframe::App for SaApp {
         // Floating windows need native OS windows; screenshot mode shows them docked (G-10).
         self.mdi.multi_viewport = self.screenshot.is_none() && !ctx.embed_viewports();
         self.mdi.float_input = Some(commands::dispatch_floating);
+        // A modal dialog of the main window (last frame) or a tour owning the keyboard: the
+        // floating windows take no shortcuts and their content is disabled.
+        self.mdi.float_blocked =
+            ctx.memory(|m| m.top_modal_layer()).is_some() || self.tour_owns_keyboard(&ctx);
         // Widgets register their tour anchors only while a tour runs (X-1).
         crate::tour::set_active(&ctx, self.tour.is_some());
         // The tour callout owns the keyboard while the pointer is over it (X-1).
@@ -4736,7 +4829,7 @@ impl eframe::App for SaApp {
         self.doc_windows(&ctx);
         // Shortcuts pressed in floating windows (their keyboard input is their own).
         let float_cmds = commands::take_floating(&ctx);
-        if !float_cmds.is_empty() {
+        if !float_cmds.is_empty() && !self.mdi.float_blocked {
             let env = self.cmd_env();
             for c in float_cmds {
                 if env.check(c).is_ok() {

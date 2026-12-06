@@ -265,12 +265,13 @@ The **Windows** menu arranges the windows of the main window:
 | Item | What it does |
 |---|---|
 | Cascade | Overlapping windows, each title bar visible, the topmost stays on top |
-| Tile | A grid |
+| Tile | A grid (with many windows, cells stay at least the windows' minimum size and the rest are stacked on them) |
 | Tile horizontally | Wide windows one above the other (up to 3 per column) |
 | Tile vertically | Tall windows side by side (up to 3 per row) |
 | Arrange icons | Lines the minimized (collapsed) windows up along the bottom |
 | Minimize all / Restore all | Collapses every window to its title bar (lined up along the bottom) / brings minimized and maximized windows back to their normal size and place |
-| Pop out / Dock window | Floats the topmost window, or docks it back |
+| Pop out / Dock window | Docks the floating window you used last, else floats the topmost window |
+| Dock all floating windows | Puts every floating window back into the main window |
 | CloseAllWindows | SA's full reset: closes every window and resets Br and Sc |
 
 Below the commands the menu lists the open windows (with the colour of their file); click
@@ -281,7 +282,10 @@ on another monitor, resize, maximize with the operating system's controls, and s
 exactly like inside the main window (sonogram, markers, menus, shortcuts). Its **Dock** button
 puts it back into the main window at its previous place. Closing the floating window closes
 the window (a closed signal window comes back with Undo or History ▸ Reopen). Export image...
-docks the window first. Sessions remember which windows float and where. Where the system
+docks the window first; Maximize / Restore active window maximizes its own window. While a
+dialog of the main window is open, floating windows are disabled. Sessions remember which
+windows float and where (a position on a monitor that is no longer attached is brought back
+near the main window's monitor). Where the system
 offers no separate windows, and in screenshot mode, floating windows are shown docked.
 
 **Colours per file.** Every opened file gets its own colour (a colour-blind-friendly palette

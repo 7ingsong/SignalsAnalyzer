@@ -62,6 +62,8 @@ pub enum Command {
     Maximize,
     /// Pop the topmost window out into its own OS window, or dock it (G-10).
     FloatWindow,
+    /// Put every floating window back into the main window (G-10).
+    DockAll,
     KeyboardShortcuts,
     MarkersHelp,
     About,
@@ -160,6 +162,8 @@ pub enum Needs {
     Redo,
     /// Something to save in a session (E-5).
     Session,
+    /// A floating window (G-10).
+    Floating,
 }
 
 /// One row of the command table.
@@ -382,7 +386,16 @@ pub const COMMANDS: &[CommandInfo] = &[
         sep: false,
         keys: &[],
         needs: Needs::Window,
-        tip: "Move the topmost window into its own window (another monitor…), or put a floating window back; also the button in the window title",
+        tip: "Put the floating window used last back into the main window, else move the topmost window into its own window (another monitor…); also the buttons in the window titles",
+    },
+    CommandInfo {
+        cmd: Command::DockAll,
+        label: "Dock all floating windows",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Floating,
+        tip: "Put every floating window back into the main window",
     },
     CommandInfo {
         cmd: Command::Undo,
@@ -728,6 +741,8 @@ pub struct CmdEnv {
     pub redo: Option<String>,
     /// There are windows (or closed ones) to save in a session.
     pub session: bool,
+    /// A window floats in its own OS window (G-10).
+    pub floating: bool,
 }
 
 impl CmdEnv {
@@ -770,6 +785,8 @@ impl CmdEnv {
             Needs::Redo => fail("nothing to redo"),
             Needs::Session if self.session => Ok(()),
             Needs::Session => fail("no windows"),
+            Needs::Floating if self.floating => Ok(()),
+            Needs::Floating => fail("no floating window"),
             Needs::Tool => match self.tools.get(&cmd) {
                 Some(r) => r.clone(),
                 None if self.sonogram => fail("not available"),
@@ -951,7 +968,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 47] = [
+    const ALL: [Command; 48] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -988,6 +1005,7 @@ mod tests {
         Command::RestoreAll,
         Command::Maximize,
         Command::FloatWindow,
+        Command::DockAll,
         Command::KeyboardShortcuts,
         Command::MarkersHelp,
         Command::About,

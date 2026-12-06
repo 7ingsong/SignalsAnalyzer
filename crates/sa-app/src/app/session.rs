@@ -646,6 +646,7 @@ impl SaApp {
             let root = self.root_doc(id).0;
             if self.colors.get(root).is_none() {
                 self.colors.set(root, (c % 256) as u8);
+                self.tint_sig = None;
             }
         }
         if let Some(p) = v.get("placement").and_then(from_value::<Placement>) {
