@@ -3562,6 +3562,11 @@ impl SaApp {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.file_colors_on.hash(&mut h);
             self.graph.ids().hash(&mut h);
+            // The separate WF window of each document (closing / reopening it).
+            let mut waves: Vec<(u64, bool)> =
+                self.views.iter().map(|(d, v)| (d.0, v.wave_open)).collect();
+            waves.sort_unstable();
+            waves.hash(&mut h);
             let mut closed: Vec<u64> = self.history.closed.keys().map(|d| d.0).collect();
             closed.sort_unstable();
             closed.hash(&mut h);

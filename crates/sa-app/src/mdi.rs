@@ -120,6 +120,8 @@ struct Floating {
     size: Vec2,
     /// The OS window's last outer position and inner size, as the platform reports them.
     now: Option<Rect>,
+    /// `pos` comes from a saved session (checked against the monitors before it is used).
+    restored: bool,
 }
 
 /// Placement state of the inner windows.
@@ -289,6 +291,7 @@ impl Mdi {
                 pos: origin.map(|o| o + r.min.to_vec2()),
                 size,
                 now: None,
+                restored: false,
             },
         );
         self.place.remove(&id);
@@ -624,6 +627,7 @@ impl Mdi {
                         pos: Some(pos2(fx, fy)),
                         size: vec2(fw, fh),
                         now: None,
+                        restored: true,
                     },
                 );
             }
@@ -1007,10 +1011,12 @@ impl Mdi {
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<Option<R>>> {
         let f = *self.floating.get(&id)?;
-        // A saved position is kept near the main window's monitor (a monitor that is gone).
-        let f = match ctx.input(|i| i.viewport().monitor_size) {
-            Some(m) if f.now.is_none() => Floating {
-                pos: f.pos.map(|p| clamp_to_monitor(p, f.size, m)),
+        // A position from a session is kept within reach of the main window's monitor (the
+        // monitor it was on may be gone); a fresh pop-out opens where it was.
+        let main = ctx.input(|i| i.viewport().outer_rect.zip(i.viewport().monitor_size));
+        let f = match main {
+            Some((outer, m)) if f.restored && f.now.is_none() => Floating {
+                pos: f.pos.map(|p| clamp_to_monitor(p, f.size, outer, m)),
                 ..f
             },
             _ => f,
@@ -1267,14 +1273,16 @@ pub fn clamp_into(r: Rect, area: Rect) -> Rect {
     Rect::from_min_size(min, size)
 }
 
-/// A saved OS-window position kept within reach of a monitor of size `monitor` (points): at
-/// least 100 points of the window stay on the monitor or on one of the same size to its left
-/// or right (a second monitor), and its title bar never goes above the top.
-pub fn clamp_to_monitor(p: Pos2, size: Vec2, monitor: Vec2) -> Pos2 {
+/// A saved OS-window position kept within reach of the main window `main` (outer rectangle,
+/// screen points) on a monitor of size `monitor`: at least 100 points of the window and its
+/// title bar stay within one monitor size of the main window in every direction (the main
+/// monitor and its neighbours: left, right, above, below), wherever that monitor is.
+pub fn clamp_to_monitor(p: Pos2, size: Vec2, main: Rect, monitor: Vec2) -> Pos2 {
+    let reach = Rect::from_min_max(main.min - monitor, main.max + monitor);
     let keep = 100.0_f32.min(size.x);
     pos2(
-        p.x.clamp(-monitor.x - size.x + keep, 2.0 * monitor.x - keep),
-        p.y.clamp(0.0, (monitor.y - 40.0).max(0.0)),
+        p.x.clamp(reach.min.x - size.x + keep, reach.max.x - keep),
+        p.y.clamp(reach.min.y, (reach.max.y - 40.0).max(reach.min.y)),
     )
 }
 
@@ -2059,7 +2067,7 @@ mod tests {
         assert_eq!(back, p);
         let mut m = Mdi::default();
         m.restore_placement(id, &back, AREA);
-        assert!(m.floating.contains_key(&id));
+        assert!(m.floating.contains_key(&id) && m.floating[&id].restored);
         let saved = m.placement(id, AREA).unwrap();
         assert_eq!(saved.floating, p.floating);
         assert_eq!(saved.rect, p.rect);
@@ -2097,6 +2105,8 @@ mod tests {
         h.click(pop);
         h.settle();
         assert!(h.mdi.floating.contains_key(&h.id));
+        // A fresh pop-out opens where it is (no monitor clamp, unlike a restored one).
+        assert!(!h.mdi.floating[&h.id].restored);
         let w = h.mdi.windows().iter().find(|w| w.id == h.id).unwrap();
         assert!(w.floating && w.managed);
         assert!(h.mdi.arrangeable(&h.ctx).is_empty());
@@ -2205,16 +2215,26 @@ mod tests {
         assert_eq!(big, Rect::from_min_size(a.min, vec2(a.width(), 90.0)));
         let m = vec2(1512.0, 982.0);
         let size = vec2(800.0, 500.0);
-        // On the monitor, or on a second one to the left / right: kept.
-        for p in [pos2(100.0, 100.0), pos2(1700.0, 200.0), pos2(-1200.0, 50.0)] {
-            assert_eq!(clamp_to_monitor(p, size, m), p);
+        // The main window on a monitor that is not at the origin (above-left of the primary).
+        let main = Rect::from_min_size(pos2(-1400.0, -900.0), vec2(1200.0, 800.0));
+        // On its monitor or a neighbour (left, right, above, below): kept.
+        for p in [
+            pos2(-1300.0, -850.0),
+            pos2(100.0, 100.0),
+            pos2(-2800.0, -800.0),
+            pos2(-1300.0, -1800.0),
+        ] {
+            assert_eq!(clamp_to_monitor(p, size, main, m), p);
         }
-        // Far away (a monitor that is gone) or above the top: brought back within reach.
-        let p = clamp_to_monitor(pos2(9000.0, -300.0), size, m);
-        assert!(p.x <= 2.0 * m.x - 100.0 && p.y == 0.0, "{p:?}");
-        let p = clamp_to_monitor(pos2(-9000.0, 5000.0), size, m);
+        // Far away (a monitor that is gone): brought back within reach.
+        let p = clamp_to_monitor(pos2(9000.0, 9000.0), size, main, m);
         assert!(
-            p.x + size.x >= -m.x + 100.0 - 0.01 && p.y <= m.y - 40.0,
+            p.x <= main.max.x + m.x - 100.0 && p.y <= main.max.y + m.y - 40.0,
+            "{p:?}"
+        );
+        let p = clamp_to_monitor(pos2(-9000.0, -9000.0), size, main, m);
+        assert!(
+            p.x + size.x >= main.min.x - m.x + 100.0 - 0.01 && p.y >= main.min.y - m.y,
             "{p:?}"
         );
     }

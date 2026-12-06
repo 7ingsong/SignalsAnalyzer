@@ -1666,6 +1666,19 @@ mod tests {
         }
         let pp = Id::unique(("phaseplane", a.phaseplanes[0].id));
         assert_eq!(a.mdi.tint(pp), Some(c4));
+        // The separate WF window: closed (its placement and colour forgotten) and reopened,
+        // it has the chain's colour again.
+        a.views.get_mut(&rs).unwrap().wave_open = true;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
+        a.mdi.forget(wave_window_id(rs));
+        a.views.get_mut(&rs).unwrap().wave_open = false;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
+        a.mdi.forget(wave_window_id(rs));
+        a.views.get_mut(&rs).unwrap().wave_open = true;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
         // The second file: the least used entry (0), distinct.
         assert_eq!(a.doc_color(other), Some(crate::mdi::file_color(0)));
         // A closed middle document keeps the chain's colour (History panel).
