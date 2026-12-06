@@ -41,7 +41,7 @@ use sa_core::format::{
     format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
 use sa_core::{Selection, Signal, SignalInfo};
-use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
+use sa_dsp::{MAX_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
 use crate::color_strip::{self, ColorStrip};
@@ -254,7 +254,7 @@ pub struct SonogramView {
     // Upper toolbar.
     fft_size: usize,
     hop: usize,
-    /// `Some(k)`: Shear follows SizeFFT / k ("Size", "Size/2", "Size/4", "Size/8").
+    /// `Some(k)`: Shear follows SizeFFT / k ("Size", "Size/2" … "Size/64").
     hop_ratio: Option<usize>,
     window: WindowKind,
     beta: f64,
@@ -929,10 +929,17 @@ impl SonogramView {
                 .width(62.0)
                 .selected_text(self.fft_size.to_string())
                 .show_ui(ui, |ui| {
-                    let mut n = MIN_FFT_SIZE;
-                    while n <= MAX_FFT_SIZE {
+                    // SA 6.2.6.7's list (64 … 16384), then the larger sizes this clone adds
+                    // for wideband I/Q recordings.
+                    for n in (6..=14).map(|p| 1usize << p) {
                         ui.selectable_value(&mut self.fft_size, n, n.to_string());
-                        n *= 2;
+                    }
+                    ui.separator();
+                    for n in (15..)
+                        .map(|p| 1usize << p)
+                        .take_while(|&n| n <= MAX_FFT_SIZE)
+                    {
+                        ui.selectable_value(&mut self.fft_size, n, n.to_string());
                     }
                 })
                 .response
@@ -953,7 +960,12 @@ impl SonogramView {
                 .width(62.0)
                 .selected_text(shear_text)
                 .show_ui(ui, |ui| {
-                    for (k, label) in [(1, "Size"), (2, "Size/2"), (4, "Size/4"), (8, "Size/8")] {
+                    for k in [1usize, 2, 4, 8, 16, 32, 64] {
+                        let label = if k == 1 {
+                            "Size".to_string()
+                        } else {
+                            format!("Size/{k}")
+                        };
                         if ui
                             .selectable_label(self.hop_ratio == Some(k), label)
                             .clicked()
