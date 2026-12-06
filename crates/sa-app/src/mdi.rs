@@ -928,14 +928,26 @@ impl Mdi {
             }
             ui.separator();
             let top = ui.cursor().min.y;
-            if maximized {
-                // Fill the whole area even when the content is small (otherwise the window
-                // shrinks to the content height).
-                ui.set_min_size(ui.available_size());
-            }
-            let r = add(ui);
-            let all = ui.max_rect().union(ui.min_rect());
-            content = Rect::from_min_max(pos2(all.left(), top), all.max);
+            // The content gets exactly the window's width (a toolbar wider than that is
+            // clipped or wraps; it does not widen the window over its tiled neighbour) and at
+            // least its height: it fills the whole window even when it is small, as a fixed
+            // rectangle (maximized, placed by an arrangement or a restore) would otherwise
+            // shrink to the content and lose a few points at every Restore.
+            let avail = ui.available_rect_before_wrap();
+            let mut body =
+                ui.new_child(egui::UiBuilder::new().max_rect(avail).layout(*ui.layout()));
+            let clip = ui.clip_rect();
+            body.set_clip_rect(Rect::from_x_y_ranges(
+                avail.x_range().intersection(clip.x_range()),
+                clip.y_range(),
+            ));
+            let r = add(&mut body);
+            let used = Rect::from_min_size(
+                avail.min,
+                vec2(avail.width(), avail.height().max(body.min_rect().height())),
+            );
+            ui.allocate_rect(used, Sense::hover());
+            content = Rect::from_min_max(pos2(used.left(), top), used.max);
             Some(r)
         });
         #[cfg(test)]
@@ -1221,10 +1233,14 @@ pub fn tile_strips(n: usize, area: Rect, horizontal: bool, min: Vec2) -> Vec<Rec
 
 /// Offset of the windows stacked on a full grid's cells, points.
 const STACK_STEP: f32 = 24.0;
+/// The smallest offset of stacked windows (cells smaller than `min` rather than less).
+const MIN_STACK_STEP: f32 = 12.0;
 
 /// `n` cells of a `cols × rows` grid over `area`, row by row (`by_column`: column by column),
 /// shrunk by half the gap. Columns / rows are dropped until a cell is at least `min` (plus
-/// the gap) large; windows beyond the cells are stacked on them, offset by [`STACK_STEP`].
+/// the gap) large; windows beyond the cells are stacked on them, offset by [`STACK_STEP`]
+/// (less when the cell is too small for it): the cells are made that much smaller, so every
+/// stacked title bar stays visible and inside `area`. Never a negative size.
 fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool, min: Vec2) -> Vec<Rect> {
     let fit = |len: f32, m: f32, k: usize| {
         if m <= 0.0 {
@@ -1238,8 +1254,30 @@ fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool, min: Ve
         fit(area.height(), min.y, rows),
     );
     let cells = cols * rows;
-    let w = area.width() / cols as f32;
-    let h = area.height() / rows as f32;
+    let (aw, ah) = (area.width().max(0.0), area.height().max(0.0));
+    let w = aw / cols as f32;
+    let h = ah / rows as f32;
+    // Half the gap around each cell, never more than half the cell.
+    let gap = vec2((GAP / 2.0).min(w / 2.0), (GAP / 2.0).min(h / 2.0));
+    let (inner_w, inner_h) = (w - 2.0 * gap.x, h - 2.0 * gap.y);
+    // Stacked layers: offset by up to STACK_STEP within the room the cells have beyond
+    // `min`, by at least MIN_STACK_STEP (a visible strip of each title bar); when the room
+    // does not hold every layer the offsets wrap (like Cascade). Without that much room the
+    // cells are made smaller than `min` (at most by half) so the title bars stay visible.
+    let layers = (n - 1) / cells;
+    let spare = (inner_w - min.x).min(inner_h - min.y).max(0.0);
+    let (step, period) = if layers == 0 {
+        (0.0, 1)
+    } else if spare >= MIN_STACK_STEP {
+        let period = layers.min((spare / MIN_STACK_STEP).floor() as usize);
+        ((spare / period as f32).min(STACK_STEP), period + 1)
+    } else {
+        let k = layers as f32;
+        let step = MIN_STACK_STEP.min(inner_w.min(inner_h).max(0.0) * 0.5 / k);
+        (step, layers + 1)
+    };
+    let shift = step * (period - 1) as f32;
+    let size = vec2(inner_w - shift, inner_h - shift);
     (0..n)
         .map(|k| {
             let (layer, k) = (k / cells, k % cells);
@@ -1248,13 +1286,8 @@ fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool, min: Ve
             } else {
                 (k % cols, k / cols)
             };
-            let cell = Rect::from_min_size(area.min + vec2(c as f32 * w, r as f32 * h), vec2(w, h))
-                .shrink(GAP / 2.0);
-            if layer == 0 {
-                cell
-            } else {
-                clamp_into(cell.translate(Vec2::splat(STACK_STEP * layer as f32)), area)
-            }
+            let min = area.min + vec2(c as f32 * w, r as f32 * h) + gap;
+            Rect::from_min_size(min + Vec2::splat(step * (layer % period) as f32), size)
         })
         .collect()
 }
@@ -1298,22 +1331,30 @@ pub fn cascade_rect(k: usize, area: Rect) -> Rect {
     let room = (area.size() - size).min_elem() - 12.0;
     let step = (room / 7.0).clamp(0.0, 28.0);
     let off = step * (k % 8) as f32;
-    Rect::from_min_size(area.min + vec2(6.0 + off, 6.0 + off), size)
+    // (Inside `area` also when it is too small for the 6-point margin.)
+    clamp_into(
+        Rect::from_min_size(area.min + vec2(6.0 + off, 6.0 + off), size.max(Vec2::ZERO)),
+        area,
+    )
 }
 
 /// Title bars of `n` minimized windows along the bottom of `area` ([`ICON_W`] wide, left to
 /// right, rows upwards); the height is a placeholder (the window is as high as its bar).
 pub fn icon_rects(n: usize, area: Rect) -> Vec<Rect> {
-    let per_row = (((area.width() - GAP) / (ICON_W + GAP)).floor() as usize).max(1);
+    let aw = area.width().max(0.0);
+    let per_row = (((aw - GAP) / (ICON_W + GAP)).floor() as usize).max(1);
+    // In an area narrower than one bar and its gaps the bar is narrowed to fit.
+    let inset = GAP.min(aw / 2.0);
+    let width = ICON_W.min(aw - 2.0 * inset);
     (0..n)
         .map(|k| {
             let (c, r) = (k % per_row, k / per_row);
             Rect::from_min_size(
                 pos2(
-                    area.min.x + GAP + c as f32 * (ICON_W + GAP),
+                    area.min.x + inset + c as f32 * (ICON_W + GAP),
                     (area.max.y - (r + 1) as f32 * (ICON_H + GAP)).max(area.min.y),
                 ),
-                vec2(ICON_W.min(area.width()), 1.0),
+                vec2(width, 1.0),
             )
         })
         .collect()

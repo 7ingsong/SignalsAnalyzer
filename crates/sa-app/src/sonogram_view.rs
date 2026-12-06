@@ -1108,9 +1108,19 @@ impl SonogramView {
             let mut lo = self.view.r.f_lo;
             let mut hi = self.view.r.f_hi;
             let speed = (full_hi - full_lo) / 1000.0;
+            // A band field (in a scope) does not wrap by itself: its label and it go to the
+            // next row together when they do not fit (instead of widening the window).
+            let wrap = |ui: &mut egui::Ui| {
+                // (In a wrapping layout `available_width` is the whole row's width.)
+                if ui.max_rect().right() - ui.cursor().min.x < 100.0 {
+                    ui.end_row();
+                }
+            };
+            wrap(ui);
             ui.label("Fl");
             let r1 = band_field(ui, &mut lo, (full_lo, full_hi), speed, lo_changed)
                 .on_hover_text("Lower edge of the shown band (dark blue: zoomed)");
+            wrap(ui);
             ui.label("Fu");
             let r2 = band_field(ui, &mut hi, (full_lo, full_hi), speed, hi_changed)
                 .on_hover_text("Upper edge of the shown band (dark blue: zoomed)");
