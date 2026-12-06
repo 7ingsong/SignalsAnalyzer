@@ -30,6 +30,7 @@ mod plot_util;
 mod results;
 mod sa_icons;
 mod screenshot;
+mod settings;
 mod sonogram_view;
 mod spectrum_view;
 mod tour;
@@ -186,6 +187,18 @@ struct Args {
     /// Open a saved session (File ▸ Open Session…, E-5).
     #[arg(long, value_name = "FILE")]
     session: Option<PathBuf>,
+    /// Screenshot mode: arrange the windows once the files are open, as the Windows menu
+    /// does: cascade, tile, tile-h (Tile horizontally), tile-v (Tile vertically), minimize
+    /// (Minimize all).
+    #[arg(long, value_name = "LAYOUT")]
+    layout: Option<String>,
+    /// New windows open `maximized` (the default) or `cascaded` (Options ▸ New windows; in
+    /// screenshot mode the remembered option is not used).
+    #[arg(long, value_name = "MODE")]
+    new_windows: Option<String>,
+    /// `light` or `dark` theme instead of the system's.
+    #[arg(long, value_name = "THEME")]
+    theme: Option<String>,
     /// Section of Help ▸ User Guide shown by `--show help`: its anchor (e.g. `phaseplane`,
     /// `ofdm-analysis`) as in the guide's links.
     #[arg(long, value_name = "SLUG")]
@@ -360,6 +373,46 @@ fn main() -> eframe::Result {
             }
         }
     }
+    let layout = match args
+        .layout
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => None,
+        Some("cascade") => Some(commands::Command::Cascade),
+        Some("tile") => Some(commands::Command::Tile),
+        Some("tile-h" | "tile-horizontally") => Some(commands::Command::TileHorizontally),
+        Some("tile-v" | "tile-vertically") => Some(commands::Command::TileVertically),
+        Some("minimize" | "minimize-all") => Some(commands::Command::MinimizeAll),
+        Some(l) => {
+            eprintln!("unknown --layout '{l}' (cascade, tile, tile-h, tile-v, minimize)");
+            std::process::exit(2);
+        }
+    };
+    let new_windows_cascaded = match args.new_windows.as_deref().map(str::to_ascii_lowercase) {
+        None => false,
+        Some(m) if m == "maximized" => false,
+        Some(m) if m == "cascaded" => true,
+        Some(m) => {
+            eprintln!("unknown --new-windows '{m}' (maximized, cascaded)");
+            std::process::exit(2);
+        }
+    };
+    let theme = match args
+        .theme
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => None,
+        Some("light") => Some(eframe::egui::Theme::Light),
+        Some("dark") => Some(eframe::egui::Theme::Dark),
+        Some(t) => {
+            eprintln!("unknown --theme '{t}' (light, dark)");
+            std::process::exit(2);
+        }
+    };
     let tour = match &args.tour {
         Some(name) => match tour::TourId::parse(name) {
             Some(t) => Some((t, args.tour_step.max(1) - 1)),
@@ -437,6 +490,9 @@ fn main() -> eframe::Result {
         show_info,
         show_metadata,
         session: args.session,
+        layout,
+        new_windows_cascaded,
+        theme,
         generate,
         show_shortcuts,
         show_menu,

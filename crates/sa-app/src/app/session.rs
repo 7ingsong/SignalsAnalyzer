@@ -138,6 +138,8 @@ impl SaApp {
             "placement": self.mdi.placement(doc_window_id(id), area).map(|p| to_value(&p)),
             "wave_placement": self.mdi.placement(wave_window_id(id), area).map(|p| to_value(&p)),
             "wf_made": self.wf_made.contains(&id),
+            // Palette entry of its file (G-10): the same colours after Open Session.
+            "color": self.colors.get(self.root_doc(id).0),
         })
     }
 
@@ -639,6 +641,13 @@ impl SaApp {
         let v = &r.view;
         if v.get("wf_made").and_then(Value::as_bool) == Some(true) {
             self.wf_made.insert(id);
+        }
+        if let Some(c) = v.get("color").and_then(Value::as_u64) {
+            let root = self.root_doc(id).0;
+            if self.colors.get(root).is_none() {
+                self.colors.set(root, (c % 256) as u8);
+                self.tint_sig = None;
+            }
         }
         if let Some(p) = v.get("placement").and_then(from_value::<Placement>) {
             self.mdi.restore_placement(doc_window_id(id), &p, area);
@@ -1633,6 +1642,88 @@ mod tests {
             "module windows come back with their document"
         );
         assert_eq!(a.phaseplanes[0].params.rrc, Some(0.25));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// G-10: every window of a file's chain (documents, closed middle ones, module windows)
+    /// has the file's colour, a second file another one; the colours and a floating window
+    /// survive Save / Open Session; Options ▸ Colour windows by file off removes them.
+    #[test]
+    fn file_colors_follow_the_chain_and_the_session() {
+        let d = tmp("colors");
+        let (mut a, [root, f, sh, rs]) = chain(&d);
+        let second = d.join("second.wav");
+        std::fs::copy(source(&d), &second).unwrap();
+        let other = open(&mut a, &second);
+        // The first file has entry 4 (as if other files had come and gone).
+        a.colors.set(root.0, 4);
+        a.update_tints();
+        let c4 = crate::mdi::file_color(4);
+        for id in [root, f, sh, rs] {
+            assert_eq!(a.root_doc(id), root);
+            assert_eq!(a.doc_color(id), Some(c4), "{id}");
+            assert_eq!(a.mdi.tint(doc_window_id(id)), Some(c4));
+        }
+        let pp = Id::unique(("phaseplane", a.phaseplanes[0].id));
+        assert_eq!(a.mdi.tint(pp), Some(c4));
+        // The separate WF window: closed (its placement and colour forgotten) and reopened,
+        // it has the chain's colour again.
+        a.views.get_mut(&rs).unwrap().wave_open = true;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
+        a.mdi.forget(wave_window_id(rs));
+        a.views.get_mut(&rs).unwrap().wave_open = false;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
+        a.mdi.forget(wave_window_id(rs));
+        a.views.get_mut(&rs).unwrap().wave_open = true;
+        a.update_tints();
+        assert_eq!(a.mdi.tint(wave_window_id(rs)), Some(c4));
+        // The second file: the least used entry (0), distinct.
+        assert_eq!(a.doc_color(other), Some(crate::mdi::file_color(0)));
+        // A closed middle document keeps the chain's colour (History panel).
+        a.close_docs(&[sh], Some("close shift".into()));
+        a.update_tints();
+        assert_eq!(a.root_doc(rs), root);
+        assert_eq!(a.doc_color(sh), Some(c4));
+        assert_eq!(a.doc_color(rs), Some(c4));
+        // The Resample window floats in its own OS window.
+        let area = a.doc_area;
+        let floating = sa_session::Placement {
+            rect: [20.0, 10.0, 600.0, 400.0],
+            maximized: false,
+            collapsed: false,
+            floating: Some([900.0, 120.0, 700.0, 500.0]),
+        };
+        a.mdi.restore_placement(doc_window_id(rs), &floating, area);
+        let file = d.join("colors.sasession");
+        save(&mut a, &file);
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 4);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        b.update_tints();
+        let title = |id: DocId| a.graph.get(id).unwrap().title.clone();
+        let (root2, rs2, other2) = (
+            by_title(&b, &title(root)),
+            by_title(&b, &title(rs)),
+            by_title(&b, &title(other)),
+        );
+        assert_eq!(b.root_doc(rs2), root2);
+        assert_eq!(b.doc_color(rs2), Some(c4));
+        assert_eq!(b.doc_color(root2), Some(c4));
+        assert_eq!(b.doc_color(other2), Some(crate::mdi::file_color(0)));
+        let p = b.mdi.placement(doc_window_id(rs2), b.doc_area).unwrap();
+        assert_eq!(p.floating, floating.floating);
+        // Colours off: no frame colour anywhere.
+        b.file_colors_on = false;
+        b.update_tints();
+        assert_eq!(b.doc_color(rs2), None);
+        assert_eq!(b.mdi.tint(doc_window_id(rs2)), None);
+        // CloseAllWindows forgets the colours.
+        b.close_all();
+        assert_eq!(b.colors.get(root2.0), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

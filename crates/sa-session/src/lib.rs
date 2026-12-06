@@ -377,6 +377,10 @@ pub struct Placement {
     /// Collapsed to its title bar.
     #[serde(default)]
     pub collapsed: bool,
+    /// Floating in its own OS window (G-10): `[x, y, width, height]` of that window in screen
+    /// points (outer position, inner size); `rect` stays the docked rectangle it returns to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<[f32; 4]>,
 }
 
 /// A module window (PhasePlane, Spectrum, FSK dem, OFDM, …) on a document.

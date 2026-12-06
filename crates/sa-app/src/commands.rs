@@ -51,7 +51,19 @@ pub enum Command {
     PrevWindow,
     Tile,
     Cascade,
+    /// Wide windows one above the other (G-10).
+    TileHorizontally,
+    /// Tall windows side by side (G-10).
+    TileVertically,
+    /// Line the minimized windows up along the bottom (G-10).
+    ArrangeIcons,
+    MinimizeAll,
+    RestoreAll,
     Maximize,
+    /// Pop the topmost window out into its own OS window, or dock it (G-10).
+    FloatWindow,
+    /// Put every floating window back into the main window (G-10).
+    DockAll,
     KeyboardShortcuts,
     MarkersHelp,
     About,
@@ -150,6 +162,8 @@ pub enum Needs {
     Redo,
     /// Something to save in a session (E-5).
     Session,
+    /// A floating window (G-10).
+    Floating,
 }
 
 /// One row of the command table.
@@ -294,22 +308,67 @@ pub const COMMANDS: &[CommandInfo] = &[
         tip: "Bring the previous window to the front",
     },
     CommandInfo {
-        cmd: Command::Tile,
-        label: "Tile",
-        menu: Menu::Windows,
-        sep: true,
-        keys: &[],
-        needs: Needs::Document,
-        tip: "Arrange the signal windows in a grid",
-    },
-    CommandInfo {
         cmd: Command::Cascade,
         label: "Cascade",
         menu: Menu::Windows,
+        sep: true,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Arrange the windows of the main window in a cascade (overlapping, each title visible)",
+    },
+    CommandInfo {
+        cmd: Command::Tile,
+        label: "Tile",
+        menu: Menu::Windows,
         sep: false,
         keys: &[],
-        needs: Needs::Document,
-        tip: "Arrange the signal windows in a cascade",
+        needs: Needs::Window,
+        tip: "Arrange the windows of the main window in a grid",
+    },
+    CommandInfo {
+        cmd: Command::TileHorizontally,
+        label: "Tile horizontally",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Arrange the windows of the main window one above the other (wide windows)",
+    },
+    CommandInfo {
+        cmd: Command::TileVertically,
+        label: "Tile vertically",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Arrange the windows of the main window side by side (tall windows)",
+    },
+    CommandInfo {
+        cmd: Command::ArrangeIcons,
+        label: "Arrange icons",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Line the minimized windows up along the bottom of the main window",
+    },
+    CommandInfo {
+        cmd: Command::MinimizeAll,
+        label: "Minimize all",
+        menu: Menu::Windows,
+        sep: true,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Collapse every window of the main window to its title bar, lined up along the bottom",
+    },
+    CommandInfo {
+        cmd: Command::RestoreAll,
+        label: "Restore all",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Every minimized or maximized window back to its normal size and place",
     },
     CommandInfo {
         cmd: Command::Maximize,
@@ -319,6 +378,24 @@ pub const COMMANDS: &[CommandInfo] = &[
         keys: &[k(SHIFT_CMD, Key::M)],
         needs: Needs::Document,
         tip: "Also: the button in the window title, or double-click on it",
+    },
+    CommandInfo {
+        cmd: Command::FloatWindow,
+        label: "Pop out / Dock window",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Window,
+        tip: "Put the floating window used last back into the main window, else move the topmost window into its own window (another monitor…); also the buttons in the window titles",
+    },
+    CommandInfo {
+        cmd: Command::DockAll,
+        label: "Dock all floating windows",
+        menu: Menu::Windows,
+        sep: false,
+        keys: &[],
+        needs: Needs::Floating,
+        tip: "Put every floating window back into the main window",
     },
     CommandInfo {
         cmd: Command::Undo,
@@ -664,6 +741,8 @@ pub struct CmdEnv {
     pub redo: Option<String>,
     /// There are windows (or closed ones) to save in a session.
     pub session: bool,
+    /// A window floats in its own OS window (G-10).
+    pub floating: bool,
 }
 
 impl CmdEnv {
@@ -706,6 +785,8 @@ impl CmdEnv {
             Needs::Redo => fail("nothing to redo"),
             Needs::Session if self.session => Ok(()),
             Needs::Session => fail("no windows"),
+            Needs::Floating if self.floating => Ok(()),
+            Needs::Floating => fail("no floating window"),
             Needs::Tool => match self.tools.get(&cmd) {
                 Some(r) => r.clone(),
                 None if self.sonogram => fail("not available"),
@@ -750,6 +831,29 @@ pub fn dispatch(ctx: &egui::Context) -> Vec<Command> {
     // An open popup (menu, combo box list) owns Space / arrow keys like a focused widget.
     let focused = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
     ctx.input_mut(|i| take_commands(&mut i.events, typing, focused))
+}
+
+/// [`dispatch`] in a floating window (G-10, [`crate::mdi::Mdi::float_input`]): the commands
+/// are kept in the context for [`take_floating`] (the window's input is only readable while
+/// it is drawn).
+pub fn dispatch_floating(ctx: &egui::Context) {
+    let cmds = dispatch(ctx);
+    if !cmds.is_empty() {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<Command>>(floating_id())
+                .extend(cmds)
+        });
+    }
+}
+
+/// The commands pressed in floating windows since the last call.
+pub fn take_floating(ctx: &egui::Context) -> Vec<Command> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<Command>>(floating_id()))
+        .unwrap_or_default()
+}
+
+fn floating_id() -> egui::Id {
+    egui::Id::unique("sa_floating_commands")
 }
 
 /// [`dispatch`] on a list of events: `typing` — a text field has the focus (nothing fires);
@@ -864,7 +968,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 41] = [
+    const ALL: [Command; 48] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -894,7 +998,14 @@ mod tests {
         Command::PrevWindow,
         Command::Tile,
         Command::Cascade,
+        Command::TileHorizontally,
+        Command::TileVertically,
+        Command::ArrangeIcons,
+        Command::MinimizeAll,
+        Command::RestoreAll,
         Command::Maximize,
+        Command::FloatWindow,
+        Command::DockAll,
         Command::KeyboardShortcuts,
         Command::MarkersHelp,
         Command::About,
