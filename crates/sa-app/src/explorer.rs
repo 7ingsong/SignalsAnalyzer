@@ -398,18 +398,7 @@ pub fn filter_indices(entries: &[Entry], query: &str, signals_only: bool) -> Vec
 
 /// File where the last directory is remembered.
 fn last_dir_file() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support/Signals Analyzer"))
-    } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Signals Analyzer"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|c| c.join("signals-analyzer"))
-    };
-    base.map(|b| b.join("last_dir.txt"))
+    crate::settings::config_dir().map(|b| b.join("last_dir.txt"))
 }
 
 fn load_last_dir() -> Option<PathBuf> {

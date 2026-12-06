@@ -1,13 +1,31 @@
-//! Inner (MDI) windows with a title bar of our own: collapse triangle, title, Maximize /
-//! Restore and Close buttons; double-click on the title bar toggles Maximize (G-3). A maximized
-//! window fills the content area of the main window, follows its size and is brought to the
-//! front; Restore returns the previous rectangle. Window ▸ Tile / Cascade arrange the document
-//! windows.
+//! Inner (MDI) windows with a title bar of our own: collapse triangle, title, Pop out,
+//! Maximize / Restore and Close buttons; double-click on the title bar toggles Maximize (G-3).
+//! A maximized window fills the content area of the main window, follows its size and is
+//! brought to the front; Restore returns the previous rectangle.
+//!
+//! SA's cascading window system (G-10, GitHub issue #5): Windows ▸ Cascade / Tile / Tile
+//! horizontally / Tile vertically / Arrange icons / Minimize all / Restore all arrange the
+//! docked windows ([`cascade_rects`], [`tile_rects`], [`tile_strips`], [`icon_rects`]); the
+//! Windows menu lists the open windows. "Minimize" is the collapse to the title bar; minimized
+//! windows are lined up along the bottom of the area like SA's MDI icons and go back to where
+//! they were when restored.
+//!
+//! Floating windows (G-10): the Pop out button of the title bar moves a window into its own OS
+//! window (an egui immediate viewport on the same wgpu device, so the sonogram's GPU paint
+//! callbacks work there too). Its title bar has **Dock**, which puts it back into the MDI area
+//! at its previous rectangle, and Close; closing the OS window closes the window like the
+//! Close button (document windows can be reopened with Undo / History). Where the platform has
+//! no native viewports ([`Mdi::multi_viewport`] off: `egui::Context::embed_viewports`, and
+//! screenshot mode) floating windows are shown docked; their floating state is kept.
+//!
+//! Colours per source file (G-10): [`Mdi::set_tint`] colours a window's frame and title bar;
+//! the application gives every window of a document chain the colour of its root document
+//! ([`FileColors`], [`FILE_PALETTE`]).
 //!
 //! The windows shown in a frame are registered ([`Mdi::windows`]: id, title, content area) for
 //! the keyboard commands (X-2: Close window, Next / Previous window) and the image export
-//! (E-4); the title bar has a popup menu with `Help on this window` (X-1), `Export image...`
-//! and `Close`.
+//! (E-4); the title bar has a popup menu with `Help on this window` (X-1), `Export image...`,
+//! `Pop out` / `Dock` and `Close`.
 //!
 //! Positions are applied through `egui::Window::fixed_rect` for one frame (egui then keeps the
 //! rectangle — position and `Resize` state — in its own memory), or every frame while
@@ -15,11 +33,94 @@
 
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Id, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{
+    self, Color32, Id, Pos2, Rect, RichText, Sense, Stroke, Vec2, ViewportId, pos2, vec2,
+};
 
 /// Frames a placement (restore, tile, cascade) is applied with `fixed_rect`: the second frame
 /// overrides a position egui may still take from a press that started on the window.
 const PLACE_FRAMES: u8 = 2;
+
+/// Width of a minimized window lined up by Arrange icons, points.
+pub const ICON_W: f32 = 220.0;
+/// Height reserved per row of minimized windows (a title bar and the frame), points.
+pub const ICON_H: f32 = 30.0;
+/// Gap between arranged windows, points.
+const GAP: f32 = 4.0;
+
+/// Colour-blind-friendly palette of the source files (Okabe & Ito 2008: orange, sky blue,
+/// bluish green, yellow, blue, vermillion, reddish purple), G-10.
+pub const FILE_PALETTE: [Color32; 7] = [
+    Color32::from_rgb(230, 159, 0),
+    Color32::from_rgb(86, 180, 233),
+    Color32::from_rgb(0, 158, 115),
+    Color32::from_rgb(240, 228, 66),
+    Color32::from_rgb(0, 114, 178),
+    Color32::from_rgb(213, 94, 0),
+    Color32::from_rgb(204, 121, 167),
+];
+
+/// Colour of palette entry `index` (wraps around).
+pub fn file_color(index: u8) -> Color32 {
+    FILE_PALETTE[usize::from(index) % FILE_PALETTE.len()]
+}
+
+/// Palette entries of the root documents (the opened files), G-10. An entry, once given, is
+/// kept for the lifetime of the session (closing and reopening a window, Undo, a saved
+/// session); a new file gets the entry used least by the other open files (the lowest on a
+/// tie), so up to [`FILE_PALETTE`]`.len()` open files have distinct colours.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileColors {
+    assigned: HashMap<u64, u8>,
+}
+
+impl FileColors {
+    /// Entry of root document `root`, if it has one.
+    pub fn get(&self, root: u64) -> Option<u8> {
+        self.assigned.get(&root).copied()
+    }
+
+    /// Give `root` an entry (saved sessions); out-of-range entries wrap.
+    pub fn set(&mut self, root: u64, index: u8) {
+        self.assigned.insert(root, index % FILE_PALETTE.len() as u8);
+    }
+
+    /// Entry of `root`; a new root gets the entry least used by `others` (the other open
+    /// roots).
+    pub fn assign(&mut self, root: u64, others: impl IntoIterator<Item = u64>) -> u8 {
+        if let Some(c) = self.get(root) {
+            return c;
+        }
+        let mut uses = [0usize; FILE_PALETTE.len()];
+        for o in others {
+            if o != root
+                && let Some(c) = self.get(o)
+            {
+                uses[usize::from(c)] += 1;
+            }
+        }
+        let min = uses.iter().copied().min().unwrap_or(0);
+        let c = uses.iter().position(|u| *u == min).unwrap_or(0) as u8;
+        self.assigned.insert(root, c);
+        c
+    }
+
+    /// Forget every entry (Windows ▸ CloseAllWindows).
+    pub fn clear(&mut self) {
+        self.assigned.clear();
+    }
+}
+
+/// A window in its own OS window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Floating {
+    /// Where the OS window opens: outer position (screen points; `None`: where the OS puts it).
+    pos: Option<Pos2>,
+    /// Inner size it opens with.
+    size: Vec2,
+    /// The OS window's last outer position and inner size, as the platform reports them.
+    now: Option<Rect>,
+}
 
 /// Placement state of the inner windows.
 #[derive(Debug, Default)]
@@ -37,7 +138,7 @@ pub struct Mdi {
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
     /// New windows open maximized (UI-1, user request; the restore rectangle is the window's
-    /// default, cascaded rectangle). Off by default. Fixed-size windows never are.
+    /// default, cascaded rectangle). Options ▸ New windows; fixed-size windows never are.
     pub open_maximized: bool,
     /// Windows shown at least once (a window is "new" until then).
     seen: HashSet<Id>,
@@ -52,6 +153,22 @@ pub struct Mdi {
     export_req: Option<Id>,
     /// "Help on this window" chosen in a title-bar popup menu (X-1).
     help_req: Option<Id>,
+    /// Colour of the frame and title bar (G-10).
+    tint: HashMap<Id, Color32>,
+    /// Windows popped out into their own OS window (G-10).
+    floating: HashMap<Id, Floating>,
+    /// Native OS windows are available (set by the application every frame): Pop out is
+    /// offered and floating windows are shown floating.
+    pub multi_viewport: bool,
+    /// The floating window whose OS window has the keyboard focus.
+    focused_float: Option<Id>,
+    /// Runs on the input of every floating window (its keyboard input is its own): the
+    /// application's shortcut dispatch (X-2).
+    pub float_input: Option<fn(&egui::Context)>,
+    /// Title-bar width of minimized windows lined up by Arrange icons.
+    bar_width: HashMap<Id, f32>,
+    /// Where minimized windows lined up by Arrange icons go back to when restored.
+    icon_from: HashMap<Id, Rect>,
     /// Title bar of every window in the last frame (tests click on it).
     #[cfg(test)]
     bars: HashMap<Id, Rect>,
@@ -62,8 +179,29 @@ pub struct Mdi {
 pub struct WinInfo {
     pub id: Id,
     pub title: String,
-    /// Content area (below the title bar), points.
+    /// Content area (below the title bar), points; of the main window unless `floating`.
     pub content: Rect,
+    /// Shown by [`Mdi::show`] (the arrangement commands move it), not only registered.
+    pub managed: bool,
+    /// In its own OS window.
+    pub floating: bool,
+}
+
+/// What the title bar of a window asked for in a frame.
+#[derive(Debug, Default)]
+struct BarClicks {
+    toggle: bool,
+    collapse: bool,
+    close: bool,
+    export: bool,
+    help: bool,
+    pop_out: bool,
+    dock: bool,
+}
+
+/// The OS window (viewport) of floating window `id`.
+pub fn float_viewport(id: Id) -> ViewportId {
+    ViewportId::from_hash_of(("mdi_float", id))
 }
 
 impl Mdi {
@@ -74,6 +212,19 @@ impl Mdi {
         self.maximized.remove(&id);
     }
 
+    /// Colour the frame and title bar of a window (G-10); `None`: the theme's.
+    pub fn set_tint(&mut self, id: Id, color: Option<Color32>) {
+        match color {
+            Some(c) => self.tint.insert(id, c),
+            None => self.tint.remove(&id),
+        };
+    }
+
+    /// The colour of a window's frame, if it has one.
+    pub fn tint(&self, id: Id) -> Option<Color32> {
+        self.tint.get(&id).copied()
+    }
+
     /// `true` if the window is maximized.
     pub fn is_maximized(&self, id: Id) -> bool {
         self.maximized.contains_key(&id)
@@ -82,6 +233,100 @@ impl Mdi {
     /// `true` if the window is collapsed to its title bar.
     pub fn is_collapsed(&self, id: Id) -> bool {
         self.collapsed.contains_key(&id)
+    }
+
+    /// `true` if the window is shown in its own OS window now.
+    fn floats_now(&self, id: Id) -> bool {
+        self.multi_viewport && self.floating.contains_key(&id)
+    }
+
+    /// Move a window into its own OS window of the same size, over where it is in the main
+    /// window (`ctx`: the main window's context). Collapsed windows are expanded; a
+    /// maximized one opens at its restore size and comes back maximized when docked.
+    pub fn pop_out(&mut self, ctx: &egui::Context, id: Id) {
+        // Only windows shown by [`Mdi::show`] can float (not dialogs or result windows).
+        let managed = self
+            .prev
+            .iter()
+            .chain(&self.shown)
+            .any(|w| w.id == id && w.managed);
+        if self.floating.contains_key(&id) || !managed {
+            return;
+        }
+        let r = self
+            .maximized
+            .get(&id)
+            .or_else(|| self.last.get(&id))
+            .copied()
+            .unwrap_or(Rect::from_min_size(pos2(40.0, 40.0), vec2(800.0, 500.0)));
+        let size = match self.collapsed.remove(&id) {
+            Some(s) => {
+                self.bar_width.remove(&id);
+                let r = self
+                    .icon_from
+                    .remove(&id)
+                    .unwrap_or(Rect::from_min_size(r.min, s));
+                self.last.insert(id, r);
+                r.size()
+            }
+            None => r.size(),
+        };
+        let size = self.fixed.get(&id).copied().unwrap_or(size);
+        let origin = ctx.input(|i| i.viewport().inner_rect.map(|v| v.min));
+        self.floating.insert(
+            id,
+            Floating {
+                pos: origin.map(|o| o + r.min.to_vec2()),
+                size,
+                now: None,
+            },
+        );
+        self.place.remove(&id);
+    }
+
+    /// Put a floating window back into the MDI area at its previous rectangle, on top.
+    pub fn dock(&mut self, id: Id) {
+        if self.floating.remove(&id).is_none() {
+            return;
+        }
+        if self.focused_float == Some(id) {
+            self.focused_float = None;
+        }
+        if !self.maximized.contains_key(&id)
+            && let Some(r) = self.last.get(&id)
+        {
+            self.place.insert(id, (*r, PLACE_FRAMES));
+        }
+        self.raise.insert(id);
+    }
+
+    /// Pop out a docked window or dock a floating one.
+    pub fn toggle_float(&mut self, ctx: &egui::Context, id: Id) {
+        if self.floating.contains_key(&id) {
+            self.dock(id);
+        } else if self.multi_viewport {
+            self.pop_out(ctx, id);
+        }
+    }
+
+    /// Bring a window to the front (Windows menu list, Next / Previous window): a floating
+    /// one gets the focus of its OS window, a minimized one is restored.
+    pub fn activate(&mut self, ctx: &egui::Context, id: Id) {
+        if self.floats_now(id) {
+            ctx.send_viewport_cmd_to(float_viewport(id), egui::ViewportCommand::Focus);
+            return;
+        }
+        if self.collapsed.contains_key(&id) {
+            self.toggle_collapse(id);
+        }
+        self.raise.insert(id);
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+    }
+
+    /// The floating window with the keyboard focus.
+    pub fn focused_float(&self) -> Option<Id> {
+        self.focused_float
+            .filter(|f| self.floats_now(*f) && self.prev.iter().any(|w| w.id == *f))
     }
 
     /// Maximize (remembering the current rectangle, expanding a collapsed window and raising
@@ -103,7 +348,12 @@ impl Mdi {
                 .copied()
                 .unwrap_or(Rect::from_min_size(pos2(40.0, 40.0), vec2(800.0, 500.0)));
             let r = match self.collapsed.remove(&id) {
-                Some(size) => Rect::from_min_size(r.min, size),
+                Some(size) => {
+                    self.bar_width.remove(&id);
+                    self.icon_from
+                        .remove(&id)
+                        .unwrap_or(Rect::from_min_size(r.min, size))
+                }
                 None => r,
             };
             self.maximized.insert(id, r);
@@ -111,10 +361,19 @@ impl Mdi {
         }
     }
 
-    /// Collapse a window to its title bar, or expand it again (keeping its position).
+    /// Collapse a window to its title bar, or expand it again (keeping its position; a window
+    /// lined up by Arrange icons goes back to where it was).
     pub fn toggle_collapse(&mut self, id: Id) {
         if let Some(size) = self.collapsed.remove(&id) {
-            self.resize.insert(id, size);
+            self.bar_width.remove(&id);
+            match self.icon_from.remove(&id) {
+                Some(r) => {
+                    self.place.insert(id, (r, PLACE_FRAMES));
+                }
+                None => {
+                    self.resize.insert(id, size);
+                }
+            }
             return;
         }
         if let Some(r) = self.maximized.remove(&id) {
@@ -144,6 +403,13 @@ impl Mdi {
         self.last.remove(&id);
         self.seen.remove(&id);
         self.fixed.remove(&id);
+        self.tint.remove(&id);
+        self.floating.remove(&id);
+        self.bar_width.remove(&id);
+        self.icon_from.remove(&id);
+        if self.focused_float == Some(id) {
+            self.focused_float = None;
+        }
     }
 
     /// Start a frame: the windows registered so far become [`Mdi::windows`].
@@ -162,13 +428,19 @@ impl Mdi {
             id,
             title: title.to_string(),
             content,
+            managed: false,
+            floating: false,
         });
     }
 
-    /// The topmost visible inner window, if it is a registered one. `None` when an
+    /// The topmost visible inner window, if it is a registered one: the floating window with
+    /// the keyboard focus, else the topmost window of the main window. `None` when an
     /// unregistered window (a dialog, the explorer, the Signal Generator) is on top: the
     /// window commands then do nothing rather than act on a window behind it.
     pub fn top(&self, ctx: &egui::Context) -> Option<Id> {
+        if let Some(f) = self.focused_float() {
+            return Some(f);
+        }
         let top = ctx.memory(|m| {
             let areas = m.areas();
             m.layer_ids()
@@ -227,24 +499,35 @@ impl Mdi {
     }
 
     /// Placement of a window for a session (E-5), relative to `area.min`: its normal
-    /// rectangle and whether it is maximized / collapsed. `None` for a window not shown yet.
+    /// rectangle, whether it is maximized / collapsed, and its OS window when floating
+    /// (G-10). `None` for a window not shown yet.
     pub fn placement(&self, id: Id, area: Rect) -> Option<sa_session::Placement> {
         let maximized = self.maximized.get(&id).copied();
-        let r = maximized.or_else(|| self.last.get(&id).copied())?;
+        let r = maximized
+            .or_else(|| self.icon_from.get(&id).copied())
+            .or_else(|| self.last.get(&id).copied())?;
         let size = match self.collapsed.get(&id) {
             Some(s) => *s,
             None => r.size(),
         };
+        let floating = self.floating.get(&id).map(|f| {
+            let r = f.now.unwrap_or_else(|| {
+                Rect::from_min_size(f.pos.unwrap_or(pos2(r.min.x, r.min.y)), f.size)
+            });
+            [r.min.x, r.min.y, r.width(), r.height()]
+        });
         Some(sa_session::Placement {
             rect: [r.min.x - area.min.x, r.min.y - area.min.y, size.x, size.y],
             maximized: maximized.is_some(),
             collapsed: self.collapsed.contains_key(&id),
+            floating,
         })
     }
 
     /// Place a window as saved ([`Mdi::placement`]) in the next frames; the rectangle is
     /// moved inside `area` if the main window is smaller now. Counts as shown (the "open
-    /// maximized" rule of new windows does not apply).
+    /// maximized" rule of new windows does not apply). A floating window opens its OS window
+    /// where it was saved.
     pub fn restore_placement(&mut self, id: Id, p: &sa_session::Placement, area: Rect) {
         let [x, y, w, h] = p.rect;
         if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
@@ -258,6 +541,8 @@ impl Mdi {
         let r = Rect::from_min_size(min, size);
         self.seen.insert(id);
         self.collapsed.remove(&id);
+        self.bar_width.remove(&id);
+        self.icon_from.remove(&id);
         self.last.insert(id, r);
         if p.maximized && !self.fixed.contains_key(&id) {
             self.maximized.insert(id, r);
@@ -267,6 +552,24 @@ impl Mdi {
             self.place.insert(id, (r, PLACE_FRAMES));
             if p.collapsed {
                 self.collapsed.insert(id, size);
+            }
+        }
+        match p.floating {
+            Some([fx, fy, fw, fh])
+                if [fx, fy, fw, fh].iter().all(|v| v.is_finite()) && fw >= 1.0 && fh >= 1.0 =>
+            {
+                self.collapsed.remove(&id);
+                self.floating.insert(
+                    id,
+                    Floating {
+                        pos: Some(pos2(fx, fy)),
+                        size: vec2(fw, fh),
+                        now: None,
+                    },
+                );
+            }
+            _ => {
+                self.floating.remove(&id);
             }
         }
     }
@@ -283,32 +586,122 @@ impl Mdi {
     pub fn reset(&mut self) {
         *self = Mdi {
             open_maximized: self.open_maximized,
+            multi_viewport: self.multi_viewport,
+            float_input: self.float_input,
             ..Mdi::default()
         };
     }
 
-    /// Arrange `ids` in a grid over `area` (restores maximized / collapsed ones).
-    pub fn tile(&mut self, ids: &[Id], area: Rect) {
-        for (id, r) in ids.iter().zip(tile_rects(ids.len(), area)) {
-            self.maximized.remove(id);
-            self.collapsed.remove(id);
-            self.place.insert(*id, (r, PLACE_FRAMES));
-        }
+    /// The windows the arrangement commands move: shown by [`Mdi::show`] in the last frame,
+    /// docked, back to front (the topmost last).
+    pub fn arrangeable(&self, ctx: &egui::Context) -> Vec<Id> {
+        let order: Vec<Id> = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|l| l.order == egui::Order::Middle)
+                .map(|l| l.id)
+                .collect()
+        });
+        let mut ids: Vec<Id> = self
+            .prev
+            .iter()
+            .filter(|w| w.managed && !w.floating)
+            .map(|w| w.id)
+            .collect();
+        ids.sort_by_key(|id| order.iter().position(|o| o == id).unwrap_or(usize::MAX));
+        ids
     }
 
-    /// Cascade `ids` over `area` (restores maximized / collapsed ones); the last is on top.
-    pub fn cascade(&mut self, ids: &[Id], area: Rect) {
-        for (id, r) in ids.iter().zip(cascade_rects(ids.len(), area)) {
-            self.maximized.remove(id);
-            self.collapsed.remove(id);
+    /// Back to a normal window: not maximized, not minimized.
+    fn normalize(&mut self, id: Id) {
+        self.maximized.remove(&id);
+        self.collapsed.remove(&id);
+        self.bar_width.remove(&id);
+        self.icon_from.remove(&id);
+    }
+
+    /// Place `ids` at `rects` (restoring maximized / minimized ones).
+    fn arrange(&mut self, ids: &[Id], rects: Vec<Rect>) {
+        for (id, r) in ids.iter().zip(rects) {
+            self.normalize(*id);
             self.place.insert(*id, (r, PLACE_FRAMES));
             self.raise.insert(*id);
         }
     }
 
+    /// Arrange `ids` in a grid over `area` (restores maximized / collapsed ones).
+    pub fn tile(&mut self, ids: &[Id], area: Rect) {
+        self.arrange(ids, tile_rects(ids.len(), area));
+    }
+
+    /// Windows ▸ Tile horizontally (`horizontal`: wide windows one above the other) or Tile
+    /// vertically (tall windows side by side), see [`tile_strips`].
+    pub fn tile_strips(&mut self, ids: &[Id], area: Rect, horizontal: bool) {
+        self.arrange(ids, tile_strips(ids.len(), area, horizontal));
+    }
+
+    /// Cascade `ids` over `area` (restores maximized / collapsed ones); the last is on top.
+    pub fn cascade(&mut self, ids: &[Id], area: Rect) {
+        self.arrange(ids, cascade_rects(ids.len(), area));
+    }
+
+    /// Windows ▸ Minimize all: collapse `ids` to their title bars and line them up along the
+    /// bottom of `area` (Arrange icons).
+    pub fn minimize_all(&mut self, ids: &[Id], area: Rect) {
+        for id in ids {
+            if self.collapsed.contains_key(id) {
+                continue;
+            }
+            let r = match self.maximized.remove(id) {
+                Some(r) => r,
+                None => match self.last.get(id) {
+                    Some(r) => *r,
+                    None => continue,
+                },
+            };
+            self.last.insert(*id, r);
+            self.collapsed.insert(*id, r.size());
+        }
+        self.arrange_icons(ids, area);
+    }
+
+    /// Windows ▸ Arrange icons: line the minimized windows of `ids` up along the bottom of
+    /// `area`, left to right, rows upwards ([`icon_rects`]).
+    pub fn arrange_icons(&mut self, ids: &[Id], area: Rect) {
+        let icons: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.collapsed.contains_key(id))
+            .collect();
+        for (id, r) in icons.iter().zip(icon_rects(icons.len(), area)) {
+            if !self.icon_from.contains_key(id) {
+                let size = self.collapsed[id];
+                let min = self.last.get(id).map_or(r.min, |l| l.min);
+                self.icon_from.insert(*id, Rect::from_min_size(min, size));
+            }
+            self.place.insert(*id, (r, PLACE_FRAMES));
+            self.bar_width.insert(*id, r.width());
+        }
+    }
+
+    /// Windows ▸ Restore all: every minimized or maximized window of `ids` back to its normal
+    /// rectangle.
+    pub fn restore_all(&mut self, ids: &[Id]) {
+        for id in ids {
+            if self.collapsed.contains_key(id) {
+                self.toggle_collapse(*id);
+            }
+            if let Some(r) = self.maximized.remove(id)
+                && !self.fixed.contains_key(id)
+            {
+                self.place.insert(*id, (r, PLACE_FRAMES));
+            }
+        }
+    }
+
     /// Show an inner window. `force_max`: the content asks for the whole area (WF full
     /// screen). Returns the egui response and the closure's result (`None` while collapsed);
-    /// `open` is cleared by the Close button.
+    /// `open` is cleared by the Close button. A floating window is shown in its own OS
+    /// window (the response's layer is then a unique one of no main-window layer).
     #[allow(clippy::too_many_arguments)]
     pub fn show<R>(
         &mut self,
@@ -329,13 +722,19 @@ impl Mdi {
         if !*open {
             return None;
         }
+        let float = self.floats_now(id);
         if self.seen.insert(id)
             && self.open_maximized
             && !force_max
+            && !float
             && !self.fixed.contains_key(&id)
         {
             self.maximized.entry(id).or_insert(default_rect);
             self.raise.insert(id);
+        }
+        if float {
+            self.last.entry(id).or_insert(default_rect);
+            return self.show_floating(ctx, id, title, open, min_size, add);
         }
         if self.raise.remove(&id) {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
@@ -343,12 +742,16 @@ impl Mdi {
         let fixed = self.fixed.get(&id).copied();
         let maximized = fixed.is_none() && (self.is_maximized(id) || force_max);
         let collapsed = !maximized && self.is_collapsed(id);
+        let tint = self.tint.get(&id).copied();
         let mut w = egui::Window::new(title.text().to_string())
             .id(id)
             .title_bar(false)
             .default_rect(default_rect)
             .min_size(min_size)
             .resizable(!maximized && !collapsed && fixed.is_none());
+        if let Some(c) = tint {
+            w = w.frame(egui::Frame::window(&ctx.global_style()).stroke(Stroke::new(2.0, c)));
+        }
         if let Some(size) = fixed
             && !collapsed
         {
@@ -358,25 +761,28 @@ impl Mdi {
             w = w.fixed_rect(area.shrink(1.0));
         } else if let Some((r, n)) = self.place.get_mut(&id) {
             w = match fixed {
-                Some(_) => w.current_pos(r.min),
-                None => w.fixed_rect(*r),
+                Some(_) if !collapsed => w.current_pos(r.min),
+                _ => w.fixed_rect(*r),
             };
             *n -= 1;
             if *n == 0 {
                 self.place.remove(&id);
             }
         } else if collapsed {
-            // Title bar only: as wide as before, as high as the content.
-            let width = self.last.get(&id).map_or(min_size[0], |r| r.width());
+            // Title bar only: as wide as before (or as Arrange icons made it), as high as the
+            // content.
+            let width = self
+                .bar_width
+                .get(&id)
+                .copied()
+                .or_else(|| self.last.get(&id).map(|r| r.width()))
+                .unwrap_or(min_size[0]);
             w = w.fixed_size(vec2(width, 1.0));
         } else if let Some(size) = self.resize.remove(&id) {
             w = w.fixed_size(size);
         }
-        let mut toggle = false;
-        let mut collapse = false;
-        let mut close = false;
-        let mut export = false;
-        let mut help = false;
+        let can_pop = self.multi_viewport && !force_max;
+        let mut clicks = BarClicks::default();
         let mut content = Rect::NOTHING;
         let mut bar_rect = Rect::NOTHING;
         let resp = w.show(ctx, |ui| {
@@ -385,58 +791,36 @@ impl Mdi {
             let row_h = ui.spacing().interact_size.y;
             let bar = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
             bar_rect = bar;
+            paint_tint(ui, bar, tint);
             let hdr = ui.interact(bar, id.with("mdi_title"), Sense::click());
             if hdr.double_clicked() && !force_max && fixed.is_none() {
-                toggle = true;
+                clicks.toggle = true;
             }
-            hdr.context_menu(|ui| {
-                if ui
-                    .button("Help on this window")
-                    .on_hover_text("The User Guide at the section about this window (F1)")
-                    .clicked()
-                {
-                    help = true;
-                    ui.close();
-                }
-                if ui
-                    .button("Export image...")
-                    .on_hover_text("Save the content of this window as PNG or PDF")
-                    .clicked()
-                {
-                    export = true;
-                    ui.close();
-                }
-                if ui.button("Close").clicked() {
-                    close = true;
-                    ui.close();
-                }
-            });
+            hdr.context_menu(|ui| title_menu(ui, &mut clicks, can_pop.then_some(false)));
             ui.horizontal(|ui| {
                 ui.set_min_height(row_h);
                 if !force_max {
                     let (icon, tip) = if collapsed {
                         (Icon::Collapsed, "Expand")
                     } else {
-                        (Icon::Expanded, "Collapse to the title bar")
+                        (Icon::Expanded, "Collapse to the title bar (minimize)")
                     };
                     if icon_button(ui, icon, id.with("mdi_collapse"))
                         .on_hover_text(tip)
                         .clicked()
                     {
-                        collapse = true;
+                        clicks.collapse = true;
                     }
                 }
-                ui.add(
-                    egui::Label::new(title.clone().strong())
-                        .truncate()
-                        .selectable(false),
-                );
+                // The title leaves room for the buttons on the right (narrow, minimized bars).
+                let buttons = 1 + usize::from(!force_max && fixed.is_none()) + usize::from(can_pop);
+                title_label(ui, &title, buttons as f32 * (ICON_SIZE.x + 4.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, id.with("mdi_close"))
                         .on_hover_text("Close")
                         .clicked()
                     {
-                        close = true;
+                        clicks.close = true;
                     }
                     let (icon, tip) = if maximized {
                         (Icon::Restore, "Restore (or double-click the title bar)")
@@ -449,7 +833,17 @@ impl Mdi {
                             .on_hover_text(tip)
                             .clicked()
                     {
-                        toggle = true;
+                        clicks.toggle = true;
+                    }
+                    if can_pop
+                        && icon_button(ui, Icon::PopOut, id.with("mdi_pop"))
+                            .on_hover_text(
+                                "Pop out: move this window into its own window (another \
+                                 monitor…); its Dock button puts it back",
+                            )
+                            .clicked()
+                    {
+                        clicks.pop_out = true;
                     }
                 });
             });
@@ -483,25 +877,210 @@ impl Mdi {
             self.last.insert(id, r.response.rect);
         }
         if resp.is_some() {
-            self.note(id, title.text(), content);
+            self.shown.push(WinInfo {
+                id,
+                title: title.text().to_string(),
+                content,
+                managed: true,
+                floating: false,
+            });
         }
-        if export {
+        self.apply_clicks(ctx, id, open, clicks);
+        resp
+    }
+
+    /// What the title bar asked for.
+    fn apply_clicks(&mut self, ctx: &egui::Context, id: Id, open: &mut bool, c: BarClicks) {
+        if c.export {
             self.export_req = Some(id);
         }
-        if help {
+        if c.help {
             self.help_req = Some(id);
         }
-        if toggle {
+        if c.toggle {
             self.toggle(id);
         }
-        if collapse {
+        if c.collapse {
             self.toggle_collapse(id);
         }
-        if close {
+        if c.pop_out {
+            self.pop_out(ctx, id);
+        }
+        if c.dock {
+            self.dock(id);
+        }
+        if c.close {
             *open = false;
             self.forget(id);
         }
-        resp
+    }
+
+    /// A floating window: its own OS window with a title bar (colour, title, Dock, Close) and
+    /// the content below. Shortcuts pressed there are collected for the application.
+    fn show_floating<R>(
+        &mut self,
+        ctx: &egui::Context,
+        id: Id,
+        title: RichText,
+        open: &mut bool,
+        min_size: [f32; 2],
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<egui::InnerResponse<Option<R>>> {
+        let f = *self.floating.get(&id)?;
+        let fixed = self.fixed.get(&id).copied();
+        let mut b = egui::ViewportBuilder::default()
+            .with_title(format!("{} - Signals Analyzer", title.text()))
+            .with_inner_size(fixed.map_or(f.size, |s| s + vec2(0.0, 32.0)))
+            .with_min_inner_size(vec2(min_size[0].min(320.0), min_size[1].min(200.0)))
+            .with_resizable(fixed.is_none());
+        if let Some(p) = f.pos {
+            b = b.with_position(p);
+        }
+        let tint = self.tint.get(&id).copied();
+        let mut add = Some(add);
+        let mut clicks = BarClicks::default();
+        let mut focused = false;
+        let mut now = None;
+        let float_input = self.float_input;
+        let mut content = Rect::NOTHING;
+        let resp = ctx.show_viewport_immediate(float_viewport(id), b, |ui, _class| {
+            let vctx = ui.ctx().clone();
+            vctx.input(|i| {
+                let v = i.viewport();
+                clicks.close |= v.close_requested();
+                focused = v.focused == Some(true);
+                now = v
+                    .outer_rect
+                    .zip(v.inner_rect)
+                    .map(|(o, i)| Rect::from_min_size(o.min, i.size()));
+            });
+            if let Some(f) = float_input {
+                f(&vctx);
+            }
+            egui::Panel::top(id.with("float_bar")).show(ui, |ui| {
+                let row_h = ui.spacing().interact_size.y;
+                let bar = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h));
+                paint_tint(ui, bar, tint);
+                let hdr = ui.interact(bar, id.with("float_title"), Sense::click());
+                hdr.context_menu(|ui| title_menu(ui, &mut clicks, Some(true)));
+                ui.horizontal(|ui| {
+                    ui.set_min_height(row_h);
+                    title_label(ui, &title, ICON_SIZE.x + 60.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, id.with("float_close"))
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            clicks.close = true;
+                        }
+                        if ui
+                            .add(egui::Button::new("Dock").small())
+                            .on_hover_text("Put this window back into the main window")
+                            .clicked()
+                        {
+                            clicks.dock = true;
+                        }
+                    });
+                });
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let top = ui.cursor().min.y;
+                let r = add.take().map(|a| a(ui));
+                let all = ui.max_rect();
+                content = Rect::from_min_max(pos2(all.left(), top), all.max);
+                r
+            })
+        });
+        if focused {
+            self.focused_float = Some(id);
+        } else if self.focused_float == Some(id) {
+            self.focused_float = None;
+        }
+        if let Some(e) = self.floating.get_mut(&id)
+            && let Some(r) = now
+        {
+            e.now = Some(r);
+        }
+        self.shown.push(WinInfo {
+            id,
+            title: title.text().to_string(),
+            content,
+            managed: true,
+            floating: true,
+        });
+        self.apply_clicks(ctx, id, open, clicks);
+        let mut response = resp.response;
+        // No layer of the main window: the status bar / active-window logic must not take it
+        // for a docked window.
+        response.layer_id = egui::LayerId::new(egui::Order::Middle, id.with("floating"));
+        Some(egui::InnerResponse {
+            inner: resp.inner,
+            response,
+        })
+    }
+}
+
+/// The title, truncated so that `reserve` points stay free on its right.
+fn title_label(ui: &mut egui::Ui, title: &RichText, reserve: f32) {
+    let w = (ui.available_width() - reserve).max(10.0);
+    ui.scope(|ui| {
+        ui.set_max_width(w);
+        ui.add(
+            egui::Label::new(title.clone().strong())
+                .truncate()
+                .selectable(false),
+        );
+    });
+}
+
+/// The title bar's colour (G-10): a translucent fill and a solid stripe on the left.
+fn paint_tint(ui: &egui::Ui, bar: Rect, tint: Option<Color32>) {
+    let Some(c) = tint else {
+        return;
+    };
+    let alpha = if ui.visuals().dark_mode { 0.45 } else { 0.35 };
+    let r = bar.expand2(vec2(3.0, 2.0));
+    ui.painter().rect_filled(r, 2.0, c.gamma_multiply(alpha));
+    ui.painter()
+        .rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 0.0, c);
+}
+
+/// The title bar's popup menu; `float`: `Some(false)` offers Pop out, `Some(true)` Dock.
+fn title_menu(ui: &mut egui::Ui, c: &mut BarClicks, float: Option<bool>) {
+    if ui
+        .button("Help on this window")
+        .on_hover_text("The User Guide at the section about this window (F1)")
+        .clicked()
+    {
+        c.help = true;
+        ui.close();
+    }
+    if ui
+        .button("Export image...")
+        .on_hover_text("Save the content of this window as PNG or PDF")
+        .clicked()
+    {
+        c.export = true;
+        ui.close();
+    }
+    if let Some(floating) = float {
+        let (label, tip) = if floating {
+            ("Dock", "Put this window back into the main window")
+        } else {
+            ("Pop out", "Move this window into its own window")
+        };
+        if ui.button(label).on_hover_text(tip).clicked() {
+            if floating {
+                c.dock = true;
+            } else {
+                c.pop_out = true;
+            }
+            ui.close();
+        }
+    }
+    if ui.button("Close").clicked() {
+        c.close = true;
+        ui.close();
     }
 }
 
@@ -511,13 +1090,39 @@ pub fn tile_rects(n: usize, area: Rect) -> Vec<Rect> {
         return Vec::new();
     }
     let cols = (n as f64).sqrt().ceil() as usize;
-    let rows = n.div_ceil(cols);
+    grid(n, area, cols, n.div_ceil(cols), false)
+}
+
+/// Windows ▸ Tile horizontally / vertically: `horizontal` — wide windows one above the other
+/// (up to 3 rows per column, then more columns, filled top to bottom); else tall windows side
+/// by side (up to 3 columns per row, then more rows, filled left to right). 4 points of gap.
+pub fn tile_strips(n: usize, area: Rect, horizontal: bool) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let major = n.div_ceil(3);
+    let minor = n.div_ceil(major);
+    if horizontal {
+        grid(n, area, major, minor, true)
+    } else {
+        grid(n, area, minor, major, false)
+    }
+}
+
+/// `n` cells of a `cols × rows` grid over `area`, row by row (`by_column`: column by column),
+/// shrunk by half the gap.
+fn grid(n: usize, area: Rect, cols: usize, rows: usize, by_column: bool) -> Vec<Rect> {
     let w = area.width() / cols as f32;
     let h = area.height() / rows as f32;
     (0..n)
         .map(|k| {
-            let (c, r) = (k % cols, k / cols);
-            Rect::from_min_size(area.min + vec2(c as f32 * w, r as f32 * h), vec2(w, h)).shrink(2.0)
+            let (c, r) = if by_column {
+                (k / rows, k % rows)
+            } else {
+                (k % cols, k / cols)
+            };
+            Rect::from_min_size(area.min + vec2(c as f32 * w, r as f32 * h), vec2(w, h))
+                .shrink(GAP / 2.0)
         })
         .collect()
 }
@@ -525,13 +1130,32 @@ pub fn tile_rects(n: usize, area: Rect) -> Vec<Rect> {
 /// `n` rectangles of 75 % of `area`, offset by up to 28 points each (wrapping after 8), all
 /// inside `area`.
 pub fn cascade_rects(n: usize, area: Rect) -> Vec<Rect> {
+    (0..n).map(|k| cascade_rect(k, area)).collect()
+}
+
+/// Rectangle `k` of [`cascade_rects`] (new windows in Cascaded mode).
+pub fn cascade_rect(k: usize, area: Rect) -> Rect {
     let size = area.size() * 0.75;
     let room = (area.size() - size).min_elem() - 12.0;
     let step = (room / 7.0).clamp(0.0, 28.0);
+    let off = step * (k % 8) as f32;
+    Rect::from_min_size(area.min + vec2(6.0 + off, 6.0 + off), size)
+}
+
+/// Title bars of `n` minimized windows along the bottom of `area` ([`ICON_W`] wide, left to
+/// right, rows upwards); the height is a placeholder (the window is as high as its bar).
+pub fn icon_rects(n: usize, area: Rect) -> Vec<Rect> {
+    let per_row = (((area.width() - GAP) / (ICON_W + GAP)).floor() as usize).max(1);
     (0..n)
         .map(|k| {
-            let off = step * (k % 8) as f32;
-            Rect::from_min_size(area.min + vec2(6.0 + off, 6.0 + off), size)
+            let (c, r) = (k % per_row, k / per_row);
+            Rect::from_min_size(
+                pos2(
+                    area.min.x + GAP + c as f32 * (ICON_W + GAP),
+                    (area.max.y - (r + 1) as f32 * (ICON_H + GAP)).max(area.min.y),
+                ),
+                vec2(ICON_W.min(area.width()), 1.0),
+            )
         })
         .collect()
 }
@@ -543,6 +1167,8 @@ enum Icon {
     Close,
     Expanded,
     Collapsed,
+    /// A box with an arrow out of its top-right corner.
+    PopOut,
 }
 
 /// Size of a title-bar button.
@@ -583,6 +1209,20 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, id: Id) -> egui::Response {
             let d = 4.0;
             p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
             p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+        }
+        Icon::PopOut => {
+            let b = Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(8.0, 8.0));
+            p.line_segment([b.right_top() + vec2(-3.0, 0.0), b.left_top()], stroke);
+            p.line_segment([b.left_top(), b.left_bottom()], stroke);
+            p.line_segment([b.left_bottom(), b.right_bottom()], stroke);
+            p.line_segment(
+                [b.right_bottom(), b.right_bottom() + vec2(0.0, -3.0)],
+                stroke,
+            );
+            let tip = c + vec2(4.0, -4.0);
+            p.line_segment([c + vec2(-0.5, 0.5), tip], stroke);
+            p.line_segment([tip, tip + vec2(-3.5, 0.0)], stroke);
+            p.line_segment([tip, tip + vec2(0.0, 3.5)], stroke);
         }
         Icon::Expanded | Icon::Collapsed => {
             let pts = if matches!(icon, Icon::Expanded) {
@@ -791,6 +1431,7 @@ mod tests {
             let mut rect = None;
             let ctx = self.ctx.clone();
             let out = ctx.run_ui(input, |ui| {
+                mdi.begin_frame();
                 let r = mdi.show(
                     ui.ctx(),
                     id,
@@ -932,6 +1573,7 @@ mod tests {
             rect: [140.0, 90.0, 500.0, 300.0],
             maximized: false,
             collapsed: false,
+            floating: None,
         };
         let mut h = Harness::new_with(|m| {
             m.open_maximized = true;
@@ -1066,5 +1708,297 @@ mod tests {
             "{before:?} → {after:?}"
         );
         assert!(h.open && !h.mdi.is_maximized(h.id));
+    }
+
+    fn no_overlaps_inside(r: &[Rect], area: Rect) {
+        for (i, a) in r.iter().enumerate() {
+            assert!(area.contains_rect(*a), "{a:?} outside {area:?}");
+            for b in &r[i + 1..] {
+                assert!(!a.intersects(*b), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    /// G-10: Tile horizontally — wide windows one above the other (3 per column, then more
+    /// columns, top to bottom); Tile vertically — tall windows side by side.
+    #[test]
+    fn tile_strips_geometry() {
+        assert!(tile_strips(0, area(), true).is_empty());
+        let h = tile_strips(3, area(), true);
+        no_overlaps_inside(&h, area());
+        assert!(h.iter().all(|r| r.width() > 1190.0));
+        assert!(h[0].top() < h[1].top() && h[1].top() < h[2].top());
+        assert!((h[0].height() - 800.0 / 3.0).abs() < 5.0);
+        let v = tile_strips(3, area(), false);
+        no_overlaps_inside(&v, area());
+        assert!(v.iter().all(|r| r.height() > 790.0));
+        assert!(v[0].left() < v[1].left() && v[1].left() < v[2].left());
+        // 5 windows: 2 columns of up to 3 rows, filled top to bottom; and the transpose.
+        let h = tile_strips(5, area(), true);
+        no_overlaps_inside(&h, area());
+        assert_eq!(h[0].left(), h[2].left());
+        assert!(h[3].left() > h[2].right() && h[3].top() == h[0].top());
+        let v = tile_strips(5, area(), false);
+        no_overlaps_inside(&v, area());
+        assert_eq!(v[0].top(), v[2].top());
+        assert!(v[3].top() > v[2].bottom() && v[3].left() == v[0].left());
+        // Many windows still fit.
+        for n in [1, 2, 7, 12, 20] {
+            no_overlaps_inside(&tile_strips(n, area(), true), area());
+            no_overlaps_inside(&tile_strips(n, area(), false), area());
+            no_overlaps_inside(&tile_rects(n, area()), area());
+        }
+        // The cascade offsets each title bar.
+        let c = cascade_rects(5, area());
+        assert!(c.windows(2).all(|p| p[1].min.y > p[0].min.y + 20.0));
+        assert_eq!(cascade_rect(3, area()), c[3]);
+    }
+
+    #[test]
+    fn icons_line_up_along_the_bottom() {
+        let r = icon_rects(7, area());
+        // (1200 − 4) / 224 → 5 per row, then a row above.
+        assert_eq!(r[0].left(), area().left() + GAP);
+        assert!((r[0].top() - (area().bottom() - ICON_H - GAP)).abs() < 0.01);
+        assert!(r[..5].iter().all(|x| x.top() == r[0].top()));
+        assert!(r[5].top() < r[0].top() && r[5].left() == r[0].left());
+        assert!(
+            r.iter()
+                .all(|x| x.width() == ICON_W && area().contains(x.min))
+        );
+        for (i, a) in r.iter().enumerate() {
+            for b in &r[i + 1..] {
+                let (a, b) = (
+                    a.with_max_y(a.top() + ICON_H),
+                    b.with_max_y(b.top() + ICON_H),
+                );
+                assert!(!a.intersects(b), "{a:?} {b:?}");
+            }
+        }
+        // A narrow area: one per row, never above the area.
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0));
+        let r = icon_rects(4, narrow);
+        assert!(r.iter().all(|x| x.top() >= 0.0 && x.width() <= 100.0));
+    }
+
+    /// Minimize all collapses the windows (a maximized one too) and lines them up along the
+    /// bottom; Restore all brings each back to its rectangle; expanding one by its triangle
+    /// does the same for that one.
+    #[test]
+    fn minimize_all_and_restore_all() {
+        let mut m = Mdi::default();
+        let ids = [
+            Id::unique("min-a"),
+            Id::unique("min-b"),
+            Id::unique("min-c"),
+        ];
+        let rects = [
+            Rect::from_min_size(pos2(30.0, 60.0), vec2(500.0, 300.0)),
+            Rect::from_min_size(pos2(200.0, 120.0), vec2(600.0, 400.0)),
+            Rect::from_min_size(pos2(80.0, 90.0), vec2(400.0, 300.0)),
+        ];
+        for (id, r) in ids.iter().zip(rects) {
+            m.last.insert(*id, r);
+        }
+        m.toggle(ids[1]);
+        assert!(m.is_maximized(ids[1]));
+        m.minimize_all(&ids, area());
+        let icons = icon_rects(3, area());
+        for (k, id) in ids.iter().enumerate() {
+            assert!(m.is_collapsed(*id) && !m.is_maximized(*id));
+            assert_eq!(m.place[id].0, icons[k]);
+            assert_eq!(m.bar_width[id], ICON_W);
+        }
+        // The saved placement is the normal rectangle, collapsed.
+        let p = m.placement(ids[0], area()).unwrap();
+        assert!(
+            p.collapsed && p.rect[0] == 30.0 && p.rect[2] == 500.0,
+            "{p:?}"
+        );
+        m.place.clear();
+        m.toggle_collapse(ids[2]);
+        assert_eq!(m.place[&ids[2]].0, rects[2]);
+        assert!(!m.bar_width.contains_key(&ids[2]));
+        m.restore_all(&ids);
+        for (id, r) in ids.iter().zip(rects) {
+            assert!(!m.is_collapsed(*id) && !m.is_maximized(*id));
+            assert_eq!(m.place[id].0, r, "{id:?}");
+        }
+        assert!(m.icon_from.is_empty() && m.bar_width.is_empty());
+        // Restore all also restores maximized windows; Cascade restores minimized ones.
+        m.toggle(ids[0]);
+        m.restore_all(&ids);
+        assert!(!m.is_maximized(ids[0]));
+        m.minimize_all(&ids, area());
+        m.cascade(&ids, area());
+        assert!(ids.iter().all(|id| !m.is_collapsed(*id)));
+        assert!(m.icon_from.is_empty() && m.bar_width.is_empty());
+    }
+
+    /// Minimize all and Restore all on a real window: the bar goes to the bottom of the area,
+    /// narrow, and comes back with its size.
+    #[test]
+    fn minimize_all_moves_real_windows() {
+        let mut h = Harness::new();
+        let r0 = h.rect.unwrap();
+        h.mdi.minimize_all(&[h.id], AREA);
+        h.settle();
+        let r = h.rect.unwrap();
+        assert!(h.mdi.is_collapsed(h.id));
+        assert!((r.width() - ICON_W).abs() < 2.0, "{r:?}");
+        assert!(
+            r.height() < 40.0 && r.bottom() <= AREA.bottom() + 1.0,
+            "{r:?}"
+        );
+        assert!(r.top() > AREA.bottom() - ICON_H - 2.0 * GAP - 1.0, "{r:?}");
+        h.mdi.restore_all(&[h.id]);
+        h.settle();
+        assert!(close(h.rect.unwrap(), r0), "{:?} vs {r0:?}", h.rect);
+    }
+
+    /// G-10: colours of the files. A root keeps its entry; a new root takes the entry used
+    /// least by the other open roots (the lowest on a tie).
+    #[test]
+    fn file_colors_are_stable_and_distinct() {
+        let mut c = FileColors::default();
+        let a = c.assign(10, []);
+        let b = c.assign(11, [10]);
+        let d = c.assign(12, [10, 11]);
+        assert_eq!((a, b, d), (0, 1, 2));
+        // Asking again (any others) never changes an entry.
+        assert_eq!(c.assign(10, [11, 12]), 0);
+        assert_eq!(c.assign(11, []), 1);
+        // File 11 closed: a new file gets its entry (least used among 10 and 12).
+        assert_eq!(c.assign(13, [10, 12]), 1);
+        // Seven distinct, then the least used again.
+        let mut c = FileColors::default();
+        let roots: Vec<u64> = (0..9).collect();
+        let got: Vec<u8> = roots
+            .iter()
+            .map(|r| c.assign(*r, roots.iter().copied()))
+            .collect();
+        assert_eq!(&got[..7], &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&got[7..], &[0, 1]);
+        // Saved entries (sessions) are kept and wrap.
+        c.set(100, 9);
+        assert_eq!(c.get(100), Some(2));
+        assert_eq!(c.assign(100, []), 2);
+        c.clear();
+        assert_eq!(c.get(0), None);
+        for (i, a) in FILE_PALETTE.iter().enumerate() {
+            assert!(FILE_PALETTE[i + 1..].iter().all(|b| b != a));
+        }
+        assert_eq!(file_color(7), FILE_PALETTE[0]);
+    }
+
+    /// E-5 / G-10: the floating state and the OS window's rectangle survive a session (JSON
+    /// round trip of the placement); broken values float nowhere; older sessions (no field)
+    /// load docked.
+    #[test]
+    fn floating_placement_round_trip() {
+        let id = Id::unique("float-rt");
+        let p = sa_session::Placement {
+            rect: [40.0, 30.0, 500.0, 300.0],
+            maximized: false,
+            collapsed: false,
+            floating: Some([1500.0, 200.0, 640.0, 480.0]),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let back: sa_session::Placement = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
+        let mut m = Mdi::default();
+        m.restore_placement(id, &back, AREA);
+        assert!(m.floating.contains_key(&id));
+        let saved = m.placement(id, AREA).unwrap();
+        assert_eq!(saved.floating, p.floating);
+        assert_eq!(saved.rect, p.rect);
+        // A docked window: no floating field written; an old session reads docked.
+        let docked = sa_session::Placement {
+            floating: None,
+            ..p
+        };
+        let json = serde_json::to_string(&docked).unwrap();
+        assert!(!json.contains("floating"), "{json}");
+        let old: sa_session::Placement =
+            serde_json::from_str(r#"{"rect":[1,2,300,200],"maximized":true}"#).unwrap();
+        assert_eq!(old.floating, None);
+        m.restore_placement(id, &old, AREA);
+        assert!(!m.floating.contains_key(&id));
+        let bad = sa_session::Placement {
+            floating: Some([f32::NAN, 0.0, 10.0, 10.0]),
+            ..p
+        };
+        m.restore_placement(id, &bad, AREA);
+        assert!(!m.floating.contains_key(&id));
+    }
+
+    /// G-10: Pop out → the window is shown floating (here in egui's embedded viewport of a
+    /// headless context) and registered as floating; Dock → back at its rectangle in the MDI
+    /// area. Without native viewports a floating window is shown docked and keeps its state.
+    #[test]
+    fn pop_out_and_dock() {
+        let mut h = Harness::new_with(|m| m.multi_viewport = true);
+        let r0 = h.rect.unwrap();
+        // Pop out from the title-bar button (third from the right).
+        let b = h.bar();
+        let gap = h.ctx.global_style().spacing.item_spacing.x;
+        let pop = pos2(b.right() - ICON_SIZE.x * 2.5 - 2.0 * gap, b.center().y);
+        h.click(pop);
+        h.settle();
+        assert!(h.mdi.floating.contains_key(&h.id));
+        let w = h.mdi.windows().iter().find(|w| w.id == h.id).unwrap();
+        assert!(w.floating && w.managed);
+        assert!(h.mdi.arrangeable(&h.ctx).is_empty());
+        let p = h.mdi.placement(h.id, AREA).unwrap();
+        let f = p.floating.expect("floating in the placement");
+        assert_eq!([f[2], f[3]], [r0.width(), r0.height()]);
+        // Without native viewports: docked, still floating in the state (and the session).
+        h.mdi.multi_viewport = false;
+        h.settle();
+        assert!(close(h.rect.unwrap(), r0), "{:?}", h.rect);
+        assert!(!h.mdi.windows()[0].floating);
+        assert!(h.mdi.placement(h.id, AREA).unwrap().floating.is_some());
+        h.mdi.multi_viewport = true;
+        h.settle();
+        assert!(h.mdi.windows()[0].floating);
+        // Dock: back where it was.
+        h.mdi.dock(h.id);
+        h.settle();
+        assert!(!h.mdi.floating.contains_key(&h.id));
+        assert!(close(h.rect.unwrap(), r0), "{:?} vs {r0:?}", h.rect);
+        assert_eq!(h.mdi.arrangeable(&h.ctx), vec![h.id]);
+        // toggle_float does both; only shown windows can float.
+        let ctx = h.ctx.clone();
+        h.mdi.toggle_float(&ctx, h.id);
+        assert!(h.mdi.floating.contains_key(&h.id));
+        h.mdi.toggle_float(&ctx, h.id);
+        assert!(!h.mdi.floating.contains_key(&h.id));
+        let other = Id::unique("never-shown");
+        h.mdi.pop_out(&ctx, other);
+        assert!(!h.mdi.floating.contains_key(&other));
+        // The pop-out button is not offered without native viewports.
+        h.mdi.multi_viewport = false;
+        h.settle();
+        let b = h.bar();
+        let pop = pos2(b.right() - ICON_SIZE.x * 2.5 - 2.0 * gap, b.center().y);
+        h.click(pop);
+        h.settle();
+        assert!(!h.mdi.floating.contains_key(&h.id));
+    }
+
+    /// A coloured window keeps its geometry and reports its colour; forget drops it.
+    #[test]
+    fn tint_is_kept_per_window() {
+        let id = Id::unique("mdi-test");
+        let mut h = Harness::new_with(|m| m.set_tint(id, Some(FILE_PALETTE[1])));
+        assert_eq!(h.mdi.tint(h.id), Some(FILE_PALETTE[1]));
+        let r = h.rect.unwrap();
+        assert!((r.size() - DEFAULT.size()).length() < 4.0, "{r:?}");
+        h.settle();
+        h.mdi.set_tint(h.id, None);
+        assert_eq!(h.mdi.tint(h.id), None);
+        h.mdi.set_tint(h.id, Some(FILE_PALETTE[2]));
+        h.mdi.forget(h.id);
+        assert_eq!(h.mdi.tint(h.id), None);
     }
 }

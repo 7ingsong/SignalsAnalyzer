@@ -249,10 +249,47 @@ SA number and shortcut).
 
 ### Windows
 
-Inner windows have **Maximize / Restore** and **Close** buttons in their title bar;
+Every result opens in a new window inside the main window, as in SA's cascading window
+system. A window's title bar has, from left to right: the **collapse** triangle (minimize to
+the title bar), the title, **Pop out**, **Maximize / Restore** and **Close**;
 double-clicking the title toggles Maximize. A maximized window fills the main window and
-follows its size. **Windows ▸ Tile / Cascade** arranges the signal windows; several
-PhasePlane windows can be open at the same time.
+follows its size. Right-click the title bar for Help on this window, Export image..., Pop
+out / Dock and Close. Several PhasePlane windows can be open at the same time.
+
+**Options ▸ New windows** chooses how a new window opens: **Maximized** (the default; Restore
+gives its cascaded place) or **Cascaded** (normal size, cascaded over the others as in SA).
+The choice is remembered between runs.
+
+The **Windows** menu arranges the windows of the main window:
+
+| Item | What it does |
+|---|---|
+| Cascade | Overlapping windows, each title bar visible, the topmost stays on top |
+| Tile | A grid |
+| Tile horizontally | Wide windows one above the other (up to 3 per column) |
+| Tile vertically | Tall windows side by side (up to 3 per row) |
+| Arrange icons | Lines the minimized (collapsed) windows up along the bottom |
+| Minimize all / Restore all | Collapses every window to its title bar (lined up along the bottom) / brings minimized and maximized windows back to their normal size and place |
+| Pop out / Dock window | Floats the topmost window, or docks it back |
+| CloseAllWindows | SA's full reset: closes every window and resets Br and Sc |
+
+Below the commands the menu lists the open windows (with the colour of their file); click
+one to bring it to the front.
+
+**Floating windows.** The Pop out button moves a window into its own window, which you can put
+on another monitor, resize, maximize with the operating system's controls, and so on. It works
+exactly like inside the main window (sonogram, markers, menus, shortcuts). Its **Dock** button
+puts it back into the main window at its previous place. Closing the floating window closes
+the window (a closed signal window comes back with Undo or History ▸ Reopen). Export image...
+docks the window first. Sessions remember which windows float and where. Where the system
+offers no separate windows, and in screenshot mode, floating windows are shown docked.
+
+**Colours per file.** Every opened file gets its own colour (a colour-blind-friendly palette
+of 7): the frame and title bar of its window and of every window made from it (operations,
+WF, Spectrum, Harmonics, PhasePlane, AOF, FSK dem, bit viewers, OFDM) are drawn in it, and the
+History panel shows it next to each entry. A file keeps its colour while the session lasts
+(also through Undo and Save / Open Session); a new file gets the colour used least by the
+other open files. **Options ▸ Colour windows by file** turns the colours off.
 
 ## Signal preparation
 
@@ -624,6 +661,9 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |
 | `--export-window FILE` | Also export the topmost window as PNG or PDF |
 | `--session FILE` | Open a saved session |
+| `--layout cascade\|tile\|tile-h\|tile-v\|minimize` | Arrange the windows with the Windows menu command once the files are open |
+| `--new-windows maximized\|cascaded` | How new windows open (Options ▸ New windows) |
+| `--theme light\|dark` | Theme instead of the system's |
 | `--timeout S` | Timeout in seconds (default 30) |
 
 `--open` and `--measure` act on the `--op` result (with the `--derived-select-*` markers) or,

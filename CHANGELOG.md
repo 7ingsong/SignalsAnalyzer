@@ -2,6 +2,16 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **SA-style window management** (G-10, GitHub issue #5).
+  - **Windows menu:** Cascade, Tile, Tile horizontally, Tile vertically, Arrange icons, Minimize all, Restore all, Pop out / Dock window, and a list of the open windows to bring one to the front.
+  - **Options ▸ New windows:** Maximized (default) or Cascaded; remembered between runs.
+  - **Floating windows:** the Pop out button in a window's title bar moves it into its own window (another monitor); Dock puts it back. Sessions remember floating windows and where they were.
+  - **Colours per file:** every opened file and all windows made from it share a frame colour (colour-blind-friendly palette), also shown in the History panel. Options ▸ Colour windows by file turns it off.
+  - **Screenshot mode:** `--layout cascade|tile|tile-h|tile-v|minimize`, `--new-windows`, `--theme light|dark`.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

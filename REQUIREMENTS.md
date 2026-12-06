@@ -21,6 +21,7 @@
 | G-7 | Многопоточность для тяжёлой математики (в SA до 8 ядер). На Mac: GCD/Accelerate (vDSP) и Metal для FFT/сонограммы. | P0 |
 | G-8 | Поддержка нескольких мониторов и независимых окон (несколько PhasePlane одновременно). | P1 |
 | G-9 | Интерфейс программы только на **английском** языке: меню, кнопки, подписи, сообщения, справка. Термины берутся из англоязычной справки SA (SizeFFT, WinF, PhasePlane, ISD corrector, AOF, WF/VMW, Find CT, ADP, Count freqs, Measurement of Freq и т. д.). | P0 |
+| G-10 | Каскадная MDI‑система окон как в SA (GitHub issue #5): меню Windows — Cascade, Tile, Tile horizontally, Tile vertically, Arrange icons, Minimize all / Restore all, Pop out / Dock, CloseAllWindows и список открытых окон; Options ▸ New windows (Maximized по умолчанию / Cascaded) и Colour windows by file запоминаются между запусками. Плавающие окна: кнопка Pop out в заголовке переносит окно в отдельное окно ОС (egui multi‑viewport; GPU‑сонограмма работает и там), кнопка Dock возвращает его на прежнее место; закрытие окна ОС закрывает окно. Цвет рамки и заголовка по исходному файлу (палитра Okabe–Ito, различима при дальтонизме) у всех производных окон цепочки и в панели History. Состояние floating (позиция и размер окна ОС) и назначение цветов сохраняются в сессии. Где ОС не даёт отдельных окон, и в screenshot mode, плавающие окна показываются внутри главного. | P1 |
 
 ---
 

@@ -133,6 +133,13 @@ pub struct StartupOptions {
     /// Start this tour (`--tour NAME`) and do its steps before step `.1` (0-based,
     /// `--tour-step N`) for the user ("Do it for me").
     pub tour: Option<(crate::tour::TourId, usize)>,
+    /// Screenshot mode: arrange the windows with this Windows command once the documents are
+    /// open (`--layout cascade|tile|tile-h|tile-v|minimize`).
+    pub layout: Option<Command>,
+    /// Screenshot mode: new windows open cascaded instead of maximized (`--new-windows`).
+    pub new_windows_cascaded: bool,
+    /// Light or dark theme instead of the system's (`--theme`).
+    pub theme: Option<egui::Theme>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -324,6 +331,16 @@ pub struct SaApp {
     tour: Option<crate::tour::TourState>,
     /// Measurements of Freq finished in Harmonics windows (a tour step waits for a new one).
     harm_measures: u64,
+    /// Palette entries of the opened files (G-10).
+    colors: crate::mdi::FileColors,
+    /// Options ▸ Colour windows by file (G-10).
+    file_colors_on: bool,
+    /// Options are remembered between runs (not in screenshot mode and tests).
+    persist_settings: bool,
+    /// Screenshot mode: arrange the windows once the documents are open (`--layout`).
+    startup_layout: Option<Command>,
+    /// Frames to wait after that arrangement (its placements take two frames).
+    layout_wait: u8,
 }
 
 /// A row of the History panel.
@@ -497,7 +514,21 @@ impl SaApp {
             help: Default::default(),
             tour: None,
             harm_measures: 0,
+            colors: Default::default(),
+            file_colors_on: true,
+            persist_settings: false,
+            startup_layout: opts.layout,
+            layout_wait: 0,
         };
+        // Options ▸ New windows / Colour windows by file (G-10), remembered between runs.
+        app.persist_settings = app.screenshot.is_none() && !cfg!(test);
+        let settings = if app.persist_settings {
+            crate::settings::Settings::load()
+        } else {
+            crate::settings::Settings::default()
+        };
+        app.mdi.open_maximized = settings.new_windows_maximized && !opts.new_windows_cascaded;
+        app.file_colors_on = settings.file_colors;
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
         }
@@ -506,6 +537,9 @@ impl SaApp {
             if let Some(tour) = &mut app.tour {
                 tour.run_to = (step > 0).then_some(step);
             }
+        }
+        if let Some(t) = opts.theme {
+            app.ctx.set_theme(t);
         }
         // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
         app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -2722,6 +2756,8 @@ impl SaApp {
                 .push("Refusing to overwrite a source file".into());
             return;
         }
+        // The export reads the main window's pixels: a floating window is docked first.
+        self.mdi.dock(id);
         ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
         self.image_export.start(id, path);
     }
@@ -2784,15 +2820,32 @@ impl SaApp {
             Command::CloseAllWindows => self.close_all(),
             Command::NextWindow | Command::PrevWindow => {
                 if let Some(id) = self.mdi.cycle(ctx, cmd == Command::NextWindow) {
-                    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+                    self.mdi.activate(ctx, id);
                 }
             }
-            Command::Tile | Command::Cascade => {
-                let ids: Vec<Id> = self.graph.ids().into_iter().map(doc_window_id).collect();
-                if cmd == Command::Tile {
-                    self.mdi.tile(&ids, self.doc_area);
-                } else {
-                    self.mdi.cascade(&ids, self.doc_area);
+            // SA's cascading windows (G-10): the docked windows of the main window.
+            Command::Tile
+            | Command::Cascade
+            | Command::TileHorizontally
+            | Command::TileVertically
+            | Command::ArrangeIcons
+            | Command::MinimizeAll
+            | Command::RestoreAll => {
+                let ids = self.mdi.arrangeable(ctx);
+                let area = self.doc_area;
+                match cmd {
+                    Command::Tile => self.mdi.tile(&ids, area),
+                    Command::Cascade => self.mdi.cascade(&ids, area),
+                    Command::TileHorizontally => self.mdi.tile_strips(&ids, area, true),
+                    Command::TileVertically => self.mdi.tile_strips(&ids, area, false),
+                    Command::ArrangeIcons => self.mdi.arrange_icons(&ids, area),
+                    Command::MinimizeAll => self.mdi.minimize_all(&ids, area),
+                    _ => self.mdi.restore_all(&ids),
+                }
+            }
+            Command::FloatWindow => {
+                if let Some(id) = self.mdi.top(ctx) {
+                    self.mdi.toggle_float(ctx, id);
                 }
             }
             Command::Maximize => {
@@ -2938,6 +2991,7 @@ impl SaApp {
         self.history.clear();
         self.pending_bits.clear();
         reset_session(&mut self.shared, &mut self.mdi);
+        self.colors.clear();
     }
 
     /// Release the GPU tiles of a closed document.
@@ -3000,6 +3054,7 @@ impl SaApp {
                 }
             });
             ids.push(("File", r.response.id));
+            let mut activate = None;
             let r = ui.menu_button("Windows", |ui| {
                 for c in commands::in_menu(Menu::Windows) {
                     if c.sep {
@@ -3009,9 +3064,14 @@ impl SaApp {
                         clicked = Some(c.cmd);
                     }
                 }
+                activate = self.window_list(ui);
             });
+            if let Some(id) = activate {
+                self.mdi.activate(ui.ctx(), id);
+            }
             ids.push(("Windows", r.response.id));
             ui.menu_button("Options", |ui| {
+                self.window_options(ui);
                 ui.menu_button("Info by default", |ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
                         if ui
@@ -3096,6 +3156,96 @@ impl SaApp {
         if let Some(c) = clicked {
             self.run_command(&ui.ctx().clone(), c);
         }
+    }
+
+    /// The open windows at the bottom of the Windows menu (G-10): number, colour of the file,
+    /// title, "floating"; the topmost is selected. Returns the window clicked.
+    fn window_list(&self, ui: &mut egui::Ui) -> Option<Id> {
+        let wins = self.mdi.windows();
+        if wins.is_empty() {
+            return None;
+        }
+        ui.separator();
+        let top = self.mdi.top(ui.ctx());
+        let mut chosen = None;
+        const MAX: usize = 40;
+        for (k, w) in wins.iter().enumerate().take(MAX) {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                if let Some(c) = self.mdi.tint(w.id) {
+                    ui.painter().rect_filled(r, 2.0, c);
+                }
+                let title: String = if w.title.chars().count() > 60 {
+                    format!("{}…", w.title.chars().take(60).collect::<String>())
+                } else {
+                    w.title.clone()
+                };
+                let label = format!(
+                    "{} {title}{}",
+                    k + 1,
+                    if w.floating { "  (floating)" } else { "" }
+                );
+                if ui
+                    .selectable_label(top == Some(w.id), label)
+                    .on_hover_text("Bring this window to the front")
+                    .clicked()
+                {
+                    chosen = Some(w.id);
+                    ui.close();
+                }
+            });
+        }
+        if wins.len() > MAX {
+            ui.label(RichText::new(format!("… {} more", wins.len() - MAX)).weak());
+        }
+        chosen
+    }
+
+    /// Options ▸ New windows and Colour windows by file (G-10), remembered between runs.
+    fn window_options(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.menu_button("New windows", |ui| {
+            for (max, label, tip) in [
+                (
+                    true,
+                    "Maximized",
+                    "A new window fills the main window (Restore gives its cascaded place)",
+                ),
+                (
+                    false,
+                    "Cascaded",
+                    "A new window opens at normal size, cascaded over the others (as in SA)",
+                ),
+            ] {
+                if ui
+                    .radio(self.mdi.open_maximized == max, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.mdi.open_maximized = max;
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+        if ui
+            .checkbox(&mut self.file_colors_on, "Colour windows by file")
+            .on_hover_text(
+                "Frame and title bar of every window in the colour of its source file (the \
+                 windows made from it share it); also in the History panel",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if changed && self.persist_settings {
+            crate::settings::Settings {
+                new_windows_maximized: self.mdi.open_maximized,
+                file_colors: self.file_colors_on,
+            }
+            .save();
+        }
+        ui.separator();
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).
@@ -3330,6 +3480,116 @@ impl SaApp {
         });
     }
 
+    /// The root document (the opened file) of `id`'s chain: up through the parents, live or
+    /// closed (G-10).
+    pub(crate) fn root_doc(&self, id: DocId) -> DocId {
+        let mut cur = id;
+        // Bounded: a broken parent cycle cannot hang the UI.
+        for _ in 0..10_000 {
+            let parent = match self.graph.get(cur) {
+                Some(n) => n.parent,
+                None => self
+                    .history
+                    .closed
+                    .get(&cur)
+                    .and_then(|c| c.record.parent.map(DocId)),
+            };
+            match parent {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    /// Colour of the windows of document `id` (G-10), if colours are on and it has one.
+    pub(crate) fn doc_color(&self, id: DocId) -> Option<Color32> {
+        if !self.file_colors_on {
+            return None;
+        }
+        self.colors
+            .get(self.root_doc(id).0)
+            .map(crate::mdi::file_color)
+    }
+
+    /// Screenshot mode (`--layout`): once every expected document has its window, run the
+    /// Windows arrangement command and wait a few frames for the placements.
+    fn startup_arrange(&mut self, ctx: &egui::Context) {
+        self.layout_wait = self.layout_wait.saturating_sub(1);
+        let Some(cmd) = self.startup_layout else {
+            return;
+        };
+        let Some(shot) = &self.screenshot else {
+            self.startup_layout = None;
+            return;
+        };
+        let docs_shown = self
+            .graph
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.mdi
+                    .windows()
+                    .iter()
+                    .any(|w| w.id == doc_window_id(*id))
+            })
+            .count();
+        let ready = self.jobs.is_empty()
+            && self.graph.len() >= shot.expected_docs()
+            && docs_shown == self.graph.len();
+        if ready || !self.errors.is_empty() {
+            self.startup_layout = None;
+            self.layout_wait = 4;
+            self.run_command(ctx, cmd);
+        }
+    }
+
+    /// Give every open file a colour (new ones the least used) and colour the frames of all
+    /// windows of its chain: document, WF, and the module windows (G-10).
+    fn update_tints(&mut self) {
+        let mut roots: Vec<u64> = Vec::new();
+        for id in self.graph.ids() {
+            let r = self.root_doc(id).0;
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        for root in &roots {
+            self.colors.assign(*root, roots.iter().copied());
+        }
+        let mut tints: Vec<(Id, Option<Color32>)> = Vec::new();
+        for id in self.graph.ids() {
+            let c = self.doc_color(id);
+            tints.push((doc_window_id(id), c));
+            tints.push((wave_window_id(id), c));
+        }
+        let win = |kind: &str, w: u64| Id::unique((kind, w));
+        for w in &self.spectra {
+            tints.push((win("spectrum", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.phaseplanes {
+            tints.push((win("phaseplane", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.harmonics {
+            tints.push((win("harmonics", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.aofs {
+            tints.push((win("aof", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.fsks {
+            tints.push((win("fsk", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.bitwins {
+            tints.push((win("bits", w.id), w.doc.and_then(|d| self.doc_color(d))));
+        }
+        for w in &self.ofdms {
+            tints.push((win("ofdm", w.id), self.doc_color(w.doc)));
+        }
+        for (id, c) in tints {
+            self.mdi.set_tint(id, c);
+        }
+    }
+
     fn doc_windows(&mut self, ctx: &egui::Context) {
         if let Some(id) = self.focus.take() {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, doc_window_id(id)));
@@ -3339,6 +3599,8 @@ impl SaApp {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, w));
         }
         let top = ctx.top_layer_id();
+        // A floating window with the keyboard focus makes its document the active one.
+        let focused_float = self.mdi.focused_float();
         let mut new_active = None;
         let mut actions = Vec::new();
         let mut backs = Vec::new();
@@ -3362,14 +3624,9 @@ impl SaApp {
             let is_active = self.active == Some(id);
             let title = RichText::new(format!("{}  {}", node.title, id));
             let title = if is_active { title.strong() } else { title };
-            // Cascade new windows over the central area.
-            let off = 24.0 * (view.order % 8) as f32;
-            let rect = egui::Rect::from_min_max(
-                area.min + egui::vec2(6.0 + off, 6.0 + off),
-                area.max - egui::vec2(6.0, 6.0),
-            );
-            // TODO(G-3, G-8): native OS windows via egui multi-viewport instead of internal
-            // egui::Window.
+            // Cascade new windows over the central area (SA, G-10); with Options ▸ New
+            // windows ▸ Maximized this is the rectangle Restore returns to.
+            let rect = crate::mdi::cascade_rect(view.order, area);
             view.sono.playing = playing == Some(id);
             let full =
                 view.body != OpenAs::Sonogram && view.wave.as_ref().is_some_and(|w| w.fullscreen);
@@ -3406,7 +3663,7 @@ impl SaApp {
                 },
             );
             if let Some(r) = &resp {
-                if Some(r.response.layer_id) == top {
+                if Some(r.response.layer_id) == top || focused_float == Some(doc_window_id(id)) {
                     new_active = Some(id);
                 }
                 if under == Some(r.response.layer_id) {
@@ -3445,7 +3702,8 @@ impl SaApp {
                     if let Some(a) = r.inner {
                         actions.extend(a.into_iter().map(|a| (id, a)));
                     }
-                    if Some(r.response.layer_id) == top {
+                    if Some(r.response.layer_id) == top || focused_float == Some(wave_window_id(id))
+                    {
                         new_active = Some(id);
                     }
                     if under == Some(r.response.layer_id) {
@@ -3737,6 +3995,12 @@ impl SaApp {
             ui.add_space(14.0 * depth as f32);
             if depth > 0 {
                 ui.label(RichText::new("└").weak());
+            }
+            // The colour of its file (G-10), as on its window frames.
+            if let Some(c) = self.doc_color(id) {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                let c = if node.live { c } else { c.gamma_multiply(0.5) };
+                ui.painter().rect_filled(r, 2.0, c);
             }
             let summary = &node.summary;
             let label = if summary.is_empty() {
@@ -4400,6 +4664,9 @@ impl eframe::App for SaApp {
         let ctx = ui.ctx().clone();
         // Keyboard commands (X-2), on the windows of the last frame.
         self.mdi.begin_frame();
+        // Floating windows need native OS windows; screenshot mode shows them docked (G-10).
+        self.mdi.multi_viewport = self.screenshot.is_none() && !ctx.embed_viewports();
+        self.mdi.float_input = Some(commands::dispatch_floating);
         // Widgets register their tour anchors only while a tour runs (X-1).
         crate::tour::set_active(&ctx, self.tour.is_some());
         // The tour callout owns the keyboard while the pointer is over it (X-1).
@@ -4465,7 +4732,19 @@ impl eframe::App for SaApp {
                 );
             }
         });
+        self.update_tints();
         self.doc_windows(&ctx);
+        // Shortcuts pressed in floating windows (their keyboard input is their own).
+        let float_cmds = commands::take_floating(&ctx);
+        if !float_cmds.is_empty() {
+            let env = self.cmd_env();
+            for c in float_cmds {
+                if env.check(c).is_ok() {
+                    self.run_command(&ctx, c);
+                }
+            }
+        }
+        self.startup_arrange(&ctx);
         self.poll_pending_bits();
         self.track_edits(&ctx);
         self.channel_modal(&ctx);
@@ -4561,6 +4840,8 @@ impl eframe::App for SaApp {
                 .as_ref()
                 .is_some_and(|t| t.busy() || (!self.views.is_empty() && !settled));
             let loading = !self.jobs.is_empty()
+                || self.startup_layout.is_some()
+                || self.layout_wait > 0
                 || self.explorer.busy()
                 || touring
                 || (self.graph.len() < shot.expected_docs() && self.errors.is_empty() && !asking);
