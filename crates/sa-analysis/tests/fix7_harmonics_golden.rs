@@ -131,3 +131,43 @@ fn auto_with_odd_order() {
         assert!((a.carrier.unwrap() - 1800.37).abs() < 0.05);
     }
 }
+
+/// I/Q imbalance (1 dB gain, 5° phase) adds a mirror image of the QPSK at −Fc (≈ −25 dB)
+/// that overlaps the band; z³ still has no line, so the automatic search (with N = 3) keeps
+/// order 4 and the carrier, with and without a known Br.
+#[test]
+fn auto_keeps_qpsk_with_iq_imbalance() {
+    let fc = 400.37;
+    let p = ShapedParams {
+        constellation: Constellation::Qpsk,
+        pulse: Pulse::rrc(0.35),
+        sample_rate: SR,
+        carrier: fc,
+        baud: BR,
+        len: 80_000,
+        amp: 0.3,
+        complex: true,
+        seed: 21,
+    };
+    let x = sa_gen::shaped(&p);
+    let (g, phi) = (10f32.powf(1.0 / 20.0), 5f32.to_radians());
+    let y: Vec<Complex32> = x
+        .as_complex()
+        .unwrap()
+        .iter()
+        .map(|z| Complex32::new(z.re, g * (z.im * phi.cos() + z.re * phi.sin())))
+        .collect();
+    let s = Signal::new(sa_gen::add_awgn(&Samples::from(y), 30.0, 22), SR, "iq");
+    let sel = Selection::default().with_freq(-1100.0, 1100.0);
+    for br in [None, Some(BR)] {
+        let a = involution::auto_with(&s, &sel, br, &no_progress).unwrap();
+        assert_eq!(a.order, Some(4), "Br {br:?}: {:?}", a.orders);
+        assert!((a.carrier.unwrap() - fc).abs() < 0.05, "{:?}", a.carrier);
+        let o3 = a.orders.iter().find(|o| o.n == 3).expect("N = 3 tried");
+        assert!(
+            o3.line.is_none_or(|l| !l.clear),
+            "false X^3 line {:?}",
+            o3.line
+        );
+    }
+}

@@ -763,6 +763,56 @@ mod tests {
         assert!(y.as_real().unwrap().iter().all(|v| v.is_finite()));
     }
 
+    fn real_tones(sr: f64, len: usize, tones: &[(f64, f64)]) -> Samples {
+        (0..len)
+            .map(|i| {
+                tones
+                    .iter()
+                    .map(|&(f, a)| a * (TAU * (f * i as f64 / sr).fract()).cos())
+                    .sum::<f64>() as f32
+            })
+            .collect::<Vec<f32>>()
+            .into()
+    }
+
+    /// Fractional Δ: [1500, 2100.4] → ⌈Δ⌉ = 601; a tone at f1 + x lands at x (real, SR 1202)
+    /// or at x − 300.5 (complex, SR 601).
+    #[test]
+    fn band_to_full_fractional_width() {
+        let (sr, f1, f2, x) = (8000.0, 1500.0, 2100.4, 123.4);
+        let r = real_tones(sr, 40_000, &[(f1 + x, 0.5)]);
+        let (y, sr_out) = band_to_full(&r, sr, (f1, f2), &no_progress).unwrap();
+        assert_eq!(sr_out, 1202.0);
+        assert!((tone_amp(&y, sr_out, x) - 0.5).abs() < 0.005);
+        let c: Samples = (0..40_000)
+            .map(|i| Complex32::from_polar(0.5, (TAU * ((f1 + x) * i as f64 / sr).fract()) as f32))
+            .collect::<Vec<_>>()
+            .into();
+        let (y, sr_out) = band_to_full(&c, sr, (f1, f2), &no_progress).unwrap();
+        assert_eq!(sr_out, 601.0);
+        assert!((tone_amp(&y, sr_out, x - 300.5) - 0.5).abs() < 0.005);
+        assert!(tone_amp(&y, sr_out, 300.5 - x) < 3e-4, "mirror");
+    }
+
+    /// Real bands touching DC and Nyquist: the mirror image of the real input (which lies just
+    /// outside the band edge after mixing) is suppressed, the in-band tone is kept.
+    #[test]
+    fn band_to_full_real_edges() {
+        let sr = 8000.0;
+        // [0, 600]: a tone at 50 Hz; its image −50 Hz would alias to 550 Hz of the result.
+        let x = real_tones(sr, 40_000, &[(50.0, 0.5)]);
+        let (y, sr_out) = band_to_full(&x, sr, (0.0, 600.0), &no_progress).unwrap();
+        assert_eq!(sr_out, 1200.0);
+        assert!((tone_amp(&y, sr_out, 50.0) - 0.5).abs() < 0.005);
+        assert!(tone_amp(&y, sr_out, 550.0) < 3e-4, "DC image");
+        // [3400, 4000]: a tone at 3950 Hz → 550; its image would alias to 50 Hz.
+        let x = real_tones(sr, 40_000, &[(3950.0, 0.5)]);
+        let (y, sr_out) = band_to_full(&x, sr, (3400.0, 4000.0), &no_progress).unwrap();
+        assert_eq!(sr_out, 1200.0);
+        assert!((tone_amp(&y, sr_out, 550.0) - 0.5).abs() < 0.005);
+        assert!(tone_amp(&y, sr_out, 50.0) < 3e-4, "Nyquist image");
+    }
+
     /// Complex: band [f1, f2] → −Δ/2…Δ/2 at Δ; a tone at f1 + 0.3Δ lands at −0.2Δ, tones at
     /// both signs outside the band are suppressed, nothing is mirrored.
     #[test]

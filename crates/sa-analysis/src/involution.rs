@@ -1288,6 +1288,26 @@ fn near_band_centre(r: &HarmonicsResult) -> bool {
     }
 }
 
+/// The chosen line of a complex (I/Q) record is the DC line of `z^N` while the signal sits
+/// away from 0 Hz: an artefact of the receiver, not a carrier. An I/Q gain / phase imbalance
+/// adds a mirror image `b·s̄` of the signal, and `z² = (a·s + b·s̄)²` then holds
+/// `2ab·|s|²` — a line at 0 Hz for any PSK (the same for a DC offset `d`: `d²`). Such a
+/// line implies the carrier 0 Hz although the spectral centre of the band is elsewhere
+/// (more than a tenth of the band width, at least 1 Hz).
+fn dc_artefact(sig: &Signal, sel: &Selection, r: &HarmonicsResult) -> bool {
+    if sig.info.kind != sa_core::SignalKind::Complex {
+        return false;
+    }
+    let (Some(l), Some(c)) = (r.line, r.centre) else {
+        return false;
+    };
+    let band = selection_band(sig, sel)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| full_band(sig));
+    l.freq_n.abs() < 1.0 && c.abs() > (0.1 * (band.1 - band.0)).max(1.0)
+}
+
 /// Suggested n-Ary (module docs, step 7).
 pub fn auto(
     sig: &Signal,
@@ -1348,7 +1368,7 @@ pub fn auto_with(
             last = Some(r);
             break;
         }
-        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) {
+        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) && !dc_artefact(sig, sel, &r) {
             chosen = Some(r);
             break;
         }

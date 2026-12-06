@@ -256,6 +256,45 @@ pub fn level_band(op: &sa_core::OpRecord) -> Option<(f64, f64)> {
     }
 }
 
+/// [`level_band`] of a document made by `op` from a parent whose level band is `parent`:
+/// operations that keep the frequency axis and do not fill the empty part of the spectrum
+/// (Copy, Remove band / rectangle, in-band Invert, Derivative, LPF / HPF, a further Resample)
+/// inherit the parent's band, Shift moves it by Δf; an up-sampling Resample of such a child
+/// keeps the narrower of the two. So a Copy of an up-sampled record does not saturate either.
+pub fn level_band_inherited(
+    op: &sa_core::OpRecord,
+    parent: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let own = level_band(op);
+    let Some((lo, hi)) = parent else {
+        return own;
+    };
+    match op.name.as_str() {
+        "resample" => Some(match own {
+            Some((a, b)) => (a.max(lo), b.min(hi)),
+            None => (lo, hi),
+        })
+        .filter(|(a, b)| b > a),
+        "copy" | "remove_band" | "remove_rect" | "derivative" | "lowpass" | "highpass" => {
+            own.or(Some((lo, hi)))
+        }
+        "invert" if op.params.get("band").is_some_and(|b| !b.is_null()) => Some((lo, hi)),
+        "shift" => {
+            let hz = op.params.get("hz").and_then(|v| v.as_f64())?;
+            Some((lo + hz, hi + hz))
+        }
+        _ => own,
+    }
+}
+
+/// [`level_band_inherited`] along a chain of operations, root first.
+pub fn level_band_chain<'a>(
+    ops: impl IntoIterator<Item = &'a sa_core::OpRecord>,
+) -> Option<(f64, f64)> {
+    ops.into_iter()
+        .fold(None, |band, op| level_band_inherited(op, band))
+}
+
 /// Median / high percentile / maximum of finite dB values (digital silence left out unless
 /// everything is silent).
 fn stats_of(mut vals: Vec<f32>) -> Option<LevelStats> {

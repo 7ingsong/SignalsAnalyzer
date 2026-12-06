@@ -380,3 +380,30 @@ fn upsampled_signal_is_not_saturated() {
     );
     assert_eq!(sa_analysis::levels::level_band(&rec(8000.0, 8061.58)), None);
 }
+
+/// The up-sampling level band is inherited by children that keep the frequency axis (Copy,
+/// Shift moves it, a further resample keeps / narrows it) and dropped by those that change it.
+#[test]
+fn upsampled_level_band_is_inherited() {
+    use sa_analysis::levels::{level_band_chain, level_band_inherited};
+    use sa_core::OpRecord;
+    use serde_json::json;
+    let up = OpRecord::new("resample", json!({"sr_in": 8000.0, "sr_out": 48_000.0}));
+    let copy = OpRecord::new("copy", json!({"time": [0, 100]}));
+    let shift = OpRecord::new("shift", json!({"hz": 1000.0}));
+    let env = OpRecord::new("envelope", json!({}));
+    let filt = OpRecord::new("filter", json!({"band": [1000.0, 2000.0]}));
+    let up2 = OpRecord::new("resample", json!({"sr_in": 48_000.0, "sr_out": 96_000.0}));
+    let down = OpRecord::new("resample", json!({"sr_in": 48_000.0, "sr_out": 24_000.0}));
+    let b = Some((-4000.0, 4000.0));
+    assert_eq!(level_band_chain([&up, &copy]), b);
+    assert_eq!(
+        level_band_chain([&up, &copy, &shift]),
+        Some((-3000.0, 5000.0))
+    );
+    assert_eq!(level_band_chain([&up, &env]), None);
+    assert_eq!(level_band_chain([&up, &filt]), Some((1000.0, 2000.0)));
+    assert_eq!(level_band_chain([&up, &up2]), b);
+    assert_eq!(level_band_chain([&up, &down]), b);
+    assert_eq!(level_band_inherited(&copy, None), None);
+}

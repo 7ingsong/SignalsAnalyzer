@@ -2144,15 +2144,6 @@ impl SonogramView {
             self.op_tool(ui, Icon::Invert, None, inv, signal, sel, actions);
             self.op_tool(
                 ui,
-                Icon::ShiftResample,
-                None,
-                Operation::new(OpKind::ShiftResampleBand),
-                signal,
-                sel,
-                actions,
-            );
-            self.op_tool(
-                ui,
                 Icon::Copy,
                 Some(22),
                 Operation::new(OpKind::Copy),
@@ -2162,6 +2153,17 @@ impl SonogramView {
             );
             // 23–25: R · value · S (T-19, T-20).
             self.rs_controls(ui, sel, signal, edge, actions);
+            // Not an SA function (user request): Shift & resample to the H band, at the end.
+            ui.add_space(6.0);
+            self.op_tool(
+                ui,
+                Icon::ShiftResample,
+                None,
+                Operation::new(OpKind::ShiftResampleBand),
+                signal,
+                sel,
+                actions,
+            );
         });
     }
 

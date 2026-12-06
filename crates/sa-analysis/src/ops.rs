@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 
 /// Default crossfade of Remove rectangle at the time edges, ms.
 pub const DEFAULT_FADE_MS: f64 = 5.0;
+/// Fewest samples Shift & resample to H band may produce (a narrower band is refused).
+pub const MIN_BAND_RESULT: usize = 64;
 /// Largest result of an operation, in samples.
 pub const MAX_OUTPUT_SAMPLES: usize = 1 << 31;
 
@@ -92,7 +94,7 @@ pub enum OpKind {
     Resample,
     /// T-20 Shift the spectrum by ±Δf.
     Shift,
-    /// Shift & resample to the H band: the band between the H markers fills the whole
+    /// T-24 Shift & resample to the H band: the band between the H markers fills the whole
     /// frequency axis of the result, the lower marker at its bottom edge
     /// ([`resample::band_to_full`]).
     ShiftResampleBand,
@@ -835,6 +837,18 @@ impl Operation {
             },
             OpKind::CorrectBr => {
                 self.br_pair()?;
+            }
+            OpKind::ShiftResampleBand => {
+                let (lo, hi) = self.band(sig, sel)?;
+                let rate = resample::band_rate(lo, hi, sig.info.kind == SignalKind::Complex);
+                let n = resample::resampled_len(sig.info.len, sr, rate);
+                if n < MIN_BAND_RESULT {
+                    return Err(format!(
+                        "the band is too narrow for this record: the result would have {n} \
+                         samples at {} Hz (at least {MIN_BAND_RESULT})",
+                        num(rate, 3)
+                    ));
+                }
             }
             OpKind::Lowpass | OpKind::Highpass => match self.params.cutoff_hz {
                 Some(f) if f.is_finite() && f > 0.0 && f < sr / 2.0 => {}
@@ -1836,6 +1850,20 @@ mod tests {
         };
         let d = op.apply(&s, &sel, &out, &no_progress).unwrap();
         assert_eq!(d.params.carrier, None);
+        // Fractional Δ = 600.4: SR ⌈Δ⌉ = 601 (complex) / 1202 (real); carrier 1800 → 300 /
+        // 1800 − 1500 − 300.5.
+        let fsel = Selection::default().with_freq(1500.0, 2100.4);
+        let d = op.apply(&s, &fsel, &parent, &no_progress).unwrap();
+        assert_eq!(d.signal.info.sample_rate, 1202.0);
+        assert_eq!(d.params.carrier.unwrap().value, 300.0);
+        let d = op.apply(&c, &fsel, &parent, &no_progress).unwrap();
+        assert_eq!(d.signal.info.sample_rate, 601.0);
+        assert!((d.params.carrier.unwrap().value + 0.5).abs() < 1e-9);
+        // A band too narrow for the record (2 s at 2 Hz) is refused.
+        let msg = op
+            .check(&s, &Selection::default().with_freq(1500.0, 1500.5))
+            .unwrap_err();
+        assert!(msg.contains("too narrow"), "{msg}");
     }
 
     #[test]

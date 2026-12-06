@@ -617,7 +617,17 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
-        let level_band = sa_analysis::levels::level_band(&op);
+        // The level band follows the chain of operations (a Copy of an up-sampled record
+        // keeps the original band).
+        let level_band = {
+            let mut chain = vec![&op];
+            let mut p = parent;
+            while let Some(node) = p.and_then(|id| self.graph.get(id)) {
+                chain.push(&node.op);
+                p = node.parent;
+            }
+            sa_analysis::levels::level_band_chain(chain.into_iter().rev())
+        };
         // An operation result whose parent vanished (CloseAllWindows / a new session while it
         // ran) is stale: dropped.
         if reuse_id.is_none()
