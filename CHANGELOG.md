@@ -6,7 +6,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ### Added
 - **Remove DC offset** (U-1, GitHub issue #6). Subtracts the exact mean of the record. I/Q records have I and Q corrected separately. Only 0 Hz changes: no filter, no transient, no phase shift.
-  - **Operation:** Tools ▸ Lower toolbar ▸ Remove DC offset (⇧⌘D). The result opens in a new window, with Undo.
+  - **Operation:** Tools ▸ Lower toolbar ▸ Remove DC offset (⇧⌘D) or the "DC" button at the end of the lower toolbar. The result opens in a new window, with Undo.
   - **Open file:** a "Remove DC offset" check box (off by default). Sessions and Reopen restore the same state.
   - **Info:** the Info overlay and Signal info show the removed offset, e.g. `DC = I -0.01, Q +0.02`.
   - **CLI:** `sa op dc`.
@@ -23,6 +23,11 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Bin numbers** of the channels under the strip when they fit (hidden when they would overlap).
   - **Fix:** leaving an OFDM number field (LS, timing, backoff, Virtual shift, Calculator K and Find CT fields) with Esc or a click elsewhere no longer rounds its value to the digits shown; while edited, the field shows the full precision.
 - **Options ▸ Theme and Bright icons** (U-12, GitHub issue #6). Theme: System (the default), Light or Dark, applied at once. Bright icons: brighter, slightly bolder toolbar buttons in every window, in both themes. Both are remembered in settings.json (older files load with System / off). `--theme light|dark` still wins for one run and is not remembered; `--bright-icons` does the same for Bright icons.
+- **Waveform strip under the sonogram** (U-8, GitHub issue #6): a **Waveform** check box right of Info (off by default) shows the samples under the sonogram on the same time axis, with the same scrolling and zoom.
+  - **Markers:** drag in the strip to set or move the V markers, shared with the sonogram (one Undo step); a double-click turns the window's markers off / on.
+  - **Drawing:** the real samples, min/max-decimated when zoomed out; I/Q as |I+jQ| by default, or I and Q (right-click). Drag the top edge to change the height.
+  - **Sessions** keep the check box, the height and the I/Q choice. The strip replaces the old overview strip of View ▸ Waveform strip.
+- **Sinc interpolation in time plots** (U-9): the WF, the Waveform strip, the FSK trace and the OFDM review draw the Whittaker–Shannon reconstruction (Kaiser-windowed sinc, ±32 samples, through every sample, mirrored at the ends of the record) when a sample is 4 points wide or more; |I+jQ| from the interpolated I and Q. Display only.
 - **Zoom: full reset (✕)** in every window with a zoom (U-3): WF, Spectrum (replaces "Full"), AOF, FSK demodulator, OFDM triangle and review; the sonogram and Harmonics windows already had it.
 
 ### Changed

@@ -232,6 +232,8 @@ pub struct WaveView {
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
+    /// Buffers of the sinc reconstruction (U-9).
+    sinc: crate::plot_util::SincScratch,
 }
 
 impl std::fmt::Debug for WaveView {
@@ -369,6 +371,7 @@ impl WaveView {
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
+            sinc: crate::plot_util::SincScratch::default(),
         }
     }
 
@@ -1106,22 +1109,50 @@ impl WaveView {
             [TRACE; 3]
         };
         let px = (w as usize).max(16);
+        // Zoomed in past 4 points per sample: the band-limited reconstruction (U-9), computed
+        // once per frame for I and Q (|z| from the reconstructed I and Q); every sample is a
+        // vertex of the line.
+        let sinc = crate::plot_util::wants_sinc(w * v.spp, w);
+        if sinc && self.len > 0 && shows.iter().any(|s| *s) {
+            let samples = &signal.samples;
+            let (re, im) = (|i| comp(samples, 0, i), |i| comp(samples, 1, i));
+            let q: Option<crate::plot_util::SampleFn<'_>> =
+                (self.kind == SignalKind::Complex).then_some(&im);
+            self.sinc.eval(
+                self.len,
+                &re,
+                q,
+                (v.x0, v.x0 + w * v.spp),
+                (0.0, self.len as f64),
+                1.0 / v.spp,
+            );
+        }
         for (c, show) in shows.iter().enumerate() {
             if !*show || self.len == 0 {
                 continue;
             }
             let samples = &signal.samples;
             let raw = |i: usize| comp(samples, c, i);
-            let pts = decimate(
-                self.len,
-                0.0,
-                1.0,
-                (v.x0, v.x0 + w * v.spp),
-                px,
-                &raw,
-                pyr.as_ref().and_then(|p| p.get(c)),
-                &|y| y,
-            );
+            let dec;
+            let pts: &[[f64; 2]] = if sinc {
+                self.sinc.points(match c {
+                    0 => crate::plot_util::SincPart::I,
+                    1 => crate::plot_util::SincPart::Q,
+                    _ => crate::plot_util::SincPart::Mag,
+                })
+            } else {
+                dec = decimate(
+                    self.len,
+                    0.0,
+                    1.0,
+                    (v.x0, v.x0 + w * v.spp),
+                    px,
+                    &raw,
+                    pyr.as_ref().and_then(|p| p.get(c)),
+                    &|y| y,
+                );
+                &dec
+            };
             let line: Vec<Pos2> = pts
                 .iter()
                 .map(|q| {

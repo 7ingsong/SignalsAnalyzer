@@ -196,6 +196,8 @@ pub struct OfdmWin {
     tri_shape: Option<(u64, usize, usize, u64)>,
     /// The review plot's full-view button was pressed (U-3).
     review_full: bool,
+    /// Buffers of the review plot's sinc reconstruction (U-9).
+    review_sinc: crate::plot_util::SincScratch,
     /// Constellation of all symbols (otherwise `const_span` symbols around the current one).
     const_all: bool,
     const_span: usize,
@@ -365,6 +367,7 @@ impl OfdmWin {
             tri_pan: 0.0,
             tri_shape: None,
             review_full: false,
+            review_sinc: crate::plot_util::SincScratch::default(),
             const_all: false,
             const_span: 200,
             review_start: 0,
@@ -1540,7 +1543,15 @@ impl OfdmWin {
             crate::ui_kit::plot_ink(ui.visuals(), CYAN),
             crate::ui_kit::plot_ink(ui.visuals(), YELLOW),
         );
-        crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+        let sinc = &mut self.review_sinc;
+        let mut used = None;
+        let review = crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+            // Zoomed in past 4 points per sample: the band-limited reconstruction of I (U-9).
+            let z = &pr.z;
+            let re = |i: usize| z[i].re;
+            let pts =
+                crate::plot_util::plot_sinc(pu, z.len(), (0.0, 1.0), &re, (a, b), sinc, &mut used)
+                    .map_or(pts, PlotPoints::from);
             pu.line(Line::new("signal", pts).color(cyan));
             // CP of every symbol in view: from apex − LG to apex.
             let k0 = ((a as f64 - apex0) / ls).floor() as i64;
@@ -1557,6 +1568,7 @@ impl OfdmWin {
                 }
             }
         });
+        crate::plot_util::sinc_settle(ui, used, &review.plot.transform);
     }
 
     // ---------------------------------------------------------------- ADP
