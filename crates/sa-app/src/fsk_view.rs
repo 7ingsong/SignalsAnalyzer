@@ -35,6 +35,7 @@ use std::sync::Arc;
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::ui_kit;
 
 const LEVEL: Color32 = Color32::from_rgb(90, 150, 255);
@@ -1185,6 +1186,18 @@ impl FskWin {
         if resp.drag_stopped() {
             self.drag = None;
         }
+        // Cursor (U-14): resize-vertical on the lines / ▶ markers a drag moves (same 7-point
+        // pick as the drag start), and while dragging one.
+        let thr = r.threshold.filter(|_| m == 2);
+        let hit = resp.hover_pos().map(|q| {
+            let ys = lines.iter().chain(thr.iter()).map(|&l| y_of(l));
+            match crate::plot_cursor::nearest(q.y, ys, 7.0) {
+                Some(_) => PlotHit::HMarker,
+                None => PlotHit::Inert,
+            }
+        });
+        let drag = (self.drag.is_some() && resp.dragged()).then_some(PlotDrag::HMarker);
+        crate::plot_cursor::apply(ui.ctx(), hit, drag);
         if let Some(q) = resp.hover_pos() {
             let k = self.pos + (f64::from(q.x - rect.left()) * spp) as usize;
             resp.clone().on_hover_text_at_pointer(format!(
@@ -1558,11 +1571,27 @@ impl FskWin {
             {
                 out.1 = Some(p.y);
             }
-            out
+            // Cursor (U-14): resize-vertical on a level / decision line (7-point pick).
+            let hit = r.hover_pos().and(ptr).map(|p| {
+                let py = tr.position_from_point_y(p.y);
+                let ys = lines
+                    .iter()
+                    .chain(thr.iter())
+                    .map(|&l| tr.position_from_point_y(l));
+                match crate::plot_cursor::nearest(py, ys, 7.0) {
+                    Some(_) => PlotHit::HMarker,
+                    // A click does nothing here: no egui_plot crosshair.
+                    None => PlotHit::Plain,
+                }
+            });
+            (out, hit)
         })
         .plot;
         crate::plot_util::sinc_settle(ui, used, &resp.transform);
-        let (start, val) = resp.inner;
+        let ((start, val), hit) = resp.inner;
+        let dragging = (resp.response.dragged() && self.drag.or(drag).or(start).is_some())
+            .then_some(PlotDrag::HMarker);
+        crate::plot_cursor::apply(ui.ctx(), hit, dragging);
         if resp.response.drag_started() {
             self.drag = start;
         }
@@ -2307,5 +2336,61 @@ mod tests {
         h.frame(Vec::new(), &mut f);
         drop(f);
         assert_eq!(br, 4800.0);
+    }
+
+    /// U-14: in the level display the lines a drag moves show the resize-vertical cursor;
+    /// elsewhere (a click does nothing) the cursor is left alone.
+    #[test]
+    fn levels_view_cursor_on_the_lines() {
+        use crate::ui_kit::harness::Harness;
+        let s = fsk_signal(4);
+        let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
+        let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        let mut w = FskWin::new(
+            1,
+            DocId(1),
+            "t",
+            s,
+            Selection::default(),
+            &SignalParams::default(),
+            &Shared::default(),
+            2,
+            None,
+        );
+        w.set_result(r);
+        let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(800.0, 400.0));
+        let mut h = Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let resp = ui.interact(rect, egui::Id::unique("lv"), Sense::click_and_drag());
+            w.levels_view(ui, rect, &resp);
+        };
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let (vlo, vhi) = w.value_range();
+        let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
+        let lines = w.result.as_ref().unwrap().lines.clone();
+        assert!(lines.len() >= 2, "{lines:?}");
+        let ys: Vec<f32> = lines.iter().map(|&l| y_of(l)).collect();
+        let mut f = |ui: &mut egui::Ui| {
+            let resp = ui.interact(rect, egui::Id::unique("lv"), Sense::click_and_drag());
+            w.levels_view(ui, rect, &resp);
+        };
+        let mut at = |h: &mut Harness, p: Pos2| {
+            h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+            h.frame(Vec::new(), &mut f);
+            h.cursor
+        };
+        let x = rect.center().x;
+        assert_eq!(
+            at(&mut h, Pos2::new(x, ys[0] + 3.0)),
+            egui::CursorIcon::ResizeVertical
+        );
+        // A quarter of the way between the outer lines (away from the decision line).
+        let away = ys[0] + 0.25 * (ys[ys.len() - 1] - ys[0]);
+        assert!(
+            (away - ys[0]).abs() > 10.0,
+            "lines far enough apart: {ys:?}"
+        );
+        assert_eq!(at(&mut h, Pos2::new(x, away)), egui::CursorIcon::Default);
     }
 }

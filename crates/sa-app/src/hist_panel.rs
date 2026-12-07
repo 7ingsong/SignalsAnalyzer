@@ -371,6 +371,17 @@ impl HistPanel {
         }
     }
 
+    /// The H marker under the pointer at `y` (within the drag pick distance) for the cursor
+    /// (U-14): `Some(true)` when it is the fixed one, which a drag does not move.
+    pub fn hover_hit(&self, m: YMap, y: f32) -> Option<bool> {
+        self.near(m, y).map(|i| self.fixed == Some(i))
+    }
+
+    /// `true` while an H marker is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn near(&self, m: YMap, y: f32) -> Option<usize> {
         (0..2)
             .filter_map(|i| self.markers[i].map(|v| (i, (m.y(v) - y).abs())))

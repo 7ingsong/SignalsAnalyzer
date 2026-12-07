@@ -1365,14 +1365,10 @@ impl WaveView {
                 [s, e]
                     .into_iter()
                     .map(|t| {
-                        // The locked marker off screen: at its edge mark (U-13).
-                        let mx = x_of(t as f64);
-                        let mx = if locked == Some(t) {
-                            crate::sonogram_view::fixed_edge_x(rect, mx)
-                        } else {
-                            mx
-                        };
-                        (t, (mx - x).abs())
+                        (
+                            t,
+                            (marker_x(rect, x_of(t as f64), locked == Some(t)) - x).abs(),
+                        )
                     })
                     .filter(|(_, d)| *d <= HIT)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1478,6 +1474,7 @@ impl WaveView {
             let i = s_of(pp.x);
             self.readout = format!("{}   {:.6}", self.x_text(i as f64), ym.v(pp.y));
         }
+        self.set_cursor(ui, &resp, sel, ym, x_of);
         self.view = Some(v);
         // Info overlay.
         if self.info {
@@ -1670,6 +1667,70 @@ impl WaveView {
                     ui.end_row();
                 }
             });
+    }
+
+    /// Mouse cursor over the plot (U-14): resize near a V marker (and while dragging one),
+    /// NotAllowed on the locked (red) marker (also at its edge mark off screen), grab in the top
+    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
+    /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
+    /// markers). Uses the same pick distances as the mouse handling in [`Self::canvas`].
+    fn set_cursor(
+        &self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        sel: &Selection,
+        ym: YMap,
+        x_of: impl Fn(f64) -> f32,
+    ) {
+        use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
+        let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
+        let hit = resp.hover_pos().map(|pp| {
+            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp.y)).flatten() {
+                return if fixed {
+                    PlotHit::Locked
+                } else {
+                    PlotHit::HMarker
+                };
+            }
+            let Some((s, e)) = sel.time else {
+                return PlotHit::Select;
+            };
+            let rect = self.last_canvas;
+            let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
+            match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
+                Some(t) if self.locked == Some(t) => PlotHit::Locked,
+                Some(_) => PlotHit::VMarker,
+                // The top band of the triangles between the markers: a drag moves both
+                // (U-5), the same condition as the drag start in `canvas`.
+                None if self.locked.is_none()
+                    && pp.y <= rect.top() + TRI_BAND
+                    && pp.x > xs[0]
+                    && pp.x < xs[1] =>
+                {
+                    PlotHit::Pair
+                }
+                None => PlotHit::Select,
+            }
+        });
+        let drag = if hist_on && self.hist.dragging() {
+            Some(PlotDrag::HMarker)
+        } else {
+            self.drag.filter(|_| resp.dragged()).map(|d| match d.both {
+                Some(_) => PlotDrag::Pair,
+                None => PlotDrag::VMarker,
+            })
+        };
+        apply(ui.ctx(), hit, drag);
+    }
+}
+
+/// Screen x where the V marker at `x` is hit: a locked marker off screen is hit at its red
+/// edge mark (U-13); every other marker at its line.
+fn marker_x(rect: Rect, x: f32, locked: bool) -> f32 {
+    if locked {
+        crate::sonogram_view::fixed_edge_x(rect, x)
+    } else {
+        x
     }
 }
 
@@ -2123,5 +2184,208 @@ mod tests {
         drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(30.0, 0.0));
         let (a3, b3) = sel.time.unwrap();
         assert!(a3 > a2 && b3 < b2, "new pair: {a3}..{b3}");
+    }
+
+    /// U-14: crosshair over the plot, resize near a V marker (and while dragging it),
+    /// NotAllowed on the locked (red) marker, default outside the plot.
+    #[test]
+    fn cursor_over_the_plot_and_the_markers() {
+        use crate::ui_kit::harness::Harness;
+        use egui::CursorIcon;
+        let s = Signal::new(vec![0.0f32; 8000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default().with_time(2000, 6000);
+        let mut h = Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let r = w.last_canvas;
+        let x_at = |i: f64| r.left() + (i * f64::from(r.width()) / 8000.0) as f32;
+        let y = r.center().y;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let mut at = |h: &mut Harness, p: Pos2| {
+            h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+            h.frame(Vec::new(), &mut f);
+            h.cursor
+        };
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(4000.0), y)),
+            CursorIcon::Crosshair
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0) + 3.0, y)),
+            CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(2000.0), r.top() + 3.0)),
+            CursorIcon::ResizeHorizontal,
+            "on the triangle"
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(r.right() + 200.0, r.bottom() + 200.0)),
+            CursorIcon::Default
+        );
+        // Lock the left marker (right click): NotAllowed on it, the other one still resizes.
+        h.click(Pos2::new(x_at(2000.0), y), PointerButton::Secondary, &mut f);
+        drop(f);
+        assert_eq!(w.locked, Some(2000));
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let mut at = |h: &mut Harness, p: Pos2| {
+            h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+            h.frame(Vec::new(), &mut f);
+            h.cursor
+        };
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, y)),
+            CursorIcon::NotAllowed
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0), y)),
+            CursorIcon::ResizeHorizontal
+        );
+        // While dragging the right marker the cursor stays resize, also between frames
+        // where the pointer is away from the line.
+        let p0 = Pos2::new(x_at(6000.0), y);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![btn(p0, true)], &mut f);
+        let mut during = Vec::new();
+        for k in 1..=4 {
+            let q = p0 + egui::vec2(-40.0 * k as f32, 0.0);
+            h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+            during.push(h.cursor);
+        }
+        h.frame(vec![btn(p0 + egui::vec2(-160.0, 0.0), false)], &mut f);
+        drop(f);
+        assert!(
+            during[1..]
+                .iter()
+                .all(|c| *c == CursorIcon::ResizeHorizontal),
+            "{during:?}"
+        );
+        assert!(sel.time.unwrap().1 < 6000, "marker moved: {:?}", sel.time);
+    }
+
+    /// U-14 with U-5 / U-13: grab in the top band between the markers and grabbing while the
+    /// drag moves both; crosshair below it; NotAllowed at the red edge mark of a locked marker
+    /// scrolled off screen; no cursor while the popup covers the plot.
+    #[test]
+    fn cursor_top_band_edge_mark_and_popup() {
+        use egui::CursorIcon;
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let x_at = |i: usize| r.left() + ((i as f64 - v.x0) / v.spp) as f32;
+        let btn = |pos, pressed, button| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let at =
+            |h: &mut crate::ui_kit::harness::Harness, f: &mut dyn FnMut(&mut egui::Ui), p: Pos2| {
+                h.frame(vec![egui::Event::PointerMoved(p)], f);
+                h.frame(Vec::new(), f);
+                h.cursor
+            };
+        let band = Pos2::new(x_at(22_000), r.top() + 4.0);
+        assert_eq!(
+            at(&mut h, &mut f, band),
+            CursorIcon::Grab,
+            "top band between"
+        );
+        assert_eq!(
+            at(&mut h, &mut f, Pos2::new(x_at(22_000), r.center().y)),
+            CursorIcon::Crosshair,
+            "below the band: a new pair"
+        );
+        assert_eq!(
+            at(&mut h, &mut f, Pos2::new(x_at(24_000), r.top() + 4.0)),
+            CursorIcon::ResizeHorizontal,
+            "on a triangle"
+        );
+        h.frame(vec![egui::Event::PointerMoved(band)], &mut f);
+        h.frame(vec![btn(band, true, PointerButton::Primary)], &mut f);
+        let mut during = Vec::new();
+        for k in 1..=4 {
+            h.frame(
+                vec![egui::Event::PointerMoved(
+                    band + Vec2::new(15.0 * k as f32, 0.0),
+                )],
+                &mut f,
+            );
+            during.push(h.cursor);
+        }
+        h.frame(
+            vec![btn(
+                band + Vec2::new(60.0, 0.0),
+                false,
+                PointerButton::Primary,
+            )],
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert!(
+            during[1..].iter().all(|c| *c == CursorIcon::Grabbing),
+            "{during:?}"
+        );
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(b - a, 4000, "both moved");
+        // Lock the left marker, scroll it off screen: NotAllowed at its edge mark.
+        let v = w.view.unwrap();
+        let xa = r.left() + ((a as f64 - v.x0) / v.spp) as f32;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(
+            Pos2::new(xa, r.center().y),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        h.frame(u13_wheel(r.center(), -3000.0), &mut f);
+        for _ in 0..40 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert_eq!(w.locked, Some(a));
+        assert!(w.view.unwrap().x0 > a as f64, "locked marker off screen");
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        let edge = Pos2::new(
+            r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+            r.center().y,
+        );
+        assert_eq!(
+            at(&mut h, &mut f, edge),
+            CursorIcon::NotAllowed,
+            "edge mark"
+        );
+        // The popup (right click away from the markers) covers the plot: no plot cursor.
+        let q = Pos2::new(r.left() + 0.6 * r.width(), r.center().y);
+        assert_eq!(at(&mut h, &mut f, q), CursorIcon::Crosshair);
+        h.click(q, PointerButton::Secondary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        assert!(egui::Popup::is_any_open(&h.ctx), "popup open");
+        let c = at(&mut h, &mut f, q + Vec2::new(20.0, 8.0));
+        drop(f);
+        assert_ne!(c, CursorIcon::Crosshair, "the popup is on top");
     }
 }

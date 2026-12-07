@@ -17,11 +17,11 @@
 //! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to`]),
 //! tested without a UI.
 
-use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, pos2, vec2,
-};
+use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 use sa_analysis::levels::Histogram;
 use sa_render::{LevelMap, Palette};
+
+use crate::plot_cursor::{PlotDrag, PlotHit};
 
 /// Width of the strip (points).
 pub const STRIP_W: f32 = 58.0;
@@ -330,16 +330,19 @@ impl ColorStrip {
         }
 
         // Input.
-        if let Some(p) = resp.hover_pos()
-            && self.drag.is_none()
-        {
-            let icon = match hit(p.y, yt, yb, map.alc) {
-                Grab::Top | Grab::Bottom => CursorIcon::ResizeVertical,
-                Grab::Both => CursorIcon::Grab,
-                Grab::Axis => CursorIcon::ResizeVertical,
-            };
-            ui.ctx().set_cursor_icon(icon);
-        }
+        // Cursor (U-14): resize on a line or the axis, grab between the lines (moves both),
+        // grabbing while moving both.
+        let zone = |g: Grab| match g {
+            Grab::Both => (PlotHit::Pair, PlotDrag::Pair),
+            Grab::Top | Grab::Bottom | Grab::Axis => (PlotHit::HMarker, PlotDrag::HMarker),
+        };
+        crate::plot_cursor::apply(
+            ui.ctx(),
+            resp.hover_pos().map(|p| zone(hit(p.y, yt, yb, map.alc)).0),
+            self.drag
+                .filter(|_| resp.dragged())
+                .map(|(g, _, _)| zone(g).1),
+        );
         if resp.drag_started()
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {

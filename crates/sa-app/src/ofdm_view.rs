@@ -38,6 +38,7 @@ use sa_analysis::ofdm::{
 use sa_core::{Complex32, DocId, Selection, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::plot_util::{Wheel, clamp_range, nav_range};
 
 const YELLOW: Color32 = Color32::from_rgb(250, 210, 50);
@@ -1451,6 +1452,19 @@ impl OfdmWin {
             let i = (v0 + f64::from((p.x - rect.left()) * spp) - 0.5).round();
             self.marker = Some(i.rem_euclid(t.ls));
         }
+        // Cursor (U-14): a click / drag puts the LU marker anywhere (crosshair); resize on the
+        // marker line and while dragging it.
+        let lu_x = self.marker.filter(|&m| visible(m)).map(x_of);
+        crate::plot_cursor::apply(
+            ui.ctx(),
+            resp.hover_pos().map(|p| {
+                match crate::plot_cursor::nearest(p.x, lu_x, crate::markers::PICK_PX) {
+                    Some(_) => PlotHit::VMarker,
+                    None => PlotHit::Select,
+                }
+            }),
+            resp.dragged().then_some(PlotDrag::VMarker),
+        );
         if resp.hovered() {
             let d = ui.input(|i| {
                 f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
@@ -2434,6 +2448,11 @@ impl OfdmWin {
             let c = v0 + f64::from((p.x - plot.left()) / plot.width().max(1.0)) * span;
             (c.round() as i64).clamp(lo, hi)
         };
+        // Cursor (U-14): a click in the spectrum or on the channel strip selects the nearest
+        // channel.
+        // (Without channels a click still selects the bin under it.)
+        let hover = resp.hover_pos().or(scale.hover_pos());
+        crate::plot_cursor::apply(ui.ctx(), hover.map(|_| PlotHit::Clickable), None);
         if scale.double_clicked() {
             // A double-click on the channel scale: all channels (U-10, U-11).
             self.ch_view = None;
@@ -2749,6 +2768,10 @@ impl OfdmWin {
                     Stroke::new(2.0, RED),
                 );
             }
+        }
+        // Cursor (U-14): a click on a cell selects its symbol and channel.
+        if mv.is_some() {
+            crate::plot_cursor::apply(ui.ctx(), resp.hover_pos().map(|_| PlotHit::Clickable), None);
         }
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
@@ -3568,5 +3591,50 @@ mod tests {
         let st = st.expect("stability");
         assert!((st.ls - ls_t).abs() < 0.01, "{st:?}");
         assert!(st.stable, "{st:?}");
+    }
+
+    /// U-14: the FFT spectrum (a click selects the nearest channel) and the matrix (a click
+    /// selects a cell) show the pointing hand; outside them the cursor is not set.
+    #[test]
+    fn channels_tab_cursor_is_a_pointing_hand() {
+        use crate::ui_kit::harness::Harness;
+        let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+        let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "t2");
+        let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+        w.set_auto(Auto::Channels);
+        wait(&mut w);
+        assert!(w.ch.is_some(), "channels");
+        w.tab = Tab::Channels;
+        let mut h = Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let ChRects {
+            plot: spec,
+            scale,
+            matrix,
+            ..
+        } = w.ch_rects;
+        assert!(
+            spec.is_positive() && matrix.is_positive(),
+            "{spec:?} {matrix:?}"
+        );
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui);
+        };
+        for (p, want) in [
+            (spec.center(), egui::CursorIcon::PointingHand),
+            (scale.center(), egui::CursorIcon::PointingHand),
+            (matrix.center(), egui::CursorIcon::PointingHand),
+            (Harness::nowhere(), egui::CursorIcon::Default),
+        ] {
+            h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+            h.frame(Vec::new(), &mut f);
+            assert_eq!(h.cursor, want, "at {p:?}");
+        }
     }
 }
