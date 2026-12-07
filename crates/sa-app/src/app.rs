@@ -4717,7 +4717,7 @@ impl SaApp {
                 ui.heading("Signals Analyzer");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Offline analysis of recorded radio signals.");
-                ui.label("A cross-platform re-implementation inspired by SA 6.2.6.7.");
+                ui.label("A cross-platform re-implementation inspired by Signals Analyzer.");
                 ui.label(format!("License: {}", env!("CARGO_PKG_LICENSE")));
                 ui.add_space(8.0);
                 ui.button("OK").clicked()

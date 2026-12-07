@@ -2,8 +2,8 @@
 
 This guide describes the desktop application `signals-analyzer`. The same operations are
 available from the command line, see [CLI.md](CLI.md). The original program's help
-(signals.radioscanner.ru) remains the reference for the method; this guide covers how this
-re-implementation works and where it differs.
+remains the reference for the method; this guide covers how this re-implementation works and
+where it differs.
 
 Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Alt.
 

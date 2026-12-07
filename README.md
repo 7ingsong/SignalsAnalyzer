@@ -5,7 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 An offline analyzer of recorded radio signals and a modern, cross-platform (macOS, Linux,
-Windows) clone of **Signals Analyzer 6.2.6.7** from radioscanner.ru. Open a WAV, SigMF or raw
+Windows) clone of **Signals Analyzer**. Open a WAV, SigMF or raw
 I/Q recording, mark the signal, prepare it, measure the symbol rate and carrier, and look inside
 PSK/QAM, FSK/MFSK and OFDM signals down to a bit stream. Written in Rust with egui and wgpu.
 
@@ -15,8 +15,8 @@ PSK/QAM, FSK/MFSK and OFDM signals down to a bit stream. Written in Rust with eg
 |---|---|
 | ![PhasePlane: QAM-16 constellation](assets/screenshots/qam16-phaseplane.jpg) | ![OFDM: Find CT on a WinDRM-like signal](assets/screenshots/ofdm-find-ct.png) |
 | PhasePlane: QAM-16, carrier and clock locked | OFDM: Find CT correlation triangle (WinDRM-like) |
-| ![MFSK-8 demodulator, dark theme](assets/screenshots/mfsk-dem-dark.png) | ![Signal Generator dialog](assets/screenshots/signal-generator.png) |
-| MFSK dem on an 8-FSK signal (dark theme) | Signal Generator with the equivalent `sa gen` command |
+| ![MFSK-8 demodulator](assets/screenshots/mfsk-dem.png) | ![Signal Generator dialog](assets/screenshots/signal-generator.png) |
+| MFSK dem on an 8-FSK signal | Signal Generator with the equivalent `sa gen` command |
 
 All screenshots show synthetic signals made with `sa gen`.
 
@@ -107,7 +107,3 @@ scripts/test.sh ofdm     # only the OFDM suites (~12 min)
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
-
-The original Signals Analyzer is the work of its authors at radioscanner.ru. This project is an
-independent re-implementation and is not affiliated with them. It contains none of their code
-or binaries.
