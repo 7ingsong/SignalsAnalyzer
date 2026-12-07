@@ -237,8 +237,10 @@ fn drag_in_the_strip_sets_shared_v_markers() {
     let (s2, e2) = r.sel(id).time.unwrap();
     assert_eq!(e2 - s2, e - s, "width kept");
     assert!(s2 > s + 500, "moved right: {s2}");
-    // In the strip, a drag on the right marker moves only it.
-    r.drag(pos2(x_of(e2), y), pos2(x_of(e2) + 60.0, y));
+    // A drag on the right marker's ▼ triangle (top band of the sonogram) moves only it; the
+    // strip has no triangles (U-13, checked at the end).
+    let ty = plot.top() + 4.0;
+    r.drag(pos2(x_of(e2), ty), pos2(x_of(e2) + 60.0, ty));
     let (s3, e3) = r.sel(id).time.unwrap();
     assert_eq!(s3, s2, "left marker stays");
     assert!(e3 > e2 + 300, "{e2} → {e3}");
@@ -256,6 +258,12 @@ fn drag_in_the_strip_sets_shared_v_markers() {
     r.double_click(pos2(strip.center().x, y));
     assert_eq!(r.sel(id).time, Some(first));
     assert_eq!(r.sel(id).freq, Some((500.0, 900.0)));
+    // U-13: in the strip a drag starting on a marker line sets a new pair from there.
+    let b = first.1;
+    r.drag(pos2(x_of(b), y), pos2(x_of(b) + 60.0, y));
+    let (s4, e4) = r.sel(id).time.unwrap();
+    assert!(s4.abs_diff(b) <= tol, "new pair starts at the press: {s4}");
+    assert!(e4 > b + 300, "{e4}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

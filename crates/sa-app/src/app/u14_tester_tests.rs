@@ -269,16 +269,17 @@ fn sonogram_time_scale_fixed_edge_and_pan_cursors() {
     );
     let [t0, ..] = r.range(id);
     assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
+    // The red edge mark is drawn in the top band (where the triangles are).
     let edge = pos2(
         plot.left() + crate::sonogram_view::FIXED_EDGE_INSET,
-        plot.center().y,
+        plot.top() + 4.0,
     );
     assert_eq!(r.hover(edge), CursorIcon::NotAllowed, "red edge mark");
     cleanup(&path);
 }
 
-/// Sonogram's Waveform strip: resize on a marker, crosshair between / elsewhere (a drag sets
-/// a new pair there), NotAllowed on the fixed marker, resize while dragging one.
+/// Sonogram's Waveform strip (no triangles): crosshair on a marker line, between and elsewhere (a drag sets
+/// a new pair there), also on the fixed line; resize while dragging one.
 #[test]
 fn waveform_strip_cursors() {
     let path = wav("strip", 16_000);
@@ -298,7 +299,8 @@ fn waveform_strip_cursors() {
     assert!(strip.height() > 10.0, "strip shown: {strip:?}");
     let y = strip.center().y + 4.0;
     let (xa, xb) = (r.x_of(id, 4000), r.x_of(id, 8000));
-    assert_eq!(r.hover(pos2(xa, y)), CursorIcon::ResizeHorizontal, "marker");
+    // The strip has no triangles: a press on a marker line sets a new pair (U-13).
+    assert_eq!(r.hover(pos2(xa, y)), CursorIcon::Crosshair, "marker line");
     assert_eq!(
         r.hover(pos2((xa + xb) / 2.0, y)),
         CursorIcon::Crosshair,
@@ -311,9 +313,23 @@ fn waveform_strip_cursors() {
             .all(|c| *c == CursorIcon::ResizeHorizontal),
         "dragging one marker: {during:?}"
     );
-    r.right_click(pos2(xa, y));
-    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(4000));
-    assert_eq!(r.hover(pos2(xa, y)), CursorIcon::NotAllowed, "fixed");
+    // The press on the end line started a new pair there (the old start is gone).
+    let (s, e) = r.a.graph.get(id).unwrap().selection.time.unwrap();
+    assert!(
+        s.abs_diff(8000) < 40 && e > 8000,
+        "new pair at xb: {s}..{e}"
+    );
+    let xs = r.x_of(id, s);
+    r.right_click(pos2(xs, y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(s));
+    assert_eq!(r.hover(pos2(xs, y)), CursorIcon::Crosshair, "fixed line");
+    // The sonogram's top-band triangle of the fixed marker is NotAllowed.
+    let plot = r.plot(id);
+    assert_eq!(
+        r.hover(pos2(xs, plot.top() + 4.0)),
+        CursorIcon::NotAllowed,
+        "fixed triangle"
+    );
     cleanup(&path);
 }
 
@@ -453,8 +469,9 @@ fn no_plot_cursor_under_a_modal() {
         r.hover(plot.left_center() + egui::vec2(20.0, 0.0)),
         CursorIcon::Crosshair
     );
+    assert_eq!(r.hover(pos2(xa, plot.center().y)), CursorIcon::Crosshair);
     assert_eq!(
-        r.hover(pos2(xa, plot.center().y)),
+        r.hover(pos2(xa, plot.top() + 4.0)),
         CursorIcon::ResizeHorizontal
     );
     let ctx = r.a.ctx.clone();

@@ -386,7 +386,6 @@ impl SpectrumWin {
                 pu.vline(VLine::new("Fu", c).color(mark_c));
             }
             let r = pu.response().clone();
-            let tr = *pu.transform();
             let pointer = pu.pointer_coordinate();
             if let (Some(p), Some(res)) = (pointer, &result) {
                 let lvl = res
@@ -395,17 +394,12 @@ impl SpectrumWin {
                     .unwrap_or_else(|| "-".into());
                 readout = format!("f {}   level {lvl}", format_hz(p.x, 3));
             }
+            // In the plot a drag always sets a new Fl/Fu pair, also on a marker line: as in
+            // SA a marker is moved only on the frequency scale (U-13, U-5 below).
             if r.drag_started_by(PointerButton::Primary)
                 && let Some(p) = pointer
             {
-                let near = |f: f64| {
-                    (tr.position_from_point_x(f) - tr.position_from_point_x(p.x)).abs() <= 5.0
-                };
-                drag = Some(match markers {
-                    Some((a, c)) if near(a) => c,
-                    Some((a, c)) if near(c) => a,
-                    _ => p.x,
-                });
+                drag = Some(p.x);
             }
             if r.dragged_by(PointerButton::Primary)
                 && let (Some(fixed), Some(p)) = (drag, pointer)
@@ -415,17 +409,9 @@ impl SpectrumWin {
             if r.drag_stopped() {
                 drag = None;
             }
-            // Cursor (U-14): resize near Fl / Fu (the same 5-point pick as the drag start),
-            // crosshair elsewhere (a drag sets a new pair).
-            let hit = r.hover_pos().and(pointer).map(|p| {
-                let px = tr.position_from_point_x(p.x);
-                let lines = markers
-                    .map(|(a, c)| [tr.position_from_point_x(a), tr.position_from_point_x(c)]);
-                match lines.and_then(|l| crate::plot_cursor::nearest(px, l, 5.0)) {
-                    Some(_) => PlotHit::VMarker,
-                    None => PlotHit::Select,
-                }
-            });
+            // Cursor (U-14): crosshair over the whole plot, also over Fl / Fu (a drag sets a
+            // new pair; the markers are moved on the scale, U-13).
+            let hit = r.hover_pos().and(pointer).map(|_| PlotHit::Select);
             let dragging = if drag.is_some() && r.dragged_by(PointerButton::Primary) {
                 Some(PlotDrag::VMarker)
             } else if r.dragged_by(PointerButton::Middle) {

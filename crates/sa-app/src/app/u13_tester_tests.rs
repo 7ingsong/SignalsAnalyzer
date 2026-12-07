@@ -720,7 +720,6 @@ fn harmonics_window_pan_moves_its_markers() {
 /// filter in `sonogram_view.rs` requires `!shift`, `markers::begin` grabs the line). Whatever
 /// a press on the line does, the fixed marker must keep its time.
 #[test]
-#[ignore = "known bug: Shift + drag on the fixed V line moves it while the cursor shows NotAllowed (sonogram_view.rs anchor filter requires !shift)"]
 fn shift_drag_on_the_fixed_line_keeps_it() {
     let d = tmp("shiftfix");
     let mut r = Run::new();
@@ -754,7 +753,6 @@ fn shift_drag_on_the_fixed_line_keeps_it() {
 /// U-13 / U-14: a right-drag (new H pair) that starts on the fixed V line: the cursor there is
 /// NotAllowed, so the fixed marker must keep its time.
 #[test]
-#[ignore = "BUG: a right-drag starting on the fixed V line moves it (markers::begin grabs the line for any button; the anchor applies to the left button only)"]
 fn right_drag_on_the_fixed_line_keeps_it() {
     let d = tmp("rdragfix");
     let mut r = Run::new();
@@ -853,7 +851,6 @@ fn waveform_strip_pan_moves_markers_once() {
 /// U-13 + session: a WF lock restored from a session, off screen, freed with a right click on
 /// its red edge mark returns to the screen (as a lock made in this session does).
 #[test]
-#[ignore = "BUG: after a session restore the WF lock's screen place is unknown (locked_frac = NaN, wave_view.rs restore_session), so a freed off-screen marker stays off screen"]
 fn restored_wf_lock_freed_off_screen_returns() {
     let d = tmp("wfrestore");
     let mut r = Run::new();
@@ -897,18 +894,23 @@ fn restored_wf_lock_freed_off_screen_returns() {
     r.raise(wave_window_id(id));
     r.frames(2);
     let content = r.content(wave_window_id(id));
-    let y = content.center().y;
+    // The red edge mark is drawn in the band of the ▼ triangles at the top of the plot
+    // (U-13: markers are grabbed there); search the upper half near the left edge.
     let mut edge = None;
-    let mut x = content.left() + 1.0;
-    while x < content.left() + 40.0 {
-        if r.hover(pos2(x, y)) == egui::CursorIcon::NotAllowed {
-            edge = Some(x + 1.0);
-            break;
+    let mut y = content.top() + 1.0;
+    'search: while y < content.center().y {
+        let mut x = content.left() + 1.0;
+        while x < content.left() + 40.0 {
+            if r.hover(pos2(x, y)) == egui::CursorIcon::NotAllowed {
+                edge = Some(pos2(x + 1.0, y));
+                break 'search;
+            }
+            x += 1.0;
         }
-        x += 1.0;
+        y += 2.0;
     }
     let edge = edge.expect("the red edge mark of the locked marker");
-    r.right_click(pos2(edge, y));
+    r.right_click(edge);
     assert_eq!(r.a.views[&id].wave.as_ref().unwrap().locked_marker(), None);
     let (s, e) = r.sel(id).time.unwrap();
     assert!(

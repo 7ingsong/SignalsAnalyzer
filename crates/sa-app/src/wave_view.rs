@@ -145,6 +145,9 @@ pub struct WaveState {
     pub hist_markers: [Option<f64>; 2],
     pub info: bool,
     pub locked: Option<usize>,
+    /// Where the locked marker was on the screen when it was locked (fraction of the plot
+    /// width, U-13); `None` in older sessions.
+    pub locked_frac: Option<f64>,
     pub show_peaks: bool,
     pub fullscreen: bool,
     pub vmw_mode: bool,
@@ -166,6 +169,7 @@ impl Default for WaveState {
             hist_markers: [None, None],
             info: false,
             locked: None,
+            locked_frac: None,
             show_peaks: true,
             fullscreen: false,
             vmw_mode: false,
@@ -434,6 +438,7 @@ impl WaveView {
             hist_markers: self.hist.markers,
             info: self.info,
             locked: self.locked,
+            locked_frac: self.locked_frac.is_finite().then_some(self.locked_frac),
             show_peaks: self.show_peaks,
             fullscreen: self.fullscreen,
             vmw_mode: self.vmw_mode,
@@ -475,7 +480,7 @@ impl WaveView {
         self.hist.markers = st.hist_markers;
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
-        self.locked_frac = f64::NAN;
+        self.locked_frac = st.locked_frac.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         self.show_peaks = st.show_peaks;
         self.fullscreen = st.fullscreen;
         if st.vmw_mode {
@@ -1097,6 +1102,7 @@ impl WaveView {
                 .hover_pos()
                 .map_or(w / 2.0, |p| f64::from(p.x - rect.left()));
             if wheel.zoom_x != 1.0 || wheel.pan != 0.0 {
+                let v_before_spp = v.spp;
                 // At most 64 points per sample.
                 let (lo, hi) = crate::plot_util::nav_range(
                     (v.x0, v.x0 + v.spp * w),
@@ -1118,6 +1124,27 @@ impl WaveView {
                 if wheel.zoom_x == 1.0 {
                     // A pan (a zoom keeps the markers at their samples, U-13).
                     self.panned += v.x0 - old;
+                } else if wheel.pan != 0.0 {
+                    // Zoom and pan in one frame (trackpad): only the pan part moves the
+                    // markers — the view after the zoom alone, compared with the result.
+                    let zoom_only = crate::plot_util::Wheel { pan: 0.0, ..wheel };
+                    let (zlo, zhi) = crate::plot_util::nav_range(
+                        (old, old + v_before_spp * w),
+                        (0.0, len as f64),
+                        w / 64.0,
+                        &zoom_only,
+                        at / w,
+                        rect.width(),
+                    );
+                    let z = clamp_view(
+                        HView {
+                            x0: zlo,
+                            spp: (zhi - zlo) / w,
+                        },
+                        w,
+                        len,
+                    );
+                    self.panned += v.x0 - z.x0;
                 }
             }
             if wheel.zoom_y != 1.0 {
@@ -1392,7 +1419,14 @@ impl WaveView {
                         && let Some((s, e)) = sel.time
                         && let Some(to) = crate::markers::unfix_target(
                             t,
-                            self.locked_frac,
+                            // Unknown place (an older session): just inside the nearer edge.
+                            if self.locked_frac.is_finite() {
+                                self.locked_frac
+                            } else if (t as f64) < v.x0 {
+                                0.02
+                            } else {
+                                0.98
+                            },
                             (v.x0, v.x0 + w * v.spp),
                             self.len,
                         )
@@ -1413,14 +1447,15 @@ impl WaveView {
                 // New markers: a double-click no longer brings back the old ones.
                 self.marker_stash = None;
                 let one = |fixed| Drag { fixed, both: None };
-                // The top band of the ▼ triangles is a time scale (U-5): between them a drag
-                // moves both markers (a locked marker stays put, as everywhere).
+                // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
+                // the triangles is a time scale (U-5) — on a triangle that marker moves,
+                // between them both; elsewhere (also on a marker line below the band) a drag
+                // sets a new pair. A locked marker stays put, as everywhere.
                 let in_band = pp.y <= rect.top() + TRI_BAND;
-                self.drag = match (sel.time, near_marker(pp.x), self.locked) {
-                    (Some((s, e)), Some(t), lk) if lk != Some(t) => {
-                        Some(one(if t == s { e } else { s }))
-                    }
+                let on_tri = near_marker(pp.x).filter(|_| in_band);
+                self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
+                    (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
                     (Some((s, e)), None, None)
                         if in_band && pp.x > x_of(s as f64) && pp.x < x_of(e as f64) =>
                     {
@@ -1685,7 +1720,7 @@ impl WaveView {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
         let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
         let hit = resp.hover_pos().map(|pp| {
-            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp.y)).flatten() {
+            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
                 return if fixed {
                     PlotHit::Locked
                 } else {
@@ -1696,6 +1731,11 @@ impl WaveView {
                 return PlotHit::Select;
             };
             let rect = self.last_canvas;
+            // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
+            // line (U-13): crosshair.
+            if pp.y > rect.top() + TRI_BAND {
+                return PlotHit::Select;
+            }
             let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
             match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
                 Some(t) if self.locked == Some(t) => PlotHit::Locked,
@@ -2184,10 +2224,21 @@ mod tests {
         drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(30.0, 0.0));
         let (a3, b3) = sel.time.unwrap();
         assert!(a3 > a2 && b3 < b2, "new pair: {a3}..{b3}");
+        // U-13: a drag starting on a marker line below the band sets a new pair from there
+        // (the marker is moved only by its triangle).
+        let p0 = Pos2::new(x_at(b3), r.center().y);
+        drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(-200.0, 0.0));
+        let (a4, b4) = sel.time.unwrap();
+        assert!(b4.abs_diff(b3) <= 12, "new pair from the press: {a4}..{b4}");
+        assert!(
+            a4 < a3,
+            "new start at the pointer, left of the old one: {a4}"
+        );
     }
 
-    /// U-14: crosshair over the plot, resize near a V marker (and while dragging it),
-    /// NotAllowed on the locked (red) marker, default outside the plot.
+    /// U-14 / U-13: crosshair over the plot, also over a marker line (a drag there sets a new
+    /// pair); resize on a V marker's triangle (and while dragging it), NotAllowed on the
+    /// locked (red) marker's triangle, default outside the plot.
     #[test]
     fn cursor_over_the_plot_and_the_markers() {
         use crate::ui_kit::harness::Harness;
@@ -2220,7 +2271,13 @@ mod tests {
         );
         assert_eq!(
             at(&mut h, Pos2::new(x_at(6000.0) + 3.0, y)),
-            CursorIcon::ResizeHorizontal
+            CursorIcon::Crosshair,
+            "on a marker line in the plot"
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0) + 3.0, r.top() + 3.0)),
+            CursorIcon::ResizeHorizontal,
+            "on its triangle"
         );
         assert_eq!(
             at(&mut h, Pos2::new(x_at(2000.0), r.top() + 3.0)),
@@ -2231,7 +2288,8 @@ mod tests {
             at(&mut h, Pos2::new(r.right() + 200.0, r.bottom() + 200.0)),
             CursorIcon::Default
         );
-        // Lock the left marker (right click): NotAllowed on it, the other one still resizes.
+        // Lock the left marker (right click on its line): NotAllowed on its triangle, the
+        // other one's triangle still resizes.
         h.click(Pos2::new(x_at(2000.0), y), PointerButton::Secondary, &mut f);
         drop(f);
         assert_eq!(w.locked, Some(2000));
@@ -2244,16 +2302,20 @@ mod tests {
             h.cursor
         };
         assert_eq!(
-            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, y)),
+            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, r.top() + 3.0)),
             CursorIcon::NotAllowed
         );
         assert_eq!(
-            at(&mut h, Pos2::new(x_at(6000.0), y)),
+            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, y)),
+            CursorIcon::Crosshair
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0), r.top() + 3.0)),
             CursorIcon::ResizeHorizontal
         );
-        // While dragging the right marker the cursor stays resize, also between frames
-        // where the pointer is away from the line.
-        let p0 = Pos2::new(x_at(6000.0), y);
+        // While dragging the right marker by its triangle the cursor stays resize, also
+        // between frames where the pointer is away from the line.
+        let p0 = Pos2::new(x_at(6000.0), r.top() + 3.0);
         let btn = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -2369,9 +2431,10 @@ mod tests {
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, &mut sel, &s);
         };
+        // The edge mark is drawn in the band of the triangles.
         let edge = Pos2::new(
             r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
-            r.center().y,
+            r.top() + 4.0,
         );
         assert_eq!(
             at(&mut h, &mut f, edge),

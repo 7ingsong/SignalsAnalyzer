@@ -7,7 +7,8 @@
 //!   ([`crate::plot_util::SincScratch`], U-9; the line passes through every sample). A real signal is drawn around zero; an I/Q one
 //!   as its envelope `|I + jQ|` from the zero line at the bottom (the default — one clean
 //!   trace that lines up with the bursts of the sonogram), or as I and Q (right-click menu).
-//! * **Mouse** — left-drag sets a new V pair, or moves the marker under the pointer; the
+//! * **Mouse** — left-drag sets a new V pair, also on a marker line (the strip has no marker
+//!   triangles; as in SA a marker is moved only by its triangle — in the sonogram — U-13); the
 //!   sonogram shows the same markers (one Undo step per drag, as every marker edit). A
 //!   double-click turns the window's markers off / back on, as in the sonogram (U-2). Middle
 //!   drag pans; a right click on a marker fixes / frees it (red, U-13, as in the sonogram).
@@ -304,22 +305,13 @@ impl SonogramView {
                 .interact_pointer_pos()
                 .is_some_and(|p| self.toggle_fixed_at(ui.ctx(), rect, sel, p.x, false));
         let press = ui.input(|i| i.pointer.press_origin());
-        let lines_v = sel.time.map(|(s, e)| {
-            (
-                self.t_to_x(rect, s as f64 / self.sr()),
-                self.t_to_x(rect, e as f64 / self.sr()),
-            )
-        });
         if resp.drag_started_by(PointerButton::Middle) {
             self.wave.drag = Some(Drag::Pan);
         } else if resp.drag_started_by(PointerButton::Primary)
             && let Some(p) = press.or_else(|| resp.interact_pointer_pos())
         {
-            // On a marker: it moves alone; elsewhere (also between them): a new pair.
-            let hit = match markers::scale_hit(lines_v, p.x, markers::PICK_PX) {
-                ScaleHit::Between => ScaleHit::Outside,
-                h => h,
-            };
+            // The strip has no marker triangles (SA: a marker is moved only by its triangle,
+            // U-13): a drag always sets a new pair, also on a marker line.
             let s = self.t_to_sample(self.x_to_t(rect, p.x));
             // A fixed marker (U-13) stays: the other one follows the pointer.
             self.wave.drag = Some(match self.fixed_v {
@@ -327,7 +319,7 @@ impl SonogramView {
                 None => markers::begin_scale(
                     sel,
                     Zone::TimeAxis,
-                    hit,
+                    ScaleHit::Outside,
                     s,
                     0.0,
                     self.info.len,
@@ -357,20 +349,9 @@ impl SonogramView {
         if resp.drag_stopped() {
             self.wave.drag = None;
         }
-        // Cursor (U-14, `plot_cursor`): resize over a marker, NotAllowed on the fixed (red)
-        // one, crosshair elsewhere (a drag sets a new pair, also between the markers).
-        let fixed_x = self
-            .fixed_v
-            .map(|f| self.t_to_x(rect, f.0 as f64 / self.sr()));
-        let hit = resp.hover_pos().map(|p| {
-            if fixed_x.is_some_and(|fx| (fx - p.x).abs() <= markers::PICK_PX) {
-                return PlotHit::Locked;
-            }
-            match markers::scale_hit(lines_v, p.x, markers::PICK_PX) {
-                ScaleHit::Outside | ScaleHit::Between => PlotHit::Select,
-                _ => PlotHit::VMarker,
-            }
-        });
+        // Cursor (U-14, `plot_cursor`): crosshair everywhere — a drag sets a new pair, also
+        // on a marker line (no triangles here, U-13).
+        let hit = resp.hover_pos().map(|_| PlotHit::Select);
         let drag = self.wave.drag.filter(|_| resp.dragged()).map(|d| match d {
             Drag::Pan => PlotDrag::Pan,
             _ => PlotDrag::VMarker,

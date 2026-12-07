@@ -1580,29 +1580,16 @@ impl SonogramView {
             },
         };
         let mods_now = ui.input(|i| i.modifiers);
+        // In the plot a press never grabs a marker line (U-13, SA: only the triangles and
+        // the scales move markers): crosshair over the lines too; the edge bands with the
+        // triangles are scales.
         let plot_hit = |p: Pos2| {
             if self.label_at(p).is_some() {
                 return PlotHit::Movable;
             }
-            let hit = markers::hit_test(&lines, p.x, p.y, markers::PICK_PX);
             let plain = !mods_now.shift && !mods_now.command;
-            match (edge_zone(plot, p).filter(|_| plain), hit) {
-                (Some(Zone::TimeAxis), None) => return scale_cursor(Zone::TimeAxis, p),
-                (Some(Zone::TimeAxis), Some(l)) if l.is_v() => {
-                    return scale_cursor(Zone::TimeAxis, p);
-                }
-                (Some(Zone::FreqAxis), None) => return scale_cursor(Zone::FreqAxis, p),
-                (Some(Zone::FreqAxis), Some(l)) if !l.is_v() => {
-                    return scale_cursor(Zone::FreqAxis, p);
-                }
-                _ => {}
-            }
-            if on_fixed(p.x) && hit.is_none_or(|l| l.is_v()) {
-                return PlotHit::Locked;
-            }
-            match hit {
-                Some(l) if l.is_v() => PlotHit::VMarker,
-                Some(_) => PlotHit::HMarker,
+            match edge_zone(plot, p, &lines, fixed_x).filter(|_| plain) {
+                Some(z) => scale_cursor(z, p),
                 None => PlotHit::Select,
             }
         };
@@ -1675,23 +1662,16 @@ impl SonogramView {
                 return None;
             };
             let p = press.or_else(|| r.interact_pointer_pos())?;
-            // The plot's top band (the V markers' ▼ triangles) works as the time scale and
-            // its right band as the frequency scale (U-5): between the markers a left drag
-            // moves both, on one moves it, elsewhere sets a new pair. A marker line of the
-            // other axis under the press wins (a V line in the right band, an H line in the
-            // top band stays draggable in the plot).
+            // The plot's top band (the V markers' ▼ triangles) works as the time scale, its
+            // left (the H markers' ▶ triangles) and right bands as the frequency scale (U-5):
+            // on a triangle a left drag moves that marker, between the markers both;
+            // elsewhere in a band the press is a plain plot press (a rectangle from the
+            // edge). Inside the plot a marker line is not grabbed (U-13).
             let z = match (z, button) {
                 (Zone::Plot, markers::Button::Primary)
                     if !mods.shift && !mods.command && self.label_at(p).is_none() =>
                 {
-                    let hit = markers::hit_test(&lines, p.x, p.y, markers::PICK_PX);
-                    match (edge_zone(plot, p), hit) {
-                        (Some(Zone::TimeAxis), None) => Zone::TimeAxis,
-                        (Some(Zone::TimeAxis), Some(l)) if l.is_v() => Zone::TimeAxis,
-                        (Some(Zone::FreqAxis), None) => Zone::FreqAxis,
-                        (Some(Zone::FreqAxis), Some(l)) if !l.is_v() => Zone::FreqAxis,
-                        _ => Zone::Plot,
-                    }
+                    edge_zone(plot, p, &lines, fixed_x).unwrap_or(Zone::Plot)
                 }
                 _ => z,
             };
@@ -1705,9 +1685,9 @@ impl SonogramView {
             if let Some(k) = label {
                 self.label_drag = Some(k);
             } else {
-                let hit = (zone == Zone::Plot)
-                    .then(|| markers::hit_test(&lines, p.x, p.y, markers::PICK_PX))
-                    .flatten();
+                // Inside the plot a marker line is never grabbed (U-13): a press there is a
+                // press on the empty plot (new rectangle / V / H pair).
+                let hit = None;
                 let s = self.t_to_sample(self.x_to_t(plot, p.x));
                 let f = self.clamp_f(self.y_to_f(plot, p.y));
                 // A rectangle changes an axis only past markers::MIN_RECT_PX points.
@@ -1715,22 +1695,16 @@ impl SonogramView {
                     f64::from(plot.width()) / (self.view.span_t() * self.sr()).max(1e-9);
                 let pt_per_hz =
                     f64::from(plot.height()) / (self.view.r.f_hi - self.view.r.f_lo).max(1e-9);
-                // A fixed V marker (U-13) is the anchor of a left drag in the plot (not on
-                // an H line, no Shift / Cmd) or on the time scale: the other marker follows.
-                let anchor = self.fixed_v.map(|f| f.0).filter(|_| {
-                    button == markers::Button::Primary
-                        && match zone {
-                            Zone::TimeAxis => true,
-                            Zone::Plot => !mods.shift && hit.is_none_or(|l| l.is_v()),
-                            Zone::FreqAxis => false,
-                        }
-                });
+                // A fixed V marker (U-13) never moves: it is the anchor of every drag that
+                // sets V markers (a rectangle in the plot, the time scale / top band, any
+                // modifier); the other marker follows.
+                let anchor = self.fixed_v.map(|f| f.0);
                 let d = if zone == Zone::Plot {
                     let d = markers::begin(sel, zone, hit, button, mods, s, f)
                         .with_scale(pt_per_sample, pt_per_hz);
                     // The anchor applies to the V part only: a rectangle keeps setting the
                     // H markers (a vertical drag only them) and its V side runs from the
-                    // fixed marker; on a V line the other marker moves.
+                    // fixed marker.
                     match (anchor, d) {
                         (
                             Some(a),
@@ -1746,7 +1720,7 @@ impl SonogramView {
                         (Some(a), Drag::V(_)) => Drag::V(a),
                         (_, d) => d,
                     }
-                } else if let Some(a) = anchor {
+                } else if let Some(a) = anchor.filter(|_| zone == Zone::TimeAxis) {
                     Drag::V(a)
                 } else {
                     // A scale (U-5): between the markers moves both, on one moves it,
@@ -3216,18 +3190,38 @@ pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
     ));
 }
 
-/// Width of the plot's top / right bands that work as scales (U-5): the V markers' ▼
-/// triangles are drawn in the top band.
+/// Width of the plot's bands that work as scales (U-5, U-13): the top band holds the V
+/// markers' ▼ triangles, the left band the H markers' ▶ triangles; the right band is a
+/// frequency scale too.
 const EDGE_BAND: f32 = 10.0;
 
-/// The scale a press at `p` in the plot's top band (time scale) or right band (frequency
-/// scale) stands for; `None` elsewhere. The top band wins in the corner.
-fn edge_zone(plot: Rect, p: Pos2) -> Option<Zone> {
+/// The scale a press at `p` in one of the plot's edge bands stands for (U-5, U-13: as in SA a
+/// marker is grabbed only by its triangle or on a scale). A band acts as its scale only on a
+/// triangle of that axis or between that axis's two markers (a drag there moves both): the
+/// top band with a V ▼ triangle (or the fixed marker's red edge mark at `fixed_x`) → the time
+/// scale, the left / right band with an H ▶ triangle → the frequency scale. Any other press,
+/// in a band too, is `None` = the plain plot (a rectangle / V / H selection, so a drag can
+/// start at the very edge). In a corner an H triangle wins unless a V triangle is there too.
+fn edge_zone(plot: Rect, p: Pos2, lines: &LinePos, fixed_x: Option<f32>) -> Option<Zone> {
     if !plot.contains(p) {
-        None
-    } else if p.y <= plot.top() + EDGE_BAND {
+        return None;
+    }
+    let top = p.y <= plot.top() + EDGE_BAND;
+    let side = p.x <= plot.left() + EDGE_BAND || p.x >= plot.right() - EDGE_BAND;
+    let pick = markers::PICK_PX;
+    // On a triangle of the axis, or strictly between its two markers (both move).
+    let v_hit = markers::scale_hit(lines.v, p.x, pick);
+    let on_v = matches!(v_hit, markers::ScaleHit::First | markers::ScaleHit::Second)
+        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= pick);
+    let v_grab = on_v || v_hit == markers::ScaleHit::Between;
+    let h_hit = markers::scale_hit(lines.h, p.y, pick);
+    let on_h = matches!(h_hit, markers::ScaleHit::First | markers::ScaleHit::Second);
+    let h_grab = on_h || h_hit == markers::ScaleHit::Between;
+    if top && side && on_h && !on_v {
+        Some(Zone::FreqAxis)
+    } else if top && v_grab {
         Some(Zone::TimeAxis)
-    } else if p.x >= plot.right() - EDGE_BAND {
+    } else if side && h_grab {
         Some(Zone::FreqAxis)
     } else {
         None

@@ -237,8 +237,9 @@ samples in a strip under the sonogram's time scale:
 * **Same time axis.** The strip shows exactly the sonogram's time span and moves with it: the
   scroll bar, the zoom buttons, the wheel (scroll pans, pinch or ⌘ + wheel zooms around the
   pointer — in the strip too) and the full view.
-* **Shared V markers.** Left-drag in the strip sets new V markers, or moves the one under the
-  pointer; the sonogram shows the same markers (and the strip the sonogram's). Each drag is
+* **Shared V markers.** Left-drag in the strip sets new V markers, also when it starts on a
+  marker line (the strip has no triangles: move a single marker by its ▼ triangle in the
+  sonogram); the sonogram shows the same markers (and the strip the sonogram's). Each drag is
   one Undo step. A double-click in the strip turns the window's markers off and back on, as in
   the sonogram. Middle-drag pans; scrolling keeps the markers on screen as in the sonogram.
   Right-click a marker to fix / free it (red).
@@ -287,14 +288,14 @@ own Info state and does not change Options ▸ Info by default.
 
 | Action | Effect |
 |---|---|
-| Drag one of the four marker lines (±5 px, resize cursor on hover) | Move only that line |
+| Drag a marker's triangle: ▼ at the top of the plot (V), ▶ at its left edge (H) | Move only that marker (resize cursor on the triangle). As in SA a marker is **not** grabbed by its line inside the plot: a press on a line works like a press on the empty plot (the cursor stays a crosshair) |
 | Left-drag in an empty area | The dragged time × frequency rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing; small and narrow rectangles set both |
 | Shift + left-drag or right-drag in the sonogram; left-drag on the frequency axis | New H markers (frequency); the V markers stay |
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
 | Left-drag on the frequency scale | The same for the H markers |
-| Left-drag in the top band of the plot (where the ▼ triangles of the V markers are) or in its right band (10 points) | As on the time scale / the frequency scale: between the markers moves both, on a marker moves it, elsewhere new markers. A marker line of the other axis under the pointer wins: a V line at the right edge or an H line at the top edge is dragged as in the rest of the plot |
-| Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll, and a left drag in the plot or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
+| Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (10 points each) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
+| Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll and never moves by a drag (also with Shift or ⌘): a drag on its triangle, between the triangles or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
 | Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
@@ -343,7 +344,8 @@ Scroll-bar handles are light green with an outline and grip marks (at least 18 p
 window frames are 4 points wide in the colour of their file.
 
 The mouse cursor follows one rule in every plot window: a crosshair where a click or drag
-sets markers, a resize cursor on a marker line, a hand on clickable items (OFDM channels and
+sets markers (also over a marker line inside the plot), a resize cursor on a marker's
+triangle or near it on a scale, a grab hand between two markers on a scale, a hand on clickable items (OFDM channels and
 matrix cells, PhasePlane carrier peaks), a "not allowed" sign on a locked (red) marker.
 
 ### Lower toolbar
@@ -479,8 +481,9 @@ parameters, and the History panel shows them.
 Open it with the popup menu → **Wave Form module**. It is a min/max-decimated time plot (I, Q
 and |z| for I/Q signals) with:
 
-* left-drag to set the V markers (shared with the sonogram), with the F/G/D/E readout; in the
-  top band (the ▼ triangles) a drag between the triangles moves both markers;
+* left-drag to set the V markers (shared with the sonogram), with the F/G/D/E readout; a
+  marker is moved by its ▼ triangle in the top band (a drag on its line below starts a new
+  pair), and a drag between the triangles moves both markers;
 * right-click a marker to fix it (red): it keeps its time while you scroll (Markers stay on
   screen when scrolling, see the sonogram's mouse section) and a left drag moves the other one;
   right-click again to free it (off screen: right-click its red mark at the edge);
@@ -576,7 +579,8 @@ and in saved files).
 ### WF window: Sum and Count freqs
 
 * **Sum** shows the level histogram (green on a Hz scale, light blue otherwise) with two H
-  markers (left-drag; right-click a marker's triangle to fix it, one at a time), Hz/px zoom
+  markers (Shift-drag or right-drag sets them, a marker is moved by its ▶ triangle at the left
+  edge; right-click a marker's triangle to fix it, one at a time), Hz/px zoom
   0.5…0.01 and a pan slider.
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
