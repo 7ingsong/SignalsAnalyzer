@@ -296,10 +296,19 @@ fn step(
                 Some(SourceChoice::Use(p)) => p.clone(),
                 None => rec.path.clone(),
             };
-            let mut sig = open_source_inner(&path, &rec.open, progress)?;
-            if *remove_dc {
-                sig.samples = sa_dsp::dc::remove_dc(&sig.samples).0;
+            if !*remove_dc {
+                return open_source_inner(&path, &rec.open, progress);
             }
+            // Reading ~90 % of the work, the two DC passes the rest.
+            let mut sig = open_source_inner(
+                &path,
+                &rec.open,
+                &sa_dsp::progress::stage(progress, 0.0, 0.9),
+            )?;
+            sig.samples =
+                sa_dsp::dc::remove_dc(&sig.samples, &sa_dsp::progress::stage(progress, 0.9, 1.0))
+                    .map_err(|_| StepError::Cancelled)?
+                    .0;
             Ok(sig)
         }
         Recipe::Op {
@@ -474,7 +483,7 @@ mod tests {
         assert_eq!(get(2).samples, get(1).samples);
         assert_eq!(
             get(2).samples,
-            sa_dsp::dc::remove_dc(&x).0,
+            sa_dsp::dc::remove_dc(&x, &sa_dsp::no_progress).unwrap().0,
             "exact mean removed"
         );
         // Serialized only when set; a recipe without the key reads as `false`.

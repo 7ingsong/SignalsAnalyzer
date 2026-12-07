@@ -619,7 +619,7 @@ pub struct Derived {
 const DC_KEPT_TOL: f64 = 1e-3;
 
 /// Key of the removed DC offset in an operation record (Remove DC offset, and a file opened
-/// with "Remove DC offset"): `[dc]` for a real record, `[I, Q]` for I/Q, on the sample scale.
+/// with "Remove DC offset"): `[dc]` for a real record, `[I, Q]` for I/Q, in the units of the samples.
 pub const DC_KEY: &str = "dc";
 
 /// The DC offset removed by the document's operation record, if any (U-1): the Remove DC
@@ -1456,7 +1456,7 @@ impl Operation {
                 (y, format!("HPF {} Hz", num(fc, 3)))
             }
             OpKind::RemoveDc => {
-                let (y, dc) = sa_dsp::dc::remove_dc(x);
+                let (y, dc) = sa_dsp::dc::remove_dc(x, progress)?;
                 rec.insert(DC_KEY.into(), json!(dc.to_vec()));
                 (y, self.kind.label().to_string())
             }
@@ -2025,5 +2025,12 @@ mod tests {
         assert_eq!(d.record.params[DC_KEY].as_array().unwrap().len(), 2);
         assert!(removed_dc(&d.record).unwrap().q.is_some());
         assert_eq!(removed_dc(&OpRecord::new("copy", json!({}))), None);
+        // Cancellable through the op's progress.
+        let stop = |_: f32| std::ops::ControlFlow::Break(());
+        assert_eq!(
+            op.apply(&c, &Selection::default(), &parent, &stop)
+                .unwrap_err(),
+            OpError::Cancelled
+        );
     }
 }

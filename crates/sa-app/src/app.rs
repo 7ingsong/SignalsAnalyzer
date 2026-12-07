@@ -639,7 +639,7 @@ impl SaApp {
         let label = format!("Reading header of {}", Self::file_name(&path));
         let force_raw = self.cli_forces_data() && self.cli_files.contains(&path);
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::probe_with(path, force_raw, remove_dc, ctx)
+            loader::probe(path, force_raw, remove_dc, ctx)
         });
         self.jobs.push(PendingJob {
             label,

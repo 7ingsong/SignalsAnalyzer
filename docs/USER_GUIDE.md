@@ -71,7 +71,8 @@ Every change updates the preview.
 DC offset removed: the exact mean of the whole record is subtracted (of I and Q separately for
 I/Q). Only 0 Hz changes: there is no filter, no transient and no phase shift. The window
 title ends with "(DC removed)", and the Info overlay and Signal info show the removed offset.
-The file itself is not modified; Reopen and sessions read it the same way.
+NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
+modified; Reopen and sessions read it the same way.
 
 ### WAV files
 
@@ -201,7 +202,8 @@ The semi-transparent block in the upper-right corner shows:
 * **Sc**: the last Measurement of Freq in the Harmonics window (the window's Fc until
   measured);
 * **DC**: only for a record whose DC offset was removed (Remove DC offset, or Open file with
-  Remove DC offset): the removed offset on the sample scale (full scale = 1), e.g.
+  Remove DC offset): the removed offset in the units of the samples (full scale = 1 for a
+  recording, Hz for a frequency trace such as the phase detector's output), e.g.
   `DC = -0.0123`, or `DC = I -0.01, Q +0.02` for I/Q.
 
 Br and Sc are session-wide, as in SA: modules take them as defaults when they open, and

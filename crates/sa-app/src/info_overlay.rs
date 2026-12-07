@@ -180,8 +180,9 @@ impl Line {
             }
             Line::Dc => {
                 "DC offset removed from this record (Remove DC offset, or Open file with \
-                 \"Remove DC offset\"): the exact mean, of I and Q separately for I/Q, on the \
-                 sample scale (full scale = 1)"
+                 \"Remove DC offset\"): the exact mean, of I and Q separately for I/Q, in the \
+                 units of the samples (full scale = 1 for a recording, Hz for a frequency \
+                 trace such as the phase detector's output)"
             }
         }
     }
@@ -215,7 +216,7 @@ fn dc_value(v: f64, sign: bool) -> String {
     }
 }
 
-/// Value of the `DC` line (U-1) on the sample scale: `-0.0123` for a real record,
+/// Value of the `DC` line (U-1) in the units of the samples: `-0.0123` for a real record,
 /// `I -0.01, Q +0.02` for I/Q.
 pub fn dc_text(dc: &sa_dsp::dc::DcOffset) -> String {
     match dc.q {
