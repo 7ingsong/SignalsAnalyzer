@@ -436,7 +436,7 @@ impl SonogramView {
             wave_in_bottom: 0.0,
             last_wave_box: Rect::NOTHING,
             last_dc_button: Rect::NOTHING,
-            info_on: true,
+            info_on: false,
             hres: false,
             hres_worker: None,
             hres_missing: 0,

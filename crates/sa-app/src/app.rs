@@ -31,6 +31,8 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 mod g10_tests;
 #[cfg(test)]
 mod hz_save_tests;
+#[cfg(test)]
+mod info_default_tests;
 mod session;
 mod tours;
 #[cfg(test)]
@@ -153,6 +155,8 @@ pub struct StartupOptions {
     /// Show the Signal info window (`--show info`); with `--show metadata` also its
     /// Metadata section expanded.
     pub show_info: bool,
+    /// Options ▸ Info by default on for this run, not remembered (`--show info-overlay`).
+    pub info_overlay: bool,
     pub show_metadata: bool,
     /// Show Help ▸ User Guide at this section (`--show help`, `--help-section SLUG`; empty:
     /// the start).
@@ -314,7 +318,9 @@ pub struct SaApp {
     mdi: crate::mdi::Mdi,
     /// Session-wide last measurements Br and Sc (Info overlay, UI-1).
     shared: Shared,
-    /// Options › Info by default.
+    /// Options › Info by default (off by default; remembered in settings.json, not changed
+    /// by opening a session, whose windows restore their own Info state): the Info overlay
+    /// of new sonogram, Harmonics and WF windows.
     info_default: bool,
     /// The Correction of BR dialog (C-4).
     correct_br: Option<CorrectBrDialog>,
@@ -522,7 +528,7 @@ impl SaApp {
             cli_prescale: opts.prescale,
             mdi: crate::mdi::Mdi::new_maximized(),
             shared: Shared::default(),
-            info_default: true,
+            info_default: false,
             correct_br: None,
             show_mouse_help: false,
             show_signal_info: opts.show_info || opts.show_metadata,
@@ -581,6 +587,8 @@ impl SaApp {
         crate::ui_kit::set_bright_icons(&app.ctx, settings.bright_icons || opts.bright_icons);
         // Options ▸ Markers stay on screen when scrolling (U-13).
         crate::plot_util::set_markers_on_screen(&app.ctx, settings.markers_on_screen);
+        // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
+        app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
@@ -846,6 +854,7 @@ impl SaApp {
                 };
                 let mut w = WaveView::new(id.0, &node.signal, mode);
                 w.is_main = true;
+                w.info = self.info_default;
                 if mode == WaveMode::Signal
                     && let Some(span) = inherit_src.and_then(|p| self.wave_span_of(p, &info))
                 {
@@ -1068,11 +1077,14 @@ impl SaApp {
             return;
         };
         let new = view.wave.is_none();
+        let info = self.info_default;
         // The LPF cut-off follows the session's Br when the module opens: the window takes
         // it in its first `set_doc_params` (spec §3.3).
-        let w = view
-            .wave
-            .get_or_insert_with(|| WaveView::new(id.0, &node.signal, WaveMode::Signal));
+        let w = view.wave.get_or_insert_with(|| {
+            let mut w = WaveView::new(id.0, &node.signal, WaveMode::Signal);
+            w.info = info;
+            w
+        });
         if zoom || new {
             w.zoom_to(&node.selection);
         }
@@ -3192,16 +3204,13 @@ impl SaApp {
                     for (on, label) in [(true, "On"), (false, "Off")] {
                         if ui
                             .radio(self.info_default == on, label)
-                            .on_hover_text("Show the Info overlay in every sonogram window")
+                            .on_hover_text(
+                                "Show the Info overlay in every sonogram window and in new \
+                                 Harmonics and WF windows (remembered)",
+                            )
                             .clicked()
                         {
-                            self.info_default = on;
-                            for v in self.views.values_mut() {
-                                v.sono.info_on = on;
-                            }
-                            for h in &mut self.harmonics {
-                                h.info_default = on;
-                            }
+                            self.choose_info_default(on);
                             ui.close();
                         }
                     }
@@ -3403,6 +3412,23 @@ impl SaApp {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// Options ▸ Info by default: switch the Info overlay of every sonogram window (new
+    /// Harmonics and WF windows follow it) and remember the choice in settings.json. Only
+    /// this menu (and `--show info-overlay` for one run) sets it; sessions do not.
+    pub(crate) fn choose_info_default(&mut self, on: bool) {
+        self.info_default = on;
+        for v in self.views.values_mut() {
+            v.sono.info_on = on;
+        }
+        for h in &mut self.harmonics {
+            h.info_default = on;
+        }
+        self.settings.info_default = on;
+        if self.persist_settings {
+            self.settings.save();
+        }
     }
 
     /// Options ▸ Theme (U-12): apply `choice` now and remember it (also over a `--theme` of
