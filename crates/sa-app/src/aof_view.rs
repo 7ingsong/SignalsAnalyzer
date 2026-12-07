@@ -321,6 +321,14 @@ impl AofWin {
                         .height(h * 0.55)
                         .link_axis(link, egui::Vec2b::new(false, true))
                         .show_axes([false, true])
+                        // Y follows the scatter (linked); its own scroll / zoom / drag /
+                        // double-click reset would move both unclamped (U-10).
+                        .allow_scroll(false)
+                        .allow_zoom(false)
+                        .allow_drag(false)
+                        .allow_boxed_zoom(false)
+                        .allow_double_click_reset(false)
+                        .allow_axis_zoom_drag(false)
                         .show(ui, |pu| {
                             let bw = hist.bin_width();
                             let bars: Vec<egui_plot::Bar> = hist

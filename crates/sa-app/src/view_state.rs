@@ -302,10 +302,11 @@ pub fn op_keeps_frequencies(op_name: &str) -> bool {
 /// result; `tol` = how close the durations must be (s, about a sample); `keeps_freqs` from
 /// [`op_keeps_frequencies`].
 ///
-/// * Same duration (also a resampled result: the same seconds) → the same time span;
-/// * the source's frequency zoom only when the operation keeps the frequencies and the band
-///   lies inside the result's band;
-/// * nothing from a source showing its whole record / whole band.
+/// * Same duration (also a resampled result: the same seconds) → the same time span, also
+///   when the source shows its whole record (the result then shows its whole record too,
+///   not SA's first page);
+/// * the source's frequency zoom only when the operation keeps the frequencies, the source
+///   is zoomed in frequency and the band lies inside the result's band.
 pub fn inherit_view(
     src: &Range,
     src_duration: f64,
@@ -321,9 +322,7 @@ pub fn inherit_view(
     if !finite || src.t1 <= src.t0 || src.f_hi <= src.f_lo {
         return Inherit::default();
     }
-    let whole_t = src.t0 <= 0.0 && src.t1 >= src_duration;
-    let time =
-        ((duration - src_duration).abs() <= tol.max(0.0) && !whole_t).then_some((src.t0, src.t1));
+    let time = ((duration - src_duration).abs() <= tol.max(0.0)).then_some((src.t0, src.t1));
     let eps = (src_full_f.1 - src_full_f.0).abs() * 1e-9;
     let zoomed_f = (src.f_lo - src_full_f.0).abs() > eps || (src.f_hi - src_full_f.1).abs() > eps;
     let inside = src.f_lo >= full_f.0 - eps && src.f_hi <= full_f.1 + eps;
@@ -385,7 +384,8 @@ mod tests {
         // A copy of the V fragment (another duration): no time span.
         let i = inherit_view(&src, 10.0, full, 1.0, full, 1e-3, true);
         assert_eq!((i.time, i.freq), (None, Some((1000.0, 1500.0))));
-        // The source shows everything: nothing to take over.
+        // The source shows its whole record and band: the result shows its whole record
+        // too (not SA's first page); no frequency zoom to take over.
         let whole = Range {
             t0: 0.0,
             t1: 10.0,
@@ -394,6 +394,14 @@ mod tests {
         };
         assert_eq!(
             inherit_view(&whole, 10.0, full, 10.0, full, 1e-3, true),
+            Inherit {
+                time: Some((0.0, 10.0)),
+                freq: None
+            }
+        );
+        // Whole record of another duration: nothing.
+        assert_eq!(
+            inherit_view(&whole, 10.0, full, 4.0, full, 1e-3, true),
             Inherit::default()
         );
         // Nonsense in, nothing out.

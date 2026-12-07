@@ -241,9 +241,6 @@ pub struct SaApp {
     audio_gen: u64,
     /// Document and selection being played (or prepared); a selection change stops it.
     play_req: Option<(DocId, Selection)>,
-    /// Markers cleared by the last double-click in a plot (U-2): the next double-click, when
-    /// no window has markers, brings them back.
-    marker_stash: Vec<(MarkerKey, Selection)>,
     /// Consecutive "the device changed its sample rate" restarts of the current request.
     play_retries: u32,
     /// Spectrum windows (SP-1).
@@ -373,17 +370,6 @@ enum HistAct {
     Reopen(Vec<DocId>),
 }
 
-/// A window with markers (U-2: a double-click clears them all).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MarkerKey {
-    /// V/H markers of a document (its sonogram and WF windows).
-    Doc(DocId),
-    /// V/H markers of a Harmonics (q) window.
-    Harmonics(u64),
-    /// Fl/Fu markers of a Spectrum window.
-    Spectrum(u64),
-}
-
 /// The window the main status bar describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusTarget {
@@ -479,7 +465,6 @@ impl SaApp {
             status_msg: None,
             audio_gen: 0,
             play_req: None,
-            marker_stash: Vec::new(),
             play_retries: 0,
             spectra: Vec::new(),
             results: Vec::new(),
@@ -761,9 +746,10 @@ impl SaApp {
         sono.info_on = self.info_default;
         // U-4: a new derived window opens with its source window's zoom and time span where
         // they still apply (not for Redo / Reopen / sessions, nor over an explicit startup
-        // view).
+        // view, nor for a Lag result of ACF / CCF: its axis is a lag, not the source's time).
         let inherit_src = parent.filter(|_| {
             reuse_id.is_none()
+                && open_as != OpenAs::Lag
                 && self.startup_view.view_time.is_none()
                 && self.startup_view.view_freq.is_none()
         });
@@ -3899,53 +3885,6 @@ impl SaApp {
         }
     }
 
-    /// A double-click in any plot (U-2): clear the markers of every window that has markers
-    /// (the V/H markers of the documents — sonogram and WF —, the (q) window of Harmonics,
-    /// the Fl/Fu markers of the Spectrum windows). When no window has markers, the ones the
-    /// last double-click cleared come back ([`crate::markers::clear_or_restore`]). The
-    /// document markers are undo steps as any marker move.
-    pub(crate) fn clear_all_markers(&mut self) {
-        let mut cur: Vec<(MarkerKey, Selection)> = Vec::new();
-        for id in self.graph.ids() {
-            if let Some(n) = self.graph.get(id) {
-                cur.push((MarkerKey::Doc(id), n.selection));
-            }
-        }
-        for h in &self.harmonics {
-            cur.push((MarkerKey::Harmonics(h.id), h.qsel));
-        }
-        for sp in &self.spectra {
-            let mut sel = Selection::default();
-            if let Some((a, c)) = sp.markers() {
-                sel = sel.with_freq(a, c);
-            }
-            cur.push((MarkerKey::Spectrum(sp.id), sel));
-        }
-        for (k, sel) in crate::markers::clear_or_restore(&cur, &mut self.marker_stash) {
-            match k {
-                MarkerKey::Doc(id) => {
-                    if let Some(n) = self.graph.get_mut(id) {
-                        n.selection = sel;
-                    }
-                }
-                MarkerKey::Harmonics(w) => {
-                    if let Some(h) = self.harmonics.iter_mut().find(|h| h.id == w) {
-                        h.qsel = sel;
-                    }
-                }
-                MarkerKey::Spectrum(w) => {
-                    if let Some(sp) = self.spectra.iter_mut().find(|s| s.id == w) {
-                        if sel.freq.is_none() {
-                            sp.take_markers();
-                        } else {
-                            sp.set_markers(sel.freq);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Remove a document and everything shown for it (its window was closed).
     fn remove_doc(&mut self, id: DocId) {
         if self.play_req.is_some_and(|(d, _)| d == id) {
@@ -4937,10 +4876,6 @@ impl eframe::App for SaApp {
         });
         self.update_tints();
         self.doc_windows(&ctx);
-        // A double-click in a plot (U-2): the markers of every window off / back on.
-        if crate::plot_util::take_clear_markers(&ctx) {
-            self.clear_all_markers();
-        }
         // Shortcuts pressed in floating windows (their keyboard input is their own).
         let float_cmds = commands::take_floating(&ctx);
         if !float_cmds.is_empty() && !self.mdi.float_blocked {

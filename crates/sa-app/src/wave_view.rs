@@ -20,7 +20,7 @@
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
 //!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
 //!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
-//!   double-click in the plot clears the markers of every window (U-2).
+//!   double-click in the plot hides this window's V markers, the next one shows them (U-2).
 //!
 //! Every filter / copy / correlation produces a new document (G-3); `<==` raises the window
 //! of the signal before the WF processing chain instead of undoing in place.
@@ -201,6 +201,8 @@ pub struct WaveView {
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
     drag: Option<Drag>,
+    /// V markers hidden by a double-click (U-2).
+    marker_stash: Option<(usize, usize)>,
     /// The locked (red) V marker, as its sample position.
     locked: Option<usize>,
     readout: String,
@@ -349,6 +351,7 @@ impl WaveView {
             quick: None,
             fullscreen: false,
             drag: None,
+            marker_stash: None,
             locked: None,
             readout: String::new(),
             peaks: Vec::new(),
@@ -1257,6 +1260,8 @@ impl WaveView {
                 && let Some(pp) = pointer
             {
                 let at = s_of(pp.x);
+                // New markers: a double-click no longer brings back the old ones.
+                self.marker_stash = None;
                 self.drag = match (sel.time, near_marker(pp.x), self.locked) {
                     (Some((s, e)), Some(t), lk) if lk != Some(t) => Some(Drag {
                         fixed: if t == s { e } else { s },
@@ -1285,9 +1290,10 @@ impl WaveView {
                 self.drag = None;
             }
         }
-        // Double-click in the plot: the markers of every window off (U-2).
+        // Double-click in the plot: this window's V markers off, again: back on (U-2). The
+        // H markers (not shown here) stay.
         if resp.double_clicked() {
-            crate::plot_util::request_clear_markers(ui.ctx());
+            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);

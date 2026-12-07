@@ -155,10 +155,11 @@ fn wav(d: &Path, name: &str, seed: u64, len: usize) -> PathBuf {
     path
 }
 
-/// U-2: a double-click in a sonogram plot clears the markers of every window (two documents
-/// and a Spectrum window); the next one brings them back; Undo also restores markers.
+/// U-2 / M-1: a double-click in a sonogram plot clears the markers of **that** window only
+/// (another document and a Spectrum window keep theirs); a second double-click in the same
+/// window brings them back; a clear is one Undo step.
 #[test]
-fn double_click_in_a_plot_clears_every_window() {
+fn double_click_in_a_plot_toggles_that_window() {
     let d = tmp("dbl");
     let mut r = Run::new();
     let a = r.open(&wav(&d, "a.wav", 1, 8000));
@@ -166,39 +167,63 @@ fn double_click_in_a_plot_clears_every_window() {
     let sa = Selection::default()
         .with_time(1000, 3000)
         .with_freq(1000.0, 2500.0);
-    let sb = Selection::default().with_time(500, 900);
+    let sb = Selection::default()
+        .with_time(500, 900)
+        .with_freq(300.0, 700.0);
     r.set_sel(a, sa);
     r.set_sel(b, sb);
+    r.frames(4);
+    // Both windows open maximized at the same place: the double-click goes to the one on
+    // top (`hit`); the other one (`other`) must keep its markers.
+    let p = r.plot(b).center();
+    assert!(p.x.is_finite(), "no plot of b");
+    r.double_click(p);
+    let (hit, s_hit, other, s_other) = if r.sel(b) == Selection::default() {
+        (b, sb, a, sa)
+    } else {
+        (a, sa, b, sb)
+    };
+    assert_eq!(
+        r.sel(hit),
+        Selection::default(),
+        "the window on top cleared"
+    );
+    assert_eq!(r.sel(other), s_other, "the other window untouched");
+    // A second double-click in the same window brings its markers back.
+    r.double_click(p);
+    assert_eq!(r.sel(hit), s_hit);
+    assert_eq!(r.sel(other), s_other);
+    // Cleared again; one Undo brings them back.
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.double_click(p);
+    assert_eq!(r.sel(hit), Selection::default());
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    let ctx = r.a.ctx.clone();
+    r.a.run_command(&ctx, Command::Undo);
+    r.frames(2);
+    assert_eq!((r.sel(a), r.sel(b)), (sa, sb));
+    // A Spectrum window (on top now): a double-click toggles its Fl/Fu only.
     r.a.open_spectrum(a);
     r.a.spectra
         .last_mut()
         .unwrap()
         .set_markers(Some((1500.0, 2000.0)));
+    r.frames(2);
+    r.pump("spectrum", |a| {
+        a.spectra.last().is_some_and(|s| !s.computing)
+    });
     r.frames(4);
-    // The topmost window is the last opened one (b).
-    let p = r.plot(b).center();
-    assert!(p.x.is_finite(), "no plot of b");
-    r.double_click(p);
-    assert_eq!(r.sel(a), Selection::default());
-    assert_eq!(r.sel(b), Selection::default());
+    let q = r.a.spectra.last().unwrap().last_plot().center();
+    assert!(q.x.is_finite(), "no Spectrum plot");
+    r.double_click(q);
     assert_eq!(r.a.spectra.last().unwrap().markers(), None);
-    // No window has markers: the next double-click brings them back.
-    r.double_click(p);
-    assert_eq!(r.sel(a), sa);
-    assert_eq!(r.sel(b), sb);
+    assert_eq!((r.sel(a), r.sel(b)), (sa, sb), "documents untouched");
+    r.double_click(q);
     assert_eq!(
         r.a.spectra.last().unwrap().markers(),
         Some((1500.0, 2000.0))
     );
-    // Cleared again; Undo brings back the markers of a document (an undo step per window).
-    r.double_click(p);
-    assert_eq!(r.sel(b), Selection::default());
-    r.frames(2);
-    let ctx = r.a.ctx.clone();
-    r.a.run_command(&ctx, Command::Undo);
-    r.a.run_command(&ctx, Command::Undo);
-    r.frames(2);
-    assert_eq!((r.sel(a), r.sel(b)), (sa, sb));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -312,6 +337,135 @@ fn derived_windows_keep_the_view() {
     assert!(
         f0.abs() < 1e-9 && f1 > 2600.0,
         "frequency zoom not carried: {f0} {f1}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-10 / U-3 / U-5 through `nav_plot` on a real Spectrum window: pinch zooms X, scrolling
+/// pans and stays inside the spectrum, a double-click on the frequency scale gives the full
+/// view, and a drag on the scale (not the plot) makes / moves the Fl/Fu pair.
+#[test]
+fn spectrum_plot_navigation() {
+    let d = tmp("spnav");
+    let mut r = Run::new();
+    let a = r.open(&wav(&d, "a.wav", 5, 16_000));
+    r.a.open_spectrum(a);
+    r.frames(2);
+    r.pump("spectrum", |a| {
+        a.spectra
+            .last()
+            .is_some_and(|s| !s.computing && s.full_x().is_some())
+    });
+    r.frames(4);
+    let sp = |r: &Run| {
+        let s = r.a.spectra.last().unwrap();
+        (s.full_x(), s.last_plot(), s.view_x())
+    };
+    let (full, plot, _) = sp(&r);
+    let (full, width) = (full.unwrap(), full.unwrap().1 - full.unwrap().0);
+    let near = |x: (f64, f64), y: (f64, f64)| {
+        (x.0 - y.0).abs() < width * 1e-3 && (x.1 - y.1).abs() < width * 1e-3
+    };
+    assert!(plot.width() > 50.0, "{plot:?}");
+    assert!(near(sp(&r).2, full), "starts full: {:?}", sp(&r).2);
+    // Pinch in at the centre.
+    r.frame(vec![Event::PointerMoved(plot.center())]);
+    r.frame(vec![Event::Zoom(4.0)]);
+    r.frames(3);
+    let (_, _, v) = sp(&r);
+    assert!(v.1 - v.0 < 0.5 * width, "zoomed in: {v:?}");
+    let span = v.1 - v.0;
+    // Scroll a long way both ways: the span stays, the view stays inside the spectrum.
+    for dir in [-1.0f32, 1.0] {
+        for _ in 0..20 {
+            r.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dir * 400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        r.frames(20);
+        let (_, _, v) = sp(&r);
+        assert!((v.1 - v.0 - span).abs() < span * 1e-3, "span kept: {v:?}");
+        assert!(
+            v.0 >= full.0 - width * 1e-3 && v.1 <= full.1 + width * 1e-3,
+            "inside: {v:?} {full:?}"
+        );
+        assert!(
+            (v.0 - full.0).abs() < width * 1e-3 || (v.1 - full.1).abs() < width * 1e-3,
+            "at an end: {v:?}"
+        );
+    }
+    // A double-click on the frequency scale: the full view.
+    let y = plot.bottom() + 8.0;
+    r.double_click(pos2(plot.center().x, y));
+    assert!(near(sp(&r).2, full), "full view: {:?}", sp(&r).2);
+    // A drag on the scale makes a pair (the scale, not the plot, takes the press).
+    let f_of = |x: f32| full.0 + f64::from((x - plot.left()) / plot.width()) * width;
+    let (x0, x1) = (
+        plot.left() + 0.3 * plot.width(),
+        plot.left() + 0.5 * plot.width(),
+    );
+    r.drag(pos2(x0, y), pos2(x1, y));
+    let (lo, hi) = r.a.spectra.last().unwrap().markers().expect("Fl/Fu");
+    assert!(
+        (lo - f_of(x0)).abs() < width * 0.02 && (hi - f_of(x1)).abs() < width * 0.02,
+        "{lo} {hi}"
+    );
+    // Between the markers: both move, the width stays.
+    let xm = (x0 + x1) / 2.0;
+    r.drag(pos2(xm, y), pos2(xm + 0.1 * plot.width(), y));
+    let (lo2, hi2) = r.a.spectra.last().unwrap().markers().unwrap();
+    assert!(((hi2 - lo2) - (hi - lo)).abs() < width * 1e-6, "width kept");
+    assert!(lo2 > lo + width * 0.05, "moved: {lo} → {lo2}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-4: no inheritance on Redo (the result comes back under its own id, with its own view,
+/// not the source's current one); a real resample keeps the source's time span.
+#[test]
+fn inheritance_only_for_new_results() {
+    let d = tmp("redo");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    let zoom = |r: &mut Run, id: DocId, range: [f64; 4]| {
+        r.a.views
+            .get_mut(&id)
+            .unwrap()
+            .sono
+            .restore_session(&SonoState {
+                range: Some(range),
+                ..Default::default()
+            });
+        r.frames(2);
+    };
+    zoom(&mut r, id, [0.4, 0.9, 0.0, 4000.0]);
+    // A real resample to 11025 Hz (another sample rate, the same seconds).
+    let mut op = Operation::new(OpKind::Resample);
+    op.params.sr = Some(11_025.0);
+    let rs = r.run_op(id, op);
+    r.frames(3);
+    let [t0, t1, ..] = r.range(rs);
+    assert!(
+        (t0 - 0.4).abs() < 1e-3 && (t1 - 0.9).abs() < 1e-3,
+        "resampled: {t0} {t1}"
+    );
+    // Another view on the source, then Undo / Redo of the resample.
+    zoom(&mut r, id, [1.0, 1.3, 0.0, 4000.0]);
+    let ctx = r.a.ctx.clone();
+    r.a.run_command(&ctx, Command::Undo);
+    r.frames(2);
+    assert!(!r.a.graph.contains(rs));
+    r.a.run_command(&ctx, Command::Redo);
+    r.pump("redo", |a| a.graph.contains(rs));
+    r.frames(3);
+    let [t0, t1, ..] = r.range(rs);
+    assert!(
+        (t0 - 1.0).abs() > 1e-3 || (t1 - 1.3).abs() > 1e-3,
+        "Redo must not take over the source's view: {t0} {t1}"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

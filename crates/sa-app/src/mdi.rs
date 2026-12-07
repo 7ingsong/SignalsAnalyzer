@@ -44,8 +44,9 @@ const PLACE_FRAMES: u8 = 2;
 
 /// Width of a minimized window lined up by Arrange icons, points.
 pub const ICON_W: f32 = 220.0;
-/// Height reserved per row of minimized windows (a title bar and the 4-point frame), points.
-pub const ICON_H: f32 = 36.0;
+/// Height reserved per row of minimized windows: the real height of a minimized window (a
+/// 32-point title bar and the [`FRAME_W`] frame above and below), points.
+pub const ICON_H: f32 = 32.0 + 2.0 * FRAME_W;
 /// Gap between arranged windows, points.
 const GAP: f32 = 4.0;
 /// Width of an inner window's frame, points (U-6; coloured per file, G-10).
@@ -2053,7 +2054,7 @@ mod tests {
         assert!(h.mdi.is_collapsed(h.id));
         assert!((r.width() - ICON_W).abs() < 2.0, "{r:?}");
         assert!(
-            r.height() <= ICON_H + 4.0 && r.bottom() <= AREA.bottom() + 1.0,
+            r.height() <= ICON_H && r.bottom() <= AREA.bottom() + 1.0,
             "{r:?}"
         );
         assert!(r.top() > AREA.bottom() - ICON_H - 2.0 * GAP - 1.0, "{r:?}");

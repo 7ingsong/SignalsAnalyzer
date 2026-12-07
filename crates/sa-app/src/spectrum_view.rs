@@ -55,6 +55,8 @@ pub struct SpectrumWin {
     all_peaks: SpectrumPeaks,
     ranking: PeakRanking,
     markers: Option<(f64, f64)>,
+    /// Fl/Fu hidden by a double-click (U-2).
+    marker_stash: Option<(f64, f64)>,
     drag: Option<f64>,
     /// Both markers dragged on the frequency scale (U-5): markers and frequency at the press.
     move_both: Option<((f64, f64), f64)>,
@@ -66,6 +68,12 @@ pub struct SpectrumWin {
     beta: f64,
     pending_x: Option<(f64, f64)>,
     readout: String,
+    /// Screen rectangle of the plot in the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_plot: egui::Rect,
+    /// Visible frequency range in the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_x: (f64, f64),
     zoomed_once: bool,
 }
 
@@ -131,6 +139,7 @@ impl SpectrumWin {
             all_peaks: SpectrumPeaks::default(),
             ranking: PeakRanking::Prominence,
             markers: None,
+            marker_stash: None,
             drag: None,
             move_both: None,
             full_now: false,
@@ -140,6 +149,8 @@ impl SpectrumWin {
             beta: 8.0,
             pending_x: None,
             readout: String::new(),
+            last_plot: egui::Rect::NOTHING,
+            last_x: (0.0, 0.0),
             zoomed_once: false,
         }
     }
@@ -436,10 +447,35 @@ impl SpectrumWin {
             drag = None;
             self.move_both = None;
         }
-        if xs.hovered() {
+        // Cursor as on the sonogram's scales: between the markers → grab both, elsewhere
+        // (on a marker, or a new pair) → resize.
+        if xs.dragged() && self.move_both.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if xs.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if let Some(p) = xs.hover_pos() {
+            let px =
+                markers.map(|(a, c)| (tr.position_from_point_x(a), tr.position_from_point_x(c)));
+            ui.ctx().set_cursor_icon(
+                match crate::markers::scale_hit(px, p.x, crate::markers::PICK_PX) {
+                    crate::markers::ScaleHit::Between => egui::CursorIcon::Grab,
+                    _ => egui::CursorIcon::ResizeHorizontal,
+                },
+            );
+        }
+        // New markers: a double-click no longer brings back the old ones.
+        if nav.plot.response.drag_started() || xs.drag_started() {
+            self.marker_stash = None;
+        }
+        // Double-click in the plot: Fl/Fu off, again: back on (U-2).
+        if nav.plot.response.double_clicked() {
+            drag = None;
+            self.move_both = None;
+            crate::markers::toggle_pair(&mut markers, &mut self.marker_stash);
         }
         let resp = nav.plot;
+        self.last_plot = resp.response.rect;
+        self.last_x = (tr.bounds().min()[0], tr.bounds().max()[0]);
         self.markers = markers;
         self.drag = drag;
         self.readout = readout;
@@ -477,24 +513,31 @@ impl SpectrumWin {
     }
 
     /// Frequency range of the computed spectrum.
-    fn full_x(&self) -> Option<(f64, f64)> {
+    pub(crate) fn full_x(&self) -> Option<(f64, f64)> {
         let r = self.result.as_ref()?;
         (r.db.len() > 1).then(|| (r.f0, r.f0 + r.df * (r.db.len() - 1) as f64))
     }
 
-    /// Clear the Fl/Fu markers (a double-click in any plot, U-2); returns the old ones.
-    pub fn take_markers(&mut self) -> Option<(f64, f64)> {
-        self.drag = None;
-        self.move_both = None;
-        self.markers.take()
-    }
-
-    /// Set the Fl/Fu markers (a second double-click brings them back, U-2).
+    /// Set the Fl/Fu markers (tests).
+    #[cfg(test)]
     pub fn set_markers(&mut self, m: Option<(f64, f64)>) {
         self.markers = m;
     }
 
-    /// The Fl/Fu markers.
+    /// Screen rectangle of the plot in the last frame (tests).
+    #[cfg(test)]
+    pub fn last_plot(&self) -> egui::Rect {
+        self.last_plot
+    }
+
+    /// Visible frequency range of the last frame (tests).
+    #[cfg(test)]
+    pub fn view_x(&self) -> (f64, f64) {
+        self.last_x
+    }
+
+    /// The Fl/Fu markers (tests).
+    #[cfg(test)]
     pub fn markers(&self) -> Option<(f64, f64)> {
         self.markers
     }

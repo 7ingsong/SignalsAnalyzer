@@ -8,8 +8,8 @@
 //!   zooms Y where a plot has a zoomable Y;
 //! * panning stays inside the signal ([`clamp_range`]; the sonogram keeps SA's black area past
 //!   the end, see [`crate::view_state`]);
-//! * a double-click on a scale gives the full view, a double-click in the plot area clears the
-//!   markers of every window ([`request_clear_markers`], carried out by the app);
+//! * a double-click on a scale gives the full view; a double-click in the plot area turns that
+//!   window's markers off / back on (U-2; each window does it with [`crate::markers::toggle`]);
 //! * the "Zoom: full reset" button ([`zoom_reset_button`]).
 //!
 //! The egui_plot windows (Spectrum, AOF, FSK trace, OFDM review) get all of it through
@@ -381,25 +381,7 @@ pub fn octave_steps(acc: &mut f64, factor: f64) -> i32 {
     n as i32
 }
 
-// ------------------------------------------------------------------ markers / full view
-
-/// Key of the "clear the markers of every window" request in the context's memory.
-fn clear_key() -> egui::Id {
-    egui::Id::unique("sa_clear_all_markers")
-}
-
-/// A double-click in a plot area (U-2): the app clears the markers of every window at the
-/// end of the frame ([`take_clear_markers`]).
-pub fn request_clear_markers(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(clear_key(), true));
-    ctx.request_repaint();
-}
-
-/// `true` once after [`request_clear_markers`] (the request is removed).
-pub fn take_clear_markers(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|d| d.remove_temp::<bool>(clear_key()))
-        .unwrap_or(false)
-}
+// ------------------------------------------------------------------ full view
 
 /// Tooltip of the full-view button (U-3).
 pub const ZOOM_RESET_TIP: &str = "Zoom: full reset (full view); also a double-click on a scale";
@@ -458,7 +440,14 @@ pub fn plot_scales(whole: egui::Rect, frame: egui::Rect) -> (egui::Rect, egui::R
 /// zoom, boxed zoom and double-click reset are off; the wheel pans / zooms X inside
 /// `spec.full_x` ([`nav_range`]; a middle-drag pan is kept inside too), Alt zooms Y when
 /// `spec.full_y` is set, a double-click on a scale (or `spec.full_now`) shows the full view,
-/// a double-click in the plot asks the app to clear every window's markers.
+/// a double-click in the plot is left to the caller (`plot.response.double_clicked()`: that
+/// window's markers off / on, U-2).
+///
+/// **Assumption:** the plot keeps egui_plot's default axis placement — the X axis at the
+/// bottom, the Y axis on the left ([`plot_scales`] takes the strips under and left of the
+/// data area as the scales). A plot with `x_axis_position(Top)` / `y_axis_position(Right)`
+/// would get empty or wrong strips (no scale double-click, no Spectrum scale drag). Every
+/// caller (Spectrum, AOF, FSK trace, OFDM review) uses the defaults.
 pub fn nav_plot<'a, R>(
     ui: &mut egui::Ui,
     plot: egui_plot::Plot<'a>,
@@ -564,9 +553,6 @@ pub fn nav_plot<'a, R>(
     if x_scale.double_clicked() || y_scale.double_clicked() {
         ui.data_mut(|d| d.insert_temp(full_key, true));
         ui.ctx().request_repaint();
-    }
-    if plot.response.double_clicked() {
-        request_clear_markers(ui.ctx());
     }
     NavResponse { plot, x_scale }
 }

@@ -1708,13 +1708,22 @@ fn levels_nav(
     let mut spp = spp;
     let mut bpp = None;
     let steps = crate::plot_util::octave_steps(acc, w.zoom_x);
-    if steps != 0 {
-        let b = (spp.round() as usize).clamp(1, MAX_BPP);
-        let nb = if steps > 0 {
-            (b >> steps.min(31)).max(1)
-        } else {
-            b.saturating_mul(1 << (-steps).min(16)).min(MAX_BPP)
-        };
+    // Computed from the current `spp` (the automatic fit may be below 1 bit per pixel): a
+    // zoom-in never raises it, a zoom-out never lowers it.
+    let nb = if steps > 0 && spp > 1.0 {
+        let k = 2f64.powi(steps.min(31));
+        Some(((spp / k).round() as usize).clamp(1, MAX_BPP))
+    } else if steps < 0 {
+        let k = 2f64.powi((-steps).min(16));
+        Some(
+            ((spp * k).round() as usize)
+                .clamp(1, MAX_BPP)
+                .max(spp.ceil() as usize),
+        )
+    } else {
+        None
+    };
+    if let Some(nb) = nb.filter(|&nb| nb as f64 != spp) {
         // The symbol under the pointer stays there.
         pos += x * (spp - nb as f64);
         spp = nb as f64;
@@ -2103,8 +2112,21 @@ mod tests {
         let mut acc = 0.0;
         assert_eq!(
             levels_nav((0, 1.0), &z(4.0), &mut acc, 0.0, 500.0, 10).1,
+            None
+        );
+        assert_eq!(
+            levels_nav((0, 3.0), &z(4.0), &mut acc, 0.0, 500.0, 10).1,
             Some(1)
         );
+        // Automatic fit below 1 bit per pixel: a pinch-in never zooms out (0.25 → 1 was
+        // the bug); a zoom-out goes to 1 bit per pixel.
+        let mut acc = 0.0;
+        assert_eq!(
+            levels_nav((50, 0.25), &z(2.0), &mut acc, 10.0, 500.0, 100),
+            (0, None)
+        );
+        let (_, b) = levels_nav((0, 0.25), &z(0.5), &mut acc, 0.0, 500.0, 100);
+        assert_eq!(b, Some(1));
         let (_, b) = levels_nav((0, 900.0), &z(0.5), &mut acc, 0.0, 500.0, 10);
         assert_eq!(b, Some(MAX_BPP));
         // Scroll: 10 points at 3 symbols per pixel = 30 symbols; inside the signal.

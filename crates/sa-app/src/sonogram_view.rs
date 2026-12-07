@@ -289,6 +289,8 @@ pub struct SonogramView {
     last_plot_w: Option<f32>,
     /// Popup menu and lower toolbar variant.
     pub mode: SonoMode,
+    /// Markers hidden by a double-click (M-1, U-2).
+    stash: Option<Selection>,
     drag: Option<Drag>,
     /// Exact tiles missing in the last frame (0 = the image is complete).
     missing: usize,
@@ -398,6 +400,7 @@ impl SonogramView {
             fit_hop: None,
             last_plot_w: None,
             mode: SonoMode::Main,
+            stash: None,
             drag: None,
             missing: 0,
             total: 0,
@@ -1420,6 +1423,10 @@ impl SonogramView {
                         self.view.full_freq(),
                     )
                 };
+                if d != Drag::Pan {
+                    // New markers: a double-click no longer brings back the old ones.
+                    self.stash = None;
+                }
                 self.drag = Some(d);
             }
         }
@@ -1454,10 +1461,10 @@ impl SonogramView {
             self.label_drag = None;
         }
 
-        // Double-click in the plot: the markers of every window off (U-2, done by the app);
+        // Double-click in the plot: this window's markers off, again: back on (M-1, U-2);
         // on a scale: the full view (U-10).
         if resp.double_clicked() {
-            crate::plot_util::request_clear_markers(ui.ctx());
+            markers::toggle(sel, &mut self.stash);
         }
         if fresp.double_clicked() || tresp.double_clicked() {
             self.view.reset();

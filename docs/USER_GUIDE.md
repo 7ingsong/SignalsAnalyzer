@@ -209,7 +209,7 @@ or off in every sonogram window.
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
 | Left-drag on the frequency scale | The same for the H markers |
-| Double-click in the plot | The markers of **every** window off (sonogram, WF, Harmonics, Spectrum Fl/Fu); when no window has markers, a double-click brings back the ones it cleared. Undo (⌘Z) also brings back the V/H markers |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
@@ -228,8 +228,8 @@ OFDM triangle and review):
   frequency, WF: vertical scale, AOF: frequency);
 * panning stays inside the signal. Only the sonogram can show a little black area past the
   ends of the record, as in SA;
-* a double-click on a scale gives the full view, a double-click in the plot clears the
-  markers of every window;
+* a double-click on a scale gives the full view, a double-click in the plot hides that
+  window's markers (again: shows them);
 * the red ✕ button (**Zoom: full reset**) next to the zoom buttons gives the full view.
 * Exceptions: VMW keeps its X axis (one period per row), so any scroll moves through the
   file; the FSK level display zooms by octaves of bits per pixel (halving or doubling).
@@ -237,7 +237,8 @@ OFDM triangle and review):
 **Windows made by an operation** open with the time span of the window they came from when
 the result has the same duration (a resampled result: the same seconds); the frequency zoom is
 kept only when the operation does not move frequencies (filters, Copy, Resample, limiter,
-derivative) and the band still fits.
+derivative) and the band still fits. A source showing its whole record gives a result showing
+its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with their own view.
 
 Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
 window frames are 4 points wide in the colour of their file.
@@ -371,7 +372,7 @@ and |z| for I/Q signals) with:
 * Zoom to V, Full, Auto Y or Scale / Offset, Full screen; the red ✕ shows the whole signal
   (vertical scale 1);
 * the wheel as in every plot: scroll pans, pinch or ⌘ + wheel zooms at the pointer,
-  ⌥ + wheel changes the vertical scale; a double-click clears the markers of every window;
+  ⌥ + wheel changes the vertical scale; a double-click hides this window's V markers (again: shows them);
 * **LPF** (cut-off, cycles), **HPF** / DC block;
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
@@ -722,8 +723,8 @@ signals-analyzer --screenshot shot.png --size 1400x900 \
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
 * **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
   Quick.
-* **Double-click** in a plot clears the markers of every window (a second one brings them
-  back) instead of SA's "combine markers".
+* **Double-click** in a plot hides that window's markers (a second one brings them back)
+  instead of SA's "combine markers".
 * The WF window has no time scale, so dragging on a scale (both markers at once) is only in the
   sonogram, Harmonics and Spectrum windows.
 * **PhasePlane AFC**: with about 5 Hz/s carrier drift plus a large carrier error, PSK-8/16 can

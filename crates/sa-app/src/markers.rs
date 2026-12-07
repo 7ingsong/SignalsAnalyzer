@@ -16,9 +16,8 @@
 //!   a marker → moves only that one, elsewhere → a new pair ([`scale_hit`], [`begin_scale`]);
 //! * middle-drag, wheel / two-finger scroll → pan time (the wheel rules of every plot:
 //!   [`crate::plot_util`], U-10);
-//! * double-click in the plot → the markers of **every** window off (U-2; a double-click when
-//!   no window has markers brings back the ones it cleared); double-click on a scale → full
-//!   view;
+//! * double-click in the plot → this window's markers off, again → back on (M-1; U-2: the
+//!   same in every window with markers); double-click on a scale → full view;
 //! * right click (no drag) → context menu.
 
 use sa_core::Selection;
@@ -359,27 +358,23 @@ pub fn update_moved(
     }
 }
 
-/// Double-click in a plot (U-2): `cur` holds the markers of every window that can have
-/// markers (`key` names the window). If any window has markers, all are cleared and the ones
-/// that had markers go to `stash`; if none has, the stashed markers come back to the windows
-/// that still exist (a second double-click undoes the first, as SA's M-1 toggle did for one
-/// window). Returns the new markers of the windows that change.
-pub fn clear_or_restore<K: PartialEq + Clone>(
-    cur: &[(K, Selection)],
-    stash: &mut Vec<(K, Selection)>,
-) -> Vec<(K, Selection)> {
-    let has = |s: &Selection| s.time.is_some() || s.freq.is_some();
-    if cur.iter().any(|(_, s)| has(s)) {
-        *stash = cur.iter().filter(|(_, s)| has(s)).cloned().collect();
-        cur.iter()
-            .filter(|(_, s)| has(s))
-            .map(|(k, _)| (k.clone(), Selection::default()))
-            .collect()
-    } else {
-        std::mem::take(stash)
-            .into_iter()
-            .filter(|(k, _)| cur.iter().any(|(c, _)| c == k))
-            .collect()
+/// Double-click in a window's plot (M-1, U-2 — in every window with markers): this window's
+/// markers off (remembered in `stash`), or, when it has none, the stashed ones back on.
+pub fn toggle(sel: &mut Selection, stash: &mut Option<Selection>) {
+    if sel.time.is_some() || sel.freq.is_some() {
+        *stash = Some(*sel);
+        *sel = Selection::default();
+    } else if let Some(s) = stash.take() {
+        *sel = s;
+    }
+}
+
+/// [`toggle`] for a pair of markers of one axis (Spectrum Fl/Fu).
+pub fn toggle_pair<T: Copy>(pair: &mut Option<T>, stash: &mut Option<T>) {
+    if pair.is_some() {
+        *stash = pair.take();
+    } else if let Some(p) = stash.take() {
+        *pair = Some(p);
     }
 }
 
@@ -387,8 +382,8 @@ pub fn clear_or_restore<K: PartialEq + Clone>(
 pub const HINT: &str = "Drag: V×H rectangle (horizontal drag: V, vertical: H) · Shift-drag / \
                         right-drag: H markers · drag a line to move it · drag on a scale: \
                         between the markers moves both, on a marker moves it, elsewhere a new \
-                        pair · double-click in a plot: markers of every window off (again: \
-                        back on) · double-click on a scale: full view";
+                        pair · double-click in a plot: this window's markers off / on · \
+                        double-click on a scale: full view";
 
 #[cfg(test)]
 mod tests {
@@ -524,33 +519,30 @@ mod tests {
         assert_eq!((r.time, r.freq), (Some((5000, 6000)), sel().freq));
     }
 
-    /// U-2: one double-click clears the markers of every window; the next one (nothing has
-    /// markers) brings them back to the windows that still exist.
+    /// U-2 / M-1: a double-click turns this window's markers off, the next one back on.
     #[test]
-    fn double_click_clears_every_window() {
-        let h = Selection::default().with_freq(10.0, 20.0);
-        let mut stash = Vec::new();
-        let cur = vec![(1, sel()), (2, Selection::default()), (3, h)];
-        let out = clear_or_restore(&cur, &mut stash);
-        assert_eq!(
-            out,
-            vec![(1, Selection::default()), (3, Selection::default())]
-        );
-        assert_eq!(stash, vec![(1, sel()), (3, h)]);
-        // Window 3 closed meanwhile: only window 1 gets its markers back.
-        let cur = vec![(1, Selection::default()), (2, Selection::default())];
-        assert_eq!(clear_or_restore(&cur, &mut stash), vec![(1, sel())]);
-        assert!(stash.is_empty());
-        // Nothing to restore: nothing changes.
-        assert!(clear_or_restore(&cur, &mut stash).is_empty());
-        // New markers after a clear: the next double-click clears them (and stashes them).
-        let mut stash = vec![(1, sel())];
-        let cur = vec![(1, Selection::default()), (2, h)];
-        assert_eq!(
-            clear_or_restore(&cur, &mut stash),
-            vec![(2, Selection::default())]
-        );
-        assert_eq!(stash, vec![(2, h)]);
+    fn double_click_toggles() {
+        let mut s = sel();
+        let mut stash = None;
+        toggle(&mut s, &mut stash);
+        assert_eq!(s, Selection::default());
+        toggle(&mut s, &mut stash);
+        assert_eq!(s, sel());
+        assert!(stash.is_none());
+        // Nothing to restore: stays empty.
+        let mut e = Selection::default();
+        toggle(&mut e, &mut stash);
+        assert_eq!(e, Selection::default());
+        // Fl/Fu pair of the Spectrum.
+        let (mut p, mut st) = (Some((1.0, 2.0)), None);
+        toggle_pair(&mut p, &mut st);
+        assert_eq!((p, st), (None, Some((1.0, 2.0))));
+        toggle_pair(&mut p, &mut st);
+        assert_eq!((p, st), (Some((1.0, 2.0)), None));
+        toggle_pair(&mut p, &mut st);
+        p = Some((5.0, 6.0));
+        toggle_pair(&mut p, &mut st);
+        assert_eq!(st, Some((5.0, 6.0)));
     }
 
     /// U-5: a press on a scale between the markers, on one of them, or elsewhere.
