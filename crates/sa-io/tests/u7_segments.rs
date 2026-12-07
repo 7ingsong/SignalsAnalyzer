@@ -6,7 +6,9 @@
 //! of a sparse multi-gigabyte file is read without touching the rest of it.
 
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use sa_core::{Complex32, Samples};
 use sa_io::sigmf::{self, Recording};
