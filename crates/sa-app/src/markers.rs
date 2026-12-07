@@ -353,6 +353,45 @@ pub fn pan_anchor(
     }
 }
 
+/// U-13 for a continuous axis (the Spectrum's Fl/Fu, Hz): the pair `pair` after the view
+/// panned by `d` (positive: towards higher values), so it keeps its screen place. Both
+/// markers move by the same amount (the width is kept exactly) and the pair stops at the ends
+/// of `(lo, hi)` keeping its width; a pair partly outside the range is not pulled further
+/// out. Zooming never calls this.
+pub fn follow_pan_f64(pair: (f64, f64), d: f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let (a, b) = (pair.0.min(pair.1), pair.0.max(pair.1));
+    if !d.is_finite() || !(lo.is_finite() && hi.is_finite()) {
+        return (a, b);
+    }
+    let d = d.min((hi - b).max(0.0)).max((lo - a).min(0.0));
+    (a + d, b + d)
+}
+
+/// The pan between two frames of a plot whose view `prev` became `cur` inside the axis range
+/// `full` (U-13): `Some(Δ)` when the view only moved (same span, `Δ` = shift of its start),
+/// `None` when the span changed (a zoom, the full view) or nothing moved. Both views are
+/// first moved inside `full` (span kept, as `plot_util::clamp_range`), so a drag-pan that
+/// goes past an end for a frame (egui_plot) and snaps back moves nothing in total.
+pub fn view_pan(prev: (f64, f64), cur: (f64, f64), full: (f64, f64)) -> Option<f64> {
+    let (fa, fb) = (full.0.min(full.1), full.0.max(full.1));
+    let width = fb - fa;
+    if !(width > 0.0 && width.is_finite()) {
+        return None;
+    }
+    let inside = |(lo, hi): (f64, f64)| -> Option<(f64, f64)> {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        let span = (hi - lo).abs().min(width);
+        let lo = lo.min(hi).clamp(fa, (fb - span).max(fa));
+        Some((lo, lo + span))
+    };
+    let (p, c) = (inside(prev)?, inside(cur)?);
+    let eps = width * 1e-9;
+    let d = c.0 - p.0;
+    ((c.1 - c.0 - (p.1 - p.0)).abs() <= eps && d.abs() > eps && d.is_finite()).then_some(d)
+}
+
 /// Sum of the moves of both markers from `old` to `new` (samples, either order).
 pub fn moved_by(old: (usize, usize), new: (usize, usize)) -> i64 {
     (new.0 as i64 + new.1 as i64) - (old.0 as i64 + old.1 as i64)
@@ -897,5 +936,70 @@ mod tests {
         assert_eq!(update(d, e, 1000, 100.0), e);
         // Small screen motion: nothing, whatever the values.
         assert_eq!(update_moved(d, e, 1000, 500.0, Some((2.0, 2.5))), e);
+    }
+
+    /// U-13, Spectrum: the Fl/Fu pair follows a pan by the same Δf (dF kept), stops at the
+    /// ends of the spectrum keeping dF, and a pair partly outside is not pulled further out.
+    #[test]
+    fn follow_pan_f64_keeps_width_and_stops_at_ends() {
+        let full = (0.0, 4000.0);
+        assert_eq!(
+            follow_pan_f64((1000.0, 1500.0), 250.0, full),
+            (1250.0, 1750.0)
+        );
+        assert_eq!(
+            follow_pan_f64((1500.0, 1000.0), -250.0, full),
+            (750.0, 1250.0)
+        );
+        // Clamped at the ends, width kept.
+        assert_eq!(
+            follow_pan_f64((3000.0, 3800.0), 500.0, full),
+            (3200.0, 4000.0)
+        );
+        assert_eq!(follow_pan_f64((100.0, 600.0), -500.0, full), (0.0, 500.0));
+        // Already at an end: stays.
+        assert_eq!(follow_pan_f64((0.0, 500.0), -10.0, full), (0.0, 500.0));
+        // Partly outside: not pulled further out, but may move inwards.
+        assert_eq!(
+            follow_pan_f64((3900.0, 4100.0), 50.0, full),
+            (3900.0, 4100.0)
+        );
+        assert_eq!(
+            follow_pan_f64((3900.0, 4100.0), -50.0, full),
+            (3850.0, 4050.0)
+        );
+        // Non-finite input: unchanged (ordered).
+        assert_eq!(follow_pan_f64((2.0, 1.0), f64::NAN, full), (1.0, 2.0));
+    }
+
+    /// U-13, Spectrum: only a view that moved with the same span is a pan; a zoom, the full
+    /// view or a frame past an end (snapping back) is not.
+    #[test]
+    fn view_pan_tells_pans_from_zooms() {
+        let full = (0.0, 4000.0);
+        assert_eq!(
+            view_pan((1000.0, 2000.0), (1100.0, 2100.0), full),
+            Some(100.0)
+        );
+        assert_eq!(
+            view_pan((1000.0, 2000.0), (900.0, 1900.0), full),
+            Some(-100.0)
+        );
+        assert_eq!(view_pan((1000.0, 2000.0), (1000.0, 2000.0), full), None);
+        assert_eq!(
+            view_pan((1000.0, 2000.0), (1100.0, 1900.0), full),
+            None,
+            "zoom"
+        );
+        assert_eq!(view_pan((1000.0, 2000.0), full, full), None, "full view");
+        // Past the end (egui_plot drag-pan for one frame): only the part inside counts.
+        assert_eq!(
+            view_pan((2900.0, 3900.0), (3200.0, 4200.0), full),
+            Some(100.0)
+        );
+        assert_eq!(view_pan((3000.0, 4000.0), (3200.0, 4200.0), full), None);
+        assert_eq!(view_pan((3200.0, 4200.0), (3000.0, 4000.0), full), None);
+        // No range yet.
+        assert_eq!(view_pan((0.0, 0.0), (1.0, 2.0), (0.0, 0.0)), None);
     }
 }

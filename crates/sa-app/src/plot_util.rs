@@ -481,7 +481,8 @@ fn markers_on_screen_id() -> egui::Id {
 }
 
 /// Options ▸ Markers stay on screen when scrolling (U-13): the app sets it from the settings;
-/// every time plot with V markers (sonogram and its Waveform strip, Harmonics, WF / ACF)
+/// every time plot with V markers (sonogram and its Waveform strip, Harmonics, WF / ACF) and
+/// the Spectrum window (Fl / Fu on frequency pans)
 /// reads it through [`markers_on_screen`].
 pub fn set_markers_on_screen(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(markers_on_screen_id(), on));

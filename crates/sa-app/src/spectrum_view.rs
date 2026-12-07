@@ -76,6 +76,9 @@ pub struct SpectrumWin {
     #[cfg_attr(not(test), allow(dead_code))]
     last_x: (f64, f64),
     zoomed_once: bool,
+    /// Frequency range of the spectrum in the last frame: a pan is only a view move on the
+    /// same range (U-13; a new result with another range is not a pan).
+    last_full: Option<(f64, f64)>,
 }
 
 /// Session state of a Spectrum window (E-5); the spectrum is recomputed.
@@ -153,6 +156,7 @@ impl SpectrumWin {
             last_plot: egui::Rect::NOTHING,
             last_x: (0.0, 0.0),
             zoomed_once: false,
+            last_full: None,
         }
     }
 
@@ -328,6 +332,7 @@ impl SpectrumWin {
                 Some(format!("{}\n{:.2}{unit}", format_hz(p.x, 3), p.y))
             });
         let pending = self.pending_x.take();
+        let jumped = pending.is_some();
         let result = self.result.clone();
         let mut markers = self.markers;
         let mut drag = self.drag;
@@ -492,8 +497,24 @@ impl SpectrumWin {
             crate::markers::toggle_pair(&mut markers, &mut self.marker_stash);
         }
         let resp = nav.plot;
+        let view = (tr.bounds().min()[0], tr.bounds().max()[0]);
+        // U-13: a pan of the frequency axis (wheel / trackpad, middle-drag) moves Fl/Fu by the
+        // same Δf, so they keep their screen place and dF; zooms, the full view and the Zoom
+        // to H / markers jumps do not. Not while a marker is being dragged.
+        if let Some(full) = full_x
+            && self.last_full == Some(full)
+            && !jumped
+            && drag.is_none()
+            && self.move_both.is_none()
+            && crate::plot_util::markers_on_screen(ui.ctx())
+            && let Some(m) = markers
+            && let Some(d) = crate::markers::view_pan(self.last_x, view, full)
+        {
+            markers = Some(crate::markers::follow_pan_f64(m, d, full));
+        }
+        self.last_full = full_x;
         self.last_plot = resp.response.rect;
-        self.last_x = (tr.bounds().min()[0], tr.bounds().max()[0]);
+        self.last_x = view;
         self.markers = markers;
         self.drag = drag;
         self.readout = readout;
@@ -540,6 +561,12 @@ impl SpectrumWin {
     #[cfg(test)]
     pub fn set_markers(&mut self, m: Option<(f64, f64)>) {
         self.markers = m;
+    }
+
+    /// Show the full view in the next frame, as the ✕ button (tests).
+    #[cfg(test)]
+    pub fn request_full_view(&mut self) {
+        self.full_now = true;
     }
 
     /// Screen rectangle of the plot in the last frame (tests).

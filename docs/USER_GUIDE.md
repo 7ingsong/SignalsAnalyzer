@@ -318,7 +318,13 @@ it, scroll to the next pulse and drag the other marker there for a long, accurat
 moves caused by scrolling are not Undo steps. The sonogram and its WF window share the markers:
 scrolling one window moves them once, and a marker fixed in the WF window also keeps its time
 when the sonogram scrolls (and the other way round). With the option off the markers keep their times and
-ride with the signal. (H markers do not move: the frequency axis has no scrolling.)
+ride with the signal. (The sonogram's H markers do not move: its frequency axis has no
+scrolling.) The **Spectrum** window does the same with its **Fl / Fu** markers: scrolling the
+frequency axis (wheel or two-finger scroll, middle-drag) moves both by the scrolled Δf, so they
+keep their place on the screen and dF; at the ends of the spectrum the pair stops (dF kept);
+zooming, ✕ and a double-click on the scale (full view), Zoom to H and Zoom to markers do not
+move them. The Spectrum's Fl / Fu belong to that window only (not to the document, not in
+Undo), so no other window moves with them.
 
 **Every plot works the same way** (sonogram, Harmonics, WF, Spectrum, AOF, FSK demodulator,
 OFDM triangle and review):
@@ -467,7 +473,7 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 | MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
 | ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (lag, 1/lag) |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
-| Spectrum | Tools ▸ Spectrum | Averaged spectrum: SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Right-click → Measurement of Freq of the Fl–Fu range |
+| Spectrum | Tools ▸ Spectrum | Averaged spectrum: SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers (they stay on screen when you scroll, as the V markers) and a peak list. Right-click → Measurement of Freq of the Fl–Fu range |
 | Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
 | Measurement of Freq | popup menu | The strongest line in V × H, better than 0.01 Hz on clean tones, with SNR and accuracy; **Set as Br / Set as Carrier / Copy** |
 | Correction of BR | popup menu | Resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) |

@@ -708,3 +708,169 @@ fn wf_lock_survives_a_sonogram_pan() {
     assert_eq!(w.locked_marker(), Some(20_000), "lock kept");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// U-13 in the Spectrum window: a pan of the frequency axis (wheel, middle-drag) moves Fl/Fu
+/// by the panned Δf (dF and screen place kept) without an Undo step; a zoom and the ✕ full
+/// view do not move them; the pair stops at the ends of the spectrum keeping dF; off, Fl/Fu
+/// keep their frequencies. A drag on the scale still moves them.
+#[test]
+fn spectrum_markers_follow_frequency_pans() {
+    let d = tmp("spectrum");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 9, 16_000));
+    r.frames(3);
+    r.a.open_spectrum(id);
+    r.frames(2);
+    r.pump("spectrum", |a| {
+        a.spectra
+            .last()
+            .is_some_and(|s| !s.computing && s.full_x().is_some())
+    });
+    r.frames(4);
+    let sp = |r: &Run| {
+        let s = r.a.spectra.last().unwrap();
+        (s.full_x().unwrap(), s.last_plot(), s.view_x(), s.markers())
+    };
+    let (full, plot, ..) = sp(&r);
+    let width = full.1 - full.0;
+    let c = plot.center();
+    let x_of = |f: f64, v: (f64, f64)| {
+        f64::from(plot.left()) + (f - v.0) / (v.1 - v.0) * f64::from(plot.width())
+    };
+    let set = |r: &mut Run, m: (f64, f64)| {
+        r.a.spectra.last_mut().unwrap().set_markers(Some(m));
+        r.frames(2);
+    };
+    // Zoom in (Cmd + wheel) around the centre.
+    for _ in 0..3 {
+        r.wheel(c, egui::vec2(0.0, 100.0), Modifiers::COMMAND);
+    }
+    let (_, _, v, _) = sp(&r);
+    let span = v.1 - v.0;
+    assert!(span < 0.6 * width, "zoomed in: {v:?}");
+    assert!(
+        v.0 > full.0 + 0.1 * span && v.1 < full.1 - 0.1 * span,
+        "room to pan: {v:?}"
+    );
+    let m0 = (v.0 + 0.4 * span, v.0 + 0.6 * span);
+    set(&mut r, m0);
+    let depth = r.a.history.depth();
+    let sel = r.sel(id);
+    // Wheel pan.
+    r.wheel(c, egui::vec2(0.0, -40.0), Modifiers::NONE);
+    let (_, _, v1, m1) = sp(&r);
+    let m1 = m1.unwrap();
+    let df = v1.0 - v.0;
+    assert!(df.abs() > span * 0.01, "panned: {v:?} -> {v1:?}");
+    assert!(
+        ((v1.1 - v1.0) - span).abs() < span * 1e-6,
+        "a pan, not a zoom"
+    );
+    assert!(
+        ((m1.1 - m1.0) - (m0.1 - m0.0)).abs() < 1e-6,
+        "dF kept: {m1:?}"
+    );
+    assert!(
+        (m1.0 - m0.0 - df).abs() < span * 1e-6,
+        "moved by df: {m1:?}"
+    );
+    assert!(
+        (x_of(m1.0, v1) - x_of(m0.0, v)).abs() < 0.5,
+        "same screen place"
+    );
+    assert_eq!(r.a.history.depth(), depth, "no Undo step from a pan");
+    assert_eq!(r.sel(id), sel, "the document's markers untouched");
+    // Middle-drag pan (the content follows the pointer: dragging left shows higher
+    // frequencies).
+    r.frame(vec![Event::PointerMoved(c)]);
+    r.button(c, PointerButton::Middle, true);
+    for k in 1..=10 {
+        r.frame(vec![Event::PointerMoved(
+            c + egui::vec2(-8.0 * k as f32, 0.0),
+        )]);
+    }
+    r.button(c + egui::vec2(-80.0, 0.0), PointerButton::Middle, false);
+    r.frames(3);
+    let (_, _, v2, m2) = sp(&r);
+    let m2 = m2.unwrap();
+    assert!(
+        (v2.0 - v1.0).abs() > span * 0.01,
+        "middle-drag panned: {v1:?} -> {v2:?}"
+    );
+    assert!(
+        ((v2.1 - v2.0) - span).abs() < span * 1e-6,
+        "a pan, not a zoom"
+    );
+    assert!(((m2.1 - m2.0) - (m0.1 - m0.0)).abs() < 1e-6, "dF kept");
+    assert!(
+        (x_of(m2.0, v2) - x_of(m0.0, v)).abs() < 0.5,
+        "same screen place after a middle-drag: {m2:?} {v2:?}"
+    );
+    // A zoom does not move them, nor does the full view.
+    r.wheel(c, egui::vec2(0.0, -100.0), Modifiers::COMMAND);
+    let (_, _, vz, mz) = sp(&r);
+    assert!(((vz.1 - vz.0) - span).abs() > span * 1e-3, "zoomed: {vz:?}");
+    assert_eq!(mz, Some(m2), "zoom does not move Fl/Fu");
+    r.a.spectra.last_mut().unwrap().request_full_view();
+    r.frames(3);
+    let (_, _, vf, mf) = sp(&r);
+    assert!(
+        (vf.1 - vf.0 - width).abs() < width * 1e-6,
+        "full view: {vf:?}"
+    );
+    assert_eq!(mf, Some(m2), "full view does not move Fl/Fu");
+    // Clamp: zoomed in, markers near the upper end, pan a long way up.
+    for _ in 0..3 {
+        r.wheel(c, egui::vec2(0.0, 100.0), Modifiers::COMMAND);
+    }
+    let (_, _, v, _) = sp(&r);
+    let dm = 0.2 * (v.1 - v.0);
+    set(&mut r, (full.1 - 1.5 * dm, full.1 - 0.5 * dm));
+    for _ in 0..10 {
+        r.wheel(c, egui::vec2(0.0, -400.0), Modifiers::NONE);
+    }
+    let (_, _, v, m) = sp(&r);
+    assert!(
+        (v.1 - full.1).abs() < width * 1e-6,
+        "view at the upper end: {v:?}"
+    );
+    let m = m.unwrap();
+    assert!((m.1 - full.1).abs() < 1e-6, "stopped at the end: {m:?}");
+    assert!(((m.1 - m.0) - dm).abs() < 1e-6, "dF kept at the end");
+    // ... and at the lower end (markers off screen, below the view).
+    set(&mut r, (full.0 + 0.5 * dm, full.0 + 1.5 * dm));
+    for _ in 0..20 {
+        r.wheel(c, egui::vec2(0.0, 400.0), Modifiers::NONE);
+    }
+    let (_, _, v, m) = sp(&r);
+    assert!(
+        (v.0 - full.0).abs() < width * 1e-6,
+        "view at the lower end: {v:?}"
+    );
+    let m = m.unwrap();
+    assert!(
+        (m.0 - full.0).abs() < 1e-6,
+        "stopped at the lower end: {m:?}"
+    );
+    assert!(((m.1 - m.0) - dm).abs() < 1e-6, "dF kept at the lower end");
+    assert_eq!(r.a.history.depth(), depth, "still no Undo step");
+    // A drag between the markers on the frequency scale still moves both.
+    let y = plot.bottom() + 8.0;
+    let xm = x_of((m.0 + m.1) / 2.0, v) as f32;
+    r.drag(pos2(xm, y), pos2(xm + 60.0, y));
+    let md = sp(&r).3.unwrap();
+    assert!(md.0 > m.0 + 1.0, "scale drag moved them: {m:?} -> {md:?}");
+    assert!(
+        ((md.1 - md.0) - (m.1 - m.0)).abs() < 1e-6,
+        "dF kept by the drag"
+    );
+    // Off: Fl/Fu keep their frequencies.
+    r.set_on_screen(false);
+    let (_, _, v0, m) = sp(&r);
+    r.wheel(c, egui::vec2(0.0, -200.0), Modifiers::NONE);
+    let (_, _, v1, m1) = sp(&r);
+    assert!(v1.0 > v0.0 + 1.0, "panned: {v0:?} -> {v1:?}");
+    assert_eq!(m1, m, "off: markers keep their frequencies");
+    r.set_on_screen(true);
+    let _ = std::fs::remove_dir_all(&d);
+}
