@@ -37,6 +37,8 @@ mod u10_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
+mod u8_tester_tests;
+#[cfg(test)]
 mod u8_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
