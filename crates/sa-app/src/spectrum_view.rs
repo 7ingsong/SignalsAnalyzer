@@ -511,6 +511,8 @@ impl SpectrumWin {
             && let Some(d) = crate::markers::view_pan(self.last_x, view, full)
         {
             markers = Some(crate::markers::follow_pan_f64(m, d, full));
+            // The lines were drawn with last frame's values: draw them once more in place.
+            ui.ctx().request_repaint();
         }
         self.last_full = full_x;
         self.last_plot = resp.response.rect;
