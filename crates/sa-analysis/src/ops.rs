@@ -98,6 +98,9 @@ pub enum OpKind {
     /// frequency axis of the result, the lower marker at its bottom edge
     /// ([`resample::band_to_full`]).
     ShiftResampleBand,
+    /// U-1 Remove DC offset: subtract the exact mean of the record (I and Q separately)
+    /// ([`sa_dsp::dc::remove_dc`]); only 0 Hz changes.
+    RemoveDc,
     /// T-6 Quadrature amplitude detector (envelope) of the record or the V fragment.
     Envelope,
     /// T-7 Modified amplitude detector for the MFSK clock.
@@ -136,7 +139,7 @@ impl OpKind {
     /// The M2 signal-preparation operations (T-*) of the sonogram's lower toolbar, in toolbar
     /// order. The M3 measurement operations are in [`OpKind::ANALYSIS`]; [`OpKind::every`]
     /// iterates over both.
-    pub const ALL: [OpKind; 13] = [
+    pub const ALL: [OpKind; 14] = [
         OpKind::Filter,
         OpKind::RemoveBand,
         OpKind::RemoveRect,
@@ -150,6 +153,7 @@ impl OpKind {
         OpKind::Resample,
         OpKind::Shift,
         OpKind::ShiftResampleBand,
+        OpKind::RemoveDc,
     ];
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
@@ -188,6 +192,7 @@ impl OpKind {
             OpKind::Resample => "resample",
             OpKind::Shift => "shift",
             OpKind::ShiftResampleBand => "shift_resample",
+            OpKind::RemoveDc => "remove_dc",
             OpKind::Envelope => "envelope",
             OpKind::MfskClock => "mfsk_clock",
             OpKind::Acf => "acf",
@@ -212,6 +217,7 @@ impl OpKind {
                 return Some(OpKind::PhaseDetector);
             }
             "dhw" | "full_wave" | "rectify" => return Some(OpKind::DoubleHalfWave),
+            "dc" | "dc_offset" | "remove_dc_offset" => return Some(OpKind::RemoveDc),
             _ => {}
         }
         OpKind::every().find(|k| k.name() == s)
@@ -233,6 +239,7 @@ impl OpKind {
             OpKind::Resample => "Resample",
             OpKind::Shift => "Shift spectrum",
             OpKind::ShiftResampleBand => "Shift & resample to H band",
+            OpKind::RemoveDc => "Remove DC offset",
             OpKind::Envelope => "Envelope",
             OpKind::MfskClock => "MFSK clock",
             OpKind::Acf => "ACF",
@@ -287,6 +294,11 @@ impl OpKind {
                  frequency axis of the result, the lower marker at the bottom edge. Real: \
                  shifted to 0…Δf at SR = 2·Δf; I/Q: centred at SR = Δf (lower marker at \
                  −SR/2). The SR is rounded up to whole hertz."
+            }
+            OpKind::RemoveDc => {
+                "Remove DC offset: subtract the exact mean of the whole record (I and Q \
+                 separately for I/Q). Only 0 Hz changes: no filter, no transient, no phase \
+                 shift. The removed offset is shown in Info."
             }
             OpKind::Envelope => {
                 "Quadrature amplitude detector: envelope |z| of the analytic signal of the H band \
@@ -605,6 +617,23 @@ pub struct Derived {
 /// Largest deviation of a Filter / Remove band DC gain from 1 for its output to keep the
 /// phase detector's Hz scale (0.1 % of the absolute frequency).
 const DC_KEPT_TOL: f64 = 1e-3;
+
+/// Key of the removed DC offset in an operation record (Remove DC offset, and a file opened
+/// with "Remove DC offset"): `[dc]` for a real record, `[I, Q]` for I/Q, on the sample scale.
+pub const DC_KEY: &str = "dc";
+
+/// The DC offset removed by the document's operation record, if any (U-1): the Remove DC
+/// offset operation, or a file opened with "Remove DC offset".
+pub fn removed_dc(op: &OpRecord) -> Option<sa_dsp::dc::DcOffset> {
+    let v: Vec<f64> = op
+        .params
+        .get(DC_KEY)?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_f64())
+        .collect::<Option<_>>()?;
+    sa_dsp::dc::DcOffset::from_slice(&v)
+}
 
 /// Separator between a parent title and the operation label.
 pub const TITLE_SEP: &str = " ▸ ";
@@ -1426,6 +1455,11 @@ impl Operation {
                 carrier = Box::new(move |c| (c.abs() > fc).then_some(c));
                 (y, format!("HPF {} Hz", num(fc, 3)))
             }
+            OpKind::RemoveDc => {
+                let (y, dc) = sa_dsp::dc::remove_dc(x);
+                rec.insert(DC_KEY.into(), json!(dc.to_vec()));
+                (y, self.kind.label().to_string())
+            }
         };
         let mut signal = Signal::new(samples, out_sr, label.clone());
         signal.info.source_path = sig.info.source_path.clone();
@@ -1453,6 +1487,7 @@ impl Operation {
                 | OpKind::Resample
                 | OpKind::Lowpass
                 | OpKind::Highpass
+                | OpKind::RemoveDc
                 // … or moved by `freq_move`.
                 | OpKind::Shift
                 | OpKind::ShiftDown
@@ -1508,6 +1543,7 @@ impl Operation {
                 | OpKind::Derivative
                 | OpKind::Lowpass
                 | OpKind::Highpass
+                | OpKind::RemoveDc
                 | OpKind::Resample => parent.ofdm,
                 OpKind::Shift
                 | OpKind::ShiftDown
@@ -1945,5 +1981,49 @@ mod tests {
         let stop = |_: f32| std::ops::ControlFlow::Break(());
         let r = Operation::new(OpKind::Filter).apply(&s, &sel, &SignalParams::default(), &stop);
         assert_eq!(r.unwrap_err(), OpError::Cancelled);
+    }
+
+    #[test]
+    fn remove_dc_records_offset_and_keeps_params() {
+        let sr = 8000.0;
+        let tone = sa_gen::tone(sr, 16_000, 1000.0, 0.5, 0.0);
+        let x: sa_core::Samples = tone
+            .as_real()
+            .unwrap()
+            .iter()
+            .map(|&v| v + 0.25)
+            .collect::<Vec<f32>>()
+            .into();
+        let s = Signal::new(x, sr, "t");
+        let parent = SignalParams {
+            carrier: Some(Param::new(1000.0, ParamSource::Measured)),
+            baud_rate: Some(Param::new(100.0, ParamSource::Manual)),
+            rf_centre: Some(1e6),
+            ..SignalParams::default()
+        };
+        let op = Operation::parse("dc", &[]).unwrap();
+        assert_eq!(op.kind, OpKind::RemoveDc);
+        let d = op
+            .apply(&s, &Selection::default(), &parent, &no_progress)
+            .unwrap();
+        assert_eq!(d.record.name, "remove_dc");
+        let dc = removed_dc(&d.record).unwrap();
+        assert!((dc.i - 0.25).abs() < 1e-7 && dc.q.is_none(), "{dc:?}");
+        assert_eq!(d.label, "Remove DC offset");
+        assert_eq!(d.params.carrier, parent.carrier);
+        assert_eq!(d.params.baud_rate, parent.baud_rate);
+        assert_eq!(d.params.rf_centre, Some(1e6));
+        assert_eq!(d.signal.info.sample_rate, sr);
+        let y = d.signal.samples.as_real().unwrap();
+        let t = tone.as_real().unwrap();
+        assert!(y.iter().zip(t).all(|(a, b)| (a - b).abs() < 1e-6));
+        // I/Q: [I, Q].
+        let c = Signal::new(sa_gen::complex_tone(sr, 8000, 500.0, 0.5), sr, "c");
+        let d = op
+            .apply(&c, &Selection::default(), &parent, &no_progress)
+            .unwrap();
+        assert_eq!(d.record.params[DC_KEY].as_array().unwrap().len(), 2);
+        assert!(removed_dc(&d.record).unwrap().q.is_some());
+        assert_eq!(removed_dc(&OpRecord::new("copy", json!({}))), None);
     }
 }

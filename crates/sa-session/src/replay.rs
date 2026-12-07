@@ -282,7 +282,7 @@ fn step(
     progress: Progress<'_>,
 ) -> Result<Signal, StepError> {
     match &n.recipe {
-        Recipe::Open { source } => {
+        Recipe::Open { source, remove_dc } => {
             let rec = sources
                 .get(*source)
                 .ok_or_else(|| StepError::Failed(format!("no source {source}")))?;
@@ -296,7 +296,11 @@ fn step(
                 Some(SourceChoice::Use(p)) => p.clone(),
                 None => rec.path.clone(),
             };
-            open_source_inner(&path, &rec.open, progress)
+            let mut sig = open_source_inner(&path, &rec.open, progress)?;
+            if *remove_dc {
+                sig.samples = sa_dsp::dc::remove_dc(&sig.samples).0;
+            }
+            Ok(sig)
         }
         Recipe::Op {
             operation,
@@ -421,6 +425,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// U-1: an open recipe with `remove_dc` reads the file and removes its exact mean, like
+    /// the Remove DC offset operation on the plain open; the JSON keeps old files valid.
+    #[test]
+    fn open_with_remove_dc() {
+        let dir = tmpdir("dc");
+        let x: sa_core::Samples = sa_gen::tone(8000.0, 8000, 1000.0, 0.3, 0.0)
+            .as_real()
+            .unwrap()
+            .iter()
+            .map(|v| v + 0.05)
+            .collect::<Vec<f32>>()
+            .into();
+        let path = dir.join("dc.wav");
+        sa_io::write_wav_file_meta(&path, &x, 8000.0, sa_io::WavSampleFormat::Float32, None)
+            .unwrap();
+        let src = vec![SourceRecord {
+            path,
+            open: OpenSpec::wav(sa_io::ChannelSelection::LEFT),
+            fingerprint: None,
+        }];
+        let nodes = vec![
+            node(
+                0,
+                None,
+                Recipe::Open {
+                    source: 0,
+                    remove_dc: false,
+                },
+            ),
+            node(1, Some(0), op(OpKind::RemoveDc, |_| {})),
+            node(
+                2,
+                None,
+                Recipe::Open {
+                    source: 0,
+                    remove_dc: true,
+                },
+            ),
+        ];
+        let out = replay(&nodes, &src, &[], &HashMap::new(), &[0, 1, 2], &|_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let get = |id: u64| &out.nodes.iter().find(|n| n.id == id).unwrap().signal;
+        assert_eq!(get(0).samples, x);
+        assert_eq!(get(2).samples, get(1).samples);
+        assert_eq!(
+            get(2).samples,
+            sa_dsp::dc::remove_dc(&x).0,
+            "exact mean removed"
+        );
+        // Serialized only when set; a recipe without the key reads as `false`.
+        let plain = serde_json::to_string(&nodes[0].recipe).unwrap();
+        assert!(!plain.contains("remove_dc"), "{plain}");
+        let back: Recipe = serde_json::from_str(r#"{"kind": "open", "source": 3}"#).unwrap();
+        assert_eq!(
+            back,
+            Recipe::Open {
+                source: 3,
+                remove_dc: false
+            }
+        );
+        let on = serde_json::to_string(&nodes[2].recipe).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Recipe>(&on).unwrap(),
+            nodes[2].recipe
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Filter → Shift → Resample from a WAV: identical to running the operations directly;
     /// the closed middle node is computed but not returned.
     #[test]
@@ -436,7 +511,14 @@ mod tests {
         let shift = op(OpKind::Shift, |o| o.params.hz = Some(-250.5));
         let res = op(OpKind::Resample, |o| o.params.sr = Some(6000.0));
         let mut nodes = vec![
-            node(0, None, Recipe::Open { source: 0 }),
+            node(
+                0,
+                None,
+                Recipe::Open {
+                    source: 0,
+                    remove_dc: false,
+                },
+            ),
             node(1, Some(0), filt.clone()),
             node(2, Some(1), shift.clone()),
             node(5, Some(2), res.clone()),
@@ -501,9 +583,23 @@ mod tests {
             },
         ];
         let nodes = vec![
-            node(0, None, Recipe::Open { source: 0 }),
+            node(
+                0,
+                None,
+                Recipe::Open {
+                    source: 0,
+                    remove_dc: false,
+                },
+            ),
             node(1, Some(0), op(OpKind::Filter, |_| {})),
-            node(2, None, Recipe::Open { source: 1 }),
+            node(
+                2,
+                None,
+                Recipe::Open {
+                    source: 1,
+                    remove_dc: false,
+                },
+            ),
             node(
                 3,
                 None,

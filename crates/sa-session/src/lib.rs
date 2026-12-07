@@ -243,6 +243,10 @@ pub enum Recipe {
     Open {
         /// Source index.
         source: usize,
+        /// The exact mean was removed after reading ("Remove DC offset" of the Open file
+        /// dialog, U-1).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_dc: bool,
     },
     /// Apply `operation` to the parent document with the parent's selection and parameters at
     /// the time the operation ran.
@@ -275,7 +279,14 @@ impl Recipe {
     /// Short description for listings.
     pub fn describe(&self) -> String {
         match self {
-            Recipe::Open { source } => format!("open source {source}"),
+            Recipe::Open {
+                source,
+                remove_dc: false,
+            } => format!("open source {source}"),
+            Recipe::Open {
+                source,
+                remove_dc: true,
+            } => format!("open source {source}, DC removed"),
             Recipe::Op { operation, .. } => {
                 let p = serde_json::to_string(&operation.params).unwrap_or_default();
                 format!("{} {p}", operation.kind.name())
@@ -507,7 +518,7 @@ impl Session {
         }
         for n in &self.nodes {
             match &n.recipe {
-                Recipe::Open { source } if *source >= self.sources.len() => {
+                Recipe::Open { source, .. } if *source >= self.sources.len() => {
                     return Err(format!("document {}: no source {source}", n.id));
                 }
                 Recipe::Op { .. } if n.parent.is_none_or(|p| !ids.contains(&p)) => {
@@ -663,7 +674,10 @@ mod tests {
             parent: None,
             title: "a.wav".into(),
             op: OpRecord::new("open_wav", json!({"path": "/data/a.wav"})),
-            recipe: Recipe::Open { source: 0 },
+            recipe: Recipe::Open {
+                source: 0,
+                remove_dc: false,
+            },
             params: SignalParams::default(),
             selection: Selection::default().with_freq(100.0, 200.0),
             open: true,
@@ -711,7 +725,10 @@ mod tests {
         assert!(Session::parse("not json").is_err());
         // Broken references.
         let mut bad = s.clone();
-        bad.nodes[0].recipe = Recipe::Open { source: 7 };
+        bad.nodes[0].recipe = Recipe::Open {
+            source: 7,
+            remove_dc: false,
+        };
         assert!(Session::parse(&bad.to_json()).is_err());
         let mut bad = s.clone();
         bad.nodes.remove(0);

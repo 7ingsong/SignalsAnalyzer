@@ -136,6 +136,8 @@ pub enum Line {
     Br,
     /// Last carrier from the Harmonics window.
     Sc,
+    /// DC offset removed from this document (U-1); only shown when there is one.
+    Dc,
 }
 
 impl Line {
@@ -152,6 +154,7 @@ impl Line {
             Line::S => "S",
             Line::Br => "Br",
             Line::Sc => "Sc",
+            Line::Dc => "DC",
         }
     }
 
@@ -175,6 +178,11 @@ impl Line {
                 "Sc: the last Measurement of Freq in the Harmonics (X^N) window (this window's \
                  Fc until then). Opening PhasePlane takes it as the Carrier. Click to edit."
             }
+            Line::Dc => {
+                "DC offset removed from this record (Remove DC offset, or Open file with \
+                 \"Remove DC offset\"): the exact mean, of I and Q separately for I/Q, on the \
+                 sample scale (full scale = 1)"
+            }
         }
     }
 }
@@ -191,6 +199,29 @@ pub fn num(v: f64, dec: usize) -> String {
         s
     };
     if s == "-0" { "0".into() } else { s }
+}
+
+/// One DC value: 4 decimals from 0.001 up, else 3 significant digits in exponent form.
+fn dc_value(v: f64, sign: bool) -> String {
+    let s = if v != 0.0 && v.abs() < 1e-3 {
+        format!("{v:.2e}")
+    } else {
+        num(v, 4)
+    };
+    if sign && !s.starts_with('-') && s != "0" {
+        format!("+{s}")
+    } else {
+        s
+    }
+}
+
+/// Value of the `DC` line (U-1) on the sample scale: `-0.0123` for a real record,
+/// `I -0.01, Q +0.02` for I/Q.
+pub fn dc_text(dc: &sa_dsp::dc::DcOffset) -> String {
+    match dc.q {
+        None => dc_value(dc.i, false),
+        Some(q) => format!("I {}, Q {}", dc_value(dc.i, true), dc_value(q, true)),
+    }
 }
 
 /// A marker time as SA shows `t1` / `t2`: `MM:SS.mmm`.
@@ -328,6 +359,35 @@ pub fn parse_value(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_line_text() {
+        use sa_dsp::dc::DcOffset;
+        assert_eq!(
+            dc_text(&DcOffset {
+                i: -0.0123,
+                q: None
+            }),
+            "-0.0123"
+        );
+        assert_eq!(dc_text(&DcOffset { i: 0.25, q: None }), "0.25");
+        assert_eq!(dc_text(&DcOffset { i: 0.0, q: None }), "0");
+        assert_eq!(dc_text(&DcOffset { i: 3.2e-6, q: None }), "3.20e-6");
+        assert_eq!(
+            dc_text(&DcOffset {
+                i: -0.01,
+                q: Some(0.02)
+            }),
+            "I -0.01, Q +0.02"
+        );
+        assert_eq!(
+            dc_text(&DcOffset {
+                i: 0.0,
+                q: Some(-4.5e-5)
+            }),
+            "I 0, Q -4.50e-5"
+        );
+    }
 
     #[test]
     fn number_and_time_format() {

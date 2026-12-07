@@ -54,7 +54,12 @@ pub const METADATA_KEY: &str = "Metadata\u{1f}";
 #[derive(Debug)]
 pub enum JobResult {
     /// WAV header parsed; the UI decides which channel(s) to load.
-    Probed { path: PathBuf, format: WavFormat },
+    Probed {
+        path: PathBuf,
+        format: WavFormat,
+        /// Remove the DC offset after reading (Open file dialog, U-1).
+        remove_dc: bool,
+    },
     /// A raw file (by extension, or forced by `--raw`): the guessed RAW format (sidecar or
     /// SDR file-name hints) and the hints themselves, for the "Open As Data" dialog (F-3, F-9).
     ProbedRaw {
@@ -297,6 +302,8 @@ pub struct Loaded {
 pub struct SourceSpec {
     pub path: PathBuf,
     pub open: sa_session::OpenSpec,
+    /// The DC offset was removed after reading (U-1, "Remove DC offset" of Open file).
+    pub remove_dc: bool,
 }
 
 /// Value of a finished job; `Err` is a user-facing error message.
@@ -308,13 +315,19 @@ pub type JobBody = Result<JobValue, Cancelled>;
 /// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
 /// recording of an archive; the others are listed in the file info).
 pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
+    probe_with(path, force_raw, false, ctx)
+}
+
+/// [`probe`]; `remove_dc`: the document is opened with its DC offset removed (U-1).
+pub fn probe_with(path: PathBuf, force_raw: bool, remove_dc: bool, ctx: &JobContext) -> JobBody {
     if !force_raw && sa_io::sigmf::is_sigmf(&path) {
-        return load(
+        return load_with(
             path,
             LoadSource::Sigmf {
                 recording: 0,
                 channel: 0,
             },
+            remove_dc,
             ctx,
         );
     }
@@ -337,6 +350,7 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
         .map(|w| JobResult::Probed {
             path: path.clone(),
             format: w.format().clone(),
+            remove_dc,
         })
         .map_err(|e| {
             let hint = if sa_io::not_wav_hint(&path) {
@@ -350,7 +364,16 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
 
 /// Decode a file and compute its overview.
 pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
+    load_with(path, source, false, ctx)
+}
+
+/// [`load`]; `remove_dc`: subtract the exact mean after reading ("Remove DC offset" of the
+/// Open file dialog, U-1). The open record then carries `remove_dc: true` and the removed
+/// offset (`dc`, [`sa_analysis::ops::DC_KEY`]); sessions and Reopen read the file the same
+/// way (`Recipe::Open::remove_dc`).
+pub fn load_with(path: PathBuf, source: LoadSource, remove_dc: bool, ctx: &JobContext) -> JobBody {
     let spec = SourceSpec {
+        remove_dc,
         path: std::path::absolute(&path).unwrap_or_else(|_| path.clone()),
         open: match source {
             LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
@@ -446,18 +469,29 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                 Ok((sig, op, details, r.meta.sa_meta.clone()))
             }),
     };
-    let (signal, mut op, mut details, meta) = match res {
+    let (mut signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
         Err(sa_io::Error::Cancelled) => return Err(Cancelled),
         Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
     };
     ctx.check()?;
+    if remove_dc {
+        let (y, dc) = sa_dsp::dc::remove_dc(&signal.samples);
+        signal.samples = y;
+        if let Some(obj) = op.params.as_object_mut() {
+            obj.insert("remove_dc".into(), json!(true));
+            obj.insert(sa_analysis::ops::DC_KEY.into(), json!(dc.to_vec()));
+        }
+    }
     let overview = overview::compute(
         &signal.samples,
         signal.info.sample_rate,
         overview::DEFAULT_BUCKETS,
     );
-    let title = signal.info.source.clone();
+    let mut title = signal.info.source.clone();
+    if remove_dc {
+        title.push_str(" (DC removed)");
+    }
     // Signals Analyzer metadata (Save As): restore the parameters and keep the operation and
     // demodulation hints in the open record (G-5).
     let mut params = SignalParams::default();

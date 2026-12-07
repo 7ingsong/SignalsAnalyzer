@@ -195,6 +195,8 @@ struct ChannelPrompt {
     path: PathBuf,
     format: WavFormat,
     channel: u16,
+    /// Remove the DC offset after reading (Open file dialog, U-1).
+    remove_dc: bool,
 }
 
 /// State of the Save As dialog (E-1, C-1).
@@ -628,10 +630,16 @@ impl SaApp {
     /// extension, or forced by command-line RAW options) go to the Open file explorer with
     /// Use options (F-3, F-9).
     fn open_wav(&mut self, path: PathBuf) {
+        self.open_wav_with(path, false);
+    }
+
+    /// [`SaApp::open_wav`]; `remove_dc`: open with the DC offset removed (U-1, the Open file
+    /// dialog's "Remove DC offset").
+    fn open_wav_with(&mut self, path: PathBuf, remove_dc: bool) {
         let label = format!("Reading header of {}", Self::file_name(&path));
         let force_raw = self.cli_forces_data() && self.cli_files.contains(&path);
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::probe(path, force_raw, ctx)
+            loader::probe_with(path, force_raw, remove_dc, ctx)
         });
         self.jobs.push(PendingJob {
             label,
@@ -644,8 +652,15 @@ impl SaApp {
     }
 
     fn start_load(&mut self, path: PathBuf, source: LoadSource) {
+        self.start_load_with(path, source, false);
+    }
+
+    /// [`SaApp::start_load`]; `remove_dc`: subtract the exact mean after reading (U-1).
+    fn start_load_with(&mut self, path: PathBuf, source: LoadSource, remove_dc: bool) {
         let label = format!("Loading {}", Self::file_name(&path));
-        let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::load(path, source, ctx));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::load_with(path, source, remove_dc, ctx)
+        });
         self.jobs.push(PendingJob {
             label,
             handle,
@@ -684,6 +699,8 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
+        // U-1: the DC offset removed by this document's operation (or its open), for Info.
+        let dc = sa_analysis::ops::removed_dc(&op);
         // The level band follows the chain of operations (a Copy of an up-sampled record
         // keeps the original band).
         let level_band = sa_analysis::levels::level_band_inherited(
@@ -719,6 +736,7 @@ impl SaApp {
                 let recipe = match source {
                     Some(src) => Some(sa_session::Recipe::Open {
                         source: self.history.source_index(&src.path, &src.open),
+                        remove_dc: src.remove_dc,
                     }),
                     None => recipe,
                 };
@@ -739,6 +757,7 @@ impl SaApp {
         }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
         sono.level_band = level_band;
+        sono.dc = dc;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
         if parent.is_none()
@@ -1655,7 +1674,11 @@ impl SaApp {
                         }
                     }
                 }
-                JobOutcome::Done(Ok(JobResult::Probed { path, format })) => {
+                JobOutcome::Done(Ok(JobResult::Probed {
+                    path,
+                    format,
+                    remove_dc,
+                })) => {
                     // `--iq`, or Signals Analyzer metadata saying I/Q (Save As, generator).
                     let meta_iq = format
                         .sa_meta
@@ -1663,15 +1686,24 @@ impl SaApp {
                         .and_then(sa_core::DocMeta::parse)
                         .is_some_and(|m| m.is_iq());
                     if format.channels >= 2 && (self.auto_iq || meta_iq) {
-                        self.start_load(path, LoadSource::Wav(ChannelSelection::IQ));
+                        self.start_load_with(
+                            path,
+                            LoadSource::Wav(ChannelSelection::IQ),
+                            remove_dc,
+                        );
                     } else if format.channels == 1 || self.screenshot.is_some() {
                         // Screenshot mode never asks: channel L.
-                        self.start_load(path, LoadSource::Wav(ChannelSelection::LEFT));
+                        self.start_load_with(
+                            path,
+                            LoadSource::Wav(ChannelSelection::LEFT),
+                            remove_dc,
+                        );
                     } else {
                         self.channel_prompt = Some(ChannelPrompt {
                             path,
                             format,
                             channel: 0,
+                            remove_dc,
                         });
                     }
                 }
@@ -3451,8 +3483,16 @@ impl SaApp {
                     .unwrap_or_else(|| info.source.clone());
                 let r = ui.label(path);
                 let details = self.views.get(&node.id).map(|v| v.details.clone());
+                let dc = sa_analysis::ops::removed_dc(&node.op);
                 r.on_hover_ui(|ui| {
-                    info_grid(ui, node.id, info, details.as_deref().unwrap_or(&[]), false)
+                    info_grid(
+                        ui,
+                        node.id,
+                        info,
+                        details.as_deref().unwrap_or(&[]),
+                        dc,
+                        false,
+                    )
                 });
             } else {
                 ui.label("SamplingRate =");
@@ -4308,7 +4348,7 @@ impl SaApp {
         if let Some(c) = choice {
             let p = self.channel_prompt.take().expect("prompt is open");
             if let Some(sel) = c {
-                self.start_load(p.path, LoadSource::Wav(sel));
+                self.start_load_with(p.path, LoadSource::Wav(sel), p.remove_dc);
             }
         }
     }
@@ -4421,7 +4461,8 @@ impl SaApp {
                                 .map(|v| v.details.clone())
                                 .unwrap_or_default();
                             let open = self.metadata_open;
-                            info_grid(ui, node.id, &node.signal.info, &details, open);
+                            let dc = sa_analysis::ops::removed_dc(&node.op);
+                            info_grid(ui, node.id, &node.signal.info, &details, dc, open);
                         }
                         None => {
                             ui.label("No signal window");
@@ -4673,6 +4714,7 @@ fn info_grid(
     id: DocId,
     info: &sa_core::SignalInfo,
     details: &[(String, String)],
+    dc: Option<sa_dsp::dc::DcOffset>,
     metadata_open: bool,
 ) {
     egui::Grid::new(("grid", id.0))
@@ -4702,6 +4744,11 @@ fn info_grid(
                     SignalKind::Complex => "I/Q (complex)".into(),
                 },
             );
+            // U-1: the DC offset removed by this document (Remove DC offset, or Open file
+            // with "Remove DC offset").
+            if let Some(dc) = dc {
+                row("DC offset removed", crate::info_overlay::dc_text(&dc));
+            }
             for (k, v) in details {
                 if !k.starts_with(loader::METADATA_KEY) {
                     row(k, v.clone());
@@ -4849,16 +4896,18 @@ impl eframe::App for SaApp {
         self.track_edits(&ctx);
         self.channel_modal(&ctx);
         if let Some(a) = self.explorer.ui(&ctx) {
+            // U-1: the dialog's "Remove DC offset" check box at the moment of Ok.
+            let dc = self.explorer.remove_dc;
             match a {
-                crate::explorer::ExplorerAction::OpenHeader(p) => self.open_wav(p),
+                crate::explorer::ExplorerAction::OpenHeader(p) => self.open_wav_with(p, dc),
                 crate::explorer::ExplorerAction::OpenData(p, f) => {
-                    self.start_load(p, LoadSource::Raw(f))
+                    self.start_load_with(p, LoadSource::Raw(f), dc)
                 }
                 crate::explorer::ExplorerAction::OpenSigmf {
                     path,
                     recording,
                     channel,
-                } => self.start_load(path, LoadSource::Sigmf { recording, channel }),
+                } => self.start_load_with(path, LoadSource::Sigmf { recording, channel }, dc),
             }
         }
         self.save_modal(&ctx);

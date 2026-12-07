@@ -1399,6 +1399,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// U-1: a file opened with "Remove DC offset" and the Remove DC offset operation give the
+    /// same samples; the operation is undoable; a session restores both (the open with the DC
+    /// removed, the source read once), with the removed offset shown in Info.
+    #[test]
+    fn remove_dc_open_and_op_round_trip() {
+        let d = tmp("dc");
+        let mut a = app();
+        // I/Q tone with DC offsets on I and Q, as a stereo WAV.
+        let sr = 8000.0;
+        let (oi, oq) = (-0.0123_f32, 0.0234_f32);
+        let x: sa_core::Samples = sa_gen::complex_tone(sr, 16_000, 700.0, 0.4)
+            .as_complex()
+            .unwrap()
+            .iter()
+            .map(|c| sa_core::Complex32::new(c.re + oi, c.im + oq))
+            .collect::<Vec<_>>()
+            .into();
+        let src = d.join("iq_dc.wav");
+        sa_io::write_wav_file_meta(&src, &x, sr, sa_io::WavSampleFormat::Float32, None).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let iq = LoadSource::Wav(sa_io::ChannelSelection::IQ);
+        // Opened as it is, then Remove DC offset.
+        a.start_load(src.clone(), iq);
+        pump(&mut a, "open", |a| a.graph.len() == 1);
+        let raw = *a.graph.ids().last().unwrap();
+        assert_eq!(a.views[&raw].sono.dc, None);
+        let op = run_op(&mut a, raw, Operation::new(OpKind::RemoveDc));
+        // Opened with "Remove DC offset".
+        a.start_load_with(src.clone(), iq, true);
+        pump(&mut a, "open dc", |a| a.graph.len() == 3);
+        let opened = *a.graph.ids().last().unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), before, "source modified");
+        let (n_op, n_open) = (a.graph.get(op).unwrap(), a.graph.get(opened).unwrap());
+        assert_eq!(n_op.parent, Some(raw));
+        assert_eq!(n_open.parent, None);
+        assert!(n_open.title.ends_with("(DC removed)"), "{}", n_open.title);
+        assert_eq!(n_op.signal.samples, n_open.signal.samples);
+        for n in [n_op, n_open] {
+            let dc = sa_analysis::ops::removed_dc(&n.op).unwrap();
+            assert!((dc.i - f64::from(oi)).abs() < 1e-6, "{dc:?}");
+            assert!((dc.q.unwrap() - f64::from(oq)).abs() < 1e-6, "{dc:?}");
+            assert_eq!(a.views[&n.id].sono.dc, Some(dc));
+        }
+        assert_eq!(n_open.op.params["remove_dc"], serde_json::json!(true));
+        let want = n_open.signal.samples.clone();
+        // One source (same file, same channels); the DC removal is part of the open recipe.
+        assert!(matches!(
+            a.history.recipes[&opened],
+            Recipe::Open {
+                remove_dc: true,
+                ..
+            }
+        ));
+
+        let file = d.join("dc.sasession");
+        save(&mut a, &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"remove_dc\": true"), "{text}");
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 3);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        for id in [raw, op, opened] {
+            let n1 = a.graph.get(id).unwrap();
+            let id2 = by_title(&b, &n1.title);
+            let n2 = b.graph.get(id2).unwrap();
+            assert_eq!(n2.signal.samples, n1.signal.samples, "{}", n1.title);
+            assert_eq!(n2.op.name, n1.op.name, "{}", n1.title);
+            // The offset comes back from the session's JSON (serde_json may round the last
+            // bit of an f64; the samples are recomputed exactly).
+            let near =
+                |x: Option<sa_dsp::dc::DcOffset>, y: Option<sa_dsp::dc::DcOffset>| match (x, y) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => {
+                        x.to_vec()
+                            .iter()
+                            .zip(y.to_vec())
+                            .all(|(u, v)| (u - v).abs() <= 1e-15 * v.abs().max(1e-300))
+                            && x.q.is_some() == y.q.is_some()
+                    }
+                    _ => false,
+                };
+            let (d1, d2) = (a.views[&id].sono.dc, b.views[&id2].sono.dc);
+            assert!(near(d2, d1), "{}: {d2:?} vs {d1:?}", n1.title);
+            assert!(
+                near(
+                    sa_analysis::ops::removed_dc(&n2.op),
+                    sa_analysis::ops::removed_dc(&n1.op)
+                ),
+                "{}",
+                n1.title
+            );
+            assert_eq!(n2.op.params.get("remove_dc"), n1.op.params.get("remove_dc"));
+        }
+        assert_eq!(
+            b.graph
+                .get(by_title(&b, &a.graph.get(opened).unwrap().title))
+                .unwrap()
+                .signal
+                .samples,
+            want
+        );
+
+        // Undo the operation: its window closes; Redo replays it.
+        let want_op = a.graph.get(op).unwrap().signal.samples.clone();
+        a.close_docs(&[opened], Some("close opened".into()));
+        assert!(a.undo());
+        pump(&mut a, "undo close", |a| a.graph.contains(opened));
+        assert!(a.undo());
+        assert!(!a.graph.contains(opened));
+        assert!(a.undo());
+        assert!(!a.graph.contains(op));
+        assert!(a.redo());
+        pump(&mut a, "redo op", |a| a.graph.contains(op));
+        assert_eq!(a.graph.get(op).unwrap().signal.samples, want_op);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A missing source opens the dialog; Locate… restores from the new place, Skip restores
     /// nothing from it (with a message), and a different file is detected by its fingerprint.
     #[test]

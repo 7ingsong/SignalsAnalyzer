@@ -10,6 +10,7 @@
 //!   down without/with inversion (T-15, T-16), spectrum inversion (T-17).
 //! * [`resample`]: fractional-ratio resampler (T-19) and I/Q → REAL (T-14, F-5).
 //! * [`pointwise`]: limiter (T-13), derivative (T-21), fragment copy (T-18).
+//! * [`dc`]: U-1 Remove DC offset (exact mean by a compensated `f64` sum, I and Q apart).
 //! * [`measure`]: precise tone frequency/amplitude estimation; C-3 Measurement of Freq with
 //!   SNR and uncertainty ([`measure::line`]); quick frequency of a short fragment (W-5).
 //! * [`detect`]: analytic signal, T-6 quadrature amplitude detector (envelope), T-7 modified
@@ -26,6 +27,7 @@
 //! This crate must never depend on UI crates; every algorithm is callable from `sa-cli`.
 
 pub mod correlate;
+pub mod dc;
 pub mod detect;
 pub mod discriminator;
 pub mod fir;

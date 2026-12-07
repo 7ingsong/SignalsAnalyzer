@@ -303,6 +303,8 @@ pub struct SonogramView {
     /// Band whose statistics set the automatic level (the kept band of a Filter result,
     /// `sa_analysis::levels::level_band`); `None` → the visible band.
     pub level_band: Option<(f64, f64)>,
+    /// DC offset removed from this document (U-1): an extra `DC` line in the Info overlay.
+    pub dc: Option<sa_dsp::dc::DcOffset>,
     /// View and STFT parameters of the last automatic level; `pending`: recompute once the
     /// tiles of the current view are complete.
     level_key: Option<(Range, StftParams, u32)>,
@@ -403,6 +405,7 @@ impl SonogramView {
             rs_text: info_overlay::num(info.sample_rate, 6),
             auto_level: true,
             level_band: None,
+            dc: None,
             level_key: None,
             level_pending: false,
             level_key_time: 0.0,
@@ -1717,7 +1720,7 @@ impl SonogramView {
             self.edit = None;
             return;
         }
-        let lines = match self.harm_map {
+        let mut lines = match self.harm_map {
             Some((carrier, n)) => info_overlay::harmonics_lines(
                 sel,
                 self.sr(),
@@ -1728,12 +1731,21 @@ impl SonogramView {
             ),
             None => info_overlay::lines(sel, self.sr(), self.view.full_freq(), shared),
         };
+        if let Some(dc) = &self.dc {
+            lines.push((info_overlay::Line::Dc, info_overlay::dc_text(dc)));
+        }
         let font = FontId::proportional(13.0);
         let row_h = 16.0;
         let width = if self.harm_map.is_some() {
             236.0
         } else {
             168.0
+        };
+        // An I/Q DC line ("DC = I -0.0123, Q +0.0234") needs more room.
+        let width = if self.dc.is_some_and(|d| d.q.is_some()) {
+            f32::max(width, 216.0)
+        } else {
+            width
         };
         let Some(rect) = info_overlay::panel(
             &ui.painter_at(plot),
@@ -2068,6 +2080,7 @@ impl SonogramView {
             Command::Filter => op(OpKind::Filter, true),
             Command::ShiftDown => op(OpKind::ShiftDown, true),
             Command::ShiftResampleBand => op(OpKind::ShiftResampleBand, false),
+            Command::RemoveDc => op(OpKind::RemoveDc, false),
             Command::Copy => op(OpKind::Copy, false),
             Command::Acf => op(OpKind::Acf, false),
             Command::PhaseDetector => {

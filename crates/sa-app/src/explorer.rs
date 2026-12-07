@@ -18,6 +18,9 @@
 //!   updates the preview, so the right format / rate of an unknown record can be found by
 //!   looking at the sonogram. With Use options on, Ok opens the file as data with these
 //!   options; off, by its header (WAV) or the guessed data format.
+//! * `Remove DC offset` (U-1, off by default, not remembered between runs): the opened
+//!   document has the exact mean of the record removed (I and Q separately); its open record
+//!   says so, so Reopen and sessions read the file the same way.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -482,6 +485,8 @@ pub struct Explorer {
     pub auto_preview: bool,
     /// SA "Use options".
     pub use_options: bool,
+    /// U-1 "Remove DC offset": open with the exact mean removed (off at start; not saved).
+    pub remove_dc: bool,
     pub opts: DataOptions,
     /// File the options were prefilled for, and whether it was a WAV.
     opts_for: Option<PathBuf>,
@@ -534,6 +539,7 @@ impl Explorer {
             hover: None,
             auto_preview: true,
             use_options: false,
+            remove_dc: false,
             opts: DataOptions::default(),
             opts_for: None,
             opts_from_wav: false,
@@ -1345,6 +1351,12 @@ impl Explorer {
         }
         ui.checkbox(&mut self.auto_preview, "Auto preview")
             .on_hover_text("Preview the file under the pointer (Hot track)");
+        ui.checkbox(&mut self.remove_dc, "Remove DC offset")
+            .on_hover_text(
+                "Subtract the exact mean of the record after reading (I and Q separately for \
+                 I/Q). Only 0 Hz changes: no filter, no transient. Info shows the removed \
+                 offset; the file itself is not modified.",
+            );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
@@ -1598,6 +1610,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// U-1: "Remove DC offset" is off in a new explorer, also with a remembered folder.
+    #[test]
+    fn remove_dc_is_off_by_default() {
+        assert!(!Explorer::new(false).remove_dc);
+        assert!(!Explorer::new(true).remove_dc);
     }
 
     fn wait<T>(mut f: impl FnMut() -> Option<T>) -> T {
