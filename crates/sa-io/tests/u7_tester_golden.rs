@@ -15,15 +15,20 @@
 //! Unix only, nothing big is written), and the default segment of each.
 
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use proptest::prelude::*;
 use sa_core::{Complex32, Samples};
 use sa_io::sigmf::{self, Recording};
 use sa_io::{
-    ChannelSelection, DECODED_BUDGET_BYTES, Endianness, Extent, LARGE_FILE_BYTES, RawFile,
-    RawFormat, SampleType, Segment, WavFile,
+    ChannelSelection, DECODED_BUDGET_BYTES, Endianness, Extent, RawFile, RawFormat, SampleType,
+    Segment, WavFile,
 };
+// Used only by the sparse-file tests, which need Unix sparse files.
+#[cfg(unix)]
+use sa_io::LARGE_FILE_BYTES;
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sa-u7-tester-{tag}-{}", std::process::id()));
@@ -576,6 +581,7 @@ fn sparse(p: &Path, head: &[u8], len: u64, tail: &[u8]) {
 
 /// Expected default segment: the largest whole number of seconds whose frames decode into at
 /// most 600 MB (the frames that fit if under a second; the whole file if it fits).
+#[cfg(unix)]
 fn expected_default(frames: u64, decoded: u64, sr: f64) -> Segment {
     let max = DECODED_BUDGET_BYTES / decoded;
     if max >= frames {
