@@ -1588,7 +1588,7 @@ impl SonogramView {
                 return PlotHit::Movable;
             }
             let plain = !mods_now.shift && !mods_now.command;
-            match edge_zone(plot, p, &lines).filter(|_| plain) {
+            match edge_zone(plot, p, &lines, fixed_x).filter(|_| plain) {
                 Some(z) => scale_cursor(z, p),
                 None => PlotHit::Select,
             }
@@ -1664,13 +1664,14 @@ impl SonogramView {
             let p = press.or_else(|| r.interact_pointer_pos())?;
             // The plot's top band (the V markers' ▼ triangles) works as the time scale, its
             // left (the H markers' ▶ triangles) and right bands as the frequency scale (U-5):
-            // on a triangle a left drag moves that marker, between the markers both,
-            // elsewhere sets a new pair. Inside the plot a marker line is not grabbed (U-13).
+            // on a triangle a left drag moves that marker, between the markers both;
+            // elsewhere in a band the press is a plain plot press (a rectangle from the
+            // edge). Inside the plot a marker line is not grabbed (U-13).
             let z = match (z, button) {
                 (Zone::Plot, markers::Button::Primary)
                     if !mods.shift && !mods.command && self.label_at(p).is_none() =>
                 {
-                    edge_zone(plot, p, &lines).unwrap_or(Zone::Plot)
+                    edge_zone(plot, p, &lines, fixed_x).unwrap_or(Zone::Plot)
                 }
                 _ => z,
             };
@@ -3195,26 +3196,35 @@ pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
 const EDGE_BAND: f32 = 10.0;
 
 /// The scale a press at `p` in one of the plot's edge bands stands for (U-5, U-13: as in SA a
-/// marker is grabbed only by its triangle or on a scale): the top band → the time scale, the
-/// left and right bands → the frequency scale; `None` elsewhere (inside the plot a press never
-/// grabs a marker line). In a corner the triangle under the press decides (a V triangle in the
-/// top band, an H triangle in a side band), else the top band wins.
-fn edge_zone(plot: Rect, p: Pos2, lines: &LinePos) -> Option<Zone> {
+/// marker is grabbed only by its triangle or on a scale). A band acts as its scale only on a
+/// triangle of that axis or between that axis's two markers (a drag there moves both): the
+/// top band with a V ▼ triangle (or the fixed marker's red edge mark at `fixed_x`) → the time
+/// scale, the left / right band with an H ▶ triangle → the frequency scale. Any other press,
+/// in a band too, is `None` = the plain plot (a rectangle / V / H selection, so a drag can
+/// start at the very edge). In a corner an H triangle wins unless a V triangle is there too.
+fn edge_zone(plot: Rect, p: Pos2, lines: &LinePos, fixed_x: Option<f32>) -> Option<Zone> {
     if !plot.contains(p) {
         return None;
     }
     let top = p.y <= plot.top() + EDGE_BAND;
     let side = p.x <= plot.left() + EDGE_BAND || p.x >= plot.right() - EDGE_BAND;
-    let near = |pair: Option<(f32, f32)>, at: f32| {
-        pair.is_some_and(|(a, b)| {
-            (a - at).abs() <= markers::PICK_PX || (b - at).abs() <= markers::PICK_PX
-        })
-    };
-    match (top, side) {
-        (true, true) if !near(lines.v, p.x) && near(lines.h, p.y) => Some(Zone::FreqAxis),
-        (true, _) => Some(Zone::TimeAxis),
-        (false, true) => Some(Zone::FreqAxis),
-        (false, false) => None,
+    let pick = markers::PICK_PX;
+    // On a triangle of the axis, or strictly between its two markers (both move).
+    let v_hit = markers::scale_hit(lines.v, p.x, pick);
+    let on_v = matches!(v_hit, markers::ScaleHit::First | markers::ScaleHit::Second)
+        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= pick);
+    let v_grab = on_v || v_hit == markers::ScaleHit::Between;
+    let h_hit = markers::scale_hit(lines.h, p.y, pick);
+    let on_h = matches!(h_hit, markers::ScaleHit::First | markers::ScaleHit::Second);
+    let h_grab = on_h || h_hit == markers::ScaleHit::Between;
+    if top && side && on_h && !on_v {
+        Some(Zone::FreqAxis)
+    } else if top && v_grab {
+        Some(Zone::TimeAxis)
+    } else if side && h_grab {
+        Some(Zone::FreqAxis)
+    } else {
+        None
     }
 }
 

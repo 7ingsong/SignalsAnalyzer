@@ -506,6 +506,73 @@ fn markers_move_only_by_their_triangles() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// U-5 / U-13: an edge band is a scale only on its axis's triangles or between its pair; any
+/// other press there is a plain plot press, so a selection can start at the very edge (t = 0,
+/// the top / right edge). The triangles and the pairs still grab in every band.
+#[test]
+fn edge_bands_grab_only_triangles_and_pairs() {
+    let d = tmp("bands");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    let f_of = |y: f32| f0 + f64::from((plot.bottom() - y) / plot.height()) * (f1 - f0);
+    let tol = 16_000 / plot.width() as usize + 2;
+    // Left edge at mid-height (outside the H triangles and pair): a rectangle from t ≈ 0.
+    let p0 = pos2(plot.left() + 2.0, y_of(3000.0));
+    r.drag(p0, p0 + egui::vec2(150.0, 60.0));
+    let (s, e) = r.sel(id).time.expect("V set");
+    assert!(s <= 3 * tol, "starts at t ≈ 0 (2 pt in): {s}");
+    assert!(e > s + 1000, "end at the pointer: {e}");
+    let (lo, hi) = r.sel(id).freq.expect("H set: a rectangle");
+    assert!((hi - 3000.0).abs() < 40.0, "upper H at the press: {hi}");
+    assert!(lo < 2900.0, "lower H at the pointer: {lo}");
+    // Top edge outside the V triangles (and the pair): a rectangle from the top.
+    r.settle_sel(id, orig);
+    let p0 = pos2(r.x_of(id, 12_000), plot.top() + 2.0);
+    r.drag(p0, p0 + egui::vec2(100.0, 80.0));
+    let (s, e) = r.sel(id).time.expect("V set");
+    assert!(s.abs_diff(12_000) <= tol, "V from the press: {s}");
+    assert!(e > 12_000 + 1000, "{e}");
+    let (lo, hi) = r.sel(id).freq.expect("H set: a rectangle");
+    assert!(
+        (hi - f_of(plot.top() + 2.0)).abs() < 40.0,
+        "upper H at the top: {hi}"
+    );
+    assert!(lo < hi - 300.0, "{lo}");
+    // Right edge outside the H triangles (below the pair): a rectangle ending at the edge.
+    r.settle_sel(id, orig);
+    let p0 = pos2(plot.right() - 2.0, y_of(500.0));
+    r.drag(p0, p0 + egui::vec2(-120.0, -60.0));
+    let (s, e) = r.sel(id).time.expect("V set");
+    assert!(e > s + 1000, "V pair: {s}..{e}");
+    assert!(r.sel(id).freq.expect("H set").0 < 600.0, "a rectangle");
+    // The triangles and the pairs still grab: the top band between the ▼ triangles moves
+    // both V markers, an ▶ triangle in the right band moves only that H marker.
+    r.settle_sel(id, orig);
+    let top = plot.top() + 4.0;
+    let xm = r.x_of(id, 6000);
+    r.drag(pos2(xm, top), pos2(xm + 60.0, top));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert!(s > 4000 + 300 && e - s == 4000, "both moved: {s}..{e}");
+    assert_eq!(r.sel(id).freq, orig.freq);
+    r.settle_sel(id, orig);
+    let xr = plot.right() - 4.0;
+    r.drag(pos2(xr, y_of(1000.0)), pos2(xr, y_of(1000.0) + 40.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(hi, 2000.0, "upper H untouched");
+    assert!(lo < 900.0, "lower H moved: {lo}");
+    assert_eq!(r.sel(id).time, orig.time);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// U-13: a fixed marker never moves by a drag — Shift + drag on it sets H markers only,
 /// a drag on its triangle moves the other marker, a drag between the triangles too.
 #[test]

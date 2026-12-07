@@ -247,6 +247,27 @@ fn sonogram_top_band_and_fixed_marker_cursor() {
         CursorIcon::Grab,
         "right band between the H markers"
     );
+    // A band outside its triangles and outside its pair is the plain plot (crosshair).
+    assert_eq!(
+        r.hover(pos2(x_of(12_000), top)),
+        CursorIcon::Crosshair,
+        "top band outside the V triangles"
+    );
+    assert_eq!(
+        r.hover(pos2(plot.left() + 4.0, y_of(3000.0))),
+        CursorIcon::Crosshair,
+        "left band outside the H triangles"
+    );
+    assert_eq!(
+        r.hover(pos2(plot.right() - 4.0, y_of(500.0))),
+        CursorIcon::Crosshair,
+        "right band outside the H triangles"
+    );
+    assert_eq!(
+        r.hover(pos2(plot.right() - 4.0, y_of(2000.0))),
+        CursorIcon::ResizeVertical,
+        "H triangle in the right band"
+    );
     // Drag in the top band: grabbing, both move.
     let p0 = pos2(x_of(6000), top);
     r.frame(vec![Event::PointerMoved(p0)]);
