@@ -242,90 +242,11 @@ pub fn scroll_bar_at(
     *pos != old
 }
 
-fn bright_icons_id() -> egui::Id {
-    egui::Id::unique("sa_bright_icons")
-}
-
-/// Options ▸ Bright icons (U-12): every toolbar button of every window ([`tool`],
-/// [`crate::sa_icons::icon_button`]) reads this flag, so one call switches them all.
-pub fn set_bright_icons(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(bright_icons_id(), on));
-}
-
-/// Whether Options ▸ Bright icons is on (U-12).
-pub fn bright_icons(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp(bright_icons_id())).unwrap_or(false)
-}
-
-/// Move `c` toward white by `t` (0…1), keeping alpha.
-fn lighten(c: Color32, t: f32) -> Color32 {
-    let f = |v: u8| (v as f32 + (255.0 - v as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
-}
-
-/// Push `c` away from its grey by `k` (> 1: more vivid), keeping alpha.
-fn saturate(c: Color32, k: f32) -> Color32 {
-    let m = (c.r() as f32 + c.g() as f32 + c.b() as f32) / 3.0;
-    let f = |v: u8| (m + (v as f32 - m) * k).round().clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
-}
-
-/// Background of a toolbar button (U-12). Normal: the theme's button background (the
-/// hovered colour when `hovered`). Bright icons: a clearly lighter face in the dark theme
-/// and white in the light one, so the bar stands out from the window.
-pub fn button_fill(visuals: &egui::Visuals, hovered: bool, bright: bool) -> Color32 {
-    let base = if hovered {
-        visuals.widgets.hovered.bg_fill
-    } else {
-        visuals.widgets.inactive.weak_bg_fill
-    };
-    match (bright, visuals.dark_mode) {
-        (false, _) => base,
-        (true, true) => lighten(base, if hovered { 0.3 } else { 0.22 }),
-        (true, false) => {
-            if hovered {
-                lighten(base, 0.5)
-            } else {
-                Color32::WHITE
-            }
-        }
-    }
-}
-
-/// Outline of a toolbar button with Bright icons (U-12), so the lighter face stands out from
-/// the panel (in the light theme the face is white on an almost white panel); none without.
-pub fn button_outline(visuals: &egui::Visuals, bright: bool) -> Stroke {
-    match (bright, visuals.dark_mode) {
-        (false, _) => Stroke::NONE,
-        (true, true) => Stroke::new(1.0, Color32::from_gray(135)),
-        (true, false) => Stroke::new(1.0, Color32::from_gray(160)),
-    }
-}
-
-/// Colour of an icon's drawing (U-12): `c` is the colour the icon is designed with. Grey
-/// when disabled (in the dark theme darker than the normal face and lighter than the bright
-/// one, in the light theme lighter than the enabled colours). Bright
-/// icons: lighter in the dark theme, more vivid in the light theme.
-pub fn icon_ink(c: Color32, dark: bool, enabled: bool, bright: bool) -> Color32 {
-    if !enabled {
-        // Clearly apart from the face: the bright dark face is about grey 95.
-        return match (dark, bright) {
-            (true, false) => Color32::from_gray(95),
-            (true, true) => Color32::from_gray(150),
-            (false, _) => Color32::from_gray(170),
-        };
-    }
-    match (bright, dark) {
-        (false, _) => c,
-        (true, true) => lighten(saturate(c, 1.15), 0.3),
-        (true, false) => saturate(c, 1.35),
-    }
-}
-
-/// Stroke width of an icon's drawing (U-12): a little bolder with Bright icons.
-pub fn icon_width(w: f32, bright: bool) -> f32 {
-    if bright { w * 1.25 } else { w }
-}
+// Bright icons colours (U-12) live in `icon_style` (self-contained: `mdi.rs` and its
+// integration tests use them too).
+pub use crate::icon_style::{
+    bright_icons, button_fill, button_outline, icon_ink, icon_width, set_bright_icons,
+};
 
 /// A compact tool button of a module's lower toolbar (face per [`button_fill`], U-12).
 /// Its rectangle is the tour anchor `tool:<text>` (X-1).
@@ -793,6 +714,12 @@ mod tests {
                     "dark {dark} bright {bright}: {off:?} on {face:?}"
                 );
             }
+            if dark {
+                // With Bright icons also clearly apart from the enabled neutral grey.
+                let off = icon_ink(blue, dark, false, true);
+                let grey = icon_ink(Color32::from_gray(190), dark, true, true);
+                assert!(luma(grey) - luma(off) > 50.0, "{off:?} vs {grey:?}");
+            }
             let off = icon_ink(blue, dark, false, false);
             // Light theme: disabled is lighter than enabled ink (it used to be darker).
             if !dark {
@@ -809,6 +736,39 @@ mod tests {
         assert!(!bright_icons(&ctx));
         set_bright_icons(&ctx, true);
         assert!(bright_icons(&ctx));
+    }
+
+    /// U-12: Bright icons never turn a coloured icon grey: every colour the icons use keeps
+    /// its dominant channel and nearly all its chroma (the dark theme also lightens, which
+    /// costs a little chroma once a channel is at 255), in both themes.
+    #[test]
+    fn bright_icons_keep_the_icon_colours() {
+        for c in [
+            Color32::from_rgb(70, 130, 255),
+            Color32::from_rgb(235, 55, 50),
+            Color32::from_rgb(70, 90, 210),
+            Color32::from_rgb(40, 80, 200),
+            Color32::from_rgb(230, 70, 60),
+            Color32::from_rgb(70, 200, 90),
+            Color32::from_rgb(250, 210, 60),
+            Color32::from_rgb(90, 200, 255),
+            Color32::from_rgb(250, 150, 50),
+            Color32::from_rgb(200, 120, 255),
+            Color32::from_rgb(60, 190, 120),
+        ] {
+            for dark in [true, false] {
+                let b = icon_ink(c, dark, true, true);
+                let top = |c: Color32| {
+                    let v = [c.r(), c.g(), c.b()];
+                    (0..3).max_by_key(|&i| v[i]).unwrap()
+                };
+                assert_eq!(top(b), top(c), "dark {dark}: {c:?} → {b:?}");
+                assert!(
+                    chroma(b) as f32 >= chroma(c) as f32 * 0.85,
+                    "dark {dark}: {c:?} → {b:?} lost colour"
+                );
+            }
+        }
     }
 
     /// U-12: plot colours designed for a dark plot stay as they are in the dark theme and

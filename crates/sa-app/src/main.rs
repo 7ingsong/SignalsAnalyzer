@@ -19,6 +19,7 @@ mod harmonics_view;
 mod help;
 mod hist_panel;
 mod history;
+mod icon_style;
 mod info_overlay;
 mod loader;
 mod markers;

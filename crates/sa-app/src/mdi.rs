@@ -1432,11 +1432,16 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, id: Id) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(ICON_SIZE, Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
     let vis = ui.style().interact(&resp);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 2.0, vis.bg_fill);
+    // Options ▸ Bright icons (U-12): a lighter face and brighter, bolder drawing.
+    let bright = crate::icon_style::bright_icons(ui.ctx());
+    if bright || resp.hovered() {
+        let fill = crate::icon_style::button_fill(ui.visuals(), resp.hovered(), bright);
+        ui.painter().rect_filled(rect, 2.0, fill);
     }
+    let ink =
+        crate::icon_style::icon_ink(vis.fg_stroke.color, ui.visuals().dark_mode, true, bright);
     let c = rect.center();
-    let stroke = Stroke::new(1.2, vis.fg_stroke.color);
+    let stroke = Stroke::new(crate::icon_style::icon_width(1.2, bright), ink);
     let p = ui.painter();
     match icon {
         Icon::Maximize => {
@@ -1491,11 +1496,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, id: Id) -> egui::Response {
                     c + vec2(3.0, 0.0),
                 ]
             };
-            p.add(egui::Shape::convex_polygon(
-                pts,
-                vis.fg_stroke.color,
-                Stroke::NONE,
-            ));
+            p.add(egui::Shape::convex_polygon(pts, ink, Stroke::NONE));
         }
     }
     resp

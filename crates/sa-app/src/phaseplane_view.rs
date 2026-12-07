@@ -1594,8 +1594,11 @@ impl PhasePlaneWin {
         let traces = r.eye_traces(MAX_EYE);
         let half = size.y / 2.0 - 2.0;
         ui.vertical(|ui| {
-            let vis = ui.visuals().clone();
-            let pu_visuals = &vis;
+            // Readable on the white plot of the light theme too (U-12).
+            let trace_c = crate::ui_kit::plot_ink(
+                ui.visuals(),
+                Color32::from_rgba_unmultiplied(80, 230, 80, 40),
+            );
             for (label, f) in [("I", 0usize), ("Q", 1usize)] {
                 Plot::new(("pp_eye", self.id, f))
                     .width(size.x)
@@ -1614,14 +1617,7 @@ impl PhasePlaneWin {
                                     [x, f64::from(if f == 0 { z.re } else { z.im })]
                                 })
                                 .collect();
-                            pu.line(
-                                Line::new(label, pts)
-                                    .color(crate::ui_kit::plot_ink(
-                                        pu_visuals,
-                                        Color32::from_rgba_unmultiplied(80, 230, 80, 40),
-                                    ))
-                                    .width(1.0),
-                            );
+                            pu.line(Line::new(label, pts).color(trace_c).width(1.0));
                         }
                     });
             }

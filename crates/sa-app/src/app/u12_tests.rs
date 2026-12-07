@@ -99,16 +99,93 @@ fn bright_icons_switch_every_toolbar() {
     assert!(!a.settings.bright_icons);
 }
 
-/// The Options menu with the Theme submenu and the Bright icons check box renders in both
-/// themes (the radio of the current choice is computed from the context).
+/// One frame with `events`; returns the AccessKit tree update.
+fn frame_ev(a: &mut SaApp, events: Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
+    let ctx = a.ctx.clone();
+    ctx.enable_accesskit();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        events,
+        ..Default::default()
+    };
+    let mut f = eframe::Frame::_new_kittest();
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(a, ui, &mut f));
+    let upd = out
+        .platform_output
+        .accesskit_update
+        .take()
+        .expect("accesskit update");
+    out.drop_without_applying_deltas();
+    upd
+}
+
+/// Centre of the widget labelled `label` (any role) in `upd`.
+fn find(upd: &egui::accesskit::TreeUpdate, label: &str) -> Option<egui::Pos2> {
+    upd.nodes.iter().find_map(|(_, n)| {
+        (n.label() == Some(label)).then(|| {
+            let b = n.bounds()?;
+            Some(egui::pos2(
+                ((b.x0 + b.x1) / 2.0) as f32,
+                ((b.y0 + b.y1) / 2.0) as f32,
+            ))
+        })?
+    })
+}
+
+/// Move to `p` and click there; returns the tree of the settled frame after it.
+fn click_at(a: &mut SaApp, p: egui::Pos2) -> egui::accesskit::TreeUpdate {
+    let btn = |pressed| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame_ev(a, vec![egui::Event::PointerMoved(p)]);
+    frame_ev(a, vec![btn(true)]);
+    frame_ev(a, vec![btn(false)]);
+    frame_ev(a, vec![]);
+    frame_ev(a, vec![])
+}
+
+/// Click the widget labelled `label` in `upd`, failing with the labels seen.
+fn click(
+    a: &mut SaApp,
+    upd: &egui::accesskit::TreeUpdate,
+    label: &str,
+) -> egui::accesskit::TreeUpdate {
+    let p = find(upd, label).unwrap_or_else(|| {
+        let seen: Vec<_> = upd.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+        panic!("no widget {label:?}: {seen:?}")
+    });
+    click_at(a, p)
+}
+
+/// Through the UI: Options ▸ Theme ▸ Dark switches the context and is remembered;
+/// Options ▸ Theme ▸ Light likewise; Options ▸ Bright icons switches the toolbars.
 #[test]
-fn options_menu_renders() {
+fn options_menu_theme_by_clicks() {
     let mut a = app_with(Default::default());
-    for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
-        let ctx = a.ctx.clone();
-        a.choose_theme(&ctx, choice);
-        let out = ctx.run_ui(Default::default(), |ui| a.window_options(ui));
-        assert!(!out.shapes.is_empty());
-        out.drop_without_applying_deltas();
+    frame_ev(&mut a, vec![]);
+    let upd = frame_ev(&mut a, vec![]);
+    for (label, choice, theme) in [
+        ("Dark", ThemeChoice::Dark, egui::Theme::Dark),
+        ("Light", ThemeChoice::Light, egui::Theme::Light),
+    ] {
+        let upd = click(&mut a, &upd, "Options");
+        let upd = click(&mut a, &upd, "Theme");
+        click(&mut a, &upd, label);
+        assert_eq!(a.settings.theme, choice, "{label}: remembered");
+        assert_eq!(preference(&a), choice.preference(), "{label}");
+        assert_eq!(a.ctx.theme(), theme, "{label}");
+        frame_ev(&mut a, vec![]);
+        assert_eq!(
+            a.ctx.global_style().visuals.dark_mode,
+            theme == egui::Theme::Dark
+        );
     }
+    let upd = frame_ev(&mut a, vec![]);
+    let upd = click(&mut a, &upd, "Options");
+    click(&mut a, &upd, "Bright icons");
+    assert!(crate::ui_kit::bright_icons(&a.ctx));
+    assert!(a.settings.bright_icons, "remembered");
 }

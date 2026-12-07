@@ -3,6 +3,9 @@
 //! geometry. Driven through a headless `egui::Context`. `sa-app` is a binary crate, so the
 //! module is included by path.
 
+#[allow(dead_code)]
+#[path = "../src/icon_style.rs"]
+mod icon_style;
 #[allow(dead_code, missing_debug_implementations)]
 #[path = "../src/mdi.rs"]
 mod mdi;
