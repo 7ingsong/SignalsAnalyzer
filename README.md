@@ -4,10 +4,9 @@
 [![Release](https://img.shields.io/github/v/release/7ingsong/SignalsAnalyzer)](https://github.com/7ingsong/SignalsAnalyzer/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
-An offline analyzer of recorded radio signals and a modern, cross-platform (macOS, Linux,
-Windows) clone of **Signals Analyzer**. Open a WAV, SigMF or raw
-I/Q recording, mark the signal, prepare it, measure the symbol rate and carrier, and look inside
-PSK/QAM, FSK/MFSK and OFDM signals down to a bit stream. Written in Rust with egui and wgpu.
+A modern, cross-platform (macOS, Linux, Windows) offline analyzer of recorded radio signals.
+Open a WAV, SigMF or raw I/Q recording, mark the signal, prepare it, measure the symbol rate
+and carrier, and look inside PSK/QAM, FSK/MFSK and OFDM signals down to a bit stream. Written in Rust with egui and wgpu.
 
 ![Sonogram of a QAM-16 signal with V/H markers, the Info overlay and the Waveform strip](assets/screenshots/qam16-sonogram.jpg)
 
