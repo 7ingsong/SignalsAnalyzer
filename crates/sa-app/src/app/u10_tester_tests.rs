@@ -982,13 +982,13 @@ fn inherited_view_edges() {
     r.pump("acf", |a| a.graph.len() == n + 1);
     let lag = *r.a.graph.ids().last().unwrap();
     r.frames(3);
-    if let Some(w) = r.a.views[&lag].wave.as_ref() {
-        if let Some((a, b)) = w.time_span() {
-            assert!(
-                !(near(a, 0.4, 1e-6) && near(b, 0.9, 1e-6)),
-                "Lag result took the source's span"
-            );
-        }
+    if let Some(w) = r.a.views[&lag].wave.as_ref()
+        && let Some((a, b)) = w.time_span()
+    {
+        assert!(
+            !(near(a, 0.4, 1e-6) && near(b, 0.9, 1e-6)),
+            "Lag result took the source's span"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
