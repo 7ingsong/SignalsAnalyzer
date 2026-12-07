@@ -349,3 +349,44 @@ mod tests {
         assert_eq!(ImageFormat::from_path(Path::new("a/b")), ImageFormat::Png);
     }
 }
+
+/// Tester (MSRV 1.95 rewrite of `is_uniform` with `as_chunks`): buffers shorter than one
+/// pixel do not panic, and the comparison covers every whole pixel.
+#[cfg(test)]
+mod uniform_edge_tests {
+    use super::*;
+
+    fn img(pixels: Vec<u8>) -> RgbaImage {
+        RgbaImage {
+            width: pixels.len() / 4,
+            height: 1,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn short_buffers_do_not_panic() {
+        for n in 0..4u8 {
+            let i = img((1..=n).collect());
+            // No whole pixel: nothing differs, so the (empty) image is uniform.
+            assert!(i.is_uniform(), "{n} bytes");
+        }
+        assert!(img(vec![]).is_uniform());
+    }
+
+    #[test]
+    fn every_whole_pixel_is_compared() {
+        assert!(img([1, 2, 3, 4].repeat(9)).is_uniform());
+        for k in 0..9 {
+            for c in 0..4 {
+                let mut p = [1u8, 2, 3, 4].repeat(9);
+                p[k * 4 + c] ^= 0x80;
+                assert!(!img(p).is_uniform(), "pixel {k} channel {c}");
+            }
+        }
+        // A trailing partial pixel (not a whole RGBA quad) is not compared.
+        let mut p = [1u8, 2, 3, 4].repeat(3);
+        p.extend([9, 9]);
+        assert!(img(p).is_uniform());
+    }
+}

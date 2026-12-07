@@ -270,3 +270,105 @@ mod tests {
         assert!(empty.is_empty());
     }
 }
+
+/// Tester (MSRV 1.95 rewrite of the I/Q fast paths with `as_chunks`): odd byte tails (1..frame
+/// bytes) are ignored, never read past, and the decoded frames match the generic decoder.
+#[cfg(test)]
+mod iq_tail_tests {
+    use super::*;
+
+    fn bytes(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(5))
+            .collect()
+    }
+
+    #[test]
+    fn ci16_fast_path_odd_tails() {
+        for frames in 0..=5usize {
+            for tail in 0..4usize {
+                let src = bytes(frames * 4 + tail);
+                let mut out = vec![Complex32::new(9.0, 9.0); frames + 1];
+                block_ci16_le(&src, &mut out);
+                for (i, o) in out.iter().take(frames).enumerate() {
+                    let c = &src[i * 4..i * 4 + 4];
+                    let want = Complex32::new(
+                        f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0,
+                        f32::from(i16::from_le_bytes([c[2], c[3]])) / 32768.0,
+                    );
+                    assert_eq!(*o, want, "frames={frames} tail={tail} i={i}");
+                }
+                // The partial trailing frame is not decoded.
+                assert_eq!(out[frames], Complex32::new(9.0, 9.0), "tail={tail}");
+            }
+        }
+    }
+
+    #[test]
+    fn cf32_fast_path_odd_tails() {
+        for frames in 0..=5usize {
+            for tail in 0..8usize {
+                let mut src: Vec<u8> = (0..frames)
+                    .flat_map(|i| {
+                        let (re, im) = (i as f32 * 0.5 - 1.0, -(i as f32) * 0.25);
+                        [re.to_le_bytes(), im.to_le_bytes()].concat()
+                    })
+                    .collect();
+                src.extend(bytes(tail));
+                let mut out = vec![Complex32::new(9.0, 9.0); frames + 1];
+                block_cf32_le(&src, &mut out);
+                for (i, o) in out.iter().take(frames).enumerate() {
+                    assert_eq!(
+                        *o,
+                        Complex32::new(i as f32 * 0.5 - 1.0, -(i as f32) * 0.25),
+                        "frames={frames} tail={tail}"
+                    );
+                }
+                assert_eq!(out[frames], Complex32::new(9.0, 9.0), "tail={tail}");
+            }
+        }
+    }
+
+    /// Through the public decoder: tiny buffers (0..=20 bytes) of ci16 / cf32 give
+    /// `len / frame` samples, equal to the generic (non fast-path) decoder via big endian
+    /// byte-swapped input.
+    #[test]
+    fn decode_small_iq_buffers_with_tails() {
+        for t in [SampleType::I16, SampleType::F32] {
+            let fmt = RawFormat {
+                sample_type: t,
+                interleaved_iq: true,
+                ..Default::default()
+            };
+            let n = t.bytes();
+            for len in 0..=20usize {
+                let src = bytes(len);
+                let got = decode(&src, &fmt, &mut |_| ControlFlow::Continue(())).unwrap();
+                let Samples::Complex(got) = got else {
+                    panic!("complex expected")
+                };
+                assert_eq!(got.len(), len / (2 * n), "{t:?} len={len}");
+                // Same values through the generic path: swap every value to big endian.
+                let mut be = src.clone();
+                for v in be.chunks_exact_mut(n) {
+                    v.reverse();
+                }
+                let fmt_be = RawFormat {
+                    endianness: Endianness::Big,
+                    ..fmt
+                };
+                let Samples::Complex(want) =
+                    decode(&be, &fmt_be, &mut |_| ControlFlow::Continue(())).unwrap()
+                else {
+                    panic!("complex expected")
+                };
+                assert_eq!(got.len(), want.len());
+                for (a, b) in got.iter().zip(want.iter()) {
+                    // NaN payloads from random bytes compare by bits.
+                    assert_eq!(a.re.to_bits(), b.re.to_bits(), "{t:?} len={len}");
+                    assert_eq!(a.im.to_bits(), b.im.to_bits(), "{t:?} len={len}");
+                }
+            }
+        }
+    }
+}

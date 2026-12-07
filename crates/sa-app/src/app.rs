@@ -28,6 +28,8 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
 mod g10_tests;
+#[cfg(test)]
+mod hz_save_tests;
 mod session;
 mod tours;
 
