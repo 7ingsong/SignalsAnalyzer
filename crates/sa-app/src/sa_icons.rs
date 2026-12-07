@@ -119,6 +119,51 @@ const BLUE: Color32 = Color32::from_rgb(70, 130, 255);
 const RED: Color32 = Color32::from_rgb(235, 55, 50);
 const NAVY: Color32 = Color32::from_rgb(70, 90, 210);
 
+/// How an icon is drawn: enabled or greyed, for the dark or the light theme, with or without
+/// Options ▸ Bright icons (U-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ink {
+    /// Enabled (else grey).
+    pub enabled: bool,
+    /// Dark theme.
+    pub dark: bool,
+    /// Options ▸ Bright icons.
+    pub bright: bool,
+}
+
+impl Ink {
+    /// The ink for `ui`'s theme and the Bright icons option.
+    pub fn of(ui: &egui::Ui, enabled: bool) -> Ink {
+        Ink {
+            enabled,
+            dark: ui.visuals().dark_mode,
+            bright: crate::ui_kit::bright_icons(ui.ctx()),
+        }
+    }
+
+    /// The drawn colour of a part designed in `c`.
+    pub fn col(self, c: Color32) -> Color32 {
+        crate::ui_kit::icon_ink(c, self.dark, self.enabled, self.bright)
+    }
+
+    /// A stroke of width `w` (bolder with Bright icons) in `c` (already through [`Ink::col`]).
+    pub fn stroke(self, w: f32, c: Color32) -> Stroke {
+        Stroke::new(crate::ui_kit::icon_width(w, self.bright), c)
+    }
+
+    /// The neutral grey of the plain icons (⊘, stop playback, zoom back): light on the dark
+    /// face, dark on the light face; `strong` is the brighter variant.
+    fn grey(self, strong: bool) -> Color32 {
+        let g = match (self.dark, strong) {
+            (true, true) => 190,
+            (true, false) => 160,
+            (false, true) => 70,
+            (false, false) => 105,
+        };
+        self.col(Color32::from_gray(g))
+    }
+}
+
 /// A toolbar button with `icon`, the hover hint `tip` and, when disabled, `tip` plus the
 /// reason. Returns the response (clicked only when enabled). Its rectangle is the tour anchor
 /// `icon:<Icon>` (X-1).
@@ -145,28 +190,30 @@ pub fn icon_button(
         crate::tour::anchor(ui, &format!("icon:{icon:?}"), rect);
     }
     if ui.is_rect_visible(rect) {
-        let vis = ui.style().interact(&resp);
-        let fill = if resp.hovered() && enabled {
-            vis.bg_fill
-        } else {
-            ui.visuals().widgets.inactive.weak_bg_fill
-        };
+        let ink = Ink::of(ui, enabled);
+        let fill = crate::ui_kit::button_fill(ui.visuals(), resp.hovered() && enabled, ink.bright);
         ui.painter().rect_filled(rect, 2.0, fill);
-        paint(ui.painter(), rect.shrink(2.0), icon, enabled);
+        if ink.bright {
+            ui.painter().rect_stroke(
+                rect.shrink(0.5),
+                2.0,
+                crate::ui_kit::button_outline(ui.visuals(), true),
+                egui::StrokeKind::Inside,
+            );
+        }
+        paint(ui.painter(), rect.shrink(2.0), icon, ink);
     }
     resp
 }
 
-/// Paint `icon` into `r` (about 18 × 16 points).
-pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
-    let dim = |c: Color32| {
-        if enabled { c } else { Color32::from_gray(95) }
-    };
+/// Paint `icon` into `r` (about 18 × 16 points) with `ink`.
+pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, ink: Ink) {
+    let dim = |c: Color32| ink.col(c);
     let blue = dim(BLUE);
     let red = dim(RED);
     let navy = dim(NAVY);
     let c = r.center();
-    let s = |w: f32, col: Color32| Stroke::new(w, col);
+    let s = |w: f32, col: Color32| ink.stroke(w, col);
     let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
     // Bold look (the default font is light): the text drawn three times, ½ point apart.
     let text = |pos: Pos2, t: &str, size: f32, col: Color32| {
@@ -185,7 +232,7 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
             let col = if icon == Icon::ZoomIn {
                 blue
             } else {
-                dim(Color32::from_gray(160))
+                ink.grey(false)
             };
             let o = at(0.42, 0.42);
             p.circle_stroke(o, 5.0, s(1.6, col));
@@ -200,7 +247,7 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
             p.line_segment([at(0.8, 0.15), at(0.2, 0.85)], s(2.4, red));
         }
         Icon::Stop => {
-            let col = dim(Color32::from_gray(190));
+            let col = ink.grey(true);
             p.circle_stroke(c, 6.0, s(1.6, col));
             p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], s(1.6, col));
         }
@@ -242,7 +289,7 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
             }
         }
         Icon::StopPlay => {
-            let col = dim(Color32::from_gray(190));
+            let col = ink.grey(true);
             p.rect_stroke(
                 Rect::from_center_size(c, vec2(13.0, 13.0)),
                 0.0,
@@ -470,7 +517,12 @@ mod tests {
         let count = |icon: Option<Icon>, enabled: bool| {
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 if let Some(icon) = icon {
-                    paint(&ui.painter_at(r.expand(4.0)), r, icon, enabled);
+                    let ink = Ink {
+                        enabled,
+                        dark: true,
+                        bright: false,
+                    };
+                    paint(&ui.painter_at(r.expand(4.0)), r, icon, ink);
                 }
             });
             let n = out.shapes.len();

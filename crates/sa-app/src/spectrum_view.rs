@@ -332,6 +332,13 @@ impl SpectrumWin {
         let mut drag = self.drag;
         let mut readout = String::new();
         let peaks = self.peaks.clone();
+        // Readable on the white plot of the light theme too (U-12).
+        let ink = |c: Color32| crate::ui_kit::plot_ink(ui.visuals(), c);
+        let (trace_c, peak_c, mark_c) = (
+            ink(Color32::from_rgb(90, 200, 255)),
+            ink(Color32::YELLOW),
+            ink(Color32::from_rgb(255, 110, 255)),
+        );
         let full_x = self.full_x();
         let spec = crate::plot_util::NavSpec {
             id: egui::Id::unique(("sp_nav", self.id)),
@@ -352,17 +359,13 @@ impl SpectrumWin {
             let px = (pu.transform().frame().width() as usize).max(16);
             if let Some(r) = &result {
                 let pts = max_pool(&r.db, r.f0, r.df, (b.min()[0], b.max()[0]), px, &y_map);
-                pu.line(
-                    Line::new(r.averaging.name(), pts)
-                        .color(Color32::from_rgb(90, 200, 255))
-                        .width(1.0),
-                );
+                pu.line(Line::new(r.averaging.name(), pts).color(trace_c).width(1.0));
                 for (i, p) in peaks.iter().enumerate().take(5) {
                     pu.text(
                         egui_plot::Text::new(
                             "",
                             PlotPoint::new(p.freq, y_map(p.level_db)),
-                            RichText::new(format!("{}", i + 1)).color(Color32::YELLOW),
+                            RichText::new(format!("{}", i + 1)).color(peak_c),
                         )
                         .anchor(egui::Align2::CENTER_BOTTOM),
                     );
@@ -373,8 +376,8 @@ impl SpectrumWin {
                     Span::new("Fl–Fu", a..=c)
                         .fill(Color32::from_rgba_unmultiplied(255, 110, 255, 24)),
                 );
-                pu.vline(VLine::new("Fl", a).color(Color32::from_rgb(255, 110, 255)));
-                pu.vline(VLine::new("Fu", c).color(Color32::from_rgb(255, 110, 255)));
+                pu.vline(VLine::new("Fl", a).color(mark_c));
+                pu.vline(VLine::new("Fu", c).color(mark_c));
             }
             let r = pu.response().clone();
             let tr = *pu.transform();
@@ -636,7 +639,7 @@ impl SpectrumWin {
                 ui.separator();
             }
             if let Some(e) = &self.error {
-                ui.label(RichText::new(e).color(Color32::LIGHT_RED));
+                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
             }
             ui.label(RichText::new(&self.readout).monospace().size(12.0));
         });

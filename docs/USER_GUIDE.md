@@ -332,6 +332,13 @@ out / Dock and Close. Several PhasePlane windows can be open at the same time.
 gives its cascaded place) or **Cascaded** (normal size, cascaded over the others as in SA).
 The choice is remembered between runs.
 
+**Options ▸ Theme** switches the look of every window at once: **System** (the default,
+follows the light / dark setting of the operating system), **Light** or **Dark**. **Options ▸
+Bright icons** gives the toolbar buttons of every window a brighter face and brighter,
+slightly bolder drawings, in both themes (off by default). Both are remembered between runs.
+Started with `--theme light|dark`, the program uses that theme for this run only; the
+remembered choice does not change unless you pick one in the menu.
+
 The **Windows** menu arranges the windows of the main window:
 
 | Item | What it does |
@@ -746,7 +753,8 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--session FILE` | Open a saved session |
 | `--layout cascade\|tile\|tile-h\|tile-v\|minimize` | Arrange the windows with the Windows menu command once the files are open |
 | `--new-windows maximized\|cascaded` | How new windows open (Options ▸ New windows) |
-| `--theme light\|dark` | Theme instead of the system's |
+| `--theme light\|dark` | Theme for this run instead of Options ▸ Theme |
+| `--bright-icons` | Options ▸ Bright icons on for this run |
 | `--timeout S` | Timeout in seconds (default 30) |
 
 `--open` and `--measure` act on the `--op` result (with the `--derived-select-*` markers) or,

@@ -256,7 +256,9 @@ impl ResultWin {
                         ));
                     }
                     None => {
-                        ui.label(RichText::new("No clock line found").color(Color32::LIGHT_RED));
+                        ui.label(
+                            RichText::new("No clock line found").color(ui.visuals().error_fg_color),
+                        );
                     }
                 }
                 ui.label(

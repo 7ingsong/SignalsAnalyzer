@@ -197,9 +197,13 @@ struct Args {
     /// screenshot mode the remembered option is not used).
     #[arg(long, value_name = "MODE")]
     new_windows: Option<String>,
-    /// `light` or `dark` theme instead of the system's.
+    /// `light` or `dark` theme for this run instead of Options ▸ Theme (the remembered
+    /// choice is not changed).
     #[arg(long, value_name = "THEME")]
     theme: Option<String>,
+    /// Options ▸ Bright icons on for this run (not remembered).
+    #[arg(long)]
+    bright_icons: bool,
     /// Section of Help ▸ User Guide shown by `--show help`: its anchor (e.g. `phaseplane`,
     /// `ofdm-analysis`) as in the guide's links.
     #[arg(long, value_name = "SLUG")]
@@ -494,6 +498,7 @@ fn main() -> eframe::Result {
         layout,
         new_windows_cascaded,
         theme,
+        bright_icons: args.bright_icons,
         generate,
         show_shortcuts,
         show_menu,

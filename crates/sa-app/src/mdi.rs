@@ -1533,9 +1533,11 @@ enum ZPri {
 /// longest tail of the plan that is already in the right relative order is raised (one
 /// frame when nothing has to be swapped, one more frame per inversion run otherwise) until
 /// the whole plan has been raised in order. A press of the user on a window drops the plan
-/// and the requests of the previous frame: the clicked window (raised by egui itself) wins. While nothing is requested, the window
-/// last brought to the front stays there: egui raises a window by itself when it is shown
-/// again after a frame without it, which must not cover it.
+/// and the requests of the previous frame: the clicked window (raised by egui itself) wins.
+/// While nothing is requested, the window last brought to the front stays there: egui raises
+/// a window by itself when it is shown again after a frame without it, which must not cover
+/// it. Hence a managed window shown again after being hidden must [`Mdi::request_raise`] if it
+/// is meant to come to the front.
 #[derive(Debug, Default)]
 struct ZOrder {
     /// Requests of the current frame, in request order.
@@ -1642,12 +1644,18 @@ impl ZOrder {
             let order: Vec<egui::LayerId> = m.layer_ids().collect();
             let visible = order
                 .iter()
-                .filter(|l| areas.visible_last_frame(l) && areas.parent_layer(**l).is_none())
+                .filter(|l| {
+                    // Only the window layer: popups, tooltips and menus would otherwise make
+                    // `seen_layers` grow without bound.
+                    l.order == egui::Order::Middle
+                        && areas.visible_last_frame(l)
+                        && areas.parent_layer(**l).is_none()
+                })
                 .map(|l| l.id)
                 .collect();
             (order, visible)
         });
-        // Layers shown for the first time since the last frame (egui raised them itself).
+        // Windows shown for the first time since the last frame (egui raised them itself).
         let first_shown: HashSet<Id> = visible
             .iter()
             .filter(|id| !self.seen_layers.contains(id))

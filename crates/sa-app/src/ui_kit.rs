@@ -20,6 +20,21 @@ const THUMB_FILL: Color32 = Color32::from_rgb(150, 214, 140);
 const THUMB_FILL_HOT: Color32 = Color32::from_rgb(178, 236, 166);
 const THUMB_LINE: Color32 = Color32::from_rgb(34, 100, 40);
 
+/// A drawing colour designed for a dark background, made readable on a plot that follows the
+/// theme (egui_plot plots are white in the light theme, U-12): unchanged in the dark theme;
+/// in the light theme a light colour is darkened (same hue) to a luma of at most 120, and
+/// alpha is raised to at least 70 so faint overlays (eye traces) stay visible on white.
+pub fn plot_ink(visuals: &egui::Visuals, c: Color32) -> Color32 {
+    if visuals.dark_mode {
+        return c;
+    }
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let k = if luma > 120.0 { 120.0 / luma } else { 1.0 };
+    let f = |v: u8| (v as f32 * k).round() as u8;
+    Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a.max(70))
+}
+
 /// Track colour of a scroll bar for the theme.
 pub fn track_color(visuals: &egui::Visuals) -> Color32 {
     if visuals.dark_mode {
@@ -227,15 +242,108 @@ pub fn scroll_bar_at(
     *pos != old
 }
 
-/// A compact tool button of a module's lower toolbar.
+fn bright_icons_id() -> egui::Id {
+    egui::Id::unique("sa_bright_icons")
+}
+
+/// Options ▸ Bright icons (U-12): every toolbar button of every window ([`tool`],
+/// [`crate::sa_icons::icon_button`]) reads this flag, so one call switches them all.
+pub fn set_bright_icons(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(bright_icons_id(), on));
+}
+
+/// Whether Options ▸ Bright icons is on (U-12).
+pub fn bright_icons(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(bright_icons_id())).unwrap_or(false)
+}
+
+/// Move `c` toward white by `t` (0…1), keeping alpha.
+fn lighten(c: Color32, t: f32) -> Color32 {
+    let f = |v: u8| (v as f32 + (255.0 - v as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
+}
+
+/// Push `c` away from its grey by `k` (> 1: more vivid), keeping alpha.
+fn saturate(c: Color32, k: f32) -> Color32 {
+    let m = (c.r() as f32 + c.g() as f32 + c.b() as f32) / 3.0;
+    let f = |v: u8| (m + (v as f32 - m) * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
+}
+
+/// Background of a toolbar button (U-12). Normal: the theme's button background (the
+/// hovered colour when `hovered`). Bright icons: a clearly lighter face in the dark theme
+/// and white in the light one, so the bar stands out from the window.
+pub fn button_fill(visuals: &egui::Visuals, hovered: bool, bright: bool) -> Color32 {
+    let base = if hovered {
+        visuals.widgets.hovered.bg_fill
+    } else {
+        visuals.widgets.inactive.weak_bg_fill
+    };
+    match (bright, visuals.dark_mode) {
+        (false, _) => base,
+        (true, true) => lighten(base, if hovered { 0.3 } else { 0.22 }),
+        (true, false) => {
+            if hovered {
+                lighten(base, 0.5)
+            } else {
+                Color32::WHITE
+            }
+        }
+    }
+}
+
+/// Outline of a toolbar button with Bright icons (U-12), so the lighter face stands out from
+/// the panel (in the light theme the face is white on an almost white panel); none without.
+pub fn button_outline(visuals: &egui::Visuals, bright: bool) -> Stroke {
+    match (bright, visuals.dark_mode) {
+        (false, _) => Stroke::NONE,
+        (true, true) => Stroke::new(1.0, Color32::from_gray(135)),
+        (true, false) => Stroke::new(1.0, Color32::from_gray(160)),
+    }
+}
+
+/// Colour of an icon's drawing (U-12): `c` is the colour the icon is designed with. Grey
+/// when disabled (in the dark theme darker than the normal face and lighter than the bright
+/// one, in the light theme lighter than the enabled colours). Bright
+/// icons: lighter in the dark theme, more vivid in the light theme.
+pub fn icon_ink(c: Color32, dark: bool, enabled: bool, bright: bool) -> Color32 {
+    if !enabled {
+        // Clearly apart from the face: the bright dark face is about grey 95.
+        return match (dark, bright) {
+            (true, false) => Color32::from_gray(95),
+            (true, true) => Color32::from_gray(150),
+            (false, _) => Color32::from_gray(170),
+        };
+    }
+    match (bright, dark) {
+        (false, _) => c,
+        (true, true) => lighten(saturate(c, 1.15), 0.3),
+        (true, false) => saturate(c, 1.35),
+    }
+}
+
+/// Stroke width of an icon's drawing (U-12): a little bolder with Bright icons.
+pub fn icon_width(w: f32, bright: bool) -> f32 {
+    if bright { w * 1.25 } else { w }
+}
+
+/// A compact tool button of a module's lower toolbar (face per [`button_fill`], U-12).
 /// Its rectangle is the tour anchor `tool:<text>` (X-1).
 pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Response {
+    let bright = bright_icons(ui.ctx());
+    let mut label = egui::RichText::new(text).monospace();
+    if bright && enabled {
+        label = label.color(ui.visuals().strong_text_color());
+    }
+    let mut button = egui::Button::new(label);
+    if bright {
+        // A fixed face; hovering still shows the hovered frame.
+        button = button
+            .fill(button_fill(ui.visuals(), false, true))
+            .stroke(button_outline(ui.visuals(), true));
+    }
     let r = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(egui::RichText::new(text).monospace())
-                .min_size(Vec2::new(26.0, 20.0)),
-        )
+        .add_enabled(enabled, button.min_size(Vec2::new(26.0, 20.0)))
         .on_hover_text(tip)
         .on_disabled_hover_text(tip);
     if crate::tour::active(ui.ctx()) {
@@ -636,5 +744,102 @@ mod tests {
     fn numbers_accept_a_comma() {
         assert_eq!(parse_num(" 1199,90139 "), Some(1199.90139));
         assert_eq!(parse_num("x"), None);
+    }
+
+    fn luma(c: Color32) -> f32 {
+        0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+    }
+
+    fn chroma(c: Color32) -> u8 {
+        c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b())
+    }
+
+    /// U-12: Bright icons give a lighter button face and brighter drawing in both themes;
+    /// off, the theme's own colours are used unchanged; disabled icons stay grey and differ
+    /// from the face.
+    #[test]
+    fn bright_icons_change_the_button_colours() {
+        let blue = Color32::from_rgb(70, 130, 255);
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let dark = v.dark_mode;
+            for hovered in [false, true] {
+                let plain = button_fill(&v, hovered, false);
+                let bright = button_fill(&v, hovered, true);
+                assert!(
+                    luma(bright) > luma(plain) + 5.0,
+                    "dark {dark} hovered {hovered}: {plain:?} → {bright:?}"
+                );
+            }
+            assert_eq!(
+                button_fill(&v, false, false),
+                v.widgets.inactive.weak_bg_fill
+            );
+            assert_eq!(icon_ink(blue, dark, true, false), blue, "off: unchanged");
+            let ink = icon_ink(blue, dark, true, true);
+            assert_ne!(ink, blue);
+            if dark {
+                assert!(luma(ink) > luma(blue) + 10.0, "dark: lighter {ink:?}");
+            } else {
+                assert!(chroma(ink) >= chroma(blue), "light: as vivid {ink:?}");
+                assert!(luma(ink) < luma(Color32::WHITE) - 60.0, "readable on white");
+            }
+            // Disabled: grey, clearly apart from the face with and without Bright icons.
+            for bright in [false, true] {
+                let off = icon_ink(blue, dark, false, bright);
+                assert_eq!(chroma(off), 0);
+                let face = button_fill(&v, false, bright);
+                assert!(
+                    (luma(off) - luma(face)).abs() > 25.0,
+                    "dark {dark} bright {bright}: {off:?} on {face:?}"
+                );
+            }
+            let off = icon_ink(blue, dark, false, false);
+            // Light theme: disabled is lighter than enabled ink (it used to be darker).
+            if !dark {
+                assert!(luma(off) > luma(blue));
+            }
+        }
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(button_outline(&v, false), Stroke::NONE);
+            assert!(button_outline(&v, true).width > 0.0);
+        }
+        assert!(icon_width(1.6, true) > icon_width(1.6, false));
+        assert_eq!(icon_width(1.6, false), 1.6);
+        let ctx = egui::Context::default();
+        assert!(!bright_icons(&ctx));
+        set_bright_icons(&ctx, true);
+        assert!(bright_icons(&ctx));
+    }
+
+    /// U-12: plot colours designed for a dark plot stay as they are in the dark theme and
+    /// become dark enough for the white plot of the light theme (same hue, faint overlays
+    /// more opaque).
+    #[test]
+    fn plot_ink_is_readable_on_white() {
+        let (dark, light) = (egui::Visuals::dark(), egui::Visuals::light());
+        for c in [
+            Color32::YELLOW,
+            Color32::WHITE,
+            Color32::from_rgb(90, 200, 255),
+            Color32::from_rgb(255, 110, 255),
+        ] {
+            assert_eq!(plot_ink(&dark, c), c);
+            let l = plot_ink(&light, c);
+            assert!(luma(l) <= 121.0, "{c:?} → {l:?}");
+            // Hue kept: the order of the channels does not change.
+            let ord = |c: Color32| {
+                let mut v = [(c.r(), 0), (c.g(), 1), (c.b(), 2)];
+                v.sort();
+                v.map(|x| x.1)
+            };
+            if chroma(c) > 0 {
+                assert_eq!(ord(l)[2], ord(c)[2], "{c:?} → {l:?}");
+            }
+        }
+        // Already dark colours stay; faint overlays get more opaque.
+        let navy = Color32::from_rgb(40, 60, 120);
+        assert_eq!(plot_ink(&light, navy), navy);
+        let faint = Color32::from_rgba_unmultiplied(80, 230, 80, 40);
+        assert!(plot_ink(&light, faint).a() >= 70);
     }
 }

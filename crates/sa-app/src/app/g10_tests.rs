@@ -704,6 +704,7 @@ fn settings_file_edge_cases() {
     let s = Settings {
         new_windows_maximized: false,
         file_colors: false,
+        ..Settings::default()
     };
     assert!(s.save_to(&dir_as_file).is_err());
     // A read-only directory (Unix permissions): save fails cleanly, no temporary left, old

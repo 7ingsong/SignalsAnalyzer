@@ -530,7 +530,7 @@ impl HarmonicsWin {
             lines_row(ui, l, axis, &mut self.bar);
         }
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(Color32::LIGHT_RED));
+            ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
         }
         if out.contains(&HarmonicsAction::Compute) {
             self.computing = true;

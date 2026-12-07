@@ -272,6 +272,8 @@ impl AofWin {
                     .x_axis_label("time, s")
                     .y_axis_label("Hz")
                     .link_axis(link, egui::Vec2b::new(false, true));
+                // Readable on the white plot of the light theme too (U-12).
+                let theme_vis = ui.visuals().clone();
                 crate::plot_util::nav_plot(ui, plot, spec, |pu| {
                     let b = pu.plot_bounds();
                     let (x0, x1) = (b.min()[0], b.max()[0]);
@@ -297,7 +299,10 @@ impl AofWin {
                     pu.points(
                         Points::new("blocks", PlotPoints::from(good))
                             .radius(1.2)
-                            .color(Color32::from_rgb(110, 220, 255)),
+                            .color(crate::ui_kit::plot_ink(
+                                &theme_vis,
+                                Color32::from_rgb(110, 220, 255),
+                            )),
                     );
                     pu.points(
                         Points::new("low quality", PlotPoints::from(bad))
@@ -305,10 +310,10 @@ impl AofWin {
                             .color(Color32::from_gray(110)),
                     );
                     for &f in &r.tones.tones {
-                        pu.hline(
-                            egui_plot::HLine::new("", f)
-                                .color(Color32::from_rgba_unmultiplied(250, 210, 60, 90)),
-                        );
+                        pu.hline(egui_plot::HLine::new("", f).color(crate::ui_kit::plot_ink(
+                            &theme_vis,
+                            Color32::from_rgba_unmultiplied(250, 210, 60, 90),
+                        )));
                     }
                 });
             });

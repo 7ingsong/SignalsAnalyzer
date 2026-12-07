@@ -17,6 +17,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Window:** the title shows the segment (`name [00:10:00.000 + 00:05:00.000]`); time starts at 0; Info shows the segment's place and offset in the file.
   - **Sessions and Reopen** read the same segment; the source's fingerprint also hashes the segment's first and last 2^17 samples. Note: an older build opening such a session ignores the `segment` field and replays the whole file.
   - **CLI:** `--start` / `--duration` (seconds) for `sa info`, `sa sonogram` and `sa op`.
+- **Options ▸ Theme and Bright icons** (U-12, GitHub issue #6). Theme: System (the default), Light or Dark, applied at once. Bright icons: brighter, slightly bolder toolbar buttons in every window, in both themes. Both are remembered in settings.json (older files load with System / off). `--theme light|dark` still wins for one run and is not remembered; `--bright-icons` does the same for Bright icons.
 - **Zoom: full reset (✕)** in every window with a zoom (U-3): WF, Spectrum (replaces "Full"), AOF, FSK demodulator, OFDM triangle and review; the sonogram and Harmonics windows already had it.
 
 ### Changed
@@ -25,6 +26,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 - **Drag on a scale** (U-5): between the two markers moves both, on a marker moves only that one, elsewhere starts a new pair. Time and frequency scales of the sonogram and Harmonics windows, and the frequency scale of the Spectrum window. Undo works as for any marker move.
 - **Derived windows keep the view** (U-4): the result of an operation opens with the source window's time span when it has the same duration (a resampled result: the same seconds), and with its frequency zoom when the operation does not move frequencies.
 - **More visible scroll bars and frames** (U-6): light green handle with an outline and grip marks, at least 18 points long; the sonogram's scroll bar is 16 points high; window frames are 4 points wide (still in the colour of their file).
+- **Toolbar icons in the light theme** (U-12): the grey icons (⊘, stop playback, zoom back) are dark on the light face, and disabled icons are lighter than enabled ones (they used to be darker).
 - **WinF in SA's order:** Kaiser 8, Kaiser 6, Kaiser 4, Hamming, Triangular, None, then Hann, Blackman, Blackman-Harris, Flat-top. "Kaiser b" still sets any β.
 
 ## [0.3.1] - 2026-12-07
