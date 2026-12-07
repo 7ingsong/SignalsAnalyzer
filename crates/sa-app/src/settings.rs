@@ -1,7 +1,7 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
-//! bright toolbar icons (U-12). Unknown or missing fields take their defaults, so older and
-//! newer files both load.
+//! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13). Unknown or
+//! missing fields take their defaults, so older and newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,10 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// Options ▸ Bright icons (U-12): brighter toolbar buttons.
     pub bright_icons: bool,
+    /// Options ▸ Markers stay on screen when scrolling (U-13, SA's behaviour; on by default,
+    /// also for a file written before U-13): panning the time axis keeps the V markers at
+    /// their screen place. Off: they keep their times and ride with the signal.
+    pub markers_on_screen: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +66,7 @@ impl Default for Settings {
             file_colors: true,
             theme: ThemeChoice::System,
             bright_icons: false,
+            markers_on_screen: true,
         }
     }
 }
@@ -139,6 +144,7 @@ mod tests {
             file_colors: false,
             theme: ThemeChoice::Dark,
             bright_icons: true,
+            markers_on_screen: false,
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);
@@ -163,6 +169,31 @@ mod tests {
         assert_eq!(Settings::load_from(&f), Settings::default());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(Settings::default().new_windows_maximized);
+    }
+
+    /// U-13: Markers stay on screen when scrolling defaults to on, also for a settings.json
+    /// written before U-13; off is remembered.
+    #[test]
+    fn markers_on_screen_defaults_on_and_round_trips() {
+        assert!(Settings::default().markers_on_screen);
+        let dir = std::env::temp_dir().join(format!("sa-settings-u13-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&f, r#"{"file_colors": false, "bright_icons": true}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(old.markers_on_screen, "older files load as on");
+        assert!(!old.file_colors && old.bright_icons);
+        for on in [false, true] {
+            let s = Settings {
+                markers_on_screen: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains(r#""markers_on_screen": true"#), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// U-12: theme and bright icons round-trip; a settings.json written before U-12 (without

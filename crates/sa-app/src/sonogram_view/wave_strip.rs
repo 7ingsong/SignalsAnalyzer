@@ -10,8 +10,10 @@
 //! * **Mouse** — left-drag sets a new V pair, or moves the marker under the pointer; the
 //!   sonogram shows the same markers (one Undo step per drag, as every marker edit). A
 //!   double-click turns the window's markers off / back on, as in the sonogram (U-2). Middle
-//!   drag pans. The wheel follows the rule of every plot ([`crate::plot_util::read_wheel`],
-//!   U-10): scroll pans, pinch or Cmd/Ctrl + wheel zooms time around the pointer.
+//!   drag pans; a right click on a marker fixes / frees it (red, U-13, as in the sonogram).
+//!   Pans here move the markers with the screen as the sonogram's (U-13). The wheel follows
+//!   the rule of every plot ([`crate::plot_util::read_wheel`], U-10): scroll pans, pinch or
+//!   Cmd/Ctrl + wheel zooms time around the pointer.
 //! * **Height** — drag the strip's top edge (40…400 pt, default 100).
 
 use std::sync::Arc;
@@ -22,7 +24,7 @@ use eframe::egui::{
 use sa_core::{Samples, Selection};
 use sa_jobs::{JobHandle, JobOutcome};
 
-use super::{SonogramView, V_COLOR};
+use super::{FIXED_COLOR, SonogramView, V_COLOR};
 use crate::markers::{self, Drag, ScaleHit, Zone};
 use crate::overview::{Overview, Trace};
 use crate::plot_util::{Pyramid, SampleFn, SincPart, SincScratch, decimate, wants_sinc};
@@ -107,6 +109,11 @@ impl WaveStrip {
 
     fn complex(&self) -> bool {
         matches!(self.samples, Samples::Complex(_))
+    }
+
+    /// A V marker is being dragged in the strip (not a pan).
+    pub(super) fn dragging_marker(&self) -> bool {
+        matches!(self.drag, Some(d) if d != Drag::Pan)
     }
 
     /// Start the background pyramid on first use; take it when done.
@@ -248,9 +255,14 @@ impl SonogramView {
         }
         let area = Rect::from_min_max(pos2(rect.left(), grip.bottom()), rect.right_bottom());
         let resp = ui.interact(area, id.with("plot"), Sense::click_and_drag());
-        self.strip_input(ui, rect, &resp, sel);
+        let on_marker = self.strip_input(ui, rect, &resp, sel);
+        self.follow_markers(ui.ctx(), sel);
         self.paint_strip(ui, rect, sel, resp.hover_pos(), ov);
         let complex = self.wave.complex();
+        if on_marker {
+            // The right click fixed / freed a marker: no menu (U-13).
+            return;
+        }
         resp.context_menu(|ui| {
             if complex {
                 ui.radio_value(&mut self.wave.iq, IqTrace::Magnitude, "|I+jQ| (envelope)");
@@ -264,13 +276,14 @@ impl SonogramView {
         });
     }
 
+    /// Mouse input of the strip; returns `true` if a right click fixed / freed a marker.
     fn strip_input(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         resp: &egui::Response,
         sel: &mut Selection,
-    ) {
+    ) -> bool {
         // Wheel / trackpad (U-10): scroll pans time, pinch or Cmd/Ctrl + wheel zooms time
         // around the pointer — the sonogram's view, so both move together.
         if let Some(p) = resp.hover_pos() {
@@ -281,9 +294,14 @@ impl SonogramView {
             }
             if w.pan != 0.0 {
                 let dt = -f64::from(w.pan / rect.width().max(1.0)) * self.view.span_t();
-                self.view.pan_time(dt);
+                self.pan_by(dt);
             }
         }
+        // Right click on a marker: fixed / freed (U-13).
+        let on_marker = resp.secondary_clicked()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|p| self.toggle_fixed_at(ui.ctx(), rect, sel, p.x, false));
         let press = ui.input(|i| i.pointer.press_origin());
         let lines_v = sel.time.map(|(s, e)| {
             (
@@ -302,15 +320,19 @@ impl SonogramView {
                 h => h,
             };
             let s = self.t_to_sample(self.x_to_t(rect, p.x));
-            self.wave.drag = Some(markers::begin_scale(
-                sel,
-                Zone::TimeAxis,
-                hit,
-                s,
-                0.0,
-                self.info.len,
-                self.view.full_freq(),
-            ));
+            // A fixed marker (U-13) stays: the other one follows the pointer.
+            self.wave.drag = Some(match self.fixed_v {
+                Some((f, _)) => Drag::V(f),
+                None => markers::begin_scale(
+                    sel,
+                    Zone::TimeAxis,
+                    hit,
+                    s,
+                    0.0,
+                    self.info.len,
+                    self.view.full_freq(),
+                ),
+            });
             // New markers: a double-click no longer brings back the old ones.
             self.stash = None;
         }
@@ -323,7 +345,7 @@ impl SonogramView {
                 Drag::Pan => {
                     let dx = ui.input(|i| i.pointer.delta().x);
                     let dt = -f64::from(dx / rect.width().max(1.0)) * self.view.span_t();
-                    self.view.pan_time(dt);
+                    self.pan_by(dt);
                 }
                 _ => {
                     let s = self.t_to_sample(self.x_to_t(rect, p.x));
@@ -352,6 +374,7 @@ impl SonogramView {
         if resp.double_clicked() {
             markers::toggle(sel, &mut self.stash);
         }
+        on_marker
     }
 
     fn paint_strip(
@@ -493,10 +516,17 @@ impl SonogramView {
         }
         self.wave.bufs = bufs;
         if let Some((a, b)) = sel.time {
-            for x in [x_of(a as f64), x_of(b as f64)] {
+            for m in [a, b] {
+                let x = x_of(m as f64);
+                // A fixed marker (U-13) is red, as in the sonogram.
+                let c = if self.fixed_v.is_some_and(|f| f.0 == m) {
+                    FIXED_COLOR
+                } else {
+                    V_COLOR
+                };
                 painter.line_segment(
                     [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                    Stroke::new(1.0, V_COLOR),
+                    Stroke::new(1.0, c),
                 );
             }
         }

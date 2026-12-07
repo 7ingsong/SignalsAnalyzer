@@ -14,11 +14,17 @@
 //! * drag on a scale (U-5; time scale → V markers, frequency scale → H markers): between the
 //!   two markers → moves both ([`Drag::MoveV`] / [`Drag::MoveH`], kept inside the signal), on
 //!   a marker → moves only that one, elsewhere → a new pair ([`scale_hit`], [`begin_scale`]);
+//!   the plot's top band (the ▼ triangles of the V markers) works as the time scale and its
+//!   right band as the frequency scale;
 //! * middle-drag, wheel / two-finger scroll → pan time (the wheel rules of every plot:
 //!   [`crate::plot_util`], U-10);
 //! * double-click in the plot → this window's markers off, again → back on (M-1; U-2: the
 //!   same in every window with markers); double-click on a scale → full view;
-//! * right click (no drag) → context menu.
+//! * right click on a V marker (line or ▼ triangle, also on the time scale) → fixed (red) /
+//!   freed (U-13): a fixed marker keeps its time and is the anchor of the next left drag;
+//! * pans keep the V markers on the screen (U-13, Options ▸ Markers stay on screen when
+//!   scrolling, [`follow_pan`]; a fixed one keeps its time); zooming never moves them;
+//! * right click (no drag) elsewhere → context menu.
 
 use sa_core::Selection;
 
@@ -295,6 +301,82 @@ pub fn shift_pair(orig: (f64, f64), d: f64, (lo, hi): (f64, f64)) -> (f64, f64) 
     (a + d, b + d)
 }
 
+/// U-13 ("Markers stay on screen when scrolling", SA's behaviour): the V markers `time` after
+/// the view panned by `d` samples (positive: towards the end of the record), so they keep
+/// their screen position. Both markers move by the same amount (dT is kept exactly) and stop
+/// at the record `[0, len]`, keeping dT; a `fixed` marker (right-clicked, red) keeps its
+/// sample and only the other one moves (clamped to the record on its own). A `fixed` value
+/// that is not one of the markers is ignored. Zooming never calls this: the markers keep
+/// their times.
+pub fn follow_pan(
+    time: (usize, usize),
+    d: i64,
+    fixed: Option<usize>,
+    len: usize,
+) -> (usize, usize) {
+    let (a, b) = (time.0.min(time.1), time.0.max(time.1));
+    let (a64, b64, len64) = (a as i64, b as i64, len as i64);
+    let shift = |p: i64, d: i64| (p + d).clamp(0, len64.max(0)) as usize;
+    match fixed {
+        Some(f) if f == a => (a, shift(b64, d)),
+        Some(f) if f == b => (shift(a64, d), b),
+        _ => {
+            // The pair stops at the edges with its width (a pair partly outside the record
+            // is not pulled further out).
+            let d = d.min((len64 - b64).max(0)).max((-a64).min(0));
+            (shift(a64, d), shift(b64, d))
+        }
+    }
+}
+
+/// The marker that keeps its time during a pan (U-13) when this window fixed `own` and the
+/// document's other window (sharing the markers) fixed `other`: `Some(None)` — none, both
+/// move; `Some(Some(m))` — `m` stays; `None` — both markers are fixed, nothing moves. Values
+/// that are not one of the markers are ignored.
+pub fn pan_anchor(
+    time: (usize, usize),
+    own: Option<usize>,
+    other: Option<usize>,
+) -> Option<Option<usize>> {
+    let is_marker = |m: &usize| *m == time.0 || *m == time.1;
+    match (own.filter(is_marker), other.filter(is_marker)) {
+        (Some(a), Some(b)) if a != b && time.0 != time.1 => None,
+        (Some(a), _) => Some(Some(a)),
+        (None, b) => Some(b),
+    }
+}
+
+/// Sum of the moves of both markers from `old` to `new` (samples, either order).
+pub fn moved_by(old: (usize, usize), new: (usize, usize)) -> i64 {
+    (new.0 as i64 + new.1 as i64) - (old.0 as i64 + old.1 as i64)
+}
+
+/// [`moved_by`] of [`follow_pan`] when nothing stops at an end: `2·d` for the pair, `d` with
+/// a fixed marker.
+pub fn expected_move(time: (usize, usize), d: i64, fixed: Option<usize>) -> i64 {
+    if fixed.is_some_and(|f| f == time.0 || f == time.1) {
+        d
+    } else {
+        2 * d
+    }
+}
+
+/// U-13: freeing the fixed marker at sample `at`, fixed at `frac` of the plot width. When
+/// `at` lies outside the visible samples `view` it returns to that place on the screen (the
+/// sample there, inside `[0, len]`); `None`: it is on screen and stays.
+pub fn unfix_target(at: usize, frac: f64, view: (f64, f64), len: usize) -> Option<usize> {
+    let (v0, v1) = view;
+    let t = at as f64;
+    if !(v0.is_finite() && v1.is_finite() && frac.is_finite()) || (t >= v0 && t <= v1) {
+        return None;
+    }
+    Some(
+        (v0 + frac.clamp(0.0, 1.0) * (v1 - v0))
+            .round()
+            .clamp(0.0, len as f64) as usize,
+    )
+}
+
 /// Selection while the pointer is at sample `s` / frequency `f`.
 // The app passes the screen motion (`update_moved`); the tests use the plain form.
 #[cfg(test)]
@@ -382,7 +464,9 @@ pub fn toggle_pair<T: Copy>(pair: &mut Option<T>, stash: &mut Option<T>) {
 pub const HINT: &str = "Drag: V×H rectangle (horizontal drag: V, vertical: H) · Shift-drag / \
                         right-drag: H markers · drag a line to move it · drag on a scale: \
                         between the markers moves both, on a marker moves it, elsewhere a new \
-                        pair · double-click in a plot: this window's markers off / on · \
+                        pair (also the plot's top / right edge) · right-click a V marker: \
+                        fix / free it (red) · scrolling keeps the markers on screen (Options) \
+                        · double-click in a plot: this window's markers off / on · \
                         double-click on a scale: full view";
 
 #[cfg(test)]
@@ -713,6 +797,83 @@ mod tests {
         )
         .with_scale(0.04, 0.2);
         assert_eq!(d, Drag::V(1000));
+    }
+
+    /// U-13: a pan moves both markers by the same number of samples (dT kept), stopping at the
+    /// record's ends with dT kept; a fixed marker keeps its sample and only the other moves.
+    #[test]
+    fn markers_follow_a_pan() {
+        // Pan right by 500 samples: both move, dT kept.
+        assert_eq!(follow_pan((1000, 2000), 500, None, 10_000), (1500, 2500));
+        assert_eq!(follow_pan((1000, 2000), -700, None, 10_000), (300, 1300));
+        // Stops at the ends keeping dT.
+        assert_eq!(follow_pan((8000, 9000), 5000, None, 10_000), (9000, 10_000));
+        assert_eq!(follow_pan((1000, 2000), -5000, None, 10_000), (0, 1000));
+        assert_eq!(follow_pan((0, 1000), -10, None, 10_000), (0, 1000));
+        // Either order in, sorted out.
+        assert_eq!(follow_pan((2000, 1000), 10, None, 10_000), (1010, 2010));
+        // A fixed marker keeps its time; the other rides (and may cross it).
+        assert_eq!(
+            follow_pan((1000, 2000), 500, Some(1000), 10_000),
+            (1000, 2500)
+        );
+        assert_eq!(
+            follow_pan((1000, 2000), 500, Some(2000), 10_000),
+            (1500, 2000)
+        );
+        let r = follow_pan((1000, 2000), -1500, Some(2000), 10_000);
+        assert_eq!(r, (0, 2000), "clamped alone at the start");
+        let r = follow_pan((1000, 2000), 1500, Some(2000), 10_000);
+        assert_eq!(
+            (r.0.min(r.1), r.0.max(r.1)),
+            (2000, 2500),
+            "crossed the fixed one"
+        );
+        // A stale fixed value is ignored.
+        assert_eq!(follow_pan((1000, 2000), 5, Some(7), 10_000), (1005, 2005));
+        // Moves and the expected move (clamp detection).
+        assert_eq!(expected_move((1000, 2000), 5, None), 10);
+        assert_eq!(expected_move((1000, 2000), 5, Some(2000)), 5);
+        assert_eq!(moved_by((1000, 2000), (1005, 2005)), 10);
+        assert_eq!(moved_by((8000, 9000), (9000, 10_000)), 2000);
+    }
+
+    /// U-13: the anchor of a pan from this window's and the other window's fixed markers.
+    #[test]
+    fn pan_anchor_of_both_windows() {
+        let t = (1000, 2000);
+        assert_eq!(pan_anchor(t, None, None), Some(None));
+        assert_eq!(pan_anchor(t, Some(1000), None), Some(Some(1000)));
+        assert_eq!(pan_anchor(t, None, Some(2000)), Some(Some(2000)));
+        assert_eq!(pan_anchor(t, Some(1000), Some(1000)), Some(Some(1000)));
+        // Both fixed: nothing moves.
+        assert_eq!(pan_anchor(t, Some(1000), Some(2000)), None);
+        // Stale values are ignored.
+        assert_eq!(pan_anchor(t, Some(7), Some(2000)), Some(Some(2000)));
+        assert_eq!(pan_anchor(t, Some(7), Some(8)), Some(None));
+    }
+
+    /// U-13: a freed fixed marker off screen returns to its screen place; on screen it stays.
+    #[test]
+    fn unfix_returns_off_screen_markers() {
+        // View 5000..6000 samples; fixed at 25 % of the width, now at 1200 (off screen).
+        assert_eq!(
+            unfix_target(1200, 0.25, (5000.0, 6000.0), 10_000),
+            Some(5250)
+        );
+        assert_eq!(
+            unfix_target(7000, 0.5, (5000.0, 6000.0), 10_000),
+            Some(5500)
+        );
+        // On screen: stays.
+        assert_eq!(unfix_target(5600, 0.25, (5000.0, 6000.0), 10_000), None);
+        // Unknown place (session restore): stays.
+        assert_eq!(unfix_target(1200, f64::NAN, (5000.0, 6000.0), 10_000), None);
+        // Past the end of the record: inside it.
+        assert_eq!(
+            unfix_target(10, 1.0, (9500.0, 10_500.0), 10_000),
+            Some(10_000)
+        );
     }
 
     /// Motion in screen points counts, not the clamped signal position: past the end of a

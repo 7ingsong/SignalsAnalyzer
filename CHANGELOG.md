@@ -5,6 +5,10 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 ## [Unreleased]
 
 ### Added
+- **Markers stay on screen when scrolling** (U-13, as in SA). Scrolling the time axis (scroll bar, wheel / trackpad, middle-drag) keeps the V markers at their place on the screen: the signal slides under them, t1/t2 change and dT stays, so burst widths can be compared while browsing. Works in the sonogram and its Waveform strip, Harmonics, WF, ACF and CCF windows. Zooming does not move the markers; at the ends of the record the pair stops, keeping dT. Moves caused by scrolling are not Undo steps.
+  - **Fixed marker:** right-click a V marker (its line or ▼ triangle, also on the time scale) to fix it: it turns red and keeps its time while you scroll, and a left drag moves the other marker. Mark the edge of one pulse, scroll to the next and set the other marker for a long, accurate dT. Right-click again to free it; a freed marker that is off screen (shown as a red mark at the window edge) returns to its place on the screen. Now in the sonogram too, not only in WF.
+  - **Option:** Options ▸ Markers stay on screen when scrolling (on by default, remembered). Off: the markers keep their times and move with the signal, as before.
+- **Grab the markers at the top and right edges** (U-5 / U-13): the strip with the ▼ triangles at the top of the sonogram, Harmonics and WF plots works like the time scale (between the triangles: both V markers move; on a triangle: that one; elsewhere: a new pair), and the right edge of the sonogram plot like the frequency scale.
 - **Remove DC offset** (U-1, GitHub issue #6). Subtracts the exact mean of the record. I/Q records have I and Q corrected separately. Only 0 Hz changes: no filter, no transient, no phase shift.
   - **Operation:** Tools ▸ Lower toolbar ▸ Remove DC offset (⇧⌘D) or the "DC" button at the end of the lower toolbar. The result opens in a new window, with Undo.
   - **Open file:** a "Remove DC offset" check box (off by default). Sessions and Reopen restore the same state.

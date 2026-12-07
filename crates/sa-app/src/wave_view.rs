@@ -9,8 +9,11 @@
 //! * **plot**: black, light-blue trace (green after the phase detector), min/max-decimated
 //!   through a background-built [`Pyramid`] so spikes stay visible at any zoom (W-1). V
 //!   markers are lines with green ▼ triangles at the top; left-drag moves / sets them, a
-//!   **right click on a marker locks it (red)** — one marker at a time (6.0.5.0). The
-//!   horizontal scroll bar moves through the file, the **right scroll bar shifts the trace
+//!   **right click on a marker locks it (red)** — one marker at a time (6.0.5.0). With
+//!   Markers stay on screen when scrolling (U-13, on by default, as in SA) a pan (scroll bar,
+//!   wheel) moves the V markers with the screen and dT stays; the locked marker keeps its time
+//!   (only the other one rides), so a long dT can be measured across pages; freed off screen
+//!   it returns to its place on the screen. The horizontal scroll bar moves through the file, the **right scroll bar shifts the trace
 //!   relative to zero** (it does not scroll);
 //! * **lower toolbar**: `◀▶` / `▶◀` horizontal zoom, `▲▼` / `▼▲` vertical zoom, `Z+` (the
 //!   V-marker span fills the window) / `Z-` (back), the full-view ✕ (U-3), progress, `▶LPF` (start the filter), `■`
@@ -112,11 +115,17 @@ struct HView {
     spp: f64,
 }
 
-/// A V-marker drag: the end that stays.
+/// A V-marker drag: the end that stays; `both`: the pair moves together (a press between
+/// the ▼ triangles of the top band, U-5) — the pair at the press and the sample pressed.
 #[derive(Debug, Clone, Copy)]
 struct Drag {
     fixed: usize,
+    both: Option<((usize, usize), usize)>,
 }
+
+/// Height of the band at the top of the plot with the markers' ▼ triangles: it works as a
+/// time scale (U-5: between the triangles a drag moves both markers).
+const TRI_BAND: f32 = 12.0;
 
 /// Session state of a WF window ([`WaveView::session_state`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -205,6 +214,20 @@ pub struct WaveView {
     marker_stash: Option<(usize, usize)>,
     /// The locked (red) V marker, as its sample position.
     locked: Option<usize>,
+    /// Where the locked marker was on the screen when it was locked (fraction of the plot
+    /// width; NaN: unknown, e.g. after a session restore) — it returns there when freed off
+    /// screen (U-13).
+    locked_frac: f64,
+    /// The fixed marker of the document's sonogram window, set by the app every frame: the
+    /// markers are shared, so a pan here keeps it in place too (U-13).
+    pub other_fixed: Option<usize>,
+    /// Pans (samples) not yet applied to the markers (U-13).
+    panned: f64,
+    /// Sub-sample remainder of the marker shifts (U-13).
+    pan_resid: f64,
+    /// Markers moved by pans since the app last asked (before, after): view navigation, not
+    /// an Undo step ([`WaveView::take_marker_follow`]).
+    followed: Option<(Selection, Selection)>,
     readout: String,
     peaks: Vec<LagPeak>,
     show_peaks: bool,
@@ -355,6 +378,11 @@ impl WaveView {
             drag: None,
             marker_stash: None,
             locked: None,
+            locked_frac: f64::NAN,
+            other_fixed: None,
+            panned: 0.0,
+            pan_resid: 0.0,
+            followed: None,
             readout: String::new(),
             peaks: Vec::new(),
             show_peaks: true,
@@ -447,6 +475,7 @@ impl WaveView {
         self.hist.markers = st.hist_markers;
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
+        self.locked_frac = f64::NAN;
         self.show_peaks = st.show_peaks;
         self.fullscreen = st.fullscreen;
         if st.vmw_mode {
@@ -605,6 +634,63 @@ impl WaveView {
         }
         self.view = None;
         self.vzoom = 1.0;
+    }
+
+    /// U-13: with Markers stay on screen when scrolling, the pans since the last call move
+    /// the V markers by the same number of samples (the locked marker keeps its sample; the
+    /// pair stops at the signal's ends). Not while a marker is dragged. Off: the markers keep
+    /// their samples.
+    fn follow_markers(&mut self, ctx: &egui::Context, sel: &mut Selection) {
+        let ds = std::mem::take(&mut self.panned);
+        if ds == 0.0 || !ds.is_finite() {
+            return;
+        }
+        let Some(time) = sel
+            .time
+            .filter(|_| crate::plot_util::markers_on_screen(ctx) && self.drag.is_none())
+        else {
+            self.pan_resid = 0.0;
+            return;
+        };
+        let want = self.pan_resid + ds;
+        let d = want.round();
+        self.pan_resid = want - d;
+        if d == 0.0 {
+            return;
+        }
+        let Some(fixed) = crate::markers::pan_anchor(time, self.locked, self.other_fixed) else {
+            // Both markers are fixed (one here, one in the sonogram): nothing moves.
+            self.pan_resid = 0.0;
+            return;
+        };
+        let new = crate::markers::follow_pan(time, d as i64, fixed, self.len);
+        if crate::markers::moved_by(time, new)
+            != crate::markers::expected_move(time, d as i64, fixed)
+        {
+            self.pan_resid = 0.0;
+        }
+        let before = *sel;
+        *sel = sel.with_time(new.0, new.1);
+        if *sel != before {
+            self.followed = Some((self.followed.map_or(before, |f| f.0), *sel));
+        }
+    }
+
+    /// The locked (red) V marker, if any (U-13: the sonogram keeps it in place when it pans).
+    pub fn locked_marker(&self) -> Option<usize> {
+        self.locked
+    }
+
+    /// Lock a V marker (tests).
+    #[cfg(test)]
+    pub fn set_locked(&mut self, at: Option<usize>) {
+        self.locked = at;
+    }
+
+    /// Markers moved by pans (U-13) since the last call: `(before, after)`; the app keeps
+    /// them out of Undo.
+    pub fn take_marker_follow(&mut self) -> Option<(Selection, Selection)> {
+        self.followed.take()
     }
 
     /// Time (s) or lag (ms) text of sample `i`.
@@ -982,6 +1068,7 @@ impl WaveView {
             v.spp * w,
             len as f64,
         ) {
+            self.panned += x0 - v.x0;
             v.x0 = x0;
         }
         // Right scroll bar: displacement of the trace relative to zero.
@@ -1019,6 +1106,7 @@ impl WaveView {
                     at / w,
                     rect.width(),
                 );
+                let old = v.x0;
                 v = clamp_view(
                     HView {
                         x0: lo,
@@ -1027,11 +1115,16 @@ impl WaveView {
                     w,
                     len,
                 );
+                if wheel.zoom_x == 1.0 {
+                    // A pan (a zoom keeps the markers at their samples, U-13).
+                    self.panned += v.x0 - old;
+                }
             }
             if wheel.zoom_y != 1.0 {
                 self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
             }
         }
+        self.follow_markers(ui.ctx(), sel);
         // Vertical mapping.
         let half = f64::from(rect.height()) * 0.45;
         // Real signals: the value range fills the plot (a phase-detector output in Hz is not
@@ -1238,10 +1331,14 @@ impl WaveView {
         if let Some((s, e)) = sel.time {
             for t in [s, e] {
                 let x = x_of(t as f64);
+                let lk = self.locked == Some(t);
                 if !rect.x_range().contains(x) {
+                    if lk {
+                        // Off screen: a red mark at the edge, right-click it to unlock (U-13).
+                        crate::sonogram_view::paint_fixed_edge(&p, rect, x);
+                    }
                     continue;
                 }
-                let lk = self.locked == Some(t);
                 p.line_segment(
                     [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                     Stroke::new(1.0, if lk { LOCKED } else { MARKER }),
@@ -1262,11 +1359,21 @@ impl WaveView {
         let hist_took = (self.sum || self.hz_scale)
             && self.mode == WaveMode::Signal
             && self.hist.interact(ui, &resp, ym);
+        let locked = self.locked;
         let near_marker = |x: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
                 [s, e]
                     .into_iter()
-                    .map(|t| (t, (x_of(t as f64) - x).abs()))
+                    .map(|t| {
+                        // The locked marker off screen: at its edge mark (U-13).
+                        let mx = x_of(t as f64);
+                        let mx = if locked == Some(t) {
+                            crate::sonogram_view::fixed_edge_x(rect, mx)
+                        } else {
+                            mx
+                        };
+                        (t, (mx - x).abs())
+                    })
                     .filter(|(_, d)| *d <= HIT)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(t, _)| t)
@@ -1274,31 +1381,59 @@ impl WaveView {
         };
         // A right click that (un)locks a marker must not open the popup.
         let mut marker_click = hist_took && resp.secondary_clicked();
+        let mut unlocked_to = None;
         if !hist_took {
             if resp.secondary_clicked()
                 && let Some(pp) = pointer
                 && let Some(t) = near_marker(pp.x)
             {
-                // Right click on a marker locks it (only one); again unlocks.
+                // Right click on a marker locks it (only one); again unlocks. Unlocked off
+                // screen, it returns to its place on the screen (U-13).
                 marker_click = true;
-                self.locked = if self.locked == Some(t) {
-                    None
+                if self.locked == Some(t) {
+                    self.locked = None;
+                    if crate::plot_util::markers_on_screen(ui.ctx())
+                        && let Some((s, e)) = sel.time
+                        && let Some(to) = crate::markers::unfix_target(
+                            t,
+                            self.locked_frac,
+                            (v.x0, v.x0 + w * v.spp),
+                            self.len,
+                        )
+                    {
+                        unlocked_to = Some((if t == s { e } else { s }, to));
+                    }
                 } else {
-                    Some(t)
-                };
+                    self.locked = Some(t);
+                    self.locked_frac = f64::from(x_of(t as f64) - rect.left()) / w;
+                }
             }
+            // The press point decides (egui reports the drag a few points later, which could
+            // already be off the grabbed marker).
             if resp.drag_started_by(PointerButton::Primary)
-                && let Some(pp) = pointer
+                && let Some(pp) = ui.input(|i| i.pointer.press_origin()).or(pointer)
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
                 self.marker_stash = None;
+                let one = |fixed| Drag { fixed, both: None };
+                // The top band of the ▼ triangles is a time scale (U-5): between them a drag
+                // moves both markers (a locked marker stays put, as everywhere).
+                let in_band = pp.y <= rect.top() + TRI_BAND;
                 self.drag = match (sel.time, near_marker(pp.x), self.locked) {
-                    (Some((s, e)), Some(t), lk) if lk != Some(t) => Some(Drag {
-                        fixed: if t == s { e } else { s },
-                    }),
-                    (Some(_), _, Some(l)) => Some(Drag { fixed: l }),
-                    _ => Some(Drag { fixed: at }),
+                    (Some((s, e)), Some(t), lk) if lk != Some(t) => {
+                        Some(one(if t == s { e } else { s }))
+                    }
+                    (Some(_), _, Some(l)) => Some(one(l)),
+                    (Some((s, e)), None, None)
+                        if in_band && pp.x > x_of(s as f64) && pp.x < x_of(e as f64) =>
+                    {
+                        Some(Drag {
+                            fixed: s,
+                            both: Some(((s, e), at)),
+                        })
+                    }
+                    _ => Some(one(at)),
                 };
             }
             if resp.dragged_by(PointerButton::Primary)
@@ -1314,12 +1449,25 @@ impl WaveView {
                 let to = (v.x0 + f64::from(pp.x - rect.left()) * v.spp)
                     .round()
                     .clamp(0.0, self.len as f64) as usize;
-                *sel = sel.with_time(d.fixed, to);
+                *sel = match d.both {
+                    Some((orig, at)) => {
+                        let (a, b) = crate::markers::shift_pair(
+                            (orig.0 as f64, orig.1 as f64),
+                            to as f64 - at as f64,
+                            (0.0, self.len as f64),
+                        );
+                        sel.with_time(a.round() as usize, b.round() as usize)
+                    }
+                    None => sel.with_time(d.fixed, to),
+                };
                 ui.ctx().request_repaint();
             }
             if resp.drag_stopped() {
                 self.drag = None;
             }
+        }
+        if let Some((a, b)) = unlocked_to {
+            *sel = sel.with_time(a, b);
         }
         // Double-click in the plot: this window's V markers off, again: back on (U-2). The
         // H markers (not shown here) stay.
@@ -1751,5 +1899,229 @@ mod tests {
         assert_eq!(a, 2000, "locked marker kept");
         assert!(b.abs_diff(7000) <= 20, "other marker moved: {b}");
         assert!(egui::Popup::is_any_open(&h.ctx), "popup elsewhere");
+    }
+
+    /// A WF window of a 10 s (80 000-sample) signal showing 2…4 s with V markers at
+    /// 20 000…24 000, after a few frames.
+    fn u13_window() -> (WaveView, Signal, Selection, crate::ui_kit::harness::Harness) {
+        let s = Signal::new(vec![0.0f32; 80_000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((2.0, 4.0));
+        let mut sel = Selection::default().with_time(20_000, 24_000);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        (w, s, sel, h)
+    }
+
+    fn u13_wheel(p: Pos2, dy: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// U-13 in the WF window: a wheel pan moves both markers by the panned samples (dT kept);
+    /// a locked marker keeps its sample while the other rides; off, the markers stay.
+    #[test]
+    fn wf_markers_stay_on_screen_when_scrolling() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let x0 = w.view.unwrap().x0;
+        let c = w.last_canvas.center();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(u13_wheel(c, -200.0), &mut f);
+        for _ in 0..30 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let moved = w.view.unwrap().x0 - x0;
+        assert!(moved > 100.0, "panned: {moved}");
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(b - a, 4000, "dT kept");
+        assert!((a as f64 - 20_000.0 - moved).abs() <= 2.0, "{a} vs {moved}");
+        assert!(
+            w.take_marker_follow().is_some(),
+            "reported as view navigation"
+        );
+        // Lock the left marker: it keeps its sample, the other rides.
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let x_at = |i: usize| r.left() + ((i as f64 - v.x0) / v.spp) as f32;
+        let (a0, b0) = (a, b);
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(
+            Pos2::new(x_at(a0), r.center().y),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let x1 = w.view.unwrap().x0;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(u13_wheel(c, -200.0), &mut f);
+        for _ in 0..30 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert_eq!(w.locked, Some(a0));
+        let moved = w.view.unwrap().x0 - x1;
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(a, a0, "locked marker keeps its time");
+        assert!(
+            (b as f64 - b0 as f64 - moved).abs() <= 2.0,
+            "{b} vs {moved}"
+        );
+        // Off: nothing moves.
+        crate::plot_util::set_markers_on_screen(&h.ctx, false);
+        let before = sel;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(u13_wheel(c, 200.0), &mut f);
+        for _ in 0..30 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert_eq!(sel, before, "off: markers keep their samples");
+    }
+
+    /// U-13: a locked marker scrolled off screen is unlocked by a right click on its edge
+    /// mark and returns to its place on the screen; a zoom never moves the markers.
+    #[test]
+    fn wf_unlock_off_screen_returns_to_screen_place() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let x_at = |i: usize| r.left() + ((i as f64 - v.x0) / v.spp) as f32;
+        let frac = f64::from(x_at(20_000) - r.left()) / f64::from(r.width());
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(
+            Pos2::new(x_at(20_000), r.center().y),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        // Zoom (◀▶ button, half the samples per pixel): the markers stay.
+        drop(f);
+        assert_eq!(w.locked, Some(20_000));
+        // Scroll far right (the scroll bar would do the same): the locked marker leaves.
+        let c = r.center();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(u13_wheel(c, -3000.0), &mut f);
+        for _ in 0..40 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let v = w.view.unwrap();
+        assert!(v.x0 > 20_000.0, "locked marker off screen: {}", v.x0);
+        assert_eq!(sel.time.unwrap().0, 20_000);
+        let page = v.spp * f64::from(r.width());
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(
+            Pos2::new(
+                r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+                r.center().y,
+            ),
+            PointerButton::Secondary,
+            &mut f,
+        );
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.locked, None, "unlocked");
+        assert!(!egui::Popup::is_any_open(&h.ctx), "no popup");
+        let want = v.x0 + frac * page;
+        let (a, b) = sel.time.unwrap();
+        assert!(
+            (a as f64 - want).abs() <= 2.0 || (b as f64 - want).abs() <= 2.0,
+            "back at its screen place: {a}..{b} vs {want}"
+        );
+        // A zoom keeps them.
+        let before = sel;
+        w.view = Some(zoom_view(
+            w.view.unwrap(),
+            0.5,
+            100.0,
+            f64::from(r.width()),
+            80_000,
+        ));
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(sel, before);
+    }
+
+    /// U-5 in the WF window: the top band of the ▼ triangles is a time scale — between the
+    /// triangles a drag moves both markers (dT kept); on a triangle only that one.
+    #[test]
+    fn wf_top_band_moves_both_markers() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let x_at = |i: usize| r.left() + ((i as f64 - v.x0) / v.spp) as f32;
+        let y = r.top() + 4.0;
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let drag = |h: &mut crate::ui_kit::harness::Harness,
+                    w: &mut WaveView,
+                    sel: &mut Selection,
+                    p0: Pos2,
+                    p1: Pos2| {
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, sel, &s);
+            };
+            h.frame(vec![egui::Event::PointerMoved(p0)], &mut f);
+            h.frame(vec![btn(p0, true)], &mut f);
+            for k in 1..=5 {
+                let q = p0 + (p1 - p0) * (k as f32 / 5.0);
+                h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+            }
+            h.frame(vec![btn(p1, false)], &mut f);
+            h.frame(Vec::new(), &mut f);
+        };
+        let p0 = Pos2::new(x_at(22_000), y);
+        drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(100.0, 0.0));
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(b - a, 4000, "both moved, dT kept");
+        assert!(a > 20_500, "moved right: {a}");
+        // On a triangle: only that marker.
+        let p0 = Pos2::new(x_at(b), y);
+        drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(40.0, 0.0));
+        let (a2, b2) = sel.time.unwrap();
+        assert_eq!(a2, a);
+        assert!(b2 > b);
+        // Lower in the plot between the markers: a new pair (as before).
+        let p0 = Pos2::new(x_at(a2 + 500), r.center().y);
+        drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(30.0, 0.0));
+        let (a3, b3) = sel.time.unwrap();
+        assert!(a3 > a2 && b3 < b2, "new pair: {a3}..{b3}");
     }
 }
