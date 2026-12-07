@@ -40,6 +40,8 @@ pub enum Command {
     Resample,
     /// Shift & resample to H band: the H band fills the result's frequency axis.
     ShiftResampleBand,
+    /// U-1 Remove DC offset: subtract the exact mean of the record (I and Q separately).
+    RemoveDc,
     PhaseDetector,
     PhasePlane,
     Harmonics,
@@ -567,6 +569,17 @@ pub const COMMANDS: &[CommandInfo] = &[
               bottom edge",
     },
     CommandInfo {
+        cmd: Command::RemoveDc,
+        label: "Remove DC offset",
+        menu: Menu::LowerToolbar,
+        sep: false,
+        keys: &[k(SHIFT_CMD, Key::D)],
+        needs: Needs::Tool,
+        tip: "Subtract the exact mean of the whole record (I and Q separately for I/Q): only \
+              0 Hz changes, no filter, no transient. The result opens in a new window; Info \
+              shows the removed offset",
+    },
+    CommandInfo {
         cmd: Command::UserGuide,
         label: "User Guide...",
         menu: Menu::Help,
@@ -968,7 +981,7 @@ pub fn shortcuts_window(ctx: &egui::Context, id: egui::Id, open: &mut bool) -> O
 mod tests {
     use super::*;
 
-    const ALL: [Command; 48] = [
+    const ALL: [Command; 49] = [
         Command::OpenFile,
         Command::GenerateSignal,
         Command::OpenSession,
@@ -987,6 +1000,7 @@ mod tests {
         Command::ShiftDown,
         Command::Resample,
         Command::ShiftResampleBand,
+        Command::RemoveDc,
         Command::PhaseDetector,
         Command::PhasePlane,
         Command::Harmonics,

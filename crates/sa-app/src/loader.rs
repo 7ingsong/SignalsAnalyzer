@@ -54,7 +54,12 @@ pub const METADATA_KEY: &str = "Metadata\u{1f}";
 #[derive(Debug)]
 pub enum JobResult {
     /// WAV header parsed; the UI decides which channel(s) to load.
-    Probed { path: PathBuf, format: WavFormat },
+    Probed {
+        path: PathBuf,
+        format: WavFormat,
+        /// Remove the DC offset after reading (Open file dialog, U-1).
+        remove_dc: bool,
+    },
     /// A raw file (by extension, or forced by `--raw`): the guessed RAW format (sidecar or
     /// SDR file-name hints) and the hints themselves, for the "Open As Data" dialog (F-3, F-9).
     ProbedRaw {
@@ -297,6 +302,8 @@ pub struct Loaded {
 pub struct SourceSpec {
     pub path: PathBuf,
     pub open: sa_session::OpenSpec,
+    /// The DC offset was removed after reading (U-1, "Remove DC offset" of Open file).
+    pub remove_dc: bool,
 }
 
 /// Value of a finished job; `Err` is a user-facing error message.
@@ -306,15 +313,17 @@ pub type JobValue = Result<JobResult, String>;
 pub type JobBody = Result<JobValue, Cancelled>;
 
 /// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
-/// recording of an archive; the others are listed in the file info).
-pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
+/// recording of an archive; the others are listed in the file info). `remove_dc`: the
+/// document is opened with its DC offset removed (U-1), passed on to the load.
+pub fn probe(path: PathBuf, force_raw: bool, remove_dc: bool, ctx: &JobContext) -> JobBody {
     if !force_raw && sa_io::sigmf::is_sigmf(&path) {
-        return load(
+        return load_with(
             path,
             LoadSource::Sigmf {
                 recording: 0,
                 channel: 0,
             },
+            remove_dc,
             ctx,
         );
     }
@@ -337,6 +346,7 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
         .map(|w| JobResult::Probed {
             path: path.clone(),
             format: w.format().clone(),
+            remove_dc,
         })
         .map_err(|e| {
             let hint = if sa_io::not_wav_hint(&path) {
@@ -350,7 +360,16 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
 
 /// Decode a file and compute its overview.
 pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
+    load_with(path, source, false, ctx)
+}
+
+/// [`load`]; `remove_dc`: subtract the exact mean after reading ("Remove DC offset" of the
+/// Open file dialog, U-1). The open record then carries `remove_dc: true` and the removed
+/// offset (`dc`, [`sa_analysis::ops::DC_KEY`]); sessions and Reopen read the file the same
+/// way (`Recipe::Open::remove_dc`).
+pub fn load_with(path: PathBuf, source: LoadSource, remove_dc: bool, ctx: &JobContext) -> JobBody {
     let spec = SourceSpec {
+        remove_dc,
         path: std::path::absolute(&path).unwrap_or_else(|_| path.clone()),
         open: match source {
             LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
@@ -446,18 +465,39 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                 Ok((sig, op, details, r.meta.sa_meta.clone()))
             }),
     };
-    let (signal, mut op, mut details, meta) = match res {
+    let (mut signal, mut op, mut details, meta) = match res {
         Ok(v) => v,
         Err(sa_io::Error::Cancelled) => return Err(Cancelled),
         Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
     };
     ctx.check()?;
+    if remove_dc {
+        // Decoding reported 0…0.9; the two DC passes 0.9…0.98, cancellable.
+        let dc_progress = |f: f32| {
+            ctx.set_progress(0.9 + 0.08 * f);
+            if ctx.is_cancelled() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let (y, dc) =
+            sa_dsp::dc::remove_dc(&signal.samples, &dc_progress).map_err(|_| Cancelled)?;
+        signal.samples = y;
+        if let Some(obj) = op.params.as_object_mut() {
+            obj.insert("remove_dc".into(), json!(true));
+            obj.insert(sa_analysis::ops::DC_KEY.into(), json!(dc.to_vec()));
+        }
+    }
     let overview = overview::compute(
         &signal.samples,
         signal.info.sample_rate,
         overview::DEFAULT_BUCKETS,
     );
-    let title = signal.info.source.clone();
+    let mut title = signal.info.source.clone();
+    if remove_dc {
+        title.push_str(" (DC removed)");
+    }
     // Signals Analyzer metadata (Save As): restore the parameters and keep the operation and
     // demodulation hints in the open record (G-5).
     let mut params = SignalParams::default();
@@ -475,6 +515,11 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         {
             obj.insert("meta".into(), v);
         }
+    }
+    // The DC removal takes away the absolute level of a frequency trace (as the Remove DC
+    // offset operation and HPF do): its values are no longer absolute Hz.
+    if remove_dc {
+        params.hz_scale = false;
     }
     // A SigMF recording's RF centre (captures[0] core:frequency) follows the document.
     if op.name == "open_sigmf"
@@ -1424,6 +1469,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// U-1: a frequency trace (phase detector output saved with its Hz scale) opened with
+    /// "Remove DC offset" loses the Hz scale, as with the Remove DC offset operation; opened
+    /// plainly it keeps it.
+    #[test]
+    fn remove_dc_on_open_drops_hz_scale() {
+        let dir = std::env::temp_dir().join(format!("sa-app-dc-hz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let params = SignalParams {
+            hz_scale: true,
+            ..SignalParams::default()
+        };
+        let op = OpRecord::new(OpKind::PhaseDetector.name(), json!({"band": [1000, 2000]}));
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        // A trace around 1500 Hz.
+        let x: Samples = (0..4000)
+            .map(|i| 1500.0 + 100.0 * (i as f32 * 0.01).sin())
+            .collect::<Vec<f32>>()
+            .into();
+        let path = dir.join("pd.wav");
+        sa_io::write_wav_file_meta(
+            &path,
+            &x,
+            8000.0,
+            sa_io::WavSampleFormat::Float32,
+            Some(&meta),
+        )
+        .unwrap();
+        let src = LoadSource::Wav(ChannelSelection::LEFT);
+        let run = |dc: bool| {
+            let p = path.clone();
+            let h = sa_jobs::spawn("load", move |ctx| load_with(p, src, dc, ctx));
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("load failed");
+            };
+            l
+        };
+        let plain = run(false);
+        assert!(plain.params.hz_scale);
+        assert_eq!(plain.signal.samples, x);
+        let l = run(true);
+        assert!(!l.params.hz_scale, "Hz scale kept after removing DC");
+        let dc = sa_analysis::ops::removed_dc(&l.op).unwrap();
+        let want = sa_dsp::dc::dc_offset(&x, &sa_dsp::no_progress).unwrap();
+        assert_eq!(dc, want);
+        assert!((dc.i - 1500.0).abs() < 10.0, "{dc:?}");
+        assert!(l.title.ends_with("(DC removed)"), "{}", l.title);
+        assert!(l.source.as_ref().unwrap().remove_dc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// F-11: a SigMF pair opens by its metadata (also from the .sigmf-data) with the centre
     /// frequency, the extension keys under "Metadata" and a session spec; Save As SigMF of
     /// the opened recording keeps the centre frequency and the op history.
@@ -1451,7 +1547,7 @@ mod tests {
         let data_path = meta.with_extension("sigmf-data");
         std::fs::write(&data_path, &data).unwrap();
         let p = data_path.clone();
-        let h = sa_jobs::spawn("probe", move |ctx| probe(p, false, ctx));
+        let h = sa_jobs::spawn("probe", move |ctx| probe(p, false, false, ctx));
         let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
             panic!("probe of a .sigmf-data did not load it");
         };

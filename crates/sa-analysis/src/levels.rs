@@ -249,9 +249,8 @@ pub fn level_band_inherited(
             None => (lo, hi),
         })
         .filter(|(a, b)| b > a),
-        "copy" | "remove_band" | "remove_rect" | "derivative" | "lowpass" | "highpass" => {
-            own.or(Some((lo, hi)))
-        }
+        "copy" | "remove_band" | "remove_rect" | "derivative" | "lowpass" | "highpass"
+        | "remove_dc" => own.or(Some((lo, hi))),
         "invert" if op.params.get("band").is_some_and(|b| !b.is_null()) => Some((lo, hi)),
         "shift" => {
             let hz = op.params.get("hz").and_then(|v| v.as_f64())?;

@@ -58,7 +58,10 @@ fn node(id: u64, parent: Option<u64>, o: Option<Operation>, open: bool) -> NodeR
                 selection: sel,
                 params: SignalParams::default(),
             },
-            None => Recipe::Open { source: 0 },
+            None => Recipe::Open {
+                source: 0,
+                remove_dc: false,
+            },
         },
         params: SignalParams::default(),
         selection: sel,

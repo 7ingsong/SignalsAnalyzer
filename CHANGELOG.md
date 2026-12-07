@@ -4,6 +4,13 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Remove DC offset** (U-1, GitHub issue #6). Subtracts the exact mean of the record. I/Q records have I and Q corrected separately. Only 0 Hz changes: no filter, no transient, no phase shift.
+  - **Operation:** Tools ▸ Lower toolbar ▸ Remove DC offset (⇧⌘D). The result opens in a new window, with Undo.
+  - **Open file:** a "Remove DC offset" check box (off by default). Sessions and Reopen restore the same state.
+  - **Info:** the Info overlay and Signal info show the removed offset, e.g. `DC = I -0.01, Q +0.02`.
+  - **CLI:** `sa op dc`.
+
 ## [0.3.1] - 2026-12-07
 
 ### Added

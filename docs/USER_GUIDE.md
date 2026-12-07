@@ -67,6 +67,13 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 
 Every change updates the preview.
 
+**Remove DC offset** (off by default, not remembered between runs) opens the record with its
+DC offset removed: the exact mean of the whole record is subtracted (of I and Q separately for
+I/Q). Only 0 Hz changes: there is no filter, no transient and no phase shift. The window
+title ends with "(DC removed)", and the Info overlay and Signal info show the removed offset.
+NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
+modified; Reopen and sessions read it the same way.
+
 ### WAV files
 
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
@@ -193,7 +200,11 @@ The semi-transparent block in the upper-right corner shows:
 * **Br**: the last Measurement of Freq / ADP / any Br measurement in a working window
   (33.33 by default, as in SA);
 * **Sc**: the last Measurement of Freq in the Harmonics window (the window's Fc until
-  measured).
+  measured);
+* **DC**: only for a record whose DC offset was removed (Remove DC offset, or Open file with
+  Remove DC offset): the removed offset in the units of the samples (full scale = 1 for a
+  recording, Hz for a frequency trace such as the phase detector's output), e.g.
+  `DC = -0.0123`, or `DC = I -0.01, Q +0.02` for I/Q.
 
 Br and Sc are session-wide, as in SA: modules take them as defaults when they open, and
 **Windows ▸ CloseAllWindows** resets them. **Options ▸ Info by default** turns the overlay on
@@ -315,6 +326,7 @@ window is never changed. The lower toolbar shows short labels; the table uses th
 | Resample | 23 + value | Fractional target SR (e.g. 8061.58); polyphase windowed sinc, ≥ 90 dB | – |
 | Shift spectrum | 25 + value | Shift by a fractional Δf (real signals via the analytic signal) | – |
 | Shift & resample to H band | step + R icon (⇧⌘R) | The H band fills the whole axis of the result, lower marker at the bottom edge: real → 0…Δf at SR = 2·Δf, I/Q → −Δf/2…Δf/2 at SR = Δf (SR rounded up to whole Hz) | H |
+| Remove DC offset | Tools ▸ Lower toolbar (⇧⌘D) | Subtract the exact mean of the whole record (I and Q separately); only 0 Hz changes, no filter, no transient. Info shows the removed offset | – |
 | Play | 6 / 7 | Play the V fragment or the whole file on the default audio device; any other action stops it | – |
 
 **Edge** (Tools ▸ Edge) sets the transition width of the band operations. The default, *auto*,
@@ -600,6 +612,7 @@ has focus or a modal dialog is open.
 | ⌘/ | Keyboard Shortcuts | ⇧⌘C | 22. Copy V fragment |
 | ⌘Q | Exit | ⌘R | 23. Resample |
 | F1 or ? | Help on this window | ⇧⌘R | Shift & resample to H band |
+| | | ⇧⌘D | Remove DC offset |
 
 SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, and ←/→
 move the OFDM marker.
