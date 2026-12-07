@@ -393,8 +393,15 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, ink: Ink) {
             text(at(0.82, 0.22), "1", 8.0, red);
         }
         Icon::Ofdm => {
+            // The cells sit on the button face inside a blue frame (U-12: a filled blue frame
+            // under them gave the red cell 1.7:1 contrast).
             let frame = Rect::from_center_size(c, vec2(17.0, 13.0));
-            p.rect_filled(frame, 1.0, dim(Color32::from_rgb(40, 80, 200)));
+            p.rect_stroke(
+                frame,
+                1.0,
+                s(1.2, dim(Color32::from_rgb(40, 80, 200))),
+                egui::StrokeKind::Inside,
+            );
             let cols = [
                 Color32::from_rgb(230, 70, 60),
                 Color32::from_rgb(70, 200, 90),

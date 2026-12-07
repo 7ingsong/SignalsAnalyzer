@@ -336,7 +336,12 @@ impl SpectrumWin {
         let ink = |c: Color32| crate::ui_kit::plot_ink(ui.visuals(), c);
         let (trace_c, peak_c, mark_c) = (
             ink(Color32::from_rgb(90, 200, 255)),
-            ink(Color32::YELLOW),
+            // Peak numbers: yellow on the dark plot, dark orange on the white one.
+            if ui.visuals().dark_mode {
+                Color32::YELLOW
+            } else {
+                Color32::from_rgb(170, 70, 0)
+            },
             ink(Color32::from_rgb(255, 110, 255)),
         );
         let full_x = self.full_x();
@@ -639,7 +644,7 @@ impl SpectrumWin {
                 ui.separator();
             }
             if let Some(e) = &self.error {
-                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+                ui.label(RichText::new(e).color(crate::ui_kit::error_text(ui.visuals())));
             }
             ui.label(RichText::new(&self.readout).monospace().size(12.0));
         });

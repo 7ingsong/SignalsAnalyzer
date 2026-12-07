@@ -1206,7 +1206,7 @@ impl PhasePlaneWin {
                 ui.label(
                     RichText::new(e)
                         .size(11.0)
-                        .color(ui.visuals().error_fg_color),
+                        .color(crate::ui_kit::error_text(ui.visuals())),
                 );
             }
         });

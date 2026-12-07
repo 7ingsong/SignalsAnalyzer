@@ -108,7 +108,9 @@ fn icon_parts(dark: bool) -> Vec<(&'static str, Color32, Option<Color32>)> {
         ("OFDM cell orange", Color32::from_rgb(250, 150, 50)),
         ("OFDM cell violet", Color32::from_rgb(200, 120, 255)),
     ] {
-        v.push((name, c, Some(ofdm_frame)));
+        // The cells sit on the button face inside the frame outline (the filled frame
+        // under them was changed after this test found the red cell at 1.7:1).
+        v.push((name, c, None));
     }
     v
 }
@@ -750,11 +752,11 @@ fn error_text_is_readable_in_both_themes() {
     for dark in [true, false] {
         let v = visuals(dark);
         for (bg_name, bg) in [("window", v.window_fill), ("panel", v.panel_fill)] {
-            let cr = contrast(v.error_fg_color, bg);
-            println!(
-                "dark {dark} error {:?} on {bg_name} {:?}: {cr:.2}",
-                v.error_fg_color, bg
-            );
+            // The colour the error labels use (`ui_kit::error_text`; egui's own
+            // `error_fg_color` is pure red: 4.31 / 3.76).
+            let err = crate::ui_kit::error_text(&v);
+            let cr = contrast(err, bg);
+            println!("dark {dark} error {err:?} on {bg_name} {bg:?}: {cr:.2}");
             if cr < MIN_TEXT_CONTRAST {
                 fails.push(format!("dark {dark} on {bg_name}: {cr:.2}"));
             }

@@ -35,6 +35,27 @@ pub fn plot_ink(visuals: &egui::Visuals, c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a.max(70))
 }
 
+/// Colour of error text (U-12): egui's `error_fg_color` is pure red, below 4.5:1 on both
+/// themes' window colours. A light red on the dark theme, a dark red on the light theme:
+/// both above 4.5:1 (WCAG AA for normal text).
+pub fn error_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_rgb(255, 128, 128)
+    } else {
+        Color32::from_rgb(200, 0, 0)
+    }
+}
+
+/// Colour of in-text links (U-12): egui's light-theme link blue is 2.9:1 on its window
+/// colour; a darker blue there, egui's own on the dark theme.
+pub fn link_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        visuals.hyperlink_color
+    } else {
+        Color32::from_rgb(0, 90, 200)
+    }
+}
+
 /// Track colour of a scroll bar for the theme.
 pub fn track_color(visuals: &egui::Visuals) -> Color32 {
     if visuals.dark_mode {
@@ -739,8 +760,9 @@ mod tests {
     }
 
     /// U-12: Bright icons never turn a coloured icon grey: every colour the icons use keeps
-    /// its dominant channel and nearly all its chroma (the dark theme also lightens, which
-    /// costs a little chroma once a channel is at 255), in both themes.
+    /// its dominant channel and well over half its chroma, in both themes. (To reach 3:1 on
+    /// the dark face, dark colours are lightened, which costs chroma: the OFDM frame navy,
+    /// the darkest, keeps about 70 %.)
     #[test]
     fn bright_icons_keep_the_icon_colours() {
         for c in [
@@ -764,7 +786,7 @@ mod tests {
                 };
                 assert_eq!(top(b), top(c), "dark {dark}: {c:?} → {b:?}");
                 assert!(
-                    chroma(b) as f32 >= chroma(c) as f32 * 0.85,
+                    chroma(b) as f32 >= chroma(c) as f32 * 0.6,
                     "dark {dark}: {c:?} → {b:?} lost colour"
                 );
             }

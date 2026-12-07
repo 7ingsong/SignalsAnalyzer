@@ -257,7 +257,8 @@ impl ResultWin {
                     }
                     None => {
                         ui.label(
-                            RichText::new("No clock line found").color(ui.visuals().error_fg_color),
+                            RichText::new("No clock line found")
+                                .color(crate::ui_kit::error_text(ui.visuals())),
                         );
                     }
                 }
