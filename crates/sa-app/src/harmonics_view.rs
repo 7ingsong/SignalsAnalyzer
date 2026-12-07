@@ -340,7 +340,7 @@ impl HarmonicsWin {
             measuring: false,
             error: None,
             open: true,
-            info_default: true,
+            info_default: false,
             force_popup: false,
             pending_sono: None,
             lines: None,

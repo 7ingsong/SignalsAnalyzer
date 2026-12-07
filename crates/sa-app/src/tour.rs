@@ -288,9 +288,10 @@ const FIRST_STEPS: &[Step] = &[
     ),
     step(
         "Read the Info overlay",
-        "The Info check box ({ToggleInfo}) shows the semi-transparent block in the upper-right corner: \
-         Fu, Fc, Fl and dF of the H markers, t1, t2, dT and S of the V markers, Br (the last \
-         clock measurement, 33.33 until you measure one) and Sc. Fc should read about 1800 Hz.",
+        "Tick the Info check box ({ToggleInfo}; off by default): the semi-transparent block \
+         in the upper-right corner shows Fu, Fc, Fl and dF of the H markers, t1, t2, dT and S of \
+         the V markers, Br (the last clock measurement, 33.33 until you measure one) and Sc. \
+         Fc should read about 1800 Hz. Options ▸ Info by default turns it on for every window.",
         Anchor::Control(SRC, "sono:info"),
         Task::InfoOn { doc: "src" },
     ),
@@ -328,8 +329,8 @@ const PSK: &[Step] = &[
     step(
         "Select the signal",
         "Set the V markers over the whole burst (0.5 s to 9.5 s) and the H markers around the \
-         band (1000 Hz to 2600 Hz). The centre of the band (Fc in the Info overlay) is the first \
-         carrier estimate.",
+         band (1000 Hz to 2600 Hz). The centre of the band (Fc in the Info overlay; tick Info to \
+         show it) is the first carrier estimate.",
         Anchor::Win(SRC),
         Task::Select {
             doc: "src",

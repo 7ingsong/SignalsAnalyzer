@@ -171,7 +171,8 @@ struct Args {
     /// such as --raw / --sr / --data-start switch its Use options on) or
     /// `generator` (the File › Generate signal… dialog), `history` (the History panel),
     /// `info` (the Signal info window), `metadata` (Signal info with its Metadata section
-    /// expanded),
+    /// expanded), `info-overlay` (Options › Info by default on for this run: the Info overlay
+    /// of the sonogram, Harmonics and WF windows),
     /// `shortcuts` (Help › Keyboard Shortcuts), `help` (Help › User Guide, at
     /// `--help-section`) or `menu-file` / `menu-windows` / `menu-tools` /
     /// `menu-tools-sonogram` / `menu-tools-toolbar` / `menu-help` / `menu-help-tours` (that
@@ -339,6 +340,7 @@ fn main() -> eframe::Result {
     let mut show_history = false;
     let mut show_info = false;
     let mut show_metadata = false;
+    let mut info_overlay = false;
     let mut show_help = None;
     for s in &args.show {
         let s = s.to_ascii_lowercase();
@@ -364,6 +366,7 @@ fn main() -> eframe::Result {
             "history" => show_history = true,
             "info" => show_info = true,
             "metadata" => show_metadata = true,
+            "info-overlay" | "overlay" => info_overlay = true,
             "shortcuts" | "keys" => show_shortcuts = true,
             "help" | "guide" => {
                 show_help = Some(args.help_section.clone().unwrap_or_default());
@@ -372,7 +375,7 @@ fn main() -> eframe::Result {
             _ => {
                 eprintln!(
                     "unknown --show '{s}' (popup, presets, open, generator, history, info, metadata, \
-                     shortcuts, \
+                     info-overlay, shortcuts, \
                      help, menu-file, menu-windows, menu-tools, menu-tools-sonogram, \
                      menu-tools-toolbar, menu-help, menu-help-tours)"
                 );
@@ -496,6 +499,7 @@ fn main() -> eframe::Result {
         show_history,
         show_info,
         show_metadata,
+        info_overlay,
         session: args.session,
         layout,
         new_windows_cascaded,

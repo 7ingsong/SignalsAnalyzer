@@ -141,6 +141,7 @@ fn settings_every_combination_round_trips() {
                         theme,
                         bright_icons,
                         markers_on_screen: true,
+                        info_default: false,
                     };
                     s.save_to(&f).unwrap();
                     assert_eq!(Settings::load_from(&f), s);
@@ -197,6 +198,7 @@ fn settings_corrupt_theme_value_falls_back_to_system() {
                 theme: ThemeChoice::System,
                 bright_icons: true,
                 markers_on_screen: true,
+                info_default: false,
             },
             "theme {bad:?}"
         );
@@ -275,6 +277,7 @@ fn settings_unknown_fields_are_ignored() {
             theme: ThemeChoice::Dark,
             bright_icons: true,
             markers_on_screen: true,
+            info_default: false,
         }
     );
     s.save_to(&f).unwrap();

@@ -164,7 +164,7 @@ impl Default for WaveState {
             rrc_alpha: 0.5,
             sum: false,
             hist_markers: [None, None],
-            info: true,
+            info: false,
             locked: None,
             show_peaks: true,
             fullscreen: false,
@@ -238,8 +238,8 @@ pub struct WaveView {
     /// "Sum" mode: level histogram with Count freqs (W-8).
     pub sum: bool,
     hist: HistPanel,
-    /// `Info` overlay.
-    info: bool,
+    /// `Info` overlay (off by default; a new window takes Options ▸ Info by default).
+    pub info: bool,
     /// Global Br shown in the overlay.
     br: f64,
     /// The document's parameters were seen once (LPF cut-off copied from Br at open).
@@ -390,7 +390,7 @@ impl WaveView {
             hz_scale: false,
             sum: false,
             hist: HistPanel::new(salt),
-            info: true,
+            info: false,
             br: DEFAULT_BR,
             params_seen: false,
             vmw_mode: false,

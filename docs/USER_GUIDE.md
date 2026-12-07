@@ -187,7 +187,7 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
 | **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |
-| **Info** | The Info overlay (⌘I) |
+| **Info** | The Info overlay (⌘I); off by default (Options ▸ Info by default) |
 | **Waveform** | The Waveform strip under the sonogram (off by default; see [Waveform strip](#waveform-strip)) |
 
 Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
@@ -277,8 +277,11 @@ The semi-transparent block in the upper-right corner shows:
   `DC = -0.0123`, or `DC = I -0.01, Q +0.02` for I/Q.
 
 Br and Sc are session-wide, as in SA: modules take them as defaults when they open, and
-**Windows ▸ CloseAllWindows** resets them. **Options ▸ Info by default** turns the overlay on
-or off in every sonogram window.
+**Windows ▸ CloseAllWindows** resets them. The overlay is off by default: tick **Info** in a
+window (sonogram, Harmonics, WF) to show it. **Options ▸ Info by default** On turns it on in
+every sonogram window and in new Harmonics and WF windows (ACF, CCF and phase-detector results
+included); the choice is remembered between runs. A session restores each window's own Info
+state.
 
 ### Mouse and trackpad
 
@@ -816,7 +819,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
-| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
+| `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
 | `--help-section SLUG` | The section of `--show help`: its anchor, e.g. `phaseplane` or `ofdm-analysis` |
 | `--tour NAME --tour-step N` | Start a tour (`first-steps`, `psk`, `fsk`, `ofdm`) and show step N; the steps before it are done with "Do it for me" |
 | `--generate "SA GEN ARGS"` | Open a generated signal, e.g. `--generate "psk --order 4 --baud 1200 --freq 1800"` |
@@ -843,7 +846,7 @@ Example (the main window with an Info overlay on a generated QPSK signal):
 
 ```sh
 sa gen qpsk --freq 1800 --baud 600 --dur 10 --snr 25 -o qpsk.wav
-signals-analyzer --screenshot shot.png --size 1400x900 \
+signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
     --select-time 2:6 --select-freq 1400:2200 qpsk.wav
 ```
 

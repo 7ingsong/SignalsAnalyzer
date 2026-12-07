@@ -1,7 +1,7 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
-//! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13). Unknown or
-//! missing fields take their defaults, so older and newer files both load.
+//! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
+//! default. Unknown or missing fields take their defaults, so older and newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -57,6 +57,9 @@ pub struct Settings {
     /// also for a file written before U-13): panning the time axis keeps the V markers at
     /// their screen place. Off: they keep their times and ride with the signal.
     pub markers_on_screen: bool,
+    /// Options ▸ Info by default: the Info overlay is on in new sonogram, Harmonics and WF
+    /// windows. Off by default, also for a file written before this option.
+    pub info_default: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +70,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             bright_icons: false,
             markers_on_screen: true,
+            info_default: false,
         }
     }
 }
@@ -145,6 +149,7 @@ mod tests {
             theme: ThemeChoice::Dark,
             bright_icons: true,
             markers_on_screen: false,
+            info_default: true,
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);
@@ -193,6 +198,36 @@ mod tests {
         }
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(text.contains(r#""markers_on_screen": true"#), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Info by default is off by default, also for a settings.json written before the
+    /// option; on is remembered.
+    #[test]
+    fn info_default_off_and_round_trips() {
+        assert!(!Settings::default().info_default);
+        let dir = std::env::temp_dir().join(format!("sa-settings-info-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &f,
+            r#"{"file_colors": false, "markers_on_screen": false, "theme": "dark"}"#,
+        )
+        .unwrap();
+        let old = Settings::load_from(&f);
+        assert!(!old.info_default, "older files load as off");
+        assert!(!old.file_colors && !old.markers_on_screen);
+        assert_eq!(old.theme, ThemeChoice::Dark);
+        for on in [true, false] {
+            let s = Settings {
+                info_default: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(text.contains(&format!(r#""info_default": {on}"#)), "{text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
