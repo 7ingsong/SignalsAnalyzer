@@ -559,12 +559,20 @@ impl SaApp {
                 continue;
             };
             let r = c.record;
+            // A segment of a file (U-7): where it is, also after a session restore.
+            let mut details = c.details;
+            if let Some(sa_session::Recipe::Open { source, .. }) = self.history.recipes.get(&id)
+                && let Some(seg) = self.history.sources.get(*source).and_then(|s| s.segment)
+                && !details.iter().any(|(k, _)| k == "Segment")
+            {
+                details.extend(loader::segment_details(seg, signal.info.sample_rate, None));
+            }
             let l = Loaded {
                 signal,
                 overview,
                 op: r.op.clone(),
                 title: r.title.clone(),
-                details: c.details,
+                details,
                 parent: r.parent.map(DocId),
                 params: r.params,
                 open_as: body_of(&r.view),
@@ -1094,7 +1102,7 @@ impl SaApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("[{i}]")).weak());
                                 ui.label(RichText::new(SaApp::file_name(&path)).strong());
-                                ui.label(RichText::new(src.open.describe()).weak());
+                                ui.label(RichText::new(src.describe()).weak());
                             });
                             ui.add(
                                 egui::Label::new(
@@ -1182,12 +1190,12 @@ impl SaApp {
             && let Some(p) = &mut self.session_prompt
         {
             // The fingerprint (≤ 2 MiB read, maybe from a slow disk) is checked in a job.
-            let saved = p.session.sources[i].fingerprint.clone();
+            let rec = p.session.sources[i].clone();
             p.rows[i].decision = Decision::Located(file.clone());
             p.rows[i].checking = true;
             let label = format!("Checking {}", SaApp::file_name(&file));
             let h = sa_jobs::spawn(label.clone(), move |_ctx| {
-                let status = SourceStatus::check(&file, saved.as_ref());
+                let status = rec.check_at(&file);
                 Ok(Ok(loader::JobResult::LocatedChecked {
                     index: i,
                     path: file,
@@ -1427,7 +1435,7 @@ mod tests {
         assert_eq!(a.views[&raw].sono.dc, None);
         let op = run_op(&mut a, raw, Operation::new(OpKind::RemoveDc));
         // Opened with "Remove DC offset".
-        a.start_load_with(src.clone(), iq, true);
+        a.start_load_with(src.clone(), iq, dc_on());
         pump(&mut a, "open dc", |a| a.graph.len() == 3);
         let opened = *a.graph.ids().last().unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), before, "source modified");
@@ -1887,7 +1895,7 @@ mod tests {
         a.start_load_with(
             src.clone(),
             LoadSource::Wav(sa_io::ChannelSelection::LEFT),
-            true,
+            dc_on(),
         );
         pump(&mut a, "open dc", |a| a.graph.len() == 1);
         let root = *a.graph.ids().last().unwrap();
@@ -2012,6 +2020,265 @@ mod tests {
         });
         assert_eq!(a.graph.get(id).unwrap().signal.samples, want.0);
         assert_eq!(a.views[&id].sono.dc, Some(want.1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// U-7: Segment… opens the dialog; a segment opens with it in the title and Info; a
+    /// session saved with it reads the same segment back (sample-identical, same title, the
+    /// segment in Info), and so does an operation on it.
+    #[test]
+    fn segment_session_round_trip() {
+        let d = tmp("segment");
+        let src = source(&d);
+        let mut a = app();
+        // Segment… of the explorer: the dialog opens, nothing loads.
+        a.open_wav_with(src.clone(), ask());
+        pump(&mut a, "ask", |a| a.segment_dialogs.len() == 1);
+        assert_eq!(a.graph.len(), 0);
+        let dlg = a.segment_dialogs.pop_front().unwrap();
+        assert_eq!(dlg.pick.extent.frames, 24_000);
+        // The whole file fits: the default is all of it.
+        assert_eq!(dlg.pick.seg, sa_io::Segment::new(0, 24_000));
+        let seg = sa_io::Segment::new(4000, 12_000);
+        a.start_load_with(
+            src.clone(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            loader::LoadOptions::default().with_segment(loader::SegmentAsk::Use(seg)),
+        );
+        pump(&mut a, "open segment", |a| a.graph.len() == 1);
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        let root = *a.graph.ids().last().unwrap();
+        let n = a.graph.get(root).unwrap();
+        assert_eq!(n.title, "qpsk.wav [00:00:00.500 + 00:00:01.500]");
+        assert_eq!(n.signal.samples.len(), 12_000);
+        let full = sa_io::WavFile::open(&src)
+            .unwrap()
+            .read(sa_io::ChannelSelection::LEFT)
+            .unwrap();
+        assert_eq!(
+            n.signal.samples.as_real().unwrap(),
+            &full.as_real().unwrap()[4000..16_000]
+        );
+        assert!(
+            a.views[&root]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment offset" && v.starts_with("0.5 s"))
+        );
+        assert_eq!(a.history.sources[0].segment, Some(seg));
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1100.0, 2500.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        let file = d.join("seg.sasession");
+        save(&mut a, &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"segment\""), "{text}");
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 2);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(b.session_prompt.is_none(), "the fingerprint matches");
+        for id in [root, f] {
+            let n1 = a.graph.get(id).unwrap();
+            let id2 = by_title(&b, &n1.title);
+            assert_eq!(b.graph.get(id2).unwrap().signal.samples, n1.signal.samples);
+        }
+        let root2 = by_title(&b, "qpsk.wav [00:00:00.500 + 00:00:01.500]");
+        assert!(
+            b.views[&root2]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000")),
+            "{:?}",
+            b.views[&root2].details
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn ask() -> loader::LoadOptions {
+        loader::LoadOptions::default().with_segment(loader::SegmentAsk::Ask)
+    }
+
+    /// U-7 review: two files waiting for a segment both get their dialog, one after the other
+    /// (the second does not replace the first); Cancel drops the front one, Open loads it.
+    #[test]
+    fn segment_dialogs_queue() {
+        let d = tmp("segqueue");
+        let one = source(&d);
+        let two = d.join("two.wav");
+        std::fs::copy(&one, &two).unwrap();
+        let mut a = app();
+        let left = LoadSource::Wav(sa_io::ChannelSelection::LEFT);
+        a.start_load_with(one.clone(), left, ask());
+        a.start_load_with(two.clone(), left, ask());
+        pump(&mut a, "two dialogs", |a| a.segment_dialogs.len() == 2);
+        let mut paths: Vec<PathBuf> = a.segment_dialogs.iter().map(|d| d.path.clone()).collect();
+        paths.sort();
+        let mut want = vec![one.clone(), two.clone()];
+        want.sort();
+        assert_eq!(paths, want);
+        // Cancel the front one: the other is shown next.
+        let front = a.segment_dialogs[0].path.clone();
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        assert_eq!(a.segment_dialogs.len(), 1);
+        let next = a.segment_dialogs[0].clone();
+        assert_ne!(next.path, front);
+        // Open it with a segment.
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Open {
+            path: next.path.clone(),
+            source: next.source,
+            segment: sa_io::Segment::new(0, 8000),
+            opts: next.opts,
+        });
+        assert!(a.segment_dialogs.is_empty());
+        pump(&mut a, "open", |a| a.graph.len() == 1);
+        let n = a.graph.get(*a.graph.ids().last().unwrap()).unwrap();
+        assert_eq!(n.signal.samples.len(), 8000);
+        assert!(
+            n.title.ends_with("[00:00:00.000 + 00:00:01.000]"),
+            "{}",
+            n.title
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// U-7 review: Segment… goes with that one open only. Through the channel question it is
+    /// kept (and dropped with Cancel); a later plain open of the same file (Recent, drop,
+    /// command line) loads whole without the dialog.
+    #[test]
+    fn segment_request_does_not_go_stale() {
+        let d = tmp("segstale");
+        let mono = source(&d);
+        // A stereo file (two channels, no I/Q metadata): the channel question.
+        let x: Vec<sa_core::Complex32> = (0..8000)
+            .map(|i| sa_core::Complex32::new((i as f32 * 0.01).sin(), 0.1))
+            .collect();
+        let stereo = d.join("stereo.wav");
+        sa_io::write_wav_file(&stereo, &x.into(), 8000.0, sa_io::WavSampleFormat::Float32).unwrap();
+        let mut a = app();
+        // Segment… on the stereo file: the question carries it; Cancel drops it.
+        a.open_wav_with(stereo.clone(), ask());
+        pump(&mut a, "prompt", |a| a.channel_prompt.is_some());
+        assert_eq!(a.channel_prompt.as_ref().unwrap().opts, ask());
+        a.channel_prompt = None;
+        // A plain open of the same file: the question without Segment…, then a whole load.
+        a.open_wav(stereo.clone());
+        pump(&mut a, "prompt 2", |a| a.channel_prompt.is_some());
+        let p = a.channel_prompt.take().unwrap();
+        assert_eq!(p.opts, loader::LoadOptions::default());
+        a.start_load_with(
+            p.path,
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            p.opts,
+        );
+        pump(&mut a, "stereo whole", |a| a.graph.len() == 1);
+        assert!(a.segment_dialogs.is_empty());
+        // Segment… on the stereo file, answered: the dialog follows the answer.
+        a.open_wav_with(stereo.clone(), ask());
+        pump(&mut a, "prompt 3", |a| a.channel_prompt.is_some());
+        let p = a.channel_prompt.take().unwrap();
+        a.start_load_with(p.path, LoadSource::Wav(sa_io::ChannelSelection::IQ), p.opts);
+        pump(&mut a, "dialog", |a| a.segment_dialogs.len() == 1);
+        assert_eq!(a.segment_dialogs[0].pick.extent.decoded_frame_bytes, 8);
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        // Mono: Segment… asks once; the next plain open loads whole.
+        a.open_wav_with(mono.clone(), ask());
+        pump(&mut a, "mono dialog", |a| a.segment_dialogs.len() == 1);
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        a.open_wav(mono.clone());
+        pump(&mut a, "mono whole", |a| a.graph.len() == 2);
+        assert!(a.segment_dialogs.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn dc_on() -> loader::LoadOptions {
+        loader::LoadOptions::default().with_remove_dc(true)
+    }
+
+    /// U-7 × U-1: a segment opened with "Remove DC offset": the mean of the segment (not of
+    /// the file) is removed; the title and Info show the segment and the DC line; a session
+    /// round trip reads the same segment and removes the same DC (segment first, then DC).
+    #[test]
+    fn segment_with_remove_dc_round_trip() {
+        let d = tmp("segdc");
+        let off = 0.0625f32;
+        let src = u1t_source(&d, off);
+        let full = sa_io::WavFile::open(&src)
+            .unwrap()
+            .read(sa_io::ChannelSelection::LEFT)
+            .unwrap();
+        let seg = sa_io::Segment::new(4000, 12_000);
+        // The segment's own mean (the file's differs slightly: other samples).
+        let part = &full.as_real().unwrap()[4000..16_000];
+        let mean = part.iter().map(|&v| f64::from(v)).sum::<f64>() / part.len() as f64;
+        let mut a = app();
+        let opts = dc_on().with_segment(loader::SegmentAsk::Use(seg));
+        assert!(opts.remove_dc, "with_segment keeps the other options");
+        a.start_load_with(
+            src.clone(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            opts,
+        );
+        pump(&mut a, "open segment dc", |a| a.graph.len() == 1);
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        let root = *a.graph.ids().last().unwrap();
+        let n = a.graph.get(root).unwrap();
+        assert_eq!(
+            n.title,
+            "u1t_dc.wav [00:00:00.500 + 00:00:01.500] (DC removed)"
+        );
+        let y = n.signal.samples.as_real().unwrap();
+        assert_eq!(y.len(), 12_000);
+        let m: f64 = y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64;
+        assert!(m.abs() < 1e-7, "segment mean removed: {m}");
+        for (k, (&got, &orig)) in y.iter().zip(part).enumerate().step_by(997) {
+            assert!(
+                (f64::from(got) - (f64::from(orig) - mean)).abs() < 1e-6,
+                "sample {k}"
+            );
+        }
+        let dc = a.views[&root].sono.dc.expect("DC line in Info");
+        assert!((dc.i - mean).abs() < 1e-6, "{dc:?} vs {mean}");
+        assert!(
+            a.views[&root]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000"))
+        );
+        assert_eq!(a.history.sources.len(), 1);
+        assert_eq!(a.history.sources[0].segment, Some(seg));
+        assert!(matches!(
+            a.history.recipes[&root],
+            sa_session::Recipe::Open {
+                remove_dc: true,
+                ..
+            }
+        ));
+        // The same file opened plainly (whole, no DC removal) shares nothing it should not:
+        // another segment key, another source.
+        a.start_load(src.clone(), LoadSource::Wav(sa_io::ChannelSelection::LEFT));
+        pump(&mut a, "open whole", |a| a.graph.len() == 2);
+        assert_eq!(a.history.sources.len(), 2);
+        let file = d.join("segdc.sasession");
+        save(&mut a, &file);
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 2);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let r2 = by_title(&b, "u1t_dc.wav [00:00:00.500 + 00:00:01.500] (DC removed)");
+        assert_eq!(
+            b.graph.get(r2).unwrap().signal.samples,
+            a.graph.get(root).unwrap().signal.samples
+        );
+        let dc2 = b.views[&r2].sono.dc.expect("DC line after restore");
+        assert!((dc2.i - mean).abs() < 1e-6);
+        assert!(
+            b.views[&r2]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000"))
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

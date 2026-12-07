@@ -282,6 +282,8 @@ struct OpArgs {
     file: PathBuf,
     #[command(flatten)]
     raw: RawArgs,
+    #[command(flatten)]
+    seg: SegArgs,
     /// WAV channel to load (0 = L); ignored with --iq.
     #[arg(long, default_value_t = 0)]
     channel: u16,
@@ -387,6 +389,8 @@ struct SonogramArgs {
     file: PathBuf,
     #[command(flatten)]
     raw: RawArgs,
+    #[command(flatten)]
+    seg: SegArgs,
     /// WAV channel to load (0 = L); ignored with --iq.
     #[arg(long, default_value_t = 0)]
     channel: u16,
@@ -443,6 +447,49 @@ struct InfoArgs {
     file: PathBuf,
     #[command(flatten)]
     raw: RawArgs,
+    #[command(flatten)]
+    seg: SegArgs,
+}
+
+/// Read only a segment of the input (U-7): straight from its position in the file, the rest
+/// is never read. Time 0 of the result is the segment's start.
+#[derive(Debug, Clone, Copy, Default, Args)]
+struct SegArgs {
+    /// Start of the segment, seconds from the start of the file.
+    #[arg(long, value_name = "SECONDS")]
+    start: Option<f64>,
+    /// Duration of the segment, seconds (default: to the end of the file).
+    #[arg(long, value_name = "SECONDS")]
+    duration: Option<f64>,
+}
+
+impl SegArgs {
+    /// `true` if a segment is asked for.
+    fn is_set(&self) -> bool {
+        self.start.is_some() || self.duration.is_some()
+    }
+
+    /// The segment at `sample_rate` (`None`: the whole file).
+    fn segment(&self, sample_rate: f64) -> Result<Option<sa_io::Segment>> {
+        if !self.is_set() {
+            return Ok(None);
+        }
+        let start = self.start.unwrap_or(0.0);
+        if !(start.is_finite() && start >= 0.0) {
+            bail!("--start must be 0 or more seconds, got {start}");
+        }
+        let len = match self.duration {
+            Some(d) if !(d.is_finite() && d > 0.0) => {
+                bail!("--duration must be a positive number of seconds, got {d}")
+            }
+            Some(d) => sa_io::Segment::from_secs(0.0, d, sample_rate).len.max(1),
+            None => u64::MAX,
+        };
+        Ok(Some(sa_io::Segment::new(
+            sa_io::Segment::from_secs(start, 0.0, sample_rate).start,
+            len,
+        )))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -465,7 +512,7 @@ struct PreviewArgs {
     output: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 struct RawArgs {
     /// Read the file as headerless samples ("Open As Data"). Implied by --type and by a raw
     /// extension (.cf32, .cs16, .cs8, .cu8, .raw, .iq, .bin…); other files without a RIFF
@@ -508,9 +555,55 @@ struct RawArgs {
     /// SigMF archive (.sigmf): recording to read, 1-based (default: the first).
     #[arg(long, value_name = "K", default_value_t = 1)]
     recording: usize,
+    /// Read only this segment (`--start` / `--duration` of the commands that have them).
+    #[arg(skip)]
+    seg: SegArgs,
 }
 
 impl RawArgs {
+    /// These options reading only the segment `seg` (U-7).
+    fn with_segment(&self, seg: &SegArgs) -> RawArgs {
+        RawArgs {
+            seg: *seg,
+            ..self.clone()
+        }
+    }
+
+    /// The segment to read at `sample_rate` (clamped to `frames`); an empty one (past the
+    /// end) is an error.
+    ///
+    /// Without `--duration` the segment runs to the end of the file, but at most
+    /// [`sa_io::DECODED_BUDGET_BYTES`] of decoded samples (as the app's default segment); a
+    /// note on stderr says so.
+    fn segment(&self, e: &sa_io::Extent) -> Result<Option<sa_io::Segment>> {
+        let (sample_rate, frames) = (e.sample_rate, e.frames);
+        let Some(seg) = self.seg.segment(sample_rate)? else {
+            return Ok(None);
+        };
+        let mut c = seg.clamp(frames);
+        if c.len == 0 {
+            bail!(
+                "the segment starts at {} s, after the end of the file ({} s)",
+                seg.start_secs(sample_rate),
+                frames as f64 / sample_rate
+            );
+        }
+        let max = e.max_frames(sa_io::DECODED_BUDGET_BYTES);
+        if self.seg.duration.is_none() && c.len > max {
+            c.len = max;
+            static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "note: no --duration: reading {:.3} s from --start ({} MB of samples in \
+                     memory at most); give --duration to read more",
+                    c.duration_secs(sample_rate),
+                    sa_io::DECODED_BUDGET_BYTES / 1_000_000
+                );
+            }
+        }
+        Ok(Some(c))
+    }
+
     /// `true` if explicit data options force reading the file as headerless data.
     fn forced_raw(&self) -> bool {
         self.raw
@@ -1504,7 +1597,7 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
     let op = Operation::parse(&a.name, &kv).map_err(anyhow::Error::msg)?;
     guard_save(&a.output, a.format, &a.file)?;
     // Parameters (Br, Hz scale…) of a file written by Signals Analyzer carry over (G-5).
-    let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
+    let doc = fsk_cmd::load_doc(&a.file, &a.raw.with_segment(&a.seg), a.channel)?;
     let sig = doc.signal;
     let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
     let d = op
@@ -1698,17 +1791,17 @@ fn wav_is_iq(w: &WavFile) -> bool {
 /// Load a signal: RAW with --raw/--type, else WAV channel `channel` (or I/Q with --iq, or
 /// when the file's metadata says I/Q, unless --no-iq).
 fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Signal> {
+    let go = &mut |_| std::ops::ControlFlow::Continue(());
     if r.is_sigmf(file) {
         // SigMF: `channel` is the channel of a multi-channel recording (0-based).
         let rec = open_sigmf(file, r)?;
-        return rec
-            .read_signal(channel)
-            .with_context(|| format!("reading {}", file.display()));
+        return read_sigmf(&rec, r, channel, file);
     }
     if r.is_raw(file) {
         let f = RawFile::open(file, raw_format(file, r)?)
             .with_context(|| format!("opening {}", file.display()))?;
-        return Ok(f.read_signal()?);
+        let e = f.extent();
+        return Ok(f.read_segment_with_progress(r.segment(&e)?, go)?);
     }
     let w = open_wav(file)?;
     let sel = if r.iq || (!r.no_iq && wav_is_iq(&w)) {
@@ -1716,7 +1809,22 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
     } else {
         ChannelSelection::Single(channel)
     };
-    Ok(w.read_signal(sel)?)
+    let e = w.extent(sel);
+    Ok(w.read_segment_with_progress(sel, r.segment(&e)?, go)?)
+}
+
+/// Read channel `channel` of a SigMF recording (only the segment of `r`, if any).
+fn read_sigmf(
+    rec: &sa_io::sigmf::Recording,
+    r: &RawArgs,
+    channel: u16,
+    file: &std::path::Path,
+) -> Result<sa_core::Signal> {
+    let e = rec.extent();
+    rec.read_segment_with_progress(channel, r.segment(&e)?, &mut |_| {
+        std::ops::ControlFlow::Continue(())
+    })
+    .with_context(|| format!("reading {}", file.display()))
 }
 
 /// Max-pool groups of `factor` bins in every column (keeps narrow lines visible).
@@ -1749,7 +1857,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         hop: a.hop.unwrap_or(a.fft),
         window,
     };
-    let doc = fsk_cmd::load_doc(&a.file, &a.raw, a.channel)?;
+    let doc = fsk_cmd::load_doc(&a.file, &a.raw.with_segment(&a.seg), a.channel)?;
     let sig = doc.signal;
     let stft = sa_dsp::Stft::new(params, sig.samples.kind())?;
     let cols = stft.n_columns(sig.samples.len());
@@ -2113,6 +2221,9 @@ fn sigmf_channel_stats(rec: &sa_io::sigmf::Recording, channel: u16) -> Result<Ve
 
 fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "File: {}", a.file.display())?;
+    if a.seg.is_set() {
+        return info_segment(a, out);
+    }
     if a.raw.is_sigmf(&a.file) {
         let rec = open_sigmf(&a.file, &a.raw)?;
         let m = &rec.meta;
@@ -2238,6 +2349,72 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// `sa info --start / --duration` (U-7): the format, where the segment is, and the
+/// statistics of the segment only (read straight from its position in the file).
+fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
+    let raw = a.raw.with_segment(&a.seg);
+    let go = &mut |_| std::ops::ControlFlow::Continue(());
+    // Format line, extent, and the channels to report (label, samples).
+    type Parts = Vec<(String, Samples)>;
+    let (format, e, parts): (String, sa_io::Extent, Parts) = if raw.is_sigmf(&a.file) {
+        let rec = open_sigmf(&a.file, &raw)?;
+        let mut parts = Vec::new();
+        for c in 0..rec.meta.num_channels {
+            let s = read_sigmf(&rec, &raw, c, &a.file)?;
+            parts.push((format!("channel {}", c + 1), s.samples));
+        }
+        (format!("SigMF {}", rec.meta.datatype), rec.extent(), parts)
+    } else if raw.is_raw(&a.file) {
+        let fmt = raw_format(&a.file, &raw)?;
+        let f =
+            RawFile::open(&a.file, fmt).with_context(|| format!("opening {}", a.file.display()))?;
+        let e = f.extent();
+        let s = f.read_segment_with_progress(raw.segment(&e)?, go)?;
+        (fmt.short_description(), e, vec![("data".into(), s.samples)])
+    } else {
+        let w = open_wav(&a.file)?;
+        let f = w.format();
+        if f.sample_type.is_none() {
+            bail!("{}: the codec cannot be decoded", a.file.display());
+        }
+        let e = w.extent(ChannelSelection::LEFT);
+        let seg = raw.segment(&e)?;
+        let mut parts = Vec::new();
+        for c in 0..f.channels {
+            let sel = ChannelSelection::Single(c);
+            let s = w.read_segment_with_progress(sel, seg, go)?;
+            parts.push((sel.describe(), s.samples));
+        }
+        (f.short_description(), e, parts)
+    };
+    let sr = e.sample_rate;
+    let seg = raw.segment(&e)?.context("no segment")?;
+    writeln!(out, "Format: {format}")?;
+    writeln!(out, "Sample rate: {sr} Hz")?;
+    writeln!(
+        out,
+        "File: {} samples, {:.6} s ({})",
+        e.frames,
+        e.duration_secs(),
+        sa_io::segment::hms(e.duration_secs())
+    )?;
+    writeln!(out, "Segment: {}", seg.label(sr))?;
+    writeln!(
+        out,
+        "Segment samples: {} … {} ({} samples, {:.6} s; time 0 = {} s in the file)",
+        seg.start,
+        seg.end(),
+        seg.len,
+        seg.duration_secs(sr),
+        seg.start_secs(sr)
+    )?;
+    writeln!(out, "Statistics (segment):")?;
+    for (label, s) in &parts {
+        print_stats(out, label, s)?;
+    }
+    Ok(())
+}
+
 /// Number of sample components (I and Q counted separately) that clip when quantized to
 /// 16-bit PCM (same rounding as the writer).
 fn pcm16_clip_count(s: &Samples) -> usize {
@@ -2358,6 +2535,45 @@ mod tests {
         let mut out = Vec::new();
         run_command(cli.command, &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+
+    /// U-7: without --duration a segment runs to the end of the file but decodes at most the
+    /// 600 MB budget; an explicit --duration is not capped; past the end is an error.
+    #[test]
+    fn segment_without_duration_is_capped_at_the_budget() {
+        let cli = Cli::try_parse_from(["sa", "info", "x.cs16", "--start", "10"]).unwrap();
+        let Command::Info(a) = cli.command else {
+            panic!("not info")
+        };
+        let raw = a.raw.with_segment(&a.seg);
+        // 1 hour of 2 MS/s I/Q: 8 bytes per frame in memory.
+        let e = sa_io::Extent {
+            frames: 7_200_000_000,
+            frame_bytes: 4,
+            decoded_frame_bytes: 8,
+            sample_rate: 2e6,
+        };
+        let seg = raw.segment(&e).unwrap().unwrap();
+        assert_eq!(seg, sa_io::Segment::new(20_000_000, 75_000_000));
+        // A short tail: to the end.
+        let short = sa_io::Extent {
+            frames: 30_000_000,
+            ..e
+        };
+        let seg = raw.segment(&short).unwrap().unwrap();
+        assert_eq!(seg, sa_io::Segment::new(20_000_000, 10_000_000));
+        // An explicit duration is read as asked.
+        let raw = a.raw.with_segment(&SegArgs {
+            start: Some(10.0),
+            duration: Some(100.0),
+        });
+        let seg = raw.segment(&e).unwrap().unwrap();
+        assert_eq!(seg.len, 200_000_000);
+        let past = a.raw.with_segment(&SegArgs {
+            start: Some(1e6),
+            duration: None,
+        });
+        assert!(past.segment(&e).is_err());
     }
 
     #[test]

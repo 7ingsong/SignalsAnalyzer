@@ -68,7 +68,8 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 Every change updates the preview.
 
 **Remove DC offset** (off by default, not remembered between runs) opens the record with its
-DC offset removed: the exact mean of the whole record is subtracted (of I and Q separately for
+DC offset removed: the exact mean of the whole record (of the segment, when only a segment is
+opened) is subtracted (of I and Q separately for
 I/Q). Only 0 Hz changes: there is no filter, no transient and no phase shift. The window
 title ends with "(DC removed)", and the Info overlay and Signal info show the removed offset.
 NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
@@ -133,6 +134,42 @@ On the command line, `--raw cf32 --sr 48000` (and optionally `--data-start BYTES
 ```sh
 signals-analyzer rec_48000SPS.cf32               # explorer with Use options prefilled
 signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
+```
+
+### Large files: open a segment
+
+A file with more than **300 MB** of sample data (WAV, raw / SDR, SigMF) does not load whole.
+The **Open a segment** dialog asks which part to read:
+
+* **Start, s** and **Duration, s**, each with an `hh:mm:ss.mmm` read-out, and the end time.
+* **Start / Previous / Next / End** move the segment by one duration. Next and End stop with
+  the segment ending at the end of the file; Previous and Start stop at the beginning.
+* The bar shows the whole file with the segment highlighted. Click or drag on it to move the
+  segment.
+* The default is the first segment of the largest duration whose samples take at most 600 MB
+  of memory once decoded (4 bytes per real sample, 8 per I/Q sample; rounded down to whole
+  seconds), so a `cu8` and a `cf32` recording get the same duration. The size line shows both
+  the bytes read from the file and the memory (`file 148 MB, in memory 592 MB`). A longer
+  segment is allowed, with a warning.
+
+Only the segment is read, straight from its position in the file; the rest of the file is never
+read. For a smaller file, the **Segment…** button of the Open file explorer opens the same
+dialog.
+
+The window title shows the segment, e.g. `rec.cf32 [00:10:00.000 + 00:05:00.000]`. The time
+axes start at 0 at the segment's start; Info shows where the segment is in the file
+(**Segment**, **Segment offset**). Sessions, Undo of a close and History ▸ Reopen read the same
+segment again. The session's fingerprint of the source also covers the segment: it hashes
+the decoded samples of the segment's first and last 2^17 (131072) samples and its length, so a
+change in the middle of a long segment is not noticed (as with the first / last MiB of the
+file). An older version of the program ignores the segment and replays the whole file.
+
+On the command line, `sa info`, `sa sonogram` and `sa op` take `--start SECONDS` and
+`--duration SECONDS` (default: to the end of the file, but at most 600 MB of decoded samples, with a note):
+
+```sh
+sa info rec.sigmf-meta --start 600 --duration 300      # statistics of the segment
+sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 ```
 
 ## The sonogram window

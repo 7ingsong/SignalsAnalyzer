@@ -471,6 +471,7 @@ fn session_replay_open_with_remove_dc() {
         path: src.clone(),
         open: OpenSpec::wav(sa_io::ChannelSelection::LEFT),
         fingerprint: None,
+        segment: None,
     });
     ses.fingerprint_sources();
     ses.nodes = vec![

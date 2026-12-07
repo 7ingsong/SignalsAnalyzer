@@ -30,6 +30,7 @@ mod plot_util;
 mod results;
 mod sa_icons;
 mod screenshot;
+mod segment_dialog;
 mod settings;
 mod sonogram_view;
 mod spectrum_view;

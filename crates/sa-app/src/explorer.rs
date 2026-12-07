@@ -501,6 +501,8 @@ pub struct Explorer {
     scroll_to_selected: bool,
     /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
     pub sigmf_pick: (usize, u16),
+    /// The last choice came from Segment… (U-7).
+    segment_requested: bool,
 }
 
 impl std::fmt::Debug for Explorer {
@@ -549,6 +551,7 @@ impl Explorer {
             persist,
             scroll_to_selected: false,
             sigmf_pick: (0, 0),
+            segment_requested: false,
         }
     }
 
@@ -1372,7 +1375,23 @@ impl Explorer {
                 self.close();
             }
         });
+        if ui
+            .add_enabled(can, egui::Button::new("Segment…"))
+            .on_hover_text(
+                "Open only a segment of the file: choose its start and duration first \
+                 (files over 300 MB always ask)",
+            )
+            .clicked()
+        {
+            action = self.choice();
+            self.segment_requested = action.is_some();
+        }
         action
+    }
+
+    /// `true` once after Segment… was used for the returned choice (U-7).
+    pub fn take_segment_request(&mut self) -> bool {
+        std::mem::take(&mut self.segment_requested)
     }
 
     /// The preview: envelope (yellow on blue, full-scale lines in red) and the quick

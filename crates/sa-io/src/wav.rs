@@ -17,6 +17,7 @@ use sa_core::{Complex32, Samples, Signal, SignalInfo};
 
 use crate::error::{Error, Result};
 use crate::sample::{Endianness, SampleType};
+use crate::segment::{Extent, Segment};
 use crate::source::SourceBytes;
 
 /// `WAVE_FORMAT_PCM`.
@@ -535,8 +536,36 @@ impl WavFile {
         sel: ChannelSelection,
         progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
     ) -> Result<Signal> {
-        let frames = self.format.frames;
-        let samples = self.read_range_with_progress(sel, 0, frames, progress)?;
+        self.read_segment_with_progress(sel, None, progress)
+    }
+
+    /// The sample data as `sel` reads it: frames, frame size (all channels), decoded size
+    /// and rate (U-7).
+    pub fn extent(&self, sel: ChannelSelection) -> Extent {
+        Extent {
+            frames: self.format.frames,
+            frame_bytes: u64::from(self.format.block_align),
+            decoded_frame_bytes: match sel {
+                ChannelSelection::Single(_) => 4,
+                ChannelSelection::Iq { .. } => 8,
+            },
+            sample_rate: self
+                .format
+                .exact_sample_rate
+                .unwrap_or(f64::from(self.format.sample_rate)),
+        }
+    }
+
+    /// Like [`WavFile::read_signal_with_progress`], reading only the frames of `segment`
+    /// (clamped to the file; `None`: all) straight from their position in the file (U-7).
+    pub fn read_segment_with_progress(
+        &self,
+        sel: ChannelSelection,
+        segment: Option<Segment>,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<Signal> {
+        let seg = segment.unwrap_or(Segment::new(0, self.format.frames));
+        let samples = self.read_range_with_progress(sel, seg.start, seg.len, progress)?;
         let name = self
             .path
             .as_deref()

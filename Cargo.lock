@@ -3514,6 +3514,7 @@ dependencies = [
  "rayon",
  "sa-core",
  "same-file",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 
 use sa_analysis::Operation;
 use sa_core::{OpRecord, Selection, SignalParams};
-use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType};
+use sa_io::{ChannelSelection, Endianness, RawFormat, SampleType, Segment};
 use serde::{Deserialize, Serialize};
 
 pub use fingerprint::{Fingerprint, SourceStatus};
-pub use replay::{ReplayOutput, ReplayedNode, SourceChoice, open_source, replay, replay_each};
+pub use replay::{
+    ReplayOutput, ReplayedNode, SourceChoice, open_source, open_source_segment, replay, replay_each,
+};
 
 /// `format` field of a session file.
 pub const FORMAT: &str = "signals-analyzer-session";
@@ -230,6 +232,37 @@ pub struct SourceRecord {
     /// Fingerprint when the session was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
+    /// Only this segment of a large file was opened (U-7): frames `[start, start + len)`;
+    /// `None`: the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<Segment>,
+}
+
+impl SourceRecord {
+    /// `true` if it is the file `path` opened with `open` and `segment`.
+    pub fn is(&self, path: &Path, open: &OpenSpec, segment: Option<Segment>) -> bool {
+        self.path == path && &self.open == open && self.segment == segment
+    }
+
+    /// Short description of how it is read: [`OpenSpec::describe`] and the segment.
+    pub fn describe(&self) -> String {
+        let mut s = self.open.describe();
+        if let Some(seg) = self.segment {
+            s.push_str(&format!(", segment of samples {}…{}", seg.start, seg.end()));
+        }
+        s
+    }
+
+    /// Fingerprint of the file as this source reads it (with its segment).
+    pub fn fingerprint_now(&self, path: &Path) -> std::io::Result<Fingerprint> {
+        Fingerprint::of_source(path, &self.open, self.segment)
+    }
+
+    /// Status of the file at `path` (the saved one or a located one) against the saved
+    /// fingerprint.
+    pub fn check_at(&self, path: &Path) -> SourceStatus {
+        SourceStatus::check_source(path, &self.open, self.segment, self.fingerprint.as_ref())
+    }
 }
 
 /// How a document is recomputed.
@@ -616,7 +649,7 @@ impl Session {
         let mut errs = Vec::new();
         for s in &mut self.sources {
             if s.fingerprint.is_none() {
-                match Fingerprint::of(&s.path) {
+                match s.fingerprint_now(&s.path) {
                     Ok(f) => s.fingerprint = Some(f),
                     Err(e) => errs.push((s.path.clone(), e.to_string())),
                 }
@@ -627,10 +660,7 @@ impl Session {
 
     /// Status of every source at its saved path.
     pub fn check_sources(&self) -> Vec<SourceStatus> {
-        self.sources
-            .iter()
-            .map(|s| SourceStatus::check(&s.path, s.fingerprint.as_ref()))
-            .collect()
+        self.sources.iter().map(|s| s.check_at(&s.path)).collect()
     }
 
     /// Node by (saved) id.
@@ -656,6 +686,7 @@ mod tests {
             path: "/data/a.wav".into(),
             open: OpenSpec::wav(ChannelSelection::IQ),
             fingerprint: None,
+            segment: None,
         });
         s.sources.push(SourceRecord {
             path: "/data/b.cf32".into(),
@@ -668,6 +699,7 @@ mod tests {
                 ..RawFormat::default()
             }),
             fingerprint: None,
+            segment: None,
         });
         s.nodes.push(NodeRecord {
             id: 0,

@@ -9,10 +9,18 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use sa_core::Samples;
+use sa_io::Segment;
 use serde::{Deserialize, Serialize};
+
+use crate::OpenSpec;
 
 /// Bytes hashed at each end of the file.
 pub const HASH_SPAN: u64 = 1 << 20;
+/// Frames of a segment's samples hashed at each end of the segment (U-7): 2^17. A change
+/// inside a longer segment but outside its first and last 2^17 frames is not noticed (like a
+/// change between the first and last MiB of the file).
+pub const SEGMENT_SPAN: u64 = 1 << 17;
 
 /// Fingerprint of a source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +34,12 @@ pub struct Fingerprint {
     pub head: String,
     /// FNV-1a 64 of the last `min(size, HASH_SPAN)` bytes, 16 hex digits.
     pub tail: String,
+    /// A source opened as a segment (U-7): FNV-1a 64 of the segment's length and of the
+    /// decoded samples of its first and last [`SEGMENT_SPAN`] frames, 16 hex digits — a
+    /// changed segment in the middle of a multi-gigabyte file is noticed although the head
+    /// and tail of the file are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<String>,
 }
 
 /// FNV-1a, 64 bit (stable across platforms and Rust versions, unlike `DefaultHasher`).
@@ -73,7 +87,23 @@ impl Fingerprint {
             mtime_ns: parts.iter().filter_map(|p| p.mtime_ns).max(),
             head: join(&|p| p.head.as_str()),
             tail: join(&|p| p.tail.as_str()),
+            segment: None,
         })
+    }
+
+    /// Fingerprint of a source read as `open` and, if given, only its `segment` (U-7): the
+    /// file's fingerprint ([`Fingerprint::of`]) and the hash of the segment's samples (reads
+    /// at most 2 × [`SEGMENT_SPAN`] frames more).
+    pub fn of_source(
+        path: &Path,
+        open: &OpenSpec,
+        segment: Option<Segment>,
+    ) -> std::io::Result<Fingerprint> {
+        let mut fp = Self::of(path)?;
+        if let Some(seg) = segment {
+            fp.segment = Some(segment_hash(path, open, seg).map_err(std::io::Error::other)?);
+        }
+        Ok(fp)
     }
 
     /// Fingerprint of one file.
@@ -98,6 +128,7 @@ impl Fingerprint {
             mtime_ns,
             head: format!("{head:016x}"),
             tail: format!("{tail:016x}"),
+            segment: None,
         })
     }
 
@@ -114,6 +145,9 @@ impl Fingerprint {
         if self.tail != now.tail {
             d.push("last MiB differs".to_string());
         }
+        if !self.segment_matches(now) {
+            d.push("samples of the segment differ".to_string());
+        }
         if let (Some(a), Some(b)) = (self.mtime_ns, now.mtime_ns)
             && a != b
         {
@@ -124,8 +158,44 @@ impl Fingerprint {
 
     /// `true` if size and both hashes are equal (the modification time is not compared).
     pub fn content_matches(&self, now: &Fingerprint) -> bool {
-        self.size == now.size && self.head == now.head && self.tail == now.tail
+        self.size == now.size
+            && self.head == now.head
+            && self.tail == now.tail
+            && self.segment_matches(now)
     }
+
+    /// The segment hashes are equal, or one of them is missing (nothing to compare).
+    fn segment_matches(&self, now: &Fingerprint) -> bool {
+        match (&self.segment, &now.segment) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+/// Hash of a segment: its length (clamped to the file) and the samples of its first and
+/// last [`SEGMENT_SPAN`] frames.
+fn segment_hash(path: &Path, open: &OpenSpec, seg: Segment) -> Result<String, String> {
+    let ext = crate::replay::source_extent(path, open)?;
+    let seg = seg.clamp(ext.frames);
+    let go = &|_| std::ops::ControlFlow::Continue(());
+    let head = Segment::new(seg.start, seg.len.min(SEGMENT_SPAN));
+    let tail_len = seg.len.min(SEGMENT_SPAN);
+    let tail = Segment::new(seg.end() - tail_len, tail_len);
+    let mut bytes = seg.len.to_le_bytes().to_vec();
+    for part in [head, tail] {
+        let s = crate::replay::open_source_segment(path, open, Some(part), go)?;
+        match &s.samples {
+            Samples::Real(v) => v
+                .iter()
+                .for_each(|x| bytes.extend(x.to_bits().to_le_bytes())),
+            Samples::Complex(v) => v.iter().for_each(|z| {
+                bytes.extend(z.re.to_bits().to_le_bytes());
+                bytes.extend(z.im.to_bits().to_le_bytes());
+            }),
+        }
+    }
+    Ok(format!("{:016x}", fnv1a(&bytes)))
 }
 
 /// State of a session's source file at its saved path (or a located one).
@@ -148,10 +218,29 @@ pub enum SourceStatus {
 impl SourceStatus {
     /// Check the file at `path` against the saved fingerprint `saved`.
     pub fn check(path: &Path, saved: Option<&Fingerprint>) -> SourceStatus {
+        Self::check_with(path, saved, || Fingerprint::of(path))
+    }
+
+    /// Like [`SourceStatus::check`] for a source read as `open` and, if given, only its
+    /// `segment` (U-7: the samples of the segment are compared too).
+    pub fn check_source(
+        path: &Path,
+        open: &OpenSpec,
+        segment: Option<Segment>,
+        saved: Option<&Fingerprint>,
+    ) -> SourceStatus {
+        Self::check_with(path, saved, || Fingerprint::of_source(path, open, segment))
+    }
+
+    fn check_with(
+        path: &Path,
+        saved: Option<&Fingerprint>,
+        now: impl FnOnce() -> std::io::Result<Fingerprint>,
+    ) -> SourceStatus {
         if !path.exists() {
             return SourceStatus::Missing;
         }
-        let now = match Fingerprint::of(path) {
+        let now = match now() {
             Ok(f) => f,
             Err(e) => return SourceStatus::Unreadable(e.to_string()),
         };

@@ -7,6 +7,7 @@ use sa_core::{Samples, Signal, SignalInfo};
 
 use crate::error::{Error, Result};
 use crate::sample::{Endianness, SampleType};
+use crate::segment::{Extent, Segment};
 use crate::source::SourceBytes;
 
 /// Most interleaved channels of a headerless stream / multi-channel WAV read as data (SA's
@@ -200,6 +201,13 @@ impl RawFile {
         &self.bytes.bytes()[self.region.0..self.region.1]
     }
 
+    /// Bytes of the frames of `seg` (clamped to the file).
+    pub(crate) fn segment_bytes(&self, seg: Segment) -> &[u8] {
+        let seg = seg.clamp(self.frames());
+        let fb = self.format.frame_bytes();
+        &self.data()[seg.start as usize * fb..seg.end() as usize * fb]
+    }
+
     /// Number of complete frames.
     pub fn frames(&self) -> u64 {
         (self.data().len() / self.format.frame_bytes()) as u64
@@ -232,7 +240,31 @@ impl RawFile {
         &self,
         progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
     ) -> Result<Signal> {
-        let samples = decode_raw_with_progress(self.data(), &self.format, progress)?;
+        self.read_segment_with_progress(None, progress)
+    }
+
+    /// The sample data: frames, frame size and rate (U-7).
+    pub fn extent(&self) -> Extent {
+        Extent {
+            frames: self.frames(),
+            frame_bytes: self.format.frame_bytes() as u64,
+            decoded_frame_bytes: if self.format.interleaved_iq { 8 } else { 4 },
+            sample_rate: self.format.sample_rate,
+        }
+    }
+
+    /// Like [`RawFile::read_signal_with_progress`], reading only the frames of `segment`
+    /// (clamped to the file; `None`: all) straight from their position in the file (U-7).
+    pub fn read_segment_with_progress(
+        &self,
+        segment: Option<Segment>,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<Signal> {
+        let data = match segment {
+            Some(seg) => self.segment_bytes(seg),
+            None => self.data(),
+        };
+        let samples = decode_raw_with_progress(data, &self.format, progress)?;
         let name = self
             .path
             .file_name()

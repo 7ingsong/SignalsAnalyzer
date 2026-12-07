@@ -138,6 +138,34 @@ fn run<T: Out>(
     Ok(())
 }
 
+/// Where decoded frames go: real values or I/Q pairs (must match `fmt.interleaved_iq`).
+pub(crate) enum OutBuf<'a> {
+    Real(&'a mut [f32]),
+    Complex(&'a mut [Complex32]),
+}
+
+/// Decode `out.len()` frames of `bytes` (at least that many frames) into `out`.
+pub(crate) fn decode_into(
+    bytes: &[u8],
+    fmt: &RawFormat,
+    out: OutBuf<'_>,
+    progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+) -> Result<()> {
+    let plain = fmt.channels == 1 && fmt.prescale == 1.0;
+    match out {
+        OutBuf::Complex(v) => match (fmt.sample_type, fmt.endianness) {
+            (SampleType::I16, Endianness::Little) if plain => {
+                run(bytes, fmt, v, progress, block_ci16_le)
+            }
+            (SampleType::F32, Endianness::Little) if plain => {
+                run(bytes, fmt, v, progress, block_cf32_le)
+            }
+            _ => run(bytes, fmt, v, progress, |s, o| block(s, fmt, o)),
+        },
+        OutBuf::Real(v) => run(bytes, fmt, v, progress, |s, o| block(s, fmt, o)),
+    }
+}
+
 /// Decode a whole buffer of sample data with `fmt` (validated by the caller; `data_start` /
 /// `data_len` not applied). A trailing partial frame is ignored.
 pub(crate) fn decode(
@@ -146,25 +174,16 @@ pub(crate) fn decode(
     progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
 ) -> Result<Samples> {
     let n = bytes.len() / fmt.frame_bytes();
-    let plain = fmt.channels == 1 && fmt.prescale == 1.0;
     // One allocation, written in place (no Vec → Arc copy of a multi-GB buffer).
     if fmt.interleaved_iq {
         let mut a: Arc<[Complex32]> = std::iter::repeat_n(Complex32::default(), n).collect();
         let v = Arc::get_mut(&mut a).expect("new Arc is unique");
-        match (fmt.sample_type, fmt.endianness) {
-            (SampleType::I16, Endianness::Little) if plain => {
-                run(bytes, fmt, v, progress, block_ci16_le)?
-            }
-            (SampleType::F32, Endianness::Little) if plain => {
-                run(bytes, fmt, v, progress, block_cf32_le)?
-            }
-            _ => run(bytes, fmt, v, progress, |s, o| block(s, fmt, o))?,
-        }
+        decode_into(bytes, fmt, OutBuf::Complex(v), progress)?;
         Ok(Samples::Complex(a))
     } else {
         let mut a: Arc<[f32]> = std::iter::repeat_n(0f32, n).collect();
         let v = Arc::get_mut(&mut a).expect("new Arc is unique");
-        run(bytes, fmt, v, progress, |s, o| block(s, fmt, o))?;
+        decode_into(bytes, fmt, OutBuf::Real(v), progress)?;
         Ok(Samples::Real(a))
     }
 }

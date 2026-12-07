@@ -87,7 +87,7 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
             out,
             "  [{i}] {}  ({})  {}",
             src.path.display(),
-            src.open.describe(),
+            src.describe(),
             st.describe()
         )?;
         if let Some(fp) = &src.fingerprint {
@@ -158,7 +158,7 @@ fn replay(a: &ReplayArgs, out: &mut impl Write) -> Result<()> {
     // Missing / changed sources: an error unless skipped or --force.
     for (i, (src, c)) in s.sources.iter().zip(&choices).enumerate() {
         let SourceChoice::Use(p) = c else { continue };
-        let st = SourceStatus::check(p, src.fingerprint.as_ref());
+        let st = src.check_at(p);
         match st {
             SourceStatus::Missing | SourceStatus::Unreadable(_) => bail!(
                 "source [{i}] {}: {} (use --source {i}=PATH or --skip {i})",

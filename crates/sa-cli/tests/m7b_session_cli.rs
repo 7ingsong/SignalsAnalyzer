@@ -82,6 +82,7 @@ fn session(src: &Path) -> (Session, [Operation; 3]) {
         path: src.to_path_buf(),
         open: OpenSpec::wav(ChannelSelection::LEFT),
         fingerprint: None,
+        segment: None,
     });
     s.fingerprint_sources();
     s.nodes = vec![

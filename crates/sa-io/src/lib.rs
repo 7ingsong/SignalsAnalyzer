@@ -9,6 +9,9 @@
 //!   bounded strided reads for the Open file explorer preview.
 //! * [`sigmf`]: SigMF recordings (`.sigmf-meta` + `.sigmf-data` pairs, `.sigmf` archives):
 //!   metadata, decoding through the RAW reader, Save As SigMF (F-11).
+//! * [`segment`]: segments of large files (U-7): [`Segment`] (frames `[start, start + len)`)
+//!   read straight from their position by `WavFile` / `RawFile` / `sigmf::Recording`
+//!   `read_segment_with_progress`, and the [`Extent`] of a file's sample data.
 //! * [`writer`]: WAV/RAW writers used by Save As (E-1) and `sa-gen`.
 //!
 //! Source files are opened **read-only** through a memory map and never written (G-2).
@@ -19,6 +22,7 @@ pub mod hints;
 pub mod probe;
 pub mod raw;
 pub mod sample;
+pub mod segment;
 pub mod sigmf;
 mod source;
 pub mod wav;
@@ -38,6 +42,7 @@ pub use raw::{
     write_sidecar, write_sidecar_meta,
 };
 pub use sample::{Endianness, SampleType};
+pub use segment::{DECODED_BUDGET_BYTES, Extent, LARGE_FILE_BYTES, Segment};
 pub use wav::{ChannelSelection, MAX_SA_META, WavFile, WavFormat};
 pub use writer::{
     WavSampleFormat, same_file, write_raw, write_wav, write_wav_file, write_wav_file_meta,
