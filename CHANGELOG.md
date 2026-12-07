@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
 ### Added
 - **Markers stay on screen when scrolling** (U-13, as in SA). Scrolling the time axis (scroll bar, wheel / trackpad, middle-drag) keeps the V markers at their place on the screen: the signal slides under them, t1/t2 change and dT stays, so burst widths can be compared while browsing. Works in the sonogram and its Waveform strip, Harmonics, WF, ACF and CCF windows. Zooming does not move the markers; at the ends of the record the pair stops, keeping dT. Moves caused by scrolling are not Undo steps.
   - **Fixed marker:** right-click a V marker (its line or ▼ triangle, also on the time scale) to fix it: it turns red and keeps its time while you scroll, and a left drag moves the other marker. Mark the edge of one pulse, scroll to the next and set the other marker for a long, accurate dT. Right-click again to free it; a freed marker that is off screen (shown as a red mark at the window edge) returns to its place on the screen. Now in the sonogram too, not only in WF.
@@ -124,5 +126,6 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.4.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.2.0...v0.3.0
