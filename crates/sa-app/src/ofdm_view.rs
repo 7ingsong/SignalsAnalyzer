@@ -3087,6 +3087,10 @@ fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
+/// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
+#[cfg(test)]
+mod u11_tester_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
