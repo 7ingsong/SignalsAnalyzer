@@ -822,7 +822,8 @@ fn inherited_view_per_operation_class() {
     );
     r.frames(1);
     // (name, op, time expected, freq expected)
-    let cases: Vec<(&str, Operation, bool, Option<(f64, f64)>)> = vec![
+    type Case = (&'static str, Operation, bool, Option<(f64, f64)>);
+    let cases: Vec<Case> = vec![
         (
             "filter",
             Operation::new(OpKind::Filter),

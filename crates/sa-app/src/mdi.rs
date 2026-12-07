@@ -139,15 +139,8 @@ pub struct Mdi {
     place: HashMap<Id, (Rect, u8)>,
     /// Sizes to apply in the next frame, keeping the position (expand after collapse).
     resize: HashMap<Id, Vec2>,
-    /// Windows to bring to the front in the next frame.
-    raise: HashSet<Id>,
-    /// A window was raised this frame. egui's `move_to_top` only appends a layer it does not
-    /// know yet and sorts stably, so of several raises in one frame the *first* would win:
-    /// one raise per frame, the others wait for the next frames.
-    raised_now: bool,
-    /// The window brought to the front this frame by [`Mdi::focus_front`]: it wins, the
-    /// other raises of this frame are dropped.
-    focus_now: Option<Id>,
+    /// Z-order requests, applied by [`Mdi::apply_z_order`] (see [`ZOrder`]).
+    z: ZOrder,
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
     /// New windows open maximized (UI-1, user request; the restore rectangle is the window's
@@ -330,7 +323,7 @@ impl Mdi {
             self.last.insert(id, r);
             self.place.insert(id, (r, PLACE_FRAMES));
         }
-        self.raise.insert(id);
+        self.z.push(ZPri::Explicit, id);
     }
 
     /// Windows ▸ Dock all floating windows.
@@ -384,8 +377,8 @@ impl Mdi {
         if self.collapsed.contains_key(&id) {
             self.toggle_collapse(id);
         }
-        self.raise.insert(id);
-        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        self.z.push(ZPri::Explicit, id);
+        ctx.request_repaint();
     }
 
     /// The floating window with the keyboard focus.
@@ -422,7 +415,7 @@ impl Mdi {
                 None => r,
             };
             self.maximized.insert(id, r);
-            self.raise.insert(id);
+            self.z.push(ZPri::Explicit, id);
         }
     }
 
@@ -464,7 +457,7 @@ impl Mdi {
         self.collapsed.remove(&id);
         self.place.remove(&id);
         self.resize.remove(&id);
-        self.raise.remove(&id);
+        self.z.forget(id);
         self.last.remove(&id);
         self.seen.remove(&id);
         self.fixed.remove(&id);
@@ -484,23 +477,49 @@ impl Mdi {
     /// Start a frame: the windows registered so far become [`Mdi::windows`].
     pub fn begin_frame(&mut self) {
         self.prev = std::mem::take(&mut self.shown);
-        self.raised_now = false;
-        self.focus_now = None;
     }
 
-    /// Bring `id` to the front now and keep it there this frame: other raises pending or
-    /// requested this frame (new windows, results finishing together) are dropped, so the
-    /// focused window ends on top whatever the order of the windows.
-    pub fn focus_front(&mut self, ctx: &egui::Context, id: Id) {
-        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
-        self.raise.clear();
-        self.raised_now = true;
-        self.focus_now = Some(id);
+    /// The focused document's window `id` comes to the front (above the windows opened in
+    /// the same frame that do not belong to it), see [`ZOrder`].
+    pub fn request_focus(&mut self, id: Id) {
+        self.z.focus = Some(id);
     }
 
-    /// Bring `id` to the front (one raise per frame, see [`Mdi::focus_front`]).
+    /// Bring `id` to the front (above the focused document, see [`ZOrder`]).
     pub fn request_raise(&mut self, id: Id) {
-        self.raise.insert(id);
+        self.z.push(ZPri::Explicit, id);
+    }
+
+    /// `doc` is the document window `id` belongs to (a module, the WF, a result): opened in
+    /// the frame `doc` gets the focus, `id` ends above it.
+    pub fn set_owner(&mut self, id: Id, doc: Option<Id>) {
+        match doc {
+            Some(d) if d != id => {
+                self.z.owner.insert(id, d);
+            }
+            _ => {
+                self.z.owner.remove(&id);
+            }
+        }
+    }
+
+    /// `true` if `id` waits to be brought to the front (tests).
+    #[cfg(test)]
+    pub fn raise_requested(&self, id: Id) -> bool {
+        self.z.requests.iter().any(|(_, r)| *r == id) || self.z.plan.iter().any(|(r, _)| *r == id)
+    }
+
+    /// Apply the z-order requests of the last frame; call once per frame right after
+    /// [`Mdi::begin_frame`], before any window is shown (see [`ZOrder`]).
+    pub fn apply_z_order(&mut self, ctx: &egui::Context) {
+        let floating: HashSet<Id> = self
+            .floating
+            .keys()
+            .copied()
+            .filter(|id| self.floats_now(*id))
+            .collect();
+        let windows: HashSet<Id> = self.prev.iter().map(|w| w.id).collect();
+        self.z.apply(ctx, &floating, &windows);
     }
 
     /// Windows shown in the last complete frame.
@@ -716,7 +735,8 @@ impl Mdi {
         for (id, r) in ids.iter().zip(rects) {
             self.normalize(*id);
             self.place.insert(*id, (r, PLACE_FRAMES));
-            self.raise.insert(*id);
+            // In order: the last one on top.
+            self.z.push(ZPri::Explicit, *id);
         }
     }
 
@@ -826,32 +846,16 @@ impl Mdi {
         let float = self.floats_now(id);
         self.area = Some(area);
         self.min_sizes.insert(id, vec2(min_size[0], min_size[1]));
-        if self.seen.insert(id)
-            && self.open_maximized
-            && !force_max
-            && !float
-            && !self.fixed.contains_key(&id)
-        {
+        let new = self.seen.insert(id);
+        if new && self.open_maximized && !force_max && !float && !self.fixed.contains_key(&id) {
             self.maximized.entry(id).or_insert(default_rect);
-            self.raise.insert(id);
+        }
+        if new && !float {
+            self.z.push(ZPri::New, id);
         }
         if float {
             self.last.entry(id).or_insert(default_rect);
             return self.show_floating(ctx, id, title, open, min_size, add);
-        }
-        if self.raise.contains(&id) {
-            if self.focus_now.is_some_and(|f| f != id) {
-                // The focused window wins this frame.
-                self.raise.remove(&id);
-            } else if !self.raised_now {
-                self.raise.remove(&id);
-                self.raised_now = true;
-                ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
-            }
-            // Else: raised in a later frame (only the first raise of a frame counts).
-            if !self.raise.is_empty() {
-                ctx.request_repaint();
-            }
         }
         let fixed = self.fixed.get(&id).copied();
         let maximized = fixed.is_none() && (self.is_maximized(id) || force_max);
@@ -1490,6 +1494,221 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, id: Id) -> egui::Response {
     resp
 }
 
+/// Priority of a z-order request within one frame (later = higher).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ZPri {
+    /// A window shown for the first time (its document is not the focused one).
+    New,
+    /// The focused document.
+    Focus,
+    /// A window shown for the first time that belongs to the focused document (a module, its
+    /// WF, a result): above its document.
+    Child,
+    /// An explicit raise (Windows menu, WF / `<==`, maximize, dock, an arrangement in order).
+    Explicit,
+}
+
+/// The stacking of the inner windows: every raise request of a frame (focus, new windows,
+/// explicit raises, arrangements) goes into one ordered list that is applied at the start of
+/// the next frame, so the last entry ends on top whatever the order the windows are drawn in.
+///
+/// **egui 0.37 semantics** (`memory/mod.rs`, `Areas`): `order` lists the layers back to
+/// front. `move_to_top(l)` appends `l` to `order` only if it is not there yet and marks it in
+/// `wants_to_be_on_top`; an `Area` does the same itself when it is pressed or was not visible
+/// last frame. At the end of the pass `order` is *stably* sorted by `(Order, wants_on_top)`:
+/// all layers raised in a frame move above the others but **keep their relative order of the
+/// last frame** (layers new in `order` come after, in the order they were appended). So
+/// several `move_to_top` calls in one frame do not make "the last call wins"; only a set of
+/// layers whose current relative order already matches the wanted one can be raised in one
+/// frame.
+///
+/// Hence [`ZOrder::apply`]: the wanted order (bottom → top) is a *plan*; each frame the
+/// longest tail of the plan that is already in the right relative order is raised (one
+/// frame when nothing has to be swapped, one more frame per inversion run otherwise) until
+/// the whole plan has been raised in order. A press of the user on a window drops the plan:
+/// the clicked window (raised by egui itself) wins. While nothing is requested, the window
+/// last brought to the front stays there: egui raises a window by itself when it is shown
+/// again after a frame without it, which must not cover it.
+#[derive(Debug, Default)]
+struct ZOrder {
+    /// Requests of the current frame, in request order.
+    requests: Vec<(ZPri, Id)>,
+    /// The focused document window of the current frame.
+    focus: Option<Id>,
+    /// The document window each window belongs to.
+    owner: HashMap<Id, Id>,
+    /// The wanted order still being applied (bottom → top), with the frames an entry has not
+    /// been visible.
+    plan: Vec<(Id, u8)>,
+    /// The window last brought to the front (by a plan or a click): kept on top while
+    /// nothing else is requested.
+    top: Option<Id>,
+}
+
+/// Frames a planned window may stay invisible (opened, drawn a frame later) before it is
+/// dropped from the plan.
+const Z_WAIT: u8 = 3;
+
+impl ZOrder {
+    fn push(&mut self, pri: ZPri, id: Id) {
+        self.requests.push((pri, id));
+    }
+
+    fn forget(&mut self, id: Id) {
+        self.requests.retain(|(_, r)| *r != id);
+        self.plan.retain(|(r, _)| *r != id);
+        self.owner.remove(&id);
+        if self.top == Some(id) {
+            self.top = None;
+        }
+        if self.focus == Some(id) {
+            self.focus = None;
+        }
+    }
+
+    /// The wanted order (bottom → top) of this frame's requests: windows new this frame that
+    /// do not belong to the focused document, the focused document, its new windows, the
+    /// explicit raises; within a priority the request order. A window requested twice keeps
+    /// its highest priority.
+    fn frame_order(&mut self) -> Vec<Id> {
+        let focus = self.focus.take();
+        let mut reqs = std::mem::take(&mut self.requests);
+        if let Some(f) = focus {
+            reqs.push((ZPri::Focus, f));
+        }
+        let mut best: Vec<(ZPri, usize, Id)> = Vec::new();
+        for (k, (pri, id)) in reqs.into_iter().enumerate() {
+            let pri = match pri {
+                ZPri::New if focus.is_some() && self.owned_by(id, focus) => ZPri::Child,
+                p => p,
+            };
+            match best.iter_mut().find(|(_, _, r)| *r == id) {
+                Some(b) if pri > b.0 => *b = (pri, k, id),
+                Some(_) => {}
+                None => best.push((pri, k, id)),
+            }
+        }
+        best.sort_by_key(|(p, k, _)| (*p, *k));
+        best.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// `id` belongs (directly or through results) to the document window `doc`.
+    fn owned_by(&self, id: Id, doc: Option<Id>) -> bool {
+        let mut cur = id;
+        for _ in 0..64 {
+            match self.owner.get(&cur) {
+                Some(o) if Some(*o) == doc => return true,
+                Some(o) => cur = *o,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Turn the last frame's requests into the plan and raise its next part (see the type).
+    /// `windows` = the inner windows shown last frame.
+    fn apply(&mut self, ctx: &egui::Context, floating: &HashSet<Id>, windows: &HashSet<Id>) {
+        let new = self.frame_order();
+        let layer = |id: Id| egui::LayerId::new(egui::Order::Middle, id);
+        let pressed = ctx
+            .input(|i| i.pointer.any_pressed())
+            .then(|| ctx.input(|i| i.pointer.interact_pos()))
+            .flatten()
+            .and_then(|p| ctx.layer_id_at(p))
+            .filter(|l| l.order == egui::Order::Middle);
+        if let Some(l) = pressed {
+            // The user's click wins over every pending raise (egui raises the clicked layer
+            // itself this frame); it stays on top until the next request.
+            self.plan.clear();
+            self.top = windows.contains(&l.id).then_some(l.id);
+            return;
+        }
+        if !new.is_empty() {
+            self.plan.retain(|(id, _)| !new.contains(id));
+            self.plan.extend(new.into_iter().map(|id| (id, 0)));
+        }
+        let (order, visible): (Vec<egui::LayerId>, HashSet<Id>) = ctx.memory(|m| {
+            let areas = m.areas();
+            let order: Vec<egui::LayerId> = m.layer_ids().collect();
+            let visible = order
+                .iter()
+                .filter(|l| areas.visible_last_frame(l) && areas.parent_layer(**l).is_none())
+                .map(|l| l.id)
+                .collect();
+            (order, visible)
+        });
+        if self.plan.is_empty() {
+            // Nothing requested: keep the last wanted top window on top. egui raises a
+            // window by itself when it shows again after a frame without it (a resize pass
+            // of an arrangement, a restore), which must not cover the window the user
+            // clicked or the app raised. Only when an inner window is the topmost layer
+            // (never over a dialog).
+            let Some(t) = self.top.filter(|t| visible.contains(t)) else {
+                self.top = None;
+                return;
+            };
+            let top_now = order
+                .iter()
+                .rev()
+                .find(|l| l.order == egui::Order::Middle && visible.contains(&l.id));
+            if let Some(cur) = top_now
+                && cur.id != t
+                && windows.contains(&cur.id)
+                && !floating.contains(&t)
+            {
+                ctx.move_to_top(layer(t));
+                ctx.request_repaint();
+            }
+            return;
+        }
+        // Planned windows not drawn yet wait a few frames; floating ones are not stacked here.
+        self.plan.retain_mut(|(id, age)| {
+            if floating.contains(id) {
+                return false;
+            }
+            if visible.contains(id) {
+                *age = 0;
+                true
+            } else {
+                *age += 1;
+                *age <= Z_WAIT
+            }
+        });
+        let present: Vec<Id> = self
+            .plan
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| visible.contains(id))
+            .collect();
+        if present.is_empty() {
+            if !self.plan.is_empty() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let pos = |id: Id| {
+            order
+                .iter()
+                .position(|l| *l == layer(id))
+                .unwrap_or(usize::MAX)
+        };
+        // The longest tail already in the wanted relative order.
+        let mut start = present.len() - 1;
+        while start > 0 && pos(present[start - 1]) < pos(present[start]) {
+            start -= 1;
+        }
+        for id in &present[start..] {
+            ctx.move_to_top(layer(*id));
+        }
+        self.top = present.last().copied();
+        if start == 0 {
+            // Everything present is raised in order: done (windows not drawn yet stay).
+            self.plan.retain(|(id, _)| !visible.contains(id));
+        }
+        ctx.request_repaint();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,6 +1716,39 @@ mod tests {
 
     fn area() -> Rect {
         Rect::from_min_size(pos2(0.0, 20.0), vec2(1200.0, 800.0))
+    }
+
+    /// One z-order step: new windows of other documents, the focused document, its new
+    /// windows, the explicit raises (last = top); a window requested twice keeps its highest
+    /// priority; ownership follows results back to the focused document.
+    #[test]
+    fn z_order_of_a_frame() {
+        let w = |s: &str| Id::unique(("z", s));
+        let mut z = ZOrder::default();
+        z.owner.insert(w("spectrum"), w("doc_a"));
+        z.owner.insert(w("result"), w("doc_a"));
+        z.owner.insert(w("wf_of_result"), w("result"));
+        z.push(ZPri::Explicit, w("wf_b"));
+        z.push(ZPri::New, w("spectrum"));
+        z.push(ZPri::New, w("doc_b"));
+        z.push(ZPri::New, w("wf_of_result"));
+        z.push(ZPri::New, w("doc_a"));
+        z.focus = Some(w("doc_a"));
+        assert_eq!(
+            z.frame_order(),
+            vec![
+                w("doc_b"),
+                w("doc_a"),
+                w("spectrum"),
+                w("wf_of_result"),
+                w("wf_b")
+            ]
+        );
+        // Without a focus the new windows keep their order.
+        z.push(ZPri::New, w("x"));
+        z.push(ZPri::New, w("y"));
+        assert_eq!(z.frame_order(), vec![w("x"), w("y")]);
+        assert!(z.requests.is_empty() && z.focus.is_none());
     }
 
     #[test]
@@ -1507,7 +1759,7 @@ mod tests {
         m.last.insert(id, r);
         m.toggle(id);
         assert!(m.is_maximized(id));
-        assert!(m.raise.contains(&id));
+        assert!(m.raise_requested(id));
         m.toggle(id);
         assert!(!m.is_maximized(id));
         assert_eq!(m.place.get(&id).map(|p| p.0), Some(r));

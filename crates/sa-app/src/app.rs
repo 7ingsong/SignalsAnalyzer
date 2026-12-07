@@ -31,9 +31,9 @@ mod g10_tests;
 mod session;
 mod tours;
 #[cfg(test)]
-mod u10_tests;
-#[cfg(test)]
 mod u10_tester_tests;
+#[cfg(test)]
+mod u10_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2764,7 +2764,7 @@ impl SaApp {
 
     /// File › Export image… of window `id`: ask for the file, raise the window and save its
     /// content in a few frames (E-4).
-    fn export_image(&mut self, ctx: &egui::Context, id: Id) {
+    fn export_image(&mut self, _ctx: &egui::Context, id: Id) {
         let title = self.mdi.windows().iter().find(|w| w.id == id).map_or_else(
             || "window".to_string(),
             |w| short_title(&w.title).to_string(),
@@ -2790,7 +2790,7 @@ impl SaApp {
         }
         // The export reads the main window's pixels: a floating window is docked first.
         self.mdi.dock(id);
-        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        self.mdi.request_raise(id);
         self.image_export.start(id, path);
     }
 
@@ -3676,10 +3676,57 @@ impl SaApp {
             self.colors.assign(*root, roots.iter().copied());
         }
         let mut tints: Vec<(Id, Option<Color32>)> = Vec::new();
+        // The document window each window belongs to (stacking, `mdi::ZOrder`): a result
+        // to its source, the WF and the modules to their document.
+        let mut owners: Vec<(Id, Option<Id>)> = Vec::new();
         for id in self.graph.ids() {
             let c = self.doc_color(id);
             tints.push((doc_window_id(id), c));
             tints.push((wave_window_id(id), c));
+            let parent = self.graph.get(id).and_then(|n| n.parent);
+            owners.push((doc_window_id(id), parent.map(doc_window_id)));
+            owners.push((wave_window_id(id), Some(doc_window_id(id))));
+        }
+        let own = |d: DocId| Some(doc_window_id(d));
+        for (w, d) in self
+            .spectra
+            .iter()
+            .map(|x| (Id::unique(("spectrum", x.id)), own(x.doc)))
+            .chain(
+                self.phaseplanes
+                    .iter()
+                    .map(|x| (Id::unique(("phaseplane", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.harmonics
+                    .iter()
+                    .map(|x| (Id::unique(("harmonics", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.aofs
+                    .iter()
+                    .map(|x| (Id::unique(("aof", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.fsks
+                    .iter()
+                    .map(|x| (Id::unique(("fsk", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.bitwins
+                    .iter()
+                    .map(|x| (Id::unique(("bits", x.id)), x.doc.and_then(own))),
+            )
+            .chain(
+                self.ofdms
+                    .iter()
+                    .map(|x| (Id::unique(("ofdm", x.id)), own(x.doc))),
+            )
+        {
+            owners.push((w, d));
+        }
+        for (w, d) in owners {
+            self.mdi.set_owner(w, d);
         }
         let win = |kind: &str, w: u64| Id::unique((kind, w));
         for w in &self.spectra {
@@ -3709,11 +3756,10 @@ impl SaApp {
     }
 
     fn doc_windows(&mut self, ctx: &egui::Context) {
-        // The focused document wins over the windows raised in the same frame (egui keeps
-        // the first `move_to_top` of a frame, see [`crate::mdi::Mdi::focus_front`]).
+        // One z-order step per frame (see `mdi::ZOrder`): the focused document, above it the
+        // windows of it opened this frame, then the explicit raises (WF, `<==`).
         if let Some(id) = self.focus.take() {
-            self.mdi.focus_front(ctx, doc_window_id(id));
-            self.raise.clear();
+            self.mdi.request_focus(doc_window_id(id));
             self.active = Some(id);
         }
         for w in std::mem::take(&mut self.raise) {
@@ -4807,6 +4853,10 @@ impl eframe::App for SaApp {
         let ctx = ui.ctx().clone();
         // Keyboard commands (X-2), on the windows of the last frame.
         self.mdi.begin_frame();
+        // The stacking requested in the last frame, before any window is shown (the owners
+        // of windows opened last frame first).
+        self.update_tints();
+        self.mdi.apply_z_order(&ctx);
         // Floating windows need native OS windows; screenshot mode shows them docked (G-10).
         self.mdi.multi_viewport = self.screenshot.is_none() && !ctx.embed_viewports();
         self.mdi.float_input = Some(commands::dispatch_floating);

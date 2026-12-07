@@ -472,7 +472,7 @@ fn inheritance_only_for_new_results() {
 
 /// Stacking: two documents loaded before the first frame, the focused one (the last opened,
 /// then an explicit focus on the other) ends on top, although every new window asks to be
-/// raised in the same frame (egui keeps the first `move_to_top` of a frame).
+/// raised in the same frame (egui keeps the relative order of the layers raised together).
 #[test]
 fn focused_document_ends_on_top() {
     let d = tmp("top");
@@ -485,9 +485,14 @@ fn focused_document_ends_on_top() {
     r.a.focus = Some(a);
     r.frames(3);
     assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
-    // Focus and a pending WF window raise in the same frame: the focus wins.
+    // Focus and an explicit raise (WF, `<==`) in the same frame: the explicit raise ends on
+    // top, the focused document right under it (one z-order step, `mdi::ZOrder`).
     r.a.focus = Some(b);
     r.a.raise.push(doc_window_id(a));
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
+    // The focus alone again.
+    r.a.focus = Some(b);
     r.frames(3);
     assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(b)));
     let _ = std::fs::remove_dir_all(&d);

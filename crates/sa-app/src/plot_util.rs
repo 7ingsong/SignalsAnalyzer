@@ -334,7 +334,9 @@ pub fn clamp_range((lo, hi): (f64, f64), full: (f64, f64), min_span: f64) -> (f6
     let span = (hi - lo)
         .abs()
         .clamp(min_span.max(0.0).min(full_span), full_span);
-    let lo = lo.min(hi).clamp(a, b - span);
+    // `b - span` can round one ulp below `a` when the span is the full span: never min > max
+    // (f64::clamp panics).
+    let lo = lo.min(hi).clamp(a, (b - span).max(a));
     (lo, lo + span)
 }
 

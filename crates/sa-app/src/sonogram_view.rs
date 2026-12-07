@@ -1111,6 +1111,9 @@ impl SonogramView {
             ui.label("WinF");
             egui::ComboBox::from_id_salt(("win", id))
                 .width(100.0)
+                // All ten entries, the separators and the Kaiser b row without scrolling
+                // (egui's default popup height is 200 pt).
+                .height(400.0)
                 .selected_text(winf_text(self.window, self.beta))
                 .show_ui(ui, |ui| {
                     // SA's six windows in SA's order, then ours.
@@ -1346,11 +1349,11 @@ impl SonogramView {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|_| over) {
             let w = crate::plot_util::read_wheel(ui, true);
             if w.zoom_y != 1.0 {
-                let f = self.y_to_f(plot, p.y.clamp(plot.top(), plot.bottom()));
+                let f = self.y_to_f(plot, p.y.max(plot.top()).min(plot.bottom()));
                 self.view.zoom_freq(w.zoom_y, f);
             }
             if w.zoom_x != 1.0 {
-                let t = self.x_to_t(plot, p.x.clamp(plot.left(), plot.right()));
+                let t = self.x_to_t(plot, p.x.max(plot.left()).min(plot.right()));
                 self.view.zoom_time(w.zoom_x, t);
             }
             if w.pan != 0.0 {
