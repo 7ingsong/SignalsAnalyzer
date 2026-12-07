@@ -1280,6 +1280,16 @@ impl SonogramView {
                  (round(pixels per bin) + 1)·18 pixels; recomputed when the plot height or \
                  the frequency zoom change. Off by default.",
             );
+            ui.label("Waveform");
+            let r = ui.checkbox(&mut self.show_waveform, "").on_hover_text(
+                "Waveform: the signal's samples in a strip under the sonogram, on the same \
+                 time axis (it scrolls and zooms with the sonogram). Drag in the strip to set \
+                 new V markers; double-click: the markers off / on; drag its top edge \
+                 to change its height; right-click: |I+jQ| or I and Q for an I/Q signal. \
+                 Zoomed in past 4 points per sample it draws the band-limited (sinc) \
+                 reconstruction between the samples.",
+            );
+            self.last_wave_box = r.rect;
             ui.label("Info");
             let tip = crate::commands::with_shortcut(
                 ui.ctx(),
@@ -1289,16 +1299,6 @@ impl SonogramView {
             );
             let r = ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
             crate::tour::anchor(ui, "sono:info", r.rect);
-            ui.label("Waveform");
-            let r = ui.checkbox(&mut self.show_waveform, "").on_hover_text(
-                "Waveform: the signal's samples in a strip under the sonogram, on the same \
-                 time axis (it scrolls and zooms with the sonogram). Drag in the strip to set \
-                 or move the V markers; double-click: the markers off / on; drag its top edge \
-                 to change its height; right-click: |I+jQ| or I and Q for an I/Q signal. \
-                 Zoomed in past 4 points per sample it draws the band-limited (sinc) \
-                 reconstruction between the samples.",
-            );
-            self.last_wave_box = r.rect;
         });
     }
 

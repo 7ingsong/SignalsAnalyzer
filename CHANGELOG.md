@@ -33,7 +33,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Bin numbers** of the channels under the strip when they fit (hidden when they would overlap).
   - **Fix:** leaving an OFDM number field (LS, timing, backoff, Virtual shift, Calculator K and Find CT fields) with Esc or a click elsewhere no longer rounds its value to the digits shown; while edited, the field shows the full precision.
 - **Options ▸ Theme and Bright icons** (U-12, GitHub issue #6). Theme: System (the default), Light or Dark, applied at once. Bright icons: brighter, slightly bolder toolbar buttons in every window, in both themes. Both are remembered in settings.json (older files load with System / off). `--theme light|dark` still wins for one run and is not remembered; `--bright-icons` does the same for Bright icons.
-- **Waveform strip under the sonogram** (U-8, GitHub issue #6): a **Waveform** check box right of Info (off by default) shows the samples under the sonogram on the same time axis, with the same scrolling and zoom.
+- **Waveform strip under the sonogram** (U-8, GitHub issue #6): a **Waveform** check box right of HRes, before Info (off by default) shows the samples under the sonogram on the same time axis, with the same scrolling and zoom.
   - **Markers:** drag in the strip to set or move the V markers, shared with the sonogram (one Undo step); a double-click turns the window's markers off / on.
   - **Drawing:** the real samples, min/max-decimated when zoomed out; I/Q as |I+jQ| by default, or I and Q (right-click). Drag the top edge to change the height.
   - **Sessions** keep the check box, the height and the I/Q choice. The strip replaces the old overview strip of View ▸ Waveform strip.

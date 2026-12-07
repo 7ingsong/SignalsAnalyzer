@@ -231,7 +231,7 @@ Typing a Top value switches the automatic level off (`--top DB` on the command l
 
 ### Waveform strip
 
-The **Waveform** check box (right of Info; also View ▸ Waveform strip) shows the signal's
+The **Waveform** check box (right of HRes, before Info; also View ▸ Waveform strip) shows the signal's
 samples in a strip under the sonogram's time scale:
 
 * **Same time axis.** The strip shows exactly the sonogram's time span and moves with it: the
