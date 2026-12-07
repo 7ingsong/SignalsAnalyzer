@@ -17,8 +17,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, pos2,
-    vec2,
+    self, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, pos2, vec2,
 };
 use sa_core::{Samples, Selection};
 use sa_jobs::{JobHandle, JobOutcome};
@@ -35,6 +34,11 @@ pub const MIN_H: f32 = 40.0;
 pub const MAX_H: f32 = 400.0;
 /// Height of the resize handle at the top edge.
 const GRIP_H: f32 = 5.0;
+/// Headroom of the vertical scale over the record's largest sample (the sinc reconstruction
+/// overshoots between samples).
+const HEADROOM: f64 = 1.1;
+/// Height kept free for the trace name at the top of an |I+jQ| strip.
+const LABEL_H: f32 = 16.0;
 
 const REAL_C: Color32 = Color32::from_rgb(80, 170, 255);
 const I_C: Color32 = Color32::from_rgb(80, 170, 255);
@@ -445,10 +449,13 @@ impl SonogramView {
                 .fold(0.0f64, |a, p| a.max(p[1].abs())),
         }
         .max(1e-12);
+        // 10 % headroom above the largest sample: the band-limited reconstruction (U-9) can
+        // overshoot it between the samples. |I+jQ| leaves the label's line free at the top.
+        let peak = peak * HEADROOM;
         let (zero, scale) = if mag {
             (
                 rect.bottom() - 3.0,
-                f64::from(rect.height() - 8.0).max(1.0) / peak,
+                f64::from(rect.height() - 3.0 - LABEL_H).max(1.0) / peak,
             )
         } else {
             (
@@ -503,13 +510,19 @@ impl SonogramView {
             (true, true) => "|I+jQ|",
             (true, false) => "I  Q",
         };
-        painter.text(
-            pos2(rect.left() + 4.0, rect.top() + 3.0),
-            Align2::LEFT_TOP,
-            label,
+        // On a dark backing, so it stays readable where a trace runs under it.
+        let galley = painter.layout_no_wrap(
+            label.into(),
             FontId::proportional(11.0),
-            Color32::from_gray(170),
+            Color32::from_gray(190),
         );
+        let at = pos2(rect.left() + 4.0, rect.top() + 3.0);
+        painter.rect_filled(
+            Rect::from_min_size(at - vec2(2.0, 1.0), galley.size() + vec2(4.0, 2.0)),
+            2.0,
+            Color32::from_black_alpha(170),
+        );
+        painter.galley(at, galley, Color32::from_gray(190));
         // Cursor read-out in the sonogram's corner: time and value under the pointer.
         if let Some(p) = hover
             && len > 0

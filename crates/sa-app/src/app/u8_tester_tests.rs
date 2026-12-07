@@ -595,11 +595,18 @@ fn strip_switches_to_sinc_at_four_px_per_sample() {
                 continue;
             }
             // Every sample in view is a vertex with its value (y mapping of the strip:
-            // real around the centre, 0.45·h per peak; |z| from bottom − 3, (h − 8) per peak).
+            // real around the centre, 0.45·h per 1.1·peak; |z| from bottom − 3, (h − 19) per
+            // 1.1·peak — 10 % headroom for the overshoot between samples, the label line free).
             let (zero, scale) = if complex {
-                (strip.bottom() - 3.0, f64::from(strip.height() - 8.0) / peak)
+                (
+                    strip.bottom() - 3.0,
+                    f64::from(strip.height() - 19.0) / (1.1 * peak),
+                )
             } else {
-                (strip.center().y, f64::from(strip.height() * 0.45) / peak)
+                (
+                    strip.center().y,
+                    f64::from(strip.height() * 0.45) / (1.1 * peak),
+                )
             };
             let x_of = |i: usize| strip.left() + ((i as f64 / SR - t0) * SR * pps) as f32;
             let i0 = (t0 * SR).ceil() as usize;

@@ -2595,11 +2595,10 @@ impl SonogramView {
                     ui,
                     Icon::RemoveDc,
                     None,
-                    "Remove DC offset (⇧⌘D): subtract the mean of the record (I and Q \
-                     separately)",
+                    "Remove DC offset: subtract the mean of the record (I and Q separately)",
                     "",
                     check,
-                    None,
+                    Some(Command::RemoveDc),
                 )
             });
             self.last_dc_button = r.response.rect;
