@@ -443,3 +443,134 @@ fn shared_markers_shift_once() {
     assert_eq!(e - s, 4000);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// U-5 edge bands vs marker lines: a V line inside the right band and an H line inside the
+/// top band stay draggable in the plot (the line wins over the band's scale); without a
+/// conflicting line the bands still work as scales.
+#[test]
+fn marker_lines_win_over_the_edge_bands() {
+    let d = tmp("edgeline");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    // V end at the end of the record (right edge), H upper marker near f_hi (top edge).
+    let orig = Selection::default()
+        .with_time(8000, 16_000)
+        .with_freq(1000.0, 3990.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    let xe = r.x_of(id, 16_000);
+    assert!(xe > plot.right() - 10.0, "V line in the right band: {xe}");
+    // Drag the right V line left (in the right band, mid-height): only it moves.
+    let y = plot.center().y;
+    r.drag(pos2(xe - 1.0, y), pos2(xe - 101.0, y));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 8000);
+    assert!(e < 16_000 - 500, "V line moved: {e}");
+    assert_eq!(r.sel(id).freq, orig.freq, "no new H pair");
+    // Drag the upper H line down (in the top band, between the V lines): only it moves.
+    let yh = y_of(3990.0);
+    assert!(yh < plot.top() + 10.0, "H line in the top band: {yh}");
+    let x = r.x_of(id, 4000);
+    r.drag(pos2(x, yh), pos2(x, yh + 80.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0);
+    assert!(hi < 3700.0, "H line moved: {hi}");
+    assert_eq!(r.sel(id).time, Some((s, e)), "no new V pair");
+    // No conflicting line: the top band between the triangles moves both V markers.
+    let xm = r.x_of(id, (s + e) / 2);
+    r.drag(
+        pos2(xm, plot.top() + 3.0),
+        pos2(xm - 60.0, plot.top() + 3.0),
+    );
+    let (s2, e2) = r.sel(id).time.unwrap();
+    assert_eq!(e2 - s2, e - s, "both moved");
+    assert!(s2 < s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-13 review: with a fixed marker a vertical drag still sets the H markers (V kept) and a
+/// rectangle drag sets H and runs V from the fixed marker.
+#[test]
+fn fixed_marker_anchors_only_the_v_part() {
+    let d = tmp("fixrect");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 7, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    r.right_click(pos2(r.x_of(id, 4000), plot.center().y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(4000));
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    // A vertical drag: new H markers, V unchanged.
+    let x = r.x_of(id, 12_000);
+    r.drag(pos2(x, y_of(2500.0)), pos2(x, y_of(3200.0)));
+    let sel = r.sel(id);
+    assert_eq!(sel.time, orig.time, "V kept");
+    let (lo, hi) = sel.freq.unwrap();
+    assert!(
+        (lo - 2500.0).abs() < 30.0 && (hi - 3200.0).abs() < 30.0,
+        "{lo} {hi}"
+    );
+    // A rectangle: H set, V from the fixed marker to the pointer.
+    r.drag(
+        pos2(r.x_of(id, 10_000), y_of(500.0)),
+        pos2(r.x_of(id, 12_000), y_of(900.0)),
+    );
+    let sel = r.sel(id);
+    let (s, e) = sel.time.unwrap();
+    assert_eq!(s, 4000, "fixed marker kept");
+    assert!(e.abs_diff(12_000) < 30, "other end at the pointer: {e}");
+    let (lo, hi) = sel.freq.unwrap();
+    assert!(
+        (lo - 500.0).abs() < 30.0 && (hi - 900.0).abs() < 30.0,
+        "{lo} {hi}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-13 review: a marker locked in the WF window keeps its time (and its lock) when the
+/// sonogram of the same document pans; the other marker rides.
+#[test]
+fn wf_lock_survives_a_sonogram_pan() {
+    let d = tmp("wflock");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 8, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    r.a.handle_action(id, ViewAction::OpenWave);
+    r.frames(4);
+    r.settle_sel(id, Selection::default().with_time(20_000, 24_000));
+    r.a.views
+        .get_mut(&id)
+        .unwrap()
+        .wave
+        .as_mut()
+        .unwrap()
+        .set_locked(Some(20_000));
+    let ctx = r.a.ctx.clone();
+    r.a.mdi.activate(&ctx, doc_window_id(id));
+    r.frames(3);
+    let c = r.plot(id).center();
+    r.wheel(c, egui::vec2(0.0, -200.0), Modifiers::NONE);
+    let [t0, ..] = r.range(id);
+    let moved = (t0 - 2.0) * SR;
+    assert!(moved > 100.0, "panned: {moved}");
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 20_000, "the WF's locked marker keeps its time");
+    assert!(
+        (e as f64 - 24_000.0 - moved).abs() <= 2.0,
+        "the other rides: {e} vs {moved}"
+    );
+    let w = r.a.views[&id].wave.as_ref().unwrap();
+    assert_eq!(w.locked_marker(), Some(20_000), "lock kept");
+    let _ = std::fs::remove_dir_all(&d);
+}

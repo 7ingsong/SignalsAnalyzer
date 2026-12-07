@@ -301,7 +301,7 @@ impl SonogramView {
         let on_marker = resp.secondary_clicked()
             && resp
                 .interact_pointer_pos()
-                .is_some_and(|p| self.toggle_fixed_at(ui.ctx(), rect, sel, p.x));
+                .is_some_and(|p| self.toggle_fixed_at(ui.ctx(), rect, sel, p.x, false));
         let press = ui.input(|i| i.pointer.press_origin());
         let lines_v = sel.time.map(|(s, e)| {
             (

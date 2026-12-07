@@ -329,6 +329,23 @@ pub fn follow_pan(
     }
 }
 
+/// The marker that keeps its time during a pan (U-13) when this window fixed `own` and the
+/// document's other window (sharing the markers) fixed `other`: `Some(None)` — none, both
+/// move; `Some(Some(m))` — `m` stays; `None` — both markers are fixed, nothing moves. Values
+/// that are not one of the markers are ignored.
+pub fn pan_anchor(
+    time: (usize, usize),
+    own: Option<usize>,
+    other: Option<usize>,
+) -> Option<Option<usize>> {
+    let is_marker = |m: &usize| *m == time.0 || *m == time.1;
+    match (own.filter(is_marker), other.filter(is_marker)) {
+        (Some(a), Some(b)) if a != b && time.0 != time.1 => None,
+        (Some(a), _) => Some(Some(a)),
+        (None, b) => Some(b),
+    }
+}
+
 /// Sum of the moves of both markers from `old` to `new` (samples, either order).
 pub fn moved_by(old: (usize, usize), new: (usize, usize)) -> i64 {
     (new.0 as i64 + new.1 as i64) - (old.0 as i64 + old.1 as i64)
@@ -819,6 +836,21 @@ mod tests {
         assert_eq!(expected_move((1000, 2000), 5, Some(2000)), 5);
         assert_eq!(moved_by((1000, 2000), (1005, 2005)), 10);
         assert_eq!(moved_by((8000, 9000), (9000, 10_000)), 2000);
+    }
+
+    /// U-13: the anchor of a pan from this window's and the other window's fixed markers.
+    #[test]
+    fn pan_anchor_of_both_windows() {
+        let t = (1000, 2000);
+        assert_eq!(pan_anchor(t, None, None), Some(None));
+        assert_eq!(pan_anchor(t, Some(1000), None), Some(Some(1000)));
+        assert_eq!(pan_anchor(t, None, Some(2000)), Some(Some(2000)));
+        assert_eq!(pan_anchor(t, Some(1000), Some(1000)), Some(Some(1000)));
+        // Both fixed: nothing moves.
+        assert_eq!(pan_anchor(t, Some(1000), Some(2000)), None);
+        // Stale values are ignored.
+        assert_eq!(pan_anchor(t, Some(7), Some(2000)), Some(Some(2000)));
+        assert_eq!(pan_anchor(t, Some(7), Some(8)), Some(None));
     }
 
     /// U-13: a freed fixed marker off screen returns to its screen place; on screen it stays.

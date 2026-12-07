@@ -290,8 +290,8 @@ or off in every sonogram window.
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
 | Left-drag on the frequency scale | The same for the H markers |
-| Left-drag in the top band of the plot (where the ▼ triangles of the V markers are) or in its right band (10 points) | As on the time scale / the frequency scale: between the markers moves both, on a marker moves it, elsewhere new markers |
-| Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll, and a left drag in the plot or on the time scale moves the other marker. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
+| Left-drag in the top band of the plot (where the ▼ triangles of the V markers are) or in its right band (10 points) | As on the time scale / the frequency scale: between the markers moves both, on a marker moves it, elsewhere new markers. A marker line of the other axis under the pointer wins: a V line at the right edge or an H line at the top edge is dragged as in the rest of the plot |
+| Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll, and a left drag in the plot or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
 | Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
@@ -312,7 +312,8 @@ stops (dT kept). Zooming never moves the markers. A **fixed** (red) marker keeps
 the other one rides with the screen, so dT grows as you scroll: mark the edge of one pulse, fix
 it, scroll to the next pulse and drag the other marker there for a long, accurate dT. Marker
 moves caused by scrolling are not Undo steps. The sonogram and its WF window share the markers:
-scrolling one window moves them once. With the option off the markers keep their times and
+scrolling one window moves them once, and a marker fixed in the WF window also keeps its time
+when the sonogram scrolls (and the other way round). With the option off the markers keep their times and
 ride with the signal. (H markers do not move: the frequency axis has no scrolling.)
 
 **Every plot works the same way** (sonogram, Harmonics, WF, Spectrum, AOF, FSK demodulator,

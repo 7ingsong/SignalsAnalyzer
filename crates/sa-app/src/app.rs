@@ -3945,6 +3945,16 @@ impl SaApp {
             // windows ▸ Maximized this is the rectangle Restore returns to.
             let rect = crate::mdi::cascade_rect(view.order, area);
             view.sono.playing = playing == Some(id);
+            // The sonogram and its WF window share the markers: a pan in one keeps the
+            // other's fixed marker in place (U-13).
+            view.sono.other_fixed = view
+                .wave
+                .as_ref()
+                .filter(|_| view.wave_open || view.body != OpenAs::Sonogram)
+                .and_then(|w| w.locked_marker());
+            if let Some(w) = view.wave.as_mut() {
+                w.other_fixed = view.sono.fixed_marker();
+            }
             let full =
                 view.body != OpenAs::Sonogram && view.wave.as_ref().is_some_and(|w| w.fullscreen);
             let resp = self.mdi.show(

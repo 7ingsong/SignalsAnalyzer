@@ -218,6 +218,9 @@ pub struct WaveView {
     /// width; NaN: unknown, e.g. after a session restore) — it returns there when freed off
     /// screen (U-13).
     locked_frac: f64,
+    /// The fixed marker of the document's sonogram window, set by the app every frame: the
+    /// markers are shared, so a pan here keeps it in place too (U-13).
+    pub other_fixed: Option<usize>,
     /// Pans (samples) not yet applied to the markers (U-13).
     panned: f64,
     /// Sub-sample remainder of the marker shifts (U-13).
@@ -376,6 +379,7 @@ impl WaveView {
             marker_stash: None,
             locked: None,
             locked_frac: f64::NAN,
+            other_fixed: None,
             panned: 0.0,
             pan_resid: 0.0,
             followed: None,
@@ -654,9 +658,14 @@ impl WaveView {
         if d == 0.0 {
             return;
         }
-        let new = crate::markers::follow_pan(time, d as i64, self.locked, self.len);
+        let Some(fixed) = crate::markers::pan_anchor(time, self.locked, self.other_fixed) else {
+            // Both markers are fixed (one here, one in the sonogram): nothing moves.
+            self.pan_resid = 0.0;
+            return;
+        };
+        let new = crate::markers::follow_pan(time, d as i64, fixed, self.len);
         if crate::markers::moved_by(time, new)
-            != crate::markers::expected_move(time, d as i64, self.locked)
+            != crate::markers::expected_move(time, d as i64, fixed)
         {
             self.pan_resid = 0.0;
         }
@@ -665,6 +674,17 @@ impl WaveView {
         if *sel != before {
             self.followed = Some((self.followed.map_or(before, |f| f.0), *sel));
         }
+    }
+
+    /// The locked (red) V marker, if any (U-13: the sonogram keeps it in place when it pans).
+    pub fn locked_marker(&self) -> Option<usize> {
+        self.locked
+    }
+
+    /// Lock a V marker (tests).
+    #[cfg(test)]
+    pub fn set_locked(&mut self, at: Option<usize>) {
+        self.locked = at;
     }
 
     /// Markers moved by pans (U-13) since the last call: `(before, after)`; the app keeps

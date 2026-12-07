@@ -321,6 +321,9 @@ pub struct SonogramView {
     /// The fixed (red) V marker (U-13): its sample and its place on the screen when it was
     /// fixed (fraction of the plot width), where it returns when freed off screen.
     fixed_v: Option<(usize, f64)>,
+    /// The fixed (locked) marker of the document's other window (its WF window), set by the
+    /// app every frame: the markers are shared, so a pan here keeps it in place too (U-13).
+    pub other_fixed: Option<usize>,
     /// Time-axis pans (s) not yet applied to the markers (U-13).
     panned: f64,
     /// Sub-sample remainder of the marker shifts (U-13): slow pans at a high zoom add up.
@@ -446,6 +449,7 @@ impl SonogramView {
             stash: None,
             drag: None,
             fixed_v: None,
+            other_fixed: None,
             panned: 0.0,
             pan_resid: 0.0,
             followed: None,
@@ -1340,7 +1344,12 @@ impl SonogramView {
         if d == 0.0 {
             return;
         }
-        let fixed = self.fixed_v.map(|f| f.0);
+        let Some(fixed) = markers::pan_anchor(time, self.fixed_v.map(|f| f.0), self.other_fixed)
+        else {
+            // Both markers are fixed (one here, one in the other window): nothing moves.
+            self.pan_resid = 0.0;
+            return;
+        };
         let new = markers::follow_pan(time, d as i64, fixed, self.info.len);
         if markers::moved_by(time, new) != markers::expected_move(time, d as i64, fixed) {
             // Stopped at an end: no remainder to carry.
@@ -1360,7 +1369,6 @@ impl SonogramView {
     }
 
     /// The fixed V marker (U-13), if any.
-    #[cfg(test)]
     pub fn fixed_marker(&self) -> Option<usize> {
         self.fixed_v.map(|f| f.0)
     }
@@ -1376,12 +1384,15 @@ impl SonogramView {
     /// one fixed marker per window (U-13). A freed marker whose time is off screen returns to
     /// its place on the screen when it was fixed (only with Markers stay on screen). Returns
     /// `true` if there was a marker (the popup menu then does not open).
+    /// `edge`: an off-screen fixed marker is hit at its edge mark (drawn in the plot only, not
+    /// in the Waveform strip).
     fn toggle_fixed_at(
         &mut self,
         ctx: &egui::Context,
         plot: Rect,
         sel: &mut Selection,
         x: f32,
+        edge: bool,
     ) -> bool {
         let Some((s, e)) = sel.time else {
             return false;
@@ -1393,7 +1404,7 @@ impl SonogramView {
             .map(|m| {
                 // A fixed marker off screen is clicked at its edge mark (`fixed_edge_x`).
                 let mx = self.t_to_x(plot, m as f64 / sr);
-                let mx = if fixed == Some(m) {
+                let mx = if edge && fixed == Some(m) {
                     fixed_edge_x(plot, mx)
                 } else {
                     mx
@@ -1501,7 +1512,7 @@ impl SonogramView {
                     self.labels.remove(k);
                     self.label_rects.clear();
                 }
-                None if self.toggle_fixed_at(ui.ctx(), plot, sel, p.x) => {}
+                None if self.toggle_fixed_at(ui.ctx(), plot, sel, p.x, true) => {}
                 None => self.menu = Some(p),
             }
         }
@@ -1514,7 +1525,7 @@ impl SonogramView {
         if tresp.secondary_clicked()
             && let Some(p) = tresp.interact_pointer_pos()
         {
-            self.toggle_fixed_at(ui.ctx(), plot, sel, p.x);
+            self.toggle_fixed_at(ui.ctx(), plot, sel, p.x, true);
         }
 
         // Hover: cursor readout and marker pick cursor.
@@ -1632,12 +1643,21 @@ impl SonogramView {
             let p = press.or_else(|| r.interact_pointer_pos())?;
             // The plot's top band (the V markers' ▼ triangles) works as the time scale and
             // its right band as the frequency scale (U-5): between the markers a left drag
-            // moves both, on one moves it, elsewhere sets a new pair.
+            // moves both, on one moves it, elsewhere sets a new pair. A marker line of the
+            // other axis under the press wins (a V line in the right band, an H line in the
+            // top band stays draggable in the plot).
             let z = match (z, button) {
                 (Zone::Plot, markers::Button::Primary)
                     if !mods.shift && !mods.command && self.label_at(p).is_none() =>
                 {
-                    edge_zone(plot, p).unwrap_or(Zone::Plot)
+                    let hit = markers::hit_test(&lines, p.x, p.y, markers::PICK_PX);
+                    match (edge_zone(plot, p), hit) {
+                        (Some(Zone::TimeAxis), None) => Zone::TimeAxis,
+                        (Some(Zone::TimeAxis), Some(l)) if l.is_v() => Zone::TimeAxis,
+                        (Some(Zone::FreqAxis), None) => Zone::FreqAxis,
+                        (Some(Zone::FreqAxis), Some(l)) if !l.is_v() => Zone::FreqAxis,
+                        _ => Zone::Plot,
+                    }
                 }
                 _ => z,
             };
@@ -1667,17 +1687,33 @@ impl SonogramView {
                     button == markers::Button::Primary
                         && match zone {
                             Zone::TimeAxis => true,
-                            Zone::Plot => {
-                                !mods.shift && !mods.command && hit.is_none_or(|l| l.is_v())
-                            }
+                            Zone::Plot => !mods.shift && hit.is_none_or(|l| l.is_v()),
                             Zone::FreqAxis => false,
                         }
                 });
-                let d = if let Some(a) = anchor {
+                let d = if zone == Zone::Plot {
+                    let d = markers::begin(sel, zone, hit, button, mods, s, f)
+                        .with_scale(pt_per_sample, pt_per_hz);
+                    // The anchor applies to the V part only: a rectangle keeps setting the
+                    // H markers (a vertical drag only them) and its V side runs from the
+                    // fixed marker; on a V line the other marker moves.
+                    match (anchor, d) {
+                        (
+                            Some(a),
+                            Drag::Rect {
+                                f0, orig, scale, ..
+                            },
+                        ) => Drag::Rect {
+                            s0: a,
+                            f0,
+                            orig,
+                            scale,
+                        },
+                        (Some(a), Drag::V(_)) => Drag::V(a),
+                        (_, d) => d,
+                    }
+                } else if let Some(a) = anchor {
                     Drag::V(a)
-                } else if zone == Zone::Plot {
-                    markers::begin(sel, zone, hit, button, mods, s, f)
-                        .with_scale(pt_per_sample, pt_per_hz)
                 } else {
                     // A scale (U-5): between the markers moves both, on one moves it,
                     // elsewhere a new pair.

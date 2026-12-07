@@ -494,6 +494,9 @@ impl HarmonicsWin {
                         });
                     },
                 );
+                // The (q) markers are not tracked by Undo: marker moves from pans (U-13)
+                // need no bookkeeping.
+                let _ = sono.take_marker_follow();
                 for a in acts {
                     match a {
                         ViewAction::MeasureFreq => {
