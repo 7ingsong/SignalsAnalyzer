@@ -30,6 +30,8 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 mod g10_tests;
 mod session;
 mod tours;
+#[cfg(test)]
+mod u10_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +241,9 @@ pub struct SaApp {
     audio_gen: u64,
     /// Document and selection being played (or prepared); a selection change stops it.
     play_req: Option<(DocId, Selection)>,
+    /// Markers cleared by the last double-click in a plot (U-2): the next double-click, when
+    /// no window has markers, brings them back.
+    marker_stash: Vec<(MarkerKey, Selection)>,
     /// Consecutive "the device changed its sample rate" restarts of the current request.
     play_retries: u32,
     /// Spectrum windows (SP-1).
@@ -368,6 +373,17 @@ enum HistAct {
     Reopen(Vec<DocId>),
 }
 
+/// A window with markers (U-2: a double-click clears them all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerKey {
+    /// V/H markers of a document (its sonogram and WF windows).
+    Doc(DocId),
+    /// V/H markers of a Harmonics (q) window.
+    Harmonics(u64),
+    /// Fl/Fu markers of a Spectrum window.
+    Spectrum(u64),
+}
+
 /// The window the main status bar describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusTarget {
@@ -463,6 +479,7 @@ impl SaApp {
             status_msg: None,
             audio_gen: 0,
             play_req: None,
+            marker_stash: Vec::new(),
             play_retries: 0,
             spectra: Vec::new(),
             results: Vec::new(),
@@ -684,6 +701,7 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
+        let op_name = op.name.clone();
         // The level band follows the chain of operations (a Copy of an up-sampled record
         // keeps the original band).
         let level_band = sa_analysis::levels::level_band_inherited(
@@ -741,6 +759,17 @@ impl SaApp {
         sono.level_band = level_band;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
+        // U-4: a new derived window opens with its source window's zoom and time span where
+        // they still apply (not for Redo / Reopen / sessions, nor over an explicit startup
+        // view).
+        let inherit_src = parent.filter(|_| {
+            reuse_id.is_none()
+                && self.startup_view.view_time.is_none()
+                && self.startup_view.view_freq.is_none()
+        });
+        if let Some(pv) = inherit_src.and_then(|p| self.views.get(&p)) {
+            sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+        }
         if parent.is_none()
             && let Some(shot) = &self.screenshot
             && let Some(node) = self.graph.get_mut(id)
@@ -775,6 +804,11 @@ impl SaApp {
                 };
                 let mut w = WaveView::new(id.0, &node.signal, mode);
                 w.is_main = true;
+                if mode == WaveMode::Signal
+                    && let Some(span) = inherit_src.and_then(|p| self.wave_span_of(p, &info))
+                {
+                    w.set_time_span(span);
+                }
                 Some(w)
             }
         };
@@ -3844,6 +3878,74 @@ impl SaApp {
         }
     }
 
+    /// U-4: the visible time span (s) a derived WF window of `info` takes over from its
+    /// source document `src`: the source's WF view (if it shows a WF and is zoomed), else the
+    /// sonogram's visible span; only when the result has the source's duration (a resampled
+    /// result too: the same seconds).
+    fn wave_span_of(&self, src: DocId, info: &sa_core::SignalInfo) -> Option<(f64, f64)> {
+        let (pv, pn) = (self.views.get(&src)?, self.graph.get(src)?);
+        let pinfo = &pn.signal.info;
+        let tol = 2.0 / info.sample_rate.min(pinfo.sample_rate).max(1e-9);
+        if (info.duration_secs() - pinfo.duration_secs()).abs() > tol {
+            return None;
+        }
+        let dur = pinfo.duration_secs();
+        match pv.wave.as_ref() {
+            Some(w) if pv.body != OpenAs::Sonogram || pv.wave_open => w.time_span(),
+            _ => {
+                let (a, b) = pv.sono.time_span();
+                (a > 0.0 || b < dur).then_some((a.max(0.0), b.min(dur)))
+            }
+        }
+    }
+
+    /// A double-click in any plot (U-2): clear the markers of every window that has markers
+    /// (the V/H markers of the documents — sonogram and WF —, the (q) window of Harmonics,
+    /// the Fl/Fu markers of the Spectrum windows). When no window has markers, the ones the
+    /// last double-click cleared come back ([`crate::markers::clear_or_restore`]). The
+    /// document markers are undo steps as any marker move.
+    pub(crate) fn clear_all_markers(&mut self) {
+        let mut cur: Vec<(MarkerKey, Selection)> = Vec::new();
+        for id in self.graph.ids() {
+            if let Some(n) = self.graph.get(id) {
+                cur.push((MarkerKey::Doc(id), n.selection));
+            }
+        }
+        for h in &self.harmonics {
+            cur.push((MarkerKey::Harmonics(h.id), h.qsel));
+        }
+        for sp in &self.spectra {
+            let mut sel = Selection::default();
+            if let Some((a, c)) = sp.markers() {
+                sel = sel.with_freq(a, c);
+            }
+            cur.push((MarkerKey::Spectrum(sp.id), sel));
+        }
+        for (k, sel) in crate::markers::clear_or_restore(&cur, &mut self.marker_stash) {
+            match k {
+                MarkerKey::Doc(id) => {
+                    if let Some(n) = self.graph.get_mut(id) {
+                        n.selection = sel;
+                    }
+                }
+                MarkerKey::Harmonics(w) => {
+                    if let Some(h) = self.harmonics.iter_mut().find(|h| h.id == w) {
+                        h.qsel = sel;
+                    }
+                }
+                MarkerKey::Spectrum(w) => {
+                    if let Some(sp) = self.spectra.iter_mut().find(|s| s.id == w) {
+                        if sel.freq.is_none() {
+                            sp.take_markers();
+                        } else {
+                            sp.set_markers(sel.freq);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Remove a document and everything shown for it (its window was closed).
     fn remove_doc(&mut self, id: DocId) {
         if self.play_req.is_some_and(|(d, _)| d == id) {
@@ -4384,8 +4486,9 @@ impl SaApp {
                 ui.heading("Markers and mouse");
                 ui.label(crate::markers::HINT);
                 ui.label(
-                    "Wheel / two-finger scroll: pan time · Cmd/Ctrl + wheel or pinch: zoom time · \
-                     Alt/Option + wheel: zoom frequency · right click: popup menu · Info \
+                    "Every plot: wheel / two-finger scroll pans along X · Cmd/Ctrl + wheel or \
+                     pinch zooms X · Alt/Option + wheel zooms Y (sonogram: frequency) · the red \
+                     ✕ button: full view · right click: popup menu · Info \
                      overlay: click Br or Sc to edit · floating labels: drag with the left \
                      button, right click removes",
                 );
@@ -4834,6 +4937,10 @@ impl eframe::App for SaApp {
         });
         self.update_tints();
         self.doc_windows(&ctx);
+        // A double-click in a plot (U-2): the markers of every window off / back on.
+        if crate::plot_util::take_clear_markers(&ctx) {
+            self.clear_all_markers();
+        }
         // Shortcuts pressed in floating windows (their keyboard input is their own).
         let float_cmds = commands::take_floating(&ctx);
         if !float_cmds.is_empty() && !self.mdi.float_blocked {

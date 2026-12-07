@@ -624,13 +624,14 @@ impl VmwPanel {
                 Ok(Raster { key, values, q })
             }));
         }
-        if resp.hovered() {
-            let sc = ui.input(|i| i.smooth_scroll_delta.y);
-            if sc != 0.0 {
-                let rows_per = f64::from(-sc) / f64::from(self.row_px);
-                self.start_s = (self.start_s + rows_per * self.period() * f64::from(self.step))
-                    .clamp(0.0, dur);
-            }
+        // Wheel / trackpad (U-10): the X axis (one period per row) is fixed, so any scroll
+        // moves through the file (rows), inside it; a pinch does nothing.
+        let w = crate::plot_util::read_wheel(ui, resp.hovered());
+        let page = (rows as f64 * self.period() * f64::from(self.step)).min(dur);
+        if w.pan != 0.0 {
+            let rows_per = f64::from(-w.pan) / f64::from(self.row_px);
+            self.start_s = (self.start_s + rows_per * self.period() * f64::from(self.step))
+                .clamp(0.0, (dur - page).max(0.0));
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(0, 0, 40));

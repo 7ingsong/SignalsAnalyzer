@@ -13,13 +13,14 @@
 //!   horizontal scroll bar moves through the file, the **right scroll bar shifts the trace
 //!   relative to zero** (it does not scroll);
 //! * **lower toolbar**: `◀▶` / `▶◀` horizontal zoom, `▲▼` / `▼▲` vertical zoom, `Z+` (the
-//!   V-marker span fills the window) / `Z-` (back), progress, `▶LPF` (start the filter), `■`
+//!   V-marker span fills the window) / `Z-` (back), the full-view ✕ (U-3), progress, `▶LPF` (start the filter), `■`
 //!   (stop), `Copy` (fragment to a new window, W-6), `Save`, `FSK dem` (W-6), `ACF`, `CCF`
 //!   (W-7), then the cursor read-out.
 //! * Popup (right click on the plot): `Save as…`, `Count freqs` (Sum), HPF / DC-block (W-4),
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
-//!   toolbars. Cmd/Ctrl + wheel zooms at the cursor and the wheel pans (extras, SA does not
-//!   describe a wheel).
+//!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
+//!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
+//!   double-click in the plot clears the markers of every window (U-2).
 //!
 //! Every filter / copy / correlation produces a new document (G-3); `<==` raises the window
 //! of the signal before the WF processing chain instead of undoing in place.
@@ -576,6 +577,30 @@ impl WaveView {
         self.view = None;
     }
 
+    /// Visible time span (s) when zoomed; `None` for the whole signal (U-4).
+    pub fn time_span(&self) -> Option<(f64, f64)> {
+        let v = self.view?;
+        let page = v.spp * self.visible_px;
+        let whole = v.x0 <= 0.0 && v.x0 + page >= self.len as f64;
+        (!whole && self.sr > 0.0).then(|| (v.x0 / self.sr, (v.x0 + page) / self.sr))
+    }
+
+    /// Open showing `(t0, t1)` seconds (a derived window, U-4); clamped to the signal.
+    pub fn set_time_span(&mut self, (t0, t1): (f64, f64)) {
+        if t0.is_finite() && t1.is_finite() && t1 > t0 && self.sr > 0.0 {
+            self.pending_span = Some((t0 * self.sr, t1 * self.sr));
+        }
+    }
+
+    /// The full view (U-3): the whole signal, vertical scale 1.
+    pub fn full_view(&mut self) {
+        if let Some(v) = self.view {
+            self.zstack.push(v);
+        }
+        self.view = None;
+        self.vzoom = 1.0;
+    }
+
     /// Time (s) or lag (ms) text of sample `i`.
     fn x_text(&self, i: f64) -> String {
         match self.mode {
@@ -826,6 +851,9 @@ impl WaveView {
             {
                 self.view = self.zstack.pop();
             }
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.full_view();
+            }
             ui.add_space(4.0);
             let busy =
                 matches!(self.pyr, Pyr::Building(_)) || (self.sum && !self.hist.is_settled());
@@ -968,18 +996,34 @@ impl WaveView {
             egui::Id::unique(("wf_canvas", self.salt)),
             Sense::click_and_drag(),
         );
-        // Wheel: Cmd/Ctrl zooms at the cursor, otherwise pans (extras).
-        if resp.hovered() {
-            let (d, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.command));
+        // Wheel / trackpad (U-10, as every plot): scroll pans, pinch or Cmd/Ctrl + wheel
+        // zooms at the cursor, Alt + wheel zooms the vertical scale; inside the signal.
+        let wheel = crate::plot_util::read_wheel(ui, resp.hovered());
+        if !wheel.is_idle() {
             let at = resp
                 .hover_pos()
                 .map_or(w / 2.0, |p| f64::from(p.x - rect.left()));
-            if zoom && d.y != 0.0 {
-                v = zoom_view(v, (-f64::from(d.y) / 200.0).exp(), at, w, len);
-            } else if !zoom && (d.x != 0.0 || d.y != 0.0) {
-                let dd = if d.x != 0.0 { d.x } else { d.y };
-                v.x0 -= f64::from(dd) * v.spp;
-                v = clamp_view(v, w, len);
+            if wheel.zoom_x != 1.0 || wheel.pan != 0.0 {
+                // At most 64 points per sample.
+                let (lo, hi) = crate::plot_util::nav_range(
+                    (v.x0, v.x0 + v.spp * w),
+                    (0.0, len as f64),
+                    w / 64.0,
+                    &wheel,
+                    at / w,
+                    rect.width(),
+                );
+                v = clamp_view(
+                    HView {
+                        x0: lo,
+                        spp: (hi - lo) / w,
+                    },
+                    w,
+                    len,
+                );
+            }
+            if wheel.zoom_y != 1.0 {
+                self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
             }
         }
         // Vertical mapping.
@@ -1240,6 +1284,10 @@ impl WaveView {
             if resp.drag_stopped() {
                 self.drag = None;
             }
+        }
+        // Double-click in the plot: the markers of every window off (U-2).
+        if resp.double_clicked() {
+            crate::plot_util::request_clear_markers(ui.ctx());
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);

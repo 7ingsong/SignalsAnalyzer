@@ -8,10 +8,82 @@ use eframe::egui::{self, Color32, Rect, Sense, Stroke, Vec2};
 
 /// Thickness of the scroll bars, points.
 pub const BAR: f32 = 14.0;
+/// Shortest scroll-bar thumb, points (U-6).
+pub const THUMB_MIN: f32 = 18.0;
 
-const TRACK: Color32 = Color32::from_gray(48);
+/// Arrow colours of the scroll bars.
 const THUMB: Color32 = Color32::from_gray(120);
 const THUMB_HOT: Color32 = Color32::from_gray(160);
+/// The thumb (U-6): light green with a dark green outline and grip marks, visible on the dark
+/// and the light theme.
+const THUMB_FILL: Color32 = Color32::from_rgb(150, 214, 140);
+const THUMB_FILL_HOT: Color32 = Color32::from_rgb(178, 236, 166);
+const THUMB_LINE: Color32 = Color32::from_rgb(34, 100, 40);
+
+/// Track colour of a scroll bar for the theme.
+pub fn track_color(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_gray(48)
+    } else {
+        Color32::from_gray(196)
+    }
+}
+
+/// Paint a scroll-bar thumb (U-6): light green fill (lighter when `hot`), outline, and three
+/// grip marks across the middle when it is long enough.
+pub fn paint_thumb(p: &egui::Painter, thumb: Rect, horizontal: bool, hot: bool) {
+    let fill = if hot { THUMB_FILL_HOT } else { THUMB_FILL };
+    p.rect_filled(thumb, 3.0, fill);
+    p.rect_stroke(
+        thumb,
+        3.0,
+        Stroke::new(1.0, THUMB_LINE),
+        egui::StrokeKind::Inside,
+    );
+    let along = if horizontal {
+        thumb.width()
+    } else {
+        thumb.height()
+    };
+    if along < 12.0 {
+        return;
+    }
+    let c = thumb.center();
+    let grip = Stroke::new(1.0, THUMB_LINE);
+    for k in [-3.0f32, 0.0, 3.0] {
+        if horizontal {
+            let h = (thumb.height() * 0.28).max(2.0);
+            p.line_segment(
+                [egui::pos2(c.x + k, c.y - h), egui::pos2(c.x + k, c.y + h)],
+                grip,
+            );
+        } else {
+            let h = (thumb.width() * 0.28).max(2.0);
+            p.line_segment(
+                [egui::pos2(c.x - h, c.y + k), egui::pos2(c.x + h, c.y + k)],
+                grip,
+            );
+        }
+    }
+}
+
+/// Thumb length and offset along a track of `tlen` points for a page `frac` of the whole and
+/// a position `u` in `[0, 1]`: at least [`THUMB_MIN`] (or the track), always inside it.
+pub fn thumb_span(tlen: f32, frac: f64, u: f64) -> (f32, f32) {
+    let tlen = tlen.max(1.0);
+    let frac = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let th = (frac as f32 * tlen).max(THUMB_MIN).min(tlen);
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (th, u as f32 * (tlen - th).max(0.0))
+}
 
 /// A classic scroll bar with arrow buttons drawn into `rect` (horizontal when `horizontal`):
 /// `pos` is the start of the visible page in `[0, total − page]`. The arrows step by 1/10
@@ -30,7 +102,7 @@ pub fn scroll_bar_at(
     let max = (total - page).max(0.0);
     let old = *pos;
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, TRACK);
+    p.rect_filled(rect, 0.0, track_color(ui.visuals()));
     let along = |r: Rect| if horizontal { r.width() } else { r.height() };
     let a = BAR.min(along(rect) / 3.0);
     let (b1, b2, track) = if horizontal {
@@ -97,13 +169,9 @@ pub fn scroll_bar_at(
     } else {
         1.0
     };
-    let th = (frac as f32 * tlen).max(10.0).min(tlen);
+    let u = if max > 0.0 { *pos / max } else { 0.0 };
+    let (th, t0) = thumb_span(tlen, frac, u);
     let free = (tlen - th).max(0.0);
-    let t0 = if max > 0.0 {
-        (*pos / max).clamp(0.0, 1.0) as f32 * free
-    } else {
-        0.0
-    };
     let thumb = if horizontal {
         Rect::from_min_size(
             egui::pos2(track.left() + t0, track.top() + 2.0),
@@ -117,7 +185,7 @@ pub fn scroll_bar_at(
     };
     let tr = ui.interact(track, id.with("track"), Sense::click_and_drag());
     let hot = tr.hovered() || tr.dragged();
-    p.rect_filled(thumb, 2.0, if hot { THUMB_HOT } else { THUMB });
+    paint_thumb(&p, thumb, horizontal, hot);
     let coord = |q: egui::Pos2| if horizontal { q.x } else { q.y };
     if tr.drag_started()
         && let Some(q) = tr.interact_pointer_pos()
@@ -525,6 +593,20 @@ mod tests {
         h.click(egui::pos2(400.0, 107.0), PointerButton::Primary, &mut f);
         drop(f);
         assert_eq!(pos, 10.0, "track click pages");
+    }
+
+    /// U-6: the thumb is at least THUMB_MIN long and always inside the track.
+    #[test]
+    fn thumb_min_length_inside_the_track() {
+        assert_eq!(thumb_span(400.0, 0.5, 0.0), (200.0, 0.0));
+        assert_eq!(thumb_span(400.0, 0.5, 1.0), (200.0, 200.0));
+        // A tiny page: 18 points, at the end the thumb ends at the track's end.
+        let (th, off) = thumb_span(400.0, 1e-6, 1.0);
+        assert_eq!(th, THUMB_MIN);
+        assert_eq!(off + th, 400.0);
+        // A track shorter than the minimum: the whole track.
+        assert_eq!(thumb_span(10.0, 0.01, 0.5), (10.0, 0.0));
+        assert_eq!(thumb_span(400.0, f64::NAN, f64::NAN), (400.0, 0.0));
     }
 
     #[test]

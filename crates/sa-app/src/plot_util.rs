@@ -1,5 +1,21 @@
-//! Helpers for the egui_plot windows (WaveForm, Spectrum, ACF): min/max decimation of long
-//! series to the screen resolution, and small formatting utilities.
+//! Helpers for the plot windows: min/max decimation of long series to the screen resolution,
+//! small formatting utilities, and the **one wheel / trackpad behaviour of every plot** (U-10,
+//! with U-2 / U-3):
+//!
+//! * plain wheel / two-finger scroll pans along X (vertical and horizontal scroll both pan;
+//!   Shift + wheel is a horizontal scroll) — [`read_wheel`], [`nav_range`];
+//! * pinch, or ⌘/Ctrl + wheel, zooms X around the pointer; Alt/Option + wheel (or + pinch)
+//!   zooms Y where a plot has a zoomable Y;
+//! * panning stays inside the signal ([`clamp_range`]; the sonogram keeps SA's black area past
+//!   the end, see [`crate::view_state`]);
+//! * a double-click on a scale gives the full view, a double-click in the plot area clears the
+//!   markers of every window ([`request_clear_markers`], carried out by the app);
+//! * the "Zoom: full reset" button ([`zoom_reset_button`]).
+//!
+//! The egui_plot windows (Spectrum, AOF, FSK trace, OFDM review) get all of it through
+//! [`nav_plot`], which switches egui_plot's own scroll / zoom / double-click reset off.
+
+use eframe::egui;
 
 /// Block size of the first pyramid level.
 const BASE: usize = 64;
@@ -232,6 +248,329 @@ pub fn trim_num(v: f64, dec: usize) -> String {
     }
 }
 
+// ------------------------------------------------------------------ wheel / trackpad (U-10)
+
+/// Wheel / trackpad / pinch gesture of one frame over a plot (U-10).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wheel {
+    /// Pan along X in points; > 0: the content moves right (the view goes to smaller X), as
+    /// egui's scroll delta.
+    pub pan: f32,
+    /// Zoom factor along X around the pointer (> 1 zooms in); 1 = none.
+    pub zoom_x: f64,
+    /// Zoom factor along Y (Alt/Option + wheel or pinch; > 1 zooms in); 1 = none.
+    pub zoom_y: f64,
+}
+
+impl Default for Wheel {
+    fn default() -> Self {
+        Wheel {
+            pan: 0.0,
+            zoom_x: 1.0,
+            zoom_y: 1.0,
+        }
+    }
+}
+
+/// Speed of the Alt + wheel zoom: factor `exp(points · ALT_ZOOM_SPEED)`.
+const ALT_ZOOM_SPEED: f64 = 0.003;
+
+impl Wheel {
+    /// `true` when the gesture does nothing.
+    pub fn is_idle(&self) -> bool {
+        self.pan == 0.0 && self.zoom_x == 1.0 && self.zoom_y == 1.0
+    }
+}
+
+/// The shared gesture rule (U-10). `scroll` = egui's smooth scroll delta `[x, y]` (egui
+/// already turns ⌘/Ctrl + wheel into `zoom` and Shift + wheel into a horizontal scroll),
+/// `zoom` = egui's zoom delta (pinch, ⌘/Ctrl + wheel), `alt` = Alt/Option held.
+/// Plain scroll pans X (both directions count), the zoom zooms X; with Alt both zoom Y.
+pub fn wheel_from(scroll: [f32; 2], zoom: f32, alt: bool) -> Wheel {
+    let d = scroll[0] + scroll[1];
+    let d = if d.is_finite() { d } else { 0.0 };
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        f64::from(zoom)
+    } else {
+        1.0
+    };
+    if alt {
+        Wheel {
+            zoom_y: zoom * (f64::from(d) * ALT_ZOOM_SPEED).exp(),
+            ..Wheel::default()
+        }
+    } else {
+        Wheel {
+            pan: d,
+            zoom_x: zoom,
+            ..Wheel::default()
+        }
+    }
+}
+
+/// The gesture of this frame when `over` (the pointer is over the plot or its scales), else
+/// nothing.
+pub fn read_wheel(ui: &egui::Ui, over: bool) -> Wheel {
+    if !over {
+        return Wheel::default();
+    }
+    ui.input(|i| {
+        wheel_from(
+            [i.smooth_scroll_delta.x, i.smooth_scroll_delta.y],
+            i.zoom_delta(),
+            i.modifiers.alt,
+        )
+    })
+}
+
+/// Keep `(lo, hi)` inside `full` with a span of at least `min_span` (at most the full span):
+/// a view past an end is moved back inside, not shrunk.
+pub fn clamp_range((lo, hi): (f64, f64), full: (f64, f64), min_span: f64) -> (f64, f64) {
+    let (a, b) = (full.0.min(full.1), full.0.max(full.1));
+    let full_span = b - a;
+    if !(lo.is_finite() && hi.is_finite()) || !(full_span > 0.0 && full_span.is_finite()) {
+        return (a, b);
+    }
+    let span = (hi - lo)
+        .abs()
+        .clamp(min_span.max(0.0).min(full_span), full_span);
+    let lo = lo.min(hi).clamp(a, b - span);
+    (lo, lo + span)
+}
+
+/// Apply `w` to the visible X range `(lo, hi)` of a plot `width` points wide; `anchor` is the
+/// pointer's fraction of the width (0 = left edge): the value under it stays put while
+/// zooming. The result stays inside `full` with at least `min_span` (U-10).
+pub fn nav_range(
+    (lo, hi): (f64, f64),
+    full: (f64, f64),
+    min_span: f64,
+    w: &Wheel,
+    anchor: f64,
+    width: f32,
+) -> (f64, f64) {
+    let (mut lo, mut hi) = clamp_range((lo, hi), full, min_span);
+    if w.zoom_x != 1.0 && w.zoom_x.is_finite() && w.zoom_x > 0.0 {
+        let a = if anchor.is_finite() {
+            anchor.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let at = lo + a * (hi - lo);
+        let span = ((hi - lo) / w.zoom_x).max(min_span);
+        lo = at - a * span;
+        hi = lo + span;
+        (lo, hi) = clamp_range((lo, hi), full, min_span);
+    }
+    if w.pan != 0.0 {
+        let d = -f64::from(w.pan) / f64::from(width.max(1.0)) * (hi - lo);
+        (lo, hi) = clamp_range((lo + d, hi + d), full, min_span);
+    }
+    (lo, hi)
+}
+
+/// Zoom in octave steps (U-10, FSK bits per pixel): `acc` collects `log2` of the zoom factors
+/// of a gesture; every whole octave is returned as a step (+1 = one octave in) and removed
+/// from `acc`.
+pub fn octave_steps(acc: &mut f64, factor: f64) -> i32 {
+    if factor.is_finite() && factor > 0.0 {
+        *acc += factor.log2();
+    }
+    let n = acc.trunc();
+    *acc -= n;
+    n as i32
+}
+
+// ------------------------------------------------------------------ markers / full view
+
+/// Key of the "clear the markers of every window" request in the context's memory.
+fn clear_key() -> egui::Id {
+    egui::Id::unique("sa_clear_all_markers")
+}
+
+/// A double-click in a plot area (U-2): the app clears the markers of every window at the
+/// end of the frame ([`take_clear_markers`]).
+pub fn request_clear_markers(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(clear_key(), true));
+    ctx.request_repaint();
+}
+
+/// `true` once after [`request_clear_markers`] (the request is removed).
+pub fn take_clear_markers(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(clear_key()))
+        .unwrap_or(false)
+}
+
+/// Tooltip of the full-view button (U-3).
+pub const ZOOM_RESET_TIP: &str = "Zoom: full reset (full view); also a double-click on a scale";
+
+/// The "Zoom: full reset" button of every window with a zoom (U-3), in the style of SA's
+/// lower toolbar (red ✕). Returns `true` when clicked.
+pub fn zoom_reset_button(ui: &mut egui::Ui, enabled: bool) -> bool {
+    let check = if enabled {
+        Ok(())
+    } else {
+        Err("nothing to show yet".to_string())
+    };
+    crate::sa_icons::icon_button(ui, crate::sa_icons::Icon::ZoomReset, ZOOM_RESET_TIP, check)
+        .clicked()
+}
+
+// ------------------------------------------------------------------ egui_plot windows
+
+/// Extent and options of an egui_plot plot driven by [`nav_plot`].
+#[derive(Debug, Clone, Copy)]
+pub struct NavSpec {
+    /// Memory key of the plot (its full-view request).
+    pub id: egui::Id,
+    /// The whole X range (the signal); the view never leaves it.
+    pub full_x: (f64, f64),
+    /// Smallest X span.
+    pub min_span_x: f64,
+    /// Alt + wheel zooms Y inside `Some(full Y range)`; `None` keeps Y as the plot sets it.
+    pub full_y: Option<(f64, f64)>,
+    /// Show the full view this frame (the window's full-reset button).
+    pub full_now: bool,
+}
+
+/// What [`nav_plot`] returns: the plot's own response and its two scales (axis areas).
+pub struct NavResponse<R> {
+    pub plot: egui_plot::PlotResponse<R>,
+    /// The X scale under the plot (click and drag; Spectrum markers, U-5).
+    pub x_scale: egui::Response,
+}
+
+/// Screen rectangles `(x, y)` of the X and Y scales of an egui_plot widget: `whole` = the
+/// widget (axes included), `frame` = the data area.
+pub fn plot_scales(whole: egui::Rect, frame: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let x = egui::Rect::from_min_max(
+        egui::pos2(frame.left(), frame.bottom()),
+        egui::pos2(frame.right(), whole.bottom().max(frame.bottom())),
+    );
+    let y = egui::Rect::from_min_max(
+        egui::pos2(whole.left().min(frame.left()), frame.top()),
+        egui::pos2(frame.left(), frame.bottom()),
+    );
+    (x, y)
+}
+
+/// Show an egui_plot plot with the shared navigation (U-10, U-2): egui_plot's own scroll,
+/// zoom, boxed zoom and double-click reset are off; the wheel pans / zooms X inside
+/// `spec.full_x` ([`nav_range`]; a middle-drag pan is kept inside too), Alt zooms Y when
+/// `spec.full_y` is set, a double-click on a scale (or `spec.full_now`) shows the full view,
+/// a double-click in the plot asks the app to clear every window's markers.
+pub fn nav_plot<'a, R>(
+    ui: &mut egui::Ui,
+    plot: egui_plot::Plot<'a>,
+    spec: NavSpec,
+    add: impl FnOnce(&mut egui_plot::PlotUi<'a>) -> R + 'a,
+) -> NavResponse<R> {
+    let full_key = spec.id.with("nav_full");
+    let whole_key = spec.id.with("nav_whole");
+    let pending = ui
+        .data_mut(|d| d.remove_temp::<bool>(full_key))
+        .unwrap_or(false);
+    let full = pending || spec.full_now;
+    let last_whole: egui::Rect = ui
+        .data(|d| d.get_temp(whole_key))
+        .unwrap_or(egui::Rect::NOTHING);
+    let layer = ui.layer_id();
+    let plot = plot
+        .allow_scroll(false)
+        .allow_zoom(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .allow_axis_zoom_drag(false);
+    let scope = ui.scope(|ui| {
+        plot.show(ui, move |pu| {
+            let (fx0, fx1) = spec.full_x;
+            let valid = fx0.is_finite() && fx1.is_finite() && fx1 > fx0;
+            if full && valid {
+                pu.set_plot_bounds_x(fx0..=fx1);
+                match spec.full_y {
+                    Some((y0, y1)) if y1 > y0 => pu.set_plot_bounds_y(y0..=y1),
+                    _ => pu.set_auto_bounds(egui::Vec2b::new(false, true)),
+                }
+            } else if valid {
+                let ctx = pu.ctx().clone();
+                let b = pu.plot_bounds();
+                let cur = (b.min()[0], b.max()[0]);
+                let frame = *pu.transform().frame();
+                let hover = ctx.pointer_hover_pos();
+                // Over the plot or its scales, in this window (not one on top of it).
+                let over = hover.is_some_and(|p| {
+                    (frame.contains(p) || last_whole.contains(p))
+                        && ctx.layer_id_at(p) == Some(layer)
+                });
+                let w = if over {
+                    ctx.input(|i| {
+                        wheel_from(
+                            [i.smooth_scroll_delta.x, i.smooth_scroll_delta.y],
+                            i.zoom_delta(),
+                            i.modifiers.alt,
+                        )
+                    })
+                } else {
+                    Wheel::default()
+                };
+                let anchor = hover.map_or(0.5, |p| {
+                    f64::from((p.x - frame.left()) / frame.width().max(1.0))
+                });
+                let new = nav_range(cur, spec.full_x, spec.min_span_x, &w, anchor, frame.width());
+                let eps = 1e-12 * (fx1 - fx0);
+                if (new.0 - cur.0).abs() > eps || (new.1 - cur.1).abs() > eps {
+                    let auto_y = pu.auto_bounds().y;
+                    pu.set_plot_bounds_x(new.0..=new.1);
+                    if auto_y {
+                        pu.set_auto_bounds(egui::Vec2b::new(false, true));
+                    }
+                }
+                if let Some((y0, y1)) = spec.full_y
+                    && w.zoom_y != 1.0
+                    && y1 > y0
+                {
+                    let a = hover.map_or(0.5, |p| {
+                        f64::from((frame.bottom() - p.y) / frame.height().max(1.0))
+                    });
+                    let zy = Wheel {
+                        zoom_x: w.zoom_y,
+                        ..Wheel::default()
+                    };
+                    let ny = nav_range(
+                        (b.min()[1], b.max()[1]),
+                        (y0, y1),
+                        (y1 - y0) * 1e-6,
+                        &zy,
+                        a,
+                        frame.height(),
+                    );
+                    pu.set_plot_bounds_y(ny.0..=ny.1);
+                }
+            }
+            add(pu)
+        })
+    });
+    let whole = scope.response.rect;
+    let plot = scope.inner;
+    let frame = plot.response.rect;
+    ui.data_mut(|d| d.insert_temp(whole_key, whole));
+    let (xr, yr) = plot_scales(whole, frame);
+    let x_scale = ui.interact(
+        xr,
+        spec.id.with("nav_x_scale"),
+        egui::Sense::click_and_drag(),
+    );
+    let y_scale = ui.interact(yr, spec.id.with("nav_y_scale"), egui::Sense::click());
+    if x_scale.double_clicked() || y_scale.double_clicked() {
+        ui.data_mut(|d| d.insert_temp(full_key, true));
+        ui.ctx().request_repaint();
+    }
+    if plot.response.double_clicked() {
+        request_clear_markers(ui.ctx());
+    }
+    NavResponse { plot, x_scale }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +633,95 @@ mod tests {
         let s = max_pool(&[0.0, 5.0, 1.0, 2.0], 0.0, 1.0, (0.0, 3.0), 16, &|y| y);
         assert_eq!(s.len(), 4);
         assert_eq!(trim_num(1.500, 3), "1.5");
+    }
+
+    /// U-10: one rule for every plot — scroll pans (both directions), pinch / ⌘-wheel zooms
+    /// X, Alt zooms Y.
+    #[test]
+    fn wheel_gesture_rule() {
+        let w = wheel_from([0.0, 30.0], 1.0, false);
+        assert_eq!((w.pan, w.zoom_x, w.zoom_y), (30.0, 1.0, 1.0));
+        // A horizontal scroll (trackpad, Shift + wheel) pans too.
+        assert_eq!(wheel_from([-12.0, 0.0], 1.0, false).pan, -12.0);
+        // Pinch / ⌘ + wheel: zoom X only.
+        let w = wheel_from([0.0, 0.0], 1.25, false);
+        assert_eq!((w.pan, w.zoom_x, w.zoom_y), (0.0, 1.25, 1.0));
+        // Alt: the wheel and the pinch zoom Y, nothing pans.
+        let w = wheel_from([0.0, 100.0], 1.0, true);
+        assert_eq!(w.pan, 0.0);
+        assert!(w.zoom_y > 1.3 && w.zoom_x == 1.0);
+        assert!(wheel_from([0.0, 0.0], 1.0, false).is_idle());
+        assert!(wheel_from([0.0, f32::NAN], f32::NAN, false).is_idle());
+    }
+
+    /// Panning and zooming never leave the signal; the value under the pointer stays put.
+    #[test]
+    fn nav_range_stays_inside() {
+        let full = (0.0, 100.0);
+        let pan = |p: f32| Wheel {
+            pan: p,
+            ..Wheel::default()
+        };
+        // A 100-point plot showing 10 units: 50 points = 5 units.
+        let r = |w: &Wheel, a: f64| nav_range((40.0, 50.0), full, 1.0, w, a, 100.0);
+        assert_eq!(r(&pan(-50.0), 0.5), (45.0, 55.0));
+        assert_eq!(r(&pan(50.0), 0.5), (35.0, 45.0));
+        // Clamped at both ends, the span kept.
+        let w = pan(-500.0);
+        assert_eq!(
+            nav_range((85.0, 95.0), full, 1.0, &w, 0.5, 100.0),
+            (90.0, 100.0)
+        );
+        let w = pan(500.0);
+        assert_eq!(
+            nav_range((5.0, 15.0), full, 1.0, &w, 0.5, 100.0),
+            (0.0, 10.0)
+        );
+        // Zoom in ×2 around the pointer at 1/4 of the width: 42.5 stays at 1/4.
+        let z = |f: f64| Wheel {
+            zoom_x: f,
+            ..Wheel::default()
+        };
+        let (lo, hi) = r(&z(2.0), 0.25);
+        assert!((lo - 41.25).abs() < 1e-12 && (hi - 46.25).abs() < 1e-12);
+        // Minimum span.
+        let (lo, hi) = r(&z(1000.0), 0.5);
+        assert!((hi - lo - 1.0).abs() < 1e-12 && lo <= 45.0 && hi >= 45.0);
+        // Zoom out past the signal: the full range.
+        assert_eq!(r(&z(0.01), 0.9), full);
+        // A range outside the signal is brought back; nonsense becomes the full range.
+        assert_eq!(clamp_range((-20.0, -10.0), full, 1.0), (0.0, 10.0));
+        assert_eq!(clamp_range((f64::NAN, 3.0), full, 1.0), full);
+        assert_eq!(clamp_range((3.0, 3.0), full, 1.0), (3.0, 4.0));
+        assert_eq!(clamp_range((3.0, 5.0), (1.0, 1.0), 1.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn octaves_from_pinch_steps() {
+        let mut acc = 0.0;
+        // Small pinch steps add up to one octave.
+        let mut n = 0;
+        for _ in 0..10 {
+            n += octave_steps(&mut acc, 2f64.powf(0.15));
+        }
+        assert_eq!(n, 1);
+        assert!((acc - 0.5).abs() < 1e-9);
+        assert_eq!(octave_steps(&mut acc, 0.125), -2);
+        assert_eq!(octave_steps(&mut acc, f64::NAN), 0);
+    }
+
+    #[test]
+    fn scales_of_an_egui_plot() {
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 200.0));
+        let frame = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(300.0, 170.0));
+        let (x, y) = plot_scales(whole, frame);
+        assert_eq!(
+            (x.left(), x.top(), x.right(), x.bottom()),
+            (40.0, 170.0, 300.0, 200.0)
+        );
+        assert_eq!(
+            (y.left(), y.top(), y.right(), y.bottom()),
+            (0.0, 0.0, 40.0, 170.0)
+        );
     }
 }

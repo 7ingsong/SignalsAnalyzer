@@ -7,7 +7,9 @@
 #[path = "../src/markers.rs"]
 mod markers;
 
-use markers::{Button, Drag, Line, LinePos, Mods, PICK_PX, Zone, begin, hit_test, toggle, update};
+use markers::{
+    Button, Drag, Line, LinePos, Mods, PICK_PX, Zone, begin, clear_or_restore, hit_test, update,
+};
 use sa_core::Selection;
 
 const NONE: Mods = Mods {
@@ -297,24 +299,31 @@ fn hit_zone() {
     assert_eq!(hit_test(&pos, f32::NAN, f32::NAN, PICK_PX), None);
 }
 
+/// One window's double-click (U-2 for a single window is M-1's toggle): off, back on.
+fn toggle(s: &mut Selection, stash: &mut Vec<((), Selection)>) {
+    for (_, n) in clear_or_restore(&[((), *s)], stash) {
+        *s = n;
+    }
+}
+
 #[test]
 fn double_click_toggle() {
     let mut s = sel();
-    let mut stash = None;
+    let mut stash = Vec::new();
     toggle(&mut s, &mut stash);
     assert_eq!(s, Selection::default());
     toggle(&mut s, &mut stash);
     assert_eq!(s, sel());
     // Only H markers.
     let mut h = Selection::default().with_freq(-1.0, 1.0);
-    let mut stash = None;
+    let mut stash = Vec::new();
     toggle(&mut h, &mut stash);
     assert_eq!(h, Selection::default());
     toggle(&mut h, &mut stash);
     assert_eq!(h.freq, Some((-1.0, 1.0)));
     // Off, then a new selection, then double-click: the new one goes off and comes back.
     let mut s = sel();
-    let mut stash = None;
+    let mut stash = Vec::new();
     toggle(&mut s, &mut stash);
     s = s.with_time(7, 8);
     toggle(&mut s, &mut stash);

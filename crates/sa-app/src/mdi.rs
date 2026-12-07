@@ -18,7 +18,8 @@
 //! no native viewports ([`Mdi::multi_viewport`] off: `egui::Context::embed_viewports`, and
 //! screenshot mode) floating windows are shown docked; their floating state is kept.
 //!
-//! Colours per source file (G-10): [`Mdi::set_tint`] colours a window's frame and title bar;
+//! Colours per source file (G-10): [`Mdi::set_tint`] colours a window's frame ([`FRAME_W`]
+//! points wide, U-6) and title bar;
 //! the application gives every window of a document chain the colour of its root document
 //! ([`FileColors`], [`FILE_PALETTE`]).
 //!
@@ -43,10 +44,12 @@ const PLACE_FRAMES: u8 = 2;
 
 /// Width of a minimized window lined up by Arrange icons, points.
 pub const ICON_W: f32 = 220.0;
-/// Height reserved per row of minimized windows (a title bar and the frame), points.
-pub const ICON_H: f32 = 30.0;
+/// Height reserved per row of minimized windows (a title bar and the 4-point frame), points.
+pub const ICON_H: f32 = 36.0;
 /// Gap between arranged windows, points.
 const GAP: f32 = 4.0;
+/// Width of an inner window's frame, points (U-6; coloured per file, G-10).
+pub const FRAME_W: f32 = 4.0;
 
 /// Colour-blind-friendly palette of the source files (Okabe & Ito 2008: orange, sky blue,
 /// bluish green, yellow, blue, vermillion, reddish purple), G-10.
@@ -824,8 +827,11 @@ impl Mdi {
             .default_rect(default_rect)
             .min_size(min_size)
             .resizable(!maximized && !collapsed && fixed.is_none());
-        if let Some(c) = tint {
-            w = w.frame(egui::Frame::window(&ctx.global_style()).stroke(Stroke::new(2.0, c)));
+        // A 4-point frame (U-6): the file's colour, else the theme's window stroke colour.
+        {
+            let style = ctx.global_style();
+            let c = tint.unwrap_or(style.visuals.window_stroke.color);
+            w = w.frame(egui::Frame::window(&style).stroke(Stroke::new(FRAME_W, c)));
         }
         if let Some(size) = fixed
             && !collapsed
@@ -2047,7 +2053,7 @@ mod tests {
         assert!(h.mdi.is_collapsed(h.id));
         assert!((r.width() - ICON_W).abs() < 2.0, "{r:?}");
         assert!(
-            r.height() < 40.0 && r.bottom() <= AREA.bottom() + 1.0,
+            r.height() <= ICON_H + 4.0 && r.bottom() <= AREA.bottom() + 1.0,
             "{r:?}"
         );
         assert!(r.top() > AREA.bottom() - ICON_H - 2.0 * GAP - 1.0, "{r:?}");

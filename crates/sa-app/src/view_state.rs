@@ -269,9 +269,153 @@ impl ViewState {
     }
 }
 
+/// What a derived window (an operation's result) takes over from its source window's view
+/// (U-4).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Inherit {
+    /// Visible time span (s).
+    pub time: Option<(f64, f64)>,
+    /// Visible band (Hz).
+    pub freq: Option<(f64, f64)>,
+}
+
+/// Operations whose result keeps the frequencies of the source (a filter, a copy, a
+/// resample…): the result may keep the source's frequency zoom. Shifts, inversions,
+/// detectors, correlations and the X^N family change the frequency axis.
+pub fn op_keeps_frequencies(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "filter"
+            | "remove_band"
+            | "remove_rect"
+            | "limiter"
+            | "derivative"
+            | "copy"
+            | "resample"
+            | "lowpass"
+            | "highpass"
+    )
+}
+
+/// U-4: the view a derived window opens with. `src` = the source's visible range,
+/// `src_duration` / `src_full_f` its duration and band; `duration` / `full_f` those of the
+/// result; `tol` = how close the durations must be (s, about a sample); `keeps_freqs` from
+/// [`op_keeps_frequencies`].
+///
+/// * Same duration (also a resampled result: the same seconds) → the same time span;
+/// * the source's frequency zoom only when the operation keeps the frequencies and the band
+///   lies inside the result's band;
+/// * nothing from a source showing its whole record / whole band.
+pub fn inherit_view(
+    src: &Range,
+    src_duration: f64,
+    src_full_f: (f64, f64),
+    duration: f64,
+    full_f: (f64, f64),
+    tol: f64,
+    keeps_freqs: bool,
+) -> Inherit {
+    let finite = [src.t0, src.t1, src.f_lo, src.f_hi, src_duration, duration]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite || src.t1 <= src.t0 || src.f_hi <= src.f_lo {
+        return Inherit::default();
+    }
+    let whole_t = src.t0 <= 0.0 && src.t1 >= src_duration;
+    let time =
+        ((duration - src_duration).abs() <= tol.max(0.0) && !whole_t).then_some((src.t0, src.t1));
+    let eps = (src_full_f.1 - src_full_f.0).abs() * 1e-9;
+    let zoomed_f = (src.f_lo - src_full_f.0).abs() > eps || (src.f_hi - src_full_f.1).abs() > eps;
+    let inside = src.f_lo >= full_f.0 - eps && src.f_hi <= full_f.1 + eps;
+    let freq = (keeps_freqs && zoomed_f && inside).then_some((src.f_lo, src.f_hi));
+    Inherit { time, freq }
+}
+
+impl ViewState {
+    /// Open with the view a derived window takes over ([`inherit_view`], U-4): clamped as
+    /// any change, no zoom history. Returns `true` if the time span was set (it then wins
+    /// over SA's time scale).
+    pub fn apply_inherit(&mut self, inh: &Inherit) -> bool {
+        let mut r = self.r;
+        if let Some((t0, t1)) = inh.time {
+            r.t0 = t0;
+            r.t1 = t1;
+        }
+        if let Some((lo, hi)) = inh.freq {
+            r.f_lo = lo;
+            r.f_hi = hi;
+        }
+        if inh.time.is_some() || inh.freq.is_some() {
+            self.restore(r);
+        }
+        inh.time.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-4: the same time span for a result of the same duration (also resampled), the
+    /// frequency zoom only when the operation keeps the frequencies.
+    #[test]
+    fn derived_window_view() {
+        let src = Range {
+            t0: 2.0,
+            t1: 3.0,
+            f_lo: 1000.0,
+            f_hi: 1500.0,
+        };
+        let full = (0.0, 4000.0);
+        // A filter: same duration, same band.
+        let i = inherit_view(&src, 10.0, full, 10.0, full, 1e-3, true);
+        assert_eq!(i.time, Some((2.0, 3.0)));
+        assert_eq!(i.freq, Some((1000.0, 1500.0)));
+        // A resample to 16 kHz: the same seconds, the band still inside the new one.
+        let i = inherit_view(&src, 10.0, full, 10.0 + 4e-5, (0.0, 8000.0), 1.25e-4, true);
+        assert_eq!(i.time, Some((2.0, 3.0)));
+        assert_eq!(i.freq, Some((1000.0, 1500.0)));
+        // Resampled down below the zoomed band: no frequency zoom.
+        let i = inherit_view(&src, 10.0, full, 10.0, (0.0, 1200.0), 1e-3, true);
+        assert_eq!((i.time, i.freq), (Some((2.0, 3.0)), None));
+        // A shift: time kept, the frequency zoom not.
+        assert!(!op_keeps_frequencies("shift"));
+        let i = inherit_view(&src, 10.0, full, 10.0, full, 1e-3, false);
+        assert_eq!((i.time, i.freq), (Some((2.0, 3.0)), None));
+        // A copy of the V fragment (another duration): no time span.
+        let i = inherit_view(&src, 10.0, full, 1.0, full, 1e-3, true);
+        assert_eq!((i.time, i.freq), (None, Some((1000.0, 1500.0))));
+        // The source shows everything: nothing to take over.
+        let whole = Range {
+            t0: 0.0,
+            t1: 10.0,
+            f_lo: 0.0,
+            f_hi: 4000.0,
+        };
+        assert_eq!(
+            inherit_view(&whole, 10.0, full, 10.0, full, 1e-3, true),
+            Inherit::default()
+        );
+        // Nonsense in, nothing out.
+        let bad = Range {
+            t0: f64::NAN,
+            ..src
+        };
+        assert_eq!(
+            inherit_view(&bad, 10.0, full, 10.0, full, 1e-3, true),
+            Inherit::default()
+        );
+        // Applied without history; the time span is reported.
+        let mut v = ViewState::new(10.0, 8000.0, full);
+        assert!(v.apply_inherit(&Inherit {
+            time: Some((2.0, 3.0)),
+            freq: Some((1000.0, 1500.0)),
+        }));
+        assert_eq!(v.r, src);
+        assert!(!v.can_go_back());
+        assert!(!v.apply_inherit(&Inherit::default()));
+        assert!(op_keeps_frequencies("filter") && op_keeps_frequencies("resample"));
+    }
 
     fn vs() -> ViewState {
         ViewState::new(10.0, 8000.0, (0.0, 4000.0))

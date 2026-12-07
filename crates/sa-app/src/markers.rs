@@ -11,9 +11,14 @@
 //!   set both pairs;
 //! * Shift + left-drag, or right-drag → new H pair (frequency);
 //! * Cmd/Ctrl + left-drag → the same rectangle;
-//! * drag on the frequency axis → H pair, on the time axis → V pair;
-//! * middle-drag, wheel / two-finger scroll → pan time;
-//! * double-click → all markers off; double-click again → back on;
+//! * drag on a scale (U-5; time scale → V markers, frequency scale → H markers): between the
+//!   two markers → moves both ([`Drag::MoveV`] / [`Drag::MoveH`], kept inside the signal), on
+//!   a marker → moves only that one, elsewhere → a new pair ([`scale_hit`], [`begin_scale`]);
+//! * middle-drag, wheel / two-finger scroll → pan time (the wheel rules of every plot:
+//!   [`crate::plot_util`], U-10);
+//! * double-click in the plot → the markers of **every** window off (U-2; a double-click when
+//!   no window has markers brings back the ones it cleared); double-click on a scale → full
+//!   view;
 //! * right click (no drag) → context menu.
 
 use sa_core::Selection;
@@ -116,6 +121,20 @@ pub enum Drag {
         orig: Selection,
         scale: Option<(f64, f64)>,
     },
+    /// Both V markers move together (drag on the time scale between them, U-5): `orig` at
+    /// the press, `at` = sample under the press, `len` = signal length (the pair stays
+    /// inside `[0, len]`).
+    MoveV {
+        orig: (usize, usize),
+        at: usize,
+        len: usize,
+    },
+    /// Both H markers move together (frequency scale, U-5), inside `full` (Hz).
+    MoveH {
+        orig: (f64, f64),
+        at: f64,
+        full: (f64, f64),
+    },
     /// Panning the time axis.
     Pan,
     /// Dragging the scroll-bar thumb; offset of the grab point from `t0` in seconds.
@@ -197,6 +216,86 @@ pub fn begin(
     }
 }
 
+/// Where a press on a scale (ruler) lies relative to its marker pair (U-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleHit {
+    /// On the first marker of the pair (V start / lower H), within the pick distance.
+    First,
+    /// On the second marker (V end / upper H).
+    Second,
+    /// Strictly between the two markers.
+    Between,
+    /// Elsewhere, or no markers.
+    Outside,
+}
+
+/// Hit-test a press at screen coordinate `p` on a scale whose markers are at `pair` (screen
+/// coordinates along the scale, in either order) with pick distance `pick` points. A marker
+/// wins over "between" (the nearer one when both are close).
+pub fn scale_hit(pair: Option<(f32, f32)>, p: f32, pick: f32) -> ScaleHit {
+    let Some((a, b)) = pair else {
+        return ScaleHit::Outside;
+    };
+    if !(a.is_finite() && b.is_finite() && p.is_finite()) {
+        return ScaleHit::Outside;
+    }
+    let (da, db) = ((p - a).abs(), (p - b).abs());
+    if da <= pick || db <= pick {
+        return if da <= db {
+            ScaleHit::First
+        } else {
+            ScaleHit::Second
+        };
+    }
+    if p > a.min(b) && p < a.max(b) {
+        ScaleHit::Between
+    } else {
+        ScaleHit::Outside
+    }
+}
+
+/// Start a drag on a scale (U-5): `zone` is [`Zone::TimeAxis`] (V markers) or
+/// [`Zone::FreqAxis`] (H markers), `hit` from [`scale_hit`] with the pair in the selection's
+/// order, `s` / `f` the press position, `len` the signal length (samples), `full` the
+/// frequency range. On a marker → that marker moves alone; between → both move; elsewhere →
+/// a new pair. A press on [`Zone::Plot`] is handled by [`begin`].
+pub fn begin_scale(
+    sel: &Selection,
+    zone: Zone,
+    hit: ScaleHit,
+    s: usize,
+    f: f64,
+    len: usize,
+    full: (f64, f64),
+) -> Drag {
+    match zone {
+        Zone::TimeAxis => match (sel.time, hit) {
+            (Some((_, e)), ScaleHit::First) => Drag::V(e),
+            (Some((st, _)), ScaleHit::Second) => Drag::V(st),
+            (Some(orig), ScaleHit::Between) => Drag::MoveV { orig, at: s, len },
+            _ => Drag::V(s),
+        },
+        Zone::FreqAxis => match (sel.freq, hit) {
+            (Some((_, hi)), ScaleHit::First) => Drag::H(hi),
+            (Some((lo, _)), ScaleHit::Second) => Drag::H(lo),
+            (Some(orig), ScaleHit::Between) => Drag::MoveH { orig, at: f, full },
+            _ => Drag::H(f),
+        },
+        Zone::Plot => Drag::V(s),
+    }
+}
+
+/// Move a pair `orig` by `d` keeping it inside `[lo, hi]` (its width kept; a pair wider than
+/// the range is only moved to `lo`).
+pub fn shift_pair(orig: (f64, f64), d: f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let (a, b) = (orig.0.min(orig.1), orig.0.max(orig.1));
+    if !d.is_finite() {
+        return (a, b);
+    }
+    let d = d.min(hi - b).max(lo - a);
+    (a + d, b + d)
+}
+
 /// Selection while the pointer is at sample `s` / frequency `f`.
 // The app passes the screen motion (`update_moved`); the tests use the plain form.
 #[cfg(test)]
@@ -247,24 +346,49 @@ pub fn update_moved(
             }
             r
         }
+        Drag::MoveV { orig, at, len } => {
+            let d = s as f64 - at as f64;
+            let (a, b) = shift_pair((orig.0 as f64, orig.1 as f64), d, (0.0, len as f64));
+            sel.with_time(a.round() as usize, b.round() as usize)
+        }
+        Drag::MoveH { orig, at, full } => {
+            let (a, b) = shift_pair(orig, f - at, full);
+            sel.with_freq(a, b)
+        }
         Drag::Pan | Drag::Thumb(_) => sel,
     }
 }
 
-/// Double-click (M-1): markers off (remembered in `stash`), or back on.
-pub fn toggle(sel: &mut Selection, stash: &mut Option<Selection>) {
-    if sel.time.is_some() || sel.freq.is_some() {
-        *stash = Some(*sel);
-        *sel = Selection::default();
-    } else if let Some(s) = stash.take() {
-        *sel = s;
+/// Double-click in a plot (U-2): `cur` holds the markers of every window that can have
+/// markers (`key` names the window). If any window has markers, all are cleared and the ones
+/// that had markers go to `stash`; if none has, the stashed markers come back to the windows
+/// that still exist (a second double-click undoes the first, as SA's M-1 toggle did for one
+/// window). Returns the new markers of the windows that change.
+pub fn clear_or_restore<K: PartialEq + Clone>(
+    cur: &[(K, Selection)],
+    stash: &mut Vec<(K, Selection)>,
+) -> Vec<(K, Selection)> {
+    let has = |s: &Selection| s.time.is_some() || s.freq.is_some();
+    if cur.iter().any(|(_, s)| has(s)) {
+        *stash = cur.iter().filter(|(_, s)| has(s)).cloned().collect();
+        cur.iter()
+            .filter(|(_, s)| has(s))
+            .map(|(k, _)| (k.clone(), Selection::default()))
+            .collect()
+    } else {
+        std::mem::take(stash)
+            .into_iter()
+            .filter(|(k, _)| cur.iter().any(|(c, _)| c == k))
+            .collect()
     }
 }
 
-/// One-line help shown under the sonogram.
+/// One-line help of the markers and the mouse (Help ▸ Markers and mouse).
 pub const HINT: &str = "Drag: V×H rectangle (horizontal drag: V, vertical: H) · Shift-drag / \
-                        right-drag: H markers · drag a line to move it · double-click: markers \
-                        off/on";
+                        right-drag: H markers · drag a line to move it · drag on a scale: \
+                        between the markers moves both, on a marker moves it, elsewhere a new \
+                        pair · double-click in a plot: markers of every window off (again: \
+                        back on) · double-click on a scale: full view";
 
 #[cfg(test)]
 mod tests {
@@ -400,19 +524,140 @@ mod tests {
         assert_eq!((r.time, r.freq), (Some((5000, 6000)), sel().freq));
     }
 
+    /// U-2: one double-click clears the markers of every window; the next one (nothing has
+    /// markers) brings them back to the windows that still exist.
     #[test]
-    fn double_click_toggles() {
-        let mut s = sel();
-        let mut stash = None;
-        toggle(&mut s, &mut stash);
-        assert_eq!(s, Selection::default());
-        toggle(&mut s, &mut stash);
-        assert_eq!(s, sel());
-        assert!(stash.is_none());
-        // Nothing to restore: stays empty.
-        let mut e = Selection::default();
-        toggle(&mut e, &mut stash);
-        assert_eq!(e, Selection::default());
+    fn double_click_clears_every_window() {
+        let h = Selection::default().with_freq(10.0, 20.0);
+        let mut stash = Vec::new();
+        let cur = vec![(1, sel()), (2, Selection::default()), (3, h)];
+        let out = clear_or_restore(&cur, &mut stash);
+        assert_eq!(
+            out,
+            vec![(1, Selection::default()), (3, Selection::default())]
+        );
+        assert_eq!(stash, vec![(1, sel()), (3, h)]);
+        // Window 3 closed meanwhile: only window 1 gets its markers back.
+        let cur = vec![(1, Selection::default()), (2, Selection::default())];
+        assert_eq!(clear_or_restore(&cur, &mut stash), vec![(1, sel())]);
+        assert!(stash.is_empty());
+        // Nothing to restore: nothing changes.
+        assert!(clear_or_restore(&cur, &mut stash).is_empty());
+        // New markers after a clear: the next double-click clears them (and stashes them).
+        let mut stash = vec![(1, sel())];
+        let cur = vec![(1, Selection::default()), (2, h)];
+        assert_eq!(
+            clear_or_restore(&cur, &mut stash),
+            vec![(2, Selection::default())]
+        );
+        assert_eq!(stash, vec![(2, h)]);
+    }
+
+    /// U-5: a press on a scale between the markers, on one of them, or elsewhere.
+    #[test]
+    fn scale_hit_testing() {
+        let pair = Some((100.0, 200.0));
+        assert_eq!(scale_hit(pair, 150.0, PICK_PX), ScaleHit::Between);
+        assert_eq!(scale_hit(pair, 103.0, PICK_PX), ScaleHit::First);
+        assert_eq!(scale_hit(pair, 96.0, PICK_PX), ScaleHit::First);
+        assert_eq!(scale_hit(pair, 204.0, PICK_PX), ScaleHit::Second);
+        assert_eq!(scale_hit(pair, 50.0, PICK_PX), ScaleHit::Outside);
+        assert_eq!(scale_hit(pair, 260.0, PICK_PX), ScaleHit::Outside);
+        // Screen order reversed (H markers: the lower frequency is lower on screen).
+        assert_eq!(
+            scale_hit(Some((400.0, 300.0)), 350.0, PICK_PX),
+            ScaleHit::Between
+        );
+        assert_eq!(
+            scale_hit(Some((400.0, 300.0)), 398.0, PICK_PX),
+            ScaleHit::First
+        );
+        // Markers closer than the pick distance: the nearer one, never "between".
+        assert_eq!(
+            scale_hit(Some((100.0, 104.0)), 103.0, PICK_PX),
+            ScaleHit::Second
+        );
+        assert_eq!(scale_hit(None, 100.0, PICK_PX), ScaleHit::Outside);
+        assert_eq!(scale_hit(pair, f32::NAN, PICK_PX), ScaleHit::Outside);
+    }
+
+    /// U-5 on the time scale: between moves both (inside the signal), on a marker moves it,
+    /// elsewhere starts a new pair.
+    #[test]
+    fn time_scale_drags() {
+        let s = sel(); // V 1000..2000, H 100..300
+        let full = (0.0, 4000.0);
+        let d = begin_scale(
+            &s,
+            Zone::TimeAxis,
+            ScaleHit::Between,
+            1500,
+            0.0,
+            10_000,
+            full,
+        );
+        assert_eq!(
+            d,
+            Drag::MoveV {
+                orig: (1000, 2000),
+                at: 1500,
+                len: 10_000
+            }
+        );
+        let r = update(d, s, 1800, 0.0);
+        assert_eq!((r.time, r.freq), (Some((1300, 2300)), s.freq));
+        // Kept inside the signal with its width.
+        assert_eq!(update(d, s, 0, 0.0).time, Some((0, 1000)));
+        assert_eq!(update(d, s, 10_000, 0.0).time, Some((9000, 10_000)));
+        // On a marker: only that one.
+        let d = begin_scale(&s, Zone::TimeAxis, ScaleHit::First, 1000, 0.0, 10_000, full);
+        assert_eq!(update(d, s, 700, 0.0).time, Some((700, 2000)));
+        let d = begin_scale(
+            &s,
+            Zone::TimeAxis,
+            ScaleHit::Second,
+            2000,
+            0.0,
+            10_000,
+            full,
+        );
+        assert_eq!(update(d, s, 2600, 0.0).time, Some((1000, 2600)));
+        // Elsewhere: a new pair.
+        let d = begin_scale(
+            &s,
+            Zone::TimeAxis,
+            ScaleHit::Outside,
+            5000,
+            0.0,
+            10_000,
+            full,
+        );
+        assert_eq!(update(d, s, 6000, 0.0).time, Some((5000, 6000)));
+        // Without V markers "between" cannot happen: a new pair.
+        let e = Selection::default();
+        let d = begin_scale(&e, Zone::TimeAxis, ScaleHit::Between, 10, 0.0, 100, full);
+        assert_eq!(d, Drag::V(10));
+    }
+
+    /// U-5 on the frequency scale (H markers), kept inside the band.
+    #[test]
+    fn freq_scale_drags() {
+        let s = sel();
+        let full = (0.0, 4000.0);
+        let d = begin_scale(&s, Zone::FreqAxis, ScaleHit::Between, 0, 200.0, 100, full);
+        let r = update(d, s, 0, 250.0);
+        assert_eq!((r.time, r.freq), (s.time, Some((150.0, 350.0))));
+        assert_eq!(update(d, s, 0, -900.0).freq, Some((0.0, 200.0)));
+        assert_eq!(update(d, s, 0, 9000.0).freq, Some((3800.0, 4000.0)));
+        let d = begin_scale(&s, Zone::FreqAxis, ScaleHit::Second, 0, 300.0, 100, full);
+        assert_eq!(update(d, s, 0, 280.0).freq, Some((100.0, 280.0)));
+        let d = begin_scale(&s, Zone::FreqAxis, ScaleHit::First, 0, 100.0, 100, full);
+        assert_eq!(update(d, s, 0, 120.0).freq, Some((120.0, 300.0)));
+        let d = begin_scale(&s, Zone::FreqAxis, ScaleHit::Outside, 0, 1000.0, 100, full);
+        assert_eq!(update(d, s, 0, 1200.0).freq, Some((1000.0, 1200.0)));
+        assert_eq!(shift_pair((1.0, 3.0), f64::NAN, full), (1.0, 3.0));
+        // Wider than the range: moved to its start.
+        assert_eq!(shift_pair((0.0, 10.0), 5.0, (2.0, 6.0)), (2.0, 12.0));
     }
 
     /// User request: one left-drag sets the V and the H markers to the dragged rectangle; an

@@ -135,6 +135,10 @@ pub struct FskWin {
     bpp: usize,
     /// The X scale follows the display width (until the user sets it).
     bpp_auto: bool,
+    /// Pinch / Cmd + wheel zoom of the level display collected in octaves (U-10).
+    zoom_acc: f64,
+    /// The full-view button was pressed (U-3; the trace plot).
+    full_now: bool,
     /// Vertical zoom of the level display.
     vzoom: f64,
     /// Brightness of the level display (right scroll bar position 0…0.9).
@@ -241,6 +245,8 @@ impl FskWin {
             span: 24,
             bpp: 0,
             bpp_auto: true,
+            zoom_acc: 0.0,
+            full_now: false,
             vzoom: 1.0,
             bright: 0.3,
             display: FskDisplay::Levels,
@@ -952,13 +958,27 @@ impl FskWin {
             egui::Id::unique(("fsk_disp", self.id)),
             Sense::click_and_drag(),
         );
-        if resp.hovered() {
-            let d = ui.input(|i| i.smooth_scroll_delta);
-            let dd = if d.x != 0.0 { d.x } else { d.y };
-            if dd != 0.0 {
-                let step = (f64::from(-dd) * self.spp()).round() as i64;
-                self.pos = (self.pos as i64 + step).clamp(0, n.saturating_sub(1) as i64) as usize;
+        // Wheel / trackpad (U-10): scroll moves through the symbols, pinch or Cmd/Ctrl + wheel
+        // zooms the X scale by octaves of bits per pixel around the pointer. Inside the
+        // signal. (The other displays are plots with the same rule.)
+        if self.display == FskDisplay::Levels {
+            let w = crate::plot_util::read_wheel(ui, resp.hovered());
+            let x = resp
+                .hover_pos()
+                .map_or(0.0, |p| f64::from((p.x - rect.left()).max(0.0)));
+            let (pos, bpp) = levels_nav(
+                (self.pos, self.spp()),
+                &w,
+                &mut self.zoom_acc,
+                x,
+                self.disp_w as f64,
+                n,
+            );
+            if let Some(b) = bpp {
+                self.bpp = b;
+                self.bpp_auto = false;
             }
+            self.pos = pos;
         }
         resp.context_menu(|ui| {
             for (d, l) in [
@@ -1320,6 +1340,9 @@ impl FskWin {
                 ui.label(RichText::new("auto").weak())
                     .on_hover_text("The X scale follows the display width");
             }
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.full_view();
+            }
             ui.add_space(6.0);
             if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
                 self.vzoom = (self.vzoom * 1.5).min(100.0);
@@ -1386,7 +1409,18 @@ impl FskWin {
         });
     }
 
+    /// The full view (U-3): all symbols fit the width (automatic X scale), from the first
+    /// one, vertical scale 1; the trace plot shows its whole page.
+    fn full_view(&mut self) {
+        self.bpp_auto = true;
+        self.zoom_acc = 0.0;
+        self.pos = 0;
+        self.vzoom = 1.0;
+        self.full_now = true;
+    }
+
     fn signal_plot(&mut self, ui: &mut egui::Ui, h: f32) {
+        let full_now = std::mem::take(&mut self.full_now);
         let Some(r) = self.result.as_ref() else {
             ui.label(RichText::new("demodulating…").weak());
             return;
@@ -1428,72 +1462,79 @@ impl FskWin {
         let lines = r.lines.clone();
         let thr = r.threshold;
         let drag = self.drag;
-        let resp = Plot::new(("fsk_sig", self.id))
+        let plot = Plot::new(("fsk_sig", self.id))
             .height(h)
             .allow_drag(false)
-            .allow_boxed_zoom(false)
-            .x_axis_label("symbols (zero-beat lines at the boundaries)")
-            .show(ui, |pu| {
-                pu.line(Line::new("signal", pts).color(TRACE).width(1.0));
-                // Zero-beat lines (symbol boundaries, D-1) and the instants.
-                for &t in &r.instants[k0..k1] {
-                    pu.vline(
-                        VLine::new("", t / sps - 0.5)
-                            .color(Color32::from_gray(70))
-                            .width(1.0),
-                    );
-                }
-                let inst: PlotPoints<'_> = r.instants[k0..k1]
-                    .iter()
-                    .zip(&r.values[k0..k1])
-                    .map(|(&t, &v)| [t / sps, f64::from(v)])
-                    .collect();
-                pu.points(
-                    Points::new("instants", inst)
-                        .radius(3.5)
-                        .color(Color32::from_rgb(230, 60, 200)),
+            .x_axis_label("symbols (zero-beat lines at the boundaries)");
+        let spec = crate::plot_util::NavSpec {
+            id: egui::Id::unique(("fsk_sig_nav", self.id)),
+            full_x: (t0 / sps, t1 / sps),
+            min_span_x: 0.5,
+            full_y: None,
+            full_now,
+        };
+        let resp = crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+            pu.line(Line::new("signal", pts).color(TRACE).width(1.0));
+            // Zero-beat lines (symbol boundaries, D-1) and the instants.
+            for &t in &r.instants[k0..k1] {
+                pu.vline(
+                    VLine::new("", t / sps - 0.5)
+                        .color(Color32::from_gray(70))
+                        .width(1.0),
                 );
-                let m = lines.len();
-                for (i, &l) in lines.iter().enumerate() {
-                    let extreme = i == 0 || i + 1 == m;
-                    pu.hline(
-                        HLine::new("", l)
-                            .color(if extreme { EXTREME } else { LEVEL })
-                            .width(if extreme { 1.8 } else { 1.0 }),
-                    );
-                }
+            }
+            let inst: PlotPoints<'_> = r.instants[k0..k1]
+                .iter()
+                .zip(&r.values[k0..k1])
+                .map(|(&t, &v)| [t / sps, f64::from(v)])
+                .collect();
+            pu.points(
+                Points::new("instants", inst)
+                    .radius(3.5)
+                    .color(Color32::from_rgb(230, 60, 200)),
+            );
+            let m = lines.len();
+            for (i, &l) in lines.iter().enumerate() {
+                let extreme = i == 0 || i + 1 == m;
+                pu.hline(
+                    HLine::new("", l)
+                        .color(if extreme { EXTREME } else { LEVEL })
+                        .width(if extreme { 1.8 } else { 1.0 }),
+                );
+            }
+            if let Some(t) = thr {
+                pu.hline(HLine::new("decision", t).color(DECISION).width(1.5));
+            }
+            let r = pu.response().clone();
+            let ptr = pu.pointer_coordinate();
+            let tr = *pu.transform();
+            let mut out = (None, None);
+            if r.drag_started()
+                && let Some(p) = ptr
+            {
+                let py = tr.position_from_point_y(p.y);
+                let mut cand: Vec<(i32, f32)> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &l)| (i as i32, (tr.position_from_point_y(l) - py).abs()))
+                    .collect();
                 if let Some(t) = thr {
-                    pu.hline(HLine::new("decision", t).color(DECISION).width(1.5));
+                    cand.push((-1, (tr.position_from_point_y(t) - py).abs()));
                 }
-                let r = pu.response().clone();
-                let ptr = pu.pointer_coordinate();
-                let tr = *pu.transform();
-                let mut out = (None, None);
-                if r.drag_started()
-                    && let Some(p) = ptr
-                {
-                    let py = tr.position_from_point_y(p.y);
-                    let mut cand: Vec<(i32, f32)> = lines
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &l)| (i as i32, (tr.position_from_point_y(l) - py).abs()))
-                        .collect();
-                    if let Some(t) = thr {
-                        cand.push((-1, (tr.position_from_point_y(t) - py).abs()));
-                    }
-                    out.0 = cand
-                        .into_iter()
-                        .filter(|c| c.1 <= 7.0)
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|c| c.0);
-                }
-                if r.dragged()
-                    && let Some(p) = ptr
-                {
-                    out.1 = Some(p.y);
-                }
-                out
-            });
+                out.0 = cand
+                    .into_iter()
+                    .filter(|c| c.1 <= 7.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|c| c.0);
+            }
+            if r.dragged()
+                && let Some(p) = ptr
+            {
+                out.1 = Some(p.y);
+            }
+            out
+        })
+        .plot;
         let (start, val) = resp.inner;
         if resp.response.drag_started() {
             self.drag = start;
@@ -1646,6 +1687,44 @@ fn br_control(ui: &mut egui::Ui, id: u64, br: &mut f64) -> BrRects {
         }
     }
     out
+}
+
+/// The wheel on the level display (U-10): `(pos, spp)` = first symbol and symbols per pixel
+/// now, `w` the gesture, `acc` the octave accumulator ([`crate::plot_util::octave_steps`]),
+/// `x` the pointer's column, `width` the display width (pixels), `n` the number of symbols.
+/// Pinch / Cmd + wheel zooms by whole octaves of bits per pixel (1…[`MAX_BPP`]) keeping the
+/// symbol under the pointer; scroll moves through the symbols. The first symbol stays inside
+/// the signal (a full page at the end when there is one). Returns the new first symbol and
+/// the new bits per pixel if the X scale changed.
+fn levels_nav(
+    (pos, spp): (usize, f64),
+    w: &crate::plot_util::Wheel,
+    acc: &mut f64,
+    x: f64,
+    width: f64,
+    n: usize,
+) -> (usize, Option<usize>) {
+    let mut pos = pos as f64;
+    let mut spp = spp;
+    let mut bpp = None;
+    let steps = crate::plot_util::octave_steps(acc, w.zoom_x);
+    if steps != 0 {
+        let b = (spp.round() as usize).clamp(1, MAX_BPP);
+        let nb = if steps > 0 {
+            (b >> steps.min(31)).max(1)
+        } else {
+            b.saturating_mul(1 << (-steps).min(16)).min(MAX_BPP)
+        };
+        // The symbol under the pointer stays there.
+        pos += x * (spp - nb as f64);
+        spp = nb as f64;
+        bpp = Some(nb);
+    }
+    if w.pan != 0.0 {
+        pos -= f64::from(w.pan) * spp;
+    }
+    let max = (n as f64 - (width * spp).ceil()).max(0.0);
+    (pos.round().clamp(0.0, max) as usize, bpp)
 }
 
 /// SA's level display as an image of `size` pixels: from symbol `pos` on, `spp` symbols per
@@ -1996,6 +2075,62 @@ mod tests {
             .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
             .count();
         assert!(right > 0, "the last columns are drawn");
+    }
+
+    /// U-10 on the level display: pinch zooms by octaves of bits per pixel around the
+    /// pointer, scroll moves through the symbols, both inside the signal.
+    #[test]
+    fn level_display_wheel() {
+        use crate::plot_util::Wheel;
+        let z = |f: f64| Wheel {
+            zoom_x: f,
+            ..Wheel::default()
+        };
+        let mut acc = 0.0;
+        // 8 bits per pixel, pointer at column 100 → symbol 1000 + 800 stays under it.
+        let (pos, b) = levels_nav((1000, 8.0), &z(2.0), &mut acc, 100.0, 500.0, 100_000);
+        assert_eq!(b, Some(4));
+        assert_eq!(pos + 100 * 4, 1800);
+        // Out by two octaves.
+        let (_, b) = levels_nav((1000, 8.0), &z(0.25), &mut acc, 0.0, 500.0, 100_000);
+        assert_eq!(b, Some(32));
+        // Half an octave: nothing yet, the rest of the gesture completes it.
+        let (_, b) = levels_nav((1000, 8.0), &z(2f64.sqrt()), &mut acc, 0.0, 500.0, 100_000);
+        assert_eq!(b, None);
+        let (_, b) = levels_nav((1000, 8.0), &z(2f64.sqrt()), &mut acc, 0.0, 500.0, 100_000);
+        assert_eq!(b, Some(4));
+        // Limits: 1 … MAX_BPP bits per pixel.
+        let mut acc = 0.0;
+        assert_eq!(
+            levels_nav((0, 1.0), &z(4.0), &mut acc, 0.0, 500.0, 10).1,
+            Some(1)
+        );
+        let (_, b) = levels_nav((0, 900.0), &z(0.5), &mut acc, 0.0, 500.0, 10);
+        assert_eq!(b, Some(MAX_BPP));
+        // Scroll: 10 points at 3 symbols per pixel = 30 symbols; inside the signal.
+        let pan = |p: f32| Wheel {
+            pan: p,
+            ..Wheel::default()
+        };
+        let mut acc = 0.0;
+        assert_eq!(
+            levels_nav((1000, 3.0), &pan(-10.0), &mut acc, 0.0, 500.0, 100_000),
+            (1030, None)
+        );
+        assert_eq!(
+            levels_nav((10, 3.0), &pan(100.0), &mut acc, 0.0, 500.0, 100_000).0,
+            0
+        );
+        // The last page: 100 000 − 500 · 3.
+        assert_eq!(
+            levels_nav((98_000, 3.0), &pan(-1e6), &mut acc, 0.0, 500.0, 100_000).0,
+            98_500
+        );
+        // Fewer symbols than a page: always from the first.
+        assert_eq!(
+            levels_nav((5, 3.0), &pan(-50.0), &mut acc, 0.0, 500.0, 100).0,
+            0
+        );
     }
 
     /// Automatic X scale fills the display width, also with few symbols.

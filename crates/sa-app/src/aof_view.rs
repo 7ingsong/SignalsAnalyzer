@@ -1,6 +1,7 @@
 //! AOF window (A-1…A-4): block length L and step S, Start / Stop with progress, the time ×
-//! frequency scatter of the block frequencies (zoom with the wheel / Cmd + wheel, double click
-//! resets), the histogram mode panel with the tones, their spacing and the recommended block
+//! frequency scatter of the block frequencies (the wheel rule of every plot, U-10: scroll pans
+//! time, pinch or Cmd/Ctrl + wheel zooms time, Alt + wheel zooms frequency; a double-click on
+//! a scale or the ✕ button shows everything, U-3), the histogram mode panel with the tones, their spacing and the recommended block
 //! length; Set n-Ary / Shift into the Params bar.
 
 use eframe::egui::{self, Color32, RichText};
@@ -32,6 +33,10 @@ pub struct AofWin {
     params: AofParams,
     job: Option<JobHandle<Result<AofResult, String>>>,
     result: Option<AofResult>,
+    /// Time and frequency extent of the result's points (the full view).
+    extent: Option<((f64, f64), (f64, f64))>,
+    /// The full-view button was pressed (U-3).
+    full_now: bool,
     error: Option<String>,
     show_hist: bool,
     good_only: bool,
@@ -75,6 +80,8 @@ impl AofWin {
             params,
             job: None,
             result: None,
+            extent: None,
+            full_now: false,
             error: None,
             show_hist: true,
             good_only: false,
@@ -141,7 +148,10 @@ impl AofWin {
         {
             self.job = None;
             match o {
-                JobOutcome::Done(Ok(r)) => self.result = Some(r),
+                JobOutcome::Done(Ok(r)) => {
+                    self.extent = extent(&r.points);
+                    self.result = Some(r);
+                }
                 JobOutcome::Done(Err(e)) => self.error = Some(e),
                 JobOutcome::Panicked(m) => self.error = Some(format!("internal error: {m}")),
                 JobOutcome::Cancelled => {}
@@ -206,6 +216,9 @@ impl AofWin {
                 self.params.step = (l / 4).max(1);
                 self.start();
             }
+            if crate::plot_util::zoom_reset_button(ui, self.result.is_some()) {
+                self.full_now = true;
+            }
             ui.checkbox(&mut self.show_hist, "Histogram");
             ui.checkbox(&mut self.good_only, "Good blocks only");
             if let Some(r) = &self.result {
@@ -243,53 +256,61 @@ impl AofWin {
         let h = ui.available_height().max(200.0);
         let side = if self.show_hist { 300.0 } else { 0.0 };
         let link = egui::Id::unique(("aof_link", self.id));
+        let ((t0, t1), (f0, f1)) = self.extent.unwrap_or(((0.0, 0.0), (0.0, 0.0)));
+        let spec = crate::plot_util::NavSpec {
+            id: egui::Id::unique(("aof_nav", self.id)),
+            full_x: (t0, t1),
+            min_span_x: ((t1 - t0) * 1e-6).max(1e-9),
+            full_y: (f1 > f0).then_some((f0, f1)),
+            full_now: std::mem::take(&mut self.full_now),
+        };
         ui.horizontal(|ui| {
             let w = (ui.available_width() - side).max(200.0);
             ui.allocate_ui(egui::vec2(w, h), |ui| {
-                Plot::new(("aof_plot", self.id))
+                let plot = Plot::new(("aof_plot", self.id))
                     .height(h - 6.0)
                     .x_axis_label("time, s")
                     .y_axis_label("Hz")
-                    .link_axis(link, egui::Vec2b::new(false, true))
-                    .show(ui, |pu| {
-                        let b = pu.plot_bounds();
-                        let (x0, x1) = (b.min()[0], b.max()[0]);
-                        let vis: Vec<&aof::AofPoint> = r
-                            .points
-                            .iter()
-                            .filter(|p| p.t >= x0 && p.t <= x1)
-                            .filter(|p| !self.good_only || f64::from(p.q) >= r.params.min_quality)
-                            .collect();
-                        let step = (vis.len() / MAX_DRAWN).max(1);
-                        let (good, bad): (Vec<[f64; 2]>, Vec<[f64; 2]>) = {
-                            let mut g = Vec::new();
-                            let mut bd = Vec::new();
-                            for p in vis.iter().step_by(step) {
-                                if f64::from(p.q) >= r.params.min_quality {
-                                    g.push([p.t, p.f]);
-                                } else {
-                                    bd.push([p.t, p.f]);
-                                }
+                    .link_axis(link, egui::Vec2b::new(false, true));
+                crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+                    let b = pu.plot_bounds();
+                    let (x0, x1) = (b.min()[0], b.max()[0]);
+                    let vis: Vec<&aof::AofPoint> = r
+                        .points
+                        .iter()
+                        .filter(|p| p.t >= x0 && p.t <= x1)
+                        .filter(|p| !self.good_only || f64::from(p.q) >= r.params.min_quality)
+                        .collect();
+                    let step = (vis.len() / MAX_DRAWN).max(1);
+                    let (good, bad): (Vec<[f64; 2]>, Vec<[f64; 2]>) = {
+                        let mut g = Vec::new();
+                        let mut bd = Vec::new();
+                        for p in vis.iter().step_by(step) {
+                            if f64::from(p.q) >= r.params.min_quality {
+                                g.push([p.t, p.f]);
+                            } else {
+                                bd.push([p.t, p.f]);
                             }
-                            (g, bd)
-                        };
-                        pu.points(
-                            Points::new("blocks", PlotPoints::from(good))
-                                .radius(1.2)
-                                .color(Color32::from_rgb(110, 220, 255)),
-                        );
-                        pu.points(
-                            Points::new("low quality", PlotPoints::from(bad))
-                                .radius(1.0)
-                                .color(Color32::from_gray(110)),
-                        );
-                        for &f in &r.tones.tones {
-                            pu.hline(
-                                egui_plot::HLine::new("", f)
-                                    .color(Color32::from_rgba_unmultiplied(250, 210, 60, 90)),
-                            );
                         }
-                    });
+                        (g, bd)
+                    };
+                    pu.points(
+                        Points::new("blocks", PlotPoints::from(good))
+                            .radius(1.2)
+                            .color(Color32::from_rgb(110, 220, 255)),
+                    );
+                    pu.points(
+                        Points::new("low quality", PlotPoints::from(bad))
+                            .radius(1.0)
+                            .color(Color32::from_gray(110)),
+                    );
+                    for &f in &r.tones.tones {
+                        pu.hline(
+                            egui_plot::HLine::new("", f)
+                                .color(Color32::from_rgba_unmultiplied(250, 210, 60, 90)),
+                        );
+                    }
+                });
             });
             if self.show_hist {
                 ui.vertical(|ui| {
@@ -363,5 +384,49 @@ impl AofWin {
             }
         });
         actions
+    }
+}
+
+/// Time and frequency extent of the AOF points (the full view of the scatter), with a 2 %
+/// margin so the outermost points are not on the frame.
+fn extent(points: &[aof::AofPoint]) -> Option<((f64, f64), (f64, f64))> {
+    let mut t = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut f = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in points.iter().filter(|p| p.t.is_finite() && p.f.is_finite()) {
+        t = (t.0.min(p.t), t.1.max(p.t));
+        f = (f.0.min(p.f), f.1.max(p.f));
+    }
+    if t.0 > t.1 {
+        return None;
+    }
+    let pad = |(a, b): (f64, f64)| {
+        let m = ((b - a) * 0.02).max(1e-6 * a.abs().max(1.0));
+        (a - m, b + m)
+    };
+    Some((pad(t), pad(f)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extent_of_points() {
+        assert_eq!(extent(&[]), None);
+        let pts = [
+            aof::AofPoint {
+                t: 1.0,
+                f: 100.0,
+                q: 1.0,
+            },
+            aof::AofPoint {
+                t: 2.0,
+                f: 300.0,
+                q: 0.5,
+            },
+        ];
+        let ((t0, t1), (f0, f1)) = extent(&pts).unwrap();
+        assert!(t0 < 1.0 && t1 > 2.0 && f0 < 100.0 && f1 > 300.0);
+        assert!((t1 - t0 - 1.04).abs() < 1e-9);
     }
 }

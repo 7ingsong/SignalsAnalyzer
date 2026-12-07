@@ -187,6 +187,10 @@ pub struct OfdmWin {
     prefill: Option<sa_core::OfdmInfo>,
     /// Triangle map scale, samples per pixel (`None` = auto).
     tri_spp: Option<f32>,
+    /// Triangle map pan, samples from the apex-centred view (the map is circular, U-10).
+    tri_pan: f64,
+    /// The review plot's full-view button was pressed (U-3).
+    review_full: bool,
     /// Constellation of all symbols (otherwise `const_span` symbols around the current one).
     const_all: bool,
     const_span: usize,
@@ -348,6 +352,8 @@ impl OfdmWin {
             adp_for: None,
             prefill: None,
             tri_spp: None,
+            tri_pan: 0.0,
+            review_full: false,
             const_all: false,
             const_span: 200,
             review_start: 0,
@@ -1357,6 +1363,10 @@ impl OfdmWin {
                         .suffix(" samples/px"),
                 );
             }
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.tri_spp = None;
+                self.tri_pan = 0.0;
+            }
         });
         let spp = self
             .tri_spp
@@ -1366,7 +1376,7 @@ impl OfdmWin {
         let v0 = if span >= nv as f64 - 1e-9 {
             0.0
         } else {
-            t.apex - span / 2.0
+            t.apex - span / 2.0 + self.tri_pan
         };
         let size = Vec2::new(width, (h * 0.42).max(140.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
@@ -1405,22 +1415,33 @@ impl OfdmWin {
             self.marker = Some(i.rem_euclid(t.ls));
         }
         if resp.hovered() {
-            let (d, wheel) = ui.input(|i| {
-                (
-                    f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
-                        - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32),
-                    i.smooth_scroll_delta.y,
-                )
+            let d = ui.input(|i| {
+                f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
+                    - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32)
             });
             if d != 0.0
                 && let Some(m) = self.marker
             {
                 self.marker = Some((m + d).rem_euclid(t.ls));
             }
-            if wheel != 0.0 {
-                let z = (1.0 - wheel * 0.004).clamp(0.5, 2.0);
-                self.tri_spp = Some((spp * z).clamp(0.02, fit.max(0.02)));
+        }
+        // Wheel / trackpad (U-10): scroll pans the (circular) map, pinch or Cmd/Ctrl + wheel
+        // zooms around the pointer; a double-click clears the markers of every window (U-2).
+        let w = crate::plot_util::read_wheel(ui, resp.hovered());
+        if w.zoom_x != 1.0 {
+            let new = (spp / w.zoom_x as f32).clamp(0.02, fit.max(0.02));
+            if let Some(p) = resp.hover_pos() {
+                // The sample under the pointer stays there.
+                let x = f64::from(p.x - rect.left());
+                self.tri_pan += x * f64::from(spp - new) - f64::from(width * (spp - new)) / 2.0;
             }
+            self.tri_spp = Some(new);
+        }
+        if w.pan != 0.0 && span < nv as f64 - 1e-9 {
+            self.tri_pan = (self.tri_pan - f64::from(w.pan * spp)).rem_euclid(nv as f64);
+        }
+        if resp.double_clicked() {
+            crate::plot_util::request_clear_markers(ui.ctx());
         }
         if let Some(m) = self.marker
             && visible(m)
@@ -1459,7 +1480,11 @@ impl OfdmWin {
             let max = n.saturating_sub(REVIEW_LEN);
             ui.add(egui::Slider::new(&mut self.review_start, 0..=max).text("start"))
                 .on_hover_text("Monitor window of 1024 samples (O-6)");
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.review_full = true;
+            }
         });
+        let review_full = std::mem::take(&mut self.review_full);
         let Some(pr) = &self.prep else {
             return;
         };
@@ -1468,27 +1493,33 @@ impl OfdmWin {
         let pts: PlotPoints<'_> = (a..b).map(|i| [i as f64, f64::from(pr.z[i].re)]).collect();
         let ls = t.ls;
         let apex0 = self.tri_start as f64 + t.apex;
-        Plot::new(("ofdm_review", self.id))
+        let plot = Plot::new(("ofdm_review", self.id))
             .height(ui.available_height().max(80.0))
-            .show_axes([true, false])
-            .allow_scroll(false)
-            .show(ui, |pu| {
-                pu.line(Line::new("signal", pts).color(CYAN));
-                // CP of every symbol in view: from apex − LG to apex.
-                let k0 = ((a as f64 - apex0) / ls).floor() as i64;
-                let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
-                let inside = |x: f64| x >= a as f64 && x < b as f64;
-                for k in k0..=k1 {
-                    let u = apex0 + k as f64 * ls;
-                    if inside(u) {
-                        pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
-                    }
-                    let cs = u - c.lg as f64;
-                    if inside(cs) {
-                        pu.vline(VLine::new("CP start", cs).color(GREEN.gamma_multiply(0.5)));
-                    }
+            .show_axes([true, false]);
+        let spec = crate::plot_util::NavSpec {
+            id: egui::Id::unique(("ofdm_review_nav", self.id)),
+            full_x: (a as f64, (b.max(a + 2) - 1) as f64),
+            min_span_x: 4.0,
+            full_y: None,
+            full_now: review_full,
+        };
+        crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+            pu.line(Line::new("signal", pts).color(CYAN));
+            // CP of every symbol in view: from apex − LG to apex.
+            let k0 = ((a as f64 - apex0) / ls).floor() as i64;
+            let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
+            let inside = |x: f64| x >= a as f64 && x < b as f64;
+            for k in k0..=k1 {
+                let u = apex0 + k as f64 * ls;
+                if inside(u) {
+                    pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
                 }
-            });
+                let cs = u - c.lg as f64;
+                if inside(cs) {
+                    pu.vline(VLine::new("CP start", cs).color(GREEN.gamma_multiply(0.5)));
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------------- ADP

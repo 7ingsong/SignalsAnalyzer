@@ -58,6 +58,8 @@ const AXIS_W: f32 = 70.0;
 const AXIS_H: f32 = 18.0;
 /// Height of the waveform strip.
 const WAVE_H: f32 = 70.0;
+/// Height of the time scroll bar (U-6).
+const SCROLL_H: f32 = 16.0;
 
 const V_COLOR: Color32 = Color32::from_rgb(255, 255, 255);
 const H_COLOR: Color32 = Color32::from_rgb(255, 110, 255);
@@ -287,8 +289,6 @@ pub struct SonogramView {
     last_plot_w: Option<f32>,
     /// Popup menu and lower toolbar variant.
     pub mode: SonoMode,
-    /// Markers hidden by a double-click.
-    stash: Option<Selection>,
     drag: Option<Drag>,
     /// Exact tiles missing in the last frame (0 = the image is complete).
     missing: usize,
@@ -325,6 +325,9 @@ pub struct SonogramView {
     /// Floating measurement labels.
     pub labels: Vec<FloatLabel>,
     label_rects: Vec<Rect>,
+    /// The plot rectangle of the last frame (tests: the scales are under and left of it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_plot: Rect,
     label_drag: Option<usize>,
     /// Horizontal marker line (Hz of this window): the Harmonics window's `Control`.
     pub control_hz: Option<f64>,
@@ -395,7 +398,6 @@ impl SonogramView {
             fit_hop: None,
             last_plot_w: None,
             mode: SonoMode::Main,
-            stash: None,
             drag: None,
             missing: 0,
             total: 0,
@@ -414,6 +416,7 @@ impl SonogramView {
             edit: None,
             labels: Vec::new(),
             label_rects: Vec::new(),
+            last_plot: Rect::NOTHING,
             label_drag: None,
             control_hz: None,
             harm_map: None,
@@ -598,6 +601,38 @@ impl SonogramView {
             .collect();
     }
 
+    /// A derived window (U-4): open with the time span of the source window `src` when the
+    /// result has the same duration (a resampled one: the same seconds), and with its band
+    /// when `keeps_freqs` (the operation does not move frequencies) and the band fits
+    /// ([`crate::view_state::inherit_view`]). The inherited time span wins over SA's scale.
+    pub fn inherit_from(&mut self, src: &SonogramView, keeps_freqs: bool) {
+        let tol = 2.0 / self.sr().min(src.sr()).max(1e-9);
+        let inh = crate::view_state::inherit_view(
+            &src.view.r,
+            src.view.duration(),
+            src.view.full_freq(),
+            self.view.duration(),
+            self.view.full_freq(),
+            tol,
+            keeps_freqs,
+        );
+        if self.view.apply_inherit(&inh) {
+            self.fit_hop = Some(self.hop);
+        }
+    }
+
+    /// The plot rectangle of the last frame (the time scale is the [`AXIS_H`] strip under
+    /// it, the frequency scale the [`AXIS_W`] strip left of it).
+    #[cfg(test)]
+    pub fn last_plot(&self) -> Rect {
+        self.last_plot
+    }
+
+    /// Visible time span (s), for a derived WF window (U-4).
+    pub fn time_span(&self) -> (f64, f64) {
+        (self.view.r.t0, self.view.r.t1)
+    }
+
     /// Show the whole record and band instead of SA's time scale (the tours' files); Cmd+wheel,
     /// the zoom buttons and a Shear change work as usual afterwards.
     pub fn show_whole_record(&mut self) {
@@ -759,6 +794,7 @@ impl SonogramView {
         );
 
         self.time_scale(plot.width());
+        self.last_plot = plot;
         self.handle_input(ui, plot, faxis, taxis, sel);
         self.popup_menu(ui, plot, &mut actions);
         self.paint_plot(ui, plot, render_ok);
@@ -1070,22 +1106,23 @@ impl SonogramView {
                      colour",
                 );
             ui.label("WinF");
-            let win_text = match self.window {
-                WindowKind::Kaiser { .. } => {
-                    format!("Kaiser, b={}", info_overlay::num(self.beta, 2))
-                }
-                w => w.name().to_string(),
-            };
             egui::ComboBox::from_id_salt(("win", id))
                 .width(100.0)
-                .selected_text(win_text)
+                .selected_text(winf_text(self.window, self.beta))
                 .show_ui(ui, |ui| {
-                    for w in WindowKind::ALL {
+                    // SA's six windows in SA's order, then ours.
+                    for (k, (name, w)) in WINF_ENTRIES.iter().enumerate() {
+                        if k == WINF_SA {
+                            ui.separator();
+                        }
                         if ui
-                            .selectable_label(self.window.same_kind(w), w.name())
+                            .selectable_label(winf_selected(*w, self.window, self.beta), *name)
                             .clicked()
                         {
-                            self.window = w;
+                            self.window = *w;
+                            if let WindowKind::Kaiser { beta } = *w {
+                                self.beta = beta;
+                            }
                         }
                     }
                     if matches!(self.window, WindowKind::Kaiser { .. }) {
@@ -1231,8 +1268,8 @@ impl SonogramView {
         if std::mem::take(&mut self.force_popup) {
             self.menu = Some(plot.center() - vec2(plot.width() * 0.15, plot.height() * 0.2));
         }
-        let fresp = ui.interact(faxis, id.with("faxis"), Sense::drag());
-        let tresp = ui.interact(taxis, id.with("taxis"), Sense::drag());
+        let fresp = ui.interact(faxis, id.with("faxis"), Sense::click_and_drag());
+        let tresp = ui.interact(taxis, id.with("taxis"), Sense::click_and_drag());
 
         // Hover: cursor readout and marker pick cursor.
         self.readout = None;
@@ -1263,6 +1300,7 @@ impl SonogramView {
         let cursor = match self.drag {
             Some(Drag::V(_)) => Some(CursorIcon::ResizeHorizontal),
             Some(Drag::H(_)) => Some(CursorIcon::ResizeVertical),
+            Some(Drag::MoveV { .. } | Drag::MoveH { .. }) => Some(CursorIcon::Grabbing),
             Some(Drag::Rect { .. }) => Some(CursorIcon::Crosshair),
             Some(Drag::Pan) => Some(CursorIcon::Grabbing),
             Some(Drag::Thumb(_)) => None,
@@ -1278,38 +1316,43 @@ impl SonogramView {
                 }
             }),
         };
-        if fresp.hovered() && self.drag.is_none() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-        } else if tresp.hovered() && self.drag.is_none() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        // Scales (U-5): between the markers → grab both, on a marker → resize.
+        let scale_hit = |zone: Zone, p: Pos2| match zone {
+            Zone::TimeAxis => markers::scale_hit(lines.v, p.x, markers::PICK_PX),
+            _ => markers::scale_hit(lines.h, p.y, markers::PICK_PX),
+        };
+        let scale_cursor = |zone: Zone, p: Pos2| match scale_hit(zone, p) {
+            markers::ScaleHit::Between => CursorIcon::Grab,
+            _ if zone == Zone::TimeAxis => CursorIcon::ResizeHorizontal,
+            _ => CursorIcon::ResizeVertical,
+        };
+        if let (true, None, Some(p)) = (fresp.hovered(), self.drag, fresp.hover_pos()) {
+            ui.ctx().set_cursor_icon(scale_cursor(Zone::FreqAxis, p));
+        } else if let (true, None, Some(p)) = (tresp.hovered(), self.drag, tresp.hover_pos()) {
+            ui.ctx().set_cursor_icon(scale_cursor(Zone::TimeAxis, p));
         } else if let Some(c) = cursor
             && (hover.is_some() || self.drag.is_some())
         {
             ui.ctx().set_cursor_icon(c);
         }
 
-        // Wheel / trackpad / pinch.
-        if resp.hovered()
-            && let Some(p) = hover
-        {
-            let (scroll, zoom, alt) =
-                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.alt));
-            if alt {
-                let factor = f64::from(zoom) * (f64::from(scroll.y + scroll.x) * 0.003).exp();
-                if (factor - 1.0).abs() > 1e-6 {
-                    let f = self.y_to_f(plot, p.y);
-                    self.view.zoom_freq(factor, f);
-                }
-            } else {
-                if (zoom - 1.0).abs() > 1e-6 {
-                    let t = self.x_to_t(plot, p.x);
-                    self.view.zoom_time(f64::from(zoom), t);
-                }
-                let d = scroll.x + scroll.y;
-                if d.abs() > 0.0 {
-                    let dt = -f64::from(d / plot.width().max(1.0)) * self.view.span_t();
-                    self.view.pan_time(dt);
-                }
+        // Wheel / trackpad / pinch (U-10, the rule of every plot): scroll pans time, pinch
+        // or Cmd/Ctrl + wheel zooms time around the pointer, Alt zooms frequency. The view
+        // may go a little past the ends (black, SA).
+        let over = resp.hovered() || fresp.hovered() || tresp.hovered();
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|_| over) {
+            let w = crate::plot_util::read_wheel(ui, true);
+            if w.zoom_y != 1.0 {
+                let f = self.y_to_f(plot, p.y.clamp(plot.top(), plot.bottom()));
+                self.view.zoom_freq(w.zoom_y, f);
+            }
+            if w.zoom_x != 1.0 {
+                let t = self.x_to_t(plot, p.x.clamp(plot.left(), plot.right()));
+                self.view.zoom_time(w.zoom_x, t);
+            }
+            if w.pan != 0.0 {
+                let dt = -f64::from(w.pan / plot.width().max(1.0)) * self.view.span_t();
+                self.view.pan_time(dt);
             }
         }
 
@@ -1361,11 +1404,22 @@ impl SonogramView {
                     f64::from(plot.width()) / (self.view.span_t() * self.sr()).max(1e-9);
                 let pt_per_hz =
                     f64::from(plot.height()) / (self.view.r.f_hi - self.view.r.f_lo).max(1e-9);
-                let d = markers::begin(sel, zone, hit, button, mods, s, f)
-                    .with_scale(pt_per_sample, pt_per_hz);
-                if d != Drag::Pan {
-                    self.stash = None;
-                }
+                let d = if zone == Zone::Plot {
+                    markers::begin(sel, zone, hit, button, mods, s, f)
+                        .with_scale(pt_per_sample, pt_per_hz)
+                } else {
+                    // A scale (U-5): between the markers moves both, on one moves it,
+                    // elsewhere a new pair.
+                    markers::begin_scale(
+                        sel,
+                        zone,
+                        scale_hit(zone, p),
+                        s,
+                        f,
+                        self.info.len,
+                        self.view.full_freq(),
+                    )
+                };
                 self.drag = Some(d);
             }
         }
@@ -1400,9 +1454,13 @@ impl SonogramView {
             self.label_drag = None;
         }
 
-        // Double-click: markers off / back on (M-1).
+        // Double-click in the plot: the markers of every window off (U-2, done by the app);
+        // on a scale: the full view (U-10).
         if resp.double_clicked() {
-            markers::toggle(sel, &mut self.stash);
+            crate::plot_util::request_clear_markers(ui.ctx());
+        }
+        if fresp.double_clicked() || tresp.double_clicked() {
+            self.view.reset();
         }
     }
 
@@ -1932,8 +1990,10 @@ impl SonogramView {
     }
 
     fn scrollbar(&mut self, ui: &mut egui::Ui, plot: Rect) {
-        let (r, resp) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::click_and_drag());
+        let (r, resp) = ui.allocate_exact_size(
+            vec2(ui.available_width(), SCROLL_H),
+            Sense::click_and_drag(),
+        );
         let track = Rect::from_min_max(
             pos2(plot.left(), r.top() + 1.0),
             pos2(plot.right(), r.bottom() - 1.0),
@@ -1944,21 +2004,21 @@ impl SonogramView {
         let hi = v.t1.max(dur);
         let to_x = |t: f64| track.left() + ((t - lo) / (hi - lo)) as f32 * track.width();
         let painter = ui.painter();
-        painter.rect_filled(track, 3.0, ui.visuals().extreme_bg_color);
-        let thumb = Rect::from_min_max(
-            pos2(to_x(v.t0), track.top()),
-            pos2(to_x(v.t1).max(to_x(v.t0) + 6.0), track.bottom()),
+        painter.rect_filled(track, 3.0, crate::ui_kit::track_color(ui.visuals()));
+        // At least ui_kit::THUMB_MIN long, always inside the track (U-6).
+        let (th, off) = crate::ui_kit::thumb_span(
+            track.width(),
+            (v.t1 - v.t0) / (hi - lo),
+            (v.t0 - lo) / ((hi - lo) - (v.t1 - v.t0)).max(1e-300),
         );
+        let x0 = if th > to_x(v.t1) - to_x(v.t0) {
+            track.left() + off
+        } else {
+            to_x(v.t0)
+        };
+        let thumb = Rect::from_min_max(pos2(x0, track.top()), pos2(x0 + th, track.bottom()));
         let hot = resp.hovered() || matches!(self.drag, Some(Drag::Thumb(_)));
-        painter.rect_filled(
-            thumb,
-            3.0,
-            if hot {
-                ui.visuals().widgets.hovered.bg_fill
-            } else {
-                ui.visuals().widgets.inactive.bg_fill
-            },
-        );
+        crate::ui_kit::paint_thumb(painter, thumb, true, hot);
         let x_to_t =
             |x: f32| lo + f64::from((x - track.left()) / track.width().max(1.0)) * (hi - lo);
         if resp.drag_started()
@@ -2731,6 +2791,44 @@ fn icon_command(icon: Icon) -> Option<Command> {
     })
 }
 
+/// Entries of the WinF combo: SA's six windows in SA's order and with SA's names, then (after
+/// a separator, from index [`WINF_SA`]) our extra windows. "Kaiser b" sets any other β.
+const WINF_ENTRIES: [(&str, WindowKind); 10] = [
+    ("Kaiser 8", WindowKind::Kaiser { beta: 8.0 }),
+    ("Kaiser 6", WindowKind::Kaiser { beta: 6.0 }),
+    ("Kaiser 4", WindowKind::Kaiser { beta: 4.0 }),
+    ("Hamming", WindowKind::Hamming),
+    ("Triangular", WindowKind::Triangular),
+    ("None", WindowKind::Rectangular),
+    ("Hann", WindowKind::Hann),
+    ("Blackman", WindowKind::Blackman),
+    ("Blackman-Harris", WindowKind::BlackmanHarris),
+    ("Flat-top", WindowKind::FlatTop),
+];
+/// Number of SA's own entries at the start of [`WINF_ENTRIES`].
+const WINF_SA: usize = 6;
+
+/// Is the WinF entry `entry` the current window `window` with Kaiser β `beta`? A Kaiser entry
+/// only when β is exactly its β (β = 6 selects only "Kaiser 6").
+fn winf_selected(entry: WindowKind, window: WindowKind, beta: f64) -> bool {
+    match (entry, window) {
+        (WindowKind::Kaiser { beta: b }, WindowKind::Kaiser { .. }) => b == beta,
+        (e, w) => e.same_kind(w) && !matches!(w, WindowKind::Kaiser { .. }),
+    }
+}
+
+/// Text of the WinF combo: the entry's name ("Kaiser 8", "None"…), or "Kaiser, b=5.5" for a
+/// Kaiser β that is not one of SA's entries.
+fn winf_text(window: WindowKind, beta: f64) -> String {
+    match WINF_ENTRIES
+        .iter()
+        .find(|(_, e)| winf_selected(*e, window, beta))
+    {
+        Some((name, _)) => (*name).to_string(),
+        None => format!("Kaiser, b={}", info_overlay::num(beta, 2)),
+    }
+}
+
 /// Text of the Image combo: SA's "- 50 db" for a chosen range, "auto (61 db)" when the
 /// automatic levels set it.
 fn image_label(range_db: f32, auto_range: bool) -> String {
@@ -2858,6 +2956,50 @@ mod tests {
         assert_ne!(v.settings(), s1);
         v.auto_level = false;
         assert_eq!(v.settings().map.top_db, 71.5);
+    }
+
+    /// WinF: SA's six windows first (Kaiser 8 / 6 / 4, Hamming, Triangular, None), then ours;
+    /// a Kaiser entry is selected only for its exact β, other β show "Kaiser, b=…".
+    #[test]
+    fn winf_entries_labels_and_selection() {
+        let names: Vec<&str> = WINF_ENTRIES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            &names[..WINF_SA],
+            &[
+                "Kaiser 8",
+                "Kaiser 6",
+                "Kaiser 4",
+                "Hamming",
+                "Triangular",
+                "None"
+            ]
+        );
+        assert_eq!(
+            &names[WINF_SA..],
+            &["Hann", "Blackman", "Blackman-Harris", "Flat-top"]
+        );
+        // Every window kind is offered.
+        for w in WindowKind::ALL {
+            assert!(WINF_ENTRIES.iter().any(|(_, e)| e.same_kind(w)), "{w:?}");
+        }
+        let k = |b: f64| WindowKind::Kaiser { beta: b };
+        // The window's own β field is not used: the view's β counts.
+        assert_eq!(winf_text(k(8.0), 6.0), "Kaiser 6");
+        assert_eq!(winf_text(k(8.0), 8.0), "Kaiser 8");
+        assert_eq!(winf_text(k(8.0), 4.0), "Kaiser 4");
+        assert_eq!(winf_text(k(8.0), 5.5), "Kaiser, b=5.5");
+        assert_eq!(winf_text(WindowKind::Rectangular, 8.0), "None");
+        assert_eq!(winf_text(WindowKind::Hann, 8.0), "Hann");
+        let selected = |w: WindowKind, beta: f64| -> Vec<&str> {
+            WINF_ENTRIES
+                .iter()
+                .filter(|(_, e)| winf_selected(*e, w, beta))
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        assert_eq!(selected(k(6.0), 6.0), vec!["Kaiser 6"]);
+        assert!(selected(k(6.0), 7.0).is_empty());
+        assert_eq!(selected(WindowKind::Triangular, 6.0), vec!["Triangular"]);
     }
 
     #[test]
