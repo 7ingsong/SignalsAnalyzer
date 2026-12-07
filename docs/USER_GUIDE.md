@@ -209,7 +209,7 @@ or off in every sonogram window.
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
 | Left-drag on the frequency scale | The same for the H markers |
-| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |

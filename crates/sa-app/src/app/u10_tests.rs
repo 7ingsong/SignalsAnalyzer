@@ -173,16 +173,13 @@ fn double_click_in_a_plot_toggles_that_window() {
     r.set_sel(a, sa);
     r.set_sel(b, sb);
     r.frames(4);
-    // Both windows open maximized at the same place: the double-click goes to the one on
-    // top (`hit`); the other one (`other`) must keep its markers.
+    // Both windows open maximized at the same place; b (opened last, focused) is on top.
+    let ctx = r.a.ctx.clone();
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(b)));
     let p = r.plot(b).center();
     assert!(p.x.is_finite(), "no plot of b");
     r.double_click(p);
-    let (hit, s_hit, other, s_other) = if r.sel(b) == Selection::default() {
-        (b, sb, a, sa)
-    } else {
-        (a, sa, b, sb)
-    };
+    let (hit, s_hit, other, s_other) = (b, sb, a, sa);
     assert_eq!(
         r.sel(hit),
         Selection::default(),
@@ -349,6 +346,9 @@ fn spectrum_plot_navigation() {
     let d = tmp("spnav");
     let mut r = Run::new();
     let a = r.open(&wav(&d, "a.wav", 5, 16_000));
+    // The document's window first (its focus would win over a Spectrum opened in the same
+    // frame).
+    r.frames(3);
     r.a.open_spectrum(a);
     r.frames(2);
     r.pump("spectrum", |a| {
@@ -467,5 +467,28 @@ fn inheritance_only_for_new_results() {
         (t0 - 1.0).abs() > 1e-3 || (t1 - 1.3).abs() > 1e-3,
         "Redo must not take over the source's view: {t0} {t1}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Stacking: two documents loaded before the first frame, the focused one (the last opened,
+/// then an explicit focus on the other) ends on top, although every new window asks to be
+/// raised in the same frame (egui keeps the first `move_to_top` of a frame).
+#[test]
+fn focused_document_ends_on_top() {
+    let d = tmp("top");
+    let mut r = Run::new();
+    let a = r.open(&wav(&d, "a.wav", 7, 8000));
+    let b = r.open(&wav(&d, "b.wav", 8, 8000));
+    r.frames(4);
+    let ctx = r.a.ctx.clone();
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(b)));
+    r.a.focus = Some(a);
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
+    // Focus and a pending WF window raise in the same frame: the focus wins.
+    r.a.focus = Some(b);
+    r.a.raise.push(doc_window_id(a));
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(b)));
     let _ = std::fs::remove_dir_all(&d);
 }

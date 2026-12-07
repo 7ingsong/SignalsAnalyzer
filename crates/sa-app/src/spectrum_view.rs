@@ -464,7 +464,9 @@ impl SpectrumWin {
             );
         }
         // New markers: a double-click no longer brings back the old ones.
-        if nav.plot.response.drag_started() || xs.drag_started() {
+        if nav.plot.response.drag_started_by(PointerButton::Primary)
+            || xs.drag_started_by(PointerButton::Primary)
+        {
             self.marker_stash = None;
         }
         // Double-click in the plot: Fl/Fu off, again: back on (U-2).

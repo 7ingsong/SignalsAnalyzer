@@ -141,6 +141,13 @@ pub struct Mdi {
     resize: HashMap<Id, Vec2>,
     /// Windows to bring to the front in the next frame.
     raise: HashSet<Id>,
+    /// A window was raised this frame. egui's `move_to_top` only appends a layer it does not
+    /// know yet and sorts stably, so of several raises in one frame the *first* would win:
+    /// one raise per frame, the others wait for the next frames.
+    raised_now: bool,
+    /// The window brought to the front this frame by [`Mdi::focus_front`]: it wins, the
+    /// other raises of this frame are dropped.
+    focus_now: Option<Id>,
     /// Rectangle of every window in the last frame (not maximized / collapsed).
     last: HashMap<Id, Rect>,
     /// New windows open maximized (UI-1, user request; the restore rectangle is the window's
@@ -477,6 +484,23 @@ impl Mdi {
     /// Start a frame: the windows registered so far become [`Mdi::windows`].
     pub fn begin_frame(&mut self) {
         self.prev = std::mem::take(&mut self.shown);
+        self.raised_now = false;
+        self.focus_now = None;
+    }
+
+    /// Bring `id` to the front now and keep it there this frame: other raises pending or
+    /// requested this frame (new windows, results finishing together) are dropped, so the
+    /// focused window ends on top whatever the order of the windows.
+    pub fn focus_front(&mut self, ctx: &egui::Context, id: Id) {
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        self.raise.clear();
+        self.raised_now = true;
+        self.focus_now = Some(id);
+    }
+
+    /// Bring `id` to the front (one raise per frame, see [`Mdi::focus_front`]).
+    pub fn request_raise(&mut self, id: Id) {
+        self.raise.insert(id);
     }
 
     /// Windows shown in the last complete frame.
@@ -815,8 +839,19 @@ impl Mdi {
             self.last.entry(id).or_insert(default_rect);
             return self.show_floating(ctx, id, title, open, min_size, add);
         }
-        if self.raise.remove(&id) {
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        if self.raise.contains(&id) {
+            if self.focus_now.is_some_and(|f| f != id) {
+                // The focused window wins this frame.
+                self.raise.remove(&id);
+            } else if !self.raised_now {
+                self.raise.remove(&id);
+                self.raised_now = true;
+                ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+            }
+            // Else: raised in a later frame (only the first raise of a frame counts).
+            if !self.raise.is_empty() {
+                ctx.request_repaint();
+            }
         }
         let fixed = self.fixed.get(&id).copied();
         let maximized = fixed.is_none() && (self.is_maximized(id) || force_max);

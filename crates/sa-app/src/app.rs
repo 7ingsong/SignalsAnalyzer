@@ -3707,12 +3707,15 @@ impl SaApp {
     }
 
     fn doc_windows(&mut self, ctx: &egui::Context) {
+        // The focused document wins over the windows raised in the same frame (egui keeps
+        // the first `move_to_top` of a frame, see [`crate::mdi::Mdi::focus_front`]).
         if let Some(id) = self.focus.take() {
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, doc_window_id(id)));
+            self.mdi.focus_front(ctx, doc_window_id(id));
+            self.raise.clear();
             self.active = Some(id);
         }
         for w in std::mem::take(&mut self.raise) {
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, w));
+            self.mdi.request_raise(w);
         }
         let top = ctx.top_layer_id();
         // A floating window with the keyboard focus makes its document the active one.
