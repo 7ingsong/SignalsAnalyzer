@@ -305,3 +305,120 @@ fn zoom_pan_and_full_view() {
     assert_eq!(r.probe().view, None);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The matrix row (bin coordinate) at screen height `y` for the probe's view.
+fn row_at(p: &ChProbe, y: f32) -> f64 {
+    let (v0, v1) = p.view.unwrap_or(p.full);
+    let (m0, m1) = (v0.max(p.rows.0), v1.min(p.rows.1));
+    m0 + f64::from((p.matrix.bottom() - y) / p.matrix.height()) * (m1 - m0)
+}
+
+/// A pinch over the matrix keeps the row under the pointer, also from the full view whose
+/// spectrum has margin bins without rows; every selection path (keys, plot double-click,
+/// matrix click) scrolls the zoomed view to the selected channel; a new analysis over the
+/// same bins keeps the zoom.
+#[test]
+fn matrix_zoom_selection_paths_and_new_analysis() {
+    let (mut r, d) = channels_window("matrix");
+    let p = r.probe();
+    assert_eq!(p.view, None);
+    assert!(
+        p.full.0 < p.rows.0 || p.full.1 > p.rows.1,
+        "the spectrum has margin bins"
+    );
+    let rows = p.rows.1 - p.rows.0;
+    let y = p.matrix.bottom() - 0.5 * p.matrix.height() / rows as f32;
+    let at = Pos2::new(p.matrix.center().x, y);
+    let before = row_at(&p, y);
+    assert!((before - (p.rows.0 + 0.5)).abs() < 1e-3, "{before}");
+    r.pinch(at, 2.0);
+    let q = r.probe();
+    let v = q.view.expect("zoomed");
+    assert!((v.1 - v.0 - rows / 2.0).abs() < 1e-6, "{v:?}");
+    assert!(
+        (row_at(&q, y) - before).abs() < 1e-3,
+        "the bottom row stays under the pointer: {} → {}",
+        before,
+        row_at(&q, y)
+    );
+    // Zoomed on the low channels: End and a double-click in the plot (lowest channel)
+    // scroll the view to the selection.
+    let mid = q.plot.center();
+    r.key(mid, Key::End);
+    let in_view = |p: &ChProbe| {
+        let b = p.sel_bin.unwrap() as f64;
+        let (v0, v1) = p.view.unwrap_or(p.full);
+        v0 <= b - 0.5 && b + 0.5 <= v1
+    };
+    assert!(in_view(&r.probe()), "{:?}", r.probe().view);
+    r.double_click(mid);
+    let q = r.probe();
+    assert_eq!(q.sel_bin, q.bins.first().copied());
+    assert!(in_view(&q), "{:?}", q.view);
+    // A matrix click selects a visible row.
+    r.click(Pos2::new(q.matrix.center().x, q.matrix.top() + 3.0));
+    assert!(in_view(&r.probe()));
+    // Analyze again (same bins): the zoom stays, the selection stays visible.
+    let v = r.probe().view.expect("zoomed");
+    r.a.ofdms.last_mut().unwrap().press_channels();
+    let t0 = Instant::now();
+    loop {
+        r.frames(1);
+        let w = r.a.ofdms.last_mut().unwrap();
+        if w.is_settled() && w.has_channels() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(180), "re-analysis");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.frames(2);
+    let q = r.probe();
+    assert_eq!(q.view, Some(v), "same bins: the zoom is kept");
+    assert!(in_view(&q));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With the Symbol slider focused (Tab), ←/→ step the symbol, not the channel; a window on
+/// top of the Channels plot gets the keys, not the plot under it.
+#[test]
+fn focused_widget_and_window_on_top_keep_the_keys() {
+    let (mut r, d) = channels_window("focus");
+    let p = r.probe();
+    let over = p.plot.center();
+    r.key(over, Key::Home);
+    let sel = r.probe().sel_bin;
+    let slider = p.slider.expect("Symbol slider");
+    let sym = r.probe().cur_symbol;
+    r.a.ctx.memory_mut(|m| m.request_focus(slider));
+    r.frames(2);
+    r.key(over, Key::ArrowRight);
+    let q = r.probe();
+    assert!(q.cur_symbol > sym, "the focused slider steps");
+    assert_eq!(q.sel_bin, sel, "the channel stays");
+    r.a.ctx.memory_mut(|m| m.surrender_focus(slider));
+    r.frames(2);
+    r.key(over, Key::End);
+    assert_ne!(r.probe().sel_bin, sel, "no focus: the keys select channels");
+    r.key(over, Key::Home);
+    // Another window (a Spectrum of the document) on top of the Channels plot.
+    let doc = r.a.ofdms.last().unwrap().doc;
+    r.a.handle_action(doc, ViewAction::Spectrum);
+    r.frames(6);
+    let spec = Id::unique(("spectrum", r.a.spectra.last().expect("spectrum").id));
+    let ctx = r.a.ctx.clone();
+    let plot = r.probe().plot;
+    let hit = (1..20)
+        .flat_map(|i| (1..10).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            Pos2::new(
+                plot.left() + plot.width() * i as f32 / 20.0,
+                plot.top() + plot.height() * j as f32 / 10.0,
+            )
+        })
+        .find(|&q| ctx.layer_id_at(q).map(|l| l.id) == Some(spec))
+        .expect("the Spectrum window covers part of the Channels plot");
+    let sel = r.probe().sel_bin;
+    r.key(hit, Key::End);
+    assert_eq!(r.probe().sel_bin, sel, "the window on top has the pointer");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -589,8 +589,10 @@ tabs:
   Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
   modulation per channel and model A / B / C; the channels × symbols matrix.
   * **Keys** (the pointer over the tab): ←/→ select the previous / next channel (the red
-    cursor), Home/End the lowest / highest one. When zoomed in, the view scrolls to keep the
-    selected channel visible.
+    cursor), Home/End the lowest / highest one. While a control has the keyboard focus (a
+    text field, or the Symbol slider focused with Tab) the keys go to that control instead;
+    Esc releases the focus. When zoomed in, the view scrolls to keep the selected channel
+    visible, however it was selected; a new analysis over the same bins keeps the zoom.
   * **Zoom**: pinch or ⌘/Ctrl + wheel zooms the channels around the pointer, scroll pans
     (never past the first or last bin). The spectrum and the matrix (its channel axis is
     vertical) zoom together. The scroll bar under the channel strip moves the view; the red ✕

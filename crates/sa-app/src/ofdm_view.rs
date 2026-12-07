@@ -819,6 +819,19 @@ impl OfdmWin {
             self.chp = Some(q);
             self.status = Some(sync_status("Auto", s));
         }
+        // The channel view (U-11) survives a new result over the same bins (the selection is
+        // kept visible); another bin range (Find CT, another LU) shows all channels.
+        let same_axis = self
+            .ch
+            .as_ref()
+            .is_some_and(|o| spectrum_full(o) == spectrum_full(&a));
+        if !same_axis {
+            self.ch_view = None;
+        }
+        if let (Some(b), Some(v)) = (self.sel_bin, self.ch_view) {
+            let full = spectrum_full(&a);
+            self.ch_view = Some(keep_visible(clamp_range(v, full, 0.0), full, b));
+        }
         self.ch = Some(Arc::new(a));
         self.spec_cache = None;
         self.pts_cache = None;
@@ -830,6 +843,7 @@ impl OfdmWin {
     /// No channel result (failed run): the caches go too.
     fn clear_channels(&mut self) {
         self.ch = None;
+        self.ch_view = None;
         self.ch_gen += 1;
         self.spec_cache = None;
         self.pts_cache = None;
@@ -2104,16 +2118,18 @@ impl OfdmWin {
             }
             return;
         };
-        // Before the Symbol slider: a focused slider must not move with the same key.
-        if over_tab && !ui.ctx().egui_wants_keyboard_input() {
+        // Skipped while any widget has keyboard focus (a Tab-focused Symbol slider steps with
+        // ←/→ itself, a text field edits).
+        if over_tab && ui.memory(|m| m.focused().is_none()) {
             self.channel_keys(ui, &a);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Symbol");
-            ui.add(egui::Slider::new(
+            let r = ui.add(egui::Slider::new(
                 &mut self.cur_symbol,
                 0..=a.nsym.saturating_sub(1),
             ));
+            self.ch_rects.slider = Some(r.id);
             ui.separator();
             let sel = self.sel_bin;
             if ui
@@ -2181,14 +2197,16 @@ impl OfdmWin {
         });
     }
 
-    /// ←/→: previous / next channel, Home/End: lowest / highest channel (U-11). The keys are
-    /// consumed, so no app shortcut and no focused widget (the Symbol slider) gets them too.
-    /// When zoomed in, the view scrolls to keep the selected channel visible.
+    /// ←/→: previous / next channel, Home/End: lowest / highest channel (U-11); called only
+    /// while no widget has keyboard focus. The keys are consumed, so nothing later in the frame
+    /// reacts to them too. When zoomed in, the view scrolls to keep the selected channel
+    /// visible.
     fn channel_keys(&mut self, ui: &egui::Ui, a: &ChannelAnalysis) {
         if a.channel_bins.is_empty() {
             return;
         }
         let mut moved = false;
+        let mut sel = self.sel_bin;
         ui.input_mut(|i| {
             for (key, s) in [
                 (egui::Key::ArrowLeft, ChanStep::Prev),
@@ -2199,11 +2217,20 @@ impl OfdmWin {
                 // Every press (key repeat too) is one step.
                 for _ in 0..i.count_and_consume_key(egui::Modifiers::NONE, key) {
                     moved = true;
-                    self.sel_bin = step_channel(&a.channel_bins, self.sel_bin, s);
+                    sel = step_channel(&a.channel_bins, sel, s);
                 }
             }
         });
-        if moved && let (Some(b), Some(v)) = (self.sel_bin, self.ch_view) {
+        if moved {
+            self.select_bin(a, sel);
+        }
+    }
+
+    /// Select channel `bin` (every selection path: keys, spectrum, matrix, table); a zoomed
+    /// view scrolls to keep it visible (U-11).
+    fn select_bin(&mut self, a: &ChannelAnalysis, bin: Option<i64>) {
+        self.sel_bin = bin;
+        if let (Some(b), Some(v)) = (bin, self.ch_view) {
             let full = spectrum_full(a);
             self.ch_view = Some(keep_visible(clamp_range(v, full, 0.0), full, b));
         }
@@ -2303,13 +2330,12 @@ impl OfdmWin {
         }
         // Channel strip (O-30) and the bin numbers under it when they fit (U-11).
         let sy = scale_rect.top() + strip;
-        let visible: Vec<i64> = a
-            .channel_bins
-            .iter()
-            .copied()
-            .filter(|&b| b >= b_first && b <= b_last)
-            .collect();
-        for &b in &visible {
+        // `channel_bins` is ascending: the visible ones are a slice.
+        let visible = {
+            let bins = &a.channel_bins;
+            &bins[bins.partition_point(|&b| b < b_first)..bins.partition_point(|&b| b <= b_last)]
+        };
+        for &b in visible {
             scale_p.line_segment(
                 [Pos2::new(x_of(b), scale_rect.top()), Pos2::new(x_of(b), sy)],
                 Stroke::new(bw.max(1.5), color(b, GREEN)),
@@ -2363,7 +2389,7 @@ impl OfdmWin {
             // A double-click on the channel scale: all channels (U-10, U-11).
             self.ch_view = None;
         } else if resp.double_clicked() {
-            self.sel_bin = a.channel_bins.first().copied();
+            self.select_bin(a, a.channel_bins.first().copied());
         } else if let Some(p) = [&resp, &scale]
             .into_iter()
             .find(|r| r.clicked())
@@ -2371,12 +2397,13 @@ impl OfdmWin {
         {
             // Nearest channel.
             let b = pick(p);
-            self.sel_bin = a
+            let near = a
                 .channel_bins
                 .iter()
                 .copied()
                 .min_by_key(|c| c.abs_diff(b))
                 .or(Some(b));
+            self.select_bin(a, near);
         }
         if let Some(b) = self.sel_bin {
             painter.text(
@@ -2585,7 +2612,7 @@ impl OfdmWin {
                     });
             });
         if pick.is_some() {
-            self.sel_bin = pick;
+            self.select_bin(a, pick);
         }
     }
 
@@ -2681,26 +2708,26 @@ impl OfdmWin {
             let k = ((p.x - rect.left()) / rect.width() * a.nsym as f32) as usize;
             let c = m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
             self.cur_symbol = k.min(a.nsym.saturating_sub(1));
-            self.sel_bin = Some((c.round() as i64).clamp(a.bin_lo, a.bin_lo + a.nbins as i64 - 1));
+            let b = (c.round() as i64).clamp(a.bin_lo, a.bin_lo + a.nbins as i64 - 1);
+            self.select_bin(a, Some(b));
         }
         // Wheel / trackpad (U-10, U-11): the channel axis is vertical here (bins upwards);
         // the pointer's bin stays put while zooming.
         let w = crate::plot_util::read_wheel(ui, ui.rect_contains_pointer(rect));
         if !w.is_idle() {
-            let span = (v1 - v0).max(1e-9);
-            let (anchor, px) = match (mv, ui.ctx().pointer_hover_pos()) {
-                (Some((m0, m1)), Some(p)) => {
-                    let c =
-                        m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
-                    (
-                        (c - v0) / span,
-                        (f64::from(rect.height()) * span / (m1 - m0)) as f32,
-                    )
-                }
-                _ => (0.5, rect.height()),
-            };
             let w = Wheel { pan: -w.pan, ..w };
-            self.chan_wheel(a, &w, anchor, px);
+            let anchor = ui.ctx().pointer_hover_pos().map_or(0.5, |p| {
+                f64::from((rect.bottom() - p.y) / rect.height().max(1.0))
+            });
+            match mv {
+                // Zoom / pan the matrix's own rows: the row under the pointer stays put.
+                Some(m) => {
+                    let full = spectrum_full(a);
+                    let mfull = matrix_view(full, a.bin_lo, a.nbins).unwrap_or(full);
+                    self.ch_view = matrix_nav(m, full, mfull, &w, anchor, rect.height());
+                }
+                None => self.chan_wheel(a, &w, 0.5, rect.height()),
+            }
         }
         self.ch_rects.matrix = rect;
         resp.on_hover_text(format!(
@@ -2876,6 +2903,9 @@ pub(crate) struct ChProbe {
     pub reset: Rect,
     pub labels: bool,
     pub cur_symbol: usize,
+    pub slider: Option<egui::Id>,
+    /// The bin coordinates of the matrix rows (bin `b` spans `b ± 0.5`).
+    pub rows: (f64, f64),
 }
 
 #[cfg(test)]
@@ -2895,6 +2925,11 @@ impl OfdmWin {
             reset: r.reset,
             labels: r.labels,
             cur_symbol: self.cur_symbol,
+            slider: r.slider,
+            rows: (
+                a.bin_lo as f64 - 0.5,
+                a.bin_lo as f64 + a.nbins as f64 - 0.5,
+            ),
         })
     }
 }
@@ -2927,6 +2962,8 @@ struct ChRects {
     matrix: Rect,
     reset: Rect,
     labels: bool,
+    /// The Symbol slider.
+    slider: Option<egui::Id>,
 }
 
 impl Default for ChRects {
@@ -2938,6 +2975,7 @@ impl Default for ChRects {
             matrix: Rect::NOTHING,
             reset: Rect::NOTHING,
             labels: false,
+            slider: None,
         }
     }
 }
@@ -3021,6 +3059,24 @@ fn matrix_view(view: (f64, f64), bin_lo: i64, nbins: usize) -> Option<(f64, f64)
     let m0 = view.0.max(bin_lo as f64 - 0.5);
     let m1 = view.1.min(bin_lo as f64 + nbins as f64 - 0.5);
     (m1 > m0).then_some((m0, m1))
+}
+
+/// The channel view after a wheel / pinch gesture over the matrix (U-11). The gesture acts on
+/// the rows the matrix shows (`m`, inside its rows `mfull`), so the row at `anchor` (fraction
+/// from the bottom) stays under the pointer even when the spectrum's view includes margin bins
+/// without rows; the spectrum then shows the same channels. Zooming out to all rows gives all
+/// channels (`None`, the margin bins too).
+fn matrix_nav(
+    m: (f64, f64),
+    full: (f64, f64),
+    mfull: (f64, f64),
+    w: &Wheel,
+    anchor: f64,
+    px: f32,
+) -> Option<(f64, f64)> {
+    let v = nav_range(m, mfull, min_chan_span(mfull), w, anchor, px);
+    let all = v == mfull && (w.zoom_x < 1.0 || m == mfull);
+    (!all && v != full).then_some(v)
 }
 
 /// `true` when labels of widths `ws` centred at the ascending `xs` do not overlap, with `gap`
@@ -3136,6 +3192,45 @@ mod tests {
         assert_eq!(matrix_view((-20.5, -16.5), -16, 32), None);
     }
 
+    /// U-11: a gesture over the matrix acts on its rows: the row under the pointer stays put
+    /// although the spectrum's full view has margin bins without rows.
+    #[test]
+    fn matrix_zoom_keeps_the_row_under_the_pointer() {
+        let full = (-20.5, 20.5);
+        let mfull = (-16.5, 15.5);
+        let zoom = |f: f64| Wheel {
+            zoom_x: f,
+            ..Wheel::default()
+        };
+        // ×2 at the bottom row's centre (fraction 0.5/32 from the bottom).
+        let a = 0.5 / 32.0;
+        let v = matrix_nav(mfull, full, mfull, &zoom(2.0), a, 320.0).expect("zoomed");
+        assert!((v.1 - v.0 - 16.0).abs() < 1e-9);
+        assert!(((-16.0 - v.0) / (v.1 - v.0) - a).abs() < 1e-9, "{v:?}");
+        // Zooming out to all rows: all channels (the margins too).
+        assert_eq!(matrix_nav(v, full, mfull, &zoom(0.1), 0.5, 320.0), None);
+        // A pan of the full view changes nothing.
+        let pan = Wheel {
+            pan: 50.0,
+            ..Wheel::default()
+        };
+        assert_eq!(matrix_nav(mfull, full, mfull, &pan, 0.5, 320.0), None);
+        // A pan of a zoomed view stays inside the rows.
+        let v = matrix_nav((-0.5, 7.5), full, mfull, &pan, 0.5, 320.0).unwrap();
+        assert!(
+            (v.0 + 1.75).abs() < 1e-9 && (v.1 - 6.25).abs() < 1e-9,
+            "{v:?}"
+        );
+        let far = Wheel {
+            pan: 1e6,
+            ..Wheel::default()
+        };
+        assert_eq!(
+            matrix_nav((-0.5, 7.5), full, mfull, &far, 0.5, 320.0),
+            Some((-16.5, -8.5))
+        );
+    }
+
     /// U-10: zooming the triangle map keeps the sample under the pointer, also on the first
     /// zoom from the fitted view (which starts at sample 0, not at the apex centring).
     #[test]
@@ -3226,9 +3321,11 @@ mod tests {
         let ch = w.ch.clone().expect("channels");
         assert_eq!(ch.channel_bins.len(), 30);
         let g = w.ch_gen;
-        // A failed channel run clears the result and bumps the generation.
+        // A failed channel run clears the result and bumps the generation (and the channel
+        // zoom, U-11).
+        w.ch_view = Some((10.0, 20.0));
         w.clear_channels();
-        assert!(w.ch.is_none() && w.ch_gen == g + 1);
+        assert!(w.ch.is_none() && w.ch_gen == g + 1 && w.ch_view.is_none());
         // Triangle cache is keyed by its inputs (computed in a job).
         let tri = |w: &mut OfdmWin| {
             for _ in 0..60_000 {

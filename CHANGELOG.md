@@ -18,8 +18,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Sessions and Reopen** read the same segment; the source's fingerprint also hashes the segment's first and last 2^17 samples. Note: an older build opening such a session ignores the `segment` field and replays the whole file.
   - **CLI:** `--start` / `--duration` (seconds) for `sa info`, `sa sonogram` and `sa op`.
 - **OFDM ▸ Channels: keys and zoom** (U-11, GitHub issue #6).
-  - **Keys** (the pointer over the tab): ←/→ select the previous / next channel, Home/End the lowest / highest one; a zoomed view scrolls to keep the selected channel visible.
-  - **Zoom:** pinch or ⌘/Ctrl + wheel zooms the channels around the pointer, scroll pans (clamped); the spectrum and the channels × symbols matrix zoom together. A scroll bar under the channel strip, a "show all channels" ✕ button, and a double-click on the channel strip shows all channels. A double-click in the spectrum still selects the lowest channel.
+  - **Keys** (the pointer over the tab, no control focused): ←/→ select the previous / next channel, Home/End the lowest / highest one. A zoomed view scrolls to keep the selected channel visible, however it was selected (keys, click, matrix, modulation table); a new analysis over the same bins keeps the zoom.
+  - **Zoom:** pinch or ⌘/Ctrl + wheel zooms the channels around the pointer, scroll pans (clamped); the spectrum and the channels × symbols matrix zoom together (over the matrix, the row under the pointer stays put). A scroll bar under the channel strip, a "show all channels" ✕ button, and a double-click on the channel strip shows all channels. A double-click in the spectrum still selects the lowest channel.
   - **Bin numbers** of the channels under the strip when they fit (hidden when they would overlap).
 - **Zoom: full reset (✕)** in every window with a zoom (U-3): WF, Spectrum (replaces "Full"), AOF, FSK demodulator, OFDM triangle and review; the sonogram and Harmonics windows already had it.
 
