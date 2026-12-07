@@ -141,3 +141,38 @@ fn show_info_overlay_turns_info_default_on() {
     assert!(a.info_default);
     assert!(!a.settings.info_default, "not remembered");
 }
+
+/// A session does not change Options ▸ Info by default (an older session stores
+/// `"info_default": true`): its windows restore their own Info state, and a new WF window
+/// still opens with the app's preference (Off).
+#[test]
+fn session_restores_window_info_but_not_info_default() {
+    let d = tmp("session");
+    let mut a = new_app();
+    let src = open_qpsk(&mut a, &d);
+    a.open_wave(src);
+    // The sonogram's Info on, its WF's off (per-window state).
+    a.views.get_mut(&src).unwrap().sono.info_on = true;
+    assert!(!wave_info(&a, src));
+    let mut s = a.session_snapshot();
+    s.ui["info_default"] = serde_json::Value::Bool(true);
+    let choices: Vec<_> = s
+        .sources
+        .iter()
+        .map(|x| sa_session::SourceChoice::Use(x.path.clone()))
+        .collect();
+
+    let mut b = new_app();
+    assert!(!b.settings.info_default && !b.info_default);
+    b.restore_session(s, choices);
+    pump(&mut b, "restore", |b| b.graph.len() == 1);
+    assert!(!b.info_default, "the session does not set Info by default");
+    assert!(!b.settings.info_default);
+    let id = *b.graph.ids().last().unwrap();
+    assert!(b.views[&id].sono.info_on, "restored sonogram keeps Info on");
+    assert!(!wave_info(&b, id), "restored WF keeps Info off");
+    let copy = run_op(&mut b, id, OpKind::Copy, OpenAs::Wave);
+    assert!(!wave_info(&b, copy), "a new WF opens Off");
+    assert!(!b.views[&copy].sono.info_on);
+    let _ = std::fs::remove_dir_all(&d);
+}

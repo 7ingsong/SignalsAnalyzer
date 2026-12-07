@@ -250,6 +250,7 @@ impl SaApp {
         };
         s.active = self.active.map(|a| a.0);
         s.ui = json!({
+            // Read by older builds only (Options ▸ Info by default lives in settings.json).
             "info_default": self.info_default,
             "open_maximized": self.mdi.open_maximized,
             "show_history": self.show_history,
@@ -430,9 +431,8 @@ impl SaApp {
         self.shared.br = s.shared.br;
         self.shared.br_set = s.shared.br_set;
         self.shared.sc = s.shared.sc;
-        if let Some(v) = s.ui.get("info_default").and_then(Value::as_bool) {
-            self.info_default = v;
-        }
+        // `ui.info_default` (still written for older builds) is not read: Options ▸ Info by
+        // default is an app preference (settings.json); the windows restore their own Info.
         if let Some(v) = s.ui.get("open_maximized").and_then(Value::as_bool) {
             self.mdi.open_maximized = v;
         }

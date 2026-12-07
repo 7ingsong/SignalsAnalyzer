@@ -318,8 +318,9 @@ pub struct SaApp {
     mdi: crate::mdi::Mdi,
     /// Session-wide last measurements Br and Sc (Info overlay, UI-1).
     shared: Shared,
-    /// Options › Info by default (off by default; remembered in settings.json, restored by
-    /// sessions): the Info overlay of new sonogram, Harmonics and WF windows.
+    /// Options › Info by default (off by default; remembered in settings.json, not changed
+    /// by opening a session, whose windows restore their own Info state): the Info overlay
+    /// of new sonogram, Harmonics and WF windows.
     info_default: bool,
     /// The Correction of BR dialog (C-4).
     correct_br: Option<CorrectBrDialog>,
@@ -3414,7 +3415,8 @@ impl SaApp {
     }
 
     /// Options ▸ Info by default: switch the Info overlay of every sonogram window (new
-    /// Harmonics and WF windows follow it) and remember the choice in settings.json.
+    /// Harmonics and WF windows follow it) and remember the choice in settings.json. Only
+    /// this menu (and `--show info-overlay` for one run) sets it; sessions do not.
     pub(crate) fn choose_info_default(&mut self, on: bool) {
         self.info_default = on;
         for v in self.views.values_mut() {

@@ -291,7 +291,8 @@ const FIRST_STEPS: &[Step] = &[
         "Tick the Info check box ({ToggleInfo}; off by default): the semi-transparent block \
          in the upper-right corner shows Fu, Fc, Fl and dF of the H markers, t1, t2, dT and S of \
          the V markers, Br (the last clock measurement, 33.33 until you measure one) and Sc. \
-         Fc should read about 1800 Hz. Options ▸ Info by default turns it on for every window.",
+         Fc should read about 1800 Hz. Options ▸ Info by default turns it on in every sonogram and in new \
+         windows.",
         Anchor::Control(SRC, "sono:info"),
         Task::InfoOn { doc: "src" },
     ),
@@ -358,8 +359,8 @@ const PSK: &[Step] = &[
         "Clock rate: ADP",
         "Back in the source window (click it), right-click ▸ Auto define params (ADP). ADP uses \
          both clock detectors and checks their harmonics; the result window shows Br with its \
-         confidence, and Br becomes the session's Br (Info overlay). Two methods agree on \
-         1200 Bd: the clock rate is confirmed.",
+         confidence, and Br becomes the session's Br (Info overlay; tick Info to see it). \
+         Two methods agree on 1200 Bd: the clock rate is confirmed.",
         Anchor::Win(SRC),
         Task::Adp {
             doc: "src",

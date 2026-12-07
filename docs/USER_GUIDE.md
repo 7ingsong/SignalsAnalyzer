@@ -280,8 +280,8 @@ Br and Sc are session-wide, as in SA: modules take them as defaults when they op
 **Windows ▸ CloseAllWindows** resets them. The overlay is off by default: tick **Info** in a
 window (sonogram, Harmonics, WF) to show it. **Options ▸ Info by default** On turns it on in
 every sonogram window and in new Harmonics and WF windows (ACF, CCF and phase-detector results
-included); the choice is remembered between runs. A session restores each window's own Info
-state.
+included); the choice is remembered between runs. Opening a session restores each window's
+own Info state and does not change Options ▸ Info by default.
 
 ### Mouse and trackpad
 
