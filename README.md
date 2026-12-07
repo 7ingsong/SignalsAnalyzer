@@ -91,13 +91,6 @@ sudo apt-get install -y --no-install-recommends \
   libgl1-mesa-dev libvulkan-dev libfontconfig1-dev libasound2-dev
 ```
 
-## Status and differences from SA
-
-The current release covers most of SA 6.2.6.7 and adds sessions, undo, export, SigMF and
-large-file segments. SA's 50 MB and 2 MHz limits are gone. A few behaviours differ (HRes method,
-no PLL Hard, double-click hides markers instead of combining them); see
-[Known limitations](docs/USER_GUIDE.md#known-limitations) for these and the measured accuracy limits.
-
 ## Contributing
 
 [ARCHITECTURE.md](ARCHITECTURE.md) describes the stack, the crates and the key design

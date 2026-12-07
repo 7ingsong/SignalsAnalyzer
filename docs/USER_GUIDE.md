@@ -666,6 +666,10 @@ Generation runs as a background job; the result records `op = generate` with its
 Right-click the sonogram → **Save as ▸ WaveFile / DataFile** (⇧⌘S): WAV float32 / PCM16, RAW
 float32 / int16, or SigMF; I/Q as stereo WAV, interleaved RAW or `cf32_le` SigMF.
 
+* **Frequency traces (Hz)** — the phase detector's output and its Copy / LPF — hold values in
+  Hz, which an integer format would clip to ±1. For such a document PCM16 and int16 are
+  disabled (the tooltip says why); save it as float32 WAV / RAW or SigMF.
+
 * **SigMF** writes `<name>.sigmf-meta` + `<name>.sigmf-data` (`cf32_le` for I/Q, `rf32_le` for
   real; `core:version` 1.2.0, `core:recorder` "Signals Analyzer"). The document's metadata
   goes into the `sa:meta` key of the `sa` extension namespace. For a document made from a

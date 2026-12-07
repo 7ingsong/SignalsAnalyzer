@@ -133,7 +133,8 @@ frequency).
 
 `sa op NAME FILE -o OUT` applies one of the app's operations and writes the result (with the
 operation recorded in the file's metadata). `--format wav-f32|wav-pcm16|raw-f32|raw-i16|sigmf`
-chooses the output: `sigmf` writes `OUT.sigmf-meta` + `OUT.sigmf-data` (`cf32_le` / `rf32_le`,
+chooses the output (a frequency trace in Hz, such as `phase-detector` output, is refused in
+`wav-pcm16` / `raw-i16`: use a float format): `sigmf` writes `OUT.sigmf-meta` + `OUT.sigmf-data` (`cf32_le` / `rf32_le`,
 SigMF 1.2.0, the operation in the `sa:meta` extension key; for a SigMF source, the RF centre frequency (`captures[0] core:frequency`) follows the operations: kept by Copy, the filters, Remove rectangle, Limiter, Derivative, Resample, LPF / HPF; moved by Shift, Shift band down, Shift & resample and I/Q → Real (an RF component stays at its RF); dropped by the inversions, Correction of BR and the detectors). Operations: `filter`, `remove_band`,
 `remove_rect`, `shift_down`, `shift_down_inv`, `invert`, `iq_to_real`, `limiter`,
 `derivative`, `copy`, `resample`, `shift`; `envelope`, `mfsk_clock`, `acf`, `ccf`,
