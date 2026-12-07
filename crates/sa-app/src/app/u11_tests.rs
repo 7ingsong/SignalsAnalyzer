@@ -72,12 +72,16 @@ impl Run {
 
     /// One key press (and release) with the pointer at `p`.
     fn key(&mut self, p: Pos2, key: Key) {
+        self.key_with(p, key, Modifiers::NONE);
+    }
+
+    fn key_with(&mut self, p: Pos2, key: Key, modifiers: Modifiers) {
         let ev = |pressed| Event::Key {
             key,
             physical_key: None,
             pressed,
             repeat: false,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
         self.frame(vec![Event::PointerMoved(p), ev(true)]);
         self.frame(vec![ev(false)]);
@@ -202,6 +206,10 @@ fn keys_move_the_channel_cursor() {
     assert_eq!(r.probe().sel_bin, Some(last));
     r.key(over, Key::ArrowRight);
     assert_eq!(r.probe().sel_bin, Some(last), "clamped at the highest");
+    // Only without modifiers (exact match): Shift / Alt + Home do nothing here.
+    r.key_with(over, Key::Home, Modifiers::SHIFT);
+    r.key_with(over, Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!(r.probe().sel_bin, Some(last), "modifiers are not ours");
     assert_eq!(r.probe().cur_symbol, sym);
     // Over the matrix (part of the tab) the keys work too.
     let m = r.probe().matrix;

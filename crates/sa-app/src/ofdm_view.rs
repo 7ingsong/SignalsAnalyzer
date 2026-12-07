@@ -1045,13 +1045,15 @@ impl OfdmWin {
             } else {
                 self.ct.ls_range = None;
                 ui.label("MinBr");
-                ui.add(
+                precise_value(
+                    ui,
                     egui::DragValue::new(&mut self.ct.min_br)
                         .range(0.1..=10000.0)
                         .speed(0.5),
                 );
                 ui.label("MaxBr");
-                ui.add(
+                precise_value(
+                    ui,
                     egui::DragValue::new(&mut self.ct.max_br)
                         .range(0.2..=20000.0)
                         .speed(1.0),
@@ -1774,19 +1776,22 @@ impl OfdmWin {
     fn calc_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<OfdmAction>) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Br");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut self.k_br)
                     .speed(0.001)
                     .max_decimals(6),
             );
             ui.label("Shift");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut self.k_shift)
                     .speed(0.001)
                     .max_decimals(5),
             );
             ui.label("tolerance");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut self.k_tol)
                     .range(1e-5..=0.05)
                     .speed(0.0005)
@@ -1962,25 +1967,32 @@ impl OfdmWin {
             .on_hover_text("LU/LG pairs for even LU from N to 3N; a fractional LG flags an inconsistency (O-22)");
         ui.horizontal_wrapped(|ui| {
             ui.label("Shift");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut self.calc_shift)
                     .speed(0.01)
                     .max_decimals(5),
             );
             ui.radio_value(&mut self.calc_use_k, false, "Br");
-            ui.add_enabled(
-                !self.calc_use_k,
-                egui::DragValue::new(&mut self.calc_br)
-                    .speed(0.01)
-                    .max_decimals(6),
-            );
+            let on = !self.calc_use_k;
+            ui.add_enabled_ui(on, |ui| {
+                precise_value(
+                    ui,
+                    egui::DragValue::new(&mut self.calc_br)
+                        .speed(0.01)
+                        .max_decimals(6),
+                )
+            });
             ui.radio_value(&mut self.calc_use_k, true, "K");
-            ui.add_enabled(
-                self.calc_use_k,
-                egui::DragValue::new(&mut self.calc_k)
-                    .speed(0.001)
-                    .max_decimals(5),
-            );
+            let on = self.calc_use_k;
+            ui.add_enabled_ui(on, |ui| {
+                precise_value(
+                    ui,
+                    egui::DragValue::new(&mut self.calc_k)
+                        .speed(0.001)
+                        .max_decimals(5),
+                )
+            });
             ui.label("N");
             ui.add(egui::DragValue::new(&mut self.calc_n).range(2..=4096));
         });
@@ -2073,23 +2085,29 @@ impl OfdmWin {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("LU {}  LG {}", p.lu, p.lg));
             ui.label("LS");
-            ui.add(egui::DragValue::new(&mut p.ls).speed(0.001).max_decimals(4));
+            precise_value(
+                ui,
+                egui::DragValue::new(&mut p.ls).speed(0.001).max_decimals(4),
+            );
             ui.label("timing");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut p.timing)
                     .speed(0.1)
                     .max_decimals(2),
             )
             .on_hover_text("Start of the useful part of a symbol, samples");
             ui.label("backoff");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut p.backoff)
                     .range(0.0..=p.lg as f64)
                     .speed(0.1),
             )
             .on_hover_text("FFT window start before the useful part (inside the CP)");
             ui.label("Virtual shift");
-            ui.add(
+            precise_value(
+                ui,
                 egui::DragValue::new(&mut p.offset_hz)
                     .speed(0.01)
                     .max_decimals(4)
@@ -2208,18 +2226,32 @@ impl OfdmWin {
         let mut moved = false;
         let mut sel = self.sel_bin;
         ui.input_mut(|i| {
-            for (key, s) in [
-                (egui::Key::ArrowLeft, ChanStep::Prev),
-                (egui::Key::ArrowRight, ChanStep::Next),
-                (egui::Key::Home, ChanStep::First),
-                (egui::Key::End, ChanStep::Last),
-            ] {
-                // Every press (key repeat too) is one step.
-                for _ in 0..i.count_and_consume_key(egui::Modifiers::NONE, key) {
-                    moved = true;
-                    sel = step_channel(&a.channel_bins, sel, s);
+            // Every press (key repeat too) is one step, in order; only without any modifier
+            // (exact match: Shift / Alt / ⌘ + arrow are left to others).
+            i.events.retain(|e| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                else {
+                    return true;
+                };
+                let step = match key {
+                    egui::Key::ArrowLeft => ChanStep::Prev,
+                    egui::Key::ArrowRight => ChanStep::Next,
+                    egui::Key::Home => ChanStep::First,
+                    egui::Key::End => ChanStep::Last,
+                    _ => return true,
+                };
+                if !modifiers.is_none() {
+                    return true;
                 }
-            }
+                moved = true;
+                sel = step_channel(&a.channel_bins, sel, step);
+                false
+            });
         });
         if moved {
             self.select_bin(a, sel);
@@ -2758,6 +2790,22 @@ fn phase_color(ph: f32) -> Color32 {
         _ => (1.0, 0.0, x),
     };
     Color32::from_rgb((r * 220.0) as u8, (g * 220.0) as u8, (b * 220.0) as u8)
+}
+
+/// A `DragValue` of a high-precision value: shown rounded, but edited as text with full
+/// precision, so leaving the field unchanged (Esc or a click elsewhere) never rounds the
+/// value. egui 0.37 commits the edit text once more on the frame after the focus is lost, so a
+/// rounded edit text would replace the value with its rounding.
+fn precise_value(ui: &mut egui::Ui, dv: egui::DragValue<'_>) -> egui::Response {
+    // The DragValue takes the next auto id: in text edit while it has the focus.
+    let id = ui.next_auto_id();
+    let editing = ui.memory(|m| m.has_focus(id));
+    let dv = if editing {
+        dv.custom_formatter(|v, _| format!("{v}"))
+    } else {
+        dv
+    };
+    ui.add(dv)
 }
 
 /// `± U` with a finite uncertainty, "± n/a" otherwise.
