@@ -476,6 +476,24 @@ impl Wheel {
     }
 }
 
+fn markers_on_screen_id() -> egui::Id {
+    egui::Id::unique("sa_markers_on_screen")
+}
+
+/// Options ▸ Markers stay on screen when scrolling (U-13): the app sets it from the settings;
+/// every time plot with V markers (sonogram and its Waveform strip, Harmonics, WF / ACF)
+/// reads it through [`markers_on_screen`].
+pub fn set_markers_on_screen(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(markers_on_screen_id(), on));
+}
+
+/// Whether the V markers keep their screen position when the time axis pans (U-13, SA's
+/// behaviour; on unless switched off). Off: they keep their times and ride with the signal.
+pub fn markers_on_screen(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(markers_on_screen_id()))
+        .unwrap_or(true)
+}
+
 /// The shared gesture rule (U-10). `scroll` = egui's smooth scroll delta `[x, y]` (egui
 /// already turns ⌘/Ctrl + wheel into `zoom` and Shift + wheel into a horizontal scroll),
 /// `zoom` = egui's zoom delta (pinch, ⌘/Ctrl + wheel), `alt` = Alt/Option held.

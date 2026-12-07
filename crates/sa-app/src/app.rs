@@ -45,6 +45,8 @@ mod u11_tests;
 mod u12_tester_tests;
 #[cfg(test)]
 mod u12_tests;
+#[cfg(test)]
+mod u13_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -575,6 +577,8 @@ impl SaApp {
             None => settings.theme.preference(),
         });
         crate::ui_kit::set_bright_icons(&app.ctx, settings.bright_icons || opts.bright_icons);
+        // Options ▸ Markers stay on screen when scrolling (U-13).
+        crate::plot_util::set_markers_on_screen(&app.ctx, settings.markers_on_screen);
         app.settings = settings;
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
@@ -3312,7 +3316,7 @@ impl SaApp {
     }
 
     /// Options ▸ New windows and Colour windows by file (G-10), Theme and Bright icons
-    /// (U-12), remembered between runs.
+    /// (U-12), Markers stay on screen when scrolling (U-13), remembered between runs.
     fn window_options(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         ui.menu_button("New windows", |ui| {
@@ -3379,6 +3383,20 @@ impl SaApp {
             self.choose_bright_icons(ui.ctx(), bright);
             changed = true;
         }
+        let mut on_screen = crate::plot_util::markers_on_screen(ui.ctx());
+        if ui
+            .checkbox(&mut on_screen, "Markers stay on screen when scrolling")
+            .on_hover_text(
+                "As in SA: scrolling the time axis (scroll bar, wheel, drag) keeps the V markers \
+                 at their place on the screen; the signal slides under them and dT stays. A \
+                 right-clicked (red, fixed) marker keeps its time. Off: the markers keep their \
+                 times and move with the signal",
+            )
+            .changed()
+        {
+            self.choose_markers_on_screen(ui.ctx(), on_screen);
+            changed = true;
+        }
         if changed && self.persist_settings {
             self.settings.save();
         }
@@ -3396,6 +3414,13 @@ impl SaApp {
     fn choose_bright_icons(&mut self, ctx: &egui::Context, on: bool) {
         crate::ui_kit::set_bright_icons(ctx, on);
         self.settings.bright_icons = on;
+    }
+
+    /// Options ▸ Markers stay on screen when scrolling (U-13): every time plot follows it at
+    /// once; remembered.
+    pub(crate) fn choose_markers_on_screen(&mut self, ctx: &egui::Context, on: bool) {
+        crate::plot_util::set_markers_on_screen(ctx, on);
+        self.settings.markers_on_screen = on;
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).
@@ -4005,6 +4030,14 @@ impl SaApp {
                 if !open {
                     view.wave_open = false;
                 }
+            }
+            // Markers moved by a pan (U-13) are view navigation, not an Undo step.
+            let follows = [
+                view.sono.take_marker_follow(),
+                view.wave.as_mut().and_then(|w| w.take_marker_follow()),
+            ];
+            for (before, after) in follows.into_iter().flatten() {
+                self.history.follow_view(id, before, after);
             }
         }
         if new_active.is_some() {

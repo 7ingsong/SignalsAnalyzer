@@ -308,6 +308,18 @@ impl History {
         self.committed.insert(doc, s);
     }
 
+    /// The markers of `doc` moved from `before` to `after` because a window panned (U-13,
+    /// Markers stay on screen when scrolling): view navigation, not an edit. When the
+    /// committed state had `before`, it takes `after`, so no Undo step comes of it; else an
+    /// edit is in progress and its step includes the move.
+    pub fn follow_view(&mut self, doc: DocId, before: Selection, after: Selection) {
+        if let Some(c) = self.committed.get_mut(&doc)
+            && c.selection == before
+        {
+            c.selection = after;
+        }
+    }
+
     /// Forget the committed state of a closed window.
     pub fn forget_committed(&mut self, doc: DocId) {
         self.committed.remove(&doc);
