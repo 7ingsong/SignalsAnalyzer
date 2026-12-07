@@ -375,7 +375,7 @@ fn minimize_restore_cycles_preserve_rects() {
         for k in 0..7 {
             let r = m.rect(k);
             assert!(m.mdi.is_collapsed(m.ids[k]));
-            assert!(r.height() < 40.0, "cycle {cycle} k {k}: {r:?}");
+            assert!(r.height() <= mdi::ICON_H, "cycle {cycle} k {k}: {r:?}");
             assert!(
                 r.bottom() <= area.bottom() + 1.0 && r.top() >= area.top(),
                 "{r:?}"

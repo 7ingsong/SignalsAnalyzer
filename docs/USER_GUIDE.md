@@ -183,7 +183,7 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 | **SizeFFT** | FFT size (default 1024) |
 | **Shear** | Step between FFT blocks; quick choices Size, Size/2, Size/4, Size/8 |
 | **Image** | Dynamic range shown below **Top**; this combo also holds the automatic level and the Top value |
-| **WinF** | Window: Kaiser (with β), Hann, Hamming, Triangular, Blackman, Blackman-Harris, Flat-top, Rectangular; symmetric (positions i/(N−1)) as in SA |
+| **WinF** | Window. First SA's six, in SA's order: Kaiser 8, Kaiser 6, Kaiser 4, Hamming, Triangular, None (rectangular); then ours: Hann, Blackman, Blackman-Harris, Flat-top. With a Kaiser selected, **Kaiser b** sets any β (the combo then shows "Kaiser, b=…"). Symmetric (positions i/(N−1)) as in SA |
 | **Fl / Fu** | Lower / upper frequency of the view (highlighted when not the full band) |
 | **ALC** | Automatic level control |
 | **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |
@@ -218,7 +218,7 @@ WinF or Image change (not on every frame). The bottom of the palette is Top − 
 Shear / SizeFFT change the window shows `width × Shear` samples from its left edge. A larger
 Shear fits more signal into the window; a smaller one makes the signal wider than the window
 and the scroll bar under it moves through the file. A signal shorter than the window is drawn
-from the left edge. ⌘ + wheel still zooms time freely.
+from the left edge. Pinch or ⌘ + wheel still zooms time freely.
 
 **Interpolation.** Where the image is stretched (few bins or columns on many pixels) it is
 drawn with bicubic interpolation instead of blocks (display only, no level outside its
@@ -255,17 +255,41 @@ or off in every sonogram window.
 | Left-drag in an empty area | The dragged time × frequency rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing; small and narrow rectangles set both |
 | Shift + left-drag or right-drag in the sonogram; left-drag on the frequency axis | New H markers (frequency); the V markers stay |
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
-| Left-drag on the time axis | New V markers |
-| Double-click | Hide the markers / show them again (replaces SA's "combine markers" double-click) |
-| Wheel, two-finger scroll | Pan time |
+| Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
+| Left-drag on the frequency scale | The same for the H markers |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
+| Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
+| Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
 | ⌥/Alt + wheel or pinch | Zoom frequency around the pointer |
 | Middle-drag | Pan time |
 | Right click (no drag) | Popup menu: Save as ▸, Wave Form module, Measurement of Freq, Auto define params, Correction of BR |
 | Scroll bar under the sonogram | Drag or click to move through the file |
 
-The same scheme is shown as a hint line under every sonogram, also in derived windows, and
-in **Help ▸ Markers and mouse**.
+The same scheme is shown in **Help ▸ Markers and mouse**.
+
+**Every plot works the same way** (sonogram, Harmonics, WF, Spectrum, AOF, FSK demodulator,
+OFDM triangle and review):
+
+* scroll (wheel or two fingers, vertical or horizontal) pans along X; pinch or ⌘/Ctrl + wheel
+  zooms X around the pointer; ⌥/Alt + wheel zooms Y where the plot has a Y zoom (sonogram:
+  frequency, WF: vertical scale, AOF: frequency);
+* panning stays inside the signal. Only the sonogram can show a little black area past the
+  ends of the record, as in SA;
+* a double-click on a scale gives the full view, a double-click in the plot hides that
+  window's markers (again: shows them);
+* the red ✕ button (**Zoom: full reset**) next to the zoom buttons gives the full view.
+* Exceptions: VMW keeps its X axis (one period per row), so any scroll moves through the
+  file; the FSK level display zooms by octaves of bits per pixel (halving or doubling).
+
+**Windows made by an operation** open with the time span of the window they came from when
+the result has the same duration (a resampled result: the same seconds); the frequency zoom is
+kept only when the operation does not move frequencies (filters, Copy, Resample, limiter,
+derivative) and the band still fits. A source showing its whole record gives a result showing
+its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with their own view.
+
+Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
+window frames are 4 points wide in the colour of their file.
 
 ### Lower toolbar
 
@@ -394,7 +418,10 @@ Open it with the popup menu → **Wave Form module**. It is a min/max-decimated 
 and |z| for I/Q signals) with:
 
 * left-drag to set the V markers (shared with the sonogram), with the F/G/D/E readout;
-* Zoom to V, Full, Auto Y or Scale / Offset, Full screen;
+* Zoom to V, Full, Auto Y or Scale / Offset, Full screen; the red ✕ shows the whole signal
+  (vertical scale 1);
+* the wheel as in every plot: scroll pans, pinch or ⌘ + wheel zooms at the pointer,
+  ⌥ + wheel changes the vertical scale; a double-click hides this window's V markers (again: shows them);
 * **LPF** (cut-off, cycles), **HPF** / DC block;
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
@@ -511,6 +538,8 @@ and in saved files).
   four levels).
 * Bits: Natural / Gray / APCO-25 / custom map, Invert, Differential; 0/1, bytes, HEX `x` or
   code map; an inversion check (run lengths); Copy / Save / **Bit viewer**.
+* Level display: scroll moves through the symbols, pinch or ⌘ + wheel zooms by octaves of bits
+  per pixel around the pointer; the red ✕ goes back to the automatic X scale (all symbols).
 
 ### AOF
 
@@ -744,7 +773,10 @@ signals-analyzer --screenshot shot.png --size 1400x900 \
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
 * **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
   Quick.
-* **Double-click** on the sonogram toggles the markers instead of SA's "combine markers".
+* **Double-click** in a plot hides that window's markers (a second one brings them back)
+  instead of SA's "combine markers".
+* The WF window has no time scale, so dragging on a scale (both markers at once) is only in the
+  sonogram, Harmonics and Spectrum windows.
 * **PhasePlane AFC**: with about 5 Hz/s carrier drift plus a large carrier error, PSK-8/16 can
   rarely (4 of 72 runs) lock exactly Br/M off with both lamps green; see the `phaseplane`
   module documentation.

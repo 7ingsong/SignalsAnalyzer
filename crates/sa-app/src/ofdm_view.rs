@@ -187,6 +187,13 @@ pub struct OfdmWin {
     prefill: Option<sa_core::OfdmInfo>,
     /// Triangle map scale, samples per pixel (`None` = auto).
     tri_spp: Option<f32>,
+    /// Triangle map pan, samples from the apex-centred view (the map is circular, U-10).
+    tri_pan: f64,
+    /// (prep, LU, LG, LS) of the triangle `tri_pan` belongs to: a new triangle of another
+    /// symbol starts centred on its apex again (stepping the start keeps the pan, O-5).
+    tri_shape: Option<(u64, usize, usize, u64)>,
+    /// The review plot's full-view button was pressed (U-3).
+    review_full: bool,
     /// Constellation of all symbols (otherwise `const_span` symbols around the current one).
     const_all: bool,
     const_span: usize,
@@ -348,6 +355,9 @@ impl OfdmWin {
             adp_for: None,
             prefill: None,
             tri_spp: None,
+            tri_pan: 0.0,
+            tri_shape: None,
+            review_full: false,
             const_all: false,
             const_span: 200,
             review_start: 0,
@@ -889,6 +899,11 @@ impl OfdmWin {
                     self.exact_ls = Some(e);
                 }
                 self.tri_job_key = None;
+                let shape = (v.0.0, v.0.1, v.0.2, v.0.3);
+                if self.tri_shape != Some(shape) {
+                    self.tri_shape = Some(shape);
+                    self.tri_pan = 0.0;
+                }
                 self.tri_cache = Some(v);
                 if self.ch_from_tri && self.tri_cache.as_ref().map(|c| c.0) == self.tri_key() {
                     self.ch_from_tri = false;
@@ -1357,6 +1372,10 @@ impl OfdmWin {
                         .suffix(" samples/px"),
                 );
             }
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.tri_spp = None;
+                self.tri_pan = 0.0;
+            }
         });
         let spp = self
             .tri_spp
@@ -1366,7 +1385,7 @@ impl OfdmWin {
         let v0 = if span >= nv as f64 - 1e-9 {
             0.0
         } else {
-            t.apex - span / 2.0
+            t.apex - span / 2.0 + self.tri_pan
         };
         let size = Vec2::new(width, (h * 0.42).max(140.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
@@ -1405,22 +1424,31 @@ impl OfdmWin {
             self.marker = Some(i.rem_euclid(t.ls));
         }
         if resp.hovered() {
-            let (d, wheel) = ui.input(|i| {
-                (
-                    f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
-                        - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32),
-                    i.smooth_scroll_delta.y,
-                )
+            let d = ui.input(|i| {
+                f64::from(i.key_pressed(egui::Key::ArrowRight) as i32)
+                    - f64::from(i.key_pressed(egui::Key::ArrowLeft) as i32)
             });
             if d != 0.0
                 && let Some(m) = self.marker
             {
                 self.marker = Some((m + d).rem_euclid(t.ls));
             }
-            if wheel != 0.0 {
-                let z = (1.0 - wheel * 0.004).clamp(0.5, 2.0);
-                self.tri_spp = Some((spp * z).clamp(0.02, fit.max(0.02)));
-            }
+        }
+        // Wheel / trackpad (U-10): scroll pans the (circular) map, pinch or Cmd/Ctrl + wheel
+        // zooms around the pointer.
+        let w = crate::plot_util::read_wheel(ui, resp.hovered());
+        if w.zoom_x != 1.0 {
+            let new = (spp / w.zoom_x as f32).clamp(0.02, fit.max(0.02));
+            // From the first sample actually shown (0 in the fitted view, not the apex
+            // centring): the sample under the pointer (or the centre) stays there.
+            let x = resp
+                .hover_pos()
+                .map_or(f64::from(width) / 2.0, |p| f64::from(p.x - rect.left()));
+            self.tri_pan = tri_pan_for_zoom(v0, spp, new, x, t.apex, width, nv);
+            self.tri_spp = Some(new);
+        }
+        if w.pan != 0.0 && span < nv as f64 - 1e-9 {
+            self.tri_pan = (self.tri_pan - f64::from(w.pan * spp)).rem_euclid(nv as f64);
         }
         if let Some(m) = self.marker
             && visible(m)
@@ -1459,7 +1487,11 @@ impl OfdmWin {
             let max = n.saturating_sub(REVIEW_LEN);
             ui.add(egui::Slider::new(&mut self.review_start, 0..=max).text("start"))
                 .on_hover_text("Monitor window of 1024 samples (O-6)");
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.review_full = true;
+            }
         });
+        let review_full = std::mem::take(&mut self.review_full);
         let Some(pr) = &self.prep else {
             return;
         };
@@ -1468,27 +1500,33 @@ impl OfdmWin {
         let pts: PlotPoints<'_> = (a..b).map(|i| [i as f64, f64::from(pr.z[i].re)]).collect();
         let ls = t.ls;
         let apex0 = self.tri_start as f64 + t.apex;
-        Plot::new(("ofdm_review", self.id))
+        let plot = Plot::new(("ofdm_review", self.id))
             .height(ui.available_height().max(80.0))
-            .show_axes([true, false])
-            .allow_scroll(false)
-            .show(ui, |pu| {
-                pu.line(Line::new("signal", pts).color(CYAN));
-                // CP of every symbol in view: from apex − LG to apex.
-                let k0 = ((a as f64 - apex0) / ls).floor() as i64;
-                let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
-                let inside = |x: f64| x >= a as f64 && x < b as f64;
-                for k in k0..=k1 {
-                    let u = apex0 + k as f64 * ls;
-                    if inside(u) {
-                        pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
-                    }
-                    let cs = u - c.lg as f64;
-                    if inside(cs) {
-                        pu.vline(VLine::new("CP start", cs).color(GREEN.gamma_multiply(0.5)));
-                    }
+            .show_axes([true, false]);
+        let spec = crate::plot_util::NavSpec {
+            id: egui::Id::unique(("ofdm_review_nav", self.id)),
+            full_x: (a as f64, (b.max(a + 2) - 1) as f64),
+            min_span_x: 4.0,
+            full_y: None,
+            full_now: review_full,
+        };
+        crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+            pu.line(Line::new("signal", pts).color(CYAN));
+            // CP of every symbol in view: from apex − LG to apex.
+            let k0 = ((a as f64 - apex0) / ls).floor() as i64;
+            let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
+            let inside = |x: f64| x >= a as f64 && x < b as f64;
+            for k in k0..=k1 {
+                let u = apex0 + k as f64 * ls;
+                if inside(u) {
+                    pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
                 }
-            });
+                let cs = u - c.lg as f64;
+                if inside(cs) {
+                    pu.vline(VLine::new("CP start", cs).color(GREEN.gamma_multiply(0.5)));
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------------- ADP
@@ -2645,9 +2683,34 @@ impl OfdmWin {
     }
 }
 
+/// The triangle map zoomed from `spp` to `new` samples/px (U-10): the pan (relative to the
+/// apex-centred view of [`OfdmWin::triangle_panel`]) that keeps the sample at point `x` of the
+/// view starting at `v0` (the first sample actually shown) at the same point.
+fn tri_pan_for_zoom(v0: f64, spp: f32, new: f32, x: f64, apex: f64, width: f32, nv: usize) -> f64 {
+    let v0_new = v0 + x * f64::from(spp - new);
+    let centred = apex - f64::from(width * new) / 2.0;
+    (v0_new - centred).rem_euclid(nv.max(1) as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-10: zooming the triangle map keeps the sample under the pointer, also on the first
+    /// zoom from the fitted view (which starts at sample 0, not at the apex centring).
+    #[test]
+    fn triangle_zoom_keeps_the_pointer_sample() {
+        let (nv, width, apex) = (1000usize, 500.0f32, 700.0);
+        // Fitted: 2 samples/px from sample 0; the pointer at point 100 = sample 200.
+        let pan = tri_pan_for_zoom(0.0, 2.0, 0.5, 100.0, apex, width, nv);
+        let v0 = apex - f64::from(width * 0.5) / 2.0 + pan;
+        let under = (v0 + 100.0 * 0.5).rem_euclid(nv as f64);
+        assert!((under - 200.0).abs() < 1e-9, "{under}");
+        // Zoomed already (v0 = 300): zoom in again at point 40.
+        let pan = tri_pan_for_zoom(300.0, 0.5, 0.25, 40.0, apex, width, nv);
+        let v0 = apex - f64::from(width * 0.25) / 2.0 + pan;
+        assert!(((v0 + 40.0 * 0.25).rem_euclid(nv as f64) - 320.0).abs() < 1e-9);
+    }
 
     #[test]
     fn assumed_banner_reads_rotation_assumed() {

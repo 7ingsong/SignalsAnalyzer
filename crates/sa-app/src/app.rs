@@ -30,6 +30,10 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 mod g10_tests;
 mod session;
 mod tours;
+#[cfg(test)]
+mod u10_tester_tests;
+#[cfg(test)]
+mod u10_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 
@@ -708,6 +712,7 @@ impl SaApp {
         let info = signal.info.clone();
         // U-1: the DC offset removed by this document's operation (or its open), for Info.
         let dc = sa_analysis::ops::removed_dc(&op);
+        let op_name = op.name.clone();
         // The level band follows the chain of operations (a Copy of an up-sampled record
         // keeps the original band).
         let level_band = sa_analysis::levels::level_band_inherited(
@@ -767,6 +772,18 @@ impl SaApp {
         sono.dc = dc;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
+        // U-4: a new derived window opens with its source window's zoom and time span where
+        // they still apply (not for Redo / Reopen / sessions, nor over an explicit startup
+        // view, nor for a Lag result of ACF / CCF: its axis is a lag, not the source's time).
+        let inherit_src = parent.filter(|_| {
+            reuse_id.is_none()
+                && open_as != OpenAs::Lag
+                && self.startup_view.view_time.is_none()
+                && self.startup_view.view_freq.is_none()
+        });
+        if let Some(pv) = inherit_src.and_then(|p| self.views.get(&p)) {
+            sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+        }
         if parent.is_none()
             && let Some(shot) = &self.screenshot
             && let Some(node) = self.graph.get_mut(id)
@@ -801,6 +818,11 @@ impl SaApp {
                 };
                 let mut w = WaveView::new(id.0, &node.signal, mode);
                 w.is_main = true;
+                if mode == WaveMode::Signal
+                    && let Some(span) = inherit_src.and_then(|p| self.wave_span_of(p, &info))
+                {
+                    w.set_time_span(span);
+                }
                 Some(w)
             }
         };
@@ -2790,7 +2812,7 @@ impl SaApp {
 
     /// File › Export image… of window `id`: ask for the file, raise the window and save its
     /// content in a few frames (E-4).
-    fn export_image(&mut self, ctx: &egui::Context, id: Id) {
+    fn export_image(&mut self, _ctx: &egui::Context, id: Id) {
         let title = self.mdi.windows().iter().find(|w| w.id == id).map_or_else(
             || "window".to_string(),
             |w| short_title(&w.title).to_string(),
@@ -2816,7 +2838,7 @@ impl SaApp {
         }
         // The export reads the main window's pixels: a floating window is docked first.
         self.mdi.dock(id);
-        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        self.mdi.request_raise(id);
         self.image_export.start(id, path);
     }
 
@@ -3710,10 +3732,57 @@ impl SaApp {
             self.colors.assign(*root, roots.iter().copied());
         }
         let mut tints: Vec<(Id, Option<Color32>)> = Vec::new();
+        // The document window each window belongs to (stacking, `mdi::ZOrder`): a result
+        // to its source, the WF and the modules to their document.
+        let mut owners: Vec<(Id, Option<Id>)> = Vec::new();
         for id in self.graph.ids() {
             let c = self.doc_color(id);
             tints.push((doc_window_id(id), c));
             tints.push((wave_window_id(id), c));
+            let parent = self.graph.get(id).and_then(|n| n.parent);
+            owners.push((doc_window_id(id), parent.map(doc_window_id)));
+            owners.push((wave_window_id(id), Some(doc_window_id(id))));
+        }
+        let own = |d: DocId| Some(doc_window_id(d));
+        for (w, d) in self
+            .spectra
+            .iter()
+            .map(|x| (Id::unique(("spectrum", x.id)), own(x.doc)))
+            .chain(
+                self.phaseplanes
+                    .iter()
+                    .map(|x| (Id::unique(("phaseplane", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.harmonics
+                    .iter()
+                    .map(|x| (Id::unique(("harmonics", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.aofs
+                    .iter()
+                    .map(|x| (Id::unique(("aof", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.fsks
+                    .iter()
+                    .map(|x| (Id::unique(("fsk", x.id)), own(x.doc))),
+            )
+            .chain(
+                self.bitwins
+                    .iter()
+                    .map(|x| (Id::unique(("bits", x.id)), x.doc.and_then(own))),
+            )
+            .chain(
+                self.ofdms
+                    .iter()
+                    .map(|x| (Id::unique(("ofdm", x.id)), own(x.doc))),
+            )
+        {
+            owners.push((w, d));
+        }
+        for (w, d) in owners {
+            self.mdi.set_owner(w, d);
         }
         let win = |kind: &str, w: u64| Id::unique((kind, w));
         for w in &self.spectra {
@@ -3743,12 +3812,14 @@ impl SaApp {
     }
 
     fn doc_windows(&mut self, ctx: &egui::Context) {
+        // One z-order step per frame (see `mdi::ZOrder`): the focused document, above it the
+        // windows of it opened this frame, then the explicit raises (WF, `<==`).
         if let Some(id) = self.focus.take() {
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, doc_window_id(id)));
+            self.mdi.request_focus(doc_window_id(id));
             self.active = Some(id);
         }
         for w in std::mem::take(&mut self.raise) {
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, w));
+            self.mdi.request_raise(w);
         }
         let top = ctx.top_layer_id();
         // A floating window with the keyboard focus makes its document the active one.
@@ -3897,6 +3968,27 @@ impl SaApp {
                 .map(|n| format!("close {}", short_title(&n.title)))
                 .unwrap_or_default();
             self.close_docs(&[id], Some(label));
+        }
+    }
+
+    /// U-4: the visible time span (s) a derived WF window of `info` takes over from its
+    /// source document `src`: the source's WF view (if it shows a WF and is zoomed), else the
+    /// sonogram's visible span; only when the result has the source's duration (a resampled
+    /// result too: the same seconds).
+    fn wave_span_of(&self, src: DocId, info: &sa_core::SignalInfo) -> Option<(f64, f64)> {
+        let (pv, pn) = (self.views.get(&src)?, self.graph.get(src)?);
+        let pinfo = &pn.signal.info;
+        let tol = 2.0 / info.sample_rate.min(pinfo.sample_rate).max(1e-9);
+        if (info.duration_secs() - pinfo.duration_secs()).abs() > tol {
+            return None;
+        }
+        let dur = pinfo.duration_secs();
+        match pv.wave.as_ref() {
+            Some(w) if pv.body != OpenAs::Sonogram || pv.wave_open => w.time_span(),
+            _ => {
+                let (a, b) = pv.sono.time_span();
+                (a > 0.0 || b < dur).then_some((a.max(0.0), b.min(dur)))
+            }
         }
     }
 
@@ -4465,8 +4557,9 @@ impl SaApp {
                 ui.heading("Markers and mouse");
                 ui.label(crate::markers::HINT);
                 ui.label(
-                    "Wheel / two-finger scroll: pan time · Cmd/Ctrl + wheel or pinch: zoom time · \
-                     Alt/Option + wheel: zoom frequency · right click: popup menu · Info \
+                    "Every plot: wheel / two-finger scroll pans along X · Cmd/Ctrl + wheel or \
+                     pinch zooms X · Alt/Option + wheel zooms Y (sonogram: frequency) · the red \
+                     ✕ button: full view · right click: popup menu · Info \
                      overlay: click Br or Sc to edit · floating labels: drag with the left \
                      button, right click removes",
                 );
@@ -4848,6 +4941,10 @@ impl eframe::App for SaApp {
         let ctx = ui.ctx().clone();
         // Keyboard commands (X-2), on the windows of the last frame.
         self.mdi.begin_frame();
+        // The stacking requested in the last frame, before any window is shown (the owners
+        // of windows opened last frame first).
+        self.update_tints();
+        self.mdi.apply_z_order(&ctx);
         // Floating windows need native OS windows; screenshot mode shows them docked (G-10).
         self.mdi.multi_viewport = self.screenshot.is_none() && !ctx.embed_viewports();
         self.mdi.float_input = Some(commands::dispatch_floating);

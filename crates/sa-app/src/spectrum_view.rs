@@ -55,13 +55,25 @@ pub struct SpectrumWin {
     all_peaks: SpectrumPeaks,
     ranking: PeakRanking,
     markers: Option<(f64, f64)>,
+    /// Fl/Fu hidden by a double-click (U-2).
+    marker_stash: Option<(f64, f64)>,
     drag: Option<f64>,
+    /// Both markers dragged on the frequency scale (U-5): markers and frequency at the press.
+    move_both: Option<((f64, f64), f64)>,
+    /// The full-view button was pressed (U-3).
+    full_now: bool,
     npeaks: usize,
     peaks: Vec<SpectralPeak>,
     linear: bool,
     beta: f64,
     pending_x: Option<(f64, f64)>,
     readout: String,
+    /// Screen rectangle of the plot in the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_plot: egui::Rect,
+    /// Visible frequency range in the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_x: (f64, f64),
     zoomed_once: bool,
 }
 
@@ -127,13 +139,18 @@ impl SpectrumWin {
             all_peaks: SpectrumPeaks::default(),
             ranking: PeakRanking::Prominence,
             markers: None,
+            marker_stash: None,
             drag: None,
+            move_both: None,
+            full_now: false,
             npeaks: 10,
             peaks: Vec::new(),
             linear: false,
             beta: 8.0,
             pending_x: None,
             readout: String::new(),
+            last_plot: egui::Rect::NOTHING,
+            last_x: (0.0, 0.0),
             zoomed_once: false,
         }
     }
@@ -280,10 +297,8 @@ impl SpectrumWin {
             {
                 self.pending_x = Some((a, b));
             }
-            if ui.button("Full").clicked()
-                && let Some(r) = &self.result
-            {
-                self.pending_x = Some((r.f0, r.f0 + r.df * (r.db.len() - 1) as f64));
+            if crate::plot_util::zoom_reset_button(ui, self.result.is_some()) {
+                self.full_now = true;
             }
             if self.computing {
                 ui.spinner();
@@ -301,9 +316,7 @@ impl SpectrumWin {
         let unit = if linear { "" } else { " dB" };
         let plot = Plot::new(("sp_plot", self.id))
             .height(height)
-            .allow_boxed_zoom(false)
             .pan_pointer_button(PointerButton::Middle)
-            .allow_scroll(egui::Vec2b::new(true, false))
             .x_axis_label("frequency, Hz")
             .y_axis_label(if linear { "amplitude" } else { "level, dB" })
             .label_formatter(move |h| {
@@ -319,7 +332,18 @@ impl SpectrumWin {
         let mut drag = self.drag;
         let mut readout = String::new();
         let peaks = self.peaks.clone();
-        let resp = plot.show(ui, |pu| {
+        let full_x = self.full_x();
+        let spec = crate::plot_util::NavSpec {
+            id: egui::Id::unique(("sp_nav", self.id)),
+            full_x: full_x.unwrap_or((0.0, 0.0)),
+            min_span_x: self
+                .result
+                .as_ref()
+                .map_or(1e-9, |r| (r.df * 4.0).max(1e-9)),
+            full_y: None,
+            full_now: std::mem::take(&mut self.full_now),
+        };
+        let nav = crate::plot_util::nav_plot(ui, plot, spec, |pu| {
             if let Some((a, b)) = pending {
                 pu.set_plot_bounds_x(a..=b);
                 pu.set_auto_bounds(egui::Vec2b::new(false, true));
@@ -383,6 +407,77 @@ impl SpectrumWin {
                 drag = None;
             }
         });
+        // Drag on the frequency scale (U-5): between Fl and Fu moves both, on one moves it,
+        // elsewhere starts a new pair.
+        let tr = nav.plot.transform;
+        let xs = &nav.x_scale;
+        let press = ui.input(|i| i.pointer.press_origin());
+        if xs.drag_started()
+            && let Some(p) = press.or_else(|| xs.interact_pointer_pos())
+        {
+            let f = tr.value_from_position(p).x;
+            let px =
+                markers.map(|(a, c)| (tr.position_from_point_x(a), tr.position_from_point_x(c)));
+            self.move_both = None;
+            drag = match (
+                markers,
+                crate::markers::scale_hit(px, p.x, crate::markers::PICK_PX),
+            ) {
+                (Some((_, c)), crate::markers::ScaleHit::First) => Some(c),
+                (Some((a, _)), crate::markers::ScaleHit::Second) => Some(a),
+                (Some(m), crate::markers::ScaleHit::Between) => {
+                    self.move_both = Some((m, f));
+                    None
+                }
+                _ => Some(f),
+            };
+        }
+        if xs.dragged()
+            && let Some(p) = xs.interact_pointer_pos()
+        {
+            let f = tr.value_from_position(p).x;
+            if let Some((orig, at)) = self.move_both {
+                let lim = full_x.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                markers = Some(crate::markers::shift_pair(orig, f - at, lim));
+            } else if let Some(fixed) = drag {
+                markers = Some((fixed.min(f), fixed.max(f)));
+            }
+        }
+        if xs.drag_stopped() {
+            drag = None;
+            self.move_both = None;
+        }
+        // Cursor as on the sonogram's scales: between the markers → grab both, elsewhere
+        // (on a marker, or a new pair) → resize.
+        if xs.dragged() && self.move_both.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if xs.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if let Some(p) = xs.hover_pos() {
+            let px =
+                markers.map(|(a, c)| (tr.position_from_point_x(a), tr.position_from_point_x(c)));
+            ui.ctx().set_cursor_icon(
+                match crate::markers::scale_hit(px, p.x, crate::markers::PICK_PX) {
+                    crate::markers::ScaleHit::Between => egui::CursorIcon::Grab,
+                    _ => egui::CursorIcon::ResizeHorizontal,
+                },
+            );
+        }
+        // New markers: a double-click no longer brings back the old ones.
+        if nav.plot.response.drag_started_by(PointerButton::Primary)
+            || xs.drag_started_by(PointerButton::Primary)
+        {
+            self.marker_stash = None;
+        }
+        // Double-click in the plot: Fl/Fu off, again: back on (U-2).
+        if nav.plot.response.double_clicked() {
+            drag = None;
+            self.move_both = None;
+            crate::markers::toggle_pair(&mut markers, &mut self.marker_stash);
+        }
+        let resp = nav.plot;
+        self.last_plot = resp.response.rect;
+        self.last_x = (tr.bounds().min()[0], tr.bounds().max()[0]);
         self.markers = markers;
         self.drag = drag;
         self.readout = readout;
@@ -417,6 +512,36 @@ impl SpectrumWin {
                 ui.close();
             }
         });
+    }
+
+    /// Frequency range of the computed spectrum.
+    pub(crate) fn full_x(&self) -> Option<(f64, f64)> {
+        let r = self.result.as_ref()?;
+        (r.db.len() > 1).then(|| (r.f0, r.f0 + r.df * (r.db.len() - 1) as f64))
+    }
+
+    /// Set the Fl/Fu markers (tests).
+    #[cfg(test)]
+    pub fn set_markers(&mut self, m: Option<(f64, f64)>) {
+        self.markers = m;
+    }
+
+    /// Screen rectangle of the plot in the last frame (tests).
+    #[cfg(test)]
+    pub fn last_plot(&self) -> egui::Rect {
+        self.last_plot
+    }
+
+    /// Visible frequency range of the last frame (tests).
+    #[cfg(test)]
+    pub fn view_x(&self) -> (f64, f64) {
+        self.last_x
+    }
+
+    /// The Fl/Fu markers (tests).
+    #[cfg(test)]
+    pub fn markers(&self) -> Option<(f64, f64)> {
+        self.markers
     }
 
     fn peak_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SpectrumAction>) {
