@@ -27,9 +27,7 @@ pub fn load_doc(file: &PathBuf, raw: &RawArgs, channel: u16) -> Result<Doc> {
     let (signal, meta) = if raw.is_sigmf(file) {
         // One open: samples and metadata.
         let rec = crate::open_sigmf(file, raw)?;
-        let s = rec
-            .read_signal(channel)
-            .with_context(|| format!("reading {}", file.display()))?;
+        let s = crate::read_sigmf(&rec, raw, channel, file)?;
         centre = rec.meta.centre_frequency();
         (s, rec.meta.sa_meta)
     } else {

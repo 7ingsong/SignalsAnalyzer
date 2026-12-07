@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{Error, Result};
 use crate::raw::{MAX_CHANNELS, RawFile, RawFormat};
 use crate::sample::{Endianness, SampleType};
+use crate::segment::{Extent, Segment};
 
 /// Extension of the metadata file of a pair.
 pub const META_EXT: &str = "sigmf-meta";
@@ -919,17 +920,40 @@ impl Recording {
         channel: u16,
         progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
     ) -> Result<Signal> {
+        self.read_segment_with_progress(channel, None, progress)
+    }
+
+    /// The sample data: frames, frame size (all channels) and rate (U-7).
+    pub fn extent(&self) -> Extent {
+        Extent {
+            frames: self.frames(),
+            frame_bytes: self.meta.frame_bytes() as u64,
+            sample_rate: self.meta.sample_rate,
+        }
+    }
+
+    /// Like [`Recording::read_signal_with_progress`], reading only the frames of `segment`
+    /// (clamped to the recording; `None`: all) straight from their position in the data file
+    /// (U-7). With capture headers inside the data, only the captures the segment touches are
+    /// read.
+    pub fn read_segment_with_progress(
+        &self,
+        channel: u16,
+        segment: Option<Segment>,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<Signal> {
         if channel >= self.meta.num_channels {
             return Err(Error::ChannelOutOfRange {
                 channel,
                 channels: self.meta.num_channels,
             });
         }
+        let seg = segment.map(|s| s.clamp(self.frames()));
         let mut sig = if self.segments.is_empty() {
             RawFile::open(&self.data_path, self.format(channel))?
-                .read_signal_with_progress(progress)?
+                .read_segment_with_progress(seg, progress)?
         } else {
-            self.read_segments(channel, progress)?
+            self.read_segments(channel, seg, progress)?
         };
         sig.info.source = self.name.clone();
         sig.info.source_path = Some(self.path.clone());
@@ -937,46 +961,76 @@ impl Recording {
         Ok(sig)
     }
 
-    /// Decode the capture segments one by one and concatenate them (headers between them
-    /// skipped).
+    /// Decode the capture segments (the parts of them inside `seg`, all with `None`) one by
+    /// one and concatenate them (headers between them skipped).
     fn read_segments(
         &self,
         channel: u16,
+        seg: Option<Segment>,
         progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
     ) -> Result<Signal> {
-        let total = self.data_len.max(1) as f32;
-        let mut done = 0u64;
-        let mut parts = Vec::with_capacity(self.segments.len());
-        let mut first: Option<Signal> = None;
+        let fb = self.meta.frame_bytes() as u64;
+        let want = seg.unwrap_or(Segment::new(0, self.frames()));
+        // (byte start, byte len, frames of it to read) of every capture touched.
+        let mut reads = Vec::with_capacity(self.segments.len());
+        let mut f0 = 0u64;
         for &(s, l) in &self.segments {
+            let f1 = f0 + l / fb;
+            let (a, b) = (want.start.max(f0), want.end().min(f1));
+            if a < b {
+                reads.push((s, l, Segment::new(a - f0, b - a)));
+            }
+            f0 = f1;
+        }
+        let total = reads.iter().map(|r| r.2.len).sum::<u64>().max(1) as f32;
+        let mut done = 0u64;
+        let mut parts = Vec::with_capacity(reads.len());
+        let mut first: Option<Signal> = None;
+        for (s, l, part) in reads {
             let fmt = RawFormat {
                 data_start: s,
                 data_len: Some(l),
                 ..self.format(channel)
             };
             let base = done as f32 / total;
-            let w = l as f32 / total;
+            let w = part.len as f32 / total;
             let sig = RawFile::open(&self.data_path, fmt)?
-                .read_signal_with_progress(&mut |f| progress(base + w * f))?;
-            done += l;
+                .read_segment_with_progress(Some(part), &mut |f| progress(base + w * f))?;
+            done += part.len;
             parts.push(sig.samples.clone());
             first.get_or_insert(sig);
         }
-        let mut sig = first.ok_or_else(|| invalid("no capture segment"))?;
-        sig.samples = match &sig.samples {
-            Samples::Real(_) => Samples::Real(
-                parts
-                    .iter()
-                    .flat_map(|p| p.as_real().unwrap_or(&[]).iter().copied())
-                    .collect(),
-            ),
-            Samples::Complex(_) => Samples::Complex(
-                parts
-                    .iter()
-                    .flat_map(|p| p.as_complex().unwrap_or(&[]).iter().copied())
-                    .collect(),
-            ),
+        let mut sig = match first {
+            Some(s) => s,
+            // Nothing inside the segment (empty, or past the end): an empty signal.
+            None => {
+                let samples = if self.meta.datatype.complex {
+                    Samples::Complex(Vec::new().into())
+                } else {
+                    Samples::Real(Vec::new().into())
+                };
+                if progress(1.0).is_break() {
+                    return Err(Error::Cancelled);
+                }
+                Signal::new(samples, self.meta.sample_rate, self.name.clone())
+            }
         };
+        if parts.len() > 1 {
+            sig.samples = match &sig.samples {
+                Samples::Real(_) => Samples::Real(
+                    parts
+                        .iter()
+                        .flat_map(|p| p.as_real().unwrap_or(&[]).iter().copied())
+                        .collect(),
+                ),
+                Samples::Complex(_) => Samples::Complex(
+                    parts
+                        .iter()
+                        .flat_map(|p| p.as_complex().unwrap_or(&[]).iter().copied())
+                        .collect(),
+                ),
+            };
+        }
         sig.info.len = sig.samples.len();
         Ok(sig)
     }

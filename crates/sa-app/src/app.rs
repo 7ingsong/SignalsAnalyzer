@@ -210,6 +210,10 @@ pub struct SaApp {
     active: Option<DocId>,
     jobs: Vec<PendingJob>,
     channel_prompt: Option<ChannelPrompt>,
+    /// Open a segment of a large file (U-7).
+    segment_dialog: Option<crate::segment_dialog::SegmentDialog>,
+    /// The next load of this file asks for a segment (Segment… of the explorer).
+    ask_segment: Option<PathBuf>,
     /// SA's Open file explorer (F-1, F-3).
     explorer: crate::explorer::Explorer,
     errors: Vec<String>,
@@ -433,6 +437,8 @@ impl SaApp {
             active: None,
             jobs: Vec::new(),
             channel_prompt: None,
+            segment_dialog: None,
+            ask_segment: None,
             explorer: crate::explorer::Explorer::new(opts.screenshot.is_none()),
             errors: Vec::new(),
             show_about: false,
@@ -643,9 +649,23 @@ impl SaApp {
         });
     }
 
+    /// Load a file: whole, or the segment dialog first for a large file (or after Segment…
+    /// of the explorer, U-7).
     fn start_load(&mut self, path: PathBuf, source: LoadSource) {
+        let ask = if self.ask_segment.as_ref() == Some(&path) {
+            self.ask_segment = None;
+            loader::SegmentAsk::Ask
+        } else {
+            loader::SegmentAsk::Auto
+        };
+        self.start_load_with(path, source, ask);
+    }
+
+    fn start_load_with(&mut self, path: PathBuf, source: LoadSource, ask: loader::SegmentAsk) {
         let label = format!("Loading {}", Self::file_name(&path));
-        let handle = sa_jobs::spawn(label.clone(), move |ctx| loader::load(path, source, ctx));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::load_with(path, source, ask, ctx)
+        });
         self.jobs.push(PendingJob {
             label,
             handle,
@@ -718,7 +738,7 @@ impl SaApp {
                 let id = self.graph.insert(parent, op, signal, params, title);
                 let recipe = match source {
                     Some(src) => Some(sa_session::Recipe::Open {
-                        source: self.history.source_index(&src.path, &src.open),
+                        source: self.history.source_index(&src.path, &src.open, src.segment),
                     }),
                     None => recipe,
                 };
@@ -1709,6 +1729,23 @@ impl SaApp {
                         self.start_load(path, LoadSource::Raw(format));
                     } else {
                         self.explorer.show_file(&path, Some(format));
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::NeedsSegment {
+                    path,
+                    source,
+                    extent,
+                })) => {
+                    if extent.frames == 0 {
+                        self.start_load_with(path, source, loader::SegmentAsk::Whole);
+                    } else if self.screenshot.is_some() {
+                        // Screenshot mode never asks: the default segment.
+                        let seg = extent.default_segment(sa_io::LARGE_FILE_BYTES);
+                        self.start_load_with(path, source, loader::SegmentAsk::Use(seg));
+                    } else {
+                        self.segment_dialog = Some(crate::segment_dialog::SegmentDialog::new(
+                            path, source, extent,
+                        ));
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Loaded(l))) => {
@@ -4258,6 +4295,25 @@ impl SaApp {
         }
     }
 
+    /// The segment dialog (U-7).
+    fn segment_modal(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.segment_dialog else {
+            return;
+        };
+        let Some(out) = d.show(ctx) else {
+            return;
+        };
+        self.segment_dialog = None;
+        if let crate::segment_dialog::SegmentOutcome::Open {
+            path,
+            source,
+            segment,
+        } = out
+        {
+            self.start_load_with(path, source, loader::SegmentAsk::Use(segment));
+        }
+    }
+
     fn channel_modal(&mut self, ctx: &egui::Context) {
         let Some(p) = &mut self.channel_prompt else {
             return;
@@ -4848,7 +4904,13 @@ impl eframe::App for SaApp {
         self.poll_pending_bits();
         self.track_edits(&ctx);
         self.channel_modal(&ctx);
+        self.segment_modal(&ctx);
         if let Some(a) = self.explorer.ui(&ctx) {
+            self.ask_segment = self.explorer.take_segment_request().then(|| match &a {
+                crate::explorer::ExplorerAction::OpenHeader(p)
+                | crate::explorer::ExplorerAction::OpenData(p, _)
+                | crate::explorer::ExplorerAction::OpenSigmf { path: p, .. } => p.clone(),
+            });
             match a {
                 crate::explorer::ExplorerAction::OpenHeader(p) => self.open_wav(p),
                 crate::explorer::ExplorerAction::OpenData(p, f) => {

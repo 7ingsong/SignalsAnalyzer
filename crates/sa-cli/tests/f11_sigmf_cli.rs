@@ -826,6 +826,7 @@ fn session_replay_sigmf_sources() {
             channel: 0,
         },
         fingerprint: None,
+        segment: None,
     });
     ses.sources.push(SourceRecord {
         path: pdata.clone(),
@@ -834,6 +835,7 @@ fn session_replay_sigmf_sources() {
             channel: 1,
         },
         fingerprint: None,
+        segment: None,
     });
     ses.fingerprint_sources();
     ses.nodes = vec![
@@ -911,6 +913,7 @@ fn session_fingerprint_detects_changed_sigmf_data() {
             channel: 0,
         },
         fingerprint: None,
+        segment: None,
     });
     ses.fingerprint_sources();
     ses.nodes = vec![NodeRecord {

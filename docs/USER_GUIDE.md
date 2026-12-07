@@ -128,6 +128,36 @@ signals-analyzer rec_48000SPS.cf32               # explorer with Use options pre
 signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
 ```
 
+### Large files: open a segment
+
+A file with more than **300 MB** of sample data (WAV, raw / SDR, SigMF) does not load whole.
+The **Open a segment** dialog asks which part to read:
+
+* **Start, s** and **Duration, s**, each with an `hh:mm:ss.mmm` read-out, and the end time.
+* **Start / Previous / Next / End** move the segment by one duration. Next and End stop with
+  the segment ending at the end of the file; Previous and Start stop at the beginning.
+* The bar shows the whole file with the segment highlighted. Click or drag on it to move the
+  segment.
+* The default is the first segment of the largest duration that fits in 300 MB (rounded down to
+  whole seconds). A longer segment is allowed, with a warning about memory.
+
+Only the segment is read, straight from its position in the file; the rest of the file is never
+read. For a smaller file, the **Segment…** button of the Open file explorer opens the same
+dialog.
+
+The window title shows the segment, e.g. `rec.cf32 [00:10:00.000 + 00:05:00.000]`. The time
+axes start at 0 at the segment's start; Info shows where the segment is in the file
+(**Segment**, **Segment offset**). Sessions, Undo of a close and History ▸ Reopen read the same
+segment again, and the session's fingerprint of the source covers the samples of the segment.
+
+On the command line, `sa info`, `sa sonogram` and `sa op` take `--start SECONDS` and
+`--duration SECONDS` (default: to the end of the file):
+
+```sh
+sa info rec.sigmf-meta --start 600 --duration 300      # statistics of the segment
+sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
+```
+
 ## The sonogram window
 
 ### Upper toolbar

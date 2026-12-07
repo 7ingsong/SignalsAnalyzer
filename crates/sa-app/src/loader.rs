@@ -46,6 +46,20 @@ pub enum LoadSource {
     Sigmf { recording: usize, channel: u16 },
 }
 
+/// Whether a file opens whole or as a segment (U-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SegmentAsk {
+    /// Whole, unless its data is over [`sa_io::LARGE_FILE_BYTES`]: then the segment dialog.
+    #[default]
+    Auto,
+    /// Always the segment dialog (Segment… of the Open file explorer).
+    Ask,
+    /// Whole, whatever the size (a generated signal, already in memory).
+    Whole,
+    /// Only this segment.
+    Use(sa_io::Segment),
+}
+
 /// Prefix of the info-panel lines that go into the collapsible "Metadata" section (SigMF
 /// extension keys): `"Metadata\u{1f}tracker:doppler"`.
 pub const METADATA_KEY: &str = "Metadata\u{1f}";
@@ -64,6 +78,12 @@ pub enum JobResult {
         /// The format comes from a WAV header (forced with `--raw` / `--data-start` /
         /// `--prescale`).
         wav: bool,
+    },
+    /// The file is large (or Segment… asked): the segment dialog picks what to read (U-7).
+    NeedsSegment {
+        path: PathBuf,
+        source: LoadSource,
+        extent: sa_io::Extent,
     },
     /// Signal decoded, or produced by an operation (`Loaded::parent` set).
     Loaded(Box<Loaded>),
@@ -258,7 +278,7 @@ pub fn run_session_check(path: PathBuf, _ctx: &JobContext) -> JobBody {
 pub fn run_session_save(path: PathBuf, mut s: sa_session::Session, ctx: &JobContext) -> JobBody {
     for src in &mut s.sources {
         ctx.check()?;
-        if let Ok(f) = sa_session::Fingerprint::of(&src.path) {
+        if let Ok(f) = src.fingerprint_now(&src.path) {
             src.fingerprint = Some(f);
         }
     }
@@ -297,6 +317,8 @@ pub struct Loaded {
 pub struct SourceSpec {
     pub path: PathBuf,
     pub open: sa_session::OpenSpec,
+    /// Only this segment was read (U-7); `None`: the whole file.
+    pub segment: Option<sa_io::Segment>,
 }
 
 /// Value of a finished job; `Err` is a user-facing error message.
@@ -348,17 +370,113 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
         }))
 }
 
-/// Decode a file and compute its overview.
+/// Decode a file and compute its overview; a file with more than
+/// [`sa_io::LARGE_FILE_BYTES`] of data asks for a segment first (U-7).
 pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
+    load_with(path, source, SegmentAsk::Auto, ctx)
+}
+
+/// How `source` is recorded in a session.
+pub fn open_spec(source: LoadSource) -> sa_session::OpenSpec {
+    match source {
+        LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
+        LoadSource::Raw(f) => sa_session::OpenSpec::raw(&f),
+        LoadSource::Sigmf { recording, channel } => {
+            sa_session::OpenSpec::Sigmf { recording, channel }
+        }
+    }
+}
+
+/// Window title of a segment: `name [00:10:00.000 + 00:05:00.000]`.
+pub fn segment_title(name: &str, seg: sa_io::Segment, sample_rate: f64) -> String {
+    format!("{name} [{}]", seg.label(sample_rate))
+}
+
+/// Info-panel lines of a segment: where it is in the file (the time axes of the window start
+/// at 0 at the segment's start). `file_frames`: the length of the whole file, when known.
+pub fn segment_details(
+    seg: sa_io::Segment,
+    sample_rate: f64,
+    file_frames: Option<u64>,
+) -> Vec<(String, String)> {
+    use sa_io::segment::hms;
+    let sr = sample_rate;
+    let place = match file_frames {
+        Some(n) => format!(
+            "{} … {} of {} (samples {} … {} of {n})",
+            hms(seg.start_secs(sr)),
+            hms(seg.end() as f64 / sr),
+            hms(n as f64 / sr),
+            seg.start,
+            seg.end(),
+        ),
+        None => format!(
+            "{} … {} (samples {} … {})",
+            hms(seg.start_secs(sr)),
+            hms(seg.end() as f64 / sr),
+            seg.start,
+            seg.end(),
+        ),
+    };
+    vec![
+        ("Segment".to_string(), place),
+        (
+            "Segment offset".to_string(),
+            format!(
+                "{} s (time 0 of this window is {} in the file)",
+                seg.start_secs(sr),
+                hms(seg.start_secs(sr))
+            ),
+        ),
+    ]
+}
+
+/// [`load`] with the segment choice `ask` (U-7).
+pub fn load_with(path: PathBuf, source: LoadSource, ask: SegmentAsk, ctx: &JobContext) -> JobBody {
+    let open = open_spec(source);
+    let segment = match ask {
+        SegmentAsk::Use(seg) => Some(seg),
+        SegmentAsk::Whole => None,
+        SegmentAsk::Auto | SegmentAsk::Ask => {
+            let extent = match sa_session::replay::source_extent(&path, &open) {
+                Ok(e) => e,
+                Err(e) => return Ok(Err(e)),
+            };
+            if ask == SegmentAsk::Ask || extent.is_large() {
+                return Ok(Ok(JobResult::NeedsSegment {
+                    path,
+                    source,
+                    extent,
+                }));
+            }
+            None
+        }
+    };
+    // The segment as read (clamped); the whole file is no segment.
+    let (segment, extent) = match segment {
+        Some(seg) => match sa_session::replay::source_extent(&path, &open) {
+            Ok(e) => {
+                let seg = seg.clamp(e.frames);
+                if seg.len == 0 {
+                    return Ok(Err(format!(
+                        "{}: the segment is empty or past the end of the file",
+                        path.display()
+                    )));
+                }
+                if seg.is_whole(e.frames) {
+                    (None, None)
+                } else {
+                    (Some(seg), Some(e))
+                }
+            }
+            Err(e) => return Ok(Err(e)),
+        },
+        None => (None, None),
+    };
     let spec = SourceSpec {
         path: std::path::absolute(&path).unwrap_or_else(|_| path.clone()),
-        open: match source {
-            LoadSource::Wav(sel) => sa_session::OpenSpec::wav(sel),
-            LoadSource::Raw(f) => sa_session::OpenSpec::raw(&f),
-            LoadSource::Sigmf { recording, channel } => {
-                sa_session::OpenSpec::Sigmf { recording, channel }
-            }
-        },
+        open,
+        segment,
     };
     // Decoding is ~90 % of the work; the overview the rest.
     let mut progress = |f: f32| {
@@ -381,7 +499,7 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                 ("Bits per sample".into(), f.bits_per_sample.to_string()),
                 ("Chunks".into(), f.chunks.join(", ")),
             ];
-            let sig = w.read_signal_with_progress(sel, &mut progress)?;
+            let sig = w.read_segment_with_progress(sel, segment, &mut progress)?;
             let sel_json = match sel {
                 ChannelSelection::Single(c) => json!({"channel": c}),
                 ChannelSelection::Iq { i, q } => json!({"iq": [i, q]}),
@@ -402,7 +520,7 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
                     format!("{c} Hz"),
                 ));
             }
-            let sig = r.read_signal_with_progress(&mut progress)?;
+            let sig = r.read_segment_with_progress(segment, &mut progress)?;
             let meta = sa_io::read_sidecar_meta(&path);
             Ok((
                 sig,
@@ -431,7 +549,7 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         LoadSource::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(&path, recording)
             .and_then(|r| {
                 let details = sigmf_details(&r, channel);
-                let sig = r.read_signal_with_progress(channel, &mut progress)?;
+                let sig = r.read_segment_with_progress(channel, segment, &mut progress)?;
                 let op = OpRecord::new(
                     "open_sigmf",
                     json!({
@@ -457,7 +575,20 @@ pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
         signal.info.sample_rate,
         overview::DEFAULT_BUCKETS,
     );
-    let title = signal.info.source.clone();
+    let mut title = signal.info.source.clone();
+    if let (Some(seg), Some(ext)) = (segment, extent) {
+        title = segment_title(&title, seg, ext.sample_rate);
+        details.splice(
+            0..0,
+            segment_details(seg, ext.sample_rate, Some(ext.frames)),
+        );
+        if let Some(obj) = op.params.as_object_mut() {
+            obj.insert(
+                "segment".into(),
+                json!({"start": seg.start, "len": seg.len, "sample_rate": ext.sample_rate}),
+            );
+        }
+    }
     // Signals Analyzer metadata (Save As): restore the parameters and keep the operation and
     // demodulation hints in the open record (G-5).
     let mut params = SignalParams::default();
@@ -1247,7 +1378,8 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                     channel: 0,
                 },
             };
-            let mut r = load(path, source, ctx)?;
+            // Already in memory: whole, whatever the size.
+            let mut r = load_with(path, source, SegmentAsk::Whole, ctx)?;
             if let Ok(JobResult::Loaded(l)) = &mut r {
                 l.details.push(("Command".into(), cli));
                 if clipped > 0 {
@@ -1594,6 +1726,83 @@ mod tests {
             assert!(hints.clock_off && hints.rrc_off);
             op = l.op;
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-7: Segment… (Ask) returns the file's extent for the dialog; a chosen segment loads
+    /// only those samples, with the segment in the title, the info lines, the op record and
+    /// the source spec (sessions); the whole file chosen as a segment is no segment; a segment
+    /// past the end is an error; a small file opens whole without asking.
+    #[test]
+    fn segment_load() {
+        let dir = std::env::temp_dir().join(format!("sa-app-u7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seg.wav");
+        let x: Samples = (0..48_000)
+            .map(|i| ((i % 100) as f32) / 100.0)
+            .collect::<Vec<_>>()
+            .into();
+        sa_io::write_wav_file(&path, &x, 8000.0, WavSampleFormat::Float32).unwrap();
+        let run = |ask: SegmentAsk| {
+            let p = path.clone();
+            let h = sa_jobs::spawn("load", move |ctx| {
+                load_with(p, LoadSource::Wav(ChannelSelection::LEFT), ask, ctx)
+            });
+            match h.join() {
+                Some(sa_jobs::JobOutcome::Done(r)) => r,
+                o => panic!("{o:?}"),
+            }
+        };
+        let Ok(JobResult::NeedsSegment { extent, source, .. }) = run(SegmentAsk::Ask) else {
+            panic!("Ask must open the dialog");
+        };
+        assert_eq!(extent.frames, 48_000);
+        assert_eq!(extent.sample_rate, 8000.0);
+        assert_eq!(source, LoadSource::Wav(ChannelSelection::LEFT));
+        let Ok(JobResult::Loaded(whole)) = run(SegmentAsk::Auto) else {
+            panic!("a small file opens whole");
+        };
+        assert_eq!(whole.signal.samples.len(), 48_000);
+        assert_eq!(whole.source.as_ref().unwrap().segment, None);
+
+        let seg = sa_io::Segment::new(8000, 16_000);
+        let Ok(JobResult::Loaded(l)) = run(SegmentAsk::Use(seg)) else {
+            panic!("segment load failed");
+        };
+        assert_eq!(
+            l.signal.samples.as_real().unwrap(),
+            &x.as_real().unwrap()[8000..24_000]
+        );
+        assert_eq!(l.title, "seg.wav [00:00:01.000 + 00:00:02.000]");
+        assert!(
+            l.details
+                .iter()
+                .any(|(k, v)| k == "Segment offset" && v.starts_with("1 s")),
+            "{:?}",
+            l.details
+        );
+        assert!(l.details.iter().any(|(k, _)| k == "Segment"));
+        assert_eq!(l.op.params["segment"]["start"], 8000);
+        assert_eq!(l.source.as_ref().unwrap().segment, Some(seg));
+        // Clamped at the end; the whole file is no segment.
+        let Ok(JobResult::Loaded(l)) = run(SegmentAsk::Use(sa_io::Segment::new(40_000, 1 << 30)))
+        else {
+            panic!()
+        };
+        assert_eq!(l.signal.samples.len(), 8000);
+        assert_eq!(
+            l.source.as_ref().unwrap().segment,
+            Some(sa_io::Segment::new(40_000, 8000))
+        );
+        let Ok(JobResult::Loaded(l)) = run(SegmentAsk::Use(sa_io::Segment::new(0, 48_000))) else {
+            panic!()
+        };
+        assert_eq!(l.source.as_ref().unwrap().segment, None);
+        assert_eq!(l.title, "seg.wav");
+        let Err(e) = run(SegmentAsk::Use(sa_io::Segment::new(50_000, 10))) else {
+            panic!("past the end must fail")
+        };
+        assert!(e.contains("past the end"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -559,12 +559,20 @@ impl SaApp {
                 continue;
             };
             let r = c.record;
+            // A segment of a file (U-7): where it is, also after a session restore.
+            let mut details = c.details;
+            if let Some(sa_session::Recipe::Open { source }) = self.history.recipes.get(&id)
+                && let Some(seg) = self.history.sources.get(*source).and_then(|s| s.segment)
+                && !details.iter().any(|(k, _)| k == "Segment")
+            {
+                details.extend(loader::segment_details(seg, signal.info.sample_rate, None));
+            }
             let l = Loaded {
                 signal,
                 overview,
                 op: r.op.clone(),
                 title: r.title.clone(),
-                details: c.details,
+                details,
                 parent: r.parent.map(DocId),
                 params: r.params,
                 open_as: body_of(&r.view),
@@ -1094,7 +1102,7 @@ impl SaApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("[{i}]")).weak());
                                 ui.label(RichText::new(SaApp::file_name(&path)).strong());
-                                ui.label(RichText::new(src.open.describe()).weak());
+                                ui.label(RichText::new(src.describe()).weak());
                             });
                             ui.add(
                                 egui::Label::new(
@@ -1182,12 +1190,12 @@ impl SaApp {
             && let Some(p) = &mut self.session_prompt
         {
             // The fingerprint (≤ 2 MiB read, maybe from a slow disk) is checked in a job.
-            let saved = p.session.sources[i].fingerprint.clone();
+            let rec = p.session.sources[i].clone();
             p.rows[i].decision = Decision::Located(file.clone());
             p.rows[i].checking = true;
             let label = format!("Checking {}", SaApp::file_name(&file));
             let h = sa_jobs::spawn(label.clone(), move |_ctx| {
-                let status = SourceStatus::check(&file, saved.as_ref());
+                let status = rec.check_at(&file);
                 Ok(Ok(loader::JobResult::LocatedChecked {
                     index: i,
                     path: file,
@@ -1724,6 +1732,80 @@ mod tests {
         // CloseAllWindows forgets the colours.
         b.close_all();
         assert_eq!(b.colors.get(root2.0), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// U-7: Segment… opens the dialog; a segment opens with it in the title and Info; a
+    /// session saved with it reads the same segment back (sample-identical, same title, the
+    /// segment in Info), and so does an operation on it.
+    #[test]
+    fn segment_session_round_trip() {
+        let d = tmp("segment");
+        let src = source(&d);
+        let mut a = app();
+        // Segment… of the explorer: the dialog opens, nothing loads.
+        a.ask_segment = Some(src.clone());
+        a.start_load(src.clone(), LoadSource::Wav(sa_io::ChannelSelection::LEFT));
+        pump(&mut a, "ask", |a| a.segment_dialog.is_some());
+        assert!(a.ask_segment.is_none());
+        assert_eq!(a.graph.len(), 0);
+        let dlg = a.segment_dialog.take().unwrap();
+        assert_eq!(dlg.pick.extent.frames, 24_000);
+        // The whole file fits: the default is all of it.
+        assert_eq!(dlg.pick.seg, sa_io::Segment::new(0, 24_000));
+        let seg = sa_io::Segment::new(4000, 12_000);
+        a.start_load_with(
+            src.clone(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            loader::SegmentAsk::Use(seg),
+        );
+        pump(&mut a, "open segment", |a| a.graph.len() == 1);
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        let root = *a.graph.ids().last().unwrap();
+        let n = a.graph.get(root).unwrap();
+        assert_eq!(n.title, "qpsk.wav [00:00:00.500 + 00:00:01.500]");
+        assert_eq!(n.signal.samples.len(), 12_000);
+        let full = sa_io::WavFile::open(&src)
+            .unwrap()
+            .read(sa_io::ChannelSelection::LEFT)
+            .unwrap();
+        assert_eq!(
+            n.signal.samples.as_real().unwrap(),
+            &full.as_real().unwrap()[4000..16_000]
+        );
+        assert!(
+            a.views[&root]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment offset" && v.starts_with("0.5 s"))
+        );
+        assert_eq!(a.history.sources[0].segment, Some(seg));
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1100.0, 2500.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        let file = d.join("seg.sasession");
+        save(&mut a, &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"segment\""), "{text}");
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 2);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(b.session_prompt.is_none(), "the fingerprint matches");
+        for id in [root, f] {
+            let n1 = a.graph.get(id).unwrap();
+            let id2 = by_title(&b, &n1.title);
+            assert_eq!(b.graph.get(id2).unwrap().signal.samples, n1.signal.samples);
+        }
+        let root2 = by_title(&b, "qpsk.wav [00:00:00.500 + 00:00:01.500]");
+        assert!(
+            b.views[&root2]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000")),
+            "{:?}",
+            b.views[&root2].details
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

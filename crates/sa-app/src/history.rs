@@ -221,18 +221,20 @@ impl Default for History {
 
 impl History {
     /// Index of a source (added if new).
-    pub fn source_index(&mut self, path: &std::path::Path, open: &sa_session::OpenSpec) -> usize {
-        if let Some(i) = self
-            .sources
-            .iter()
-            .position(|s| s.path == path && &s.open == open)
-        {
+    pub fn source_index(
+        &mut self,
+        path: &std::path::Path,
+        open: &sa_session::OpenSpec,
+        segment: Option<sa_io::Segment>,
+    ) -> usize {
+        if let Some(i) = self.sources.iter().position(|s| s.is(path, open, segment)) {
             return i;
         }
         self.sources.push(SourceRecord {
             path: path.to_path_buf(),
             open: open.clone(),
             fingerprint: None,
+            segment,
         });
         self.sources.len() - 1
     }
@@ -745,10 +747,16 @@ mod tests {
         let mut h = History::default();
         let w = sa_session::OpenSpec::wav(sa_io::ChannelSelection::LEFT);
         let iq = sa_session::OpenSpec::wav(sa_io::ChannelSelection::IQ);
-        let a = h.source_index(std::path::Path::new("/a.wav"), &w);
-        assert_eq!(h.source_index(std::path::Path::new("/a.wav"), &w), a);
-        assert_ne!(h.source_index(std::path::Path::new("/a.wav"), &iq), a);
-        assert_eq!(h.sources.len(), 2);
+        let a = h.source_index(std::path::Path::new("/a.wav"), &w, None);
+        assert_eq!(h.source_index(std::path::Path::new("/a.wav"), &w, None), a);
+        assert_ne!(h.source_index(std::path::Path::new("/a.wav"), &iq, None), a);
+        // Another segment of the same file is another source (U-7).
+        let seg = Some(sa_io::Segment::new(100, 50));
+        let s = h.source_index(std::path::Path::new("/a.wav"), &w, seg);
+        assert_ne!(s, a);
+        assert_eq!(h.source_index(std::path::Path::new("/a.wav"), &w, seg), s);
+        assert_eq!(h.sources[s].segment, seg);
+        assert_eq!(h.sources.len(), 3);
         h.clear();
         assert!(h.sources.is_empty() && h.closed.is_empty());
     }

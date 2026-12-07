@@ -14,6 +14,7 @@ use sa_analysis::OpError;
 use sa_core::Signal;
 use sa_dsp::Progress;
 pub use sa_dsp::progress::Cancelled;
+use sa_io::{Extent, Segment};
 
 use crate::{NodeRecord, OpenHow, OpenSpec, Recipe, SourceRecord};
 
@@ -52,34 +53,64 @@ enum StepError {
 
 /// Read a source file as it was opened.
 pub fn open_source(path: &Path, spec: &OpenSpec, progress: Progress<'_>) -> Result<Signal, String> {
-    match open_source_inner(path, spec, progress) {
+    open_source_segment(path, spec, None, progress)
+}
+
+/// Read a source file as it was opened, only the frames of `segment` if given (U-7; clamped
+/// to the file), straight from their position in the file.
+pub fn open_source_segment(
+    path: &Path,
+    spec: &OpenSpec,
+    segment: Option<Segment>,
+    progress: Progress<'_>,
+) -> Result<Signal, String> {
+    match open_source_inner(path, spec, segment, progress) {
         Ok(s) => Ok(s),
         Err(StepError::Cancelled) => Err("cancelled".into()),
         Err(StepError::Failed(m)) => Err(m),
     }
 }
 
+/// The sample data of a source as `spec` reads it: frames, frame size, rate (U-7). Reads the
+/// header / metadata only.
+pub fn source_extent(path: &Path, spec: &OpenSpec) -> Result<Extent, String> {
+    let r = match spec.how()? {
+        OpenHow::Wav(_) => sa_io::WavFile::open(path).map(|w| w.extent()),
+        OpenHow::Raw(fmt) => sa_io::RawFile::open(path, fmt).map(|r| r.extent()),
+        OpenHow::Sigmf { recording, .. } => {
+            sa_io::sigmf::Recording::open(path, recording).map(|r| r.extent())
+        }
+    };
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn open_source_inner(
     path: &Path,
     spec: &OpenSpec,
+    segment: Option<Segment>,
     progress: Progress<'_>,
 ) -> Result<Signal, StepError> {
     let how = spec.how().map_err(StepError::Failed)?;
     let mut p = |f: f32| progress(f);
     let r = match how {
-        OpenHow::Wav(sel) => {
-            sa_io::WavFile::open(path).and_then(|w| w.read_signal_with_progress(sel, &mut p))
-        }
-        OpenHow::Raw(fmt) => {
-            sa_io::RawFile::open(path, fmt).and_then(|r| r.read_signal_with_progress(&mut p))
-        }
+        OpenHow::Wav(sel) => sa_io::WavFile::open(path)
+            .and_then(|w| w.read_segment_with_progress(sel, segment, &mut p)),
+        OpenHow::Raw(fmt) => sa_io::RawFile::open(path, fmt)
+            .and_then(|r| r.read_segment_with_progress(segment, &mut p)),
         OpenHow::Sigmf { recording, channel } => sa_io::sigmf::Recording::open(path, recording)
-            .and_then(|r| r.read_signal_with_progress(channel, &mut p)),
+            .and_then(|r| r.read_segment_with_progress(channel, segment, &mut p)),
     };
-    r.map_err(|e| match e {
+    let r = r.map_err(|e| match e {
         sa_io::Error::Cancelled => StepError::Cancelled,
         e => StepError::Failed(format!("{}: {e}", path.display())),
-    })
+    })?;
+    if segment.is_some_and(|s| s.len > 0) && r.samples.is_empty() {
+        return Err(StepError::Failed(format!(
+            "{}: the segment is past the end of the file",
+            path.display()
+        )));
+    }
+    Ok(r)
 }
 
 /// Recompute the documents `wanted` (ids of `nodes`) and every ancestor they need.
@@ -296,7 +327,7 @@ fn step(
                 Some(SourceChoice::Use(p)) => p.clone(),
                 None => rec.path.clone(),
             };
-            open_source_inner(&path, &rec.open, progress)
+            open_source_inner(&path, &rec.open, rec.segment, progress)
         }
         Recipe::Op {
             operation,
@@ -345,7 +376,7 @@ fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OpenSpec, SourceRecord};
+    use crate::{Fingerprint, OpenSpec, SourceRecord};
     use sa_analysis::{OpKind, Operation};
     use sa_core::{OpRecord, Selection, SignalParams};
     use serde_json::json;
@@ -431,6 +462,7 @@ mod tests {
             path: path.clone(),
             open: OpenSpec::wav(sa_io::ChannelSelection::LEFT),
             fingerprint: None,
+            segment: None,
         }];
         let filt = op(OpKind::Filter, |_| {});
         let shift = op(OpKind::Shift, |o| o.params.hz = Some(-250.5));
@@ -493,11 +525,13 @@ mod tests {
                 path: dir.join("gone.wav"),
                 open: OpenSpec::wav(sa_io::ChannelSelection::LEFT),
                 fingerprint: None,
+                segment: None,
             },
             SourceRecord {
                 path: dir.join("skipped.wav"),
                 open: OpenSpec::wav(sa_io::ChannelSelection::LEFT),
                 fingerprint: None,
+                segment: None,
             },
         ];
         let nodes = vec![
@@ -614,5 +648,102 @@ mod tests {
         )];
         let stop = |_| ControlFlow::Break(());
         assert!(replay(&nodes, &[], &[], &HashMap::new(), &[0], &stop).is_err());
+    }
+
+    /// U-7: a source opened as a segment replays the same segment; the session round trip
+    /// keeps it; its fingerprint covers the segment's samples (a change inside the segment
+    /// that the file's head / tail hashes miss is reported), and a segment past the end of a
+    /// shorter file fails with a message.
+    #[test]
+    fn segment_source_round_trip_and_fingerprint() {
+        let dir = tmpdir("segment");
+        // 6 MiB of i16 I/Q: a change in the middle is outside the head / tail MiB.
+        let frames: usize = 6 << 18;
+        let x: Vec<f32> = (0..2 * frames)
+            .map(|i| ((i * 7919) % 2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        let p = dir.join("rec.cs16");
+        let mut bytes = Vec::new();
+        sa_io::write_raw(
+            &mut bytes,
+            &sa_core::Samples::Real(x.into()),
+            sa_io::SampleType::I16,
+            sa_io::Endianness::Little,
+        )
+        .unwrap();
+        std::fs::write(&p, &bytes).unwrap();
+        let fmt = sa_io::RawFormat {
+            sample_type: sa_io::SampleType::I16,
+            interleaved_iq: true,
+            sample_rate: 1e6,
+            ..sa_io::RawFormat::default()
+        };
+        let open = OpenSpec::raw(&fmt);
+        let seg = Segment::new(frames as u64 / 2, 50_000);
+        let go = |_| ControlFlow::Continue(());
+        let full = open_source(&p, &open, &go).unwrap();
+        let part = open_source_segment(&p, &open, Some(seg), &go).unwrap();
+        let z = full.samples.as_complex().unwrap();
+        assert_eq!(
+            part.samples.as_complex().unwrap(),
+            &z[seg.start as usize..seg.end() as usize]
+        );
+        assert_eq!(source_extent(&p, &open).unwrap().frames, frames as u64);
+
+        let mut ses = crate::Session::new();
+        ses.sources.push(SourceRecord {
+            path: p.clone(),
+            open: open.clone(),
+            fingerprint: None,
+            segment: Some(seg),
+        });
+        ses.nodes.push(node(0, None, Recipe::Open { source: 0 }));
+        assert!(ses.fingerprint_sources().is_empty());
+        let fp = ses.sources[0].fingerprint.clone().unwrap();
+        assert!(fp.segment.is_some());
+        let text = ses.to_json();
+        assert!(text.contains("\"segment\""), "{text}");
+        let back = crate::Session::parse(&text).unwrap();
+        assert_eq!(back, ses);
+        assert_eq!(back.sources[0].segment, Some(seg));
+        assert!(back.sources[0].describe().contains("segment"));
+        let out = replay(&back.nodes, &back.sources, &[], &HashMap::new(), &[0], &go).unwrap();
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        assert_eq!(out.nodes[0].signal.samples, part.samples);
+        assert_eq!(back.check_sources(), vec![crate::SourceStatus::Ok]);
+        // A source without a segment has no segment hash; same path, other segment: other hash.
+        let whole = Fingerprint::of_source(&p, &open, None).unwrap();
+        assert!(whole.segment.is_none());
+        let other = Fingerprint::of_source(&p, &open, Some(Segment::new(0, 50_000))).unwrap();
+        assert_ne!(other.segment, fp.segment);
+        // A change inside the segment (middle of the file).
+        let mid = (seg.start as usize + 100) * 4;
+        bytes[mid] ^= 0x55;
+        std::fs::write(&p, &bytes).unwrap();
+        match back.check_sources().remove(0) {
+            crate::SourceStatus::Changed(d) => {
+                assert!(
+                    d.contains(&"samples of the segment differ".to_string()),
+                    "{d:?}"
+                );
+                assert!(
+                    !d.iter().any(|m| m.contains("MiB") || m.contains("size")),
+                    "{d:?}"
+                );
+            }
+            s => panic!("{s:?}"),
+        }
+        // A shorter file: the segment is past its end.
+        std::fs::write(&p, &bytes[..1000]).unwrap();
+        let out = replay(&back.nodes, &back.sources, &[], &HashMap::new(), &[0], &go).unwrap();
+        assert!(out.failed[0].1.contains("past the end"), "{:?}", out.failed);
+        // An older session without the field reads as the whole file.
+        let old = text.replace(&format!(",\n      \"segment\": {{\n        \"start\": {},\n        \"len\": 50000\n      }}", seg.start), "");
+        assert_ne!(old, text);
+        assert_eq!(
+            crate::Session::parse(&old).unwrap().sources[0].segment,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
