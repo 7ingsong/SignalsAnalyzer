@@ -20,6 +20,8 @@
 //! * [`correlate`]: FFT-based ACF (T-10) and normalized CCF (T-22).
 //! * [`iir`]: soft zero-phase low-pass "cycles" (W-3) and the DC-block high-pass (W-4).
 //! * [`interp`]: cubic Farrow interpolator for symbol-timing recovery (P-13).
+//! * [`sinc`]: Kaiser-windowed sinc (Whittaker–Shannon) reconstruction between samples for
+//!   zoomed time plots (U-9, display only).
 //! * [`involution`]: `z^N` with amplitude normalization for the Harmonics module (H-1).
 //! * [`fir::rrc_taps`]: root-raised-cosine matched filter (P-14).
 //! * [`progress`]: progress callbacks and cancellation for long operations (G-6).
@@ -40,6 +42,7 @@ pub mod measure;
 pub mod pointwise;
 pub mod progress;
 pub mod resample;
+pub mod sinc;
 pub mod spectral;
 pub mod spectrum;
 pub mod stft;

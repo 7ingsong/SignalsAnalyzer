@@ -248,6 +248,127 @@ pub fn trim_num(v: f64, dec: usize) -> String {
     }
 }
 
+// ------------------------------------------------------------------ sinc reconstruction (U-9)
+
+/// Time plots (WF, the sonogram's Waveform strip, the FSK trace, the OFDM review) draw the
+/// band-limited reconstruction ([`sa_dsp::sinc`]) when one sample is at least this many points
+/// wide; below it the samples are joined by straight lines (or min/max-decimated). Display
+/// only.
+pub const SINC_PX_PER_SAMPLE: f64 = 4.0;
+
+/// `true` when `samples` visible samples drawn over `px` points call for the reconstruction.
+pub fn wants_sinc(samples: f64, px: f64) -> bool {
+    samples.is_finite() && samples > 0.0 && px / samples >= SINC_PX_PER_SAMPLE
+}
+
+/// A series read sample by sample (`get(i)`).
+pub type SampleFn<'a> = &'a dyn Fn(usize) -> f32;
+
+/// Buffers of [`sinc_points`], kept by a view between frames (no allocation per frame once
+/// they have grown to the plot width).
+#[derive(Debug, Default, Clone)]
+pub struct SincScratch {
+    i: Vec<f32>,
+    q: Vec<f32>,
+    /// The points of the last call.
+    pub pts: Vec<[f64; 2]>,
+}
+
+/// The reconstruction of `get` — or, with `q`, of `|get + j·q|` from the reconstructed I and
+/// Q (U-9) — over the sample positions `(lo, hi)` at `n + 1` evenly spaced points, clipped to
+/// `[clip.0, clip.1]` (sample positions; never past the series `[0, len − 1]`). The points
+/// `[sample position, value]` are left in `scratch.pts`.
+pub fn sinc_points(
+    len: usize,
+    get: &dyn Fn(usize) -> f32,
+    q: Option<&dyn Fn(usize) -> f32>,
+    (lo, hi): (f64, f64),
+    clip: (f64, f64),
+    n: usize,
+    scratch: &mut SincScratch,
+) {
+    scratch.pts.clear();
+    if len == 0 || n == 0 {
+        return;
+    }
+    let lo = lo.max(clip.0).max(0.0);
+    let hi = hi.min(clip.1).min((len - 1) as f64);
+    if !(lo.is_finite() && hi.is_finite()) || hi < lo {
+        return;
+    }
+    let dt = (hi - lo) / n as f64;
+    let m = n + 1;
+    scratch.i.resize(m, 0.0);
+    sa_dsp::sinc::sinc_fill(len, get, lo, dt, &mut scratch.i);
+    if let Some(q) = q {
+        scratch.q.resize(m, 0.0);
+        sa_dsp::sinc::sinc_fill(len, q, lo, dt, &mut scratch.q);
+        for (a, b) in scratch.i.iter_mut().zip(&scratch.q) {
+            *a = a.hypot(*b);
+        }
+    }
+    scratch.pts.extend(
+        scratch
+            .i
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| [lo + k as f64 * dt, f64::from(v)]),
+    );
+}
+
+/// U-9 inside an egui_plot closure (FSK trace, OFDM review) whose X is `x = x0 + i·dx` for
+/// sample `i`: `Some(points in plot coordinates)` when the view is zoomed in past
+/// [`SINC_PX_PER_SAMPLE`], else `None` (draw the samples as before). The view of the last
+/// frame ± one span is covered, so this frame's pan or zoom stays drawn; `used` receives the
+/// X bounds the decision was made on — pass it to [`sinc_settle`] after the plot.
+#[allow(clippy::too_many_arguments)]
+pub fn plot_sinc(
+    pu: &egui_plot::PlotUi<'_>,
+    len: usize,
+    (x0, dx): (f64, f64),
+    get: &dyn Fn(usize) -> f32,
+    clip: (usize, usize),
+    scratch: &mut SincScratch,
+    used: &mut Option<(f64, f64)>,
+) -> Option<Vec<[f64; 2]>> {
+    let b = pu.plot_bounds();
+    let (bx0, bx1) = (b.min()[0], b.max()[0]);
+    *used = Some((bx0, bx1));
+    let px = f64::from(pu.transform().frame().width());
+    let bad = |v: f64| v.is_nan();
+    if bad(dx) || bad(bx0) || bad(bx1) || dx <= 0.0 || bx1 <= bx0 || px <= 1.0 {
+        return None;
+    }
+    let (s0, s1) = ((bx0 - x0) / dx, (bx1 - x0) / dx);
+    if !wants_sinc(s1 - s0, px) {
+        return None;
+    }
+    let span = s1 - s0;
+    let n = (3.0 * px).ceil() as usize;
+    sinc_points(
+        len,
+        get,
+        None,
+        (s0 - span, s1 + span),
+        (clip.0 as f64, clip.1.saturating_sub(1) as f64),
+        n,
+        scratch,
+    );
+    Some(scratch.pts.iter().map(|p| [x0 + p[0] * dx, p[1]]).collect())
+}
+
+/// After an egui_plot plot drawn with [`plot_sinc`]: when this frame moved the X bounds
+/// (wheel, full view), draw once more so the reconstruction follows the new view.
+pub fn sinc_settle(ui: &egui::Ui, used: Option<(f64, f64)>, now: &egui_plot::PlotTransform) {
+    if let Some((a, b)) = used {
+        let n = now.bounds();
+        let eps = 1e-9 * (b - a).abs().max(1e-300);
+        if (n.min()[0] - a).abs() > eps || (n.max()[0] - b).abs() > eps {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 // ------------------------------------------------------------------ wheel / trackpad (U-10)
 
 /// Wheel / trackpad / pinch gesture of one frame over a plot (U-10).
@@ -711,5 +832,63 @@ mod tests {
             (y.left(), y.top(), y.right(), y.bottom()),
             (0.0, 0.0, 40.0, 170.0)
         );
+    }
+
+    /// U-9: the points of the reconstruction stay inside the series and the clip range, hit
+    /// the samples exactly, and |I + jQ| comes from the interpolated parts.
+    #[test]
+    fn sinc_points_clip_and_magnitude() {
+        assert!(wants_sinc(100.0, 400.0));
+        assert!(!wants_sinc(100.0, 399.0));
+        assert!(!wants_sinc(0.0, 400.0));
+        let v: Vec<f32> = (0..64).map(|i| (i as f32 * 0.3).sin()).collect();
+        let mut sc = SincScratch::default();
+        sinc_points(
+            v.len(),
+            &|i| v[i],
+            None,
+            (-10.0, 80.0),
+            (0.0, 63.0),
+            63,
+            &mut sc,
+        );
+        assert_eq!(sc.pts.len(), 64);
+        assert_eq!(sc.pts[0], [0.0, f64::from(v[0])]);
+        for (k, p) in sc.pts.iter().enumerate() {
+            assert!((p[0] - k as f64).abs() < 1e-9);
+        }
+        sinc_points(
+            v.len(),
+            &|i| v[i],
+            None,
+            (10.0, 20.0),
+            (12.0, 15.0),
+            30,
+            &mut sc,
+        );
+        assert!(sc.pts.iter().all(|p| p[0] >= 12.0 && p[0] <= 15.0 + 1e-9));
+        // A complex tone: constant magnitude.
+        let (re, im): (Vec<f32>, Vec<f32>) = (0..400)
+            .map(|i| {
+                let a = i as f32 * 0.9;
+                (0.5 * a.cos(), 0.5 * a.sin())
+            })
+            .unzip();
+        sinc_points(
+            400,
+            &|i| re[i],
+            Some(&|i| im[i]),
+            (150.0, 160.0),
+            (0.0, 399.0),
+            97,
+            &mut sc,
+        );
+        assert!(
+            sc.pts.iter().all(|p| (p[1] - 0.5).abs() < 1e-3),
+            "{:?}",
+            sc.pts
+        );
+        sinc_points(0, &|i| v[i], None, (0.0, 1.0), (0.0, 1.0), 4, &mut sc);
+        assert!(sc.pts.is_empty());
     }
 }

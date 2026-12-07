@@ -170,6 +170,8 @@ pub struct FskWin {
     /// "Phase detector on the selection" was pressed and its job runs (the button is
     /// disabled: one click, one detector and one new window).
     pub pd_pending: bool,
+    /// Buffers of the trace's sinc reconstruction (U-9).
+    sinc: crate::plot_util::SincScratch,
 }
 
 /// Key of the bit cache: result generation, mapping preset, custom map, invert,
@@ -247,6 +249,7 @@ impl FskWin {
             bpp_auto: true,
             zoom_acc: 0.0,
             full_now: false,
+            sinc: crate::plot_util::SincScratch::default(),
             vzoom: 1.0,
             bright: 0.3,
             display: FskDisplay::Levels,
@@ -1435,15 +1438,14 @@ impl FskWin {
         } else {
             (0.0, 1.0)
         };
-        let x: Vec<f32> = match &self.signal.samples {
-            sa_core::Samples::Real(v) => {
-                let a = t0.max(0.0) as usize;
-                let b = (t1.max(0.0) as usize + 2).min(v.len());
-                v[a.min(b)..b].to_vec()
-            }
+        let full: &[f32] = match &self.signal.samples {
+            sa_core::Samples::Real(v) => v,
             // Never demodulated (no result to plot).
-            sa_core::Samples::Complex(_) => Vec::new(),
+            sa_core::Samples::Complex(_) => &[],
         };
+        let b = (t1.max(0.0) as usize + 2).min(full.len());
+        let a = (t0.max(0.0) as usize).min(b);
+        let x = &full[a..b];
         let base = t0.max(0.0).floor();
         let centre = r.params.rect_centre();
         let rect = r.params.rectify;
@@ -1473,7 +1475,30 @@ impl FskWin {
             full_y: None,
             full_now,
         };
+        let sinc = &mut self.sinc;
+        let mut used = None;
         let resp = crate::plot_util::nav_plot(ui, plot, spec, |pu| {
+            // Zoomed in past 4 points per sample: the band-limited reconstruction (U-9).
+            let get = |i: usize| full[i];
+            let pts = match crate::plot_util::plot_sinc(
+                pu,
+                full.len(),
+                (0.0, 1.0 / sps),
+                &get,
+                (a, b),
+                sinc,
+                &mut used,
+            ) {
+                Some(mut v) => {
+                    if rect {
+                        for p in &mut v {
+                            p[1] = (p[1] - centre).abs();
+                        }
+                    }
+                    PlotPoints::from(v)
+                }
+                None => pts,
+            };
             pu.line(Line::new("signal", pts).color(TRACE).width(1.0));
             // Zero-beat lines (symbol boundaries, D-1) and the instants.
             for &t in &r.instants[k0..k1] {
@@ -1535,6 +1560,7 @@ impl FskWin {
             out
         })
         .plot;
+        crate::plot_util::sinc_settle(ui, used, &resp.transform);
         let (start, val) = resp.inner;
         if resp.response.drag_started() {
             self.drag = start;

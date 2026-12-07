@@ -1,13 +1,15 @@
 //! The sonogram (working) window body laid out as in SA 6.2.x (UI-1, SA help item22 /
 //! item269_2):
 //!
-//! * upper toolbar: `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info`
+//! * upper toolbar: `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info · Waveform`
 //!   (S-1…S-6, S-8; the automatic level and Top live in the Image combo, Kaiser β in WinF);
 //! * the GPU sonogram with axes, V/H markers (S-7, M-1), the semi-transparent Info overlay
 //!   (Fu, Fc, Fl, dF, t1, t2, dT, S, Br, Sc — see [`crate::info_overlay`]), the cursor readout
 //!   (M-3) and floating measurement labels; levels on SA's scale `20·log10(|X|/N + 1)`
 //!   (0 dB = silence, GitHub issue #4), stretched images drawn bicubic (issue #1);
 //! * the colour control at the right of the plot ([`crate::color_strip`]);
+//! * the Waveform strip under the time scale when the Waveform box is ticked (U-8, see
+//!   `wave_strip`): the samples on the sonogram's time axis with the shared V markers;
 //! * the time scroll bar;
 //! * the lower toolbar: one row of icon buttons in SA's order (6.0.2 numbering 1–25 plus the
 //!   6.2.x additions where the 6.2.5.8 toolbar has them; see [`SonogramView::sa_toolbar`]),
@@ -52,16 +54,18 @@ use crate::overview::Overview;
 use crate::sa_icons::{Icon, icon_button};
 use crate::view_state::{Range, ViewState};
 
+mod wave_strip;
+pub use wave_strip::IqTrace;
+use wave_strip::WaveStrip;
+
 /// Width of the frequency axis gutter.
 const AXIS_W: f32 = 70.0;
 /// Height of the time axis gutter.
 const AXIS_H: f32 = 18.0;
-/// Height of the waveform strip.
-const WAVE_H: f32 = 70.0;
 /// Height of the time scroll bar (U-6).
 const SCROLL_H: f32 = 16.0;
 
-const V_COLOR: Color32 = Color32::from_rgb(255, 255, 255);
+pub(crate) const V_COLOR: Color32 = Color32::from_rgb(255, 255, 255);
 const H_COLOR: Color32 = Color32::from_rgb(255, 110, 255);
 /// Dynamic ranges offered by the Image combo (SA shows "- 40 db" … "- 83 db").
 const IMAGE_DB: [f32; 10] = [30.0, 40.0, 50.0, 60.0, 65.0, 70.0, 80.0, 90.0, 100.0, 120.0];
@@ -207,7 +211,12 @@ pub struct SonoState {
     /// Visible `[t0, t1, f_lo, f_hi]` (s, Hz).
     pub range: Option<[f64; 4]>,
     pub info_on: Option<bool>,
+    /// The Waveform check box (U-8).
     pub show_waveform: bool,
+    /// Height of the Waveform strip (points); absent: the default.
+    pub waveform_h: Option<f32>,
+    /// Trace of an I/Q signal in the Waveform strip; absent: |I+jQ|.
+    pub waveform_iq: Option<IqTrace>,
     /// The R/S value field.
     pub rs_text: Option<String>,
     /// Floating measurement labels `(t, f, text, offset)`.
@@ -265,8 +274,16 @@ pub struct SonogramView {
     pub map: LevelMap,
     pub palette: Palette,
     pub view: ViewState,
-    /// Waveform strip under the sonogram (Tools menu).
+    /// Waveform strip under the sonogram (U-8: the Waveform check box; also View ▸ Waveform
+    /// strip).
     pub show_waveform: bool,
+    /// The Waveform strip's state (samples, pyramid, height).
+    wave: WaveStrip,
+    /// Height of the strip included in `bottom_h` (layout: a new height applies at once).
+    wave_in_bottom: f32,
+    /// The Waveform check box of the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_wave_box: Rect,
     /// Info overlay on (the Info checkbox).
     pub info_on: bool,
     /// HRes checkbox (SA's sharpening along frequency, a display post-process).
@@ -364,6 +381,7 @@ impl SonogramView {
     ) -> Self {
         let params = StftParams::default();
         let level_k = sa_dsp::level::sa_level_k(&params, info.kind) as f32;
+        let wave = WaveStrip::new(samples.clone());
         let model = SonogramModel::new(samples, info.sample_rate, params)
             .expect("default STFT parameters are valid");
         let ctx = ctx.clone();
@@ -391,6 +409,9 @@ impl SonogramView {
             palette: Palette::default(),
             view,
             show_waveform: false,
+            wave,
+            wave_in_bottom: 0.0,
+            last_wave_box: Rect::NOTHING,
             info_on: true,
             hres: false,
             hres_worker: None,
@@ -458,6 +479,8 @@ impl SonogramView {
         self.info_on = o.info_on;
         self.auto_level = o.auto_level;
         self.show_waveform = o.show_waveform;
+        self.wave.height = o.wave.height;
+        self.wave.iq = o.wave.iq;
         if let Err(e) = self.model.set_params(self.params()) {
             eprintln!("invalid sonogram parameters ({e})");
         }
@@ -560,6 +583,8 @@ impl SonogramView {
             ]),
             info_on: Some(self.info_on),
             show_waveform: self.show_waveform,
+            waveform_h: Some(self.wave.height),
+            waveform_iq: Some(self.wave.iq),
             rs_text: Some(self.rs_text.clone()),
             labels: self
                 .labels
@@ -592,6 +617,12 @@ impl SonogramView {
             self.info_on = i;
         }
         self.show_waveform = s.show_waveform;
+        if let Some(h) = s.waveform_h {
+            self.wave.height = h.clamp(wave_strip::MIN_H, wave_strip::MAX_H);
+        }
+        if let Some(iq) = s.waveform_iq {
+            self.wave.iq = iq;
+        }
         if let Some(t) = &s.rs_text {
             self.rs_text = t.clone();
         }
@@ -634,6 +665,18 @@ impl SonogramView {
         self.last_plot
     }
 
+    /// The Waveform strip's rectangle in the last frame it was shown (tests).
+    #[cfg(test)]
+    pub fn last_wave_strip(&self) -> Rect {
+        self.wave.last_rect
+    }
+
+    /// The Waveform check box of the last frame (tests).
+    #[cfg(test)]
+    pub fn last_wave_box(&self) -> Rect {
+        self.last_wave_box
+    }
+
     /// Visible time span (s), for a derived WF window (U-4).
     pub fn time_span(&self) -> (f64, f64) {
         (self.view.r.t0, self.view.r.t1)
@@ -650,7 +693,8 @@ impl SonogramView {
     pub fn is_settled(&self) -> bool {
         // An empty signal (0 samples) has no tiles to wait for.
         self.info.len == 0
-            || (self.missing == 0
+            || ((!self.show_waveform || self.wave.is_ready())
+                && self.missing == 0
                 && self.hres_missing == 0
                 && self.total > 0
                 && !self.model.is_busy())
@@ -780,9 +824,16 @@ impl SonogramView {
         self.upper_toolbar(ui);
         ui.add_space(2.0);
 
-        // Everything below the plot (measured in the last frame) keeps its height.
+        // Everything below the plot (measured in the last frame) keeps its height; a new
+        // Waveform strip height (or the strip turned on / off) applies in this frame.
         let avail = ui.available_size();
-        let plot_h = (avail.y - self.bottom_h).max(120.0);
+        let wave_h = if self.show_waveform {
+            self.wave.height + 2.0
+        } else {
+            0.0
+        };
+        let plot_h = (avail.y - (self.bottom_h - self.wave_in_bottom) - wave_h).max(120.0);
+        self.wave_in_bottom = wave_h;
         let (outer, _) = ui.allocate_exact_size(vec2(avail.x.max(200.0), plot_h), Sense::hover());
         let strip_w = color_strip::STRIP_W + color_strip::STRIP_GAP;
         let plot = Rect::from_min_max(
@@ -801,7 +852,14 @@ impl SonogramView {
 
         self.time_scale(plot.width());
         self.last_plot = plot;
+        let wave_rect = self
+            .show_waveform
+            .then(|| self.wave_strip_rect(ui, plot, avail.x.max(200.0)));
         self.handle_input(ui, plot, faxis, taxis, sel);
+        if let Some(r) = wave_rect {
+            // U-8: the strip shares the time axis and the V markers.
+            self.waveform_strip(ui, r, sel, overview);
+        }
         self.popup_menu(ui, plot, &mut actions);
         self.paint_plot(ui, plot, render_ok);
         self.paint_markers(ui, plot, sel);
@@ -827,12 +885,6 @@ impl SonogramView {
             self.range_auto = true;
             self.level_key = None;
             self.level_done = false;
-        }
-        if self.show_waveform {
-            ui.add_space(2.0);
-            let (r, _) = ui.allocate_exact_size(vec2(avail.x, WAVE_H - 2.0), Sense::hover());
-            let r = Rect::from_min_max(pos2(plot.left(), r.top()), r.right_bottom());
-            self.paint_waveform(ui, r, overview);
         }
         self.scrollbar(ui, plot);
         lower(self, ui, sel, busy, &mut actions);
@@ -964,7 +1016,8 @@ impl SonogramView {
         self.level_done = true;
     }
 
-    /// `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info` (SA 6.2.x).
+    /// `SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info` (SA 6.2.x), then our
+    /// `Waveform` (U-8).
     fn upper_toolbar(&mut self, ui: &mut egui::Ui) {
         let id = self.model_id;
         ui.horizontal_wrapped(|ui| {
@@ -1199,6 +1252,16 @@ impl SonogramView {
             );
             let r = ui.checkbox(&mut self.info_on, "").on_hover_text(tip);
             crate::tour::anchor(ui, "sono:info", r.rect);
+            ui.label("Waveform");
+            let r = ui.checkbox(&mut self.show_waveform, "").on_hover_text(
+                "Waveform: the signal's samples in a strip under the sonogram, on the same \
+                 time axis (it scrolls and zooms with the sonogram). Drag in the strip to set \
+                 or move the V markers; double-click: the markers off / on; drag its top edge \
+                 to change its height; right-click: |I+jQ| or I and Q for an I/Q signal. \
+                 Zoomed in past 4 points per sample it draws the band-limited (sinc) \
+                 reconstruction between the samples.",
+            );
+            self.last_wave_box = r.rect;
         });
     }
 
@@ -1958,57 +2021,6 @@ impl SonogramView {
             );
         }
         painter.rect_stroke(plot, 0.0, tick, egui::StrokeKind::Outside);
-    }
-
-    fn paint_waveform(&self, ui: &egui::Ui, rect: Rect, ov: &Overview) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_gray(16));
-        let colors = [
-            Color32::from_rgb(80, 170, 255),
-            Color32::from_rgb(255, 160, 60),
-        ];
-        let n = ov.xs.len();
-        if n == 0 {
-            return;
-        }
-        let peak = ov
-            .traces
-            .iter()
-            .flat_map(|t| t.mins.iter().chain(&t.maxs))
-            .fold(1e-9f64, |a, &v| a.max(v.abs()));
-        let rows = ov.traces.len().max(1) as f32;
-        for (k, tr) in ov.traces.iter().enumerate() {
-            let h = rect.height() / rows;
-            let mid = rect.top() + h * (k as f32 + 0.5);
-            let scale = f64::from(h / 2.0 - 1.0) / peak;
-            let width = rect.width().max(1.0) as usize;
-            for px in 0..width {
-                let t0 = self.x_to_t(rect, rect.left() + px as f32);
-                let t1 = self.x_to_t(rect, rect.left() + px as f32 + 1.0);
-                let dur = self.view.duration();
-                if t1 < 0.0 || t0 > dur {
-                    continue;
-                }
-                let b0 = ((t0 / dur * n as f64).floor().max(0.0) as usize).min(n - 1);
-                let b1 = ((t1 / dur * n as f64).ceil().max(0.0) as usize).clamp(b0 + 1, n);
-                let lo = tr.mins[b0..b1]
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min);
-                let hi = tr.maxs[b0..b1]
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let x = rect.left() + px as f32 + 0.5;
-                painter.line_segment(
-                    [
-                        pos2(x, mid - (hi * scale) as f32),
-                        pos2(x, mid - (lo * scale) as f32 + 0.5),
-                    ],
-                    Stroke::new(1.0, colors[k % 2]),
-                );
-            }
-        }
     }
 
     fn scrollbar(&mut self, ui: &mut egui::Ui, plot: Rect) {

@@ -176,7 +176,7 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 
 ### Upper toolbar
 
-`SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info`
+`SizeFFT · Shear · Image · WinF · Fl · Fu · ALC · HRes · Info · Waveform`
 
 | Control | Meaning |
 |---|---|
@@ -188,6 +188,7 @@ sa sonogram rec.cf32 --raw-sr 2.4e6 --start 60 --duration 10 -o seg.png
 | **ALC** | Automatic level control |
 | **HRes** | High-resolution sonogram (SA 6.1.2.0), SA's method: an unsharp mask along frequency (kernel `L·x − neighbours`, `L = (round(pixels per bin) + 1)·18` pixels) on every displayed column — narrower traces, a darker, flatter floor. Each column is rescaled to its strongest signal, so do not measure levels with HRes on. Off by default. CLI: `sa sonogram --hres` |
 | **Info** | The Info overlay (⌘I) |
+| **Waveform** | The Waveform strip under the sonogram (off by default; see [Waveform strip](#waveform-strip)) |
 
 Image, Top, ALC and the palette only change the shader. SizeFFT, Shear and WinF recompute the
 sonogram tiles in the background while the old image stays visible.
@@ -227,6 +228,37 @@ disappear. For a Filter result the statistics come only from the
 kept band (otherwise the stop band would be the median and the pass band would saturate).
 Typing a Top value switches the automatic level off (`--top DB` on the command line).
 `sa sonogram` uses the same automatic level unless `--top` is given.
+
+### Waveform strip
+
+The **Waveform** check box (right of Info; also View ▸ Waveform strip) shows the signal's
+samples in a strip under the sonogram's time scale:
+
+* **Same time axis.** The strip shows exactly the sonogram's time span and moves with it: the
+  scroll bar, the zoom buttons, the wheel (scroll pans, pinch or ⌘ + wheel zooms around the
+  pointer — in the strip too) and the full view.
+* **Shared V markers.** Left-drag in the strip sets new V markers, or moves the one under the
+  pointer; the sonogram shows the same markers (and the strip the sonogram's). Each drag is
+  one Undo step. A double-click in the strip turns the window's markers off and back on, as in
+  the sonogram. Middle-drag pans.
+* **Drawing.** The real samples: min/max-decimated per pixel column when zoomed out (spikes
+  stay visible), the samples joined by lines when zoomed in, and past 4 points per sample the
+  band-limited reconstruction (see below). A real signal is drawn around zero. An I/Q signal
+  is drawn by default as its envelope **|I+jQ|** from the zero line at the bottom; right-click
+  the strip for **I and Q** (blue and orange).
+* **Height.** Drag the strip's top edge (40–400 points, default 100).
+* The read-out in the sonogram's lower-left corner shows the time, the sample number and its
+  value under the pointer.
+
+Sessions remember the check box, the height and the I/Q choice of every window.
+
+**Sinc interpolation in time plots (U-9).** The WF window, the Waveform strip, the FSK
+demodulator's trace and the OFDM review plot draw the signal between its samples by the
+Whittaker–Shannon reconstruction once one sample is 4 points wide or more: a Kaiser-windowed
+sinc of ±32 samples, exact at the samples (a tone below 0.4 × the sample rate is drawn to
+better than 0.1 % of its amplitude). For |I+jQ| I and Q are interpolated first. Near the
+first and last 32 samples the record is extended with zeros. This is only a display: the
+measurements and the data are unchanged.
 
 ### Info overlay
 

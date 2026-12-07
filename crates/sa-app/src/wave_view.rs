@@ -232,6 +232,8 @@ pub struct WaveView {
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
+    /// Buffers of the sinc reconstruction (U-9).
+    sinc: crate::plot_util::SincScratch,
 }
 
 impl std::fmt::Debug for WaveView {
@@ -369,6 +371,7 @@ impl WaveView {
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
+            sinc: crate::plot_util::SincScratch::default(),
         }
     }
 
@@ -1112,16 +1115,42 @@ impl WaveView {
             }
             let samples = &signal.samples;
             let raw = |i: usize| comp(samples, c, i);
-            let pts = decimate(
-                self.len,
-                0.0,
-                1.0,
-                (v.x0, v.x0 + w * v.spp),
-                px,
-                &raw,
-                pyr.as_ref().and_then(|p| p.get(c)),
-                &|y| y,
-            );
+            // Zoomed in past 4 points per sample: the band-limited reconstruction (U-9; |z|
+            // from the reconstructed I and Q).
+            let dec;
+            let pts: &[[f64; 2]] = if crate::plot_util::wants_sinc(w * v.spp, w) {
+                let (re, im) = (|i| comp(samples, 0, i), |i| comp(samples, 1, i));
+                let (get, q): (
+                    crate::plot_util::SampleFn<'_>,
+                    Option<crate::plot_util::SampleFn<'_>>,
+                ) = if c == 2 {
+                    (&re, Some(&im))
+                } else {
+                    (&raw, None)
+                };
+                crate::plot_util::sinc_points(
+                    self.len,
+                    get,
+                    q,
+                    (v.x0, v.x0 + w * v.spp),
+                    (0.0, self.len as f64),
+                    px,
+                    &mut self.sinc,
+                );
+                &self.sinc.pts
+            } else {
+                dec = decimate(
+                    self.len,
+                    0.0,
+                    1.0,
+                    (v.x0, v.x0 + w * v.spp),
+                    px,
+                    &raw,
+                    pyr.as_ref().and_then(|p| p.get(c)),
+                    &|y| y,
+                );
+                &dec
+            };
             let line: Vec<Pos2> = pts
                 .iter()
                 .map(|q| {

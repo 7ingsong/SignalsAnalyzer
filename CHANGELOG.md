@@ -17,6 +17,11 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
   - **Window:** the title shows the segment (`name [00:10:00.000 + 00:05:00.000]`); time starts at 0; Info shows the segment's place and offset in the file.
   - **Sessions and Reopen** read the same segment; the source's fingerprint also hashes the segment's first and last 2^17 samples. Note: an older build opening such a session ignores the `segment` field and replays the whole file.
   - **CLI:** `--start` / `--duration` (seconds) for `sa info`, `sa sonogram` and `sa op`.
+- **Waveform strip under the sonogram** (U-8, GitHub issue #6): a **Waveform** check box right of Info (off by default) shows the samples under the sonogram on the same time axis, with the same scrolling and zoom.
+  - **Markers:** drag in the strip to set or move the V markers, shared with the sonogram (one Undo step); a double-click turns the window's markers off / on.
+  - **Drawing:** the real samples, min/max-decimated when zoomed out; I/Q as |I+jQ| by default, or I and Q (right-click). Drag the top edge to change the height.
+  - **Sessions** keep the check box, the height and the I/Q choice. The strip replaces the old overview strip of View ▸ Waveform strip.
+- **Sinc interpolation in time plots** (U-9): the WF, the Waveform strip, the FSK trace and the OFDM review draw the Whittaker–Shannon reconstruction (Kaiser-windowed sinc, ±32 samples, exact at the samples) when a sample is 4 points wide or more; |I+jQ| from the interpolated I and Q. Display only.
 - **Zoom: full reset (✕)** in every window with a zoom (U-3): WF, Spectrum (replaces "Full"), AOF, FSK demodulator, OFDM triangle and review; the sonogram and Harmonics windows already had it.
 
 ### Changed
