@@ -29,7 +29,7 @@ fn frames_sync(period: f64, secs: f64, seed: u64, sync_bits: usize) -> Vec<f32> 
         let bit = (i % fl) / spb;
         if bit < sync.len() {
             cur = sync[bit];
-        } else if (i % fl) % spb == 0 {
+        } else if (i % fl).is_multiple_of(spb) {
             cur = if r.next_u64() & 1 == 1 { 1.0 } else { -1.0 };
         }
         *v = cur;

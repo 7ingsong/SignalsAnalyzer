@@ -1582,6 +1582,8 @@ fn save_signal(
             } else {
                 SampleType::I16
             };
+            // An hz_scale trace (Hz values) is refused in int16 before the file is created.
+            sa_io::check_hz_scale_format(meta, t).with_context(ctx)?;
             let mut w = std::io::BufWriter::new(std::fs::File::create(path).with_context(ctx)?);
             sa_io::write_raw(&mut w, s, t, Endianness::Little).with_context(ctx)?;
             w.flush().with_context(ctx)?;

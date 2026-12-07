@@ -496,7 +496,7 @@ pub fn welch(
             // DC and Nyquist have no mirror image: a DC offset c reads 20·log10|c|.
             let q = (10.0 * 0.25f64.log10()) as f32;
             db[0] += q;
-            if fft_len % 2 == 0 {
+            if fft_len.is_multiple_of(2) {
                 db[bins - 1] += q;
             }
             (0.0, db)

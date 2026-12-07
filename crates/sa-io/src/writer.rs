@@ -22,6 +22,48 @@ pub enum WavSampleFormat {
     Float32,
 }
 
+impl WavSampleFormat {
+    /// Sample encoding of the `data` chunk.
+    pub fn sample_type(self) -> SampleType {
+        match self {
+            WavSampleFormat::Pcm16 => SampleType::I16,
+            WavSampleFormat::Float32 => SampleType::F32,
+        }
+    }
+}
+
+/// Message of [`Error::HzScaleInteger`]: a trace in Hz cannot be stored as integers.
+pub const HZ_SCALE_INTEGER_MSG: &str = "This trace holds frequency in Hz (phase-detector \
+     output); an integer format would clip it to ±1. Save it as 32-bit float.";
+
+/// `true` if `sample_type` is an integer encoding (normalised to `[-1, 1)` on writing).
+pub fn is_integer(sample_type: SampleType) -> bool {
+    !matches!(sample_type, SampleType::F32 | SampleType::F64)
+}
+
+/// `true` if the Signals Analyzer metadata `meta` (a [`sa_core::DocMeta`] JSON) marks the
+/// samples as frequencies in Hz ([`sa_core::SignalParams::hz_scale`], phase-detector output).
+/// Other or missing metadata: `false`.
+pub fn meta_is_hz_scale(meta: Option<&str>) -> bool {
+    meta.and_then(sa_core::DocMeta::parse)
+        .is_some_and(|m| m.params.hz_scale)
+}
+
+/// Refuse to store an `hz_scale` document (values in Hz, e.g. ±1800) in an integer format:
+/// integer encodings clamp to `[-1, 1)`, which would silently turn the trace into garbage.
+/// Float formats are always allowed. Called by the WAV writers here and by every RAW writer
+/// (CLI `sa op` / `sa gen`, the app's Save As) before a file is created.
+///
+/// # Errors
+/// [`Error::HzScaleInteger`] if `meta` marks an `hz_scale` document and `sample_type` is an
+/// integer type.
+pub fn check_hz_scale_format(meta: Option<&str>, sample_type: SampleType) -> Result<()> {
+    if is_integer(sample_type) && meta_is_hz_scale(meta) {
+        return Err(Error::HzScaleInteger);
+    }
+    Ok(())
+}
+
 fn interleaved(samples: &Samples) -> Box<dyn Iterator<Item = f32> + '_> {
     match samples {
         Samples::Real(s) => Box::new(s.iter().copied()),
@@ -52,6 +94,10 @@ pub fn write_wav<W: Write>(
 /// [`write_wav`] with an optional Signals Analyzer metadata chunk `saOP` (UTF-8 JSON, e.g. the
 /// operation record and signal parameters of the document; padded to an even length). Other
 /// programs ignore the unknown chunk; [`crate::WavFormat::sa_meta`] reads it back.
+///
+/// # Errors
+/// As [`write_wav`]; and [`Error::HzScaleInteger`] if `meta` marks an `hz_scale` document
+/// (values in Hz) and `format` is an integer format ([`check_hz_scale_format`]).
 pub fn write_wav_meta<W: Write>(
     w: &mut W,
     samples: &Samples,
@@ -59,6 +105,7 @@ pub fn write_wav_meta<W: Write>(
     format: WavSampleFormat,
     meta: Option<&str>,
 ) -> Result<()> {
+    check_hz_scale_format(meta, format.sample_type())?;
     let sr = sample_rate.round();
     if !(sr >= 1.0 && sr <= f64::from(u32::MAX)) {
         return Err(Error::InvalidParameter(format!(
@@ -70,9 +117,10 @@ pub fn write_wav_meta<W: Write>(
         Samples::Real(_) => 1,
         Samples::Complex(_) => 2,
     };
-    let (tag, t) = match format {
-        WavSampleFormat::Pcm16 => (TAG_PCM, SampleType::I16),
-        WavSampleFormat::Float32 => (TAG_IEEE_FLOAT, SampleType::F32),
+    let t = format.sample_type();
+    let tag = match format {
+        WavSampleFormat::Pcm16 => TAG_PCM,
+        WavSampleFormat::Float32 => TAG_IEEE_FLOAT,
     };
     let bytes_per_sample = t.bytes() as u16;
     let block_align = channels * bytes_per_sample;
@@ -161,6 +209,8 @@ pub fn write_wav_file_meta(
     meta: Option<&str>,
 ) -> Result<()> {
     let path = path.as_ref();
+    // Refuse before any file is created.
+    check_hz_scale_format(meta, format.sample_type())?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".partial");
     let tmp = path.with_file_name(tmp_name);
@@ -421,6 +471,80 @@ mod tests {
             ..RawFormat::default()
         };
         assert_eq!(decode_raw(&buf, &fmt).unwrap(), s);
+    }
+
+    fn hz_meta(hz_scale: bool) -> String {
+        let mut m = sa_core::DocMeta {
+            writer: "test".into(),
+            op: sa_core::OpRecord::new("phase_detector", serde_json::json!({})),
+            params: sa_core::SignalParams::default(),
+            hints: sa_core::DemodHints::default(),
+            iq: false,
+            level_band: None,
+        };
+        m.params.hz_scale = hz_scale;
+        m.to_json()
+    }
+
+    /// An `hz_scale` trace (values in Hz) is refused in every integer format, before any file
+    /// is created; float32 WAV keeps the values exactly; normal documents still go to PCM16.
+    #[test]
+    fn hz_scale_refuses_integer_formats() {
+        let hz: Vec<f32> = (0..64).map(|i| -1800.0 + 57.25 * i as f32).collect();
+        let s: Samples = hz.clone().into();
+        let meta = hz_meta(true);
+        assert!(meta_is_hz_scale(Some(&meta)));
+        assert!(!meta_is_hz_scale(Some(&hz_meta(false))));
+        assert!(!meta_is_hz_scale(None));
+        assert!(!meta_is_hz_scale(Some("not json")));
+
+        // In memory: PCM16 refused, nothing written.
+        let mut buf = Vec::new();
+        let err =
+            write_wav_meta(&mut buf, &s, 8000.0, WavSampleFormat::Pcm16, Some(&meta)).unwrap_err();
+        assert!(matches!(err, Error::HzScaleInteger), "{err}");
+        assert!(err.to_string().contains("32-bit float"), "{err}");
+        assert!(buf.is_empty());
+        // Every integer RAW type is refused; float types are allowed.
+        for t in SampleType::ALL {
+            let r = check_hz_scale_format(Some(&meta), t);
+            assert_eq!(r.is_err(), is_integer(t), "{t:?}");
+            assert!(check_hz_scale_format(Some(&hz_meta(false)), t).is_ok());
+            assert!(check_hz_scale_format(None, t).is_ok());
+        }
+
+        let dir = std::env::temp_dir().join(format!("sa-io-hz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // File: refused without leaving a file or a partial behind.
+        let p = dir.join("pd16.wav");
+        assert!(matches!(
+            write_wav_file_meta(&p, &s, 8000.0, WavSampleFormat::Pcm16, Some(&meta)),
+            Err(Error::HzScaleInteger)
+        ));
+        assert!(!p.exists());
+        assert!(!dir.join("pd16.wav.partial").exists());
+        // Float32 round-trips the Hz values exactly, with the metadata.
+        let p = dir.join("pd.wav");
+        write_wav_file_meta(&p, &s, 8000.0, WavSampleFormat::Float32, Some(&meta)).unwrap();
+        let w = WavFile::open(&p).unwrap();
+        assert_eq!(w.read(ChannelSelection::LEFT).unwrap(), s);
+        assert!(meta_is_hz_scale(w.format().sa_meta.as_deref()));
+        drop(w);
+        // A normal document still exports to PCM16.
+        let p = dir.join("normal.wav");
+        let n: Samples = ramp().into();
+        write_wav_file_meta(
+            &p,
+            &n,
+            8000.0,
+            WavSampleFormat::Pcm16,
+            Some(&hz_meta(false)),
+        )
+        .unwrap();
+        let w = WavFile::open(&p).unwrap();
+        assert_eq!(w.format().short_description(), "PCM 16-bit");
+        drop(w);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

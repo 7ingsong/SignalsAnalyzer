@@ -115,10 +115,10 @@ fn parse_args_does_not_truncate_or_ignore_values() {
         bad.push(format!("--levels 4294967298 accepted as {}", s.levels));
     }
     // A switch given a value: `--complex=false` turns I/Q on.
-    if let Ok(s) = GenSpec::parse_args(&["qpsk", "--complex=false"]) {
-        if s.complex {
-            bad.push("--complex=false gave complex = true".into());
-        }
+    if let Ok(s) = GenSpec::parse_args(&["qpsk", "--complex=false"])
+        && s.complex
+    {
+        bad.push("--complex=false gave complex = true".into());
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

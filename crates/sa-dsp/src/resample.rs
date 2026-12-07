@@ -134,9 +134,8 @@ impl Sample for f32 {
     #[inline]
     fn dot(x: &[f32], h: &[f32]) -> f32 {
         let mut acc = [0.0f32; 8];
-        let (xc, hc) = (x.chunks_exact(8), h.chunks_exact(8));
-        let (xr, hr) = (xc.remainder(), hc.remainder());
-        for (a, b) in xc.zip(hc) {
+        let ((xc, xr), (hc, hr)) = (x.as_chunks::<8>(), h.as_chunks::<8>());
+        for (a, b) in xc.iter().zip(hc) {
             for k in 0..8 {
                 acc[k] += a[k] * b[k];
             }
@@ -163,9 +162,8 @@ impl Sample for Complex32 {
     fn dot(x: &[Complex32], h: &[f32]) -> Complex32 {
         let mut re = [0.0f32; 4];
         let mut im = [0.0f32; 4];
-        let (xc, hc) = (x.chunks_exact(4), h.chunks_exact(4));
-        let (xr, hr) = (xc.remainder(), hc.remainder());
-        for (a, b) in xc.zip(hc) {
+        let ((xc, xr), (hc, hr)) = (x.as_chunks::<4>(), h.as_chunks::<4>());
+        for (a, b) in xc.iter().zip(hc) {
             for k in 0..4 {
                 re[k] += a[k].re * b[k];
                 im[k] += a[k].im * b[k];

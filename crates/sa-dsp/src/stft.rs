@@ -421,7 +421,7 @@ impl Stft {
                     let mut acc = std::mem::take(&mut w.acc);
                     *p = self.column_into(w, samples, c0, &mut acc);
                     for c in c0 + 1..c1 {
-                        if (c - c0) % CANCEL_EVERY == 0 && cancel() {
+                        if (c - c0).is_multiple_of(CANCEL_EVERY) && cancel() {
                             w.col = col;
                             w.acc = acc;
                             return Err(Cancelled);

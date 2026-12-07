@@ -71,7 +71,7 @@ impl<'a> Ticker<'a> {
     /// Check at every [`TICK`]-th sample `i`.
     #[inline]
     pub(crate) fn tick(&self, i: usize) -> Result<(), Cancelled> {
-        if i % TICK == 0 {
+        if i.is_multiple_of(TICK) {
             self.report(i)
         } else {
             Ok(())

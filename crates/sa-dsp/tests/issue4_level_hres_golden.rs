@@ -487,7 +487,7 @@ fn hres_kernel_formula_grid() {
             let mut l = ((h / b).round() as usize + 1) * 18;
             let cap = ((h / 2.0).floor() as usize).saturating_sub(1);
             l = l.min(cap).max(1);
-            if l % 2 == 0 {
+            if l.is_multiple_of(2) {
                 l -= 1;
             }
             let l = l.max(1);

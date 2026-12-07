@@ -87,7 +87,7 @@ fn block<T: Out>(src: &[u8], fmt: &RawFormat, out: &mut [T]) {
 /// Single-channel `ci16_le` (no pre-scaler): constant 4-byte frames, vectorisable.
 fn block_ci16_le(src: &[u8], out: &mut [Complex32]) {
     const K: f32 = 1.0 / 32768.0;
-    for (o, c) in out.iter_mut().zip(src.chunks_exact(4)) {
+    for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
         *o = Complex32::new(
             f32::from(i16::from_le_bytes([c[0], c[1]])) * K,
             f32::from(i16::from_le_bytes([c[2], c[3]])) * K,
@@ -97,7 +97,7 @@ fn block_ci16_le(src: &[u8], out: &mut [Complex32]) {
 
 /// Single-channel `cf32_le` (no pre-scaler): constant 8-byte frames.
 fn block_cf32_le(src: &[u8], out: &mut [Complex32]) {
-    for (o, c) in out.iter_mut().zip(src.chunks_exact(8)) {
+    for (o, c) in out.iter_mut().zip(src.as_chunks::<8>().0) {
         *o = Complex32::new(
             f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
             f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
@@ -223,7 +223,7 @@ mod tests {
                     let n = t.bytes();
                     let exp_byte = |i: usize| match e {
                         Endianness::Little => i % n == n - 1,
-                        Endianness::Big => i % n == 0,
+                        Endianness::Big => i.is_multiple_of(n),
                     };
                     let bytes: Vec<u8> = (0..len)
                         .map(|i| {

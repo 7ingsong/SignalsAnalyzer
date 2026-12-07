@@ -41,7 +41,7 @@ pub fn hres_kernel_px(height_px: f64, bins: f64) -> usize {
     let ppb = (height_px / bins).round().min(1e6) as usize;
     let cap = ((height_px / 2.0).floor() as usize).saturating_sub(1);
     let l = ((ppb + 1) * HRES_STEP_PX).min(cap).max(1);
-    if l % 2 == 0 { l - 1 } else { l }
+    if l.is_multiple_of(2) { l - 1 } else { l }
 }
 
 /// The kernel length `l_px` (pixels) in bins of a column drawn with `px_per_bin` pixels per
@@ -51,7 +51,7 @@ pub fn hres_kernel_bins(l_px: usize, px_per_bin: f64) -> usize {
         return 1;
     }
     let l = (l_px as f64 / px_per_bin).round().clamp(1.0, 1e7) as usize;
-    if l % 2 == 0 { l + 1 } else { l }
+    if l.is_multiple_of(2) { l + 1 } else { l }
 }
 
 /// Apply HRes with an odd kernel of `len` taps to one column of SA levels (dB ≥ 0) in place;

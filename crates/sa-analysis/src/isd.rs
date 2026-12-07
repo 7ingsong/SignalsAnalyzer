@@ -513,7 +513,7 @@ impl IsdSession {
             .iter()
             .map(|v| (v.arg() - ref_arg) / f64::from(nd))
             .collect();
-        let cands = if nd % 4 == 0 { nd / 4 } else { nd }.max(1);
+        let cands = if nd.is_multiple_of(4) { nd / 4 } else { nd }.max(1);
         let rm = self.c.mma_radius();
         let mut best = (f64::INFINITY, 0.0);
         for j in 0..cands {
@@ -1186,7 +1186,7 @@ impl StreamEq {
     fn new(w: &[C64], scale: f64) -> StreamEq {
         // Low-pass at the 8·Br rate: −6 dB at Br (1/8), transition 0.6·Br.
         let mut g = sa_dsp::fir::lowpass(0.125, 0.075, 80.0);
-        if g.len() % 2 == 0 {
+        if g.len().is_multiple_of(2) {
             g.push(0.0);
         }
         let g: Vec<f64> = g.iter().map(|v| v * 4.0).collect();

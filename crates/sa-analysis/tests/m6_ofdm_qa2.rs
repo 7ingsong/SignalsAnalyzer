@@ -486,7 +486,11 @@ fn am_voice(sr: f64, n: usize, seed: u64) -> Samples {
     for i in 0..n {
         let t = i as f64 / sr;
         if i % (sr as usize / 4) == 0 {
-            env_target = if rng.next_u64() % 4 == 0 { 0.0 } else { 1.0 };
+            env_target = if rng.next_u64().is_multiple_of(4) {
+                0.0
+            } else {
+                1.0
+            };
             pitch = 110.0 + (rng.next_u64() % 30) as f64;
         }
         env += (env_target - env) * 0.002;

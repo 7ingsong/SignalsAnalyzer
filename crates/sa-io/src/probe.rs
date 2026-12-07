@@ -461,9 +461,9 @@ impl DataOptions {
     pub fn to_format(&self) -> RawFormat {
         let n = self.channels.clamp(1, MAX_CHANNELS);
         let (channels, channel, iq) = match self.pick {
-            ChannelPick::AllIq if n % 2 == 0 => (n / 2, 0, true),
+            ChannelPick::AllIq if n.is_multiple_of(2) => (n / 2, 0, true),
             ChannelPick::AllIq => (n, 0, false),
-            ChannelPick::IqPair(k) if n % 2 == 0 => (n / 2, k.min(n / 2 - 1), true),
+            ChannelPick::IqPair(k) if n.is_multiple_of(2) => (n / 2, k.min(n / 2 - 1), true),
             ChannelPick::IqPair(_) => (n, 0, false),
             ChannelPick::Ch(c) => (n, c.min(n - 1), false),
         };
@@ -484,7 +484,7 @@ impl DataOptions {
     /// count of 4 or more), `Ch - 1` … `Ch - N`.
     pub fn channel_choices(&self) -> Vec<ChannelPick> {
         let n = self.channels.clamp(1, MAX_CHANNELS);
-        let pairs = if n % 2 == 0 { n / 2 } else { 0 };
+        let pairs = if n.is_multiple_of(2) { n / 2 } else { 0 };
         std::iter::once(ChannelPick::AllIq)
             .chain((1..pairs).map(ChannelPick::IqPair))
             .chain((0..n).map(ChannelPick::Ch))

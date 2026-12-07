@@ -40,6 +40,6 @@ pub use raw::{
 pub use sample::{Endianness, SampleType};
 pub use wav::{ChannelSelection, MAX_SA_META, WavFile, WavFormat};
 pub use writer::{
-    WavSampleFormat, same_file, write_raw, write_wav, write_wav_file, write_wav_file_meta,
-    write_wav_meta,
+    HZ_SCALE_INTEGER_MSG, WavSampleFormat, check_hz_scale_format, is_integer, meta_is_hz_scale,
+    same_file, write_raw, write_wav, write_wav_file, write_wav_file_meta, write_wav_meta,
 };

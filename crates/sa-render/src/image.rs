@@ -53,7 +53,9 @@ impl RgbaImage {
     /// `true` if every pixel is the same (e.g. a blank capture).
     pub fn is_uniform(&self) -> bool {
         self.pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p == &self.pixels[..4.min(self.pixels.len())])
     }
 
@@ -142,7 +144,9 @@ impl RgbaImage {
     fn rgb_idat(&self) -> Result<Vec<u8>, png::EncodingError> {
         let rgb: Vec<u8> = self
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let mut buf = Vec::new();
@@ -271,7 +275,7 @@ mod tests {
         let (w, h) = (37, 23);
         let mut img = gradient(w, h);
         let mut x = 12345u32;
-        for p in img.pixels.chunks_exact_mut(4).step_by(3) {
+        for p in img.pixels.as_chunks_mut::<4>().0.iter_mut().step_by(3) {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
             p[0] = (x >> 16) as u8;
         }
@@ -291,7 +295,9 @@ mod tests {
         let rgb = unfilter(&raw, 3 * w, 3);
         let want: Vec<u8> = img
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         assert_eq!(rgb, want);

@@ -4,6 +4,13 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+- **Minimum Rust version is now 1.95** (`rust-version` in `Cargo.toml`, README). egui / eframe 0.37 already required it; the old value 1.85 was wrong. The clippy lints that the new MSRV enables (`is_multiple_of`, `as_chunks`, collapsible `if let` chains) are fixed; no behaviour change.
+- **Dependencies:** `url`, `zbus_xml` and `quick-xml` updated to their latest semver-compatible versions in `Cargo.lock`.
+
+### Fixed
+- **Phase-detector traces are no longer saved as garbage in integer formats.** A document whose values are frequencies in Hz (phase-detector output and its Copy / LPF) used to be clamped to ±1 when saved as 16-bit PCM WAV or int16 RAW. Save As now disables those formats for such a document (float formats stay available), and `sa op --format wav-pcm16 | raw-i16` refuses with "This trace holds frequency in Hz … Save it as 32-bit float." The check sits in the shared writer layer (`sa-io`), so every path is covered; float export is unchanged.
+
 ## [0.3.1] - 2026-12-07
 
 ### Added
