@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
 ### Added
 - **SA-style window management** (G-10, GitHub issue #5).
   - **Windows menu:** Cascade, Tile, Tile horizontally, Tile vertically, Arrange icons, Minimize all, Restore all, Pop out / Dock window, and a list of the open windows to bring one to the front.
@@ -14,6 +16,10 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ### Changed
 - **Kaiser 4 / 6 / 8 in the sonogram** use SA's own I0 series (truncated after x^20, with SA's divisor), for bit-level agreement with SA (#4). The difference from the exact window is at most 6e-4 (0.006 dB).
+
+### Fixed
+- **A window no longer gets a few points shorter** each time it is restored after Maximize or Collapse.
+- **A wide sonogram toolbar no longer widens its window** over a tiled neighbour: the Fl / Fu fields wrap to the next row.
 
 ## [0.3.0] - 2026-12-06
 
@@ -65,4 +71,5 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.3.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.2.0...v0.3.0
