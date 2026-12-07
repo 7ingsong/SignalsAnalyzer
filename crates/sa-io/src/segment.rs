@@ -6,13 +6,18 @@
 //! A [`Segment`] is counted in frames (samples per channel) so it is exact for every sample
 //! rate; seconds are only the user's view of it ([`Segment::from_secs`], [`Segment::label`]).
 //! [`Extent`] describes the sample data of a file (frames, bytes per frame, rate) and gives the
-//! default segment of a large file ([`Extent::default_segment`]).
+//! default segment of a large file ([`Extent::default_segment`], sized by decoded memory).
 
 use serde::{Deserialize, Serialize};
 
 /// Files whose sample data is larger than this (bytes, 300 MB) open through the segment
 /// dialog instead of being loaded whole (U-7).
 pub const LARGE_FILE_BYTES: u64 = 300_000_000;
+
+/// Memory for the default segment of a large file (bytes of decoded samples, 600 MB):
+/// 4 bytes per real frame, 8 per I/Q frame ([`Extent::default_segment`]). Longer segments
+/// are allowed, with a warning.
+pub const DECODED_BUDGET_BYTES: u64 = 600_000_000;
 
 /// Frames `[start, start + len)` of a recording (samples per channel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -102,21 +107,29 @@ pub fn hms(secs: f64) -> String {
     )
 }
 
-/// The sample data of a file: what the segment dialog needs.
+/// The sample data of a file as one channel selection reads it: what the segment dialog needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Extent {
     /// Frames (samples per channel).
     pub frames: u64,
     /// Bytes of one frame in the file (all channels).
     pub frame_bytes: u64,
+    /// Bytes of one decoded frame of the selected channel in memory: 4 (real `f32`) or 8
+    /// (I/Q `Complex<f32>`).
+    pub decoded_frame_bytes: u64,
     /// Sample rate, Hz.
     pub sample_rate: f64,
 }
 
 impl Extent {
-    /// Bytes of sample data.
+    /// Bytes of sample data in the file.
     pub fn data_bytes(&self) -> u64 {
         self.frames.saturating_mul(self.frame_bytes)
+    }
+
+    /// Bytes of the whole file decoded (the selected channel).
+    pub fn decoded_bytes(&self) -> u64 {
+        self.frames.saturating_mul(self.decoded_frame_bytes)
     }
 
     /// Duration of the whole file, seconds.
@@ -124,22 +137,23 @@ impl Extent {
         self.frames as f64 / self.sample_rate
     }
 
-    /// `true` if the data is over [`LARGE_FILE_BYTES`].
+    /// `true` if the data in the file is over [`LARGE_FILE_BYTES`] (the segment dialog opens).
     pub fn is_large(&self) -> bool {
         self.data_bytes() > LARGE_FILE_BYTES
     }
 
-    /// Frames of the longest segment whose data fits in `limit` bytes (at least 1 frame of a
-    /// non-empty file; the whole file if it fits).
-    pub fn max_frames(&self, limit: u64) -> u64 {
-        (limit / self.frame_bytes.max(1)).clamp(1, self.frames.max(1))
+    /// Frames of the longest segment that decodes into at most `budget` bytes of memory (at
+    /// least 1 frame of a non-empty file; the whole file if it fits).
+    pub fn max_frames(&self, budget: u64) -> u64 {
+        (budget / self.decoded_frame_bytes.max(1)).clamp(1, self.frames.max(1))
     }
 
-    /// The first segment of the largest duration under `limit` bytes; when at least a second
-    /// fits, the duration is rounded down to whole seconds (a clean read-out such as
-    /// `00:04:10.000`). The whole file if it fits.
-    pub fn default_segment(&self, limit: u64) -> Segment {
-        let max = self.max_frames(limit);
+    /// The first segment of the largest duration that decodes into at most `budget` bytes
+    /// (normally [`DECODED_BUDGET_BYTES`]): a `cu8` and a `cf32` recording get the same
+    /// memory footprint. When at least a second fits, the duration is rounded down to whole
+    /// seconds (a clean read-out such as `00:04:10.000`). The whole file if it fits.
+    pub fn default_segment(&self, budget: u64) -> Segment {
+        let max = self.max_frames(budget);
         if max >= self.frames {
             return Segment::new(0, self.frames);
         }
@@ -147,7 +161,7 @@ impl Extent {
         let whole_secs = (max as f64 / sr).floor();
         let len = if whole_secs >= 1.0 {
             let f = (whole_secs * sr).round() as u64;
-            // Rounding of a fractional rate must not step over the limit.
+            // Rounding of a fractional rate must not step over the budget.
             if f > max { max } else { f }
         } else {
             max
@@ -185,44 +199,70 @@ mod tests {
         assert_eq!(hms(360_000.0), "100:00:00.000");
     }
 
+    /// The trigger is the file's data size; the default segment is sized by decoded memory,
+    /// so cu8 and cf32 recordings get the same footprint.
     #[test]
-    fn default_segment_fits_the_limit() {
-        // 2.4 MS/s cf32 (8 bytes/frame), 1 hour: 300 MB = 37.5 M frames = 15.625 s → 15 s.
-        let e = Extent {
+    fn default_segment_fits_the_decoded_budget() {
+        // 2.4 MS/s cf32 (8 bytes/frame in the file and in memory), 1 hour:
+        // 600 MB = 75 M frames = 31.25 s → 31 s.
+        let cf32 = Extent {
             frames: 2_400_000 * 3600,
             frame_bytes: 8,
+            decoded_frame_bytes: 8,
             sample_rate: 2_400_000.0,
         };
-        assert!(e.is_large());
-        let d = e.default_segment(LARGE_FILE_BYTES);
-        assert_eq!(d, Segment::new(0, 15 * 2_400_000));
-        assert!(d.len * e.frame_bytes <= LARGE_FILE_BYTES);
+        assert!(cf32.is_large());
+        let d = cf32.default_segment(DECODED_BUDGET_BYTES);
+        assert_eq!(d, Segment::new(0, 31 * 2_400_000));
+        assert!(d.len * cf32.decoded_frame_bytes <= DECODED_BUDGET_BYTES);
+        // The same recording as cu8 (2 bytes/frame in the file): the same segment.
+        let cu8 = Extent {
+            frame_bytes: 2,
+            ..cf32
+        };
+        assert!(cu8.is_large());
+        assert_eq!(cu8.default_segment(DECODED_BUDGET_BYTES), d);
+        // Real 16-bit: 4 bytes per frame in memory.
+        let real = Extent {
+            frames: 400_000_000,
+            frame_bytes: 2,
+            decoded_frame_bytes: 4,
+            sample_rate: 1_000_000.0,
+        };
+        assert!(real.is_large());
+        assert_eq!(
+            real.default_segment(DECODED_BUDGET_BYTES),
+            Segment::new(0, 150_000_000)
+        );
         // A small file: whole.
         let small = Extent {
             frames: 1000,
             frame_bytes: 2,
+            decoded_frame_bytes: 4,
             sample_rate: 8000.0,
         };
         assert!(!small.is_large());
         assert_eq!(
-            small.default_segment(LARGE_FILE_BYTES),
+            small.default_segment(DECODED_BUDGET_BYTES),
             Segment::new(0, 1000)
         );
         // Less than a second fits: the frames that fit.
         let fast = Extent {
             frames: 10_000_000,
             frame_bytes: 8,
+            decoded_frame_bytes: 8,
             sample_rate: 1e9,
         };
         assert_eq!(fast.default_segment(4000), Segment::new(0, 500));
-        // Fractional rate: never over the limit.
+        // Fractional rate: never over the budget.
         let frac = Extent {
             frames: 1 << 40,
             frame_bytes: 4,
+            decoded_frame_bytes: 8,
             sample_rate: 44_100.7,
         };
-        let d = frac.default_segment(LARGE_FILE_BYTES);
-        assert!(d.len * 4 <= LARGE_FILE_BYTES);
+        let d = frac.default_segment(DECODED_BUDGET_BYTES);
+        assert!(d.len * 8 <= DECODED_BUDGET_BYTES);
         assert_eq!(d.duration_secs(44_100.7).floor(), 1700.0);
     }
 }

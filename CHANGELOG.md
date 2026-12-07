@@ -6,11 +6,11 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ### Added
 - **Large files: open a segment** (U-7, a step towards F-8). A file with more than 300 MB of sample data (WAV, raw / SDR, SigMF) opens through the **Open a segment** dialog instead of loading whole.
-  - **Dialog:** Start and Duration in seconds with `hh:mm:ss.mmm` read-outs; Start / Previous / Next / End move by one duration; a bar of the whole file shows the segment (click or drag to move it). The default is the first segment of the largest duration that fits in 300 MB.
+  - **Dialog:** Start and Duration in seconds with `hh:mm:ss.mmm` read-outs; Start / Previous / Next / End move by one duration; a bar of the whole file shows the segment (click or drag to move it). The default is the first segment of the largest duration that decodes into at most 600 MB of memory (cu8 and cf32 get the same duration); the size line shows the file bytes and the memory.
   - **Smaller files:** the **Segment…** button of the Open file explorer opens the same dialog.
   - **Reading:** only the segment is read, straight from its position in the file (also a channel, an I/Q pair, SigMF captures with headers inside the data).
   - **Window:** the title shows the segment (`name [00:10:00.000 + 00:05:00.000]`); time starts at 0; Info shows the segment's place and offset in the file.
-  - **Sessions and Reopen** read the same segment; the source's fingerprint covers the segment's samples.
+  - **Sessions and Reopen** read the same segment; the source's fingerprint also hashes the segment's first and last 2^17 samples. Note: an older build opening such a session ignores the `segment` field and replays the whole file.
   - **CLI:** `--start` / `--duration` (seconds) for `sa info`, `sa sonogram` and `sa op`.
 
 ## [0.3.1] - 2026-12-07

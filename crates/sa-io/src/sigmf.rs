@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use sa_core::{Samples, Signal};
 use serde_json::{Map, Value, json};
 
+use crate::decode::OutBuf;
 use crate::error::{Error, Result};
 use crate::raw::{MAX_CHANNELS, RawFile, RawFormat};
 use crate::sample::{Endianness, SampleType};
@@ -880,8 +881,16 @@ impl Recording {
     }
 
     /// Number of samples (frames) per channel.
+    ///
+    /// With capture headers inside the data ([`Recording::segments`]) only the frames of the
+    /// captures count: frames before the first capture's `core:sample_start` are not read.
     pub fn frames(&self) -> u64 {
-        self.data_len / self.meta.frame_bytes() as u64
+        let fb = self.meta.frame_bytes() as u64;
+        if self.segments.is_empty() {
+            self.data_len / fb
+        } else {
+            self.segments.iter().map(|&(_, l)| l / fb).sum()
+        }
     }
 
     /// Duration in seconds.
@@ -928,6 +937,7 @@ impl Recording {
         Extent {
             frames: self.frames(),
             frame_bytes: self.meta.frame_bytes() as u64,
+            decoded_frame_bytes: if self.meta.datatype.complex { 8 } else { 4 },
             sample_rate: self.meta.sample_rate,
         }
     }
@@ -982,57 +992,61 @@ impl Recording {
             }
             f0 = f1;
         }
+        // One allocation for the result, each capture decoded into its place (no copies).
+        let n: usize = reads.iter().map(|r| r.2.len as usize).sum();
+        let samples = if self.meta.datatype.complex {
+            let mut a: std::sync::Arc<[sa_core::Complex32]> =
+                std::iter::repeat_n(sa_core::Complex32::default(), n).collect();
+            let v = std::sync::Arc::get_mut(&mut a).expect("new Arc is unique");
+            self.fill_parts(channel, &reads, OutBuf::Complex(v), progress)?;
+            Samples::Complex(a)
+        } else {
+            let mut a: std::sync::Arc<[f32]> = std::iter::repeat_n(0f32, n).collect();
+            let v = std::sync::Arc::get_mut(&mut a).expect("new Arc is unique");
+            self.fill_parts(channel, &reads, OutBuf::Real(v), progress)?;
+            Samples::Real(a)
+        };
+        Ok(Signal::new(
+            samples,
+            self.meta.sample_rate,
+            self.name.clone(),
+        ))
+    }
+
+    /// Decode the parts `reads` (capture byte start, byte length, frames of it) one after the
+    /// other into `out`.
+    fn fill_parts(
+        &self,
+        channel: u16,
+        reads: &[(u64, u64, Segment)],
+        mut out: OutBuf<'_>,
+        progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
+    ) -> Result<()> {
         let total = reads.iter().map(|r| r.2.len).sum::<u64>().max(1) as f32;
-        let mut done = 0u64;
-        let mut parts = Vec::with_capacity(reads.len());
-        let mut first: Option<Signal> = None;
-        for (s, l, part) in reads {
+        let mut done = 0usize;
+        for &(s, l, part) in reads {
             let fmt = RawFormat {
                 data_start: s,
                 data_len: Some(l),
                 ..self.format(channel)
             };
+            fmt.validate()?;
+            let raw = RawFile::open(&self.data_path, fmt)?;
+            let bytes = raw.segment_bytes(part);
+            let k = part.len as usize;
             let base = done as f32 / total;
-            let w = part.len as f32 / total;
-            let sig = RawFile::open(&self.data_path, fmt)?
-                .read_segment_with_progress(Some(part), &mut |f| progress(base + w * f))?;
-            done += part.len;
-            parts.push(sig.samples.clone());
-            first.get_or_insert(sig);
-        }
-        let mut sig = match first {
-            Some(s) => s,
-            // Nothing inside the segment (empty, or past the end): an empty signal.
-            None => {
-                let samples = if self.meta.datatype.complex {
-                    Samples::Complex(Vec::new().into())
-                } else {
-                    Samples::Real(Vec::new().into())
-                };
-                if progress(1.0).is_break() {
-                    return Err(Error::Cancelled);
-                }
-                Signal::new(samples, self.meta.sample_rate, self.name.clone())
-            }
-        };
-        if parts.len() > 1 {
-            sig.samples = match &sig.samples {
-                Samples::Real(_) => Samples::Real(
-                    parts
-                        .iter()
-                        .flat_map(|p| p.as_real().unwrap_or(&[]).iter().copied())
-                        .collect(),
-                ),
-                Samples::Complex(_) => Samples::Complex(
-                    parts
-                        .iter()
-                        .flat_map(|p| p.as_complex().unwrap_or(&[]).iter().copied())
-                        .collect(),
-                ),
+            let w = k as f32 / total;
+            let sub = match &mut out {
+                OutBuf::Real(v) => OutBuf::Real(&mut v[done..done + k]),
+                OutBuf::Complex(v) => OutBuf::Complex(&mut v[done..done + k]),
             };
+            crate::decode::decode_into(bytes, &fmt, sub, &mut |f| progress(base + w * f))?;
+            done += k;
         }
-        sig.info.len = sig.samples.len();
-        Ok(sig)
+        if reads.is_empty() && progress(1.0).is_break() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 
     /// [`Recording::read_signal_with_progress`] without progress.

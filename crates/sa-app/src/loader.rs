@@ -60,6 +60,21 @@ pub enum SegmentAsk {
     Use(sa_io::Segment),
 }
 
+/// How to open a file: options carried from the Open file explorer (or the command line)
+/// through the header probe, the channel question and the segment dialog to the load job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoadOptions {
+    /// Whole file or a segment (U-7).
+    pub segment: SegmentAsk,
+}
+
+impl LoadOptions {
+    /// These options with `segment`.
+    pub fn with_segment(self, segment: SegmentAsk) -> LoadOptions {
+        LoadOptions { segment }
+    }
+}
+
 /// Prefix of the info-panel lines that go into the collapsible "Metadata" section (SigMF
 /// extension keys): `"Metadata\u{1f}tracker:doppler"`.
 pub const METADATA_KEY: &str = "Metadata\u{1f}";
@@ -67,8 +82,12 @@ pub const METADATA_KEY: &str = "Metadata\u{1f}";
 /// Result of a background job.
 #[derive(Debug)]
 pub enum JobResult {
-    /// WAV header parsed; the UI decides which channel(s) to load.
-    Probed { path: PathBuf, format: WavFormat },
+    /// WAV header parsed; the UI decides which channel(s) to load (with `opts`).
+    Probed {
+        path: PathBuf,
+        format: WavFormat,
+        opts: LoadOptions,
+    },
     /// A raw file (by extension, or forced by `--raw`): the guessed RAW format (sidecar or
     /// SDR file-name hints) and the hints themselves, for the "Open As Data" dialog (F-3, F-9).
     ProbedRaw {
@@ -84,6 +103,8 @@ pub enum JobResult {
         path: PathBuf,
         source: LoadSource,
         extent: sa_io::Extent,
+        /// The other options of the open, kept for the load after the dialog.
+        opts: LoadOptions,
     },
     /// Signal decoded, or produced by an operation (`Loaded::parent` set).
     Loaded(Box<Loaded>),
@@ -328,15 +349,17 @@ pub type JobValue = Result<JobResult, String>;
 pub type JobBody = Result<JobValue, Cancelled>;
 
 /// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
-/// recording of an archive; the others are listed in the file info).
-pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
+/// recording of an archive; the others are listed in the file info). `opts` travel with the
+/// result (a raw file goes back to the explorer, where they are chosen again).
+pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext) -> JobBody {
     if !force_raw && sa_io::sigmf::is_sigmf(&path) {
-        return load(
+        return load_with(
             path,
             LoadSource::Sigmf {
                 recording: 0,
                 channel: 0,
             },
+            opts,
             ctx,
         );
     }
@@ -359,6 +382,7 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
         .map(|w| JobResult::Probed {
             path: path.clone(),
             format: w.format().clone(),
+            opts,
         })
         .map_err(|e| {
             let hint = if sa_io::not_wav_hint(&path) {
@@ -372,8 +396,9 @@ pub fn probe(path: PathBuf, force_raw: bool, ctx: &JobContext) -> JobBody {
 
 /// Decode a file and compute its overview; a file with more than
 /// [`sa_io::LARGE_FILE_BYTES`] of data asks for a segment first (U-7).
+#[cfg(test)]
 pub fn load(path: PathBuf, source: LoadSource, ctx: &JobContext) -> JobBody {
-    load_with(path, source, SegmentAsk::Auto, ctx)
+    load_with(path, source, LoadOptions::default(), ctx)
 }
 
 /// How `source` is recorded in a session.
@@ -431,9 +456,15 @@ pub fn segment_details(
     ]
 }
 
-/// [`load`] with the segment choice `ask` (U-7).
-pub fn load_with(path: PathBuf, source: LoadSource, ask: SegmentAsk, ctx: &JobContext) -> JobBody {
+/// [`load`] with the options `opts` (U-7: whole, a segment, or ask for one).
+pub fn load_with(
+    path: PathBuf,
+    source: LoadSource,
+    opts: LoadOptions,
+    ctx: &JobContext,
+) -> JobBody {
     let open = open_spec(source);
+    let ask = opts.segment;
     let segment = match ask {
         SegmentAsk::Use(seg) => Some(seg),
         SegmentAsk::Whole => None,
@@ -447,6 +478,7 @@ pub fn load_with(path: PathBuf, source: LoadSource, ask: SegmentAsk, ctx: &JobCo
                     path,
                     source,
                     extent,
+                    opts,
                 }));
             }
             None
@@ -1379,7 +1411,8 @@ pub fn run_generate(spec: sa_gen::GenSpec, target: GenTarget, ctx: &JobContext) 
                 },
             };
             // Already in memory: whole, whatever the size.
-            let mut r = load_with(path, source, SegmentAsk::Whole, ctx)?;
+            let opts = LoadOptions::default().with_segment(SegmentAsk::Whole);
+            let mut r = load_with(path, source, opts, ctx)?;
             if let Ok(JobResult::Loaded(l)) = &mut r {
                 l.details.push(("Command".into(), cli));
                 if clipped > 0 {
@@ -1583,7 +1616,9 @@ mod tests {
         let data_path = meta.with_extension("sigmf-data");
         std::fs::write(&data_path, &data).unwrap();
         let p = data_path.clone();
-        let h = sa_jobs::spawn("probe", move |ctx| probe(p, false, ctx));
+        let h = sa_jobs::spawn("probe", move |ctx| {
+            probe(p, false, LoadOptions::default(), ctx)
+        });
         let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
             panic!("probe of a .sigmf-data did not load it");
         };
@@ -1746,17 +1781,26 @@ mod tests {
         let run = |ask: SegmentAsk| {
             let p = path.clone();
             let h = sa_jobs::spawn("load", move |ctx| {
-                load_with(p, LoadSource::Wav(ChannelSelection::LEFT), ask, ctx)
+                let opts = LoadOptions::default().with_segment(ask);
+                load_with(p, LoadSource::Wav(ChannelSelection::LEFT), opts, ctx)
             });
             match h.join() {
                 Some(sa_jobs::JobOutcome::Done(r)) => r,
                 o => panic!("{o:?}"),
             }
         };
-        let Ok(JobResult::NeedsSegment { extent, source, .. }) = run(SegmentAsk::Ask) else {
+        let Ok(JobResult::NeedsSegment {
+            extent,
+            source,
+            opts,
+            ..
+        }) = run(SegmentAsk::Ask)
+        else {
             panic!("Ask must open the dialog");
         };
         assert_eq!(extent.frames, 48_000);
+        assert_eq!(extent.decoded_frame_bytes, 4);
+        assert_eq!(opts.segment, SegmentAsk::Ask);
         assert_eq!(extent.sample_rate, 8000.0);
         assert_eq!(source, LoadSource::Wav(ChannelSelection::LEFT));
         let Ok(JobResult::Loaded(whole)) = run(SegmentAsk::Auto) else {

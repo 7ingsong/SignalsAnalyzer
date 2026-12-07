@@ -201,6 +201,13 @@ impl RawFile {
         &self.bytes.bytes()[self.region.0..self.region.1]
     }
 
+    /// Bytes of the frames of `seg` (clamped to the file).
+    pub(crate) fn segment_bytes(&self, seg: Segment) -> &[u8] {
+        let seg = seg.clamp(self.frames());
+        let fb = self.format.frame_bytes();
+        &self.data()[seg.start as usize * fb..seg.end() as usize * fb]
+    }
+
     /// Number of complete frames.
     pub fn frames(&self) -> u64 {
         (self.data().len() / self.format.frame_bytes()) as u64
@@ -241,6 +248,7 @@ impl RawFile {
         Extent {
             frames: self.frames(),
             frame_bytes: self.format.frame_bytes() as u64,
+            decoded_frame_bytes: if self.format.interleaved_iq { 8 } else { 4 },
             sample_rate: self.format.sample_rate,
         }
     }
@@ -253,11 +261,7 @@ impl RawFile {
         progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
     ) -> Result<Signal> {
         let data = match segment {
-            Some(seg) => {
-                let seg = seg.clamp(self.frames());
-                let fb = self.format.frame_bytes();
-                &self.data()[seg.start as usize * fb..seg.end() as usize * fb]
-            }
+            Some(seg) => self.segment_bytes(seg),
             None => self.data(),
         };
         let samples = decode_raw_with_progress(data, &self.format, progress)?;

@@ -75,7 +75,7 @@ pub fn open_source_segment(
 /// header / metadata only.
 pub fn source_extent(path: &Path, spec: &OpenSpec) -> Result<Extent, String> {
     let r = match spec.how()? {
-        OpenHow::Wav(_) => sa_io::WavFile::open(path).map(|w| w.extent()),
+        OpenHow::Wav(sel) => sa_io::WavFile::open(path).map(|w| w.extent(sel)),
         OpenHow::Raw(fmt) => sa_io::RawFile::open(path, fmt).map(|r| r.extent()),
         OpenHow::Sigmf { recording, .. } => {
             sa_io::sigmf::Recording::open(path, recording).map(|r| r.extent())

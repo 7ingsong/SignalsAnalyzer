@@ -1791,7 +1791,7 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
     } else {
         ChannelSelection::Single(channel)
     };
-    let e = w.extent();
+    let e = w.extent(sel);
     Ok(w.read_segment_with_progress(sel, r.segment(e.sample_rate, e.frames)?, go)?)
 }
 
@@ -2359,7 +2359,7 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         if f.sample_type.is_none() {
             bail!("{}: the codec cannot be decoded", a.file.display());
         }
-        let e = w.extent();
+        let e = w.extent(ChannelSelection::LEFT);
         let seg = raw.segment(e.sample_rate, e.frames)?;
         let mut parts = Vec::new();
         for c in 0..f.channels {

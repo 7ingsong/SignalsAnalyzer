@@ -17,7 +17,9 @@ use crate::OpenSpec;
 
 /// Bytes hashed at each end of the file.
 pub const HASH_SPAN: u64 = 1 << 20;
-/// Frames of a segment's samples hashed at each end of the segment (U-7).
+/// Frames of a segment's samples hashed at each end of the segment (U-7): 2^17. A change
+/// inside a longer segment but outside its first and last 2^17 frames is not noticed (like a
+/// change between the first and last MiB of the file).
 pub const SEGMENT_SPAN: u64 = 1 << 17;
 
 /// Fingerprint of a source file.

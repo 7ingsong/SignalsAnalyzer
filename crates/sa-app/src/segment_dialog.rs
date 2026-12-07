@@ -1,7 +1,8 @@
 //! Open a segment of a large file (U-7): Start and Duration in seconds (with an `hh:mm:ss.mmm`
 //! read-out), Start / Previous / Next / End stepping by one duration, and a bar of the whole
 //! file with the segment highlighted (click or drag moves it). Files with more than
-//! [`sa_io::LARGE_FILE_BYTES`] of data open through it; smaller ones with Segment… of the
+//! [`sa_io::LARGE_FILE_BYTES`] of data open through it (the default segment is sized by the
+//! decoded memory, [`sa_io::DECODED_BUDGET_BYTES`]); smaller ones with Segment… of the
 //! Open file explorer.
 //!
 //! [`SegmentPick`] is the dialog's pure logic (tested without a UI); [`SegmentDialog`] draws
@@ -11,9 +12,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use sa_io::segment::hms;
-use sa_io::{Extent, LARGE_FILE_BYTES, Segment};
+use sa_io::{DECODED_BUDGET_BYTES, Extent, LARGE_FILE_BYTES, Segment};
 
-use crate::loader::LoadSource;
+use crate::loader::{LoadOptions, LoadSource};
 
 /// The segment being picked in a file of `extent`; always inside the file and at least one
 /// frame long (for a non-empty file).
@@ -24,12 +25,12 @@ pub struct SegmentPick {
 }
 
 impl SegmentPick {
-    /// The default: the first segment of the largest duration under
-    /// [`LARGE_FILE_BYTES`] (the whole file if it fits).
+    /// The default: the first segment of the largest duration that decodes into at most
+    /// [`DECODED_BUDGET_BYTES`] of memory (the whole file if it fits).
     pub fn new(extent: Extent) -> SegmentPick {
         SegmentPick {
             extent,
-            seg: extent.default_segment(LARGE_FILE_BYTES),
+            seg: extent.default_segment(DECODED_BUDGET_BYTES),
         }
     }
 
@@ -106,9 +107,16 @@ impl SegmentPick {
         self.seg.len.saturating_mul(self.extent.frame_bytes)
     }
 
-    /// `true` if the segment is larger than [`LARGE_FILE_BYTES`] (allowed, with a warning).
+    /// Bytes of memory the segment decodes into (the selected channel: 4 per real frame, 8
+    /// per I/Q frame).
+    pub fn mem_bytes(&self) -> u64 {
+        self.seg.len.saturating_mul(self.extent.decoded_frame_bytes)
+    }
+
+    /// `true` if the segment decodes into more than [`DECODED_BUDGET_BYTES`] (allowed, with a
+    /// warning).
     pub fn over_limit(&self) -> bool {
-        self.bytes() > LARGE_FILE_BYTES
+        self.mem_bytes() > DECODED_BUDGET_BYTES
     }
 }
 
@@ -120,6 +128,8 @@ pub enum SegmentOutcome {
         path: PathBuf,
         source: LoadSource,
         segment: Segment,
+        /// The other options of the open.
+        opts: LoadOptions,
     },
     Cancel,
 }
@@ -130,6 +140,8 @@ pub struct SegmentDialog {
     pub path: PathBuf,
     pub source: LoadSource,
     pub pick: SegmentPick,
+    /// The other options of the open, passed on to the load.
+    pub opts: LoadOptions,
 }
 
 /// `1.5 GB`, `300 MB`, `12 kB`.
@@ -147,11 +159,17 @@ fn size_text(b: u64) -> String {
 }
 
 impl SegmentDialog {
-    pub fn new(path: PathBuf, source: LoadSource, extent: Extent) -> SegmentDialog {
+    pub fn new(
+        path: PathBuf,
+        source: LoadSource,
+        extent: Extent,
+        opts: LoadOptions,
+    ) -> SegmentDialog {
         SegmentDialog {
             path,
             source,
             pick: SegmentPick::new(extent),
+            opts,
         }
     }
 
@@ -267,12 +285,16 @@ impl SegmentDialog {
                     ui.small(hms(total));
                 });
             });
-            let size = format!("Segment: {} of data", size_text(self.pick.bytes()));
+            let size = format!(
+                "Segment: file {}, in memory {}",
+                size_text(self.pick.bytes()),
+                size_text(self.pick.mem_bytes())
+            );
             if self.pick.over_limit() {
                 ui.label(
                     RichText::new(format!(
-                        "{size} — more than {}; it may need a lot of memory",
-                        size_text(LARGE_FILE_BYTES)
+                        "{size} — more than {} in memory; it may be slow",
+                        size_text(DECODED_BUDGET_BYTES)
                     ))
                     .color(Color32::from_rgb(220, 150, 0)),
                 );
@@ -289,6 +311,7 @@ impl SegmentDialog {
                         path: self.path.clone(),
                         source: self.source,
                         segment: self.pick.seg,
+                        opts: self.opts,
                     });
                 }
                 if ui.button("Cancel").clicked() {
@@ -341,21 +364,34 @@ impl SegmentDialog {
 mod tests {
     use super::*;
 
+    /// An extent with `frame_bytes` in the file; decoded as I/Q (8 bytes) when the frame has
+    /// at least 2 bytes per value pair, else real (4 bytes).
     fn ext(frames: u64, frame_bytes: u64, sr: f64) -> Extent {
         Extent {
             frames,
             frame_bytes,
+            decoded_frame_bytes: if frame_bytes >= 4 { 8 } else { 4 },
             sample_rate: sr,
         }
     }
 
-    /// The default is the first, longest segment under the limit; whole for a small file.
+    /// The default is the first, longest segment under the decoded budget; whole for a small
+    /// file.
     #[test]
     fn default_segment() {
-        // 1 GB of cs16 at 2 MS/s (250 M frames): 300 MB = 75 M frames = 37.5 s → 37 s.
+        // 1 GB of cs16 at 2 MS/s (250 M frames): 600 MB / 8 = 75 M frames = 37.5 s → 37 s.
         let p = SegmentPick::new(ext(250_000_000, 4, 2e6));
         assert_eq!(p.seg, Segment::new(0, 74_000_000));
         assert!(!p.over_limit() && p.at_start() && !p.at_end());
+        assert_eq!((p.bytes(), p.mem_bytes()), (296_000_000, 592_000_000));
+        // The same recording as cu8 (2 bytes per frame in the file, I/Q in memory): the same
+        // segment and memory, half the file bytes.
+        let cu8 = SegmentPick::new(Extent {
+            frame_bytes: 2,
+            ..p.extent
+        });
+        assert_eq!(cu8.seg, p.seg);
+        assert_eq!((cu8.bytes(), cu8.mem_bytes()), (148_000_000, 592_000_000));
         let small = SegmentPick::new(ext(8000, 2, 8000.0));
         assert_eq!(small.seg, Segment::new(0, 8000));
         assert!(small.at_start() && small.at_end());
@@ -427,13 +463,14 @@ mod tests {
         assert_eq!(p.seg.start, 900);
     }
 
-    /// A segment longer than the limit is allowed but flagged.
+    /// A segment over the decoded budget is allowed but flagged.
     #[test]
     fn over_limit_is_flagged() {
         let mut p = SegmentPick::new(ext(1_000_000_000, 8, 1e6));
         assert!(!p.over_limit());
+        assert_eq!(p.seg.len, 75_000_000);
         p.set_duration_secs(100.0);
         assert!(p.over_limit());
-        assert_eq!(p.bytes(), 800_000_000);
+        assert_eq!((p.bytes(), p.mem_bytes()), (800_000_000, 800_000_000));
     }
 }

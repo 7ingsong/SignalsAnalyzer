@@ -1744,12 +1744,10 @@ mod tests {
         let src = source(&d);
         let mut a = app();
         // Segment… of the explorer: the dialog opens, nothing loads.
-        a.ask_segment = Some(src.clone());
-        a.start_load(src.clone(), LoadSource::Wav(sa_io::ChannelSelection::LEFT));
-        pump(&mut a, "ask", |a| a.segment_dialog.is_some());
-        assert!(a.ask_segment.is_none());
+        a.open_wav_with(src.clone(), ask());
+        pump(&mut a, "ask", |a| a.segment_dialogs.len() == 1);
         assert_eq!(a.graph.len(), 0);
-        let dlg = a.segment_dialog.take().unwrap();
+        let dlg = a.segment_dialogs.pop_front().unwrap();
         assert_eq!(dlg.pick.extent.frames, 24_000);
         // The whole file fits: the default is all of it.
         assert_eq!(dlg.pick.seg, sa_io::Segment::new(0, 24_000));
@@ -1757,7 +1755,7 @@ mod tests {
         a.start_load_with(
             src.clone(),
             LoadSource::Wav(sa_io::ChannelSelection::LEFT),
-            loader::SegmentAsk::Use(seg),
+            loader::LoadOptions::default().with_segment(loader::SegmentAsk::Use(seg)),
         );
         pump(&mut a, "open segment", |a| a.graph.len() == 1);
         assert!(a.errors.is_empty(), "{:?}", a.errors);
@@ -1806,6 +1804,102 @@ mod tests {
             "{:?}",
             b.views[&root2].details
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn ask() -> loader::LoadOptions {
+        loader::LoadOptions::default().with_segment(loader::SegmentAsk::Ask)
+    }
+
+    /// U-7 review: two files waiting for a segment both get their dialog, one after the other
+    /// (the second does not replace the first); Cancel drops the front one, Open loads it.
+    #[test]
+    fn segment_dialogs_queue() {
+        let d = tmp("segqueue");
+        let one = source(&d);
+        let two = d.join("two.wav");
+        std::fs::copy(&one, &two).unwrap();
+        let mut a = app();
+        let left = LoadSource::Wav(sa_io::ChannelSelection::LEFT);
+        a.start_load_with(one.clone(), left, ask());
+        a.start_load_with(two.clone(), left, ask());
+        pump(&mut a, "two dialogs", |a| a.segment_dialogs.len() == 2);
+        let mut paths: Vec<PathBuf> = a.segment_dialogs.iter().map(|d| d.path.clone()).collect();
+        paths.sort();
+        let mut want = vec![one.clone(), two.clone()];
+        want.sort();
+        assert_eq!(paths, want);
+        // Cancel the front one: the other is shown next.
+        let front = a.segment_dialogs[0].path.clone();
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        assert_eq!(a.segment_dialogs.len(), 1);
+        let next = a.segment_dialogs[0].clone();
+        assert_ne!(next.path, front);
+        // Open it with a segment.
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Open {
+            path: next.path.clone(),
+            source: next.source,
+            segment: sa_io::Segment::new(0, 8000),
+            opts: next.opts,
+        });
+        assert!(a.segment_dialogs.is_empty());
+        pump(&mut a, "open", |a| a.graph.len() == 1);
+        let n = a.graph.get(*a.graph.ids().last().unwrap()).unwrap();
+        assert_eq!(n.signal.samples.len(), 8000);
+        assert!(
+            n.title.ends_with("[00:00:00.000 + 00:00:01.000]"),
+            "{}",
+            n.title
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// U-7 review: Segment… goes with that one open only. Through the channel question it is
+    /// kept (and dropped with Cancel); a later plain open of the same file (Recent, drop,
+    /// command line) loads whole without the dialog.
+    #[test]
+    fn segment_request_does_not_go_stale() {
+        let d = tmp("segstale");
+        let mono = source(&d);
+        // A stereo file (two channels, no I/Q metadata): the channel question.
+        let x: Vec<sa_core::Complex32> = (0..8000)
+            .map(|i| sa_core::Complex32::new((i as f32 * 0.01).sin(), 0.1))
+            .collect();
+        let stereo = d.join("stereo.wav");
+        sa_io::write_wav_file(&stereo, &x.into(), 8000.0, sa_io::WavSampleFormat::Float32).unwrap();
+        let mut a = app();
+        // Segment… on the stereo file: the question carries it; Cancel drops it.
+        a.open_wav_with(stereo.clone(), ask());
+        pump(&mut a, "prompt", |a| a.channel_prompt.is_some());
+        assert_eq!(a.channel_prompt.as_ref().unwrap().opts, ask());
+        a.channel_prompt = None;
+        // A plain open of the same file: the question without Segment…, then a whole load.
+        a.open_wav(stereo.clone());
+        pump(&mut a, "prompt 2", |a| a.channel_prompt.is_some());
+        let p = a.channel_prompt.take().unwrap();
+        assert_eq!(p.opts, loader::LoadOptions::default());
+        a.start_load_with(
+            p.path,
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            p.opts,
+        );
+        pump(&mut a, "stereo whole", |a| a.graph.len() == 1);
+        assert!(a.segment_dialogs.is_empty());
+        // Segment… on the stereo file, answered: the dialog follows the answer.
+        a.open_wav_with(stereo.clone(), ask());
+        pump(&mut a, "prompt 3", |a| a.channel_prompt.is_some());
+        let p = a.channel_prompt.take().unwrap();
+        a.start_load_with(p.path, LoadSource::Wav(sa_io::ChannelSelection::IQ), p.opts);
+        pump(&mut a, "dialog", |a| a.segment_dialogs.len() == 1);
+        assert_eq!(a.segment_dialogs[0].pick.extent.decoded_frame_bytes, 8);
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        // Mono: Segment… asks once; the next plain open loads whole.
+        a.open_wav_with(mono.clone(), ask());
+        pump(&mut a, "mono dialog", |a| a.segment_dialogs.len() == 1);
+        a.segment_outcome(crate::segment_dialog::SegmentOutcome::Cancel);
+        a.open_wav(mono.clone());
+        pump(&mut a, "mono whole", |a| a.graph.len() == 2);
+        assert!(a.segment_dialogs.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

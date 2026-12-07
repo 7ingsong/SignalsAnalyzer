@@ -539,11 +539,16 @@ impl WavFile {
         self.read_segment_with_progress(sel, None, progress)
     }
 
-    /// The sample data: frames, frame size (all channels) and rate (U-7).
-    pub fn extent(&self) -> Extent {
+    /// The sample data as `sel` reads it: frames, frame size (all channels), decoded size
+    /// and rate (U-7).
+    pub fn extent(&self, sel: ChannelSelection) -> Extent {
         Extent {
             frames: self.format.frames,
             frame_bytes: u64::from(self.format.block_align),
+            decoded_frame_bytes: match sel {
+                ChannelSelection::Single(_) => 4,
+                ChannelSelection::Iq { .. } => 8,
+            },
             sample_rate: self
                 .format
                 .exact_sample_rate

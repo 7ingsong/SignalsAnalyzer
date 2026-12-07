@@ -122,7 +122,9 @@ fn wav_every_bit_depth_channel_and_iq() {
         }
         w.finalize().unwrap();
         let wav = WavFile::open(&p).unwrap();
-        let e = wav.extent();
+        let e = wav.extent(ChannelSelection::Single(0));
+        assert_eq!(e.decoded_frame_bytes, 4);
+        assert_eq!(wav.extent(ChannelSelection::IQ).decoded_frame_bytes, 8);
         assert_eq!(e.frames, frames as u64);
         assert_eq!(e.frame_bytes, u64::from(ch * bits / 8));
         assert_eq!(e.sample_rate, 12_345.0);
@@ -184,6 +186,7 @@ fn raw_every_type_order_layout() {
                     let r = RawFile::open(&p, fmt).unwrap();
                     assert_eq!(r.extent().frames, frames as u64);
                     assert_eq!(r.extent().frame_bytes, fmt.frame_bytes() as u64);
+                    assert_eq!(r.extent().decoded_frame_bytes, if iq { 8 } else { 4 });
                     let full = r.read_signal().unwrap();
                     check(
                         frames as u64,
@@ -326,8 +329,59 @@ fn segment_read_cancels() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// SigMF whose first capture starts after sample 0 and whose later capture has a header:
+/// the frames before the first capture are not part of the recording, so `frames()`, the
+/// extent and End / clamping stop at the real end (nothing past the data is read).
+#[test]
+fn sigmf_first_capture_after_zero() {
+    let d = tmp("late");
+    let p = d.join("late.sigmf-meta");
+    std::fs::write(
+        &p,
+        r#"{"global": {"core:datatype": "ri16_le", "core:sample_rate": 1000},
+            "captures": [{"core:sample_start": 10, "core:header_bytes": 3},
+                         {"core:sample_start": 50, "core:header_bytes": 5}]}"#,
+    )
+    .unwrap();
+    // 3 header bytes, frames 0…50 (0…10 before the first capture), 5 header bytes, frames
+    // 50…80.
+    let v = noise(80, 21);
+    let mut b = vec![9u8; 3];
+    b.extend(le_i16(&v[..50]));
+    b.extend([9u8; 5]);
+    b.extend(le_i16(&v[50..]));
+    std::fs::write(p.with_extension(sigmf::DATA_EXT), &b).unwrap();
+    let r = Recording::open(&p, 0).unwrap();
+    assert_eq!(r.frames(), 70);
+    assert_eq!(r.extent().frames, 70);
+    let full = r.read_signal(0).unwrap();
+    assert_eq!(full.samples.len(), 70);
+    check(
+        70,
+        &full.samples,
+        |s| {
+            r.read_segment_with_progress(0, Some(s), &mut go())
+                .unwrap()
+                .samples
+        },
+        "SigMF late first capture",
+    );
+    // The last 10 frames (End of a 10-frame segment) are the last 10 of the data.
+    let last = r
+        .read_segment_with_progress(0, Some(Segment::new(60, 10)), &mut go())
+        .unwrap();
+    let want: Vec<f32> = le_i16(&v[70..])
+        .chunks(2)
+        .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+        .collect();
+    assert_eq!(last.samples.as_real().unwrap(), &want[..]);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A segment at the end of a sparse 6 GiB file (WAV-less data) is read at once: nothing but
-/// its own pages is touched.
+/// its own pages is touched. Unix only: NTFS zero-fills a file extended by `set_len` before
+/// the write at its end (6 GB written).
+#[cfg(unix)]
 #[test]
 fn segment_of_a_sparse_multi_gigabyte_file() {
     let d = tmp("sparse");
