@@ -53,7 +53,9 @@ impl RgbaImage {
     /// `true` if every pixel is the same (e.g. a blank capture).
     pub fn is_uniform(&self) -> bool {
         self.pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p == &self.pixels[..4.min(self.pixels.len())])
     }
 
@@ -142,7 +144,9 @@ impl RgbaImage {
     fn rgb_idat(&self) -> Result<Vec<u8>, png::EncodingError> {
         let rgb: Vec<u8> = self
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let mut buf = Vec::new();
@@ -271,7 +275,7 @@ mod tests {
         let (w, h) = (37, 23);
         let mut img = gradient(w, h);
         let mut x = 12345u32;
-        for p in img.pixels.chunks_exact_mut(4).step_by(3) {
+        for p in img.pixels.as_chunks_mut::<4>().0.iter_mut().step_by(3) {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
             p[0] = (x >> 16) as u8;
         }
@@ -291,7 +295,9 @@ mod tests {
         let rgb = unfilter(&raw, 3 * w, 3);
         let want: Vec<u8> = img
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         assert_eq!(rgb, want);
@@ -341,5 +347,46 @@ mod tests {
             ImageFormat::Pdf
         );
         assert_eq!(ImageFormat::from_path(Path::new("a/b")), ImageFormat::Png);
+    }
+}
+
+/// Tester (MSRV 1.95 rewrite of `is_uniform` with `as_chunks`): buffers shorter than one
+/// pixel do not panic, and the comparison covers every whole pixel.
+#[cfg(test)]
+mod uniform_edge_tests {
+    use super::*;
+
+    fn img(pixels: Vec<u8>) -> RgbaImage {
+        RgbaImage {
+            width: pixels.len() / 4,
+            height: 1,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn short_buffers_do_not_panic() {
+        for n in 0..4u8 {
+            let i = img((1..=n).collect());
+            // No whole pixel: nothing differs, so the (empty) image is uniform.
+            assert!(i.is_uniform(), "{n} bytes");
+        }
+        assert!(img(vec![]).is_uniform());
+    }
+
+    #[test]
+    fn every_whole_pixel_is_compared() {
+        assert!(img([1, 2, 3, 4].repeat(9)).is_uniform());
+        for k in 0..9 {
+            for c in 0..4 {
+                let mut p = [1u8, 2, 3, 4].repeat(9);
+                p[k * 4 + c] ^= 0x80;
+                assert!(!img(p).is_uniform(), "pixel {k} channel {c}");
+            }
+        }
+        // A trailing partial pixel (not a whole RGBA quad) is not compared.
+        let mut p = [1u8, 2, 3, 4].repeat(3);
+        p.extend([9, 9]);
+        assert!(img(p).is_uniform());
     }
 }

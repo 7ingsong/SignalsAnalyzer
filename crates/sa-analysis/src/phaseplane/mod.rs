@@ -675,7 +675,7 @@ pub fn wide_lowpass_taps(sr: f64, br: f64) -> Vec<f64> {
     let cut = (2.5 * br / sr).min(0.45);
     let tw = (br / sr).clamp(fir::min_transition(60.0), 0.2);
     let mut h = fir::lowpass(cut, tw, 60.0);
-    if h.len() % 2 == 0 {
+    if h.len().is_multiple_of(2) {
         h.push(0.0);
     }
     h
@@ -1566,7 +1566,7 @@ impl SymbolSync {
             });
         }
         self.count += 1;
-        if self.count % TRACK_EVERY == 0 && self.count <= self.p.max_symbols {
+        if self.count.is_multiple_of(TRACK_EVERY) && self.count <= self.p.max_symbols {
             self.track.push(self.tracked());
         }
         self.prev_s = s;

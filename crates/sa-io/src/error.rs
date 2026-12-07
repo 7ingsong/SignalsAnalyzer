@@ -36,6 +36,10 @@ pub enum Error {
     /// A SigMF recording that cannot be read (metadata, archive or data size).
     #[error("invalid SigMF recording: {0}")]
     InvalidSigmf(String),
+    /// An `hz_scale` document (values are frequencies in Hz) was to be written in an integer
+    /// format, which clamps to ±1 ([`crate::check_hz_scale_format`]).
+    #[error("{}", crate::writer::HZ_SCALE_INTEGER_MSG)]
+    HzScaleInteger,
     /// Invalid parameters (RAW format, writer arguments, ...).
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),

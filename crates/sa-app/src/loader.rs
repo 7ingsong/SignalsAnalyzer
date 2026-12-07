@@ -1293,6 +1293,12 @@ impl SaveFormat {
         }
     }
 
+    /// `true` for the integer formats (16-bit PCM WAV, int16 RAW): they clamp to ±1, so a
+    /// document in Hz (`SignalParams::hz_scale`) cannot be saved in them.
+    pub fn is_integer(self) -> bool {
+        matches!(self, SaveFormat::WavPcm16 | SaveFormat::RawI16)
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             SaveFormat::WavF32 | SaveFormat::WavPcm16 => "wav",
@@ -1342,6 +1348,8 @@ fn write_signal(
             } else {
                 SampleType::I16
             };
+            // An hz_scale trace (Hz values) is refused in int16 before the file is created.
+            sa_io::check_hz_scale_format(meta, t)?;
             let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
             sa_io::write_raw(&mut w, samples, t, Endianness::Little)?;
             w.flush()?;
@@ -1518,6 +1526,46 @@ pub fn prepare_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E-1: Save As of a trace in Hz (`hz_scale`) refuses the integer formats (no file left
+    /// behind), keeps float formats working; a normal document still saves as PCM16.
+    #[test]
+    fn save_as_hz_scale_refuses_integer_formats() {
+        let dir = std::env::temp_dir().join(format!("sa-app-hzsave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s: Samples = (0..50)
+            .map(|i| 1500.0 + 10.0 * i as f32)
+            .collect::<Vec<f32>>()
+            .into();
+        let mut params = sa_core::SignalParams {
+            hz_scale: true,
+            ..Default::default()
+        };
+        let op = sa_core::OpRecord::new("phase_detector", serde_json::json!({}));
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        for (i, f) in SaveFormat::ALL.into_iter().enumerate() {
+            let path = dir.join(format!("hz{i}.{}", f.extension()));
+            let r = write_signal(&path, &s, 8000.0, f, Some(&meta));
+            if f.is_integer() {
+                let e = r.unwrap_err();
+                assert!(e.contains("32-bit float"), "{f:?}: {e}");
+                assert!(!path.exists(), "{f:?}: file written");
+                assert!(!sa_io::sidecar_path(&path).exists(), "{f:?}");
+            } else {
+                r.unwrap_or_else(|e| panic!("{f:?}: {e}"));
+            }
+        }
+        // SaveFormat::ALL[0] = WavF32: the Hz values come back exactly.
+        let w = sa_io::WavFile::open(dir.join("hz0.wav")).unwrap();
+        assert_eq!(w.read(sa_io::ChannelSelection::LEFT).unwrap(), s);
+        drop(w);
+        params.hz_scale = false;
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        let p16 = dir.join("normal.wav");
+        write_signal(&p16, &s, 8000.0, SaveFormat::WavPcm16, Some(&meta)).unwrap();
+        assert!(p16.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// UI-1: SA's title suffixes of the R / S results.
     #[test]

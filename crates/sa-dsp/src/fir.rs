@@ -171,7 +171,7 @@ pub fn complex_bandpass(lo: f64, hi: f64, transition: f64, atten_db: f64) -> Vec
 /// The windowing smooths the mask over about `±2·√(1+(β/π)²)/n` (fraction of SR); keep mask
 /// features (transition widths) wider than that.
 pub fn from_mask(mask: impl Fn(f64) -> f64, n: usize, beta: f64) -> Vec<C64> {
-    let n = if n % 2 == 0 { n + 1 } else { n.max(1) };
+    let n = if n.is_multiple_of(2) { n + 1 } else { n.max(1) };
     let g = (8 * n).next_power_of_two().max(64);
     let mut buf: Vec<C64> = (0..g)
         .map(|k| {

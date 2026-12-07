@@ -134,9 +134,8 @@ impl Sample for f32 {
     #[inline]
     fn dot(x: &[f32], h: &[f32]) -> f32 {
         let mut acc = [0.0f32; 8];
-        let (xc, hc) = (x.chunks_exact(8), h.chunks_exact(8));
-        let (xr, hr) = (xc.remainder(), hc.remainder());
-        for (a, b) in xc.zip(hc) {
+        let ((xc, xr), (hc, hr)) = (x.as_chunks::<8>(), h.as_chunks::<8>());
+        for (a, b) in xc.iter().zip(hc) {
             for k in 0..8 {
                 acc[k] += a[k] * b[k];
             }
@@ -163,9 +162,8 @@ impl Sample for Complex32 {
     fn dot(x: &[Complex32], h: &[f32]) -> Complex32 {
         let mut re = [0.0f32; 4];
         let mut im = [0.0f32; 4];
-        let (xc, hc) = (x.chunks_exact(4), h.chunks_exact(4));
-        let (xr, hr) = (xc.remainder(), hc.remainder());
-        for (a, b) in xc.zip(hc) {
+        let ((xc, xr), (hc, hr)) = (x.as_chunks::<4>(), h.as_chunks::<4>());
+        for (a, b) in xc.iter().zip(hc) {
             for k in 0..4 {
                 re[k] += a[k].re * b[k];
                 im[k] += a[k].im * b[k];
@@ -978,5 +976,78 @@ mod tests {
         let (y, sr) = iq_to_real(&x, 1000.0, IQ_TO_REAL_CUTOFF, &no_progress).unwrap();
         assert_eq!(sr, 2000.0);
         assert_eq!(y.len(), 200);
+    }
+}
+
+/// Tester (MSRV 1.95 rewrite of `dot` with `as_chunks`): the vectorised dot products equal a
+/// naive `f64` dot product for every length 0..=40 (all chunk / remainder splits: 8 for real,
+/// 4 for complex), including empty slices.
+#[cfg(test)]
+mod dot_golden_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> f32 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn real_dot_matches_naive_for_lengths_0_to_40() {
+        let mut seed = 7u64;
+        for n in 0..=40usize {
+            let x: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let h: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let want: f64 = x
+                .iter()
+                .zip(&h)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let got = f64::from(<f32 as Sample>::dot(&x, &h));
+            let scale: f64 = x
+                .iter()
+                .zip(&h)
+                .map(|(a, b)| f64::from((a * b).abs()))
+                .sum();
+            assert!(
+                (got - want).abs() <= 1e-6 * scale.max(1.0),
+                "n={n}: got {got}, want {want}"
+            );
+            // Every element counts (a lost remainder or chunk would show): a one-hot `h`
+            // picks exactly x[k].
+            for k in 0..n {
+                let mut e = vec![0.0f32; n];
+                e[k] = 1.0;
+                assert_eq!(<f32 as Sample>::dot(&x, &e), x[k], "n={n} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn complex_dot_matches_naive_for_lengths_0_to_40() {
+        let mut seed = 11u64;
+        for n in 0..=40usize {
+            let x: Vec<Complex32> = (0..n)
+                .map(|_| Complex32::new(lcg(&mut seed), lcg(&mut seed)))
+                .collect();
+            let h: Vec<f32> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let (mut wr, mut wi) = (0f64, 0f64);
+            for (a, b) in x.iter().zip(&h) {
+                wr += f64::from(a.re) * f64::from(*b);
+                wi += f64::from(a.im) * f64::from(*b);
+            }
+            let got = <Complex32 as Sample>::dot(&x, &h);
+            let tol = 1e-6 * (n as f64).max(1.0);
+            assert!(
+                (f64::from(got.re) - wr).abs() <= tol && (f64::from(got.im) - wi).abs() <= tol,
+                "n={n}: got {got}, want {wr}+{wi}i"
+            );
+            for k in 0..n {
+                let mut e = vec![0.0f32; n];
+                e[k] = 1.0;
+                assert_eq!(<Complex32 as Sample>::dot(&x, &e), x[k], "n={n} k={k}");
+            }
+        }
     }
 }

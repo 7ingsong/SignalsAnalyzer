@@ -164,7 +164,7 @@ The full reference, including raw I/Q input, operations and the FSK/MFSK chain, 
 
 ## Build from source
 
-Install Rust stable with [rustup](https://rustup.rs) (1.85 or later), then:
+Install Rust stable with [rustup](https://rustup.rs) (1.95 or later), then:
 
 ```sh
 git clone https://github.com/7ingsong/SignalsAnalyzer.git

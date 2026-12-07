@@ -29,6 +29,8 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
 mod g10_tests;
+#[cfg(test)]
+mod hz_save_tests;
 mod session;
 mod tours;
 #[cfg(test)]
@@ -1434,6 +1436,11 @@ impl SaApp {
         let Some(node) = self.graph.get(doc) else {
             return;
         };
+        // The dialog disables the integer formats for a trace in Hz; refuse here as well.
+        if node.params.hz_scale && format.is_integer() {
+            self.errors.push(sa_io::HZ_SCALE_INTEGER_MSG.to_string());
+            return;
+        }
         let name = format!(
             "{}.{}",
             sanitize(short_title(&node.title)),
@@ -4429,8 +4436,24 @@ impl SaApp {
             ui.heading("Save As");
             ui.label(&node.title);
             ui.add_space(6.0);
+            // A trace in Hz (phase-detector output) would be clipped to ±1 by the integer
+            // formats: they are disabled, float formats stay available.
+            let hz = node.params.hz_scale;
+            if hz && d.format.is_integer() {
+                d.format = SaveFormat::WavF32;
+            }
             for f in SaveFormat::ALL {
-                ui.radio_value(&mut d.format, f, f.label());
+                let blocked = hz && f.is_integer();
+                ui.add_enabled_ui(!blocked, |ui| {
+                    ui.radio_value(&mut d.format, f, f.label())
+                        .on_disabled_hover_text(sa_io::HZ_SCALE_INTEGER_MSG);
+                });
+            }
+            if hz {
+                ui.label(
+                    RichText::new("This trace holds frequency in Hz: 32-bit float formats only")
+                        .weak(),
+                );
             }
             let info = &node.signal.info;
             if info.kind == SignalKind::Complex {

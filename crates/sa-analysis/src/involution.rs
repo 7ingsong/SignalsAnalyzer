@@ -900,7 +900,7 @@ pub fn clock_centre(z: &[sa_core::Complex32], sr: f64, br: f64, half: f64) -> Op
         }
         seg += 1;
         s += hop;
-        if seg % CENTRE_BLOCK == 0 || s + l > z.len() {
+        if seg.is_multiple_of(CENTRE_BLOCK) || s + l > z.len() {
             for k in 0..l {
                 acc[k] += coh[k].norm();
                 den[k] += (pa[k] * pb[k]).sqrt();

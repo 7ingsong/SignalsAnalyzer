@@ -38,6 +38,11 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 - **More visible scroll bars and frames** (U-6): light green handle with an outline and grip marks, at least 18 points long; the sonogram's scroll bar is 16 points high; window frames are 4 points wide (still in the colour of their file).
 - **Toolbar icons in the light theme** (U-12): the grey icons (⊘, stop playback, zoom back) are dark on the light face, and disabled icons are lighter than enabled ones (they used to be darker).
 - **WinF in SA's order:** Kaiser 8, Kaiser 6, Kaiser 4, Hamming, Triangular, None, then Hann, Blackman, Blackman-Harris, Flat-top. "Kaiser b" still sets any β.
+- **Minimum Rust version is now 1.95** (`rust-version` in `Cargo.toml`, README). egui / eframe 0.37 already required it; the old value 1.85 was wrong. The clippy lints that the new MSRV enables (`is_multiple_of`, `as_chunks`, collapsible `if let` chains) are fixed; no behaviour change.
+- **Dependencies:** `url` 2.5.9 and `zbus_xml` 5.2.1 (with `zvariant` 5.15, `zbus_names` 4.3.5); the duplicate `quick-xml` 0.38 is dropped (0.41 is used).
+
+### Fixed
+- **Phase-detector traces are no longer saved as garbage in integer formats.** A document whose values are frequencies in Hz (phase-detector output and its Copy / LPF) used to be clamped to ±1 when saved as 16-bit PCM WAV or int16 RAW. Save As now disables those formats for such a document (float formats stay available), and `sa op --format wav-pcm16 | raw-i16` refuses with "This trace holds frequency in Hz … Save it as 32-bit float." The check sits in the shared writer layer (`sa-io`), so every path is covered; float export is unchanged.
 
 ## [0.3.1] - 2026-12-07
 

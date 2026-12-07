@@ -70,7 +70,7 @@ proptest! {
 
     #[test]
     fn raw_round_trip_iq(t in sample_type(), e in endian(), v in values()) {
-        let c: Vec<Complex32> = v.chunks_exact(2).map(|p| Complex32::new(p[0], p[1])).collect();
+        let c: Vec<Complex32> = v.as_chunks::<2>().0.iter().map(|p| Complex32::new(p[0], p[1])).collect();
         let s: Samples = c.clone().into();
         let mut buf = Vec::new();
         write_raw(&mut buf, &s, t, e).unwrap();
@@ -104,7 +104,7 @@ proptest! {
         if t == SampleType::I32 || t == SampleType::U32 {
             // f32 has 24 bits of mantissa: only check within 2^8 codes.
             let unsigned = t == SampleType::U32;
-            for (a, b) in raw.chunks_exact(4).zip(buf.chunks_exact(4)) {
+            for (a, b) in raw.as_chunks::<4>().0.iter().zip(buf.as_chunks::<4>().0) {
                 let f = |x: &[u8]| {
                     let b4 = [x[0], x[1], x[2], x[3]];
                     match (unsigned, e == Endianness::Little) {
@@ -124,7 +124,7 @@ proptest! {
     #[test]
     fn wav_round_trip(v in values(), complex in any::<bool>(), f32fmt in any::<bool>(), sr in 1u32..200_000_000) {
         let s: Samples = if complex {
-            v.chunks_exact(2).map(|p| Complex32::new(p[0], p[1])).collect::<Vec<_>>().into()
+            v.as_chunks::<2>().0.iter().map(|p| Complex32::new(p[0], p[1])).collect::<Vec<_>>().into()
         } else {
             v.clone().into()
         };

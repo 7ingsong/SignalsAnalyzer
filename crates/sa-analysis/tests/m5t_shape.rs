@@ -115,10 +115,10 @@ fn d31_matrix() {
                             "{name} {esn0} dB LPF {br_known}: misclassified ({})",
                             r.label
                         ));
-                    } else if let (Some(a), Some(b)) = (r.bt, bt) {
-                        if (a - b).abs() > 0.2 * b {
-                            fails.push(format!("{name} {esn0} dB LPF {br_known}: BT {a}"));
-                        }
+                    } else if let (Some(a), Some(b)) = (r.bt, bt)
+                        && (a - b).abs() > 0.2 * b
+                    {
+                        fails.push(format!("{name} {esn0} dB LPF {br_known}: BT {a}"));
                     }
                 }
             }

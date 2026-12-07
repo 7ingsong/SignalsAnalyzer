@@ -145,7 +145,7 @@ fn formats_round_trip_with_known_symbols() {
             let by = bits::format(&b, &idx, BitFormat::Bytes);
             assert_eq!(by.len(), b.len().div_ceil(8));
             assert_eq!(unpack(&by, b.len()), b);
-            if b.len() % 8 != 0 {
+            if !b.len().is_multiple_of(8) {
                 let pad = 8 - b.len() % 8;
                 assert_eq!(
                     by.last().unwrap() & ((1u8 << pad) - 1),

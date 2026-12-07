@@ -839,7 +839,7 @@ impl Recording {
         }
         let data_len = len - skip;
         let fb = meta.frame_bytes() as u64;
-        if data_len % fb != 0 {
+        if !data_len.is_multiple_of(fb) {
             return Err(invalid(format!(
                 "{}: data size {data_len} bytes is not a multiple of the sample size {fb} \
                  bytes ({}{}) — the data file is truncated or the datatype is wrong",

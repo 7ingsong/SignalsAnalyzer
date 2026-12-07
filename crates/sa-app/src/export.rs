@@ -290,7 +290,7 @@ mod tests {
         );
         // Only the window content: no black screen pixels at the corners.
         assert_eq!(&px[..4], &[255, 255, 255, 255]);
-        assert!(px.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+        assert!(px.as_chunks::<4>().0.iter().any(|p| p == &[255, 0, 0, 255]));
         let pdf = dir.join("w.pdf");
         save_crop(&img, c, ppp, &pdf).unwrap();
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
