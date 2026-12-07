@@ -38,6 +38,8 @@ use sa_analysis::ofdm::{
 use sa_core::{Complex32, DocId, Selection, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::plot_util::{Wheel, clamp_range, nav_range};
+
 const YELLOW: Color32 = Color32::from_rgb(250, 210, 50);
 const GREEN: Color32 = Color32::from_rgb(90, 220, 110);
 const RED: Color32 = Color32::from_rgb(240, 80, 70);
@@ -243,6 +245,11 @@ pub struct OfdmWin {
     pts_cache: Option<(PtsKey, Arc<[Complex32]>)>,
     pts_tex: Option<(PtsKey, TextureHandle)>,
     matrix_tex: Option<((u64, u8), TextureHandle)>,
+    /// Visible channel range of the spectrum and the matrix in bin coordinates (bin `b` spans
+    /// `b ± 0.5`); `None` = all channels (U-11).
+    ch_view: Option<(f64, f64)>,
+    /// Screen rectangles of the last Channels tab frame (pointer tests, U-11).
+    ch_rects: ChRects,
     /// Session restore: the candidate to select once the signal is prepared.
     restore_cand: Option<CtCandidate>,
 }
@@ -396,6 +403,8 @@ impl OfdmWin {
             pts_cache: None,
             pts_tex: None,
             matrix_tex: None,
+            ch_view: None,
+            ch_rects: ChRects::default(),
             restore_cand: None,
         };
         w.start_prepare();
@@ -2032,6 +2041,9 @@ impl OfdmWin {
     // ---------------------------------------------------------------- Channels
 
     fn channels_tab(&mut self, ui: &mut egui::Ui) {
+        // The pointer over this tab (in this window, not one on top of it): ←/→, Home/End
+        // select channels (U-11).
+        let over_tab = ui.rect_contains_pointer(ui.max_rect());
         if self.chp.is_none() {
             self.chp = self.channel_params_from_candidate();
         }
@@ -2092,6 +2104,10 @@ impl OfdmWin {
             }
             return;
         };
+        // Before the Symbol slider: a focused slider must not move with the same key.
+        if over_tab && !ui.ctx().egui_wants_keyboard_input() {
+            self.channel_keys(ui, &a);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Symbol");
             ui.add(egui::Slider::new(
@@ -2165,6 +2181,52 @@ impl OfdmWin {
         });
     }
 
+    /// ←/→: previous / next channel, Home/End: lowest / highest channel (U-11). The keys are
+    /// consumed, so no app shortcut and no focused widget (the Symbol slider) gets them too.
+    /// When zoomed in, the view scrolls to keep the selected channel visible.
+    fn channel_keys(&mut self, ui: &egui::Ui, a: &ChannelAnalysis) {
+        if a.channel_bins.is_empty() {
+            return;
+        }
+        let mut moved = false;
+        ui.input_mut(|i| {
+            for (key, s) in [
+                (egui::Key::ArrowLeft, ChanStep::Prev),
+                (egui::Key::ArrowRight, ChanStep::Next),
+                (egui::Key::Home, ChanStep::First),
+                (egui::Key::End, ChanStep::Last),
+            ] {
+                // Every press (key repeat too) is one step.
+                for _ in 0..i.count_and_consume_key(egui::Modifiers::NONE, key) {
+                    moved = true;
+                    self.sel_bin = step_channel(&a.channel_bins, self.sel_bin, s);
+                }
+            }
+        });
+        if moved && let (Some(b), Some(v)) = (self.sel_bin, self.ch_view) {
+            let full = spectrum_full(a);
+            self.ch_view = Some(keep_visible(clamp_range(v, full, 0.0), full, b));
+        }
+    }
+
+    /// The visible channel range (U-11): the zoomed view, or all channels.
+    fn chan_view(&self, a: &ChannelAnalysis) -> (f64, f64) {
+        let full = spectrum_full(a);
+        self.ch_view
+            .map_or(full, |v| clamp_range(v, full, min_chan_span(full)))
+    }
+
+    /// Apply a wheel / pinch gesture to the channel view; `anchor` = the pointer's fraction
+    /// of the current view, `px` = points per view width.
+    fn chan_wheel(&mut self, a: &ChannelAnalysis, w: &Wheel, anchor: f64, px: f32) {
+        if w.is_idle() {
+            return;
+        }
+        let full = spectrum_full(a);
+        let v = chan_nav(self.chan_view(a), full, w, anchor, px);
+        self.ch_view = (v != full).then_some(v);
+    }
+
     fn spectrum(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, h: f32) {
         let key = (self.ch_gen, self.cur_symbol);
         if self.spec_cache.as_ref().is_none_or(|(k, _)| *k != key)
@@ -2172,80 +2234,143 @@ impl OfdmWin {
         {
             self.spec_cache = Some((key, symbol_spectrum(&pr.z, a, self.cur_symbol)));
         }
+        if self.spec_cache.is_none() {
+            return;
+        }
+        let lu = a.params.lu;
+        let bin0 = -((lu / 2) as i64);
+        // The stored bins ± a margin (the whole positive half for real records).
+        let (lo, hi) = spectrum_bins(a);
+        let full = spectrum_full(a);
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            reset = crate::plot_util::zoom_reset_button(ui, true);
+            self.ch_rects.reset = ui.min_rect();
+            ui.label(
+                RichText::new(format!(
+                    "FFT spectrum of symbol {} (FFT Size = LU = {lu}, bin {:.4} Hz)",
+                    self.cur_symbol, a.shift
+                ))
+                .strong(),
+            );
+        });
+        if reset {
+            self.ch_view = None;
+        }
+        let (v0, v1) = self.chan_view(a);
+        let span = (v1 - v0).max(1e-9);
+        let strip = 10.0;
+        let label_h = 13.0;
+        let bar = crate::ui_kit::BAR;
+        let width = ui.available_width();
+        let plot_h = (h - strip - label_h - bar - 4.0).max(40.0);
+        let (resp, painter) = ui.allocate_painter(Vec2::new(width, plot_h), Sense::click());
+        let plot = resp.rect;
+        let (scale_rect, scale) =
+            ui.allocate_exact_size(Vec2::new(width, strip + label_h), Sense::click());
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, bar), Sense::hover());
+        let scale_p = ui.painter_at(scale_rect);
+        painter.rect_filled(plot, 2.0, Color32::from_rgb(12, 14, 30));
+        scale_p.rect_filled(scale_rect, 0.0, Color32::from_rgb(12, 14, 30));
         let Some((_, db)) = &self.spec_cache else {
             return;
         };
-        let lu = a.params.lu;
-        let bin0 = -((lu / 2) as i64);
-        // Show the stored bins ± a margin (the whole positive half for real records).
-        let lo = (a.bin_lo - 4).max(bin0);
-        let hi = (a.bin_lo + a.nbins as i64 + 4).min(bin0 + lu as i64 - 1);
-        ui.label(
-            RichText::new(format!(
-                "FFT spectrum of symbol {} (FFT Size = LU = {lu}, bin {:.4} Hz)",
-                self.cur_symbol, a.shift
-            ))
-            .strong(),
-        );
-        let size = Vec2::new(ui.available_width(), h);
-        let (resp, painter) = ui.allocate_painter(size, Sense::click());
-        let rect = resp.rect;
-        let strip = 10.0;
-        let plot = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.right(), rect.bottom() - strip - 2.0),
-        );
-        painter.rect_filled(rect, 2.0, Color32::from_rgb(12, 14, 30));
         let vals: Vec<f32> = (lo..=hi).map(|b| db[(b - bin0) as usize]).collect();
         let top = vals.iter().copied().fold(f32::MIN, f32::max);
         let bottom = top - 60.0;
-        let nb = vals.len().max(1);
-        let x_of = |b: i64| plot.left() + ((b - lo) as f32 + 0.5) / nb as f32 * plot.width();
-        let bw = (plot.width() / nb as f32 * 0.7).max(1.0);
-        for (i, &v) in vals.iter().enumerate() {
-            let b = lo + i as i64;
-            let y = plot.bottom() - ((v - bottom) / (top - bottom)).clamp(0.0, 1.0) * plot.height();
-            let c = if Some(b) == self.sel_bin {
+        let x_of = |b: i64| plot.left() + ((b as f64 - v0) / span) as f32 * plot.width();
+        let bw = ((f64::from(plot.width()) / span) as f32 * 0.7).max(1.0);
+        // Visible bins only (a zoomed view of a long spectrum draws a few lines).
+        let b_first = ((v0 - 0.5).floor() as i64).max(lo);
+        let b_last = ((v1 + 0.5).ceil() as i64).min(hi);
+        let sel = self.sel_bin;
+        let color = |b: i64, other: Color32| {
+            if Some(b) == sel {
                 RED
             } else if a.pilots.iter().any(|p| p.bin == b) {
                 YELLOW
             } else {
-                Color32::from_rgb(70, 150, 255)
-            };
+                other
+            }
+        };
+        for b in b_first..=b_last {
+            let v = vals[(b - lo) as usize];
+            let y = plot.bottom() - ((v - bottom) / (top - bottom)).clamp(0.0, 1.0) * plot.height();
             painter.line_segment(
                 [Pos2::new(x_of(b), plot.bottom()), Pos2::new(x_of(b), y)],
-                Stroke::new(bw, c),
+                Stroke::new(bw, color(b, Color32::from_rgb(70, 150, 255))),
             );
         }
-        // Channel strip (O-30).
-        let sy = rect.bottom() - strip;
-        for &b in &a.channel_bins {
-            if b < lo || b > hi {
-                continue;
-            }
-            let c = if Some(b) == self.sel_bin {
-                RED
-            } else if a.pilots.iter().any(|p| p.bin == b) {
-                YELLOW
-            } else {
-                GREEN
-            };
-            painter.line_segment(
-                [Pos2::new(x_of(b), sy), Pos2::new(x_of(b), rect.bottom())],
-                Stroke::new(bw.max(1.5), c),
+        // Channel strip (O-30) and the bin numbers under it when they fit (U-11).
+        let sy = scale_rect.top() + strip;
+        let visible: Vec<i64> = a
+            .channel_bins
+            .iter()
+            .copied()
+            .filter(|&b| b >= b_first && b <= b_last)
+            .collect();
+        for &b in &visible {
+            scale_p.line_segment(
+                [Pos2::new(x_of(b), scale_rect.top()), Pos2::new(x_of(b), sy)],
+                Stroke::new(bw.max(1.5), color(b, GREEN)),
             );
+        }
+        // A label needs at least a few points: skip laying out thousands that cannot fit.
+        if !visible.is_empty() && (visible.len() as f32) * MIN_LABEL_PX < scale_rect.width() {
+            let font = egui::FontId::monospace(10.0);
+            let galleys: Vec<_> = visible
+                .iter()
+                .map(|&b| {
+                    scale_p.layout_no_wrap(
+                        b.to_string(),
+                        font.clone(),
+                        color(b, Color32::from_gray(190)),
+                    )
+                })
+                .collect();
+            let xs: Vec<f32> = visible.iter().map(|&b| x_of(b)).collect();
+            let ws: Vec<f32> = galleys.iter().map(|g| g.size().x).collect();
+            let shown = labels_fit(&xs, &ws, LABEL_GAP);
+            if shown {
+                for (g, x) in galleys.into_iter().zip(xs) {
+                    let pos = Pos2::new(x - g.size().x / 2.0, sy);
+                    scale_p.galley(pos, g, Color32::WHITE);
+                }
+            }
+            self.ch_rects.labels = shown;
+        } else {
+            self.ch_rects.labels = false;
+        }
+        // Scroll bar of the channels (the shared thumb, U-6).
+        let mut pos = v0 - full.0;
+        if crate::ui_kit::scroll_bar_at(
+            ui,
+            ("ofdm_ch_bar", self.id),
+            bar_rect,
+            true,
+            &mut pos,
+            span,
+            full.1 - full.0,
+        ) {
+            let v = clamp_range((full.0 + pos, full.0 + pos + span), full, 0.0);
+            self.ch_view = (v != full).then_some(v);
         }
         let pick = |p: Pos2| -> i64 {
-            lo + (((p.x - plot.left()) / plot.width() * nb as f32 - 0.5).round() as i64)
-                .clamp(0, nb as i64 - 1)
+            let c = v0 + f64::from((p.x - plot.left()) / plot.width().max(1.0)) * span;
+            (c.round() as i64).clamp(lo, hi)
         };
-        if resp.double_clicked() {
+        if scale.double_clicked() {
+            // A double-click on the channel scale: all channels (U-10, U-11).
+            self.ch_view = None;
+        } else if resp.double_clicked() {
             self.sel_bin = a.channel_bins.first().copied();
-        } else if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
+        } else if let Some(p) = [&resp, &scale]
+            .into_iter()
+            .find(|r| r.clicked())
+            .and_then(|r| r.interact_pointer_pos())
         {
-            let b = pick(p);
             // Nearest channel.
+            let b = pick(p);
             self.sel_bin = a
                 .channel_bins
                 .iter()
@@ -2265,7 +2390,23 @@ impl OfdmWin {
                 RED,
             );
         }
-        resp.on_hover_text("Click: select a channel; double-click: the lowest channel");
+        // Wheel / trackpad (U-10): over the plot, the channel scale or the bar.
+        let over = [plot, scale_rect, bar_rect]
+            .into_iter()
+            .any(|r| ui.rect_contains_pointer(r));
+        let w = crate::plot_util::read_wheel(ui, over);
+        let anchor = ui.ctx().pointer_hover_pos().map_or(0.5, |p| {
+            f64::from((p.x - plot.left()) / plot.width().max(1.0))
+        });
+        self.chan_wheel(a, &w, anchor, plot.width());
+        self.ch_rects.plot = plot;
+        self.ch_rects.scale = scale_rect;
+        self.ch_rects.bar = bar_rect;
+        resp.on_hover_text(
+            "Click: select a channel; double-click: the lowest channel. ←/→: previous / next \
+             channel, Home/End: lowest / highest. Scroll: pan; pinch or ⌘/Ctrl + wheel: zoom",
+        );
+        scale.on_hover_text("Click: select a channel; double-click: all channels");
     }
 
     fn constellation(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, size: f32) {
@@ -2497,11 +2638,24 @@ impl OfdmWin {
         let size = Vec2::new(ui.available_width(), h.max(60.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click());
         let rect = resp.rect;
-        if let Some((_, t)) = &self.matrix_tex {
+        // The channels of the spectrum's view (U-11): zoomed and panned together; the margin
+        // bins of the spectrum have no rows here.
+        let (v0, v1) = self.chan_view(a);
+        let mv = matrix_view((v0, v1), a.bin_lo, a.nbins);
+        let row_y = |c: f64, (m0, m1): (f64, f64)| {
+            rect.bottom() - ((c - m0) / (m1 - m0)) as f32 * rect.height()
+        };
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 14, 30));
+        if let (Some((_, t)), Some((m0, m1))) = (&self.matrix_tex, mv) {
+            let mlo = a.bin_lo as f64 - 0.5;
+            let nb = a.nbins.max(1) as f64;
             painter.image(
                 t.id(),
                 rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Rect::from_min_max(
+                    Pos2::new(0.0, (1.0 - (m1 - mlo) / nb) as f32),
+                    Pos2::new(1.0, (1.0 - (m0 - mlo) / nb) as f32),
+                ),
                 Color32::WHITE,
             );
         }
@@ -2511,25 +2665,48 @@ impl OfdmWin {
             [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
             Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.6)),
         );
-        if let Some(b) = self.sel_bin {
-            let j = (b - a.bin_lo) as f32;
-            let y = rect.bottom() - (j + 0.5) / a.nbins.max(1) as f32 * rect.height();
-            painter.line_segment(
-                [Pos2::new(rect.left(), y), Pos2::new(rect.left() + 8.0, y)],
-                Stroke::new(2.0, RED),
-            );
+        if let (Some(b), Some(m)) = (self.sel_bin, mv) {
+            let y = row_y(b as f64, m);
+            if (rect.top()..=rect.bottom()).contains(&y) {
+                painter.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.left() + 8.0, y)],
+                    Stroke::new(2.0, RED),
+                );
+            }
         }
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
+            && let Some((m0, m1)) = mv
         {
             let k = ((p.x - rect.left()) / rect.width() * a.nsym as f32) as usize;
-            let j = ((rect.bottom() - p.y) / rect.height() * a.nbins as f32) as i64;
+            let c = m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
             self.cur_symbol = k.min(a.nsym.saturating_sub(1));
-            self.sel_bin = Some(a.bin_lo + j.clamp(0, a.nbins as i64 - 1));
+            self.sel_bin = Some((c.round() as i64).clamp(a.bin_lo, a.bin_lo + a.nbins as i64 - 1));
         }
+        // Wheel / trackpad (U-10, U-11): the channel axis is vertical here (bins upwards);
+        // the pointer's bin stays put while zooming.
+        let w = crate::plot_util::read_wheel(ui, ui.rect_contains_pointer(rect));
+        if !w.is_idle() {
+            let span = (v1 - v0).max(1e-9);
+            let (anchor, px) = match (mv, ui.ctx().pointer_hover_pos()) {
+                (Some((m0, m1)), Some(p)) => {
+                    let c =
+                        m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
+                    (
+                        (c - v0) / span,
+                        (f64::from(rect.height()) * span / (m1 - m0)) as f32,
+                    )
+                }
+                _ => (0.5, rect.height()),
+            };
+            let w = Wheel { pan: -w.pan, ..w };
+            self.chan_wheel(a, &w, anchor, px);
+        }
+        self.ch_rects.matrix = rect;
         resp.on_hover_text(format!(
             "Channels (bins {}…{}, bottom → top) × symbols (0…{}, left → right); click: symbol and \
-             channel. Pilots are the steady rows (O-36)",
+             channel. Pilots are the steady rows (O-36). Scroll: pan the channels; pinch or \
+             ⌘/Ctrl + wheel: zoom them (with the spectrum)",
             a.bin_lo,
             a.bin_lo + a.nbins as i64 - 1,
             a.nsym.saturating_sub(1)
@@ -2683,6 +2860,45 @@ impl OfdmWin {
     }
 }
 
+/// What the U-11 app tests read from the Channels tab.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct ChProbe {
+    pub sel_bin: Option<i64>,
+    /// The zoomed view (`None` = all channels).
+    pub view: Option<(f64, f64)>,
+    pub full: (f64, f64),
+    pub bins: Vec<i64>,
+    pub plot: Rect,
+    pub scale: Rect,
+    pub bar: Rect,
+    pub matrix: Rect,
+    pub reset: Rect,
+    pub labels: bool,
+    pub cur_symbol: usize,
+}
+
+#[cfg(test)]
+impl OfdmWin {
+    pub(crate) fn ch_probe(&self) -> Option<ChProbe> {
+        let a = self.ch.as_ref()?;
+        let r = self.ch_rects;
+        Some(ChProbe {
+            sel_bin: self.sel_bin,
+            view: self.ch_view,
+            full: spectrum_full(a),
+            bins: a.channel_bins.clone(),
+            plot: r.plot,
+            scale: r.scale,
+            bar: r.bar,
+            matrix: r.matrix,
+            reset: r.reset,
+            labels: r.labels,
+            cur_symbol: self.cur_symbol,
+        })
+    }
+}
+
 /// The triangle map zoomed from `spp` to `new` samples/px (U-10): the pan (relative to the
 /// apex-centred view of [`OfdmWin::triangle_panel`]) that keeps the sample at point `x` of the
 /// view starting at `v0` (the first sample actually shown) at the same point.
@@ -2692,9 +2908,233 @@ fn tri_pan_for_zoom(v0: f64, spp: f32, new: f32, x: f64, apex: f64, width: f32, 
     (v0_new - centred).rem_euclid(nv.max(1) as f64)
 }
 
+// ------------------------------------------------------------------ Channels: keys and zoom
+
+/// Smallest visible channel span, bins (U-11).
+const MIN_CHAN_SPAN: f64 = 4.0;
+/// Space between two bin labels of the channel scale, points.
+const LABEL_GAP: f32 = 4.0;
+/// Fewer points per visible channel than this: the labels are not even laid out.
+const MIN_LABEL_PX: f32 = 6.0;
+
+/// Screen rectangles of the Channels tab's last frame (U-11 pointer tests); `labels`: the bin
+/// numbers were drawn.
+#[derive(Debug, Clone, Copy)]
+struct ChRects {
+    plot: Rect,
+    scale: Rect,
+    bar: Rect,
+    matrix: Rect,
+    reset: Rect,
+    labels: bool,
+}
+
+impl Default for ChRects {
+    fn default() -> Self {
+        ChRects {
+            plot: Rect::NOTHING,
+            scale: Rect::NOTHING,
+            bar: Rect::NOTHING,
+            matrix: Rect::NOTHING,
+            reset: Rect::NOTHING,
+            labels: false,
+        }
+    }
+}
+
+/// A channel-selection key (U-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChanStep {
+    /// ← : the next lower channel.
+    Prev,
+    /// → : the next higher channel.
+    Next,
+    /// Home: the lowest channel.
+    First,
+    /// End: the highest channel.
+    Last,
+}
+
+/// The channel selected by `step` from `cur` among the ascending `bins` (U-11): clamped at
+/// both ends (no wrap); from a bin that is not a channel (a click on a gap, a stale
+/// selection), ←/→ go to the nearest channel below / above it. `None` only without channels.
+fn step_channel(bins: &[i64], cur: Option<i64>, step: ChanStep) -> Option<i64> {
+    let (&first, &last) = (bins.first()?, bins.last()?);
+    let Some(c) = cur else {
+        return Some(match step {
+            ChanStep::Prev | ChanStep::Last => last,
+            ChanStep::Next | ChanStep::First => first,
+        });
+    };
+    Some(match step {
+        ChanStep::First => first,
+        ChanStep::Last => last,
+        ChanStep::Prev => bins.iter().rev().copied().find(|&b| b < c).unwrap_or(first),
+        ChanStep::Next => bins.iter().copied().find(|&b| b > c).unwrap_or(last),
+    })
+}
+
+/// Bins `lo..=hi` of the Channels spectrum: the stored bins ± 4, inside the FFT.
+fn spectrum_bins(a: &ChannelAnalysis) -> (i64, i64) {
+    let bin0 = -((a.params.lu / 2) as i64);
+    let lo = (a.bin_lo - 4).max(bin0);
+    let hi = (a.bin_lo + a.nbins as i64 + 4).min(bin0 + a.params.lu as i64 - 1);
+    (lo, hi.max(lo))
+}
+
+/// The whole channel axis in bin coordinates (bin `b` spans `b ± 0.5`).
+fn spectrum_full(a: &ChannelAnalysis) -> (f64, f64) {
+    let (lo, hi) = spectrum_bins(a);
+    (lo as f64 - 0.5, hi as f64 + 0.5)
+}
+
+/// Smallest span of the channel view: [`MIN_CHAN_SPAN`] bins, at most the whole axis.
+fn min_chan_span(full: (f64, f64)) -> f64 {
+    MIN_CHAN_SPAN.min(full.1 - full.0)
+}
+
+/// The channel view after a wheel / pinch gesture (U-10 rule via [`nav_range`]): zoom around
+/// `anchor` (fraction of the view), pan by points of a `px`-point view; stays inside `full`
+/// with at least [`MIN_CHAN_SPAN`] bins.
+fn chan_nav(view: (f64, f64), full: (f64, f64), w: &Wheel, anchor: f64, px: f32) -> (f64, f64) {
+    nav_range(view, full, min_chan_span(full), w, anchor, px)
+}
+
+/// The view moved (not resized) so that channel `bin` is inside it (U-11), then kept inside
+/// `full`.
+fn keep_visible(view: (f64, f64), full: (f64, f64), bin: i64) -> (f64, f64) {
+    let (lo, hi) = view;
+    let (b0, b1) = (bin as f64 - 0.5, bin as f64 + 0.5);
+    let d = if b0 < lo {
+        b0 - lo
+    } else if b1 > hi {
+        b1 - hi
+    } else {
+        0.0
+    };
+    clamp_range((lo + d, hi + d), full, 0.0)
+}
+
+/// The part of the channel view that has matrix rows (bins `bin_lo..bin_lo + nbins`), or
+/// `None` when the view shows only the spectrum's margin.
+fn matrix_view(view: (f64, f64), bin_lo: i64, nbins: usize) -> Option<(f64, f64)> {
+    let m0 = view.0.max(bin_lo as f64 - 0.5);
+    let m1 = view.1.min(bin_lo as f64 + nbins as f64 - 0.5);
+    (m1 > m0).then_some((m0, m1))
+}
+
+/// `true` when labels of widths `ws` centred at the ascending `xs` do not overlap, with `gap`
+/// points between neighbours (U-11: all bin numbers or none).
+fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
+    xs.windows(2)
+        .zip(ws.windows(2))
+        .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-11: ←/→ step through the channels (gaps skipped), clamped at both ends; Home/End
+    /// give the extremes; a selection off the channels steps to the nearest one.
+    #[test]
+    fn channel_selection_clamps() {
+        let bins = [-12, -11, -10, -5, 3, 4];
+        let s = |cur, st| step_channel(&bins, cur, st);
+        assert_eq!(s(Some(-11), ChanStep::Next), Some(-10));
+        assert_eq!(s(Some(-10), ChanStep::Next), Some(-5), "gap skipped");
+        assert_eq!(s(Some(-5), ChanStep::Prev), Some(-10));
+        assert_eq!(s(Some(4), ChanStep::Next), Some(4), "clamped at the top");
+        assert_eq!(
+            s(Some(-12), ChanStep::Prev),
+            Some(-12),
+            "clamped at the bottom"
+        );
+        assert_eq!(s(Some(3), ChanStep::First), Some(-12));
+        assert_eq!(s(Some(-11), ChanStep::Last), Some(4));
+        // Not a channel: the nearest one in the direction of the key.
+        assert_eq!(s(Some(0), ChanStep::Next), Some(3));
+        assert_eq!(s(Some(0), ChanStep::Prev), Some(-5));
+        assert_eq!(s(Some(100), ChanStep::Next), Some(4));
+        assert_eq!(s(Some(-100), ChanStep::Prev), Some(-12));
+        assert_eq!(s(None, ChanStep::Next), Some(-12));
+        assert_eq!(s(None, ChanStep::Prev), Some(4));
+        assert_eq!(step_channel(&[], Some(1), ChanStep::Next), None);
+    }
+
+    /// U-11: the selected channel scrolls into view; the span is kept, the view stays inside
+    /// the axis.
+    #[test]
+    fn keep_visible_scrolls_minimally() {
+        let full = (-20.5, 20.5);
+        // Inside: unchanged.
+        assert_eq!(keep_visible((-5.5, 4.5), full, 0), (-5.5, 4.5));
+        // Right of the view: the view ends just after it.
+        assert_eq!(keep_visible((-5.5, 4.5), full, 7), (-2.5, 7.5));
+        // Left of the view: it starts just before it.
+        assert_eq!(keep_visible((-5.5, 4.5), full, -9), (-9.5, 0.5));
+        // Near the end of the axis: clamped, span kept.
+        assert_eq!(keep_visible((0.5, 10.5), full, 20), (10.5, 20.5));
+        assert_eq!(keep_visible((0.5, 10.5), full, -20), (-20.5, -10.5));
+    }
+
+    /// U-11: the bin numbers are shown only when no two overlap.
+    #[test]
+    fn labels_fit_without_overlap() {
+        assert!(labels_fit(&[], &[], LABEL_GAP));
+        assert!(labels_fit(&[10.0], &[30.0], LABEL_GAP));
+        // Centres 20 apart, labels 12 wide: 12 + 4 ≤ 20.
+        assert!(labels_fit(&[0.0, 20.0, 40.0], &[12.0, 12.0, 12.0], 4.0));
+        // A wider label between them collides.
+        assert!(!labels_fit(&[0.0, 20.0, 40.0], &[12.0, 30.0, 12.0], 4.0));
+        // Exactly touching with the gap still fits.
+        assert!(labels_fit(&[0.0, 16.0], &[12.0, 12.0], 4.0));
+        assert!(!labels_fit(&[0.0, 15.9], &[12.0, 12.0], 4.0));
+    }
+
+    /// U-11: zoom around the pointer and pan never leave the axis nor go below
+    /// [`MIN_CHAN_SPAN`]; the matrix shows the part of the view that has rows.
+    #[test]
+    fn channel_zoom_clamps() {
+        let full = (-20.5, 20.5);
+        let zoom = |f: f64| Wheel {
+            zoom_x: f,
+            ..Wheel::default()
+        };
+        let pan = |p: f32| Wheel {
+            pan: p,
+            ..Wheel::default()
+        };
+        // ×4 around the centre: 41 → 10.25 bins, centred.
+        let v = chan_nav(full, full, &zoom(4.0), 0.5, 400.0);
+        assert!((v.1 - v.0 - 10.25).abs() < 1e-9 && (v.0 + v.1).abs() < 1e-9);
+        // Huge zoom: the minimum span, around the anchor's bin.
+        let v = chan_nav(full, full, &zoom(1e6), 0.75, 400.0);
+        assert!((v.1 - v.0 - MIN_CHAN_SPAN).abs() < 1e-9);
+        // The anchor at 3/4 of the axis: bin coordinate 10.25 stays at 3/4 of the view.
+        assert!((v.0 + 0.75 * (v.1 - v.0) - 10.25).abs() < 1e-9, "{v:?}");
+        // Zoom out past the axis: all channels.
+        assert_eq!(chan_nav((-5.0, 5.0), full, &zoom(0.01), 0.1, 400.0), full);
+        // Pans clamp at both ends with the span kept.
+        assert_eq!(
+            chan_nav((-5.5, 4.5), full, &pan(-1e5), 0.5, 400.0),
+            (10.5, 20.5)
+        );
+        assert_eq!(
+            chan_nav((-5.5, 4.5), full, &pan(1e5), 0.5, 400.0),
+            (-20.5, -10.5)
+        );
+        // 40 points of a 400-point view of 10 bins: 1 bin.
+        let v = chan_nav((-5.5, 4.5), full, &pan(-40.0), 0.5, 400.0);
+        assert!((v.0 + 4.5).abs() < 1e-9 && (v.1 - 5.5).abs() < 1e-9);
+        // An axis narrower than the minimum span: the whole axis.
+        let tiny = (-1.5, 1.5);
+        assert_eq!(chan_nav(tiny, tiny, &zoom(8.0), 0.5, 400.0), tiny);
+        // The matrix part of a view (rows of bins −16…15).
+        assert_eq!(matrix_view(full, -16, 32), Some((-16.5, 15.5)));
+        assert_eq!(matrix_view((0.5, 10.5), -16, 32), Some((0.5, 10.5)));
+        assert_eq!(matrix_view((-20.5, -16.5), -16, 32), None);
+    }
 
     /// U-10: zooming the triangle map keeps the sample under the pointer, also on the first
     /// zoom from the fitted view (which starts at sample 0, not at the apex centring).
