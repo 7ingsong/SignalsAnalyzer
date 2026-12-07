@@ -15,8 +15,8 @@ PSK/QAM, FSK/MFSK and OFDM signals down to a bit stream. Written in Rust with eg
 |---|---|
 | ![PhasePlane: QAM-16 constellation](assets/screenshots/qam16-phaseplane.jpg) | ![OFDM: Find CT on a WinDRM-like signal](assets/screenshots/ofdm-find-ct.png) |
 | PhasePlane: QAM-16, carrier and clock locked | OFDM: Find CT correlation triangle (WinDRM-like) |
-| ![MFSK-8 demodulator](assets/screenshots/mfsk-dem.png) | ![Signal Generator dialog](assets/screenshots/signal-generator.png) |
-| MFSK dem on an 8-FSK signal | Signal Generator with the equivalent `sa gen` command |
+| ![MFSK-8 demodulator](assets/screenshots/mfsk-dem.png) | ![OFDM: Channels](assets/screenshots/ofdm-channels.png) |
+| MFSK dem on an 8-FSK signal | OFDM Channels: per-channel constellation, pilots and modulation ID |
 
 All screenshots show synthetic signals made with `sa gen`.
 
