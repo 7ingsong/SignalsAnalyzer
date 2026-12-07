@@ -530,7 +530,7 @@ impl HarmonicsWin {
             lines_row(ui, l, axis, &mut self.bar);
         }
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(Color32::LIGHT_RED));
+            ui.label(RichText::new(e).color(crate::ui_kit::error_text(ui.visuals())));
         }
         if out.contains(&HarmonicsAction::Compute) {
             self.computing = true;
@@ -578,7 +578,8 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
                 info_overlay::num(c.carrier, 2),
                 if c.at_centre { " (centre)" } else { "" }
             ))
-            .small();
+            .small()
+            .color(crate::ui_kit::link_text(ui.visuals()));
             if c.at_centre {
                 t = t.strong();
             }

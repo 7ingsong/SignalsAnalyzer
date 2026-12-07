@@ -5,6 +5,9 @@
 //! Tile of 30 windows with a minimum size; saved placements restored into small / degenerate
 //! areas; colours of many files. `sa-app` is a binary crate: the module is included by path.
 
+#[allow(dead_code)]
+#[path = "../src/icon_style.rs"]
+mod icon_style;
 #[allow(dead_code, missing_debug_implementations)]
 #[path = "../src/mdi.rs"]
 mod mdi;

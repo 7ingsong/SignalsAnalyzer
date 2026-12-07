@@ -20,6 +20,42 @@ const THUMB_FILL: Color32 = Color32::from_rgb(150, 214, 140);
 const THUMB_FILL_HOT: Color32 = Color32::from_rgb(178, 236, 166);
 const THUMB_LINE: Color32 = Color32::from_rgb(34, 100, 40);
 
+/// A drawing colour designed for a dark background, made readable on a plot that follows the
+/// theme (egui_plot plots are white in the light theme, U-12): unchanged in the dark theme;
+/// in the light theme a light colour is darkened (same hue) to a luma of at most 120, and
+/// alpha is raised to at least 70 so faint overlays (eye traces) stay visible on white.
+pub fn plot_ink(visuals: &egui::Visuals, c: Color32) -> Color32 {
+    if visuals.dark_mode {
+        return c;
+    }
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let k = if luma > 120.0 { 120.0 / luma } else { 1.0 };
+    let f = |v: u8| (v as f32 * k).round() as u8;
+    Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a.max(70))
+}
+
+/// Colour of error text (U-12): egui's `error_fg_color` is pure red, below 4.5:1 on both
+/// themes' window colours. A light red on the dark theme, a dark red on the light theme:
+/// both above 4.5:1 (WCAG AA for normal text).
+pub fn error_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_rgb(255, 128, 128)
+    } else {
+        Color32::from_rgb(200, 0, 0)
+    }
+}
+
+/// Colour of in-text links (U-12): egui's light-theme link blue is 2.9:1 on its window
+/// colour; a darker blue there, egui's own on the dark theme.
+pub fn link_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        visuals.hyperlink_color
+    } else {
+        Color32::from_rgb(0, 90, 200)
+    }
+}
+
 /// Track colour of a scroll bar for the theme.
 pub fn track_color(visuals: &egui::Visuals) -> Color32 {
     if visuals.dark_mode {
@@ -227,15 +263,29 @@ pub fn scroll_bar_at(
     *pos != old
 }
 
-/// A compact tool button of a module's lower toolbar.
+// Bright icons colours (U-12) live in `icon_style` (self-contained: `mdi.rs` and its
+// integration tests use them too).
+pub use crate::icon_style::{
+    bright_icons, button_fill, button_outline, icon_ink, icon_width, set_bright_icons,
+};
+
+/// A compact tool button of a module's lower toolbar (face per [`button_fill`], U-12).
 /// Its rectangle is the tour anchor `tool:<text>` (X-1).
 pub fn tool(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> egui::Response {
+    let bright = bright_icons(ui.ctx());
+    let mut label = egui::RichText::new(text).monospace();
+    if bright && enabled {
+        label = label.color(ui.visuals().strong_text_color());
+    }
+    let mut button = egui::Button::new(label);
+    if bright {
+        // A fixed face; hovering still shows the hovered frame.
+        button = button
+            .fill(button_fill(ui.visuals(), false, true))
+            .stroke(button_outline(ui.visuals(), true));
+    }
     let r = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(egui::RichText::new(text).monospace())
-                .min_size(Vec2::new(26.0, 20.0)),
-        )
+        .add_enabled(enabled, button.min_size(Vec2::new(26.0, 20.0)))
         .on_hover_text(tip)
         .on_disabled_hover_text(tip);
     if crate::tour::active(ui.ctx()) {
@@ -636,5 +686,142 @@ mod tests {
     fn numbers_accept_a_comma() {
         assert_eq!(parse_num(" 1199,90139 "), Some(1199.90139));
         assert_eq!(parse_num("x"), None);
+    }
+
+    fn luma(c: Color32) -> f32 {
+        0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+    }
+
+    fn chroma(c: Color32) -> u8 {
+        c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b())
+    }
+
+    /// U-12: Bright icons give a lighter button face and brighter drawing in both themes;
+    /// off, the theme's own colours are used unchanged; disabled icons stay grey and differ
+    /// from the face.
+    #[test]
+    fn bright_icons_change_the_button_colours() {
+        let blue = Color32::from_rgb(70, 130, 255);
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let dark = v.dark_mode;
+            for hovered in [false, true] {
+                let plain = button_fill(&v, hovered, false);
+                let bright = button_fill(&v, hovered, true);
+                assert!(
+                    luma(bright) > luma(plain) + 5.0,
+                    "dark {dark} hovered {hovered}: {plain:?} → {bright:?}"
+                );
+            }
+            assert_eq!(
+                button_fill(&v, false, false),
+                v.widgets.inactive.weak_bg_fill
+            );
+            assert_eq!(icon_ink(blue, dark, true, false), blue, "off: unchanged");
+            let ink = icon_ink(blue, dark, true, true);
+            assert_ne!(ink, blue);
+            if dark {
+                assert!(luma(ink) > luma(blue) + 10.0, "dark: lighter {ink:?}");
+            } else {
+                assert!(chroma(ink) >= chroma(blue), "light: as vivid {ink:?}");
+                assert!(luma(ink) < luma(Color32::WHITE) - 60.0, "readable on white");
+            }
+            // Disabled: grey, clearly apart from the face with and without Bright icons.
+            for bright in [false, true] {
+                let off = icon_ink(blue, dark, false, bright);
+                assert_eq!(chroma(off), 0);
+                let face = button_fill(&v, false, bright);
+                assert!(
+                    (luma(off) - luma(face)).abs() > 25.0,
+                    "dark {dark} bright {bright}: {off:?} on {face:?}"
+                );
+            }
+            if dark {
+                // With Bright icons also clearly apart from the enabled neutral grey.
+                let off = icon_ink(blue, dark, false, true);
+                let grey = icon_ink(Color32::from_gray(190), dark, true, true);
+                assert!(luma(grey) - luma(off) > 50.0, "{off:?} vs {grey:?}");
+            }
+            let off = icon_ink(blue, dark, false, false);
+            // Light theme: disabled is lighter than enabled ink (it used to be darker).
+            if !dark {
+                assert!(luma(off) > luma(blue));
+            }
+        }
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(button_outline(&v, false), Stroke::NONE);
+            assert!(button_outline(&v, true).width > 0.0);
+        }
+        assert!(icon_width(1.6, true) > icon_width(1.6, false));
+        assert_eq!(icon_width(1.6, false), 1.6);
+        let ctx = egui::Context::default();
+        assert!(!bright_icons(&ctx));
+        set_bright_icons(&ctx, true);
+        assert!(bright_icons(&ctx));
+    }
+
+    /// U-12: Bright icons never turn a coloured icon grey: every colour the icons use keeps
+    /// its dominant channel and well over half its chroma, in both themes. (To reach 3:1 on
+    /// the dark face, dark colours are lightened, which costs chroma: the OFDM frame navy,
+    /// the darkest, keeps about 70 %.)
+    #[test]
+    fn bright_icons_keep_the_icon_colours() {
+        for c in [
+            Color32::from_rgb(70, 130, 255),
+            Color32::from_rgb(235, 55, 50),
+            Color32::from_rgb(70, 90, 210),
+            Color32::from_rgb(40, 80, 200),
+            Color32::from_rgb(230, 70, 60),
+            Color32::from_rgb(70, 200, 90),
+            Color32::from_rgb(250, 210, 60),
+            Color32::from_rgb(90, 200, 255),
+            Color32::from_rgb(250, 150, 50),
+            Color32::from_rgb(200, 120, 255),
+            Color32::from_rgb(60, 190, 120),
+        ] {
+            for dark in [true, false] {
+                let b = icon_ink(c, dark, true, true);
+                let top = |c: Color32| {
+                    let v = [c.r(), c.g(), c.b()];
+                    (0..3).max_by_key(|&i| v[i]).unwrap()
+                };
+                assert_eq!(top(b), top(c), "dark {dark}: {c:?} → {b:?}");
+                assert!(
+                    chroma(b) as f32 >= chroma(c) as f32 * 0.6,
+                    "dark {dark}: {c:?} → {b:?} lost colour"
+                );
+            }
+        }
+    }
+
+    /// U-12: plot colours designed for a dark plot stay as they are in the dark theme and
+    /// become dark enough for the white plot of the light theme (same hue, faint overlays
+    /// more opaque).
+    #[test]
+    fn plot_ink_is_readable_on_white() {
+        let (dark, light) = (egui::Visuals::dark(), egui::Visuals::light());
+        for c in [
+            Color32::YELLOW,
+            Color32::WHITE,
+            Color32::from_rgb(90, 200, 255),
+            Color32::from_rgb(255, 110, 255),
+        ] {
+            assert_eq!(plot_ink(&dark, c), c);
+            let l = plot_ink(&light, c);
+            assert!(luma(l) <= 121.0, "{c:?} → {l:?}");
+            // Hue kept: the order of the channels does not change.
+            let ord = |c: Color32| {
+                let mut v = [(c.r(), 0), (c.g(), 1), (c.b(), 2)];
+                v.sort();
+                v.map(|x| x.1)
+            };
+            if chroma(c) > 0 {
+                assert_eq!(ord(l)[2], ord(c)[2], "{c:?} → {l:?}");
+            }
+        }
+        // Already dark colours stay; faint overlays get more opaque.
+        let navy = Color32::from_rgb(40, 60, 120);
+        assert_eq!(plot_ink(&light, navy), navy);
+        let faint = Color32::from_rgba_unmultiplied(80, 230, 80, 40);
+        assert!(plot_ink(&light, faint).a() >= 70);
     }
 }

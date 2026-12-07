@@ -22,6 +22,7 @@ use crate::overview::Overview;
 use crate::phaseplane_view::{Display, PhasePlaneWin, PpAction, PpMode};
 use crate::results::{ResultAction, ResultKind, ResultWin};
 use crate::screenshot::{Screenshot, ScreenshotOptions};
+use crate::settings::ThemeChoice;
 use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
 use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
@@ -38,6 +39,10 @@ mod u10_tests;
 mod u11_tester_tests;
 #[cfg(test)]
 mod u11_tests;
+#[cfg(test)]
+mod u12_tester_tests;
+#[cfg(test)]
+mod u12_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 
@@ -150,8 +155,11 @@ pub struct StartupOptions {
     pub layout: Option<Command>,
     /// Screenshot mode: new windows open cascaded instead of maximized (`--new-windows`).
     pub new_windows_cascaded: bool,
-    /// Light or dark theme instead of the system's (`--theme`).
+    /// Light or dark theme for this run instead of Options ▸ Theme (`--theme`, U-12; the
+    /// remembered choice is not changed).
     pub theme: Option<egui::Theme>,
+    /// Options ▸ Bright icons on for this run (`--bright-icons`, not remembered).
+    pub bright_icons: bool,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -554,6 +562,13 @@ impl SaApp {
         };
         app.mdi.open_maximized = settings.new_windows_maximized && !opts.new_windows_cascaded;
         app.file_colors_on = settings.file_colors;
+        // Options ▸ Theme / Bright icons (U-12); `--theme` / `--bright-icons` win for this run
+        // without being written back.
+        app.ctx.set_theme(match opts.theme {
+            Some(t) => egui::ThemePreference::from(t),
+            None => settings.theme.preference(),
+        });
+        crate::ui_kit::set_bright_icons(&app.ctx, settings.bright_icons || opts.bright_icons);
         app.settings = settings;
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
@@ -563,9 +578,6 @@ impl SaApp {
             if let Some(tour) = &mut app.tour {
                 tour.run_to = (step > 0).then_some(step);
             }
-        }
-        if let Some(t) = opts.theme {
-            app.ctx.set_theme(t);
         }
         // ⌘+ / ⌘- / ⌘0 are the sonogram zoom commands (SA functions 1–3), not egui's UI zoom.
         app.ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -3288,7 +3300,8 @@ impl SaApp {
         chosen
     }
 
-    /// Options ▸ New windows and Colour windows by file (G-10), remembered between runs.
+    /// Options ▸ New windows and Colour windows by file (G-10), Theme and Bright icons
+    /// (U-12), remembered between runs.
     fn window_options(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         ui.menu_button("New windows", |ui| {
@@ -3327,10 +3340,51 @@ impl SaApp {
             self.settings.file_colors = self.file_colors_on;
             changed = true;
         }
+        ui.menu_button("Theme", |ui| {
+            let now = ui.ctx().options(|o| o.theme_preference);
+            for (choice, label) in ThemeChoice::ALL {
+                let tip = match choice {
+                    ThemeChoice::System => "Follow the system's light / dark setting",
+                    ThemeChoice::Light => "Dark text on light windows",
+                    ThemeChoice::Dark => "Light text on dark windows",
+                };
+                if ui
+                    .radio(now == choice.preference(), label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.choose_theme(ui.ctx(), choice);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+        let mut bright = crate::ui_kit::bright_icons(ui.ctx());
+        if ui
+            .checkbox(&mut bright, "Bright icons")
+            .on_hover_text("Brighter toolbar buttons (face and drawing) in every window")
+            .changed()
+        {
+            self.choose_bright_icons(ui.ctx(), bright);
+            changed = true;
+        }
         if changed && self.persist_settings {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// Options ▸ Theme (U-12): apply `choice` now and remember it (also over a `--theme` of
+    /// this run).
+    fn choose_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
+        ctx.set_theme(choice.preference());
+        self.settings.theme = choice;
+    }
+
+    /// Options ▸ Bright icons (U-12): switch every toolbar now and remember it.
+    fn choose_bright_icons(&mut self, ctx: &egui::Context, on: bool) {
+        crate::ui_kit::set_bright_icons(ctx, on);
+        self.settings.bright_icons = on;
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).

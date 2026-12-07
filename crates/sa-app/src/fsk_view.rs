@@ -1473,8 +1473,9 @@ impl FskWin {
             full_y: None,
             full_now,
         };
+        let trace_c = crate::ui_kit::plot_ink(ui.visuals(), TRACE);
         let resp = crate::plot_util::nav_plot(ui, plot, spec, |pu| {
-            pu.line(Line::new("signal", pts).color(TRACE).width(1.0));
+            pu.line(Line::new("signal", pts).color(trace_c).width(1.0));
             // Zero-beat lines (symbol boundaries, D-1) and the instants.
             for &t in &r.instants[k0..k1] {
                 pu.vline(
@@ -1574,6 +1575,11 @@ impl FskWin {
 
     fn eye_plot(&self, ui: &mut egui::Ui, h: f32) {
         let Some(r) = &self.result else { return };
+        let ink = |c: Color32| crate::ui_kit::plot_ink(ui.visuals(), c);
+        let (trace_c, zero_c) = (
+            ink(Color32::from_rgba_unmultiplied(110, 220, 120, 60)),
+            ink(Color32::WHITE),
+        );
         Plot::new(("fsk_eye", self.id))
             .height(h)
             .allow_drag(false)
@@ -1588,13 +1594,9 @@ impl FskWin {
                         .enumerate()
                         .map(|(j, &v)| [j as f64 / pps - 1.0, f64::from(v)])
                         .collect();
-                    pu.line(
-                        Line::new("", pts)
-                            .color(Color32::from_rgba_unmultiplied(110, 220, 120, 60))
-                            .width(1.0),
-                    );
+                    pu.line(Line::new("", pts).color(trace_c).width(1.0));
                 }
-                pu.vline(VLine::new("", 0.0).color(Color32::WHITE).width(1.0));
+                pu.vline(VLine::new("", 0.0).color(zero_c).width(1.0));
                 for &l in &r.lines {
                     pu.hline(HLine::new("", l).color(LEVEL.gamma_multiply(0.6)));
                 }

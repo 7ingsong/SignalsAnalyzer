@@ -1535,8 +1535,13 @@ impl OfdmWin {
             full_y: None,
             full_now: review_full,
         };
+        // Readable on the white plot of the light theme too (U-12).
+        let (cyan, yellow) = (
+            crate::ui_kit::plot_ink(ui.visuals(), CYAN),
+            crate::ui_kit::plot_ink(ui.visuals(), YELLOW),
+        );
         crate::plot_util::nav_plot(ui, plot, spec, |pu| {
-            pu.line(Line::new("signal", pts).color(CYAN));
+            pu.line(Line::new("signal", pts).color(cyan));
             // CP of every symbol in view: from apex − LG to apex.
             let k0 = ((a as f64 - apex0) / ls).floor() as i64;
             let k1 = ((b as f64 - apex0) / ls).ceil() as i64 + 1;
@@ -1544,7 +1549,7 @@ impl OfdmWin {
             for k in k0..=k1 {
                 let u = apex0 + k as f64 * ls;
                 if inside(u) {
-                    pu.vline(VLine::new("useful start", u).color(YELLOW.gamma_multiply(0.8)));
+                    pu.vline(VLine::new("useful start", u).color(yellow.gamma_multiply(0.8)));
                 }
                 let cs = u - c.lg as f64;
                 if inside(cs) {

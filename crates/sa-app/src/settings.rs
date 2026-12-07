@@ -1,10 +1,45 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
-//! windows open and whether windows are coloured by source file (G-10). Unknown or missing
-//! fields take their defaults, so older and newer files both load.
+//! windows open and whether windows are coloured by source file (G-10), the theme and the
+//! bright toolbar icons (U-12). Unknown or missing fields take their defaults, so older and
+//! newer files both load.
 
 use std::path::{Path, PathBuf};
 
+use eframe::egui;
 use serde::{Deserialize, Serialize};
+
+/// Options ▸ Theme (U-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Always light.
+    Light,
+    /// Always dark.
+    Dark,
+    /// Follow the system's light / dark setting (the default; also any unknown name, so a
+    /// newer file's choice does not reset the other options).
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl ThemeChoice {
+    /// Every choice in menu order with its label.
+    pub const ALL: [(ThemeChoice, &'static str); 3] = [
+        (ThemeChoice::System, "System"),
+        (ThemeChoice::Light, "Light"),
+        (ThemeChoice::Dark, "Dark"),
+    ];
+
+    /// The egui theme preference of this choice.
+    pub fn preference(self) -> egui::ThemePreference {
+        match self {
+            ThemeChoice::System => egui::ThemePreference::System,
+            ThemeChoice::Light => egui::ThemePreference::Light,
+            ThemeChoice::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
 
 /// The remembered options.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -14,6 +49,10 @@ pub struct Settings {
     pub new_windows_maximized: bool,
     /// Options ▸ Colour windows by file (G-10).
     pub file_colors: bool,
+    /// Options ▸ Theme (U-12).
+    pub theme: ThemeChoice,
+    /// Options ▸ Bright icons (U-12): brighter toolbar buttons.
+    pub bright_icons: bool,
 }
 
 impl Default for Settings {
@@ -21,6 +60,8 @@ impl Default for Settings {
         Settings {
             new_windows_maximized: true,
             file_colors: true,
+            theme: ThemeChoice::System,
+            bright_icons: false,
         }
     }
 }
@@ -96,6 +137,8 @@ mod tests {
         let s = Settings {
             new_windows_maximized: false,
             file_colors: false,
+            theme: ThemeChoice::Dark,
+            bright_icons: true,
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);
@@ -112,12 +155,53 @@ mod tests {
             Settings::load_from(&f),
             Settings {
                 new_windows_maximized: true,
-                file_colors: false
+                file_colors: false,
+                ..Settings::default()
             }
         );
         std::fs::write(&f, "not json").unwrap();
         assert_eq!(Settings::load_from(&f), Settings::default());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(Settings::default().new_windows_maximized);
+    }
+
+    /// U-12: theme and bright icons round-trip; a settings.json written before U-12 (without
+    /// them) loads with System / off and keeps its other options.
+    #[test]
+    fn theme_and_bright_icons_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-u12-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        for (theme, _) in ThemeChoice::ALL {
+            for bright_icons in [false, true] {
+                let s = Settings {
+                    theme,
+                    bright_icons,
+                    ..Settings::default()
+                };
+                s.save_to(&f).unwrap();
+                assert_eq!(Settings::load_from(&f), s);
+            }
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains(r#""theme": "dark""#), "{text}");
+        std::fs::write(
+            &f,
+            r#"{"new_windows_maximized": false, "file_colors": false}"#,
+        )
+        .unwrap();
+        let old = Settings::load_from(&f);
+        assert_eq!(old.theme, ThemeChoice::System);
+        assert!(!old.bright_icons);
+        assert!(!old.new_windows_maximized && !old.file_colors);
+        // A theme name of a newer version falls back to System; the other options stay.
+        std::fs::write(&f, r#"{"theme": "sepia", "bright_icons": true}"#).unwrap();
+        let newer = Settings::load_from(&f);
+        assert_eq!(newer.theme, ThemeChoice::System);
+        assert!(newer.bright_icons);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            ThemeChoice::Light.preference(),
+            egui::ThemePreference::Light
+        );
     }
 }
