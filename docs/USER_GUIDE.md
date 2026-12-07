@@ -588,6 +588,17 @@ tabs:
   double-click: lowest channel); the constellation of the channel (absolute or relative, Each /
   Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
   modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Keys** (the pointer over the tab): ←/→ select the previous / next channel (the red
+    cursor), Home/End the lowest / highest one. While a control has the keyboard focus (a
+    text field, or the Symbol slider focused with Tab) the keys go to that control instead;
+    Esc releases the focus. When zoomed in, the view scrolls to keep the selected channel
+    visible, however it was selected; a new analysis over the same bins keeps the zoom.
+  * **Zoom**: pinch or ⌘/Ctrl + wheel zooms the channels around the pointer, scroll pans
+    (never past the first or last bin). The spectrum and the matrix (its channel axis is
+    vertical) zoom together. The scroll bar under the channel strip moves the view; the red ✕
+    or a double-click on the channel strip shows all channels.
+  * **Bin numbers** appear under the channel strip when they fit; zoom in when they are
+    hidden.
 
 Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`. All heavy
 work runs in background jobs.
@@ -680,8 +691,8 @@ has focus or a modal dialog is open.
 | F1 or ? | Help on this window | ⇧⌘R | Shift & resample to H band |
 | | | ⇧⌘D | Remove DC offset |
 
-SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, and ←/→
-move the OFDM marker.
+SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, ←/→
+move the OFDM marker, and on the OFDM Channels tab ←/→ and Home/End select channels.
 
 ## Help and tours
 
