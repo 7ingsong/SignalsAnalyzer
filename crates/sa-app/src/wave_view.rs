@@ -145,6 +145,9 @@ pub struct WaveState {
     pub hist_markers: [Option<f64>; 2],
     pub info: bool,
     pub locked: Option<usize>,
+    /// Where the locked marker was on the screen when it was locked (fraction of the plot
+    /// width, U-13); `None` in older sessions.
+    pub locked_frac: Option<f64>,
     pub show_peaks: bool,
     pub fullscreen: bool,
     pub vmw_mode: bool,
@@ -166,6 +169,7 @@ impl Default for WaveState {
             hist_markers: [None, None],
             info: false,
             locked: None,
+            locked_frac: None,
             show_peaks: true,
             fullscreen: false,
             vmw_mode: false,
@@ -434,6 +438,7 @@ impl WaveView {
             hist_markers: self.hist.markers,
             info: self.info,
             locked: self.locked,
+            locked_frac: self.locked_frac.is_finite().then_some(self.locked_frac),
             show_peaks: self.show_peaks,
             fullscreen: self.fullscreen,
             vmw_mode: self.vmw_mode,
@@ -475,7 +480,7 @@ impl WaveView {
         self.hist.markers = st.hist_markers;
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
-        self.locked_frac = f64::NAN;
+        self.locked_frac = st.locked_frac.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         self.show_peaks = st.show_peaks;
         self.fullscreen = st.fullscreen;
         if st.vmw_mode {
@@ -1097,6 +1102,7 @@ impl WaveView {
                 .hover_pos()
                 .map_or(w / 2.0, |p| f64::from(p.x - rect.left()));
             if wheel.zoom_x != 1.0 || wheel.pan != 0.0 {
+                let v_before_spp = v.spp;
                 // At most 64 points per sample.
                 let (lo, hi) = crate::plot_util::nav_range(
                     (v.x0, v.x0 + v.spp * w),
@@ -1118,6 +1124,27 @@ impl WaveView {
                 if wheel.zoom_x == 1.0 {
                     // A pan (a zoom keeps the markers at their samples, U-13).
                     self.panned += v.x0 - old;
+                } else if wheel.pan != 0.0 {
+                    // Zoom and pan in one frame (trackpad): only the pan part moves the
+                    // markers — the view after the zoom alone, compared with the result.
+                    let zoom_only = crate::plot_util::Wheel { pan: 0.0, ..wheel };
+                    let (zlo, zhi) = crate::plot_util::nav_range(
+                        (old, old + v_before_spp * w),
+                        (0.0, len as f64),
+                        w / 64.0,
+                        &zoom_only,
+                        at / w,
+                        rect.width(),
+                    );
+                    let z = clamp_view(
+                        HView {
+                            x0: zlo,
+                            spp: (zhi - zlo) / w,
+                        },
+                        w,
+                        len,
+                    );
+                    self.panned += v.x0 - z.x0;
                 }
             }
             if wheel.zoom_y != 1.0 {
@@ -1392,7 +1419,14 @@ impl WaveView {
                         && let Some((s, e)) = sel.time
                         && let Some(to) = crate::markers::unfix_target(
                             t,
-                            self.locked_frac,
+                            // Unknown place (an older session): just inside the nearer edge.
+                            if self.locked_frac.is_finite() {
+                                self.locked_frac
+                            } else if (t as f64) < v.x0 {
+                                0.02
+                            } else {
+                                0.98
+                            },
                             (v.x0, v.x0 + w * v.spp),
                             self.len,
                         )
