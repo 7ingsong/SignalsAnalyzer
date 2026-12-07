@@ -1,396 +1,396 @@
-# Signals Analyzer для macOS — требования (по функционалу SA 6.2.6.7)
+# Signals Analyzer for macOS — requirements (based on SA 6.2.6.7 functionality)
 
-Источник: signals.radioscanner.ru (Help части 1–6, история версий 6.0.4.0 → 6.2.6.7, ~26 статей‑примеров автора SergUA6, блог signals-analysis.blogspot.com). Оригинал: Windows/Delphi, offline‑анализатор записей (не декодер, не real‑time).
+Source: signals.radioscanner.ru (Help parts 1–6, version history 6.0.4.0 → 6.2.6.7, ~26 example articles by the author SergUA6, blog signals-analysis.blogspot.com). Original: Windows/Delphi, an offline analyzer of recordings (not a decoder, not real-time).
 
-Обозначения: **V‑маркеры** — выбор интервала по времени, **H‑маркеры** — выбор полосы частот, **Br** — символьная скорость (бод), **Fd/SR** — частота дискретизации, **CT** — корреляционный («магический») треугольник OFDM, **LU/LG/LS** — длина полезной части / защитного интервала (CP) / полного символа OFDM в отсчётах, **K = LG/LU**.
+Notation: **V‑markers** — selection of a time interval, **H‑markers** — selection of a frequency band, **Br** — symbol rate (baud), **Fd/SR** — sampling rate, **CT** — OFDM correlation ("magic") triangle, **LU/LG/LS** — length of the useful part / guard interval (CP) / full OFDM symbol in samples, **K = LG/LU**.
 
-Приоритеты: **P0** — без этого не аналог SA; **P1** — важная функция SA; **P2** — вспомогательная или устаревшая функция SA; **NEW** — улучшение, которого в SA нет.
-
----
-
-## 0. Принципы продукта (из философии SA)
-
-| ID | Требование | Pri |
-|---|---|---|
-| G-1 | Offline‑анализ записанного сигнала. Real‑time приём и декодирование протоколов в задачи не входят (SA только готовит битовый поток для внешних декодеров). | P0 |
-| G-2 | Исходный файл никогда не изменяется. Работа идёт с рабочей копией во временном каталоге приложения, исходник может быть read‑only. | P0 |
-| G-3 | Каждая операция (фильтр, сдвиг, ресемплинг, детектор, копия фрагмента) создаёт **новое окно/документ** с результатом, чтобы можно было сравнивать «до/после» рядом. Ненужные окна закрываются по отдельному или все сразу («Close all windows»). | P0 |
-| G-4 | Единая модель выделения: V/H‑маркеры текущего окна служат входом для любой функции. Функция, которой нужно выделение, требует его явно. | P0 |
-| G-5 | Измеренные параметры (Br, несущая) автоматически передаются в другие модули (PhasePlane, демодуляторы, OFDM). | P0 |
-| G-6 | Индикатор прогресса и кнопка «Stop» для долгих операций. | P0 |
-| G-7 | Многопоточность для тяжёлой математики (в SA до 8 ядер). На Mac: GCD/Accelerate (vDSP) и Metal для FFT/сонограммы. | P0 |
-| G-8 | Поддержка нескольких мониторов и независимых окон (несколько PhasePlane одновременно). | P1 |
-| G-9 | Интерфейс программы только на **английском** языке: меню, кнопки, подписи, сообщения, справка. Термины берутся из англоязычной справки SA (SizeFFT, WinF, PhasePlane, ISD corrector, AOF, WF/VMW, Find CT, ADP, Count freqs, Measurement of Freq и т. д.). | P0 |
-| G-10 | Каскадная MDI‑система окон как в SA (GitHub issue #5): меню Windows — Cascade, Tile, Tile horizontally, Tile vertically, Arrange icons, Minimize all / Restore all, Pop out / Dock, CloseAllWindows и список открытых окон; Options ▸ New windows (Maximized по умолчанию / Cascaded) и Colour windows by file запоминаются между запусками. Плавающие окна: кнопка Pop out в заголовке переносит окно в отдельное окно ОС (egui multi‑viewport; GPU‑сонограмма работает и там), кнопка Dock возвращает его на прежнее место; закрытие окна ОС закрывает окно. Цвет рамки и заголовка по исходному файлу (палитра Okabe–Ito, различима при дальтонизме) у всех производных окон цепочки и в панели History. Состояние floating (позиция и размер окна ОС) и назначение цветов сохраняются в сессии. Где ОС не даёт отдельных окон, и в screenshot mode, плавающие окна показываются внутри главного. | P1 |
+Priorities: **P0** — without it the program is not an SA counterpart; **P1** — important SA function; **P2** — auxiliary or obsolete SA function; **NEW** — an improvement that SA does not have.
 
 ---
 
-## 1. Загрузка и форматы данных
+## 0. Product principles (from the SA philosophy)
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| F-1 | WAV PCM: 8 бит (по спецификации WAV — unsigned/offset‑binary; signed 8 бит — через RAW `i8`, F‑3), 16, 24, 32 int, 32 float, 64 float. | P0 |
-| F-2 | Сжатые WAV (A‑law, µ‑law, IMA/MS ADPCM и др.) и MP3 (моно/стерео). В info выводится имя кодека из заголовка. Нестандартный format tag не должен вешать программу. | P1 |
-| F-3 | RAW («Open as data»): любой файл как поток отсчётов. Пользователь задаёт формат (в SA только int16, в новой версии также int8/16/32 и float32/64, порядок байт, частоту дискретизации, I/Q‑чередование). | P0 |
-| F-4 | Стерео WAV, I/Q: при загрузке спросить «выбрать канал L/R» или «загрузить все отсчёты как I/Q». | P0 |
-| F-5 | Конвертер I/Q → REAL: результат имеет SR = 2× от SR I/Q, объём данных сохраняется. | P0 |
-| F-6 | Собственный загрузчик с превью формы сигнала: масштабирование и обрезка по порогу (подавление мощных импульсных помех) **до** загрузки. Для 24/32/float это обязательно, иначе теряется динамический диапазон. | P1 |
-| F-7 | Drag‑and‑drop файлов в окно и вставка пути из буфера обмена. | P0 |
-| F-8 | Лимиты SA (50 МБ, SR ≤ 2 МГц) **снять**: memory‑mapped файлы, работа с многогигабайтными записями SDR. Корректная работа с SR до 100 МГц и выше. | NEW |
-| F-9 | Форматы SDR: SigMF, `.cu8/.cs8/.cs16/.cf32` (rtl_sdr, HackRF, SDR#, SDRuno, HDSDR WAV с auxi‑chunk: частота центра, время). | NEW |
-| F-10 | Status bar: полный путь к оригиналу для активного окна, SR, разрядность (в SA поле разрядности было с ошибкой и всегда показывало 16). | P1 |
-| F-11 | SigMF (spec v1.x): открытие пары `.sigmf-meta` + `.sigmf-data` (любым из двух файлов) и архива `.sigmf` (tar; несколько записей — открывается первая, остальные перечислены). Все `core:datatype` (`c`/`r` × `f64 f32 i32 i16 i8 u32 u16 u8`, `_le`/`_be`; unsigned — offset binary), `core:num_channels` (канал 1, выбор — Use options), `captures` (центральная частота, время), `annotations` (список в info), ключи расширений (`vrt:`, `tracker:`…) в свёрнутом разделе Metadata. Memory‑mapped чтение, параметры подставляются без диалога. Ошибки метаданных (нет полей, неизвестный тип, размер данных не кратен отсчёту) — понятное сообщение. Save As / `sa op --format sigmf` / `sa gen --format sigmf`: `cf32_le` / `rf32_le`, `core:version` 1.2.0, `core:recorder`, частота, история операций в расширении `sa:meta`. CLI и сессии используют тот же загрузчик. | P1 |
-
-## 2. Экспорт
-
-| ID | Требование | Pri |
-|---|---|---|
-| E-1 | «Save As» содержимого любого окна-сигнала в WAV или RAW. | P0 |
-| E-2 | Сохранение выхода WF/VMW и корректора ISD в файл. | P0 |
-| E-3 | Битовый поток демодуляторов: символы по кодовой карте (по умолчанию 32 символа) или HEX‑байты с разделителем «x». В текстовый или бинарный файл. | P0 |
-| E-4 | Экспорт изображений окон (PNG/PDF) и таблиц результатов (CSV). | NEW |
-| E-5 | Сохранение «сессии/проекта»: окна, маркеры, параметры, история операций. | NEW |
+| G-1 | Offline analysis of a recorded signal. Real-time reception and protocol decoding are out of scope (SA only prepares a bit stream for external decoders). | P0 |
+| G-2 | The source file is never modified. Work is done on a working copy in the application's temporary directory; the source may be read‑only. | P0 |
+| G-3 | Every operation (filter, shift, resampling, detector, fragment copy) creates a **new window/document** with the result, so "before/after" can be compared side by side. Unneeded windows are closed one at a time or all at once ("Close all windows"). | P0 |
+| G-4 | Unified selection model: the V/H‑markers of the current window serve as input for any function. A function that needs a selection requires it explicitly. | P0 |
+| G-5 | Measured parameters (Br, carrier) are automatically passed to other modules (PhasePlane, demodulators, OFDM). | P0 |
+| G-6 | Progress indicator and a "Stop" button for long operations. | P0 |
+| G-7 | Multithreading for heavy math (up to 8 cores in SA). On the Mac: GCD/Accelerate (vDSP) and Metal for FFT/sonogram. | P0 |
+| G-8 | Support for multiple monitors and independent windows (several PhasePlane windows at once). | P1 |
+| G-9 | The program interface is **English** only: menus, buttons, labels, messages, help. Terms are taken from SA's English help (SizeFFT, WinF, PhasePlane, ISD corrector, AOF, WF/VMW, Find CT, ADP, Count freqs, Measurement of Freq, etc.). | P0 |
+| G-10 | Cascading MDI window system as in SA (GitHub issue #5): Windows menu — Cascade, Tile, Tile horizontally, Tile vertically, Arrange icons, Minimize all / Restore all, Pop out / Dock, CloseAllWindows and a list of open windows; Options ▸ New windows (Maximized by default / Cascaded) and Colour windows by file are remembered between launches. Floating windows: the Pop out button in the title bar moves a window into a separate OS window (egui multi‑viewport; the GPU sonogram works there too), the Dock button returns it to its previous place; closing the OS window closes the window. Frame and title color by source file (Okabe–Ito palette, distinguishable with color blindness) for all derived windows of the chain and in the History panel. Floating state (OS window position and size) and color assignments are saved in the session. Where the OS does not provide separate windows, and in screenshot mode, floating windows are shown inside the main one. | P1 |
 
 ---
 
-## 3. Главное рабочее окно — сонограмма (спектрограмма)
+## 1. Loading and data formats
 
-### 3.1 Параметры отображения (верхняя панель)
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| S-1 | **SizeFFT**: размер FFT, по умолчанию 1024 (диапазон степеней 2 от 16 до 64k и выше). | P0 |
-| S-2 | **Shift/Shear**: шаг между блоками (Size → без перекрытия, Size/2, Size/4, произвольный). | P0 |
-| S-3 | **Image**: нижняя граница динамического диапазона, по умолчанию 50 дБ. | P0 |
-| S-4 | **WinF**: оконная функция, по умолчанию Kaiser β=8 (плюс Hann, Hamming, Blackman(-Harris), Flat‑top, прямоугольное). | P0 |
-| S-5 | **Fmin/Fmax**: видимый диапазон частот. Изменённые поля подсвечиваются. | P0 |
-| S-6 | **ALC**: нормировка каждого FFT‑блока по сильнейшей компоненте, влияет только на картинку. | P0 |
-| S-7 | Навигационный слайдер / прокрутка по времени. Нулевые данные рисуются тёмно‑синим фоном, чтобы были видны начало и конец файла. | P0 |
-| S-8 | Палитры, яркость/контраст, линейная или лог шкала. Плавный zoom трекпадом (pinch) по обеим осям. | NEW |
+| F-1 | WAV PCM: 8 bit (per the WAV specification — unsigned/offset‑binary; signed 8 bit — via RAW `i8`, F‑3), 16, 24, 32 int, 32 float, 64 float. | P0 |
+| F-2 | Compressed WAV (A‑law, µ‑law, IMA/MS ADPCM, etc.) and MP3 (mono/stereo). Info shows the codec name from the header. A non-standard format tag must not hang the program. | P1 |
+| F-3 | RAW ("Open as data"): any file as a stream of samples. The user sets the format (SA had only int16; the new version also has int8/16/32 and float32/64, byte order, sampling rate, I/Q interleaving). | P0 |
+| F-4 | Stereo WAV, I/Q: on load, ask "choose channel L/R" or "load all samples as I/Q". | P0 |
+| F-5 | I/Q → REAL converter: the result has SR = 2× the I/Q SR; the amount of data is preserved. | P0 |
+| F-6 | Custom loader with a waveform preview: scaling and threshold clipping (suppression of strong impulse interference) **before** loading. For 24/32/float this is mandatory, otherwise dynamic range is lost. | P1 |
+| F-7 | Drag‑and‑drop of files into the window and pasting a path from the clipboard. | P0 |
+| F-8 | **Remove** SA's limits (50 MB, SR ≤ 2 MHz): memory‑mapped files, work with multi-gigabyte SDR recordings. Correct operation with SR up to 100 MHz and above. | NEW |
+| F-9 | SDR formats: SigMF, `.cu8/.cs8/.cs16/.cf32` (rtl_sdr, HackRF, SDR#, SDRuno, HDSDR WAV with auxi‑chunk: center frequency, time). | NEW |
+| F-10 | Status bar: full path to the original for the active window, SR, bit depth (in SA the bit depth field was buggy and always showed 16). | P1 |
+| F-11 | SigMF (spec v1.x): opening a `.sigmf-meta` + `.sigmf-data` pair (via either of the two files) and a `.sigmf` archive (tar; with several recordings the first is opened and the rest are listed). All `core:datatype` (`c`/`r` × `f64 f32 i32 i16 i8 u32 u16 u8`, `_le`/`_be`; unsigned — offset binary), `core:num_channels` (channel 1, selection via Use options), `captures` (center frequency, time), `annotations` (list in info), extension keys (`vrt:`, `tracker:`…) in a collapsed Metadata section. Memory‑mapped reading; parameters are filled in without a dialog. Metadata errors (missing fields, unknown type, data size not a multiple of the sample size) — a clear message. Save As / `sa op --format sigmf` / `sa gen --format sigmf`: `cf32_le` / `rf32_le`, `core:version` 1.2.0, `core:recorder`, frequency, operation history in the `sa:meta` extension. The CLI and sessions use the same loader. | P1 |
 
-### 3.2 Маркеры и инфо‑поля
-| ID | Требование | Pri |
-|---|---|---|
-| M-1 | Пара **V‑маркеров** (время) и пара **H‑маркеров** (частота). Перемещение за ручки или протяжкой мышью по полю. Двойной клик совмещает или выключает маркеры. | P0 |
-| M-2 | Инфо‑поля: A/B — частоты H‑маркеров, C — их разность (полоса), D — Δt между V‑маркерами (мм:сс.мс.мкс), **E — скорость 1/Δt**, F/G — абсолютное время V‑маркеров. | P0 |
-| M-3 | Курсорный readout (время, частота, уровень дБ) под указателем. | NEW |
-| M-4 | Гармонические и кратные маркеры (сетка из N линий с шагом Δf или Δt) для визуальной проверки шага каналов или тактов. | NEW |
+## 2. Export
 
-### 3.3 Функции нижней панели (в SA пронумерованы 1–25)
-| ID | Функция | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| T-1 | Zoom по полосе H‑маркеров, шаг назад, полный сброс zoom. | P0 |
-| T-2 | Воспроизведение выделенного V‑фрагмента / стоп. Остановка при любом другом действии. | P1 |
-| T-3 | **Filter**: оставить только полосу H. Высокий порядок фильтра, прямоугольная АЧХ. | P0 |
-| T-4 | **Remove band**: вырезать полосу H на всём протяжении. | P0 |
-| T-5 | **Remove rectangle**: вырезать область V×H. | P1 |
-| T-6 | **Квадратурный амплитудный детектор** (огибающая) всей записи, для поиска тактовой частоты. | P0 |
-| T-7 | **Модифицированный амплитудный детектор** для тактовой частоты MFSK. | P0 |
-| T-8 | **Модуль возведения в степень (X^N)**, см. §5. | P0 |
-| T-9 | **PhasePlane** (нужно выделение V+H), см. §6. | P0 |
-| T-10 | **ACF** (автокорреляция) по V‑фрагменту. | P0 |
-| T-11 | **AOF** (аппроксимация одной частотой, нужно V+H), см. §7. | P0 |
-| T-12 | **Частотный детектор / фазовый детектор (дискриминатор)**, H‑полоса → «напряжение манипуляции» в WF. Высоколинейный и широкополосный. | P0 |
-| T-13 | Жёсткий амплитудный ограничитель. | P1 |
+| E-1 | "Save As" of the contents of any signal window to WAV or RAW. | P0 |
+| E-2 | Saving the WF/VMW output and the ISD corrector output to a file. | P0 |
+| E-3 | Demodulator bit stream: symbols per code map (32 symbols by default) or HEX bytes with an "x" separator. To a text or binary file. | P0 |
+| E-4 | Export of window images (PNG/PDF) and result tables (CSV). | NEW |
+| E-5 | Saving a "session/project": windows, markers, parameters, operation history. | NEW |
+
+---
+
+## 3. Main working window — sonogram (spectrogram)
+
+### 3.1 Display parameters (upper panel)
+| ID | Requirement | Pri |
+|---|---|---|
+| S-1 | **SizeFFT**: FFT size, 1024 by default (range of powers of 2 from 16 to 64k and above). | P0 |
+| S-2 | **Shift/Shear**: step between blocks (Size → no overlap, Size/2, Size/4, arbitrary). | P0 |
+| S-3 | **Image**: lower bound of the dynamic range, 50 dB by default. | P0 |
+| S-4 | **WinF**: window function, Kaiser β=8 by default (plus Hann, Hamming, Blackman(-Harris), Flat‑top, rectangular). | P0 |
+| S-5 | **Fmin/Fmax**: visible frequency range. Changed fields are highlighted. | P0 |
+| S-6 | **ALC**: normalization of each FFT block to its strongest component; affects only the image. | P0 |
+| S-7 | Navigation slider / scrolling in time. Zero data is drawn as a dark blue background so the start and end of the file are visible. | P0 |
+| S-8 | Palettes, brightness/contrast, linear or log scale. Smooth trackpad zoom (pinch) on both axes. | NEW |
+
+### 3.2 Markers and info fields
+| ID | Requirement | Pri |
+|---|---|---|
+| M-1 | A pair of **V‑markers** (time) and a pair of **H‑markers** (frequency). Moved by handles or by dragging the mouse across the field. Double-click aligns or turns off the markers. | P0 |
+| M-2 | Info fields: A/B — H‑marker frequencies, C — their difference (bandwidth), D — Δt between V‑markers (mm:ss.ms.µs), **E — rate 1/Δt**, F/G — absolute time of the V‑markers. | P0 |
+| M-3 | Cursor readout (time, frequency, dB level) under the pointer. | NEW |
+| M-4 | Harmonic and multiple markers (a grid of N lines with step Δf or Δt) for visual checking of channel spacing or symbol timing. | NEW |
+
+### 3.3 Lower panel functions (numbered 1–25 in SA)
+| ID | Function | Pri |
+|---|---|---|
+| T-1 | Zoom to the H‑marker band, step back, full zoom reset. | P0 |
+| T-2 | Playback of the selected V‑fragment / stop. Stops on any other action. | P1 |
+| T-3 | **Filter**: keep only the H band. High filter order, rectangular frequency response. | P0 |
+| T-4 | **Remove band**: cut out the H band over the whole length. | P0 |
+| T-5 | **Remove rectangle**: cut out the V×H area. | P1 |
+| T-6 | **Quadrature amplitude detector** (envelope) of the whole recording, for finding the symbol rate. | P0 |
+| T-7 | **Modified amplitude detector** for the MFSK symbol rate. | P0 |
+| T-8 | **Involution module (X^N)**, see §5. | P0 |
+| T-9 | **PhasePlane** (needs a V+H selection), see §6. | P0 |
+| T-10 | **ACF** (autocorrelation) over the V‑fragment. | P0 |
+| T-11 | **AOF** (approximation by one frequency, needs V+H), see §7. | P0 |
+| T-12 | **Frequency detector / phase detector (discriminator)**, H band → "keying voltage" in WF. Highly linear and wideband. | P0 |
+| T-13 | Hard amplitude limiter. | P1 |
 | T-14 | I/Q → REAL. | P0 |
-| T-15 | Перенос полосы H вниз **без инверсии** (Direct translation). | P0 |
-| T-16 | Перенос полосы H вниз **с инверсией спектра**. | P0 |
-| T-17 | Инверсия спектра в полосе H, или всего спектра (быстрый путь), если H выключены. | P0 |
-| T-18 | Копия V‑фрагмента в новое окно. | P0 |
-| T-19 | **Resample** к заданной SR, **с дробными значениями** (точность ≤1 Гц; для OFDM нужна точность до 0.01 Гц). Качественный полифазный ресемплер. | P0 |
-| T-20 | **Сдвиг спектра** на ±Δf Гц (дробные значения). | P0 |
-| T-21 | Первая производная сигнала (разность соседних отсчётов), например для огибающей после детектора. | P1 |
-| T-22 | **CCF**: взаимная корреляция V‑фрагмента со всей записью, пики показывают места повторов. | P0 |
-| T-23 | Цветовая метка функций, которые распараллелены (в SA: красная = параллельная, зелёная = оптимизированная). | P2 |
-| T-24 | **Shift & resample to H band** (нет в SA, запрос пользователя): полоса между H‑маркерами заполняет всю ось частот результата, нижний маркер у нижнего края. Real → real, SR = 2·⌈Δf⌉, полоса 0…Δf; I/Q → I/Q, SR = ⌈Δf⌉, нижний маркер на −SR/2. Кнопка в конце нижней панели, Tools ▸ Lower toolbar (⇧⌘R), `sa op shift_resample`, повтор в сессиях. | P1 |
+| T-15 | Downshift of the H band **without inversion** (Direct translation). | P0 |
+| T-16 | Downshift of the H band **with spectrum inversion**. | P0 |
+| T-17 | Spectrum inversion within the H band, or of the whole spectrum (fast path) if H is off. | P0 |
+| T-18 | Copy of the V‑fragment into a new window. | P0 |
+| T-19 | **Resample** to a given SR, **with fractional values** (accuracy ≤1 Hz; OFDM needs accuracy down to 0.01 Hz). High-quality polyphase resampler. | P0 |
+| T-20 | **Spectrum shift** by ±Δf Hz (fractional values). | P0 |
+| T-21 | First derivative of the signal (difference of adjacent samples), e.g. for the envelope after a detector. | P1 |
+| T-22 | **CCF**: cross-correlation of the V‑fragment with the whole recording; peaks show where it repeats. | P0 |
+| T-23 | Color mark for functions that are parallelized (in SA: red = parallel, green = optimized). | P2 |
+| T-24 | **Shift & resample to H band** (not in SA, user request): the band between the H‑markers fills the whole frequency axis of the result, with the lower marker at the lower edge. Real → real, SR = 2·⌈Δf⌉, band 0…Δf; I/Q → I/Q, SR = ⌈Δf⌉, lower marker at −SR/2. Button at the end of the lower panel, Tools ▸ Lower toolbar (⇧⌘R), `sa op shift_resample`, replay in sessions. | P1 |
 
-### 3.4 Контекстное меню главного окна
-| ID | Функция | Pri |
+### 3.4 Main window context menu
+| ID | Function | Pri |
 |---|---|---|
 | C-1 | Save As (WAV/RAW). | P0 |
-| C-2 | Открыть WaveForm (WF) для выделения. | P0 |
-| C-3 | **Measurement of Freq**: точное измерение частоты спектральной линии в V+H (точность 0.1 Гц). Результат в плавающем окне, отправляется в поле BR PhasePlane. | P0 |
-| C-4 | **Correction of BR**: пересчёт записи, если такт «уплыл» из‑за ошибки SR звуковой карты (например 2373 → 2400 Бод). | P1 |
+| C-2 | Open WaveForm (WF) for the selection. | P0 |
+| C-3 | **Measurement of Freq**: precise frequency measurement of a spectral line in V+H (accuracy 0.1 Hz). The result is shown in a floating window and sent to the PhasePlane BR field. | P0 |
+| C-4 | **Correction of BR**: recompute the recording if the symbol rate has "drifted" because of a sound card SR error (e.g. 2373 → 2400 Baud). | P1 |
 
-### 3.5 Режим «графический спектр»
-| ID | Требование | Pri |
+### 3.5 "Graphic spectrum" mode
+| ID | Requirement | Pri |
 |---|---|---|
-| SP-1 | Окно усреднённого спектра мощности высокого разрешения для выделения: Fmin/Fmax, масштаб, маркеры Fl/Fu/dF, «распределение каналов». | P0 |
-| SP-2 | Max‑hold и усреднение, лог/линейная шкала, автопоиск пиков. | NEW |
+| SP-1 | High-resolution averaged power spectrum window for the selection: Fmin/Fmax, scale, Fl/Fu/dF markers, "channel distribution". | P0 |
+| SP-2 | Max‑hold and averaging, log/linear scale, automatic peak search. | NEW |
 
 ---
 
-## 4. Измерение тактовой частоты (Br)
+## 4. Symbol rate measurement (Br)
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| B-1 | Оба детектора (классический и модифицированный) плюс спектр огибающей. Тактовая частота видна как спектральная линия. Измеряется через C‑3 с точностью 0.1 Гц. | P0 |
-| B-2 | **ADP (Auto Define Parameters)**: автоматическая оценка Br по выделению V+H (рекомендуется фрагмент 1–20 с). Результат не гарантирован, поэтому всегда должен оставаться ручной ввод. | P0 |
-| B-3 | Измерение по V‑маркерам (Δt → скорость, поле E) в сонограмме, WF и VMW. | P0 |
-| B-4 | Br, найденный любым способом, становится «текущим Br» сигнала и подставляется во все модули (G‑5). | P0 |
-| B-5 | Целевая точность Br: ≤0.01 %, а для OFDM до 0.001–0.0005 %. | P0 |
+| B-1 | Both detectors (classic and modified) plus the envelope spectrum. The symbol rate is visible as a spectral line. Measured via C‑3 with 0.1 Hz accuracy. | P0 |
+| B-2 | **ADP (Auto Define Parameters)**: automatic Br estimate from a V+H selection (a 1–20 s fragment is recommended). The result is not guaranteed, so manual entry must always remain available. | P0 |
+| B-3 | Measurement by V‑markers (Δt → rate, field E) in the sonogram, WF and VMW. | P0 |
+| B-4 | Br found by any method becomes the signal's "current Br" and is filled into all modules (G‑5). | P0 |
+| B-5 | Target Br accuracy: ≤0.01 %, and for OFDM down to 0.001–0.0005 %. | P0 |
 
 ---
 
-## 5. Модуль возведения в степень (Involution / Harmonics, X^N)
+## 5. Involution module (Involution / Harmonics, X^N)
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| H-1 | Вычисление спектра сигнала, возведённого в степень N (2, 4, 8, 12, …), для определения кратности PSK/QAM и несущей. Линии появляются на N·Fc, а тактовые на N·Fc ± Br. | P0 |
-| H-2 | Поле несущей с шагом ±1 Гц, выбор гармоники (предыдущая/следующая), маркер‑линия несущей поверх спектра. | P0 |
-| H-3 | Measurement of Freq в модуле (≈1–2 Гц), результат уходит в поле Carrier PhasePlane. | P0 |
+| H-1 | Computing the spectrum of the signal raised to the power N (2, 4, 8, 12, …) to determine the PSK/QAM order and the carrier. Lines appear at N·Fc, and symbol-rate lines at N·Fc ± Br. | P0 |
+| H-2 | Carrier field with a ±1 Hz step, harmonic selection (previous/next), carrier marker line over the spectrum. | P0 |
+| H-3 | Measurement of Freq in the module (≈1–2 Hz); the result goes to the PhasePlane Carrier field. | P0 |
 
 ---
 
-## 6. PhasePlane (фазовая плоскость / созвездие) и ISD‑корректор
+## 6. PhasePlane (phase plane / constellation) and ISD corrector
 
-### 6.1 Режимы окна
-| ID | Требование | Pri |
+### 6.1 Window modes
+| ID | Requirement | Pri |
 |---|---|---|
-| P-1 | Режим «спектр высокого разрешения» (по умолчанию) и режим «фазовая плоскость». | P0 |
-| P-2 | Несколько окон PhasePlane работают независимо друг от друга. | P1 |
+| P-1 | "High-resolution spectrum" mode (default) and "phase plane" mode. | P0 |
+| P-2 | Several PhasePlane windows work independently of each other. | P1 |
 
-### 6.2 Демодулятор / созвездие
-| ID | Параметр / функция | Pri |
+### 6.2 Demodulator / constellation
+| ID | Parameter / function | Pri |
 |---|---|---|
-| P-10 | Кратность манипуляции **n‑Ary 1…32**. При n=1 PLL несущей выключен, PLL такта остаётся. | P0 |
-| P-11 | Поля **BR** (такт) и **Carrier** (несущая), подставляются из измерений. | P0 |
-| P-12 | **PLL: Slow / Medium / Fast(Quick)**. Fast нужен для быстрого захвата, Medium для измерений, Slow для точных. | P0 |
-| P-13 | Вкл/выкл тактовой синхронизации. Точная подстройка фазы. | P0 |
-| P-14 | **RRC‑фильтр** вкл/выкл с параметром α. | P0 |
-| P-15 | Отображение: **точки**, **переходы** между точками, **траектория** движения. | P0 |
-| P-16 | **Абсолютное** и **относительное** (первая разность фаз, для DPSK/π/4‑DQPSK) созвездие. | P0 |
-| P-17 | **Angles mode**: измерение углов манипуляции и **гистограмма углов**. | P0 |
-| P-18 | Динамическое отображение (непрерывная анимация). Задержка (число точек «хвоста»), яркость пикселей, очистка, Start/Stop. | P0 |
-| P-19 | Continuous и **NonStop**: сброс генераторов и PLL в конце файла (для сигналов с большим Доплером, спутники). Реализация в UI (как в SA 6.2.6.x): флажок **NonStop** = непрерывный режим (зацикленный показ, демодуляция в два прохода, `passes = 2`); флажок **AutoReset** = сброс генераторов и PLL перед каждым следующим проходом (`non_stop`). AutoReset доступен только при включённом NonStop. | P1 |
-| P-20 | Индикатор относительного S/N (качества). | P1 |
-| P-21 | **Выход битового потока** (для PSK) в окно и в файл. | P0 |
-| P-22 | Авто‑распознавание offset‑режимов (OQPSK). Пользователь должен видеть, что результат может быть ошибочным. | P1 |
-| P-23 | Список файлов и окон для загрузки в PhasePlane. Имя текущего файла. | P0 |
-| P-24 | **Глазковая диаграмма** (в SA она была в универсальном демодуляторе, отдельного окна не было). | P1 |
-| P-25 | Плотностная (heatmap) отрисовка созвездия, метрики EVM/MER, авто‑детект QAM‑16/32/64. | NEW |
+| P-10 | Modulation order **n‑Ary 1…32**. With n=1 the carrier PLL is off; the symbol timing PLL stays on. | P0 |
+| P-11 | **BR** (symbol rate) and **Carrier** fields, filled in from measurements. | P0 |
+| P-12 | **PLL: Slow / Medium / Fast(Quick)**. Fast is for quick acquisition, Medium for measurements, Slow for precise ones. | P0 |
+| P-13 | Symbol timing synchronization on/off. Fine phase adjustment. | P0 |
+| P-14 | **RRC filter** on/off with an α parameter. | P0 |
+| P-15 | Display: **points**, **transitions** between points, movement **trajectory**. | P0 |
+| P-16 | **Absolute** and **relative** (first phase difference, for DPSK/π/4‑DQPSK) constellation. | P0 |
+| P-17 | **Angles mode**: measurement of keying angles and an **angle histogram**. | P0 |
+| P-18 | Dynamic display (continuous animation). Delay (number of "tail" points), pixel brightness, clear, Start/Stop. | P0 |
+| P-19 | Continuous and **NonStop**: reset of oscillators and PLL at the end of the file (for signals with large Doppler, satellites). UI implementation (as in SA 6.2.6.x): the **NonStop** checkbox = continuous mode (looped display, two-pass demodulation, `passes = 2`); the **AutoReset** checkbox = reset of oscillators and PLL before each following pass (`non_stop`). AutoReset is available only when NonStop is on. | P1 |
+| P-20 | Relative S/N (quality) indicator. | P1 |
+| P-21 | **Bit stream output** (for PSK) to a window and to a file. | P0 |
+| P-22 | Automatic recognition of offset modes (OQPSK). The user must see that the result may be wrong. | P1 |
+| P-23 | List of files and windows to load into PhasePlane. Name of the current file. | P0 |
+| P-24 | **Eye diagram** (in SA it was in the universal demodulator; there was no separate window). | P1 |
+| P-25 | Density (heatmap) constellation rendering, EVM/MER metrics, automatic QAM‑16/32/64 detection. | NEW |
 
-### 6.3 Полуавтоматический корректор межсимвольных искажений (ISD corrector)
-| ID | Требование | Pri |
+### 6.3 Semi-automatic intersymbol distortion corrector (ISD corrector)
+| ID | Requirement | Pri |
 |---|---|---|
-| P-30 | График сигнала с линиями ожидаемых «боковых» (режим X^N) или линией такта (режим AM), плюс линия ожидаемой несущей. | P0 |
-| P-31 | Режимы: **AM** (по тактовой частоте) и **X^N** (по гармонике степени N). Режимы можно комбинировать. Выбор гармоники (4/8/12…). | P0 |
-| P-32 | Переключатель «улучшенный/обычный» алгоритм. Число блоков (больше = точнее и медленнее). Кнопки Step / Stop / Reset / Auto. | P0 |
-| P-33 | Итеративное применение (за 4–5 проходов сигнал восстанавливается до «идеального» созвездия). Результат сохраняется как новый сигнал для сравнения с оригиналом. | P0 |
-| P-34 | Окно выхода PSK‑демодуляции. | P0 |
-| P-35 | Современная альтернатива: адаптивный эквалайзер (CMA/LMS/DFE) с теми же режимами отображения. | NEW |
+| P-30 | Signal plot with lines of the expected "sidebands" (X^N mode) or the symbol-rate line (AM mode), plus the expected carrier line. | P0 |
+| P-31 | Modes: **AM** (by symbol rate) and **X^N** (by the harmonic of power N). Modes can be combined. Harmonic selection (4/8/12…). | P0 |
+| P-32 | "Improved/normal" algorithm switch. Number of blocks (more = more accurate and slower). Step / Stop / Reset / Auto buttons. | P0 |
+| P-33 | Iterative application (in 4–5 passes the signal is restored to an "ideal" constellation). The result is saved as a new signal for comparison with the original. | P0 |
+| P-34 | PSK demodulation output window. | P0 |
+| P-35 | Modern alternative: adaptive equalizer (CMA/LMS/DFE) with the same display modes. | NEW |
 
 ---
 
-## 7. AOF — аппроксимация одной частотой (FSK/MFSK)
+## 7. AOF — approximation by one frequency (FSK/MFSK)
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| A-1 | Скользящий блок длины L с шагом S. Для каждого блока оценивается одна частота и рисуется точкой (высоколинейная мгновенная частота). | P0 |
-| A-2 | Настройки длины блока и шага, индикаторы, F‑диапазон, число отсчётов между V. Рекомендуемая длина блока ≈ ⅓ минимальной посылки. | P0 |
-| A-3 | **Режим гистограммы** частот. Результат: число частот, разнос (точность ±1 Гц). | P0 |
-| A-4 | Start / Stop / Zoom, прогресс. | P0 |
+| A-1 | Sliding block of length L with step S. For each block one frequency is estimated and drawn as a point (highly linear instantaneous frequency). | P0 |
+| A-2 | Block length and step settings, indicators, F range, number of samples between V. Recommended block length ≈ ⅓ of the shortest element. | P0 |
+| A-3 | Frequency **histogram mode**. Result: number of frequencies, spacing (accuracy ±1 Hz). | P0 |
+| A-4 | Start / Stop / Zoom, progress. | P0 |
 
 ---
 
-## 8. WaveForm (WF) и VMW
+## 8. WaveForm (WF) and VMW
 
-### 8.1 WF — осциллограмма / выход дискриминатора
-| ID | Требование | Pri |
+### 8.1 WF — oscillogram / discriminator output
+| ID | Requirement | Pri |
 |---|---|---|
-| W-1 | Просмотр формы сигнала: проверка качества (перегрузки, «зернистость» 8 бит, асимметрия полуволн, постоянная составляющая, следы АРУ/компрессии). | P0 |
-| W-2 | Вертикальный и горизонтальный масштаб, смещение относительно нуля, навигация, полноэкранный режим. **Быстрый zoom на V‑фрагмент**. | P0 |
-| W-3 | **ФНЧ** с ручным или списочным срезом 1 Гц…Fd/2, повторные проходы («циклы» мягкой фильтрации). Если Br известен, ФНЧ после фазового детектора применяется автоматически. | P0 |
-| W-4 | ФВЧ / DC‑block с заданным срезом (например 8/30 Гц), чтобы моделировать искажения аппаратного дискриминатора. По умолчанию DC сохраняется. | P1 |
-| W-5 | Быстрое измерение частоты по V‑фрагменту, Δt и 1/Δt, позиции V‑маркеров. | P0 |
-| W-6 | Копирование фрагментов из WF (точнее, чем из сонограммы) и отправка фрагмента прямо в FSK‑2 / MFSK‑демодулятор. | P0 |
-| W-7 | ACF (результат в новом окне) и CCF (результат поверх исходного, использованный фрагмент подсвечен жёлтым). | P0 |
-| W-8 | **Гистограмма уровней (Sum=ON)** и функция **Count freqs** (§9.3). Цвет графика: зелёный, если вход прошёл через фазовый детектор SA (известна шкала в Гц); голубой, если загружен из файла (только размер сетки). | P0 |
-| W-9 | Контекстное меню: сохранить WAV/RAW. | P0 |
+| W-1 | Waveform view for quality checks (overload, 8-bit "graininess", half-wave asymmetry, DC component, traces of AGC/compression). | P0 |
+| W-2 | Vertical and horizontal scale, offset relative to zero, navigation, full-screen mode. **Quick zoom to the V‑fragment**. | P0 |
+| W-3 | **LPF** with a manual or list-selected cutoff 1 Hz…Fd/2, repeated passes ("cycles" of soft filtering). If Br is known, the LPF after the phase detector is applied automatically. | P0 |
+| W-4 | HPF / DC‑block with a given cutoff (e.g. 8/30 Hz), to model the distortions of a hardware discriminator. DC is kept by default. | P1 |
+| W-5 | Quick frequency measurement over the V‑fragment, Δt and 1/Δt, V‑marker positions. | P0 |
+| W-6 | Copying fragments from WF (more precise than from the sonogram) and sending a fragment directly to the FSK‑2 / MFSK demodulator. | P0 |
+| W-7 | ACF (result in a new window) and CCF (result over the source, the fragment used highlighted in yellow). | P0 |
+| W-8 | **Level histogram (Sum=ON)** and the **Count freqs** function (§9.3). Plot color: green if the input went through the SA phase detector (Hz scale known); light blue if loaded from a file (grid size only). | P0 |
+| W-9 | Context menu: save WAV/RAW. | P0 |
 
-### 8.2 VMW — растровое отображение «напряжения манипуляции»
-| ID | Требование | Pri |
+### 8.2 VMW — raster display of the "keying voltage"
+| ID | Requirement | Pri |
 |---|---|---|
-| V-1 | Растровое (строчное) отображение сигнала: каждая строка — отрезок длины T, строки идут сверху вниз (как «факс» и стробоскоп). Позволяет увидеть кадровую структуру, синхропоследовательности и период. | P0 |
-| V-2 | Режимы: **As Time** (длина строки = Δt V‑маркеров) и **by angle** (шаг наклона ±30°). Регулятор длины строки (нелинейный), стробоскопический шаг 1…1000. | P0 |
-| V-3 | Растяжение строки по вертикали 2…10 px, нелинейная яркость, смещение, навигация. | P0 |
-| V-4 | Выравнивание наклона: провести линию правой кнопкой мыши, и длина строки подстраивается. | P0 |
-| V-5 | Работа с большими файлами без ошибок. | P0 |
+| V-1 | Raster (line-by-line) display of the signal: each line is a segment of length T, lines go from top to bottom (like a "fax" and a stroboscope). Lets you see the frame structure, sync sequences and the period. | P0 |
+| V-2 | Modes: **As Time** (line length = Δt of the V‑markers) and **by angle** (slope step ±30°). Line length control (non-linear), stroboscopic step 1…1000. | P0 |
+| V-3 | Vertical line stretch 2…10 px, non-linear brightness, offset, navigation. | P0 |
+| V-4 | Slope alignment: draw a line with the right mouse button, and the line length is adjusted. | P0 |
+| V-5 | Works with large files without errors. | P0 |
 
 ---
 
-## 9. Демодуляторы (подготовка битового потока)
+## 9. Demodulators (bit stream preparation)
 
-### 9.1 FSK‑2 демодулятор
-| ID | Требование | Pri |
+### 9.1 FSK‑2 demodulator
+| ID | Requirement | Pri |
 |---|---|---|
-| D-1 | Вход: выход дискриминатора (WF). Br задаётся вручную (Enter) или из измерения. Линии нулевых биений по оси X служат для грубой подстройки такта. | P0 |
-| D-2 | Слайдер грубой фазировки и точная фаза. **Автофазовая синхронизация** (включена по умолчанию). | P0 |
-| D-3 | «Линия решения» (порог): выше = 1, ниже = 0. Отображение уровней в точке синхронизации, что позволяет опознать C4FM. | P0 |
-| D-4 | Детектор двойной полуволны (для «напряжённых» FSK и C4FM). | P1 |
+| D-1 | Input: discriminator output (WF). Br is set manually (Enter) or from a measurement. Zero-beat lines along the X axis serve for coarse symbol timing adjustment. | P0 |
+| D-2 | Coarse phasing slider and fine phase. **Automatic phase synchronization** (on by default). | P0 |
+| D-3 | "Decision line" (threshold): above = 1, below = 0. Display of levels at the synchronization point, which makes it possible to identify C4FM. | P0 |
+| D-4 | Double half-wave detector (for "stressed" FSK and C4FM). | P1 |
 
-### 9.2 Универсальный MFSK‑демодулятор
-| ID | Требование | Pri |
+### 9.2 Universal MFSK demodulator
+| ID | Requirement | Pri |
 |---|---|---|
-| D-10 | Число уровней 2…256 (FSK‑2 как частный случай). Главные маркеры ставятся на крайние уровни, дополнительные линии‑маркеры рисуются между ними. | P0 |
-| D-11 | Крайние уровни не ограничены маркерами (диапазон захвата шире). | P0 |
-| D-12 | Выход: символы по кодовой карте (по умолчанию 32 символа; карты для FSK‑2 и MFSK‑4/8/16) или HEX с разделителем «x». | P0 |
-| D-13 | Глазковая диаграмма при малой расстройке такта (в SA была в универсальном демодуляторе). | P1 |
-| D-14 | Инверсия потока, дифференциальное декодирование, маппинг дибитов (пресет APCO‑25 по стандарту C4FM, уровни по возрастанию частоты: −1800→11, −600→10, +600→00, +1800→01; карта из статьи SA «0→10, 1→00, 2→01, 3→11» относится к нумерации уровней самой SA и задаётся как пользовательская) и проверка инверсии. В SA этого не было, и автор отсылал к внешним вьюерам. | NEW |
+| D-10 | Number of levels 2…256 (FSK‑2 as a special case). The main markers are placed on the outermost levels; additional marker lines are drawn between them. | P0 |
+| D-11 | The outermost levels are not limited by the markers (wider capture range). | P0 |
+| D-12 | Output: symbols per code map (32 symbols by default; maps for FSK‑2 and MFSK‑4/8/16) or HEX with an "x" separator. | P0 |
+| D-13 | Eye diagram at small symbol timing offset (in SA it was in the universal demodulator). | P1 |
+| D-14 | Stream inversion, differential decoding, dibit mapping (APCO‑25 preset per the C4FM standard, levels in order of increasing frequency: −1800→11, −600→10, +600→00, +1800→01; the map from the SA article "0→10, 1→00, 2→01, 3→11" refers to SA's own level numbering and is set as a custom one) and inversion check. SA did not have this, and the author referred users to external viewers. | NEW |
 
-### 9.3 Count freqs (оценка сетки частот MFSK)
-| ID | Требование | Pri |
+### 9.3 Count freqs (MFSK frequency grid estimate)
+| ID | Requirement | Pri |
 |---|---|---|
-| D-20 | По гистограмме WF: два H‑маркера на крайних каналах. Фиксация маркера правым кликом по треугольнику (зелёный → красный), фиксировать можно только один. | P0 |
-| D-21 | Вертикальный зум 0.5…0.01 Гц/пиксель и слайдер, чтобы оба крайних канала помещались в окно. | P0 |
-| D-22 | Результат: размер сетки от 4 до ~400 частот (а не число занятых каналов). Работает при наличии 20–30 % каналов. Если сигнал прошёл через фазовый детектор, дополнительно показывается Δf. | P0 |
-| D-23 | Визуальная проверка результата (наложение сетки на гистограмму) и ручная коррекция. Автор SA это планировал. | NEW |
+| D-20 | From the WF histogram: two H‑markers on the outermost channels. A marker is locked by right-clicking its triangle (green → red); only one can be locked. | P0 |
+| D-21 | Vertical zoom 0.5…0.01 Hz/pixel and a slider, so that both outermost channels fit in the window. | P0 |
+| D-22 | Result: grid size from 4 to ~400 frequencies (not the number of occupied channels). Works when 20–30 % of the channels are present. If the signal went through the phase detector, Δf is shown as well. | P0 |
+| D-23 | Visual check of the result (grid overlaid on the histogram) and manual correction. The SA author had planned this. | NEW |
 
-### 9.4 Прочее
-| ID | Требование | Pri |
+### 9.4 Other
+| ID | Requirement | Pri |
 |---|---|---|
-| D-30 | Битовый вьюер: растровое отображение потока с переменной шириной строки, поиск периода и синхрослов. Автор SA его планировал. | NEW |
-| D-31 | GMSK/MSK/GFSK: оценка BT и индекса модуляции, разноса (MSK: Br/2, GFSK ≈ 0.6–0.7 Br). | NEW |
+| D-30 | Bit viewer: raster display of the stream with variable line width, period and sync word search. The SA author had planned it. | NEW |
+| D-31 | GMSK/MSK/GFSK: estimate of BT and modulation index, spacing (MSK: Br/2, GFSK ≈ 0.6–0.7 Br). | NEW |
 
 ---
 
-## 10. OFDM‑модуль (ключевая уникальная часть SA)
+## 10. OFDM module (the key unique part of SA)
 
-### 10.1 Поиск корреляционного треугольника (CT)
-| ID | Требование | Pri |
+### 10.1 Correlation triangle (CT) search
+| ID | Requirement | Pri |
 |---|---|---|
-| O-1 | **Find CT**: 2‑D поиск LS/LG/LU по CP‑корреляции («магический треугольник»). Ожидаемое время 4–6 с. Остановить можно в любой момент. | P0 |
-| O-2 | Диапазон поиска: **MinBr/MaxBr** (Гц) или min/max в отсчётах. Число символов (по умолчанию 40; при <40 поле подсвечивается красным). Длинные символы LS до 32000 отсчётов. | P0 |
-| O-3 | **Таблица результатов**: каждая строка — кандидат (Am — амплитуда треугольника, SR, LU, LG, LS, Br, Shift, K). Сортировка по Am (по умолчанию) или по K. Двойной клик открывает созвездия. | P0 |
-| O-4 | **Карта треугольника** с автомасштабом (20–30 отсч/пикс) и жёлтым маркером LU. Маркер ставится на «хорошую» (левую, восходящую) сторону. Показываются только положительные треугольники. | P0 |
-| O-5 | Перемещение треугольника по отсчётам (стрелки) и **по символам** (клик между слайдером и стрелками). Слайдер «Symbols». Корректность проверяется так: треугольник не двигается при шаге по символам и при изменении числа символов. | P0 |
-| O-6 | Режим **review/browse** (по умолчанию): окно мониторинга 1024 отсчёта со слайдером выбора стартовой точки. | P0 |
-| O-7 | Зелёный маркер можно двигать с клавиатуры (в динамическом режиме). | P1 |
+| O-1 | **Find CT**: 2‑D search for LS/LG/LU by CP correlation (the "magic triangle"). Expected time 4–6 s. Can be stopped at any moment. | P0 |
+| O-2 | Search range: **MinBr/MaxBr** (Hz) or min/max in samples. Number of symbols (40 by default; below 40 the field is highlighted in red). Long LS symbols up to 32000 samples. | P0 |
+| O-3 | **Results table**: each row is a candidate (Am — triangle amplitude, SR, LU, LG, LS, Br, Shift, K). Sorting by Am (default) or by K. Double-click opens the constellations. | P0 |
+| O-4 | **Triangle map** with autoscale (20–30 samples/pixel) and a yellow LU marker. The marker is placed on the "good" (left, rising) side. Only positive triangles are shown. | P0 |
+| O-5 | Moving the triangle by samples (arrows) and **by symbols** (click between the slider and the arrows). "Symbols" slider. Correctness is checked like this: the triangle does not move when stepping by symbols or when changing the number of symbols. | P0 |
+| O-6 | **review/browse** mode (default): a 1024-sample monitoring window with a slider for choosing the start point. | P0 |
+| O-7 | The green marker can be moved from the keyboard (in dynamic mode). | P1 |
 
-### 10.2 ADP / Get Br для OFDM
-| ID | Требование | Pri |
+### 10.2 ADP / Get Br for OFDM
+| ID | Requirement | Pri |
 |---|---|---|
-| O-10 | **ADP**: перепроверка CT, точный Br (2–3 итерации, блоки по 20–30 символов, настраивается, минимум 6–8), сдвиг сигнала в оптимальную частотную позицию, приведение треугольника к положительной полярности. | P0 |
-| O-11 | Вывод: Br, число каналов, частотный сдвиг (Гц, например +22.0018), LU/LG/LS, Shift = Fd/LU, Br = Fd/LS. Сдвиг уточняется по значениям каналов (M‑я степень или пилоты): вращение известно по модулю Br/(2M) и с неоднозначностью m·K·Br (сдвиг сетки каналов на m бинов), поэтому из решётки кандидатов берётся ближайший к оценке по CP, только если он однозначен (следующий кандидат дальше 3 × неопределённость CP); иначе выводится значение по CP. Какой метод использован, показывает `offset_method`; выводятся оба значения с неопределённостью (k = 2). K можно принять точным («Assume K», например Magic K, выбранный в Calculator K / List of K, или `sa ofdm adp --assume-k 17/64`): тогда решётка использует это K как точное, а метод помечен «assuming K = n/d»; безусловное значение по CP выводится рядом; K, противоречащее измеренному LU/LS больше чем на 4σ, отклоняется с предупреждением; если в том же окне 4σ есть другие дроби (Magic K или знаменатель ≤ 2·LS), решётка решается и для них, неопределённость расширяется до разброса ответов, и выводится предупреждение, что данные не различают эти K. Принятие K делается явно (кнопка «Assume this K»), состояние показано у кнопки ADP, а результат — с жёлтой плашкой «unverified» и безусловным значением по CP. Надёжность структуры OFDM: Reliable / Weak (Am 0.35–0.50 или неустойчивый треугольник) / None (Am < 0.35) с предупреждением. | P0 |
+| O-10 | **ADP**: recheck of CT, precise Br (2–3 iterations, blocks of 20–30 symbols, configurable, minimum 6–8), shift of the signal to the optimal frequency position, bringing the triangle to positive polarity. | P0 |
+| O-11 | Output: Br, number of channels, frequency offset (Hz, e.g. +22.0018), LU/LG/LS, Shift = Fd/LU, Br = Fd/LS. The offset is refined from the channel values (M-th power or pilots): the rotation is known modulo Br/(2M) and with an ambiguity of m·K·Br (shift of the channel grid by m bins), so the candidate from the lattice nearest to the CP estimate is taken only if it is unambiguous (the next candidate is farther than 3 × the CP uncertainty); otherwise the CP value is output. `offset_method` shows which method was used; both values are output with uncertainty (k = 2). K can be assumed exact ("Assume K", e.g. a Magic K chosen in Calculator K / List of K, or `sa ofdm adp --assume-k 17/64`): then the lattice uses this K as exact, and the method is labeled "assuming K = n/d"; the unconditional CP value is output alongside; a K that contradicts the measured LU/LS by more than 4σ is rejected with a warning; if other fractions fall within the same 4σ window (Magic K or denominator ≤ 2·LS), the lattice is solved for them too, the uncertainty is widened to the spread of the answers, and a warning is output that the data cannot distinguish these K. Assuming K is done explicitly (the "Assume this K" button), the state is shown next to the ADP button, and the result has a yellow "unverified" badge and the unconditional CP value. OFDM structure reliability: Reliable / Weak (Am 0.35–0.50 or unstable triangle) / None (Am < 0.35) with a warning. | P0 |
 
-### 10.3 Калькулятор K (и OCG‑калькулятор)
-| ID | Требование | Pri |
+### 10.3 K calculator (and OCG calculator)
+| ID | Requirement | Pri |
 |---|---|---|
-| O-20 | **List of K**: перебор SRnew = Br·n в диапазоне [SR, 2·SR], отбрасывание нечётных LU и маловероятных кандидатов (300 → ~100). Ранжированный список K с сортировкой. | P0 |
-| O-21 | Справочник известных «Magic K» (WinDRM 1/4, DRM 1/9, CIS‑12 2/3, MIL‑188‑110B‑39 17/64, TANDEM 59/256, CIS‑45 7/8, 3/8…) с подсказкой при совпадении. | P0 |
-| O-22 | Калькулятор: по Shift и Br (или K) выдать пары LU/LG (только чётные LU, LU от N до 3N). Дробный LG указывает на неточность. | P0 |
-| O-23 | Кнопка «Resample to Fd = LS·Br» (дробная SR) и повтор анализа одной кнопкой. Сравнение Br до и после (ошибка < 0.0005 %). | P0 |
+| O-20 | **List of K**: enumeration of SRnew = Br·n in the range [SR, 2·SR], discarding odd LU and unlikely candidates (300 → ~100). Ranked list of K with sorting. | P0 |
+| O-21 | Reference of known "Magic K" values (WinDRM 1/4, DRM 1/9, CIS‑12 2/3, MIL‑188‑110B‑39 17/64, TANDEM 59/256, CIS‑45 7/8, 3/8…) with a hint on a match. | P0 |
+| O-22 | Calculator: from Shift and Br (or K), output LU/LG pairs (only even LU, LU from N to 3N). A fractional LG indicates inaccuracy. | P0 |
+| O-23 | "Resample to Fd = LS·Br" button (fractional SR) and repeating the analysis with one button. Comparison of Br before and after (error < 0.0005 %). | P0 |
 
-### 10.4 Анализ каналов
-| ID | Требование | Pri |
+### 10.4 Channel analysis
+| ID | Requirement | Pri |
 |---|---|---|
-| O-30 | **FFT‑спектр текущего символа** (поле «FFT Size» = LU): число и распределение каналов, пилоты. Подставка 10 px под спектром показывает линию канала. Клик выбирает канал, двойной клик выбирает нижний канал. | P0 |
-| O-31 | **Созвездия в каналах** (абсолютное и относительное), пошагово по символам. | P0 |
-| O-32 | **Динамическое отображение**: «Each» = N (каждый N‑й символ) и «Start +» = смещение 0…N‑1, чтобы искать служебные или пилотные символы. Стартовую точку можно сдвигать во время отображения. | P0 |
-| O-33 | Ручной и **виртуальный** частотный сдвиг (без ограничений, сигнал физически не двигается), чтобы остановить вращение созвездия. Синхронизация по пилот‑тону. | P0 |
-| O-34 | Идентификация модуляции каналов (PSK/QAM/DQPSK/DPSK) и модели A/B/C (как сформированы пилоты). | P1 |
-| O-35 | Псевдо‑OFDM (MT‑63, OFDM без CP): классический анализ через спектр, ACF, огибающую и формулу BW = (N‑1)·dF + 2·Br. | P1 |
-| O-36 | Автоматическая подстройка частоты и фазы по пилотам, матрица «каналы × символы» (heatmap фаз/амплитуд). | NEW |
+| O-30 | **FFT spectrum of the current symbol** ("FFT Size" field = LU): number and distribution of channels, pilots. A 10 px strip under the spectrum shows the channel line. Click selects a channel, double-click selects the lowest channel. | P0 |
+| O-31 | **Constellations in channels** (absolute and relative), stepping symbol by symbol. | P0 |
+| O-32 | **Dynamic display**: "Each" = N (every N-th symbol) and "Start +" = offset 0…N‑1, to search for service or pilot symbols. The start point can be moved during display. | P0 |
+| O-33 | Manual and **virtual** frequency shift (unlimited, the signal is not physically moved) to stop the constellation from rotating. Synchronization to a pilot tone. | P0 |
+| O-34 | Identification of channel modulation (PSK/QAM/DQPSK/DPSK) and of models A/B/C (how the pilots are formed). | P1 |
+| O-35 | Pseudo‑OFDM (MT‑63, OFDM without CP): classic analysis via the spectrum, ACF, envelope and the formula BW = (N‑1)·dF + 2·Br. | P1 |
+| O-36 | Automatic frequency and phase tracking by pilots, a "channels × symbols" matrix (heatmap of phases/amplitudes). | NEW |
 
 ---
 
-## 11. Генератор тестовых сигналов (в SA это отдельная программа OCG)
+## 11. Test signal generator (in SA this is a separate program, OCG)
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| GEN-1 | Синтез PSK‑N, QAM, FSK/MFSK (до MFSK‑N), MSK/GMSK (BT), OFDM (N каналов, разнос, Br, LU/LG/CP, пилоты), с добавлением шума (SNR). Нужен для проверки инструментов и обучения. | P1 |
-| GEN-2 | Сохранение в WAV или I/Q и открытие сразу в анализаторе. | P1 |
+| GEN-1 | Synthesis of PSK‑N, QAM, FSK/MFSK (up to MFSK‑N), MSK/GMSK (BT), OFDM (N channels, spacing, Br, LU/LG/CP, pilots), with added noise (SNR). Needed for verifying the tools and for training. | P1 |
+| GEN-2 | Saving to WAV or I/Q and opening directly in the analyzer. | P1 |
 
 ---
 
-## 12. Прочее
+## 12. Other
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| X-1 | Встроенная справка (в SA справка была отдельным PDF) и интерактивные туры: в SA были демо‑ролики с автоматическим управлением интерфейсом и меню «Demo». | P1 |
-| X-2 | Хоткеи (в SA почти не было: Space — стоп демо, Enter — подтверждение Br, клавиатура — маркер OFDM). Сделать полный набор горячих клавиш macOS и команды в меню. | NEW |
-| X-3 | Undo / история операций (граф «окно → производное окно»). | NEW |
+| X-1 | Built-in help (in SA the help was a separate PDF) and interactive tours: SA had demo clips with automatic control of the interface and a "Demo" menu. | P1 |
+| X-2 | Hotkeys (SA had almost none: Space — stop demo, Enter — confirm Br, keyboard — OFDM marker). Provide a full set of macOS keyboard shortcuts and menu commands. | NEW |
+| X-3 | Undo / operation history (a "window → derived window" graph). | NEW |
 
-> **Примечание к X-3 (реализация M7):** Undo/Redo охватывает граф операций (новые окна, Reopen), закрытие окон (одного или ветви), перемещение V/H-маркеров и настройки сонограммы (SizeFFT, Shear, WinF, Image…). Br, Sc, несущая и n-Ary не отменяются: их записывает программа (измерения, ADP), и они связаны с общими значениями Br/Sc сессии.
-| X-4 | Лицензирование SA (ключ по HW‑ID, free/full) **не** копировать. | — |
+> **Note on X-3 (M7 implementation):** Undo/Redo covers the operation graph (new windows, Reopen), closing windows (one or a branch), moving V/H-markers and sonogram settings (SizeFFT, Shear, WinF, Image…). Br, Sc, carrier and n-Ary are not undone: they are written by the program (measurements, ADP) and are tied to the session's shared Br/Sc values.
+| X-4 | Do **not** copy SA licensing (HW‑ID key, free/full). | — |
 
-**Предложения пользователей (GitHub issue #6)**
+**User suggestions (GitHub issue #6)**
 
-| ID | Требование | Pri |
+| ID | Requirement | Pri |
 |---|---|---|
-| U-1 | Remove DC offset: операция (с Undo, CLI `sa op dc`) вычитает точное среднее записи (компенсированная сумма в f64; I и Q отдельно для I/Q). Только 0 Гц, без переходного процесса и фазового сдвига. Галочка «Remove DC offset» в окне Open file (по умолчанию выключена), Info показывает удалённое смещение. | P1 |
-| U-2 | Двойной клик в области графика сбрасывает маркеры во всех окнах с маркерами (сонограмма, WF, спектр и др.). | P1 |
-| U-3 | Кнопка «Zoom: full reset» (полный вид) в каждом окне с масштабом. | P1 |
-| U-4 | Результат операции открывается с масштабом и отрезком времени исходного окна (если он применим к результату). | P1 |
-| U-5 | Маркеры на шкале: перетаскивание между двумя маркерами двигает оба, на маркере — только его, в остальном месте — новая пара. | P1 |
-| U-6 | Заметнее ползунок полос прокрутки (контраст, обводка, насечки, минимальная длина 18 pt; у сонограммы высота 16 pt); рамка окна 4 pt. | P2 |
-| U-7 | Большие файлы (шаг к F‑8): файл больше 300 МБ открывает окно выбора отрезка — начало и длительность (с, с показом ч:мм:сс), Start / Previous / Next / End, полоса всего файла (клик/перетаскивание). Отрезок читается прямо с места в файле (WAV, raw, SigMF). Заголовок и Info показывают отрезок; сессии и Reopen читают тот же отрезок. | P1 |
-| U-8 | Галочка «Waveform» справа от Info в сонограмме (по умолчанию выкл.): полоса формы сигнала под сонограммой с общими V‑маркерами и общей осью времени. | P1 |
-| U-9 | Окна по времени (WF, полоса Waveform, FSK trace, OFDM review) при сильном увеличении рисуют сигнал sinc‑интерполяцией (окно Кайзера, ±32 отсчёта, точно в отсчётах); |I+jQ| из интерполированных I и Q. Только отображение. | P2 |
-| U-10 | Единое поведение колеса во всех графиках: прокрутка (колесо / трекпад) панорамирует, масштаб по X вокруг указателя — щипок или ⌘/Ctrl + колесо. Панорама не уходит за края сигнала (кроме сонограммы, где за концом сигнала чёрное поле, как в SA). Двойной клик по шкале = полный вид. | P1 |
-| U-11 | OFDM ▸ Channels: при указателе над вкладкой ←/→ — предыдущий/следующий канал, Home/End — крайние; масштаб каналов колесом вокруг указателя, полоса прокрутки, номер бина канала, когда помещается, кнопка «показать все каналы». | P2 |
-| U-12 | Options ▸ Theme: System (по умолчанию) / Light / Dark, запоминается в settings.json; `--theme` в командной строке имеет приоритет. Options ▸ Bright icons: более яркие кнопки панелей (фон и рисунок) в обеих темах. | P2 |
+| U-1 | Remove DC offset: an operation (with Undo, CLI `sa op dc`) subtracts the exact mean of the recording (compensated sum in f64; I and Q separately for I/Q). Only 0 Hz, no transient and no phase shift. "Remove DC offset" checkbox in the Open file window (off by default); Info shows the removed offset. | P1 |
+| U-2 | Double-click in the plot area resets the markers in all windows with markers (sonogram, WF, spectrum, etc.). | P1 |
+| U-3 | "Zoom: full reset" button (full view) in every window with zoom. | P1 |
+| U-4 | An operation result opens with the zoom and time segment of the source window (if applicable to the result). | P1 |
+| U-5 | Markers on the scale: dragging between two markers moves both, on a marker — only that marker, elsewhere — a new pair. | P1 |
+| U-6 | More visible scrollbar thumbs (contrast, outline, grip lines, minimum length 18 pt; 16 pt height for the sonogram); window frame 4 pt. | P2 |
+| U-7 | Large files (a step toward F‑8): a file larger than 300 MB opens a segment selection window — start and duration (s, also shown as h:mm:ss), Start / Previous / Next / End, a bar for the whole file (click/drag). The segment is read directly from its location in the file (WAV, raw, SigMF). The title and Info show the segment; sessions and Reopen read the same segment. | P1 |
+| U-8 | "Waveform" checkbox to the right of Info in the sonogram (off by default): a waveform strip under the sonogram with shared V‑markers and a shared time axis. | P1 |
+| U-9 | Time-based windows (WF, Waveform strip, FSK trace, OFDM review) at high zoom draw the signal with sinc interpolation (Kaiser window, ±32 samples, exact at the samples); \|I+jQ\| from the interpolated I and Q. Display only. | P2 |
+| U-10 | Uniform wheel behavior in all plots: scrolling (wheel / trackpad) pans; X zoom around the pointer — pinch or ⌘/Ctrl + wheel. Panning does not go past the edges of the signal (except the sonogram, where past the end of the signal there is a black field, as in SA). Double-click on the scale = full view. | P1 |
+| U-11 | OFDM ▸ Channels: with the pointer over the tab, ←/→ — previous/next channel, Home/End — the outermost ones; channel zoom with the wheel around the pointer, a scrollbar, the channel bin number when it fits, a "show all channels" button. | P2 |
+| U-12 | Options ▸ Theme: System (default) / Light / Dark, remembered in settings.json; `--theme` on the command line takes precedence. Options ▸ Bright icons: brighter panel buttons (background and glyph) in both themes. | P2 |
 
-> **Примечание к U-2 / U-10:** двойной клик в области графика сбрасывает маркеры, двойной клик по шкале — полный вид; так жесты не конфликтуют.
+> **Note on U-2 / U-10:** double-click in the plot area resets the markers, double-click on the scale gives the full view; this way the gestures do not conflict.
 
-> **Примечание к X-1 (реализация):** Help ▸ User Guide… показывает `docs/USER_GUIDE.md` (встроен через `include_str!`): оглавление, поиск по разделам, ссылки, Back. F1 / ? и пункт «Help on this window» в меню заголовка окна открывают раздел текущего окна. Help ▸ Tours: First steps, PSK/QAM, FSK/MFSK, OFDM — по сценариям §13 на сигналах `sa-gen`, сгенерированных при старте тура; шаг проверяется по состоянию программы или выполняется кнопкой «Do it for me». Screenshot mode: `--show help [--help-section SLUG]`, `--tour NAME --tour-step N`.
+> **Note on X-1 (implementation):** Help ▸ User Guide… shows `docs/USER_GUIDE.md` (embedded via `include_str!`): table of contents, section search, links, Back. F1 / ? and the "Help on this window" item in the window title menu open the section for the current window. Help ▸ Tours: First steps, PSK/QAM, FSK/MFSK, OFDM — following the §13 scenarios on `sa-gen` signals generated when the tour starts; a step is checked against the program state or performed with the "Do it for me" button. Screenshot mode: `--show help [--help-section SLUG]`, `--tour NAME --tour-step N`.
 
 ---
 
-## 13. Типовые сценарии анализа (UX, который нужно сохранить)
+## 13. Typical analysis scenarios (UX to preserve)
 
-Ниже — порядок работы из статей. Интерфейс должен делать эти цепочки короткими: результат одного шага сразу служит входом следующего.
+Below is the workflow from the articles. The interface must keep these chains short: the result of one step immediately serves as the input of the next.
 
-### 13.1 Общая методика
-1. **Проверка качества записи** в WF: перегрузки, клиппинг, DC, асимметрия, компрессия/АРУ, грубое квантование. Ошибка на этом шаге делает весь анализ недостоверным.
-2. **Сонограмма**: настроить FFT, окно и диапазон. Найти сигнал V/H‑маркерами, оценить полосу (C) и длительности (D/E).
-3. **Подготовка**: копия фрагмента, перенос полосы вниз, фильтр, ресемплинг к SR ≈ BW·(2.5…4). Исходник не «украшать» фильтрами без необходимости.
-4. **Тактовая частота**: огибающая (классический и модифицированный детекторы), Measurement of Freq, ADP, проверка двумя способами.
-5. **Класс модуляции**: гистограмма частот (FSK/MFSK) → линия такта в огибающей (PSK/QAM) → X^N (кратность PSK, несущая) → ACF (второй максимум при CP указывает на OFDM).
-6. **Детализация**: PhasePlane, ISD‑корректор, AOF, демодуляторы, OFDM‑модуль.
-7. **Выход**: битовый поток и параметры для внешнего декодера.
+### 13.1 General method
+1. **Recording quality check** in WF: overload, clipping, DC, asymmetry, compression/AGC, coarse quantization. A mistake at this step makes the whole analysis unreliable.
+2. **Sonogram**: set up the FFT, window and range. Find the signal with V/H‑markers, estimate the bandwidth (C) and durations (D/E).
+3. **Preparation**: fragment copy, band downshift, filter, resampling to SR ≈ BW·(2.5…4). Do not "embellish" the source with filters unless necessary.
+4. **Symbol rate**: envelope (classic and modified detectors), Measurement of Freq, ADP, verification by two methods.
+5. **Modulation class**: frequency histogram (FSK/MFSK) → symbol-rate line in the envelope (PSK/QAM) → X^N (PSK order, carrier) → ACF (a second maximum due to the CP indicates OFDM).
+6. **Detailed analysis**: PhasePlane, ISD corrector, AOF, demodulators, OFDM module.
+7. **Output**: bit stream and parameters for an external decoder.
 
-### 13.2 PSK/QAM (пример QAM‑16)
-Оценка Fc по спектру → такт двумя методами → гистограмма частот исключает FSK → X^4: две линии, выбор гипотезы несущей → PhasePlane (degree 4) → после захвата PLL созвездие стабилизируется → корректор ISD восстанавливает созвездие → режим «переходы» показывает, что лишние точки не связаны с основным созвездием, то есть это обучающие символы эквалайзера → корректор с degree 12 → сохранение, сравнение с оригиналом.
+### 13.2 PSK/QAM (QAM‑16 example)
+Estimate Fc from the spectrum → symbol rate by two methods → the frequency histogram rules out FSK → X^4: two lines, choose a carrier hypothesis → PhasePlane (degree 4) → after PLL lock the constellation stabilizes → the ISD corrector restores the constellation → "transitions" mode shows that the extra points are not connected to the main constellation, i.e. they are equalizer training symbols → corrector with degree 12 → save, compare with the original.
 
-### 13.3 Неизвестный модем (китайский serial modem)
-Разбиение на фрагменты и сравнение их сонограмм → гипотеза OFDM отвергнута по ACF и огибающей (есть линия такта) → FSK исключается фазовым детектором → корректор в AM‑режиме с гипотезой «класс PSK» и известным тактом → через 4–5 проходов на 8‑й степени видна PSK → проверка WF на первой степени и сравнение с оригиналом.
+### 13.3 Unknown modem (Chinese serial modem)
+Split into fragments and compare their sonograms → the OFDM hypothesis is rejected by ACF and envelope (there is a symbol-rate line) → FSK is ruled out by the phase detector → corrector in AM mode with the "PSK class" hypothesis and a known symbol rate → after 4–5 passes PSK is visible at the 8th power → check WF at the first power and compare with the original.
 
 ### 13.4 FSK/MFSK
-Копия фрагмента → перенос полосы вниз → снижение SR → Br (ADP или вручную) → фазовый детектор → WF (ФНЧ, масштаб, смещение) → Count freqs (размер сетки) → MFSK‑демодулятор (маркеры на крайних уровнях, линии подгоняются под уровни) → битовый поток. Для C4FM/APCO‑25: FSK‑2 в точке синхронизации, предфильтрация (мягкие циклы ФНЧ, RRC α=0.2), маппинг дибитов и проверка инверсии.
+Fragment copy → band downshift → SR reduction → Br (ADP or manual) → phase detector → WF (LPF, scale, offset) → Count freqs (grid size) → MFSK demodulator (markers on the outermost levels, lines fitted to the levels) → bit stream. For C4FM/APCO‑25: FSK‑2 at the synchronization point, prefiltering (soft LPF cycles, RRC α=0.2), dibit mapping and inversion check.
 
-### 13.5 Измерение углов PSK
-Проверка инструмента на синтезированном сигнале → n‑Ary, PLL Medium для захвата → Slow (или n=1) → при хаосе в абсолютном созвездии смотреть относительное → Angles mode → гистограмма углов (асимметрия видна на гистограмме, но не на плоскости).
+### 13.5 PSK angle measurement
+Check the tool on a synthesized signal → n‑Ary, PLL Medium for acquisition → Slow (or n=1) → if the absolute constellation is chaotic, look at the relative one → Angles mode → angle histogram (asymmetry is visible in the histogram but not on the plane).
 
-### 13.6 OFDM с CP
-Снизить SR, перенести сигнал вниз (оставить по 2–3 пустых канала с каждой стороны) → V‑фрагмент без пауз → Find CT → выбрать треугольник с максимальной Am → маркер на левый склон → ADP → Br, LU/LG, сдвиг → K = LG/LU, List of K или справочник → Fd = LS·Br, дробный ресемплинг → повтор и сверка (LU/LG совпадают, ошибка Br < 0.0005 %) → проверки устойчивости треугольника → двойной клик открывает созвездия каналов → Each/Start+ для служебных символов → виртуальный сдвиг, пока созвездие не перестанет вращаться → модель A/B/C и модуляция каналов.
+### 13.6 OFDM with CP
+Reduce SR, shift the signal down (leave 2–3 empty channels on each side) → V‑fragment without pauses → Find CT → choose the triangle with the maximum Am → marker on the left slope → ADP → Br, LU/LG, offset → K = LG/LU, List of K or the reference → Fd = LS·Br, fractional resampling → repeat and cross-check (LU/LG match, Br error < 0.0005 %) → triangle stability checks → double-click opens the channel constellations → Each/Start+ for service symbols → virtual shift until the constellation stops rotating → model A/B/C and channel modulation.
 
 ### 13.7 GMSK vs OQPSK
-Спектр (ширина главного лепестка: MSK ≈1.5·Br, GMSK ≈ Br, боковые лепестки −25/−40/−70 дБ) → две линии на 2‑й гармонике с разносом Br (необходимое условие, но не достаточное) → глазковая диаграмма → фазовая плоскость (GMSK «круглая», OQPSK «квадратная»). Анализ лучше вести по I/Q или ПЧ, а не по НЧ‑выходу.
+Spectrum (main lobe width: MSK ≈1.5·Br, GMSK ≈ Br, sidelobes −25/−40/−70 dB) → two lines at the 2nd harmonic spaced by Br (a necessary but not sufficient condition) → eye diagram → phase plane (GMSK is "round", OQPSK is "square"). The analysis is better done on I/Q or IF rather than on the audio (baseband) output.
 
 ---
 
-## 14. Эталонные тестовые сигналы (для приёмочных тестов)
+## 14. Reference test signals (for acceptance tests)
 
-| Сигнал | Параметры |
+| Signal | Parameters |
 |---|---|
-| QAM‑16 (2008_21_12_fm.wav) | Fc ≈1336 Гц, X^4 |
-| VDL‑2 | PSK‑8, Br 10500, полоса ≈17 кГц, I/Q |
-| PakNet | GFSK, Br 8000, полоса ≈12 кГц, ACF 108/27 мс |
-| TETRAPOL | GMSK BT≈0.25, Br 8000, ACF 20 мс |
-| DCF77 | такт ≈646 Гц, несущая ≈1493 Гц, угол ±15° |
-| WinDRM | Br 37.495728, 51 канал, LU 172/LG 43 при SR 8062 |
+| QAM‑16 (2008_21_12_fm.wav) | Fc ≈1336 Hz, X^4 |
+| VDL‑2 | PSK‑8, Br 10500, bandwidth ≈17 kHz, I/Q |
+| PakNet | GFSK, Br 8000, bandwidth ≈12 kHz, ACF 108/27 ms |
+| TETRAPOL | GMSK BT≈0.25, Br 8000, ACF 20 ms |
+| DCF77 | symbol rate ≈646 Hz, carrier ≈1493 Hz, angle ±15° |
+| WinDRM | Br 37.495728, 51 channels, LU 172/LG 43 at SR 8062 |
 | MIL‑188‑110B‑39 | Br 43.298284, LS 162, K 17/64 |
-| CIS‑12 | Shift 200, Br 120, LU/LG 36/24 при Fd 7200 |
+| CIS‑12 | Shift 200, Br 120, LU/LG 36/24 at Fd 7200 |
 | DRM | Br ≈37.6, Shift 41.66, K 1/9 |
-| BUL DIPLO 8‑tone | 240.18 Бод, 8 частот, шаг ≈242 Гц |
-| JT65A | сетка 66 частот (Count freqs) |
-| test2.wav (OCG) | 30 каналов π/4‑DQPSK, Shift 80, Br 66.66, SR 6400, LU 80/LG 16 |
+| BUL DIPLO 8‑tone | 240.18 Baud, 8 frequencies, step ≈242 Hz |
+| JT65A | grid of 66 frequencies (Count freqs) |
+| test2.wav (OCG) | 30 channels π/4‑DQPSK, Shift 80, Br 66.66, SR 6400, LU 80/LG 16 |
 
-Генератор (§11) должен воспроизводить синтетические варианты всех этих сигналов, чтобы тесты не зависели от внешних файлов.
+The generator (§11) must reproduce synthetic versions of all these signals so that the tests do not depend on external files.
 
 ---
 
-## 15. Неясные места (нужны оригинальные материалы)
-- Точные алгоритмы «модифицированного амплитудного детектора», ADP, ISD‑корректора и 2‑D поиска CT в источниках не описаны. Их придётся спроектировать заново и сверить с эталонными сигналами.
-- Полная справка SA в PDF (`sa_help.rar`) и видео‑демо не читались. Их стоит скачать и сверить с этим списком.
-- `sa_full.exe` в каталоге — упакованное Delphi‑приложение, строк интерфейса из него не извлечь. Можно запустить через CrossOver/Wine и снять скриншоты окон.
+## 15. Open questions (original materials needed)
+- The exact algorithms of the "modified amplitude detector", ADP, the ISD corrector and the 2‑D CT search are not described in the sources. They will have to be designed from scratch and checked against the reference signals.
+- The full SA help in PDF (`sa_help.rar`) and the video demos have not been read. They are worth downloading and checking against this list.
+- `sa_full.exe` in the directory is a packed Delphi application; interface strings cannot be extracted from it. It can be run via CrossOver/Wine to take screenshots of the windows.
