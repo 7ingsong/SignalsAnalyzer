@@ -518,7 +518,14 @@ impl Mdi {
             .copied()
             .filter(|id| self.floats_now(*id))
             .collect();
-        let windows: HashSet<Id> = self.prev.iter().map(|w| w.id).collect();
+        // Only the windows shown by `Mdi::show` (not the ones merely `note`d: results,
+        // Signal info, the guide…) are kept on top by the stacking.
+        let windows: HashSet<Id> = self
+            .prev
+            .iter()
+            .filter(|w| w.managed)
+            .map(|w| w.id)
+            .collect();
         self.z.apply(ctx, &floating, &windows);
     }
 
@@ -1525,8 +1532,8 @@ enum ZPri {
 /// Hence [`ZOrder::apply`]: the wanted order (bottom → top) is a *plan*; each frame the
 /// longest tail of the plan that is already in the right relative order is raised (one
 /// frame when nothing has to be swapped, one more frame per inversion run otherwise) until
-/// the whole plan has been raised in order. A press of the user on a window drops the plan:
-/// the clicked window (raised by egui itself) wins. While nothing is requested, the window
+/// the whole plan has been raised in order. A press of the user on a window drops the plan
+/// and the requests of the previous frame: the clicked window (raised by egui itself) wins. While nothing is requested, the window
 /// last brought to the front stays there: egui raises a window by itself when it is shown
 /// again after a frame without it, which must not cover it.
 #[derive(Debug, Default)]
@@ -1543,6 +1550,8 @@ struct ZOrder {
     /// The window last brought to the front (by a plan or a click): kept on top while
     /// nothing else is requested.
     top: Option<Id>,
+    /// Every layer seen visible so far (a layer not in it is shown for the first time).
+    seen_layers: HashSet<Id>,
 }
 
 /// Frames a planned window may stay invisible (opened, drawn a frame later) before it is
@@ -1558,6 +1567,7 @@ impl ZOrder {
         self.requests.retain(|(_, r)| *r != id);
         self.plan.retain(|(r, _)| *r != id);
         self.owner.remove(&id);
+        self.seen_layers.remove(&id);
         if self.top == Some(id) {
             self.top = None;
         }
@@ -1606,7 +1616,7 @@ impl ZOrder {
     }
 
     /// Turn the last frame's requests into the plan and raise its next part (see the type).
-    /// `windows` = the inner windows shown last frame.
+    /// `windows` = the managed inner windows ([`Mdi::show`]) shown last frame.
     fn apply(&mut self, ctx: &egui::Context, floating: &HashSet<Id>, windows: &HashSet<Id>) {
         let new = self.frame_order();
         let layer = |id: Id| egui::LayerId::new(egui::Order::Middle, id);
@@ -1637,12 +1647,20 @@ impl ZOrder {
                 .collect();
             (order, visible)
         });
+        // Layers shown for the first time since the last frame (egui raised them itself).
+        let first_shown: HashSet<Id> = visible
+            .iter()
+            .filter(|id| !self.seen_layers.contains(id))
+            .copied()
+            .collect();
+        self.seen_layers.extend(first_shown.iter().copied());
         if self.plan.is_empty() {
             // Nothing requested: keep the last wanted top window on top. egui raises a
             // window by itself when it shows again after a frame without it (a resize pass
             // of an arrangement, a restore), which must not cover the window the user
-            // clicked or the app raised. Only when an inner window is the topmost layer
-            // (never over a dialog).
+            // clicked or the app raised. Only against a *managed* window shown before: an
+            // unmanaged one on top (a dialog, a measurement result, Signal info, the guide)
+            // or a window shown for the first time is the legitimate new top.
             let Some(t) = self.top.filter(|t| visible.contains(t)) else {
                 self.top = None;
                 return;
@@ -1651,11 +1669,14 @@ impl ZOrder {
                 .iter()
                 .rev()
                 .find(|l| l.order == egui::Order::Middle && visible.contains(&l.id));
-            if let Some(cur) = top_now
-                && cur.id != t
-                && windows.contains(&cur.id)
-                && !floating.contains(&t)
-            {
+            let Some(cur) = top_now.map(|l| l.id).filter(|c| *c != t) else {
+                return;
+            };
+            if !windows.contains(&cur) || floating.contains(&t) {
+                self.top = None;
+            } else if first_shown.contains(&cur) {
+                self.top = Some(cur);
+            } else {
                 ctx.move_to_top(layer(t));
                 ctx.request_repaint();
             }
@@ -1716,6 +1737,68 @@ mod tests {
 
     fn area() -> Rect {
         Rect::from_min_size(pos2(0.0, 20.0), vec2(1200.0, 800.0))
+    }
+
+    /// An unmanaged window raised by `move_to_top` every frame (screenshot mode's
+    /// `info_on_top`) over a managed maximized one: no fight, so the stacking settles and
+    /// requests no repaint; the unmanaged window stays on top.
+    #[test]
+    fn unmanaged_window_on_top_settles() {
+        let ctx = egui::Context::default();
+        let mut mdi = Mdi::new_maximized();
+        let (doc, info) = (Id::unique("z-doc"), Id::unique("z-info"));
+        let mut open = true;
+        let mut repaints = Vec::new();
+        for frame in 0..40 {
+            let input = RawInput {
+                screen_rect: Some(SCREEN),
+                time: Some(frame as f64 * 0.02),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                mdi.begin_frame();
+                mdi.apply_z_order(&ctx);
+                mdi.show(
+                    &ctx,
+                    doc,
+                    RichText::new("Doc"),
+                    &mut open,
+                    DEFAULT,
+                    [200.0, 150.0],
+                    AREA,
+                    false,
+                    |ui| {
+                        let s = ui.available_size();
+                        ui.allocate_exact_size(s, Sense::hover());
+                    },
+                );
+                if frame >= 5 {
+                    let r = egui::Window::new("Info")
+                        .id(info)
+                        .default_pos(pos2(300.0, 200.0))
+                        .show(&ctx, |ui| ui.label("info"));
+                    if let Some(r) = r {
+                        mdi.note(info, "Info", r.response.rect);
+                    }
+                    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, info));
+                }
+            });
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+            repaints.push(delay.is_zero());
+            out.drop_without_applying_deltas();
+        }
+        // Steady state (after egui's window fade-in animations): no repaint in the last
+        // frames, the info window on top.
+        assert!(
+            repaints[30..].iter().all(|r| !r),
+            "repaint requested every frame: {repaints:?}"
+        );
+        mdi.begin_frame();
+        assert_eq!(mdi.top(&ctx), Some(info));
     }
 
     /// One z-order step: new windows of other documents, the focused document, its new

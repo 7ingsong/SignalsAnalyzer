@@ -497,3 +497,57 @@ fn focused_document_ends_on_top() {
     assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(b)));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Unmanaged windows (registered with `Mdi::note`, raised by egui itself when they open) end
+/// on top of a maximized document and stay there: Signal info, a measurement result, the
+/// User Guide. The stacking must not push the document back over them.
+#[test]
+fn unmanaged_windows_open_on_top() {
+    let d = tmp("unmanaged");
+    let mut r = Run::new();
+    let a = r.open(&wav(&d, "a.wav", 9, 16_000));
+    r.frames(4);
+    let ctx = r.a.ctx.clone();
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
+    // Signal info.
+    r.a.show_signal_info = true;
+    r.frames(3);
+    let info = Id::unique("signal_info_window");
+    assert_eq!(r.a.mdi.top(&ctx), Some(info), "Signal info on top");
+    r.frames(5);
+    assert_eq!(r.a.mdi.top(&ctx), Some(info), "Signal info stays on top");
+    r.a.show_signal_info = false;
+    // The document again (a click on it), then a measurement result.
+    r.a.focus = Some(a);
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
+    let sig = r.a.graph.get(a).unwrap().signal.clone();
+    let m = sa_analysis::measure::measure_freq(
+        &sig,
+        &Selection::default().with_time(1000, 9000),
+        &sa_dsp::no_progress,
+    )
+    .unwrap();
+    r.a.add_result(a, crate::results::ResultKind::Freq(m));
+    let res = Id::unique(("result", r.a.results.last().unwrap().id));
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(res), "measurement result on top");
+    r.frames(5);
+    assert_eq!(
+        r.a.mdi.top(&ctx),
+        Some(res),
+        "measurement result stays on top"
+    );
+    r.a.results.clear();
+    // The User Guide.
+    r.a.focus = Some(a);
+    r.frames(3);
+    assert_eq!(r.a.mdi.top(&ctx), Some(doc_window_id(a)));
+    r.a.run_command(&ctx, Command::UserGuide);
+    r.frames(3);
+    let guide = crate::help::window_id();
+    assert_eq!(r.a.mdi.top(&ctx), Some(guide), "User Guide on top");
+    r.frames(5);
+    assert_eq!(r.a.mdi.top(&ctx), Some(guide), "User Guide stays on top");
+    let _ = std::fs::remove_dir_all(&d);
+}
