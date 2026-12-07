@@ -232,9 +232,10 @@ fn pan_moves_markers_with_the_screen() {
     let [z0, z1, ..] = r.range(id);
     assert!((z1 - z0 - 2.0).abs() > 1e-3, "zoomed: {z0} {z1}");
     assert_eq!(r.sel(id), before, "zoom does not move markers");
-    // A drag of a marker is still one Undo step, and Undo brings back the panned markers.
+    // A drag of a marker (by its ▼ triangle) is still one Undo step, and Undo brings back the
+    // panned markers.
     let (s, e) = before.time.unwrap();
-    let y = r.plot(id).center().y;
+    let y = r.plot(id).top() + 4.0;
     r.drag(pos2(r.x_of(id, e), y), pos2(r.x_of(id, e) + 40.0, y));
     let dragged = r.sel(id).time.unwrap();
     assert_eq!(dragged.0, s);
@@ -444,51 +445,117 @@ fn shared_markers_shift_once() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// U-5 edge bands vs marker lines: a V line inside the right band and an H line inside the
-/// top band stay draggable in the plot (the line wins over the band's scale); without a
-/// conflicting line the bands still work as scales.
+/// U-13 (SA: "you cannot move here, you must go to the triangles"): a press on a marker line
+/// inside the plot does not grab it — a horizontal drag from a V line sets a new V pair from
+/// the press, a vertical drag from an H line a new H pair (the other axis kept); the ▼ / ▶
+/// triangles in the edge bands move one marker; the right band still moves both H markers.
 #[test]
-fn marker_lines_win_over_the_edge_bands() {
-    let d = tmp("edgeline");
+fn markers_move_only_by_their_triangles() {
+    let d = tmp("tri");
     let mut r = Run::new();
     let id = r.open(&wav(&d, "a.wav", 6, 16_000));
     r.frames(3);
     r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
-    // V end at the end of the record (right edge), H upper marker near f_hi (top edge).
     let orig = Selection::default()
-        .with_time(8000, 16_000)
-        .with_freq(1000.0, 3990.0);
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
     r.settle_sel(id, orig);
     let plot = r.plot(id);
     let [_, _, f0, f1] = r.range(id);
     let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
-    let xe = r.x_of(id, 16_000);
-    assert!(xe > plot.right() - 10.0, "V line in the right band: {xe}");
-    // Drag the right V line left (in the right band, mid-height): only it moves.
-    let y = plot.center().y;
-    r.drag(pos2(xe - 1.0, y), pos2(xe - 101.0, y));
+    let tol = 16_000 / plot.width() as usize + 2;
+    // A horizontal drag starting on the right V line (mid-plot): a new V pair from the press
+    // (the old right marker is not moved), H kept.
+    let xe = r.x_of(id, 8000);
+    let y = y_of(3000.0);
+    r.drag(pos2(xe, y), pos2(xe + 100.0, y));
     let (s, e) = r.sel(id).time.unwrap();
-    assert_eq!(s, 8000);
-    assert!(e < 16_000 - 500, "V line moved: {e}");
-    assert_eq!(r.sel(id).freq, orig.freq, "no new H pair");
-    // Drag the upper H line down (in the top band, between the V lines): only it moves.
-    let yh = y_of(3990.0);
-    assert!(yh < plot.top() + 10.0, "H line in the top band: {yh}");
-    let x = r.x_of(id, 4000);
-    r.drag(pos2(x, yh), pos2(x, yh + 80.0));
+    assert!(s.abs_diff(8000) <= tol, "new pair starts at the press: {s}");
+    assert!(e > 8000 + 1000, "new pair end at the pointer: {e}");
+    assert_eq!(r.sel(id).freq, orig.freq, "H kept");
+    // A vertical drag starting on the upper H line (mid-plot): a new H pair from the press,
+    // V kept.
+    r.settle_sel(id, orig);
+    let x = r.x_of(id, 12_000);
+    r.drag(pos2(x, y_of(2000.0)), pos2(x, y_of(2000.0) + 80.0));
     let (lo, hi) = r.sel(id).freq.unwrap();
-    assert_eq!(lo, 1000.0);
-    assert!(hi < 3700.0, "H line moved: {hi}");
-    assert_eq!(r.sel(id).time, Some((s, e)), "no new V pair");
-    // No conflicting line: the top band between the triangles moves both V markers.
-    let xm = r.x_of(id, (s + e) / 2);
-    r.drag(
-        pos2(xm, plot.top() + 3.0),
-        pos2(xm - 60.0, plot.top() + 3.0),
-    );
-    let (s2, e2) = r.sel(id).time.unwrap();
-    assert_eq!(e2 - s2, e - s, "both moved");
-    assert!(s2 < s);
+    assert!((hi - 2000.0).abs() < 30.0, "new pair from the press: {hi}");
+    assert!(lo < 1900.0 && lo > 1000.0, "new lower end: {lo}");
+    assert_eq!(r.sel(id).time, orig.time, "V kept");
+    // The ▼ triangle of the right V marker (top band): only it moves.
+    r.settle_sel(id, orig);
+    let top = plot.top() + 4.0;
+    r.drag(pos2(xe, top), pos2(xe + 60.0, top));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 4000, "left marker untouched");
+    assert!(e > 8000 + 300, "right marker moved: {e}");
+    assert_eq!(r.sel(id).freq, orig.freq);
+    // The ▶ triangle of the upper H marker (left band): only it moves.
+    r.settle_sel(id, orig);
+    let xl = plot.left() + 4.0;
+    r.drag(pos2(xl, y_of(2000.0)), pos2(xl, y_of(2000.0) - 60.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0, "lower H untouched");
+    assert!(hi > 2100.0, "upper H moved: {hi}");
+    assert_eq!(r.sel(id).time, orig.time);
+    // The left band between the H triangles moves both.
+    r.settle_sel(id, orig);
+    r.drag(pos2(xl, y_of(1500.0)), pos2(xl, y_of(1500.0) - 60.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert!((hi - lo - 1000.0).abs() < 1e-6 && lo > 1100.0, "{lo} {hi}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-13: a fixed marker never moves by a drag — Shift + drag on it sets H markers only,
+/// a drag on its triangle moves the other marker, a drag between the triangles too.
+#[test]
+fn fixed_marker_never_moves() {
+    let d = tmp("fixshift");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 9, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    r.right_click(pos2(r.x_of(id, 4000), plot.center().y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(4000));
+    // Shift + drag on the fixed marker (plot and top band): V unchanged.
+    for y in [plot.center().y, plot.top() + 4.0] {
+        let x = r.x_of(id, 4000);
+        r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        r.frame(vec![Event::PointerMoved(pos2(x, y))]);
+        r.frame(vec![Event::PointerButton {
+            pos: pos2(x, y),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::SHIFT,
+        }]);
+        for k in 1..=8 {
+            r.frame(vec![Event::PointerMoved(pos2(
+                x - 15.0 * k as f32,
+                y + 2.0,
+            ))]);
+        }
+        r.frame(vec![Event::PointerButton {
+            pos: pos2(x - 120.0, y + 2.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::SHIFT,
+        }]);
+        r.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        r.frames(2);
+        assert_eq!(r.sel(id).time, orig.time, "Shift-drag at y {y}: fixed kept");
+    }
+    // Its triangle: the other marker follows; between the triangles: the same.
+    let top = plot.top() + 4.0;
+    let x = r.x_of(id, 4000);
+    r.drag(pos2(x, top), pos2(x - 80.0, top));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert!(s == 4000 || e == 4000, "fixed kept: {s}..{e}");
+    assert!(s < 4000, "the other end at the pointer: {s}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -3,8 +3,9 @@
 //! pointer to plot coordinates and calls these functions.
 //!
 //! Mouse scheme (shown in the hint line under every sonogram):
-//! * drag a marker line (within [`PICK_PX`] px, resize cursor on hover) → moves only that line;
-//! * left-drag in an empty area → the dragged time × frequency rectangle sets the V and the H
+//! * as in SA a marker is moved only by its triangle or on a scale (U-13): a press on a marker
+//!   line inside the plot is a press on the empty plot;
+//! * left-drag in the plot → the dragged time × frequency rectangle sets the V and the H
 //!   markers in one motion; an axis is set when the pointer moved more than [`MIN_RECT_PX`]
 //!   along it, else it keeps its markers (a flat drag sets only V, a thin vertical one only
 //!   H, a click nothing). Small or narrow rectangles (e.g. a narrow band over a long time)
@@ -14,14 +15,15 @@
 //! * drag on a scale (U-5; time scale → V markers, frequency scale → H markers): between the
 //!   two markers → moves both ([`Drag::MoveV`] / [`Drag::MoveH`], kept inside the signal), on
 //!   a marker → moves only that one, elsewhere → a new pair ([`scale_hit`], [`begin_scale`]);
-//!   the plot's top band (the ▼ triangles of the V markers) works as the time scale and its
-//!   right band as the frequency scale;
+//!   the plot's top band (the ▼ triangles of the V markers) works as the time scale, its left
+//!   band (the ▶ triangles of the H markers) and right band as the frequency scale;
 //! * middle-drag, wheel / two-finger scroll → pan time (the wheel rules of every plot:
 //!   [`crate::plot_util`], U-10);
 //! * double-click in the plot → this window's markers off, again → back on (M-1; U-2: the
 //!   same in every window with markers); double-click on a scale → full view;
 //! * right click on a V marker (line or ▼ triangle, also on the time scale) → fixed (red) /
-//!   freed (U-13): a fixed marker keeps its time and is the anchor of the next left drag;
+//!   freed (U-13): a fixed marker keeps its time and never moves by a drag — it is the anchor
+//!   of the V side of every drag;
 //! * pans keep the V markers on the screen (U-13, Options ▸ Markers stay on screen when
 //!   scrolling, [`follow_pan`]; a fixed one keeps its time); zooming never moves them;
 //! * right click (no drag) elsewhere → context menu.
@@ -34,7 +36,10 @@ pub const PICK_PX: f32 = 5.0;
 /// (points) along it — just above hand jitter, so small selections still work.
 pub const MIN_RECT_PX: f32 = 3.0;
 
-/// One of the four marker lines.
+/// One of the four marker lines. Since U-13 the windows no longer grab a line inside the
+/// plot (only its triangle or a scale moves a marker), so the app always passes no line to
+/// [`begin`]; the line grab of the state machine stays for its tests.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line {
     /// Left V marker (start of the time interval).
@@ -47,6 +52,7 @@ pub enum Line {
     HHi,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Line {
     /// `true` for the V (time) markers.
     pub fn is_v(self) -> bool {
@@ -65,6 +71,7 @@ pub struct LinePos {
 
 /// The marker line nearest to `(x, y)` within `pick` points, if any. V lines span the whole
 /// plot height and H lines its whole width, so only the perpendicular distance counts.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn hit_test(pos: &LinePos, x: f32, y: f32, pick: f32) -> Option<Line> {
     let mut best: Option<(f32, Line)> = None;
     let mut consider = |d: f32, l: Line| {
@@ -462,12 +469,12 @@ pub fn toggle_pair<T: Copy>(pair: &mut Option<T>, stash: &mut Option<T>) {
 
 /// One-line help of the markers and the mouse (Help ▸ Markers and mouse).
 pub const HINT: &str = "Drag: V×H rectangle (horizontal drag: V, vertical: H) · Shift-drag / \
-                        right-drag: H markers · drag a line to move it · drag on a scale: \
-                        between the markers moves both, on a marker moves it, elsewhere a new \
-                        pair (also the plot's top / right edge) · right-click a V marker: \
-                        fix / free it (red) · scrolling keeps the markers on screen (Options) \
-                        · double-click in a plot: this window's markers off / on · \
-                        double-click on a scale: full view";
+                        right-drag: H markers · a marker moves only by its triangle (▼ top, \
+                        ▶ left) or on a scale: on a triangle moves it, between the markers \
+                        moves both, elsewhere a new pair (also the plot's top / left / right \
+                        edge) · right-click a V marker: fix / free it (red) · scrolling keeps \
+                        the markers on screen (Options) · double-click in a plot: this \
+                        window's markers off / on · double-click on a scale: full view";
 
 #[cfg(test)]
 mod tests {

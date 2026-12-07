@@ -8,7 +8,8 @@
 //!   right scroll bar the shift. Yellow on a Hz scale (phase-detector output), green
 //!   otherwise (SA's colour cue, 6.0.5.6).
 //! * H markers: horizontal lines across the plot with ▶ triangles on the left edge. Right-drag
-//!   (or Shift-drag) sets them, a line can be dragged; right-click on a triangle fixes the
+//!   (or Shift-drag) sets them, a marker is dragged by its triangle (as in SA, U-13: a press on
+//!   the line inside the plot does not grab it); right-click on a triangle fixes the
 //!   marker (green → red) — only one marker can be fixed, a fixed marker does not move (D-20).
 //! * Count freqs (popup of the plot) runs in a job; the result is a small floating label
 //!   `Freq grid: N / Delta: Δf Hz` that can be moved with the mouse and is removed by a right
@@ -26,6 +27,8 @@ const BINS: usize = 1 << 20;
 const MARK: Color32 = Color32::from_rgb(60, 230, 60);
 const FIXED: Color32 = Color32::from_rgb(240, 60, 60);
 const GRID: Color32 = Color32::from_rgb(250, 120, 60);
+/// Width of the H markers' ▶ triangles' grab zone at the left edge of the plot (points).
+const TRI_W: f32 = 14.0;
 
 /// Histogram with cumulative counts.
 struct Cum {
@@ -371,10 +374,14 @@ impl HistPanel {
         }
     }
 
-    /// The H marker under the pointer at `y` (within the drag pick distance) for the cursor
-    /// (U-14): `Some(true)` when it is the fixed one, which a drag does not move.
-    pub fn hover_hit(&self, m: YMap, y: f32) -> Option<bool> {
-        self.near(m, y).map(|i| self.fixed == Some(i))
+    /// The H marker whose ▶ triangle is under the pointer at `p` for the cursor (U-14):
+    /// `Some(true)` when it is the fixed one, which a drag does not move. Its line inside the
+    /// plot is not a grab (U-13).
+    pub fn hover_hit(&self, m: YMap, p: Pos2) -> Option<bool> {
+        (p.x <= m.rect.left() + TRI_W)
+            .then(|| self.near(m, p.y))
+            .flatten()
+            .map(|i| self.fixed == Some(i))
     }
 
     /// `true` while an H marker is being dragged.
@@ -398,7 +405,7 @@ impl HistPanel {
         let mut mine = false;
         if resp.secondary_clicked()
             && let Some(pp) = pointer
-            && pp.x <= m.rect.left() + 14.0
+            && pp.x <= m.rect.left() + TRI_W
             && let Some(i) = self.near(m, pp.y)
         {
             self.fixed = if self.fixed == Some(i) { None } else { Some(i) };
@@ -410,7 +417,9 @@ impl HistPanel {
             && (new_pair || resp.drag_started_by(egui::PointerButton::Primary))
         {
             let v = m.v(pp.y);
-            match self.near(m, pp.y) {
+            // A marker is grabbed only by its ▶ triangle at the left edge (U-13, SA).
+            let on_tri = pp.x <= m.rect.left() + TRI_W;
+            match self.near(m, pp.y).filter(|_| on_tri) {
                 Some(i) if !new_pair || self.fixed != Some(i) => {
                     if self.fixed != Some(i) {
                         self.drag = Some(i);

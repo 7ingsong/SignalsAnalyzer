@@ -155,9 +155,11 @@ fn spectrum_cursor_in_the_plot_and_on_the_scale() {
         CursorIcon::ResizeHorizontal,
         "Fu on the scale"
     );
+    // U-13: Fl / Fu are moved on the scale only; over a line in the plot a drag sets a
+    // new pair.
     assert_eq!(
         r.hover(pos2(x1 + 2.0, plot.center().y)),
-        CursorIcon::ResizeHorizontal,
+        CursorIcon::Crosshair,
         "Fu in the plot"
     );
     assert_eq!(
@@ -219,10 +221,26 @@ fn sonogram_top_band_and_fixed_marker_cursor() {
         CursorIcon::Crosshair,
         "plot"
     );
+    // U-13: a marker line in the plot is not a grab (crosshair); its triangle is.
     assert_eq!(
         r.hover(pos2(x_of(6000), y_of(2000.0))),
+        CursorIcon::Crosshair,
+        "H line in the plot"
+    );
+    assert_eq!(
+        r.hover(pos2(x_of(8000), y_of(500.0))),
+        CursorIcon::Crosshair,
+        "V line in the plot"
+    );
+    assert_eq!(
+        r.hover(pos2(plot.left() + 4.0, y_of(2000.0))),
         CursorIcon::ResizeVertical,
-        "H marker"
+        "H triangle"
+    );
+    assert_eq!(
+        r.hover(pos2(x_of(8000), top)),
+        CursorIcon::ResizeHorizontal,
+        "V triangle"
     );
     assert_eq!(
         r.hover(pos2(plot.right() - 4.0, y_of(1500.0))),
@@ -263,14 +281,19 @@ fn sonogram_top_band_and_fixed_marker_cursor() {
     r.frames(2);
     assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(s));
     assert_eq!(
-        r.hover(pos2(xs + 1.0, y_of(500.0))),
+        r.hover(pos2(xs + 1.0, top)),
         CursorIcon::NotAllowed,
-        "fixed marker"
+        "fixed marker's triangle"
     );
     assert_eq!(
-        r.hover(pos2(x_of(e), y_of(500.0))),
+        r.hover(pos2(xs + 1.0, y_of(500.0))),
+        CursorIcon::Crosshair,
+        "fixed marker's line in the plot"
+    );
+    assert_eq!(
+        r.hover(pos2(x_of(e), top)),
         CursorIcon::ResizeHorizontal,
-        "the other marker"
+        "the other marker's triangle"
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

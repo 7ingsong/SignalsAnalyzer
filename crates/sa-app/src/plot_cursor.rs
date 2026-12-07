@@ -7,8 +7,8 @@
 //! | situation | cursor |
 //! |---|---|
 //! | plot area where a click / drag sets markers or a selection | `Crosshair` |
-//! | near a V marker line (or on its triangle) | `ResizeHorizontal` |
-//! | near an H marker / level line | `ResizeVertical` |
+//! | on a V marker's triangle, or near it on a scale (a line inside the plot is `Crosshair`: markers move only by their triangles, U-13) | `ResizeHorizontal` |
+//! | on an H marker's / level line's triangle, or near it on a scale | `ResizeVertical` |
 //! | on a scale between two markers (a drag moves both) | `Grab` |
 //! | a movable item (sonogram floating label) | `Grab` |
 //! | dragging a pair or an item, or panning | `Grabbing` |

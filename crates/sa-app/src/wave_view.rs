@@ -1413,14 +1413,15 @@ impl WaveView {
                 // New markers: a double-click no longer brings back the old ones.
                 self.marker_stash = None;
                 let one = |fixed| Drag { fixed, both: None };
-                // The top band of the ▼ triangles is a time scale (U-5): between them a drag
-                // moves both markers (a locked marker stays put, as everywhere).
+                // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
+                // the triangles is a time scale (U-5) — on a triangle that marker moves,
+                // between them both; elsewhere (also on a marker line below the band) a drag
+                // sets a new pair. A locked marker stays put, as everywhere.
                 let in_band = pp.y <= rect.top() + TRI_BAND;
-                self.drag = match (sel.time, near_marker(pp.x), self.locked) {
-                    (Some((s, e)), Some(t), lk) if lk != Some(t) => {
-                        Some(one(if t == s { e } else { s }))
-                    }
+                let on_tri = near_marker(pp.x).filter(|_| in_band);
+                self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
+                    (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
                     (Some((s, e)), None, None)
                         if in_band && pp.x > x_of(s as f64) && pp.x < x_of(e as f64) =>
                     {
@@ -1685,7 +1686,7 @@ impl WaveView {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
         let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
         let hit = resp.hover_pos().map(|pp| {
-            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp.y)).flatten() {
+            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
                 return if fixed {
                     PlotHit::Locked
                 } else {
@@ -1696,6 +1697,11 @@ impl WaveView {
                 return PlotHit::Select;
             };
             let rect = self.last_canvas;
+            // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
+            // line (U-13): crosshair.
+            if pp.y > rect.top() + TRI_BAND {
+                return PlotHit::Select;
+            }
             let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
             match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
                 Some(t) if self.locked == Some(t) => PlotHit::Locked,
@@ -2184,10 +2190,21 @@ mod tests {
         drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(30.0, 0.0));
         let (a3, b3) = sel.time.unwrap();
         assert!(a3 > a2 && b3 < b2, "new pair: {a3}..{b3}");
+        // U-13: a drag starting on a marker line below the band sets a new pair from there
+        // (the marker is moved only by its triangle).
+        let p0 = Pos2::new(x_at(b3), r.center().y);
+        drag(&mut h, &mut w, &mut sel, p0, p0 + Vec2::new(-200.0, 0.0));
+        let (a4, b4) = sel.time.unwrap();
+        assert!(b4.abs_diff(b3) <= 12, "new pair from the press: {a4}..{b4}");
+        assert!(
+            a4 < a3,
+            "new start at the pointer, left of the old one: {a4}"
+        );
     }
 
-    /// U-14: crosshair over the plot, resize near a V marker (and while dragging it),
-    /// NotAllowed on the locked (red) marker, default outside the plot.
+    /// U-14 / U-13: crosshair over the plot, also over a marker line (a drag there sets a new
+    /// pair); resize on a V marker's triangle (and while dragging it), NotAllowed on the
+    /// locked (red) marker's triangle, default outside the plot.
     #[test]
     fn cursor_over_the_plot_and_the_markers() {
         use crate::ui_kit::harness::Harness;
@@ -2220,7 +2237,13 @@ mod tests {
         );
         assert_eq!(
             at(&mut h, Pos2::new(x_at(6000.0) + 3.0, y)),
-            CursorIcon::ResizeHorizontal
+            CursorIcon::Crosshair,
+            "on a marker line in the plot"
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0) + 3.0, r.top() + 3.0)),
+            CursorIcon::ResizeHorizontal,
+            "on its triangle"
         );
         assert_eq!(
             at(&mut h, Pos2::new(x_at(2000.0), r.top() + 3.0)),
@@ -2231,7 +2254,8 @@ mod tests {
             at(&mut h, Pos2::new(r.right() + 200.0, r.bottom() + 200.0)),
             CursorIcon::Default
         );
-        // Lock the left marker (right click): NotAllowed on it, the other one still resizes.
+        // Lock the left marker (right click on its line): NotAllowed on its triangle, the
+        // other one's triangle still resizes.
         h.click(Pos2::new(x_at(2000.0), y), PointerButton::Secondary, &mut f);
         drop(f);
         assert_eq!(w.locked, Some(2000));
@@ -2244,16 +2268,20 @@ mod tests {
             h.cursor
         };
         assert_eq!(
-            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, y)),
+            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, r.top() + 3.0)),
             CursorIcon::NotAllowed
         );
         assert_eq!(
-            at(&mut h, Pos2::new(x_at(6000.0), y)),
+            at(&mut h, Pos2::new(x_at(2000.0) - 2.0, y)),
+            CursorIcon::Crosshair
+        );
+        assert_eq!(
+            at(&mut h, Pos2::new(x_at(6000.0), r.top() + 3.0)),
             CursorIcon::ResizeHorizontal
         );
-        // While dragging the right marker the cursor stays resize, also between frames
-        // where the pointer is away from the line.
-        let p0 = Pos2::new(x_at(6000.0), y);
+        // While dragging the right marker by its triangle the cursor stays resize, also
+        // between frames where the pointer is away from the line.
+        let p0 = Pos2::new(x_at(6000.0), r.top() + 3.0);
         let btn = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -2369,9 +2397,10 @@ mod tests {
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, &mut sel, &s);
         };
+        // The edge mark is drawn in the band of the triangles.
         let edge = Pos2::new(
             r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
-            r.center().y,
+            r.top() + 4.0,
         );
         assert_eq!(
             at(&mut h, &mut f, edge),
