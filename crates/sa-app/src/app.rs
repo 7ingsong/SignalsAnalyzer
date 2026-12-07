@@ -32,6 +32,8 @@ mod session;
 mod tours;
 #[cfg(test)]
 mod u10_tests;
+#[cfg(test)]
+mod u10_tester_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
