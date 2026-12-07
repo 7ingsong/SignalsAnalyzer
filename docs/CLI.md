@@ -138,7 +138,8 @@ SigMF 1.2.0, the operation in the `sa:meta` extension key; for a SigMF source, t
 `remove_rect`, `shift_down`, `shift_down_inv`, `invert`, `iq_to_real`, `limiter`,
 `derivative`, `copy`, `resample`, `shift`; `envelope`, `mfsk_clock`, `acf`, `ccf`,
 `correct_br`, `shift_resample`, `lowpass` / `highpass` (`--param fc=...`, `--param cycles=...`),
-`phase_detector`, `isd_correct`, `double_half_wave` (alias `dhw`). Dashes and underscores are
+`phase_detector`, `isd_correct`, `double_half_wave` (alias `dhw`), `remove_dc` (alias `dc`).
+Dashes and underscores are
 interchangeable. Further parameters are given as `--param KEY=VALUE` or as bare `KEY=VALUE`
 arguments.
 
@@ -155,6 +156,15 @@ at SR = 2·⌈Δf⌉ with the band at 0…Δf, I/Q → I/Q at SR = ⌈Δf⌉ wit
 
 ```sh
 sa op shift-resample q.wav --f 1500:2100 -o band.wav      # real, 1200 Hz, band 0…600 Hz
+```
+
+`dc` (Remove DC offset) subtracts the exact mean of the whole record (a compensated `f64`
+sum; I and Q separately with `--iq`). Only 0 Hz changes. The removed offset is printed in the
+`Op:` line as `"dc": [mean]` or `"dc": [I, Q]`:
+
+```sh
+sa op dc rec.wav -o rec_nodc.wav
+sa op dc iq.wav --iq -o iq_nodc.wav
 ```
 
 ## Measurements: Br and carrier

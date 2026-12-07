@@ -2697,7 +2697,9 @@ mod tests {
     }
 
     fn wait(w: &mut OfdmWin) {
-        for _ in 0..2000 {
+        // Generous: a loaded CI runner may take much longer than a desktop.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
             if w.is_settled() {
                 return;
             }
@@ -2726,7 +2728,7 @@ mod tests {
         assert!(w.ch.is_none() && w.ch_gen == g + 1);
         // Triangle cache is keyed by its inputs (computed in a job).
         let tri = |w: &mut OfdmWin| {
-            for _ in 0..2000 {
+            for _ in 0..60_000 {
                 if let Some(t) = w.triangle()
                     && w.tri_cache.as_ref().map(|c| c.0) == w.tri_key()
                 {

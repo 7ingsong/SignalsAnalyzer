@@ -28,10 +28,10 @@ use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
 mod g10_tests;
-#[cfg(all(test, unix))]
-mod u7_tests;
 mod session;
 mod tours;
+#[cfg(all(test, unix))]
+mod u7_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,6 +706,8 @@ impl SaApp {
         } = l;
         let samples = signal.samples.clone();
         let info = signal.info.clone();
+        // U-1: the DC offset removed by this document's operation (or its open), for Info.
+        let dc = sa_analysis::ops::removed_dc(&op);
         // The level band follows the chain of operations (a Copy of an up-sampled record
         // keeps the original band).
         let level_band = sa_analysis::levels::level_band_inherited(
@@ -741,6 +743,7 @@ impl SaApp {
                 let recipe = match source {
                     Some(src) => Some(sa_session::Recipe::Open {
                         source: self.history.source_index(&src.path, &src.open, src.segment),
+                        remove_dc: src.remove_dc,
                     }),
                     None => recipe,
                 };
@@ -761,6 +764,7 @@ impl SaApp {
         }
         let mut sono = SonogramView::new(id.0, samples, info.clone(), &self.ctx);
         sono.level_band = level_band;
+        sono.dc = dc;
         sono.apply_startup(&self.startup_view);
         sono.info_on = self.info_default;
         if parent.is_none()
@@ -3495,8 +3499,16 @@ impl SaApp {
                     .unwrap_or_else(|| info.source.clone());
                 let r = ui.label(path);
                 let details = self.views.get(&node.id).map(|v| v.details.clone());
+                let dc = sa_analysis::ops::removed_dc(&node.op);
                 r.on_hover_ui(|ui| {
-                    info_grid(ui, node.id, info, details.as_deref().unwrap_or(&[]), false)
+                    info_grid(
+                        ui,
+                        node.id,
+                        info,
+                        details.as_deref().unwrap_or(&[]),
+                        dc,
+                        false,
+                    )
                 });
             } else {
                 ui.label("SamplingRate =");
@@ -4490,7 +4502,8 @@ impl SaApp {
                                 .map(|v| v.details.clone())
                                 .unwrap_or_default();
                             let open = self.metadata_open;
-                            info_grid(ui, node.id, &node.signal.info, &details, open);
+                            let dc = sa_analysis::ops::removed_dc(&node.op);
+                            info_grid(ui, node.id, &node.signal.info, &details, dc, open);
                         }
                         None => {
                             ui.label("No signal window");
@@ -4742,6 +4755,7 @@ fn info_grid(
     id: DocId,
     info: &sa_core::SignalInfo,
     details: &[(String, String)],
+    dc: Option<sa_dsp::dc::DcOffset>,
     metadata_open: bool,
 ) {
     egui::Grid::new(("grid", id.0))
@@ -4771,6 +4785,11 @@ fn info_grid(
                     SignalKind::Complex => "I/Q (complex)".into(),
                 },
             );
+            // U-1: the DC offset removed by this document (Remove DC offset, or Open file
+            // with "Remove DC offset").
+            if let Some(dc) = dc {
+                row("DC offset removed", crate::info_overlay::dc_text(&dc));
+            }
             for (k, v) in details {
                 if !k.starts_with(loader::METADATA_KEY) {
                     row(k, v.clone());
@@ -4919,14 +4938,15 @@ impl eframe::App for SaApp {
         self.channel_modal(&ctx);
         self.segment_modal(&ctx);
         if let Some(a) = self.explorer.ui(&ctx) {
-            // Segment… goes with this open only (U-7).
-            let opts = loader::LoadOptions::default().with_segment(
-                if self.explorer.take_segment_request() {
+            // Segment… (U-7) and the "Remove DC offset" check box (U-1) at the moment of
+            // Ok go with this open only.
+            let opts = loader::LoadOptions::default()
+                .with_segment(if self.explorer.take_segment_request() {
                     loader::SegmentAsk::Ask
                 } else {
                     loader::SegmentAsk::Auto
-                },
-            );
+                })
+                .with_remove_dc(self.explorer.remove_dc);
             match a {
                 crate::explorer::ExplorerAction::OpenHeader(p) => self.open_wav_with(p, opts),
                 crate::explorer::ExplorerAction::OpenData(p, f) => {

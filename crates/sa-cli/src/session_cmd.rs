@@ -244,7 +244,7 @@ fn replay(a: &ReplayArgs, out: &mut impl Write) -> Result<()> {
         let mut cur = s.node(id);
         let mut steps = 0;
         while let Some(n) = cur {
-            if let Recipe::Open { source } = n.recipe {
+            if let Recipe::Open { source, .. } = n.recipe {
                 return a.skip.contains(&source);
             }
             steps += 1;

@@ -561,7 +561,7 @@ impl SaApp {
             let r = c.record;
             // A segment of a file (U-7): where it is, also after a session restore.
             let mut details = c.details;
-            if let Some(sa_session::Recipe::Open { source }) = self.history.recipes.get(&id)
+            if let Some(sa_session::Recipe::Open { source, .. }) = self.history.recipes.get(&id)
                 && let Some(seg) = self.history.sources.get(*source).and_then(|s| s.segment)
                 && !details.iter().any(|(k, _)| k == "Segment")
             {
@@ -1407,6 +1407,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// U-1: a file opened with "Remove DC offset" and the Remove DC offset operation give the
+    /// same samples; the operation is undoable; a session restores both (the open with the DC
+    /// removed, the source read once), with the removed offset shown in Info.
+    #[test]
+    fn remove_dc_open_and_op_round_trip() {
+        let d = tmp("dc");
+        let mut a = app();
+        // I/Q tone with DC offsets on I and Q, as a stereo WAV.
+        let sr = 8000.0;
+        let (oi, oq) = (-0.0123_f32, 0.0234_f32);
+        let x: sa_core::Samples = sa_gen::complex_tone(sr, 16_000, 700.0, 0.4)
+            .as_complex()
+            .unwrap()
+            .iter()
+            .map(|c| sa_core::Complex32::new(c.re + oi, c.im + oq))
+            .collect::<Vec<_>>()
+            .into();
+        let src = d.join("iq_dc.wav");
+        sa_io::write_wav_file_meta(&src, &x, sr, sa_io::WavSampleFormat::Float32, None).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let iq = LoadSource::Wav(sa_io::ChannelSelection::IQ);
+        // Opened as it is, then Remove DC offset.
+        a.start_load(src.clone(), iq);
+        pump(&mut a, "open", |a| a.graph.len() == 1);
+        let raw = *a.graph.ids().last().unwrap();
+        assert_eq!(a.views[&raw].sono.dc, None);
+        let op = run_op(&mut a, raw, Operation::new(OpKind::RemoveDc));
+        // Opened with "Remove DC offset".
+        a.start_load_with(src.clone(), iq, dc_on());
+        pump(&mut a, "open dc", |a| a.graph.len() == 3);
+        let opened = *a.graph.ids().last().unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), before, "source modified");
+        let (n_op, n_open) = (a.graph.get(op).unwrap(), a.graph.get(opened).unwrap());
+        assert_eq!(n_op.parent, Some(raw));
+        assert_eq!(n_open.parent, None);
+        assert!(n_open.title.ends_with("(DC removed)"), "{}", n_open.title);
+        assert_eq!(n_op.signal.samples, n_open.signal.samples);
+        for n in [n_op, n_open] {
+            let dc = sa_analysis::ops::removed_dc(&n.op).unwrap();
+            assert!((dc.i - f64::from(oi)).abs() < 1e-6, "{dc:?}");
+            assert!((dc.q.unwrap() - f64::from(oq)).abs() < 1e-6, "{dc:?}");
+            assert_eq!(a.views[&n.id].sono.dc, Some(dc));
+        }
+        assert_eq!(n_open.op.params["remove_dc"], serde_json::json!(true));
+        let want = n_open.signal.samples.clone();
+        // One source (same file, same channels); the DC removal is part of the open recipe.
+        assert!(matches!(
+            a.history.recipes[&opened],
+            Recipe::Open {
+                remove_dc: true,
+                ..
+            }
+        ));
+
+        let file = d.join("dc.sasession");
+        save(&mut a, &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"remove_dc\": true"), "{text}");
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 3);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        for id in [raw, op, opened] {
+            let n1 = a.graph.get(id).unwrap();
+            let id2 = by_title(&b, &n1.title);
+            let n2 = b.graph.get(id2).unwrap();
+            assert_eq!(n2.signal.samples, n1.signal.samples, "{}", n1.title);
+            assert_eq!(n2.op.name, n1.op.name, "{}", n1.title);
+            // The offset comes back from the session's JSON (serde_json may round the last
+            // bit of an f64; the samples are recomputed exactly).
+            let near =
+                |x: Option<sa_dsp::dc::DcOffset>, y: Option<sa_dsp::dc::DcOffset>| match (x, y) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => {
+                        x.to_vec()
+                            .iter()
+                            .zip(y.to_vec())
+                            .all(|(u, v)| (u - v).abs() <= 1e-15 * v.abs().max(1e-300))
+                            && x.q.is_some() == y.q.is_some()
+                    }
+                    _ => false,
+                };
+            let (d1, d2) = (a.views[&id].sono.dc, b.views[&id2].sono.dc);
+            assert!(near(d2, d1), "{}: {d2:?} vs {d1:?}", n1.title);
+            assert!(
+                near(
+                    sa_analysis::ops::removed_dc(&n2.op),
+                    sa_analysis::ops::removed_dc(&n1.op)
+                ),
+                "{}",
+                n1.title
+            );
+            assert_eq!(n2.op.params.get("remove_dc"), n1.op.params.get("remove_dc"));
+        }
+        assert_eq!(
+            b.graph
+                .get(by_title(&b, &a.graph.get(opened).unwrap().title))
+                .unwrap()
+                .signal
+                .samples,
+            want
+        );
+
+        // Undo the operation: its window closes; Redo replays it.
+        let want_op = a.graph.get(op).unwrap().signal.samples.clone();
+        a.close_docs(&[opened], Some("close opened".into()));
+        assert!(a.undo());
+        pump(&mut a, "undo close", |a| a.graph.contains(opened));
+        assert!(a.undo());
+        assert!(!a.graph.contains(opened));
+        assert!(a.undo());
+        assert!(!a.graph.contains(op));
+        assert!(a.redo());
+        pump(&mut a, "redo op", |a| a.graph.contains(op));
+        assert_eq!(a.graph.get(op).unwrap().signal.samples, want_op);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A missing source opens the dialog; Locate… restores from the new place, Skip restores
     /// nothing from it (with a message), and a different file is detected by its fingerprint.
     #[test]
@@ -1735,6 +1853,176 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // ------------------------------------------------------------ U-1 tester (workflows)
+
+    /// A real QPSK recording (sa-gen) with a known DC offset, as a float WAV.
+    fn u1t_source(d: &std::path::Path, off: f32) -> PathBuf {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 24_000,
+            amp: 0.3,
+            complex: false,
+            seed: 21,
+        };
+        let x: sa_core::Samples = sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 22)
+            .as_real()
+            .unwrap()
+            .iter()
+            .map(|v| v + off)
+            .collect::<Vec<f32>>()
+            .into();
+        let path = d.join("u1t_dc.wav");
+        sa_io::write_wav_file_meta(&path, &x, 8000.0, sa_io::WavSampleFormat::Float32, None)
+            .unwrap();
+        path
+    }
+
+    /// U-1 workflow: open with "Remove DC offset" → Filter → save the session → restore in a
+    /// new app: both documents are sample-identical, the open still has the DC removed (and
+    /// the DC line), the filter's parent is the DC-removed open. Then History ▸ Reopen of the
+    /// closed documents with no kept copy (a real replay from the file) gives the same samples.
+    #[test]
+    fn u1t_open_dc_filter_session_restore_and_reopen() {
+        let d = tmp("u1t-wf");
+        let off = 0.0625f32;
+        let src = u1t_source(&d, off);
+        let before = std::fs::read(&src).unwrap();
+        let mut a = app();
+        a.start_load_with(
+            src.clone(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            dc_on(),
+        );
+        pump(&mut a, "open dc", |a| a.graph.len() == 1);
+        let root = *a.graph.ids().last().unwrap();
+        let x = a.graph.get(root).unwrap().signal.samples.clone();
+        let m: f64 = x
+            .as_real()
+            .unwrap()
+            .iter()
+            .map(|&v| f64::from(v))
+            .sum::<f64>()
+            / x.len() as f64;
+        assert!(m.abs() < 1e-7, "opened with DC removed, mean {m}");
+        let dc = a.views[&root].sono.dc.expect("DC line shown");
+        assert!((dc.i - f64::from(off)).abs() < 2e-3, "{dc:?}");
+        // Filter 1100…2500 Hz on the DC-removed document.
+        a.graph.get_mut(root).unwrap().selection = Selection::default().with_freq(1100.0, 2500.0);
+        let f = run_op(&mut a, root, Operation::new(OpKind::Filter));
+        assert_eq!(a.views[&f].sono.dc, None, "a Filter child has no DC line");
+        let want_root = a.graph.get(root).unwrap().signal.samples.clone();
+        let want_f = a.graph.get(f).unwrap().signal.samples.clone();
+        let (t_root, t_f) = (
+            a.graph.get(root).unwrap().title.clone(),
+            a.graph.get(f).unwrap().title.clone(),
+        );
+
+        let file = d.join("u1t.sasession");
+        save(&mut a, &file);
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 2);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let (r2, f2) = (by_title(&b, &t_root), by_title(&b, &t_f));
+        assert_eq!(b.graph.get(r2).unwrap().signal.samples, want_root);
+        assert_eq!(b.graph.get(f2).unwrap().signal.samples, want_f);
+        assert_eq!(b.graph.get(f2).unwrap().parent, Some(r2));
+        assert!(b.views[&r2].sono.dc.is_some(), "DC line after restore");
+        assert_eq!(std::fs::read(&src).unwrap(), before, "source modified");
+
+        // History ▸ Reopen after closing both, without kept copies: replayed from the file.
+        a.close_docs(&[f], Some("close filter".into()));
+        a.close_docs(&[root], Some("close open".into()));
+        assert!(a.graph.is_empty());
+        for id in [root, f] {
+            a.history.closed.get_mut(&id).unwrap().kept = None;
+        }
+        let entry = crate::history::UndoEntry::Created {
+            docs: vec![root, f],
+            label: "reopen".into(),
+        };
+        assert!(a.reopen_step(vec![root, f], entry, crate::history::StepDir::New));
+        pump(&mut a, "reopen", |a| {
+            a.graph.contains(root) && a.graph.contains(f) && !a.history.busy()
+        });
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        assert_eq!(
+            a.graph.get(root).unwrap().signal.samples,
+            want_root,
+            "Reopen of a file opened with Remove DC offset"
+        );
+        assert_eq!(a.graph.get(f).unwrap().signal.samples, want_f);
+        assert!(a.views[&root].sono.dc.is_some(), "DC line after Reopen");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// U-1: ⇧⌘D is the Remove DC offset command; run on the active window it derives the
+    /// DC-removed document; Undo removes it, Redo brings back the same samples.
+    #[test]
+    fn u1t_shortcut_undo_redo() {
+        use egui::{Event, Key, Modifiers};
+        let mut ev = vec![Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::COMMAND
+            },
+        }];
+        let cmds = crate::commands::take_commands(&mut ev, false, false);
+        assert_eq!(cmds, [crate::commands::Command::RemoveDc]);
+        // ⌘D alone is not Remove DC offset.
+        let mut ev = vec![Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }];
+        assert!(
+            !crate::commands::take_commands(&mut ev, false, false)
+                .contains(&crate::commands::Command::RemoveDc)
+        );
+
+        let d = tmp("u1t-key");
+        let src = u1t_source(&d, -0.03);
+        let mut a = app();
+        let root = open(&mut a, &src);
+        let x = a.graph.get(root).unwrap().signal.samples.clone();
+        let want = sa_dsp::dc::remove_dc(&x, &sa_dsp::no_progress).unwrap();
+        a.active = Some(root);
+        let ctx = a.ctx.clone();
+        a.run_command(&ctx, crate::commands::Command::RemoveDc);
+        pump(&mut a, "dc op", |a| a.graph.len() == 2);
+        let id = *a.graph.ids().last().unwrap();
+        let n = a.graph.get(id).unwrap();
+        assert_eq!(n.parent, Some(root));
+        assert_eq!(n.op.name, "remove_dc");
+        assert_eq!(n.signal.samples, want.0);
+        assert_eq!(a.views[&id].sono.dc, Some(want.1));
+        assert!(a.undo());
+        pump(&mut a, "undo", |a| !a.history.busy());
+        assert!(!a.graph.contains(id), "Undo removes the result");
+        assert_eq!(
+            a.graph.get(root).unwrap().signal.samples,
+            x,
+            "parent untouched"
+        );
+        assert!(a.redo());
+        pump(&mut a, "redo", |a| {
+            a.graph.contains(id) && !a.history.busy()
+        });
+        assert_eq!(a.graph.get(id).unwrap().signal.samples, want.0);
+        assert_eq!(a.views[&id].sono.dc, Some(want.1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// U-7: Segment… opens the dialog; a segment opens with it in the title and Info; a
     /// session saved with it reads the same segment back (sample-identical, same title, the
     /// segment in Info), and so does an operation on it.
@@ -1900,6 +2188,97 @@ mod tests {
         a.open_wav(mono.clone());
         pump(&mut a, "mono whole", |a| a.graph.len() == 2);
         assert!(a.segment_dialogs.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn dc_on() -> loader::LoadOptions {
+        loader::LoadOptions::default().with_remove_dc(true)
+    }
+
+    /// U-7 × U-1: a segment opened with "Remove DC offset": the mean of the segment (not of
+    /// the file) is removed; the title and Info show the segment and the DC line; a session
+    /// round trip reads the same segment and removes the same DC (segment first, then DC).
+    #[test]
+    fn segment_with_remove_dc_round_trip() {
+        let d = tmp("segdc");
+        let off = 0.0625f32;
+        let src = u1t_source(&d, off);
+        let full = sa_io::WavFile::open(&src)
+            .unwrap()
+            .read(sa_io::ChannelSelection::LEFT)
+            .unwrap();
+        let seg = sa_io::Segment::new(4000, 12_000);
+        // The segment's own mean (the file's differs slightly: other samples).
+        let part = &full.as_real().unwrap()[4000..16_000];
+        let mean = part.iter().map(|&v| f64::from(v)).sum::<f64>() / part.len() as f64;
+        let mut a = app();
+        let opts = dc_on().with_segment(loader::SegmentAsk::Use(seg));
+        assert!(opts.remove_dc, "with_segment keeps the other options");
+        a.start_load_with(
+            src.clone(),
+            LoadSource::Wav(sa_io::ChannelSelection::LEFT),
+            opts,
+        );
+        pump(&mut a, "open segment dc", |a| a.graph.len() == 1);
+        assert!(a.errors.is_empty(), "{:?}", a.errors);
+        let root = *a.graph.ids().last().unwrap();
+        let n = a.graph.get(root).unwrap();
+        assert_eq!(
+            n.title,
+            "u1t_dc.wav [00:00:00.500 + 00:00:01.500] (DC removed)"
+        );
+        let y = n.signal.samples.as_real().unwrap();
+        assert_eq!(y.len(), 12_000);
+        let m: f64 = y.iter().map(|&v| f64::from(v)).sum::<f64>() / y.len() as f64;
+        assert!(m.abs() < 1e-7, "segment mean removed: {m}");
+        for (k, (&got, &orig)) in y.iter().zip(part).enumerate().step_by(997) {
+            assert!(
+                (f64::from(got) - (f64::from(orig) - mean)).abs() < 1e-6,
+                "sample {k}"
+            );
+        }
+        let dc = a.views[&root].sono.dc.expect("DC line in Info");
+        assert!((dc.i - mean).abs() < 1e-6, "{dc:?} vs {mean}");
+        assert!(
+            a.views[&root]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000"))
+        );
+        assert_eq!(a.history.sources.len(), 1);
+        assert_eq!(a.history.sources[0].segment, Some(seg));
+        assert!(matches!(
+            a.history.recipes[&root],
+            sa_session::Recipe::Open {
+                remove_dc: true,
+                ..
+            }
+        ));
+        // The same file opened plainly (whole, no DC removal) shares nothing it should not:
+        // another segment key, another source.
+        a.start_load(src.clone(), LoadSource::Wav(sa_io::ChannelSelection::LEFT));
+        pump(&mut a, "open whole", |a| a.graph.len() == 2);
+        assert_eq!(a.history.sources.len(), 2);
+        let file = d.join("segdc.sasession");
+        save(&mut a, &file);
+
+        let mut b = app();
+        b.open_session(file.clone());
+        pump(&mut b, "restore", |b| b.graph.len() == 2);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let r2 = by_title(&b, "u1t_dc.wav [00:00:00.500 + 00:00:01.500] (DC removed)");
+        assert_eq!(
+            b.graph.get(r2).unwrap().signal.samples,
+            a.graph.get(root).unwrap().signal.samples
+        );
+        let dc2 = b.views[&r2].sono.dc.expect("DC line after restore");
+        assert!((dc2.i - mean).abs() < 1e-6);
+        assert!(
+            b.views[&r2]
+                .details
+                .iter()
+                .any(|(k, v)| k == "Segment" && v.contains("samples 4000 … 16000"))
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

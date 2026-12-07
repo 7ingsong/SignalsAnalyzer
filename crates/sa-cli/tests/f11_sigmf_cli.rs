@@ -806,7 +806,10 @@ fn session_replay_sigmf_sources() {
             json!({}),
         ),
         recipe: match src {
-            Some(source) => Recipe::Open { source },
+            Some(source) => Recipe::Open {
+                source,
+                remove_dc: false,
+            },
             None => Recipe::Op {
                 operation: shift,
                 selection: sel,
@@ -921,7 +924,10 @@ fn session_fingerprint_detects_changed_sigmf_data() {
         parent: None,
         title: "p".into(),
         op: OpRecord::new("open_sigmf", json!({})),
-        recipe: Recipe::Open { source: 0 },
+        recipe: Recipe::Open {
+            source: 0,
+            remove_dc: false,
+        },
         params: SignalParams::default(),
         selection: Selection::default(),
         open: true,

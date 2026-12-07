@@ -5,6 +5,11 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 ## [Unreleased]
 
 ### Added
+- **Remove DC offset** (U-1, GitHub issue #6). Subtracts the exact mean of the record. I/Q records have I and Q corrected separately. Only 0 Hz changes: no filter, no transient, no phase shift.
+  - **Operation:** Tools ▸ Lower toolbar ▸ Remove DC offset (⇧⌘D). The result opens in a new window, with Undo.
+  - **Open file:** a "Remove DC offset" check box (off by default). Sessions and Reopen restore the same state.
+  - **Info:** the Info overlay and Signal info show the removed offset, e.g. `DC = I -0.01, Q +0.02`.
+  - **CLI:** `sa op dc`.
 - **Large files: open a segment** (U-7, a step towards F-8). A file with more than 300 MB of sample data (WAV, raw / SDR, SigMF) opens through the **Open a segment** dialog instead of loading whole.
   - **Dialog:** Start and Duration in seconds with `hh:mm:ss.mmm` read-outs; Start / Previous / Next / End move by one duration; a bar of the whole file shows the segment (click or drag to move it). The default is the first segment of the largest duration that decodes into at most 600 MB of memory (cu8 and cf32 get the same duration); the size line shows the file bytes and the memory.
   - **Smaller files:** the **Segment…** button of the Open file explorer opens the same dialog.

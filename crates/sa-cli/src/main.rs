@@ -571,17 +571,35 @@ impl RawArgs {
 
     /// The segment to read at `sample_rate` (clamped to `frames`); an empty one (past the
     /// end) is an error.
-    fn segment(&self, sample_rate: f64, frames: u64) -> Result<Option<sa_io::Segment>> {
+    ///
+    /// Without `--duration` the segment runs to the end of the file, but at most
+    /// [`sa_io::DECODED_BUDGET_BYTES`] of decoded samples (as the app's default segment); a
+    /// note on stderr says so.
+    fn segment(&self, e: &sa_io::Extent) -> Result<Option<sa_io::Segment>> {
+        let (sample_rate, frames) = (e.sample_rate, e.frames);
         let Some(seg) = self.seg.segment(sample_rate)? else {
             return Ok(None);
         };
-        let c = seg.clamp(frames);
+        let mut c = seg.clamp(frames);
         if c.len == 0 {
             bail!(
                 "the segment starts at {} s, after the end of the file ({} s)",
                 seg.start_secs(sample_rate),
                 frames as f64 / sample_rate
             );
+        }
+        let max = e.max_frames(sa_io::DECODED_BUDGET_BYTES);
+        if self.seg.duration.is_none() && c.len > max {
+            c.len = max;
+            static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "note: no --duration: reading {:.3} s from --start ({} MB of samples in \
+                     memory at most); give --duration to read more",
+                    c.duration_secs(sample_rate),
+                    sa_io::DECODED_BUDGET_BYTES / 1_000_000
+                );
+            }
         }
         Ok(Some(c))
     }
@@ -1783,7 +1801,7 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
         let f = RawFile::open(file, raw_format(file, r)?)
             .with_context(|| format!("opening {}", file.display()))?;
         let e = f.extent();
-        return Ok(f.read_segment_with_progress(r.segment(e.sample_rate, e.frames)?, go)?);
+        return Ok(f.read_segment_with_progress(r.segment(&e)?, go)?);
     }
     let w = open_wav(file)?;
     let sel = if r.iq || (!r.no_iq && wav_is_iq(&w)) {
@@ -1792,7 +1810,7 @@ fn load_signal(file: &PathBuf, r: &RawArgs, channel: u16) -> Result<sa_core::Sig
         ChannelSelection::Single(channel)
     };
     let e = w.extent(sel);
-    Ok(w.read_segment_with_progress(sel, r.segment(e.sample_rate, e.frames)?, go)?)
+    Ok(w.read_segment_with_progress(sel, r.segment(&e)?, go)?)
 }
 
 /// Read channel `channel` of a SigMF recording (only the segment of `r`, if any).
@@ -1803,7 +1821,7 @@ fn read_sigmf(
     file: &std::path::Path,
 ) -> Result<sa_core::Signal> {
     let e = rec.extent();
-    rec.read_segment_with_progress(channel, r.segment(e.sample_rate, e.frames)?, &mut |_| {
+    rec.read_segment_with_progress(channel, r.segment(&e)?, &mut |_| {
         std::ops::ControlFlow::Continue(())
     })
     .with_context(|| format!("reading {}", file.display()))
@@ -2351,7 +2369,7 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         let f =
             RawFile::open(&a.file, fmt).with_context(|| format!("opening {}", a.file.display()))?;
         let e = f.extent();
-        let s = f.read_segment_with_progress(raw.segment(e.sample_rate, e.frames)?, go)?;
+        let s = f.read_segment_with_progress(raw.segment(&e)?, go)?;
         (fmt.short_description(), e, vec![("data".into(), s.samples)])
     } else {
         let w = open_wav(&a.file)?;
@@ -2360,7 +2378,7 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
             bail!("{}: the codec cannot be decoded", a.file.display());
         }
         let e = w.extent(ChannelSelection::LEFT);
-        let seg = raw.segment(e.sample_rate, e.frames)?;
+        let seg = raw.segment(&e)?;
         let mut parts = Vec::new();
         for c in 0..f.channels {
             let sel = ChannelSelection::Single(c);
@@ -2370,7 +2388,7 @@ fn info_segment(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
         (f.short_description(), e, parts)
     };
     let sr = e.sample_rate;
-    let seg = raw.segment(sr, e.frames)?.context("no segment")?;
+    let seg = raw.segment(&e)?.context("no segment")?;
     writeln!(out, "Format: {format}")?;
     writeln!(out, "Sample rate: {sr} Hz")?;
     writeln!(
@@ -2517,6 +2535,45 @@ mod tests {
         let mut out = Vec::new();
         run_command(cli.command, &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+
+    /// U-7: without --duration a segment runs to the end of the file but decodes at most the
+    /// 600 MB budget; an explicit --duration is not capped; past the end is an error.
+    #[test]
+    fn segment_without_duration_is_capped_at_the_budget() {
+        let cli = Cli::try_parse_from(["sa", "info", "x.cs16", "--start", "10"]).unwrap();
+        let Command::Info(a) = cli.command else {
+            panic!("not info")
+        };
+        let raw = a.raw.with_segment(&a.seg);
+        // 1 hour of 2 MS/s I/Q: 8 bytes per frame in memory.
+        let e = sa_io::Extent {
+            frames: 7_200_000_000,
+            frame_bytes: 4,
+            decoded_frame_bytes: 8,
+            sample_rate: 2e6,
+        };
+        let seg = raw.segment(&e).unwrap().unwrap();
+        assert_eq!(seg, sa_io::Segment::new(20_000_000, 75_000_000));
+        // A short tail: to the end.
+        let short = sa_io::Extent {
+            frames: 30_000_000,
+            ..e
+        };
+        let seg = raw.segment(&short).unwrap().unwrap();
+        assert_eq!(seg, sa_io::Segment::new(20_000_000, 10_000_000));
+        // An explicit duration is read as asked.
+        let raw = a.raw.with_segment(&SegArgs {
+            start: Some(10.0),
+            duration: Some(100.0),
+        });
+        let seg = raw.segment(&e).unwrap().unwrap();
+        assert_eq!(seg.len, 200_000_000);
+        let past = a.raw.with_segment(&SegArgs {
+            start: Some(1e6),
+            duration: None,
+        });
+        assert!(past.segment(&e).is_err());
     }
 
     #[test]
