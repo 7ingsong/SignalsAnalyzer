@@ -706,25 +706,29 @@ fn settings_file_edge_cases() {
         file_colors: false,
     };
     assert!(s.save_to(&dir_as_file).is_err());
-    // A read-only directory: save fails cleanly, no temporary left, old file intact.
-    let ro = d.join("ro");
-    std::fs::create_dir_all(&ro).unwrap();
-    let rf = ro.join("settings.json");
-    Settings::default().save_to(&rf).unwrap();
-    let mut perm = std::fs::metadata(&ro).unwrap().permissions();
-    use std::os::unix::fs::PermissionsExt;
-    perm.set_mode(0o555);
-    std::fs::set_permissions(&ro, perm.clone()).unwrap();
-    let res = s.save_to(&rf);
-    let names: Vec<_> = std::fs::read_dir(&ro)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    perm.set_mode(0o755);
-    std::fs::set_permissions(&ro, perm).unwrap();
-    assert!(res.is_err(), "save into a read-only dir succeeded?");
-    assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
-    assert_eq!(Settings::load_from(&rf), Settings::default());
+    // A read-only directory (Unix permissions): save fails cleanly, no temporary left, old
+    // file intact.
+    #[cfg(unix)]
+    {
+        let ro = d.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let rf = ro.join("settings.json");
+        Settings::default().save_to(&rf).unwrap();
+        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(0o555);
+        std::fs::set_permissions(&ro, perm.clone()).unwrap();
+        let res = s.save_to(&rf);
+        let names: Vec<_> = std::fs::read_dir(&ro)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&ro, perm).unwrap();
+        assert!(res.is_err(), "save into a read-only dir succeeded?");
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+        assert_eq!(Settings::load_from(&rf), Settings::default());
+    }
     // Unicode / spaces in the path, nested new directories: round trip.
     let deep = d.join("Signals Analyzer ü").join("a").join("settings.json");
     s.save_to(&deep).unwrap();

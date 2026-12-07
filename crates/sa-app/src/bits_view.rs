@@ -500,7 +500,9 @@ mod tests {
     use super::*;
 
     fn wait(w: &mut BitWin) {
-        for _ in 0..2000 {
+        // Generous: a loaded CI runner may take much longer than a desktop.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
             if w.is_settled() {
                 return;
             }
