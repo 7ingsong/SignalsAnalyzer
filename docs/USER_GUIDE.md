@@ -339,6 +339,10 @@ its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with t
 Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
 window frames are 4 points wide in the colour of their file.
 
+The mouse cursor follows one rule in every plot window: a crosshair where a click or drag
+sets markers, a resize cursor on a marker line, a hand on clickable items (OFDM channels and
+matrix cells, PhasePlane carrier peaks), a "not allowed" sign on a locked (red) marker.
+
 ### Lower toolbar
 
 The lower toolbar has SA's functions in SA's order. The tooltip of each button reads

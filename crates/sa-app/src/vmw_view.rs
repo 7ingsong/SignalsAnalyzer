@@ -714,6 +714,16 @@ impl VmwPanel {
                 self.set_period(t);
             }
         }
+        // Cursor (U-14): crosshair over the raster (a right-drag draws the slant line) and
+        // while drawing it.
+        crate::plot_cursor::apply(
+            ui.ctx(),
+            resp.hover_pos()
+                .map(|_| crate::plot_cursor::PlotHit::Select),
+            self.line
+                .filter(|_| resp.dragged_by(egui::PointerButton::Secondary))
+                .map(|_| crate::plot_cursor::PlotDrag::Select),
+        );
         if let Some(p) = resp.hover_pos() {
             let col = f64::from(p.x - rect.left()) / f64::from(rect.width());
             let row = ((p.y - rect.top()) / self.row_px as f32) as usize;

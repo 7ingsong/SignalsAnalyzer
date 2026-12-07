@@ -16,6 +16,7 @@ use sa_dsp::spectrum::{
     Averaging, MAX_FFT_LEN, MAX_SEGMENT, PeakRanking, PowerSpectrum, SpectralPeak, WelchParams,
 };
 
+use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::plot_util::max_pool;
 
 /// What the spectrum window asks the app to do.
@@ -414,6 +415,25 @@ impl SpectrumWin {
             if r.drag_stopped() {
                 drag = None;
             }
+            // Cursor (U-14): resize near Fl / Fu (the same 5-point pick as the drag start),
+            // crosshair elsewhere (a drag sets a new pair).
+            let hit = r.hover_pos().and(pointer).map(|p| {
+                let px = tr.position_from_point_x(p.x);
+                let lines = markers
+                    .map(|(a, c)| [tr.position_from_point_x(a), tr.position_from_point_x(c)]);
+                match lines.and_then(|l| crate::plot_cursor::nearest(px, l, 5.0)) {
+                    Some(_) => PlotHit::VMarker,
+                    None => PlotHit::Select,
+                }
+            });
+            let dragging = if drag.is_some() && r.dragged_by(PointerButton::Primary) {
+                Some(PlotDrag::VMarker)
+            } else if r.dragged_by(PointerButton::Middle) {
+                Some(PlotDrag::Pan)
+            } else {
+                None
+            };
+            (hit, dragging)
         });
         // Drag on the frequency scale (U-5): between Fl and Fu moves both, on one moves it,
         // elsewhere starts a new pair.
@@ -455,22 +475,24 @@ impl SpectrumWin {
             drag = None;
             self.move_both = None;
         }
-        // Cursor as on the sonogram's scales: between the markers → grab both, elsewhere
-        // (on a marker, or a new pair) → resize.
-        if xs.dragged() && self.move_both.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if xs.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        } else if let Some(p) = xs.hover_pos() {
+        // Cursor (U-14), as on the sonogram's scales: between the markers → grab both,
+        // elsewhere (on a marker, or a new pair) → resize. In the plot: after Plot::show, so it
+        // wins over egui_plot's own hover cursor.
+        crate::plot_cursor::apply(ui.ctx(), nav.plot.inner.0, nav.plot.inner.1);
+        let scale_hit = xs.hover_pos().map(|p| {
             let px =
                 markers.map(|(a, c)| (tr.position_from_point_x(a), tr.position_from_point_x(c)));
-            ui.ctx().set_cursor_icon(
-                match crate::markers::scale_hit(px, p.x, crate::markers::PICK_PX) {
-                    crate::markers::ScaleHit::Between => egui::CursorIcon::Grab,
-                    _ => egui::CursorIcon::ResizeHorizontal,
-                },
-            );
-        }
+            match crate::markers::scale_hit(px, p.x, crate::markers::PICK_PX) {
+                crate::markers::ScaleHit::Between => PlotHit::Pair,
+                _ => PlotHit::VMarker,
+            }
+        });
+        let scale_drag = xs.dragged().then_some(if self.move_both.is_some() {
+            PlotDrag::Pair
+        } else {
+            PlotDrag::VMarker
+        });
+        crate::plot_cursor::apply(ui.ctx(), scale_hit, scale_drag);
         // New markers: a double-click no longer brings back the old ones.
         if nav.plot.response.drag_started_by(PointerButton::Primary)
             || xs.drag_started_by(PointerButton::Primary)

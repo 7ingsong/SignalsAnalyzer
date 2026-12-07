@@ -27,6 +27,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 use super::{FIXED_COLOR, SonogramView, V_COLOR};
 use crate::markers::{self, Drag, ScaleHit, Zone};
 use crate::overview::{Overview, Trace};
+use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::plot_util::{Pyramid, SampleFn, SincPart, SincScratch, decimate, wants_sinc};
 
 /// Default height of the strip (points).
@@ -356,20 +357,25 @@ impl SonogramView {
         if resp.drag_stopped() {
             self.wave.drag = None;
         }
-        // Cursor: resize over a marker, crosshair elsewhere.
-        if let Some(p) = resp.hover_pos() {
-            let on_marker = !matches!(
-                markers::scale_hit(lines_v, p.x, markers::PICK_PX),
-                ScaleHit::Outside | ScaleHit::Between
-            );
-            let c = match self.wave.drag {
-                Some(Drag::Pan) => CursorIcon::Grabbing,
-                Some(_) => CursorIcon::ResizeHorizontal,
-                None if on_marker => CursorIcon::ResizeHorizontal,
-                None => CursorIcon::Crosshair,
-            };
-            ui.ctx().set_cursor_icon(c);
-        }
+        // Cursor (U-14, `plot_cursor`): resize over a marker, NotAllowed on the fixed (red)
+        // one, crosshair elsewhere (a drag sets a new pair, also between the markers).
+        let fixed_x = self
+            .fixed_v
+            .map(|f| self.t_to_x(rect, f.0 as f64 / self.sr()));
+        let hit = resp.hover_pos().map(|p| {
+            if fixed_x.is_some_and(|fx| (fx - p.x).abs() <= markers::PICK_PX) {
+                return PlotHit::Locked;
+            }
+            match markers::scale_hit(lines_v, p.x, markers::PICK_PX) {
+                ScaleHit::Outside | ScaleHit::Between => PlotHit::Select,
+                _ => PlotHit::VMarker,
+            }
+        });
+        let drag = self.wave.drag.filter(|_| resp.dragged()).map(|d| match d {
+            Drag::Pan => PlotDrag::Pan,
+            _ => PlotDrag::VMarker,
+        });
+        crate::plot_cursor::apply(ui.ctx(), hit, drag);
         // Double-click: this window's markers off, again: back on (U-2, as the sonogram).
         if resp.double_clicked() {
             markers::toggle(sel, &mut self.stash);

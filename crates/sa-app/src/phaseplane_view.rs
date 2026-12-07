@@ -909,6 +909,15 @@ impl PhasePlaneWin {
         if let Some(h) = resp.hover_pos() {
             self.hover = format!("F = {:.2}", f_of(h.x));
         }
+        // Cursor (U-14): a click picks the peak near the pointer as the carrier.
+        if !is_isd {
+            crate::plot_cursor::apply(
+                ui.ctx(),
+                resp.hover_pos()
+                    .map(|_| crate::plot_cursor::PlotHit::Clickable),
+                None,
+            );
+        }
         // A click on a peak sets the carrier (signal spectrum).
         if !is_isd
             && resp.clicked()
@@ -990,6 +999,15 @@ impl PhasePlaneWin {
         if let Some(q) = resp.hover_pos() {
             let d = ang_at(q);
             self.hover = format!("Angle_D = {:.1}°   Angle_I = {:.1}°", d.abs(), d);
+        }
+        // Cursor (U-14): a click adds an angle marker (crosshair) while there is room.
+        if self.angle_marks.len() < MAX_MARKS {
+            crate::plot_cursor::apply(
+                ui.ctx(),
+                resp.hover_pos()
+                    .map(|_| crate::plot_cursor::PlotHit::Select),
+                None,
+            );
         }
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()

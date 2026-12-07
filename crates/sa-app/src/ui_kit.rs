@@ -499,6 +499,8 @@ pub mod harness {
     pub struct Harness {
         pub ctx: egui::Context,
         time: f64,
+        /// Mouse cursor requested by the last frame.
+        pub cursor: egui::CursorIcon,
     }
 
     impl Harness {
@@ -506,6 +508,7 @@ pub mod harness {
             Harness {
                 ctx: egui::Context::default(),
                 time: 0.0,
+                cursor: egui::CursorIcon::Default,
             }
         }
 
@@ -519,6 +522,7 @@ pub mod harness {
                 ..Default::default()
             };
             let out = self.ctx.run_ui(input, |ui| f(ui));
+            self.cursor = out.platform_output.cursor_icon;
             out.drop_without_applying_deltas();
         }
 

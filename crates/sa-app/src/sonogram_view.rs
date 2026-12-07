@@ -55,6 +55,7 @@ use crate::commands::Command;
 use crate::info_overlay::{self, Shared};
 use crate::markers::{self, Drag, LinePos, Zone};
 use crate::overview::Overview;
+use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::sa_icons::{Icon, icon_button};
 use crate::view_state::{Range, ViewState};
 
@@ -1553,44 +1554,77 @@ impl SonogramView {
                 r.push_str(&format!("   (X^{n} of {})", format_hz(real, 2)));
             }
         }
-        // Cursor: resize over a marker line (and while dragging one), crosshair elsewhere.
-        let cursor = match self.drag {
-            Some(Drag::V(_)) => Some(CursorIcon::ResizeHorizontal),
-            Some(Drag::H(_)) => Some(CursorIcon::ResizeVertical),
-            Some(Drag::MoveV { .. } | Drag::MoveH { .. }) => Some(CursorIcon::Grabbing),
-            Some(Drag::Rect { .. }) => Some(CursorIcon::Crosshair),
-            Some(Drag::Pan) => Some(CursorIcon::Grabbing),
-            Some(Drag::Thumb(_)) => None,
-            None if self.label_drag.is_some() => Some(CursorIcon::Grabbing),
-            None => hover.map(|p| {
-                if self.label_at(p).is_some() {
-                    return CursorIcon::Grab;
-                }
-                match markers::hit_test(&lines, p.x, p.y, markers::PICK_PX) {
-                    Some(l) if l.is_v() => CursorIcon::ResizeHorizontal,
-                    Some(_) => CursorIcon::ResizeVertical,
-                    None => CursorIcon::Crosshair,
-                }
-            }),
-        };
-        // Scales (U-5): between the markers → grab both, on a marker → resize.
+        // Scales (U-5): the marker under a press on a scale (drag start below).
         let scale_hit = |zone: Zone, p: Pos2| match zone {
             Zone::TimeAxis => markers::scale_hit(lines.v, p.x, markers::PICK_PX),
             _ => markers::scale_hit(lines.h, p.y, markers::PICK_PX),
         };
-        let scale_cursor = |zone: Zone, p: Pos2| match scale_hit(zone, p) {
-            markers::ScaleHit::Between => CursorIcon::Grab,
-            _ if zone == Zone::TimeAxis => CursorIcon::ResizeHorizontal,
-            _ => CursorIcon::ResizeVertical,
+        // Cursor (U-14, `plot_cursor`): the same hit rules as the drag start below.
+        let fixed_x = self
+            .fixed_v
+            .map(|f| fixed_edge_x(plot, self.t_to_x(plot, f.0 as f64 / self.sr())));
+        let on_fixed = |x: f32| fixed_x.is_some_and(|fx| (fx - x).abs() <= markers::PICK_PX);
+        // A scale (or the plot's top / right band): between the markers a drag moves both,
+        // on one or elsewhere it moves / sets one end. With a fixed V marker the time scale
+        // anchors there (the other marker follows).
+        let scale_cursor = |zone: Zone, p: Pos2| match zone {
+            Zone::TimeAxis if on_fixed(p.x) => PlotHit::Locked,
+            Zone::TimeAxis if self.fixed_v.is_some() => PlotHit::VMarker,
+            Zone::TimeAxis => match markers::scale_hit(lines.v, p.x, markers::PICK_PX) {
+                markers::ScaleHit::Between => PlotHit::Pair,
+                _ => PlotHit::VMarker,
+            },
+            _ => match markers::scale_hit(lines.h, p.y, markers::PICK_PX) {
+                markers::ScaleHit::Between => PlotHit::Pair,
+                _ => PlotHit::HMarker,
+            },
         };
-        if let (true, None, Some(p)) = (fresp.hovered(), self.drag, fresp.hover_pos()) {
-            ui.ctx().set_cursor_icon(scale_cursor(Zone::FreqAxis, p));
-        } else if let (true, None, Some(p)) = (tresp.hovered(), self.drag, tresp.hover_pos()) {
-            ui.ctx().set_cursor_icon(scale_cursor(Zone::TimeAxis, p));
-        } else if let Some(c) = cursor
-            && (hover.is_some() || self.drag.is_some())
-        {
-            ui.ctx().set_cursor_icon(c);
+        let mods_now = ui.input(|i| i.modifiers);
+        let plot_hit = |p: Pos2| {
+            if self.label_at(p).is_some() {
+                return PlotHit::Movable;
+            }
+            let hit = markers::hit_test(&lines, p.x, p.y, markers::PICK_PX);
+            let plain = !mods_now.shift && !mods_now.command;
+            match (edge_zone(plot, p).filter(|_| plain), hit) {
+                (Some(Zone::TimeAxis), None) => return scale_cursor(Zone::TimeAxis, p),
+                (Some(Zone::TimeAxis), Some(l)) if l.is_v() => {
+                    return scale_cursor(Zone::TimeAxis, p);
+                }
+                (Some(Zone::FreqAxis), None) => return scale_cursor(Zone::FreqAxis, p),
+                (Some(Zone::FreqAxis), Some(l)) if !l.is_v() => {
+                    return scale_cursor(Zone::FreqAxis, p);
+                }
+                _ => {}
+            }
+            if on_fixed(p.x) && hit.is_none_or(|l| l.is_v()) {
+                return PlotHit::Locked;
+            }
+            match hit {
+                Some(l) if l.is_v() => PlotHit::VMarker,
+                Some(_) => PlotHit::HMarker,
+                None => PlotHit::Select,
+            }
+        };
+        let hit = if let Some(p) = fresp.hover_pos() {
+            Some(scale_cursor(Zone::FreqAxis, p))
+        } else if let Some(p) = tresp.hover_pos() {
+            Some(scale_cursor(Zone::TimeAxis, p))
+        } else {
+            hover.map(plot_hit)
+        };
+        let drag = match self.drag {
+            Some(Drag::V(_)) => Some(PlotDrag::VMarker),
+            Some(Drag::H(_)) => Some(PlotDrag::HMarker),
+            Some(Drag::MoveV { .. } | Drag::MoveH { .. }) => Some(PlotDrag::Pair),
+            Some(Drag::Rect { .. }) => Some(PlotDrag::Select),
+            Some(Drag::Pan) => Some(PlotDrag::Pan),
+            Some(Drag::Thumb(_)) => None,
+            None => self.label_drag.map(|_| PlotDrag::Pair),
+        };
+        // A thumb drag keeps the scroll bar's own cursor.
+        if !matches!(self.drag, Some(Drag::Thumb(_))) {
+            crate::plot_cursor::apply(ui.ctx(), hit, drag);
         }
 
         // Wheel / trackpad / pinch (U-10, the rule of every plot): scroll pans time, pinch
