@@ -255,9 +255,9 @@ Sessions remember the check box, the height and the I/Q choice of every window.
 **Sinc interpolation in time plots (U-9).** The WF window, the Waveform strip, the FSK
 demodulator's trace and the OFDM review plot draw the signal between its samples by the
 Whittaker–Shannon reconstruction once one sample is 4 points wide or more: a Kaiser-windowed
-sinc of ±32 samples, exact at the samples (a tone below 0.4 × the sample rate is drawn to
-better than 0.1 % of its amplitude). For |I+jQ| I and Q are interpolated first. Near the
-first and last 32 samples the record is extended with zeros. This is only a display: the
+sinc of ±32 samples; the line passes through every sample (a tone below 0.4 × the sample rate is drawn to
+better than 0.1 % of its amplitude). For |I+jQ| I and Q are interpolated first. At the
+start and end the record is mirrored, so the line does not ring towards zero there. This is only a display: the
 measurements and the data are unchanged.
 
 ### Info overlay
@@ -344,7 +344,7 @@ The lower toolbar has SA's functions in SA's order. The tooltip of each button r
 | 11 | Quadrature amplitude detector (AmpDet) | 23 | R: Resample |
 | 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional) |
 | – | dT (derivative) | 25 | S: Shift spectrum |
-| 13 | xⁿ: Harmonics | | |
+| 13 | xⁿ: Harmonics | – | After 25: Shift & resample to H band (step + R), Remove DC offset ("DC" struck through, ⇧⌘D) |
 
 The functions that SA's panel does not have are in the **Tools** menu: Spectrum, X^N: suggest
 n-Ary, Edge, Waveform strip, Palette, Signal info, History, Open bit stream..., and the
@@ -419,7 +419,7 @@ window is never changed. The lower toolbar shows short labels; the table uses th
 | Resample | 23 + value | Fractional target SR (e.g. 8061.58); polyphase windowed sinc, ≥ 90 dB | – |
 | Shift spectrum | 25 + value | Shift by a fractional Δf (real signals via the analytic signal) | – |
 | Shift & resample to H band | step + R icon (⇧⌘R) | The H band fills the whole axis of the result, lower marker at the bottom edge: real → 0…Δf at SR = 2·Δf, I/Q → −Δf/2…Δf/2 at SR = Δf (SR rounded up to whole Hz) | H |
-| Remove DC offset | Tools ▸ Lower toolbar (⇧⌘D) | Subtract the exact mean of the whole record (I and Q separately); only 0 Hz changes, no filter, no transient. Info shows the removed offset | – |
+| Remove DC offset | "DC" icon at the end of the lower toolbar, or Tools ▸ Lower toolbar (⇧⌘D) | Subtract the exact mean of the whole record (I and Q separately); only 0 Hz changes, no filter, no transient. Info shows the removed offset | – |
 | Play | 6 / 7 | Play the V fragment or the whole file on the default audio device; any other action stops it | – |
 
 **Edge** (Tools ▸ Edge) sets the transition width of the band operations. The default, *auto*,

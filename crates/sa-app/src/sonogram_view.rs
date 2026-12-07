@@ -284,6 +284,9 @@ pub struct SonogramView {
     /// The Waveform check box of the last frame (tests).
     #[cfg_attr(not(test), allow(dead_code))]
     last_wave_box: Rect,
+    /// The Remove DC offset button of the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_dc_button: Rect,
     /// Info overlay on (the Info checkbox).
     pub info_on: bool,
     /// HRes checkbox (SA's sharpening along frequency, a display post-process).
@@ -412,6 +415,7 @@ impl SonogramView {
             wave,
             wave_in_bottom: 0.0,
             last_wave_box: Rect::NOTHING,
+            last_dc_button: Rect::NOTHING,
             info_on: true,
             hres: false,
             hres_worker: None,
@@ -675,6 +679,12 @@ impl SonogramView {
     #[cfg(test)]
     pub fn last_wave_box(&self) -> Rect {
         self.last_wave_box
+    }
+
+    /// The lower toolbar's Remove DC offset button of the last frame (tests).
+    #[cfg(test)]
+    pub fn last_dc_button(&self) -> Rect {
+        self.last_dc_button
     }
 
     /// Visible time span (s), for a derived WF window (U-4).
@@ -2576,6 +2586,26 @@ impl SonogramView {
                 sel,
                 actions,
             );
+            // Remove DC offset (U-1, user request): the same as Tools ▸ Lower toolbar ▸
+            // Remove DC offset.
+            let dc = Operation::new(OpKind::RemoveDc);
+            let check = dc.check(signal, sel);
+            let r = ui.scope(|ui| {
+                tool_key(
+                    ui,
+                    Icon::RemoveDc,
+                    None,
+                    "Remove DC offset (⇧⌘D): subtract the mean of the record (I and Q \
+                     separately)",
+                    "",
+                    check,
+                    None,
+                )
+            });
+            self.last_dc_button = r.response.rect;
+            if r.inner {
+                actions.push(ViewAction::Op(dc));
+            }
         })
             });
     }

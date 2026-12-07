@@ -264,69 +264,143 @@ pub fn wants_sinc(samples: f64, px: f64) -> bool {
 /// A series read sample by sample (`get(i)`).
 pub type SampleFn<'a> = &'a dyn Fn(usize) -> f32;
 
-/// Buffers of [`sinc_points`], kept by a view between frames (no allocation per frame once
-/// they have grown to the plot width).
+/// Which trace of a reconstruction ([`SincScratch::points`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SincPart {
+    /// The series (real), or I.
+    I,
+    /// Q (needs the Q series in [`SincScratch::eval`]).
+    Q,
+    /// `|I + jQ|` from the reconstructed I and Q.
+    Mag,
+}
+
+/// Most grid points per sample.
+const MAX_SUB: usize = 512;
+
+/// The reconstruction of a view (U-9) and its buffers, kept by a view between frames: once
+/// they have grown to the plot width the reconstruction itself allocates nothing.
+///
+/// The evaluation grid has `sub = ⌈points per sample⌉` points per sample and starts at a
+/// sample, so **every sample position is a vertex** of the drawn line and has exactly the
+/// sample's value (the line goes through the samples).
 #[derive(Debug, Default, Clone)]
 pub struct SincScratch {
     i: Vec<f32>,
     q: Vec<f32>,
-    /// The points of the last call.
+    has_q: bool,
+    /// First sample of the grid and grid points per sample.
+    n0: i64,
+    sub: usize,
+    /// The points of the last [`SincScratch::points`] / [`sinc_points`] call:
+    /// `[sample position, value]`.
     pub pts: Vec<[f64; 2]>,
 }
 
-/// The reconstruction of `get` — or, with `q`, of `|get + j·q|` from the reconstructed I and
-/// Q (U-9) — over the sample positions `(lo, hi)` at `n + 1` evenly spaced points, clipped to
-/// `[clip.0, clip.1]` (sample positions; never past the series `[0, len − 1]`). The points
-/// `[sample position, value]` are left in `scratch.pts`.
-pub fn sinc_points(
-    len: usize,
-    get: &dyn Fn(usize) -> f32,
-    q: Option<&dyn Fn(usize) -> f32>,
-    (lo, hi): (f64, f64),
-    clip: (f64, f64),
-    n: usize,
-    scratch: &mut SincScratch,
-) {
-    scratch.pts.clear();
-    if len == 0 || n == 0 {
-        return;
-    }
-    let lo = lo.max(clip.0).max(0.0);
-    let hi = hi.min(clip.1).min((len - 1) as f64);
-    if !(lo.is_finite() && hi.is_finite()) || hi < lo {
-        return;
-    }
-    let dt = (hi - lo) / n as f64;
-    let m = n + 1;
-    scratch.i.resize(m, 0.0);
-    sa_dsp::sinc::sinc_fill(len, get, lo, dt, &mut scratch.i);
-    if let Some(q) = q {
-        scratch.q.resize(m, 0.0);
-        sa_dsp::sinc::sinc_fill(len, q, lo, dt, &mut scratch.q);
-        for (a, b) in scratch.i.iter_mut().zip(&scratch.q) {
-            *a = a.hypot(*b);
+impl SincScratch {
+    /// Reconstruct `get` (and `q`, for I/Q) over the sample positions `(lo, hi)` widened to
+    /// whole samples, clipped to `[clip.0, clip.1]` and to the series `[0, len − 1]`, with
+    /// `px_per_sample` points per sample on screen.
+    pub fn eval(
+        &mut self,
+        len: usize,
+        get: SampleFn<'_>,
+        q: Option<SampleFn<'_>>,
+        (lo, hi): (f64, f64),
+        clip: (f64, f64),
+        px_per_sample: f64,
+    ) {
+        self.i.clear();
+        self.q.clear();
+        self.has_q = q.is_some();
+        if len == 0 {
+            return;
+        }
+        let lo = lo.max(clip.0).max(0.0).floor();
+        let hi = hi.min(clip.1).min((len - 1) as f64).ceil();
+        if !(lo.is_finite() && hi.is_finite()) || hi < lo {
+            return;
+        }
+        let sub = if px_per_sample.is_finite() {
+            (px_per_sample.ceil().max(1.0) as usize).min(MAX_SUB)
+        } else {
+            1
+        };
+        let m = (hi - lo) as usize * sub + 1;
+        self.n0 = lo as i64;
+        self.sub = sub;
+        self.i.resize(m, 0.0);
+        sa_dsp::sinc::sinc_fill_grid(len, get, self.n0, sub, &mut self.i);
+        if let Some(q) = q {
+            self.q.resize(m, 0.0);
+            sa_dsp::sinc::sinc_fill_grid(len, q, self.n0, sub, &mut self.q);
         }
     }
-    scratch.pts.extend(
-        scratch
-            .i
-            .iter()
-            .enumerate()
-            .map(|(k, &v)| [lo + k as f64 * dt, f64::from(v)]),
-    );
+
+    /// The points of one trace of the last [`SincScratch::eval`], left in `self.pts`.
+    /// [`SincPart::Q`] / [`SincPart::Mag`] without a Q series give nothing.
+    pub fn points(&mut self, part: SincPart) -> &[[f64; 2]] {
+        self.pts.clear();
+        let (n0, sub) = (self.n0 as f64, self.sub.max(1));
+        let x = |j: usize| n0 + (j / sub) as f64 + (j % sub) as f64 / sub as f64;
+        match part {
+            SincPart::I => self.pts.extend(
+                self.i
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| [x(j), f64::from(v)]),
+            ),
+            SincPart::Q if self.has_q => self.pts.extend(
+                self.q
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| [x(j), f64::from(v)]),
+            ),
+            SincPart::Mag if self.has_q => self.pts.extend(
+                self.i
+                    .iter()
+                    .zip(&self.q)
+                    .enumerate()
+                    .map(|(j, (&a, &b))| [x(j), f64::from(a.hypot(b))]),
+            ),
+            _ => {}
+        }
+        &self.pts
+    }
+}
+
+/// [`SincScratch::eval`] and the points of `get` — or, with `q`, of `|get + j·q|` from the
+/// reconstructed I and Q (U-9) — left in `scratch.pts`.
+pub fn sinc_points(
+    len: usize,
+    get: SampleFn<'_>,
+    q: Option<SampleFn<'_>>,
+    range: (f64, f64),
+    clip: (f64, f64),
+    px_per_sample: f64,
+    scratch: &mut SincScratch,
+) {
+    scratch.eval(len, get, q, range, clip, px_per_sample);
+    scratch.points(if q.is_some() {
+        SincPart::Mag
+    } else {
+        SincPart::I
+    });
 }
 
 /// U-9 inside an egui_plot closure (FSK trace, OFDM review) whose X is `x = x0 + i·dx` for
 /// sample `i`: `Some(points in plot coordinates)` when the view is zoomed in past
-/// [`SINC_PX_PER_SAMPLE`], else `None` (draw the samples as before). The view of the last
-/// frame ± one span is covered, so this frame's pan or zoom stays drawn; `used` receives the
-/// X bounds the decision was made on — pass it to [`sinc_settle`] after the plot.
+/// [`SINC_PX_PER_SAMPLE`], else `None` (draw the samples as before). The line passes through
+/// every sample. The view of the last frame ± one span is covered, so this frame's pan or
+/// zoom stays drawn; `used` receives the X bounds the decision was made on — pass it to
+/// [`sinc_settle`] after the plot. The reconstruction reuses `scratch`, but the returned
+/// `Vec` is new every frame: egui_plot takes ownership of its points.
 #[allow(clippy::too_many_arguments)]
 pub fn plot_sinc(
     pu: &egui_plot::PlotUi<'_>,
     len: usize,
     (x0, dx): (f64, f64),
-    get: &dyn Fn(usize) -> f32,
+    get: SampleFn<'_>,
     clip: (usize, usize),
     scratch: &mut SincScratch,
     used: &mut Option<(f64, f64)>,
@@ -344,14 +418,13 @@ pub fn plot_sinc(
         return None;
     }
     let span = s1 - s0;
-    let n = (3.0 * px).ceil() as usize;
     sinc_points(
         len,
         get,
         None,
         (s0 - span, s1 + span),
         (clip.0 as f64, clip.1.saturating_sub(1) as f64),
-        n,
+        px / span,
         scratch,
     );
     Some(scratch.pts.iter().map(|p| [x0 + p[0] * dx, p[1]]).collect())
@@ -834,61 +907,86 @@ mod tests {
         );
     }
 
-    /// U-9: the points of the reconstruction stay inside the series and the clip range, hit
-    /// the samples exactly, and |I + jQ| comes from the interpolated parts.
+    /// U-9: the line of the reconstruction passes through every sample (each integer
+    /// position in the range is a vertex with the sample's value), stays inside the series
+    /// and the clip range, and |I + jQ| comes from the interpolated parts.
     #[test]
-    fn sinc_points_clip_and_magnitude() {
+    fn sinc_points_through_the_samples() {
         assert!(wants_sinc(100.0, 400.0));
         assert!(!wants_sinc(100.0, 399.0));
         assert!(!wants_sinc(0.0, 400.0));
-        let v: Vec<f32> = (0..64).map(|i| (i as f32 * 0.3).sin()).collect();
+        // A 0.4·fs tone: the worst case for a grid that misses the samples.
+        let v: Vec<f32> = (0..64)
+            .map(|i| (i as f32 * 0.8 * std::f32::consts::PI + 0.3).sin())
+            .collect();
         let mut sc = SincScratch::default();
+        for pps in [4.0, 5.3, 17.0, 64.0] {
+            sinc_points(
+                v.len(),
+                &|i| v[i],
+                None,
+                (10.3, 30.7),
+                (0.0, 63.0),
+                pps,
+                &mut sc,
+            );
+            for (n, &x) in v.iter().enumerate().take(32).skip(10) {
+                let hit = sc.pts.iter().find(|p| p[0] == n as f64);
+                assert_eq!(
+                    hit.map(|p| p[1]),
+                    Some(f64::from(x)),
+                    "pps {pps}: sample {n} is a vertex"
+                );
+            }
+            let sub = pps.ceil() as usize;
+            assert_eq!(sc.pts.len(), 21 * sub + 1, "pps {pps}");
+            assert!(sc.pts.windows(2).all(|w| w[1][0] > w[0][0]));
+        }
         sinc_points(
             v.len(),
             &|i| v[i],
             None,
             (-10.0, 80.0),
             (0.0, 63.0),
-            63,
+            4.0,
             &mut sc,
         );
-        assert_eq!(sc.pts.len(), 64);
-        assert_eq!(sc.pts[0], [0.0, f64::from(v[0])]);
-        for (k, p) in sc.pts.iter().enumerate() {
-            assert!((p[0] - k as f64).abs() < 1e-9);
-        }
+        assert_eq!(sc.pts.first().unwrap()[0], 0.0);
+        assert_eq!(sc.pts.last().unwrap()[0], 63.0);
         sinc_points(
             v.len(),
             &|i| v[i],
             None,
             (10.0, 20.0),
             (12.0, 15.0),
-            30,
+            8.0,
             &mut sc,
         );
-        assert!(sc.pts.iter().all(|p| p[0] >= 12.0 && p[0] <= 15.0 + 1e-9));
-        // A complex tone: constant magnitude.
+        assert!(sc.pts.iter().all(|p| p[0] >= 12.0 && p[0] <= 15.0));
+        // A complex tone: constant magnitude; I, Q and |z| from one evaluation.
         let (re, im): (Vec<f32>, Vec<f32>) = (0..400)
             .map(|i| {
                 let a = i as f32 * 0.9;
                 (0.5 * a.cos(), 0.5 * a.sin())
             })
             .unzip();
-        sinc_points(
+        sc.eval(
             400,
             &|i| re[i],
             Some(&|i| im[i]),
             (150.0, 160.0),
             (0.0, 399.0),
-            97,
-            &mut sc,
+            9.7,
         );
         assert!(
-            sc.pts.iter().all(|p| (p[1] - 0.5).abs() < 1e-3),
-            "{:?}",
-            sc.pts
+            sc.points(SincPart::Mag)
+                .iter()
+                .all(|p| (p[1] - 0.5).abs() < 1e-3)
         );
-        sinc_points(0, &|i| v[i], None, (0.0, 1.0), (0.0, 1.0), 4, &mut sc);
+        let q = sc.points(SincPart::Q).to_vec();
+        assert_eq!(q[0], [150.0, f64::from(im[150])]);
+        assert_eq!(sc.points(SincPart::I)[10], [151.0, f64::from(re[151])]);
+        sinc_points(0, &|i| v[i], None, (0.0, 1.0), (0.0, 1.0), 4.0, &mut sc);
         assert!(sc.pts.is_empty());
     }
 }

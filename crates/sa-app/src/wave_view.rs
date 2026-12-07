@@ -1109,35 +1109,37 @@ impl WaveView {
             [TRACE; 3]
         };
         let px = (w as usize).max(16);
+        // Zoomed in past 4 points per sample: the band-limited reconstruction (U-9), computed
+        // once per frame for I and Q (|z| from the reconstructed I and Q); every sample is a
+        // vertex of the line.
+        let sinc = crate::plot_util::wants_sinc(w * v.spp, w);
+        if sinc && self.len > 0 && shows.iter().any(|s| *s) {
+            let samples = &signal.samples;
+            let (re, im) = (|i| comp(samples, 0, i), |i| comp(samples, 1, i));
+            let q: Option<crate::plot_util::SampleFn<'_>> =
+                (self.kind == SignalKind::Complex).then_some(&im);
+            self.sinc.eval(
+                self.len,
+                &re,
+                q,
+                (v.x0, v.x0 + w * v.spp),
+                (0.0, self.len as f64),
+                1.0 / v.spp,
+            );
+        }
         for (c, show) in shows.iter().enumerate() {
             if !*show || self.len == 0 {
                 continue;
             }
             let samples = &signal.samples;
             let raw = |i: usize| comp(samples, c, i);
-            // Zoomed in past 4 points per sample: the band-limited reconstruction (U-9; |z|
-            // from the reconstructed I and Q).
             let dec;
-            let pts: &[[f64; 2]] = if crate::plot_util::wants_sinc(w * v.spp, w) {
-                let (re, im) = (|i| comp(samples, 0, i), |i| comp(samples, 1, i));
-                let (get, q): (
-                    crate::plot_util::SampleFn<'_>,
-                    Option<crate::plot_util::SampleFn<'_>>,
-                ) = if c == 2 {
-                    (&re, Some(&im))
-                } else {
-                    (&raw, None)
-                };
-                crate::plot_util::sinc_points(
-                    self.len,
-                    get,
-                    q,
-                    (v.x0, v.x0 + w * v.spp),
-                    (0.0, self.len as f64),
-                    px,
-                    &mut self.sinc,
-                );
-                &self.sinc.pts
+            let pts: &[[f64; 2]] = if sinc {
+                self.sinc.points(match c {
+                    0 => crate::plot_util::SincPart::I,
+                    1 => crate::plot_util::SincPart::Q,
+                    _ => crate::plot_util::SincPart::Mag,
+                })
             } else {
                 dec = decimate(
                     self.len,

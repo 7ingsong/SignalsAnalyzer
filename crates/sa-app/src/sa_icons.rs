@@ -71,6 +71,8 @@ pub enum Icon {
     Shift,
     /// Shift & resample to the H band (step down + R; not an SA function).
     ShiftResample,
+    /// Remove DC offset ("DC" struck through; U-1, not an SA function).
+    RemoveDc,
     /// Harmonics window: start the calculation (Stⁿ).
     Stn,
 }
@@ -78,7 +80,7 @@ pub enum Icon {
 impl Icon {
     /// Every icon (tests).
     #[cfg(test)]
-    pub const ALL: [Icon; 30] = [
+    pub const ALL: [Icon; 31] = [
         Icon::Stn,
         Icon::ZoomIn,
         Icon::ZoomBack,
@@ -109,6 +111,7 @@ impl Icon {
         Icon::Resample,
         Icon::Shift,
         Icon::ShiftResample,
+        Icon::RemoveDc,
     ];
 }
 
@@ -450,6 +453,10 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, enabled: bool) {
             let pts = vec![at(0.05, 0.15), at(0.3, 0.15), at(0.3, 0.85), at(0.5, 0.85)];
             p.add(Shape::line(pts, s(1.6, blue)));
             text(at(0.76, 0.5), "R", 12.0, blue);
+        }
+        Icon::RemoveDc => {
+            text(c, "DC", 11.0, blue);
+            p.line_segment([at(0.1, 0.9), at(0.9, 0.1)], s(1.6, red));
         }
         Icon::Stn => {
             text(at(0.4, 0.58), "St", 13.0, blue);

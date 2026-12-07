@@ -10,9 +10,11 @@
 //!   1e-3 of its amplitude (tested at 0.02·fs … 0.4·fs), away from the ends of the
 //!   series.
 //!
-//! **Edges:** samples outside `[0, len)` count as **zero** (zero padding): the reconstruction
-//! within 32 samples of an end rings slightly (it is still exact at the samples); positions
-//! more than 32 samples outside the series are 0.
+//! **Edges:** the series is extended by **even (mirror) symmetry** about its first and last
+//! samples (`x[−n] = x[n]`, `x[len − 1 + n] = x[len − 1 − n]`, repeated for series shorter
+//! than the kernel), so a constant or slowly varying signal stays flat up to its ends — no
+//! ringing towards zero. It is still exact at every sample. Positions outside `[0, len − 1]`
+//! read the mirrored series (the plots never draw there).
 //!
 //! The kernel is read from a table of 1024 phases per sample with linear interpolation
 //! (built once; error < 1e-6 per tap), so a position costs 64 multiply-adds and the series is
@@ -67,39 +69,50 @@ fn k_tab(tab: &[f32], x: f64) -> f64 {
     f64::from(tab[i]) * (1.0 - f) + f64::from(tab[i + 1]) * f
 }
 
+/// Index of the even (mirror) extension: `n` folded into `[0, len)` (period `2·(len − 1)`).
+#[inline]
+fn mirror(n: i64, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let p = 2 * (len as i64 - 1);
+    let m = n.rem_euclid(p);
+    if m < len as i64 {
+        m as usize
+    } else {
+        (p - m) as usize
+    }
+}
+
 #[inline]
 fn eval(tab: &[f32], len: usize, get: &impl Fn(usize) -> f32, t: f64) -> f32 {
-    if !t.is_finite() || len == 0 {
-        return 0.0;
-    }
-    let h = HALF_TAPS as f64;
-    if t <= -h || t >= len as f64 - 1.0 + h {
+    if !t.is_finite() || len == 0 || t.abs() > 1e15 {
         return 0.0;
     }
     let n0 = t.floor();
     if t == n0 {
         // Exact at the samples (the kernel is 1 at 0 and 0 at the other integers).
-        return if t >= 0.0 && (t as usize) < len {
-            get(t as usize)
-        } else {
-            0.0
-        };
+        return get(mirror(n0 as i64, len));
     }
     // Taps n0 − 31 … n0 + 32: offsets t − n in (−32, 32).
-    let lo = (n0 - (h - 1.0)).max(0.0) as usize;
-    let hi = ((n0 + h) as i64).min(len as i64 - 1);
-    if hi < lo as i64 {
-        return 0.0;
-    }
+    let h = HALF_TAPS as i64;
+    let a = n0 as i64 - (h - 1);
+    let b = n0 as i64 + h;
     let mut acc = 0.0f64;
-    for n in lo..=hi as usize {
-        acc += f64::from(get(n)) * k_tab(tab, t - n as f64);
+    if a >= 0 && b < len as i64 {
+        for n in a..=b {
+            acc += f64::from(get(n as usize)) * k_tab(tab, t - n as f64);
+        }
+    } else {
+        for n in a..=b {
+            acc += f64::from(get(mirror(n, len))) * k_tab(tab, t - n as f64);
+        }
     }
     acc as f32
 }
 
 /// The reconstruction of the series `get(0) … get(len − 1)` at the fractional sample
-/// position `t` (zero padding outside the series).
+/// position `t` (mirror extension outside the series).
 pub fn sinc_at(len: usize, get: impl Fn(usize) -> f32, t: f64) -> f32 {
     eval(table(), len, &get, t)
 }
@@ -110,6 +123,25 @@ pub fn sinc_fill(len: usize, get: impl Fn(usize) -> f32, t0: f64, dt: f64, out: 
     let tab = table();
     for (k, o) in out.iter_mut().enumerate() {
         *o = eval(tab, len, &get, t0 + k as f64 * dt);
+    }
+}
+
+/// [`sinc_at`] on a grid of `sub` points per sample starting at the sample `n0`:
+/// `out[j]` is the value at `n0 + j / sub` (`j / sub` exact: every `sub`-th point is a
+/// sample position and returns that sample exactly — a polyline through these points passes
+/// through every sample).
+pub fn sinc_fill_grid(
+    len: usize,
+    get: impl Fn(usize) -> f32,
+    n0: i64,
+    sub: usize,
+    out: &mut [f32],
+) {
+    let tab = table();
+    let sub = sub.max(1);
+    for (j, o) in out.iter_mut().enumerate() {
+        let t = (n0 + (j / sub) as i64) as f64 + (j % sub) as f64 / sub as f64;
+        *o = eval(tab, len, &get, t);
     }
 }
 
@@ -165,7 +197,7 @@ mod tests {
             let (amp, ph) = (0.8, 0.4);
             let x = real(sa_gen::tone(sr, n, f, amp, ph));
             let get = |i: usize| x[i];
-            // Away from the ends (zero padding rings within 32 samples of them).
+            // Away from the ends (the mirror extension bends a tone within 32 samples of them).
             let t0 = 100.0;
             let dt = 0.013;
             let mut out = vec![0.0; 120_000];
@@ -199,25 +231,43 @@ mod tests {
     }
 
     #[test]
-    fn edges_are_zero_padded() {
+    fn edges_are_mirrored() {
         let x = vec![1.0f32; 100];
         let get = |i: usize| x[i];
-        // Exact at the end samples, zero far outside, finite and bounded near the ends.
+        // A constant stays flat up to the ends (no ringing towards zero).
+        let mut out = vec![0.0; 99 * 16 + 1];
+        sinc_fill_grid(100, get, 0, 16, &mut out);
+        let worst = out.iter().fold(0.0f32, |a, &v| a.max((v - 1.0).abs()));
+        assert!(worst < 2e-3, "{worst}");
         assert_eq!(sinc_at(100, get, 0.0), 1.0);
         assert_eq!(sinc_at(100, get, 99.0), 1.0);
-        assert_eq!(sinc_at(100, get, -32.0), 0.0);
-        assert_eq!(sinc_at(100, get, 131.0), 0.0);
-        assert_eq!(sinc_at(100, get, -5.0), 0.0, "integer outside: the padding");
-        // Half a sample outside an end: about half the step (the zero-padded edge).
-        let v = sinc_at(100, get, -0.5);
-        assert!(v > 0.3 && v < 0.7, "{v}");
-        // In the middle the DC level is kept.
-        assert!((sinc_at(100, get, 50.5) - 1.0).abs() < 2e-3);
+        // The mirror: x[-n] = x[n], x[len-1+n] = x[len-1-n].
+        let r: Vec<f32> = (0..50).map(|i| i as f32).collect();
+        let g = |i: usize| r[i];
+        assert_eq!(sinc_at(50, g, -3.0), 3.0);
+        assert_eq!(sinc_at(50, g, 52.0), 46.0);
+        assert!((sinc_at(50, g, -0.5) - sinc_at(50, g, 0.5)).abs() < 1e-6);
+        assert_eq!(mirror(-1, 1), 0);
+        assert_eq!(mirror(7, 3), 1);
         // Degenerate inputs.
         assert_eq!(sinc_at(0, get, 0.5), 0.0);
         assert_eq!(sinc_at(100, get, f64::NAN), 0.0);
         let one = [2.5f32];
         assert_eq!(sinc_at(1, |i| one[i], 0.0), 2.5);
-        assert!(sinc_at(1, |i| one[i], 0.5).abs() < 2.5);
+        assert!((sinc_at(1, |i| one[i], 0.5) - 2.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn grid_hits_every_sample() {
+        let x = real(sa_gen::tone(8000.0, 200, 3200.0, 0.9, 0.2));
+        let get = |i: usize| x[i];
+        for sub in [1, 3, 7, 10] {
+            let n0 = 37;
+            let mut out = vec![0.0; 50 * sub + 1];
+            sinc_fill_grid(x.len(), get, n0, sub, &mut out);
+            for m in 0..=50 {
+                assert_eq!(out[m * sub], x[n0 as usize + m], "sub {sub} sample {m}");
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! * **Drawing** — the real samples: min/max-decimated per pixel column through a
 //!   [`Pyramid`] built in the background (as the WF window, W-1), the samples joined by lines
 //!   when zoomed in, and past 4 points per sample the band-limited reconstruction
-//!   ([`crate::plot_util::sinc_points`], U-9). A real signal is drawn around zero; an I/Q one
+//!   ([`crate::plot_util::SincScratch`], U-9; the line passes through every sample). A real signal is drawn around zero; an I/Q one
 //!   as its envelope `|I + jQ|` from the zero line at the bottom (the default — one clean
 //!   trace that lines up with the bursts of the sonogram), or as I and Q (right-click menu).
 //! * **Mouse** — left-drag sets a new V pair, or moves the marker under the pointer; the
@@ -26,7 +26,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 use super::{SonogramView, V_COLOR};
 use crate::markers::{self, Drag, ScaleHit, Zone};
 use crate::overview::{Overview, Trace};
-use crate::plot_util::{Pyramid, SincScratch, decimate, sinc_points, wants_sinc};
+use crate::plot_util::{Pyramid, SampleFn, SincPart, SincScratch, decimate, wants_sinc};
 
 /// Default height of the strip (points).
 pub const DEFAULT_H: f32 = 100.0;
@@ -359,6 +359,8 @@ impl SonogramView {
         ov: &Overview,
     ) {
         let painter = ui.painter_at(rect);
+        // Dark in both themes on purpose: the strip belongs to the sonogram (always dark, as
+        // in SA) and the WF plot is black too; the trace colours are chosen for it.
         painter.rect_filled(rect, 0.0, Color32::from_gray(16));
         let len = self.wave.samples.len();
         let sr = self.sr();
@@ -388,31 +390,31 @@ impl SonogramView {
         for b in &mut bufs {
             b.clear();
         }
+        if sinc && len > 0 {
+            // U-9: the band-limited reconstruction, once for I and Q (|z| from the
+            // reconstructed I and Q); every sample is a vertex of the line.
+            let s = &self.wave.samples;
+            let (re, im) = (|i| comp(s, 0, i), |i| comp(s, 1, i));
+            let q: Option<SampleFn<'_>> = complex.then_some(&im);
+            self.wave.sinc.eval(
+                len,
+                &re,
+                q,
+                (s0, s1),
+                (0.0, len as f64),
+                f64::from(w) / (s1 - s0),
+            );
+        }
         if len > 0 {
             for (&(c, _), buf) in traces.iter().zip(&mut bufs) {
                 let s = &self.wave.samples;
                 let raw = |i: usize| comp(s, c, i);
                 if sinc {
-                    // U-9: the band-limited reconstruction (|z| from the interpolated I, Q).
-                    let (re, im) = (|i| comp(s, 0, i), |i| comp(s, 1, i));
-                    let (get, q): (
-                        crate::plot_util::SampleFn<'_>,
-                        Option<crate::plot_util::SampleFn<'_>>,
-                    ) = if c == 2 {
-                        (&re, Some(&im))
-                    } else {
-                        (&raw, None)
-                    };
-                    sinc_points(
-                        len,
-                        get,
-                        q,
-                        (s0, s1),
-                        (0.0, len as f64),
-                        px.max(16),
-                        &mut self.wave.sinc,
-                    );
-                    buf.extend_from_slice(&self.wave.sinc.pts);
+                    buf.extend_from_slice(self.wave.sinc.points(match c {
+                        0 => SincPart::I,
+                        1 => SincPart::Q,
+                        _ => SincPart::Mag,
+                    }));
                 } else if built.is_none()
                     && let Some(tr) = ov.traces.get(c)
                     && (s1 - s0) / px.max(1) as f64 >= len as f64 / tr.mins.len().max(1) as f64

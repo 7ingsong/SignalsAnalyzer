@@ -338,3 +338,25 @@ fn session_round_trip_of_the_strip() {
     assert!(!c.sono(id3).show_waveform);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// U-1 (user request): the lower toolbar's Remove DC offset button runs the operation on the
+/// window's document; the result opens as a new document with the mean removed.
+#[test]
+fn remove_dc_button_creates_the_result() {
+    let d = tmp("dc");
+    let mut r = Run::new();
+    let id = open_whole(&mut r, &d, 5);
+    let b = r.sono(id).last_dc_button();
+    assert!(b.is_positive(), "the button is drawn: {b:?}");
+    r.click(b.center());
+    r.pump("remove dc", |a| a.graph.len() == 2);
+    assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+    let res = *r.a.graph.ids().last().unwrap();
+    let n = r.a.graph.get(res).unwrap();
+    assert_eq!(n.op.name, "remove_dc");
+    assert_eq!(n.parent, Some(id));
+    let x = n.signal.samples.as_real().unwrap();
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
+    assert!(mean.abs() < 1e-6, "mean {mean}");
+    let _ = std::fs::remove_dir_all(&d);
+}
