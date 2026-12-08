@@ -55,6 +55,8 @@ mod u13_tests;
 mod u14_tester_tests;
 #[cfg(test)]
 mod u14_tests;
+#[cfg(test)]
+mod u17_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -3496,11 +3498,11 @@ impl SaApp {
             let active = self.active;
             let has = active.is_some_and(|id| self.views.contains_key(&id));
             if ui
-                .add_enabled(has, egui::Button::new("Spectrum"))
-                .on_hover_text(
-                    "Averaged high-resolution spectrum of the V fragment (whole signal without \
-                     V markers), zoomed to the H band",
+                .add_enabled(
+                    crate::spectrum_view::spectrum_check(has).is_ok(),
+                    egui::Button::new("Spectrum"),
                 )
+                .on_hover_text(crate::spectrum_view::SPECTRUM_TIP)
                 .clicked()
                 && let Some(id) = active
             {
@@ -4184,6 +4186,10 @@ impl SaApp {
         );
         let mut sp_actions = Vec::new();
         for (k, sp) in self.spectra.iter_mut().enumerate() {
+            // U-17: Fl/Fu follow the source's H markers (one way).
+            if let Some(node) = self.graph.get(sp.doc) {
+                sp.sync_h(node.selection.freq);
+            }
             let off = 20.0 * (k % 6) as f32;
             let mut open = sp.open;
             let resp = self.mdi.show(

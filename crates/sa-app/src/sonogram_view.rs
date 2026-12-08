@@ -294,6 +294,9 @@ pub struct SonogramView {
     /// The Remove DC offset button of the last frame (tests).
     #[cfg_attr(not(test), allow(dead_code))]
     last_dc_button: Rect,
+    /// The Spectrum button of the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_spectrum_button: Rect,
     /// Info overlay on (the Info checkbox).
     pub info_on: bool,
     /// HRes checkbox (SA's sharpening along frequency, a display post-process).
@@ -436,6 +439,7 @@ impl SonogramView {
             wave_in_bottom: 0.0,
             last_wave_box: Rect::NOTHING,
             last_dc_button: Rect::NOTHING,
+            last_spectrum_button: Rect::NOTHING,
             info_on: false,
             hres: false,
             hres_worker: None,
@@ -710,6 +714,12 @@ impl SonogramView {
     #[cfg(test)]
     pub fn last_dc_button(&self) -> Rect {
         self.last_dc_button
+    }
+
+    /// The lower toolbar's Spectrum button of the last frame (tests).
+    #[cfg(test)]
+    pub fn last_spectrum_button(&self) -> Rect {
+        self.last_spectrum_button
     }
 
     /// Visible time span (s), for a derived WF window (U-4).
@@ -2597,7 +2607,8 @@ impl SonogramView {
     /// 1 Zoom to H band · 2 Zoom back · 3 Full reset · 4 process indicator · 5 Stop ·
     /// 6 Play V · 7 Stop playback · 8 Filter (∩) · 9 Remove V×H (□) · 10 Remove H (∪) ·
     /// double half-wave detector (本, not implemented) · 11 Quadrature amplitude detector ·
-    /// 12 Modified amplitude detector · dT (derivative) · 13 xⁿ Harmonics · 14 Ph PhasePlane ·
+    /// 12 Modified amplitude detector · dT (derivative) · Spectrum of the V fragment (U-17,
+    /// not an SA function) · 13 xⁿ Harmonics · 14 Ph PhasePlane ·
     /// 15 ACF · 16 AOF · CCF · OFDM · 17 Phase detector · 18 Hard limiter · 19 I/Q→Real ·
     /// 20 Shift band down · 21 … with inversion · in-band inversion · 22 Copy V ·
     /// 23 R · 24 value combo · 25 S. Buttons are disabled with the reason when the markers or
@@ -2697,6 +2708,23 @@ impl SonogramView {
                 sel,
                 actions,
             );
+            // Spectrum of the V fragment (U-17, user request; SA has no such button — its
+            // spectrum viewer is PhasePlane's spectrum mode): next to the spectral modules
+            // 13–14, enabled exactly as Tools ▸ Spectrum (this window is a document window).
+            let r = ui.scope(|ui| {
+                tool(
+                    ui,
+                    Icon::Spectrum,
+                    None,
+                    crate::spectrum_view::SPECTRUM_TIP,
+                    "",
+                    crate::spectrum_view::spectrum_check(true),
+                )
+            });
+            self.last_spectrum_button = r.response.rect;
+            if r.inner {
+                actions.push(ViewAction::Spectrum);
+            }
             // 13–14: Harmonics and PhasePlane.
             if tool(
                 ui,

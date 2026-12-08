@@ -3,6 +3,13 @@
 //! dB or linear scale, two frequency markers Fl/Fu with dF, cursor readout, a peak list, and
 //! "Measurement of Freq" on the marker range (C-3). Recomputed as a background job whenever a
 //! parameter changes; the old curve stays visible meanwhile.
+//!
+//! U-17: opened from Tools ▸ Spectrum or the Spectrum icon of the sonogram's lower toolbar.
+//! Fl/Fu follow the source's H markers one way ([`SpectrumWin::sync_h`]): on opening they are
+//! the H markers (when on), and every later change of the H markers (drag, new selection,
+//! Undo / Redo, scale drag, pan-follow) sets them again. Both axes are the signal's frequency
+//! in Hz (two-sided, negative frequencies included, for I/Q), so the values are copied as they
+//! are. H markers turned off keep Fl/Fu; moving Fl/Fu never touches the H markers.
 
 use std::sync::Arc;
 
@@ -26,6 +33,21 @@ pub enum SpectrumAction {
     Recompute,
     /// Measurement of Freq on the source document in this selection (V range + band).
     Measure(Selection),
+}
+
+/// Hover hint of the Spectrum icon and of Tools ▸ Spectrum (U-17).
+pub const SPECTRUM_TIP: &str = "Spectrum: averaged high-resolution spectrum of the fragment \
+     between the V markers (whole signal without V markers), zoomed to the H band; its Fl/Fu \
+     markers follow the H markers";
+
+/// Can a Spectrum window be opened (U-17: the icon and Tools ▸ Spectrum agree)? It needs a
+/// document window (`has_view`); the V markers are optional (whole signal without them).
+pub fn spectrum_check(has_view: bool) -> Result<(), String> {
+    if has_view {
+        Ok(())
+    } else {
+        Err("open a signal window first".to_string())
+    }
 }
 
 /// State of one Spectrum window.
@@ -79,6 +101,9 @@ pub struct SpectrumWin {
     /// Frequency range of the spectrum in the last frame: a pan is only a view move on the
     /// same range (U-13; a new result with another range is not a pan).
     last_full: Option<(f64, f64)>,
+    /// The source's H markers last seen by [`SpectrumWin::sync_h`] (U-17); `None`: not seen
+    /// yet (a restored session), the first look only records them.
+    last_h: Option<Option<(f64, f64)>>,
 }
 
 /// Session state of a Spectrum window (E-5); the spectrum is recomputed.
@@ -118,6 +143,8 @@ impl SpectrumWin {
             PeakRanking::Prominence
         };
         self.markers = st.markers;
+        // The restored Fl/Fu stay until the H markers change after the restore (U-17).
+        self.last_h = None;
         self.npeaks = st.npeaks.clamp(1, 50);
         self.linear = st.linear;
         if st.beta.is_finite() {
@@ -126,7 +153,8 @@ impl SpectrumWin {
         self.dirty = true;
     }
 
-    /// New window for the selection `sel` of document `doc`.
+    /// New window for the selection `sel` of document `doc`; Fl/Fu start at its H markers
+    /// (U-17).
     pub fn new(id: u64, doc: DocId, title: String, sel: Selection) -> SpectrumWin {
         SpectrumWin {
             id,
@@ -142,7 +170,7 @@ impl SpectrumWin {
             request: 0,
             all_peaks: SpectrumPeaks::default(),
             ranking: PeakRanking::Prominence,
-            markers: None,
+            markers: sel.freq,
             marker_stash: None,
             drag: None,
             move_both: None,
@@ -157,7 +185,34 @@ impl SpectrumWin {
             last_x: (0.0, 0.0),
             zoomed_once: false,
             last_full: None,
+            last_h: Some(sel.freq),
         }
+    }
+
+    /// U-17: follow the source's H markers `h` (its current `selection.freq`), called every
+    /// frame before [`SpectrumWin::ui`]. Only a change since the last call acts (a compare, no
+    /// allocation): new H markers become Fl/Fu — also a pair hidden by a double-click (U-2),
+    /// which stays hidden with the new values — and H markers turned off leave Fl/Fu as they
+    /// are. A local Fl/Fu move is kept until the next H change. Returns `true` when Fl/Fu
+    /// were set.
+    pub fn sync_h(&mut self, h: Option<(f64, f64)>) -> bool {
+        let seen = self.last_h.replace(h);
+        if seen.is_none() || seen == Some(h) {
+            return false;
+        }
+        let Some((a, b)) = h else {
+            return false;
+        };
+        let pair = Some((a.min(b), a.max(b)));
+        if self.markers.is_none() && self.marker_stash.is_some() {
+            self.marker_stash = pair;
+        } else {
+            self.markers = pair;
+        }
+        // A marker drag in progress on the old values ends.
+        self.drag = None;
+        self.move_both = None;
+        true
     }
 
     /// A new result arrived.
@@ -589,6 +644,18 @@ impl SpectrumWin {
         self.markers
     }
 
+    /// Fl/Fu hidden by a double-click (tests).
+    #[cfg(test)]
+    pub fn hidden_markers(&self) -> Option<(f64, f64)> {
+        self.marker_stash
+    }
+
+    /// Hide / show Fl/Fu as a double-click in the plot does (tests).
+    #[cfg(test)]
+    pub fn toggle_markers(&mut self) {
+        crate::markers::toggle_pair(&mut self.markers, &mut self.marker_stash);
+    }
+
     fn peak_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SpectrumAction>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Peaks").strong());
@@ -685,5 +752,93 @@ impl SpectrumWin {
             }
             ui.label(RichText::new(&self.readout).monospace().size(12.0));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(h: Option<(f64, f64)>) -> SpectrumWin {
+        let sel = Selection {
+            time: Some((100, 9000)),
+            freq: h,
+        };
+        SpectrumWin::new(1, DocId(1), "Spectrum".into(), sel)
+    }
+
+    /// U-17: on opening Fl/Fu are the source's H markers; without H markers there are none.
+    #[test]
+    fn opens_with_the_h_markers() {
+        assert_eq!(win(Some((500.0, 900.0))).markers(), Some((500.0, 900.0)));
+        assert_eq!(
+            win(Some((-1200.0, -300.0))).markers(),
+            Some((-1200.0, -300.0))
+        );
+        assert_eq!(win(None).markers(), None);
+    }
+
+    /// U-17: an H change sets Fl/Fu; the same H again does nothing (a local Fl/Fu move is
+    /// kept); H off keeps Fl/Fu; H back on sets them.
+    #[test]
+    fn h_change_sets_fl_fu_one_way() {
+        let mut w = win(Some((500.0, 900.0)));
+        assert!(!w.sync_h(Some((500.0, 900.0))), "no change");
+        assert!(w.sync_h(Some((600.0, 1000.0))));
+        assert_eq!(w.markers(), Some((600.0, 1000.0)));
+        // Fl/Fu moved in the spectrum: kept while H stays.
+        w.set_markers(Some((700.0, 750.0)));
+        for _ in 0..3 {
+            assert!(!w.sync_h(Some((600.0, 1000.0))));
+        }
+        assert_eq!(w.markers(), Some((700.0, 750.0)));
+        // H off: Fl/Fu stay.
+        assert!(!w.sync_h(None));
+        assert_eq!(w.markers(), Some((700.0, 750.0)));
+        // H on again (same values as before): a change from "off", so Fl/Fu follow.
+        assert!(w.sync_h(Some((600.0, 1000.0))));
+        assert_eq!(w.markers(), Some((600.0, 1000.0)));
+        // Negative frequencies (I/Q) and a reversed pair are copied as an ordered pair.
+        assert!(w.sync_h(Some((-200.0, -900.0))));
+        assert_eq!(w.markers(), Some((-900.0, -200.0)));
+    }
+
+    /// U-17 with U-2: a pair hidden by a double-click stays hidden but takes the new values;
+    /// cleared markers come back with the next H change.
+    #[test]
+    fn hidden_pair_stays_hidden_with_new_values() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.toggle_markers();
+        assert_eq!(w.markers(), None);
+        assert!(w.sync_h(Some((550.0, 950.0))));
+        assert_eq!(w.markers(), None, "still hidden");
+        assert_eq!(w.hidden_markers(), Some((550.0, 950.0)));
+        w.toggle_markers();
+        assert_eq!(w.markers(), Some((550.0, 950.0)));
+        // Cleared (context menu): the next H change shows them again.
+        w.set_markers(None);
+        assert!(w.sync_h(Some((10.0, 20.0))));
+        assert_eq!(w.markers(), Some((10.0, 20.0)));
+    }
+
+    /// U-17, sessions: restored Fl/Fu are kept until the H markers change after the restore.
+    #[test]
+    fn restored_markers_kept_until_h_changes() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.set_markers(Some((700.0, 750.0)));
+        let st = w.session_state();
+        let mut r = win(None);
+        r.restore_session(&st);
+        assert!(!r.sync_h(Some((500.0, 900.0))), "first look only records");
+        assert_eq!(r.markers(), Some((700.0, 750.0)));
+        assert!(r.sync_h(Some((520.0, 900.0))));
+        assert_eq!(r.markers(), Some((520.0, 900.0)));
+    }
+
+    /// U-17: the icon and Tools ▸ Spectrum share one enabling rule.
+    #[test]
+    fn spectrum_needs_a_document_window() {
+        assert!(spectrum_check(true).is_ok());
+        assert!(spectrum_check(false).is_err());
     }
 }

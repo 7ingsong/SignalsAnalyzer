@@ -39,6 +39,9 @@ pub enum Icon {
     ModAmDet,
     /// First derivative (dT, 6.2.3.4).
     Derivative,
+    /// Spectrum of the V fragment (a spectrum trace between two red V ticks; U-17, not an
+    /// SA function).
+    Spectrum,
     /// 13. Harmonics X^N (xⁿ).
     Xn,
     /// 14. PhasePlane (Ph).
@@ -80,7 +83,7 @@ pub enum Icon {
 impl Icon {
     /// Every icon (tests).
     #[cfg(test)]
-    pub const ALL: [Icon; 31] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Stn,
         Icon::ZoomIn,
         Icon::ZoomBack,
@@ -95,6 +98,7 @@ impl Icon {
         Icon::AmDet,
         Icon::ModAmDet,
         Icon::Derivative,
+        Icon::Spectrum,
         Icon::Xn,
         Icon::Ph,
         Icon::Acf,
@@ -358,6 +362,25 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, ink: Ink) {
                 egui::StrokeKind::Middle,
             );
             text(c, "dT", 10.0, blue);
+        }
+        Icon::Spectrum => {
+            // Baseline, a spectrum trace with one strong line, and the two V markers (red).
+            p.line_segment([at(0.02, 0.9), at(0.98, 0.9)], s(1.0, navy));
+            let pts = vec![
+                at(0.2, 0.82),
+                at(0.3, 0.7),
+                at(0.38, 0.76),
+                at(0.46, 0.5),
+                at(0.5, 0.1),
+                at(0.54, 0.5),
+                at(0.62, 0.72),
+                at(0.7, 0.66),
+                at(0.8, 0.82),
+            ];
+            p.add(Shape::line(pts, s(1.5, blue)));
+            for x in [0.1, 0.9] {
+                p.line_segment([at(x, 0.05), at(x, 0.95)], s(1.4, red));
+            }
         }
         Icon::Xn => {
             text(at(0.4, 0.6), "x", 15.0, blue);
