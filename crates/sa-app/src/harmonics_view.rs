@@ -368,6 +368,12 @@ impl HarmonicsWin {
         (self.bar.n, self.bar.carrier, self.normalize)
     }
 
+    /// The (q) window's sonogram (tests: the user's own edits).
+    #[cfg(test)]
+    pub fn sono_mut(&mut self) -> Option<&mut SonogramView> {
+        self.sono.as_mut()
+    }
+
     /// GPU model id of the current sonogram.
     pub fn model_id(&self) -> Option<u64> {
         self.sono.as_ref().map(|s| s.model_id())
@@ -409,7 +415,8 @@ impl HarmonicsWin {
         if let Some(o) = &old {
             sono.adopt_settings(o);
         } else if let Some(d) = &self.inherit {
-            sono.inherit_display(d);
+            // X^N changes the levels: the automatic level, not a fixed Top.
+            sono.inherit_display(d, false);
         }
         if std::mem::take(&mut self.force_popup) {
             sono.force_popup = true;

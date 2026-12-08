@@ -829,7 +829,10 @@ impl SaApp {
         if let Some(pv) = inherit_src.and_then(|p| self.views.get(&p)) {
             // U-19: and its sonogram display settings (SizeFFT, Shear, WinF, levels…), before
             // the view, so SA's time scale uses the inherited Shear.
-            sono.inherit_display(&pv.sono.display_settings());
+            sono.inherit_display(
+                &pv.sono.display_settings(),
+                crate::view_state::op_keeps_levels(&op_name),
+            );
             sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
         }
         if parent.is_none()

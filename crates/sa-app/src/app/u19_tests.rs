@@ -140,8 +140,8 @@ fn custom() -> SonoSettings {
     }
 }
 
-/// Copy fragment between the V markers: the new window has the source's settings, and SA's
-/// time scale with the inherited Shear (one FFT column per point: the burst at the same
+/// Copy fragment between the V markers: the new window has the source's settings (also the
+/// fixed Top: a Copy keeps the levels), and SA's time scale with the inherited Shear (one FFT column per point: the burst at the same
 /// stretch as in the source); a further operation on the copy keeps them again.
 #[test]
 fn copy_fragment_keeps_display_settings() {
@@ -174,10 +174,11 @@ fn copy_fragment_keeps_display_settings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A burst shorter than the source's SizeFFT: SizeFFT clamped to the largest power of two
-/// that fits (not the default 1024), Shear still Size/16, the rest kept.
+/// A burst much shorter than the source's SizeFFT: SizeFFT at most a quarter of its length
+/// (several columns), the hop — the stretch in seconds — kept (an explicit Shear now), the
+/// rest kept; it opens at SA's scale with that hop.
 #[test]
-fn short_copy_clamps_size_fft() {
+fn short_copy_clamps_size_fft_and_keeps_the_stretch() {
     let d = tmp("clamp");
     let mut r = Run::new();
     let src = r.open(&wav(&d, "a.wav", 80_000));
@@ -193,19 +194,108 @@ fn short_copy_clamps_size_fft() {
     let copy = r.run_op(src, Operation::new(OpKind::Copy));
     r.frames(3);
     let s = r.settings(copy);
-    assert_eq!((s.fft_size, s.hop, s.hop_ratio), (2048, 128, Some(16)));
+    assert_eq!((s.fft_size, s.hop, s.hop_ratio), (512, 1024, None));
     assert_eq!(
         SonoSettings {
             fft_size: big.fft_size,
             hop: big.hop,
+            hop_ratio: big.hop_ratio,
             ..s
         },
         big
     );
+    let [t0, t1, ..] = r.range(copy);
+    let want = r.plot_w(copy) * 1024.0 / SR;
+    assert!(
+        ((t1 - t0) - want).abs() < 1e-6 * want,
+        "{} vs {want}",
+        t1 - t0
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The Harmonics (X^N) window: its (q) sonogram opens with the document window's settings.
+/// Resample to 16 kHz: the stretch (seconds per column) and the Hz per bin kept — twice the
+/// samples, Size/16 still — and the U-4 time span still taken over (the same seconds).
+#[test]
+fn resample_keeps_the_stretch_in_seconds() {
+    let d = tmp("resample");
+    let mut r = Run::new();
+    let src = r.open(&wav(&d, "a.wav", 16_000));
+    r.frames(3);
+    r.set(src, &custom());
+    r.a.views
+        .get_mut(&src)
+        .unwrap()
+        .sono
+        .restore_session(&crate::sonogram_view::SonoState {
+            range: Some([0.4, 1.4, 0.0, 4000.0]),
+            ..Default::default()
+        });
+    r.frames(2);
+    let mut op = Operation::new(OpKind::Resample);
+    op.params.sr = Some(16_000.0);
+    let rs = r.run_op(src, op);
+    r.frames(3);
+    let s = r.settings(rs);
+    assert_eq!((s.fft_size, s.hop, s.hop_ratio), (4096, 256, Some(16)));
+    assert_eq!(
+        SonoSettings {
+            fft_size: 2048,
+            hop: 128,
+            ..s
+        },
+        custom(),
+        "the rest, also the fixed Top (Resample keeps the levels)"
+    );
+    let [t0, t1, ..] = r.range(rs);
+    assert!(
+        (t0 - 0.4).abs() < 1e-3 && (t1 - 1.4).abs() < 1e-3,
+        "{t0} {t1}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The fixed Top only for operations that keep the levels: a Copy keeps it, the derivative
+/// (and any detector) opens with the automatic level but keeps Image, ALC, palette, HRes,
+/// WinF.
+#[test]
+fn fixed_top_only_for_level_preserving_operations() {
+    let d = tmp("top");
+    let mut r = Run::new();
+    let src = r.open(&wav(&d, "a.wav", 16_000));
+    r.frames(3);
+    r.set(src, &custom());
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default().with_time(2000, 12_000);
+    r.frames(2);
+    let copy = r.run_op(src, Operation::new(OpKind::Copy));
+    r.frames(2);
+    let c = r.settings(copy);
+    assert!(!c.auto_level && c.map.top_db == 72.5, "Copy: {c:?}");
+    for kind in [OpKind::Derivative, OpKind::Envelope] {
+        let res = r.run_op(src, Operation::new(kind));
+        r.frames(2);
+        let s = r.settings(res);
+        assert!(s.auto_level, "{kind:?}: automatic level");
+        let mut want = custom();
+        want.auto_level = true;
+        want.map.top_db = 0.0;
+        assert_eq!(
+            SonoSettings {
+                fft_size: want.fft_size,
+                hop: want.hop,
+                hop_ratio: want.hop_ratio,
+                ..s
+            },
+            want,
+            "{kind:?}: the rest kept"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The Harmonics (X^N) window: its (q) sonogram (another sample rate, sr_w) opens with the
+/// document window's settings, the stretch in seconds kept, the automatic level (X^N changes
+/// the levels). An N change after the user's own edit of the (q) window keeps the edit.
 #[test]
 fn harmonics_window_keeps_display_settings() {
     let d = tmp("harm");
@@ -223,8 +313,101 @@ fn harmonics_window_keeps_display_settings() {
     });
     r.frames(4);
     let h = r.a.harmonics.last().unwrap();
+    let q = &h.q.as_ref().unwrap().signal.info;
+    assert!((q.sample_rate - SR).abs() > 1.0, "sr_w {}", q.sample_rate);
     let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
-    assert_eq!(st, custom(), "Harmonics (q) window");
+    let (fft, hop, ratio) =
+        crate::sonogram_view::clamp_stft(2048, 128, Some(16), q.sample_rate / SR, q.len);
+    assert_eq!((st.fft_size, st.hop, st.hop_ratio), (fft, hop, ratio));
+    let secs = st.hop as f64 / q.sample_rate;
+    assert!(
+        (secs - 128.0 / SR).abs() <= 0.5 / q.sample_rate,
+        "stretch {secs} s per column"
+    );
+    let mut want = custom();
+    want.auto_level = true;
+    want.map.top_db = 0.0;
+    assert_eq!(
+        SonoSettings {
+            fft_size: want.fft_size,
+            hop: want.hop,
+            hop_ratio: want.hop_ratio,
+            ..st
+        },
+        want
+    );
+    // The user's own edit of the (q) window, then N = 3: the edit stays.
+    let own = SonoSettings {
+        fft_size: 256,
+        hop: 64,
+        hop_ratio: Some(4),
+        palette: Palette::Green,
+        ..st
+    };
+    let h = r.a.harmonics.last_mut().unwrap();
+    h.sono_mut().unwrap().set_settings(&own);
+    h.set_bar(None, Some(3));
+    h.dirty = true;
+    r.frames(4);
+    r.pump("X^3", |x| {
+        x.harmonics
+            .iter()
+            .all(|h| h.q.is_some() && !h.computing && !h.dirty)
+    });
+    r.frames(4);
+    let h = r.a.harmonics.last().unwrap();
+    assert_eq!(h.params().0, 3);
+    let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
+    assert_eq!(st, own, "the (q) window's own edit after an N change");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Results made from module windows of the document: a WF-window LPF (opens as WF) and a
+/// Harmonics window opened from PhasePlane take the document's sonogram window settings.
+#[test]
+fn module_window_results_take_the_document_settings() {
+    let d = tmp("module");
+    let mut r = Run::new();
+    let src = r.open(&wav(&d, "a.wav", 16_000));
+    r.frames(3);
+    r.set(src, &custom());
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default()
+        .with_time(2000, 12_000)
+        .with_freq(1000.0, 2600.0);
+    r.frames(2);
+    // WF window ▸ LPF.
+    let n = r.a.graph.len();
+    let mut op = Operation::new(OpKind::Lowpass);
+    op.params.cutoff_hz = Some(2500.0);
+    r.a.handle_action(src, ViewAction::OpWave(op));
+    r.pump("LPF", |a| a.graph.len() == n + 1);
+    let lpf = *r.a.graph.ids().last().unwrap();
+    r.frames(3);
+    assert_eq!(r.a.views[&lpf].body, OpenAs::Wave);
+    assert_eq!(r.settings(lpf), custom(), "WF LPF result");
+    // PhasePlane ▸ Harmonics.
+    r.a.handle_action(src, ViewAction::PhasePlane);
+    r.frames(2);
+    let pp = r.a.phaseplanes.last().unwrap().id;
+    r.a.handle_pp(pp, PpAction::Harmonics);
+    r.frames(4);
+    r.pump("X^N", |x| {
+        !x.harmonics.is_empty() && x.harmonics.iter().all(|h| h.q.is_some() && !h.computing)
+    });
+    r.frames(3);
+    let h = r.a.harmonics.last().unwrap();
+    let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
+    assert_eq!(
+        (st.window, st.palette, st.hres, st.interp, st.map.range_db),
+        (
+            WindowKind::Kaiser { beta: 4.5 },
+            Palette::Inferno,
+            true,
+            false,
+            40.0
+        ),
+        "Harmonics from PhasePlane"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -327,7 +510,9 @@ fn session_keeps_the_saved_settings() {
         ..custom()
     };
     let mut hs = r.a.harmonics.last().unwrap().session_state();
+    // The (q) window opened with the automatic level (X^N): the fixed Top typed in too.
     hs.sono.as_mut().unwrap().settings = Some(h_own);
+    hs.sono.as_mut().unwrap().top_db = Some(h_own.map.top_db);
     r.a.harmonics.last_mut().unwrap().restore_session(&hs);
     r.frames(2);
     r.pump("X^N again", |x| {

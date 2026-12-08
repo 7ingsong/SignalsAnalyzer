@@ -297,6 +297,30 @@ pub fn op_keeps_frequencies(op_name: &str) -> bool {
     )
 }
 
+/// Operations whose result keeps the signal levels (a copy, filters, band keep / remove,
+/// shifts, resampling, I/Q ↔ Real): a fixed Top of the source window still applies to the
+/// result (U-19). Detectors, X^N, the derivative, the limiter… change the levels: their
+/// windows open with the automatic level.
+pub fn op_keeps_levels(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "copy"
+            | "filter"
+            | "remove_band"
+            | "remove_rect"
+            | "lowpass"
+            | "highpass"
+            | "remove_dc"
+            | "shift"
+            | "shift_down"
+            | "shift_down_inv"
+            | "invert"
+            | "resample"
+            | "shift_resample"
+            | "iq_to_real"
+    )
+}
+
 /// U-4: the view a derived window opens with. `src` = the source's visible range,
 /// `src_duration` / `src_full_f` its duration and band; `duration` / `full_f` those of the
 /// result; `tol` = how close the durations must be (s, about a sample); `keeps_freqs` from
@@ -423,6 +447,10 @@ mod tests {
         assert!(!v.can_go_back());
         assert!(!v.apply_inherit(&Inherit::default()));
         assert!(op_keeps_frequencies("filter") && op_keeps_frequencies("resample"));
+        // U-19: the levels.
+        assert!(op_keeps_levels("copy") && op_keeps_levels("shift_resample"));
+        assert!(!op_keeps_levels("envelope") && !op_keeps_levels("derivative"));
+        assert!(!op_keeps_levels("limiter") && !op_keeps_levels("phase_detector"));
     }
 
     fn vs() -> ViewState {
