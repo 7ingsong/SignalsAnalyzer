@@ -366,14 +366,15 @@ pub fn num_field_with(
     let mut changed = false;
     let seed_id = id.with("seed");
     if r.has_focus() {
-        // Focus gained: a display that rounds the value is replaced by the value with full
-        // precision (`{}` round-trips an f64); the text is the seed. Leaving the field
+        // Focus gained: a plain-number display that rounds the value is replaced by the value
+        // with full precision (`{}` round-trips an f64); other forms (VMW's TS
+        // `S:mmm.uuu.nnn`) stay as they are. The text is the seed. Leaving the field
         // without editing commits nothing, so the rounded display never rounds the stored
         // value (U-16).
         if ui.data_mut(|d| d.get_temp::<String>(seed_id)).is_none() {
             let shown = fmt(*value);
             let seed = if text == shown {
-                if !shown.trim().is_empty() && parse(&shown) != Some(*value) {
+                if parse_num(&shown).is_some() && parse(&shown) != Some(*value) {
                     text = full_precision(*value);
                 }
                 text.clone()
@@ -388,6 +389,8 @@ pub fn num_field_with(
         let seed = ui.data_mut(|d| d.get_temp::<String>(seed_id));
         if r.lost_focus()
             && (!enter_only || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            // Esc reverts the edit.
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
             // Only text that was edited in this focus commits (egui may report the focus
             // loss on a second frame too, when the field shows the rounded display again).
             && seed.is_some_and(|s| s.trim() != text.trim())
@@ -711,7 +714,7 @@ mod tests {
     /// to its display; on focus the field shows every digit; an edit still commits.
     #[test]
     fn num_field_unedited_keeps_full_precision() {
-        for leave in ["click", "enter", "escape", "edit"] {
+        for leave in ["click", "enter", "escape", "edit", "edit+escape"] {
             let mut h = Harness::new();
             let mut v = 33.333_333;
             let rect = std::cell::Cell::new(Rect::NOTHING);
@@ -737,7 +740,12 @@ mod tests {
                 _ => {
                     h.key(egui::Key::End, &mut f);
                     h.key(egui::Key::Backspace, &mut f);
-                    h.key(egui::Key::Enter, &mut f);
+                    let k = if leave == "edit" {
+                        egui::Key::Enter
+                    } else {
+                        egui::Key::Escape
+                    };
+                    h.key(k, &mut f);
                 }
             }
             h.frame(Vec::new(), &mut f);
@@ -750,6 +758,36 @@ mod tests {
                 assert!(!changed, "{leave}");
             }
         }
+    }
+
+    /// U-16: a display that is not a plain number (VMW's TS `S:mmm.uuu.nnn`) keeps its form
+    /// on focus, and leaving it without editing keeps the period.
+    #[test]
+    fn num_field_keeps_non_numeric_display() {
+        let mut h = Harness::new();
+        let period = 0.125_666_666_666_666_68;
+        let mut v = period;
+        let rect = std::cell::Cell::new(Rect::NOTHING);
+        let mut changed = false;
+        let mut f = |ui: &mut egui::Ui| {
+            let (c, r) =
+                num_field_with(ui, "ts", &mut v, ts_field_text, parse_ts, 80.0, false, true);
+            changed |= c;
+            rect.set(r.rect);
+        };
+        h.frame(Vec::new(), &mut f);
+        let at = rect.get().center();
+        h.click(at, PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        let shown = h
+            .ctx
+            .data_mut(|d| d.get_temp::<String>(egui::Id::unique("ts").with("txt")));
+        assert_eq!(shown.as_deref(), Some("0:125.666.667"));
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(v, period);
+        assert!(!changed);
     }
 
     /// A click on the thumb does not page; a click on the track does.
