@@ -804,8 +804,8 @@ impl SpectrumWin {
                 ui.label(RichText::new("H").weak()).on_hover_text(format!(
                     "Peaks inside the H band of the source ({}–{}); the list follows the H \
                      markers",
-                    format_hz(a, 3),
-                    format_hz(b, 3)
+                    fmt_hz(a, 3),
+                    fmt_hz(b, 3)
                 ));
             }
         });
