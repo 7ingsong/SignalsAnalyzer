@@ -59,6 +59,7 @@ use sa_dsp::spectrum::PowerSpectrum;
 
 use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::loader::{IsdTask, IsdView};
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_freq_signed};
 use crate::ui_kit;
 
 /// Latest running carrier / BR snapshot of a demodulation job (written by the job, read by
@@ -907,7 +908,7 @@ impl PhasePlaneWin {
             Color32::from_gray(150),
         );
         if let Some(h) = resp.hover_pos() {
-            self.hover = format!("F = {:.2}", f_of(h.x));
+            self.hover = format!("F = {}", fmt_freq(f_of(h.x), HZ_DEC));
         }
         // Cursor (U-14): a click picks the peak near the pointer as the carrier.
         if !is_isd {
@@ -1663,7 +1664,7 @@ impl PhasePlaneWin {
                                         ui,
                                         ("pp_fc", self.id),
                                         &mut fc,
-                                        |v| format!("{v:.2}"),
+                                        |v| fmt_freq(v, HZ_DEC),
                                         80.0,
                                         false,
                                     )
@@ -1688,7 +1689,7 @@ impl PhasePlaneWin {
                                         ui,
                                         ("pp_br", self.id),
                                         &mut br,
-                                        |v| format!("{v:.2}"),
+                                        |v| fmt_freq(v, HZ_DEC_FINE),
                                         80.0,
                                         false,
                                     )
@@ -2093,7 +2094,7 @@ impl PhasePlaneWin {
                     st.symbols
                 );
                 if let Some(f) = st.afc_offset_hz {
-                    t.push_str(&format!("\nAFC {f:+.3} Hz"));
+                    t.push_str(&format!("\nAFC {} Hz", fmt_freq_signed(f, HZ_DEC_FINE)));
                 }
                 if r.truncated {
                     t.push_str("\nonly the first symbols are stored");
@@ -2104,7 +2105,7 @@ impl PhasePlaneWin {
         };
         let f = if self.hover.is_empty() {
             self.result.as_ref().map_or("F = -".into(), |r| {
-                format!("F = {:.2}", r.stats.final_carrier_hz)
+                format!("F = {}", fmt_freq(r.stats.final_carrier_hz, HZ_DEC))
             })
         } else {
             self.hover.clone()

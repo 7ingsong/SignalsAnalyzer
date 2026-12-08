@@ -23,6 +23,8 @@ use sa_analysis::fsk::histogram::{self, CountFreqs, GridFit, Histogram};
 use sa_core::{Samples, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
+
 const BINS: usize = 1 << 20;
 const MARK: Color32 = Color32::from_rgb(60, 230, 60);
 const FIXED: Color32 = Color32::from_rgb(240, 60, 60);
@@ -461,10 +463,10 @@ impl HistPanel {
         if let [Some(a), Some(b)] = self.markers {
             let (lo, hi) = (a.min(b), a.max(b));
             let u = if hz { "" } else { " (units)" };
-            out.push(format!("Fu = {hi:.2}{u}"));
-            out.push(format!("Fc = {:.2}", 0.5 * (lo + hi)));
-            out.push(format!("Fl = {lo:.2}"));
-            out.push(format!("dF = {:.2}", hi - lo));
+            out.push(format!("Fu = {}{u}", fmt_freq(hi, HZ_DEC)));
+            out.push(format!("Fc = {}", fmt_freq(0.5 * (lo + hi), HZ_DEC)));
+            out.push(format!("Fl = {}", fmt_freq(lo, HZ_DEC)));
+            out.push(format!("dF = {}", fmt_freq(hi - lo, HZ_DEC)));
         }
         out.push(format!("Hz/pix = {:.4}", m.upp));
         out
@@ -503,7 +505,10 @@ impl HistPanel {
                             (_, Some(g)) => {
                                 ui.label(txt(format!("Freq grid: {}", g.n)));
                                 if hz {
-                                    ui.label(txt(format!("Delta: {:.2} Hz", g.step)));
+                                    ui.label(txt(format!(
+                                        "Delta: {}",
+                                        fmt_hz(g.step, HZ_DEC_FINE)
+                                    )));
                                 } else {
                                     // SA: amplitude histogram; frequencies need the phase
                                     // detector's output.

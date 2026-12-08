@@ -852,8 +852,10 @@ impl FskWin {
             let (b0, b1) = fsk::suggested_band(r.lines[0], r.lines[r.lines.len() - 1], r.params.br);
             ui.label(
                 RichText::new(format!(
-                    "Tip: phase detector H band {b0:.1}…{b1:.1} Hz (tones ± Br/2) gives the \
-                     lowest implementation loss"
+                    "Tip: phase detector H band {}…{} Hz (tones ± Br/2) gives the lowest \
+                     implementation loss",
+                    crate::plot_util::fmt_freq(b0, crate::plot_util::HZ_DEC),
+                    crate::plot_util::fmt_freq(b1, crate::plot_util::HZ_DEC),
                 ))
                 .weak()
                 .size(11.0),
@@ -1254,7 +1256,7 @@ impl FskWin {
             let mut h = format!(
                 "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\nData as: {}\n",
                 crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
-                crate::plot_util::trim_num(br, 5),
+                crate::plot_util::fmt_freq_upto(br, 5),
                 match self.format {
                     BitFormat::Symbols => "Default map",
                     BitFormat::Hex => "Raw",

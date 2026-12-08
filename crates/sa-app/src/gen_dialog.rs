@@ -482,10 +482,10 @@ impl GenDialog {
             ui.label("");
             ui.label(
                 RichText::new(format!(
-                    "K = {:.4}, band {:.1} … {:.1} Hz, {} symbols",
+                    "K = {:.4}, band {} … {} Hz, {} symbols",
                     p.k(),
-                    lo,
-                    hi,
+                    crate::plot_util::fmt_freq(lo, crate::plot_util::HZ_DEC),
+                    crate::plot_util::fmt_freq(hi, crate::plot_util::HZ_DEC),
                     p.symbols
                 ))
                 .weak(),

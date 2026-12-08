@@ -35,13 +35,15 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use sa_analysis::{OpKind, Operation};
-use sa_core::format::{format_hz, format_mmss};
+use sa_core::format::format_mmss;
 use sa_core::{Samples, Selection, Signal, SignalKind, SignalParams};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
-use crate::plot_util::{Pyramid, decimate, trim_num};
+use crate::plot_util::{
+    HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq, fmt_freq_upto, fmt_hz, trim_num,
+};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
 use crate::vmw_view::VmwPanel;
@@ -780,7 +782,7 @@ impl WaveView {
                 |ui, v| {
                     if br < sr / 2.0
                         && ui
-                            .selectable_label(false, format!("{} (Br)", trim_num(br, 2)))
+                            .selectable_label(false, format!("{} (Br)", fmt_freq(br, HZ_DEC_FINE)))
                             .clicked()
                     {
                         *v = br;
@@ -877,7 +879,7 @@ impl WaveView {
     /// Text of the frequency read-out, computed once per V fragment.
     fn quick_text(&mut self, sel: &Selection, signal: &Signal) -> String {
         let Some((a, b)) = sel.time_clamped(self.len).filter(|(a, b)| b - a >= 3) else {
-            return "0 Hz".into();
+            return fmt_hz(0.0, HZ_DEC);
         };
         if b - a > QUICK_MAX {
             return "fragment too long".into();
@@ -889,8 +891,8 @@ impl WaveView {
         }
         let frag = sa_dsp::pointwise::copy_range(&signal.samples, (a, b));
         let t = match sa_dsp::measure::quick_freq(&frag, self.sr) {
-            Some(f) => format_hz(f, 2),
-            None => "0 Hz".into(),
+            Some(f) => fmt_hz(f, HZ_DEC),
+            None => fmt_hz(0.0, HZ_DEC),
         };
         self.quick = Some(((a, b), t.clone()));
         t
@@ -1549,14 +1551,10 @@ impl WaveView {
         }
         lines.push(format!(
             "S = {}",
-            if dt > 0.0 {
-                trim_num(1.0 / dt, 4)
-            } else {
-                "0".into()
-            }
+            fmt_freq_upto(if dt > 0.0 { 1.0 / dt } else { 0.0 }, 4)
         ));
         if self.mode == WaveMode::Signal {
-            lines.push(format!("Br = {}", trim_num(self.br, 2)));
+            lines.push(format!("Br = {}", fmt_freq(self.br, HZ_DEC_FINE)));
             if self.sum
                 && let Some(c) = self.primary_name()
             {
@@ -1697,7 +1695,7 @@ impl WaveView {
                         *sel = sel.with_time(0, p.lag);
                     }
                     ui.label(RichText::new(lag_text(t)).monospace());
-                    ui.label(RichText::new(format_hz(1.0 / t, 3)).monospace());
+                    ui.label(RichText::new(fmt_hz(1.0 / t, HZ_DEC_FINE)).monospace());
                     ui.label(RichText::new(format!("{:.3}", p.value)).monospace());
                     ui.end_row();
                 }

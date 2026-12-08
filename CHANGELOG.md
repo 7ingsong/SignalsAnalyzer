@@ -4,6 +4,10 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+- **Wider value field 24** (U-15, GitHub issue #11). The value field of the sonogram's lower toolbar (the new sample rate for R, the shift for S) shows a value such as `-1234567890.12` without scrolling, also in the compact toolbar of a narrow window; its width follows the font. The Harmonics Carrier field and the Correction of BR fields are as wide.
+- **Frequencies with two or three decimals** (U-16, GitHub issue #12). Frequency and rate read-outs no longer drop decimals: the Info overlay shows `Fc = 1771.50` instead of `1771.5` and `Br = 33.330`; quantities usually below 100 Hz (Br, S = 1/dT, tone spacing) and precision values have three decimals. Covered: Info overlay, cursor read-outs, Spectrum, Count freqs, Harmonics, PhasePlane, FSK / MFSK dem, AOF, OFDM, WaveForm / VMW Info, Measurement of Freq label. Values already shown more precisely (Measurement of Freq, ADP, Hz/bin, ENBW, OFDM Br / Fd) are unchanged, and so are the `sa` CLI outputs.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

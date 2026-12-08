@@ -1420,7 +1420,8 @@ impl SaApp {
             .shared
             .br_at_open(&n.params)
             .unwrap_or(crate::info_overlay::DEFAULT_BR);
-        let num = |v: f64| crate::info_overlay::num(v, 2);
+        // At least two decimals (U-16), a measured Br with all its precision.
+        let num = |v: f64| crate::plot_util::fmt_freq_upto(v, 6);
         self.correct_br = Some(CorrectBrDialog {
             doc: id,
             existent: num(br),
@@ -1722,7 +1723,13 @@ impl SaApp {
                         v.sono.labels.push(crate::sonogram_view::FloatLabel {
                             t,
                             f: m.line.freq,
-                            text: format!("Freq: {} Hz", crate::info_overlay::num(m.line.freq, 2)),
+                            text: format!(
+                                "Freq: {}",
+                                crate::plot_util::fmt_hz(
+                                    m.line.freq,
+                                    crate::plot_util::HZ_DEC_FINE
+                                )
+                            ),
                             offset: egui::vec2(6.0, 0.0),
                         });
                     }
@@ -4659,14 +4666,19 @@ impl SaApp {
             ui.set_width(300.0);
             ui.heading("Correction of BR");
             ui.add_space(6.0);
+            // Wide enough for a value `nnnnnnnnnn.nn` (U-15).
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let w =
+                crate::ui_kit::text_field_width(ui, &font, crate::ui_kit::FREQ_FIELD_CHARS, true)
+                    .max(110.0);
             egui::Grid::new("correct_br_grid")
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label("Existent Baud Rate");
-                    ui.add(egui::TextEdit::singleline(&mut d.existent).desired_width(110.0));
+                    ui.add(egui::TextEdit::singleline(&mut d.existent).desired_width(w));
                     ui.end_row();
                     ui.label("Required Baud Rate");
-                    ui.add(egui::TextEdit::singleline(&mut d.required).desired_width(110.0));
+                    ui.add(egui::TextEdit::singleline(&mut d.required).desired_width(w));
                     ui.end_row();
                 });
             ui.label(

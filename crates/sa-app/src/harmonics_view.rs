@@ -24,6 +24,7 @@ use sa_dsp::involution::Normalize;
 
 use crate::info_overlay::{self, Shared};
 use crate::overview::Overview;
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
 use crate::sa_icons::{Icon, icon_button};
 use crate::sonogram_view::{FloatLabel, SonoMode, SonogramView, ViewAction};
 
@@ -67,17 +68,17 @@ impl HarmLines {
             "Significant lines of X^{} (strongest first){}{}:\n",
             self.n,
             self.br
-                .map(|b| format!(", sidelines N·Fc ± Br with Br {}", info_overlay::num(b, 3)))
+                .map(|b| format!(", sidelines N·Fc ± Br with Br {}", fmt_freq(b, HZ_DEC_FINE)))
                 .unwrap_or_default(),
             self.centre
-                .map(|c| format!(", band centre {} Hz", info_overlay::num(c, 1)))
+                .map(|c| format!(", band centre {}", fmt_hz(c, HZ_DEC)))
                 .unwrap_or_default(),
         );
         for c in &self.candidates {
             s.push_str(&format!(
-                "Fc {} Hz (line {} Hz): {:.1} dB{}{}{}\n",
-                info_overlay::num(c.carrier, 3),
-                info_overlay::num(c.freq_n, 2),
+                "Fc {} (line {}): {:.1} dB{}{}{}\n",
+                fmt_hz(c.carrier, HZ_DEC_FINE),
+                fmt_hz(c.freq_n, HZ_DEC),
                 c.prominence_db,
                 c.side_db
                     .map(|(a, b)| format!(", sidelines −Br {a:.1} / +Br {b:.1} dB"))
@@ -144,11 +145,14 @@ impl Bar {
                 self.set_carrier(self.carrier + d);
             }
         }
+        // Wide enough for a value `nnnnnnnnnn.nn` (U-15).
+        let font = egui::FontId::monospace(13.0);
+        let w = crate::ui_kit::text_field_width(ui, &font, crate::ui_kit::FREQ_FIELD_CHARS, true);
         let r = ui
             .add(
                 egui::TextEdit::singleline(&mut self.carrier_text)
-                    .desired_width(80.0)
-                    .font(egui::FontId::monospace(13.0)),
+                    .desired_width(w)
+                    .font(font),
             )
             .on_hover_text(
                 "3. Frequency of the carrier (Hz) relative to which the signal is raised to the \
@@ -441,7 +445,7 @@ impl HarmonicsWin {
             s.labels.push(FloatLabel {
                 t,
                 f: f_w,
-                text: format!("{} Hz", info_overlay::num(fc, 2)),
+                text: fmt_hz(fc, HZ_DEC_FINE),
                 offset: egui::vec2(6.0, 0.0),
             });
         }
@@ -553,7 +557,7 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
             ui.label(
                 RichText::new(format!(
                     "Axis: {n}·(f − {c}), 0 Hz = carrier field  ·",
-                    c = info_overlay::num(c, 2),
+                    c = fmt_freq(c, HZ_DEC),
                 ))
                 .small()
                 .weak(),
@@ -578,7 +582,7 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
         for c in l.candidates.iter().take(4) {
             let mut t = RichText::new(format!(
                 "{}{}",
-                info_overlay::num(c.carrier, 2),
+                fmt_freq(c.carrier, HZ_DEC),
                 if c.at_centre { " (centre)" } else { "" }
             ))
             .small()
@@ -589,8 +593,8 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
             if ui
                 .link(t)
                 .on_hover_text(format!(
-                    "Put {} Hz into the carrier field (then Stⁿ)\n\n{tip}",
-                    info_overlay::num(c.carrier, 3)
+                    "Put {} into the carrier field (then Stⁿ)\n\n{tip}",
+                    fmt_hz(c.carrier, HZ_DEC_FINE)
                 ))
                 .clicked()
             {
@@ -699,6 +703,6 @@ mod tests {
         assert!(w.sono.as_ref().unwrap().labels.is_empty());
         assert!(w.measured(2, 20.0, 1520.0));
         assert_eq!(w.sono.as_ref().unwrap().labels.len(), 1);
-        assert_eq!(w.sono.as_ref().unwrap().labels[0].text, "1520 Hz");
+        assert_eq!(w.sono.as_ref().unwrap().labels[0].text, "1520.000 Hz");
     }
 }

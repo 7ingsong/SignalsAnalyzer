@@ -238,6 +238,62 @@ pub fn max_pool(
         .collect()
 }
 
+// ------------------------------------------------------------------ frequency readouts (U-16)
+
+/// Fewest decimals of any frequency / rate readout in the GUI (U-16).
+pub const HZ_DEC: usize = 2;
+/// Decimals of a quantity typically below 100 Hz (Br, shift, AFC, tone spacing, S = 1/dT) or
+/// of a precision measurement (U-16).
+pub const HZ_DEC_FINE: usize = 3;
+
+/// A frequency or rate readout (U-16): `dec` decimals but never fewer than [`HZ_DEC`],
+/// trailing zeros kept so readouts line up (`1800.00`); `-` when not finite; never `-0.00`.
+/// A caller asking for more decimals (Hz/bin, ENBW, Measurement of Freq) keeps them.
+pub fn fmt_freq(v: f64, dec: usize) -> String {
+    if !v.is_finite() {
+        return "-".into();
+    }
+    let dec = dec.max(HZ_DEC);
+    let s = format!("{v:.dec$}");
+    match s.strip_prefix('-') {
+        Some(rest) if rest.bytes().all(|b| b == b'0' || b == b'.') => rest.to_string(),
+        _ => s,
+    }
+}
+
+/// A frequency or rate readout with up to `max_dec` decimals but at least [`HZ_DEC`]: zeros
+/// past the second decimal are dropped (`1200.00`, `1199.90139`).
+pub fn fmt_freq_upto(v: f64, max_dec: usize) -> String {
+    let s = fmt_freq(v, max_dec);
+    match s.find('.') {
+        Some(dot) => {
+            let keep = dot + 1 + HZ_DEC;
+            let trimmed = s.trim_end_matches('0');
+            s[..trimmed.len().max(keep)].to_string()
+        }
+        None => s,
+    }
+}
+
+/// [`fmt_freq`] with an explicit sign for positive values (`+12.500`; zero has none).
+pub fn fmt_freq_signed(v: f64, dec: usize) -> String {
+    let s = fmt_freq(v, dec);
+    if v.is_finite() && !s.starts_with('-') && s.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+        format!("+{s}")
+    } else {
+        s
+    }
+}
+
+/// [`fmt_freq`] followed by ` Hz` (`-` alone when not finite).
+pub fn fmt_hz(v: f64, dec: usize) -> String {
+    if v.is_finite() {
+        format!("{} Hz", fmt_freq(v, dec))
+    } else {
+        "-".into()
+    }
+}
+
 /// Up to `dec` decimals without trailing zeros.
 pub fn trim_num(v: f64, dec: usize) -> String {
     let s = format!("{v:.dec$}");
@@ -834,6 +890,34 @@ mod tests {
         let s = max_pool(&[0.0, 5.0, 1.0, 2.0], 0.0, 1.0, (0.0, 3.0), 16, &|y| y);
         assert_eq!(s.len(), 4);
         assert_eq!(trim_num(1.500, 3), "1.5");
+    }
+
+    /// U-16: every frequency readout has at least two decimals, more on request.
+    #[test]
+    fn freq_readout_format() {
+        assert_eq!(fmt_freq(1800.0, 0), "1800.00");
+        assert_eq!(fmt_freq(1800.0, 2), "1800.00");
+        assert_eq!(fmt_freq(33.3333, HZ_DEC_FINE), "33.333");
+        assert_eq!(fmt_freq(1_199.901_39, 6), "1199.901390");
+        assert_eq!(fmt_freq(-1962.0, 2), "-1962.00");
+        assert_eq!(fmt_freq(-0.001, 2), "0.00");
+        assert_eq!(fmt_freq(-0.0, 3), "0.000");
+        assert_eq!(fmt_freq(f64::NAN, 2), "-");
+        assert_eq!(fmt_freq(f64::INFINITY, 2), "-");
+        assert_eq!(fmt_freq(-1_234_567_890.12, 2), "-1234567890.12");
+        assert_eq!(fmt_freq_upto(1200.0, 5), "1200.00");
+        assert_eq!(fmt_freq_upto(1_199.901_39, 5), "1199.90139");
+        assert_eq!(fmt_freq_upto(33.3, 5), "33.30");
+        assert_eq!(fmt_freq_upto(-0.000_001, 5), "0.00");
+        assert_eq!(fmt_freq_upto(7.5, 1), "7.50");
+        assert_eq!(fmt_freq_upto(f64::NAN, 5), "-");
+        assert_eq!(fmt_freq_signed(12.5, 3), "+12.500");
+        assert_eq!(fmt_freq_signed(-12.5, 0), "-12.50");
+        assert_eq!(fmt_freq_signed(0.0001, 2), "0.00");
+        assert_eq!(fmt_freq_signed(f64::NAN, 2), "-");
+        assert_eq!(fmt_hz(1800.0, 1), "1800.00 Hz");
+        assert_eq!(fmt_hz(0.5, 3), "0.500 Hz");
+        assert_eq!(fmt_hz(f64::NAN, 3), "-");
     }
 
     /// U-10: one rule for every plot — scroll pans (both directions), pinch / ⌘-wheel zooms

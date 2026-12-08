@@ -35,6 +35,29 @@ pub fn plot_ink(visuals: &egui::Visuals, c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a.max(70))
 }
 
+/// Characters a frequency / sample-rate value field shows without scrolling (U-15): the form
+/// `nnnnnnnnnn.nn` with a sign, e.g. `-1234567890.12`.
+pub const FREQ_FIELD_CHARS: usize = 14;
+
+/// Room for the text cursor and rounding at the end of a field, points.
+const FIELD_CURSOR_PAD: f32 = 4.0;
+
+/// Width, points, a single-line `TextEdit` needs to show `chars` digits of `font` without
+/// scrolling (U-15), from the font's glyph width (exact for a monospace font; digits are
+/// tabular in the proportional one too). `framed`: add the frame's inner margin of a default
+/// `TextEdit` (a field drawn with `Frame::NONE` passes `false`).
+pub fn text_field_width(ui: &egui::Ui, font: &egui::FontId, chars: usize, framed: bool) -> f32 {
+    let glyph = ui.fonts_mut(|f| f.glyph_width(font, '0'));
+    // A font without digits (never in practice): a typical monospace advance.
+    let glyph = if glyph > 0.0 { glyph } else { 0.6 * font.size };
+    let margin = if framed {
+        2.0 * ui.spacing().button_padding.x
+    } else {
+        0.0
+    };
+    (chars as f32 * glyph + FIELD_CURSOR_PAD + margin).ceil()
+}
+
 /// Colour of error text (U-12): egui's `error_fg_color` is pure red, below 4.5:1 on both
 /// themes' window colours. A light red on the dark theme, a dark red on the light theme:
 /// both above 4.5:1 (WCAG AA for normal text).
@@ -580,6 +603,38 @@ mod tests {
     use super::harness::Harness;
     use super::*;
     use eframe::egui::PointerButton;
+
+    /// U-15: a frequency field fits `-1234567890.12` (14 characters) of its font, monospace
+    /// and proportional, framed or not, and grows with the number of characters.
+    #[test]
+    fn freq_field_fits_fourteen_chars() {
+        let mut h = Harness::new();
+        let mut checked = 0;
+        h.frame(vec![], &mut |ui| {
+            let value = "-1234567890.12";
+            assert_eq!(value.chars().count(), FREQ_FIELD_CHARS);
+            for font in [
+                egui::FontId::monospace(13.0),
+                egui::TextStyle::Body.resolve(ui.style()),
+            ] {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(value.into(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let w = text_field_width(ui, &font, FREQ_FIELD_CHARS, false);
+                assert!(w >= text_w + 1.0, "{font:?}: {w} < {text_w}");
+                let framed = text_field_width(ui, &font, FREQ_FIELD_CHARS, true);
+                assert!(framed > w, "{font:?}: framed {framed} <= {w}");
+                assert!(text_field_width(ui, &font, FREQ_FIELD_CHARS + 2, false) > w);
+                // A real width, not the fallback guess: 14 digits of a 13 pt font are wider
+                // than the old 64 pt compact field and narrower than 14 em.
+                assert!(w > 64.0 && w < 14.0 * font.size, "{font:?}: {w}");
+                checked += 1;
+            }
+        });
+        assert_eq!(checked, 2);
+    }
 
     /// Enter commits; a focus loss commits only without `enter_only` (FSK BR: Enter only).
     #[test]

@@ -269,13 +269,20 @@ The semi-transparent block in the upper-right corner shows:
 * **Fu, Fc, Fl, dF**: the H markers (upper, centre, lower, width);
 * **t1, t2, dT, S**: the V markers (`dT` as `MM:SS.mmm.uuu`);
 * **Br**: the last Measurement of Freq / ADP / any Br measurement in a working window
-  (33.33 by default, as in SA);
+  (33.33 by default, as in SA; shown as `33.330`);
 * **Sc**: the last Measurement of Freq in the Harmonics window (the window's Fc until
   measured);
 * **DC**: only for a record whose DC offset was removed (Remove DC offset, or Open file with
   Remove DC offset): the removed offset in the units of the samples (full scale = 1 for a
   recording, Hz for a frequency trace such as the phase detector's output), e.g.
   `DC = -0.0123`, or `DC = I -0.01, Q +0.02` for I/Q.
+
+Frequencies and rates are shown with at least two decimals (Fu, Fc, Fl, dF, Sc: `1771.50`),
+quantities that are usually below 100 Hz with three (S, Br: `33.330`). The same rule holds
+for the other frequency read-outs of the GUI (cursor read-outs, Spectrum peak list,
+Count freqs, AOF, PhasePlane, FSK / MFSK dem, OFDM); values that are measured more precisely
+(Measurement of Freq, ADP, Hz/bin, ENBW, OFDM Br / Fd) keep their decimals. The `sa` command
+line keeps its own formats.
 
 Br and Sc are session-wide, as in SA: modules take them as defaults when they open, and
 **Windows ▸ CloseAllWindows** resets them. The overlay is off by default: tick **Info** in a
@@ -373,7 +380,7 @@ The lower toolbar has SA's functions in SA's order. The tooltip of each button r
 | 10 | Remove H band | – | In-band inversion |
 | – | Double half-wave detector | 22 | Copy V fragment |
 | 11 | Quadrature amplitude detector (AmpDet) | 23 | R: Resample |
-| 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional) |
+| 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional; wide enough for `-nnnnnnnnnn.nn`) |
 | – | dT (derivative) | 25 | S: Shift spectrum |
 | 13 | xⁿ: Harmonics | – | After 25: Shift & resample to H band (step + R), Remove DC offset ("DC" struck through, ⇧⌘D) |
 
@@ -518,7 +525,7 @@ power N (normalized as `z^N/|z|^(N−1)` by default) with a marker at N·Fc:
 The (q) window is complex and its axis is relative to the Carrier field: a component at f of
 the signal appears at N·(f − Carrier), so 0 Hz is the Carrier field and every offset is N
 times larger (as in SA). The Info overlay shows each marker also as the original frequency
-(`100 → 1800` = Carrier + f/N), the cursor read-out adds it as well, and Measurement of Freq
+(`100.00 → 1800.00` = Carrier + f/N), the cursor read-out adds it as well, and Measurement of Freq
 gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
 The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
