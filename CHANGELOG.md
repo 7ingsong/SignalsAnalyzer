@@ -4,6 +4,8 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 - **Spectrum button** (U-17, GitHub issue #8) in the sonogram's lower toolbar, left of 13 (xⁿ): opens the Spectrum window of the fragment between the V markers, the same as Tools ▸ Spectrum (which stays).
 - **Spectrum Fl / Fu follow the H markers** (U-17): a Spectrum window opens with Fl / Fu on the source's H markers, and while it is open every change of the H markers (drag, new selection, Undo / Redo) moves Fl / Fu to them, so the spectrum shows the same band as the sonogram; a band outside the visible range scrolls the spectrum to it. Zoom to H and the peak list use the latest H markers too (the peaks are picked again from the computed spectrum once the H markers stop moving, no new FFT). One way only: Fl / Fu can still be moved in the spectrum (until the next H change) and never move the H markers; turning the H markers off leaves Fl / Fu where they are; a pair hidden by a double-click stays hidden with the new values. Sessions keep the saved Fl / Fu until the H markers change.
@@ -148,6 +150,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.5.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.2.0...v0.3.0

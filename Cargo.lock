@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "sa-analysis"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "rayon",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "sa-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "cpal",
@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "sa-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "sa-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "num-complex",
  "serde",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "sa-dsp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "rayon",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "sa-gen"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "num-complex",
  "sa-core",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "sa-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "hound",
  "memmap2",
@@ -3511,11 +3511,11 @@ dependencies = [
 
 [[package]]
 name = "sa-jobs"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "sa-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "sa-session"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "sa-analysis",
  "sa-core",
