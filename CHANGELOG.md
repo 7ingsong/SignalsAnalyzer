@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Load full file** (U-18, GitHub issue #6). The **Open a segment** dialog has a "Load full file" check box: ticked, Start / Duration and the bar are disabled and Open loads the whole file as a normal window (no segment). Next to it is the memory the whole file needs; over 600 MB an orange warning (`Needs 3.20 GB of memory; the program may become slow or run out of memory.`), over 3/4 of the computer's physical memory a stronger red one (macOS and Linux). Off every time the dialog opens. The load shows progress and can be stopped. Sessions, Undo of a close and History ▸ Reopen of such a window read the whole file again without asking. The CLI already reads whole files when `--start` / `--duration` are not given.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

@@ -18,14 +18,17 @@ use sa_analysis::{OpKind, Operation};
 use sa_session::SourceStatus;
 use std::time::{Duration, Instant};
 
-fn app() -> SaApp {
+pub(super) fn app() -> SaApp {
     SaApp::with_context(egui::Context::default(), None, Default::default())
 }
 
 const SCREEN: egui::Vec2 = egui::vec2(1400.0, 900.0);
 
 /// One frame with `events`; returns the AccessKit tree update.
-fn frame_ev(a: &mut SaApp, events: Vec<egui::Event>) -> Option<egui::accesskit::TreeUpdate> {
+pub(super) fn frame_ev(
+    a: &mut SaApp,
+    events: Vec<egui::Event>,
+) -> Option<egui::accesskit::TreeUpdate> {
     let ctx = a.ctx.clone();
     ctx.enable_accesskit();
     let input = egui::RawInput {
@@ -41,7 +44,7 @@ fn frame_ev(a: &mut SaApp, events: Vec<egui::Event>) -> Option<egui::accesskit::
 }
 
 /// Bounds (centre, rect) and enabled state of the node with `role` and `label`.
-fn find(
+pub(super) fn find(
     upd: &egui::accesskit::TreeUpdate,
     role: egui::accesskit::Role,
     label: &str,
@@ -61,7 +64,7 @@ fn find(
 }
 
 /// All labels (any role) in the tree, for failure messages.
-fn labels(upd: &egui::accesskit::TreeUpdate) -> Vec<String> {
+pub(super) fn labels(upd: &egui::accesskit::TreeUpdate) -> Vec<String> {
     upd.nodes
         .iter()
         .filter_map(|(_, n)| {
@@ -73,13 +76,13 @@ fn labels(upd: &egui::accesskit::TreeUpdate) -> Vec<String> {
 }
 
 /// The tree of a settled frame (an area is not shown in its first, sizing frame).
-fn tree(a: &mut SaApp) -> egui::accesskit::TreeUpdate {
+pub(super) fn tree(a: &mut SaApp) -> egui::accesskit::TreeUpdate {
     frame_ev(a, vec![]);
     frame_ev(a, vec![]).expect("accesskit update")
 }
 
 /// Click at `p` (press in one frame, release in the next); returns the tree after it.
-fn click_at(a: &mut SaApp, p: egui::Pos2) -> Option<egui::accesskit::TreeUpdate> {
+pub(super) fn click_at(a: &mut SaApp, p: egui::Pos2) -> Option<egui::accesskit::TreeUpdate> {
     let btn = |pressed| egui::Event::PointerButton {
         pos: p,
         button: egui::PointerButton::Primary,
@@ -93,7 +96,7 @@ fn click_at(a: &mut SaApp, p: egui::Pos2) -> Option<egui::accesskit::TreeUpdate>
 }
 
 /// Click the button labelled `label` of the dialog; panics if it is missing or disabled.
-fn click_button(a: &mut SaApp, label: &str) {
+pub(super) fn click_button(a: &mut SaApp, label: &str) {
     let upd = tree(a);
     let (c, _, enabled) = find(&upd, egui::accesskit::Role::Button, label)
         .unwrap_or_else(|| panic!("no button {label}: {:?}", labels(&upd)));
@@ -101,20 +104,20 @@ fn click_button(a: &mut SaApp, label: &str) {
     click_at(a, c);
 }
 
-fn button_enabled(a: &mut SaApp, label: &str) -> bool {
+pub(super) fn button_enabled(a: &mut SaApp, label: &str) -> bool {
     let upd = tree(a);
     find(&upd, egui::accesskit::Role::Button, label)
         .unwrap_or_else(|| panic!("no button {label}: {:?}", labels(&upd)))
         .2
 }
 
-fn has_label(a: &mut SaApp, text: &str) -> bool {
+pub(super) fn has_label(a: &mut SaApp, text: &str) -> bool {
     let upd = tree(a);
     labels(&upd).iter().any(|l| l.contains(text))
 }
 
 /// Run the job loop until `done` (60 s limit).
-fn pump(a: &mut SaApp, what: &str, done: impl Fn(&SaApp) -> bool) {
+pub(super) fn pump(a: &mut SaApp, what: &str, done: impl Fn(&SaApp) -> bool) {
     let t0 = Instant::now();
     loop {
         a.poll_jobs();
@@ -130,7 +133,7 @@ fn pump(a: &mut SaApp, what: &str, done: impl Fn(&SaApp) -> bool) {
     }
 }
 
-fn tmp(tag: &str) -> PathBuf {
+pub(super) fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sa-u7t-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();

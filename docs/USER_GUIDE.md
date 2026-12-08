@@ -151,6 +151,15 @@ The **Open a segment** dialog asks which part to read:
   seconds), so a `cu8` and a `cf32` recording get the same duration. The size line shows both
   the bytes read from the file and the memory (`file 148 MB, in memory 592 MB`). A longer
   segment is allowed, with a warning.
+* **Load full file** reads the whole file instead of a segment (it opens as a plain window,
+  as a small file would). Ticking it disables Start / Duration, the buttons and the bar. Next
+  to the box is the memory the whole file needs once decoded; when that is more than 600 MB a
+  warning says so in orange (`Needs 3.20 GB of memory; the program may become slow or run out
+  of memory.`), and when it is more than 3/4 of the computer's physical memory (the samples
+  are not all a window needs) the warning is red and stronger (the box stays usable). The box is off every time the dialog opens, so a huge
+  file is never loaded whole by accident. Loading shows progress and can be stopped like any
+  other open. (The physical memory is known on macOS and Linux; on Windows only the 600 MB
+  warning is shown.)
 
 Only the segment is read, straight from its position in the file; the rest of the file is never
 read. For a smaller file, the **Segment…** button of the Open file explorer opens the same
@@ -163,9 +172,13 @@ segment again. The session's fingerprint of the source also covers the segment: 
 the decoded samples of the segment's first and last 2^17 (131072) samples and its length, so a
 change in the middle of a long segment is not noticed (as with the first / last MiB of the
 file). An older version of the program ignores the segment and replays the whole file.
+A file loaded with **Load full file** is saved without a segment, so sessions, Undo of a close
+and History ▸ Reopen read the whole file again, whatever its size, without asking for a
+segment (the dialog only appears when you open a file).
 
 On the command line, `sa info`, `sa sonogram` and `sa op` take `--start SECONDS` and
-`--duration SECONDS` (default: to the end of the file, but at most 600 MB of decoded samples, with a note):
+`--duration SECONDS` (default: to the end of the file, but at most 600 MB of decoded samples, with a note).
+Without `--start` and `--duration` the CLI reads the whole file, whatever its size:
 
 ```sh
 sa info rec.sigmf-meta --start 600 --duration 300      # statistics of the segment
