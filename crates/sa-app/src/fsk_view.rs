@@ -390,17 +390,20 @@ fn pick_line(
 /// `px` value units per point (U-20):
 /// - a line moves by `dv` (it stays under the pointer), clamped to `view` (a line already
 ///   outside it does not move further out);
-/// - an inner line stays between its neighbours, at least `g` from each, `g` =
-///   [`LV_MIN_GAP`] points or half its spacing to that neighbour at the press if less
-///   (dense MFSK), never below [`LV_GAP_FLOOR`] points; lines already closer can move apart but not
-///   closer;
+/// - the gap `g` between neighbouring lines is [`LV_MIN_GAP`] points, or half the mean
+///   spacing M lines would have over the whole `view` if that is less (dense MFSK), at least
+///   [`LV_GAP_FLOOR`] points; it depends on M and the display, not on the current spacing,
+///   so repeated drags cannot shrink it;
+/// - an inner line stays between its neighbours, at least `g` from each; lines already
+///   closer can move apart but not closer;
 /// - a ▶ marker scales the lines between it and the other ▶ proportionally (equally spaced
 ///   lines stay equally spaced, individual lines keep their relative positions; the end
-///   lines are exactly lo and hi); the smallest gap between lines cannot shrink below
-///   [`LV_MIN_GAP`] points or half its value at the press if less (at least
-///   [`LV_GAP_FLOOR`]), so the markers never cross;
+///   lines are exactly lo and hi); a gap that reaches `g` (or its size at the press, if
+///   smaller) stops shrinking and the lines pack against the moving marker, which stops
+///   when every gap has, so the markers never cross; a fully collapsed stack (all lines on
+///   one value) only loses the moved end line;
 /// - the FSK-2 decision line stays between the markers, [`LV_MIN_GAP`] points inside when
-///   the span allows (a marker pushes it along);
+///   the span allows; a ▶ marker moves it only when it pushes it;
 /// - `All` shifts lo, hi, the individual lines and the decision line by one Δ, clamped so
 ///   that none leaves `view`;
 /// - `Group` / `Nothing` change nothing (a group is resolved to a line first).
@@ -419,6 +422,13 @@ fn lv_drag_apply(
     let m = l0.len();
     let (a0, b0) = (l0[0], l0[m - 1]);
     let into_view = |x: f64, x0: f64| x.clamp(vlo.min(x0), vhi.max(x0));
+    // Gap between neighbouring lines: [`LV_MIN_GAP`], or half the mean spacing M lines
+    // would have over the whole display if less (dense MFSK). It depends on M and the
+    // display only, never on the current (perhaps squeezed) spacing, so repeated drags
+    // cannot shrink it.
+    let g = gap
+        .min(0.5 * (vhi - vlo).abs() / (m.max(2) - 1) as f64)
+        .max(floor);
     // The decision line inside [lo, hi], `gap` from the markers when the span allows.
     let inside = |t: f64, lo: f64, hi: f64| {
         if hi - lo > 2.0 * gap {
@@ -452,46 +462,57 @@ fn lv_drag_apply(
             p.threshold = t0.map(|t| t + d);
         }
         LvGrab::Line(i) if i == 0 || i + 1 >= m => {
-            // A ▶ marker: proportional scaling between the markers.
+            // A ▶ marker: proportional scaling between the markers ...
             let top = i != 0;
             let x0 = if top { b0 } else { a0 };
             let span0 = b0 - a0;
-            let min_gap0 = l0
-                .windows(2)
-                .map(|w| w[1] - w[0])
-                .fold(f64::INFINITY, f64::min);
-            let g = gap.min(0.5 * min_gap0).max(floor);
-            // Least span: the smallest gap reaches `g` (or stays, if already smaller).
-            let min_span = if min_gap0 > g && min_gap0 > 0.0 {
-                span0 * g / min_gap0
-            } else {
-                span0
-            };
             let x = into_view(x0 + dv, x0);
             let (a, b) = if top {
-                (a0, x.max(a0 + min_span))
+                (a0, x.max(a0))
             } else {
-                (x.min(b0 - min_span), b0)
+                (x.min(b0), b0)
             };
+            let mut l: Vec<f64> = if span0 > 0.0 {
+                let f = (b - a) / span0;
+                l0.iter().map(|l| a + (l - a0) * f).collect()
+            } else {
+                // A fully collapsed stack: only the moved end line leaves it.
+                l0.clone()
+            };
+            l[0] = a;
+            l[m - 1] = b;
+            // ... then the gaps that reached `g` (or their size at the press, if smaller) pack
+            // against the moving marker, which stops when all of them have.
+            let gk = |k: usize| g.min(l0[k] - l0[k - 1]).max(0.0);
+            if top {
+                for k in 1..m {
+                    l[k] = l[k].max(l[k - 1] + gk(k));
+                }
+            } else {
+                for k in (0..m - 1).rev() {
+                    l[k] = l[k].min(l[k + 1] - gk(k + 1));
+                }
+            }
+            let (a, b) = (l[0], l[m - 1]);
             p.lo = a;
             p.hi = b;
-            if p0.level_lines.is_some() && span0 > 0.0 {
-                let f = (b - a) / span0;
-                let mut l: Vec<f64> = l0.iter().map(|l| a + (l - a0) * f).collect();
-                l[0] = a;
-                l[m - 1] = b;
+            if p0.level_lines.is_some() {
                 p.level_lines = Some(l);
             }
+            // The decision line moves only when the marker pushes it (one gap inside).
             if let Some(t) = p.threshold {
-                p.threshold = Some(inside(t, a, b));
+                let room = b - a > 2.0 * gap;
+                p.threshold = Some(if top {
+                    t.min(if room { b - gap } else { b })
+                } else {
+                    t.max(if room { a + gap } else { a })
+                });
             }
         }
         LvGrab::Line(i) => {
             let x0 = l0[i];
-            // The gap towards each neighbour: half the spacing at the press if less.
-            let g = |s: f64| gap.min(0.5 * s).max(floor);
-            let lower = (l0[i - 1] + g(x0 - l0[i - 1])).min(x0);
-            let upper = (l0[i + 1] - g(l0[i + 1] - x0)).max(x0);
+            let lower = (l0[i - 1] + g).min(x0);
+            let upper = (l0[i + 1] - g).max(x0);
             let mut l = l0.clone();
             l[i] = into_view(x0 + dv, x0).clamp(lower, upper);
             p.lo = l[0];
@@ -860,15 +881,25 @@ impl FskWin {
             self.text_panel(ui, Vec2::new(text_w, h), &mut actions);
         });
         self.bottom_bar(ui, &mut actions);
-        // A release the display did not see (another display drawn, focus lost) ends a drag.
+        self.end_unseen_drags(ui);
+        actions
+    }
+
+    /// A release the displays did not see (another display drawn, focus lost) ends a drag
+    /// (U-20). Called at the end of every frame.
+    fn end_unseen_drags(&mut self, ui: &egui::Ui) {
         let (down, focused) = ui.input(|i| (i.pointer.primary_down(), i.focused));
+        // Focus lost with the button down: no new drag from that press until it is
+        // released (egui keeps the button down and the press after a focus loss).
+        if !down {
+            self.drag_block = false;
+        } else if !focused && (self.lv_drag.is_some() || self.tr_drag.is_some()) {
+            self.drag_block = true;
+        }
         if !down || !focused {
-            // Focus lost with the button down: no new drag from that press.
-            self.drag_block = down && (self.lv_drag.is_some() || self.tr_drag.is_some());
             self.end_lv_drag();
             self.end_tr_drag();
         }
-        actions
     }
 
     /// The input warning (not a phase-detector output) with the one-click phase detector.
@@ -1241,14 +1272,25 @@ impl FskWin {
         {
             return k.view;
         }
+        // Around the lines and the markers (individual lines all on one value from an old
+        // session still get the markers' span); everything on one value: ±5 % around it
+        // (at least ±1), so the stack can be grabbed and pulled apart (U-20).
         let lines = self.params.lines();
-        let (a, b) = (
-            lines.first().copied().unwrap_or(-1.0),
-            lines.last().copied().unwrap_or(1.0),
+        let (lo, hi) = (
+            self.params.lo.min(self.params.hi),
+            self.params.lo.max(self.params.hi),
         );
+        let (mut a, mut b) = (
+            lines.first().copied().unwrap_or(-1.0).min(lo),
+            lines.last().copied().unwrap_or(1.0).max(hi),
+        );
+        let c = 0.5 * (a + b);
+        if b - a <= 1e-9 * (1.0 + c.abs()) {
+            let s = (0.05 * c.abs()).max(1.0);
+            (a, b) = (c - s, c + s);
+        }
         let m = f64::from(self.params.levels.max(2));
         let step = ((b - a) / (m - 1.0)).abs().max(1e-9);
-        let c = 0.5 * (a + b);
         let half = (0.5 * (b - a).abs() + 0.8 * step) / self.vzoom;
         (c - half, c + half)
     }
@@ -1377,23 +1419,28 @@ impl FskWin {
         let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
         let v_of =
             |y: f32| vlo + f64::from(rect.bottom() - y) / f64::from(rect.height()) * (vhi - vlo);
-        let Some(r) = self.result.as_ref() else {
-            p.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if self.job.is_some() {
-                    "demodulating…"
-                } else {
-                    ""
-                },
-                egui::FontId::proportional(13.0),
-                Color32::GRAY,
-            );
-            return;
-        };
-        let r = r.clone();
-        let n = r.instants.len();
-        self.pos = self.pos.min(n.saturating_sub(1));
+        // Without a result (running, or invalid parameters such as lo == hi from an old
+        // session) the lines and markers stay draggable (U-20); an I/Q input has none.
+        let res = self.result.clone();
+        match &res {
+            Some(r) => self.pos = self.pos.min(r.instants.len().saturating_sub(1)),
+            None => {
+                p.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if self.job.is_some() {
+                        "demodulating…"
+                    } else {
+                        ""
+                    },
+                    egui::FontId::proportional(13.0),
+                    Color32::GRAY,
+                );
+                if self.input == fsk::DemodInput::Iq {
+                    return;
+                }
+            }
+        }
         let spp = self.spp();
         let num_x = (rect.right() - NUM_W).max(rect.left() + 16.0);
         self.levels_input(ui, rect, num_x, resp, (vlo, vhi));
@@ -1417,37 +1464,39 @@ impl FskWin {
             [vlo.to_bits(), vhi.to_bits()],
             self.bright.to_bits(),
         );
-        // The image is built in a job; the old one stays (stretched) until the new one is
-        // ready. No rebuild while the window is being resized.
-        self.poll_level_image(ui.ctx());
-        let resizing =
-            ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
-        self.lv_wanted = Some(key);
-        if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
-            let (s, pos, boost) = (
-                self.signal.clone(),
-                self.pos,
-                (1.0 - self.bright / 0.9) as f32,
-            );
-            let rr = r.clone();
-            self.lv_job = Some((
-                key,
-                sa_jobs::spawn("FSK level display", move |ctx| {
-                    ctx.check()?;
-                    Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
-                }),
-            ));
-        }
-        if self.lv_job.is_some() {
-            ui.ctx().request_repaint();
-        }
-        if let Some(t) = &self.tex {
-            p.image(
-                t.id(),
-                img_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        if let Some(r) = &res {
+            // The image is built in a job; the old one stays (stretched) until the new one is
+            // ready. No rebuild while the window is being resized.
+            self.poll_level_image(ui.ctx());
+            let resizing =
+                ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
+            self.lv_wanted = Some(key);
+            if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
+                let (s, pos, boost) = (
+                    self.signal.clone(),
+                    self.pos,
+                    (1.0 - self.bright / 0.9) as f32,
+                );
+                let rr = r.clone();
+                self.lv_job = Some((
+                    key,
+                    sa_jobs::spawn("FSK level display", move |ctx| {
+                        ctx.check()?;
+                        Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
+                    }),
+                ));
+            }
+            if self.lv_job.is_some() {
+                ui.ctx().request_repaint();
+            }
+            if let Some(t) = &self.tex {
+                p.image(
+                    t.id(),
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         }
         // Lines of solution (between the levels; FSK-2: the decision line), drawn from the
         // parameters so a drag shows them live (the demodulation runs on the release).
@@ -1582,11 +1631,12 @@ impl FskWin {
         resp: &egui::Response,
         view: (f64, f64),
     ) {
-        let (down, press, latest) = ui.input(|i| {
+        let (down, press, latest, focused) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
                 i.pointer.press_origin(),
                 i.pointer.latest_pos(),
+                i.focused,
             )
         });
         let h = f64::from(rect.height().max(1.0));
@@ -1594,6 +1644,7 @@ impl FskWin {
             |(vlo, vhi): (f64, f64), y: f32| vlo + f64::from(rect.bottom() - y) / h * (vhi - vlo);
         if self.lv_drag.is_none()
             && down
+            && focused
             && !self.drag_block
             && resp.is_pointer_button_down_on()
             && let Some(q) = press
@@ -1933,6 +1984,16 @@ impl FskWin {
                 [(base + i as f64) / sps, v]
             })
             .collect();
+        // A drag follows the pointer before the lines are drawn (no frame of lag): the Y
+        // range is frozen, so the last frame's transform maps as this one's.
+        if let (Some(d), Some(t), Some(q)) = (
+            &mut self.tr_drag,
+            self.tr_last,
+            ui.input(|i| i.pointer.latest_pos()),
+        ) {
+            let v = t.value_from_position(q).y;
+            d.follow(&mut self.params, q.y, v);
+        }
         // The lines from the parameters, so a drag shows them live (U-20).
         let lines = self.params.lines();
         let thr = decision_line(&self.params);
@@ -2024,11 +2085,12 @@ impl FskWin {
     /// with the pointer by the rules of [`lv_drag_apply`], and the demodulation runs once on
     /// the release.
     fn trace_input(&mut self, ui: &egui::Ui, resp: &egui::Response, tr: &egui_plot::PlotTransform) {
-        let (down, press, latest) = ui.input(|i| {
+        let (down, press, latest, focused) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
                 i.pointer.press_origin(),
                 i.pointer.latest_pos(),
+                i.focused,
             )
         });
         let lines = self.params.lines();
@@ -2040,6 +2102,7 @@ impl FskWin {
         };
         if self.tr_drag.is_none()
             && down
+            && focused
             && !self.drag_block
             && resp.is_pointer_button_down_on()
             && let Some(q) = press
@@ -3185,9 +3248,22 @@ mod tests {
         let q = lv_drag_apply(&e, LvGrab::Line(3), 10.0, view, PX);
         assert!(q.level_lines.is_none());
         assert_eq!(q.hi, 90.0);
-        // The ▶ cannot cross: smallest gap 10 → at least 1, span ≥ 6.
+        // The ▶ cannot cross: the gaps shrink to one unit each and pack against it.
         let q = lv_drag_apply(&p, LvGrab::Line(3), -500.0, view, PX);
-        assert!((q.hi - q.lo - 6.0).abs() < 1e-9, "{:?}", q.lines());
+        assert_eq!(q.lines(), vec![20.0, 21.0, 22.0, 23.0]);
+        // Squeezing again (from the packed lines) does not shrink the gap further.
+        let q2 = lv_drag_apply(&q, LvGrab::Line(3), -500.0, view, PX);
+        assert_eq!(q2.lines(), q.lines());
+        // A decision line on the other marker stays when a marker moves without pushing it.
+        let mut d = FskDemodParams::new(100.0, 2, 20.0, 80.0);
+        d.threshold = Some(20.0);
+        let q = lv_drag_apply(&d, LvGrab::Line(1), -10.0, view, PX);
+        assert_eq!(q.threshold, Some(20.0));
+        // A fully collapsed stack: the top ▶ takes only the top line out.
+        let mut c = FskDemodParams::new(100.0, 4, 50.0, 50.0);
+        c.level_lines = Some(vec![50.0; 4]);
+        let q = lv_drag_apply(&c, LvGrab::Line(3), 10.0, view, PX);
+        assert_eq!(q.lines(), vec![50.0, 50.0, 50.0, 60.0]);
         // Clamped to the view.
         let q = lv_drag_apply(&p, LvGrab::Line(3), 500.0, view, PX);
         assert_eq!(q.hi, 100.0);
@@ -3256,20 +3332,20 @@ mod tests {
             &mut w,
             vec![button(p0 + Vec2::new(0.0, 40.0), false)],
         );
-        // An inner line: up to half way to the upper neighbour, then down to half way to
-        // the lower one (one drag).
+        // An inner line: up to one gap below the upper neighbour, then down to one gap
+        // above the lower one (one drag); the gap is half the mean spacing of 128 lines
+        // over the display (< 6 points).
         let mut w = lv_win(128);
         let mut h = Harness::new();
         lv_frame(&mut h, &mut w, Vec::new());
         let view = w.value_range();
         let l = w.params.lines();
+        let g = (view.1 - view.0) * 0.5 / 127.0;
+        assert!(g < f64::from(LV_MIN_GAP) * per_px(view));
         let p0 = Pos2::new(LV_RECT.left() + 8.0, lv_y(view, l[64]));
         press_at(&mut h, &mut w, p0);
         assert_eq!(w.lv_drag.as_ref().unwrap().grab, LvGrab::Line(64));
-        for (y, want) in [
-            (p0.y - 30.0, 0.5 * (l[64] + l[65])),
-            (p0.y + 30.0, 0.5 * (l[63] + l[64])),
-        ] {
+        for (y, want) in [(p0.y - 30.0, l[65] - g), (p0.y + 30.0, l[63] + g)] {
             lv_frame(
                 &mut h,
                 &mut w,
@@ -3438,21 +3514,49 @@ mod tests {
             vec![egui::Event::PointerMoved(p + Vec2::new(0.0, 10.0))],
         );
         assert!(w.lv_drag.is_some());
-        let sel = Selection::default();
-        let sp = SignalParams::default();
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
-            time: Some(1000.0),
-            focused: false,
-            ..Default::default()
+        // Frames of the display plus the end-of-frame check of `ui()`.
+        let mut t = 1000.0;
+        let mut frame = |h: &mut Harness, w: &mut FskWin, focused: bool, ev: Vec<egui::Event>| {
+            t += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                time: Some(t),
+                focused,
+                events: ev,
+                ..Default::default()
+            };
+            let out = h.ctx.run_ui(input, |ui| {
+                let resp = ui.interact(LV_RECT, egui::Id::unique("lv"), Sense::click_and_drag());
+                w.levels_view(ui, LV_RECT, &resp);
+                w.end_unseen_drags(ui);
+            });
+            out.drop_without_applying_deltas();
         };
-        let out = h.ctx.run_ui(input, |ui| {
-            w.ui(ui, &sp, &sel);
-        });
-        out.drop_without_applying_deltas();
+        frame(&mut h, &mut w, false, Vec::new());
         assert!(w.lv_drag.is_none());
         assert!(w.drag_block);
-        assert!(w.dirty || w.job.is_some(), "demodulation started");
+        assert!(w.dirty, "demodulation once");
+        w.dirty = false;
+        let after = w.params.clone();
+        // More unfocused frames with the button down and the pointer moving, then a
+        // focused one, still down: no new drag, nothing moves, no new demodulation.
+        for k in 1..=4 {
+            let q = p + Vec2::new(0.0, 10.0 + 5.0 * k as f32);
+            frame(&mut h, &mut w, false, vec![egui::Event::PointerMoved(q)]);
+            assert!(w.lv_drag.is_none(), "unfocused frame {k}");
+            assert_eq!(w.params, after);
+            assert!(!w.dirty);
+        }
+        let q = p + Vec2::new(0.0, 40.0);
+        frame(&mut h, &mut w, true, vec![egui::Event::PointerMoved(q)]);
+        assert!(w.lv_drag.is_none());
+        assert_eq!(w.params, after);
+        assert!(!w.dirty);
+        assert!(w.drag_block);
+        // The release clears the block; the next press drags again.
+        frame(&mut h, &mut w, true, vec![button(q, false)]);
+        assert!(!w.drag_block);
+        assert_eq!(w.params, after);
     }
 }
 
