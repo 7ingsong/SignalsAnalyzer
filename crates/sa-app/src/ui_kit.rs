@@ -35,6 +35,29 @@ pub fn plot_ink(visuals: &egui::Visuals, c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a.max(70))
 }
 
+/// Characters a frequency / sample-rate value field shows without scrolling (U-15): the form
+/// `nnnnnnnnnn.nn` with a sign, e.g. `-1234567890.12`.
+pub const FREQ_FIELD_CHARS: usize = 14;
+
+/// Room for the text cursor and rounding at the end of a field, points.
+const FIELD_CURSOR_PAD: f32 = 4.0;
+
+/// Width, points, a single-line `TextEdit` needs to show `chars` digits of `font` without
+/// scrolling (U-15), from the font's glyph width (exact for a monospace font; digits are
+/// tabular in the proportional one too). `framed`: add the frame's inner margin of a default
+/// `TextEdit` (a field drawn with `Frame::NONE` passes `false`).
+pub fn text_field_width(ui: &egui::Ui, font: &egui::FontId, chars: usize, framed: bool) -> f32 {
+    let glyph = ui.fonts_mut(|f| f.glyph_width(font, '0'));
+    // A font without digits (never in practice): a typical monospace advance.
+    let glyph = if glyph > 0.0 { glyph } else { 0.6 * font.size };
+    let margin = if framed {
+        2.0 * ui.spacing().button_padding.x
+    } else {
+        0.0
+    };
+    (chars as f32 * glyph + FIELD_CURSOR_PAD + margin).ceil()
+}
+
 /// Colour of error text (U-12): egui's `error_fg_color` is pure red, below 4.5:1 on both
 /// themes' window colours. A light red on the dark theme, a dark red on the light theme:
 /// both above 4.5:1 (WCAG AA for normal text).
@@ -341,20 +364,53 @@ pub fn num_field_with(
     }
     let r = ui.add(te);
     let mut changed = false;
+    let seed_id = id.with("seed");
     if r.has_focus() {
+        // Focus gained: a plain-number display that rounds the value is replaced by the value
+        // with full precision (`{}` round-trips an f64); other forms (VMW's TS
+        // `S:mmm.uuu.nnn`) stay as they are. The text is the seed. Leaving the field
+        // without editing commits nothing, so the rounded display never rounds the stored
+        // value (U-16).
+        if ui.data_mut(|d| d.get_temp::<String>(seed_id)).is_none() {
+            let shown = fmt(*value);
+            let seed = if text == shown {
+                if parse_num(&shown).is_some() && parse(&shown) != Some(*value) {
+                    text = full_precision(*value);
+                }
+                text.clone()
+            } else {
+                // Typed into on the very frame it got the focus: the typing commits.
+                shown
+            };
+            ui.data_mut(|d| d.insert_temp(seed_id, seed));
+        }
         ui.data_mut(|d| d.insert_temp(id.with("txt"), text.clone()));
     } else {
+        let seed = ui.data_mut(|d| d.get_temp::<String>(seed_id));
         if r.lost_focus()
             && (!enter_only || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            // Esc reverts the edit.
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            // Only text that was edited in this focus commits (egui may report the focus
+            // loss on a second frame too, when the field shows the rounded display again).
+            && seed.is_some_and(|s| s.trim() != text.trim())
             && let Some(v) = parse(&text)
             && v != *value
         {
             *value = v;
             changed = true;
         }
-        ui.data_mut(|d| d.remove::<String>(id.with("txt")));
+        ui.data_mut(|d| {
+            d.remove::<String>(id.with("txt"));
+            d.remove::<String>(seed_id);
+        });
     }
     (changed, r)
+}
+
+/// `v` with every digit it has: Rust's shortest text that parses back to the same `f64`.
+fn full_precision(v: f64) -> String {
+    format!("{v}")
 }
 
 /// An editable combo in one control (SA's `LPF` box): a text field (Enter or focus loss
@@ -581,6 +637,38 @@ mod tests {
     use super::*;
     use eframe::egui::PointerButton;
 
+    /// U-15: a frequency field fits `-1234567890.12` (14 characters) of its font, monospace
+    /// and proportional, framed or not, and grows with the number of characters.
+    #[test]
+    fn freq_field_fits_fourteen_chars() {
+        let mut h = Harness::new();
+        let mut checked = 0;
+        h.frame(vec![], &mut |ui| {
+            let value = "-1234567890.12";
+            assert_eq!(value.chars().count(), FREQ_FIELD_CHARS);
+            for font in [
+                egui::FontId::monospace(13.0),
+                egui::TextStyle::Body.resolve(ui.style()),
+            ] {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(value.into(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let w = text_field_width(ui, &font, FREQ_FIELD_CHARS, false);
+                assert!(w >= text_w + 1.0, "{font:?}: {w} < {text_w}");
+                let framed = text_field_width(ui, &font, FREQ_FIELD_CHARS, true);
+                assert!(framed > w, "{font:?}: framed {framed} <= {w}");
+                assert!(text_field_width(ui, &font, FREQ_FIELD_CHARS + 2, false) > w);
+                // A real width, not the fallback guess: 14 digits of a 13 pt font are wider
+                // than the old 64 pt compact field and narrower than 14 em.
+                assert!(w > 64.0 && w < 14.0 * font.size, "{font:?}: {w}");
+                checked += 1;
+            }
+        });
+        assert_eq!(checked, 2);
+    }
+
     /// Enter commits; a focus loss commits only without `enter_only` (FSK BR: Enter only).
     #[test]
     fn num_field_commits_on_enter_and_focus_loss() {
@@ -620,6 +708,86 @@ mod tests {
             assert_eq!(v, want, "enter_only {enter_only}, by Enter {by_enter}");
             assert_eq!(changed, want != 0.0);
         }
+    }
+
+    /// U-16: leaving a field without editing (click away, Enter, Esc) never rounds the value
+    /// to its display; on focus the field shows every digit; an edit still commits.
+    #[test]
+    fn num_field_unedited_keeps_full_precision() {
+        for leave in ["click", "enter", "escape", "edit", "edit+escape"] {
+            let mut h = Harness::new();
+            let mut v = 33.333_333;
+            let rect = std::cell::Cell::new(Rect::NOTHING);
+            let mut changed = false;
+            let mut f = |ui: &mut egui::Ui| {
+                let fmt = |x: f64| format!("{x:.3}");
+                let (c, r) = num_field(ui, "nfp", &mut v, fmt, 80.0, false);
+                changed |= c;
+                rect.set(r.rect);
+            };
+            h.frame(Vec::new(), &mut f);
+            let at = rect.get().center();
+            h.click(at, PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+            let shown = h
+                .ctx
+                .data_mut(|d| d.get_temp::<String>(egui::Id::unique("nfp").with("txt")));
+            assert_eq!(shown.as_deref(), Some("33.333333"), "{leave}");
+            match leave {
+                "click" => h.click(Harness::nowhere(), PointerButton::Primary, &mut f),
+                "enter" => h.key(egui::Key::Enter, &mut f),
+                "escape" => h.key(egui::Key::Escape, &mut f),
+                _ => {
+                    h.key(egui::Key::End, &mut f);
+                    h.key(egui::Key::Backspace, &mut f);
+                    let k = if leave == "edit" {
+                        egui::Key::Enter
+                    } else {
+                        egui::Key::Escape
+                    };
+                    h.key(k, &mut f);
+                }
+            }
+            h.frame(Vec::new(), &mut f);
+            drop(f);
+            if leave == "edit" {
+                assert_eq!(v, 33.33333, "{leave}");
+                assert!(changed, "{leave}");
+            } else {
+                assert_eq!(v, 33.333_333, "{leave}");
+                assert!(!changed, "{leave}");
+            }
+        }
+    }
+
+    /// U-16: a display that is not a plain number (VMW's TS `S:mmm.uuu.nnn`) keeps its form
+    /// on focus, and leaving it without editing keeps the period.
+    #[test]
+    fn num_field_keeps_non_numeric_display() {
+        let mut h = Harness::new();
+        let period = 0.125_666_666_666_666_68;
+        let mut v = period;
+        let rect = std::cell::Cell::new(Rect::NOTHING);
+        let mut changed = false;
+        let mut f = |ui: &mut egui::Ui| {
+            let (c, r) =
+                num_field_with(ui, "ts", &mut v, ts_field_text, parse_ts, 80.0, false, true);
+            changed |= c;
+            rect.set(r.rect);
+        };
+        h.frame(Vec::new(), &mut f);
+        let at = rect.get().center();
+        h.click(at, PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        let shown = h
+            .ctx
+            .data_mut(|d| d.get_temp::<String>(egui::Id::unique("ts").with("txt")));
+        assert_eq!(shown.as_deref(), Some("0:125.666.667"));
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(v, period);
+        assert!(!changed);
     }
 
     /// A click on the thumb does not page; a click on the track does.

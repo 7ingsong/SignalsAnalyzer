@@ -17,6 +17,8 @@ use eframe::egui::{self, Color32, Rect, Vec2, pos2};
 use sa_core::format::format_mmss;
 use sa_core::{ParamSource, Selection, SignalParams};
 
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_freq_upto};
+
 /// SA's Br before any measurement (help item193: "Br is equal 33.33 Hz by default").
 pub const DEFAULT_BR: f64 = 33.33;
 
@@ -242,10 +244,10 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
     let (lo, hi) = sel.freq.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or(full);
     let fc = (lo + hi) / 2.0;
     let mut out = vec![
-        (Line::Fu, num(hi, 2)),
-        (Line::Fc, num(fc, 2)),
-        (Line::Fl, num(lo, 2)),
-        (Line::DF, num(hi - lo, 2)),
+        (Line::Fu, fmt_freq(hi, HZ_DEC)),
+        (Line::Fc, fmt_freq(fc, HZ_DEC)),
+        (Line::Fl, fmt_freq(lo, HZ_DEC)),
+        (Line::DF, fmt_freq(hi - lo, HZ_DEC)),
     ];
     match sel.time {
         Some((s, e)) if sr > 0.0 => {
@@ -256,11 +258,7 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
             out.push((Line::DT, format_mmss(dt)));
             out.push((
                 Line::S,
-                if dt > 0.0 {
-                    num(1.0 / dt, 2)
-                } else {
-                    "0".into()
-                },
+                fmt_freq(if dt > 0.0 { 1.0 / dt } else { 0.0 }, HZ_DEC_FINE),
             ));
         }
         // V markers off: shown combined at the start, as SA shows combined markers
@@ -269,11 +267,12 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
             out.push((Line::T1, time_ms(0.0)));
             out.push((Line::T2, time_ms(0.0)));
             out.push((Line::DT, format_mmss(0.0)));
-            out.push((Line::S, "0".into()));
+            out.push((Line::S, fmt_freq(0.0, HZ_DEC_FINE)));
         }
     }
-    out.push((Line::Br, num(shared.br, 2)));
-    out.push((Line::Sc, num(shared.sc.unwrap_or(fc), 2)));
+    // Br as SA shows it (33.33 by default), a measured Br with up to 3 decimals.
+    out.push((Line::Br, fmt_freq_upto(shared.br, HZ_DEC_FINE)));
+    out.push((Line::Sc, fmt_freq(shared.sc.unwrap_or(fc), HZ_DEC)));
     out
 }
 
@@ -297,16 +296,38 @@ pub fn harmonics_lines(
         .into_iter()
         .map(|(l, v)| {
             let v = match l {
-                Line::Fu => format!("{v} → {}", num(real(hi), 2)),
-                Line::Fc => format!("{v} → {}", num(real((lo + hi) / 2.0), 2)),
-                Line::Fl => format!("{v} → {}", num(real(lo), 2)),
-                Line::DF => format!("{v} → {}", num((hi - lo) / nf, 2)),
-                Line::Sc => num(shared.sc.unwrap_or(real((lo + hi) / 2.0)), 2),
+                Line::Fu => format!("{v} → {}", fmt_freq(real(hi), HZ_DEC)),
+                Line::Fc => format!("{v} → {}", fmt_freq(real((lo + hi) / 2.0), HZ_DEC)),
+                Line::Fl => format!("{v} → {}", fmt_freq(real(lo), HZ_DEC)),
+                Line::DF => format!("{v} → {}", fmt_freq((hi - lo) / nf, HZ_DEC)),
+                Line::Sc => fmt_freq(shared.sc.unwrap_or(real((lo + hi) / 2.0)), HZ_DEC),
                 _ => v,
             };
             (l, v)
         })
         .collect()
+}
+
+/// The exact value behind an editable line (Br, Sc) of [`lines`] / [`harmonics_lines`]
+/// (`harm`: `(carrier, N)` of a Harmonics window), so the in-place editor opens with every
+/// digit instead of the rounded display (U-16). `None` for the other lines.
+pub fn edit_value(
+    line: Line,
+    sel: &Selection,
+    full: (f64, f64),
+    shared: &Shared,
+    harm: Option<(f64, u32)>,
+) -> Option<f64> {
+    let (lo, hi) = sel.freq.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or(full);
+    let fc = (lo + hi) / 2.0;
+    match line {
+        Line::Br => Some(shared.br),
+        Line::Sc => Some(shared.sc.unwrap_or(match harm {
+            Some((carrier, n)) => sa_analysis::involution::carrier_of_line(carrier, n, fc),
+            None => fc,
+        })),
+        _ => None,
+    }
 }
 
 /// Background of the Info block.
@@ -402,6 +423,34 @@ mod tests {
         assert_eq!(time_ms(57.664), "00:57.664");
     }
 
+    /// U-16: the editor's value is the exact Br / Sc (also the Harmonics real Fc).
+    #[test]
+    fn edit_value_is_exact() {
+        let sel = Selection::default().with_freq(80.0, 120.0);
+        let mut sh = Shared::default();
+        let full = (-1375.0, 1375.0);
+        assert_eq!(
+            edit_value(Line::Br, &sel, full, &sh, None),
+            Some(DEFAULT_BR)
+        );
+        assert_eq!(edit_value(Line::Sc, &sel, full, &sh, None), Some(100.0));
+        assert_eq!(
+            edit_value(Line::Sc, &sel, full, &sh, Some((1750.0, 2))),
+            Some(1800.0)
+        );
+        assert_eq!(edit_value(Line::Fc, &sel, full, &sh, None), None);
+        sh.set_br(1_199.901_39);
+        sh.set_sc(1_800.123_456);
+        assert_eq!(
+            edit_value(Line::Br, &sel, full, &sh, None),
+            Some(1_199.901_39)
+        );
+        assert_eq!(
+            edit_value(Line::Sc, &sel, full, &sh, Some((1750.0, 2))),
+            Some(1_800.123_456)
+        );
+    }
+
     #[test]
     fn harmonics_overlay_shows_original_frequencies() {
         // X^2 relative to 1750 Hz; H markers around the line 2·(1800 − 1750) = 100 Hz.
@@ -409,12 +458,12 @@ mod tests {
         let sh = Shared::default();
         let l = harmonics_lines(&sel, 2750.0, (-1375.0, 1375.0), &sh, 1750.0, 2);
         let get = |k: Line| l.iter().find(|(a, _)| *a == k).unwrap().1.clone();
-        assert_eq!(get(Line::Fc), "100 → 1800");
-        assert_eq!(get(Line::Fu), "120 → 1810");
-        assert_eq!(get(Line::Fl), "80 → 1790");
-        assert_eq!(get(Line::DF), "40 → 20");
+        assert_eq!(get(Line::Fc), "100.00 → 1800.00");
+        assert_eq!(get(Line::Fu), "120.00 → 1810.00");
+        assert_eq!(get(Line::Fl), "80.00 → 1790.00");
+        assert_eq!(get(Line::DF), "40.00 → 20.00");
         // Sc before a measurement: the real frequency of Fc, not the (q) centre.
-        assert_eq!(get(Line::Sc), "1800");
+        assert_eq!(get(Line::Sc), "1800.00");
         let none = harmonics_lines(
             &Selection::default(),
             2750.0,
@@ -423,11 +472,14 @@ mod tests {
             1750.0,
             2,
         );
-        assert_eq!(none.iter().find(|(a, _)| *a == Line::Sc).unwrap().1, "1750");
+        assert_eq!(
+            none.iter().find(|(a, _)| *a == Line::Sc).unwrap().1,
+            "1750.00"
+        );
         let mut sh = sh;
         sh.set_sc(1801.5);
         let l = harmonics_lines(&sel, 2750.0, (-1375.0, 1375.0), &sh, 1750.0, 2);
-        assert_eq!(l.iter().find(|(a, _)| *a == Line::Sc).unwrap().1, "1801.5");
+        assert_eq!(l.iter().find(|(a, _)| *a == Line::Sc).unwrap().1, "1801.50");
     }
 
     #[test]
@@ -440,23 +492,35 @@ mod tests {
         let l = lines(&sel, sr, (0.0, 4000.0), &sh);
         let get = |k: Line| l.iter().find(|(x, _)| *x == k).unwrap().1.clone();
         assert_eq!(l.len(), 10);
-        assert_eq!(get(Line::Fu), "3086");
-        assert_eq!(get(Line::Fc), "1771.5");
-        assert_eq!(get(Line::Fl), "457");
-        assert_eq!(get(Line::DF), "2629");
+        assert_eq!(get(Line::Fu), "3086.00");
+        assert_eq!(get(Line::Fc), "1771.50");
+        assert_eq!(get(Line::Fl), "457.00");
+        assert_eq!(get(Line::DF), "2629.00");
         assert_eq!(get(Line::T1), "00:08.640");
         assert_eq!(get(Line::T2), "00:34.026");
         assert_eq!(get(Line::DT), "00:25.386.000");
-        assert_eq!(get(Line::S), "0.04");
+        assert_eq!(get(Line::S), "0.039");
         assert_eq!(get(Line::Br), "33.33");
+        let mut measured = sh;
+        measured.set_br(1199.90139);
+        let br = |s: &Shared| {
+            lines(&sel, sr, (0.0, 4000.0), s)
+                .into_iter()
+                .find(|(x, _)| *x == Line::Br)
+                .unwrap()
+                .1
+        };
+        assert_eq!(br(&measured), "1199.901");
+        measured.set_br(2400.0);
+        assert_eq!(br(&measured), "2400.00");
         // Sc = Fc until measured.
-        assert_eq!(get(Line::Sc), "1771.5");
+        assert_eq!(get(Line::Sc), "1771.50");
         // No markers: the whole band, no times.
         let l = lines(&Selection::default(), sr, (0.0, 4000.0), &sh);
-        assert_eq!(l[0].1, "4000");
+        assert_eq!(l[0].1, "4000.00");
         assert_eq!(l[4].1, "00:00.000");
         assert_eq!(l[6].1, "00:00.000.000");
-        assert_eq!(l[7].1, "0");
+        assert_eq!(l[7].1, "0.000");
     }
 
     #[test]

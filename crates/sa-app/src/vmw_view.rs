@@ -546,10 +546,10 @@ impl VmwPanel {
             let s = dt.filter(|d| *d > 0.0).map_or(0.0, |d| 1.0 / d);
             let mut lines = vec![
                 format!("dT = {}", dt.map_or("0".into(), ui_kit::ts_text)),
-                format!("S = {}", crate::plot_util::trim_num(s, 4)),
+                format!("S = {}", crate::plot_util::fmt_freq_upto(s, 4)),
                 format!(
                     "TSs = {}",
-                    crate::plot_util::trim_num(1.0 / self.period(), 6)
+                    crate::plot_util::fmt_freq_upto(1.0 / self.period(), 6)
                 ),
             ];
             if self.complex {

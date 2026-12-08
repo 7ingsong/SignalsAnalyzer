@@ -39,7 +39,7 @@ use sa_core::{Complex32, DocId, Selection, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::plot_cursor::{PlotDrag, PlotHit};
-use crate::plot_util::{Wheel, clamp_range, nav_range};
+use crate::plot_util::{HZ_DEC, Wheel, clamp_range, fmt_freq, fmt_hz, nav_range};
 
 const YELLOW: Color32 = Color32::from_rgb(250, 210, 50);
 const GREEN: Color32 = Color32::from_rgb(90, 220, 110);
@@ -1005,7 +1005,9 @@ impl OfdmWin {
                         pr.z.len(),
                         pr.z.len() as f64 / pr.sr,
                         pr.band
-                            .map(|(a, b)| format!(", band {a:.0}–{b:.0} Hz"))
+                            .map(|(a, b)| {
+                                format!(", band {}–{} Hz", fmt_freq(a, HZ_DEC), fmt_freq(b, HZ_DEC))
+                            })
                             .unwrap_or_default()
                     ))
                     .weak(),
@@ -1704,7 +1706,11 @@ impl OfdmWin {
                 row(
                     ui,
                     "Channel band",
-                    format!("{:.2} … {:.2} Hz", r.band_hz.0, r.band_hz.1),
+                    format!(
+                        "{} … {} Hz",
+                        fmt_freq(r.band_hz.0, HZ_DEC),
+                        fmt_freq(r.band_hz.1, HZ_DEC)
+                    ),
                 );
                 row(
                     ui,
@@ -2478,8 +2484,8 @@ impl OfdmWin {
                 plot.left_top() + Vec2::new(4.0, 2.0),
                 egui::Align2::LEFT_TOP,
                 format!(
-                    "channel bin {b} ({:.2} Hz)",
-                    b as f64 * a.shift + a.params.offset_hz
+                    "channel bin {b} ({})",
+                    fmt_hz(b as f64 * a.shift + a.params.offset_hz, HZ_DEC)
                 ),
                 egui::FontId::proportional(12.0),
                 RED,
@@ -2667,9 +2673,9 @@ impl OfdmWin {
                             {
                                 pick = Some(m.bin);
                             }
-                            ui.label(t(format!(
-                                "{:.1}",
-                                m.bin as f64 * a.shift + a.params.offset_hz
+                            ui.label(t(fmt_freq(
+                                m.bin as f64 * a.shift + a.params.offset_hz,
+                                HZ_DEC,
                             )));
                             ui.label(t(format!("{:+.1}", m.level_db)));
                             ui.label(t(m.modulation.label().to_string()));

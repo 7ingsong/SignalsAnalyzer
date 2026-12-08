@@ -43,9 +43,7 @@ use eframe::egui::{
     Stroke, Vec2, pos2, vec2,
 };
 use sa_analysis::{OpKind, Operation, SonogramModel, Tile};
-use sa_core::format::{
-    format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
-};
+use sa_core::format::{format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks};
 use sa_core::{Selection, Signal, SignalInfo};
 use sa_dsp::{MAX_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
@@ -56,7 +54,9 @@ use crate::info_overlay::{self, Shared};
 use crate::markers::{self, Drag, LinePos, Zone};
 use crate::overview::Overview;
 use crate::plot_cursor::{PlotDrag, PlotHit};
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
 use crate::sa_icons::{Icon, icon_button};
+use crate::ui_kit;
 use crate::view_state::{Range, ViewState};
 
 mod wave_strip;
@@ -259,6 +259,24 @@ pub fn rs_presets(sr: f64, freq: Option<(f64, f64)>) -> [(&'static str, Option<f
     ]
 }
 
+/// Characters field 24 shows without scrolling in the compact bar (U-15): a typed
+/// `-nnnnnnnnnn.nn` ([`ui_kit::FREQ_FIELD_CHARS`]) and a preset of [`rs_preset_text`] below
+/// 100 MHz with all its 6 decimals (`-99999999.999999`).
+pub const RS_FIELD_CHARS: usize = 16;
+
+/// Width of field 24 (U-15): [`RS_FIELD_CHARS`] characters of `font` in the compact bar, two
+/// more in the normal one.
+pub fn rs_field_width(ui: &egui::Ui, font: &FontId, compact: bool) -> f32 {
+    let chars = RS_FIELD_CHARS + if compact { 0 } else { 2 };
+    ui_kit::text_field_width(ui, font, chars, false)
+}
+
+/// Text a preset of field 24's list writes into the field: up to 6 decimals, exact rates
+/// kept (`48000`, `-4999999.999999`).
+pub fn rs_preset_text(v: f64) -> String {
+    info_overlay::num(v, 6)
+}
+
 /// The lower toolbar of a sonogram window body: draws into the `Ui` under the scroll bar with
 /// the view, its selection and the process indicator, and pushes actions.
 pub type LowerBar<'a> = dyn FnMut(&mut SonogramView, &mut egui::Ui, &Selection, Option<(&str, f32)>, &mut Vec<ViewAction>)
@@ -368,7 +386,9 @@ pub struct SonogramView {
     /// Popup menu open at this position.
     menu: Option<Pos2>,
     /// Info overlay line being edited (Br / Sc) and its text.
-    edit: Option<(info_overlay::Line, String)>,
+    /// Overlay value being edited in place: `(line, text, seed)`; only a text that differs
+    /// from the seed commits (U-16).
+    edit: Option<(info_overlay::Line, String, String)>,
     /// Floating measurement labels.
     pub labels: Vec<FloatLabel>,
     label_rects: Vec<Rect>,
@@ -1090,7 +1110,7 @@ impl SonogramView {
                 .response
                 .on_hover_text(format!(
                     "FFT size of the sonogram: {} Hz per bin",
-                    info_overlay::num(self.sr() / self.fft_size as f64, 3)
+                    fmt_freq(self.sr() / self.fft_size as f64, HZ_DEC_FINE)
                 ));
             if let Some(k) = self.hop_ratio {
                 self.hop = (self.fft_size / k).max(1);
@@ -1554,14 +1574,14 @@ impl SonogramView {
             self.readout = Some(format!(
                 "t {}   f {}   level {}",
                 format_mmss(t),
-                format_hz(f, 1),
+                fmt_hz(f, HZ_DEC),
                 level
             ));
             if let Some((carrier, n)) = self.harm_map
                 && let Some(r) = &mut self.readout
             {
                 let real = sa_analysis::involution::carrier_of_line(carrier, n, f);
-                r.push_str(&format!("   (X^{n} of {})", format_hz(real, 2)));
+                r.push_str(&format!("   (X^{n} of {})", fmt_hz(real, HZ_DEC)));
             }
         }
         // Scales (U-5): the marker under a press on a scale (drag start below).
@@ -2168,10 +2188,10 @@ impl SonogramView {
             );
             let vrect = Rect::from_min_max(pos2(row.left() + lw, row.top()), row.max);
             let editable = matches!(line, info_overlay::Line::Br | info_overlay::Line::Sc);
-            let editing = self.edit.as_ref().is_some_and(|(l, _)| l == line);
+            let editing = self.edit.as_ref().is_some_and(|(l, _, _)| l == line);
             if editing {
                 let mut commit = None;
-                if let Some((_, text)) = &mut self.edit {
+                if let Some((_, text, _)) = &mut self.edit {
                     let te = ui.put(
                         vrect,
                         egui::TextEdit::singleline(text)
@@ -2187,8 +2207,12 @@ impl SonogramView {
                     }
                 }
                 if let Some(ok) = commit {
-                    let (l, text) = self.edit.take().expect("editing");
-                    if ok && let Some(v) = info_overlay::parse_value(&text) {
+                    let (l, text, seed) = self.edit.take().expect("editing");
+                    // Enter or a click elsewhere without typing keeps the exact value.
+                    if ok
+                        && text.trim() != seed.trim()
+                        && let Some(v) = info_overlay::parse_value(&text)
+                    {
                         actions.push(match l {
                             info_overlay::Line::Br => ViewAction::SetBr(v),
                             _ => ViewAction::SetSc(v),
@@ -2223,7 +2247,18 @@ impl SonogramView {
                     );
                 }
                 if r.clicked() {
-                    self.edit = Some((*line, value.clone()));
+                    // The field opens with every digit of the value, not the rounded
+                    // display (U-16).
+                    let text = info_overlay::edit_value(
+                        *line,
+                        sel,
+                        self.view.full_freq(),
+                        shared,
+                        self.harm_map,
+                    )
+                    .filter(|v| info_overlay::parse_value(value) != Some(*v))
+                    .map_or_else(|| value.clone(), |v| format!("{v}"));
+                    self.edit = Some((*line, text.clone(), text));
                 }
             }
         }
@@ -2906,6 +2941,8 @@ impl SonogramView {
             actions.push(ViewAction::Op(rs));
         }
         let id = Id::unique(("rs", self.model_id));
+        let font = FontId::monospace(13.0);
+        let width = rs_field_width(ui, &font, self.compact_bar);
         egui::Frame::new()
             .stroke(ui.visuals().widgets.inactive.bg_stroke)
             .fill(ui.visuals().extreme_bg_color)
@@ -2916,9 +2953,9 @@ impl SonogramView {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.rs_text)
                             .id(id.with("text"))
-                            .desired_width(if self.compact_bar { 64.0 } else { 96.0 })
+                            .desired_width(width)
                             .frame(egui::Frame::NONE)
-                            .font(FontId::monospace(13.0)),
+                            .font(font),
                     )
                     .on_hover_text(
                         "24. Field of dual use: the new sampling frequency for R, or the shift \
@@ -2932,10 +2969,10 @@ impl SonogramView {
                     egui::Popup::menu(&arrow)
                         .align(egui::RectAlign::BOTTOM_END)
                         .show(|ui| {
-                            ui.set_min_width(150.0);
+                            ui.set_min_width(width.max(150.0));
                             for (label, v) in rs_presets(self.sr(), sel.freq) {
                                 let tip = match v {
-                                    Some(v) => format!("{label} = {}", info_overlay::num(v, 6)),
+                                    Some(v) => format!("{label} = {}", rs_preset_text(v)),
                                     None => format!("{label}: set the H markers first"),
                                 };
                                 let b = ui.add_enabled(
@@ -2946,7 +2983,7 @@ impl SonogramView {
                                 if b.clicked()
                                     && let Some(v) = v
                                 {
-                                    self.rs_text = info_overlay::num(v, 6);
+                                    self.rs_text = rs_preset_text(v);
                                     ui.close();
                                 }
                             }
@@ -3418,6 +3455,53 @@ mod tests {
         assert_eq!(image_label(50.0, false), "- 50 db");
         assert_eq!(image_label(61.3, false), "- 61.3 db");
         assert_eq!(image_label(61.3, true), "auto (61 db)");
+    }
+
+    #[test]
+    fn rs_field_fits_a_signed_value() {
+        // U-15: field 24 shows `-1234567890.12` and the longest presets without scrolling
+        // in both bars.
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut done = false;
+        h.frame(vec![], &mut |ui| {
+            let font = FontId::monospace(13.0);
+            let compact = rs_field_width(ui, &font, true);
+            let normal = rs_field_width(ui, &font, false);
+            let mut texts = vec!["-1234567890.12".to_string()];
+            // dFreq- of markers at 5 MHz / 0.000001 Hz; Freq Rate just below 100 MHz.
+            for (sr, band) in [
+                (20e6, Some((0.000_001, 5_000_000.0))),
+                (99_999_999.999_999, None),
+            ] {
+                for (_, v) in rs_presets(sr, band) {
+                    texts.extend(v.map(rs_preset_text));
+                }
+            }
+            assert!(texts.iter().any(|t| t == "-4999999.999999"), "{texts:?}");
+            assert!(
+                texts.iter().any(|t| t.len() == RS_FIELD_CHARS - 1),
+                "{texts:?}"
+            );
+            for t in &texts {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(t.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                assert!(compact >= text_w + 1.0, "{t}: compact {compact} < {text_w}");
+            }
+            let widest = ui
+                .painter()
+                .layout_no_wrap("-99999999.999999".into(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            assert!(compact >= widest + 1.0, "compact {compact} < {widest}");
+            assert!(normal > compact, "normal {normal} <= compact {compact}");
+            // Wider than the old fixed widths (64 / 96 points), which scrolled.
+            assert!(compact > 64.0 && normal > 96.0, "{compact} {normal}");
+            done = true;
+        });
+        assert!(done);
     }
 
     #[test]

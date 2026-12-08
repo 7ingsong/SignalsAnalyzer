@@ -24,6 +24,7 @@ use sa_dsp::involution::Normalize;
 
 use crate::info_overlay::{self, Shared};
 use crate::overview::Overview;
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
 use crate::sa_icons::{Icon, icon_button};
 use crate::sonogram_view::{FloatLabel, SonoMode, SonogramView, ViewAction};
 
@@ -67,17 +68,17 @@ impl HarmLines {
             "Significant lines of X^{} (strongest first){}{}:\n",
             self.n,
             self.br
-                .map(|b| format!(", sidelines N·Fc ± Br with Br {}", info_overlay::num(b, 3)))
+                .map(|b| format!(", sidelines N·Fc ± Br with Br {}", fmt_freq(b, HZ_DEC_FINE)))
                 .unwrap_or_default(),
             self.centre
-                .map(|c| format!(", band centre {} Hz", info_overlay::num(c, 1)))
+                .map(|c| format!(", band centre {}", fmt_hz(c, HZ_DEC)))
                 .unwrap_or_default(),
         );
         for c in &self.candidates {
             s.push_str(&format!(
-                "Fc {} Hz (line {} Hz): {:.1} dB{}{}{}\n",
-                info_overlay::num(c.carrier, 3),
-                info_overlay::num(c.freq_n, 2),
+                "Fc {} (line {}): {:.1} dB{}{}{}\n",
+                fmt_hz(c.carrier, HZ_DEC_FINE),
+                fmt_hz(c.freq_n, HZ_DEC),
                 c.prominence_db,
                 c.side_db
                     .map(|(a, b)| format!(", sidelines −Br {a:.1} / +Br {b:.1} dB"))
@@ -111,6 +112,11 @@ pub enum HarmonicsAction {
 struct Bar {
     carrier: f64,
     carrier_text: String,
+    /// The carrier text was typed into since the last [`Bar::set_carrier`]: only then does
+    /// leaving the field re-parse it (the display has 4 decimals, the value may have more).
+    carrier_edited: bool,
+    /// Where the carrier field was drawn last (tests).
+    carrier_field: egui::Rect,
     n: u32,
     n_text: String,
     control: bool,
@@ -120,6 +126,7 @@ impl Bar {
     fn set_carrier(&mut self, v: f64) {
         self.carrier = v;
         self.carrier_text = info_overlay::num(v, 4);
+        self.carrier_edited = false;
     }
 
     fn set_n(&mut self, n: u32) {
@@ -144,17 +151,27 @@ impl Bar {
                 self.set_carrier(self.carrier + d);
             }
         }
+        // Wide enough for a value `nnnnnnnnnn.nn` (U-15).
+        let font = egui::FontId::monospace(13.0);
+        let w = crate::ui_kit::text_field_width(ui, &font, crate::ui_kit::FREQ_FIELD_CHARS, true);
         let r = ui
             .add(
                 egui::TextEdit::singleline(&mut self.carrier_text)
-                    .desired_width(80.0)
-                    .font(egui::FontId::monospace(13.0)),
+                    .desired_width(w)
+                    .font(font),
             )
             .on_hover_text(
                 "3. Frequency of the carrier (Hz) relative to which the signal is raised to the \
                  power N. Press Stⁿ to recalculate.",
             );
-        if r.lost_focus() {
+        self.carrier_field = r.rect;
+        if r.changed() {
+            self.carrier_edited = true;
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc reverts the typing: the text of the stored carrier again.
+            self.set_carrier(self.carrier);
+        } else if r.lost_focus() && self.carrier_edited {
             match info_overlay::parse_value(&self.carrier_text) {
                 Some(v) => self.set_carrier(v),
                 None => self.set_carrier(self.carrier),
@@ -316,6 +333,8 @@ impl HarmonicsWin {
         let mut bar = Bar {
             carrier,
             carrier_text: String::new(),
+            carrier_edited: false,
+            carrier_field: egui::Rect::NOTHING,
             n: 2,
             n_text: String::new(),
             control: false,
@@ -441,7 +460,7 @@ impl HarmonicsWin {
             s.labels.push(FloatLabel {
                 t,
                 f: f_w,
-                text: format!("{} Hz", info_overlay::num(fc, 2)),
+                text: fmt_hz(fc, HZ_DEC_FINE),
                 offset: egui::vec2(6.0, 0.0),
             });
         }
@@ -553,7 +572,7 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
             ui.label(
                 RichText::new(format!(
                     "Axis: {n}·(f − {c}), 0 Hz = carrier field  ·",
-                    c = info_overlay::num(c, 2),
+                    c = fmt_freq(c, HZ_DEC),
                 ))
                 .small()
                 .weak(),
@@ -578,7 +597,7 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
         for c in l.candidates.iter().take(4) {
             let mut t = RichText::new(format!(
                 "{}{}",
-                info_overlay::num(c.carrier, 2),
+                fmt_freq(c.carrier, HZ_DEC),
                 if c.at_centre { " (centre)" } else { "" }
             ))
             .small()
@@ -589,12 +608,12 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
             if ui
                 .link(t)
                 .on_hover_text(format!(
-                    "Put {} Hz into the carrier field (then Stⁿ)\n\n{tip}",
-                    info_overlay::num(c.carrier, 3)
+                    "Put {} into the carrier field (then Stⁿ)\n\n{tip}",
+                    fmt_hz(c.carrier, HZ_DEC_FINE)
                 ))
                 .clicked()
             {
-                bar.set_carrier((c.carrier * 100.0).round() / 100.0);
+                bar.set_carrier(c.carrier);
             }
         }
         if l.several {
@@ -668,6 +687,49 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// U-16: the Carrier field shows 4 decimals; leaving it without typing keeps the full
+    /// carrier, typing still sets it.
+    #[test]
+    fn carrier_field_unedited_keeps_full_precision() {
+        use crate::ui_kit::harness::Harness;
+        use eframe::egui::PointerButton;
+        let mut w = HarmonicsWin::new(1, DocId(1), "a(q)".into(), Selection::default(), 1500.0);
+        w.set_bar(Some(1_336.123_456_7), None);
+        let mut h = Harness::new();
+        let mut out = Vec::new();
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let at = w.bar.carrier_field.center();
+        assert_eq!(w.bar.carrier_text, "1336.1235");
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1_336.123_456_7);
+        // A typed value is taken.
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.key(egui::Key::End, &mut f);
+        h.key(egui::Key::Backspace, &mut f);
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1336.123);
+        // Typing then Esc reverts: the carrier and its text stay.
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.key(egui::Key::End, &mut f);
+        h.frame(vec![egui::Event::Text("9".into())], &mut f);
+        h.key(egui::Key::Escape, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1336.123);
+        assert_eq!(w.bar.carrier_text, "1336.123");
+        assert!(!w.bar.carrier_edited);
+    }
+
     /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
     /// new sonogram; one of the current signal is.
     #[test]
@@ -699,6 +761,6 @@ mod tests {
         assert!(w.sono.as_ref().unwrap().labels.is_empty());
         assert!(w.measured(2, 20.0, 1520.0));
         assert_eq!(w.sono.as_ref().unwrap().labels.len(), 1);
-        assert_eq!(w.sono.as_ref().unwrap().labels[0].text, "1520 Hz");
+        assert_eq!(w.sono.as_ref().unwrap().labels[0].text, "1520.000 Hz");
     }
 }

@@ -6,6 +6,8 @@ use sa_analysis::measure::{AdpResult, FreqMeasurement};
 use sa_core::format::format_mmss;
 use sa_core::{DocId, ParamSource};
 
+use crate::plot_util::{HZ_DEC, fmt_freq};
+
 /// What a result window asks the app to do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResultAction {
@@ -264,10 +266,10 @@ impl ResultWin {
                 }
                 ui.label(
                     RichText::new(format!(
-                        "Band {:.1} – {:.1} Hz, {}. ADP is not guaranteed: check the line in \
+                        "Band {} – {} Hz, {}. ADP is not guaranteed: check the line in \
                          the spectrum of the envelope / MFSK clock, or enter Br by hand.",
-                        r.band.0,
-                        r.band.1,
+                        fmt_freq(r.band.0, HZ_DEC),
+                        fmt_freq(r.band.1, HZ_DEC),
                         self.span(r.range)
                     ))
                     .weak(),

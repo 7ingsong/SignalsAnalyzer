@@ -19,7 +19,6 @@ use std::sync::Arc;
 use crate::loader::SpectrumPeaks;
 use eframe::egui::{self, Color32, PointerButton, RichText};
 use egui_plot::{Line, Plot, PlotPoint, Span, VLine};
-use sa_core::format::format_hz;
 use sa_core::{DocId, Selection};
 use sa_dsp::WindowKind;
 use sa_dsp::spectrum::{
@@ -27,7 +26,7 @@ use sa_dsp::spectrum::{
 };
 
 use crate::plot_cursor::{PlotDrag, PlotHit};
-use crate::plot_util::max_pool;
+use crate::plot_util::{HZ_DEC_FINE, fmt_freq, fmt_hz, max_pool};
 
 /// What the spectrum window asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -505,7 +504,7 @@ impl SpectrumWin {
                     egui_plot::HoverPosition::NearDataPoint { position, .. }
                     | egui_plot::HoverPosition::Elsewhere { position } => position,
                 };
-                Some(format!("{}\n{:.2}{unit}", format_hz(p.x, 3), p.y))
+                Some(format!("{}\n{:.2}{unit}", fmt_hz(p.x, HZ_DEC_FINE), p.y))
             });
         let pending = self.pending_x.take();
         let jumped = pending.is_some();
@@ -573,7 +572,7 @@ impl SpectrumWin {
                     .level_at(p.x)
                     .map(|l| format!("{l:.2} dB"))
                     .unwrap_or_else(|| "-".into());
-                readout = format!("f {}   level {lvl}", format_hz(p.x, 3));
+                readout = format!("f {}   level {lvl}", fmt_hz(p.x, HZ_DEC_FINE));
             }
             // In the plot a drag always sets a new Fl/Fu pair, also on a marker line: as in
             // SA a marker is moved only on the frequency scale (U-13, U-5 below).
@@ -833,7 +832,7 @@ impl SpectrumWin {
                         ui.end_row();
                         for (i, p) in self.peaks.iter().enumerate() {
                             ui.label(format!("{}", i + 1));
-                            ui.label(RichText::new(format!("{:.3}", p.freq)).monospace());
+                            ui.label(RichText::new(fmt_freq(p.freq, HZ_DEC_FINE)).monospace());
                             ui.label(RichText::new(format!("{:.1}", p.level_db)).monospace());
                             if ui
                                 .small_button("Measure")
@@ -859,9 +858,9 @@ impl SpectrumWin {
         ui.horizontal(|ui| {
             if let Some((a, c)) = self.markers {
                 for (k, v) in [
-                    ("Fl", format_hz(a, 3)),
-                    ("Fu", format_hz(c, 3)),
-                    ("dF", format_hz(c - a, 3)),
+                    ("Fl", fmt_hz(a, HZ_DEC_FINE)),
+                    ("Fu", fmt_hz(c, HZ_DEC_FINE)),
+                    ("dF", fmt_hz(c - a, HZ_DEC_FINE)),
                 ] {
                     ui.label(RichText::new(k).strong());
                     ui.label(RichText::new(v).monospace());

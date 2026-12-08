@@ -10,6 +10,8 @@ use sa_analysis::fsk::aof::{self, AofParams, AofResult};
 use sa_core::{DocId, Selection, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
+
 /// Largest number of scatter points drawn per frame.
 const MAX_DRAWN: usize = 60_000;
 
@@ -353,7 +355,9 @@ impl AofWin {
                     let t = &r.tones;
                     ui.label(RichText::new(format!("{} frequencies", t.tones.len())).strong());
                     if let Some(sp) = t.spacing {
-                        ui.label(RichText::new(format!("spacing {sp:.2} Hz")).strong());
+                        ui.label(
+                            RichText::new(format!("spacing {}", fmt_hz(sp, HZ_DEC_FINE))).strong(),
+                        );
                     }
                     if let Some(g) = &t.grid
                         && g.n != t.tones.len()
@@ -363,9 +367,9 @@ impl AofWin {
                     if let (Some(me), Some(l)) = (r.min_element_s, r.suggested_block) {
                         ui.label(
                             RichText::new(format!(
-                                "min element {:.3} ms (≈ {:.2} Bd), L ≈ {l}",
+                                "min element {:.3} ms (≈ {} Bd), L ≈ {l}",
                                 me * 1000.0,
-                                1.0 / me
+                                fmt_freq(1.0 / me, HZ_DEC_FINE)
                             ))
                             .weak(),
                         );
@@ -386,9 +390,12 @@ impl AofWin {
                         .show(ui, |ui| {
                             for (f, c) in t.tones.iter().zip(&t.counts) {
                                 ui.label(
-                                    RichText::new(format!("{f:>10.2} Hz  {c:>6}"))
-                                        .monospace()
-                                        .size(11.0),
+                                    RichText::new(format!(
+                                        "{:>10} Hz  {c:>6}",
+                                        fmt_freq(*f, HZ_DEC)
+                                    ))
+                                    .monospace()
+                                    .size(11.0),
                                 );
                             }
                         });
