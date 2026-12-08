@@ -3,7 +3,8 @@
 //!
 //! * KarapuZ's forum workflow: FSK bursts with gaps, Shear Size/16, V markers around one
 //!   burst, Copy fragment → the burst is as wide on screen; X^2 of the copy and the chain
-//!   Filter → Shift → Resample → Resample keep the seconds per column;
+//!   Filter → Shift → Resample → Resample keep SizeFFT / Shear in samples (Size/k stays
+//!   Size/k, whatever the result's sample rate);
 //! * real and I/Q sources at 8 kHz, 48 kHz and 2.4 MHz, very short copies (< 64 … 256
 //!   samples), a copy longer than the source window's span;
 //! * the fixed Top per operation (kept only by level-preserving ones), the automatic level
@@ -219,10 +220,11 @@ fn look(s: &SonoSettings) -> (WindowKind, u64, f32, bool, Palette, bool, bool, b
 
 /// KarapuZ's forum workflow (8 kHz real FSK bursts): Shear Size/16 in the source, V markers
 /// around one burst, Copy fragment → the burst as wide on screen as in the source; X^2 of
-/// the copy → the (q) window at the same seconds per column; Filter → Shift → Resample ×2
-/// (16 kHz) → Resample (11.025 kHz) keep the stretch.
+/// the copy → the (q) window with the same SizeFFT / Shear in samples; Filter → Shift →
+/// Resample ×2 (16 kHz) → Resample (11.025 kHz) keep them in samples too (the same-rate
+/// steps the stretch on screen as well).
 #[test]
-fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
+fn karapuz_burst_copy_x2_and_chain_keep_size_fft_and_shear_in_samples() {
     let d = tmp("karapuz");
     let sr = 8000.0;
     let mut r = Run::new();
@@ -282,6 +284,7 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
     let h = r.a.harmonics.last_mut().unwrap();
     assert_eq!(h.params().0, 2, "X^2 by default");
     let sr_q = h.q.as_ref().unwrap().signal.info.sample_rate;
+    let len_q = h.q.as_ref().unwrap().signal.info.len;
     let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
     let range = h.session_state().sono.and_then(|s| s.range).unwrap();
     let plot_w = f64::from(h.sono_mut().unwrap().last_plot().width());
@@ -295,10 +298,12 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
         st.hop_ratio,
         r.spc(copy)
     );
-    assert!(
-        (spc_q - r.spc(copy)).abs() <= 0.5 / sr_q,
-        "(q) seconds per column {spc_q} vs {}",
-        r.spc(copy)
+    assert!((sr_q - sr).abs() > 1.0, "(q) at another rate: {sr_q}");
+    assert_eq!(st.hop, cs.hop, "(q) Shear in samples as in the copy");
+    assert_eq!(
+        (st.fft_size, st.hop, st.hop_ratio),
+        clamp_stft(cs.fft_size, cs.hop, cs.hop_ratio, len_q),
+        "(q) SizeFFT / Shear in samples (len {len_q})"
     );
     assert!(
         (spp_q - spc_q).abs() <= 1e-6 * spc_q,
@@ -332,6 +337,7 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
             // Filter needs the H band of its source.
             r.sel(prev, Selection::default().with_freq(1300.0, 1900.0));
         }
+        let ps = r.settings(prev);
         let next = r.run_op(prev, op);
         let ns = r.settings(next);
         let sr_n = r.sr(next);
@@ -342,8 +348,8 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
              {spp:.6} s/px, burst {px:.2} px",
             ns.fft_size, ns.hop, ns.hop_ratio
         );
-        if (spc - spc_src).abs() > 0.5 / sr_n {
-            bad.push(format!("{name}: {spc} s/col vs {spc_src}"));
+        if (sr_n - sr).abs() < 1e-9 && (spc - spc_src).abs() > 1e-12 {
+            bad.push(format!("{name}: {spc} s/col vs {spc_src} at the same rate"));
         }
         if (px - burst_px_src).abs() > 1.0 {
             bad.push(format!(
@@ -352,14 +358,12 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
             ));
         }
         assert_eq!(look(&ns), look(&cs), "{name}");
-        // Hz per bin about the same: SizeFFT scaled to the nearest power of two (log).
-        let want = (fft as f64 * sr_n / sr).log2();
-        let cap = ((r.len(next) / 4).max(1) as f64).log2().floor().max(6.0);
-        assert!(
-            (ns.fft_size as f64).log2() - want.min(cap) <= 0.5 + 1e-9
-                && want.min(cap) - (ns.fft_size as f64).log2() <= 0.5 + 1e-9,
-            "{name}: SizeFFT {} for {fft} at {sr_n} Hz",
-            ns.fft_size
+        // SizeFFT / Shear in samples as in the previous window (fitted to the length).
+        assert_eq!(ns.hop, s.hop, "{name}: Shear in samples");
+        assert_eq!(
+            (ns.fft_size, ns.hop, ns.hop_ratio),
+            clamp_stft(ps.fft_size, ps.hop, ps.hop_ratio, r.len(next)),
+            "{name}: SizeFFT / Shear in samples at {sr_n} Hz"
         );
         prev = next;
     }
@@ -373,9 +377,10 @@ fn karapuz_burst_copy_x2_and_chain_keep_the_stretch() {
 
 /// Real and I/Q sources at 8 kHz, 48 kHz and 2.4 MHz: a Copy fragment keeps every setting
 /// and the seconds per pixel; a resample to another rate (×1/3, ×50 down for 2.4 MHz) keeps
-/// the seconds per column within half a sample; I/Q → Real of the I/Q copy too.
+/// SizeFFT / Shear in samples (fitted to the length) and U-4's time span; I/Q → Real of
+/// the I/Q copy keeps them in samples too.
 #[test]
-fn sample_rates_real_and_iq_keep_the_stretch() {
+fn sample_rates_real_and_iq_keep_size_fft_and_shear_in_samples() {
     let d = tmp("rates");
     let mut bad = Vec::new();
     for &(sr, secs, fft, rs) in &[
@@ -426,10 +431,12 @@ fn sample_rates_real_and_iq_keep_the_stretch() {
                 r.spc(src),
                 r.spp(res)
             );
-            assert!(
-                (spc - r.spc(src)).abs() <= 0.5 / rs,
-                "{tag}: resample {spc} s/col"
+            assert_eq!(
+                (s.fft_size, s.hop, s.hop_ratio),
+                clamp_stft(want.fft_size, want.hop, want.hop_ratio, r.len(res)),
+                "{tag}: resample SizeFFT / Shear in samples"
             );
+            assert_eq!(s.hop, want.hop, "{tag}: resample Shear in samples");
             // The same duration: U-4's time span of the copy, so the same seconds per pixel.
             if (r.spp(res) - spp_src).abs() > 0.5 / rs {
                 bad.push(format!(
@@ -458,10 +465,10 @@ fn sample_rates_real_and_iq_keep_the_stretch() {
                     "U-19 {tag}: I/Q → Real sr {sr_r} fft {} hop {} ratio {:?}",
                     s.fft_size, s.hop, s.hop_ratio
                 );
-                assert!(
-                    (r.spc(real) - r.spc(src)).abs() <= 0.5 / sr_r,
-                    "{tag}: I/Q → Real {} s/col",
-                    r.spc(real)
+                assert_eq!(
+                    (s.fft_size, s.hop, s.hop_ratio),
+                    clamp_stft(want.fft_size, want.hop, want.hop_ratio, r.len(real)),
+                    "{tag}: I/Q → Real SizeFFT / Shear in samples"
                 );
                 assert!(
                     !s.auto_level && s.map.top_db == 70.0,
@@ -654,11 +661,12 @@ fn fixed_top_per_operation_and_look_always_inherited() {
                 assert!(s.auto_level, "{tag}: automatic level");
             }
             assert_eq!(look(&s), look(&want), "{tag}: the look");
-            assert!(
-                (r.spc(res) - r.spc(on)).abs() <= 0.5 / r.sr(res),
-                "{tag}: {} s/col vs {}",
-                r.spc(res),
-                r.spc(on)
+            // SizeFFT / Shear in samples as in the source, fitted to the result's length.
+            let so = r.settings(on);
+            assert_eq!(
+                (s.fft_size, s.hop, s.hop_ratio),
+                clamp_stft(so.fft_size, so.hop, so.hop_ratio, r.len(res)),
+                "{tag}: SizeFFT / Shear in samples"
             );
         }
     }
@@ -783,9 +791,9 @@ fn undo_redo_reopen_and_session_keep_own_settings() {
 }
 
 /// Property-style sweep of [`clamp_stft`]: SizeFFT 16…65536 (and odd / zero values), Size/k
-/// k 0…128, explicit Shear, length 0…1e6, scale 0.01…100 plus NaN / ±∞ / 0 / negative —
-/// always a valid STFT, SizeFFT ≥ 64 and ≤ max(64, pow2_floor(len/4)), the stretch kept
-/// within half a sample, Size/k only when it still holds.
+/// k 0…128, explicit Shear, length 0…1e6 — always a valid STFT, SizeFFT ≥ 64 and
+/// ≤ max(64, pow2_floor(len/4)), the Shear kept in samples (within the toolbar's range),
+/// Size/k only when it still holds.
 #[test]
 fn clamp_stft_property_sweep() {
     let ffts: Vec<usize> = (4..=16)
@@ -801,81 +809,52 @@ fn clamp_stft_property_sweep() {
     let lens = [
         0usize, 1, 3, 63, 64, 65, 255, 256, 257, 1000, 4096, 100_000, 1_000_000,
     ];
-    let scales = [
-        0.01,
-        0.02,
-        0.3,
-        1.0 / 3.0,
-        1.0,
-        1.378_125,
-        2.0,
-        6.0,
-        100.0,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        0.0,
-        -2.0,
-    ];
     let mut n = 0usize;
-    let mut worst = 0.0f64;
     for &fft in &ffts {
         for &k in &ks {
             for &hop in &hops {
                 for &len in &lens {
-                    for &scale in &scales {
-                        let (f, h, kk) = clamp_stft(fft, hop, k, scale, len);
-                        n += 1;
-                        let ctx = format!("fft {fft} hop {hop} k {k:?} len {len} scale {scale}");
-                        let p = StftParams {
-                            fft_size: f,
-                            hop: h,
-                            window: WindowKind::Hann,
-                        };
-                        assert!(p.validate().is_ok(), "{ctx}: {f} {h}");
-                        assert!((MIN_FFT_SIZE..=MAX_FFT_SIZE).contains(&f), "{ctx}");
-                        assert!(f >= 64, "{ctx}: SizeFFT {f}");
-                        let cap = if len / 4 == 0 {
-                            0
-                        } else {
-                            1usize << (usize::BITS - 1 - (len / 4).leading_zeros())
-                        };
-                        assert!(f <= cap.max(64), "{ctx}: SizeFFT {f} cap {cap}");
-                        assert!((1..=4 * MAX_FFT_SIZE).contains(&h), "{ctx}: hop {h}");
-                        if let Some(k) = kk {
-                            assert!(k > 0 && (f / k).max(1) == h, "{ctx}: Size/{k} vs {f}/{h}");
-                        }
-                        let sc = if scale.is_finite() && scale > 0.0 {
-                            scale
-                        } else {
-                            1.0
-                        };
-                        let src_hop = match k.filter(|&k| k > 0) {
-                            Some(k) => (fft / k).max(1),
-                            None => hop.max(1),
-                        };
-                        let ideal = src_hop as f64 * sc;
-                        if ideal >= 1.0 && ideal <= (4 * MAX_FFT_SIZE) as f64 {
-                            let err = (h as f64 - ideal).abs();
-                            worst = worst.max(err);
-                            assert!(err <= 0.5 + 1e-9, "{ctx}: hop {h} vs {ideal}");
-                        }
-                        // SizeFFT: nearest power of two (log) unless the limits cut it.
-                        let ideal_f = (fft.max(1) as f64 * sc).log2();
-                        let lf = (f as f64).log2();
-                        let hi = (cap.clamp(64, MAX_FFT_SIZE) as f64).log2();
-                        let lim = ideal_f.clamp(6.0f64.min(hi), hi);
-                        assert!((lf - lim).abs() <= 0.5 + 1e-9, "{ctx}: SizeFFT {f}");
+                    let (f, h, kk) = clamp_stft(fft, hop, k, len);
+                    n += 1;
+                    let ctx = format!("fft {fft} hop {hop} k {k:?} len {len}");
+                    let p = StftParams {
+                        fft_size: f,
+                        hop: h,
+                        window: WindowKind::Hann,
+                    };
+                    assert!(p.validate().is_ok(), "{ctx}: {f} {h}");
+                    assert!((MIN_FFT_SIZE..=MAX_FFT_SIZE).contains(&f), "{ctx}");
+                    assert!(f >= 64, "{ctx}: SizeFFT {f}");
+                    let cap = if len / 4 == 0 {
+                        0
+                    } else {
+                        1usize << (usize::BITS - 1 - (len / 4).leading_zeros())
+                    };
+                    assert!(f <= cap.max(64), "{ctx}: SizeFFT {f} cap {cap}");
+                    assert!((1..=4 * MAX_FFT_SIZE).contains(&h), "{ctx}: hop {h}");
+                    if let Some(k) = kk {
+                        assert!(k > 0 && (f / k).max(1) == h, "{ctx}: Size/{k} vs {f}/{h}");
                     }
+                    let src_hop = match k.filter(|&k| k > 0) {
+                        Some(k) => (fft / k).max(1),
+                        None => hop.max(1),
+                    };
+                    assert_eq!(h, src_hop.min(4 * MAX_FFT_SIZE), "{ctx}: hop in samples");
+                    // SizeFFT: nearest power of two (log) unless the limits cut it.
+                    let ideal_f = (fft.max(1) as f64).log2();
+                    let lf = (f as f64).log2();
+                    let hi = (cap.clamp(64, MAX_FFT_SIZE) as f64).log2();
+                    let lim = ideal_f.clamp(6.0f64.min(hi), hi);
+                    assert!((lf - lim).abs() <= 0.5 + 1e-9, "{ctx}: SizeFFT {f}");
                 }
             }
         }
     }
-    println!("U-19 clamp_stft sweep: {n} cases, worst stretch error {worst} samples");
+    println!("U-19 clamp_stft sweep: {n} cases");
 }
 
-/// [`SonogramView::inherit_display`] on views of 0 … 1000 samples, real and I/Q, with odd
-/// source sample rates (0, NaN, ∞, 1 Hz, 100 MHz): no panic, valid parameters.
+/// [`SonogramView::inherit_display`] on views of 0 … 1000 samples, real and I/Q, at 8 kHz
+/// and 2.4 MHz, with odd source SizeFFT / Shear: no panic, valid parameters.
 #[test]
 fn inherit_display_never_panics() {
     let ctx = egui::Context::default();
@@ -883,55 +862,52 @@ fn inherit_display_never_panics() {
     for &len in &[0usize, 1, 16, 63, 64, 65, 255, 256, 1000] {
         for complex in [false, true] {
             for &sr in &[8000.0, 2_400_000.0] {
-                for &src_sr in &[0.0, f64::NAN, f64::INFINITY, 1.0, 8000.0, 1e8] {
-                    for &(fft, hop, k) in &[
-                        (65536usize, 4096usize, Some(16usize)),
-                        (16, 1, Some(128)),
-                        (2048, 1 << 30, None),
-                        (3000, 0, None),
-                    ] {
-                        id += 1;
-                        let x = if complex {
-                            sa_gen::complex_tone(sr, len, sr / 8.0, 0.5)
-                        } else {
-                            sa_gen::tone(sr, len, sr / 8.0, 0.5, 0.0)
-                        };
-                        let sig = sa_core::Signal::new(x, sr, "t");
-                        let mut v = SonogramView::new(id, sig.samples, sig.info, &ctx);
-                        let dset = DisplaySettings {
-                            fft_size: fft,
-                            hop,
-                            hop_ratio: k,
-                            window: WindowKind::Kaiser { beta: 5.0 },
-                            beta: 5.0,
-                            map: LevelMap {
-                                top_db: 60.0,
-                                range_db: 30.0,
-                                alc: false,
-                            },
-                            palette: Palette::Grayscale,
-                            auto_level: false,
-                            range_auto: false,
-                            hres: true,
-                            interp: false,
-                            sample_rate: src_sr,
-                        };
-                        v.inherit_display(&dset, true);
-                        let s = v.settings();
-                        let c = format!("len {len} sr {sr} src {src_sr} fft {fft} hop {hop}");
-                        assert!(
-                            StftParams {
-                                fft_size: s.fft_size,
-                                hop: s.hop,
-                                window: s.window
-                            }
-                            .validate()
-                            .is_ok(),
-                            "{c}: {s:?}"
-                        );
-                        assert_eq!(s.palette, Palette::Grayscale, "{c}");
-                        assert!(s.hres && !s.auto_level && s.map.top_db == 60.0, "{c}");
-                    }
+                for &(fft, hop, k) in &[
+                    (65536usize, 4096usize, Some(16usize)),
+                    (16, 1, Some(128)),
+                    (2048, 1 << 30, None),
+                    (3000, 0, None),
+                ] {
+                    id += 1;
+                    let x = if complex {
+                        sa_gen::complex_tone(sr, len, sr / 8.0, 0.5)
+                    } else {
+                        sa_gen::tone(sr, len, sr / 8.0, 0.5, 0.0)
+                    };
+                    let sig = sa_core::Signal::new(x, sr, "t");
+                    let mut v = SonogramView::new(id, sig.samples, sig.info, &ctx);
+                    let dset = DisplaySettings {
+                        fft_size: fft,
+                        hop,
+                        hop_ratio: k,
+                        window: WindowKind::Kaiser { beta: 5.0 },
+                        beta: 5.0,
+                        map: LevelMap {
+                            top_db: 60.0,
+                            range_db: 30.0,
+                            alc: false,
+                        },
+                        palette: Palette::Grayscale,
+                        auto_level: false,
+                        range_auto: false,
+                        hres: true,
+                        interp: false,
+                    };
+                    v.inherit_display(&dset, true);
+                    let s = v.settings();
+                    let c = format!("len {len} sr {sr} fft {fft} hop {hop}");
+                    assert!(
+                        StftParams {
+                            fft_size: s.fft_size,
+                            hop: s.hop,
+                            window: s.window
+                        }
+                        .validate()
+                        .is_ok(),
+                        "{c}: {s:?}"
+                    );
+                    assert_eq!(s.palette, Palette::Grayscale, "{c}");
+                    assert!(s.hres && !s.auto_level && s.map.top_db == 60.0, "{c}");
                 }
             }
         }

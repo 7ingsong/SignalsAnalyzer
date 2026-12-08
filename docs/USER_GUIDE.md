@@ -374,14 +374,14 @@ its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with t
 
 They also open with the **sonogram settings** of the window they came from: SizeFFT, Shear,
 WinF (and Kaiser β), Image / Top / ALC, the automatic level, the palette, HRes and smooth
-drawing — also the Harmonics (X^N) window. The result keeps the time stretch (seconds per
-column) and, where its length allows, the frequency resolution: a burst looked at with Shear
+drawing — also the Harmonics (X^N) window. SizeFFT and Shear are taken over in samples, as
+in the source: Size/k stays Size/k and SizeFFT 1024 stays 1024. A burst looked at with Shear
 Size/16 and copied with the V markers shows at the same stretch in the new window (SA's time
-scale with the inherited Shear when the duration differs), and a resampled result or the X^N
-window (another sample rate) gets SizeFFT and Shear scaled to the same seconds and Hz per bin.
-SizeFFT is at most a quarter of the result's length (at least 64), so a short burst still has
-several columns; Shear stays Size/k when that still holds, otherwise it shows as a number of
-samples. A fixed Top is kept only by operations that keep the levels (Copy, filters, band
+scale with the inherited Shear when the duration differs); a result with a different sample
+rate (X^N, Resample, I/Q → Real) therefore shows the signal stretched by that rate ratio. A
+short result gets a smaller SizeFFT that fits it (at most a quarter of its length, at least
+64), so a short burst still has several columns; Shear stays Size/k when that still holds,
+otherwise it shows as a number of samples. A fixed Top is kept only by operations that keep the levels (Copy, filters, band
 keep / remove, shifts, Resample, I/Q → Real, Shift & resample, Correction of BR); X^N, detectors, the
 derivative and the limiter open with the automatic level. Results made from the WF window,
 PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info,

@@ -175,8 +175,8 @@ fn copy_fragment_keeps_display_settings() {
 }
 
 /// A burst much shorter than the source's SizeFFT: SizeFFT at most a quarter of its length
-/// (several columns), the hop — the stretch in seconds — kept (an explicit Shear now), the
-/// rest kept; it opens at SA's scale with that hop.
+/// (several columns), the hop in samples kept (an explicit Shear now), the rest kept; it
+/// opens at SA's scale with that hop.
 #[test]
 fn short_copy_clamps_size_fft_and_keeps_the_stretch() {
     let d = tmp("clamp");
@@ -214,10 +214,11 @@ fn short_copy_clamps_size_fft_and_keeps_the_stretch() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Resample to 16 kHz: the stretch (seconds per column) and the Hz per bin kept — twice the
-/// samples, Size/16 still — and the U-4 time span still taken over (the same seconds).
+/// Resample to 16 kHz: SizeFFT and Shear taken over in samples as in the source (2048,
+/// Size/16 — so half the seconds per column), and the U-4 time span still taken
+/// over (the same seconds).
 #[test]
-fn resample_keeps_the_stretch_in_seconds() {
+fn resample_keeps_size_fft_and_shear_in_samples() {
     let d = tmp("resample");
     let mut r = Run::new();
     let src = r.open(&wav(&d, "a.wav", 16_000));
@@ -237,13 +238,9 @@ fn resample_keeps_the_stretch_in_seconds() {
     let rs = r.run_op(src, op);
     r.frames(3);
     let s = r.settings(rs);
-    assert_eq!((s.fft_size, s.hop, s.hop_ratio), (4096, 256, Some(16)));
+    assert_eq!((s.fft_size, s.hop, s.hop_ratio), (2048, 128, Some(16)));
     assert_eq!(
-        SonoSettings {
-            fft_size: 2048,
-            hop: 128,
-            ..s
-        },
+        s,
         custom(),
         "the rest, also the fixed Top (Resample keeps the levels)"
     );
@@ -294,7 +291,8 @@ fn fixed_top_only_for_level_preserving_operations() {
 }
 
 /// The Harmonics (X^N) window: its (q) sonogram (another sample rate, sr_w) opens with the
-/// document window's settings, the stretch in seconds kept, the automatic level (X^N changes
+/// document window's settings, SizeFFT / Shear in samples as in the source (Size/16 stays
+/// Size/16), the automatic level (X^N changes
 /// the levels). An N change after the user's own edit of the (q) window keeps the edit.
 #[test]
 fn harmonics_window_keeps_display_settings() {
@@ -316,13 +314,12 @@ fn harmonics_window_keeps_display_settings() {
     let q = &h.q.as_ref().unwrap().signal.info;
     assert!((q.sample_rate - SR).abs() > 1.0, "sr_w {}", q.sample_rate);
     let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
-    let (fft, hop, ratio) =
-        crate::sonogram_view::clamp_stft(2048, 128, Some(16), q.sample_rate / SR, q.len);
-    assert_eq!((st.fft_size, st.hop, st.hop_ratio), (fft, hop, ratio));
-    let secs = st.hop as f64 / q.sample_rate;
-    assert!(
-        (secs - 128.0 / SR).abs() <= 0.5 / q.sample_rate,
-        "stretch {secs} s per column"
+    // In samples as in the source (Size/16 of 2048: hop 128), SizeFFT fitted to the (q)
+    // length.
+    assert_eq!(st.hop, 128, "Shear in samples (len {})", q.len);
+    assert_eq!(
+        (st.fft_size, st.hop, st.hop_ratio),
+        crate::sonogram_view::clamp_stft(2048, 128, Some(16), q.len)
     );
     let mut want = custom();
     want.auto_level = true;
@@ -359,6 +356,45 @@ fn harmonics_window_keeps_display_settings() {
     assert_eq!(h.params().0, 3);
     let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
     assert_eq!(st, own, "the (q) window's own edit after an N change");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The user's case: X^2 of a long recording at SizeFFT 1024, Shear Size/8 → the (q) window
+/// (another sample rate) at SizeFFT 1024, Shear Size/8 — in samples, not converted to an odd
+/// Shear like 153 or 49 to keep the seconds.
+#[test]
+fn harmonics_keeps_size_over_k_in_samples() {
+    let d = tmp("harm8");
+    let mut r = Run::new();
+    let src = r.open(&wav(&d, "a.wav", 160_000));
+    r.frames(3);
+    let src_set = SonoSettings {
+        fft_size: 1024,
+        hop: 128,
+        hop_ratio: Some(8),
+        ..custom()
+    };
+    r.set(src, &src_set);
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default()
+        .with_time(1000, 159_000)
+        .with_freq(1000.0, 2600.0);
+    r.a.handle_action(src, ViewAction::Harmonics);
+    r.frames(4);
+    r.pump("X^N", |x| {
+        x.harmonics.iter().all(|h| h.q.is_some() && !h.computing)
+    });
+    r.frames(4);
+    let h = r.a.harmonics.last().unwrap();
+    let q = &h.q.as_ref().unwrap().signal.info;
+    assert!((q.sample_rate - SR).abs() > 1.0, "sr_w {}", q.sample_rate);
+    assert!(q.len >= 4096, "(q) long enough for SizeFFT 1024: {}", q.len);
+    let st = h.session_state().sono.and_then(|s| s.settings).unwrap();
+    assert_eq!(
+        (st.fft_size, st.hop, st.hop_ratio),
+        (1024, 128, Some(8)),
+        "(q) at {} Hz",
+        q.sample_rate
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
