@@ -663,6 +663,34 @@ and in saved files).
   code map; an inversion check (run lengths); Copy / Save / **Bit viewer**.
 * Level display: scroll moves through the symbols, pinch or ⌘ + wheel zooms by octaves of bits
   per pixel around the pointer; the red ✕ goes back to the automatic X scale (all symbols).
+* **Moving the levels in the level display** (as in SA):
+  * a ▶ marker at the left edge moves the lowest / highest level; the inner level lines (the
+    short blue dashes at the left edge, or anywhere along the line) and the FSK-2 decision line
+    move one by one. The pointer shows a vertical double arrow over them;
+  * a press in the left marker strip (or in the level-number column on the right) **between the
+    two ▶**, not on a line, grabs **all levels** (hand cursor) and moves them together, keeping
+    their spacing;
+  * while you drag, the scale stays as it was at the press, so the line stays under the
+    pointer; it cannot leave the visible range. After the release the scale stays while the
+    lines fit, otherwise the display fits the lines again (drag to the edge, release, drag
+    again to go further). ▲▼ / ▼▲ and the full view also re-fit it;
+  * lines keep their order and at least 6 points between neighbours (with many levels, half
+    the mean spacing of the levels over the display, at least 1 point; repeated drags do
+    not shrink it). Lines on top of each other are pulled apart by the
+    direction: dragging up takes the topmost, dragging down the lowest; the decision line wins
+    over a level line it sits on;
+  * a click without moving changes nothing;
+  * moving a ▶ marker scales the inner lines between the markers proportionally (equally
+    spaced lines stay equally spaced); lines that reach the least gap pack against the
+    marker, which stops when all have. A decision line you have dragged stays between the
+    markers and moves only when a marker pushes it; the automatic one (midway between the
+    markers) follows them. Lines all on one value (an old session) are pulled out of
+    the stack one by one, also when no result can be computed;
+  * the demodulation (bits, text) is updated when you release the mouse;
+  * the lines in the signal trace plot follow the same rules (its vertical range stays as it
+    was at the press until the release);
+  * **Equal spacing** next to the level count (also in More ▾) puts the inner lines back to
+    equal spacing between the markers.
 
 ### AOF
 
