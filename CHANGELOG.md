@@ -10,9 +10,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 - **Equal spacing button next to the level count** of the FSK / MFSK demodulator (also still in More ▾): puts dragged inner level lines back to equal spacing.
 
 ### Fixed
-- **FSK-2 / MFSK demodulator: dragging the ▶ markers no longer runs away** (U-20). The display re-scaled itself from the level lines on every frame of the drag, so an extreme marker flew off out of the window. The scale now stays as it was at the press until the release; the marker stays under the pointer and cannot leave the visible range. The demodulation runs once on the release instead of on every frame of the drag.
+- **FSK-2 / MFSK demodulator: dragging the ▶ markers no longer runs away** (U-20). The display re-scaled itself from the level lines on every frame of the drag, so an extreme marker flew off out of the window. The scale now stays as it was at the press until the release; the marker stays under the pointer and cannot leave the visible range. The demodulation runs once on the release instead of on every frame of the drag. The same in the signal trace plot, whose vertical range now stays put while a line is dragged. A click without moving no longer changes the lines.
 - **FSK-2 / MFSK demodulator: level lines are grabbed the first time** (U-20). The line is chosen where the mouse was pressed (it was chosen only after the pointer had moved past the drag threshold); inner lines can be grabbed along their whole length, the ▶ markers by a larger target.
-- **FSK-2 / MFSK demodulator: level lines can no longer collapse** (U-20). Lines keep their order and at least 6 points between neighbours; lines that are already on top of each other are pulled apart by the drag direction (up: the topmost, down: the lowest). Moving a ▶ marker scales the inner lines proportionally between the markers.
+- **FSK-2 / MFSK demodulator: level lines can no longer collapse** (U-20). Lines keep their order and at least 6 points between neighbours (with many levels half their spacing); lines that are already on top of each other are pulled apart by the drag direction (up: the topmost, down: the lowest). Moving a ▶ marker scales the inner lines proportionally between the markers.
 
 ## [0.4.0] - 2026-12-07
 

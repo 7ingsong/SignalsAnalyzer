@@ -640,12 +640,16 @@ and in saved files).
     pointer; it cannot leave the visible range. After the release the scale stays while the
     lines fit, otherwise the display fits the lines again (drag to the edge, release, drag
     again to go further). ▲▼ / ▼▲ and the full view also re-fit it;
-  * lines keep their order and at least 6 points between neighbours. Lines on top of each
-    other are pulled apart by the direction: dragging up takes the topmost, dragging down the
-    lowest;
+  * lines keep their order and at least 6 points between neighbours (with many levels, half
+    their spacing, at least 1 point). Lines on top of each other are pulled apart by the
+    direction: dragging up takes the topmost, dragging down the lowest; the decision line wins
+    over a level line it sits on;
+  * a click without moving changes nothing;
   * moving a ▶ marker scales the inner lines between the markers proportionally (equally
     spaced lines stay equally spaced); the decision line stays between the markers;
   * the demodulation (bits, text) is updated when you release the mouse;
+  * the lines in the signal trace plot follow the same rules (its vertical range stays as it
+    was at the press until the release);
   * **Equal spacing** next to the level count (also in More ▾) puts the inner lines back to
     equal spacing between the markers.
 
