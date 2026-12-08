@@ -3,6 +3,16 @@
 //! dB or linear scale, two frequency markers Fl/Fu with dF, cursor readout, a peak list, and
 //! "Measurement of Freq" on the marker range (C-3). Recomputed as a background job whenever a
 //! parameter changes; the old curve stays visible meanwhile.
+//!
+//! U-17: opened from Tools ▸ Spectrum or the Spectrum icon of the sonogram's lower toolbar.
+//! Fl/Fu follow the source's H markers one way ([`SpectrumWin::sync_h`]): on opening they are
+//! the H markers (when on), and every later change of the H markers (drag, new selection,
+//! Undo / Redo, scale drag, pan-follow) sets them again. Both axes are the signal's frequency
+//! in Hz (two-sided, negative frequencies included, for I/Q), so the values are copied as they
+//! are. H markers turned off keep Fl/Fu; moving Fl/Fu never touches the H markers. The
+//! window's H band (Zoom to H, the band of the peak list) is the latest H markers seen; the
+//! peaks are picked again from the computed spectrum (a background job, no new FFT) once the
+//! H markers stop moving.
 
 use std::sync::Arc;
 
@@ -26,6 +36,27 @@ pub enum SpectrumAction {
     Recompute,
     /// Measurement of Freq on the source document in this selection (V range + band).
     Measure(Selection),
+    /// Pick the peak lists of the current result again inside this band (U-17: the H markers
+    /// moved); no new FFT.
+    RepickPeaks(Option<(f64, f64)>),
+}
+
+/// Rest time of the H markers before the peaks are picked again (U-17), s.
+pub const REPICK_DELAY_S: f64 = 0.2;
+
+/// Hover hint of the Spectrum icon and of Tools ▸ Spectrum (U-17).
+pub const SPECTRUM_TIP: &str = "Spectrum: averaged high-resolution spectrum of the fragment \
+     between the V markers (whole signal without V markers), zoomed to the H band; its Fl/Fu \
+     markers, Zoom to H and the peak list follow the H markers";
+
+/// Can a Spectrum window be opened (U-17: the icon and Tools ▸ Spectrum agree)? It needs a
+/// document window (`has_view`); the V markers are optional (whole signal without them).
+pub fn spectrum_check(has_view: bool) -> Result<(), String> {
+    if has_view {
+        Ok(())
+    } else {
+        Err("open a signal window first".to_string())
+    }
 }
 
 /// State of one Spectrum window.
@@ -79,6 +110,24 @@ pub struct SpectrumWin {
     /// Frequency range of the spectrum in the last frame: a pan is only a view move on the
     /// same range (U-13; a new result with another range is not a pan).
     last_full: Option<(f64, f64)>,
+    /// The source's H markers last seen by [`SpectrumWin::sync_h`] (U-17); `None`: not seen
+    /// yet (a restored session), the first look only records them.
+    last_h: Option<Option<(f64, f64)>>,
+    /// The latest H band of the source (U-17): Zoom to H and the band of the peak list. The
+    /// H band at opening until the H markers change; H markers turned off keep it.
+    h_band: Option<(f64, f64)>,
+    /// The H markers changed since the last frame ([`SpectrumWin::sync_h`]); [`SpectrumWin::ui`]
+    /// turns it into `h_changed_at`.
+    h_changed: bool,
+    /// Time (egui input time, s) of the last H change: the peaks are picked again only
+    /// [`REPICK_DELAY_S`] after it, with no pointer button down (a drag in progress).
+    h_changed_at: f64,
+    /// Band the current peak lists were picked in.
+    peaks_band: Option<(f64, f64)>,
+    /// Band of the running spectrum job's peak lists.
+    job_band: Option<(f64, f64)>,
+    /// A peak re-pick job is running.
+    peaks_pending: bool,
 }
 
 /// Session state of a Spectrum window (E-5); the spectrum is recomputed.
@@ -98,7 +147,11 @@ impl SpectrumWin {
     /// Settings a session stores ([`SpectrumState`]).
     pub fn session_state(&self) -> SpectrumState {
         SpectrumState {
-            sel: self.sel,
+            // The latest H band (U-17), so a restored window starts on it.
+            sel: Selection {
+                freq: self.h_band,
+                ..self.sel
+            },
             params: self.params,
             by_level: self.ranking == PeakRanking::Level,
             markers: self.markers,
@@ -111,6 +164,7 @@ impl SpectrumWin {
     /// Restore [`SpectrumWin::session_state`]; the spectrum is computed again.
     pub fn restore_session(&mut self, st: &SpectrumState) {
         self.sel = st.sel;
+        self.h_band = st.sel.freq;
         self.params = st.params;
         self.ranking = if st.by_level {
             PeakRanking::Level
@@ -118,6 +172,8 @@ impl SpectrumWin {
             PeakRanking::Prominence
         };
         self.markers = st.markers;
+        // The restored Fl/Fu stay until the H markers change after the restore (U-17).
+        self.last_h = None;
         self.npeaks = st.npeaks.clamp(1, 50);
         self.linear = st.linear;
         if st.beta.is_finite() {
@@ -126,7 +182,8 @@ impl SpectrumWin {
         self.dirty = true;
     }
 
-    /// New window for the selection `sel` of document `doc`.
+    /// New window for the selection `sel` of document `doc`; Fl/Fu start at its H markers
+    /// (U-17).
     pub fn new(id: u64, doc: DocId, title: String, sel: Selection) -> SpectrumWin {
         SpectrumWin {
             id,
@@ -142,7 +199,7 @@ impl SpectrumWin {
             request: 0,
             all_peaks: SpectrumPeaks::default(),
             ranking: PeakRanking::Prominence,
-            markers: None,
+            markers: sel.freq,
             marker_stash: None,
             drag: None,
             move_both: None,
@@ -157,17 +214,110 @@ impl SpectrumWin {
             last_x: (0.0, 0.0),
             zoomed_once: false,
             last_full: None,
+            last_h: Some(sel.freq),
+            h_band: sel.freq,
+            h_changed: false,
+            h_changed_at: f64::NEG_INFINITY,
+            peaks_band: None,
+            job_band: sel.freq,
+            peaks_pending: false,
         }
+    }
+
+    /// The selection of a new spectrum job: the V range, and the latest H band for its peak
+    /// lists (remembered for [`SpectrumWin::set_result`]).
+    pub fn job_selection(&mut self) -> Selection {
+        self.job_band = self.h_band;
+        Selection {
+            freq: self.h_band,
+            ..self.sel
+        }
+    }
+
+    /// The latest H band (Zoom to H, the band of the peak list; U-17; tests).
+    #[cfg(test)]
+    pub fn h_band(&self) -> Option<(f64, f64)> {
+        self.h_band
+    }
+
+    /// Band the peak list was picked in (tests).
+    #[cfg(test)]
+    pub fn peaks_band(&self) -> Option<(f64, f64)> {
+        self.peaks_band
+    }
+
+    /// The current result (for a peak re-pick job).
+    pub fn result(&self) -> Option<Arc<PowerSpectrum>> {
+        self.result.clone()
+    }
+
+    /// Peak lists picked again in `band` arrived (U-17).
+    /// A result for a band the H markers have left since is dropped (a fresh re-pick
+    /// follows) instead of showing old-band peaks for a moment.
+    pub fn set_peaks(&mut self, band: Option<(f64, f64)>, peaks: SpectrumPeaks) {
+        self.peaks_pending = false;
+        if band != self.h_band {
+            return;
+        }
+        self.peaks_band = band;
+        self.all_peaks = peaks;
+        self.update_peaks();
+    }
+
+    /// A peak re-pick job ended without a result.
+    pub fn peaks_failed(&mut self) {
+        self.peaks_pending = false;
+    }
+
+    /// U-17: follow the source's H markers `h` (its current `selection.freq`), called every
+    /// frame before [`SpectrumWin::ui`]. Only a change since the last call acts (a compare, no
+    /// allocation): new H markers become Fl/Fu — also a pair hidden by a double-click (U-2),
+    /// which stays hidden with the new values — and H markers turned off leave Fl/Fu as they
+    /// are. A local Fl/Fu move is kept until the next H change. Returns `true` when Fl/Fu
+    /// were set.
+    pub fn sync_h(&mut self, h: Option<(f64, f64)>) -> bool {
+        if let Some((a, b)) = h
+            && !(a.is_finite() && b.is_finite())
+        {
+            return false;
+        }
+        let seen = self.last_h.replace(h);
+        if seen.is_none() || seen == Some(h) {
+            return false;
+        }
+        let Some((a, b)) = h else {
+            return false;
+        };
+        let (lo, hi) = (a.min(b), a.max(b));
+        self.h_changed = true;
+        self.h_band = Some((lo, hi));
+        if self.markers.is_none() && self.marker_stash.is_some() {
+            self.marker_stash = Some((lo, hi));
+        } else {
+            self.markers = Some((lo, hi));
+            // Bring a pair that lies wholly outside the view into it (a jump, not a pan).
+            let (v0, v1) = self.last_x;
+            if v1 > v0 && (hi < v0 || lo > v1) {
+                let pad = if hi > lo { (hi - lo) * 0.05 } else { 1.0 };
+                self.pending_x = Some((lo - pad, hi + pad));
+            }
+        }
+        // A marker drag in progress on the old values ends.
+        self.drag = None;
+        self.move_both = None;
+        true
     }
 
     /// A new result arrived.
     pub fn set_result(&mut self, r: PowerSpectrum, peaks: SpectrumPeaks) {
         self.all_peaks = peaks;
+        self.peaks_band = self.job_band;
+        self.peaks_pending = false;
         self.computing = false;
         self.error = None;
         if !self.zoomed_once {
             self.zoomed_once = true;
-            let (lo, hi) = match self.sel.freq {
+            let (lo, hi) = match self.h_band {
                 Some((a, b)) => {
                     let pad = (b - a) * 0.05;
                     (a - pad, b + pad)
@@ -188,9 +338,13 @@ impl SpectrumWin {
         self.peaks = list.iter().take(self.npeaks).copied().collect();
     }
 
-    /// `true` when nothing is pending (screenshot mode).
+    /// `true` when nothing is pending (screenshot mode), also no peak re-pick waiting for
+    /// the H markers to rest.
     pub fn is_settled(&self) -> bool {
-        !self.computing && !self.dirty
+        !self.computing
+            && !self.dirty
+            && !self.peaks_pending
+            && (self.result.is_none() || self.peaks_band == self.h_band)
     }
 
     /// Draw the window body.
@@ -201,6 +355,27 @@ impl SpectrumWin {
             self.dirty = false;
             self.computing = true;
             actions.push(SpectrumAction::Recompute);
+        }
+        // U-17: the peak list follows the H band once the H markers rest: REPICK_DELAY_S
+        // after the last change and no pointer button down (a drag in progress); a repaint
+        // is scheduled so the trailing re-pick happens without input.
+        let (now, down) = ui.input(|i| (i.time, i.pointer.any_down()));
+        if std::mem::take(&mut self.h_changed) {
+            self.h_changed_at = now;
+        }
+        if self.result.is_some()
+            && !self.computing
+            && !self.peaks_pending
+            && self.peaks_band != self.h_band
+        {
+            let wait = REPICK_DELAY_S - (now - self.h_changed_at);
+            if wait > 0.0 || down {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.05)));
+            } else {
+                self.peaks_pending = true;
+                actions.push(SpectrumAction::RepickPeaks(self.h_band));
+            }
         }
         let h = (ui.available_height() - 28.0).max(140.0);
         let side = 250.0;
@@ -288,10 +463,11 @@ impl SpectrumWin {
             ui.selectable_value(&mut self.linear, true, "Linear");
             ui.separator();
             if ui
-                .add_enabled(self.sel.freq.is_some(), egui::Button::new("Zoom to H"))
-                .on_disabled_hover_text("The source had no H markers")
+                .add_enabled(self.h_band.is_some(), egui::Button::new("Zoom to H"))
+                .on_hover_text("Zoom to the latest H markers of the source")
+                .on_disabled_hover_text("The source has no H markers")
                 .clicked()
-                && let Some((a, b)) = self.sel.freq
+                && let Some((a, b)) = self.h_band
             {
                 self.pending_x = Some((a, b));
             }
@@ -589,6 +765,24 @@ impl SpectrumWin {
         self.markers
     }
 
+    /// The peak list shown (tests).
+    #[cfg(test)]
+    pub fn peaks(&self) -> &[SpectralPeak] {
+        &self.peaks
+    }
+
+    /// Fl/Fu hidden by a double-click (tests).
+    #[cfg(test)]
+    pub fn hidden_markers(&self) -> Option<(f64, f64)> {
+        self.marker_stash
+    }
+
+    /// Hide / show Fl/Fu as a double-click in the plot does (tests).
+    #[cfg(test)]
+    pub fn toggle_markers(&mut self) {
+        crate::markers::toggle_pair(&mut self.markers, &mut self.marker_stash);
+    }
+
     fn peak_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SpectrumAction>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Peaks").strong());
@@ -607,9 +801,13 @@ impl SpectrumWin {
             if before != (self.npeaks, self.ranking) {
                 self.update_peaks();
             }
-            if self.sel.freq.is_some() {
-                ui.label(RichText::new("H").weak())
-                    .on_hover_text("Peaks are listed inside the H band of the source");
+            if let Some((a, b)) = self.peaks_band {
+                ui.label(RichText::new("H").weak()).on_hover_text(format!(
+                    "Peaks inside the H band of the source ({}–{}); the list follows the H \
+                     markers",
+                    format_hz(a, 3),
+                    format_hz(b, 3)
+                ));
             }
         });
         if !self.peaks.is_empty() {
@@ -685,5 +883,163 @@ impl SpectrumWin {
             }
             ui.label(RichText::new(&self.readout).monospace().size(12.0));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(h: Option<(f64, f64)>) -> SpectrumWin {
+        let sel = Selection {
+            time: Some((100, 9000)),
+            freq: h,
+        };
+        SpectrumWin::new(1, DocId(1), "Spectrum".into(), sel)
+    }
+
+    /// U-17: on opening Fl/Fu are the source's H markers; without H markers there are none.
+    #[test]
+    fn opens_with_the_h_markers() {
+        assert_eq!(win(Some((500.0, 900.0))).markers(), Some((500.0, 900.0)));
+        assert_eq!(
+            win(Some((-1200.0, -300.0))).markers(),
+            Some((-1200.0, -300.0))
+        );
+        assert_eq!(win(None).markers(), None);
+    }
+
+    /// U-17: an H change sets Fl/Fu; the same H again does nothing (a local Fl/Fu move is
+    /// kept); H off keeps Fl/Fu; H back on sets them.
+    #[test]
+    fn h_change_sets_fl_fu_one_way() {
+        let mut w = win(Some((500.0, 900.0)));
+        assert!(!w.sync_h(Some((500.0, 900.0))), "no change");
+        assert!(w.sync_h(Some((600.0, 1000.0))));
+        assert_eq!(w.markers(), Some((600.0, 1000.0)));
+        // Fl/Fu moved in the spectrum: kept while H stays.
+        w.set_markers(Some((700.0, 750.0)));
+        for _ in 0..3 {
+            assert!(!w.sync_h(Some((600.0, 1000.0))));
+        }
+        assert_eq!(w.markers(), Some((700.0, 750.0)));
+        // H off: Fl/Fu stay.
+        assert!(!w.sync_h(None));
+        assert_eq!(w.markers(), Some((700.0, 750.0)));
+        // H on again (same values as before): a change from "off", so Fl/Fu follow.
+        assert!(w.sync_h(Some((600.0, 1000.0))));
+        assert_eq!(w.markers(), Some((600.0, 1000.0)));
+        // Negative frequencies (I/Q) and a reversed pair are copied as an ordered pair.
+        assert!(w.sync_h(Some((-200.0, -900.0))));
+        assert_eq!(w.markers(), Some((-900.0, -200.0)));
+    }
+
+    /// U-17 with U-2: a pair hidden by a double-click stays hidden but takes the new values;
+    /// cleared markers come back with the next H change.
+    #[test]
+    fn hidden_pair_stays_hidden_with_new_values() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.toggle_markers();
+        assert_eq!(w.markers(), None);
+        assert!(w.sync_h(Some((550.0, 950.0))));
+        assert_eq!(w.markers(), None, "still hidden");
+        assert_eq!(w.hidden_markers(), Some((550.0, 950.0)));
+        w.toggle_markers();
+        assert_eq!(w.markers(), Some((550.0, 950.0)));
+        // Cleared (context menu): the next H change shows them again.
+        w.set_markers(None);
+        assert!(w.sync_h(Some((10.0, 20.0))));
+        assert_eq!(w.markers(), Some((10.0, 20.0)));
+    }
+
+    /// U-17, sessions: restored Fl/Fu are kept until the H markers change after the restore.
+    #[test]
+    fn restored_markers_kept_until_h_changes() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.set_markers(Some((700.0, 750.0)));
+        let st = w.session_state();
+        let mut r = win(None);
+        r.restore_session(&st);
+        assert!(!r.sync_h(Some((500.0, 900.0))), "first look only records");
+        assert_eq!(r.markers(), Some((700.0, 750.0)));
+        assert!(r.sync_h(Some((520.0, 900.0))));
+        assert_eq!(r.markers(), Some((520.0, 900.0)));
+    }
+
+    /// U-17: non-finite H markers are ignored (not even recorded).
+    #[test]
+    fn non_finite_h_ignored() {
+        let mut w = win(Some((500.0, 900.0)));
+        assert!(!w.sync_h(Some((f64::NAN, 900.0))));
+        assert!(!w.sync_h(Some((500.0, f64::INFINITY))));
+        assert_eq!(w.markers(), Some((500.0, 900.0)));
+        assert_eq!(w.h_band(), Some((500.0, 900.0)));
+        assert!(
+            !w.sync_h(Some((500.0, 900.0))),
+            "the last finite pair is still current"
+        );
+    }
+
+    /// U-17 (a): the window's H band (Zoom to H, peak list, the next job, the session) is
+    /// the latest H markers; H off keeps it.
+    #[test]
+    fn h_band_follows_h() {
+        let mut w = win(Some((500.0, 900.0)));
+        assert_eq!(w.job_selection().freq, Some((500.0, 900.0)));
+        w.sync_h(Some((600.0, 1000.0)));
+        assert_eq!(w.h_band(), Some((600.0, 1000.0)));
+        w.sync_h(None);
+        assert_eq!(w.h_band(), Some((600.0, 1000.0)), "H off keeps it");
+        let sel = w.job_selection();
+        assert_eq!(sel.freq, Some((600.0, 1000.0)));
+        assert_eq!(sel.time, Some((100, 9000)), "the V range stays");
+        assert_eq!(w.session_state().sel.freq, Some((600.0, 1000.0)));
+        // Without H at opening: none until the first H markers.
+        let mut n = win(None);
+        assert_eq!(n.h_band(), None);
+        n.sync_h(Some((1.0, 2.0)));
+        assert_eq!(n.h_band(), Some((1.0, 2.0)));
+    }
+
+    /// U-17 (c): a new Fl/Fu pair wholly outside the view is brought into it (5 % padding);
+    /// a pair (partly) inside, or a hidden pair, leaves the view alone.
+    #[test]
+    fn pair_outside_the_view_comes_into_view() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.last_x = (400.0, 1000.0);
+        w.sync_h(Some((900.0, 1200.0)));
+        assert_eq!(w.pending_x, None, "partly inside");
+        w.sync_h(Some((3000.0, 3200.0)));
+        let (a, b) = w.pending_x.take().expect("jump");
+        assert!(
+            (a - 2990.0).abs() < 1e-9 && (b - 3210.0).abs() < 1e-9,
+            "{a} {b}"
+        );
+        w.toggle_markers();
+        w.sync_h(Some((100.0, 200.0)));
+        assert_eq!(w.pending_x, None, "hidden pair: no jump");
+    }
+
+    /// U-17: a re-pick result for a band the H markers have left is dropped (no old-band
+    /// peaks for a moment); one for the current band is taken.
+    #[test]
+    fn stale_repick_dropped() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.peaks_band = Some((500.0, 900.0));
+        w.sync_h(Some((600.0, 1000.0)));
+        w.peaks_pending = true;
+        w.set_peaks(Some((550.0, 950.0)), SpectrumPeaks::default());
+        assert!(!w.peaks_pending, "a fresh re-pick may start");
+        assert_eq!(w.peaks_band(), Some((500.0, 900.0)), "stale result dropped");
+        w.peaks_pending = true;
+        w.set_peaks(Some((600.0, 1000.0)), SpectrumPeaks::default());
+        assert_eq!(w.peaks_band(), Some((600.0, 1000.0)));
+    }
+
+    /// U-17: the icon and Tools ▸ Spectrum share one enabling rule.
+    #[test]
+    fn spectrum_needs_a_document_window() {
+        assert!(spectrum_check(true).is_ok());
+        assert!(spectrum_check(false).is_err());
     }
 }
