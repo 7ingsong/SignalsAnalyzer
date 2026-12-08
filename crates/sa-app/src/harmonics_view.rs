@@ -284,6 +284,9 @@ pub struct HarmonicsWin {
     pending_sono: Option<(Option<crate::sonogram_view::SonoState>, Selection)>,
     /// Significant lines of the current X^N.
     pub lines: Option<HarmLines>,
+    /// Display settings of the document's sonogram window (U-19), taken over by the first
+    /// (q) sonogram; later ones keep the (q) window's own settings, a session its saved ones.
+    pub inherit: Option<crate::sonogram_view::DisplaySettings>,
 }
 
 /// Session state of a Harmonics window (E-5); the (q) signal is recomputed.
@@ -325,6 +328,8 @@ impl HarmonicsWin {
         self.bar.control = st.control;
         self.normalize = st.normalize;
         self.pending_sono = Some((st.sono.clone(), st.qsel));
+        // A restored window keeps its own saved settings (or the defaults), not the parent's.
+        self.inherit = None;
         self.dirty = true;
     }
 
@@ -363,6 +368,7 @@ impl HarmonicsWin {
             force_popup: false,
             pending_sono: None,
             lines: None,
+            inherit: None,
         }
     }
 
@@ -379,6 +385,12 @@ impl HarmonicsWin {
     /// `(N, carrier, normalization)` of the next calculation.
     pub fn params(&self) -> (u32, f64, Normalize) {
         (self.bar.n, self.bar.carrier, self.normalize)
+    }
+
+    /// The (q) window's sonogram (tests: the user's own edits).
+    #[cfg(test)]
+    pub fn sono_mut(&mut self) -> Option<&mut SonogramView> {
+        self.sono.as_mut()
     }
 
     /// GPU model id of the current sonogram.
@@ -421,6 +433,9 @@ impl HarmonicsWin {
         let old = self.sono.take();
         if let Some(o) = &old {
             sono.adopt_settings(o);
+        } else if let Some(d) = &self.inherit {
+            // X^N changes the levels: the automatic level, not a fixed Top.
+            sono.inherit_display(d, false);
         }
         if std::mem::take(&mut self.force_popup) {
             sono.force_popup = true;

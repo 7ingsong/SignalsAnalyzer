@@ -723,6 +723,8 @@ impl SaApp {
                 let s: Option<crate::harmonics_view::HarmState> = from_value(st);
                 self.open_harmonics(doc, s.as_ref().map(|s| s.sel));
                 self.harmonics.last_mut().filter(|x| x.doc == doc).map(|x| {
+                    // U-19: a restored window does not take over the document's settings.
+                    x.inherit = None;
                     if let Some(s) = s {
                         x.restore_session(&s);
                     }

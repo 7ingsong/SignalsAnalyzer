@@ -65,6 +65,10 @@ mod u17_tests;
 mod u18_tester_tests;
 #[cfg(all(test, unix))]
 mod u18_tests;
+#[cfg(test)]
+mod u19_tester_tests;
+#[cfg(test)]
+mod u19_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -827,6 +831,9 @@ impl SaApp {
         // U-4: a new derived window opens with its source window's zoom and time span where
         // they still apply (not for Redo / Reopen / sessions, nor over an explicit startup
         // view, nor for a Lag result of ACF / CCF: its axis is a lag, not the source's time).
+        // Redo / Reopen / sessions restore the window's own saved state instead (U-19 too).
+        // Results made from module windows (PhasePlane, OFDM, demodulators…) have the
+        // document as parent: they take over its main sonogram window's settings.
         let inherit_src = parent.filter(|_| {
             reuse_id.is_none()
                 && open_as != OpenAs::Lag
@@ -834,6 +841,12 @@ impl SaApp {
                 && self.startup_view.view_freq.is_none()
         });
         if let Some(pv) = inherit_src.and_then(|p| self.views.get(&p)) {
+            // U-19: and its sonogram display settings (SizeFFT, Shear, WinF, levels…), before
+            // the view, so SA's time scale uses the inherited Shear.
+            sono.inherit_display(
+                &pv.sono.display_settings(),
+                crate::view_state::op_keeps_levels(&op_name),
+            );
             sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
         }
         if parent.is_none()
@@ -2089,6 +2102,8 @@ impl SaApp {
         let title = format!("{}(q)", node.title);
         let mut h = HarmonicsWin::new(w, id, title, sel, carrier);
         h.info_default = self.info_default;
+        // U-19: the (q) sonogram opens with the document window's display settings.
+        h.inherit = self.views.get(&id).map(|v| v.sono.display_settings());
         self.harmonics.push(h);
     }
 

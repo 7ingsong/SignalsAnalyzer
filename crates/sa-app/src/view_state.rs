@@ -194,13 +194,20 @@ impl ViewState {
         self.clamp();
     }
 
-    /// Set the visible range as it was saved (session restore, E-5): clamped like any other
-    /// change, no zoom history.
+    /// Set the visible range as it was saved (session restore, E-5) or taken over (U-4):
+    /// clamped like any other change, no zoom history. A span wider than 1.5 × the duration
+    /// can only come from SA's time scale of a short signal ([`ViewState::set_time_scale`]):
+    /// it is kept as such (the same seconds per pixel, U-19), not squeezed to 1.5 × the
+    /// duration.
     pub fn restore(&mut self, r: Range) {
         if [r.t0, r.t1, r.f_lo, r.f_hi].iter().all(|v| v.is_finite())
             && r.t1 > r.t0
             && r.f_hi > r.f_lo
         {
+            let span = r.t1 - r.t0;
+            if span > self.duration * MAX_SPAN {
+                self.fit_span = self.fit_span.max(span);
+            }
             self.r = r;
             self.clamp();
         }
@@ -294,6 +301,31 @@ pub fn op_keeps_frequencies(op_name: &str) -> bool {
             | "resample"
             | "lowpass"
             | "highpass"
+    )
+}
+
+/// Operations whose result keeps the signal levels (a copy, filters, band keep / remove,
+/// shifts, resampling, Correction of BR, I/Q ↔ Real): a fixed Top of the source window still applies to the
+/// result (U-19). Detectors, X^N, the derivative, the limiter… change the levels: their
+/// windows open with the automatic level.
+pub fn op_keeps_levels(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "copy"
+            | "filter"
+            | "remove_band"
+            | "remove_rect"
+            | "lowpass"
+            | "highpass"
+            | "remove_dc"
+            | "shift"
+            | "shift_down"
+            | "shift_down_inv"
+            | "invert"
+            | "resample"
+            | "shift_resample"
+            | "correct_br"
+            | "iq_to_real"
     )
 }
 
@@ -423,6 +455,56 @@ mod tests {
         assert!(!v.can_go_back());
         assert!(!v.apply_inherit(&Inherit::default()));
         assert!(op_keeps_frequencies("filter") && op_keeps_frequencies("resample"));
+        // U-19: the levels.
+        assert!(op_keeps_levels("copy") && op_keeps_levels("shift_resample"));
+        assert!(
+            op_keeps_levels("correct_br"),
+            "Correction of BR: a resample"
+        );
+        assert!(!op_keeps_levels("envelope") && !op_keeps_levels("derivative"));
+        assert!(!op_keeps_levels("limiter") && !op_keeps_levels("phase_detector"));
+    }
+
+    /// U-19: a restored or inherited span wider than 1.5 × the duration (SA's time scale of a
+    /// short signal) is kept in a fresh view — the same seconds per pixel — not squeezed.
+    #[test]
+    fn wide_span_survives_restore_and_inherit() {
+        let full = (0.0, 4000.0);
+        // A 0.35 s burst shown at 0.016 s/px over 600 px: 9.6 s.
+        let wide = Range {
+            t0: 0.0,
+            t1: 9.6,
+            f_lo: 0.0,
+            f_hi: 4000.0,
+        };
+        let mut v = ViewState::new(0.35, 8000.0, full);
+        v.restore(wide);
+        assert_eq!((v.r.t0, v.r.t1), (0.0, 9.6));
+        // Inherited by a result of the same duration.
+        let mut w = ViewState::new(0.35, 8000.0, full);
+        let inh = inherit_view(&wide, 0.35, full, 0.35, full, 1e-3, true);
+        assert!(w.apply_inherit(&inh));
+        assert_eq!((w.r.t0, w.r.t1), (0.0, 9.6));
+        // Still a limit: a wider zoom-out stops there; a normal span is clamped as before.
+        w.zoom_time(0.5, 0.0);
+        assert!(w.span_t() <= 9.6 + 1e-9, "{}", w.span_t());
+        let mut n = ViewState::new(10.0, 8000.0, full);
+        n.restore(Range {
+            t0: 0.0,
+            t1: 14.0,
+            ..wide
+        });
+        // (≤ 1.5 × the duration: centred as before.)
+        assert_eq!((n.r.t0, n.r.t1), (-1.5, 12.5));
+        // A wide span scrolled off (t0 > 0) is shown from the start, as SA's scale does.
+        let mut o = ViewState::new(0.35, 8000.0, full);
+        o.restore(Range {
+            t0: 0.2,
+            t1: 9.8,
+            ..wide
+        });
+        assert_eq!(o.r.t0, 0.0);
+        assert!((o.r.t1 - 9.6).abs() < 1e-9, "{}", o.r.t1);
     }
 
     fn vs() -> ViewState {
