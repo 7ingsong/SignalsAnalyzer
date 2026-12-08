@@ -3455,3 +3455,6 @@ mod tests {
         assert!(w.dirty || w.job.is_some(), "demodulation started");
     }
 }
+
+#[cfg(test)]
+mod u20_tester_tests;
