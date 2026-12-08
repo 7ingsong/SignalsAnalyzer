@@ -47,7 +47,7 @@ use sa_core::format::{
     format_hz, format_mmss, freq_tick_label, nice_ticks, time_tick_label, time_ticks,
 };
 use sa_core::{Selection, Signal, SignalInfo};
-use sa_dsp::{MAX_FFT_SIZE, StftParams, WindowKind};
+use sa_dsp::{MAX_FFT_SIZE, MIN_FFT_SIZE, StftParams, WindowKind};
 use sa_render::{BACKGROUND, LevelMap, Palette};
 
 use crate::color_strip::{self, ColorStrip};
@@ -665,6 +665,54 @@ impl SonogramView {
                 offset: vec2(*dx, *dy),
             })
             .collect();
+    }
+
+    /// The display settings a derived window takes over from this one (U-19).
+    pub fn display_settings(&self) -> DisplaySettings {
+        DisplaySettings {
+            fft_size: self.fft_size,
+            hop: self.hop,
+            hop_ratio: self.hop_ratio,
+            window: self.window,
+            beta: self.beta,
+            map: self.map,
+            palette: self.palette,
+            auto_level: self.auto_level,
+            range_auto: self.range_auto,
+            hres: self.hres,
+            interp: self.interp,
+        }
+    }
+
+    /// A derived window (U-19): open with the sonogram display settings `d` of its source
+    /// window, SizeFFT / Shear made valid for this signal ([`clamp_stft`]). Call before
+    /// [`SonogramView::inherit_from`]: without an inherited time span the first frame sets
+    /// SA's time scale with the inherited Shear (the same stretch as the source at SA's
+    /// scale).
+    pub fn inherit_display(&mut self, d: &DisplaySettings) {
+        let (fft_size, hop, hop_ratio) = clamp_stft(d.fft_size, d.hop, d.hop_ratio, self.info.len);
+        self.fft_size = fft_size;
+        self.hop = hop;
+        self.hop_ratio = hop_ratio;
+        self.window = d.window;
+        self.beta = d.beta;
+        self.map = d.map;
+        self.palette = d.palette;
+        self.auto_level = d.auto_level;
+        self.range_auto = d.range_auto;
+        self.hres = d.hres;
+        self.interp = d.interp;
+        self.level_key = None;
+        self.level_done = false;
+        if self.model.set_params(self.params()).is_err() {
+            // Not reachable with clamped values; keep the toolbar and the model in sync.
+            let p = StftParams::default();
+            self.fft_size = p.fft_size;
+            self.hop = p.hop;
+            self.hop_ratio = Some(1);
+            let _ = self.model.set_params(self.params());
+        }
+        self.update_level_k();
     }
 
     /// A derived window (U-4): open with the time span of the source window `src` when the
@@ -3234,6 +3282,66 @@ fn fit_span(plot_w: f32, hop: usize, sr: f64) -> f64 {
     f64::from(plot_w.max(1.0)) * hop.max(1) as f64 / if sr > 0.0 { sr } else { 1.0 }
 }
 
+/// Sonogram display settings a window made by an operation takes over from the window it
+/// came from (U-19, [`SonogramView::display_settings`] / [`SonogramView::inherit_display`]):
+/// SizeFFT, Shear, WinF (with Kaiser β), Image / Top / ALC, the automatic level and range,
+/// the palette, HRes and the smooth drawing of stretched images. Not the Info box (Options ▸
+/// Info by default), the Waveform strip, the band-operation Edge or the R/S field.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplaySettings {
+    pub fft_size: usize,
+    pub hop: usize,
+    pub hop_ratio: Option<usize>,
+    pub window: WindowKind,
+    pub beta: f64,
+    pub map: LevelMap,
+    pub palette: Palette,
+    pub auto_level: bool,
+    pub range_auto: bool,
+    pub hres: bool,
+    pub interp: bool,
+}
+
+/// Smallest SizeFFT of SA's list: the floor of a SizeFFT clamped to a short result.
+const SA_MIN_FFT: usize = 64;
+
+/// U-19: SizeFFT / Shear of a source window made valid for a result of `len` samples,
+/// falling back to the nearest valid value (not the default):
+///
+/// * SizeFFT: a power of two in `MIN_FFT_SIZE..=MAX_FFT_SIZE` (a non-power of two rounds
+///   down), not larger than the result — the largest power of two ≤ `len`, but never below
+///   SA's smallest list entry (64) because of the length;
+/// * Shear `Size/k` keeps `k` (so it follows the clamped SizeFFT);
+/// * an explicit Shear in samples stays within `1..=4·MAX_FFT_SIZE` (the toolbar's range)
+///   and not larger than the result.
+///
+/// Returns `(fft_size, hop, hop_ratio)`.
+pub fn clamp_stft(
+    fft_size: usize,
+    hop: usize,
+    hop_ratio: Option<usize>,
+    len: usize,
+) -> (usize, usize, Option<usize>) {
+    let pow2_floor = |n: usize| {
+        if n == 0 {
+            0
+        } else {
+            1usize << (usize::BITS - 1 - n.leading_zeros())
+        }
+    };
+    let fft = pow2_floor(fft_size).clamp(MIN_FFT_SIZE, MAX_FFT_SIZE);
+    let max_for_len = pow2_floor(len).max(SA_MIN_FFT);
+    let fft = if fft > max_for_len {
+        max_for_len.clamp(MIN_FFT_SIZE, MAX_FFT_SIZE)
+    } else {
+        fft
+    };
+    match hop_ratio.filter(|&k| k > 0) {
+        Some(k) => (fft, (fft / k).max(1), Some(k)),
+        None => (fft, hop.clamp(1, 4 * MAX_FFT_SIZE).min(len.max(1)), None),
+    }
+}
+
 /// The view must be unchanged this long (s) before the automatic level is recomputed.
 const LEVEL_SETTLE_S: f64 = 0.15;
 
@@ -3289,6 +3397,96 @@ mod tests {
             level_due(true, true, 0, LEVEL_SETTLE_S, false),
             LevelDue::Now
         );
+    }
+
+    /// U-19: SizeFFT / Shear of the source made valid for the result, nearest valid value.
+    #[test]
+    fn clamp_stft_for_the_result() {
+        // Valid as it is: kept.
+        assert_eq!(
+            clamp_stft(4096, 256, Some(16), 80_000),
+            (4096, 256, Some(16))
+        );
+        assert_eq!(clamp_stft(1024, 300, None, 80_000), (1024, 300, None));
+        // A burst shorter than SizeFFT: the largest power of two ≤ its length; Size/k follows.
+        assert_eq!(
+            clamp_stft(16384, 1024, Some(16), 3000),
+            (2048, 128, Some(16))
+        );
+        assert_eq!(
+            clamp_stft(16384, 1024, Some(1), 2048),
+            (2048, 2048, Some(1))
+        );
+        // Never below SA's smallest entry because of the length.
+        assert_eq!(clamp_stft(1024, 64, Some(16), 20), (64, 4, Some(16)));
+        // Size/64 of a small SizeFFT: at least one sample.
+        assert_eq!(clamp_stft(64, 1, Some(128), 10_000), (64, 1, Some(128)));
+        // An explicit Shear: within the toolbar's range and the result.
+        assert_eq!(clamp_stft(1024, 0, None, 10_000), (1024, 1, None));
+        assert_eq!(clamp_stft(1024, 5000, None, 3000), (1024, 3000, None));
+        // Out-of-range SizeFFT: the nearest valid power of two.
+        assert_eq!(clamp_stft(1 << 20, 4096, Some(1), 1 << 22).0, MAX_FFT_SIZE);
+        assert_eq!(
+            clamp_stft(3000, 1500, Some(2), 80_000),
+            (2048, 1024, Some(2))
+        );
+        assert_eq!(
+            clamp_stft(8, 8, Some(1), 80_000),
+            (MIN_FFT_SIZE, MIN_FFT_SIZE, Some(1))
+        );
+        // Ratio 0 (nonsense) is an explicit Shear.
+        assert_eq!(clamp_stft(1024, 128, Some(0), 80_000), (1024, 128, None));
+    }
+
+    /// U-19: a derived view takes over the display settings, clamped to its signal.
+    #[test]
+    fn inherit_display_settings() {
+        let ctx = egui::Context::default();
+        let sr = 8000.0;
+        let mk = |len: usize, id: u64| {
+            let sig = Signal::new(sa_gen::tone(sr, len, 1000.0, 0.5, 0.0), sr, "t");
+            SonogramView::new(id, sig.samples, sig.info, &ctx)
+        };
+        let mut src = mk(80_000, 1);
+        src.set_settings(&SonoSettings {
+            fft_size: 16384,
+            hop: 1024,
+            hop_ratio: Some(16),
+            window: WindowKind::Kaiser { beta: 5.0 },
+            beta: 5.0,
+            map: LevelMap {
+                top_db: 70.0,
+                range_db: 40.0,
+                alc: true,
+            },
+            palette: Palette::Grayscale,
+            auto_level: false,
+            edge_hz: None,
+            hres: true,
+            level_scale: LEVEL_SCALE_SA,
+            range_auto: false,
+            interp: false,
+        });
+        let d = src.display_settings();
+        // A result as long as the source: everything as in the source.
+        let mut same = mk(80_000, 2);
+        same.inherit_display(&d);
+        assert_eq!(same.display_settings(), d);
+        assert_eq!(same.params(), src.params());
+        // A short burst: SizeFFT clamped, Shear still Size/16, the rest kept.
+        let mut burst = mk(3000, 3);
+        burst.inherit_display(&d);
+        let b = burst.display_settings();
+        assert_eq!((b.fft_size, b.hop, b.hop_ratio), (2048, 128, Some(16)));
+        assert_eq!(
+            DisplaySettings {
+                fft_size: d.fft_size,
+                hop: d.hop,
+                ..b
+            },
+            d
+        );
+        assert_eq!(burst.model.layout().params, burst.params());
     }
 
     /// SA's time scale: one FFT column per point, so Size / Shear change the time span.

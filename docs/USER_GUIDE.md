@@ -346,6 +346,17 @@ kept only when the operation does not move frequencies (filters, Copy, Resample,
 derivative) and the band still fits. A source showing its whole record gives a result showing
 its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with their own view.
 
+They also open with the **sonogram settings** of the window they came from: SizeFFT, Shear,
+WinF (and Kaiser β), Image / Top / ALC, the automatic level, the palette, HRes and smooth
+drawing — also the Harmonics (X^N) window. A burst looked at with Shear Size/16 and copied
+with the V markers shows at the same stretch in the new window (SA's time scale with the
+inherited Shear when the duration differs). A value that does not fit the result is replaced
+by the nearest one that does: a SizeFFT larger than the copied fragment becomes the largest
+power of two that fits (at least 64), and Shear Size/k stays Size/k. Results made from
+PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info,
+the Waveform strip and the band Edge follow their own defaults. Redo, Reopen and sessions
+bring back each window's own saved settings; ACF / CCF results keep their own.
+
 Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
 window frames are 4 points wide in the colour of their file.
 

@@ -4,6 +4,13 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+- **Windows made by an operation keep the sonogram settings** (U-19, forum request). Copy fragment, filters, shifts, Resample, X^N / Harmonics, detectors and every other operation now open with the SizeFFT, Shear, WinF (Kaiser β), Image / Top / ALC, automatic level, palette, HRes and smooth-drawing settings of the window they came from, instead of the defaults: a burst viewed at Shear Size/16 and copied to a new window appears at the same stretch, and so does its X^N.
+  - A value invalid for the result falls back to the nearest valid one: SizeFFT is at most the largest power of two that fits in the result (never below 64), and Shear Size/k keeps its k.
+  - The time span of the source is still taken over when the result has the same duration (U-4); otherwise the result opens at SA's time scale (one FFT column per point) with the inherited Shear.
+  - Results made from PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info, the Waveform strip and the band-operation Edge are not taken over.
+  - Redo, Reopen and sessions bring a window back with its own saved settings; ACF / CCF (Lag) results keep their own view.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
