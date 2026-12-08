@@ -7,7 +7,8 @@
 //!
 //! "Load full file" (U-18) reads the whole file instead (a plain, non-segment document); the
 //! dialog shows the memory it needs and warns when that is over the decoded budget or over
-//! the computer's physical memory ([`memory_warning`]). It is off every time the dialog opens.
+//! 3/4 of the computer's physical memory ([`memory_warning`]). It is off every time the
+//! dialog opens.
 //!
 //! [`SegmentPick`] is the dialog's pure logic (tested without a UI); [`SegmentDialog`] draws
 //! it.
@@ -152,14 +153,20 @@ pub enum MemoryWarning {
     None,
     /// Over [`DECODED_BUDGET_BYTES`]: the program may become slow or run out of memory.
     OverBudget,
-    /// Over the computer's total physical memory: loading will very likely fail.
+    /// Over 3/4 of the computer's physical memory ([`PHYSICAL_SHARE`]): the decoded samples
+    /// alone nearly fill it (the overview, the sonogram and the system need the rest), so
+    /// loading will very likely fail or make the system unresponsive.
     OverPhysical,
 }
+
+/// Share of the physical memory over which the decoded samples get the strong warning: the
+/// samples are not the whole footprint of a document (overview, sonogram, operations).
+pub const PHYSICAL_SHARE: (u64, u64) = (3, 4);
 
 /// The warning for `need` bytes of decoded samples on a computer with `physical` bytes of
 /// memory (`None`: unknown, only the budget is checked).
 pub fn memory_warning(need: u64, physical: Option<u64>) -> MemoryWarning {
-    if physical.is_some_and(|p| need > p) {
+    if physical.is_some_and(|p| need > comfortable(p)) {
         MemoryWarning::OverPhysical
     } else if need > DECODED_BUDGET_BYTES {
         MemoryWarning::OverBudget
@@ -168,56 +175,37 @@ pub fn memory_warning(need: u64, physical: Option<u64>) -> MemoryWarning {
     }
 }
 
-/// Total physical memory of this computer in bytes, if it can be found cheaply (read once):
-/// `MemTotal` of `/proc/meminfo` on Linux, `sysctl -n hw.memsize` on macOS; `None` elsewhere
-/// (Windows: no way without unsafe FFI or a new dependency) and on any failure.
+/// The part of `physical` bytes that a document's samples may comfortably take (3/4).
+pub fn comfortable(physical: u64) -> u64 {
+    (u128::from(physical) * u128::from(PHYSICAL_SHARE.0) / u128::from(PHYSICAL_SHARE.1)) as u64
+}
+
+/// Total physical memory of this computer in bytes once it is known
+/// ([`sa_analysis::ops::physical_memory`]: `MemTotal` of `/proc/meminfo` on Linux,
+/// `sysctl -n hw.memsize` on macOS, unknown on Windows). Never blocks: the value is read on a
+/// background thread started by [`warm_physical_memory`]; until it is there (and where it
+/// cannot be found) this is `None` and only the decoded-budget warning applies.
 pub fn physical_memory() -> Option<u64> {
-    static MEM: OnceLock<Option<u64>> = OnceLock::new();
-    *MEM.get_or_init(read_physical_memory)
+    PHYSICAL.get().copied().flatten()
 }
 
-#[cfg(target_os = "linux")]
-fn read_physical_memory() -> Option<u64> {
-    parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
-}
+static PHYSICAL: OnceLock<Option<u64>> = OnceLock::new();
 
-#[cfg(target_os = "macos")]
-fn read_physical_memory() -> Option<u64> {
-    let out = std::process::Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_sysctl_memsize(&String::from_utf8_lossy(&out.stdout))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn read_physical_memory() -> Option<u64> {
-    None
-}
-
-/// Bytes of `MemTotal:  16318024 kB` in the text of `/proc/meminfo`.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_meminfo(text: &str) -> Option<u64> {
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let mut it = line["MemTotal:".len()..].split_whitespace();
-    let v: u64 = it.next()?.parse().ok()?;
-    let mult = match it.next() {
-        None => 1,
-        Some(u) if u.eq_ignore_ascii_case("kb") => 1024,
-        Some(u) if u.eq_ignore_ascii_case("mb") => 1024 * 1024,
-        Some(_) => return None,
-    };
-    v.checked_mul(mult).filter(|&b| b > 0)
-}
-
-/// Bytes in the output of `sysctl -n hw.memsize` (`17179869184` and a newline).
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn parse_sysctl_memsize(text: &str) -> Option<u64> {
-    text.trim().parse().ok().filter(|&b| b > 0)
+/// Start reading the physical memory on a background thread (once; later calls do nothing).
+/// Called at application start and when a dialog opens, so the UI thread never waits for
+/// `sysctl`.
+pub fn warm_physical_memory() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("physical memory".into())
+            .spawn(|| {
+                let _ = PHYSICAL.set(sa_analysis::ops::physical_memory());
+            });
+        if spawned.is_err() {
+            let _ = PHYSICAL.set(None);
+        }
+    });
 }
 
 /// What the dialog's user decided.
@@ -244,7 +232,7 @@ pub struct SegmentDialog {
     /// The other options of the open, passed on to the load.
     pub opts: LoadOptions,
     /// Total physical memory of the computer ([`physical_memory`]), for the "Load full
-    /// file" warning.
+    /// file" warning; `None` until it is known (filled in by [`SegmentDialog::show`]).
     pub physical: Option<u64>,
 }
 
@@ -272,6 +260,7 @@ impl SegmentDialog {
         extent: Extent,
         opts: LoadOptions,
     ) -> SegmentDialog {
+        warm_physical_memory();
         SegmentDialog {
             path,
             source,
@@ -295,8 +284,9 @@ impl SegmentDialog {
                 "Needs {need} of memory; the program may become slow or run out of memory."
             )),
             MemoryWarning::OverPhysical => Some(format!(
-                "Needs {need} of memory, more than this computer has ({}); loading will \
-                 very likely fail or make the system unresponsive.",
+                "Needs {need} of memory, more than this computer can comfortably hold \
+                 ({} in total); loading will very likely fail or make the system \
+                 unresponsive.",
                 size_text(self.physical.unwrap_or(0))
             )),
         }
@@ -304,6 +294,9 @@ impl SegmentDialog {
 
     /// Draw the dialog (modal); `Some` when Open or Cancel is chosen.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<SegmentOutcome> {
+        if self.physical.is_none() {
+            self.physical = physical_memory();
+        }
         let mut out = None;
         let ext = self.pick.extent;
         let sr = ext.sample_rate;
@@ -680,15 +673,18 @@ mod tests {
         assert_eq!(memory_warning(b + 1, None), W::OverBudget);
         assert_eq!(memory_warning(64 << 30, None), W::OverBudget, "unknown RAM");
         let ram = Some(16u64 << 30);
+        assert_eq!(comfortable(16 << 30), 12 << 30);
         assert_eq!(memory_warning(b + 1, ram), W::OverBudget);
         assert_eq!(
-            memory_warning(16 << 30, ram),
+            memory_warning(12 << 30, ram),
             W::OverBudget,
-            "equal: not over"
+            "3/4: not over"
         );
-        assert_eq!(memory_warning((16 << 30) + 1, ram), W::OverPhysical);
-        // A tiny machine: over its memory although under the budget.
-        assert_eq!(memory_warning(b, Some(b - 1)), W::OverPhysical);
+        assert_eq!(memory_warning((12 << 30) + 1, ram), W::OverPhysical);
+        assert_eq!(memory_warning(16 << 30, ram), W::OverPhysical, "all of it");
+        // A tiny machine: over 3/4 of its memory although under the budget.
+        assert_eq!(memory_warning(b, Some(b)), W::OverPhysical);
+        assert_eq!(comfortable(u64::MAX), u64::MAX / 4 * 3 + 2, "no overflow");
 
         // The dialog's texts.
         let mut d = SegmentDialog::new(
@@ -697,35 +693,47 @@ mod tests {
             ext(400_000_000, 4, 2e6),
             LoadOptions::default(),
         );
-        d.physical = Some(16_000_000_000);
+        d.physical = Some(4_300_000_000);
         assert_eq!(d.pick.full_mem_bytes(), 3_200_000_000);
         assert_eq!(d.memory_warning(), W::OverBudget);
         assert_eq!(
             d.warning_text().unwrap(),
             "Needs 3.20 GB of memory; the program may become slow or run out of memory."
         );
-        d.physical = Some(2_000_000_000);
-        assert_eq!(d.memory_warning(), W::OverPhysical);
+        d.physical = Some(4_200_000_000);
+        assert_eq!(
+            d.memory_warning(),
+            W::OverPhysical,
+            "3.2 GB > 3/4 of 4.2 GB"
+        );
         let t = d.warning_text().unwrap();
-        assert!(t.starts_with("Needs 3.20 GB of memory, more than this computer has (2.00 GB)"));
+        assert_eq!(
+            t,
+            "Needs 3.20 GB of memory, more than this computer can comfortably hold (4.20 GB in \
+             total); loading will very likely fail or make the system unresponsive."
+        );
         d.pick.extent.frames = 50_000_000;
         assert_eq!(d.memory_warning(), W::None);
         assert_eq!(d.warning_text(), None);
     }
 
-    /// The physical memory read-outs are parsed; this computer's is found on macOS / Linux.
+    /// The physical memory is read off the UI thread: `None` until the background read is
+    /// done, then the value of `sa_analysis` (found on macOS / Linux).
     #[test]
-    fn physical_memory_parsing() {
-        let mi = "MemTotal:       16318024 kB\nMemFree:         1000 kB\n";
-        assert_eq!(parse_meminfo(mi), Some(16_318_024 * 1024));
-        assert_eq!(parse_meminfo("MemFree: 5 kB\n"), None);
-        assert_eq!(parse_meminfo("MemTotal: x kB\n"), None);
-        assert_eq!(parse_sysctl_memsize("17179869184\n"), Some(17_179_869_184));
-        assert_eq!(parse_sysctl_memsize("0"), None);
-        assert_eq!(parse_sysctl_memsize(""), None);
+    fn physical_memory_is_read_in_the_background() {
+        warm_physical_memory();
+        warm_physical_memory();
+        let t0 = std::time::Instant::now();
+        while PHYSICAL.get().is_none() {
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "the background read never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(physical_memory(), sa_analysis::ops::physical_memory());
         if cfg!(any(target_os = "macos", target_os = "linux")) {
-            let m = physical_memory().expect("physical memory");
-            assert!(m >= 256 << 20, "{m}");
+            assert!(physical_memory().expect("physical memory") >= 256 << 20);
         }
     }
 }

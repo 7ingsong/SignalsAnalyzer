@@ -155,8 +155,8 @@ The **Open a segment** dialog asks which part to read:
   as a small file would). Ticking it disables Start / Duration, the buttons and the bar. Next
   to the box is the memory the whole file needs once decoded; when that is more than 600 MB a
   warning says so in orange (`Needs 3.20 GB of memory; the program may become slow or run out
-  of memory.`), and when it is more than the computer's physical memory the warning is red
-  and stronger (the box stays usable). The box is off every time the dialog opens, so a huge
+  of memory.`), and when it is more than 3/4 of the computer's physical memory (the samples
+  are not all a window needs) the warning is red and stronger (the box stays usable). The box is off every time the dialog opens, so a huge
   file is never loaded whole by accident. Loading shows progress and can be stopped like any
   other open. (The physical memory is known on macOS and Linux; on Windows only the 600 MB
   warning is shown.)

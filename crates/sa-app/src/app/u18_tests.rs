@@ -53,6 +53,12 @@ fn big_cf32(p: &std::path::Path) {
     sparse(p, &[], BIG_FRAMES * 8, &tail_cf32());
 }
 
+/// Held by the tests that decode ~300 MB, so their large phases never overlap.
+fn heavy() -> std::sync::MutexGuard<'static, ()> {
+    static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HEAVY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Tick the "Load full file" check box (a real click on it).
 fn tick_full(a: &mut SaApp) {
     let upd = super::u7_tests::tree(a);
@@ -137,11 +143,21 @@ fn memory_warning_is_shown() {
     );
     tick_full(&mut a);
     assert!(has_label(&mut a, "it is read whole"));
-    let strong = a.segment_dialogs[0]
-        .physical
-        .is_some_and(|m| m < 3_200_000_000);
+    // The dialog picks up the physical memory once the background read is done.
+    crate::segment_dialog::warm_physical_memory();
+    let known = sa_analysis::ops::physical_memory();
+    let t0 = std::time::Instant::now();
+    while known.is_some() && a.segment_dialogs[0].physical.is_none() {
+        assert!(t0.elapsed().as_secs() < 30, "physical memory never arrived");
+        super::u7_tests::tree(&mut a);
+    }
+    assert_eq!(a.segment_dialogs[0].physical, known);
+    let strong = known.is_some_and(|m| crate::segment_dialog::comfortable(m) < 3_200_000_000);
     if strong {
-        assert!(has_label(&mut a, "more than this computer has"));
+        assert!(has_label(
+            &mut a,
+            "more than this computer can comfortably hold"
+        ));
     } else {
         assert!(has_label(
             &mut a,
@@ -152,7 +168,7 @@ fn memory_warning_is_shown() {
     a.segment_dialogs[0].physical = Some(1_000_000_000);
     assert!(has_label(
         &mut a,
-        "Needs 3.20 GB of memory, more than this computer has (1.00 GB)"
+        "Needs 3.20 GB of memory, more than this computer can comfortably hold (1.00 GB in total)"
     ));
     assert!(button_enabled(&mut a, "Open"));
     click_button(&mut a, "Cancel");
@@ -165,6 +181,7 @@ fn memory_warning_is_shown() {
 /// ask for a segment.
 #[test]
 fn large_file_loaded_whole_session_and_reopen() {
+    let _heavy = heavy();
     let d = tmp("u18-big");
     let p = d.join("big.cf32");
     big_cf32(&p);
@@ -287,6 +304,7 @@ fn whole_and_cancel(path: &std::path::Path, source: LoadSource, frames: u64, las
 /// segment or refuses. One test so the ~300 MB loads run one after the other.
 #[test]
 fn loader_reads_large_files_whole() {
+    let _heavy = heavy();
     let d = tmp("u18-loader");
     // Raw cf32.
     let raw = d.join("big.cf32");

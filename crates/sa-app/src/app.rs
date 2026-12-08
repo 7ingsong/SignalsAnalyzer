@@ -472,6 +472,8 @@ impl SaApp {
             sa_render::gpu::SonogramRenderer::install(rs);
         }
         let extra = opts.open.iter().filter(|o| **o == StartupOpen::Acf).count();
+        // Physical memory for the "Load full file" warning (U-18), read off the UI thread.
+        crate::segment_dialog::warm_physical_memory();
         let mut app = SaApp {
             graph: DocGraph::new(),
             views: HashMap::new(),
