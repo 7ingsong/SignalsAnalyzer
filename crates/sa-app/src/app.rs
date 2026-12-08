@@ -56,6 +56,8 @@ mod u14_tester_tests;
 #[cfg(test)]
 mod u14_tests;
 #[cfg(all(test, unix))]
+mod u18_tester_tests;
+#[cfg(all(test, unix))]
 mod u18_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;

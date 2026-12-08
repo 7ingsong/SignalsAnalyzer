@@ -20,12 +20,12 @@ use std::io::{Seek, SeekFrom, Write};
 
 /// Frames of the large cf32 recording: 8 bytes each, 300 MB + 8 bytes of data, 300 MB in
 /// memory.
-const BIG_FRAMES: u64 = 37_500_001;
+pub(super) const BIG_FRAMES: u64 = 37_500_001;
 /// The last frame of the large recordings (written; the rest of the file is a hole).
-const TAIL: (f32, f32) = (0.5, -0.25);
+pub(super) const TAIL: (f32, f32) = (0.5, -0.25);
 
 /// A sparse file of `len` bytes with `head` at its start and `tail` at its end.
-fn sparse(p: &std::path::Path, head: &[u8], len: u64, tail: &[u8]) {
+pub(super) fn sparse(p: &std::path::Path, head: &[u8], len: u64, tail: &[u8]) {
     let mut f = std::fs::File::create(p).unwrap();
     f.write_all(head).unwrap();
     f.set_len(len).unwrap();
@@ -33,13 +33,13 @@ fn sparse(p: &std::path::Path, head: &[u8], len: u64, tail: &[u8]) {
     f.write_all(tail).unwrap();
 }
 
-fn tail_cf32() -> Vec<u8> {
+pub(super) fn tail_cf32() -> Vec<u8> {
     let mut b = TAIL.0.to_le_bytes().to_vec();
     b.extend(TAIL.1.to_le_bytes());
     b
 }
 
-fn cf32() -> RawFormat {
+pub(super) fn cf32() -> RawFormat {
     RawFormat {
         sample_type: SampleType::F32,
         interleaved_iq: true,
@@ -49,18 +49,18 @@ fn cf32() -> RawFormat {
 }
 
 /// A sparse cf32 recording of `BIG_FRAMES` frames, the last one `TAIL`.
-fn big_cf32(p: &std::path::Path) {
+pub(super) fn big_cf32(p: &std::path::Path) {
     sparse(p, &[], BIG_FRAMES * 8, &tail_cf32());
 }
 
 /// Held by the tests that decode ~300 MB, so their large phases never overlap.
-fn heavy() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn heavy() -> std::sync::MutexGuard<'static, ()> {
     static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     HEAVY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Tick the "Load full file" check box (a real click on it).
-fn tick_full(a: &mut SaApp) {
+pub(super) fn tick_full(a: &mut SaApp) {
     let upd = super::u7_tests::tree(a);
     let (c, _, enabled) = find(&upd, egui::accesskit::Role::CheckBox, "Load full file")
         .unwrap_or_else(|| panic!("no check box: {:?}", super::u7_tests::labels(&upd)));
@@ -238,14 +238,14 @@ fn large_file_loaded_whole_session_and_reopen() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-fn save(a: &mut SaApp, path: &std::path::Path) {
+pub(super) fn save(a: &mut SaApp, path: &std::path::Path) {
     a.save_session(path.to_path_buf());
     pump(a, "save", |_| path.exists());
     assert!(a.errors.is_empty(), "{:?}", a.errors);
 }
 
 /// Run the loader on `path` with `ask`; `cancel`: the job is stopped before it starts.
-fn run(
+pub(super) fn run(
     path: &std::path::Path,
     source: LoadSource,
     ask: SegmentAsk,
@@ -264,7 +264,12 @@ fn run(
 
 /// Check that the large file asks for a segment by default, loads whole with `Whole` (all
 /// frames, the last one `last`, no segment) and that a whole load is cancellable.
-fn whole_and_cancel(path: &std::path::Path, source: LoadSource, frames: u64, last: Complex32) {
+pub(super) fn whole_and_cancel(
+    path: &std::path::Path,
+    source: LoadSource,
+    frames: u64,
+    last: Complex32,
+) {
     let what = path.display();
     let sa_jobs::JobOutcome::Done(Ok(JobResult::NeedsSegment { extent, .. })) =
         run(path, source, SegmentAsk::Auto, false)
