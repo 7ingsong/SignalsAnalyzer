@@ -1139,10 +1139,34 @@ impl SaApp {
         let Some(node) = self.graph.get(sp.doc) else {
             return;
         };
-        let (signal, sel, params) = (node.signal.clone(), sp.sel, sp.params);
+        let (signal, sel, params) = (node.signal.clone(), sp.job_selection(), sp.params);
         let label = format!("Spectrum ({})", short_title(&node.title));
         let handle = sa_jobs::spawn(label.clone(), move |ctx| {
             loader::run_spectrum(win, request, signal, sel, params, ctx)
+        });
+        self.jobs.push(PendingJob {
+            label,
+            handle,
+            audio: false,
+            spectrum: Some((win, request)),
+            win: None,
+            follow: None,
+        });
+    }
+
+    /// U-17: pick the peaks of Spectrum window `win`'s current result again inside `band`.
+    fn start_spectrum_peaks(&mut self, win: u64, band: Option<(f64, f64)>) {
+        let Some(sp) = self.spectra.iter_mut().find(|s| s.id == win) else {
+            return;
+        };
+        let Some(spec) = sp.result() else {
+            sp.peaks_failed();
+            return;
+        };
+        let request = sp.request;
+        let label = "Spectrum peaks".to_string();
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_spectrum_peaks(win, request, spec, band, ctx)
         });
         self.jobs.push(PendingJob {
             label,
@@ -1586,6 +1610,7 @@ impl SaApp {
                 && req == sp.request
             {
                 sp.computing = false;
+                sp.peaks_failed();
                 if let JobOutcome::Done(Err(m)) = &outcome {
                     sp.error = Some(m.clone());
                 }
@@ -1601,6 +1626,18 @@ impl SaApp {
                         && request == sp.request
                     {
                         sp.set_result(spec, peaks);
+                    }
+                }
+                JobOutcome::Done(Ok(JobResult::SpectrumPeaks {
+                    win,
+                    request,
+                    band,
+                    peaks,
+                })) => {
+                    if let Some(sp) = self.spectra.iter_mut().find(|s| s.id == win)
+                        && request == sp.request
+                    {
+                        sp.set_peaks(band, peaks);
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Demod {
@@ -4232,6 +4269,7 @@ impl SaApp {
             match a {
                 SpectrumAction::Recompute => self.start_spectrum(win),
                 SpectrumAction::Measure(sel) => self.start_measure(doc, sel),
+                SpectrumAction::RepickPeaks(band) => self.start_spectrum_peaks(win, band),
             }
         }
         let mut res_actions = Vec::new();

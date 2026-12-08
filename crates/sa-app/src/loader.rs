@@ -134,6 +134,14 @@ pub enum JobResult {
         spec: PowerSpectrum,
         peaks: SpectrumPeaks,
     },
+    /// Peak lists of the current spectrum of the Spectrum window `win` (request `request`)
+    /// picked again inside `band` (U-17).
+    SpectrumPeaks {
+        win: u64,
+        request: u64,
+        band: Option<(f64, f64)>,
+        peaks: SpectrumPeaks,
+    },
     /// Measurement of Freq of document `doc`.
     Measured { doc: DocId, m: FreqMeasurement },
     /// ADP of document `doc`.
@@ -871,26 +879,45 @@ pub fn run_spectrum(
         Err(e) => return op_err("Spectrum", e),
     };
     ctx.check()?;
-    let peaks = SpectrumPeaks {
-        prominence: spec.peaks_by(
-            MAX_PEAKS,
-            sel.freq,
-            None,
-            PeakRanking::Prominence,
-            DEFAULT_MIN_PROMINENCE_DB,
-        ),
-        level: spec.peaks_by(
-            MAX_PEAKS,
-            sel.freq,
-            None,
-            PeakRanking::Level,
-            f64::NEG_INFINITY,
-        ),
-    };
+    let peaks = spectrum_peaks(&spec, sel.freq);
     Ok(Ok(JobResult::Spectrum {
         win,
         request,
         spec,
+        peaks,
+    }))
+}
+
+/// The peak lists of `spec` inside `band` (`None`: the whole spectrum).
+pub fn spectrum_peaks(spec: &PowerSpectrum, band: Option<(f64, f64)>) -> SpectrumPeaks {
+    SpectrumPeaks {
+        prominence: spec.peaks_by(
+            MAX_PEAKS,
+            band,
+            None,
+            PeakRanking::Prominence,
+            DEFAULT_MIN_PROMINENCE_DB,
+        ),
+        level: spec.peaks_by(MAX_PEAKS, band, None, PeakRanking::Level, f64::NEG_INFINITY),
+    }
+}
+
+/// U-17: the peak lists of an already computed spectrum picked again inside `band` (the H
+/// markers moved); no new FFT.
+pub fn run_spectrum_peaks(
+    win: u64,
+    request: u64,
+    spec: std::sync::Arc<PowerSpectrum>,
+    band: Option<(f64, f64)>,
+    ctx: &JobContext,
+) -> JobBody {
+    ctx.check()?;
+    let peaks = spectrum_peaks(&spec, band);
+    ctx.check()?;
+    Ok(Ok(JobResult::SpectrumPeaks {
+        win,
+        request,
+        band,
         peaks,
     }))
 }

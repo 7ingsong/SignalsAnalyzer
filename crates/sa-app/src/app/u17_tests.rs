@@ -60,6 +60,18 @@ impl Run {
         self.frames(3);
     }
 
+    fn double_click(&mut self, p: Pos2) {
+        self.time += 1.0;
+        self.frame(vec![Event::PointerMoved(p)]);
+        for _ in 0..2 {
+            self.button(p, true);
+            self.button(p, false);
+        }
+        self.frames(3);
+        self.time += 2.0 * crate::history::COALESCE_SECS;
+        self.frames(1);
+    }
+
     fn pump(&mut self, what: &str, done: impl Fn(&SaApp) -> bool) {
         let t0 = Instant::now();
         loop {
@@ -206,5 +218,93 @@ fn no_h_markers_then_first_h() {
     r.settle_sel(id, s);
     assert_eq!(r.fl_fu(), Some((900.0, 1300.0)));
     r.pump("spectrum", |a| a.spectra.iter().all(|s| s.is_settled()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Open a Spectrum window of `id` with the H markers `h` and wait for its result.
+fn open_spectrum(r: &mut Run, id: DocId, h: (f64, f64)) {
+    let s = Selection::default()
+        .with_time(2000, 14_000)
+        .with_freq(h.0, h.1);
+    r.settle_sel(id, s);
+    r.a.handle_action(id, ViewAction::Spectrum);
+    r.frames(2);
+    r.pump("spectrum", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.frames(2);
+}
+
+/// U-17 with the sonogram's double-click (U-2, the stash path): hiding the markers in the
+/// sonogram turns H off, so Fl/Fu stay (also a local move); showing them again is an H
+/// change: Fl/Fu are set to H.
+#[test]
+fn sonogram_double_click_hide_and_show() {
+    let d = tmp("dbl");
+    let mut r = Run::new();
+    let id = open_whole(&mut r, &d);
+    open_spectrum(&mut r, id, (1200.0, 2400.0));
+    let h = r.sel(id);
+    r.a.spectra[0].set_markers(Some((1700.0, 1900.0)));
+    // The sonogram window in front of the Spectrum window (the Spectrum stays open and keeps
+    // following).
+    r.a.raise.push(doc_window_id(id));
+    r.frames(3);
+    let plot = r.a.views[&id].sono.last_plot();
+    let p = egui::pos2(plot.center().x, plot.top() + 60.0);
+    r.double_click(p);
+    assert_eq!(r.sel(id).freq, None, "the sonogram hid its markers");
+    assert_eq!(r.fl_fu(), Some((1700.0, 1900.0)), "H off: Fl/Fu kept");
+    r.double_click(p);
+    assert_eq!(r.sel(id), h, "shown again");
+    assert_eq!(r.fl_fu(), Some((1200.0, 2400.0)), "H back: Fl/Fu = H");
+    r.pump("idle", |a| a.spectra.iter().all(|s| s.is_settled()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-17 (a), (b): after the H markers move, Zoom to H and the peak list use the new band; the
+/// peaks are picked again from the computed spectrum (no new FFT).
+#[test]
+fn zoom_to_h_and_peaks_follow_h() {
+    let d = tmp("peaks");
+    let mut r = Run::new();
+    let id = open_whole(&mut r, &d);
+    open_spectrum(&mut r, id, (1200.0, 2400.0));
+    let sp = &r.a.spectra[0];
+    assert_eq!(sp.peaks_band(), Some((1200.0, 2400.0)));
+    let request = sp.request;
+    let s = r.sel(id).with_freq(1500.0, 2100.0);
+    r.settle_sel(id, s);
+    r.pump("re-pick", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.frames(2);
+    let sp = &r.a.spectra[0];
+    assert_eq!(sp.request, request, "no new spectrum computation");
+    assert_eq!(sp.h_band(), Some((1500.0, 2100.0)), "Zoom to H band");
+    assert_eq!(sp.peaks_band(), Some((1500.0, 2100.0)));
+    assert!(!sp.peaks().is_empty());
+    for p in sp.peaks() {
+        assert!(
+            (1500.0..=2100.0).contains(&p.freq),
+            "peak {} outside",
+            p.freq
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-17 (c): new H markers wholly outside the Spectrum's view bring Fl/Fu into view.
+#[test]
+fn h_outside_the_view_scrolls_the_spectrum() {
+    let d = tmp("view");
+    let mut r = Run::new();
+    let id = open_whole(&mut r, &d);
+    open_spectrum(&mut r, id, (1200.0, 2400.0));
+    let (v0, v1) = r.a.spectra[0].view_x();
+    assert!(v1 < 3000.0, "zoomed to H: {v0} {v1}");
+    let s = r.sel(id).with_freq(3200.0, 3600.0);
+    r.settle_sel(id, s);
+    r.frames(2);
+    let (v0, v1) = r.a.spectra[0].view_x();
+    assert!(v0 <= 3200.0 && v1 >= 3600.0, "view {v0} {v1}");
+    assert_eq!(r.fl_fu(), Some((3200.0, 3600.0)));
+    r.pump("idle", |a| a.spectra.iter().all(|s| s.is_settled()));
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -327,7 +327,10 @@ move them. The Spectrum's Fl / Fu belong to that window only (not to the documen
 Undo), so no other window moves with them. They do follow the sonogram's **H markers** one way
 (U-17): a Spectrum window opens with Fl / Fu on the H markers, and whenever the H markers change
 (drag, new selection, Undo / Redo) Fl / Fu jump to them; H markers turned off leave Fl / Fu
-where they are, and a pair hidden by a double-click stays hidden with the new values.
+where they are, and a pair hidden by a double-click stays hidden with the new values. A new
+pair wholly outside the visible range scrolls the spectrum to it. **Zoom to H** and the **peak
+list** use the latest H markers too: once the H markers stop moving, the peaks are picked again
+from the computed spectrum (no new FFT); the "H" hint above the list shows the band.
 
 **Every plot works the same way** (sonogram, Harmonics, WF, Spectrum, AOF, FSK demodulator,
 OFDM triangle and review):
@@ -378,8 +381,8 @@ The lower toolbar has SA's functions in SA's order. The tooltip of each button r
 | 11 | Quadrature amplitude detector (AmpDet) | 23 | R: Resample |
 | 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional) |
 | – | dT (derivative) | 25 | S: Shift spectrum |
-| – | Spectrum of the V fragment (not in SA) | | |
-| 13 | xⁿ: Harmonics | – | After 25: Shift & resample to H band (step + R), Remove DC offset ("DC" struck through, ⇧⌘D) |
+| – | Spectrum of the V fragment (not in SA) | – | After 25: Shift & resample to H band (step + R), Remove DC offset ("DC" struck through, ⇧⌘D) |
+| 13 | xⁿ: Harmonics | | |
 
 The **Spectrum** button (a spectrum trace between two red V ticks, left of 13) is not an SA
 function: it opens the Spectrum window of the fragment between the V markers, the same as
@@ -481,7 +484,7 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 | MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
 | ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (lag, 1/lag) |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
-| Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); they stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
+| Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
 | Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
 | Measurement of Freq | popup menu | The strongest line in V × H, better than 0.01 Hz on clean tones, with SNR and accuracy; **Set as Br / Set as Carrier / Copy** |
 | Correction of BR | popup menu | Resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) |
