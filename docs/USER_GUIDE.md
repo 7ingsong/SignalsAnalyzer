@@ -269,7 +269,7 @@ The semi-transparent block in the upper-right corner shows:
 * **Fu, Fc, Fl, dF**: the H markers (upper, centre, lower, width);
 * **t1, t2, dT, S**: the V markers (`dT` as `MM:SS.mmm.uuu`);
 * **Br**: the last Measurement of Freq / ADP / any Br measurement in a working window
-  (33.33 by default, as in SA; shown as `33.330`);
+  (33.33 by default, as in SA; a measured Br with up to three decimals);
 * **Sc**: the last Measurement of Freq in the Harmonics window (the window's Fc until
   measured);
 * **DC**: only for a record whose DC offset was removed (Remove DC offset, or Open file with
@@ -278,7 +278,7 @@ The semi-transparent block in the upper-right corner shows:
   `DC = -0.0123`, or `DC = I -0.01, Q +0.02` for I/Q.
 
 Frequencies and rates are shown with at least two decimals (Fu, Fc, Fl, dF, Sc: `1771.50`),
-quantities that are usually below 100 Hz with three (S, Br: `33.330`). The same rule holds
+quantities that are usually below 100 Hz with three (S; Br up to three: `33.33`, `1199.901`). The same rule holds
 for the other frequency read-outs of the GUI (cursor read-outs, Spectrum peak list,
 Count freqs, AOF, PhasePlane, FSK / MFSK dem, OFDM); values that are measured more precisely
 (Measurement of Freq, ADP, Hz/bin, ENBW, OFDM Br / Fd) keep their decimals. The `sa` command
@@ -380,7 +380,7 @@ The lower toolbar has SA's functions in SA's order. The tooltip of each button r
 | 10 | Remove H band | – | In-band inversion |
 | – | Double half-wave detector | 22 | Copy V fragment |
 | 11 | Quadrature amplitude detector (AmpDet) | 23 | R: Resample |
-| 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional; wide enough for `-nnnnnnnnnn.nn`) |
+| 12 | Modified amplitude detector (ModAmpDet, MFSK clock) | 24 | Value field: the new SR for 23, Δf for 25 (fractional; wide enough for `-nnnnnnnnnn.nn` and for the list values, up to 16 characters) |
 | – | dT (derivative) | 25 | S: Shift spectrum |
 | 13 | xⁿ: Harmonics | – | After 25: Shift & resample to H band (step + R), Remove DC offset ("DC" struck through, ⇧⌘D) |
 

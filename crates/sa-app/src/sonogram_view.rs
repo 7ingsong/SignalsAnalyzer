@@ -259,11 +259,22 @@ pub fn rs_presets(sr: f64, freq: Option<(f64, f64)>) -> [(&'static str, Option<f
     ]
 }
 
-/// Width of field 24 (U-15): [`ui_kit::FREQ_FIELD_CHARS`] characters of `font` (a value
-/// `-nnnnnnnnnn.nn`) in the compact bar, two more in the normal one, without scrolling.
+/// Characters field 24 shows without scrolling in the compact bar (U-15): a typed
+/// `-nnnnnnnnnn.nn` ([`ui_kit::FREQ_FIELD_CHARS`]) and a preset of [`rs_preset_text`] below
+/// 100 MHz with all its 6 decimals (`-99999999.999999`).
+pub const RS_FIELD_CHARS: usize = 16;
+
+/// Width of field 24 (U-15): [`RS_FIELD_CHARS`] characters of `font` in the compact bar, two
+/// more in the normal one.
 pub fn rs_field_width(ui: &egui::Ui, font: &FontId, compact: bool) -> f32 {
-    let chars = ui_kit::FREQ_FIELD_CHARS + if compact { 0 } else { 2 };
+    let chars = RS_FIELD_CHARS + if compact { 0 } else { 2 };
     ui_kit::text_field_width(ui, font, chars, false)
+}
+
+/// Text a preset of field 24's list writes into the field: up to 6 decimals, exact rates
+/// kept (`48000`, `-4999999.999999`).
+pub fn rs_preset_text(v: f64) -> String {
+    info_overlay::num(v, 6)
 }
 
 /// The lower toolbar of a sonogram window body: draws into the `Ui` under the scroll bar with
@@ -2916,7 +2927,7 @@ impl SonogramView {
                             ui.set_min_width(width.max(150.0));
                             for (label, v) in rs_presets(self.sr(), sel.freq) {
                                 let tip = match v {
-                                    Some(v) => format!("{label} = {}", info_overlay::num(v, 6)),
+                                    Some(v) => format!("{label} = {}", rs_preset_text(v)),
                                     None => format!("{label}: set the H markers first"),
                                 };
                                 let b = ui.add_enabled(
@@ -2927,7 +2938,7 @@ impl SonogramView {
                                 if b.clicked()
                                     && let Some(v) = v
                                 {
-                                    self.rs_text = info_overlay::num(v, 6);
+                                    self.rs_text = rs_preset_text(v);
                                     ui.close();
                                 }
                             }
@@ -3403,19 +3414,43 @@ mod tests {
 
     #[test]
     fn rs_field_fits_a_signed_value() {
-        // U-15: field 24 shows `-1234567890.12` without scrolling in both bars.
+        // U-15: field 24 shows `-1234567890.12` and the longest presets without scrolling
+        // in both bars.
         let mut h = crate::ui_kit::harness::Harness::new();
         let mut done = false;
         h.frame(vec![], &mut |ui| {
             let font = FontId::monospace(13.0);
-            let text_w = ui
-                .painter()
-                .layout_no_wrap("-1234567890.12".into(), font.clone(), Color32::WHITE)
-                .size()
-                .x;
             let compact = rs_field_width(ui, &font, true);
             let normal = rs_field_width(ui, &font, false);
-            assert!(compact >= text_w + 1.0, "compact {compact} < {text_w}");
+            let mut texts = vec!["-1234567890.12".to_string()];
+            // dFreq- of markers at 5 MHz / 0.000001 Hz; Freq Rate just below 100 MHz.
+            for (sr, band) in [
+                (20e6, Some((0.000_001, 5_000_000.0))),
+                (99_999_999.999_999, None),
+            ] {
+                for (_, v) in rs_presets(sr, band) {
+                    texts.extend(v.map(rs_preset_text));
+                }
+            }
+            assert!(texts.iter().any(|t| t == "-4999999.999999"), "{texts:?}");
+            assert!(
+                texts.iter().any(|t| t.len() == RS_FIELD_CHARS - 1),
+                "{texts:?}"
+            );
+            for t in &texts {
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(t.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                assert!(compact >= text_w + 1.0, "{t}: compact {compact} < {text_w}");
+            }
+            let widest = ui
+                .painter()
+                .layout_no_wrap("-99999999.999999".into(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            assert!(compact >= widest + 1.0, "compact {compact} < {widest}");
             assert!(normal > compact, "normal {normal} <= compact {compact}");
             // Wider than the old fixed widths (64 / 96 points), which scrolled.
             assert!(compact > 64.0 && normal > 96.0, "{compact} {normal}");

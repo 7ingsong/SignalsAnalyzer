@@ -364,20 +364,50 @@ pub fn num_field_with(
     }
     let r = ui.add(te);
     let mut changed = false;
+    let seed_id = id.with("seed");
     if r.has_focus() {
+        // Focus gained: a display that rounds the value is replaced by the value with full
+        // precision (`{}` round-trips an f64); the text is the seed. Leaving the field
+        // without editing commits nothing, so the rounded display never rounds the stored
+        // value (U-16).
+        if ui.data_mut(|d| d.get_temp::<String>(seed_id)).is_none() {
+            let shown = fmt(*value);
+            let seed = if text == shown {
+                if !shown.trim().is_empty() && parse(&shown) != Some(*value) {
+                    text = full_precision(*value);
+                }
+                text.clone()
+            } else {
+                // Typed into on the very frame it got the focus: the typing commits.
+                shown
+            };
+            ui.data_mut(|d| d.insert_temp(seed_id, seed));
+        }
         ui.data_mut(|d| d.insert_temp(id.with("txt"), text.clone()));
     } else {
+        let seed = ui.data_mut(|d| d.get_temp::<String>(seed_id));
         if r.lost_focus()
             && (!enter_only || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            // Only text that was edited in this focus commits (egui may report the focus
+            // loss on a second frame too, when the field shows the rounded display again).
+            && seed.is_some_and(|s| s.trim() != text.trim())
             && let Some(v) = parse(&text)
             && v != *value
         {
             *value = v;
             changed = true;
         }
-        ui.data_mut(|d| d.remove::<String>(id.with("txt")));
+        ui.data_mut(|d| {
+            d.remove::<String>(id.with("txt"));
+            d.remove::<String>(seed_id);
+        });
     }
     (changed, r)
+}
+
+/// `v` with every digit it has: Rust's shortest text that parses back to the same `f64`.
+fn full_precision(v: f64) -> String {
+    format!("{v}")
 }
 
 /// An editable combo in one control (SA's `LPF` box): a text field (Enter or focus loss
@@ -674,6 +704,51 @@ mod tests {
             drop(f);
             assert_eq!(v, want, "enter_only {enter_only}, by Enter {by_enter}");
             assert_eq!(changed, want != 0.0);
+        }
+    }
+
+    /// U-16: leaving a field without editing (click away, Enter, Esc) never rounds the value
+    /// to its display; on focus the field shows every digit; an edit still commits.
+    #[test]
+    fn num_field_unedited_keeps_full_precision() {
+        for leave in ["click", "enter", "escape", "edit"] {
+            let mut h = Harness::new();
+            let mut v = 33.333_333;
+            let rect = std::cell::Cell::new(Rect::NOTHING);
+            let mut changed = false;
+            let mut f = |ui: &mut egui::Ui| {
+                let fmt = |x: f64| format!("{x:.3}");
+                let (c, r) = num_field(ui, "nfp", &mut v, fmt, 80.0, false);
+                changed |= c;
+                rect.set(r.rect);
+            };
+            h.frame(Vec::new(), &mut f);
+            let at = rect.get().center();
+            h.click(at, PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+            let shown = h
+                .ctx
+                .data_mut(|d| d.get_temp::<String>(egui::Id::unique("nfp").with("txt")));
+            assert_eq!(shown.as_deref(), Some("33.333333"), "{leave}");
+            match leave {
+                "click" => h.click(Harness::nowhere(), PointerButton::Primary, &mut f),
+                "enter" => h.key(egui::Key::Enter, &mut f),
+                "escape" => h.key(egui::Key::Escape, &mut f),
+                _ => {
+                    h.key(egui::Key::End, &mut f);
+                    h.key(egui::Key::Backspace, &mut f);
+                    h.key(egui::Key::Enter, &mut f);
+                }
+            }
+            h.frame(Vec::new(), &mut f);
+            drop(f);
+            if leave == "edit" {
+                assert_eq!(v, 33.33333, "{leave}");
+                assert!(changed, "{leave}");
+            } else {
+                assert_eq!(v, 33.333_333, "{leave}");
+                assert!(!changed, "{leave}");
+            }
         }
     }
 

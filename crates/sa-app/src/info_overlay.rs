@@ -17,7 +17,7 @@ use eframe::egui::{self, Color32, Rect, Vec2, pos2};
 use sa_core::format::format_mmss;
 use sa_core::{ParamSource, Selection, SignalParams};
 
-use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq};
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_freq_upto};
 
 /// SA's Br before any measurement (help item193: "Br is equal 33.33 Hz by default").
 pub const DEFAULT_BR: f64 = 33.33;
@@ -270,7 +270,8 @@ pub fn lines(sel: &Selection, sr: f64, full: (f64, f64), shared: &Shared) -> Vec
             out.push((Line::S, fmt_freq(0.0, HZ_DEC_FINE)));
         }
     }
-    out.push((Line::Br, fmt_freq(shared.br, HZ_DEC_FINE)));
+    // Br as SA shows it (33.33 by default), a measured Br with up to 3 decimals.
+    out.push((Line::Br, fmt_freq_upto(shared.br, HZ_DEC_FINE)));
     out.push((Line::Sc, fmt_freq(shared.sc.unwrap_or(fc), HZ_DEC)));
     out
 }
@@ -449,7 +450,19 @@ mod tests {
         assert_eq!(get(Line::T2), "00:34.026");
         assert_eq!(get(Line::DT), "00:25.386.000");
         assert_eq!(get(Line::S), "0.039");
-        assert_eq!(get(Line::Br), "33.330");
+        assert_eq!(get(Line::Br), "33.33");
+        let mut measured = sh;
+        measured.set_br(1199.90139);
+        let br = |s: &Shared| {
+            lines(&sel, sr, (0.0, 4000.0), s)
+                .into_iter()
+                .find(|(x, _)| *x == Line::Br)
+                .unwrap()
+                .1
+        };
+        assert_eq!(br(&measured), "1199.901");
+        measured.set_br(2400.0);
+        assert_eq!(br(&measured), "2400.00");
         // Sc = Fc until measured.
         assert_eq!(get(Line::Sc), "1771.50");
         // No markers: the whole band, no times.

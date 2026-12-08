@@ -112,6 +112,11 @@ pub enum HarmonicsAction {
 struct Bar {
     carrier: f64,
     carrier_text: String,
+    /// The carrier text was typed into since the last [`Bar::set_carrier`]: only then does
+    /// leaving the field re-parse it (the display has 4 decimals, the value may have more).
+    carrier_edited: bool,
+    /// Where the carrier field was drawn last (tests).
+    carrier_field: egui::Rect,
     n: u32,
     n_text: String,
     control: bool,
@@ -121,6 +126,7 @@ impl Bar {
     fn set_carrier(&mut self, v: f64) {
         self.carrier = v;
         self.carrier_text = info_overlay::num(v, 4);
+        self.carrier_edited = false;
     }
 
     fn set_n(&mut self, n: u32) {
@@ -158,7 +164,11 @@ impl Bar {
                 "3. Frequency of the carrier (Hz) relative to which the signal is raised to the \
                  power N. Press Stⁿ to recalculate.",
             );
-        if r.lost_focus() {
+        self.carrier_field = r.rect;
+        if r.changed() {
+            self.carrier_edited = true;
+        }
+        if r.lost_focus() && self.carrier_edited {
             match info_overlay::parse_value(&self.carrier_text) {
                 Some(v) => self.set_carrier(v),
                 None => self.set_carrier(self.carrier),
@@ -320,6 +330,8 @@ impl HarmonicsWin {
         let mut bar = Bar {
             carrier,
             carrier_text: String::new(),
+            carrier_edited: false,
+            carrier_field: egui::Rect::NOTHING,
             n: 2,
             n_text: String::new(),
             control: false,
@@ -598,7 +610,7 @@ fn lines_row(ui: &mut egui::Ui, l: &HarmLines, axis: Option<(f64, u32)>, bar: &m
                 ))
                 .clicked()
             {
-                bar.set_carrier((c.carrier * 100.0).round() / 100.0);
+                bar.set_carrier(c.carrier);
             }
         }
         if l.several {
@@ -670,6 +682,38 @@ mod tests {
             lines_row(ui, w.lines.as_ref().unwrap(), Some((1500.0, 4)), &mut w.bar);
         });
         out.textures_delta.clear();
+    }
+
+    /// U-16: the Carrier field shows 4 decimals; leaving it without typing keeps the full
+    /// carrier, typing still sets it.
+    #[test]
+    fn carrier_field_unedited_keeps_full_precision() {
+        use crate::ui_kit::harness::Harness;
+        use eframe::egui::PointerButton;
+        let mut w = HarmonicsWin::new(1, DocId(1), "a(q)".into(), Selection::default(), 1500.0);
+        w.set_bar(Some(1_336.123_456_7), None);
+        let mut h = Harness::new();
+        let mut out = Vec::new();
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let at = w.bar.carrier_field.center();
+        assert_eq!(w.bar.carrier_text, "1336.1235");
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1_336.123_456_7);
+        // A typed value is taken.
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.key(egui::Key::End, &mut f);
+        h.key(egui::Key::Backspace, &mut f);
+        h.click(Harness::nowhere(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1336.123);
     }
 
     /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the

@@ -1420,12 +1420,11 @@ impl SaApp {
             .shared
             .br_at_open(&n.params)
             .unwrap_or(crate::info_overlay::DEFAULT_BR);
-        // At least two decimals (U-16), a measured Br with all its precision.
-        let num = |v: f64| crate::plot_util::fmt_freq_upto(v, 6);
+        let (existent, required) = correct_br_prefill(br);
         self.correct_br = Some(CorrectBrDialog {
             doc: id,
-            existent: num(br),
-            required: num(sa_analysis::measure::nearest_standard_br(br)),
+            existent,
+            required,
         });
     }
 
@@ -4918,6 +4917,14 @@ fn reset_session(shared: &mut Shared, mdi: &mut crate::mdi::Mdi) {
 }
 
 /// The Correction of BR dialog's gate: both rates > 0 and the change within ±30 %.
+/// `(Existent, Required)` texts of the Correction of BR dialog for the session's Br `br`: at
+/// least two decimals (U-16), a measured Br with all its precision up to 6 decimals, so the
+/// correction resamples by the measured value, not a rounded one.
+fn correct_br_prefill(br: f64) -> (String, String) {
+    let num = |v: f64| crate::plot_util::fmt_freq_upto(v, 6);
+    (num(br), num(sa_analysis::measure::nearest_standard_br(br)))
+}
+
 fn correct_br_check(existent: &str, required: &str) -> Result<(f64, f64), String> {
     let parse = crate::info_overlay::parse_value;
     match (parse(existent), parse(required)) {
@@ -5326,6 +5333,18 @@ impl eframe::App for SaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-16: the dialog opens with the measured Br in full and the default as SA shows it.
+    #[test]
+    fn correction_of_br_prefill_keeps_precision() {
+        let (e, r) = correct_br_prefill(1199.90139);
+        assert_eq!(e, "1199.90139");
+        assert_eq!(r, "1200.00");
+        assert_eq!(correct_br_check(&e, &r), Ok((1199.90139, 1200.0)));
+        let (e, _) = correct_br_prefill(crate::info_overlay::DEFAULT_BR);
+        assert_eq!(e, "33.33");
+        assert_eq!(correct_br_prefill(2400.0).0, "2400.00");
+    }
 
     #[test]
     fn correction_of_br_gate_is_30_percent() {

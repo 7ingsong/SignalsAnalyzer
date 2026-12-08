@@ -41,9 +41,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
-use crate::plot_util::{
-    HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq, fmt_freq_upto, fmt_hz, trim_num,
-};
+use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
 use crate::vmw_view::VmwPanel;
@@ -782,7 +780,10 @@ impl WaveView {
                 |ui, v| {
                     if br < sr / 2.0
                         && ui
-                            .selectable_label(false, format!("{} (Br)", fmt_freq(br, HZ_DEC_FINE)))
+                            .selectable_label(
+                                false,
+                                format!("{} (Br)", fmt_freq_upto(br, HZ_DEC_FINE)),
+                            )
                             .clicked()
                     {
                         *v = br;
@@ -1554,7 +1555,7 @@ impl WaveView {
             fmt_freq_upto(if dt > 0.0 { 1.0 / dt } else { 0.0 }, 4)
         ));
         if self.mode == WaveMode::Signal {
-            lines.push(format!("Br = {}", fmt_freq(self.br, HZ_DEC_FINE)));
+            lines.push(format!("Br = {}", fmt_freq_upto(self.br, HZ_DEC_FINE)));
             if self.sum
                 && let Some(c) = self.primary_name()
             {
