@@ -383,7 +383,9 @@ pub struct SonogramView {
     /// Popup menu open at this position.
     menu: Option<Pos2>,
     /// Info overlay line being edited (Br / Sc) and its text.
-    edit: Option<(info_overlay::Line, String)>,
+    /// Overlay value being edited in place: `(line, text, seed)`; only a text that differs
+    /// from the seed commits (U-16).
+    edit: Option<(info_overlay::Line, String, String)>,
     /// Floating measurement labels.
     pub labels: Vec<FloatLabel>,
     label_rects: Vec<Rect>,
@@ -2176,10 +2178,10 @@ impl SonogramView {
             );
             let vrect = Rect::from_min_max(pos2(row.left() + lw, row.top()), row.max);
             let editable = matches!(line, info_overlay::Line::Br | info_overlay::Line::Sc);
-            let editing = self.edit.as_ref().is_some_and(|(l, _)| l == line);
+            let editing = self.edit.as_ref().is_some_and(|(l, _, _)| l == line);
             if editing {
                 let mut commit = None;
-                if let Some((_, text)) = &mut self.edit {
+                if let Some((_, text, _)) = &mut self.edit {
                     let te = ui.put(
                         vrect,
                         egui::TextEdit::singleline(text)
@@ -2195,8 +2197,12 @@ impl SonogramView {
                     }
                 }
                 if let Some(ok) = commit {
-                    let (l, text) = self.edit.take().expect("editing");
-                    if ok && let Some(v) = info_overlay::parse_value(&text) {
+                    let (l, text, seed) = self.edit.take().expect("editing");
+                    // Enter or a click elsewhere without typing keeps the exact value.
+                    if ok
+                        && text.trim() != seed.trim()
+                        && let Some(v) = info_overlay::parse_value(&text)
+                    {
                         actions.push(match l {
                             info_overlay::Line::Br => ViewAction::SetBr(v),
                             _ => ViewAction::SetSc(v),
@@ -2231,7 +2237,18 @@ impl SonogramView {
                     );
                 }
                 if r.clicked() {
-                    self.edit = Some((*line, value.clone()));
+                    // The field opens with every digit of the value, not the rounded
+                    // display (U-16).
+                    let text = info_overlay::edit_value(
+                        *line,
+                        sel,
+                        self.view.full_freq(),
+                        shared,
+                        self.harm_map,
+                    )
+                    .filter(|v| info_overlay::parse_value(value) != Some(*v))
+                    .map_or_else(|| value.clone(), |v| format!("{v}"));
+                    self.edit = Some((*line, text.clone(), text));
                 }
             }
         }

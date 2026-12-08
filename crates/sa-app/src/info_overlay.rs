@@ -308,6 +308,28 @@ pub fn harmonics_lines(
         .collect()
 }
 
+/// The exact value behind an editable line (Br, Sc) of [`lines`] / [`harmonics_lines`]
+/// (`harm`: `(carrier, N)` of a Harmonics window), so the in-place editor opens with every
+/// digit instead of the rounded display (U-16). `None` for the other lines.
+pub fn edit_value(
+    line: Line,
+    sel: &Selection,
+    full: (f64, f64),
+    shared: &Shared,
+    harm: Option<(f64, u32)>,
+) -> Option<f64> {
+    let (lo, hi) = sel.freq.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or(full);
+    let fc = (lo + hi) / 2.0;
+    match line {
+        Line::Br => Some(shared.br),
+        Line::Sc => Some(shared.sc.unwrap_or(match harm {
+            Some((carrier, n)) => sa_analysis::involution::carrier_of_line(carrier, n, fc),
+            None => fc,
+        })),
+        _ => None,
+    }
+}
+
 /// Background of the Info block.
 const PANEL_BG: Color32 = Color32::from_black_alpha(110);
 
@@ -399,6 +421,34 @@ mod tests {
         assert_eq!(num(f64::NAN, 2), "-");
         assert_eq!(time_ms(8.64), "00:08.640");
         assert_eq!(time_ms(57.664), "00:57.664");
+    }
+
+    /// U-16: the editor's value is the exact Br / Sc (also the Harmonics real Fc).
+    #[test]
+    fn edit_value_is_exact() {
+        let sel = Selection::default().with_freq(80.0, 120.0);
+        let mut sh = Shared::default();
+        let full = (-1375.0, 1375.0);
+        assert_eq!(
+            edit_value(Line::Br, &sel, full, &sh, None),
+            Some(DEFAULT_BR)
+        );
+        assert_eq!(edit_value(Line::Sc, &sel, full, &sh, None), Some(100.0));
+        assert_eq!(
+            edit_value(Line::Sc, &sel, full, &sh, Some((1750.0, 2))),
+            Some(1800.0)
+        );
+        assert_eq!(edit_value(Line::Fc, &sel, full, &sh, None), None);
+        sh.set_br(1_199.901_39);
+        sh.set_sc(1_800.123_456);
+        assert_eq!(
+            edit_value(Line::Br, &sel, full, &sh, None),
+            Some(1_199.901_39)
+        );
+        assert_eq!(
+            edit_value(Line::Sc, &sel, full, &sh, Some((1750.0, 2))),
+            Some(1_800.123_456)
+        );
     }
 
     #[test]

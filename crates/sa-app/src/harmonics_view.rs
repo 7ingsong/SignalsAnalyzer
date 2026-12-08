@@ -168,7 +168,10 @@ impl Bar {
         if r.changed() {
             self.carrier_edited = true;
         }
-        if r.lost_focus() && self.carrier_edited {
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc reverts the typing: the text of the stored carrier again.
+            self.set_carrier(self.carrier);
+        } else if r.lost_focus() && self.carrier_edited {
             match info_overlay::parse_value(&self.carrier_text) {
                 Some(v) => self.set_carrier(v),
                 None => self.set_carrier(self.carrier),
@@ -714,6 +717,17 @@ mod tests {
         h.frame(Vec::new(), &mut f);
         drop(f);
         assert_eq!(w.params().1, 1336.123);
+        // Typing then Esc reverts: the carrier and its text stay.
+        let mut f = |ui: &mut egui::Ui| w.bar.ui(ui, false, false, &mut out);
+        h.click(at, PointerButton::Primary, &mut f);
+        h.key(egui::Key::End, &mut f);
+        h.frame(vec![egui::Event::Text("9".into())], &mut f);
+        h.key(egui::Key::Escape, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.params().1, 1336.123);
+        assert_eq!(w.bar.carrier_text, "1336.123");
+        assert!(!w.bar.carrier_edited);
     }
 
     /// A measurement of an older (q) signal (St^n pressed meanwhile) is not labelled on the
