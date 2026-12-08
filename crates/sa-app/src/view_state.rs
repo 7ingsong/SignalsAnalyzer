@@ -298,7 +298,7 @@ pub fn op_keeps_frequencies(op_name: &str) -> bool {
 }
 
 /// Operations whose result keeps the signal levels (a copy, filters, band keep / remove,
-/// shifts, resampling, I/Q ↔ Real): a fixed Top of the source window still applies to the
+/// shifts, resampling, Correction of BR, I/Q ↔ Real): a fixed Top of the source window still applies to the
 /// result (U-19). Detectors, X^N, the derivative, the limiter… change the levels: their
 /// windows open with the automatic level.
 pub fn op_keeps_levels(op_name: &str) -> bool {
@@ -317,6 +317,7 @@ pub fn op_keeps_levels(op_name: &str) -> bool {
             | "invert"
             | "resample"
             | "shift_resample"
+            | "correct_br"
             | "iq_to_real"
     )
 }
@@ -449,6 +450,10 @@ mod tests {
         assert!(op_keeps_frequencies("filter") && op_keeps_frequencies("resample"));
         // U-19: the levels.
         assert!(op_keeps_levels("copy") && op_keeps_levels("shift_resample"));
+        assert!(
+            op_keeps_levels("correct_br"),
+            "Correction of BR: a resample"
+        );
         assert!(!op_keeps_levels("envelope") && !op_keeps_levels("derivative"));
         assert!(!op_keeps_levels("limiter") && !op_keeps_levels("phase_detector"));
     }

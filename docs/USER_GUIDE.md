@@ -356,7 +356,7 @@ window (another sample rate) gets SizeFFT and Shear scaled to the same seconds a
 SizeFFT is at most a quarter of the result's length (at least 64), so a short burst still has
 several columns; Shear stays Size/k when that still holds, otherwise it shows as a number of
 samples. A fixed Top is kept only by operations that keep the levels (Copy, filters, band
-keep / remove, shifts, Resample, I/Q → Real, Shift & resample); X^N, detectors, the
+keep / remove, shifts, Resample, I/Q → Real, Shift & resample, Correction of BR); X^N, detectors, the
 derivative and the limiter open with the automatic level. Results made from the WF window,
 PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info,
 the Waveform strip and the band Edge follow their own defaults. Redo, Reopen and sessions
