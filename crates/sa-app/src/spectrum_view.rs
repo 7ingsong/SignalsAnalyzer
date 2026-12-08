@@ -41,6 +41,9 @@ pub enum SpectrumAction {
     RepickPeaks(Option<(f64, f64)>),
 }
 
+/// Rest time of the H markers before the peaks are picked again (U-17), s.
+pub const REPICK_DELAY_S: f64 = 0.2;
+
 /// Hover hint of the Spectrum icon and of Tools ▸ Spectrum (U-17).
 pub const SPECTRUM_TIP: &str = "Spectrum: averaged high-resolution spectrum of the fragment \
      between the V markers (whole signal without V markers), zoomed to the H band; its Fl/Fu \
@@ -113,9 +116,12 @@ pub struct SpectrumWin {
     /// The latest H band of the source (U-17): Zoom to H and the band of the peak list. The
     /// H band at opening until the H markers change; H markers turned off keep it.
     h_band: Option<(f64, f64)>,
-    /// The H markers changed in this frame ([`SpectrumWin::sync_h`]): the peaks are picked
-    /// again only once they stop moving.
-    h_moved: bool,
+    /// The H markers changed since the last frame ([`SpectrumWin::sync_h`]); [`SpectrumWin::ui`]
+    /// turns it into `h_changed_at`.
+    h_changed: bool,
+    /// Time (egui input time, s) of the last H change: the peaks are picked again only
+    /// [`REPICK_DELAY_S`] after it, with no pointer button down (a drag in progress).
+    h_changed_at: f64,
     /// Band the current peak lists were picked in.
     peaks_band: Option<(f64, f64)>,
     /// Band of the running spectrum job's peak lists.
@@ -210,7 +216,8 @@ impl SpectrumWin {
             last_full: None,
             last_h: Some(sel.freq),
             h_band: sel.freq,
-            h_moved: false,
+            h_changed: false,
+            h_changed_at: f64::NEG_INFINITY,
             peaks_band: None,
             job_band: sel.freq,
             peaks_pending: false,
@@ -245,8 +252,13 @@ impl SpectrumWin {
     }
 
     /// Peak lists picked again in `band` arrived (U-17).
+    /// A result for a band the H markers have left since is dropped (a fresh re-pick
+    /// follows) instead of showing old-band peaks for a moment.
     pub fn set_peaks(&mut self, band: Option<(f64, f64)>, peaks: SpectrumPeaks) {
         self.peaks_pending = false;
+        if band != self.h_band {
+            return;
+        }
         self.peaks_band = band;
         self.all_peaks = peaks;
         self.update_peaks();
@@ -264,7 +276,6 @@ impl SpectrumWin {
     /// are. A local Fl/Fu move is kept until the next H change. Returns `true` when Fl/Fu
     /// were set.
     pub fn sync_h(&mut self, h: Option<(f64, f64)>) -> bool {
-        self.h_moved = false;
         if let Some((a, b)) = h
             && !(a.is_finite() && b.is_finite())
         {
@@ -278,7 +289,7 @@ impl SpectrumWin {
             return false;
         };
         let (lo, hi) = (a.min(b), a.max(b));
-        self.h_moved = true;
+        self.h_changed = true;
         self.h_band = Some((lo, hi));
         if self.markers.is_none() && self.marker_stash.is_some() {
             self.marker_stash = Some((lo, hi));
@@ -327,9 +338,13 @@ impl SpectrumWin {
         self.peaks = list.iter().take(self.npeaks).copied().collect();
     }
 
-    /// `true` when nothing is pending (screenshot mode).
+    /// `true` when nothing is pending (screenshot mode), also no peak re-pick waiting for
+    /// the H markers to rest.
     pub fn is_settled(&self) -> bool {
-        !self.computing && !self.dirty && !self.peaks_pending
+        !self.computing
+            && !self.dirty
+            && !self.peaks_pending
+            && (self.result.is_none() || self.peaks_band == self.h_band)
     }
 
     /// Draw the window body.
@@ -341,15 +356,26 @@ impl SpectrumWin {
             self.computing = true;
             actions.push(SpectrumAction::Recompute);
         }
-        // U-17: the peak list follows the H band once the H markers stop moving.
+        // U-17: the peak list follows the H band once the H markers rest: REPICK_DELAY_S
+        // after the last change and no pointer button down (a drag in progress); a repaint
+        // is scheduled so the trailing re-pick happens without input.
+        let (now, down) = ui.input(|i| (i.time, i.pointer.any_down()));
+        if std::mem::take(&mut self.h_changed) {
+            self.h_changed_at = now;
+        }
         if self.result.is_some()
             && !self.computing
             && !self.peaks_pending
-            && !self.h_moved
             && self.peaks_band != self.h_band
         {
-            self.peaks_pending = true;
-            actions.push(SpectrumAction::RepickPeaks(self.h_band));
+            let wait = REPICK_DELAY_S - (now - self.h_changed_at);
+            if wait > 0.0 || down {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.05)));
+            } else {
+                self.peaks_pending = true;
+                actions.push(SpectrumAction::RepickPeaks(self.h_band));
+            }
         }
         let h = (ui.available_height() - 28.0).max(140.0);
         let side = 250.0;
@@ -992,6 +1018,22 @@ mod tests {
         w.toggle_markers();
         w.sync_h(Some((100.0, 200.0)));
         assert_eq!(w.pending_x, None, "hidden pair: no jump");
+    }
+
+    /// U-17: a re-pick result for a band the H markers have left is dropped (no old-band
+    /// peaks for a moment); one for the current band is taken.
+    #[test]
+    fn stale_repick_dropped() {
+        let mut w = win(Some((500.0, 900.0)));
+        w.peaks_band = Some((500.0, 900.0));
+        w.sync_h(Some((600.0, 1000.0)));
+        w.peaks_pending = true;
+        w.set_peaks(Some((550.0, 950.0)), SpectrumPeaks::default());
+        assert!(!w.peaks_pending, "a fresh re-pick may start");
+        assert_eq!(w.peaks_band(), Some((500.0, 900.0)), "stale result dropped");
+        w.peaks_pending = true;
+        w.set_peaks(Some((600.0, 1000.0)), SpectrumPeaks::default());
+        assert_eq!(w.peaks_band(), Some((600.0, 1000.0)));
     }
 
     /// U-17: the icon and Tools ▸ Spectrum share one enabling rule.

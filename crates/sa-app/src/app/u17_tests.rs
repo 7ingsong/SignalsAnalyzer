@@ -88,6 +88,25 @@ impl Run {
         }
     }
 
+    /// Frames (30 ms apart) and job polls until every Spectrum window is settled, peak
+    /// re-picks after the H markers rest included.
+    fn settle(&mut self) {
+        let t0 = Instant::now();
+        loop {
+            self.frames(1);
+            self.a.poll_jobs();
+            if self.a.jobs.is_empty() && self.a.spectra.iter().all(|s| s.is_settled()) {
+                return;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "spectra did not settle; errors {:?}",
+                self.a.errors
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn open(&mut self, path: &Path) -> DocId {
         let n = self.a.graph.len();
         self.a
@@ -172,7 +191,7 @@ fn icon_opens_spectrum_and_fl_fu_follow_h() {
     assert_eq!(r.a.spectra.len(), 1, "a Spectrum window opened");
     assert_eq!(r.a.spectra[0].doc, id);
     assert_eq!(r.fl_fu(), Some((1200.0, 2400.0)), "Fl/Fu = H on opening");
-    r.pump("spectrum", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     r.frames(2);
     assert_eq!(r.fl_fu(), Some((1200.0, 2400.0)), "kept after the result");
 
@@ -217,7 +236,7 @@ fn no_h_markers_then_first_h() {
     let s = r.sel(id).with_freq(900.0, 1300.0);
     r.settle_sel(id, s);
     assert_eq!(r.fl_fu(), Some((900.0, 1300.0)));
-    r.pump("spectrum", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -229,7 +248,7 @@ fn open_spectrum(r: &mut Run, id: DocId, h: (f64, f64)) {
     r.settle_sel(id, s);
     r.a.handle_action(id, ViewAction::Spectrum);
     r.frames(2);
-    r.pump("spectrum", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     r.frames(2);
 }
 
@@ -256,7 +275,7 @@ fn sonogram_double_click_hide_and_show() {
     r.double_click(p);
     assert_eq!(r.sel(id), h, "shown again");
     assert_eq!(r.fl_fu(), Some((1200.0, 2400.0)), "H back: Fl/Fu = H");
-    r.pump("idle", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -273,7 +292,7 @@ fn zoom_to_h_and_peaks_follow_h() {
     let request = sp.request;
     let s = r.sel(id).with_freq(1500.0, 2100.0);
     r.settle_sel(id, s);
-    r.pump("re-pick", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     r.frames(2);
     let sp = &r.a.spectra[0];
     assert_eq!(sp.request, request, "no new spectrum computation");
@@ -287,6 +306,49 @@ fn zoom_to_h_and_peaks_follow_h() {
             p.freq
         );
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-17: the peak re-pick waits until the H markers have rested for `REPICK_DELAY_S` (no
+/// job on the frames right after a change), then runs once by itself (scheduled repaint).
+#[test]
+fn peak_repick_waits_for_h_to_rest() {
+    let d = tmp("debounce");
+    let mut r = Run::new();
+    let id = open_whole(&mut r, &d);
+    open_spectrum(&mut r, id, (1200.0, 2400.0));
+    let repicks = |r: &Run| {
+        r.a.jobs
+            .iter()
+            .filter(|j| j.label == "Spectrum peaks")
+            .count()
+    };
+    // H moves on every frame (as in a slow drag): no re-pick.
+    for k in 0..10 {
+        let s = r.sel(id).with_freq(1200.0 + 10.0 * k as f64, 2400.0);
+        r.a.graph.get_mut(id).unwrap().selection = s;
+        r.frames(1);
+        r.a.poll_jobs();
+        assert_eq!(repicks(&r), 0, "frame {k}");
+    }
+    // Resting less than the delay: still none.
+    r.frames(3);
+    assert_eq!(repicks(&r), 0);
+    assert_eq!(
+        r.a.spectra[0].peaks_band(),
+        Some((1200.0, 2400.0)),
+        "old list kept meanwhile"
+    );
+    assert!(!r.a.spectra[0].is_settled(), "a re-pick is due");
+    // After the delay one re-pick runs.
+    r.time += crate::spectrum_view::REPICK_DELAY_S;
+    r.frames(1);
+    assert!(
+        repicks(&r) == 1 || r.a.spectra[0].peaks_band() == Some((1290.0, 2400.0)),
+        "one re-pick started (or already done)"
+    );
+    r.settle();
+    assert_eq!(r.a.spectra[0].peaks_band(), Some((1290.0, 2400.0)));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -305,6 +367,6 @@ fn h_outside_the_view_scrolls_the_spectrum() {
     let (v0, v1) = r.a.spectra[0].view_x();
     assert!(v0 <= 3200.0 && v1 >= 3600.0, "view {v0} {v1}");
     assert_eq!(r.fl_fu(), Some((3200.0, 3600.0)));
-    r.pump("idle", |a| a.spectra.iter().all(|s| s.is_settled()));
+    r.settle();
     let _ = std::fs::remove_dir_all(&d);
 }
