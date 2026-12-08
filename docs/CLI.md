@@ -45,6 +45,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 | `--data-start BYTES`, `--prescale X` | SA's Data start and pre-scaler |
 | `--raw-channels N`, `--raw-channel K` | Multi-channel RAW data: number of channels, channel to load |
 | `--recording K` | SigMF archive (`.sigmf`): the recording to read, 1-based (default 1) |
+| `--start S`, `--duration S` | `sa info`, `sa sonogram`, `sa op`: read only this segment, in seconds (without `--duration`: to the end of the file, at most 600 MB of decoded samples, with a note). Without either option the whole file is read, whatever its size; there is no 300 MB limit and no segment dialog in the CLI |
 | `--json` | Print the result as JSON (most analysis commands) |
 | `--format text\|json\|csv` | Output format of the result tables (see [CSV and JSON output](#csv-and-json-output)) |
 

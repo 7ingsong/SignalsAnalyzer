@@ -2127,7 +2127,7 @@ mod tests {
         a.segment_outcome(crate::segment_dialog::SegmentOutcome::Open {
             path: next.path.clone(),
             source: next.source,
-            segment: sa_io::Segment::new(0, 8000),
+            segment: Some(sa_io::Segment::new(0, 8000)),
             opts: next.opts,
         });
         assert!(a.segment_dialogs.is_empty());

@@ -56,6 +56,8 @@ mod u14_tester_tests;
 #[cfg(test)]
 mod u14_tests;
 #[cfg(all(test, unix))]
+mod u18_tests;
+#[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
 mod u8_tester_tests;
@@ -4577,6 +4579,7 @@ impl SaApp {
     }
 
     /// Open or Cancel of the front segment dialog: it goes, the next one (if any) shows.
+    /// "Load full file" (U-18, no segment) loads the whole file whatever its size.
     fn segment_outcome(&mut self, out: crate::segment_dialog::SegmentOutcome) {
         self.segment_dialogs.pop_front();
         if let crate::segment_dialog::SegmentOutcome::Open {
@@ -4586,7 +4589,10 @@ impl SaApp {
             opts,
         } = out
         {
-            let o = opts.with_segment(loader::SegmentAsk::Use(segment));
+            let o = opts.with_segment(match segment {
+                Some(seg) => loader::SegmentAsk::Use(seg),
+                None => loader::SegmentAsk::Whole,
+            });
             self.start_load_with(path, source, o);
         }
     }
