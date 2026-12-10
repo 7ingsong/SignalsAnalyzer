@@ -63,10 +63,10 @@ mod wave_strip;
 pub use wave_strip::IqTrace;
 use wave_strip::WaveStrip;
 
-/// Width of the frequency axis gutter.
-const AXIS_W: f32 = 70.0;
-/// Height of the time axis gutter.
-const AXIS_H: f32 = 18.0;
+/// Width of the frequency axis gutter (the same as the WF window's Y scale, U-21).
+const AXIS_W: f32 = crate::scales::AXIS_W;
+/// Height of the time axis gutter (the same as the WF window's X scale, U-21).
+const AXIS_H: f32 = crate::scales::AXIS_H;
 /// Height of the time scroll bar (U-6).
 const SCROLL_H: f32 = 16.0;
 

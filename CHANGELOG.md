@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Scales in the WaveForm and ACF / CCF windows** (U-21, GitHub issue #13). The WaveForm window has a time scale under the plot (labelled as the sonogram's time scale) and an amplitude scale left of it (in Hz after the phase detector); they follow scrolling, zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll bar's offset. In the ACF / CCF (lag) windows the lower scale is the lag in ms and the left one the correlation value. The time scale works the V markers like the band of the ▼ triangles (drag on a marker moves it, between the markers moves both, elsewhere sets a new pair; right click on a marker fixes it), a double-click on a scale shows the full view. **Options ▸ Show scales** (on by default, remembered) hides them in every such window. The Harmonics window keeps its time and frequency scales as before.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

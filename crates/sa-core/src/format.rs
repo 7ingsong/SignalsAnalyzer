@@ -228,6 +228,32 @@ pub fn time_tick_label(t: f64, step: f64) -> String {
     }
 }
 
+/// Value axis label (amplitude, correlation, milliseconds of lag…) for a tick at `v` on a grid
+/// of `step`: as many decimals as the step needs (`"0.25"`, `"-1.5"`, `"200"`); grids finer
+/// than 1e-4 or values from 1e7 up in powers of ten (`"2.5e-6"`). Never `"-0"`.
+pub fn value_tick_label(v: f64, step: f64) -> String {
+    if !v.is_finite() {
+        return "-".into();
+    }
+    let step = if step.is_finite() { step.abs() } else { 0.0 };
+    let big = v.abs().max(step);
+    let s = if step == 0.0 || (step >= 1e-4 && big < 1e7) {
+        let d = decimals_for(step, 1.0);
+        format!("{v:.d$}")
+    } else if v == 0.0 {
+        "0".into()
+    } else {
+        let e = v.abs().log10().floor();
+        let unit = 10f64.powf(e);
+        let d = decimals_for(step, unit).min(6);
+        format!("{:.d$}e{}", v / unit, e as i32)
+    };
+    match s.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| matches!(c, '0' | '.')) => rest.to_string(),
+        _ => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +350,22 @@ mod tests {
         assert_eq!(time_tick_label(10.0, 5.0), "10 s");
         assert_eq!(time_tick_label(62.5, 0.5), "1:02.5");
         assert_eq!(time_tick_label(120.0, 30.0), "2:00");
+    }
+
+    #[test]
+    fn value_tick_labels() {
+        assert_eq!(value_tick_label(0.25, 0.05), "0.25");
+        assert_eq!(value_tick_label(-1.5, 0.5), "-1.5");
+        assert_eq!(value_tick_label(200.0, 100.0), "200");
+        assert_eq!(value_tick_label(-0.0, 0.1), "0.0");
+        assert_eq!(value_tick_label(-1e-12, 0.1), "0.0");
+        assert_eq!(value_tick_label(2.5e-6, 5e-7), "2.5e-6");
+        assert_eq!(value_tick_label(0.0, 5e-7), "0");
+        assert_eq!(value_tick_label(-3e7, 1e7), "-3e7");
+        assert_eq!(value_tick_label(f64::NAN, 1.0), "-");
+        // Every label of a grid differs from its neighbours.
+        let (t, step) = nice_ticks(-0.0013, 0.0021, 6);
+        let l: Vec<String> = t.iter().map(|&v| value_tick_label(v, step)).collect();
+        assert!(l.windows(2).all(|w| w[0] != w[1]), "{l:?}");
     }
 }

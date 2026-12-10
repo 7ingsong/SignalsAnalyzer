@@ -31,6 +31,7 @@ mod plot_cursor;
 mod plot_util;
 mod results;
 mod sa_icons;
+mod scales;
 mod screenshot;
 mod segment_dialog;
 mod settings;

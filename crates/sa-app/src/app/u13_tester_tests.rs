@@ -900,7 +900,8 @@ fn restored_wf_lock_freed_off_screen_returns() {
     let mut y = content.top() + 1.0;
     'search: while y < content.center().y {
         let mut x = content.left() + 1.0;
-        while x < content.left() + 40.0 {
+        // Past the WF's Y scale (U-21), shown by default.
+        while x < content.left() + crate::scales::AXIS_W + 40.0 {
             if r.hover(pos2(x, y)) == egui::CursorIcon::NotAllowed {
                 edge = Some(pos2(x + 1.0, y));
                 break 'search;
