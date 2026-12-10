@@ -323,9 +323,6 @@ fn thumb_drag_is_proportional_and_clamps() {
 /// The grabbed point of the thumb stays under the pointer during a drag (as with any classic
 /// scroll bar): a drag by `dx` moves the thumb by `dx`.
 #[test]
-#[ignore = "BUG: scroll_bar_at takes the grab offset at drag start from the current pointer \
-            (already past egui's drag threshold), not from the press origin: the thumb lags \
-            the pointer by the threshold distance (about 6-10 points)"]
 fn thumb_stays_under_the_pointer() {
     for steps in [10usize, 50] {
         let mut h = H::new(300.0, 20);

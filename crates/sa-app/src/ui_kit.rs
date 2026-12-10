@@ -246,8 +246,13 @@ pub fn scroll_bar_at(
     let hot = tr.hovered() || tr.dragged();
     paint_thumb(&p, thumb, horizontal, hot);
     let coord = |q: egui::Pos2| if horizontal { q.x } else { q.y };
+    // The grabbed point is where the button went down: `drag_started` comes only once the
+    // pointer is past egui's drag threshold, so the current position would make the thumb
+    // trail the pointer (or jump when the pointer has already left the thumb).
     if tr.drag_started()
-        && let Some(q) = tr.interact_pointer_pos()
+        && let Some(q) = ui
+            .input(|i| i.pointer.press_origin())
+            .or(tr.interact_pointer_pos())
     {
         let grab = if thumb.contains(q) {
             coord(q) - coord(thumb.min)
