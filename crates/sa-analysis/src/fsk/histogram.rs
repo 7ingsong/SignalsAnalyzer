@@ -51,8 +51,9 @@
 //!    `tol_abs`); other non-refinement N meeting both are reported as `alternatives`
 //!    (ambiguous: shown as a warning). Weak peaks below the significance floor on the
 //!    midlines of the grid add `2N − 1` ("weak lines between channels"); conversely, a grid of
-//!    `2M − 1` whose odd channels are much weaker or rare becomes `M` with `2M − 1` as the
-//!    alternative when `M` fits (else `M` is an alternative), D-32. It is found as
+//!    `2M − 1` whose odd channels hold few lines, off their channels, becomes `M` with
+//!    `2M − 1` as the alternative when `M` fits; odd channels that are only weak or few add `M`
+//!    as an alternative (D-32). It is found as
 //!    long as the occupied channels are not all on a coarser sub-grid — in practice 20–30 %
 //!    of random channels suffice;
 //! 3. a weighted least-squares fit of `p_i = a + k_i·Δ` (integer `k_i`) refines the start and
@@ -708,9 +709,8 @@ pub const COUNT_BINS: usize = 8192;
 ///
 /// When a marker is not on a line and the nearest line lies inside the marker span, the
 /// histogram may have cut the marker's line off (a wide line just outside the markers'
-/// ±5 %): Count freqs runs once more over ±[`COUNT_RETRY_MARGIN`] of the
-/// span (at least half the line spacing when three or more lines lie between the markers;
-/// the snapping limit, a quarter of the finest line spacing, is unchanged).
+/// ±5 %): Count freqs runs once more over ±[`COUNT_RETRY_MARGIN`] of the span (the snapping
+/// limit, a quarter of the finest line spacing, is unchanged).
 pub fn count_freqs_values(x: &[f32], m1: f64, m2: f64) -> Result<CountFreqs, CountFreqsError> {
     let r = count_freqs_values_margin(x, m1, m2, COUNT_MARGIN);
     // Only when the nearest line is on the inner side of the marker: no line was found
@@ -1053,38 +1053,42 @@ fn count_freqs_margin(
     }
     lines.sort_by(|x, y| x.pos.total_cmp(&y.pos));
     let (mut g, mut alternatives) = select_grid(&lines, pa, pb, tol_abs)?;
-    // A grid of 2M − 1 whose odd channels are rare (at most a quarter as many lines as the
-    // even ones) or much weaker (median prominence below a quarter) is the grid of M with
-    // stray or weak lines between the channels, when M fits the even channels' lines: M is
-    // the answer, 2M − 1 the alternative (D-32). The fit significance of the two is nearly equal
-    // and flips with a marker moved by a fraction of a bin; the line counts and prominences
-    // do not. When M does not fit, M is still listed as an alternative.
+    // A grid of 2M − 1 whose odd channels hold few lines (at most a quarter as many as the
+    // even ones) that sit off their channels (mean offset ≥ 0.1 step) is the grid of M with
+    // stray lines between the channels, when M fits the even channels' lines: M is the
+    // answer, 2M − 1 the alternative (D-32). The fit significance of the two is nearly equal
+    // and flips with a marker moved by a fraction of a bin; the line counts and positions do
+    // not. Odd channels that are merely weak (median prominence below a quarter of the even
+    // ones), or few but on their channels, may be tones sent less often: 2M − 1 stays the
+    // answer, M is listed as an alternative.
     if g.n % 2 == 1 && g.n >= 7 {
         let half = g.n.div_ceil(2);
-        let (mut even, mut odd) = (Vec::new(), Vec::new());
+        let (mut even, mut odd, mut odd_off) = (Vec::new(), Vec::new(), Vec::new());
         let mut even_lines = Vec::new();
         for p in &lines {
-            let k = ((p.pos - g.start) / g.step).round();
+            let u = (p.pos - g.start) / g.step;
+            let k = u.round();
             if k >= 0.0 && k < g.n as f64 {
                 if (k as usize).is_multiple_of(2) {
                     even.push(p.prominence);
                     even_lines.push(*p);
                 } else {
                     odd.push(p.prominence);
+                    odd_off.push((u - k).abs());
                 }
             }
         }
-        if even.len() >= 2
-            && !odd.is_empty()
-            && (4 * odd.len() <= even.len() || median(&odd) < 0.25 * median(&even))
-        {
-            // M must fit the lines of the even channels (the odd ones are the stray or weak
-            // lines in question); the result reports its fit to all the lines.
-            if grid_accepted(&evaluate_grid(&even_lines, pa, pb, half, tol_abs)) {
+        if even.len() >= 2 && !odd.is_empty() {
+            let rare = 4 * odd.len() <= even.len();
+            let off = odd_off.iter().sum::<f64>() / odd_off.len() as f64 >= 0.1;
+            let weak = median(&odd) < 0.25 * median(&even);
+            // M must fit the lines of the even channels (the odd ones are the stray lines in
+            // question); the result reports its fit to all the lines.
+            if rare && off && grid_accepted(&evaluate_grid(&even_lines, pa, pb, half, tol_abs)) {
                 alternatives.retain(|&n| n != half && n != g.n);
                 alternatives.insert(0, g.n);
                 g = evaluate_grid(&lines, pa, pb, half, tol_abs);
-            } else if !alternatives.contains(&half) {
+            } else if (rare || weak) && !alternatives.contains(&half) {
                 alternatives.push(half);
             }
         }

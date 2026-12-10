@@ -393,3 +393,89 @@ fn extreme_line_outside_the_window() {
     let r = histogram::count_freqs_values(&x, 1185.0, 1610.0);
     assert!(matches!(r, Err(CountFreqsError::NotOnLine { .. })), "{r:?}");
 }
+
+/// MFSK discriminator values: `n` channels `f0 + k·d`, odd channels sent `odd_w` as often as
+/// even ones (both extremes first), `sps` samples per symbol with a linear ramp of `ramp`
+/// samples from the previous level, jitter `nz·d` (sum of 4 uniforms).
+fn odd_weight_values(n: usize, f0: f64, d: f64, odd_w: f64, nsym: usize, seed: u64) -> Vec<f32> {
+    let (sps, ramp, nz) = (40usize, 8usize, 0.04);
+    let mut rng = sa_gen::Rng::new(seed);
+    let mut u = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let w: Vec<f64> = (0..n)
+        .map(|k| if k % 2 == 0 { 1.0 } else { odd_w })
+        .collect();
+    let total: f64 = w.iter().sum();
+    let mut x = Vec::with_capacity(nsym * sps);
+    let mut prev = f0;
+    for i in 0..nsym {
+        let k = if i == 0 {
+            0
+        } else if i == 1 {
+            n - 1
+        } else {
+            let mut r = u() * total;
+            let mut k = 0;
+            while k + 1 < n && r >= w[k] {
+                r -= w[k];
+                k += 1;
+            }
+            k
+        };
+        let f = f0 + k as f64 * d;
+        for j in 0..sps {
+            let a = ((j + 1) as f64 / ramp as f64).min(1.0);
+            let jit: f64 = (0..4).map(|_| u() - 0.5).sum();
+            x.push((prev + (f - prev) * a + 1.73 * nz * d * jit) as f32);
+        }
+        prev = f;
+    }
+    x
+}
+
+/// D-32 re-review: a genuine 2M − 1 MFSK whose odd tones are sent less often (0.1–0.3× the
+/// even ones), every odd tone present and on its channel, is 2M − 1 with M as the
+/// alternative (at 0.1×, M with 2M − 1 as the alternative is also accepted) — weak odd lines
+/// alone are not stray lines.
+#[test]
+fn rarely_sent_odd_tones_keep_the_full_grid() {
+    for (n, d, f0, odd_w, nsym) in [
+        (15usize, 50.0, 1000.0, 0.2, 6000usize),
+        (15, 50.0, 1000.0, 0.1, 8000),
+        (15, 50.0, 1000.0, 0.3, 6000),
+        (9, 100.0, 1000.0, 0.2, 4000),
+        (7, 120.0, 900.0, 0.2, 3000),
+    ] {
+        let x = odd_weight_values(
+            n,
+            f0,
+            d,
+            odd_w,
+            nsym,
+            (n * 10) as u64 + (odd_w * 100.0) as u64,
+        );
+        let c = histogram::count_freqs_values(&x, f0, f0 + (n - 1) as f64 * d)
+            .unwrap_or_else(|e| panic!("N {n} odd {odd_w}: {e}"));
+        println!(
+            "N {n} odd {odd_w}: grid {} alternatives {:?}",
+            c.grid.n, c.alternatives
+        );
+        let m = n.div_ceil(2);
+        if odd_w >= 0.2 {
+            assert_eq!(c.grid.n, n, "N {n} odd {odd_w}: {:?}", c.alternatives);
+            assert!((c.grid.step - d).abs() < 0.01 * d, "{}", c.grid.step);
+        } else {
+            // At 0.1 the odd lines may fall below the line floor (weak lines between the
+            // channels): M with the warning "N may be 2M − 1" is acceptable, never M alone.
+            assert!(
+                (c.grid.n == n && c.alternatives.contains(&m))
+                    || (c.grid.n == m && c.alternatives.contains(&n)),
+                "N {n} odd {odd_w}: grid {} {:?}",
+                c.grid.n,
+                c.alternatives
+            );
+        }
+        if c.grid.n == n && odd_w <= 0.2 {
+            assert!(c.alternatives.contains(&m), "{:?}", c.alternatives);
+        }
+    }
+}
