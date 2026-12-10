@@ -167,7 +167,17 @@ fn dc_offset_line_is_rejected_for_the_next_line() {
     assert_eq!(a.order, Some(2), "{:?}", a.orders);
     assert!((a.carrier.unwrap() - fc).abs() < 0.05, "{:?}", a.carrier);
     assert_eq!(a.orders.len(), 1, "decided at X² (same order)");
-    assert!(a.orders[0].line.is_some_and(|l| l.freq_n.abs() < 1.0));
+    // H-4: the DC offset is a discrete line of the plain spectrum and is subtracted before
+    // powering, so the line of X² is the BPSK's (before: the DC line, rejected as an
+    // artefact for the next line).
+    assert!(
+        a.tones.iter().any(|t| t.removed && t.freq.abs() < 1.0),
+        "the DC offset is a removed tone: {:?}",
+        a.tones
+    );
+    let l = a.orders[0].line.expect("X² line");
+    assert!(l.freq_n.abs() >= 1.0, "X² line not at DC: {l:?}");
+    assert!((l.freq_n - 2.0 * fc).abs() < 0.1, "{l:?}");
 }
 
 /// I/Q imbalance (1 dB gain, 5° phase) adds a mirror image of the QPSK at −Fc (≈ −25 dB)

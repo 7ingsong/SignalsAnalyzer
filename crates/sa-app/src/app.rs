@@ -1767,8 +1767,9 @@ impl SaApp {
                             }
                             format!(
                                 "X^N auto: n-Ary {n}{}, carrier {fc:.3} Hz (n-Ary set for \
-                                 PhasePlane)",
-                                auto.qam_note()
+                                 PhasePlane), confidence {}",
+                                auto.qam_note(),
+                                auto.confidence.map_or("low", |c| c.label())
                             )
                         }
                         _ => match auto.msk_like {
@@ -1779,10 +1780,24 @@ impl SaApp {
                             None => "X^N auto: no clear line for N = 2…16".to_string(),
                         },
                     };
-                    self.status_msg = Some(match advice {
+                    // H-4: the reasons (tones removed, rejected lines; why nothing qualified).
+                    let reasons = auto.reasons();
+                    let mut msg = match advice {
                         Some(a) => format!("{msg}. {a}"),
                         None => msg,
-                    });
+                    };
+                    if !reasons.is_empty() {
+                        const SHOWN: usize = 3;
+                        msg.push_str(". ");
+                        msg.push_str(&reasons[..reasons.len().min(SHOWN)].join("; "));
+                        if reasons.len() > SHOWN {
+                            msg.push_str(&format!(
+                                " (+{} more; `sa harmonics --auto` lists all)",
+                                reasons.len() - SHOWN
+                            ));
+                        }
+                    }
+                    self.status_msg = Some(msg);
                 }
                 JobOutcome::Done(Ok(JobResult::Measured { doc, m })) => {
                     // Br = the last Measurement of Freq (SA 6.0.6.3), shown as a floating
