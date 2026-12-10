@@ -551,14 +551,17 @@ and |z| for I/Q signals) with:
   ⌥ + wheel changes the vertical scale; a double-click hides this window's V markers (again: shows them);
 * the filter of the top toolbar, `LPF [value] <== RRC [α] [slider]` as in SA 6.2.1.4: the
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
-  `==>` = RRC) and the other side is greyed; a click on the `LPF` or `RRC` caption switches
-  too. **LPF**: the value is the cut-off (with cycles in its list). **RRC**: the value is the
+  `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
+  caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off (with cycles in its list). **RRC**: the value is the
   symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
   matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not
   shifted in time, the markers stay on the same symbols, and a phase-detector output keeps
-  its Hz scale. The filter type, α and both values are kept in sessions;
+  its Hz scale. The RRC is 16 symbols long, 4/α symbols for α below 0.2 (a small α has long
+  tails: the filter is slower and its transients at the ends of the record longer). It needs
+  at most 4096 samples per symbol: a lower Br is refused ("Br too low for this sample rate:
+  resample (decimate) first"). The filter type, α and both values are kept in sessions;
 * the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
   the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
   filter opened a new window, nothing is undone); **HPF** / DC block (popup ▸ More);

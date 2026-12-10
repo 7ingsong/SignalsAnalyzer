@@ -255,6 +255,10 @@ pub struct WaveView {
     refined: Vec<(usize, f64)>,
     /// Sample a one-marker drag last moved its marker to (Shift snap on release, U-23).
     drag_to: Option<usize>,
+    /// The correlation curve the refinements were measured on ([`Self::curve_key`]); `None`
+    /// after a session restore (the next curve seen is taken as theirs). A replaced / cleared
+    /// CCF overlay or a rebuilt lag signal clears them.
+    refined_key: Option<usize>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
     /// Quick frequency of the V fragment, cached per fragment.
@@ -435,6 +439,7 @@ impl WaveView {
             rrc_br: DEFAULT_BR,
             refined: Vec::new(),
             drag_to: None,
+            refined_key: None,
             ccf: None,
             quick: None,
             fullscreen: false,
@@ -555,6 +560,7 @@ impl WaveView {
             .copied()
             .filter(|(k, o)| *k <= self.len && o.is_finite() && o.abs() <= 0.5)
             .collect();
+        self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
         self.hist.markers = st.hist_markers;
         self.info = st.info;
@@ -589,7 +595,8 @@ impl WaveView {
         self.filter
     }
 
-    /// The filter switch (`<==` / `==>`, or a click on the `LPF` / `RRC` caption, U-24).
+    /// The filter switch `<==` / `==>` (U-24): LPF ⇄ RRC. A click on the `LPF` / `RRC`
+    /// caption selects that filter instead (no toggle).
     pub fn toggle_filter(&mut self) {
         self.filter = match self.filter {
             WfFilter::Lpf => WfFilter::Rrc,
@@ -661,6 +668,32 @@ impl WaveView {
             .retain(|(k, _)| keep.is_some_and(|(s, e)| *k == s || *k == e));
     }
 
+    /// Identity of the shown correlation (U-23): the lag signal's samples in the ACF window,
+    /// the CCF overlay's values in WF (0 without one).
+    fn curve_key(&self, signal: &Signal) -> usize {
+        match self.mode {
+            WaveMode::Lag => match &signal.samples {
+                Samples::Real(v) => v.as_ptr() as usize,
+                Samples::Complex(v) => v.as_ptr() as usize,
+            },
+            WaveMode::Signal => self.ccf.as_ref().map_or(0, |c| c.values.as_ptr() as usize),
+        }
+    }
+
+    /// Drop the refinements when the curve they were measured on is gone (a new / cleared
+    /// CCF, a rebuilt lag signal): stale offsets must not feed Info, the Δt or VMW.
+    fn check_curve(&mut self, signal: &Signal) {
+        let key = self.curve_key(signal);
+        match self.refined_key {
+            Some(k) if k != key => {
+                self.refined.clear();
+                self.refined_key = Some(key);
+            }
+            Some(_) => {}
+            None => self.refined_key = Some(key),
+        }
+    }
+
     fn set_refined(&mut self, k: usize, off: f64) {
         self.refined.retain(|(j, _)| *j != k);
         self.refined.push((k, off));
@@ -726,6 +759,7 @@ impl WaveView {
         if !self.snap_available() {
             return false;
         }
+        self.check_curve(signal);
         let mut ends = [s, e];
         let mut found = false;
         for i in 0..2 {
@@ -775,6 +809,7 @@ impl WaveView {
             return;
         }
         // The refined Δt of a peak snap (U-23), else the markers' samples.
+        self.check_curve(signal);
         self.prune_refined(sel);
         let t = self.marker_dt(sel);
         let start = sel.time.map(|(a, _)| self.marker_pos(a) / self.sr);
@@ -940,15 +975,23 @@ impl WaveView {
         }
         let before = *sel;
         *sel = sel.with_time(new.0, new.1);
-        // Refinements ride with their markers (U-23).
-        for r in &mut self.refined {
-            r.0 = if r.0 == time.0 {
-                new.0
-            } else if r.0 == time.1 {
-                new.1
-            } else {
-                r.0
-            };
+        // Refinements (U-23) ride with their markers when both move by the same number of
+        // samples; on a one-sided pan (a locked / fixed marker) the moved marker leaves its
+        // peak: only the refinement of the one that stayed is kept.
+        let (d0, d1) = (new.0 as i64 - time.0 as i64, new.1 as i64 - time.1 as i64);
+        if d0 == d1 {
+            for r in &mut self.refined {
+                r.0 = if r.0 == time.0 {
+                    new.0
+                } else if r.0 == time.1 {
+                    new.1
+                } else {
+                    r.0
+                };
+            }
+        } else {
+            let stayed = |k: usize| (k == time.0 || k == time.1) && (k == new.0 || k == new.1);
+            self.refined.retain(|(k, _)| stayed(*k));
         }
         if *sel != before {
             self.followed = Some((self.followed.map_or(before, |f| f.0), *sel));
@@ -1006,6 +1049,7 @@ impl WaveView {
         signal: &Signal,
     ) -> Vec<ViewAction> {
         self.poll();
+        self.check_curve(signal);
         self.prune_refined(sel);
         let mut actions = Vec::new();
         let dt = self.marker_dt(sel);
@@ -1065,8 +1109,10 @@ impl WaveView {
                 return;
             }
             // The filter switch (U-24, SA 6.2.1.4): `LPF [value] <== RRC [α] [slider]`; the arrow
-            // points at the active filter, the other side is greyed; a click on either caption
-            // switches too. In RRC mode the value combo is the RRC's Br.
+            // points at the active filter and toggles it, the other side is greyed; a click on a
+            // caption selects that filter (nothing happens on the active one — SA's help says
+            // the caption "switches"; a selection is less surprising). In RRC mode the value
+            // combo is the RRC's Br.
             let rrc = self.filter == WfFilter::Rrc;
             let caption = |ui: &mut egui::Ui, text: &str, active: bool, tip: &str| {
                 let t = RichText::new(text).strong();
@@ -1079,7 +1125,16 @@ impl WaveView {
             };
             let switch_tip = "The filter switch: click to change between LPF and RRC (the \
                               arrow points at the active filter; ▶LPF / ▶RRC below runs it)";
-            let mut toggle = caption(ui, "LPF", !rrc, switch_tip);
+            let mut toggle = false;
+            let mut select = None;
+            if caption(
+                ui,
+                "LPF",
+                !rrc,
+                "Click to select the LPF (the <== arrow toggles LPF / RRC)",
+            ) {
+                select = Some(WfFilter::Lpf);
+            }
             let mut value = if rrc { self.rrc_br } else { self.lpf_fc };
             let (br, cycles) = (self.br, &mut self.lpf_cycles);
             // One editable combo: type + Enter, or pick from the list (SA's LPF box).
@@ -1154,7 +1209,16 @@ impl WaveView {
             ) {
                 toggle = true;
             }
-            toggle |= caption(ui, "RRC", rrc, switch_tip);
+            if caption(
+                ui,
+                "RRC",
+                rrc,
+                "Click to select the RRC matched filter (the <== arrow toggles LPF / RRC). A \
+                 small α (< 0.2) needs a longer filter (4/α symbols): slower, longer transients \
+                 at the ends",
+            ) {
+                select = Some(WfFilter::Rrc);
+            }
             ui.add_enabled_ui(rrc, |ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.rrc_alpha)
@@ -1170,6 +1234,8 @@ impl WaveView {
             .on_disabled_hover_text("RRC roll-off α: switch the filter to RRC first (<==)");
             if toggle {
                 self.toggle_filter();
+            } else if let Some(f) = select {
+                self.filter = f;
             }
             // Quick frequency of the V fragment (W-5).
             let q = self.quick_text(sel, signal);
@@ -3850,6 +3916,44 @@ mod tests {
         w.follow_markers(&h.ctx, &mut sel);
         assert_eq!(sel.time, Some((4120, 4973)));
         assert!((w.marker_dt(&sel).unwrap() - dt).abs() < 1e-15);
+        // One-sided pan (the left marker locked): the moved marker drops its refinement, the
+        // locked one keeps its own.
+        let off_left = w.marker_pos(4120) - 4120.0;
+        w.set_locked(Some(4120));
+        w.panned = 50.0;
+        w.follow_markers(&h.ctx, &mut sel);
+        assert_eq!(sel.time, Some((4120, 5023)));
+        assert_eq!(w.marker_pos(5023), 5023.0, "moved marker: no refinement");
+        assert_eq!(
+            w.marker_pos(4120) - 4120.0,
+            off_left,
+            "locked marker keeps it"
+        );
+        w.set_locked(None);
+        // A replaced CCF overlay (or a cleared one) drops the refinements.
+        let mut sel = Selection::default().with_time(3995, 4860);
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert!(w.has_refined(&sel));
+        let vals2 = sa_dsp::correlate::ccf(&x, (8000, 8400), &sa_dsp::no_progress).unwrap();
+        let pyr2 = Pyramid::build(vals2.len(), |i| vals2[i]);
+        w.ccf = Some(CcfOverlay {
+            values: vals2.into(),
+            pyr: Arc::new(pyr2),
+            frag: (8000, 8400),
+        });
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert!(!w.has_refined(&sel), "new CCF: refinements dropped");
+        assert_eq!(sel.time, Some((4000, 4853)));
+        assert_eq!(w.marker_dt(&sel), Some(853.0 / 8000.0));
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert!(w.has_refined(&sel));
+        w.ccf = None;
+        w.open_vmw(&s, &sel);
+        assert!(!w.has_refined(&sel), "cleared CCF: refinements dropped");
     }
 
     /// The `Peak` button in the lower toolbar: enabled in the ACF window, a click snaps.
@@ -3923,9 +4027,19 @@ mod tests {
             crate::tour::find_anchor(&h.ctx, "tool:▶RRC", None).is_some(),
             "the run button reads ▶RRC"
         );
-        click(&mut h, &mut w, &mut sel, "tool:LPF");
-        assert_eq!(w.filter(), WfFilter::Lpf, "a caption click switches");
+        // A caption click selects that filter; on the active one it changes nothing.
         click(&mut h, &mut w, &mut sel, "tool:RRC");
+        assert_eq!(w.filter(), WfFilter::Rrc, "the active caption: no change");
+        click(&mut h, &mut w, &mut sel, "tool:LPF");
+        assert_eq!(w.filter(), WfFilter::Lpf, "a caption click selects LPF");
+        click(&mut h, &mut w, &mut sel, "tool:LPF");
+        assert_eq!(w.filter(), WfFilter::Lpf, "the active caption: no change");
+        click(&mut h, &mut w, &mut sel, "tool:RRC");
+        assert_eq!(w.filter(), WfFilter::Rrc, "a caption click selects RRC");
+        // The arrow toggles both ways.
+        click(&mut h, &mut w, &mut sel, "tool:filter switch");
+        assert_eq!(w.filter(), WfFilter::Lpf, "==> back to LPF");
+        click(&mut h, &mut w, &mut sel, "tool:filter switch");
         assert_eq!(w.filter(), WfFilter::Rrc);
         // The back icon (the old `<==`).
         assert!(!w.take_back());

@@ -136,3 +136,24 @@ fn rrc_op_golden_snr_and_timing() {
         assert_eq!(best, 0, "complex {complex}");
     }
 }
+
+/// A Br too low for the sample rate (16 symbols would need more than 65 537 taps, i.e. more
+/// than 4096 samples per symbol) is refused, from the field and from the document's Br.
+#[test]
+fn rrc_op_refuses_a_br_too_low_for_the_sample_rate() {
+    let s = Signal::new(bpsk(false), SR, "b.wav");
+    let none = Selection::default();
+    // 8000 / 4096 = 1.953125 Bd is the lowest Br at 8 kHz.
+    assert!(rrc(Some(1.953_125), None).check(&s, &none).is_ok());
+    let e = rrc(Some(1.95), None).check(&s, &none).unwrap_err();
+    assert!(
+        e.contains("Br too low for this sample rate: resample (decimate) first"),
+        "{e}"
+    );
+    let mut parent = SignalParams::default();
+    parent.set_baud_rate(Some(1.0), ParamSource::Adp);
+    let e = rrc(None, None)
+        .apply(&s, &none, &parent, &no_progress)
+        .unwrap_err();
+    assert!(e.to_string().contains("Br too low"), "{e}");
+}

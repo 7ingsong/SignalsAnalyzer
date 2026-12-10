@@ -120,12 +120,27 @@ pub fn rrc_taps(sps: f64, alpha: f64, span: usize) -> Vec<f64> {
 /// Span (symbols) of the WF RRC filter ([`rrc_filter`]) unless that exceeds [`MAX_TAPS`].
 pub const RRC_SPAN: usize = 16;
 
+/// Span (symbols) of the WF RRC filter for roll-off `alpha`: [`RRC_SPAN`], longer for a small
+/// α (its slowly decaying tails): `max(16, ⌈4/α⌉)` — α 0.1 → 40 symbols. Trade-off: a longer
+/// filter is slower and its transients at the ends of the record are longer.
+pub fn rrc_span(alpha: f64) -> usize {
+    RRC_SPAN.max((4.0 / alpha.clamp(0.05, 1.0)).ceil() as usize)
+}
+
+/// `true` if the WF RRC filter fits for `sps` samples per symbol: at least [`RRC_SPAN`]
+/// symbols within [`MAX_TAPS`] taps (else the symbol rate is too low for the sample rate:
+/// decimate first). 65 537 taps: up to 4096 samples per symbol.
+pub fn rrc_fits(sps: f64) -> bool {
+    sps.is_finite() && 2 * ((RRC_SPAN as f64 * sps / 2.0).round() as usize) < MAX_TAPS
+}
+
 /// Taps of the WF RRC filter ([`rrc_filter`]) for `sps` samples per symbol: as [`rrc_taps`]
-/// over [`RRC_SPAN`] symbols, truncated to at most [`MAX_TAPS`] taps (very low symbol rates),
+/// over [`rrc_span`] symbols (the extra length of a small α capped at [`MAX_TAPS`] taps; the
+/// operation refuses rates where even [`RRC_SPAN`] symbols do not fit, [`rrc_fits`]),
 /// normalized to unit sum.
 pub fn rrc_filter_taps(sps: f64, alpha: f64) -> Vec<f64> {
     let sps = sps.max(1e-9);
-    let half = ((RRC_SPAN as f64 * sps / 2.0).round() as usize).clamp(1, (MAX_TAPS - 1) / 2);
+    let half = ((rrc_span(alpha) as f64 * sps / 2.0).round() as usize).clamp(1, (MAX_TAPS - 1) / 2);
     let h: Vec<f64> = (0..=2 * half)
         .map(|i| rrc((i as f64 - half as f64) / sps, alpha))
         .collect();
@@ -544,6 +559,15 @@ mod tests {
         // Huge sps: the filter is shortened to MAX_TAPS.
         assert!(rrc_filter_taps(48_000.0, 0.5).len() <= MAX_TAPS);
         assert_eq!(rrc_filter_taps(20.0, 0.5).len(), 2 * 160 + 1);
+        // A small α: 4/α symbols (α 0.1 → 40), still capped.
+        assert_eq!(rrc_span(0.1), 40);
+        assert_eq!(rrc_span(0.5), 16);
+        assert_eq!(rrc_filter_taps(20.0, 0.1).len(), 2 * 400 + 1);
+        assert_eq!(rrc_filter_taps(4096.0, 0.05).len(), MAX_TAPS);
+        // 16 symbols fit up to 4096 samples per symbol.
+        assert!(rrc_fits(4096.0));
+        assert!(!rrc_fits(4096.1));
+        assert!(!rrc_fits(f64::INFINITY));
     }
 
     #[test]

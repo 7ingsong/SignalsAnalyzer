@@ -337,7 +337,9 @@ impl OpKind {
             OpKind::Rrc => {
                 "RRC filter: zero-phase root-raised-cosine matched filter for Br with roll-off \
                  α (−3 dB at Br/2, nothing above (1 + α)·Br/2), DC gain 1, no time shift; \
-                 cleans the symbols of a PSK / FSK signal or a detector output."
+                 cleans the symbols of a PSK / FSK signal or a detector output. 16 symbols \
+                 long (4/α for α < 0.2: slower, longer transients at the ends); at most 4096 \
+                 samples per symbol."
             }
             OpKind::IsdCorrect => {
                 "ISD corrector: blind adaptive equalizer (AM = constant modulus, X^N = line of \
@@ -909,6 +911,9 @@ impl Operation {
                         num(sr / 2.0, 3)
                     ));
                 }
+                if let Some(br) = self.params.br {
+                    rrc_rate_ok(sr, br)?;
+                }
                 if let Some(a) = self.params.rrc
                     && !(a.is_finite() && (0.05..=1.0).contains(&a))
                 {
@@ -1321,6 +1326,7 @@ impl Operation {
                     p.br.or(parent.baud_rate.map(|b| b.value))
                         .filter(|b| b.is_finite() && *b > 0.0 && *b <= sr / 2.0)
                         .ok_or_else(|| OpError::Invalid("set Br first (br=…)".into()))?;
+                rrc_rate_ok(sr, br).map_err(OpError::Invalid)?;
                 let alpha = p.rrc.unwrap_or(0.5).clamp(0.05, 1.0);
                 rec.insert("br".into(), json!(br));
                 rec.insert("rrc".into(), json!(alpha));
@@ -1606,6 +1612,24 @@ impl Operation {
             label,
             params,
         })
+    }
+}
+
+/// The WF RRC filter needs at least 16 symbols within its longest length
+/// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
+fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
+    if sa_dsp::fir::rrc_fits(sr / br) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Br too low for this sample rate: resample (decimate) first (at least {} Bd at \
+             {} Hz)",
+            num(
+                sr * sa_dsp::fir::RRC_SPAN as f64 / (sa_dsp::fir::MAX_TAPS - 1) as f64,
+                3
+            ),
+            num(sr, 3)
+        ))
     }
 }
 
