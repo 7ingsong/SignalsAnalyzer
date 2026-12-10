@@ -1141,6 +1141,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 "confidence": r.confidence,
                 "rejected": r.rejected,
                 "tones": r.tones,
+                "tone_only": r.tone_only,
                 "reasons": r.reasons(),
             });
             writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;

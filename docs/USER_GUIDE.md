@@ -625,7 +625,10 @@ Known limits of the suggestion (generated test signals):
   1875 Hz: "6 @ 2200, medium" from an aliased X⁶ line at ≈ 13 samples per symbol; through
   multipath also at 5–7 samples per symbol, e.g. 9600 Hz, 1800 Bd, 1133 Hz: "4 @ 1950,
   medium").
-- Rect QPSK at 8000 Hz, 1800 Bd, 1550 Hz through multipath gives no suggestion.
+- Rect QPSK at 8000 Hz, 1800 Bd, 1550 Hz through multipath (2.2·Br of a rect pulse wider
+  than the band): with the H band 300–3300 Hz mostly "8 @ 1550, medium" (the right carrier,
+  the n-Ary twice too high: X⁴ lost its line to the clock rule) or a wrong low BPSK; on the
+  whole record mostly no suggestion. Check the n-Ary with PhasePlane.
 - 2400 Bd in a 300–3300 Hz band at 11025 Hz: 2·Br lies outside the band, the pulse shape
   cannot be told and a line at a clock multiple needs X^{2N} or a dominant line; carriers at
   multiples of Br/N (e.g. 8-PSK at 1500 or 2100 Hz) then give no suggestion.

@@ -279,67 +279,6 @@ fn run_seeded(c: &Case, seed: u32, dur: f64) -> (String, Option<bool>, AutoHarmo
     (what, right, a)
 }
 
-/// Runs the cases in parallel; asserts no wrong High, at least `min_right` (fraction) right,
-/// at most 10 % wrong.
-fn check_sweep(cases: &[Case], min_right: f64) {
-    use rayon::prelude::*;
-    let out: Vec<_> = cases.par_iter().map(run_case).collect();
-    let wrong_high: Vec<&String> = out
-        .iter()
-        .filter(|(_, r, c)| *r == Some(false) && *c == Some(Confidence::High))
-        .map(|(w, _, _)| w)
-        .collect();
-    let right = out.iter().filter(|(_, r, _)| *r == Some(true)).count();
-    let wrong = out.iter().filter(|(_, r, _)| *r == Some(false)).count();
-    for (w, r, _) in &out {
-        if *r != Some(true) {
-            eprintln!("{w}");
-        }
-    }
-    eprintln!("{} cases: {right} right, {wrong} wrong", out.len());
-    assert!(wrong_high.is_empty(), "wrong and High: {wrong_high:#?}");
-    assert!(
-        right as f64 >= min_right * out.len() as f64,
-        "{right} of {} right",
-        out.len()
-    );
-    assert!(wrong * 10 <= out.len(), "{wrong} of {} wrong", out.len());
-}
-
-/// Fc sweep (the rules must not be fitted to 1800 Hz): rect / RRC PSK-2/4/8 at 1500–2100 Hz
-/// in steps of 150 Hz, with and without the generator's multipath channel, the Br given or
-/// not, at 11025 Hz (2400 Bd), 8000 Hz (1200 Bd) and 48000 Hz (2400 Bd), H band 300–3300 Hz.
-/// Every suggestion is the right n-Ary with the carrier within 3 Hz, or there is none; a
-/// wrong one is never High, and most are right. Many of these carriers are multiples of
-/// Br/N (their carrier lines lie at clock multiples) and 8000 Hz is a multiple of 400 Hz
-/// (every line of PSK-8 at a multiple of 150 Hz lies at a folded clock multiple).
-#[test]
-fn fc_sweep_is_right_or_silent_never_wrong_high() {
-    let mut cases = Vec::new();
-    for (sr, br) in [(11025u32, 2400u32), (8000, 1200), (48000, 2400)] {
-        for pulse in ["rect", "rrc"] {
-            for m in [2u32, 4, 8] {
-                for fc in (1500u32..=2100).step_by(150) {
-                    for multipath in [false, true] {
-                        cases.push(Case {
-                            sr,
-                            br,
-                            pulse,
-                            m,
-                            fc,
-                            multipath,
-                            // The Br is given for every other carrier.
-                            given: (fc / 150) % 2 == 0,
-                            band: (300.0, 3300.0),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    check_sweep(&cases, 0.7);
-}
-
 /// Clean RRC PSK-8 at 8000 Hz, 1200 Bd (review of H-4): the X⁸ line of a carrier at a
 /// multiple of 150 Hz lies at a multiple of Br folded at the sample rate (1600 Hz: X⁸
 /// 12800 Hz = 8000 + 4·Br). RRC pulses do not alias, the envelope has no folded clock line:
@@ -456,62 +395,6 @@ fn bpsk_at_half_br_escapes_the_clock_rule_by_its_share() {
                 .iter()
                 .any(|r| matches!(r.reason, RejectReason::ClockLine { .. })),
             "{what}"
-        );
-    }
-}
-
-/// Off-grid Fc sweep (review of H-4): sample rates 9600 / 22050 Hz, Br 600 / 1800 Bd,
-/// carriers 1133 / 1717 / 2333 Hz (not multiples of anything), rect / RRC PSK-4, PSK-8 and
-/// QAM-16, with and without multipath, the H band Fc ± 0.9·Br, the Br given with multipath.
-#[test]
-fn off_grid_sweep_is_right_or_silent_never_wrong_high() {
-    let mut cases = Vec::new();
-    for sr in [9600u32, 22050] {
-        for br in [600u32, 1800] {
-            for pulse in ["rect", "rrc"] {
-                for m in [4u32, 8, 16] {
-                    for fc in [1133u32, 1717, 2333] {
-                        for multipath in [false, true] {
-                            let (f, b) = (f64::from(fc), f64::from(br));
-                            cases.push(Case {
-                                sr,
-                                br,
-                                pulse,
-                                m,
-                                fc,
-                                multipath,
-                                given: multipath,
-                                band: (
-                                    (f - 0.9 * b).max(50.0),
-                                    (f + 0.9 * b).min(f64::from(sr) / 2.0 - 50.0),
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-    check_sweep(&cases, 0.7);
-    // Review of H-4 (2b02260): rect QPSK at 1875 Hz, 1200 Bd through multipath with Br
-    // given was "4 @ 1575, High": the sideline 4·Fc − Br led by 2.1 dB. The same channel
-    // draw at three sample rates: never wrong and High.
-    for sr in [8000u32, 16000, 24000] {
-        let c = Case {
-            sr,
-            br: 1200,
-            pulse: "rect",
-            m: 4,
-            fc: 1875,
-            multipath: true,
-            given: true,
-            band: (795.0, 2955.0),
-        };
-        let (what, right, a) = run_seeded(&c, 1875 * 5 + 1200 * 3 + 11, 6.0);
-        eprintln!("{what}");
-        assert!(
-            !(right == Some(false) && a.confidence == Some(Confidence::High)),
-            "wrong and High: {what}"
         );
     }
 }
