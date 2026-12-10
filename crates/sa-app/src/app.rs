@@ -70,6 +70,8 @@ mod u19_tester_tests;
 #[cfg(test)]
 mod u19_tests;
 #[cfg(test)]
+mod u21_tester_tests;
+#[cfg(test)]
 mod u21_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
