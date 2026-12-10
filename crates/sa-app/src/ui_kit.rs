@@ -314,13 +314,24 @@ pub fn scroll_row<R>(
 ) -> ScrollRow<R> {
     let pending_key = id.with("row_bar_pending");
     let shown_key = id.with("row_bar_shown");
-    let pending: Option<f32> = ui.data_mut(|d| d.remove_temp(pending_key));
+    let pending: Option<(egui::Id, f32)> = ui.data_mut(|d| {
+        let p = d.get_temp(pending_key);
+        d.remove::<(egui::Id, f32)>(pending_key);
+        p
+    });
     let was_shown: bool = ui.data(|d| d.get_temp(shown_key)).unwrap_or(false);
     let mut area = egui::ScrollArea::horizontal()
         .id_salt(id)
         .auto_shrink([false, true])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    if let Some(x) = pending {
+    if let Some((area_id, x)) = pending {
+        // A move by our bar wins over a running fling or a smooth-scroll animation: egui 0.37
+        // keeps the fling velocity and the animation target private, so the area's state is
+        // reset to the default (velocity 0, no target; the rest is derived again in this
+        // frame, the bar of the area is hidden) before the new offset is set. macOS momentum
+        // wheel events that still arrive after the click scroll on from there, as with any
+        // scroll bar.
+        egui::scroll_area::State::default().store(ui.ctx(), area_id);
         area = area.horizontal_scroll_offset(x);
     }
     // The scope's rectangle is what the row takes in the layout (`inner_rect` is the whole
@@ -347,7 +358,7 @@ pub fn scroll_row<R>(
             f64::from(total),
         ) {
             // Applied by the scroll area in the next frame.
-            ui.data_mut(|d| d.insert_temp(pending_key, pos as f32));
+            ui.data_mut(|d| d.insert_temp(pending_key, (out.id, pos as f32)));
             ui.ctx().request_repaint();
         }
         rect
@@ -1265,5 +1276,61 @@ mod tests {
                 "dark {dark}: no light-green thumb"
             );
         }
+    }
+
+    /// U-22 review: a click on the bar's arrow while the row is still animating towards a
+    /// smooth-scroll target is not lost (the bar's position wins, the animation stops).
+    #[test]
+    fn u22_bar_click_wins_over_a_running_scroll_animation() {
+        let mut h = Harness::new();
+        let kick = std::cell::Cell::new(false);
+        let first = std::cell::Cell::new(Rect::NOTHING);
+        let bar = std::cell::Cell::new(None);
+        let mut f = |ui: &mut egui::Ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        egui::pos2(100.0, 100.0),
+                        egui::vec2(300.0, 300.0),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let out = scroll_row(&mut child, egui::Id::unique("u22_anim"), |ui| {
+                if kick.replace(false) {
+                    // A 2-second smooth scroll by 1000 points to the right.
+                    ui.scroll_with_delta_animation(
+                        Vec2::new(-1000.0, 0.0),
+                        egui::style::ScrollAnimation::new(1000.0, egui::Rangef::new(2.0, 2.0)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    for k in 0..200 {
+                        let r = ui.add_sized([40.0, 24.0], egui::Button::new(format!("{k}")));
+                        if k == 0 {
+                            first.set(r.rect);
+                        }
+                    }
+                });
+            });
+            bar.set(out.bar);
+        };
+        h.frame(Vec::new(), &mut f);
+        h.frame(Vec::new(), &mut f);
+        let x0 = first.get().left();
+        kick.set(true);
+        h.frame(Vec::new(), &mut f);
+        let b = bar.get().unwrap();
+        let arrow = egui::pos2(b.right() - BAR / 2.0, b.center().y);
+        h.click(arrow, PointerButton::Primary, &mut f);
+        // Well past the end of the animation.
+        for _ in 0..60 {
+            h.frame(Vec::new(), &mut f);
+        }
+        let moved = x0 - first.get().left();
+        assert!(moved > 1.0, "the click scrolled: {moved}");
+        assert!(
+            moved < 500.0,
+            "the animation went on to its target after the click: {moved}"
+        );
     }
 }

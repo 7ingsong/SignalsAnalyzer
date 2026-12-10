@@ -1021,8 +1021,14 @@ impl SonogramView {
         self.scrollbar(ui, plot);
         self.follow_markers(ui.ctx(), sel);
         lower(self, ui, sel, busy, &mut actions);
-        self.bottom_h =
-            (ui.cursor().top() - outer.bottom() + ui.spacing().item_spacing.y).max(30.0);
+        let bottom_h = (ui.cursor().top() - outer.bottom() + ui.spacing().item_spacing.y).max(30.0);
+        // The plot height of this frame used the last frame's `bottom_h`: when the part below
+        // the plot grows or shrinks (the toolbar's scroll bar appears or goes away, U-22),
+        // draw once more so the layout settles at once, not at the next input event.
+        if (bottom_h - self.bottom_h).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        self.bottom_h = bottom_h;
 
         // Parameter changes start a new generation; any change resumes a stopped computation.
         let params = self.params();
