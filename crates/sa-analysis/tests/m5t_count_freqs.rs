@@ -79,7 +79,8 @@ fn run_case(c: &Case, seed: u64, moff: f64) -> (Outcome, usize, f64, String) {
         Ok(cf) if cf.grid.n == c.n => Outcome::Ok,
         Ok(cf) if cf.grid.n == ident => Outcome::OkIdentifiable,
         Ok(cf) => Outcome::Wrong(cf.grid.n),
-        Err(CountFreqsError::NotOnLine(_)) => Outcome::Err("not on line"),
+        Err(CountFreqsError::NotOnLine { .. }) => Outcome::Err("not on line"),
+        Err(CountFreqsError::NoLines) => Outcome::Err("no lines"),
         Err(CountFreqsError::TooFew(_)) => Outcome::Err("too few"),
         Err(CountFreqsError::TooMany) => Outcome::Err("too many"),
         Err(CountFreqsError::MarkersTooClose) => Outcome::Err("too close"),
@@ -275,9 +276,12 @@ fn sa_style_errors_and_limits() {
     // Markers between lines.
     let e = histogram::count_freqs_values(&x, 1025.0, 1350.0).unwrap_err();
     println!("marker 1 off a line: {e}");
-    assert_eq!(e, CountFreqsError::NotOnLine(1));
+    assert!(
+        matches!(e, CountFreqsError::NotOnLine { marker: 1, .. }),
+        "{e:?}"
+    );
     let e = histogram::count_freqs_values(&x, 1350.0, 1025.0).unwrap_err();
-    assert!(matches!(e, CountFreqsError::NotOnLine(_)), "{e:?}");
+    assert!(matches!(e, CountFreqsError::NotOnLine { .. }), "{e:?}");
     // Markers on the same line / swapped order.
     assert_eq!(
         histogram::count_freqs_values(&x, 1100.0, 1100.0).unwrap_err(),

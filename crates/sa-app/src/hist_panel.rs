@@ -138,6 +138,36 @@ fn value(s: &Samples, comp: usize, i: usize) -> f32 {
     }
 }
 
+/// "Markers on the lines: a / b" when Count freqs snapped the H markers (D-32) by more than a
+/// display digit (0.005 of the value unit or 1e-4 of the span).
+fn snapped_text(markers: [Option<f64>; 2], snapped: (f64, f64)) -> Option<String> {
+    let [Some(m0), Some(m1)] = markers else {
+        return None;
+    };
+    let (g0, g1) = (m0.min(m1), m0.max(m1));
+    let eps = (1e-4 * (g1 - g0).abs()).min(0.005);
+    let moved = (snapped.0 - g0).abs().max((snapped.1 - g1).abs());
+    (moved > eps).then(|| {
+        format!(
+            "markers snapped to the lines: {} / {}",
+            fmt_freq(snapped.0, HZ_DEC),
+            fmt_freq(snapped.1, HZ_DEC)
+        )
+    })
+}
+
+/// The warning for a grid whose only channels are split pairs at both extremes (D-32).
+fn split_fsk2_text(shift: f64, hz: bool) -> String {
+    if hz {
+        format!(
+            "looks like FSK-2 with split tones (shift {})",
+            fmt_hz(shift, HZ_DEC)
+        )
+    } else {
+        format!("looks like FSK-2 with split tones (shift {shift:.4})")
+    }
+}
+
 /// Histogram of component `comp` of samples `[a, b)`: a real record is read in place; an
 /// I/Q one in chunks of [`CHUNK`] (two passes: range, then counts), never copied whole.
 fn comp_histogram(
@@ -520,6 +550,12 @@ impl HistPanel {
                                 if let Some(Ok(c)) = &self.result
                                     && self.manual.is_none()
                                 {
+                                    if let Some(s) = snapped_text(self.markers, c.markers) {
+                                        ui.label(txt(s));
+                                    }
+                                    if let Some(shift) = c.split_fsk2_shift {
+                                        ui.label(txt(split_fsk2_text(shift, hz)));
+                                    }
                                     if c.weak_midlines >= 2 {
                                         ui.label(txt(format!(
                                             "weak lines between channels: N may be {}",
@@ -588,5 +624,37 @@ impl HistPanel {
             self.label = None;
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-32: the label reports markers that Count freqs moved onto the lines.
+    #[test]
+    fn snapped_markers_are_reported() {
+        assert_eq!(snapped_text([None, Some(1.0)], (0.0, 1.0)), None);
+        // Swapped markers, unchanged values: nothing to report.
+        assert_eq!(
+            snapped_text([Some(2300.0), Some(1700.0)], (1700.0, 2300.0)),
+            None
+        );
+        assert_eq!(
+            snapped_text([Some(1703.4), Some(2300.0)], (1700.12, 2300.001)).as_deref(),
+            Some("markers snapped to the lines: 1700.12 / 2300.00")
+        );
+    }
+
+    #[test]
+    fn split_fsk2_warning() {
+        assert!(
+            split_fsk2_text(300.0, true)
+                .starts_with("looks like FSK-2 with split tones (shift 300")
+        );
+        assert_eq!(
+            split_fsk2_text(0.25, false),
+            "looks like FSK-2 with split tones (shift 0.2500)"
+        );
     }
 }

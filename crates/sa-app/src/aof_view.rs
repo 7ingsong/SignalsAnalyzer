@@ -186,7 +186,20 @@ impl AofWin {
                     .range(0.0..=1.0)
                     .speed(0.01),
             )
-            .on_hover_text("Blocks with a lower one-tone quality are left out of the histogram");
+            .on_hover_text(
+                "Blocks with a lower one-tone quality are left out of the histogram (with Auto: \
+                 the first value tried)",
+            );
+            ui.checkbox(&mut self.params.auto_quality, "Auto")
+                .on_hover_text(
+                    "Adaptive quality (D-32): when fewer than a quarter of the blocks reach the \
+                     min quality, it is relaxed to 0.7, 0.6, 0.5; the value used is shown with \
+                     the result. Off: the min quality is a fixed value.",
+                );
+            if let Some(r) = &self.result {
+                ui.label(quality_label(r))
+                    .on_hover_text(r.quality.describe());
+            }
             let running = self.job.is_some();
             if ui
                 .add_enabled(!running, egui::Button::new("▶ Start"))
@@ -406,6 +419,28 @@ impl AofWin {
     }
 }
 
+/// The quality threshold used by a result (D-32), e.g. `used q ≥ 0.50 (auto, relaxed)`:
+/// orange when the adaptive threshold was relaxed below the requested one.
+fn quality_label(r: &AofResult) -> RichText {
+    let q = &r.quality;
+    let t = format!(
+        "used q ≥ {:.2}{}",
+        q.used,
+        if q.relaxed() {
+            " (auto, relaxed)"
+        } else if q.auto {
+            " (auto)"
+        } else {
+            ""
+        }
+    );
+    if q.relaxed() {
+        RichText::new(t).color(Color32::from_rgb(255, 170, 60))
+    } else {
+        RichText::new(t).weak()
+    }
+}
+
 /// Time and frequency extent of the AOF points (the full view of the scatter), with a 2 %
 /// margin so the outermost points are not on the frame.
 fn extent(points: &[aof::AofPoint]) -> Option<((f64, f64), (f64, f64))> {
@@ -447,5 +482,41 @@ mod tests {
         let ((t0, t1), (f0, f1)) = extent(&pts).unwrap();
         assert!(t0 < 1.0 && t1 > 2.0 && f0 < 100.0 && f1 > 300.0);
         assert!((t1 - t0 - 1.04).abs() < 1e-9);
+    }
+
+    /// D-32: a new AOF window uses the adaptive quality; a run whose blocks mostly fall below
+    /// 0.8 is analysed at a relaxed threshold, which the toolbar shows.
+    #[test]
+    fn default_quality_is_adaptive_and_shown() {
+        let p = aof::default_params(8000.0, None);
+        assert!(p.auto_quality);
+        assert_eq!(p.min_quality, 0.8);
+        // 10 % of the blocks at 0.9, 40 % at 0.55: relaxed to 0.5.
+        let pts: Vec<aof::AofPoint> = (0..1000)
+            .map(|i| aof::AofPoint {
+                t: i as f64 * 1e-3,
+                f: if i % 2 == 0 { 1000.0 } else { 1200.0 },
+                q: if i % 10 == 0 {
+                    0.9
+                } else if i % 10 < 5 {
+                    0.55
+                } else {
+                    0.2
+                },
+            })
+            .collect();
+        let r = aof::analyse(pts.clone(), (900.0, 1300.0), (0, 8000), 8000.0, p);
+        assert_eq!(r.quality.used, 0.5);
+        assert_eq!(r.params.min_quality, 0.5);
+        let l = quality_label(&r);
+        assert_eq!(l.text(), "used q ≥ 0.50 (auto, relaxed)");
+        // Auto off: the threshold stays.
+        let fixed = aof::AofParams {
+            auto_quality: false,
+            ..p
+        };
+        let r = aof::analyse(pts, (900.0, 1300.0), (0, 8000), 8000.0, fixed);
+        assert_eq!(r.quality.used, 0.8);
+        assert_eq!(quality_label(&r).text(), "used q ≥ 0.80");
     }
 }

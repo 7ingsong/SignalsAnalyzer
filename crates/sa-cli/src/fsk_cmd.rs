@@ -88,9 +88,11 @@ pub struct AofArgs {
     /// Br (for the default block length).
     #[arg(long)]
     br: Option<f64>,
-    /// Smallest block quality for the histogram (0…1).
-    #[arg(long, default_value_t = 0.8)]
-    min_quality: f64,
+    /// Smallest block quality for the histogram (0…1), fixed. Default: adaptive — 0.8,
+    /// relaxed to 0.7, 0.6, 0.5 while fewer than a quarter of the blocks reach it (the value
+    /// used is printed).
+    #[arg(long)]
+    min_quality: Option<f64>,
     /// Print the histogram mode result (tones, spacing) — always computed; with --hist the
     /// histogram peaks are listed too.
     #[arg(long)]
@@ -128,15 +130,7 @@ pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
     let sr = d.signal.info.sample_rate;
     let sel = cli_selection(sr, a.time, Some(a.freq));
     let br = a.br.or(d.params.baud_rate.map(|b| b.value));
-    let mut p = aof::default_params(sr, br);
-    if let Some(l) = a.block {
-        p.block = l;
-        p.step = (l / 4).max(1);
-    }
-    if let Some(s) = a.step {
-        p.step = s;
-    }
-    p.min_quality = a.min_quality;
+    let p = aof_params(sr, br, a.block, a.step, a.min_quality)?;
     let r = aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
     if let Some(path) = &a.csv {
         std::fs::write(path, export::aof_points_table(&r).to_csv())?;
@@ -150,29 +144,70 @@ pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
         return print_csv(out, &t);
     }
     if a.json || a.out_format == TableFormat::Json {
-        let v = serde_json::json!({
-            "points": r.points.len(),
-            "block": r.params.block,
-            "step": r.params.step,
-            "band": r.band,
-            "tones": r.tones,
-            "peaks": if a.hist { serde_json::to_value(&r.peaks)? } else { serde_json::Value::Null },
-            "min_element_s": r.min_element_s,
-            "suggested_block": r.suggested_block,
-        });
+        let v = aof_json(&r, a.hist)?;
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         return Ok(());
     }
+    print_aof(out, &r, a.hist)
+}
+
+/// AOF parameters of the CLI: L / S (default ⅓ symbol with Br, else 2 ms; S = L/4) and the
+/// quality threshold (`None`: adaptive from 0.8, D-32; a value: fixed).
+fn aof_params(
+    sr: f64,
+    br: Option<f64>,
+    block: Option<usize>,
+    step: Option<usize>,
+    min_quality: Option<f64>,
+) -> Result<aof::AofParams> {
+    let mut p = aof::default_params(sr, br);
+    if let Some(l) = block {
+        p.block = l;
+        p.step = (l / 4).max(1);
+    }
+    if let Some(s) = step {
+        p.step = s;
+    }
+    if let Some(q) = min_quality {
+        if !(0.0..=1.0).contains(&q) {
+            bail!("--min-quality must be within 0…1");
+        }
+        p.min_quality = q;
+        p.auto_quality = false;
+    }
+    Ok(p)
+}
+
+/// The JSON of an AOF result (without the points).
+fn aof_json(r: &aof::AofResult, hist: bool) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "points": r.points.len(),
+        "block": r.params.block,
+        "step": r.params.step,
+        "band": r.band,
+        "min_quality": r.quality.used,
+        "auto_quality": r.quality.auto,
+        "quality": r.quality,
+        "tones": r.tones,
+        "peaks": if hist { serde_json::to_value(&r.peaks)? } else { serde_json::Value::Null },
+        "min_element_s": r.min_element_s,
+        "suggested_block": r.suggested_block,
+    }))
+}
+
+/// The text report of an AOF result.
+fn print_aof(out: &mut impl Write, r: &aof::AofResult, hist: bool) -> Result<()> {
     writeln!(
         out,
         "AOF: {} points (L {} samples = {:.3} ms, S {}), band {:.2}–{:.2} Hz",
         r.points.len(),
         r.params.block,
-        1000.0 * r.params.block as f64 / sr,
+        1000.0 * r.params.block as f64 / r.sr,
         r.params.step,
         r.band.0,
         r.band.1
     )?;
+    writeln!(out, "Quality: {}", r.quality.describe())?;
     let t = &r.tones;
     writeln!(
         out,
@@ -186,7 +221,7 @@ pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
     for (f, c) in t.tones.iter().zip(&t.counts) {
         writeln!(out, "  {f:.3} Hz  ({c} points)")?;
     }
-    if a.hist {
+    if hist {
         for p in &r.peaks {
             writeln!(out, "  peak {:.3} Hz, mass {:.0}", p.pos, p.mass)?;
         }
@@ -204,25 +239,55 @@ pub fn run_aof(a: &AofArgs, out: &mut impl Write) -> Result<()> {
 
 #[derive(Debug, Args)]
 pub struct CountFreqsArgs {
-    /// Input file: a discriminator output (phase detector) or any WF signal.
+    /// Input file: a discriminator output (phase detector) or any WF signal; with --from-aof
+    /// the recording itself (real or I/Q).
     file: PathBuf,
     #[command(flatten)]
     raw: RawArgs,
     /// WAV channel to load (0 = L).
     #[arg(long, default_value_t = 0)]
     channel: u16,
-    /// Marker on the lowest channel (value units: Hz for a phase-detector output).
-    #[arg(long, allow_negative_numbers = true)]
-    lo: f64,
+    /// Marker on the lowest channel (value units: Hz for a phase-detector output). Snapped
+    /// to the nearest line within 25 % of the line spacing.
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        required_unless_present = "from_aof"
+    )]
+    lo: Option<f64>,
     /// Marker on the highest channel.
-    #[arg(long, allow_negative_numbers = true)]
-    hi: f64,
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        required_unless_present = "from_aof"
+    )]
+    hi: Option<f64>,
     /// V markers: time interval A:B in seconds.
     #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     time: Option<(f64, f64)>,
     /// Treat the values as Hz even without Signals Analyzer metadata.
     #[arg(long)]
     hz: bool,
+    /// Markers from AOF (D-32): run AOF on the recording in the --f band, run the phase
+    /// detector on the same band and fragment, and count the frequencies of its output
+    /// between AOF's extreme tones (snapped to the lines). One report: AOF tones / spacing
+    /// and the Count freqs grid.
+    #[arg(long, conflicts_with_all = ["lo", "hi", "hz"], requires = "freq")]
+    from_aof: bool,
+    /// --from-aof: H band of the signal, LO:HI in Hz (AOF and the phase detector).
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true,
+          requires = "from_aof")]
+    freq: Option<(f64, f64)>,
+    /// --from-aof: Br (AOF block ⅓ symbol, phase-detector LPF; default: the file's Br, else
+    /// AOF's minimum element for the LPF).
+    #[arg(long, requires = "from_aof")]
+    br: Option<f64>,
+    /// --from-aof: AOF block length L in samples.
+    #[arg(long, requires = "from_aof")]
+    block: Option<usize>,
+    /// --from-aof: fixed AOF quality threshold (default: adaptive, as `sa aof`).
+    #[arg(long, requires = "from_aof")]
+    min_quality: Option<f64>,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -231,77 +296,302 @@ pub struct CountFreqsArgs {
     out_format: TableFormat,
 }
 
+/// The JSON of a Count freqs result: `ok`, the grid, the snapped markers and the markers
+/// given, or the error.
+fn count_freqs_json(
+    r: &Result<histogram::CountFreqs, histogram::CountFreqsError>,
+    hz: bool,
+    given: (f64, f64),
+) -> serde_json::Value {
+    match r {
+        Ok(c) => serde_json::json!({
+            "ok": true, "grid": c.grid.n, "step": c.grid.step, "hz_scale": hz,
+            "start": c.grid.start, "channels": c.grid.channels,
+            "rms_residual_steps": c.grid.rms_residual, "markers": c.markers,
+            "markers_given": given,
+            "ambiguous": !c.alternatives.is_empty(), "alternatives": c.alternatives,
+            "weak_midlines": c.weak_midlines,
+            "split_fsk2_shift": c.split_fsk2_shift,
+        }),
+        Err(e) => serde_json::json!({
+            "ok": false, "error": e.to_string(), "hz_scale": hz, "markers_given": given,
+        }),
+    }
+}
+
+/// The text report of a Count freqs result.
+fn print_count_freqs(
+    out: &mut impl Write,
+    c: &histogram::CountFreqs,
+    hz: bool,
+    given: (f64, f64),
+) -> Result<()> {
+    let unit = if hz { " Hz" } else { "" };
+    writeln!(out, "Count freqs: grid of {} frequencies", c.grid.n)?;
+    if hz {
+        writeln!(out, "  Δf {:.4}{unit}", c.grid.step)?;
+    } else {
+        writeln!(
+            out,
+            "  step {:.6} (unitless: the file has no Hz scale; use --hz for a \
+             phase-detector output without metadata)",
+            c.grid.step
+        )?;
+    }
+    writeln!(
+        out,
+        "  first line {:.4}{unit}, {} channels occupied ({:.0} %), fit RMS {:.3} steps",
+        c.grid.start,
+        c.grid.channels.len(),
+        100.0 * c.grid.channels.len() as f64 / c.grid.n as f64,
+        c.grid.rms_residual
+    )?;
+    let (g0, g1) = (given.0.min(given.1), given.0.max(given.1));
+    let moved = (c.markers.0 - g0).abs().max((c.markers.1 - g1).abs());
+    if moved > 1e-9 * (g1 - g0).abs().max(1e-300) {
+        writeln!(
+            out,
+            "  markers snapped to the lines: {:.4} / {:.4}{unit} (given {g0:.4} / {g1:.4})",
+            c.markers.0, c.markers.1
+        )?;
+    }
+    if let Some(shift) = c.split_fsk2_shift {
+        writeln!(
+            out,
+            "  warning: looks like FSK-2 with split tones (shift {shift:.3}{unit})"
+        )?;
+    }
+    if c.weak_midlines >= 2 {
+        writeln!(
+            out,
+            "  warning: weak lines between channels ({}): N may be {}",
+            c.weak_midlines,
+            2 * c.grid.n - 1
+        )?;
+    }
+    if !c.alternatives.is_empty() {
+        writeln!(
+            out,
+            "  warning: ambiguous — grids of {:?} fit about as well (more lines or a \
+             longer fragment needed)",
+            c.alternatives
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
     let d = load_doc(&a.file, &a.raw, a.channel)?;
+    if a.from_aof {
+        return count_freqs_from_aof(a, d, out);
+    }
     if d.signal.samples.kind() == sa_core::SignalKind::Complex {
         // Not the I component's histogram: Count freqs works on the phase detector's output.
         bail!("Count freqs: {}", fsk::demod::IQ_INPUT_MSG);
     }
+    let (Some(lo), Some(hi)) = (a.lo, a.hi) else {
+        bail!("give --lo and --hi (the markers on the extreme channels), or --from-aof");
+    };
     let x = real_values(&d.signal);
     let sel = cli_selection(d.signal.info.sample_rate, a.time, None);
     let (s0, s1) = sel.time_clamped(x.len()).unwrap_or((0, x.len()));
     let hz = a.hz || d.params.hz_scale;
-    let r = histogram::count_freqs_values(&x[s0..s1], a.lo, a.hi);
+    let r = histogram::count_freqs_values(&x[s0..s1], lo, hi);
     if a.out_format == TableFormat::Csv {
         let c = r.map_err(|e| anyhow::anyhow!("Count freqs: {e}"))?;
         return print_csv(out, &export::count_freqs_table(&c.grid, &c.peaks, hz));
     }
     if a.json || a.out_format == TableFormat::Json {
-        let v = match &r {
-            Ok(c) => serde_json::json!({
-                "ok": true, "grid": c.grid.n, "step": c.grid.step, "hz_scale": hz,
-                "start": c.grid.start, "channels": c.grid.channels,
-                "rms_residual_steps": c.grid.rms_residual, "markers": c.markers,
-                "ambiguous": !c.alternatives.is_empty(), "alternatives": c.alternatives,
-                "weak_midlines": c.weak_midlines,
-            }),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-        };
+        let v = count_freqs_json(&r, hz, (lo, hi));
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
-        return Ok(());
+        // A failure is a failure in every output mode (non-zero exit, D-32).
+        return r
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Count freqs: {e}"));
     }
     match r {
-        Ok(c) => {
-            let unit = if hz { " Hz" } else { "" };
-            writeln!(out, "Count freqs: grid of {} frequencies", c.grid.n)?;
-            if hz {
-                writeln!(out, "  Δf {:.4}{unit}", c.grid.step)?;
-            } else {
-                writeln!(
-                    out,
-                    "  step {:.6} (unitless: the file has no Hz scale; use --hz for a \
-                     phase-detector output without metadata)",
-                    c.grid.step
-                )?;
-            }
-            writeln!(
-                out,
-                "  first line {:.4}{unit}, {} channels occupied ({:.0} %), fit RMS {:.3} steps",
-                c.grid.start,
-                c.grid.channels.len(),
-                100.0 * c.grid.channels.len() as f64 / c.grid.n as f64,
-                c.grid.rms_residual
-            )?;
-            if c.weak_midlines >= 2 {
-                writeln!(
-                    out,
-                    "  warning: weak lines between channels ({}): N may be {}",
-                    c.weak_midlines,
-                    2 * c.grid.n - 1
-                )?;
-            }
-            if !c.alternatives.is_empty() {
-                writeln!(
-                    out,
-                    "  warning: ambiguous — grids of {:?} fit about as well (more lines or a \
-                     longer fragment needed)",
-                    c.alternatives
-                )?;
-            }
-            Ok(())
-        }
+        Ok(c) => print_count_freqs(out, &c, hz, (lo, hi)),
         Err(e) => bail!("Count freqs: {e}"),
     }
+}
+
+/// `sa count-freqs --from-aof` (D-32): AOF → extreme tones → phase detector → Count freqs.
+fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::{OpKind, Operation};
+    let json = a.json || a.out_format == TableFormat::Json;
+    // A failure before Count freqs runs: in JSON mode `{ok: false, error, aof}` too (D-32).
+    let fail = |out: &mut dyn Write, e: anyhow::Error, r: Option<&aof::AofResult>| -> Result<()> {
+        if json {
+            let v = serde_json::json!({
+                "ok": false,
+                "error": format!("{e:#}"),
+                "aof": r.map(|r| aof_json(r, false)).transpose()?,
+                "count_freqs": serde_json::Value::Null,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        }
+        Err(e)
+    };
+    if d.params.hz_scale {
+        return fail(
+            out,
+            anyhow::anyhow!(
+                "--from-aof runs AOF and the phase detector on the recording, and this file is \
+                 already a phase-detector output: give the recording, or put --lo / --hi on \
+                 the lines"
+            ),
+            None,
+        );
+    }
+    let Some(band) = a.freq else {
+        return fail(
+            out,
+            anyhow::anyhow!("--from-aof needs --f LO:HI (the H band of the signal)"),
+            None,
+        );
+    };
+    let sr = d.signal.info.sample_rate;
+    let sel = cli_selection(sr, a.time, Some(band));
+    let br = a.br.or(d.params.baud_rate.map(|b| b.value));
+    let r = match aof_params(sr, br, a.block, None, a.min_quality).and_then(|p| {
+        aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))
+    }) {
+        Ok(r) => r,
+        Err(e) => return fail(out, e, None),
+    };
+    let t = &r.tones;
+    let (Some(&lo), Some(&hi)) = (t.tones.first(), t.tones.last()) else {
+        let e = anyhow::anyhow!("AOF found no tones in the band ({})", r.quality.describe());
+        return fail(out, e, Some(&r));
+    };
+    if t.tones.len() < 2 {
+        let e = anyhow::anyhow!(
+            "AOF found one tone only ({lo:.3} Hz, {}): no grid to count",
+            r.quality.describe()
+        );
+        return fail(out, e, Some(&r));
+    }
+    if t.tones.len() == 2 {
+        // FSK-2: two tones are no grid (Count freqs would only fit noise bumps between them).
+        let shift = hi - lo;
+        if a.out_format == TableFormat::Csv {
+            return print_csv(out, &export::aof_tones_table(&r));
+        }
+        if json {
+            let v = serde_json::json!({
+                "ok": true,
+                "aof": aof_json(&r, false)?,
+                "fsk2": {"tones": [lo, hi], "shift": shift},
+                "count_freqs": serde_json::Value::Null,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            return Ok(());
+        }
+        print_aof(out, &r, false)?;
+        writeln!(out, "FSK-2, shift {shift:.3} Hz: no grid to count")?;
+        return Ok(());
+    }
+    // The phase detector of the same band and fragment; its LPF from Br (given, or the
+    // file's), else from AOF's minimum element, an upper bound of Br (the shortest element is
+    // at least that long, so the LPF is never too low).
+    let lpf_bound = match br {
+        Some(_) => None,
+        None => match min_element_br_bound(&d.signal, &sel, &r, a.min_quality) {
+            Ok(b) => b,
+            Err(e) => return fail(out, e, Some(&r)),
+        },
+    };
+    let pd_br = br.or(lpf_bound.map(|(b, _)| b));
+    let mut op = Operation::new(OpKind::PhaseDetector);
+    op.params.br = pd_br;
+    // n-Ary (LPF factor) only when the grid is the tones themselves.
+    op.params.n_ary = t
+        .grid
+        .as_ref()
+        .filter(|g| g.n == t.tones.len())
+        .map(|g| g.n as u32);
+    let pd = match op
+        .apply(&d.signal, &sel, &d.params, &sa_dsp::no_progress)
+        .map_err(|e| op_error("phase detector", e))
+    {
+        Ok(pd) => pd,
+        Err(e) => return fail(out, e, Some(&r)),
+    };
+    let lpf = pd
+        .record
+        .params
+        .get("lpf_hz")
+        .and_then(serde_json::Value::as_f64);
+    let x = real_values(&pd.signal);
+    let c = histogram::count_freqs_values(&x, lo, hi);
+    if a.out_format == TableFormat::Csv {
+        let c = c.map_err(|e| anyhow::anyhow!("Count freqs: {e}"))?;
+        return print_csv(out, &export::count_freqs_table(&c.grid, &c.peaks, true));
+    }
+    if json {
+        let v = serde_json::json!({
+            "ok": c.is_ok(),
+            "aof": aof_json(&r, false)?,
+            "phase_detector": {
+                "band": band, "br": br, "lpf_br_upper_bound": lpf_bound.map(|x| x.0),
+                "lpf_br_block": lpf_bound.map(|x| x.1), "lpf_hz": lpf,
+            },
+            "count_freqs": count_freqs_json(&c, true, (lo, hi)),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return c
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Count freqs: {e}"));
+    }
+    print_aof(out, &r, false)?;
+    writeln!(
+        out,
+        "Phase detector {:.2}–{:.2} Hz, {}",
+        band.0.min(band.1),
+        band.0.max(band.1),
+        match (pd_br, lpf, lpf_bound) {
+            (Some(b), Some(f), None) => format!("Br {b:.3} Bd → LPF {f:.1} Hz"),
+            (Some(b), Some(f), Some((_, l))) =>
+                format!("Br ≤ {b:.3} Bd (AOF minimum element, L {l} samples) → LPF {f:.1} Hz"),
+            _ => "no LPF (Br unknown)".into(),
+        }
+    )?;
+    writeln!(
+        out,
+        "Markers from AOF's extreme tones: {lo:.3} / {hi:.3} Hz"
+    )?;
+    match c {
+        Ok(c) => print_count_freqs(out, &c, true, (lo, hi)),
+        Err(e) => bail!("Count freqs: {e}"),
+    }
+}
+
+/// `--from-aof` without Br: an upper bound of Br from AOF's minimum element (`1/min element`)
+/// and the block length it was measured with. The element is never shorter than the block,
+/// so when it is below 3 blocks it may be limited by the block: AOF runs once more with the
+/// recommended block (⅓ of the element). That result is used only when it is not
+/// block-limited itself (at least 3 of its blocks) — on noisy signals shorter blocks break the
+/// runs and the "element" shrinks with the block, so the first, conservative bound stays.
+fn min_element_br_bound(
+    sig: &Signal,
+    sel: &sa_core::Selection,
+    r: &aof::AofResult,
+    min_quality: Option<f64>,
+) -> Result<Option<(f64, usize)>> {
+    let sr = r.sr;
+    let l = r.params.block;
+    let Some(m) = r.min_element_s.filter(|m| *m > 0.0) else {
+        return Ok(None);
+    };
+    let nl = ((m * sr / 3.0).round() as usize).max(4);
+    if m * sr < 3.0 * l as f64 && nl < l {
+        let p = aof_params(sr, None, Some(nl), None, min_quality)?;
+        let r2 = aof::aof(sig, sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
+        if let Some(m2) = r2.min_element_s.filter(|m2| *m2 * sr >= 3.0 * nl as f64) {
+            return Ok(Some((1.0 / m2.min(m), nl)));
+        }
+    }
+    Ok(Some((1.0 / m, l)))
 }
 
 #[derive(Debug, Args)]

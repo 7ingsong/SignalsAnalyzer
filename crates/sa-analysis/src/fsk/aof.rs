@@ -15,15 +15,23 @@
 //! has no grid error — a clean tone reads within 0.01 Hz even for 16-sample blocks.
 //! The block **quality** `q = P(ω̂)/(L·Σ|z_n|²) ∈ [0, 1]` is 1 for a pure tone and drops for
 //! blocks that straddle a frequency change or are noisy; the histogram uses blocks with
-//! `q ≥ min_quality` only.
+//! `q ≥ min_quality` only. By default the threshold is adaptive (D-32, [`choose_quality`]):
+//! 0.8, relaxed to 0.7, 0.6, 0.5 while fewer than a quarter of the blocks reach it — on
+//! wide-band real MFSK (a 17-tone modem in a 44 kHz band, blocks of ≈ 0.8 symbol) only ≈ 3 %
+//! of the blocks reach 0.8 and the histogram shows 5 of 17 tones; at 0.5 (33 %) 16 tones on
+//! the 17-line grid.
 //!
 //! # Histogram mode (A-3)
 //! The block frequencies (q ≥ `min_quality`) form a histogram over the H band. Its peaks
-//! ([`super::histogram::find_peaks_auto`]) are the tones; each tone frequency is refined as
+//! ([`super::histogram::find_peaks_auto`], above 5 % of the strongest — of the second
+//! strongest when an idle tone is over 4× it — new peaks then only on the grid of the
+//! first ones, D-32) are the tones; each tone frequency is refined as
 //! the median of the block frequencies within ±1.5 HWHM of the histogram mode (at most ¼ of
 //! the distance to a neighbour). The tone
 //! spacing comes from a least-squares fit of a regular grid to the tones (the smallest grid
-//! on which all tones lie within 20 % of a step), so missing tones do not matter. Target
+//! on which all tones lie within 20 % of a step), so missing tones do not matter. A grid finer
+//! than a quarter of the closest tone spacing (a fine grid passing near a few noisy tones) is
+//! refitted with a tolerance of 15 % of that spacing, else no spacing is reported (D-32). Target
 //! (A-3): spacing ±1 Hz; on a BUL-DIPLO-like 8-tone signal (240.18 Bd, 242 Hz) the test reads
 //! within 0.2 Hz at 20 dB.
 //!
@@ -48,8 +56,16 @@ pub struct AofParams {
     pub block: usize,
     /// Step S between blocks, samples (≥ 1).
     pub step: usize,
-    /// Smallest block quality used by the histogram and the tone analysis.
+    /// Smallest block quality used by the histogram and the tone analysis (with
+    /// `auto_quality`: the first value tried).
     pub min_quality: f64,
+    /// Adaptive quality threshold (D-32, the default): when fewer than
+    /// [`AUTO_MIN_GOOD_FRACTION`] of the blocks reach
+    /// `min_quality`, it is relaxed step-wise ([`AUTO_QUALITY_STEPS`], down to 0.5); the value
+    /// used is [`AofResult::quality`]. `false`: `min_quality` is a fixed value. Settings saved
+    /// before D-32 (no field) keep their fixed value.
+    #[serde(default)]
+    pub auto_quality: bool,
     /// Histogram bin width in Hz (default: H bandwidth / 4000, at least 0.05 Hz).
     pub bin_hz: Option<f64>,
 }
@@ -59,10 +75,139 @@ impl Default for AofParams {
         AofParams {
             block: 32,
             step: 8,
-            min_quality: 0.8,
+            min_quality: DEFAULT_MIN_QUALITY,
+            auto_quality: true,
             bin_hz: None,
         }
     }
+}
+
+/// First (and, without `auto_quality`, the default fixed) quality threshold.
+pub const DEFAULT_MIN_QUALITY: f64 = 0.8;
+/// Thresholds tried by the adaptive quality, in order (those below the requested one).
+pub const AUTO_QUALITY_STEPS: [f64; 3] = [0.7, 0.6, 0.5];
+/// The adaptive quality accepts a threshold when at least this fraction of the blocks
+/// reaches it. A keyed signal analysed with L ≈ ⅓ symbol keeps 50–100 % of its blocks at 0.8;
+/// on wide-band real MFSK (blocks near the symbol length, noise of a wide H band) only a few
+/// % do, and the histogram then misses most tones.
+pub const AUTO_MIN_GOOD_FRACTION: f64 = 0.25;
+/// … and at least this many blocks — never more than that fraction of the blocks, so a short
+/// fragment whose blocks mostly pass is not relaxed.
+pub const AUTO_MIN_GOOD_POINTS: usize = 50;
+
+/// Peaks of the AOF histogram below this fraction of the strongest are dropped before
+/// [`histogram::significance_floor`] (bumps of the blocks straddling transitions). When the
+/// strongest peak is more than [`AOF_IDLE_RATIO`] times the second (an idle tone), the
+/// fraction is taken of the second instead (see [`AOF_IDLE_MAX_PEAKS`]), so the idle tone
+/// does not hide the others (D-32).
+pub const AOF_PEAK_REL: f64 = 0.05;
+
+/// See [`AOF_PEAK_REL`].
+pub const AOF_IDLE_RATIO: f64 = 4.0;
+
+/// The idle-tone search of [`AOF_PEAK_REL`] takes every new peak when the first pass found at
+/// most this many; with more, only the new peaks on their tone grid.
+pub const AOF_IDLE_MAX_PEAKS: usize = 3;
+
+/// The quality threshold actually used (D-32).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QualityChoice {
+    /// Threshold used for the histogram and the tones.
+    pub used: f64,
+    /// Threshold requested (`AofParams::min_quality`).
+    pub requested: f64,
+    /// Adaptive (`AofParams::auto_quality`).
+    pub auto: bool,
+    /// Fraction of the blocks with `q ≥ used`.
+    pub good_fraction: f64,
+    /// Fraction of the blocks with `q ≥ requested`.
+    pub requested_fraction: f64,
+}
+
+impl Default for QualityChoice {
+    fn default() -> Self {
+        QualityChoice {
+            used: DEFAULT_MIN_QUALITY,
+            requested: DEFAULT_MIN_QUALITY,
+            auto: false,
+            good_fraction: 0.0,
+            requested_fraction: 0.0,
+        }
+    }
+}
+
+impl QualityChoice {
+    /// The threshold was relaxed below the requested one.
+    pub fn relaxed(&self) -> bool {
+        self.used < self.requested
+    }
+
+    /// One-line description, e.g. `q ≥ 0.50 (auto, relaxed from 0.80: 3.4 % of the blocks)`.
+    pub fn describe(&self) -> String {
+        let mut s = format!("q ≥ {:.2}", self.used);
+        if self.relaxed() {
+            s.push_str(&format!(
+                " (auto, relaxed from {:.2}: {:.1} % of the blocks reached it; {:.1} % used)",
+                self.requested,
+                100.0 * self.requested_fraction,
+                100.0 * self.good_fraction
+            ));
+        } else if self.auto {
+            s.push_str(&format!(
+                " (auto; {:.1} % of the blocks)",
+                100.0 * self.good_fraction
+            ));
+        } else {
+            s.push_str(&format!(
+                " (fixed; {:.1} % of the blocks)",
+                100.0 * self.good_fraction
+            ));
+        }
+        s
+    }
+}
+
+/// Choose the quality threshold for `points` (D-32): `requested`, or with `auto` the first of
+/// `requested`, then [`AUTO_QUALITY_STEPS`] below it, that keeps at least
+/// [`AUTO_MIN_GOOD_FRACTION`] of the blocks and min([`AUTO_MIN_GOOD_POINTS`], ¼ of them) (the last
+/// step, 0.5, when none does).
+pub fn choose_quality(points: &[AofPoint], requested: f64, auto: bool) -> QualityChoice {
+    let n = points.len();
+    let frac = |t: f64| {
+        if n == 0 {
+            0.0
+        } else {
+            points.iter().filter(|p| f64::from(p.q) >= t).count() as f64 / n as f64
+        }
+    };
+    let requested_fraction = frac(requested);
+    let mut c = QualityChoice {
+        used: requested,
+        requested,
+        auto,
+        good_fraction: requested_fraction,
+        requested_fraction,
+    };
+    if !auto || n == 0 {
+        return c;
+    }
+    let need = |f: f64| {
+        let good = (f * n as f64).round() as usize;
+        let min_good =
+            AUTO_MIN_GOOD_POINTS.min((AUTO_MIN_GOOD_FRACTION * n as f64).ceil() as usize);
+        f >= AUTO_MIN_GOOD_FRACTION && good >= min_good
+    };
+    if need(requested_fraction) {
+        return c;
+    }
+    for &t in AUTO_QUALITY_STEPS.iter().filter(|&&t| t < requested) {
+        c.used = t;
+        c.good_fraction = frac(t);
+        if need(c.good_fraction) {
+            break;
+        }
+    }
+    c
 }
 
 /// Largest number of AOF points of one run.
@@ -103,8 +248,11 @@ pub struct AofResult {
     pub range: (usize, usize),
     /// Sample rate.
     pub sr: f64,
-    /// Parameters used.
+    /// Parameters used (`min_quality`: the threshold used, see `quality`).
     pub params: AofParams,
+    /// The quality threshold used and how it was chosen (D-32).
+    #[serde(default)]
+    pub quality: QualityChoice,
     /// Histogram of the good points' frequencies.
     pub histogram: Histogram,
     /// Histogram peaks.
@@ -229,7 +377,8 @@ pub fn aof(
     Ok(r)
 }
 
-/// Histogram, tones and the recommended block of a set of AOF points (A-2, A-3).
+/// Histogram, tones and the recommended block of a set of AOF points (A-2, A-3), with the
+/// quality threshold of [`choose_quality`] (D-32).
 pub fn analyse(
     points: Vec<AofPoint>,
     band: (f64, f64),
@@ -243,13 +392,47 @@ pub fn analyse(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(((hi - lo) / 4000.0).max(0.05));
     let bins = (((hi - lo) / bin).ceil() as usize).clamp(16, 1 << 22);
+    let quality = choose_quality(&points, p.min_quality, p.auto_quality);
+    let mut p = p;
+    p.min_quality = quality.used;
     let mut h = Histogram::new(lo, hi, bins);
     for pt in &points {
         if f64::from(pt.q) >= p.min_quality {
             h.add(pt.f, 1.0);
         }
     }
-    let peaks = histogram::find_peaks_auto(&h, band, 2.0, 0.05, bins as f64 / 64.0);
+    let max_sigma = bins as f64 / 64.0;
+    let mut peaks = histogram::find_peaks_auto(&h, band, 2.0, AOF_PEAK_REL, max_sigma);
+    // An idle tone holding 70–90 % of the time can hide the other tones below the floor:
+    // when the strongest peak is over [`AOF_IDLE_RATIO`] times the second (or alone), look
+    // again with the floor relative to the second peak (alone: a tenth of the floor; a lone
+    // carrier stays alone, its noise has no 5σ peaks). With more than
+    // [`AOF_IDLE_MAX_PEAKS`] peaks the first ones already give the tone grid: a new peak is
+    // kept only on that grid (between its extreme tones), so the bumps of the transitions
+    // between the tones are not taken for tones. `significance_floor` still decides in
+    // `tone_analysis`.
+    let mut proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
+    proms.sort_by(|a, b| b.total_cmp(a));
+    let rel = match proms[..] {
+        [_] => Some(0.1 * AOF_PEAK_REL),
+        [p0, p1, ..] if p0 > AOF_IDLE_RATIO * p1 => Some(AOF_PEAK_REL * p1 / p0),
+        _ => None,
+    };
+    if let Some(rel) = rel {
+        let more = histogram::find_peaks_auto(&h, band, 2.0, rel, max_sigma);
+        if peaks.len() <= AOF_IDLE_MAX_PEAKS {
+            peaks = more;
+        } else if let Some(g) = tone_analysis(&points, &peaks, p.min_quality).grid {
+            let first = &peaks;
+            let on_grid = |q: &HistPeak| {
+                let u = (q.pos - g.start) / g.step;
+                let near_first = first.iter().any(|f| (f.pos - q.pos).abs() <= f.hwhm);
+                near_first
+                    || (u > -0.15 && u < (g.n - 1) as f64 + 0.15 && (u - u.round()).abs() <= 0.15)
+            };
+            peaks = more.into_iter().filter(|q| on_grid(q)).collect();
+        }
+    }
     let tones = tone_analysis(&points, &peaks, p.min_quality);
     let min_element = min_element(&points, &tones, p, sr);
     let suggested = min_element.map(|d| ((d * sr / 3.0).round() as usize).max(4));
@@ -259,6 +442,7 @@ pub fn analyse(
         range,
         sr,
         params: p,
+        quality,
         histogram: h,
         peaks,
         tones,
@@ -266,6 +450,9 @@ pub fn analyse(
         suggested_block: suggested,
     }
 }
+
+/// The AOF tone grid's step is at least the closest tone spacing divided by this (D-32).
+const MAX_TONE_STEP_RATIO: f64 = 4.0;
 
 fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
@@ -337,7 +524,7 @@ fn tone_analysis(points: &[AofPoint], peaks: &[HistPeak], min_q: f64) -> AofTone
             .collect();
         let (a, b) = (tones[0], *tones.last().unwrap_or(&tones[0]));
         let tol = histogram::default_tolerance(&hp, 0.0).max(1e-9);
-        let found = match histogram::select_grid(&hp, a, b, tol) {
+        let fit = |tol: f64| match histogram::select_grid(&hp, a, b, tol) {
             Ok((g, _)) => Some(g),
             // Two or three tones: the grid of their gcd spacing.
             Err(histogram::CountFreqsError::TooFew(n)) => {
@@ -345,6 +532,18 @@ fn tone_analysis(points: &[AofPoint], peaks: &[HistPeak], min_q: f64) -> AofTone
             }
             Err(_) => None,
         };
+        // A grid much finer than the closest tones is not their spacing but a fine grid that
+        // happens to pass near a few noisy tones (4 tones at 5 dB gave 107 lines of 2.84 Hz):
+        // refit with a tolerance of 15 % of the closest spacing, else no grid (D-32).
+        let closest = tones
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(f64::INFINITY, f64::min);
+        let plausible = |g: &GridFit| g.step >= closest / MAX_TONE_STEP_RATIO;
+        let mut found = fit(tol);
+        if found.as_ref().is_some_and(|g| !plausible(g)) {
+            found = fit(tol.max(0.15 * closest)).filter(|g| plausible(g));
+        }
         (found.as_ref().map(|g| g.step), found)
     } else {
         (None, None)
@@ -536,5 +735,77 @@ mod tests {
         assert!(aof(&sig, &Selection::default(), &p, &no_progress).is_err());
         let d = default_params(8000.0, Some(240.0));
         assert_eq!(d.block, 11);
+        // A clean tone needs no relaxation.
+        assert!(d.auto_quality);
+        assert_eq!(r.quality.used, 0.8);
+        assert!(!r.quality.relaxed());
+    }
+
+    fn pts(qs: &[f32]) -> Vec<AofPoint> {
+        qs.iter()
+            .enumerate()
+            .map(|(i, &q)| AofPoint {
+                t: i as f64,
+                f: 1000.0,
+                q,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adaptive_quality_steps() {
+        // 1000 blocks: 5 % ≥ 0.8, 15 % ≥ 0.7, 30 % ≥ 0.6, 60 % ≥ 0.5.
+        let mut q = vec![0.85f32; 50];
+        q.extend(vec![0.75f32; 100]);
+        q.extend(vec![0.65f32; 150]);
+        q.extend(vec![0.55f32; 300]);
+        q.extend(vec![0.2f32; 400]);
+        let p = pts(&q);
+        let c = choose_quality(&p, 0.8, true);
+        assert_eq!(c.used, 0.6, "{c:?}");
+        assert!(c.relaxed());
+        assert!((c.requested_fraction - 0.05).abs() < 1e-9);
+        assert!((c.good_fraction - 0.3).abs() < 1e-9);
+        assert!(
+            c.describe().contains("relaxed from 0.80"),
+            "{}",
+            c.describe()
+        );
+        // Fixed: never relaxed.
+        let f = choose_quality(&p, 0.8, false);
+        assert_eq!(f.used, 0.8);
+        assert!(f.describe().contains("fixed"));
+        // Enough good blocks at 0.8: kept.
+        let g = choose_quality(&pts(&[0.9; 400]), 0.8, true);
+        assert_eq!(g.used, 0.8);
+        assert!(!g.relaxed());
+        // Nothing reaches even 0.5: the last step.
+        let z = choose_quality(&pts(&[0.1; 400]), 0.8, true);
+        assert_eq!(z.used, 0.5);
+        assert_eq!(z.good_fraction, 0.0);
+        // A requested threshold below the steps is not raised.
+        assert_eq!(choose_quality(&pts(&[0.1; 400]), 0.4, true).used, 0.4);
+        // A short fragment whose blocks mostly pass is not relaxed (the absolute count is
+        // never stricter than the fraction): 40 blocks, 90 % at 0.9.
+        let mut short = vec![0.9f32; 36];
+        short.extend(vec![0.1f32; 4]);
+        assert_eq!(choose_quality(&pts(&short), 0.8, true).used, 0.8);
+        // 30 % of 100 blocks at 0.8 (≥ 25 % and ≥ 25 blocks): kept.
+        let mut few = vec![0.9f32; 30];
+        few.extend(vec![0.65f32; 30]);
+        few.extend(vec![0.1f32; 40]);
+        assert_eq!(choose_quality(&pts(&few), 0.8, true).used, 0.8);
+        // 1000 blocks, 4 % at 0.8, 44 % at 0.6: relaxed to 0.6.
+        let mut big = vec![0.9f32; 40];
+        big.extend(vec![0.65f32; 400]);
+        big.extend(vec![0.1f32; 560]);
+        assert_eq!(choose_quality(&pts(&big), 0.8, true).used, 0.6);
+        assert_eq!(choose_quality(&[], 0.8, true).used, 0.8);
+        // Old settings without the field deserialize as a fixed threshold.
+        let old: AofParams =
+            serde_json::from_str(r#"{"block":32,"step":8,"min_quality":0.7,"bin_hz":null}"#)
+                .unwrap();
+        assert!(!old.auto_quality);
+        assert_eq!(old.min_quality, 0.7);
     }
 }

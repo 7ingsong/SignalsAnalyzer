@@ -687,8 +687,17 @@ and in saved files).
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
-  may be 2N−1" is shown when weak peaks sit on the midlines of the grid. Moving a marker or the
+  may be 2N−1" is shown when weak peaks sit on the midlines of the grid; "looks like FSK-2
+  with split tones (shift X Hz)" when the only channels are two close pairs at both ends (an
+  FSK-2 whose tones each show as two lines: not an N-tone grid). Moving a marker or the
   V fragment clears the result.
+* The markers need not be exactly on the lines: each one snaps to the nearest line within a
+  quarter of the line spacing (also to a weak extreme channel outside the strong lines), and
+  the label shows "markers snapped to the lines: a / b" when they moved. Markers taken from
+  AOF's extreme tones therefore work even though the phase detector shows the lines a few Hz
+  elsewhere. A marker with no line near it gives "marker 1 (…) is not on a line … (nearest
+  line …)"; a histogram without distinct lines (a noisy phase-detector output: narrow the H
+  band or give Br for the LPF) says so.
 * **Set n-Ary** writes n-Ary and Shift.
 * **FSK-2 / MFSK** send the V fragment to a demodulator (the histogram markers become its
   level markers); **VMW** opens the raster.
@@ -746,6 +755,14 @@ and in saved files).
 Toolbar 16, needs V × H. L and S (samples), Start / Stop / progress; a time × frequency scatter
 (low-quality blocks in grey); a histogram with the tones, their spacing and the recommended L
 (⅓ of the shortest element; *Use L = ...*); Set n-Ary / Set Shift.
+
+*min quality* and **Auto** (on by default): blocks below the quality are left out of the
+histogram. With Auto the threshold starts at the min quality (0.8) and is relaxed to 0.7, 0.6,
+0.5 while fewer than a quarter of the blocks reach it — on wide-band MFSK, or with blocks near
+the symbol length, only a few % of the blocks reach 0.8 and the histogram would miss most
+tones. The toolbar shows the value used ("used q ≥ 0.50 (auto, relaxed)" in orange when it was
+relaxed; the tooltip has the fractions). Auto off: the min quality is a fixed value. Sessions
+saved before keep their fixed value.
 
 ### VMW
 

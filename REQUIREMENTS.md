@@ -250,6 +250,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 |---|---|---|
 | D-30 | Bit viewer: raster display of the stream with variable line width, period and sync word search. The SA author had planned it. | NEW |
 | D-31 | GMSK/MSK/GFSK: estimate of BT and modulation index, spacing (MSK: Br/2, GFSK ≈ 0.6–0.7 Br). | NEW |
+| D-32 | AOF and Count freqs work together on real MFSK: (1) Count freqs snaps each marker to the nearest histogram line within 25 % of that line's spacing (a weak extreme channel beyond the outermost strong line counts too) and reports the snapped values; it fails only when no line is near, naming the marker, its value and the nearest line, or when the histogram has no distinct lines. (2) AOF's quality threshold is adaptive by default: 0.8, relaxed to 0.7, 0.6, 0.5 while fewer than 25 % of the blocks reach it; the value used is shown (GUI: Auto check box and "used q ≥ …"; CLI: `Quality:` line / JSON `quality`); an explicit `--min-quality` (Auto off) is fixed. (3) Every `sa … --json` command exits non-zero on failure, as in text mode (the JSON, `"ok": false`, is still printed). (4) `sa count-freqs --from-aof --f LO:HI` runs AOF, the phase detector on the same band and Count freqs between AOF's extreme tones in one report. | NEW |
 
 ---
 
