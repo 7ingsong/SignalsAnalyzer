@@ -578,21 +578,29 @@ The search does not take every clear line (H-4). Strong tones of the plain spect
 tone, a pilot) are subtracted before the signal is raised to the power N, and a clear line is
 rejected when:
 
-1. it lies at k·Br (also folded at the sample rate): a clock line, e.g. the X² line at Br of
-   an 8-PSK, unless its carrier is at the band centre (PSK-8 at 1800 Hz, 2400 Bd: X⁸ line
-   14400 Hz = 6·Br is the carrier line). Br is the one given (session Br, `--br`), else the
-   order's sidelines or one found at a lower order;
-2. its carrier f/N is a tone of the plain spectrum and the line has no symmetric ±Br
-   sidelines at the band centre;
+1. it lies at k·Br (also folded at the sample rate, sr ± k·Br with k ≤ 8): a clock line, e.g. the X²
+   line at Br of an 8-PSK. A carrier at a multiple of Br/N puts the carrier line there too
+   (PSK-8 at 1800 Hz, 2400 Bd: X⁸ line 14400 Hz = 6·Br), so the line is kept when it holds
+   a large share of the power of z^N, or when the envelope |z|² has no line there, X^{2N}
+   has a line at the same carrier and the carrier is at the centre of the clock feature
+   (within 0.2·Br/N; 0.4·Br/N with a clear X^{2N} line). Without a line in X^{2N} the line
+   must also be a local maximum of its comb (2 dB over both ±Br neighbours). Br is the one given (session Br, `--br`), else the order's
+   sidelines or one found at a lower order;
+2. its carrier f/N is a tone of the plain spectrum, unless the line is at the centre with
+   symmetric ±Br sidelines or survived the tone's removal with a clear line in X^{2N} (a
+   residual carrier);
 3. its carrier is outside the occupied band centre ± Br/2 (± 0.25·Br with a given Br that
-   the signal confirms; without a Br a fraction of the occupied bandwidth);
-4. a comparable line lies closer than about Br/2: a comb of lines from periodic data (test
-   patterns, preambles) or FSK, not a carrier line with its sidelines. A line other than the
-   strongest of its order is taken only with symmetric ±Br sidelines.
+   the signal confirms; without a Br ± 0.25 of the occupied bandwidth);
+4. a comparable line (not a clock line) lies closer than about Br/2: a comb of lines from
+   periodic data (test patterns, preambles) or FSK, not a carrier line with its sidelines.
+   A line other than the strongest of its order is taken only with symmetric ±Br sidelines.
+   PSK-3 / PSK-6 lines need a line at the same carrier in X⁶ / X¹².
 
-The smallest N with a line that passes is suggested, with a confidence: **high** (symmetric
-±Br sidelines and the carrier at the band centre), **medium** (one of the two), **low**
-(neither). The status bar and `sa harmonics --auto` give the reasons (tones removed, each
+The smallest N with a line that passes is suggested, with a confidence: **high** (the
+order's strongest line, symmetric ±Br sidelines, the carrier at the clock-feature centre and
+a line at the same carrier in X^{2N}), **medium** (sidelines or centre), **low** (neither).
+A line at a clock multiple is at most medium: treat it as a hint and check it with
+PhasePlane. The status bar and `sa harmonics --auto` give the reasons (tones removed, each
 rejected line with its rule); if no line passes, no n-Ary is suggested. Giving Br (ADP first)
 makes the rules sharper.
 
