@@ -7,7 +7,7 @@
 //! such window at once ([`set_show_scales`] / [`show_scales`]); off gives the layout without
 //! scales. Tick computation is O(ticks): only the visible grid is generated.
 
-use eframe::egui::{self, Align2, FontId, Pos2, Rect, Stroke};
+use eframe::egui::{self, FontId, Pos2, Rect, Stroke};
 use sa_core::format::{freq_tick_label, nice_ticks, time_tick_label, time_ticks, value_tick_label};
 
 /// Width of a Y scale strip (the sonogram's frequency scale has the same width).
@@ -125,35 +125,63 @@ fn style(ui: &egui::Ui) -> (egui::Color32, Stroke, FontId) {
     )
 }
 
+/// Which of the label rectangles `rects` (in axis order) to draw: a label is left out when it
+/// would touch the last one drawn (closer than `gap`), so labels never overlap, e.g. long
+/// sub-µs time labels at deep zoom.
+pub fn keep_apart(rects: &[Rect], gap: f32) -> Vec<bool> {
+    let mut last: Option<Rect> = None;
+    rects
+        .iter()
+        .map(|r| {
+            let ok = last.is_none_or(|l| !l.expand(gap / 2.0).intersects(r.expand(gap / 2.0)));
+            if ok {
+                last = Some(*r);
+            }
+            ok
+        })
+        .collect()
+}
+
 /// Paint an X scale in `axis` (the strip under `plot`): a short tick under the plot and a
-/// label for every tick; labels at the ends stay inside the strip.
-pub fn paint_x(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) {
+/// label for every tick; labels at the ends stay inside the strip, a label that would overlap
+/// its neighbour is left out ([`keep_apart`]). Returns the drawn label rectangles.
+pub fn paint_x(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) -> Vec<Rect> {
     let (text, tick, font) = style(ui);
     let painter = ui.painter().with_clip_rect(axis.expand(1.0));
-    for Tick { pos: x, label, .. } in ticks {
-        if !(plot.left() - 0.5..=plot.right() + 0.5).contains(x) {
-            continue;
-        }
+    let shown: Vec<&Tick> = ticks
+        .iter()
+        .filter(|t| (plot.left() - 0.5..=plot.right() + 0.5).contains(&t.pos))
+        .collect();
+    let placed: Vec<_> = shown
+        .iter()
+        .map(|t| {
+            let g = painter.layout_no_wrap(t.label.clone(), font.clone(), text);
+            let half = g.size().x / 2.0;
+            let lx = t.pos.clamp(
+                axis.left() + half,
+                (axis.right() - half).max(axis.left() + half),
+            );
+            let r = Rect::from_min_size(Pos2::new(lx - half, axis.top() + 4.0), g.size());
+            (g, r)
+        })
+        .collect();
+    let rects: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
+    let keep = keep_apart(&rects, 6.0);
+    let mut drawn = Vec::new();
+    for ((t, (g, r)), k) in shown.iter().zip(placed).zip(keep) {
         painter.line_segment(
             [
-                Pos2::new(*x, plot.bottom()),
-                Pos2::new(*x, plot.bottom() + 4.0),
+                Pos2::new(t.pos, plot.bottom()),
+                Pos2::new(t.pos, plot.bottom() + 4.0),
             ],
             tick,
         );
-        let half = 3.2 * label.len() as f32;
-        let lx = x.clamp(
-            axis.left() + half,
-            (axis.right() - half).max(axis.left() + half),
-        );
-        painter.text(
-            Pos2::new(lx, axis.top() + 4.0),
-            Align2::CENTER_TOP,
-            label,
-            font.clone(),
-            text,
-        );
+        if k {
+            painter.galley(r.min, g, text);
+            drawn.push(r);
+        }
     }
+    drawn
 }
 
 /// The label without its unit (`"1500 Hz"` → `"1500"`); `None` if it has none.
@@ -185,10 +213,41 @@ pub fn fit_labels<'a>(
         .collect()
 }
 
+/// Right-aligned labels at `x` for the ticks in `ys` (clamped into `lo..hi`), left out where
+/// they would overlap a neighbour or touch `avoid`; returns the galleys with their rectangles.
+fn place_y(
+    painter: &egui::Painter,
+    labels: &[(f32, &str)],
+    x: f32,
+    (lo, hi): (f32, f32),
+    font: &FontId,
+    color: egui::Color32,
+    avoid: Option<Rect>,
+) -> Vec<(std::sync::Arc<egui::Galley>, Rect)> {
+    let placed: Vec<_> = labels
+        .iter()
+        .map(|(y, l)| {
+            let g = painter.layout_no_wrap((*l).to_string(), font.clone(), color);
+            let ly = y.clamp(lo, hi.max(lo));
+            let r = Rect::from_min_size(Pos2::new(x - g.size().x, ly - g.size().y / 2.0), g.size());
+            (g, r)
+        })
+        .filter(|(_, r)| avoid.is_none_or(|a| !a.expand(2.0).intersects(*r)))
+        .collect();
+    let rects: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
+    let keep = keep_apart(&rects, 2.0);
+    placed
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(p, k)| k.then_some(p))
+        .collect()
+}
+
 /// Paint a Y scale in `axis` (the strip left of `plot`): a short tick left of the plot and a
 /// right-aligned label for every tick; labels at the ends stay inside the strip, labels too
-/// long for the strip are shortened or left out ([`fit_labels`]).
-pub fn paint_y(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) {
+/// long for the strip are shortened or left out ([`fit_labels`]), overlapping ones left out.
+/// Returns the drawn label rectangles.
+pub fn paint_y(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) -> Vec<Rect> {
     let (text, tick, font) = style(ui);
     let painter = ui.painter().with_clip_rect(axis.expand(1.0));
     let room = axis.width() - 8.0;
@@ -198,60 +257,84 @@ pub fn paint_y(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) {
             .size()
             .x
     };
+    let inside = |y: f32| (plot.top() - 0.5..=plot.bottom() + 0.5).contains(&y);
     let fitted = fit_labels(ticks.iter().map(|t| t.label.as_str()), room, width);
-    for (Tick { pos: y, .. }, label) in ticks.iter().zip(fitted) {
-        if !(plot.top() - 0.5..=plot.bottom() + 0.5).contains(y) {
-            continue;
-        }
-        painter.line_segment(
-            [Pos2::new(plot.left() - 4.0, *y), Pos2::new(plot.left(), *y)],
-            tick,
-        );
-        let Some(label) = label else {
-            continue;
-        };
-        let ly = y.clamp(
-            axis.top() + 6.0,
-            (axis.bottom() - 6.0).max(axis.top() + 6.0),
-        );
-        painter.text(
-            Pos2::new(axis.right() - 6.0, ly),
-            Align2::RIGHT_CENTER,
-            label,
-            font.clone(),
-            text,
-        );
-    }
-}
-
-/// Paint the correlation ticks of a CCF overlay (W-7) inside the plot at its right edge, in
-/// the overlay's colour: the curve has its own fixed range, apart from the signal's Y scale.
-pub fn paint_overlay_y(ui: &egui::Ui, plot: Rect, ticks: &[Tick], color: egui::Color32) {
-    let painter = ui.painter().with_clip_rect(plot);
-    let font = FontId::proportional(FONT);
-    for Tick { pos: y, label, .. } in ticks {
-        if !(plot.top() - 0.5..=plot.bottom() + 0.5).contains(y) {
+    let mut labels = Vec::new();
+    for (t, label) in ticks.iter().zip(fitted) {
+        if !inside(t.pos) {
             continue;
         }
         painter.line_segment(
             [
-                Pos2::new(plot.right() - 5.0, *y),
-                Pos2::new(plot.right(), *y),
+                Pos2::new(plot.left() - 4.0, t.pos),
+                Pos2::new(plot.left(), t.pos),
+            ],
+            tick,
+        );
+        if let Some(l) = label {
+            labels.push((t.pos, l));
+        }
+    }
+    let placed = place_y(
+        &painter,
+        &labels,
+        axis.right() - 6.0,
+        (axis.top() + 6.0, axis.bottom() - 6.0),
+        &font,
+        text,
+        None,
+    );
+    placed
+        .into_iter()
+        .map(|(g, r)| {
+            painter.galley(r.min, g, text);
+            r
+        })
+        .collect()
+}
+
+/// Paint the correlation ticks of a CCF overlay (W-7) inside the plot at its right edge, in
+/// the overlay's colour: the curve has its own fixed range, apart from the signal's Y scale.
+/// Labels touching `avoid` (the Info panel) are left out. Returns the drawn label rectangles.
+pub fn paint_overlay_y(
+    ui: &egui::Ui,
+    plot: Rect,
+    ticks: &[Tick],
+    color: egui::Color32,
+    avoid: Option<Rect>,
+) -> Vec<Rect> {
+    let painter = ui.painter().with_clip_rect(plot);
+    let font = FontId::proportional(FONT);
+    let mut labels = Vec::new();
+    for t in ticks {
+        if !(plot.top() - 0.5..=plot.bottom() + 0.5).contains(&t.pos) {
+            continue;
+        }
+        painter.line_segment(
+            [
+                Pos2::new(plot.right() - 5.0, t.pos),
+                Pos2::new(plot.right(), t.pos),
             ],
             Stroke::new(1.0, color),
         );
-        let ly = y.clamp(
-            plot.top() + 7.0,
-            (plot.bottom() - 7.0).max(plot.top() + 7.0),
-        );
-        painter.text(
-            Pos2::new(plot.right() - 8.0, ly),
-            Align2::RIGHT_CENTER,
-            label,
-            font.clone(),
-            color,
-        );
+        labels.push((t.pos, t.label.as_str()));
     }
+    let placed = place_y(
+        &painter,
+        &labels,
+        plot.right() - 8.0,
+        (plot.top() + 7.0, plot.bottom() - 7.0),
+        &font,
+        color,
+        avoid,
+    );
+    placed
+        .into_iter()
+        .map(|(g, r)| {
+            painter.galley(r.min, g, color);
+            r
+        })
+        .collect()
 }
 
 /// Parse a tick label back to its value (tests): `"2.5 s"`, `"1:02.5"`, `"12 ms"`,
@@ -346,6 +429,19 @@ mod tests {
         );
         assert_eq!(parse_label("1:02.5"), 62.5);
         assert_eq!(parse_label("12 ms"), 0.012);
+    }
+
+    /// Neighbouring labels closer than the gap: the later one is left out; the next one is
+    /// compared with the last label drawn.
+    #[test]
+    fn keep_apart_thins_overlapping_labels() {
+        let r = |x: f32| Rect::from_min_size(Pos2::new(x, 0.0), egui::vec2(70.0, 12.0));
+        assert_eq!(
+            keep_apart(&[r(0.0), r(60.0), r(120.0), r(200.0)], 6.0),
+            vec![true, false, true, true]
+        );
+        assert_eq!(keep_apart(&[r(0.0), r(76.5)], 6.0), vec![true, true]);
+        assert!(keep_apart(&[], 6.0).is_empty());
     }
 
     #[test]

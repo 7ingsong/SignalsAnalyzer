@@ -235,8 +235,9 @@ pub fn time_tick_label(t: f64, step: f64) -> String {
 /// Value axis label (amplitude, correlation, milliseconds of lag…) for a tick at `v` on a grid
 /// of `step`; `max_abs` is the largest |value| of the axis (its visible range), so every label of
 /// an axis has the same form. Fixed notation with as many decimals as the step needs (`"0.25"`,
-/// `"-1.5"`, `"0.10000002"`) while the axis stays below 1e7 and the step is at least 1e-12;
-/// otherwise one power of ten for the whole axis (`"2.5e-6"`, `"-3e7"`). Never `"-0"`.
+/// `"-1.5"`, `"0.10000002"`) while the axis stays below 1e7, the step is at least 1e-12 and
+/// the fixed form is short (at most 9 characters, or not longer than the other form);
+/// otherwise one power of ten for the whole axis (`"1.0e-9"`, `"-3e7"`). Never `"-0"`.
 pub fn value_tick_label(v: f64, step: f64, max_abs: f64) -> String {
     if !v.is_finite() {
         return "-".into();
@@ -248,12 +249,13 @@ pub fn value_tick_label(v: f64, step: f64, max_abs: f64) -> String {
         0.0
     }
     .max(v.abs());
-    let s = if step == 0.0 || (step >= 1e-12 && max_abs < 1e7) {
+    let fixed = |x: f64| {
         let d = decimals_for(step, 1.0);
-        format!("{v:.d$}")
-    } else {
-        // One exponent per axis, from its largest value (rounded to the grid, so the
-        // mantissa never reads "10.0").
+        format!("{x:.d$}")
+    };
+    // One exponent per axis, from its largest value (rounded to the grid, so the mantissa
+    // never reads "10.0").
+    let sci = |x: f64| {
         let mut e = max_abs.max(step).log10().floor();
         let mut d = decimals_for(step, 10f64.powf(e));
         let top = (max_abs / step).round() * step;
@@ -261,8 +263,17 @@ pub fn value_tick_label(v: f64, step: f64, max_abs: f64) -> String {
             e += 1.0;
             d = decimals_for(step, 10f64.powf(e));
         }
-        format!("{:.d$}e{}", v / 10f64.powf(e), e as i32)
+        format!("{:.d$}e{}", x / 10f64.powf(e), e as i32)
     };
+    // The notation of the axis: fixed while it is short (at most 9 characters for the
+    // largest value) or not longer than the power-of-ten form, e.g. a ±1e-9 axis reads
+    // "1.0e-9", not "0.0000000010".
+    let use_fixed = step == 0.0
+        || (step >= 1e-12 && max_abs < 1e7 && {
+            let f = fixed(max_abs).len();
+            f <= 9 || f <= sci(max_abs).len()
+        });
+    let s = if use_fixed { fixed(v) } else { sci(v) };
     match s.strip_prefix('-') {
         Some(rest) if rest.chars().all(|c| matches!(c, '0' | '.')) => rest.to_string(),
         Some(rest)
@@ -460,6 +471,14 @@ mod tests {
         assert_eq!(value_tick_label(-1e-12, 0.1, 1.0), "0.0");
         assert_eq!(value_tick_label(2.5e-6, 5e-7, 3e-6), "0.0000025");
         assert_eq!(value_tick_label(0.1, 2e-8, 0.1), "0.10000000");
+        // A ±1e-9 axis: the short power-of-ten form (the fixed one would not fit the scale).
+        let (t, st) = nice_ticks(-1e-9, 1e-9, 6);
+        let l: Vec<String> = t.iter().map(|&v| value_tick_label(v, st, 1e-9)).collect();
+        assert!(
+            l.iter().all(|s| s.len() <= 9 && s.ends_with("e-9")),
+            "{l:?}"
+        );
+        assert_eq!(value_tick_label(-1e-9, 5e-10, 1e-9), "-1.0e-9");
         assert_eq!(value_tick_label(2.5e-13, 5e-14, 9e-13), "2.5e-13");
         assert_eq!(value_tick_label(0.0, 5e-14, 9e-13), "0.0e-13");
         assert_eq!(value_tick_label(-3e7, 1e7, 5e7), "-3e7");

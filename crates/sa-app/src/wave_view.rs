@@ -262,6 +262,10 @@ pub struct WaveView {
     /// The X, Y and CCF-overlay scale ticks of the last frame (U-21; empty without scales,
     /// the third without a CCF overlay). The buffers are reused from frame to frame.
     last_ticks: [Vec<crate::scales::Tick>; 3],
+    /// Rectangles of the X, Y and CCF labels drawn in the last frame, and of the Info panel
+    /// (U-21: labels never overlap each other or the panel).
+    last_labels: [Vec<Rect>; 3],
+    last_info: Option<Rect>,
     /// Buffers of the sinc reconstruction (U-9).
     sinc: crate::plot_util::SincScratch,
 }
@@ -407,6 +411,8 @@ impl WaveView {
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
             last_ticks: [Vec::new(), Vec::new(), Vec::new()],
+            last_labels: [Vec::new(), Vec::new(), Vec::new()],
+            last_info: None,
             sinc: crate::plot_util::SincScratch::default(),
         }
     }
@@ -1142,9 +1148,9 @@ impl WaveView {
     ) {
         let mut ticks = std::mem::take(&mut self.last_ticks);
         self.scale_ticks(rect, v, ym, &mut ticks);
-        crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
-        crate::scales::paint_y(ui, rect, yaxis, &ticks[1]);
-        crate::scales::paint_overlay_y(ui, rect, &ticks[2], CCF_COLOR);
+        self.last_labels[0] = crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
+        self.last_labels[1] = crate::scales::paint_y(ui, rect, yaxis, &ticks[1]);
+        // The CCF overlay's labels are painted after the Info panel, around it.
         self.last_ticks = ticks;
     }
 
@@ -1540,6 +1546,7 @@ impl WaveView {
             self.paint_scales(ui, rect, xa, ya, v, ym);
         } else {
             self.last_ticks.iter_mut().for_each(Vec::clear);
+            self.last_labels.iter_mut().for_each(Vec::clear);
         }
         // Interaction.
         let tr = tresp.as_ref();
@@ -1697,10 +1704,18 @@ impl WaveView {
             self.full_view();
         }
         // Info overlay.
-        if self.info {
+        self.last_info = if self.info {
             let lines = self.info_lines(sel, ym);
-            crate::info_overlay::paint_lines(&p, rect, &lines);
-        }
+            crate::info_overlay::paint_lines(&p, rect, &lines)
+        } else {
+            None
+        };
+        // The CCF overlay's correlation labels (U-21), kept clear of the Info panel.
+        self.last_labels[2] = if self.last_ticks[2].is_empty() {
+            Vec::new()
+        } else {
+            crate::scales::paint_overlay_y(ui, rect, &self.last_ticks[2], CCF_COLOR, self.last_info)
+        };
         if self.sum && self.mode == WaveMode::Signal {
             for a in self.hist.label_ui(ui, rect, self.hz_scale) {
                 match a {
@@ -2902,6 +2917,57 @@ mod tests {
         w.ccf = None;
         let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
         assert!(t[2].is_empty());
+    }
+
+    /// U-21: labels never overlap — at 10 MHz zoomed to 64 points per sample the long sub-µs
+    /// time labels are thinned out — and the CCF overlay's labels stay clear of the Info panel.
+    #[test]
+    fn labels_never_overlap_and_avoid_the_info_panel() {
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default();
+        let apart = |rs: &[Rect]| {
+            rs.windows(2)
+                .all(|w| !w[0].intersects(w[1]) && w[0].min != w[1].min)
+        };
+        let x: Vec<f32> = (0..400_000).map(|k| (k as f32 * 0.3).sin()).collect();
+        let s = Signal::new(x.into(), 1e7, "fast");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((0.012_345_6, 0.012_345_6 + 1e-7));
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert_eq!(w.view.unwrap().spp, 1.0 / 64.0);
+        assert!(w.last_labels[0].len() >= 2, "{:?}", w.last_ticks[0]);
+        assert!(apart(&w.last_labels[0]), "{:?}", w.last_labels[0]);
+        assert!(apart(&w.last_labels[1]), "{:?}", w.last_labels[1]);
+        // CCF overlay with the Info panel (top right).
+        let x: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.05).sin()).collect();
+        let s = Signal::new(x.into(), 8000.0, "sig");
+        let vals: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.01).cos()).collect();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        w.ccf = Some(CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag: (100, 400),
+        });
+        settle(&mut h, &mut w, &mut sel, &s);
+        let all = w.last_labels[2].len();
+        assert!(
+            all >= 3 && apart(&w.last_labels[2]),
+            "{:?}",
+            w.last_labels[2]
+        );
+        w.info = true;
+        settle(&mut h, &mut w, &mut sel, &s);
+        let info = w.last_info.expect("Info panel");
+        assert!(
+            w.last_labels[2].iter().all(|r| !r.intersects(info)),
+            "{info:?} {:?}",
+            w.last_labels[2]
+        );
+        assert!(
+            w.last_labels[2].len() < all,
+            "the labels under the panel are left out"
+        );
     }
 
     /// U-21: in lag mode (ACF / CCF) X is the lag in ms and Y the correlation value, both as
