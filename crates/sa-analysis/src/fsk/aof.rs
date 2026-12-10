@@ -23,11 +23,15 @@
 //!
 //! # Histogram mode (A-3)
 //! The block frequencies (q ≥ `min_quality`) form a histogram over the H band. Its peaks
-//! ([`super::histogram::find_peaks_auto`]) are the tones; each tone frequency is refined as
+//! ([`super::histogram::find_peaks_auto`], above 5 % of the strongest — of the second
+//! strongest when an idle tone is over 4× it — new peaks then only on the grid of the
+//! first ones, D-32) are the tones; each tone frequency is refined as
 //! the median of the block frequencies within ±1.5 HWHM of the histogram mode (at most ¼ of
 //! the distance to a neighbour). The tone
 //! spacing comes from a least-squares fit of a regular grid to the tones (the smallest grid
-//! on which all tones lie within 20 % of a step), so missing tones do not matter. Target
+//! on which all tones lie within 20 % of a step), so missing tones do not matter. A grid finer
+//! than a quarter of the closest tone spacing (a fine grid passing near a few noisy tones) is
+//! refitted with a tolerance of 15 % of that spacing, else no spacing is reported (D-32). Target
 //! (A-3): spacing ±1 Hz; on a BUL-DIPLO-like 8-tone signal (240.18 Bd, 242 Hz) the test reads
 //! within 0.2 Hz at 20 dB.
 //!
@@ -90,6 +94,20 @@ pub const AUTO_MIN_GOOD_FRACTION: f64 = 0.25;
 /// … and at least this many blocks — never more than that fraction of the blocks, so a short
 /// fragment whose blocks mostly pass is not relaxed.
 pub const AUTO_MIN_GOOD_POINTS: usize = 50;
+
+/// Peaks of the AOF histogram below this fraction of the strongest are dropped before
+/// [`histogram::significance_floor`] (bumps of the blocks straddling transitions). When the
+/// strongest peak is more than [`AOF_IDLE_RATIO`] times the second (an idle tone), the
+/// fraction is taken of the second instead (see [`AOF_IDLE_MAX_PEAKS`]), so the idle tone
+/// does not hide the others (D-32).
+pub const AOF_PEAK_REL: f64 = 0.05;
+
+/// See [`AOF_PEAK_REL`].
+pub const AOF_IDLE_RATIO: f64 = 4.0;
+
+/// The idle-tone search of [`AOF_PEAK_REL`] takes every new peak when the first pass found at
+/// most this many; with more, only the new peaks on their tone grid.
+pub const AOF_IDLE_MAX_PEAKS: usize = 3;
 
 /// The quality threshold actually used (D-32).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -383,7 +401,38 @@ pub fn analyse(
             h.add(pt.f, 1.0);
         }
     }
-    let peaks = histogram::find_peaks_auto(&h, band, 2.0, 0.05, bins as f64 / 64.0);
+    let max_sigma = bins as f64 / 64.0;
+    let mut peaks = histogram::find_peaks_auto(&h, band, 2.0, AOF_PEAK_REL, max_sigma);
+    // An idle tone holding 70–90 % of the time can hide the other tones below the floor:
+    // when the strongest peak is over [`AOF_IDLE_RATIO`] times the second (or alone), look
+    // again with the floor relative to the second peak (alone: a tenth of the floor; a lone
+    // carrier stays alone, its noise has no 5σ peaks). With more than
+    // [`AOF_IDLE_MAX_PEAKS`] peaks the first ones already give the tone grid: a new peak is
+    // kept only on that grid (between its extreme tones), so the bumps of the transitions
+    // between the tones are not taken for tones. `significance_floor` still decides in
+    // `tone_analysis`.
+    let mut proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
+    proms.sort_by(|a, b| b.total_cmp(a));
+    let rel = match proms[..] {
+        [_] => Some(0.1 * AOF_PEAK_REL),
+        [p0, p1, ..] if p0 > AOF_IDLE_RATIO * p1 => Some(AOF_PEAK_REL * p1 / p0),
+        _ => None,
+    };
+    if let Some(rel) = rel {
+        let more = histogram::find_peaks_auto(&h, band, 2.0, rel, max_sigma);
+        if peaks.len() <= AOF_IDLE_MAX_PEAKS {
+            peaks = more;
+        } else if let Some(g) = tone_analysis(&points, &peaks, p.min_quality).grid {
+            let first = &peaks;
+            let on_grid = |q: &HistPeak| {
+                let u = (q.pos - g.start) / g.step;
+                let near_first = first.iter().any(|f| (f.pos - q.pos).abs() <= f.hwhm);
+                near_first
+                    || (u > -0.15 && u < (g.n - 1) as f64 + 0.15 && (u - u.round()).abs() <= 0.15)
+            };
+            peaks = more.into_iter().filter(|q| on_grid(q)).collect();
+        }
+    }
     let tones = tone_analysis(&points, &peaks, p.min_quality);
     let min_element = min_element(&points, &tones, p, sr);
     let suggested = min_element.map(|d| ((d * sr / 3.0).round() as usize).max(4));
@@ -401,6 +450,9 @@ pub fn analyse(
         suggested_block: suggested,
     }
 }
+
+/// The AOF tone grid's step is at least the closest tone spacing divided by this (D-32).
+const MAX_TONE_STEP_RATIO: f64 = 4.0;
 
 fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
@@ -472,7 +524,7 @@ fn tone_analysis(points: &[AofPoint], peaks: &[HistPeak], min_q: f64) -> AofTone
             .collect();
         let (a, b) = (tones[0], *tones.last().unwrap_or(&tones[0]));
         let tol = histogram::default_tolerance(&hp, 0.0).max(1e-9);
-        let found = match histogram::select_grid(&hp, a, b, tol) {
+        let fit = |tol: f64| match histogram::select_grid(&hp, a, b, tol) {
             Ok((g, _)) => Some(g),
             // Two or three tones: the grid of their gcd spacing.
             Err(histogram::CountFreqsError::TooFew(n)) => {
@@ -480,6 +532,18 @@ fn tone_analysis(points: &[AofPoint], peaks: &[HistPeak], min_q: f64) -> AofTone
             }
             Err(_) => None,
         };
+        // A grid much finer than the closest tones is not their spacing but a fine grid that
+        // happens to pass near a few noisy tones (4 tones at 5 dB gave 107 lines of 2.84 Hz):
+        // refit with a tolerance of 15 % of the closest spacing, else no grid (D-32).
+        let closest = tones
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(f64::INFINITY, f64::min);
+        let plausible = |g: &GridFit| g.step >= closest / MAX_TONE_STEP_RATIO;
+        let mut found = fit(tol);
+        if found.as_ref().is_some_and(|g| !plausible(g)) {
+            found = fit(tol.max(0.15 * closest)).filter(|g| plausible(g));
+        }
         (found.as_ref().map(|g| g.step), found)
     } else {
         (None, None)

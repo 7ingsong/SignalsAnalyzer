@@ -418,32 +418,59 @@ pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
 /// `sa count-freqs --from-aof` (D-32): AOF → extreme tones → phase detector → Count freqs.
 fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Result<()> {
     use sa_analysis::{OpKind, Operation};
+    let json = a.json || a.out_format == TableFormat::Json;
+    // A failure before Count freqs runs: in JSON mode `{ok: false, error, aof}` too (D-32).
+    let fail = |out: &mut dyn Write, e: anyhow::Error, r: Option<&aof::AofResult>| -> Result<()> {
+        if json {
+            let v = serde_json::json!({
+                "ok": false,
+                "error": format!("{e:#}"),
+                "aof": r.map(|r| aof_json(r, false)).transpose()?,
+                "count_freqs": serde_json::Value::Null,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        }
+        Err(e)
+    };
     if d.params.hz_scale {
-        bail!(
-            "--from-aof runs AOF and the phase detector on the recording, and this file is \
-             already a phase-detector output: give the recording, or put --lo / --hi on the \
-             lines"
+        return fail(
+            out,
+            anyhow::anyhow!(
+                "--from-aof runs AOF and the phase detector on the recording, and this file is \
+                 already a phase-detector output: give the recording, or put --lo / --hi on \
+                 the lines"
+            ),
+            None,
         );
     }
-    let band = a
-        .freq
-        .context("--from-aof needs --f LO:HI (the H band of the signal)")?;
+    let Some(band) = a.freq else {
+        return fail(
+            out,
+            anyhow::anyhow!("--from-aof needs --f LO:HI (the H band of the signal)"),
+            None,
+        );
+    };
     let sr = d.signal.info.sample_rate;
     let sel = cli_selection(sr, a.time, Some(band));
     let br = a.br.or(d.params.baud_rate.map(|b| b.value));
-    let p = aof_params(sr, br, a.block, None, a.min_quality)?;
-    let r = aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
+    let r = match aof_params(sr, br, a.block, None, a.min_quality).and_then(|p| {
+        aof::aof(&d.signal, &sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))
+    }) {
+        Ok(r) => r,
+        Err(e) => return fail(out, e, None),
+    };
     let t = &r.tones;
     let (Some(&lo), Some(&hi)) = (t.tones.first(), t.tones.last()) else {
-        bail!("AOF found no tones in the band ({})", r.quality.describe());
+        let e = anyhow::anyhow!("AOF found no tones in the band ({})", r.quality.describe());
+        return fail(out, e, Some(&r));
     };
     if t.tones.len() < 2 {
-        bail!(
+        let e = anyhow::anyhow!(
             "AOF found one tone only ({lo:.3} Hz, {}): no grid to count",
             r.quality.describe()
         );
+        return fail(out, e, Some(&r));
     }
-    let json = a.json || a.out_format == TableFormat::Json;
     if t.tones.len() == 2 {
         // FSK-2: two tones are no grid (Count freqs would only fit noise bumps between them).
         let shift = hi - lo;
@@ -469,7 +496,10 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
     // at least that long, so the LPF is never too low).
     let lpf_bound = match br {
         Some(_) => None,
-        None => min_element_br_bound(&d.signal, &sel, &r, a.min_quality)?,
+        None => match min_element_br_bound(&d.signal, &sel, &r, a.min_quality) {
+            Ok(b) => b,
+            Err(e) => return fail(out, e, Some(&r)),
+        },
     };
     let pd_br = br.or(lpf_bound.map(|(b, _)| b));
     let mut op = Operation::new(OpKind::PhaseDetector);
@@ -480,9 +510,13 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
         .as_ref()
         .filter(|g| g.n == t.tones.len())
         .map(|g| g.n as u32);
-    let pd = op
+    let pd = match op
         .apply(&d.signal, &sel, &d.params, &sa_dsp::no_progress)
-        .map_err(|e| op_error("phase detector", e))?;
+        .map_err(|e| op_error("phase detector", e))
+    {
+        Ok(pd) => pd,
+        Err(e) => return fail(out, e, Some(&r)),
+    };
     let lpf = pd
         .record
         .params

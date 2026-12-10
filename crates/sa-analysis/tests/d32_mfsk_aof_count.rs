@@ -314,3 +314,30 @@ fn adaptive_quality_on_noise_and_a_carrier() {
     assert!((r.tones.tones[0] - 1777.0).abs() < 1.0);
     assert!(r.tones.grid.is_none());
 }
+
+/// D-32 (tester round): strong channels with weak lines between them are ambiguous between
+/// N and 2N − 1 whichever the fit picks — the other one is always reported (a real 20-line
+/// grid flipped to a confident 39 with the markers moved by 0.05 Hz).
+#[test]
+fn weak_midlines_report_both_grids() {
+    for weak in [1_500usize, 2_500, 4_000] {
+        let mut rng = sa_gen::Rng::new(31 + weak as u64);
+        let mut x = Vec::new();
+        for k in 0..10 {
+            cluster(&mut x, &mut rng, 1000.0 + 100.0 * k as f64, 20_000, 4.0);
+            if k < 9 {
+                cluster(&mut x, &mut rng, 1050.0 + 100.0 * k as f64, weak, 4.0);
+            }
+        }
+        let c = histogram::count_freqs_values(&x, 1000.0, 1900.0).unwrap();
+        println!(
+            "weak {weak}: N {} alternatives {:?} weak midlines {}",
+            c.grid.n, c.alternatives, c.weak_midlines
+        );
+        match c.grid.n {
+            10 => assert!(c.alternatives.contains(&19), "{:?}", c.alternatives),
+            19 => assert!(c.alternatives.contains(&10), "{:?}", c.alternatives),
+            n => panic!("grid {n}"),
+        }
+    }
+}

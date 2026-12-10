@@ -452,9 +452,6 @@ fn from_aof_idle_tone_moderate() {
 
 /// `--from-aof` on an idle tone of 60–80 % (the range D-32's line floor is meant for).
 #[test]
-#[ignore = "D-32 bug: --from-aof on 8-MFSK with an idle tone of 70 % reports 'FSK-2, shift \
-            199.9 Hz: no grid to count' (exit 0): AOF's histogram drops tones below 5 % of the \
-            strongest peak (find_peaks_auto(.., 0.05, ..) in aof::analyse)"]
 fn from_aof_idle_tone_60_to_80() {
     let d = dir("idle-hi");
     for (idle_k, idle) in [(0usize, 0.7), (7, 0.6), (3, 0.8)] {
@@ -471,7 +468,6 @@ fn from_aof_idle_tone_iq() {
 
 /// `--from-aof` on an I/Q recording with an idle tone of 70 %.
 #[test]
-#[ignore = "D-32 bug: as from_aof_idle_tone_60_to_80, on I/Q: 'FSK-2' (tones -400 / -200 Hz)"]
 fn from_aof_idle_tone_iq_70() {
     let d = dir("idle-iq70");
     from_aof_idle_case(&d, 0, 0.7, true);
@@ -498,8 +494,13 @@ fn from_aof_exit_codes() {
             let (out, err) = fails(&a);
             println!("{a:?}: {}", err.trim());
             assert!(err.contains(msg), "{err}");
-            if let Ok(v) = serde_json::from_str::<Value>(&out) {
+            if json {
+                // D-32: failures before Count freqs print `{ok: false, error, aof}` too.
+                let v: Value = serde_json::from_str(&out).expect("JSON printed on failure");
                 assert_eq!(v["ok"], false, "{v}");
+                assert!(v["error"].as_str().unwrap().contains(msg), "{v}");
+                assert!(v["aof"]["quality"].is_object(), "{v}");
+                assert_eq!(v["count_freqs"], Value::Null);
             }
         }
     }

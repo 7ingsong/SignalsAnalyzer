@@ -280,9 +280,19 @@ fn golden_aof_quality_n2_to_n32() {
 
 /// Idle-tone MFSK through the phase detector: Count freqs between the extreme tones.
 fn idle_signal_case(n: usize, idle_k: usize, idle: f64) -> Result<CountFreqs, CountFreqsError> {
+    idle_signal_case_len(n, idle_k, idle, 2000)
+}
+
+/// [`idle_signal_case`] with `nsym` symbols.
+fn idle_signal_case_len(
+    n: usize,
+    idle_k: usize,
+    idle: f64,
+    nsym: usize,
+) -> Result<CountFreqs, CountFreqsError> {
     let sr = 8000.0;
     let (f0, d, br) = (1000.0, 100.0, 50.0);
-    let syms = idle_symbols(n, 2000, idle_k, idle, 500 + (n * 10 + idle_k) as u64);
+    let syms = idle_symbols(n, nsym, idle_k, idle, 500 + (n * 10 + idle_k) as u64);
     let sig = mfsk_signal(sr, n, f0, d, br, &syms, None, 25.0, 7);
     let x = pd_values(&sig, f0, d, n, br);
     let hi = f0 + (n as f64 - 1.0) * d;
@@ -322,11 +332,15 @@ fn idle_tone_signal_level() {
 /// a line (nearest line 2099.83)". N 8, idle 80 % on channel 3: channel 0 (41 of 2000 symbols)
 /// has a prominence of 8.1 against the idle line's 839 (0.97 %) and is dropped by the 1 %
 /// relative floor of `count_peaks` → "marker 1 (1003.00) is not on a line (nearest line
-/// 1100.29)" although the marker is on channel 0.
+/// 1100.29)" although the marker is on channel 0. (Fixed: no relative pre-floor.)
+///
+/// Record length: each rare channel needs ≈ 35 symbols. A channel's line is one observation
+/// per symbol, and Count freqs takes a peak only above 5σ of Poisson noise, which needs about
+/// 25 or more observations. N 16 at 90 % over 2000 symbols leaves ≈ 12 symbols per channel —
+/// below that limit (the result is a clean error, never a wrong grid:
+/// `idle_tone_never_wrong_confident`). So the record is `max(2000, 35·N/(1 − idle))` symbols
+/// (N 16 at 90 %: 5600; it passes from ≈ 6000 symbols at 25 dB, fails at 2000).
 #[test]
-#[ignore = "D-32 bug: idle tone of 70-90 % through the phase detector hides an extreme channel \
-            (count_peaks: find_peaks_auto(.., 0.01, ..) is relative to the strongest peak): \
-            'marker 1 (1003.00) is not on a line' / 'no distinct lines'"]
 fn idle_tone_signal_level_70_90_percent() {
     let mut bad = Vec::new();
     for (n, idle_k, idle) in [
@@ -339,7 +353,8 @@ fn idle_tone_signal_level_70_90_percent() {
         (16, 0, 0.9),
         (16, 8, 0.9),
     ] {
-        let r = idle_signal_case(n, idle_k, idle);
+        let nsym = ((35 * n) as f64 / (1.0 - idle)).ceil().max(2000.0) as usize;
+        let r = idle_signal_case_len(n, idle_k, idle, nsym);
         if r.as_ref().map(|c| c.grid.n) != Ok(n) {
             bad.push(format!(
                 "N {n} idle {idle} on {idle_k}: {:?}",
@@ -382,9 +397,6 @@ fn idle_tone_values_supported_range() {
 /// The task's full range: idle 90 % on N = 16 and 32 (each other channel ≈ 0.7 % / 0.35 % of
 /// the idle tone).
 #[test]
-#[ignore = "D-32 bug: idle tone >= 85 % (N 16) / >= 75 % (N 32) hides the other channels \
-            (find_peaks' 1 % relative floor in count_peaks): 'no distinct lines' or a marker \
-            'not on a line' while it is on a channel"]
 fn idle_tone_values_90_percent_n16_n32() {
     let mut bad = Vec::new();
     for n in [16usize, 32] {
@@ -405,8 +417,6 @@ fn idle_tone_values_90_percent_n16_n32() {
 /// failure is acceptable; a wrong N is acceptable only when the true N is among the
 /// warnings; a marker must never snap by more than 25 % of the channel spacing.
 #[test]
-#[ignore = "D-32 bug: N 16, idle 85 % on channel 15: grid of 14 (channels [0, 12, 13]), marker \
-            1 snapped from 1000 to 1100 Hz (2 channels away), alternatives [26] (not 16)"]
 fn idle_tone_never_wrong_confident() {
     let mut bad = Vec::new();
     for n in [4usize, 8, 16, 32] {
@@ -582,8 +592,6 @@ fn snr_sweep_never_wrong_confident() {
 /// 106]) — a confident wrong spacing. The same with a fixed 0.8 threshold (not caused by the
 /// adaptive quality; the threshold was not relaxed, 44.8 % of the blocks reach 0.8).
 #[test]
-#[ignore = "bug (AOF tone grid, pre-existing A-3, found by the D-32 tests): 4-FSK at 5 dB gives \
-            spacing 2.84 Hz (grid of 107) instead of 100 Hz or no spacing"]
 fn aof_low_snr_spacing() {
     let sr = 8000.0;
     let (n, f0, d, br) = (4usize, 1000.0, 100.0, 50.0);
@@ -1034,9 +1042,6 @@ fn count_freqs_edge_inputs() {
 
 /// A single NaN sample (e.g. a float WAV with a gap) must not hide the grid.
 #[test]
-#[ignore = "bug (pre-existing, dwell_histogram, found by the D-32 tests): one NaN sample makes \
-            `moved` NaN, `moved.max(1e-300)` is 1e-300, every count is divided by n/64: \
-            'no distinct lines'"]
 fn count_freqs_single_nan_sample() {
     let x = dwell_values(1000.0, 100.0, &[1.0; 6], 3000, 24, 3);
     assert_eq!(

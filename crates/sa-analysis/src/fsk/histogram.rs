@@ -6,8 +6,9 @@
 //! The histogram is smoothed with a Gaussian of `σ` bins (Count freqs: fine enough for 400
 //! lines, ≥ 30 counts per σ on average, and widened to half the peaks' HWHM); local maxima
 //! whose *prominence* (height above the higher of the two minima separating it from higher
-//! peaks) exceeds both a relative floor (a fraction of the highest peak) and five times the
-//! Poisson noise of the smoothed count are peaks. A peak's position is the centroid of the
+//! peaks) exceeds both a relative floor (a fraction of the highest peak; in Count freqs of the
+//! second highest when the highest is an idle tone over 4× it, D-32: an idle tone of 90 % is
+//! ≈ 100× the rare channels) and five times the Poisson noise of the smoothed count are peaks. A peak's position is the centroid of the
 //! raw counts within ±HWHM of the mode of the smoothed histogram, its mass the raw count
 //! within ±2 HWHM (not beyond the minima next to it).
 //!
@@ -18,12 +19,15 @@
 //! 0. the *lines* are the peaks above [`significance_floor`] and above 10 % of the median
 //!    peak prominence ([`SNAP_NEIGHBOUR_REL`]; with fewer than 4 peaks the significance floor
 //!    is 0, and a 2 % bump of the transitions must not become a channel; the median, not the
-//!    strongest peak, so an idle tone holding most of the time does not hide the others). Weaker peaks only
+//!    strongest peak, so an idle tone holding most of the time does not hide the others;
+//!    both passes of [`count_freqs_values`] use this floor). Weaker peaks only
 //!    count as weak lines between channels (`weak_midlines`), or as a weak extreme channel
 //!    under a marker;
 //! 1. both markers are snapped to the nearest line within 25 % of that line's distance to its
 //!    neighbour (a neighbour with at least 10 % of its prominence, so a weak transition bump
-//!    does not count; at most half the distance to the nearest peak of any strength; at least
+//!    does not count; at most half the distance to the nearest peak of any strength and a
+//!    quarter of the finest spacing of adjacent lines, so a marker never jumps over a channel
+//!    missing from the histogram onto the next line; at least
 //!    4 bins), so a marker a few Hz off a line — e.g. on an AOF tone, which a band-limited
 //!    discriminator shows slightly elsewhere — still counts (D-32). An extreme channel may be
 //!    weaker than that: when no line is that close, a weaker peak *outside* the lines (beyond
@@ -46,7 +50,8 @@
 //!    residuals), whose absolute RMS residual is also within 1.5× of the best (or a quarter of
 //!    `tol_abs`); other non-refinement N meeting both are reported as `alternatives`
 //!    (ambiguous: shown as a warning). Weak peaks below the significance floor on the
-//!    midlines of the grid add `2N − 1` ("weak lines between channels"). It is found as
+//!    midlines of the grid add `2N − 1` ("weak lines between channels"); conversely, a grid of
+//!    `2M − 1` whose odd channels are much weaker or rare adds `M` (D-32). It is found as
 //!    long as the occupied channels are not all on a coarser sub-grid — in practice 20–30 %
 //!    of random channels suffice;
 //! 3. a weighted least-squares fit of `p_i = a + k_i·Δ` (integer `k_i`) refines the start and
@@ -655,6 +660,13 @@ pub fn split_fsk2_shift(g: &GridFit) -> Option<f64> {
     (n >= 6 && g.channels == [0, 1, n - 2, n - 1]).then(|| (n - 2) as f64 * g.step)
 }
 
+/// The floor of the Count freqs lines (module docs, step 0): [`significance_floor`] and
+/// [`SNAP_NEIGHBOUR_REL`] of the median peak prominence.
+fn line_floor(peaks: &[HistPeak]) -> f64 {
+    let proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
+    significance_floor(&proms).max(SNAP_NEIGHBOUR_REL * median(&proms))
+}
+
 /// Median of `v` (0 when empty).
 fn median(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
@@ -670,6 +682,10 @@ fn median(v: &[f64]) -> f64 {
 /// median peak prominence (step 0), and a neighbouring line limits the snapping distance of a line
 /// only when its prominence is at least this fraction of the line's (step 1).
 pub const SNAP_NEIGHBOUR_REL: f64 = 0.1;
+
+/// Count freqs: peaks below this fraction of the strongest (of the second strongest when the
+/// strongest is an idle tone over 4× it, D-32) are not considered.
+pub const COUNT_PEAK_REL: f64 = 0.01;
 
 /// Histogram bins over the marker span used by [`count_freqs_values`].
 pub const COUNT_BINS: usize = 8192;
@@ -700,7 +716,7 @@ pub fn count_freqs_values(x: &[f32], m1: f64, m2: f64) -> Result<CountFreqs, Cou
     let Ok((peaks, _)) = count_peaks(&h, a, b) else {
         return first;
     };
-    let floor = significance_floor(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>());
+    let floor = line_floor(&peaks);
     let lines: Vec<f64> = peaks
         .iter()
         .filter(|p| p.prominence >= floor)
@@ -800,11 +816,14 @@ pub fn dwell_histogram(x: &[f32], range: (f64, f64), bins: usize, step: f64) -> 
     let mut moved = 0.0f64;
     for i in 1..n.saturating_sub(1) {
         let v = f64::from(x[i]);
-        if !(lo..hi).contains(&v) || slope(i) > limit {
+        // Non-finite neighbours (a gap in a float file) make the slope or the move NaN: skip
+        // the sample, or one NaN would poison the correlation length of the whole record.
+        let (sl, mv) = (slope(i), (v - f64::from(x[i - 1])).abs());
+        if !(lo..hi).contains(&v) || !sl.is_finite() || !mv.is_finite() || sl > limit {
             continue;
         }
         n_in += 1;
-        moved += (v - f64::from(x[i - 1])).abs();
+        moved += mv;
         h.add(v, 1.0);
     }
     // Adjacent samples of a discriminator output are strongly correlated (they move by less
@@ -888,8 +907,7 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     // The median, not the strongest peak: an idle tone holding 60–80 % of the time must not
     // push the other channels below the floor. Peaks below it only count as weak lines
     // between channels.
-    let proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
-    let pfloor = significance_floor(&proms).max(SNAP_NEIGHBOUR_REL * median(&proms));
+    let pfloor = line_floor(&peaks);
     let sig: Vec<HistPeak> = peaks
         .iter()
         .copied()
@@ -898,6 +916,14 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     if sig.len() < 2 {
         return Err(CountFreqsError::NoLines);
     }
+    // The finest spacing of adjacent lines bounds the grid step from above: a marker never
+    // snaps by more than a quarter of it, so it cannot jump over a channel that is missing
+    // from the histogram (an idle tone can leave the rare channels below every floor) onto
+    // the next line — that would be a confident wrong grid (D-32).
+    let finest = sig
+        .windows(2)
+        .map(|w| w[1].pos - w[0].pos)
+        .fold(f64::INFINITY, f64::min);
     // Snap the markers to the nearest line, within 25 % of the distance from that line to
     // its neighbouring line (at least 4 bins): relative to the step, not to the span, so a
     // marker never jumps to the next channel of a dense grid. Only neighbours of at least
@@ -921,6 +947,7 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
             .filter(|d| *d > 0.0)
             .fold(f64::INFINITY, f64::min);
         let snap = (0.25 * dn)
+            .min(0.25 * finest)
             .min(0.5 * (b - a))
             .min(0.5 * d_any)
             .max(4.0 * bw);
@@ -989,6 +1016,32 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     if weak_midlines >= 2 && 2 * g.n - 1 <= MAX_GRID && !alternatives.contains(&(2 * g.n - 1)) {
         alternatives.insert(0, 2 * g.n - 1);
     }
+    // The converse (D-32): a grid of 2M − 1 whose odd channels are much weaker than its even
+    // ones (median prominence below a quarter) or rare (at most a quarter as many lines) may
+    // be the grid of M with weak or stray lines between the channels — the two answers flip
+    // with a marker moved by a fraction of a bin.
+    if g.n % 2 == 1 && g.n >= 7 {
+        let half = g.n.div_ceil(2);
+        let (mut even, mut odd) = (Vec::new(), Vec::new());
+        for p in &lines {
+            let k = ((p.pos - g.start) / g.step).round();
+            if k >= 0.0 && k < g.n as f64 {
+                if (k as usize).is_multiple_of(2) {
+                    &mut even
+                } else {
+                    &mut odd
+                }
+                .push(p.prominence);
+            }
+        }
+        if even.len() >= 2
+            && !odd.is_empty()
+            && (4 * odd.len() <= even.len() || median(&odd) < 0.25 * median(&even))
+            && !alternatives.contains(&half)
+        {
+            alternatives.push(half);
+        }
+    }
     let split_fsk2_shift = split_fsk2_shift(&g);
     Ok(CountFreqs {
         split_fsk2_shift,
@@ -1022,7 +1075,22 @@ fn count_peaks(h: &Histogram, a: f64, b: f64) -> Result<(Vec<HistPeak>, f64), Co
         .max(30.0 * span_bins / in_span.max(1.0))
         .min((span_bins / (2.0 * MAX_GRID as f64)).max(0.75));
     let search = 0.05 * (b - a);
-    let peaks = find_peaks_auto(h, (a - search, b + search), sigma, 0.01, max_sigma);
+    // A floor of 1 % of the strongest peak (the tiny bumps below it would pull the median of
+    // [`line_floor`] down and turn weak midlines into lines) — of the second strongest when
+    // the strongest is over 4× it (an idle tone holding 90 % of the time is ≈ 100× the rare
+    // channels and must not hide them; alone: 0.1 %).
+    let range = (a - search, b + search);
+    let mut peaks = find_peaks_auto(h, range, sigma, COUNT_PEAK_REL, max_sigma);
+    let mut proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
+    proms.sort_by(|x, y| y.total_cmp(x));
+    let rel = match proms[..] {
+        [_] => Some(0.1 * COUNT_PEAK_REL),
+        [p0, p1, ..] if p0 > 4.0 * p1 => Some(COUNT_PEAK_REL * p1 / p0),
+        _ => None,
+    };
+    if let Some(rel) = rel {
+        peaks = find_peaks_auto(h, range, sigma, rel, max_sigma);
+    }
     Ok((peaks, sigma))
 }
 
