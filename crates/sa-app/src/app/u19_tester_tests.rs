@@ -630,6 +630,7 @@ fn fixed_top_per_operation_and_look_always_inherited() {
                 OpKind::Resample => op.params.sr = Some(11_025.0),
                 OpKind::Shift => op.params.hz = Some(100.0),
                 OpKind::Lowpass | OpKind::Highpass => op.params.cutoff_hz = Some(1500.0),
+                OpKind::Rrc => op.params.br = Some(1200.0),
                 OpKind::CorrectBr => {
                     op.params.br_measured = Some(98.0);
                     op.params.br_nominal = Some(100.0);
@@ -684,6 +685,7 @@ fn level_preserving_list_matches_the_requirement() {
         OpKind::RemoveBand,
         OpKind::RemoveRect,
         OpKind::Lowpass,
+        OpKind::Rrc,
         OpKind::Highpass,
         OpKind::RemoveDc,
         OpKind::Shift,

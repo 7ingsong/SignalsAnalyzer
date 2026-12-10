@@ -117,6 +117,45 @@ pub fn rrc_taps(sps: f64, alpha: f64, span: usize) -> Vec<f64> {
     h.iter().map(|v| v / s).collect()
 }
 
+/// Span (symbols) of the WF RRC filter ([`rrc_filter`]) unless that exceeds [`MAX_TAPS`].
+pub const RRC_SPAN: usize = 16;
+
+/// Taps of the WF RRC filter ([`rrc_filter`]) for `sps` samples per symbol: as [`rrc_taps`]
+/// over [`RRC_SPAN`] symbols, truncated to at most [`MAX_TAPS`] taps (very low symbol rates),
+/// normalized to unit sum.
+pub fn rrc_filter_taps(sps: f64, alpha: f64) -> Vec<f64> {
+    let sps = sps.max(1e-9);
+    let half = ((RRC_SPAN as f64 * sps / 2.0).round() as usize).clamp(1, (MAX_TAPS - 1) / 2);
+    let h: Vec<f64> = (0..=2 * half)
+        .map(|i| rrc((i as f64 - half as f64) / sps, alpha))
+        .collect();
+    let s: f64 = h.iter().sum();
+    h.iter().map(|v| v / s).collect()
+}
+
+/// U-24 RRC filter of the WaveForm window (GitHub issues #17, #18): the root-raised-cosine
+/// matched filter for the symbol rate `br` (Bd, `sps = sr / br` samples per symbol, may be
+/// fractional) with roll-off `alpha` (clamped to 0.05…1), applied **zero-phase** (the group
+/// delay of the odd, symmetric filter is compensated: no time shift, the output has the
+/// input's length) with DC gain 1 (a constant keeps its level, so a phase-detector output keeps
+/// its Hz scale). Real or I/Q input (I and Q filtered alike, a baseband matched filter).
+/// Its −3 dB point is at `br/2`, the stop band starts at `(1 + α)·br/2`. Cancellable through
+/// `progress`.
+pub fn rrc_filter(
+    x: &sa_core::Samples,
+    sr: f64,
+    br: f64,
+    alpha: f64,
+    progress: Progress<'_>,
+) -> Result<sa_core::Samples, Cancelled> {
+    let sps = (sr / br).max(1.0);
+    let fir = Fir::from_real(&rrc_filter_taps(sps, alpha.clamp(0.05, 1.0)));
+    Ok(match x {
+        sa_core::Samples::Real(v) => fir.filter_real(v, progress)?.into(),
+        sa_core::Samples::Complex(v) => fir.filter_complex(v, progress)?.into(),
+    })
+}
+
 /// Kaiser-windowed sinc low-pass. `cutoff` is the −6 dB frequency and `transition` the full
 /// transition width, both as fractions of the sample rate. Unity DC gain.
 pub fn lowpass(cutoff: f64, transition: f64, atten_db: f64) -> Vec<f64> {
@@ -443,6 +482,69 @@ mod tests {
     use super::*;
     use crate::progress::no_progress;
     use std::ops::ControlFlow;
+
+    /// U-24 golden test: an RRC-shaped BPSK (α 0.5, 20 samples per symbol) in white noise
+    /// through the WF RRC filter: the SNR improves by > 10 dB, nothing is shifted in time
+    /// (an impulse stays on its sample, the filtered clean signal correlates best with the
+    /// input at lag 0), DC gain 1; I/Q alike.
+    #[test]
+    fn rrc_filter_is_a_zero_phase_matched_filter() {
+        use sa_core::Samples;
+        let (sr, br, alpha) = (8000.0, 400.0, 0.5);
+        let n = 40_000;
+        let clean = sa_gen::shaped(&sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Bpsk,
+            pulse: sa_gen::Pulse::Rrc { alpha, span: 16 },
+            sample_rate: sr,
+            carrier: 0.0,
+            baud: br,
+            len: n,
+            amp: 1.0,
+            complex: false,
+            seed: 7,
+        });
+        let noise = sa_gen::white_noise(n, 0.5, false, 11);
+        let run = |x: &Samples| rrc_filter(x, sr, br, alpha, &no_progress).unwrap();
+        let pw = |x: &[f32]| x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64;
+        let (c, z) = (clean.as_real().unwrap(), noise.as_real().unwrap());
+        let (yc, yz) = (run(&clean), run(&noise));
+        let (yc, yz) = (yc.as_real().unwrap(), yz.as_real().unwrap());
+        let gain = 10.0 * ((pw(yc) / pw(yz)) / (pw(c) / pw(z))).log10();
+        assert!(gain > 10.0, "SNR gain {gain:.2} dB");
+        // No time shift: the best lag of the filtered vs the input is 0.
+        let xc = |lag: isize| -> f64 {
+            (1000..n - 1000)
+                .map(|i| f64::from(c[i]) * f64::from(yc[(i as isize + lag) as usize]))
+                .sum()
+        };
+        let best = (-5..=5).max_by(|a, b| xc(*a).total_cmp(&xc(*b))).unwrap();
+        assert_eq!(best, 0);
+        // An impulse stays on its sample, the response is symmetric.
+        let mut imp = vec![0.0f32; 4001];
+        imp[2000] = 1.0;
+        let y = run(&Samples::from(imp));
+        let y = y.as_real().unwrap();
+        let k = (0..y.len()).max_by(|a, b| y[*a].total_cmp(&y[*b])).unwrap();
+        assert_eq!(k, 2000);
+        for d in 1..60 {
+            assert!((y[2000 - d] - y[2000 + d]).abs() < 1e-6, "{d}");
+        }
+        // DC gain 1 (away from the ends).
+        let y = run(&Samples::from(vec![3.0f32; 4000]));
+        assert!((y.as_real().unwrap()[2000] - 3.0).abs() < 1e-5);
+        // I/Q: I and Q filtered alike.
+        let iq: Vec<Complex32> = c.iter().map(|v| Complex32::new(*v, -*v)).collect();
+        let y = run(&Samples::from(iq));
+        let Samples::Complex(y) = y else {
+            panic!("complex out")
+        };
+        for i in [1000, 5000, 20_000] {
+            assert!((y[i].re - yc[i]).abs() < 1e-5 && (y[i].im + yc[i]).abs() < 1e-5);
+        }
+        // Huge sps: the filter is shortened to MAX_TAPS.
+        assert!(rrc_filter_taps(48_000.0, 0.5).len() <= MAX_TAPS);
+        assert_eq!(rrc_filter_taps(20.0, 0.5).len(), 2 * 160 + 1);
+    }
 
     #[test]
     fn rrc_taps_are_a_nyquist_pair() {

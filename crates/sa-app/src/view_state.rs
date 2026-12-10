@@ -300,6 +300,7 @@ pub fn op_keeps_frequencies(op_name: &str) -> bool {
             | "copy"
             | "resample"
             | "lowpass"
+            | "rrc"
             | "highpass"
     )
 }
@@ -316,6 +317,7 @@ pub fn op_keeps_levels(op_name: &str) -> bool {
             | "remove_band"
             | "remove_rect"
             | "lowpass"
+            | "rrc"
             | "highpass"
             | "remove_dc"
             | "shift"

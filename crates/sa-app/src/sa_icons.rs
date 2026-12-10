@@ -78,12 +78,15 @@ pub enum Icon {
     RemoveDc,
     /// Harmonics window: start the calculation (Stⁿ).
     Stn,
+    /// WaveForm: back to the signal before the filter (↩, U-24; SA's old `<==`).
+    Back,
 }
 
 impl Icon {
     /// Every icon (tests).
     #[cfg(test)]
-    pub const ALL: [Icon; 32] = [
+    pub const ALL: [Icon; 33] = [
+        Icon::Back,
         Icon::Stn,
         Icon::ZoomIn,
         Icon::ZoomBack,
@@ -538,6 +541,23 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, ink: Ink) {
         Icon::Stn => {
             text(at(0.4, 0.58), "St", 13.0, blue);
             text(at(0.88, 0.2), "n", 9.0, blue);
+        }
+        Icon::Back => {
+            // ↩: a hook from the lower right up and round to an arrow head pointing left.
+            let (cx, cy, rad) = (r.left() + 0.62 * r.width(), r.top() + 0.5 * r.height(), 4.5);
+            let mut pts = vec![pos2(cx - 3.0, cy + rad)];
+            pts.extend((0..=10).map(|i| {
+                let a = std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * i as f32 / 10.0;
+                pos2(cx + rad * a.cos(), cy + rad * a.sin())
+            }));
+            pts.push(at(0.3, 0.5 - rad / r.height()));
+            let tip = at(0.12, 0.5 - rad / r.height());
+            p.add(Shape::line(pts, s(1.8, blue)));
+            p.add(Shape::convex_polygon(
+                vec![tip, tip + vec2(5.0, -3.5), tip + vec2(5.0, 3.5)],
+                blue,
+                Stroke::NONE,
+            ));
         }
     }
 }
