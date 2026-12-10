@@ -131,7 +131,8 @@ pub fn rrc_span(alpha: f64) -> usize {
 /// symbols within [`MAX_TAPS`] taps (else the symbol rate is too low for the sample rate:
 /// decimate first). 65 537 taps: up to 4096 samples per symbol.
 pub fn rrc_fits(sps: f64) -> bool {
-    sps.is_finite() && 2 * ((RRC_SPAN as f64 * sps / 2.0).round() as usize) < MAX_TAPS
+    // In f64: a huge `sps` (a tiny Br) must give `false`, not an integer overflow.
+    sps.is_finite() && 2.0 * (RRC_SPAN as f64 * sps / 2.0).round() + 1.0 <= MAX_TAPS as f64
 }
 
 /// Taps of the WF RRC filter ([`rrc_filter`]) for `sps` samples per symbol: as [`rrc_taps`]
@@ -140,7 +141,10 @@ pub fn rrc_fits(sps: f64) -> bool {
 /// normalized to unit sum.
 pub fn rrc_filter_taps(sps: f64, alpha: f64) -> Vec<f64> {
     let sps = sps.max(1e-9);
-    let half = ((rrc_span(alpha) as f64 * sps / 2.0).round() as usize).clamp(1, (MAX_TAPS - 1) / 2);
+    // Clamped in f64 (an infinite / huge `sps` must not reach an integer multiply).
+    let half = (rrc_span(alpha) as f64 * sps / 2.0)
+        .round()
+        .clamp(1.0, ((MAX_TAPS - 1) / 2) as f64) as usize;
     let h: Vec<f64> = (0..=2 * half)
         .map(|i| rrc((i as f64 - half as f64) / sps, alpha))
         .collect();
@@ -568,6 +572,9 @@ mod tests {
         assert!(rrc_fits(4096.0));
         assert!(!rrc_fits(4096.1));
         assert!(!rrc_fits(f64::INFINITY));
+        assert!(!rrc_fits(1e300) && !rrc_fits(f64::NAN));
+        assert_eq!(rrc_filter_taps(1e300, 0.5).len(), MAX_TAPS);
+        assert_eq!(rrc_filter_taps(f64::INFINITY, 0.5).len(), MAX_TAPS);
     }
 
     #[test]

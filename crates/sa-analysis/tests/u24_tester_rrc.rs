@@ -255,7 +255,6 @@ fn rrc_op_on_short_and_silent_signals() {
 /// that SR/Br does not fit a usize overflows in `rrc_fits` (`2 * usize::MAX`) and panics in a
 /// debug build instead of the "Br too low" message.
 #[test]
-#[ignore = "BUG: Operation::check of rrc with br=1e-300 panics (overflow in sa_dsp::fir::rrc_fits) instead of refusing"]
 fn rrc_op_tiny_br_is_refused_not_a_panic() {
     let s = Signal::new(Samples::from(vec![0.1f32; 100]), 8000.0, "x");
     let r = std::panic::catch_unwind(|| rrc(Some(1e-300), None).check(&s, &Selection::default()));

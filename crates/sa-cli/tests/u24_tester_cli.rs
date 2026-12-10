@@ -136,7 +136,6 @@ fn op_rrc_cli_refusals() {
 /// (`attempt to multiply with overflow` in `sa_dsp::fir::rrc_fits`) instead of printing "Br too
 /// low for this sample rate".
 #[test]
-#[ignore = "BUG: `sa op rrc --param br=1e-300` panics (overflow in sa_dsp::fir::rrc_fits) in debug builds"]
 fn op_rrc_cli_tiny_br_does_not_panic() {
     let d = dir("tiny");
     let input = d.join("x.wav");

@@ -356,7 +356,6 @@ fn rrc_filter_is_cancellable() {
 /// Suspected location: crates/sa-dsp/src/fir.rs `rrc_fits` (compare in f64, or
 /// `checked_mul`).
 #[test]
-#[ignore = "BUG: rrc_fits overflows (2 * usize::MAX) for huge sps, panics in debug builds"]
 fn rrc_fits_does_not_overflow_for_a_huge_sps() {
     assert!(!rrc_fits(1e300));
     assert!(!rrc_fits(f64::MAX));
