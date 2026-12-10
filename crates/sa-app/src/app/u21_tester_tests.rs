@@ -92,7 +92,8 @@ fn parse_mmss(t: &str) -> f64 {
     let v = m.parse::<f64>().unwrap() * 60.0
         + p[0].parse::<f64>().unwrap()
         + p[1].parse::<f64>().unwrap() * 1e-3
-        + p[2].parse::<f64>().unwrap() * 1e-6;
+        + p[2].parse::<f64>().unwrap() * 1e-6
+        + p.get(3).map_or(0.0, |ns| ns.parse::<f64>().unwrap() * 1e-9);
     if neg { -v } else { v }
 }
 
@@ -667,7 +668,6 @@ fn hour_long_time_labels() {
 /// notations on one axis (REQUIREMENTS U-21: "one unit / notation per axis"). The sonogram's
 /// time scale (same `time_tick_label`) does the same.
 #[test]
-#[ignore = "BUG: a time axis across 60 s mixes \"55 s\" and \"1:00\" (two notations on one axis)"]
 fn time_axis_one_notation_across_the_minute() {
     let t = scales::x_ticks(XUnit::Time, 40.0, 80.0, 800.0);
     let colon = t.iter().filter(|k| k.1.contains(':')).count();
@@ -855,7 +855,6 @@ fn golden_time_scale_follows_zoom_and_pan() {
 /// the X ticks are 0.1–0.2 µs apart, but the WF read-out (`format_mmss`, and `lag_text` in
 /// lag mode) shows whole µs: neighbouring ticks read the same time.
 #[test]
-#[ignore = "BUG: WF/ACF X read-out has 1 µs resolution; at 10 MHz zoom it disagrees with sub-µs tick labels"]
 fn high_rate_x_readout_resolves_the_ticks() {
     let sr = 1e7;
     let x: Vec<f32> = (0..100_000).map(|k| (k as f32 * 0.3).sin()).collect();
@@ -1031,7 +1030,6 @@ fn ccf_overlay_scale_ranges() {
 /// A label wider than a very narrow X strip (a narrow window at deep zoom) must lose its unit
 /// or be left out — never be drawn clipped (REQUIREMENTS U-21).
 #[test]
-#[ignore = "BUG (minor): paint_x draws a label wider than the X strip; it is drawn clipped"]
 fn narrow_x_strip_never_clips_a_label() {
     let mut h = crate::ui_kit::harness::Harness::new();
     let plot = Rect::from_min_max(pos2(100.0, 100.0), pos2(150.0, 200.0));

@@ -555,7 +555,8 @@ and |z| for I/Q signals) with:
 
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
 
-**Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`, `1:02.5`),
+**Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
+reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
 left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
 follow scrolling and zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll
 bar's offset; a value on a scale is the value the cursor read-out shows at that place. In the

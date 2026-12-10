@@ -721,10 +721,16 @@ impl WaveView {
     }
 
     /// Time (s) or lag (ms) text of sample `i`.
-    fn x_text(&self, i: f64) -> String {
-        match self.mode {
-            WaveMode::Signal => format_mmss(i / self.sr),
-            WaveMode::Lag => lag_text(i / self.sr),
+    /// `fine`: a sample and a pixel are both shorter than 1 µs (a high sample rate zoomed in):
+    /// the text resolves nanoseconds so it agrees with the sub-µs scale labels (U-21);
+    /// otherwise the usual µs text.
+    fn x_text(&self, i: f64, fine: bool) -> String {
+        let t = i / self.sr;
+        match (self.mode, fine) {
+            (WaveMode::Signal, false) => format_mmss(t),
+            (WaveMode::Signal, true) => mmss_ns(t),
+            (WaveMode::Lag, false) => lag_text(t),
+            (WaveMode::Lag, true) => lag_text_ns(t),
         }
     }
 
@@ -1685,7 +1691,8 @@ impl WaveView {
             // Enough decimals to resolve one pixel (at least 6), so the read-out agrees
             // with the finest scale labels (U-21).
             let d = ((-ym.upp.abs().log10()).ceil() + 1.0).clamp(6.0, 15.0) as usize;
-            self.readout = format!("{}   {:.d$}", self.x_text(i as f64), ym.v(pp.y));
+            let fine = 1.0 / self.sr < 1e-6 && v0.spp / self.sr < 1e-6;
+            self.readout = format!("{}   {:.d$}", self.x_text(i as f64, fine), ym.v(pp.y));
             if self.ccf.is_some() {
                 // The CCF overlay's scale value at the pointer (its right-edge labels).
                 let (lo, hi) = self.ccf_range();
@@ -2014,6 +2021,30 @@ fn op_tool(
     }
 }
 
+/// `format_mmss` with a nanosecond group: `"00:05.000.300.400"` (U-21, high sample rates).
+pub fn mmss_ns(t: f64) -> String {
+    if !t.is_finite() {
+        return format_mmss(t);
+    }
+    let n = (t.abs() * 1e9).round();
+    let us = (n / 1000.0).floor();
+    let ns = n - us * 1000.0;
+    format!(
+        "{}{}.{ns:03.0}",
+        if t < 0.0 && n > 0.0 { "-" } else { "" },
+        format_mmss(us * 1e-6)
+    )
+}
+
+/// [`lag_text`] with ns resolution: `"0.300400 ms"` (U-21, high sample rates).
+pub fn lag_text_ns(t: f64) -> String {
+    if t.abs() >= 10.0 {
+        format!("{} s", trim_num(t, 9))
+    } else {
+        format!("{:.6} ms", t * 1000.0)
+    }
+}
+
 /// Lag/time in ms with µs resolution, e.g. `"12.345 ms"` (seconds above 10 s).
 pub fn lag_text(t: f64) -> String {
     if t.abs() >= 10.0 {
@@ -2071,6 +2102,16 @@ mod tests {
         assert_eq!(p[1].lag, 200);
         assert_eq!(lag_text(0.0123456), "12.346 ms");
         assert_eq!(lag_text(12.5), "12.5 s");
+    }
+
+    /// U-21: the X read-out of a high sample rate zoomed in resolves nanoseconds.
+    #[test]
+    fn ns_readout_texts() {
+        assert_eq!(mmss_ns(5.000_300_4), "00:05.000.300.400");
+        assert_eq!(mmss_ns(65.000_000_999_6), "01:05.000.001.000");
+        assert_eq!(mmss_ns(-0.000_000_05), "-00:00.000.000.050");
+        assert_eq!(lag_text_ns(0.000_300_4), "0.300400 ms");
+        assert_eq!(lag_text_ns(12.5), "12.5 s");
     }
 
     #[test]
@@ -2681,8 +2722,21 @@ mod tests {
         let v = m.parse::<f64>().unwrap() * 60.0
             + p[0].parse::<f64>().unwrap()
             + p[1].parse::<f64>().unwrap() * 1e-3
-            + p[2].parse::<f64>().unwrap() * 1e-6;
+            + p[2].parse::<f64>().unwrap() * 1e-6
+            + p.get(3).map_or(0.0, |ns| ns.parse::<f64>().unwrap() * 1e-9);
         if neg { -v } else { v }
+    }
+
+    /// Half the last digit of an X read-out text (s): µs texts 0.5e-6, ns texts 0.5e-9.
+    fn x_res(x: &str) -> f64 {
+        if let Some(ms) = x.strip_suffix(" ms") {
+            let d = ms.split('.').nth(1).map_or(0, str::len);
+            0.5 * 10f64.powi(-(d as i32)) * 1e-3
+        } else if x.contains(':') && x.split('.').count() == 4 {
+            0.5e-9
+        } else {
+            0.5e-6
+        }
     }
 
     /// Seconds of a `lag_text` text (`"12.345 ms"` / `"12.5 s"`).
@@ -2784,7 +2838,7 @@ mod tests {
             let (x, ..) = readout_at(h, w, sel, s, Pos2::new(t.pos, r.center().y + 7.0));
             let got = parse_x(&x);
             assert!(
-                (got - t.value).abs() <= 1.0 / sr + 1e-6,
+                (got - t.value).abs() <= 0.5 / sr + x_res(&x) + 1e-12,
                 "X tick {} ({}) vs read-out {x}",
                 t.label,
                 t.value

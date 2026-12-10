@@ -72,9 +72,10 @@ pub fn x_ticks(unit: XUnit, lo: f64, hi: f64, width: f32) -> Vec<(f64, String)> 
     match unit {
         XUnit::Time => {
             let (ticks, step) = time_ticks(lo, hi, n);
+            let tmax = ticks.iter().fold(0.0f64, |m, t| m.max(t.abs()));
             ticks
                 .into_iter()
-                .map(|t| (t, time_tick_label(t, step)))
+                .map(|t| (t, time_tick_label(t, step, tmax)))
                 .collect()
         }
         XUnit::Lag if max_abs >= 10.0 => {
@@ -152,23 +153,7 @@ pub fn paint_x(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) -> Vec<Rec
         .iter()
         .filter(|t| (plot.left() - 0.5..=plot.right() + 0.5).contains(&t.pos))
         .collect();
-    let placed: Vec<_> = shown
-        .iter()
-        .map(|t| {
-            let g = painter.layout_no_wrap(t.label.clone(), font.clone(), text);
-            let half = g.size().x / 2.0;
-            let lx = t.pos.clamp(
-                axis.left() + half,
-                (axis.right() - half).max(axis.left() + half),
-            );
-            let r = Rect::from_min_size(Pos2::new(lx - half, axis.top() + 4.0), g.size());
-            (g, r)
-        })
-        .collect();
-    let rects: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
-    let keep = keep_apart(&rects, 6.0);
-    let mut drawn = Vec::new();
-    for ((t, (g, r)), k) in shown.iter().zip(placed).zip(keep) {
+    for t in &shown {
         painter.line_segment(
             [
                 Pos2::new(t.pos, plot.bottom()),
@@ -176,6 +161,37 @@ pub fn paint_x(ui: &egui::Ui, plot: Rect, axis: Rect, ticks: &[Tick]) -> Vec<Rec
             ],
             tick,
         );
+    }
+    // A label wider than the strip loses its unit, else is left out: never drawn cut.
+    let width = |l: &str| {
+        painter
+            .layout_no_wrap(l.to_string(), font.clone(), text)
+            .size()
+            .x
+    };
+    let fitted = fit_labels(
+        shown.iter().map(|t| t.label.as_str()),
+        axis.width() - 2.0,
+        width,
+    );
+    let placed: Vec<_> = shown
+        .iter()
+        .zip(fitted)
+        .filter_map(|(t, l)| {
+            let g = painter.layout_no_wrap(l?.to_string(), font.clone(), text);
+            let half = g.size().x / 2.0;
+            let lx = t.pos.clamp(
+                axis.left() + half,
+                (axis.right() - half).max(axis.left() + half),
+            );
+            let r = Rect::from_min_size(Pos2::new(lx - half, axis.top() + 4.0), g.size());
+            Some((g, r))
+        })
+        .collect();
+    let rects: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
+    let keep = keep_apart(&rects, 6.0);
+    let mut drawn = Vec::new();
+    for ((g, r), k) in placed.into_iter().zip(keep) {
         if k {
             painter.galley(r.min, g, text);
             drawn.push(r);
@@ -319,6 +335,19 @@ pub fn paint_overlay_y(
         );
         labels.push((t.pos, t.label.as_str()));
     }
+    // Labels wider than the plot lose their unit, else are left out: never drawn cut.
+    let width = |l: &str| {
+        painter
+            .layout_no_wrap(l.to_string(), font.clone(), color)
+            .size()
+            .x
+    };
+    let fitted = fit_labels(labels.iter().map(|(_, l)| *l), plot.width() - 12.0, width);
+    let labels: Vec<(f32, &str)> = labels
+        .iter()
+        .zip(fitted)
+        .filter_map(|((y, _), l)| Some((*y, l?)))
+        .collect();
     let placed = place_y(
         &painter,
         &labels,

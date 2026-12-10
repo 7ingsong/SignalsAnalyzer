@@ -214,11 +214,12 @@ pub fn freq_tick_label(hz: f64, step: f64, span_hz: f64) -> String {
     format!("{:.*} {name}", decimals_for(step, unit), hz / unit)
 }
 
-/// Time axis label (seconds) for a tick at `t` on a grid of `step` seconds:
-/// `"12.5 s"` below a minute, `"1:02.5"` above.
-pub fn time_tick_label(t: f64, step: f64) -> String {
+/// Time axis label (seconds) for a tick at `t` on a grid of `step` seconds; `axis_max` is the
+/// largest |tick| of the axis, so one axis has one notation: `"12.5 s"` when every tick is
+/// below a minute, else m:ss for all of them (`"0:55"`, `"1:00"`, `"1:02.5"`).
+pub fn time_tick_label(t: f64, step: f64, axis_max: f64) -> String {
     let d = decimals_for(step, 1.0);
-    if t.abs() < 60.0 {
+    if t.abs().max(axis_max.abs()) < 60.0 {
         format!("{t:.d$} s")
     } else {
         // Round to the label precision first so 119.9999 → "2:00.0", never "1:60.0".
@@ -380,10 +381,14 @@ mod tests {
         assert_eq!(freq_tick_label(1500.0, 500.0, 4000.0), "1500 Hz");
         assert_eq!(freq_tick_label(12_500.0, 2500.0, 24_000.0), "12.5 kHz");
         assert_eq!(freq_tick_label(-200_000.0, 100_000.0, 1.2e6), "-0.2 MHz");
-        assert_eq!(time_tick_label(2.5, 0.5), "2.5 s");
-        assert_eq!(time_tick_label(10.0, 5.0), "10 s");
-        assert_eq!(time_tick_label(62.5, 0.5), "1:02.5");
-        assert_eq!(time_tick_label(120.0, 30.0), "2:00");
+        assert_eq!(time_tick_label(2.5, 0.5, 4.0), "2.5 s");
+        assert_eq!(time_tick_label(10.0, 5.0, 10.0), "10 s");
+        assert_eq!(time_tick_label(62.5, 0.5, 62.5), "1:02.5");
+        assert_eq!(time_tick_label(120.0, 30.0, 120.0), "2:00");
+        // One notation per axis: an axis reaching a minute is m:ss throughout.
+        assert_eq!(time_tick_label(55.0, 5.0, 65.0), "0:55");
+        assert_eq!(time_tick_label(-5.0, 5.0, 60.0), "-0:05");
+        assert_eq!(time_tick_label(55.0, 5.0, 55.0), "55 s");
     }
 
     /// Parse a tick label of this module back to its value (tests).
@@ -433,7 +438,7 @@ mod tests {
             (1.000_000_001, 1.000_000_007),
             (12.000_000_01, 12.000_000_05),
         ] {
-            check_grid(lo, hi, &|v, st| time_tick_label(v, st));
+            check_grid(lo, hi, &|v, st| time_tick_label(v, st, hi));
         }
         check_grid(1_000_000.000_1, 1_000_000.000_7, &|v, st| {
             freq_tick_label(v, st, 1e6)

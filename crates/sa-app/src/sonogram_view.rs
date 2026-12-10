@@ -2353,11 +2353,13 @@ impl SonogramView {
         // Time axis.
         let n = ((plot.width() / crate::scales::X_TICK_PX) as usize).max(2);
         let (ticks, step) = time_ticks(r.t0, r.t1, n);
+        // One notation per axis (m:ss for all ticks once one reaches a minute).
+        let tmax = ticks.iter().fold(0.0f64, |m, t| m.max(t.abs()));
         for t in ticks {
             let x = self.t_to_x(plot, t);
             painter.line_segment([pos2(x, plot.bottom()), pos2(x, plot.bottom() + 4.0)], tick);
             // Keep edge labels inside the axis area.
-            let label = time_tick_label(t, step);
+            let label = time_tick_label(t, step, tmax);
             let half = 3.2 * label.len() as f32;
             let lx = x.clamp(taxis.left() + half, taxis.right() - half);
             painter.text(
