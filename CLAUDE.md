@@ -18,7 +18,9 @@ For each task (one milestone step / set of requirement IDs):
 ## Testing rules (keep runs short)
 - `scripts/test.sh fast` (~5 min): every test except the OFDM sweeps (`m6*`). Developers run it, or only the touched packages (`cargo test -j 4 -p <crate>`), after each change.
 - `scripts/test.sh ofdm` (~12 min): only when code under `sa-analysis/src/ofdm`, `sa-gen/src/ofdm.rs` or `sa-cli/src/ofdm_cmd.rs` changed, and once before a milestone commit.
+- `scripts/test.sh slow`: only the heavy signal sweeps, kept in `crates/*/tests/slow_*.rs` (release build). Excluded from `fast`, run in CI and by `all`. Put any test that sweeps 100+ generated signals or takes over ~30 s there.
 - `scripts/test.sh all` (~16 min): the lead runs it once when merging branches. Subagents do not run the full suite.
+- Review rounds on small fixes: run only the tests of the touched files and a short repro set. Full signal sweeps (CLI runs over hundreds of files), Windows clippy and perf tests are done once per task, before the merge, not after every fix — unless the fix touches platform code or the hot path.
 - Only one test run on the machine at a time. Wait on your own process (PID or output file), never on `pgrep cargo`, which matches other agents' runs.
 
 Give every subagent the requirement IDs and the list of relevant files; they start without this conversation's context.

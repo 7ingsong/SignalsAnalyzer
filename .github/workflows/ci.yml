@@ -66,3 +66,6 @@ jobs:
       - name: OFDM suites
         shell: bash
         run: scripts/test.sh ofdm --release
+      - name: Slow signal sweeps
+        shell: bash
+        run: scripts/test.sh slow
