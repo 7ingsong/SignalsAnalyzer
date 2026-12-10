@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **X^N: suggest n-Ary no longer takes clock lines and tones for the carrier** (H-4). An 8-PSK at 1800 Hz, 2400 Bd was reported as "n-Ary 2, carrier 1200 Hz" (the X² clock line at Br), and a CW tone in the band was taken as the carrier. The automatic search (Tools ▸ X^N: suggest n-Ary, `sa harmonics --auto`) now subtracts strong tones of the plain spectrum before powering and rejects a line at k·Br (also folded at the sample rate) unless its carrier is at the band centre, a line whose carrier is a tone of the plain spectrum, a carrier outside the occupied band, and a line inside a dense comb of comparable lines (periodic data). It suggests the smallest N whose line passes (the 8-PSK: n-Ary 8, carrier 1800 Hz) with a confidence (high / medium / low) and lists the tones removed and every rejected line with the reason; when no line passes it says so instead of a wrong n-Ary. On labelled HF recordings: MIL-STD-188-110B and a Codan 1800 Bd 8-PSK now give n-Ary 8 at the right carrier, a 1200 Bd QPSK n-Ary 4 at its carrier (before: n-Ary 2 at 1597, 1466 and 1199 Hz).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

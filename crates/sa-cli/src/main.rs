@@ -1138,6 +1138,10 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 "br": r.result.as_ref().and_then(|x| x.br),
                 "sidelines": r.result.as_ref().and_then(|x| x.sidelines),
                 "advice": r.advice(),
+                "confidence": r.confidence,
+                "rejected": r.rejected,
+                "tones": r.tones,
+                "reasons": r.reasons(),
             });
             writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             return Ok(());
@@ -1163,6 +1167,12 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 out,
                 "No clear line for N = 2…16 (not PSK/QAM, or select the band)"
             )?,
+        }
+        if let Some(c) = r.confidence {
+            writeln!(out, "Confidence: {}", c.label())?;
+        }
+        for reason in r.reasons() {
+            writeln!(out, "  {reason}")?;
         }
         if let Some(br) = r.result.as_ref().and_then(|x| x.br) {
             writeln!(out, "Sidelines: Br = {br:.6} Bd")?;

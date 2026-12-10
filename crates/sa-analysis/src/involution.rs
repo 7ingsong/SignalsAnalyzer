@@ -51,6 +51,17 @@
 //!    it is symmetric about Fc whatever the channel's tilt) within half the comb ambiguity
 //!    `Br/(2N)` is flagged; [`HarmonicsResult::several_lines`] warns when more than one line
 //!    is comparable to the strongest.
+//! 9. **Robust selection** (H-4, [`auto_with`]): the plain (X¹) spectrum is examined first;
+//!    strong discrete lines (CW tones, pilots; [`PlainTone`]) are subtracted from `z` before
+//!    powering. A clear line of an order is then rejected ([`RejectReason`]) when it lies at
+//!    `k·Br` (also folded at the sample rate: rect pulses at 4.6 samples per symbol alias the
+//!    clock lines) unless its carrier is at the band centre; when its carrier is a tone of the
+//!    plain spectrum without symmetric ±Br sidelines at the centre; when its carrier lies
+//!    outside the occupied band centre ± Br/2; or when a comparable non-clock line lies within
+//!    ≈ Br/2 (a comb of periodic data, e.g. MIL-STD-188-110 test patterns with lines every
+//!    15 Hz in X¹ and X²). Another candidate of the order is accepted only with symmetric ±Br
+//!    sidelines. The first order with a line that passes gives the n-Ary, with a
+//!    [`Confidence`]; the rejected lines are reported.
 
 use sa_core::{Samples, Selection, Signal};
 use sa_dsp::involution::{self, Normalize};
@@ -1044,6 +1055,27 @@ fn comb_spacing(
 /// remaining random spectral peaks was off by up to ≈ Br/10 — enough for
 /// [`crate::phaseplane::comb_centre`] to pick the clock sideline `N·Fc − Br` (Fc off by Br/N).
 fn signal_centroid(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<f64> {
+    let smooth = smoothed_inband(z, sr, half)?;
+    let mut lv: Vec<f64> = smooth.iter().map(|p| p.1).collect();
+    lv.sort_by(f64::total_cmp);
+    let top = lv[lv.len() - 1];
+    let thr = (lv[lv.len() / 5] + 10.0)
+        .max(top - 30.0)
+        .min(top - CENTROID_SPAN_DB);
+    let (mut sw, mut sf) = (0.0, 0.0);
+    for &(f, db) in &smooth {
+        if db >= thr {
+            let p = 10f64.powf(db / 10.0);
+            sw += p;
+            sf += p * f;
+        }
+    }
+    (sw > 0.0).then(|| sf / sw)
+}
+
+/// The in-band (`±half`) spectrum of `z` (Hz, dB), smoothed over [`CENTROID_SMOOTH`] of the
+/// in-band bins ([`signal_centroid`]). `None` with fewer than 8 in-band bins.
+fn smoothed_inband(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<Vec<(f64, f64)>> {
     let x: Samples = z.to_vec().into();
     let wp = WelchParams {
         fft_size: z.len().next_power_of_two().clamp(256, 1 << 14),
@@ -1074,21 +1106,7 @@ fn signal_centroid(z: &[sa_core::Complex32], sr: f64, half: f64) -> Option<f64> 
             (inband[k].0, 10.0 * p.max(1e-300).log10())
         })
         .collect();
-    let mut lv: Vec<f64> = smooth.iter().map(|p| p.1).collect();
-    lv.sort_by(f64::total_cmp);
-    let top = lv[lv.len() - 1];
-    let thr = (lv[lv.len() / 5] + 10.0)
-        .max(top - 30.0)
-        .min(top - CENTROID_SPAN_DB);
-    let (mut sw, mut sf) = (0.0, 0.0);
-    for &(f, db) in &smooth {
-        if db >= thr {
-            let p = 10f64.powf(db / 10.0);
-            sw += p;
-            sf += p * f;
-        }
-    }
-    (sw > 0.0).then(|| sf / sw)
+    Some(smooth)
 }
 
 /// Largest N for which the symmetric-pair guard of [`analyse`] applies (combs with a clear
@@ -1237,6 +1255,13 @@ pub struct AutoHarmonics {
     pub qam_hint: bool,
     /// MSK / GMSK-like: a line pair spaced Br at X² (carrier = centre); no n-Ary suggested.
     pub msk_like: Option<LinePair>,
+    /// Confidence of the suggested n-Ary (H-4; `None` without one).
+    pub confidence: Option<Confidence>,
+    /// Clear lines that were not taken, with the reason (H-4), in the order tried.
+    pub rejected: Vec<Rejection>,
+    /// Discrete lines of the plain (X¹) spectrum; the `removed` ones were subtracted before
+    /// powering (H-4).
+    pub tones: Vec<PlainTone>,
     /// Every order tried.
     pub orders: Vec<OrderCheck>,
     /// Full result of the chosen (or last) order.
@@ -1259,6 +1284,30 @@ impl AutoHarmonics {
     pub fn chosen(&self) -> Option<&OrderCheck> {
         self.order
             .and_then(|n| self.orders.iter().find(|o| o.n == n))
+    }
+
+    /// The reasons behind the result (H-4 rule 5), one line each: without a suggestion why
+    /// (first), the tones subtracted and the rejected lines.
+    pub fn reasons(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.n_ary.is_none() && self.msk_like.is_none() {
+            out.push(if self.rejected.is_empty() {
+                "No order has a clear line: not PSK/QAM, too noisy, or select the signal's band"
+                    .to_string()
+            } else {
+                "No clear line passed the selection rules: not PSK/QAM, or select the signal's \
+                 band / give Br"
+                    .to_string()
+            });
+        }
+        out.extend(self.tones.iter().filter(|t| t.removed).map(|t| {
+            format!(
+                "Tone at {:.3} Hz in the plain spectrum (share {:.3}): removed before powering",
+                t.freq, t.share
+            )
+        }));
+        out.extend(self.rejected.iter().map(|r| r.to_string()));
+        out
     }
 
     /// One-line advice when the strongest line may not be the carrier (several comparable
@@ -1404,15 +1453,38 @@ pub fn auto(
 }
 
 /// [`auto`] with a known Br for the candidates' sidelines and the band centre.
+///
+/// H-4: before the orders are tried, the plain (X¹) spectrum of the selection is examined
+/// ([`PlainTone`]): strong discrete lines (CW tones, pilots) are subtracted from the signal
+/// before it is raised to the power N, and every clear line of an order must pass the
+/// selection rules of [`RejectReason`] (clock line, tone, outside the occupied band, line
+/// comb). A rejected line is reported in [`AutoHarmonics::rejected`]; a candidate of the same
+/// order other than the strongest is accepted only with symmetric ±Br sidelines. The result
+/// carries a [`Confidence`].
 pub fn auto_with(
     sig: &Signal,
     sel: &Selection,
     br: Option<f64>,
     progress: Progress<'_>,
 ) -> Result<AutoHarmonics, OpError> {
+    let plain = plain_spectrum(sig, sel, &stage(progress, 0.0, PLAIN_PROGRESS))?;
+    let removed: Vec<f64> = plain
+        .tones
+        .iter()
+        .filter(|t| t.removed)
+        .map(|t| t.freq)
+        .collect();
+    let rules = Rules {
+        plain: &plain,
+        known: br.filter(|b| b.is_finite() && *b >= MIN_BR),
+        seen: std::cell::Cell::new(None),
+        sr: sig.info.sample_rate,
+    };
     let mut orders = Vec::new();
     let k = AUTO_ORDERS.len() as f32;
     let mut chosen = None;
+    let mut confidence = None;
+    let mut rejected = Vec::new();
     let mut last = None;
     let mut msk = None;
     // Whether a DC line of z^N may be an I/Q artefact (computed on the first DC line).
@@ -1423,11 +1495,13 @@ pub fn auto_with(
             br,
             ..HarmonicsParams::default()
         };
-        let r = match harmonics(
+        let span = |a: f32| PLAIN_PROGRESS + (1.0 - PLAIN_PROGRESS) * a;
+        let r = match harmonics_without(
             sig,
             sel,
             &p,
-            &stage(progress, i as f32 / k, (i + 1) as f32 / k),
+            &removed,
+            &stage(progress, span(i as f32 / k), span((i + 1) as f32 / k)),
         ) {
             Ok(r) => r,
             Err(OpError::Cancelled) => return Err(OpError::Cancelled),
@@ -1456,18 +1530,13 @@ pub fn auto_with(
             last = Some(r);
             break;
         }
-        if r.line.is_some_and(|l| l.clear) && near_band_centre(&r) {
-            let dc = r.line.is_some_and(|l| l.freq_n.abs() < DC_LINE_HZ)
-                && *artefact.get_or_insert_with(|| dc_artefact_possible(sig, sel));
-            if !dc {
-                chosen = Some(r);
-                break;
-            }
-            // The DC line is a receiver artefact: another line of the same order, else on.
-            if let Some(r2) = next_line(sig, sel, &r) {
-                chosen = Some(r2);
-                break;
-            }
+        if let Some((r2, c)) = select_line(sig, sel, &r, &rules, &mut artefact, &mut rejected) {
+            chosen = Some(r2);
+            confidence = Some(c);
+            break;
+        }
+        if rules.seen.get().is_none() {
+            rules.seen.set(r.br_used.filter(|_| r.centre_clock));
         }
         last = Some(r);
     }
@@ -1482,9 +1551,634 @@ pub fn auto_with(
         qam_hint: order == Some(12)
             || (order == Some(4) && line.is_some_and(|l| l.share < QAM_SHARE)),
         msk_like: msk,
+        confidence,
+        rejected,
+        tones: plain.tones.clone(),
         orders,
         result: chosen.or(last),
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// H-4: robust selection of the suggested line.
+
+/// Share of [`auto_with`]'s progress spent on the plain spectrum.
+const PLAIN_PROGRESS: f32 = 0.05;
+
+/// A discrete line of the plain (X¹) spectrum of the selection (H-4 rule 2): a CW tone, a
+/// pilot, a line of periodic data. Its N-th power is a line of every X^N that a suppressed
+/// carrier does not explain.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PlainTone {
+    /// Frequency (Hz).
+    pub freq: f64,
+    /// Share of the selection's power in the line (0…1).
+    pub share: f64,
+    /// SNR of the line over the local continuous spectrum (Measurement of Freq), dB.
+    pub snr_db: f64,
+    /// Strong enough to be subtracted before powering ([`TONE_REMOVE_SHARE`]).
+    pub removed: bool,
+}
+
+/// A line of the plain spectrum is a tone with at least this SNR over the local continuous
+/// spectrum (Measurement of Freq, dB). The bins of a PSK / QAM spectrum are exponentially
+/// distributed around it: 20 dB (×100) is never reached by chance.
+pub const TONE_SNR_DB: f64 = 20.0;
+/// … and at least this share of the selection's power (−30 dB).
+pub const TONE_SHARE: f64 = 1e-3;
+/// Tones with at least this share (−20 dB) are subtracted from the signal before powering:
+/// their N-th powers and their products with the modulation bury the X^N lines of the
+/// signal (PSK-8 + a tone at 0.6 of its amplitude: the X⁸ carrier line was 9 dB down and
+/// not clear).
+pub const TONE_REMOVE_SHARE: f64 = 0.01;
+/// Most tones subtracted.
+const MAX_TONES: usize = 4;
+/// The subtracted tone's amplitude and phase are estimated over blocks of this length (s), so
+/// that a slowly fading or drifting tone is removed as well.
+const TONE_BLOCK_S: f64 = 0.5;
+/// The occupied band is where the smoothed plain spectrum is within this many dB of its top.
+const OCCUPIED_DB: f64 = 10.0;
+
+/// The plain spectrum of the selection: tones and the occupied band.
+#[derive(Debug, Clone, Default)]
+struct Plain {
+    tones: Vec<PlainTone>,
+    /// Spectral centroid (Hz).
+    centre: Option<f64>,
+    /// Occupied bandwidth (Hz, [`OCCUPIED_DB`]).
+    width: Option<f64>,
+    /// Segment bin of the spectrum the tones were found in (Hz).
+    bin: f64,
+}
+
+/// Step 0 of [`auto_with`] (H-4): the tones and the occupied band of the plain spectrum.
+fn plain_spectrum(sig: &Signal, sel: &Selection, progress: Progress<'_>) -> Result<Plain, OpError> {
+    let prep = prepare(sig, sel, 1, &stage(progress, 0.0, 0.5))?;
+    let half = (prep.band.1 - prep.band.0) / 2.0;
+    let (sr, f0) = (prep.sr_w, prep.f0);
+    let len = prep.z.len();
+    let x: Samples = prep.z.into();
+    let wp = WelchParams {
+        fft_size: len.next_power_of_two().clamp(256, 1 << 16),
+        zero_pad: 2,
+        window: WindowKind::BlackmanHarris,
+        overlap: 0.5,
+        averaging: Averaging::Mean,
+    };
+    let spec =
+        spectrum::welch(&x, (0, len), sr, &wp, &sa_dsp::no_progress).map_err(|e| match e {
+            spectrum::SpectrumError::Cancelled => OpError::Cancelled,
+            spectrum::SpectrumError::Invalid(m) => OpError::Invalid(m),
+        })?;
+    let bin = sr / spec.seg_len.max(1) as f64;
+    let thr = noise_peak_db(spec.segments, 2.0 * half / spec.df, NOISE_PEAK_P);
+    let peaks = spec.peaks_by(
+        2 * MAX_TONES,
+        Some((-half, half)),
+        None,
+        PeakRanking::Prominence,
+        thr,
+    );
+    let mut tones: Vec<PlainTone> = Vec::new();
+    for (i, p) in peaks.iter().enumerate() {
+        if progress(0.5 + 0.5 * i as f32 / peaks.len() as f32).is_break() {
+            return Err(OpError::Cancelled);
+        }
+        let Some(m) = measure::line(
+            &x,
+            (0, len),
+            sr,
+            (p.freq - 3.0 * bin, p.freq + 3.0 * bin),
+            &sa_dsp::no_progress,
+        )?
+        else {
+            continue;
+        };
+        if !m.status.is_ok() || m.snr_db < TONE_SNR_DB {
+            continue;
+        }
+        let share = line_share(&x, sr, m.freq);
+        let freq = f0 + m.freq;
+        if share < TONE_SHARE || tones.iter().any(|t| (t.freq - freq).abs() < 2.0 * bin) {
+            continue;
+        }
+        tones.push(PlainTone {
+            freq,
+            share,
+            snr_db: m.snr_db,
+            removed: false,
+        });
+    }
+    tones.sort_by(|a, b| b.share.total_cmp(&a.share));
+    for t in tones.iter_mut().take(MAX_TONES) {
+        t.removed = t.share >= TONE_REMOVE_SHARE;
+    }
+    // The occupied band of the signal without the tones (a strong tone would be the top of
+    // the spectrum).
+    let mut z: Vec<sa_core::Complex32> = x.as_complex().unwrap_or(&[]).to_vec();
+    drop(x);
+    let removed: Vec<f64> = tones
+        .iter()
+        .filter(|t| t.removed)
+        .map(|t| t.freq - f0)
+        .collect();
+    remove_tones(&mut z, sr, &removed);
+    let width = smoothed_inband(&z, sr, half).and_then(|s| occupied_width(&s));
+    let centre = signal_centroid(&z, sr, half).map(|c| f0 + c);
+    let _ = progress(1.0);
+    Ok(Plain {
+        tones,
+        centre,
+        width,
+        bin,
+    })
+}
+
+/// Width (Hz) of the part of a smoothed spectrum within [`OCCUPIED_DB`] of its top (outermost
+/// bins).
+fn occupied_width(smooth: &[(f64, f64)]) -> Option<f64> {
+    let top = smooth.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let mut it = smooth
+        .iter()
+        .filter(|p| p.1 >= top - OCCUPIED_DB)
+        .map(|p| p.0);
+    let first = it.next()?;
+    let last = it.next_back().unwrap_or(first);
+    (last > first).then_some(last - first)
+}
+
+/// Subtract the tones `freqs` (Hz of `z`) from `z`: amplitude and phase by least squares per
+/// block of [`TONE_BLOCK_S`].
+fn remove_tones(z: &mut [sa_core::Complex32], sr: f64, freqs: &[f64]) {
+    if z.is_empty() {
+        return;
+    }
+    let want = ((TONE_BLOCK_S * sr) as usize).max(256);
+    let blocks = z.len().div_ceil(want).max(1);
+    let size = z.len().div_ceil(blocks);
+    for &f in freqs {
+        for (b, chunk) in z.chunks_mut(size).enumerate() {
+            let s0 = b * size;
+            let mut acc = sa_dsp::fir::C64::new(0.0, 0.0);
+            for (i, v) in chunk.iter().enumerate() {
+                let c = sa_dsp::fir::C64::new(f64::from(v.re), f64::from(v.im));
+                acc += c * sa_dsp::spectral::phasor(s0 + i, -f, sr);
+            }
+            let a = acc / chunk.len() as f64;
+            for (i, v) in chunk.iter_mut().enumerate() {
+                let t = a * sa_dsp::spectral::phasor(s0 + i, f, sr);
+                v.re -= t.re as f32;
+                v.im -= t.im as f32;
+            }
+        }
+    }
+}
+
+/// [`harmonics`] with the plain tones `tones` (Hz) subtracted before powering.
+fn harmonics_without(
+    sig: &Signal,
+    sel: &Selection,
+    params: &HarmonicsParams,
+    tones: &[f64],
+    progress: Progress<'_>,
+) -> Result<HarmonicsResult, OpError> {
+    let mut prep = prepare(sig, sel, params.n, &stage(progress, 0.0, 0.7))?;
+    if !tones.is_empty() {
+        let bb: Vec<f64> = tones.iter().map(|t| t - prep.f0).collect();
+        remove_tones(&mut prep.z, prep.sr_w, &bb);
+    }
+    let r = analyse(&prep, params, &stage(progress, 0.7, 1.0));
+    let _ = progress(1.0);
+    r
+}
+
+/// Why [`auto`] did not take a clear X^N line (H-4).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum RejectReason {
+    /// Rule 1: the line lies at `k·Br` (also folded at the record's sample rate): a clock line
+    /// or its harmonic, and its carrier `f/N` is not at the band centre.
+    ClockLine {
+        /// Harmonic of Br.
+        k: u32,
+        /// Br used (Bd).
+        br: f64,
+        /// Folded at a multiple of the sample rate.
+        folded: bool,
+    },
+    /// Rule 2: the carrier `f/N` is a discrete line (tone) of the plain spectrum, and the X^N
+    /// line has no symmetric ±Br sidelines at the band centre: a tone, not a suppressed
+    /// carrier.
+    Tone {
+        /// The tone (Hz).
+        tone: f64,
+    },
+    /// Rule 3: the carrier lies outside the occupied band centre ± tolerance.
+    OutsideBand {
+        /// Band centre (Hz).
+        centre: f64,
+        /// Tolerance (Hz).
+        tol: f64,
+    },
+    /// Rule 4: another comparable line (not a clock line) closer than about Br/2: the line is
+    /// a member of a dense line comb (periodic data, FSK), not a carrier line with its
+    /// sidelines.
+    LineComb {
+        /// Distance to the comparable line (Hz of z^N).
+        spacing: f64,
+    },
+    /// Rule 4: a line other than the order's strongest needs symmetric sidelines `f ± Br`.
+    NoSidelines,
+    /// A DC line of an I/Q record that is a receiver artefact ([`dc_artefact_possible`]).
+    DcArtefact,
+}
+
+impl std::fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            RejectReason::ClockLine { k, br, folded } => write!(
+                f,
+                "clock line {k}·Br (Br {br:.3}{})",
+                if folded {
+                    ", folded at the sample rate"
+                } else {
+                    ""
+                }
+            ),
+            RejectReason::Tone { tone } => write!(
+                f,
+                "a tone of the plain spectrum at {tone:.3} Hz, not a suppressed carrier"
+            ),
+            RejectReason::OutsideBand { centre, tol } => write!(
+                f,
+                "carrier outside the occupied band centre {centre:.1} ± {tol:.1} Hz"
+            ),
+            RejectReason::LineComb { spacing } => write!(
+                f,
+                "a comparable line {spacing:.3} Hz away (line comb of periodic data or FSK)"
+            ),
+            RejectReason::NoSidelines => {
+                f.write_str("not the strongest line and no symmetric ±Br sidelines")
+            }
+            RejectReason::DcArtefact => f.write_str("DC line of an I/Q record: receiver artefact"),
+        }
+    }
+}
+
+/// A clear X^N line that [`auto`] did not take, with the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Rejection {
+    /// Power N.
+    pub n: u32,
+    /// Frequency of the line (Hz of z^N).
+    pub freq_n: f64,
+    /// Implied carrier `freq_n / N`.
+    pub carrier: f64,
+    /// Why.
+    pub reason: RejectReason,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "X^{}: line {:.3} Hz (Fc {:.3} Hz) rejected: {}",
+            self.n, self.freq_n, self.carrier, self.reason
+        )
+    }
+}
+
+/// Confidence of the suggested n-Ary and carrier (H-4 rule 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    /// The line passed the rules but has neither symmetric ±Br sidelines nor a carrier at the
+    /// band centre.
+    Low,
+    /// One of the two (or a line other than the order's strongest).
+    Medium,
+    /// The order's strongest line, symmetric ±Br sidelines and a carrier at the band centre.
+    High,
+}
+
+impl Confidence {
+    /// `"high"`, `"medium"`, `"low"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::Low => "low",
+            Confidence::Medium => "medium",
+            Confidence::High => "high",
+        }
+    }
+}
+
+/// A carrier within this fraction of `Br/N` of the band centre is consistent with a carrier
+/// (rules 1–2). The band centre is accurate to a few % of Br on a flat channel but a
+/// symbol-spaced echo moves it by ≈ 0.08·Br (QPSK 1800 Hz, 1200 Bd through the generator's
+/// multipath channel: centre 1704.6 Hz, X⁴ line 7200 = 6·Br), which 0.4·Br/4 = 0.1·Br
+/// covers; a clock line half-way between (PSK-8 at X⁶: lines at 1600 / 2000 Hz for an
+/// 1800 Hz carrier, Br/(2N) away) is not.
+pub const CONSISTENT_COMB: f64 = 0.4;
+/// Tolerance of the clock-line test `|f − k·Br|`: this fraction of `k·Br` (an error of the
+/// given Br, e.g. 1200 typed for 1200.003, grows with k), at least 4 segment bins. Lines are
+/// measured to a few mHz, so a carrier line 3.5 Hz from 6·Br (QPSK at 1799.13 Hz, 1200 Bd:
+/// X⁴ line 7196.5 Hz) is not a clock line.
+pub const CLOCK_TOL_REL: f64 = 1e-4;
+/// Highest harmonic of Br tested as a clock line.
+const MAX_CLOCK_K: f64 = 64.0;
+/// Rule 3 tolerance with a Br that is not confirmed by the clock feature: Br/2.
+pub const BAND_TOL_BR: f64 = 0.5;
+/// … at least this fraction of the occupied bandwidth with a measured Br (it can be wrong).
+const BAND_TOL_OCC_MEASURED: f64 = 0.15;
+/// … and this fraction of it without any Br (≈ Br/2 for a roll-off of 0.35).
+pub const BAND_TOL_OCC: f64 = 0.35;
+/// Line comb: another line within this many dB of the line's prominence…
+pub const COMB_DB: f64 = 6.0;
+/// … closer than this fraction of Br (clamped to [`COMB_OCC`] of the occupied bandwidth):
+/// the comb of a carrier line `N·Fc + k·Br` is spaced Br.
+const COMB_BR: f64 = 0.45;
+/// Clamp of the comb window (fractions of the occupied bandwidth; Br ≥ about half of it).
+const COMB_OCC: (f64, f64) = (0.2, 0.4);
+/// Sidelines `f ± Br` are symmetric when both stand out by at least this (dB)…
+const SIDE_MIN_DB: f64 = 5.0;
+/// … and differ by at most this (dB).
+const SIDE_BALANCE_DB: f64 = 10.0;
+/// Without a Br, a carrier within this fraction of the occupied bandwidth of the spectral
+/// centroid is "at the centre" (confidence).
+const CENTRED_OCC: f64 = 0.05;
+
+/// `f` (Hz) is `k·br` (k = 1…[`MAX_CLOCK_K`]), or folded `m·sr ± k·br`, within
+/// `max(min_tol, CLOCK_TOL_REL·k·br)`:
+/// `Some((k, folded))`.
+fn clock_multiple(f: f64, br: f64, sr: f64, min_tol: f64) -> Option<(u32, bool)> {
+    if !(br.is_finite() && br > 0.0 && f.is_finite()) {
+        return None;
+    }
+    let folds: &[f64] = if sr.is_finite() && sr > 0.0 {
+        &[0.0, 1.0, -1.0, 2.0, -2.0]
+    } else {
+        &[0.0]
+    };
+    folds.iter().find_map(|&m| {
+        let d = (f - m * sr).abs();
+        let k = (d / br).round();
+        ((1.0..=MAX_CLOCK_K).contains(&k)
+            && (d - k * br).abs() <= min_tol.max(CLOCK_TOL_REL * k * br))
+        .then_some((k as u32, m != 0.0))
+    })
+}
+
+/// Rule context of [`auto_with`].
+struct Rules<'a> {
+    plain: &'a Plain,
+    /// The Br given by the caller.
+    known: Option<f64>,
+    /// The first Br confirmed by a clock feature at a lower order ([`HarmonicsResult::br_used`]):
+    /// an order without sidelines of its own (PSK-8 at X⁶) still has its clock lines tested.
+    seen: std::cell::Cell<Option<f64>>,
+    /// Sample rate of the record.
+    sr: f64,
+}
+
+/// What a line that passed the rules has for it.
+#[derive(Debug, Clone, Copy)]
+struct Evidence {
+    balanced: bool,
+    centred: bool,
+}
+
+impl Evidence {
+    fn confidence(self, strongest: bool) -> Confidence {
+        match (self.balanced && strongest, self.centred) {
+            (true, true) => Confidence::High,
+            (false, false) => Confidence::Low,
+            _ => Confidence::Medium,
+        }
+    }
+}
+
+impl Rules<'_> {
+    /// Br of the rules: the order's ([`HarmonicsResult::br_used`]: the caller's if the
+    /// signal confirms it, else the measured sidelines / comb with a clock feature), else the
+    /// caller's, else one confirmed at a lower order, else the order's sidelines. A wrong Br
+    /// given by the caller (2·Br, 0.75·Br) that the signal contradicts must not make the
+    /// carrier line a "clock line" (QPSK 1800 Hz, 1200 Bd: X⁴ 7200 Hz = 8·900).
+    fn br(&self, r: &HarmonicsResult) -> Option<f64> {
+        r.br_used
+            .or(self.known)
+            .or(self.seen.get())
+            .or(r.br)
+            .filter(|b| b.is_finite() && *b >= MIN_BR)
+    }
+
+    /// Band centre: the order's (clock feature or spectral centroid), else the plain one.
+    fn centre(&self, r: &HarmonicsResult) -> Option<f64> {
+        r.centre.or(self.plain.centre)
+    }
+
+    /// The lines `f ± br` (Hz of z^N) both stand out and are balanced.
+    fn sidelines(r: &HarmonicsResult, freq_n: f64, br: f64) -> bool {
+        let s = &r.spectrum;
+        let w = 3 * (s.fft_len / s.seg_len.max(1)).max(1);
+        let bb = freq_n - r.offset_hz;
+        let (a, b) = (s.prominence_near(bb - br, w), s.prominence_near(bb + br, w));
+        a.min(b) >= SIDE_MIN_DB && (a - b).abs() <= SIDE_BALANCE_DB
+    }
+
+    /// The H-4 rules for the line `freq_n` (Hz of z^N) of `r`; `strongest`: it is the order's
+    /// own line (another one needs symmetric sidelines).
+    fn judge(
+        &self,
+        r: &HarmonicsResult,
+        freq_n: f64,
+        strongest: bool,
+    ) -> Result<Evidence, RejectReason> {
+        let nf = f64::from(r.n.max(1));
+        let fc = freq_n / nf;
+        let b = self.br(r);
+        let c = self.centre(r);
+        let occ = self.plain.width;
+        let spec = &r.spectrum;
+        let seg_bin = spec.sample_rate / spec.seg_len.max(1) as f64;
+        let balanced = b.is_some_and(|b| Self::sidelines(r, freq_n, b));
+        // A line at a clock line or at a tone is still taken when its carrier is within
+        // CONSISTENT_COMB·Br/N of the band centre (e.g. PSK-8 at 1800 Hz, 2400 Bd: the X⁸
+        // line 14400 Hz is 6·Br): it is then clearly the comb member nearest the centre (the
+        // neighbouring clock lines of X^N imply carriers Br/N away).
+        let consistent = match (b, c) {
+            (Some(b), Some(c)) => (fc - c).abs() <= CONSISTENT_COMB * b / nf,
+            _ => false,
+        };
+        let clock_tol = 4.0 * seg_bin;
+        // Rule 1: a clock line.
+        if let Some(b) = b
+            && !consistent
+            && let Some((k, folded)) = clock_multiple(freq_n, b, self.sr, clock_tol)
+        {
+            return Err(RejectReason::ClockLine { k, br: b, folded });
+        }
+        // Rule 2: a tone of the plain spectrum.
+        let tone_tol = 2.0 * self.plain.bin.max(seg_bin / nf);
+        if let Some(t) = self
+            .plain
+            .tones
+            .iter()
+            .find(|t| (t.freq - fc).abs() <= tone_tol)
+            && !(balanced && consistent)
+        {
+            return Err(RejectReason::Tone { tone: t.freq });
+        }
+        // Rule 3: inside the occupied band.
+        if let Some(c) = c {
+            let tol = match (b, b.is_some() && b == self.known) {
+                (Some(b), true) if r.br_known && r.centre_clock => Some(AUTO_CENTRE_TOL_BR * b),
+                (Some(b), true) => Some(BAND_TOL_BR * b),
+                (Some(b), false) => {
+                    Some((BAND_TOL_BR * b).max(occ.map_or(0.0, |w| BAND_TOL_OCC_MEASURED * w)))
+                }
+                (None, _) => occ.map(|w| BAND_TOL_OCC * w),
+            };
+            if let Some(tol) = tol
+                && (fc - c).abs() > tol
+            {
+                return Err(RejectReason::OutsideBand { centre: c, tol });
+            }
+        }
+        // Rule 4: not a member of a dense line comb.
+        let window = match (b, occ) {
+            (Some(b), Some(w)) => Some((COMB_BR * b).clamp(COMB_OCC.0 * w, COMB_OCC.1 * w)),
+            (Some(b), None) => Some(COMB_BR * b),
+            (None, Some(w)) => Some(COMB_OCC.0 * w),
+            (None, None) => None,
+        };
+        if let Some(window) = window {
+            let bb = freq_n - r.offset_hz;
+            let bw = r.band.1 - r.band.0;
+            let reach = (nf * bw / 2.0).min(spec.sample_rate / 2.0);
+            let min_sep = (nf * bw / 80.0)
+                .min(b.map_or(f64::INFINITY, |b| b / 8.0))
+                .max(4.0 * seg_bin);
+            let pad = (spec.fft_len / spec.seg_len.max(1)).max(1);
+            let own = spec.prominence_near(bb, 2 * pad);
+            let thr = noise_peak_db(spec.segments, 2.0 * reach / spec.df, NOISE_PEAK_P);
+            let near = spec.peaks_by(
+                16,
+                Some((bb - window, bb + window)),
+                Some(min_sep),
+                PeakRanking::Prominence,
+                thr,
+            );
+            if let Some(p) = near.iter().find(|p| {
+                let f = p.freq + r.offset_hz;
+                (p.freq - bb).abs() > min_sep
+                    && p.prominence_db >= own - COMB_DB
+                    && f.abs() >= DC_LINE_HZ
+                    && b.is_none_or(|b| clock_multiple(f, b, self.sr, clock_tol).is_none())
+            }) {
+                return Err(RejectReason::LineComb {
+                    spacing: (p.freq - bb).abs(),
+                });
+            }
+        }
+        if !strongest && !balanced {
+            return Err(RejectReason::NoSidelines);
+        }
+        let centred = consistent
+            || (b.is_none()
+                && matches!((c, occ), (Some(c), Some(w)) if (fc - c).abs() <= CENTRED_OCC * w));
+        Ok(Evidence { balanced, centred })
+    }
+}
+
+/// H-4: the line of order `r` that passes the rules ([`Rules::judge`]): the order's own
+/// line, else another clear candidate with symmetric ±Br sidelines (re-measured). Rejected
+/// lines are appended to `rejected`.
+fn select_line(
+    sig: &Signal,
+    sel: &Selection,
+    r: &HarmonicsResult,
+    rules: &Rules<'_>,
+    artefact: &mut Option<bool>,
+    rejected: &mut Vec<Rejection>,
+) -> Option<(HarmonicsResult, Confidence)> {
+    let nf = f64::from(r.n.max(1));
+    let bin_tol = 4.0 * r.spectrum.sample_rate / r.spectrum.seg_len.max(1) as f64;
+    let mut reject = |f: f64, reason: RejectReason| {
+        rejected.push(Rejection {
+            n: r.n,
+            freq_n: f,
+            carrier: f / nf,
+            reason,
+        });
+    };
+    if let Some(l) = r.line.filter(|l| l.clear) {
+        if l.freq_n.abs() < DC_LINE_HZ
+            && *artefact.get_or_insert_with(|| dc_artefact_possible(sig, sel))
+        {
+            reject(l.freq_n, RejectReason::DcArtefact);
+            // The DC line is a receiver artefact: another line of the same order.
+            if let Some(r2) = next_line(sig, sel, r)
+                && let Some(l2) = r2.line
+            {
+                match rules.judge(&r2, l2.freq_n, true) {
+                    Ok(ev) => return Some((r2, ev.confidence(true))),
+                    Err(e) => reject(l2.freq_n, e),
+                }
+            }
+            return None;
+        }
+        match rules.judge(r, l.freq_n, true) {
+            Ok(ev) => return Some((r.clone(), ev.confidence(true))),
+            Err(e) => reject(l.freq_n, e),
+        }
+    }
+    // Another clear line of the same order (strongest first) with symmetric sidelines.
+    let own = r.line.map(|l| l.freq_n);
+    for c in r.candidates.iter().filter(|c| {
+        c.clear
+            && c.freq_n.abs() >= DC_LINE_HZ
+            && own.is_none_or(|g| (g - c.freq_n).abs() > bin_tol)
+    }) {
+        match rules.judge(r, c.freq_n, false) {
+            Ok(ev) => {
+                if let Some(out) = take_candidate(sig, sel, r, c, bin_tol) {
+                    return Some((out, ev.confidence(false)));
+                }
+            }
+            Err(e) => reject(c.freq_n, e),
+        }
+    }
+    None
+}
+
+/// `r` with the candidate `c` as its line (re-measured with Measurement of Freq; `None` if the
+/// measurement is not clear or moves more than `tol`).
+fn take_candidate(
+    sig: &Signal,
+    sel: &Selection,
+    r: &HarmonicsResult,
+    c: &LineCandidate,
+    tol: f64,
+) -> Option<HarmonicsResult> {
+    let d = (0.01 * (r.band.1 - r.band.0)).max(5.0);
+    let l = measure_line(
+        sig,
+        sel,
+        r.n,
+        Normalize::Magnitude,
+        (c.freq_n - d, c.freq_n + d),
+        &sa_dsp::no_progress,
+    )
+    .ok()
+    .filter(|l| l.clear && (l.freq_n - c.freq_n).abs() <= tol)?;
+    let mut out = r.clone();
+    out.line = Some(l);
+    out.sidelines = None;
+    out.br = None;
+    for k in &mut out.candidates {
+        k.chosen = k.freq_n == c.freq_n;
+    }
+    Some(out)
 }
 
 /// H-3: Measurement of Freq of the `z^N` line in the display range `(lo, hi)` (Hz of `z^N`);
@@ -1743,5 +2437,97 @@ mod tests {
             cand(20.0, false, true)
         ]));
         assert!(!several(&[]));
+    }
+
+    #[test]
+    fn clock_multiples_and_folding() {
+        let (br, sr) = (2400.0, 11025.0);
+        // The X² clock line at Br of an 8-PSK and its harmonics.
+        assert_eq!(clock_multiple(2400.001, br, sr, 0.1), Some((1, false)));
+        assert_eq!(clock_multiple(4799.998, br, sr, 0.1), Some((2, false)));
+        // Folded at the sample rate: 11025 − 2·2400 = 6225, 11025 − 4·2400 = 1425.
+        assert_eq!(clock_multiple(6225.002, br, sr, 0.1), Some((2, true)));
+        assert_eq!(clock_multiple(1425.0, br, sr, 0.1), Some((4, true)));
+        // The BPSK carrier line 2·1800 = 3600 is no clock line; the tolerance grows with k
+        // (CLOCK_TOL_REL·k·Br) but a line 3.5 Hz from 6·1200 is not one (QPSK at 1799.13 Hz).
+        assert_eq!(clock_multiple(3600.0, br, sr, 0.1), None);
+        assert_eq!(clock_multiple(7196.5, 1200.0, 8000.0, 0.1), None);
+        assert_eq!(clock_multiple(7200.5, 1200.0, 1e9, 0.1), Some((6, false)));
+        // k = 0 (DC) is not a clock line; nonsense Br gives None.
+        assert_eq!(clock_multiple(0.2, br, sr, 0.5), None);
+        assert_eq!(clock_multiple(2400.0, 0.0, sr, 0.1), None);
+        assert_eq!(clock_multiple(2400.0, f64::NAN, sr, 0.1), None);
+    }
+
+    #[test]
+    fn occupied_width_of_a_hump() {
+        // 10 dB hump from −1000 to 1000 Hz over a floor 30 dB down.
+        let s: Vec<(f64, f64)> = (-200..=200)
+            .map(|k| {
+                let f = f64::from(k) * 10.0;
+                (f, if f.abs() <= 1000.0 { 0.0 } else { -30.0 })
+            })
+            .collect();
+        assert_eq!(occupied_width(&s), Some(2000.0));
+        assert_eq!(occupied_width(&[(5.0, 0.0)]), None);
+        assert_eq!(occupied_width(&[]), None);
+    }
+
+    #[test]
+    fn remove_tones_leaves_the_modulation() {
+        // QPSK + a tone of comparable power at an off-bin frequency: after the subtraction the
+        // tone's line share is gone and the QPSK power is kept.
+        let (sr, f) = (8000.0, 437.123);
+        let mut z = qpsk_bb(150.0, 1200.0, sr, false);
+        let p0: f64 = z.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>();
+        for (i, v) in z.iter_mut().enumerate() {
+            let t = sa_dsp::spectral::phasor(i, f, sr) * 0.25;
+            v.re += t.re as f32;
+            v.im += t.im as f32;
+        }
+        let share = |z: &[sa_core::Complex32]| line_share(&z.to_vec().into(), sr, f);
+        assert!(share(&z) > 0.3, "{}", share(&z));
+        remove_tones(&mut z, sr, &[f]);
+        assert!(share(&z) < 1e-4, "{}", share(&z));
+        let p1: f64 = z.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>();
+        assert!((p1 / p0 - 1.0).abs() < 0.02, "{p0} {p1}");
+        // Nothing to remove, nothing changes; an empty signal is fine.
+        let before = z.clone();
+        remove_tones(&mut z, sr, &[]);
+        assert_eq!(z, before);
+        remove_tones(&mut [], sr, &[f]);
+    }
+
+    #[test]
+    fn confidence_levels() {
+        let ev = |balanced, centred| Evidence { balanced, centred };
+        assert_eq!(ev(true, true).confidence(true), Confidence::High);
+        // A line other than the strongest is at most Medium.
+        assert_eq!(ev(true, true).confidence(false), Confidence::Medium);
+        assert_eq!(ev(false, true).confidence(true), Confidence::Medium);
+        assert_eq!(ev(true, false).confidence(true), Confidence::Medium);
+        assert_eq!(ev(false, false).confidence(true), Confidence::Low);
+        assert_eq!(Confidence::High.label(), "high");
+        assert!(Confidence::High > Confidence::Low);
+    }
+
+    #[test]
+    fn rejection_text() {
+        let r = Rejection {
+            n: 2,
+            freq_n: 2400.0,
+            carrier: 1200.0,
+            reason: RejectReason::ClockLine {
+                k: 1,
+                br: 2400.0,
+                folded: false,
+            },
+        };
+        assert_eq!(
+            r.to_string(),
+            "X^2: line 2400.000 Hz (Fc 1200.000 Hz) rejected: clock line 1·Br (Br 2400.000)"
+        );
+        let t = RejectReason::Tone { tone: 1597.0 }.to_string();
+        assert!(t.contains("1597.000") && t.contains("tone"), "{t}");
     }
 }

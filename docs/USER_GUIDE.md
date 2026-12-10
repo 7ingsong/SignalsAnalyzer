@@ -574,6 +574,28 @@ centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the 
 PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid
 of the signal.
 
+The search does not take every clear line (H-4). Strong tones of the plain spectrum (a CW
+tone, a pilot) are subtracted before the signal is raised to the power N, and a clear line is
+rejected when:
+
+1. it lies at k·Br (also folded at the sample rate): a clock line, e.g. the X² line at Br of
+   an 8-PSK, unless its carrier is at the band centre (PSK-8 at 1800 Hz, 2400 Bd: X⁸ line
+   14400 Hz = 6·Br is the carrier line). Br is the one given (session Br, `--br`), else the
+   order's sidelines or one found at a lower order;
+2. its carrier f/N is a tone of the plain spectrum and the line has no symmetric ±Br
+   sidelines at the band centre;
+3. its carrier is outside the occupied band centre ± Br/2 (± 0.25·Br with a given Br that
+   the signal confirms; without a Br a fraction of the occupied bandwidth);
+4. a comparable line lies closer than about Br/2: a comb of lines from periodic data (test
+   patterns, preambles) or FSK, not a carrier line with its sidelines. A line other than the
+   strongest of its order is taken only with symmetric ±Br sidelines.
+
+The smallest N with a line that passes is suggested, with a confidence: **high** (symmetric
+±Br sidelines and the carrier at the band centre), **medium** (one of the two), **low**
+(neither). The status bar and `sa harmonics --auto` give the reasons (tones removed, each
+rejected line with its rule); if no line passes, no n-Ary is suggested. Giving Br (ADP first)
+makes the rules sharper.
+
 ### PhasePlane
 
 Toolbar 14 (⌘P), needs V × H; several PhasePlane windows can be open.
