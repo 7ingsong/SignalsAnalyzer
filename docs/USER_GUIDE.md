@@ -593,7 +593,7 @@ rejected when:
    carrier is the comb line nearest the clock-feature centre (QPSK at 1800 Hz, 1200 Bd
    through multipath: X⁴ 7200 Hz = 6·Br). A line folded at the sample
    rate counts as a clock line only when the record is aliased (the envelope shows the
-   folded pattern of rect pulses at a few samples per symbol); at 8000 Hz, 1200 Bd every
+   folded pattern of rect pulses at a few samples per symbol, a line of 13 dB); at 8000 Hz, 1200 Bd every
    multiple of 400 Hz is a folded multiple, so RRC PSK-8 there is not affected. The clock
    line at Br itself is never taken, unless it holds a large share of the power of z^N
    (BPSK with Fc = Br/2). A line of a higher order Br/N from a carrier rejected as a clock
@@ -610,7 +610,7 @@ rejected when:
    PSK-3 / PSK-6 lines need a line at the same carrier in X⁶ / X¹².
 
 The smallest N with a line that passes is suggested, with a confidence: **high** (the
-order's strongest line by 2 dB, or 2 dB over its ±Br neighbours, not one of several
+order's strongest line by 6 dB, or 6 dB over its ±Br neighbours, not one of several
 comparable lines, symmetric ±Br sidelines, the carrier at the clock-feature centre and a
 line at the same carrier in X^{2N}), **medium** (sidelines or centre), **low** (neither).
 A line picked from a flat comb (several comparable lines, e.g. through multipath) is at
@@ -619,6 +619,18 @@ A line at a clock multiple is at most medium: treat it as a hint and check it wi
 PhasePlane. The status bar and `sa harmonics --auto` give the reasons (tones removed, each
 rejected line with its rule); if no line passes, no n-Ary is suggested. Giving Br (ADP first)
 makes the rules sharper.
+
+Known limits of the suggestion (generated test signals):
+- Rect pulses that alias weakly are not detected as aliased (8-PSK at 24000 Hz, 1800 Bd,
+  1875 Hz: "6 @ 2200, medium" from an aliased X⁶ line at ≈ 13 samples per symbol; through
+  multipath also at 5–7 samples per symbol, e.g. 9600 Hz, 1800 Bd, 1133 Hz: "4 @ 1950,
+  medium").
+- Rect QPSK at 8000 Hz, 1800 Bd, 1550 Hz through multipath gives no suggestion.
+- 2400 Bd in a 300–3300 Hz band at 11025 Hz: 2·Br lies outside the band, the pulse shape
+  cannot be told and a line at a clock multiple needs X^{2N} or a dominant line; carriers at
+  multiples of Br/N (e.g. 8-PSK at 1500 or 2100 Hz) then give no suggestion.
+- QPSK through multipath may carry the note "weak line: probably QAM" (its X⁴ line holds
+  little of the power of z⁴).
 
 ### PhasePlane
 

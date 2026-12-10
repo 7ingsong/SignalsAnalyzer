@@ -221,6 +221,11 @@ fn run_case(c: &Case) -> (String, Option<bool>, Option<Confidence>) {
 
 /// [`run_case`] with the whole result.
 fn run_auto(c: &Case) -> (String, Option<bool>, AutoHarmonics) {
+    run_seeded(c, c.fc + c.m + c.br, 4.0)
+}
+
+/// [`run_auto`] with the generator's seed and duration (s) given.
+fn run_seeded(c: &Case, seed: u32, dur: f64) -> (String, Option<bool>, AutoHarmonics) {
     let (kind, order) = if c.m == 16 {
         ("qam", "16".to_string())
     } else {
@@ -239,13 +244,13 @@ fn run_auto(c: &Case) -> (String, Option<bool>, AutoHarmonics) {
         "--baud".into(),
         c.br.to_string(),
         "--dur".into(),
-        "4".into(),
+        dur.to_string(),
         "--amp".into(),
         "0.3".into(),
         "--snr".into(),
         "20".into(),
         "--seed".into(),
-        (c.fc + c.m + c.br).to_string(),
+        seed.to_string(),
     ];
     let mut args: Vec<&str> = v.iter().map(String::as_str).collect();
     if c.multipath {
@@ -338,23 +343,40 @@ fn fc_sweep_is_right_or_silent_never_wrong_high() {
 /// Clean RRC PSK-8 at 8000 Hz, 1200 Bd (review of H-4): the X⁸ line of a carrier at a
 /// multiple of 150 Hz lies at a multiple of Br folded at the sample rate (1600 Hz: X⁸
 /// 12800 Hz = 8000 + 4·Br). RRC pulses do not alias, the envelope has no folded clock line:
-/// the line is the carrier's (it was rejected and X¹⁶ took a sideline, 1675 Hz).
+/// the line is the carrier's (it was rejected and X¹⁶ took a sideline, 1675 Hz). The noise
+/// peaks of the envelope at the folded positions must not count as aliasing either (seeds
+/// of the review that gave none: 1600 Hz seed 3, 2050 Hz seed 3, 1750 Hz seed 4, 1450 Hz
+/// seed 1458; 6 s).
 #[test]
 fn rrc_psk8_at_8000_hz_folded_multiples_are_carriers() {
-    for fc in [1300u32, 1600, 1750, 1900, 2050] {
-        let c = Case {
-            sr: 8000,
-            br: 1200,
-            pulse: "rrc",
-            m: 8,
-            fc,
-            multipath: false,
-            given: false,
-            band: (300.0, 3300.0),
+    let case = |fc| Case {
+        sr: 8000,
+        br: 1200,
+        pulse: "rrc",
+        m: 8,
+        fc,
+        multipath: false,
+        given: false,
+        band: (300.0, 3300.0),
+    };
+    let mut runs: Vec<(u32, Option<u32>)> = [1300u32, 1600, 1750, 1900, 2050]
+        .into_iter()
+        .map(|fc| (fc, None))
+        .collect();
+    runs.extend([
+        (1600, Some(3)),
+        (2050, Some(3)),
+        (1750, Some(4)),
+        (1450, Some(1458)),
+    ]);
+    for (fc, seed) in runs {
+        let c = case(fc);
+        let (what, right, _) = match seed {
+            Some(s) => run_seeded(&c, s, 6.0),
+            None => run_auto(&c),
         };
-        let (what, right, _) = run_case(&c);
-        eprintln!("{what}");
-        assert_eq!(right, Some(true), "{what}");
+        eprintln!("seed {seed:?}: {what}");
+        assert_eq!(right, Some(true), "seed {seed:?}: {what}");
     }
 }
 
@@ -471,6 +493,27 @@ fn off_grid_sweep_is_right_or_silent_never_wrong_high() {
         }
     }
     check_sweep(&cases, 0.7);
+    // Review of H-4 (2b02260): rect QPSK at 1875 Hz, 1200 Bd through multipath with Br
+    // given was "4 @ 1575, High": the sideline 4·Fc − Br led by 2.1 dB. The same channel
+    // draw at three sample rates: never wrong and High.
+    for sr in [8000u32, 16000, 24000] {
+        let c = Case {
+            sr,
+            br: 1200,
+            pulse: "rect",
+            m: 4,
+            fc: 1875,
+            multipath: true,
+            given: true,
+            band: (795.0, 2955.0),
+        };
+        let (what, right, a) = run_seeded(&c, 1875 * 5 + 1200 * 3 + 11, 6.0);
+        eprintln!("{what}");
+        assert!(
+            !(right == Some(false) && a.confidence == Some(Confidence::High)),
+            "wrong and High: {what}"
+        );
+    }
 }
 
 /// Review of H-4, finding 1: rect PSK-8 and QAM-16 at 1133 Hz, 1800 Bd, 22050 Hz through

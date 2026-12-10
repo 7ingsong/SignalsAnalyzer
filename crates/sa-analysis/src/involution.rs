@@ -1725,18 +1725,10 @@ impl Plain {
     /// `|sr − k·Br|`): the envelope has a line at such a frequency that is no multiple of
     /// `br` itself. Only then is a line folded at the sample rate a clock line (rule 1); RRC
     /// pulses have no such lines, and at 8000 Hz, 1200 Bd every 150 Hz of carrier puts the
-    /// X⁸ line at a folded multiple (PSK-8 at 1600 Hz: X⁸ 12800 Hz = 8000 + 4·Br). The test
-    /// is sensitive on purpose (a line from the envelope's line threshold on): a noise peak
-    /// of an RRC record there (up to ≈ 12 dB in the sweeps, rect ≥ 15 dB at 4.6 samples per
-    /// symbol) only brings back the strict folded rule, never a wrong carrier.
+    /// X⁸ line at a folded multiple (PSK-8 at 1600 Hz: X⁸ 12800 Hz = 8000 + 4·Br). The line
+    /// needs [`ALIASED_DB`] of prominence.
     fn aliased(&self, br: f64, sr: f64) -> bool {
-        self.folded_line_db(br, sr) >= self.env.as_ref().map_or(f64::INFINITY, |e| e.1)
-    }
-
-    /// Strongly aliased: a folded line of [`ENV_HARMONIC_DB`] (rect pulses at 4.6 samples per
-    /// symbol: ≥ 15 dB; the noise peaks of RRC records up to ≈ 12 dB).
-    fn strongly_aliased(&self, br: f64, sr: f64) -> bool {
-        self.folded_line_db(br, sr) >= ENV_HARMONIC_DB
+        self.folded_line_db(br, sr) >= ALIASED_DB
     }
 
     /// Highest prominence (dB) of the envelope at the folded positions `|sr − k·br|`
@@ -1786,6 +1778,13 @@ impl Plain {
             && s.prominence_near(f2, 2 * pad) < ENV_HARMONIC_DB
     }
 }
+
+/// Prominence (dB) of a folded line of the envelope that marks a record as aliased
+/// ([`Plain::aliased`]). In the Fc sweeps (≈ 380 records, Br given) the noise peaks of RRC
+/// records at the folded positions reached 12.5 dB, the lines of rect records at 4.6–6.7
+/// samples per symbol were ≥ 13 dB in 186 of 196 (rect at 6.7 samples per symbol can stay
+/// below: its folded lines in X^N are weak too).
+const ALIASED_DB: f64 = 13.0;
 
 /// Prominence (dB) of a clock harmonic `2·Br` of the envelope that marks a pulse as not
 /// band-limited ([`Plain::band_limited`]). Where 2·Br is observable the Fc sweeps gave
@@ -2146,11 +2145,12 @@ pub enum Confidence {
     /// band centre.
     Low,
     /// One of the two, or a line that is not confirmed by X^{2N}, lies at a clock multiple, is
-    /// not the order's strongest or is one of several comparable lines.
+    /// not the order's strongest by [`HIGH_LEAD_DB`] or is one of several comparable lines.
     Medium,
-    /// The order's strongest (or dominant) line, the only one of its level, with symmetric
-    /// ±Br sidelines (not clock lines), the carrier at the clock-feature band centre and a
-    /// line at the same carrier in X^{2N}.
+    /// The order's strongest line by [`HIGH_LEAD_DB`] (or by as much over its ±Br
+    /// neighbours), the only one of its level, with symmetric ±Br sidelines (not clock
+    /// lines), the carrier at the clock-feature band centre and a line at the same carrier in
+    /// X^{2N}.
     High,
 }
 
@@ -2181,6 +2181,10 @@ pub const CENTRE_BR_N_CONFIRMED: f64 = 0.4;
 /// 3 dB over); X¹⁶ has no line in either. Clock lines `k·Br` decay with k rather than peak
 /// at the centre's k.
 pub const DOMINANT_DB: f64 = 2.0;
+/// High confidence needs the line to lead the order's next candidate, or its ±Br
+/// neighbours, by this much (dB; [`COMB_DB`]): a lead of a few dB is what multipath gives a
+/// sideline.
+pub const HIGH_LEAD_DB: f64 = COMB_DB;
 /// A line at `2N·Fc` in X^{2N} is present (not clear) with at least this prominence (dB).
 pub const CONFIRM_PRESENT_DB: f64 = 6.0;
 /// Tolerance of the clock-line test `|f − k·Br|`: this fraction of `k·Br` (an error of the
@@ -2412,6 +2416,11 @@ impl Rules<'_> {
     /// The line `freq_n` (Hz of z^N) stands out of the lines `freq_n ± br` by at least
     /// [`DOMINANT_DB`].
     fn dominant(r: &HarmonicsResult, freq_n: f64, br: f64) -> bool {
+        Self::lead_db(r, freq_n, br) >= DOMINANT_DB
+    }
+
+    /// How far (dB) the line `freq_n` (Hz of z^N) stands out of the lines `freq_n ± br`.
+    fn lead_db(r: &HarmonicsResult, freq_n: f64, br: f64) -> f64 {
         let s = &r.spectrum;
         let pad = (s.fft_len / s.seg_len.max(1)).max(1);
         let bb = freq_n - r.offset_hz;
@@ -2419,7 +2428,7 @@ impl Rules<'_> {
         let side = s
             .prominence_near(bb - br, 3 * pad)
             .max(s.prominence_near(bb + br, 3 * pad));
-        own - side >= DOMINANT_DB
+        own - side
     }
 
     /// The line `2N·fc` in X^{2N}. A line there at a clock multiple of `b` counts only if it
@@ -2553,12 +2562,12 @@ impl Rules<'_> {
             // [`CENTRE_BR_N_CONFIRMED`] of the clock centre, the nearest line of the comb (RRC QPSK
             // at 1800 Hz, 1200 Bd through multipath: X⁴ 7200 Hz = 6·Br, its comb flat, X⁸
             // 12·Br no confirmation). At most medium: a line at a clock multiple has no
-            // balanced sidelines. Not in a strongly aliased record (its folded energy is
-            // outside any bound), and not at X²: the X² lines of rect PSK-4/8 at 11025 Hz, 2400 Bd through
+            // balanced sidelines. Not in an aliased record (its folded energy is outside any
+            // bound), and not at X²: the X² lines of rect PSK-4/8 at 11025 Hz, 2400 Bd through
             // multipath lie at 2·Br = 4800 Hz, beyond the 3000 Hz band, so the bound does not
             // hold there (the X² line at Br is never kept anyway).
             let beyond = !folded
-                && b.is_none_or(|b| !self.plain.strongly_aliased(b, self.sr))
+                && !aliased
                 && r.n.is_multiple_of(2)
                 && r.n >= 4
                 && b.is_some_and(|b| freq_n.abs() > f64::from(r.n / 2) * self.plain.clock_reach(b))
@@ -2640,18 +2649,20 @@ impl Rules<'_> {
         // its ±Br neighbours: a line picked from a flat comb for being nearest the clock
         // centre is no evidence of being centred (rect QPSK through multipath with Br given:
         // X⁴ comb within 1.5 dB, the pick N·Fc − Br).
-        // (Rect QPSK at 1717 Hz, 600 Bd, 9600 Hz, multipath: the wrong line was the strongest
-        // by 1.1 dB, so the strongest must lead the next candidate by DOMINANT_DB too.)
+        // The lead must be [`HIGH_LEAD_DB`]: multipath makes a sideline `N·Fc ± Br` the
+        // strongest by a few dB (rect QPSK at 1717 Hz, 600 Bd, 9600 Hz: 1.1 dB; at 1875 Hz,
+        // 1200 Bd, 16000 Hz: 2.1 dB over its −Br neighbour, with the clock centre 52 Hz off).
         let first = match r.candidates.as_slice() {
             [a, rest @ ..] => {
                 (a.freq_n - freq_n).abs() <= 4.0 * seg_bin
                     && rest
                         .first()
-                        .is_none_or(|x| a.prominence_db - x.prominence_db >= DOMINANT_DB)
+                        .is_none_or(|x| a.prominence_db - x.prominence_db >= HIGH_LEAD_DB)
             }
             [] => false,
         };
-        let top = strongest && (first || b.is_some_and(|b| Self::dominant(r, freq_n, b)));
+        let top =
+            strongest && (first || b.is_some_and(|b| Self::lead_db(r, freq_n, b) >= HIGH_LEAD_DB));
         Ok(Evidence {
             balanced,
             centred,
