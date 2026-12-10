@@ -332,7 +332,8 @@ fn idle_tone_signal_level() {
 /// a line (nearest line 2099.83)". N 8, idle 80 % on channel 3: channel 0 (41 of 2000 symbols)
 /// has a prominence of 8.1 against the idle line's 839 (0.97 %) and is dropped by the 1 %
 /// relative floor of `count_peaks` → "marker 1 (1003.00) is not on a line (nearest line
-/// 1100.29)" although the marker is on channel 0. (Fixed: no relative pre-floor.)
+/// 1100.29)" although the marker is on channel 0. (Fixed: the 1 % floor of `count_peaks` is
+/// taken of the second strongest peak when the strongest is an idle tone over 4× it.)
 ///
 /// Record length: each rare channel needs ≈ 35 symbols. A channel's line is one observation
 /// per symbol, and Count freqs takes a peak only above 5σ of Poisson noise, which needs about

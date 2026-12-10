@@ -195,7 +195,9 @@ fn count_freqs_cli_errors_and_hz_scale_metadata() {
     };
     for (lo, hi, needle) in [
         ("1700", "1700", "too close"),
-        ("1750", "2300", "not on a line"),
+        // 0.45 step from the 1700 line (1750, a quarter step, now snaps to it: the line just
+        // outside the window is found by the wider second try, D-32).
+        ("1790", "2300", "not on a line"),
         ("1700", "1900", "fewer than 4"),
     ] {
         let o = sa(&["count-freqs", &pdf, "--lo", lo, "--hi", hi]);

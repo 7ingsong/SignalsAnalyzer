@@ -51,7 +51,8 @@
 //!    `tol_abs`); other non-refinement N meeting both are reported as `alternatives`
 //!    (ambiguous: shown as a warning). Weak peaks below the significance floor on the
 //!    midlines of the grid add `2N − 1` ("weak lines between channels"); conversely, a grid of
-//!    `2M − 1` whose odd channels are much weaker or rare adds `M` (D-32). It is found as
+//!    `2M − 1` whose odd channels are much weaker or rare becomes `M` with `2M − 1` as the
+//!    alternative when `M` fits (else `M` is an alternative), D-32. It is found as
 //!    long as the occupied channels are not all on a coarser sub-grid — in practice 20–30 %
 //!    of random channels suffice;
 //! 3. a weighted least-squares fit of `p_i = a + k_i·Δ` (integer `k_i`) refines the start and
@@ -667,6 +668,12 @@ fn line_floor(peaks: &[HistPeak]) -> f64 {
     significance_floor(&proms).max(SNAP_NEIGHBOUR_REL * median(&proms))
 }
 
+/// A grid fit acceptable to Count freqs (module docs, step 2): ≥ 97 % of the mass and ≥ 90 %
+/// of the lines on the grid, RMS residual ≤ [`MAX_RMS_RESIDUAL`] steps.
+fn grid_accepted(g: &GridFit) -> bool {
+    g.mass_fit >= 0.97 && g.count_fit >= 0.9 && g.rms_residual <= MAX_RMS_RESIDUAL
+}
+
 /// Median of `v` (0 when empty).
 fn median(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
@@ -698,22 +705,56 @@ pub const COUNT_BINS: usize = 8192;
 /// between levels are left out), its counts divided by the mean number of consecutive samples
 /// moving by less than a quarter of the finest grid step (independent samples), then
 /// [`count_freqs`].
+///
+/// When a marker is not on a line and the nearest line lies inside the marker span, the
+/// histogram may have cut the marker's line off (a wide line just outside the markers'
+/// ±5 %): Count freqs runs once more over ±[`COUNT_RETRY_MARGIN`] of the
+/// span (at least half the line spacing when three or more lines lie between the markers;
+/// the snapping limit, a quarter of the finest line spacing, is unchanged).
 pub fn count_freqs_values(x: &[f32], m1: f64, m2: f64) -> Result<CountFreqs, CountFreqsError> {
+    let r = count_freqs_values_margin(x, m1, m2, COUNT_MARGIN);
+    // Only when the nearest line is on the inner side of the marker: no line was found
+    // outside it, where the cut-off one would be (a line outside but too far stays an error).
+    let lower = m1.min(m2);
+    let cut_off = matches!(r, Err(CountFreqsError::NotOnLine { value, nearest, .. })
+        if nearest.is_none_or(|l| if value == lower { l > value } else { l < value }));
+    if cut_off {
+        let wide = count_freqs_values_margin(x, m1, m2, COUNT_RETRY_MARGIN);
+        if wide.is_ok() {
+            return wide;
+        }
+    }
+    r
+}
+
+/// Count freqs searches peaks over the markers ± this fraction of their span.
+const COUNT_MARGIN: f64 = 0.05;
+
+/// The margin of the second try of [`count_freqs_values`].
+pub const COUNT_RETRY_MARGIN: f64 = 0.25;
+
+/// [`count_freqs_values`] with peaks searched over the markers ± `margin` of their span.
+fn count_freqs_values_margin(
+    x: &[f32],
+    m1: f64,
+    m2: f64,
+    margin: f64,
+) -> Result<CountFreqs, CountFreqsError> {
     let (a, b) = (m1.min(m2), m1.max(m2));
     if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
         return Err(CountFreqsError::MarkersTooClose);
     }
-    let m = 0.05 * (b - a);
-    let bins = (COUNT_BINS as f64 * 1.1) as usize;
+    let m = margin * (b - a);
+    let bins = (COUNT_BINS as f64 * (1.0 + 2.0 * margin)) as usize;
     let step = (b - a) / (4.0 * MAX_GRID as f64);
     let h = dwell_histogram(x, (a - m, b + m), bins, step);
-    let first = count_freqs(&h, m1, m2);
+    let first = count_freqs_margin(&h, m1, m2, margin);
     // Pass 2: line positions from the cores of the dwells only. Every sample is assigned to
     // the nearest significant line (within 35 % of the distance to its neighbour); of each run
     // of samples on one line only the middle half is kept — the run edges carry the tails of
     // the transitions (low-pass / band filter), which pull every level towards the mean of its
     // neighbours (a compression of ≈ 0.1–0.2 % of Δf) and fill the gaps with weak bumps.
-    let Ok((peaks, _)) = count_peaks(&h, a, b) else {
+    let Ok((peaks, _)) = count_peaks(&h, a, b, margin) else {
         return first;
     };
     let floor = line_floor(&peaks);
@@ -773,7 +814,7 @@ pub fn count_freqs_values(x: &[f32], m1: f64, m2: f64) -> Result<CountFreqs, Cou
     // The second pass refines a clear first answer (same N), and replaces a failed or
     // ambiguous one; a different, unambiguous first answer is kept (dense grids can lose
     // lines in the cores when the samples jitter across the assignment limits).
-    match (count_freqs(&h2, m1, m2), &first) {
+    match (count_freqs_margin(&h2, m1, m2, margin), &first) {
         (Ok(mut c), Ok(f)) if c.grid.n == f.grid.n || !f.alternatives.is_empty() => {
             // Keep the first pass's warnings for the same grid (the cores may lose weak
             // lines between the channels).
@@ -850,7 +891,7 @@ pub fn select_grid(
     // wrong grid that merely tolerates the lines fits worse).
     let accepted: Vec<GridFit> = (2..=MAX_GRID)
         .map(|n| evaluate_grid(peaks, pa, pb, n, tol_abs))
-        .filter(|g| g.mass_fit >= 0.97 && g.count_fit >= 0.9 && g.rms_residual <= MAX_RMS_RESIDUAL)
+        .filter(grid_accepted)
         .collect();
     // The most significant fit (lowest chance that random lines fit that well): a finer
     // grid fits a little better in absolute terms but by chance far more easily; a coarser
@@ -896,9 +937,19 @@ pub fn select_grid(
 
 /// Count freqs on a histogram (module docs).
 pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountFreqsError> {
+    count_freqs_margin(h, m1, m2, COUNT_MARGIN)
+}
+
+/// [`count_freqs`] with peaks searched over the markers ± `margin` of their span.
+fn count_freqs_margin(
+    h: &Histogram,
+    m1: f64,
+    m2: f64,
+    margin: f64,
+) -> Result<CountFreqs, CountFreqsError> {
     let (a, b) = (m1.min(m2), m1.max(m2));
     let bw = h.bin_width();
-    let (peaks, sigma) = count_peaks(h, a, b)?;
+    let (peaks, sigma) = count_peaks(h, a, b, margin)?;
     let _ = sigma;
     // (Peaks as in [`count_peaks`].) One relative floor for the lines everywhere below (marker
     // snapping, tolerance, grid selection): the significance floor, and at least
@@ -1001,7 +1052,43 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
         }
     }
     lines.sort_by(|x, y| x.pos.total_cmp(&y.pos));
-    let (g, mut alternatives) = select_grid(&lines, pa, pb, tol_abs)?;
+    let (mut g, mut alternatives) = select_grid(&lines, pa, pb, tol_abs)?;
+    // A grid of 2M − 1 whose odd channels are rare (at most a quarter as many lines as the
+    // even ones) or much weaker (median prominence below a quarter) is the grid of M with
+    // stray or weak lines between the channels, when M fits the even channels' lines: M is
+    // the answer, 2M − 1 the alternative (D-32). The fit significance of the two is nearly equal
+    // and flips with a marker moved by a fraction of a bin; the line counts and prominences
+    // do not. When M does not fit, M is still listed as an alternative.
+    if g.n % 2 == 1 && g.n >= 7 {
+        let half = g.n.div_ceil(2);
+        let (mut even, mut odd) = (Vec::new(), Vec::new());
+        let mut even_lines = Vec::new();
+        for p in &lines {
+            let k = ((p.pos - g.start) / g.step).round();
+            if k >= 0.0 && k < g.n as f64 {
+                if (k as usize).is_multiple_of(2) {
+                    even.push(p.prominence);
+                    even_lines.push(*p);
+                } else {
+                    odd.push(p.prominence);
+                }
+            }
+        }
+        if even.len() >= 2
+            && !odd.is_empty()
+            && (4 * odd.len() <= even.len() || median(&odd) < 0.25 * median(&even))
+        {
+            // M must fit the lines of the even channels (the odd ones are the stray or weak
+            // lines in question); the result reports its fit to all the lines.
+            if grid_accepted(&evaluate_grid(&even_lines, pa, pb, half, tol_abs)) {
+                alternatives.retain(|&n| n != half && n != g.n);
+                alternatives.insert(0, g.n);
+                g = evaluate_grid(&lines, pa, pb, half, tol_abs);
+            } else if !alternatives.contains(&half) {
+                alternatives.push(half);
+            }
+        }
+    }
     // Weak lines between channels: peaks below the significance floor (but above 5σ Poisson,
     // as every peak) on the midlines of the grid mean that every other channel may be real
     // but weak — then the grid may be 2N−1.
@@ -1016,32 +1103,6 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     if weak_midlines >= 2 && 2 * g.n - 1 <= MAX_GRID && !alternatives.contains(&(2 * g.n - 1)) {
         alternatives.insert(0, 2 * g.n - 1);
     }
-    // The converse (D-32): a grid of 2M − 1 whose odd channels are much weaker than its even
-    // ones (median prominence below a quarter) or rare (at most a quarter as many lines) may
-    // be the grid of M with weak or stray lines between the channels — the two answers flip
-    // with a marker moved by a fraction of a bin.
-    if g.n % 2 == 1 && g.n >= 7 {
-        let half = g.n.div_ceil(2);
-        let (mut even, mut odd) = (Vec::new(), Vec::new());
-        for p in &lines {
-            let k = ((p.pos - g.start) / g.step).round();
-            if k >= 0.0 && k < g.n as f64 {
-                if (k as usize).is_multiple_of(2) {
-                    &mut even
-                } else {
-                    &mut odd
-                }
-                .push(p.prominence);
-            }
-        }
-        if even.len() >= 2
-            && !odd.is_empty()
-            && (4 * odd.len() <= even.len() || median(&odd) < 0.25 * median(&even))
-            && !alternatives.contains(&half)
-        {
-            alternatives.push(half);
-        }
-    }
     let split_fsk2_shift = split_fsk2_shift(&g);
     Ok(CountFreqs {
         split_fsk2_shift,
@@ -1054,9 +1115,14 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     })
 }
 
-/// Peaks of a Count freqs histogram between the markers `a < b` (±5 % of the span) and the
-/// smoothing used.
-fn count_peaks(h: &Histogram, a: f64, b: f64) -> Result<(Vec<HistPeak>, f64), CountFreqsError> {
+/// Peaks of a Count freqs histogram between the markers `a < b` (± `margin` of the span) and
+/// the smoothing used.
+fn count_peaks(
+    h: &Histogram,
+    a: f64,
+    b: f64,
+    margin: f64,
+) -> Result<(Vec<HistPeak>, f64), CountFreqsError> {
     let bw = h.bin_width();
     let span_bins = (b - a) / bw;
     if span_bins.is_nan() || span_bins < 8.0 {
@@ -1074,7 +1140,7 @@ fn count_peaks(h: &Histogram, a: f64, b: f64) -> Result<(Vec<HistPeak>, f64), Co
         .clamp(0.75, 6.0)
         .max(30.0 * span_bins / in_span.max(1.0))
         .min((span_bins / (2.0 * MAX_GRID as f64)).max(0.75));
-    let search = 0.05 * (b - a);
+    let search = margin * (b - a);
     // A floor of 1 % of the strongest peak (the tiny bumps below it would pull the median of
     // [`line_floor`] down and turn weak midlines into lines) — of the second strongest when
     // the strongest is over 4× it (an idle tone holding 90 % of the time is ≈ 100× the rare

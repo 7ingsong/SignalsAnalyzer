@@ -341,3 +341,55 @@ fn weak_midlines_report_both_grids() {
         }
     }
 }
+
+/// D-32 re-review: 16 lines on a regular grid plus one weaker stray line ≈ 0.42 step off
+/// (between two channels, as on a real 20-tone recording): the answer is the grid of 16 —
+/// 31 at most an alternative — for every marker offset within ±0.1 bin (the fit significance
+/// of 16 and 31 is nearly equal and flipped with a marker moved by 0.05 Hz).
+#[test]
+fn stray_line_keeps_the_grid_under_marker_jitter() {
+    let mut rng = sa_gen::Rng::new(77);
+    let mut x = Vec::new();
+    for k in 0..16 {
+        let count = 16_000 + 1_000 * ((k * 7) % 5);
+        cluster(&mut x, &mut rng, 1000.0 + 100.0 * k as f64, count, 4.0);
+    }
+    cluster(&mut x, &mut rng, 1000.0 + 100.0 * 13.42, 6_000, 4.0);
+    let bin = 1500.0 / histogram::COUNT_BINS as f64;
+    let mut seen = Vec::new();
+    for i in -5..=5 {
+        let d = 0.02 * i as f64 * bin;
+        let c = histogram::count_freqs_values(&x, 1000.0 + d, 2500.0 - d).unwrap();
+        seen.push((c.grid.n, c.alternatives.clone()));
+        assert_eq!(
+            c.grid.n, 16,
+            "offset {d}: {:?} alt {:?}",
+            c.grid, c.alternatives
+        );
+    }
+    println!("stray line, 11 marker offsets: {seen:?}");
+}
+
+/// D-32 re-review: a wide extreme line just outside the markers' ±5 % window (4 lines 170 Hz
+/// apart, σ 14 Hz, the lower marker 20 Hz above its line) is found by the second, wider try
+/// instead of "not on a line (nearest line …)".
+#[test]
+fn extreme_line_outside_the_window() {
+    let mut rng = sa_gen::Rng::new(5);
+    let mut x = Vec::new();
+    for _ in 0..40 {
+        for k in 0..4 {
+            cluster(&mut x, &mut rng, 1100.0 + 170.0 * k as f64, 600, 14.0);
+        }
+    }
+    for lo in [1100.0, 1110.0, 1120.4] {
+        let c = histogram::count_freqs_values(&x, lo, 1610.0)
+            .unwrap_or_else(|e| panic!("lo {lo}: {e}"));
+        println!("lo {lo}: N {} markers {:?}", c.grid.n, c.markers);
+        assert_eq!(c.grid.n, 4, "lo {lo}");
+        assert!((c.markers.0 - 1100.0).abs() < 5.0, "{:?}", c.markers);
+    }
+    // A marker half-way between two lines is still not on a line (no wider snapping).
+    let r = histogram::count_freqs_values(&x, 1185.0, 1610.0);
+    assert!(matches!(r, Err(CountFreqsError::NotOnLine { .. })), "{r:?}");
+}
