@@ -138,6 +138,24 @@ fn value(s: &Samples, comp: usize, i: usize) -> f32 {
     }
 }
 
+/// "Markers on the lines: a / b" when Count freqs snapped the H markers (D-32) by more than a
+/// display digit (0.005 of the value unit or 1e-4 of the span).
+fn snapped_text(markers: [Option<f64>; 2], snapped: (f64, f64)) -> Option<String> {
+    let [Some(m0), Some(m1)] = markers else {
+        return None;
+    };
+    let (g0, g1) = (m0.min(m1), m0.max(m1));
+    let eps = (1e-4 * (g1 - g0).abs()).min(0.005);
+    let moved = (snapped.0 - g0).abs().max((snapped.1 - g1).abs());
+    (moved > eps).then(|| {
+        format!(
+            "markers snapped to the lines: {} / {}",
+            fmt_freq(snapped.0, HZ_DEC),
+            fmt_freq(snapped.1, HZ_DEC)
+        )
+    })
+}
+
 /// Histogram of component `comp` of samples `[a, b)`: a real record is read in place; an
 /// I/Q one in chunks of [`CHUNK`] (two passes: range, then counts), never copied whole.
 fn comp_histogram(
@@ -520,6 +538,9 @@ impl HistPanel {
                                 if let Some(Ok(c)) = &self.result
                                     && self.manual.is_none()
                                 {
+                                    if let Some(s) = snapped_text(self.markers, c.markers) {
+                                        ui.label(txt(s));
+                                    }
                                     if c.weak_midlines >= 2 {
                                         ui.label(txt(format!(
                                             "weak lines between channels: N may be {}",
@@ -588,5 +609,25 @@ impl HistPanel {
             self.label = None;
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-32: the label reports markers that Count freqs moved onto the lines.
+    #[test]
+    fn snapped_markers_are_reported() {
+        assert_eq!(snapped_text([None, Some(1.0)], (0.0, 1.0)), None);
+        // Swapped markers, unchanged values: nothing to report.
+        assert_eq!(
+            snapped_text([Some(2300.0), Some(1700.0)], (1700.0, 2300.0)),
+            None
+        );
+        assert_eq!(
+            snapped_text([Some(1703.4), Some(2300.0)], (1700.12, 2300.001)).as_deref(),
+            Some("markers snapped to the lines: 1700.12 / 2300.00")
+        );
     }
 }

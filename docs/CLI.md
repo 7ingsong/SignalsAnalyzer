@@ -251,12 +251,36 @@ sa demod mfsk c4fm_pd.wav --levels 4 --lo 10200 --hi 13800 --map apco25 --bits d
 sa demod fsk2 c4fm_pd.wav --rectify --rect-centre 12000 --lo 600 --hi 1800
 ```
 
+Count freqs snaps each marker to the nearest line of the histogram within 25 % of that
+line's spacing (a weak extreme channel outside the strong lines counts too) and prints the
+snapped values (`markers snapped to the lines: …`; JSON `markers` and `markers_given`). A
+marker with no line near it is an error that names the marker, its value and the nearest
+line; a histogram without distinct lines (a noisy discriminator output) says so.
+
 AOF (approximation by one frequency): points, the tones and their spacing, the recommended
-block length. `--block` and `--step` set L and S in samples, `--hist` prints the histogram:
+block length. `--block` and `--step` set L and S in samples, `--hist` prints the histogram.
+The quality threshold of the histogram is adaptive: 0.8, relaxed to 0.7, 0.6, 0.5 while fewer
+than a quarter of the blocks reach it (wide-band MFSK, blocks near the symbol length); the
+`Quality:` line (JSON `min_quality`, `auto_quality`, `quality`) shows the value used.
+`--min-quality Q` sets a fixed threshold:
 
 ```sh
 sa aof f2.wav --f 1400:2200 --t 0.5:4.5
 sa aof f2.wav --f 1400:2200 --t 0.5:4.5 --block 11 --step 3 --hist --json
+sa aof f2.wav --f 1400:2200 --min-quality 0.9            # fixed threshold
+```
+
+`count-freqs --from-aof` does AOF and Count freqs in one step on the recording (real or
+I/Q): AOF in the `--f` band, the phase detector on the same band and fragment (`--t`), and
+Count freqs of its output with AOF's extreme tones as the markers (snapped to the lines). The
+report has AOF's tones, spacing and grid, the phase detector's LPF and the Count freqs grid
+N and Δf. Br (`--br`, else the file's) sets AOF's block (⅓ symbol) and the LPF; without it
+the LPF follows AOF's minimum element. `--block` and `--min-quality` are AOF's; `--json`
+prints `{ok, aof, phase_detector, count_freqs}`, `--format csv` the grid:
+
+```sh
+sa count-freqs m.wav --from-aof --f 8500:9500 --t 1:11 --br 100
+sa count-freqs m.wav --from-aof --f 8500:9500 --json
 ```
 
 GMSK / MSK / GFSK helper: the modulation index h, the shift and B·T from a phase-detector
@@ -320,6 +344,12 @@ sa measure adp q.wav --f 1200:2400 --format csv > adp.csv
 sa ofdm find-ct w.wav --f 200:2900 --format csv > ct.csv
 sa aof f2.wav --f 1400:2200 --t 0.5:4.5 --table tones --format csv
 ```
+
+**Exit status.** Every command exits with 1 when it fails, whatever the output format: with
+`--json` (or `--format json`) the JSON is still printed on stdout when the command has one for
+the failure (`sa count-freqs` prints `"ok": false` and the `error`), and the message goes to
+stderr. A result that is valid but empty (ADP without a clock line, Find CT without a
+triangle) is not a failure and exits with 0.
 
 ## Sessions
 

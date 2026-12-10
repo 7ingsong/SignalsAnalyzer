@@ -1,0 +1,181 @@
+//! D-32: AOF (A-1…A-4) and Count freqs (D-20…D-22) on synthetic MFSK with noise and a slow
+//! frequency drift — AOF's tone grid, Count freqs with markers taken from AOF's extreme tones
+//! (snapped to the lines when a few Hz off), clear errors for markers far from any line, and
+//! the adaptive AOF quality threshold on a wide-band signal whose blocks are near the symbol
+//! length.
+
+mod m5t_common;
+
+use m5t_common::*;
+use sa_analysis::fsk::aof;
+use sa_analysis::fsk::histogram::{self, CountFreqsError};
+use sa_core::{Selection, Signal};
+use sa_dsp::no_progress;
+use sa_gen::FreqPulse;
+
+/// MFSK of `n` tones `f0 + k·d` (grid `(f0, d)`) at `br` with random symbols (both extreme tones first), a
+/// linear drift of `drift` Hz over the record, in-band SNR `snr` dB.
+fn mfsk(
+    sr: f64,
+    n: usize,
+    (f0, d): (f64, f64),
+    br: f64,
+    secs: f64,
+    drift: f64,
+    snr: f64,
+) -> Signal {
+    let nsym = (secs * br) as usize + 2;
+    let mut rng = sa_gen::Rng::new(1000 + n as u64);
+    let dev: Vec<f64> = (0..nsym)
+        .map(|i| {
+            let k = match i {
+                0 => 0,
+                1 => n - 1,
+                _ => (rng.next_u64() % n as u64) as usize,
+            };
+            k as f64 * d + drift * i as f64 / nsym as f64
+        })
+        .collect();
+    let x = fm(sr, f0, br, &dev, FreqPulse::Rect, false);
+    let span = (n as f64 - 1.0) * d;
+    let x = awgn_inband(&x, sr, span + 2.0 * br, snr, 77 + n as u64);
+    Signal::new(x, sr, "mfsk")
+}
+
+#[test]
+fn aof_grid_and_count_freqs_from_aof_markers() {
+    let sr = 8000.0;
+    for (n, d, br) in [
+        (4usize, 200.0, 100.0),
+        (8, 125.0, 62.5),
+        (16, 100.0, 50.0),
+        (17, 90.0, 45.0),
+    ] {
+        let f0 = 600.0;
+        let span = (n as f64 - 1.0) * d;
+        let sig = mfsk(sr, n, (f0, d), br, 20.0, 3.0, 20.0);
+        let band = (f0 - d, f0 + span + d);
+        let sel = Selection::default().with_freq(band.0, band.1);
+        let p = aof::default_params(sr, Some(br));
+        assert!(p.auto_quality);
+        let r = aof::aof(&sig, &sel, &p, &no_progress).unwrap();
+        let t = &r.tones;
+        println!(
+            "N {n}: AOF {} tones, spacing {:?}, grid {:?}, {}",
+            t.tones.len(),
+            t.spacing,
+            t.grid.as_ref().map(|g| g.n),
+            r.quality.describe()
+        );
+        assert_eq!(t.grid.as_ref().map(|g| g.n), Some(n), "N {n}");
+        let sp = t.spacing.unwrap();
+        // A-3: spacing ±1 Hz (the drift moves every tone alike).
+        assert!((sp - d).abs() < 1.0, "N {n}: spacing {sp}");
+        let (lo, hi) = (t.tones[0], *t.tones.last().unwrap());
+        assert!((lo - f0 - 1.5).abs() < 3.0, "N {n}: {lo}");
+        // Count freqs on the phase detector's output with AOF's extreme tones as markers.
+        let pdo = pd(&sig, band, Some(br));
+        let x = real(&pdo);
+        let c = histogram::count_freqs_values(x, lo, hi).unwrap();
+        assert_eq!(c.grid.n, n, "N {n}: {:?}", c.grid);
+        assert!((c.grid.step - d).abs() < 0.01 * d, "N {n}: {}", c.grid.step);
+        // Markers a few Hz off the lines (8 % of a step) snap to them; the snapped values are
+        // the lines, not the markers.
+        let off = 0.08 * d;
+        let s = histogram::count_freqs_values(x, lo - off, hi + off).unwrap();
+        assert_eq!(s.grid.n, n, "N {n}: snapped {:?}", s.markers);
+        assert!(
+            (s.markers.0 - c.markers.0).abs() < 0.02 * d,
+            "{:?}",
+            s.markers
+        );
+        assert!(
+            (s.markers.1 - c.markers.1).abs() < 0.02 * d,
+            "{:?}",
+            s.markers
+        );
+        assert!((s.markers.0 - (lo - off)).abs() > 0.5 * off);
+        // Half a step outside the extreme line: no line nearby — a clear error.
+        let e = histogram::count_freqs_values(x, lo - 0.5 * d, hi).unwrap_err();
+        println!("N {n}: marker half a step off: {e}");
+        match e {
+            CountFreqsError::NotOnLine {
+                marker: 1,
+                value,
+                nearest: Some(l),
+            } => {
+                assert_eq!(value, lo - 0.5 * d);
+                assert!((l - c.markers.0).abs() < 0.05 * d, "{l}");
+            }
+            e => panic!("N {n}: {e:?}"),
+        }
+        assert!(e.to_string().contains("nearest line"));
+    }
+}
+
+/// A weak extreme channel (rarely sent, below the significance floor) still takes the
+/// marker when no significant line is near it.
+#[test]
+fn marker_snaps_to_a_weak_extreme_channel() {
+    // Lines 1000…1700 Hz (step 100); the top channel 1800 Hz has few counts.
+    let mut x: Vec<f32> = Vec::new();
+    let mut rng = sa_gen::Rng::new(5);
+    let mut push = |f: f64, count: usize, x: &mut Vec<f32>| {
+        for _ in 0..count {
+            let mut s = 0.0;
+            for _ in 0..4 {
+                s += (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+            }
+            x.push((f + 1.5 * s) as f32);
+        }
+    };
+    for k in 0..8 {
+        push(1000.0 + 100.0 * f64::from(k), 4000, &mut x);
+    }
+    push(1800.0, 150, &mut x);
+    let c = histogram::count_freqs_values(&x, 1002.0, 1795.0).unwrap();
+    println!("weak top channel: N {} markers {:?}", c.grid.n, c.markers);
+    assert_eq!(c.grid.n, 9);
+    assert!((c.markers.1 - 1800.0).abs() < 2.0);
+    // A marker between two strong lines (half a step) still fails.
+    let e = histogram::count_freqs_values(&x, 1050.0, 1795.0).unwrap_err();
+    assert!(
+        matches!(e, CountFreqsError::NotOnLine { marker: 1, .. }),
+        "{e:?}"
+    );
+}
+
+/// D-32: wide-band 17-tone MFSK analysed with blocks of ≈ 0.8 symbol (no Br, default 2 ms
+/// block) in a wide H band: few blocks reach q 0.8; the adaptive threshold relaxes and finds
+/// the 17-line grid, a fixed 0.8 does not.
+#[test]
+fn adaptive_quality_recovers_wide_band_mfsk() {
+    let sr = 48_000.0;
+    let (n, d, br, f0) = (17usize, 1000.0, 400.0, 3000.0);
+    // 3 dB in the band of the tones; the H band is wider (more noise per block).
+    let sig = mfsk(sr, n, (f0, d), br, 4.0, 20.0, 3.0);
+    let band = (1000.0, 22_000.0);
+    let sel = Selection::default().with_freq(band.0, band.1);
+    let auto_p = aof::default_params(sr, None);
+    let r = aof::aof(&sig, &sel, &auto_p, &no_progress).unwrap();
+    let fixed_p = aof::AofParams {
+        auto_quality: false,
+        ..auto_p
+    };
+    let rf = aof::analyse(r.points.clone(), r.band, r.range, sr, fixed_p);
+    println!(
+        "auto: {} tones, grid {:?}, {}; fixed 0.8: {} tones, grid {:?}, {}",
+        r.tones.tones.len(),
+        r.tones.grid.as_ref().map(|g| g.n),
+        r.quality.describe(),
+        rf.tones.tones.len(),
+        rf.tones.grid.as_ref().map(|g| g.n),
+        rf.quality.describe()
+    );
+    assert!(r.quality.relaxed(), "{:?}", r.quality);
+    assert!(r.quality.good_fraction >= aof::AUTO_MIN_GOOD_FRACTION || r.quality.used == 0.5);
+    assert!(rf.quality.requested_fraction < aof::AUTO_MIN_GOOD_FRACTION);
+    assert_eq!(r.tones.grid.as_ref().map(|g| g.n), Some(n));
+    assert!((r.tones.spacing.unwrap() - d).abs() < 1.0);
+    assert!(rf.tones.tones.len() < n, "{:?}", rf.tones.tones);
+}

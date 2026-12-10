@@ -15,9 +15,16 @@
 //! SA asks for two H markers on the extreme channels of the grid and reports the grid size
 //! N (4…~400 frequencies, *not* the number of occupied channels), and Δf when the scale is in
 //! Hz. The algorithm:
-//! 1. both markers are snapped to the nearest significant peak (an error if none is within
-//!    25 % of that line's distance to its neighbour, at least 4 bins — "the markers are not
-//!    on lines");
+//! 1. both markers are snapped to the nearest significant peak within 25 % of that line's
+//!    distance to its neighbour (a neighbour with at least 10 % of its prominence, so a weak
+//!    transition bump does not count; at least 4 bins), so a marker a few Hz off a line — e.g. on
+//!    an AOF tone, which a band-limited discriminator shows slightly elsewhere — still counts
+//!    (D-32). An extreme channel may be weaker than the significance floor: when no
+//!    significant line is that close, a weaker peak *outside* the significant lines (beyond
+//!    the outermost one on the marker's side) is taken within the same limit. The snapped
+//!    values are reported ([`CountFreqs::markers`]). Otherwise the error names the marker,
+//!    its value and the nearest line ("the markers are not on lines"); a histogram with fewer
+//!    than two distinct lines is [`CountFreqsError::NoLines`];
 //! 2. for N = 2, 3, …, 400 the grid `a + k·(b − a)/(N − 1)` is tested against every peak
 //!    between the markers ([`evaluate_grid`]): a peak fits if it is within
 //!    `min(20 % of the grid step, tol_abs)` of a grid line, where `tol_abs` is twice the
@@ -536,8 +543,18 @@ pub fn evaluate_grid(peaks: &[HistPeak], a: f64, b: f64, n: usize, tol_abs: f64)
 pub enum CountFreqsError {
     /// The markers are closer than a few histogram bins.
     MarkersTooClose,
-    /// Marker 1 or 2 is not on a histogram line.
-    NotOnLine(u8),
+    /// Marker 1 or 2 is not on a histogram line: no line within the snapping limit (module
+    /// docs, step 1).
+    NotOnLine {
+        /// Marker number (1: the lower one).
+        marker: u8,
+        /// The marker's value.
+        value: f64,
+        /// The nearest significant line, if any.
+        nearest: Option<f64>,
+    },
+    /// Fewer than two distinct lines between the markers (a noisy discriminator output).
+    NoLines,
     /// The grid has fewer than 4 lines (the size found).
     TooFew(usize),
     /// No regular grid of up to 400 lines fits the lines between the markers.
@@ -550,10 +567,30 @@ impl std::fmt::Display for CountFreqsError {
             CountFreqsError::MarkersTooClose => f.write_str(
                 "the markers are too close: put them on the extreme channels of the grid",
             ),
-            CountFreqsError::NotOnLine(m) => write!(
-                f,
-                "marker {m} is not on a line of the histogram: put both markers on the extreme \
-                 channels"
+            CountFreqsError::NotOnLine {
+                marker,
+                value,
+                nearest,
+            } => {
+                write!(
+                    f,
+                    "marker {marker} ({}) is not on a line of the histogram",
+                    num(*value)
+                )?;
+                if let Some(l) = nearest {
+                    write!(
+                        f,
+                        " (nearest line {}, {} away)",
+                        num(*l),
+                        num((l - value).abs())
+                    )?;
+                }
+                f.write_str(": put both markers on the extreme channels")
+            }
+            CountFreqsError::NoLines => f.write_str(
+                "no distinct lines in the histogram between the markers (a noisy discriminator \
+                 output: narrow the H band, give Br so the phase detector low-pass filters, or \
+                 use AOF)",
             ),
             CountFreqsError::TooFew(n) => write!(
                 f,
@@ -564,6 +601,15 @@ impl std::fmt::Display for CountFreqsError {
                 "more than {MAX_GRID} frequencies, or the lines do not form a regular grid"
             ),
         }
+    }
+}
+
+/// A value with two decimals (four below 1, e.g. a unitless discriminator scale).
+fn num(v: f64) -> String {
+    if v.abs() >= 1.0 || v == 0.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.4}")
     }
 }
 
@@ -589,6 +635,10 @@ pub struct CountFreqs {
     /// All peaks between the markers.
     pub peaks: Vec<HistPeak>,
 }
+
+/// Marker snapping (Count freqs step 1): a neighbouring line limits the snapping distance of
+/// a line only when its prominence is at least this fraction of the line's.
+pub const SNAP_NEIGHBOUR_REL: f64 = 0.1;
 
 /// Histogram bins over the marker span used by [`count_freqs_values`].
 pub const COUNT_BINS: usize = 8192;
@@ -802,30 +852,50 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     let _ = sigma;
     // (Peaks as in [`count_peaks`].)
     let pfloor = significance_floor(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>());
-    let sig: Vec<f64> = peaks
+    let sig: Vec<HistPeak> = peaks
         .iter()
+        .copied()
         .filter(|p| p.prominence >= pfloor)
-        .map(|p| p.pos)
         .collect();
-    // Snap the markers to the nearest significant line, within 25 % of the distance from
-    // that line to its neighbouring line (at least 4 bins): relative to the step, not to
-    // the span, so a marker never jumps to the next channel of a dense grid.
-    let nearest = |m: f64| -> Option<f64> {
-        let (i, &p) = sig
+    if sig.len() < 2 {
+        return Err(CountFreqsError::NoLines);
+    }
+    // Snap the markers to the nearest line, within 25 % of the distance from that line to
+    // its neighbouring line (at least 4 bins): relative to the step, not to the span, so a
+    // marker never jumps to the next channel of a dense grid. Only neighbours of at least
+    // [`SNAP_NEIGHBOUR_REL`] of the line's prominence count (a weak bump of the transitions
+    // next to a strong line must not shrink the limit to nothing).
+    let within = |lines: &[HistPeak], m: f64| -> Option<f64> {
+        let (i, p) = lines
             .iter()
             .enumerate()
-            .min_by(|x, y| (x.1 - m).abs().total_cmp(&(y.1 - m).abs()))?;
-        let dn = sig
+            .min_by(|x, y| (x.1.pos - m).abs().total_cmp(&(y.1.pos - m).abs()))?;
+        let dn = lines
             .iter()
             .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, q)| (q - p).abs())
+            .filter(|(j, q)| *j != i && q.prominence >= SNAP_NEIGHBOUR_REL * p.prominence)
+            .map(|(_, q)| (q.pos - p.pos).abs())
             .fold(f64::INFINITY, f64::min);
         let snap = (0.25 * dn).min(0.5 * (b - a)).max(4.0 * bw);
-        ((p - m).abs() <= snap).then_some(p)
+        ((p.pos - m).abs() <= snap).then_some(p.pos)
     };
-    let pa = nearest(a).ok_or(CountFreqsError::NotOnLine(if m1 <= m2 { 1 } else { 2 }))?;
-    let pb = nearest(b).ok_or(CountFreqsError::NotOnLine(if m1 <= m2 { 2 } else { 1 }))?;
+    let (s_lo, s_hi) = (sig[0].pos, sig[sig.len() - 1].pos);
+    let snap = |m: f64, lower: bool| -> Result<f64, CountFreqsError> {
+        // A significant line; else a weaker extreme channel beyond the outermost significant
+        // line on this side.
+        within(&sig, m)
+            .or_else(|| within(&peaks, m).filter(|&p| if lower { p < s_lo } else { p > s_hi }))
+            .ok_or_else(|| CountFreqsError::NotOnLine {
+                marker: if (m1 <= m2) == lower { 1 } else { 2 },
+                value: m,
+                nearest: sig
+                    .iter()
+                    .map(|p| p.pos)
+                    .min_by(|x, y| (x - m).abs().total_cmp(&(y - m).abs())),
+            })
+    };
+    let pa = snap(a, true)?;
+    let pb = snap(b, false)?;
     let gap = (pb - pa) / bw;
     if gap.is_nan() || gap < 8.0 {
         return Err(CountFreqsError::MarkersTooClose);
@@ -963,9 +1033,19 @@ mod tests {
             count_freqs_values(&x, 100.0, 100.0).unwrap_err(),
             CountFreqsError::MarkersTooClose
         );
+        let e = count_freqs_values(&x, 100.0, 250.0).unwrap_err();
+        assert!(
+            matches!(e, CountFreqsError::NotOnLine { marker: 2, value, nearest: Some(l) }
+                if value == 250.0 && ((l - 200.0).abs() < 1.0 || (l - 300.0).abs() < 1.0)),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("marker 2 (250.00)"), "{e}");
+        assert!(e.to_string().contains("nearest line"), "{e}");
+        // One line only: no grid at all.
+        let one = clusters(&[100.0], 900, 1.0);
         assert_eq!(
-            count_freqs_values(&x, 100.0, 250.0).unwrap_err(),
-            CountFreqsError::NotOnLine(2)
+            count_freqs_values(&one, 90.0, 300.0).unwrap_err(),
+            CountFreqsError::NoLines
         );
         assert_eq!(
             count_freqs_values(&x, 100.0, 300.0).unwrap_err(),

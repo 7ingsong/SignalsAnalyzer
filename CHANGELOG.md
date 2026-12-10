@@ -4,6 +4,16 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **`sa count-freqs --from-aof`** (D-32): one command from the recording to the frequency grid. AOF runs in the `--f` band, the phase detector on the same band and fragment, and Count freqs on its output with AOF's extreme tones as the markers. The report has AOF's tones, spacing and grid, the phase detector's LPF and the Count freqs grid N and Δf (`--json`: `{ok, aof, phase_detector, count_freqs}`). Works on I/Q recordings too.
+
+### Fixed
+- **Count freqs with markers on AOF's extreme tones** (D-32). A marker a few Hz off a line now snaps to it (within a quarter of the line spacing; a weak bump of the transitions next to a strong line no longer shrinks that limit to nothing, and a weak extreme channel outside the strong lines is accepted), and the snapped values are shown (WF label "markers snapped to the lines", CLI `markers snapped to the lines: …`, JSON `markers` / `markers_given`). When no line is near, the message names the marker, its value and the nearest line (`marker 1 (1403.15) is not on a line of the histogram (nearest line 1849.82, 446.67 away)`); a histogram without distinct lines says "no distinct lines" instead of blaming the marker.
+- **`sa count-freqs --json` exits with 1 on failure** (D-32), as without `--json`; the JSON (`"ok": false`, `error`) is still printed. Every other `--json` command already failed with exit status 1; this is now covered by tests.
+
+### Changed
+- **AOF quality threshold is adaptive** (D-32). The default min quality 0.8 dropped most blocks of real wide-band MFSK (a 17-tone modem: 3 % of the blocks, 5 of 17 tones). It is now relaxed to 0.7, 0.6, 0.5 while fewer than a quarter of the blocks reach it (the 17-tone recording: 0.5, the full 17-line grid). The AOF window has an **Auto** check box next to min quality (on) and shows the value used ("used q ≥ 0.50 (auto, relaxed)"); `sa aof` prints a `Quality:` line and JSON `min_quality`, `auto_quality`, `quality`. `--min-quality Q` (or Auto off) is a fixed threshold, as before. Sessions saved before keep their fixed threshold.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

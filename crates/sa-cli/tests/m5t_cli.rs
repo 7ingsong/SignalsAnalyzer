@@ -186,7 +186,13 @@ fn count_freqs_cli_errors_and_hz_scale_metadata() {
         "--json",
     ]);
     assert_eq!(good["grid"], 4);
-    // Errors (SA messages): exit code ≠ 0 without --json; ok:false with --json.
+    // Errors (SA messages): exit code ≠ 0 in every mode; with --json the JSON (ok:false) is
+    // still printed on stdout (D-32).
+    let json_any = |args: &[&str]| -> (bool, serde_json::Value) {
+        let o = sa(args);
+        let v = serde_json::from_slice(&o.stdout).unwrap();
+        (o.status.success(), v)
+    };
     for (lo, hi, needle) in [
         ("1700", "1700", "too close"),
         ("1750", "2300", "not on a line"),
@@ -201,7 +207,8 @@ fn count_freqs_cli_errors_and_hz_scale_metadata() {
         );
         assert!(!o.status.success());
         assert!(err.contains(needle), "{err}");
-        let j = json(&["count-freqs", &pdf, "--lo", lo, "--hi", hi, "--json"]);
+        let (success, j) = json_any(&["count-freqs", &pdf, "--lo", lo, "--hi", hi, "--json"]);
+        assert!(!success, "{j}");
         assert_eq!(j["ok"], false);
     }
     // hz_scale travels through Copy (metadata), not through Shift.
@@ -209,7 +216,8 @@ fn count_freqs_cli_errors_and_hz_scale_metadata() {
     let c = json(&["count-freqs", &cp, "--lo", "1700", "--hi", "2300", "--json"]);
     assert_eq!(c["hz_scale"], true, "{c}");
     ok(&["op", "shift", &pdf, "--hz", "10", "-o", &sh]);
-    let s = json(&["count-freqs", &sh, "--lo", "1700", "--hi", "2300", "--json"]);
+    let (success, s) = json_any(&["count-freqs", &sh, "--lo", "1700", "--hi", "2300", "--json"]);
+    assert_eq!(success, s["ok"] == true, "{s}");
     println!("after Shift +10 Hz of the PD output: {s}");
     // Shifting the "keying voltage" destroys its levels (the DC of ≈ 2 kHz becomes a 10 Hz
     // oscillation): no grid, and if one were found it must not be labelled Hz.
