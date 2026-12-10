@@ -179,3 +179,64 @@ fn adaptive_quality_recovers_wide_band_mfsk() {
     assert!((r.tones.spacing.unwrap() - d).abs() < 1.0);
     assert!(rf.tones.tones.len() < n, "{:?}", rf.tones.tones);
 }
+
+/// Gaussian-ish clusters (sum of 4 uniforms) of `count` values at `f` with σ ≈ `w`.
+fn cluster(x: &mut Vec<f32>, rng: &mut sa_gen::Rng, f: f64, count: usize, w: f64) {
+    for _ in 0..count {
+        let mut s = 0.0;
+        for _ in 0..4 {
+            s += (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+        }
+        x.push((f + 1.73 * w * s) as f32);
+    }
+}
+
+/// D-32 review: FSK-2 with a 2 % bump of the transitions next to one line. The bump is not a
+/// line (one relative floor everywhere): markers 15 Hz off snap to the two lines and the
+/// answer is "fewer than 4" (grid of 2), not a grid decided by the bump.
+#[test]
+fn transition_bump_is_not_a_channel() {
+    let mut rng = sa_gen::Rng::new(9);
+    let mut x = Vec::new();
+    cluster(&mut x, &mut rng, 2100.0, 50_000, 6.0);
+    cluster(&mut x, &mut rng, 2900.0, 50_000, 6.0);
+    cluster(&mut x, &mut rng, 2850.0, 1_000, 5.0);
+    let r = histogram::count_freqs_values(&x, 2115.0, 2915.0);
+    println!("FSK-2 + 2 % bump: {r:?}");
+    assert_eq!(r.unwrap_err(), CountFreqsError::TooFew(2));
+    let r = histogram::count_freqs_values(&x, 2085.0, 2885.0);
+    assert_eq!(r.unwrap_err(), CountFreqsError::TooFew(2));
+}
+
+/// D-32 review: the adaptive quality does not invent tones — white noise gives no grid, a
+/// single carrier in noise one tone and no grid.
+#[test]
+fn adaptive_quality_on_noise_and_a_carrier() {
+    let sr = 8000.0;
+    let sel = Selection::default().with_freq(500.0, 3500.0);
+    let p = aof::default_params(sr, None);
+    let noise = Signal::new(sa_gen::white_noise(80_000, 0.3, false, 4), sr, "noise");
+    let r = aof::aof(&noise, &sel, &p, &no_progress).unwrap();
+    println!(
+        "noise: {}, {} tones {:?}, grid {:?}",
+        r.quality.describe(),
+        r.tones.tones.len(),
+        r.tones.tones,
+        r.tones.grid.as_ref().map(|g| g.n)
+    );
+    assert!(
+        r.tones.grid.is_none() && r.tones.spacing.is_none(),
+        "{:?}",
+        r.tones
+    );
+    let tone = sa_gen::add_awgn(&sa_gen::tone(sr, 80_000, 1777.0, 0.5, 0.0), 10.0, 5);
+    let r = aof::aof(&Signal::new(tone, sr, "c"), &sel, &p, &no_progress).unwrap();
+    println!(
+        "carrier: {}, tones {:?}",
+        r.quality.describe(),
+        r.tones.tones
+    );
+    assert_eq!(r.tones.tones.len(), 1, "{:?}", r.tones.tones);
+    assert!((r.tones.tones[0] - 1777.0).abs() < 1.0);
+    assert!(r.tones.grid.is_none());
+}

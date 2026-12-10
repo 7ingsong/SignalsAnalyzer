@@ -56,7 +56,7 @@ pub struct AofParams {
     /// `auto_quality`: the first value tried).
     pub min_quality: f64,
     /// Adaptive quality threshold (D-32, the default): when fewer than
-    /// [`AUTO_MIN_GOOD_FRACTION`] of the blocks (or fewer than [`AUTO_MIN_GOOD_POINTS`]) reach
+    /// [`AUTO_MIN_GOOD_FRACTION`] of the blocks reach
     /// `min_quality`, it is relaxed step-wise ([`AUTO_QUALITY_STEPS`], down to 0.5); the value
     /// used is [`AofResult::quality`]. `false`: `min_quality` is a fixed value. Settings saved
     /// before D-32 (no field) keep their fixed value.
@@ -87,7 +87,8 @@ pub const AUTO_QUALITY_STEPS: [f64; 3] = [0.7, 0.6, 0.5];
 /// on wide-band real MFSK (blocks near the symbol length, noise of a wide H band) only a few
 /// % do, and the histogram then misses most tones.
 pub const AUTO_MIN_GOOD_FRACTION: f64 = 0.25;
-/// … and at least this many blocks (or all of them, when there are fewer).
+/// … and at least this many blocks — never more than that fraction of the blocks, so a short
+/// fragment whose blocks mostly pass is not relaxed.
 pub const AUTO_MIN_GOOD_POINTS: usize = 50;
 
 /// The quality threshold actually used (D-32).
@@ -150,7 +151,7 @@ impl QualityChoice {
 
 /// Choose the quality threshold for `points` (D-32): `requested`, or with `auto` the first of
 /// `requested`, then [`AUTO_QUALITY_STEPS`] below it, that keeps at least
-/// [`AUTO_MIN_GOOD_FRACTION`] of the blocks and [`AUTO_MIN_GOOD_POINTS`] blocks (the last
+/// [`AUTO_MIN_GOOD_FRACTION`] of the blocks and min([`AUTO_MIN_GOOD_POINTS`], ¼ of them) (the last
 /// step, 0.5, when none does).
 pub fn choose_quality(points: &[AofPoint], requested: f64, auto: bool) -> QualityChoice {
     let n = points.len();
@@ -174,7 +175,9 @@ pub fn choose_quality(points: &[AofPoint], requested: f64, auto: bool) -> Qualit
     }
     let need = |f: f64| {
         let good = (f * n as f64).round() as usize;
-        f >= AUTO_MIN_GOOD_FRACTION && good >= AUTO_MIN_GOOD_POINTS.min(n)
+        let min_good =
+            AUTO_MIN_GOOD_POINTS.min((AUTO_MIN_GOOD_FRACTION * n as f64).ceil() as usize);
+        f >= AUTO_MIN_GOOD_FRACTION && good >= min_good
     };
     if need(requested_fraction) {
         return c;
@@ -718,11 +721,21 @@ mod tests {
         assert_eq!(z.good_fraction, 0.0);
         // A requested threshold below the steps is not raised.
         assert_eq!(choose_quality(&pts(&[0.1; 400]), 0.4, true).used, 0.4);
-        // Too few blocks (30 % of 100 = 30 < 50 at 0.8): relaxed further.
+        // A short fragment whose blocks mostly pass is not relaxed (the absolute count is
+        // never stricter than the fraction): 40 blocks, 90 % at 0.9.
+        let mut short = vec![0.9f32; 36];
+        short.extend(vec![0.1f32; 4]);
+        assert_eq!(choose_quality(&pts(&short), 0.8, true).used, 0.8);
+        // 30 % of 100 blocks at 0.8 (≥ 25 % and ≥ 25 blocks): kept.
         let mut few = vec![0.9f32; 30];
         few.extend(vec![0.65f32; 30]);
         few.extend(vec![0.1f32; 40]);
-        assert_eq!(choose_quality(&pts(&few), 0.8, true).used, 0.6);
+        assert_eq!(choose_quality(&pts(&few), 0.8, true).used, 0.8);
+        // 1000 blocks, 4 % at 0.8, 44 % at 0.6: relaxed to 0.6.
+        let mut big = vec![0.9f32; 40];
+        big.extend(vec![0.65f32; 400]);
+        big.extend(vec![0.1f32; 560]);
+        assert_eq!(choose_quality(&pts(&big), 0.8, true).used, 0.6);
         assert_eq!(choose_quality(&[], 0.8, true).used, 0.8);
         // Old settings without the field deserialize as a fixed threshold.
         let old: AofParams =

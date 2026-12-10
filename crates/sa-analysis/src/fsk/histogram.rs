@@ -15,17 +15,23 @@
 //! SA asks for two H markers on the extreme channels of the grid and reports the grid size
 //! N (4…~400 frequencies, *not* the number of occupied channels), and Δf when the scale is in
 //! Hz. The algorithm:
-//! 1. both markers are snapped to the nearest significant peak within 25 % of that line's
-//!    distance to its neighbour (a neighbour with at least 10 % of its prominence, so a weak
-//!    transition bump does not count; at least 4 bins), so a marker a few Hz off a line — e.g. on
-//!    an AOF tone, which a band-limited discriminator shows slightly elsewhere — still counts
-//!    (D-32). An extreme channel may be weaker than the significance floor: when no
-//!    significant line is that close, a weaker peak *outside* the significant lines (beyond
-//!    the outermost one on the marker's side) is taken within the same limit. The snapped
+//! 0. the *lines* are the peaks above [`significance_floor`] and above 10 % of the strongest
+//!    peak's prominence ([`SNAP_NEIGHBOUR_REL`]; with fewer than 4 peaks the significance floor
+//!    is 0, and a 2 % bump of the transitions must not become a channel). Weaker peaks only
+//!    count as weak lines between channels (`weak_midlines`), or as a weak extreme channel
+//!    under a marker;
+//! 1. both markers are snapped to the nearest line within 25 % of that line's distance to its
+//!    neighbour (a neighbour with at least 10 % of its prominence, so a weak transition bump
+//!    does not count; at most half the distance to the nearest peak of any strength; at least
+//!    4 bins), so a marker a few Hz off a line — e.g. on an AOF tone, which a band-limited
+//!    discriminator shows slightly elsewhere — still counts (D-32). An extreme channel may be
+//!    weaker than that: when no line is that close, a weaker peak *outside* the lines (beyond
+//!    the outermost one on the marker's side) is taken within the same limit (the closer of
+//!    the two candidates wins). The snapped
 //!    values are reported ([`CountFreqs::markers`]). Otherwise the error names the marker,
 //!    its value and the nearest line ("the markers are not on lines"); a histogram with fewer
 //!    than two distinct lines is [`CountFreqsError::NoLines`];
-//! 2. for N = 2, 3, …, 400 the grid `a + k·(b − a)/(N − 1)` is tested against every peak
+//! 2. for N = 2, 3, …, 400 the grid `a + k·(b − a)/(N − 1)` is tested against every line
 //!    between the markers ([`evaluate_grid`]): a peak fits if it is within
 //!    `min(20 % of the grid step, tol_abs)` of a grid line, where `tol_abs` is twice the
 //!    median peak half-width (at least 2 bins, [`default_tolerance`]) — the absolute limit
@@ -636,8 +642,9 @@ pub struct CountFreqs {
     pub peaks: Vec<HistPeak>,
 }
 
-/// Marker snapping (Count freqs step 1): a neighbouring line limits the snapping distance of
-/// a line only when its prominence is at least this fraction of the line's.
+/// Count freqs: a peak is a line only when its prominence is at least this fraction of the
+/// strongest peak's (step 0), and a neighbouring line limits the snapping distance of a line
+/// only when its prominence is at least this fraction of the line's (step 1).
 pub const SNAP_NEIGHBOUR_REL: f64 = 0.1;
 
 /// Histogram bins over the marker span used by [`count_freqs_values`].
@@ -850,8 +857,14 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     let bw = h.bin_width();
     let (peaks, sigma) = count_peaks(h, a, b)?;
     let _ = sigma;
-    // (Peaks as in [`count_peaks`].)
-    let pfloor = significance_floor(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>());
+    // (Peaks as in [`count_peaks`].) One relative floor for the lines everywhere below (marker
+    // snapping, tolerance, grid selection): the significance floor, and at least
+    // [`SNAP_NEIGHBOUR_REL`] of the strongest line — with fewer than 4 peaks
+    // [`significance_floor`] is 0 and a 2 % bump of the transitions would count as a channel.
+    // Peaks below it only count as weak lines between channels.
+    let top = peaks.iter().map(|p| p.prominence).fold(0.0, f64::max);
+    let pfloor = significance_floor(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>())
+        .max(SNAP_NEIGHBOUR_REL * top);
     let sig: Vec<HistPeak> = peaks
         .iter()
         .copied()
@@ -863,8 +876,9 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     // Snap the markers to the nearest line, within 25 % of the distance from that line to
     // its neighbouring line (at least 4 bins): relative to the step, not to the span, so a
     // marker never jumps to the next channel of a dense grid. Only neighbours of at least
-    // [`SNAP_NEIGHBOUR_REL`] of the line's prominence count (a weak bump of the transitions
-    // next to a strong line must not shrink the limit to nothing).
+    // [`SNAP_NEIGHBOUR_REL`] of the line's prominence set that distance (a weak bump of the
+    // transitions next to a strong line must not shrink the limit to nothing), but the limit
+    // never exceeds half the distance to the nearest peak of any strength.
     let within = |lines: &[HistPeak], m: f64| -> Option<f64> {
         let (i, p) = lines
             .iter()
@@ -876,23 +890,35 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
             .filter(|(j, q)| *j != i && q.prominence >= SNAP_NEIGHBOUR_REL * p.prominence)
             .map(|(_, q)| (q.pos - p.pos).abs())
             .fold(f64::INFINITY, f64::min);
-        let snap = (0.25 * dn).min(0.5 * (b - a)).max(4.0 * bw);
+        let d_any = peaks
+            .iter()
+            .map(|q| (q.pos - p.pos).abs())
+            .filter(|d| *d > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let snap = (0.25 * dn)
+            .min(0.5 * (b - a))
+            .min(0.5 * d_any)
+            .max(4.0 * bw);
         ((p.pos - m).abs() <= snap).then_some(p.pos)
     };
     let (s_lo, s_hi) = (sig[0].pos, sig[sig.len() - 1].pos);
     let snap = |m: f64, lower: bool| -> Result<f64, CountFreqsError> {
-        // A significant line; else a weaker extreme channel beyond the outermost significant
-        // line on this side.
-        within(&sig, m)
-            .or_else(|| within(&peaks, m).filter(|&p| if lower { p < s_lo } else { p > s_hi }))
-            .ok_or_else(|| CountFreqsError::NotOnLine {
-                marker: if (m1 <= m2) == lower { 1 } else { 2 },
-                value: m,
-                nearest: sig
-                    .iter()
-                    .map(|p| p.pos)
-                    .min_by(|x, y| (x - m).abs().total_cmp(&(y - m).abs())),
-            })
+        // A significant line, or a weaker extreme channel beyond the outermost significant
+        // line on this side: the closer of the two.
+        let strong = within(&sig, m);
+        let weak = within(&peaks, m).filter(|&p| if lower { p < s_lo } else { p > s_hi });
+        match (strong, weak) {
+            (Some(x), Some(y)) => Some(if (y - m).abs() < (x - m).abs() { y } else { x }),
+            (x, y) => x.or(y),
+        }
+        .ok_or_else(|| CountFreqsError::NotOnLine {
+            marker: if (m1 <= m2) == lower { 1 } else { 2 },
+            value: m,
+            nearest: sig
+                .iter()
+                .map(|p| p.pos)
+                .min_by(|x, y| (x - m).abs().total_cmp(&(y - m).abs())),
+        })
     };
     let pa = snap(a, true)?;
     let pb = snap(b, false)?;
@@ -913,7 +939,17 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
         .filter(|p| p.prominence >= pfloor)
         .collect();
     let tol_abs = default_tolerance(&sig_between, bw);
-    let (g, mut alternatives) = select_grid(&between, pa, pb, tol_abs)?;
+    // The grid from the lines only (and the markers' lines: an extreme channel may be weak).
+    let mut lines = sig_between.clone();
+    for m in [pa, pb] {
+        if !lines.iter().any(|p| p.pos == m)
+            && let Some(p) = between.iter().find(|p| p.pos == m)
+        {
+            lines.push(*p);
+        }
+    }
+    lines.sort_by(|x, y| x.pos.total_cmp(&y.pos));
+    let (g, mut alternatives) = select_grid(&lines, pa, pb, tol_abs)?;
     // Weak lines between channels: peaks below the significance floor (but above 5σ Poisson,
     // as every peak) on the midlines of the grid mean that every other channel may be real
     // but weak — then the grid may be 2N−1.

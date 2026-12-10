@@ -436,12 +436,43 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
             r.quality.describe()
         );
     }
-    // The phase detector of the same band and fragment; its LPF from Br (given, the file's,
-    // else AOF's minimum element ≈ 1/Br — never below the true Br, so the LPF is not too low).
-    let pd_br = br.or(r.min_element_s.filter(|m| *m > 0.0).map(|m| 1.0 / m));
+    let json = a.json || a.out_format == TableFormat::Json;
+    if t.tones.len() == 2 {
+        // FSK-2: two tones are no grid (Count freqs would only fit noise bumps between them).
+        let shift = hi - lo;
+        if a.out_format == TableFormat::Csv {
+            return print_csv(out, &export::aof_tones_table(&r));
+        }
+        if json {
+            let v = serde_json::json!({
+                "ok": true,
+                "aof": aof_json(&r, false)?,
+                "fsk2": {"tones": [lo, hi], "shift": shift},
+                "count_freqs": serde_json::Value::Null,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            return Ok(());
+        }
+        print_aof(out, &r, false)?;
+        writeln!(out, "FSK-2, shift {shift:.3} Hz: no grid to count")?;
+        return Ok(());
+    }
+    // The phase detector of the same band and fragment; its LPF from Br (given, or the
+    // file's), else from AOF's minimum element, an upper bound of Br (the shortest element is
+    // at least that long, so the LPF is never too low).
+    let lpf_bound = match br {
+        Some(_) => None,
+        None => min_element_br_bound(&d.signal, &sel, &r, a.min_quality)?,
+    };
+    let pd_br = br.or(lpf_bound.map(|(b, _)| b));
     let mut op = Operation::new(OpKind::PhaseDetector);
     op.params.br = pd_br;
-    op.params.n_ary = t.grid.as_ref().map(|g| g.n as u32);
+    // n-Ary (LPF factor) only when the grid is the tones themselves.
+    op.params.n_ary = t
+        .grid
+        .as_ref()
+        .filter(|g| g.n == t.tones.len())
+        .map(|g| g.n as u32);
     let pd = op
         .apply(&d.signal, &sel, &d.params, &sa_dsp::no_progress)
         .map_err(|e| op_error("phase detector", e))?;
@@ -456,11 +487,14 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
         let c = c.map_err(|e| anyhow::anyhow!("Count freqs: {e}"))?;
         return print_csv(out, &export::count_freqs_table(&c.grid, &c.peaks, true));
     }
-    if a.json || a.out_format == TableFormat::Json {
+    if json {
         let v = serde_json::json!({
             "ok": c.is_ok(),
             "aof": aof_json(&r, false)?,
-            "phase_detector": {"band": band, "br": pd_br, "lpf_hz": lpf},
+            "phase_detector": {
+                "band": band, "br": br, "lpf_br_upper_bound": lpf_bound.map(|x| x.0),
+                "lpf_br_block": lpf_bound.map(|x| x.1), "lpf_hz": lpf,
+            },
             "count_freqs": count_freqs_json(&c, true, (lo, hi)),
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
@@ -474,15 +508,10 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
         "Phase detector {:.2}–{:.2} Hz, {}",
         band.0.min(band.1),
         band.0.max(band.1),
-        match (pd_br, lpf) {
-            (Some(b), Some(f)) => format!(
-                "Br {b:.3} Bd{} → LPF {f:.1} Hz",
-                if br.is_none() {
-                    " (AOF minimum element)"
-                } else {
-                    ""
-                }
-            ),
+        match (pd_br, lpf, lpf_bound) {
+            (Some(b), Some(f), None) => format!("Br {b:.3} Bd → LPF {f:.1} Hz"),
+            (Some(b), Some(f), Some((_, l))) =>
+                format!("Br ≤ {b:.3} Bd (AOF minimum element, L {l} samples) → LPF {f:.1} Hz"),
             _ => "no LPF (Br unknown)".into(),
         }
     )?;
@@ -494,6 +523,34 @@ fn count_freqs_from_aof(a: &CountFreqsArgs, d: Doc, out: &mut impl Write) -> Res
         Ok(c) => print_count_freqs(out, &c, true, (lo, hi)),
         Err(e) => bail!("Count freqs: {e}"),
     }
+}
+
+/// `--from-aof` without Br: an upper bound of Br from AOF's minimum element (`1/min element`)
+/// and the block length it was measured with. The element is never shorter than the block,
+/// so when it is below 3 blocks it may be limited by the block: AOF runs once more with the
+/// recommended block (⅓ of the element). That result is used only when it is not
+/// block-limited itself (at least 3 of its blocks) — on noisy signals shorter blocks break the
+/// runs and the "element" shrinks with the block, so the first, conservative bound stays.
+fn min_element_br_bound(
+    sig: &Signal,
+    sel: &sa_core::Selection,
+    r: &aof::AofResult,
+    min_quality: Option<f64>,
+) -> Result<Option<(f64, usize)>> {
+    let sr = r.sr;
+    let l = r.params.block;
+    let Some(m) = r.min_element_s.filter(|m| *m > 0.0) else {
+        return Ok(None);
+    };
+    let nl = ((m * sr / 3.0).round() as usize).max(4);
+    if m * sr < 3.0 * l as f64 && nl < l {
+        let p = aof_params(sr, None, Some(nl), None, min_quality)?;
+        let r2 = aof::aof(sig, sel, &p, &sa_dsp::no_progress).map_err(|e| op_error("AOF", e))?;
+        if let Some(m2) = r2.min_element_s.filter(|m2| *m2 * sr >= 3.0 * nl as f64) {
+            return Ok(Some((1.0 / m2.min(m), nl)));
+        }
+    }
+    Ok(Some((1.0 / m, l)))
 }
 
 #[derive(Debug, Args)]

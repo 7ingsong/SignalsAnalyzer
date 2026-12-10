@@ -262,10 +262,47 @@ fn count_freqs_from_aof() {
     let step = v["count_freqs"]["step"].as_f64().unwrap();
     assert!((step - 100.0).abs() < 0.5, "{step}");
     assert_eq!(v["phase_detector"]["br"], 100.0);
-    // Without Br (none in the file): the LPF from AOF's minimum element.
+    // Without Br (none in the file): the LPF from an upper bound of Br, AOF's minimum element
+    // (measured again with a shorter block when the default 2 ms block limits it).
     let t = ok(&["count-freqs", &w, "--from-aof", "--f", "1500:2500"]);
-    assert!(t.contains("(AOF minimum element)"), "{t}");
+    assert!(t.contains("Br ≤ "), "{t}");
+    assert!(t.contains("(AOF minimum element, L "), "{t}");
     assert!(t.contains("grid of 8 frequencies"), "{t}");
+    let v = json(&[
+        "count-freqs",
+        &w,
+        "--from-aof",
+        "--f",
+        "1500:2500",
+        "--json",
+    ]);
+    let ub = v["phase_detector"]["lpf_br_upper_bound"].as_f64().unwrap();
+    // 100 Bd: the bound is above Br but not by the 2 ms block's ≈ 400 Bd.
+    assert!((95.0..200.0).contains(&ub), "{v}");
+    assert_eq!(v["phase_detector"]["br"], serde_json::Value::Null);
+    // FSK-2: two tones are no grid.
+    let f2 = p(&d, "f2.wav");
+    ok(&[
+        "gen", "fsk", "--sr", "8000", "--freq", "1800", "--baud", "100", "--levels", "2",
+        "--shift", "300", "--dur", "6", "--snr", "25", "--format", "f32", "-o", &f2,
+    ]);
+    let t = ok(&["count-freqs", &f2, "--from-aof", "--f", "1500:2100"]);
+    assert!(t.contains("FSK-2, shift 30"), "{t}");
+    assert!(!t.contains("Count freqs: grid"), "{t}");
+    let v = json(&[
+        "count-freqs",
+        &f2,
+        "--from-aof",
+        "--f",
+        "1500:2100",
+        "--json",
+    ]);
+    assert_eq!(v["ok"], true);
+    assert!(
+        (v["fsk2"]["shift"].as_f64().unwrap() - 300.0).abs() < 2.0,
+        "{v}"
+    );
+    assert_eq!(v["count_freqs"], serde_json::Value::Null);
     // CSV: the grid table.
     let c = ok(&[
         "count-freqs",

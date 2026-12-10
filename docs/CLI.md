@@ -275,8 +275,16 @@ I/Q): AOF in the `--f` band, the phase detector on the same band and fragment (`
 Count freqs of its output with AOF's extreme tones as the markers (snapped to the lines). The
 report has AOF's tones, spacing and grid, the phase detector's LPF and the Count freqs grid
 N and Δf. Br (`--br`, else the file's) sets AOF's block (⅓ symbol) and the LPF; without it
-the LPF follows AOF's minimum element. `--block` and `--min-quality` are AOF's; `--json`
-prints `{ok, aof, phase_detector, count_freqs}`, `--format csv` the grid:
+the LPF follows an upper bound of Br from AOF's minimum element, printed as `Br ≤ … Bd`.
+The default 2 ms block limits that bound, so when the element is shorter than 3 blocks AOF
+is rerun once with a block of ⅓ the element; the rerun is used only when it is not
+block-limited itself. `--json` gives the bound as `phase_detector.lpf_br_upper_bound` and
+the block as `lpf_br_block` (`phase_detector.br` is the given Br, else null). The phase
+detector gets AOF's N-ary only when the AOF grid has exactly as many channels as tones.
+When AOF finds exactly 2 tones the report is `FSK-2, shift X Hz: no grid to count` (exit 0;
+`--json`: `{ok: true, aof, fsk2: {tones, shift}, count_freqs: null}`).
+`--block` and `--min-quality` are AOF's; `--json` prints
+`{ok, aof, phase_detector, count_freqs}`, `--format csv` the grid:
 
 ```sh
 sa count-freqs m.wav --from-aof --f 8500:9500 --t 1:11 --br 100
