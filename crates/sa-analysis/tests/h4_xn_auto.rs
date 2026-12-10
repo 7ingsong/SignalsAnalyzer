@@ -199,74 +199,85 @@ fn a_tone_alone_gives_no_n_ary_and_a_reason() {
     );
 }
 
-/// Fc sweep (the rules must not be fitted to 1800 Hz): rect / RRC PSK-2/4/8 at 1500–2100 Hz,
-/// with and without the generator's multipath channel, the Br given or not, at 11025 Hz
-/// (2400 Bd), 8000 Hz (1200 Bd) and 48000 Hz (2400 Bd). Every suggestion is the right n-Ary
-/// with the carrier within 3 Hz, or there is none; a wrong one is never High, and most are
-/// right. (Carriers at multiples of Br/N put the carrier lines at clock multiples.)
-#[test]
-fn fc_sweep_is_right_or_silent_never_wrong_high() {
-    use rayon::prelude::*;
-    let mut cases = Vec::new();
-    for (sr, br) in [(11025u32, 2400u32), (8000, 1200), (48000, 2400)] {
-        for pulse in ["rect", "rrc"] {
-            for m in [2u32, 4, 8] {
-                for fc in (1500u32..=2100).step_by(150) {
-                    for mp in [false, true] {
-                        cases.push((sr, br, pulse, m, fc, mp));
-                    }
-                }
-            }
-        }
+/// One case of the Fc sweeps: `sa gen` as the CLI makes it (6 s… here 4 s, 20 dB), the H band
+/// `band`, the Br given or not. Returns a description, whether the suggestion is right
+/// (`None`: no suggestion) and its confidence.
+struct Case {
+    sr: u32,
+    br: u32,
+    pulse: &'static str,
+    /// 2, 4, 8 (PSK) or 16 (QAM-16).
+    m: u32,
+    fc: u32,
+    multipath: bool,
+    given: bool,
+    band: (f64, f64),
+}
+
+fn run_case(c: &Case) -> (String, Option<bool>, Option<Confidence>) {
+    let (kind, order) = if c.m == 16 {
+        ("qam", "16".to_string())
+    } else {
+        ("psk", c.m.to_string())
+    };
+    let v = [
+        kind.to_string(),
+        "--order".into(),
+        order,
+        "--pulse".into(),
+        c.pulse.into(),
+        "--sr".into(),
+        c.sr.to_string(),
+        "--freq".into(),
+        c.fc.to_string(),
+        "--baud".into(),
+        c.br.to_string(),
+        "--dur".into(),
+        "4".into(),
+        "--amp".into(),
+        "0.3".into(),
+        "--snr".into(),
+        "20".into(),
+        "--seed".into(),
+        (c.fc + c.m + c.br).to_string(),
+    ];
+    let mut args: Vec<&str> = v.iter().map(String::as_str).collect();
+    if c.multipath {
+        args.push("--multipath");
     }
-    let out: Vec<(String, Option<bool>, Option<Confidence>)> = cases
-        .par_iter()
-        .map(|&(sr, br, pulse, m, fc, mp)| {
-            let v = [
-                "psk".to_string(),
-                "--order".into(),
-                m.to_string(),
-                "--pulse".into(),
-                pulse.into(),
-                "--sr".into(),
-                sr.to_string(),
-                "--freq".into(),
-                fc.to_string(),
-                "--baud".into(),
-                br.to_string(),
-                "--dur".into(),
-                "4".into(),
-                "--amp".into(),
-                "0.3".into(),
-                "--snr".into(),
-                "20".into(),
-                "--seed".into(),
-                (fc + m).to_string(),
-            ];
-            let mut args: Vec<&str> = v.iter().map(String::as_str).collect();
-            if mp {
-                args.push("--multipath");
-            }
-            let s = make(&args);
-            // The Br is given for every other carrier.
-            let given = (fc / 150) % 2 == 0;
-            let a = auto(&s, given.then_some(f64::from(br)));
-            let right = a
-                .n_ary
-                .map(|n| n == m && a.carrier.is_some_and(|c| (c - f64::from(fc)).abs() < 3.0));
-            let what = format!(
-                "sr {sr} Br {br} {pulse} PSK-{m} Fc {fc} multipath {mp} Br given {given}: {}",
-                summary(&a)
-            );
-            (what, right, a.confidence)
-        })
-        .collect();
+    let s = make(&args);
+    let sel = Selection::default().with_freq(c.band.0, c.band.1);
+    let a =
+        involution::auto_with(&s, &sel, c.given.then_some(f64::from(c.br)), &no_progress).unwrap();
+    let want = if c.m == 16 { 4 } else { c.m };
+    let right = a
+        .n_ary
+        .map(|n| n == want && a.carrier.is_some_and(|f| (f - f64::from(c.fc)).abs() < 3.0));
+    let what = format!(
+        "sr {} Br {} {} M {} Fc {} multipath {} Br given {} band {:?}: {}",
+        c.sr,
+        c.br,
+        c.pulse,
+        c.m,
+        c.fc,
+        c.multipath,
+        c.given,
+        c.band,
+        summary(&a)
+    );
+    (what, right, a.confidence)
+}
+
+/// Runs the cases in parallel; asserts no wrong High, at least `min_right` (fraction) right,
+/// at most 10 % wrong.
+fn check_sweep(cases: &[Case], min_right: f64) {
+    use rayon::prelude::*;
+    let out: Vec<_> = cases.par_iter().map(run_case).collect();
     let wrong_high: Vec<&String> = out
         .iter()
         .filter(|(_, r, c)| *r == Some(false) && *c == Some(Confidence::High))
         .map(|(w, _, _)| w)
         .collect();
-    assert!(wrong_high.is_empty(), "wrong and High: {wrong_high:#?}");
     let right = out.iter().filter(|(_, r, _)| *r == Some(true)).count();
     let wrong = out.iter().filter(|(_, r, _)| *r == Some(false)).count();
     for (w, r, _) in &out {
@@ -275,12 +286,110 @@ fn fc_sweep_is_right_or_silent_never_wrong_high() {
         }
     }
     eprintln!("{} cases: {right} right, {wrong} wrong", out.len());
+    assert!(wrong_high.is_empty(), "wrong and High: {wrong_high:#?}");
     assert!(
-        right * 10 >= out.len() * 7,
+        right as f64 >= min_right * out.len() as f64,
         "{right} of {} right",
         out.len()
     );
     assert!(wrong * 10 <= out.len(), "{wrong} of {} wrong", out.len());
+}
+
+/// Fc sweep (the rules must not be fitted to 1800 Hz): rect / RRC PSK-2/4/8 at 1500, 1800,
+/// 2100 Hz, with and without the generator's multipath channel, the Br given or not, at
+/// 11025 Hz (2400 Bd), 8000 Hz (1200 Bd) and 48000 Hz (2400 Bd), H band 300–3300 Hz. Every
+/// suggestion is the right n-Ary with the carrier within 3 Hz, or there is none; a wrong one
+/// is never High, and most are right. These carriers are multiples of Br/8: their carrier
+/// lines lie at clock multiples, where a line through multipath (a flat comb, no dominant
+/// line, X^{2N} itself at a clock multiple) gives no suggestion.
+#[test]
+fn fc_sweep_is_right_or_silent_never_wrong_high() {
+    let mut cases = Vec::new();
+    for (sr, br) in [(11025u32, 2400u32), (8000, 1200), (48000, 2400)] {
+        for pulse in ["rect", "rrc"] {
+            for m in [2u32, 4, 8] {
+                for fc in [1500u32, 1800, 2100] {
+                    for multipath in [false, true] {
+                        cases.push(Case {
+                            sr,
+                            br,
+                            pulse,
+                            m,
+                            fc,
+                            multipath,
+                            // The Br is given for every other case.
+                            given: (fc / 300 + m) % 2 == 0,
+                            band: (300.0, 3300.0),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    check_sweep(&cases, 0.6);
+}
+
+/// Off-grid Fc sweep (review of H-4): sample rates 9600 / 22050 Hz, Br 600 / 1800 Bd,
+/// carriers 1133 / 1717 / 2333 Hz (not multiples of anything), rect / RRC PSK-4, PSK-8 and
+/// QAM-16, with and without multipath, the H band Fc ± 0.9·Br, the Br given with multipath.
+#[test]
+fn off_grid_sweep_is_right_or_silent_never_wrong_high() {
+    let mut cases = Vec::new();
+    for sr in [9600u32, 22050] {
+        for br in [600u32, 1800] {
+            for pulse in ["rect", "rrc"] {
+                for m in [4u32, 8, 16] {
+                    for fc in [1133u32, 1717, 2333] {
+                        for multipath in [false, true] {
+                            let (f, b) = (f64::from(fc), f64::from(br));
+                            cases.push(Case {
+                                sr,
+                                br,
+                                pulse,
+                                m,
+                                fc,
+                                multipath,
+                                given: multipath,
+                                band: (
+                                    (f - 0.9 * b).max(50.0),
+                                    (f + 0.9 * b).min(f64::from(sr) / 2.0 - 50.0),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check_sweep(&cases, 0.7);
+}
+
+/// Review of H-4, finding 1: rect PSK-8 and QAM-16 at 1133 Hz, 1800 Bd, 22050 Hz through
+/// multipath. The X² clock line at Br (1800 Hz, "carrier 900") sits near the clock centre and
+/// X⁴ has the clock line 2·Br = 3600 Hz at "the same carrier": that confirmation is circular
+/// and the envelope |z|² has the line at Br. Never n-Ary 2; the right answer or none.
+#[test]
+fn x2_clock_line_at_br_is_never_an_n_ary() {
+    for (m, want) in [(8u32, 8u32), (16, 4)] {
+        for given in [false, true] {
+            let c = Case {
+                sr: 22050,
+                br: 1800,
+                pulse: "rect",
+                m,
+                fc: 1133,
+                multipath: true,
+                given,
+                band: (50.0, 2753.0),
+            };
+            let (what, right, conf) = run_case(&c);
+            eprintln!("{what}");
+            assert_ne!(right, Some(false), "{what}");
+            if right == Some(true) {
+                assert!(conf.is_some(), "{what} (n-Ary {want})");
+            }
+        }
+    }
 }
 
 /// Periodic data (a test pattern repeated every 80 symbols, as MIL-STD-188-110 sends): the
@@ -345,4 +454,30 @@ fn periodic_data_comb_is_not_a_carrier() {
             "{combs:?}"
         );
     }
+}
+
+/// Each side of DOMINANT_DB (off-grid: RRC QPSK at 1717 Hz, 600 Bd, 9600 Hz, Br given, H
+/// band 1177–2257 Hz, the carrier at the clock centre in both). Without multipath the X⁴
+/// carrier line leads the next line by ≈ 8 dB: right and high. Through multipath the X⁴ comb
+/// is flat (the strongest line leads by ≈ 1.3 dB, a ±Br neighbour within 2 dB): not high,
+/// even where the line is the right one.
+#[test]
+fn flat_comb_is_never_high_a_dominant_line_is() {
+    let case = |multipath| Case {
+        sr: 9600,
+        br: 600,
+        pulse: "rrc",
+        m: 4,
+        fc: 1717,
+        multipath,
+        given: true,
+        band: (1177.0, 2257.0),
+    };
+    let (what, right, conf) = run_case(&case(false));
+    eprintln!("{what}");
+    assert_eq!(right, Some(true), "{what}");
+    assert_eq!(conf, Some(Confidence::High), "{what}");
+    let (what, _, conf) = run_case(&case(true));
+    eprintln!("{what}");
+    assert_ne!(conf, Some(Confidence::High), "{what}");
 }

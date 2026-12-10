@@ -583,9 +583,12 @@ rejected when:
    (PSK-8 at 1800 Hz, 2400 Bd: X⁸ line 14400 Hz = 6·Br), so the line is kept when it holds
    a large share of the power of z^N, or when the envelope |z|² has no line there, X^{2N}
    has a line at the same carrier and the carrier is at the centre of the clock feature
-   (within 0.2·Br/N; 0.4·Br/N with a clear X^{2N} line). Without a line in X^{2N} the line
-   must also be a local maximum of its comb (2 dB over both ±Br neighbours). Br is the one given (session Br, `--br`), else the order's
-   sidelines or one found at a lower order;
+   (within 0.2·Br/N; 0.4·Br/N with a clear X^{2N} line). The X^{2N} line counts only if it
+   is not a clock line itself (2k·Br in X^{2N} is the same clock evidence as k·Br in X^N):
+   at a clock multiple it needs a large share or 2 dB over its ±Br neighbours. Without a
+   line in X^{2N} the line must be a local maximum of its comb (2 dB over both ±Br
+   neighbours). The clock line at Br itself is never taken. Br is the one given (session
+   Br, `--br`), else the order's sidelines or one found at a lower order;
 2. its carrier f/N is a tone of the plain spectrum, unless the line is at the centre with
    symmetric ±Br sidelines or survived the tone's removal with a clear line in X^{2N} (a
    residual carrier);
@@ -597,8 +600,11 @@ rejected when:
    PSK-3 / PSK-6 lines need a line at the same carrier in X⁶ / X¹².
 
 The smallest N with a line that passes is suggested, with a confidence: **high** (the
-order's strongest line, symmetric ±Br sidelines, the carrier at the clock-feature centre and
-a line at the same carrier in X^{2N}), **medium** (sidelines or centre), **low** (neither).
+order's strongest line by 2 dB, or 2 dB over its ±Br neighbours, not one of several
+comparable lines, symmetric ±Br sidelines, the carrier at the clock-feature centre and a
+line at the same carrier in X^{2N}), **medium** (sidelines or centre), **low** (neither).
+A line picked from a flat comb (several comparable lines, e.g. through multipath) is at
+most medium, with or without a given Br.
 A line at a clock multiple is at most medium: treat it as a hint and check it with
 PhasePlane. The status bar and `sa harmonics --auto` give the reasons (tones removed, each
 rejected line with its rule); if no line passes, no n-Ary is suggested. Giving Br (ADP first)

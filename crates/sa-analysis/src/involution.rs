@@ -56,8 +56,10 @@
 //!    powering. A clear line of an order is then rejected ([`RejectReason`]) when it lies at
 //!    `k·Br` (also folded at the sample rate: rect pulses at 4.6 samples per symbol alias the
 //!    clock lines) unless it holds much of z^N's power, or the envelope `|z|²` has no line
-//!    there, X^{2N} has a line at the same carrier and the carrier is at the clock-feature
-//!    centre (a carrier at a multiple of Br/N puts its lines at clock multiples); when its
+//!    there, X^{2N} has a line at the same carrier that is no clock line itself (`2k·Br` in
+//!    X^{2N} would be the same evidence again) and the carrier is at the clock-feature centre
+//!    (a carrier at a multiple of Br/N puts its lines at clock multiples); the clock line at
+//!    Br itself is never taken; when its
 //!    carrier is a tone of the plain spectrum, unless the line is a centred carrier with
 //!    symmetric ±Br sidelines or survived the tone's removal; when its carrier lies
 //!    outside the occupied band centre ± Br/2; or when a comparable non-clock line lies within
@@ -1484,7 +1486,17 @@ pub fn auto_with(
     br: Option<f64>,
     progress: Progress<'_>,
 ) -> Result<AutoHarmonics, OpError> {
-    let plain = plain_spectrum(sig, sel, &stage(progress, 0.0, PLAIN_PROGRESS))?;
+    let known = br.filter(|b| b.is_finite() && *b >= MIN_BR);
+    // Progress never goes back (an X^{2N} of a confirmation is computed ahead of its turn).
+    let reached = std::sync::atomic::AtomicU32::new(0.0f32.to_bits());
+    let mono = |x: f32| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = x.max(f32::from_bits(reached.load(Relaxed)));
+        reached.store(v.to_bits(), Relaxed);
+        progress(v)
+    };
+    let progress: Progress<'_> = &mono;
+    let plain = plain_spectrum(sig, sel, known, &stage(progress, 0.0, PLAIN_PROGRESS))?;
     let removed: Vec<f64> = plain
         .tones
         .iter()
@@ -1506,17 +1518,30 @@ pub fn auto_with(
         cache.borrow_mut().push((n, r.clone()));
         Ok(r)
     };
-    let lookup = |n: u32| compute(n, &sa_dsp::no_progress).ok();
+    let k = AUTO_ORDERS.len() as f32;
+    let span = |a: f32| PLAIN_PROGRESS + (1.0 - PLAIN_PROGRESS) * a;
+    // The X^{2N} of a confirmation, with the progress share of its own turn; a cancellation
+    // is kept and returned after the order's rules.
+    let cancelled = std::cell::Cell::new(false);
+    let lookup = |n: u32| {
+        let i = AUTO_ORDERS.iter().position(|&m| m == n)? as f32;
+        match compute(n, &stage(progress, span(i / k), span((i + 1.0) / k))) {
+            Ok(r) => Some(r),
+            Err(OpError::Cancelled) => {
+                cancelled.set(true);
+                None
+            }
+            Err(_) => None,
+        }
+    };
     let rules = Rules {
         plain: &plain,
-        known: br.filter(|b| b.is_finite() && *b >= MIN_BR),
+        known,
         seen: std::cell::Cell::new(None),
         sr: sig.info.sample_rate,
         order: &lookup,
     };
     let mut orders = Vec::new();
-    let k = AUTO_ORDERS.len() as f32;
-    let span = |a: f32| PLAIN_PROGRESS + (1.0 - PLAIN_PROGRESS) * a;
     let mut chosen = None;
     let mut confidence = None;
     let mut rejected = Vec::new();
@@ -1561,7 +1586,11 @@ pub fn auto_with(
             sel,
             tones: &removed,
         };
-        if let Some((r2, c)) = select_line(&ctx, &r, &rules, &mut artefact, &mut rejected) {
+        let picked = select_line(&ctx, &r, &rules, &mut artefact, &mut rejected);
+        if cancelled.get() {
+            return Err(OpError::Cancelled);
+        }
+        if let Some((r2, c)) = picked {
             // A line at the same carrier rejected at a lower order dividing N: N may be a
             // multiple of the n-Ary, so not high.
             let fc = r2.line.map_or(f64::NAN, |l| l.carrier);
@@ -1648,26 +1677,21 @@ struct Plain {
     width: Option<f64>,
     /// Segment bin of the spectrum the tones were found in (Hz).
     bin: f64,
-    /// `z` at baseband (mixed by `f0`, the tones subtracted) at `sr`, ±`half` of band.
-    z: Vec<sa_core::Complex32>,
-    sr: f64,
-    f0: f64,
-    half: f64,
-    /// Spectrum of the envelope `|z|²` and the level a noise peak of it stays under (dB).
+    /// Spectrum of the envelope `|z|²` and the prominence (dB) of a line of it.
     env: Option<(PowerSpectrum, f64)>,
-    /// [`clock_centre`] of `z` per Br (absolute Hz).
-    clock: std::cell::RefCell<Vec<(f64, Option<f64>)>>,
+    /// [`clock_centre`] of the selection (absolute Hz) at the given Br and at the Br of the
+    /// envelope's clock line, computed up front (`z` is not kept).
+    clock: Vec<(f64, Option<f64>)>,
 }
 
 impl Plain {
-    /// Band centre of the clock feature at `br` (absolute Hz), computed once per Br.
+    /// Band centre of the clock feature at `br` (absolute Hz): one of the precomputed ones
+    /// within [`CLOCK_CENTRE_BR_TOL`] of `br`.
     fn clock_centre(&self, br: f64) -> Option<f64> {
-        if let Some(&(_, c)) = self.clock.borrow().iter().find(|(b, _)| *b == br) {
-            return c;
-        }
-        let c = clock_centre(&self.z, self.sr, br, self.half).map(|c| self.f0 + c);
-        self.clock.borrow_mut().push((br, c));
-        c
+        self.clock
+            .iter()
+            .find(|(b, _)| (b - br).abs() <= CLOCK_CENTRE_BR_TOL)
+            .and_then(|&(_, c)| c)
     }
 
     /// The envelope `|z|²` has a line at `|f|` (a clock line; `false` outside its range).
@@ -1684,10 +1708,22 @@ impl Plain {
     }
 }
 
-/// Step 0 of [`auto_with`] (H-4): the tones, the occupied band and the envelope of the plain
-/// spectrum.
-fn plain_spectrum(sig: &Signal, sel: &Selection, progress: Progress<'_>) -> Result<Plain, OpError> {
-    let prep = prepare(sig, sel, 1, &stage(progress, 0.0, 0.5))?;
+/// A precomputed clock centre serves a Br within this (Hz): [`clock_centre`] tolerates an
+/// error of Br of ≈ 0.2 Hz.
+const CLOCK_CENTRE_BR_TOL: f64 = 0.2;
+/// Lines of the envelope `|z|²` whose frequencies get a precomputed clock centre.
+const ENV_BR_CANDIDATES: usize = 4;
+
+/// Step 0 of [`auto_with`] (H-4): the tones, the occupied band, the envelope of the plain
+/// spectrum and the clock centres at `known` and at the envelope's Br. `z` is prepared as
+/// for X² so that the envelope `|z|²` (twice the band) does not wrap around.
+fn plain_spectrum(
+    sig: &Signal,
+    sel: &Selection,
+    known: Option<f64>,
+    progress: Progress<'_>,
+) -> Result<Plain, OpError> {
+    let prep = prepare(sig, sel, 2, &stage(progress, 0.0, 0.5))?;
     let half = (prep.band.1 - prep.band.0) / 2.0;
     let (sr, f0) = (prep.sr_w, prep.f0);
     let len = prep.z.len();
@@ -1768,22 +1804,66 @@ fn plain_spectrum(sig: &Signal, sel: &Selection, progress: Progress<'_>) -> Resu
         .map(|v| v.norm_sqr() - p)
         .collect::<Vec<f32>>()
         .into();
+    // A clock line of the envelope vetoes rule 1's waiver from a present-level prominence
+    // on (a noise peak of the averaged envelope spectrum at a given bin stays far below).
     let env = welch(&e).ok().map(|s| {
         let thr = noise_peak_db(s.segments, s.db.len() as f64, NOISE_PEAK_P) + CLEAR_MARGIN_DB;
-        (s, thr)
+        (s, thr.min(CONFIRM_PRESENT_DB))
     });
+    // Candidate Br: the strongest lines of the envelope (the clock line at Br and its
+    // harmonics; which one is strongest depends on the pulse), refined.
+    let env_br: Vec<f64> = env
+        .as_ref()
+        .map(|(s, thr)| {
+            let hi = 0.9 * sr / 2.0;
+            let d = 3.0 * sr / s.seg_len.max(1) as f64;
+            s.peaks_by(
+                ENV_BR_CANDIDATES,
+                Some((MIN_BR, hi)),
+                None,
+                PeakRanking::Prominence,
+                *thr,
+            )
+            .into_iter()
+            .filter_map(|p| {
+                measure::line(
+                    &e,
+                    (0, e.len()),
+                    sr,
+                    (p.freq - d, p.freq + d),
+                    &sa_dsp::no_progress,
+                )
+                .ok()
+                .flatten()
+                .filter(|m| m.status.is_ok())
+                .map(|m| m.freq.abs())
+                .filter(|b| *b >= MIN_BR)
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    drop(e);
+    let mut clock: Vec<(f64, Option<f64>)> = Vec::new();
+    for b in known.into_iter().chain(env_br) {
+        if progress(0.95).is_break() {
+            return Err(OpError::Cancelled);
+        }
+        if clock
+            .iter()
+            .all(|(c, _)| (c - b).abs() > CLOCK_CENTRE_BR_TOL)
+        {
+            clock.push((b, clock_centre(&z, sr, b, half).map(|c| f0 + c)));
+        }
+    }
+    drop(z);
     let _ = progress(1.0);
     Ok(Plain {
         tones,
         centre,
         width,
         bin,
-        z,
-        sr,
-        f0,
-        half,
         env,
-        clock: Default::default(),
+        clock,
     })
 }
 
@@ -1966,11 +2046,12 @@ pub enum Confidence {
     /// The line passed the rules but has neither symmetric ±Br sidelines nor a carrier at the
     /// band centre.
     Low,
-    /// One of the two, or a line that is not confirmed by X^{2N}, lies at a clock multiple or
-    /// is not the order's strongest.
+    /// One of the two, or a line that is not confirmed by X^{2N}, lies at a clock multiple, is
+    /// not the order's strongest or is one of several comparable lines.
     Medium,
-    /// The order's strongest line, symmetric ±Br sidelines (not clock lines), the carrier at
-    /// the clock-feature band centre and a line at the same carrier in X^{2N}.
+    /// The order's strongest (or dominant) line, the only one of its level, with symmetric
+    /// ±Br sidelines (not clock lines), the carrier at the clock-feature band centre and a
+    /// line at the same carrier in X^{2N}.
     High,
 }
 
@@ -2166,11 +2247,15 @@ struct Evidence {
     balanced: bool,
     centred: bool,
     confirmed: bool,
+    /// The order's strongest candidate, or dominant over its ±Br neighbours.
+    top: bool,
+    /// The order has several comparable lines ([`HarmonicsResult::several_lines`]).
+    several: bool,
 }
 
 impl Evidence {
-    fn confidence(self, strongest: bool) -> Confidence {
-        if self.balanced && strongest && self.centred && self.confirmed {
+    fn confidence(self) -> Confidence {
+        if self.balanced && self.top && self.centred && self.confirmed && !self.several {
             Confidence::High
         } else if self.balanced || self.centred {
             Confidence::Medium
@@ -2238,8 +2323,38 @@ impl Rules<'_> {
         own - side >= DOMINANT_DB
     }
 
-    /// The line `2N·fc` in X^{2N}.
-    fn confirm(&self, n: u32, fc: f64) -> Confirm {
+    /// The line `2N·fc` in X^{2N}. A line there at a clock multiple of `b` counts only if it
+    /// is itself no clock line: a share of at least [`CARRIER_SHARE`] or [`DOMINANT_DB`] over
+    /// its ±Br neighbours (for an X^N line at `k·Br`, `2k·Br` in X^{2N} is the same clock
+    /// evidence again: rect PSK-8 at 1133 Hz, 1800 Bd, X² 1800 Hz and X⁴ 3600 Hz).
+    fn confirm(&self, n: u32, fc: f64, b: Option<f64>) -> Confirm {
+        let c = self.confirm_line(n, fc);
+        if !matches!(c, Confirm::Clear | Confirm::Present) {
+            return c;
+        }
+        let m = 2 * n;
+        let f = f64::from(m) * fc;
+        let (Some(b), Some(r2)) = (b, (self.order)(m)) else {
+            return c;
+        };
+        let s = &r2.spectrum;
+        let tol = 4.0 * s.sample_rate / s.seg_len.max(1) as f64;
+        if clock_multiple(f, b, &[self.sr], tol).is_none() {
+            return c;
+        }
+        let share = r2
+            .line
+            .filter(|l| (l.freq_n - f).abs() <= tol)
+            .map_or(0.0, |l| l.share);
+        if !may_be_clock_line(share) || Self::dominant(&r2, f, b) {
+            c
+        } else {
+            Confirm::Absent
+        }
+    }
+
+    /// [`Self::confirm`] without the clock-line test.
+    fn confirm_line(&self, n: u32, fc: f64) -> Confirm {
         let m = 2 * n;
         if m > AUTO_ORDERS[AUTO_ORDERS.len() - 1] {
             return Confirm::Unavailable;
@@ -2307,7 +2422,7 @@ impl Rules<'_> {
         // Distance of the carrier from the clock-feature centre, in units of Br/N.
         let dist = b.and_then(|b| self.clock_centre(r, b).map(|cc| (fc - cc).abs() / (b / nf)));
         let confirm = std::cell::OnceCell::new();
-        let confirm = || *confirm.get_or_init(|| self.confirm(r.n, fc));
+        let confirm = || *confirm.get_or_init(|| self.confirm(r.n, fc, b));
         let balanced = clock.is_none() && b.is_some_and(|b| Self::sidelines(r, freq_n, b));
         let centred = is_centred(dist);
         // Rule 1: a clock line. The carrier lines `N·Fc` of an `Fc` at a multiple of Br/N lie
@@ -2319,9 +2434,11 @@ impl Rules<'_> {
         // there), also a folded DC line (an image of the sample rate; QPSK at 2000 Hz, 8000 Hz:
         // X⁴ 8000 Hz), needs a clear X^{2N} line and the narrow centre tolerance.
         if let Some((k, folded)) = clock {
+            // The clock line at Br itself (X² of PSK-8 / QAM) is never a carrier line.
+            let at_br = k == 1 && !folded;
             let envelope = self.plain.envelope_line(freq_n);
             let dominant = b.is_some_and(|b| Self::dominant(r, freq_n, b));
-            if envelope || !clock_line_kept(folded, confirm(), dominant, dist) {
+            if at_br || envelope || !clock_line_kept(folded, confirm(), dominant, dist) {
                 return Err(RejectReason::ClockLine {
                     k,
                     br: b.unwrap_or(f64::NAN),
@@ -2393,10 +2510,28 @@ impl Rules<'_> {
             || (b.is_none()
                 && matches!((c, occ), (Some(c), Some(w)) if (fc - c).abs() <= CENTRED_OCC * w));
         let confirmed = matches!(confirm(), Confirm::Clear | Confirm::Present);
+        // The order's line is "top" only if it is its strongest candidate or stands out of
+        // its ±Br neighbours: a line picked from a flat comb for being nearest the clock
+        // centre is no evidence of being centred (rect QPSK through multipath with Br given:
+        // X⁴ comb within 1.5 dB, the pick N·Fc − Br).
+        // (Rect QPSK at 1717 Hz, 600 Bd, 9600 Hz, multipath: the wrong line was the strongest
+        // by 1.1 dB, so the strongest must lead the next candidate by DOMINANT_DB too.)
+        let first = match r.candidates.as_slice() {
+            [a, rest @ ..] => {
+                (a.freq_n - freq_n).abs() <= 4.0 * seg_bin
+                    && rest
+                        .first()
+                        .is_none_or(|x| a.prominence_db - x.prominence_db >= DOMINANT_DB)
+            }
+            [] => false,
+        };
+        let top = strongest && (first || b.is_some_and(|b| Self::dominant(r, freq_n, b)));
         Ok(Evidence {
             balanced,
             centred,
             confirmed,
+            top,
+            several: r.several_lines,
         })
     }
 }
@@ -2431,14 +2566,14 @@ fn select_line(
                 && let Some(l2) = r2.line
             {
                 match rules.judge(&r2, l2.freq_n, true) {
-                    Ok(ev) => return Some((r2, ev.confidence(true))),
+                    Ok(ev) => return Some((r2, ev.confidence())),
                     Err(e) => reject(l2.freq_n, e),
                 }
             }
             return None;
         }
         match rules.judge(r, l.freq_n, true) {
-            Ok(ev) => return Some((r.clone(), ev.confidence(true))),
+            Ok(ev) => return Some((r.clone(), ev.confidence())),
             Err(e) => reject(l.freq_n, e),
         }
     }
@@ -2452,7 +2587,7 @@ fn select_line(
         match rules.judge(r, c.freq_n, false) {
             Ok(ev) => {
                 if let Some(out) = take_candidate(ctx, r, c, bin_tol) {
-                    return Some((out, ev.confidence(false)));
+                    return Some((out, ev.confidence()));
                 }
             }
             Err(e) => reject(c.freq_n, e),
@@ -2904,18 +3039,25 @@ mod tests {
 
     #[test]
     fn confidence_levels() {
-        let ev = |balanced, centred, confirmed| Evidence {
-            balanced,
-            centred,
-            confirmed,
+        let ev = |balanced, centred, confirmed, top, several| {
+            Evidence {
+                balanced,
+                centred,
+                confirmed,
+                top,
+                several,
+            }
+            .confidence()
         };
-        assert_eq!(ev(true, true, true).confidence(true), Confidence::High);
-        // A line other than the strongest, or not confirmed at X^{2N}, is at most Medium.
-        assert_eq!(ev(true, true, true).confidence(false), Confidence::Medium);
-        assert_eq!(ev(true, true, false).confidence(true), Confidence::Medium);
-        assert_eq!(ev(false, true, true).confidence(true), Confidence::Medium);
-        assert_eq!(ev(true, false, true).confidence(true), Confidence::Medium);
-        assert_eq!(ev(false, false, true).confidence(true), Confidence::Low);
+        assert_eq!(ev(true, true, true, true, false), Confidence::High);
+        // A line that is not the order's top (strongest or dominant), one of several
+        // comparable lines, or not confirmed at X^{2N} is at most Medium.
+        assert_eq!(ev(true, true, true, false, false), Confidence::Medium);
+        assert_eq!(ev(true, true, true, true, true), Confidence::Medium);
+        assert_eq!(ev(true, true, false, true, false), Confidence::Medium);
+        assert_eq!(ev(false, true, true, true, false), Confidence::Medium);
+        assert_eq!(ev(true, false, true, true, false), Confidence::Medium);
+        assert_eq!(ev(false, false, true, true, false), Confidence::Low);
         assert_eq!(Confidence::High.label(), "high");
         assert!(Confidence::High > Confidence::Low);
     }
