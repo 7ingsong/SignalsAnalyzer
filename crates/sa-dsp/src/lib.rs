@@ -23,7 +23,9 @@
 //! * [`sinc`]: Kaiser-windowed sinc (Whittaker–Shannon) reconstruction between samples for
 //!   zoomed time plots (U-9, display only).
 //! * [`involution`]: `z^N` with amplitude normalization for the Harmonics module (H-1).
-//! * [`fir::rrc_taps`]: root-raised-cosine matched filter (P-14).
+//! * [`fir::rrc_taps`]: root-raised-cosine matched filter (P-14); [`fir::rrc_filter`]: the
+//!   zero-phase RRC filter of the WF window (U-24).
+//! * [`peak`]: peak snapping and parabolic sub-sample refinement of ACF / CCF peaks (U-23).
 //! * [`progress`]: progress callbacks and cancellation for long operations (G-6).
 //!
 //! This crate must never depend on UI crates; every algorithm is callable from `sa-cli`.
@@ -39,6 +41,7 @@ pub mod interp;
 pub mod involution;
 pub mod level;
 pub mod measure;
+pub mod peak;
 pub mod pointwise;
 pub mod progress;
 pub mod resample;

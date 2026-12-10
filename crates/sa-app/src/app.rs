@@ -77,6 +77,10 @@ mod u21_tests;
 mod u22_tester_tests;
 #[cfg(test)]
 mod u22_tests;
+#[cfg(test)]
+mod u23_tester_tests;
+#[cfg(test)]
+mod u23_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -1089,13 +1093,14 @@ impl SaApp {
         });
     }
 
-    /// WF `<==` (spec §4.2): raise the WaveForm of the signal before the WF processing chain
-    /// (LPF / HPF / Copy made from WF windows) that led to `id`.
+    /// WF back icon ("Back to the signal before the filter", U-24; SA's `<==`, spec §4.2):
+    /// raise the WaveForm of the signal before the WF processing chain (LPF / RRC / HPF / Copy
+    /// made from WF windows) that led to `id`.
     fn wave_back(&mut self, id: DocId) {
         match wf_back_target(&self.graph, &self.wf_made, id) {
             None => self
                 .errors
-                .push("<==: this is the initial signal (no WF processing to undo)".into()),
+                .push("Back: this is the initial signal (no WF processing to undo)".into()),
             Some(cur) => {
                 // An existing WF keeps its zoom.
                 self.show_wave(cur, false);
@@ -5073,8 +5078,9 @@ fn wave_window_id(id: DocId) -> Id {
     Id::unique(("wave", id.0))
 }
 
-/// Target of WF `<==` (spec §4.2): walk up from `id` through the documents made by WF
-/// functions (`wf_made`: LPF / HPF / Copy from a WF window; a sonogram's Copy V is not one)
+/// Target of the WF back icon (U-24; SA's `<==`, spec §4.2): walk up from `id` through the
+/// documents made by WF functions (`wf_made`: LPF / RRC / HPF / Copy from a WF window; a
+/// sonogram's Copy V is not one)
 /// to the signal before the WF processing. `None` when `id` itself is not WF-made.
 fn wf_back_target(
     graph: &sa_core::DocGraph,
@@ -5084,7 +5090,7 @@ fn wf_back_target(
     let mut cur = id;
     while wf_made.contains(&cur)
         && let Some(n) = graph.get(cur)
-        && ["lowpass", "highpass", "copy"].contains(&n.op.name.as_str())
+        && ["lowpass", "rrc", "highpass", "copy"].contains(&n.op.name.as_str())
         && let Some(p) = graph.live_parent(cur)
     {
         cur = p;

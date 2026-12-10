@@ -1,9 +1,11 @@
 //! WaveForm (WF) window (W-1..W-9, spec §4) and, in lag mode, the ACF window (T-10).
 //!
 //! Layout as in SA 6.2.5.9 (shots item272_3, item195_1, item12_5):
-//! * **top toolbar**, left to right: `LPF` cut-off (type + Enter, or the list; the cut-off is
-//!   copied from the global Br when the window opens, spec §3.3) · `<==` (back to the initial
-//!   signal) · `RRC` α field + slider · frequency read-out of the V fragment (W-5) ·
+//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list; copied from
+//!   the global Br when the window opens, spec §3.3) · `<==` / `==>`, the filter switch (U-24,
+//!   SA 6.2.1.4: the arrow points at the active filter, LPF or RRC; clicking a caption switches
+//!   too; in RRC mode the combo is the RRC's Br) · `RRC` α field + slider (RRC mode only) ·
+//!   frequency read-out of the V fragment (W-5) ·
 //!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
 //!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner);
 //! * **plot**: black, light-blue trace (green after the phase detector), min/max-decimated
@@ -16,20 +18,31 @@
 //!   it returns to its place on the screen. The horizontal scroll bar moves through the file, the **right scroll bar shifts the trace
 //!   relative to zero** (it does not scroll);
 //! * **lower toolbar**: `◀▶` / `▶◀` horizontal zoom, `▲▼` / `▼▲` vertical zoom, `Z+` (the
-//!   V-marker span fills the window) / `Z-` (back), the full-view ✕ (U-3), progress, `▶LPF` (start the filter), `■`
-//!   (stop), `Copy` (fragment to a new window, W-6), `Save`, `FSK dem` (W-6), `ACF`, `CCF`
-//!   (W-7), then the cursor read-out.
+//!   V-marker span fills the window) / `Z-` (back), the full-view ✕ (U-3), `Peak` (U-23: the V
+//!   markers jump to the nearest ACF / CCF peak), progress, `▶LPF` / `▶RRC` (start the active
+//!   filter), the back icon (raise the signal before the WF filters, U-24), `■` (stop), `Copy`
+//!   (fragment to a new window, W-6), `Save`, `FSK dem` (W-6), `ACF`, `CCF` (W-7), then the
+//!   cursor read-out.
 //! * Popup (right click on the plot): `Save as…`, `Count freqs` (Sum), HPF / DC-block (W-4),
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
 //!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
 //!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
 //!   double-click in the plot hides this window's V markers, the next one shows them (U-2).
 //!
-//! Every filter / copy / correlation produces a new document (G-3); `<==` raises the window
-//! of the signal before the WF processing chain instead of undoing in place.
+//! Every filter / copy / correlation produces a new document (G-3); the back icon of the
+//! lower toolbar raises the window of the signal before the WF processing chain instead of
+//! undoing in place.
 //!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
 //! list of the strongest ACF peaks with their lag and 1/lag.
+//!
+//! Peak snapping (U-23, GitHub issue #15): `Peak`, or Shift held while a V-marker drag is
+//! released, moves a marker to the highest local maximum of the shown correlation (the ACF
+//! curve, or the CCF overlay) within ±[`SNAP_PX`] pixels (at least ±[`SNAP_MIN`] samples) of
+//! it; a locked (red) marker and, in the ACF, a marker at lag 0 stay. The marker stays on the
+//! peak's sample, its sub-sample position (parabola through the 3 samples,
+//! [`sa_dsp::peak`]) is kept with it and used by the Info overlay, the ACF peak list and VMW
+//! (TS = the refined Δt).
 
 use std::sync::Arc;
 
@@ -63,6 +76,21 @@ const LPF_LIST: [f64; 10] = [
 ];
 /// Pixels of a marker's hit zone.
 const HIT: f32 = 5.0;
+/// Peak snapping (U-23): search window on each side of a marker, in screen pixels…
+pub const SNAP_PX: f64 = 12.0;
+/// … and at least this many samples (zoomed far in).
+pub const SNAP_MIN: usize = 3;
+
+/// The filter of the WF top toolbar (U-24, SA 6.2.1.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WfFilter {
+    /// Soft zero-phase Butterworth LPF with cycles (W-3).
+    #[default]
+    Lpf,
+    /// Zero-phase RRC matched filter for Br with roll-off α ([`OpKind::Rrc`]).
+    Rrc,
+}
 
 /// What the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +133,8 @@ enum Pyr {
 #[derive(Debug, Clone, Copy)]
 struct LagPeak {
     lag: usize,
+    /// Sub-sample lag (parabolic refinement, U-23).
+    lagf: f64,
     value: f32,
 }
 
@@ -141,6 +171,12 @@ pub struct WaveState {
     pub lpf_cycles: u32,
     pub hpf_fc: f64,
     pub rrc_alpha: f64,
+    /// Active filter (U-24); older sessions: LPF.
+    pub filter: WfFilter,
+    /// Br of the RRC filter; 0 in older sessions (then the LPF value is taken).
+    pub rrc_br: f64,
+    /// Sub-sample offsets of the V markers snapped to a peak (U-23): `(sample, offset)`.
+    pub refined: Vec<(usize, f64)>,
     pub sum: bool,
     pub hist_markers: [Option<f64>; 2],
     pub info: bool,
@@ -165,6 +201,9 @@ impl Default for WaveState {
             lpf_cycles: 1,
             hpf_fc: 30.0,
             rrc_alpha: 0.5,
+            filter: WfFilter::Lpf,
+            rrc_br: 0.0,
+            refined: Vec::new(),
             sum: false,
             hist_markers: [None, None],
             info: false,
@@ -205,8 +244,21 @@ pub struct WaveView {
     lpf_fc: f64,
     lpf_cycles: u32,
     hpf_fc: f64,
-    /// RRC α (SA 6.2.1.4): shown as in SA; no RRC operation exists yet.
+    /// RRC α (SA 6.2.1.4), 0.05…1.
     rrc_alpha: f64,
+    /// Active filter of the top toolbar (U-24).
+    filter: WfFilter,
+    /// Br of the RRC filter (the value combo in RRC mode; copied from Br at open, as LPF's).
+    rrc_br: f64,
+    /// Sub-sample offsets of V markers snapped to a correlation peak (U-23): `(sample,
+    /// offset)`, kept while a marker is on that sample.
+    refined: Vec<(usize, f64)>,
+    /// Sample a one-marker drag last moved its marker to (Shift snap on release, U-23).
+    drag_to: Option<usize>,
+    /// The correlation curve the refinements were measured on ([`Self::curve_key`]); `None`
+    /// after a session restore (the next curve seen is taken as theirs). A replaced / cleared
+    /// CCF overlay or a rebuilt lag signal clears them.
+    refined_key: Option<usize>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
     /// Quick frequency of the V fragment, cached per fragment.
@@ -251,7 +303,7 @@ pub struct WaveView {
     /// VMW mode (spec §4.6) and its state.
     vmw_mode: bool,
     vmw: Option<VmwPanel>,
-    /// `<==` pressed: the app raises the initial signal's window.
+    /// The back icon pressed (U-24; `<==` before): the app raises the initial signal's window.
     back: bool,
     /// Last visible sample range (Sum mode, Count freqs).
     visible: (usize, usize),
@@ -383,6 +435,11 @@ impl WaveView {
             lpf_cycles: 1,
             hpf_fc: 30.0f64.min(sr / 4.0),
             rrc_alpha: 0.5,
+            filter: WfFilter::Lpf,
+            rrc_br: DEFAULT_BR,
+            refined: Vec::new(),
+            drag_to: None,
+            refined_key: None,
             ccf: None,
             quick: None,
             fullscreen: false,
@@ -428,6 +485,7 @@ impl WaveView {
             self.params_seen = true;
             let br = shared.br_at_open(p).unwrap_or(DEFAULT_BR);
             self.lpf_fc = br.clamp(1.0, (self.sr / 2.0 * 0.98).max(1.0));
+            self.rrc_br = br.clamp(1.0, (self.sr / 2.0).max(1.0));
         }
     }
 
@@ -444,6 +502,9 @@ impl WaveView {
             lpf_cycles: self.lpf_cycles,
             hpf_fc: self.hpf_fc,
             rrc_alpha: self.rrc_alpha,
+            filter: self.filter,
+            rrc_br: self.rrc_br,
+            refined: self.refined.clone(),
             sum: self.sum,
             hist_markers: self.hist.markers,
             info: self.info,
@@ -484,8 +545,22 @@ impl WaveView {
             self.hpf_fc = st.hpf_fc;
         }
         if fin(st.rrc_alpha) {
-            self.rrc_alpha = st.rrc_alpha;
+            self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
         }
+        self.filter = st.filter;
+        if fin(st.rrc_br) && st.rrc_br > 0.0 {
+            self.rrc_br = st.rrc_br;
+        } else if fin(st.lpf_fc) && st.lpf_fc > 0.0 {
+            // An older session: the RRC's Br as the LPF value (both default to Br).
+            self.rrc_br = st.lpf_fc.min(self.sr / 2.0);
+        }
+        self.refined = st
+            .refined
+            .iter()
+            .copied()
+            .filter(|(k, o)| *k <= self.len && o.is_finite() && o.abs() <= 0.5)
+            .collect();
+        self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
         self.hist.markers = st.hist_markers;
         self.info = st.info;
@@ -508,9 +583,223 @@ impl WaveView {
         self.lpf_fc
     }
 
-    /// `<==` was pressed since the last call.
+    /// The back icon ("Back to the signal before the filter", U-24) was pressed since the
+    /// last call.
     pub fn take_back(&mut self) -> bool {
         std::mem::take(&mut self.back)
+    }
+
+    /// The active filter of the top toolbar (U-24, tests).
+    #[cfg(test)]
+    pub fn filter(&self) -> WfFilter {
+        self.filter
+    }
+
+    /// The filter switch `<==` / `==>` (U-24): LPF ⇄ RRC. A click on the `LPF` / `RRC`
+    /// caption selects that filter instead (no toggle).
+    pub fn toggle_filter(&mut self) {
+        self.filter = match self.filter {
+            WfFilter::Lpf => WfFilter::Rrc,
+            WfFilter::Rrc => WfFilter::Lpf,
+        };
+    }
+
+    /// The operation of the run button (`▶LPF` / `▶RRC`) with the toolbar's values.
+    pub fn filter_op(&self) -> Operation {
+        match self.filter {
+            WfFilter::Lpf => {
+                let mut op = Operation::new(OpKind::Lowpass);
+                op.params.cutoff_hz = Some(self.lpf_fc);
+                op.params.passes = Some(self.lpf_cycles);
+                op
+            }
+            WfFilter::Rrc => {
+                let mut op = Operation::new(OpKind::Rrc);
+                op.params.br = Some(self.rrc_br);
+                op.params.rrc = Some(self.rrc_alpha);
+                op
+            }
+        }
+    }
+
+    /// Caption of the run button.
+    pub fn run_label(&self) -> &'static str {
+        match self.filter {
+            WfFilter::Lpf => "▶LPF",
+            WfFilter::Rrc => "▶RRC",
+        }
+    }
+
+    /// Sub-sample position of the V marker at sample `t` (U-23): `t` plus the refinement of a
+    /// peak snap on that sample.
+    fn marker_pos(&self, t: usize) -> f64 {
+        t as f64
+            + self
+                .refined
+                .iter()
+                .find(|(k, _)| *k == t)
+                .map_or(0.0, |r| r.1)
+    }
+
+    /// `true` if one of the V markers carries a refinement (U-23).
+    fn has_refined(&self, sel: &Selection) -> bool {
+        sel.time
+            .is_some_and(|(s, e)| self.refined.iter().any(|(k, _)| *k == s || *k == e))
+    }
+
+    /// The V markers clamped to the signal, at their refined positions (U-23).
+    pub fn marker_span(&self, sel: &Selection) -> Option<(f64, f64)> {
+        sel.time_clamped(self.len)
+            .map(|(a, b)| (self.marker_pos(a), self.marker_pos(b)))
+    }
+
+    /// Δt in seconds of the V markers with their refinements (U-23; VMW's TS); `None` without
+    /// a non-empty pair.
+    pub fn marker_dt(&self, sel: &Selection) -> Option<f64> {
+        self.marker_span(sel)
+            .map(|(a, b)| (b - a) / self.sr)
+            .filter(|d| *d > 0.0)
+    }
+
+    /// Drop refinements of samples no marker is on any more.
+    fn prune_refined(&mut self, sel: &Selection) {
+        let keep = sel.time;
+        self.refined
+            .retain(|(k, _)| keep.is_some_and(|(s, e)| *k == s || *k == e));
+    }
+
+    /// Identity of the shown correlation (U-23): the lag signal's samples in the ACF window,
+    /// the CCF overlay's values in WF (0 without one).
+    fn curve_key(&self, signal: &Signal) -> usize {
+        match self.mode {
+            WaveMode::Lag => match &signal.samples {
+                Samples::Real(v) => v.as_ptr() as usize,
+                Samples::Complex(v) => v.as_ptr() as usize,
+            },
+            WaveMode::Signal => self.ccf.as_ref().map_or(0, |c| c.values.as_ptr() as usize),
+        }
+    }
+
+    /// Drop the refinements when the curve they were measured on is gone (a new / cleared
+    /// CCF, a rebuilt lag signal): stale offsets must not feed Info, the Δt or VMW.
+    fn check_curve(&mut self, signal: &Signal) {
+        let key = self.curve_key(signal);
+        match self.refined_key {
+            Some(k) if k != key => {
+                self.refined.clear();
+                self.refined_key = Some(key);
+            }
+            Some(_) => {}
+            None => self.refined_key = Some(key),
+        }
+    }
+
+    fn set_refined(&mut self, k: usize, off: f64) {
+        self.refined.retain(|(j, _)| *j != k);
+        self.refined.push((k, off));
+    }
+
+    /// `Peak` is available (U-23): the ACF window, or a CCF overlay in WF.
+    pub fn snap_available(&self) -> bool {
+        match self.mode {
+            WaveMode::Lag => self.len >= 3,
+            WaveMode::Signal => self.ccf.as_ref().is_some_and(|c| c.values.len() >= 3),
+        }
+    }
+
+    /// Half-width of the peak search window in samples: ±[`SNAP_PX`] pixels of the current
+    /// view, at least [`SNAP_MIN`] samples.
+    fn snap_half(&self) -> usize {
+        let spp = self
+            .view
+            .map_or(self.len as f64 / self.visible_px.max(1.0), |v| v.spp);
+        ((SNAP_PX * spp).round() as usize).max(SNAP_MIN)
+    }
+
+    /// The peak a marker at sample `t` snaps to and its refined position: on the ACF (never
+    /// lag 0) or on the CCF overlay.
+    fn find_peak(&self, signal: &Signal, t: usize) -> Option<(usize, f64)> {
+        use sa_dsp::peak::{refine_peak, snap_peak};
+        let half = self.snap_half();
+        match self.mode {
+            WaveMode::Lag => {
+                if t == 0 {
+                    return None;
+                }
+                let s = &signal.samples;
+                let y = |i: usize| match s {
+                    Samples::Real(v) => f64::from(v[i]),
+                    Samples::Complex(v) => f64::from(v[i].norm()),
+                };
+                let k = snap_peak(y, s.len(), t, half, 1)?;
+                Some((k, refine_peak(y, s.len(), k)))
+            }
+            WaveMode::Signal => {
+                let v = &self.ccf.as_ref()?.values;
+                let y = |i: usize| f64::from(v[i]);
+                let k = snap_peak(y, v.len(), t, half, 0)?;
+                Some((k, refine_peak(y, v.len(), k)))
+            }
+        }
+    }
+
+    /// Peak snapping (U-23): move the V markers (`only`: just the one at that sample) to the
+    /// nearest peak of the shown correlation and keep their refined positions; a locked marker
+    /// and, in the ACF, a marker at lag 0 stay; a marker never lands on the other one.
+    /// Returns `true` if a peak was found for a marker.
+    pub fn snap_markers(
+        &mut self,
+        sel: &mut Selection,
+        signal: &Signal,
+        only: Option<usize>,
+    ) -> bool {
+        let Some((s, e)) = sel.time else {
+            return false;
+        };
+        if !self.snap_available() {
+            return false;
+        }
+        self.check_curve(signal);
+        let mut ends = [s, e];
+        let mut found = false;
+        for i in 0..2 {
+            let t = ends[i];
+            if self.locked == Some(t) || only.is_some_and(|o| o != t) {
+                continue;
+            }
+            if let Some((k, r)) = self.find_peak(signal, t)
+                && k != ends[1 - i]
+            {
+                found = true;
+                ends[i] = k;
+                // Refined after the move: an old refinement of `t` must not stay on `k`.
+                self.refined.retain(|(j, _)| *j != t);
+                self.set_refined(k, r - k as f64);
+            }
+        }
+        *sel = sel.with_time(ends[0], ends[1]);
+        self.prune_refined(sel);
+        if found {
+            self.readout = self.span_text(sel);
+        }
+        found
+    }
+
+    /// `dlag … 1/lag …` (ACF) or `dT … S …` of the V markers with their refinements.
+    fn span_text(&self, sel: &Selection) -> String {
+        let Some((a, b)) = self.marker_span(sel) else {
+            return String::new();
+        };
+        let dt = (b - a) / self.sr;
+        let f = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+        match self.mode {
+            WaveMode::Lag => format!(
+                "dlag = {}   1/lag = {}",
+                lag_text_fine(dt, self.sr),
+                fmt_hz(f, 6)
+            ),
+            WaveMode::Signal => format!("dT = {}   S = {}", format_mmss(dt), fmt_hz(f, 6)),
+        }
     }
 
     /// Switch to the VMW mode (spec §4.6): the line time is the Δt of the V markers (the last
@@ -519,11 +808,11 @@ impl WaveView {
         if self.mode != WaveMode::Signal {
             return;
         }
-        let t = sel
-            .time_clamped(self.len)
-            .filter(|(a, b)| b > a)
-            .map(|(a, b)| (b - a) as f64 / self.sr);
-        let start = sel.time.map(|(a, _)| a as f64 / self.sr);
+        // The refined Δt of a peak snap (U-23), else the markers' samples.
+        self.check_curve(signal);
+        self.prune_refined(sel);
+        let t = self.marker_dt(sel);
+        let start = sel.time.map(|(a, _)| self.marker_pos(a) / self.sr);
         let comp = self.primary();
         match &mut self.vmw {
             // Kept across toggles: only TS / start follow the markers, the source follows
@@ -686,6 +975,24 @@ impl WaveView {
         }
         let before = *sel;
         *sel = sel.with_time(new.0, new.1);
+        // Refinements (U-23) ride with their markers when both move by the same number of
+        // samples; on a one-sided pan (a locked / fixed marker) the moved marker leaves its
+        // peak: only the refinement of the one that stayed is kept.
+        let (d0, d1) = (new.0 as i64 - time.0 as i64, new.1 as i64 - time.1 as i64);
+        if d0 == d1 {
+            for r in &mut self.refined {
+                r.0 = if r.0 == time.0 {
+                    new.0
+                } else if r.0 == time.1 {
+                    new.1
+                } else {
+                    r.0
+                };
+            }
+        } else {
+            let stayed = |k: usize| (k == time.0 || k == time.1) && (k == new.0 || k == new.1);
+            self.refined.retain(|(k, _)| stayed(*k));
+        }
         if *sel != before {
             self.followed = Some((self.followed.map_or(before, |f| f.0), *sel));
         }
@@ -742,14 +1049,14 @@ impl WaveView {
         signal: &Signal,
     ) -> Vec<ViewAction> {
         self.poll();
+        self.check_curve(signal);
+        self.prune_refined(sel);
         let mut actions = Vec::new();
+        let dt = self.marker_dt(sel);
         if self.vmw_mode
             && let Some(v) = self.vmw.as_mut()
         {
-            let dt = sel
-                .time_clamped(self.len)
-                .filter(|(a, b)| b > a)
-                .map(|(a, b)| (b - a) as f64 / self.sr);
+            // `As time`: the refined Δt of a peak snap (U-23).
             if v.ui(ui, dt, self.info).back {
                 self.vmw_mode = false;
             }
@@ -779,6 +1086,12 @@ impl WaveView {
         actions
     }
 
+    /// Set the active filter of the top toolbar (U-24, tests).
+    #[cfg(test)]
+    pub fn set_filter(&mut self, f: WfFilter) {
+        self.filter = f;
+    }
+
     fn top_toolbar(&mut self, ui: &mut egui::Ui, sel: &Selection, signal: &Signal) {
         let sr = self.sr;
         ui.horizontal(|ui| {
@@ -795,14 +1108,40 @@ impl WaveView {
                 ui.checkbox(&mut self.info, "Info");
                 return;
             }
-            ui.label(RichText::new("LPF").strong());
-            let mut fc = self.lpf_fc;
+            // The filter switch (U-24, SA 6.2.1.4): `LPF [value] <== RRC [α] [slider]`; the arrow
+            // points at the active filter and toggles it, the other side is greyed; a click on a
+            // caption selects that filter (nothing happens on the active one — SA's help says
+            // the caption "switches"; a selection is less surprising). In RRC mode the value
+            // combo is the RRC's Br.
+            let rrc = self.filter == WfFilter::Rrc;
+            let caption = |ui: &mut egui::Ui, text: &str, active: bool, tip: &str| {
+                let t = RichText::new(text).strong();
+                let t = if active { t } else { t.weak() };
+                let r = ui
+                    .add(egui::Label::new(t).sense(Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                crate::tour::anchored(r, &format!("tool:{text}"))
+            };
+            let switch_tip = "The filter switch: click to change between LPF and RRC (the \
+                              arrow points at the active filter; ▶LPF / ▶RRC below runs it)";
+            let mut toggle = false;
+            let mut select = None;
+            if caption(
+                ui,
+                "LPF",
+                !rrc,
+                "Click to select the LPF (the <== arrow toggles LPF / RRC)",
+            ) {
+                select = Some(WfFilter::Lpf);
+            }
+            let mut value = if rrc { self.rrc_br } else { self.lpf_fc };
             let (br, cycles) = (self.br, &mut self.lpf_cycles);
             // One editable combo: type + Enter, or pick from the list (SA's LPF box).
             let (ch, r) = ui_kit::edit_combo(
                 ui,
                 ("lpf", self.salt),
-                &mut fc,
+                &mut value,
                 |v| trim_num(v, 3),
                 54.0,
                 |ui, v| {
@@ -823,55 +1162,81 @@ impl WaveView {
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("cycles");
-                        ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
-                            .on_hover_text("Number of soft filtering passes (W-3)");
-                    });
+                    if !rrc {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("cycles");
+                            ui.add(egui::DragValue::new(cycles).range(1..=sa_dsp::iir::MAX_CYCLES))
+                                .on_hover_text("Number of soft filtering passes (W-3)");
+                        });
+                    }
                 },
             );
-            r.on_hover_text(format!(
-                "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
-                 copied from Br when the window opens). ▶LPF below starts the filter.\n\
-                 {} cycle(s): {:.1} dB at 2 × cut-off (bilinear Butterworth, zero phase).",
-                self.lpf_cycles,
-                20.0 * sa_dsp::iir::lowpass_gain_digital(
-                    2.0 * self.lpf_fc,
-                    self.lpf_fc,
+            if rrc {
+                r.on_hover_text(format!(
+                    "RRC mode: Br of the RRC matched filter, Bd (type and press Enter, or pick \
+                     from the list; copied from Br when the window opens). ▶RRC below starts \
+                     the filter: zero-phase root-raised cosine, α {}, −3 dB at Br/2.",
+                    trim_num(self.rrc_alpha, 2)
+                ));
+            } else {
+                r.on_hover_text(format!(
+                    "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
+                     copied from Br when the window opens). ▶LPF below starts the filter.\n\
+                     {} cycle(s): {:.1} dB at 2 × cut-off (bilinear Butterworth, zero phase).",
                     self.lpf_cycles,
-                    sr
-                )
-                .max(1e-30)
-                .log10()
-            ));
+                    20.0 * sa_dsp::iir::lowpass_gain_digital(
+                        2.0 * self.lpf_fc,
+                        self.lpf_fc,
+                        self.lpf_cycles,
+                        sr
+                    )
+                    .max(1e-30)
+                    .log10()
+                ));
+            }
             if ch {
-                self.lpf_fc = fc.clamp(1.0, sr / 2.0 * 0.98);
+                if rrc {
+                    self.rrc_br = value.clamp(1.0, (sr / 2.0).max(1.0));
+                } else {
+                    self.lpf_fc = value.clamp(1.0, sr / 2.0 * 0.98);
+                }
             }
-            if ui
-                .button(RichText::new("<==").strong())
-                .on_hover_text(
-                    "Back to the initial state: raise the window of the signal before the WF \
-                     processing (LPF / HPF / Copy) — every filter here made a new window",
-                )
-                .clicked()
-            {
-                self.back = true;
+            if crate::tour::anchored(
+                ui.button(RichText::new(if rrc { "==>" } else { "<==" }).strong())
+                    .on_hover_text(switch_tip),
+                "tool:filter switch",
+            ) {
+                toggle = true;
             }
-            ui.add_enabled_ui(false, |ui| {
-                ui.label("RRC");
+            if caption(
+                ui,
+                "RRC",
+                rrc,
+                "Click to select the RRC matched filter (the <== arrow toggles LPF / RRC). A \
+                 small α (< 0.2) needs a longer filter (4/α symbols): slower, longer transients \
+                 at the ends",
+            ) {
+                select = Some(WfFilter::Rrc);
+            }
+            ui.add_enabled_ui(rrc, |ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.rrc_alpha)
                         .range(0.05..=1.0)
                         .speed(0.01)
-                        .max_decimals(2),
-                );
-                ui.add(egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0).show_value(false));
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("RRC roll-off α (0.05 … 1)");
+                ui.add(egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0).show_value(false))
+                    .on_hover_text("RRC roll-off α (0.05 … 1)");
             })
             .response
-            .on_disabled_hover_text(
-                "RRC filter of the WF (SA 6.2.1.4): not available yet — the WF filter is the LPF",
-            );
+            .on_disabled_hover_text("RRC roll-off α: switch the filter to RRC first (<==)");
+            if toggle {
+                self.toggle_filter();
+            } else if let Some(f) = select {
+                self.filter = f;
+            }
             // Quick frequency of the V fragment (W-5).
             let q = self.quick_text(sel, signal);
             egui::Frame::new()
@@ -930,7 +1295,7 @@ impl WaveView {
     fn lower_toolbar(
         &mut self,
         ui: &mut egui::Ui,
-        sel: &Selection,
+        sel: &mut Selection,
         signal: &Signal,
         actions: &mut Vec<ViewAction>,
     ) {
@@ -982,6 +1347,25 @@ impl WaveView {
             if crate::plot_util::zoom_reset_button(ui, true) {
                 self.full_view();
             }
+            // U-23: the V markers jump to the nearest peak of the ACF / CCF.
+            let peak_ok = self.snap_available() && sel.time.is_some();
+            let lag = self.mode == WaveMode::Lag;
+            let tip = format!(
+                "Set each V marker to the nearest peak of the {} (highest local maximum within \
+                 ±{SNAP_PX:.0} px); the locked (red) marker{} stays. The peak's lag is refined \
+                 between samples (parabola through 3 samples): Info, the ACF peak list and VMW \
+                 use it. Shift while releasing a marker drag snaps that marker.{}",
+                if lag { "ACF" } else { "CCF" },
+                if lag { " and a marker at lag 0" } else { "" },
+                if peak_ok {
+                    ""
+                } else {
+                    "\n\nUnavailable: needs the ACF window or a CCF overlay, and V markers"
+                }
+            );
+            if ui_kit::tool(ui, peak_ok, "Peak", &tip).clicked() {
+                self.snap_markers(sel, signal, None);
+            }
             ui.add_space(4.0);
             let busy =
                 matches!(self.pyr, Pyr::Building(_)) || (self.sum && !self.hist.is_settled());
@@ -994,10 +1378,28 @@ impl WaveView {
             );
             ui.add_space(4.0);
             if self.mode == WaveMode::Signal {
-                let mut lp = Operation::new(OpKind::Lowpass);
-                lp.params.cutoff_hz = Some(self.lpf_fc);
-                lp.params.passes = Some(self.lpf_cycles);
-                op_tool(ui, &lp, signal, sel, "▶LPF", actions);
+                // The active filter of the top toolbar (U-24).
+                op_tool(
+                    ui,
+                    &self.filter_op(),
+                    signal,
+                    sel,
+                    self.run_label(),
+                    actions,
+                );
+                // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
+                if crate::sa_icons::icon_button(
+                    ui,
+                    crate::sa_icons::Icon::Back,
+                    "Back to the signal before the filter: raise the window of the signal before \
+                     the WF processing (LPF / RRC / HPF / Copy) — every filter here made a new \
+                     window",
+                    Ok(()),
+                )
+                .clicked()
+                {
+                    self.back = true;
+                }
                 if ui_kit::tool(ui, true, "■", "Stop the current process").clicked() {
                     actions.push(ViewAction::StopJobs);
                 }
@@ -1646,6 +2048,12 @@ impl WaveView {
                     }
                     _ => Some(one(at)),
                 };
+                // The moved markers leave their peaks (U-23): their refinements go.
+                self.drag_to = None;
+                match self.drag {
+                    Some(Drag { fixed, both: None }) => self.refined.retain(|(k, _)| *k == fixed),
+                    _ => self.refined.clear(),
+                }
             }
             if (resp.dragged_by(PointerButton::Primary)
                 || tr.is_some_and(|r| r.dragged_by(PointerButton::Primary)))
@@ -1670,12 +2078,31 @@ impl WaveView {
                         );
                         sel.with_time(a.round() as usize, b.round() as usize)
                     }
-                    None => sel.with_time(d.fixed, to),
+                    None => {
+                        self.drag_to = Some(to);
+                        sel.with_time(d.fixed, to)
+                    }
                 };
                 ui.ctx().request_repaint();
             }
             if resp.drag_stopped() || tr.is_some_and(egui::Response::drag_stopped) {
+                // Shift while releasing a one-marker drag: that marker snaps to the nearest
+                // ACF / CCF peak (U-23).
+                let shift = ui.input(|i| {
+                    i.modifiers.shift
+                        || i.events.iter().any(|e| {
+                            matches!(e, egui::Event::PointerButton { pressed: false, modifiers, .. }
+                                if modifiers.shift)
+                        })
+                });
+                if let (Some(d), Some(to)) = (self.drag, self.drag_to)
+                    && d.both.is_none()
+                    && shift
+                {
+                    self.snap_markers(sel, signal, Some(to));
+                }
                 self.drag = None;
+                self.drag_to = None;
             }
         }
         if let Some((a, b)) = unlocked_to {
@@ -1743,20 +2170,35 @@ impl WaveView {
         if self.mode == WaveMode::Signal && self.hz_scale {
             lines.extend(self.hist.info_lines(ym, true));
         }
-        let (a, b) = sel.time_clamped(self.len).unwrap_or(self.visible);
-        let dt = b.saturating_sub(a) as f64 / self.sr;
+        // The markers at their refined positions after a peak snap (U-23), shown with enough
+        // decimals for a thousandth of a sample.
+        let refined = self.has_refined(sel);
+        let (a, b) = self
+            .marker_span(sel)
+            .unwrap_or((self.visible.0 as f64, self.visible.1 as f64));
+        let dt = (b - a).max(0.0) / self.sr;
         if self.mode == WaveMode::Lag {
-            lines.push(format!("lag1 = {}", lag_text(a as f64 / self.sr)));
-            lines.push(format!("lag2 = {}", lag_text(b as f64 / self.sr)));
-            lines.push(format!("dlag = {}", lag_text(dt)));
+            let lt = |t: f64| {
+                if refined {
+                    lag_text_fine(t, self.sr)
+                } else {
+                    lag_text(t)
+                }
+            };
+            lines.push(format!("lag1 = {}", lt(a / self.sr)));
+            lines.push(format!("lag2 = {}", lt(b / self.sr)));
+            lines.push(format!("dlag = {}", lt(dt)));
         } else {
-            lines.push(format!("t1 = {}", format_mmss(a as f64 / self.sr)));
-            lines.push(format!("t2 = {}", format_mmss(b as f64 / self.sr)));
+            lines.push(format!("t1 = {}", format_mmss(a / self.sr)));
+            lines.push(format!("t2 = {}", format_mmss(b / self.sr)));
             lines.push(format!("dT = {}", format_mmss(dt)));
         }
         lines.push(format!(
             "S = {}",
-            fmt_freq_upto(if dt > 0.0 { 1.0 / dt } else { 0.0 }, 4)
+            fmt_freq_upto(
+                if dt > 0.0 { 1.0 / dt } else { 0.0 },
+                if refined { 6 } else { 4 }
+            )
         ));
         if self.mode == WaveMode::Signal {
             lines.push(format!("Br = {}", fmt_freq_upto(self.br, HZ_DEC_FINE)));
@@ -1891,15 +2333,18 @@ impl WaveView {
                 ui.label("r");
                 ui.end_row();
                 for (i, p) in self.peaks.clone().iter().enumerate() {
-                    let t = p.lag as f64 / self.sr;
+                    // The refined lag (parabola through the 3 samples, U-23).
+                    let t = p.lagf / self.sr;
                     if ui
                         .selectable_label(false, format!("{}", i + 1))
                         .on_hover_text("Put the V markers at lag 0 and this peak")
                         .clicked()
                     {
                         *sel = sel.with_time(0, p.lag);
+                        self.refined.clear();
+                        self.set_refined(p.lag, p.lagf - p.lag as f64);
                     }
-                    ui.label(RichText::new(lag_text(t)).monospace());
+                    ui.label(RichText::new(lag_text_fine(t, self.sr)).monospace());
                     ui.label(RichText::new(fmt_hz(1.0 / t, HZ_DEC_FINE)).monospace());
                     ui.label(RichText::new(format!("{:.3}", p.value)).monospace());
                     ui.end_row();
@@ -2045,6 +2490,21 @@ pub fn lag_text_ns(t: f64) -> String {
     }
 }
 
+/// A refined lag (U-23) in ms with enough decimals for a thousandth of a sample at `sr`
+/// (at least 4: `"106.6669 ms"`; at most 9), seconds above 10 s.
+pub fn lag_text_fine(t: f64, sr: f64) -> String {
+    let d = if sr > 0.0 {
+        ((-(1.0 / sr).log10()).ceil()).clamp(4.0, 9.0) as usize
+    } else {
+        4
+    };
+    if t.abs() >= 10.0 {
+        format!("{} s", trim_num(t, d + 3))
+    } else {
+        format!("{:.d$} ms", t * 1000.0)
+    }
+}
+
 /// Lag/time in ms with µs resolution, e.g. `"12.345 ms"` (seconds above 10 s).
 pub fn lag_text(t: f64) -> String {
     if t.abs() >= 10.0 {
@@ -2069,6 +2529,7 @@ fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
         .filter(|&k| r[k] > r[k - 1] && r[k] >= r[k + 1] && r[k] > 0.0)
         .map(|k| LagPeak {
             lag: k,
+            lagf: sa_dsp::peak::refine_peak(|i| f64::from(r[i]), r.len(), k),
             value: r[k],
         })
         .collect();
@@ -3237,5 +3698,375 @@ mod tests {
             );
             assert_eq!(sel, before, "the markers stay");
         }
+    }
+
+    // ---- U-23 (GitHub issue #15): peak snapping with a refined lag ----
+
+    /// 106.667 ms at 8 kHz: 853.336 samples, not a whole number.
+    const U23_P: f64 = 0.106_667 * 8000.0;
+
+    /// A frame-periodic signal (harmonics 1…40 of 1/106.667 ms, fixed phases), 5 s at 8 kHz.
+    fn u23_periodic() -> Samples {
+        let f0 = 8000.0 / U23_P;
+        let tones: Vec<(f64, f64, f64)> = (1..=40)
+            .map(|h| {
+                let h = f64::from(h);
+                (
+                    h * f0,
+                    1.0 / h.sqrt(),
+                    (h * 2.399).rem_euclid(std::f64::consts::TAU),
+                )
+            })
+            .collect();
+        sa_gen::multitone(8000.0, 40_000, &tones)
+    }
+
+    /// The ACF window of [`u23_periodic`] (lags up to 4000), settled.
+    fn u23_acf_window() -> (WaveView, Signal, crate::ui_kit::harness::Harness) {
+        let r = sa_dsp::correlate::acf(&u23_periodic(), 4000, true, &sa_dsp::no_progress).unwrap();
+        let s = Signal::new(r.into(), 8000.0, "acf");
+        let mut w = WaveView::new(1, &s, WaveMode::Lag);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default();
+        settle(&mut h, &mut w, &mut sel, &s);
+        (w, s, h)
+    }
+
+    /// Peak in the ACF: the marker at lag 0 stays, the other one jumps to the peak of the
+    /// first period (from a few samples off), its refined lag is within 0.01 sample of the
+    /// true period; Info, the read-out and the peak list show the refined value.
+    #[test]
+    fn u23_acf_peak_snaps_with_a_refined_lag() {
+        let (mut w, s, _h) = u23_acf_window();
+        let mut sel = Selection::default().with_time(0, 848);
+        assert!(w.snap_available());
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert_eq!(
+            sel.time,
+            Some((0, 853)),
+            "lag 0 stays, the other on the peak"
+        );
+        let dt = w.marker_dt(&sel).unwrap();
+        let lag = dt * 8000.0;
+        assert!((lag - U23_P).abs() < 0.01, "refined lag {lag} vs {U23_P}");
+        assert!((lag - 853.0).abs() > 0.2, "not the sample: {lag}");
+        let ym = YMap {
+            centre: 0.0,
+            upp: 0.01,
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0)),
+        };
+        let info = w.info_lines(&sel, ym);
+        let want = format!("dlag = {}", lag_text_fine(dt, 8000.0));
+        assert!(info.contains(&want), "{info:?}");
+        assert!(want.starts_with("dlag = 106.66"), "{want}");
+        assert!(info[0].starts_with("lag1 = 0.0000 ms"), "{info:?}");
+        assert!(info.iter().any(|l| l.starts_with("S = 9.37")), "{info:?}");
+        assert!(w.readout.starts_with("dlag = 106.66"), "{}", w.readout);
+        // The peak list: the first peak at the refined period.
+        let p = w.peaks[0];
+        assert_eq!(p.lag, 853);
+        assert!((p.lagf - U23_P).abs() < 0.01, "list {}", p.lagf);
+        // A second Peak changes nothing; moving the marker by hand drops the refinement.
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert_eq!(sel.time, Some((0, 853)));
+        assert!((w.marker_dt(&sel).unwrap() - dt).abs() < 1e-15);
+        sel = sel.with_time(0, 900);
+        w.prune_refined(&sel);
+        assert_eq!(w.marker_dt(&sel), Some(900.0 / 8000.0));
+        assert!(!w.has_refined(&sel));
+        // The second period (two markers off lag 0): both snap, Δ = one period.
+        let mut sel = Selection::default().with_time(851, 1709);
+        w.snap_markers(&mut sel, &s, None);
+        assert_eq!(sel.time, Some((853, 1707)));
+        let d = w.marker_dt(&sel).unwrap() * 8000.0;
+        assert!((d - U23_P).abs() < 0.02, "{d}");
+    }
+
+    /// The locked (red) marker and lag 0 never move; no peak in reach = no move; without
+    /// markers nothing happens; a marker never lands on the other one.
+    #[test]
+    fn u23_peak_keeps_locked_and_lag0() {
+        let (mut w, s, _h) = u23_acf_window();
+        let mut sel = Selection::default().with_time(848, 1700);
+        w.set_locked(Some(848));
+        w.snap_markers(&mut sel, &s, None);
+        assert_eq!(sel.time, Some((848, 1707)), "the locked marker stays");
+        assert!(w.marker_pos(848) == 848.0);
+        w.set_locked(None);
+        // Lag 0 and a marker in the zero-lag lobe (no local maximum near it).
+        let mut sel = Selection::default().with_time(0, 2);
+        assert!(!w.snap_markers(&mut sel, &s, None));
+        assert_eq!(sel.time, Some((0, 2)));
+        // Halfway between two frame peaks, out of reach of both (±12 px of the view): the
+        // marker goes to a local maximum near it, never to a frame peak.
+        let mut sel = Selection::default().with_time(0, 1280);
+        w.snap_markers(&mut sel, &s, None);
+        let b = sel.time.unwrap().1;
+        assert!(
+            b.abs_diff(1280) <= w.snap_half() && b.abs_diff(853) > 100,
+            "{b}"
+        );
+        let mut none = Selection::default();
+        assert!(!w.snap_markers(&mut none, &s, None));
+        assert_eq!(none.time, None);
+        // Both markers aiming at the same peak: the second stays.
+        let mut sel = Selection::default().with_time(850, 856);
+        w.snap_markers(&mut sel, &s, None);
+        let (a, b) = sel.time.unwrap();
+        assert!(a != b && (a == 853 || b == 853), "{a} {b}");
+        // Not in a WF window without a CCF.
+        let sig = Signal::new(u23_periodic(), 8000.0, "x");
+        let mut wf = WaveView::new(2, &sig, WaveMode::Signal);
+        let mut sel = Selection::default().with_time(100, 900);
+        assert!(!wf.snap_available());
+        assert!(!wf.snap_markers(&mut sel, &sig, None));
+        assert_eq!(sel.time, Some((100, 900)));
+    }
+
+    /// Shift while releasing a marker drag snaps that marker (only it); without Shift the
+    /// marker stays where it was dropped.
+    #[test]
+    fn u23_shift_release_snaps_the_dragged_marker() {
+        let (mut w, s, mut h) = u23_acf_window();
+        let mut sel = Selection::default().with_time(0, 2000);
+        settle(&mut h, &mut w, &mut sel, &s);
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let x_at = |i: f64| r.left() + ((i - v.x0) / v.spp) as f32;
+        let top = r.top() + 4.0;
+        for shift in [false, true] {
+            sel = Selection::default().with_time(0, 2000);
+            w.refined.clear();
+            let (p0, p1) = (Pos2::new(x_at(2000.0), top), Pos2::new(x_at(1712.0), top));
+            let mods = if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            let btn = |pos, pressed, modifiers| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, &mut sel, &s);
+            };
+            h.frame(vec![egui::Event::PointerMoved(p0)], &mut f);
+            h.frame(vec![btn(p0, true, egui::Modifiers::NONE)], &mut f);
+            for k in 1..=6 {
+                let q = p0 + (p1 - p0) * (k as f32 / 6.0);
+                h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+            }
+            h.frame(vec![btn(p1, false, mods)], &mut f);
+            h.frame(Vec::new(), &mut f);
+            drop(f);
+            let (a, b) = sel.time.unwrap();
+            assert_eq!(a, 0, "lag 0 stays");
+            if shift {
+                assert_eq!(b, 1707, "snapped to the second period's peak");
+                let lag = w.marker_dt(&sel).unwrap() * 8000.0;
+                assert!((lag - 2.0 * U23_P).abs() < 0.02, "{lag}");
+            } else {
+                assert!(b.abs_diff(1712) <= 6 && b != 1707, "dropped at {b}");
+                assert!(!w.has_refined(&sel));
+            }
+        }
+    }
+
+    /// Peak on a CCF overlay in WF: both markers go to the CCF peaks (the fragment's own
+    /// position and the next frame), the refined Δt is one period; VMW opened from the
+    /// window takes it as TS (and `As time` too); the refinement rides a U-13 pan and is
+    /// saved with the session.
+    #[test]
+    fn u23_ccf_peak_feeds_vmw_and_sessions() {
+        let x = u23_periodic();
+        let s = Signal::new(x.clone(), 8000.0, "x");
+        let frag = (4000, 4400);
+        let vals = sa_dsp::correlate::ccf(&x, frag, &sa_dsp::no_progress).unwrap();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.ccf = Some(CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag,
+        });
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default().with_time(3995, 4860);
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert!(w.snap_available());
+        assert!(w.snap_markers(&mut sel, &s, None));
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(a, 4000, "the fragment's own peak");
+        assert_eq!(b, 4853);
+        let dt = w.marker_dt(&sel).unwrap();
+        assert!((dt * 8000.0 - U23_P).abs() < 0.02, "{}", dt * 8000.0);
+        // VMW: TS = the refined Δt.
+        w.open_vmw(&s, &sel);
+        assert!((w.vmw_mut().unwrap().period() - dt).abs() < 1e-12);
+        // Session: the refinement is saved and restored.
+        let st = w.session_state();
+        assert_eq!(st.refined.len(), 2, "both markers on CCF peaks");
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        w2.restore_session(&st, &s, &sel);
+        assert!((w2.marker_dt(&sel).unwrap() - dt).abs() < 1e-15);
+        // A U-13 pan moves both markers by the same samples: the refinement rides along.
+        w.vmw_mode = false;
+        w.panned = 120.0;
+        w.follow_markers(&h.ctx, &mut sel);
+        assert_eq!(sel.time, Some((4120, 4973)));
+        assert!((w.marker_dt(&sel).unwrap() - dt).abs() < 1e-15);
+        // One-sided pan (the left marker locked): the moved marker drops its refinement, the
+        // locked one keeps its own.
+        let off_left = w.marker_pos(4120) - 4120.0;
+        w.set_locked(Some(4120));
+        w.panned = 50.0;
+        w.follow_markers(&h.ctx, &mut sel);
+        assert_eq!(sel.time, Some((4120, 5023)));
+        assert_eq!(w.marker_pos(5023), 5023.0, "moved marker: no refinement");
+        assert_eq!(
+            w.marker_pos(4120) - 4120.0,
+            off_left,
+            "locked marker keeps it"
+        );
+        w.set_locked(None);
+        // A replaced CCF overlay (or a cleared one) drops the refinements.
+        let mut sel = Selection::default().with_time(3995, 4860);
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert!(w.has_refined(&sel));
+        let vals2 = sa_dsp::correlate::ccf(&x, (8000, 8400), &sa_dsp::no_progress).unwrap();
+        let pyr2 = Pyramid::build(vals2.len(), |i| vals2[i]);
+        w.ccf = Some(CcfOverlay {
+            values: vals2.into(),
+            pyr: Arc::new(pyr2),
+            frag: (8000, 8400),
+        });
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert!(!w.has_refined(&sel), "new CCF: refinements dropped");
+        assert_eq!(sel.time, Some((4000, 4853)));
+        assert_eq!(w.marker_dt(&sel), Some(853.0 / 8000.0));
+        assert!(w.snap_markers(&mut sel, &s, None));
+        assert!(w.has_refined(&sel));
+        w.ccf = None;
+        w.open_vmw(&s, &sel);
+        assert!(!w.has_refined(&sel), "cleared CCF: refinements dropped");
+    }
+
+    /// The `Peak` button in the lower toolbar: enabled in the ACF window, a click snaps.
+    #[test]
+    fn u23_peak_button() {
+        let (mut w, s, mut h) = u23_acf_window();
+        crate::tour::set_active(&h.ctx, true);
+        let mut sel = Selection::default().with_time(0, 849);
+        settle(&mut h, &mut w, &mut sel, &s);
+        let b = crate::tour::find_anchor(&h.ctx, "tool:Peak", None).expect("Peak button");
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(b.center(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(sel.time, Some((0, 853)));
+        assert!(w.has_refined(&sel));
+    }
+
+    #[test]
+    fn u23_lag_text_fine() {
+        assert_eq!(lag_text_fine(0.106_666_9, 8000.0), "106.6669 ms");
+        assert_eq!(lag_text_fine(0.001, 48_000.0), "1.00000 ms");
+        assert_eq!(lag_text_fine(0.001, 0.0), "1.0000 ms");
+        assert_eq!(lag_text_fine(12.5, 8000.0), "12.5 s");
+    }
+
+    // ---- U-24 (GitHub issues #17, #18): RRC and the LPF / RRC switch ----
+
+    /// The switch: LPF by default; `<==` / a caption click switch to RRC (`==>`, ▶RRC with Br
+    /// and α), again back to LPF; the back icon sets the back flag; filter type, Br and α are
+    /// saved; an older session (no such fields) loads as LPF with the RRC's Br = the LPF value.
+    #[test]
+    fn u24_filter_switch_run_button_back_and_sessions() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        w.set_doc_params(&p, &sh);
+        assert_eq!(w.filter(), WfFilter::Lpf);
+        assert_eq!(w.run_label(), "▶LPF");
+        assert_eq!(w.filter_op().kind, OpKind::Lowpass);
+        assert_eq!(w.filter_op().params.cutoff_hz, Some(1200.0));
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        let mut sel = Selection::default().with_time(1000, 3000);
+        settle(&mut h, &mut w, &mut sel, &s);
+        let click = |h: &mut crate::ui_kit::harness::Harness,
+                     w: &mut WaveView,
+                     sel: &mut Selection,
+                     name: &str| {
+            let b = crate::tour::find_anchor(&h.ctx, name, None).expect(name);
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, sel, &s);
+            };
+            h.click(b.center(), PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+            h.frame(Vec::new(), &mut f);
+        };
+        click(&mut h, &mut w, &mut sel, "tool:filter switch");
+        assert_eq!(w.filter(), WfFilter::Rrc, "<== switches to RRC");
+        assert_eq!(w.run_label(), "▶RRC");
+        let op = w.filter_op();
+        assert_eq!(op.kind, OpKind::Rrc);
+        assert_eq!((op.params.br, op.params.rrc), (Some(1200.0), Some(0.5)));
+        assert!(op.check(&s, &sel).is_ok());
+        assert!(
+            crate::tour::find_anchor(&h.ctx, "tool:▶RRC", None).is_some(),
+            "the run button reads ▶RRC"
+        );
+        // A caption click selects that filter; on the active one it changes nothing.
+        click(&mut h, &mut w, &mut sel, "tool:RRC");
+        assert_eq!(w.filter(), WfFilter::Rrc, "the active caption: no change");
+        click(&mut h, &mut w, &mut sel, "tool:LPF");
+        assert_eq!(w.filter(), WfFilter::Lpf, "a caption click selects LPF");
+        click(&mut h, &mut w, &mut sel, "tool:LPF");
+        assert_eq!(w.filter(), WfFilter::Lpf, "the active caption: no change");
+        click(&mut h, &mut w, &mut sel, "tool:RRC");
+        assert_eq!(w.filter(), WfFilter::Rrc, "a caption click selects RRC");
+        // The arrow toggles both ways.
+        click(&mut h, &mut w, &mut sel, "tool:filter switch");
+        assert_eq!(w.filter(), WfFilter::Lpf, "==> back to LPF");
+        click(&mut h, &mut w, &mut sel, "tool:filter switch");
+        assert_eq!(w.filter(), WfFilter::Rrc);
+        // The back icon (the old `<==`).
+        assert!(!w.take_back());
+        click(&mut h, &mut w, &mut sel, "icon:Back");
+        assert!(w.take_back(), "back icon pressed");
+        assert!(!w.take_back(), "taken once");
+        // Sessions.
+        w.rrc_alpha = 0.35;
+        w.rrc_br = 2400.0;
+        let st = w.session_state();
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!(json["filter"], "rrc");
+        let back: WaveState = serde_json::from_value(json.clone()).unwrap();
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        w2.restore_session(&back, &s, &sel);
+        assert_eq!(w2.filter(), WfFilter::Rrc);
+        let op = w2.filter_op();
+        assert_eq!((op.params.br, op.params.rrc), (Some(2400.0), Some(0.35)));
+        // An older session: no filter / rrc_br / refined keys.
+        let mut old = json;
+        for k in ["filter", "rrc_br", "refined"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        let old: WaveState = serde_json::from_value(old).unwrap();
+        let mut w3 = WaveView::new(3, &s, WaveMode::Signal);
+        w3.restore_session(&old, &s, &sel);
+        assert_eq!(w3.filter(), WfFilter::Lpf);
+        assert_eq!(w3.rrc_br, 1200.0, "the RRC's Br from the LPF value");
     }
 }

@@ -523,7 +523,7 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 |---|---|---|
 | Envelope (quadrature amplitude detector) | 11 | \|z\| of the analytic signal of the H band (the whole band without H), V fragment or whole record, mean removed. Its spectrum shows a line at Br for PSK/QAM |
 | MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
-| ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (lag, 1/lag) |
+| ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
 | Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
 | Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
@@ -549,11 +549,38 @@ and |z| for I/Q signals) with:
   (vertical scale 1);
 * the wheel as in every plot: scroll pans, pinch or ⌘ + wheel zooms at the pointer,
   ⌥ + wheel changes the vertical scale; a double-click hides this window's V markers (again: shows them);
-* **LPF** (cut-off, cycles), **HPF** / DC block;
+* the filter of the top toolbar, `LPF [value] <== RRC [α] [slider]` as in SA 6.2.1.4: the
+  arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
+  `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
+  caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off (with cycles in its list). **RRC**: the value is the
+  symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
+  default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
+  runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
+  matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not
+  shifted in time, the markers stay on the same symbols, and a phase-detector output keeps
+  its Hz scale. The RRC is 16 symbols long, 4/α symbols for α below 0.2 (a small α has long
+  tails: the filter is slower and its transients at the ends of the record longer). It needs
+  at most 4096 samples per symbol: a lower Br is refused ("Br too low for this sample rate:
+  resample (decimate) first"). The filter type, α and both values are kept in sessions;
+* the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
+  the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
+  filter opened a new window, nothing is undone); **HPF** / DC block (popup ▸ More);
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
 
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
+
+**Peak** (ACF window, or a CCF drawn over the signal). It is not easy to put a marker exactly
+on a correlation peak, so **Peak** in the lower toolbar moves each V marker to the nearest
+peak of the ACF (of the CCF curve when a CCF is shown): the highest local maximum within
+±12 pixels of the marker (at least ±3 samples when zoomed far in). A fixed (red) marker and,
+in the ACF, a marker at lag 0 stay where they are. Holding **Shift** while releasing a
+marker you drag does the same for that marker. The marker sits on the peak's sample, but the
+peak's lag is refined between samples with a parabola through the three samples around it;
+Info (`lag1`, `lag2`, `dlag` with 4 or more decimals, `S` = 1/dlag), the lower read-out
+right after Peak and the **ACF peaks** list (lag and 1/lag) show the refined value
+(e.g. `106.6669 ms`), and VMW opened from this window takes the refined Δt as its line time
+T (`As time` too). Moving the marker by hand drops its refinement.
 
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
@@ -722,7 +749,8 @@ Toolbar 16, needs V × H. L and S (samples), Start / Stop / progress; a time × 
 
 ### VMW
 
-Rows of length T (the V-marker Δt), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
+Rows of length T (the V-marker Δt; after **Peak** in WaveForm with a CCF, the refined Δt
+between the peaks), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
 0.1° steps), stroboscopic step 1…1000, row height 2…10 px, γ / offset / contrast, a start
 slider and the wheel. Right-drag along a slanted feature corrects T. **Auto align** measures the
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a

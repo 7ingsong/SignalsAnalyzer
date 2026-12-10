@@ -40,7 +40,8 @@ enum Command {
     /// filter, remove_band, remove_rect, shift_down, shift_down_inv, invert, iq_to_real,
     /// limiter, derivative, copy, resample, shift; envelope, mfsk_clock, acf, ccf,
     /// correct_br (--param measured=… --param nominal=…), lowpass / highpass
-    /// (--param fc=… [--param cycles=…]), phase_detector, isd_correct, double_half_wave
+    /// (--param fc=… [--param cycles=…]), rrc (--param br=… [--param alpha=…]: the WF RRC
+    /// filter, zero-phase), phase_detector, isd_correct, double_half_wave
     /// (alias dhw: full-wave rectifier of a real detector output, for the clock line).
     Op(OpArgs),
     /// Measurements on the selection: Measurement of Freq (freq), ADP baud rate (adp), averaged

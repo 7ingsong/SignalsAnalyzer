@@ -115,6 +115,9 @@ pub enum OpKind {
     Lowpass,
     /// W-4 High-pass / DC-block.
     Highpass,
+    /// U-24 RRC filter of the WaveForm window: zero-phase root-raised-cosine matched filter
+    /// for Br (`br`) with roll-off α (`rrc`) ([`sa_dsp::fir::rrc_filter`]).
+    Rrc,
     /// P-30…P-35 ISD corrector (blind equalizer, Auto) → corrected I/Q at 8 samples/symbol.
     IsdCorrect,
     /// T-12 Frequency / phase detector: instantaneous frequency of the H band in Hz.
@@ -158,7 +161,7 @@ impl OpKind {
 
     /// The M3 operations that derive analysis signals (detectors, correlations, Br
     /// correction, WF filters).
-    pub const ANALYSIS: [OpKind; 10] = [
+    pub const ANALYSIS: [OpKind; 11] = [
         OpKind::Envelope,
         OpKind::MfskClock,
         OpKind::Acf,
@@ -166,6 +169,7 @@ impl OpKind {
         OpKind::CorrectBr,
         OpKind::Lowpass,
         OpKind::Highpass,
+        OpKind::Rrc,
         OpKind::IsdCorrect,
         OpKind::PhaseDetector,
         OpKind::DoubleHalfWave,
@@ -200,6 +204,7 @@ impl OpKind {
             OpKind::CorrectBr => "correct_br",
             OpKind::Lowpass => "lowpass",
             OpKind::Highpass => "highpass",
+            OpKind::Rrc => "rrc",
             OpKind::IsdCorrect => "isd_correct",
             OpKind::PhaseDetector => "phase_detector",
             OpKind::DoubleHalfWave => "double_half_wave",
@@ -247,6 +252,7 @@ impl OpKind {
             OpKind::CorrectBr => "Correct Br",
             OpKind::Lowpass => "LPF",
             OpKind::Highpass => "HPF",
+            OpKind::Rrc => "RRC",
             OpKind::IsdCorrect => "ISD corrector",
             OpKind::PhaseDetector => "Phase detector",
             OpKind::DoubleHalfWave => "Double half-wave detector",
@@ -327,6 +333,13 @@ impl OpKind {
             OpKind::Lowpass => {
                 "Low-pass filter: zero-phase 2nd-order Butterworth, −6 dB at the cut-off per \
                  cycle; repeat for softer, steeper filtering."
+            }
+            OpKind::Rrc => {
+                "RRC filter: zero-phase root-raised-cosine matched filter for Br with roll-off \
+                 α (−3 dB at Br/2, nothing above (1 + α)·Br/2), DC gain 1, no time shift; \
+                 cleans the symbols of a PSK / FSK signal or a detector output. 16 symbols \
+                 long (4/α for α < 0.2: slower, longer transients at the ends); at most 4096 \
+                 samples per symbol."
             }
             OpKind::IsdCorrect => {
                 "ISD corrector: blind adaptive equalizer (AM = constant modulus, X^N = line of \
@@ -429,7 +442,7 @@ pub struct OpParams {
     /// Correct Br: nominal clock in Bd (required).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub br_nominal: Option<f64>,
-    /// ISD: symbol rate (default: the document's Br).
+    /// ISD / RRC: symbol rate (default: the document's Br).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub br: Option<f64>,
     /// ISD: carrier in Hz (default: the document's carrier).
@@ -462,7 +475,8 @@ pub struct OpParams {
     /// ISD: constellation family (default PSK).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constellation: Option<crate::phaseplane::ConstellationKind>,
-    /// ISD: matched RRC roll-off of the front-end (0 = off; default 0.35).
+    /// ISD: matched RRC roll-off of the front-end (0 = off; default 0.35). RRC filter: its
+    /// roll-off α (0.05…1, default 0.5).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rrc: Option<f64>,
     /// Phase detector: LPF after the detector (default on when Br is known; Gaussian, cut-off
@@ -888,6 +902,24 @@ impl Operation {
                     ));
                 }
             },
+            OpKind::Rrc => {
+                if let Some(br) = self.params.br
+                    && !(br.is_finite() && br > 0.0 && br <= sr / 2.0)
+                {
+                    return Err(format!(
+                        "enter a Br between 0 and {} Bd (at least 2 samples per symbol)",
+                        num(sr / 2.0, 3)
+                    ));
+                }
+                if let Some(br) = self.params.br {
+                    rrc_rate_ok(sr, br)?;
+                }
+                if let Some(a) = self.params.rrc
+                    && !(a.is_finite() && (0.05..=1.0).contains(&a))
+                {
+                    return Err("the RRC roll-off α must be 0.05…1".into());
+                }
+            }
             OpKind::DoubleHalfWave => {
                 if sig.info.kind == SignalKind::Complex {
                     return Err("needs a real signal (a detector output, e.g. of the Phase \
@@ -1289,6 +1321,20 @@ impl Operation {
                 };
                 (y, label)
             }
+            OpKind::Rrc => {
+                let br =
+                    p.br.or(parent.baud_rate.map(|b| b.value))
+                        .filter(|b| b.is_finite() && *b > 0.0 && *b <= sr / 2.0)
+                        .ok_or_else(|| OpError::Invalid("set Br first (br=…)".into()))?;
+                rrc_rate_ok(sr, br).map_err(OpError::Invalid)?;
+                let alpha = p.rrc.unwrap_or(0.5).clamp(0.05, 1.0);
+                rec.insert("br".into(), json!(br));
+                rec.insert("rrc".into(), json!(alpha));
+                let y = sa_dsp::fir::rrc_filter(x, sr, br, alpha, progress)?;
+                let edge = (1.0 + alpha) * br / 2.0;
+                carrier = Box::new(move |c| (c.abs() < edge).then_some(c));
+                (y, format!("RRC {} Bd α {}", num(br, 3), num(alpha, 2)))
+            }
             OpKind::IsdCorrect => {
                 let br =
                     p.br.or(parent.baud_rate.map(|b| b.value))
@@ -1487,6 +1533,7 @@ impl Operation {
                 | OpKind::Resample
                 | OpKind::Lowpass
                 | OpKind::Highpass
+                | OpKind::Rrc
                 | OpKind::RemoveDc
                 // … or moved by `freq_move`.
                 | OpKind::Shift
@@ -1512,25 +1559,27 @@ impl Operation {
                 _ => parent.shift,
             },
             // Values in Hz (absolute): the phase detector, and value-preserving operations of
-            // its output — Copy, LPF, Resample, and real Filter / Remove band that keep 0 Hz
+            // its output — Copy, LPF, RRC, Resample, and real Filter / Remove band that keep 0 Hz
             // (the trace's DC is the absolute frequency). Not HPF / DC-block (removes the
             // absolute level) nor Correction of BR (scales every frequency), nor the detectors.
             hz_scale: self.kind == OpKind::PhaseDetector
                 || (parent.hz_scale
-                    && (matches!(self.kind, OpKind::Copy | OpKind::Lowpass | OpKind::Resample)
-                        || (sig.info.kind == SignalKind::Real
-                            && matches!(self.kind, OpKind::Filter | OpKind::RemoveBand)
-                            && sel.freq.is_some_and(|band| {
-                                // 0 Hz kept: the filter's DC gain is 1 (a band starting at 0
-                                // or within a fraction of the transition width of it).
-                                let g = spectral::real_dc_gain(
-                                    sig.info.sample_rate,
-                                    band,
-                                    self.kind == OpKind::Filter,
-                                    &p.band_spec(),
-                                );
-                                (g - 1.0).abs() < DC_KEPT_TOL
-                            })))),
+                    && (matches!(
+                        self.kind,
+                        OpKind::Copy | OpKind::Lowpass | OpKind::Rrc | OpKind::Resample
+                    ) || (sig.info.kind == SignalKind::Real
+                        && matches!(self.kind, OpKind::Filter | OpKind::RemoveBand)
+                        && sel.freq.is_some_and(|band| {
+                            // 0 Hz kept: the filter's DC gain is 1 (a band starting at 0
+                            // or within a fraction of the transition width of it).
+                            let g = spectral::real_dc_gain(
+                                sig.info.sample_rate,
+                                band,
+                                self.kind == OpKind::Filter,
+                                &p.band_spec(),
+                            );
+                            (g - 1.0).abs() < DC_KEPT_TOL
+                        })))),
             // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
             // are tagged with their sample rate, so after Resample they are not used as they
             // are. The frequency offset changes with frequency-moving operations.
@@ -1543,6 +1592,7 @@ impl Operation {
                 | OpKind::Derivative
                 | OpKind::Lowpass
                 | OpKind::Highpass
+                | OpKind::Rrc
                 | OpKind::RemoveDc
                 | OpKind::Resample => parent.ofdm,
                 OpKind::Shift
@@ -1562,6 +1612,24 @@ impl Operation {
             label,
             params,
         })
+    }
+}
+
+/// The WF RRC filter needs at least 16 symbols within its longest length
+/// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
+fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
+    if sa_dsp::fir::rrc_fits(sr / br) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Br too low for this sample rate: resample (decimate) first (at least {} Bd at \
+             {} Hz)",
+            num(
+                sr * sa_dsp::fir::RRC_SPAN as f64 / (sa_dsp::fir::MAX_TAPS - 1) as f64,
+                3
+            ),
+            num(sr, 3)
+        ))
     }
 }
 
