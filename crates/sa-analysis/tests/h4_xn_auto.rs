@@ -215,6 +215,12 @@ struct Case {
 }
 
 fn run_case(c: &Case) -> (String, Option<bool>, Option<Confidence>) {
+    let (what, right, a) = run_auto(c);
+    (what, right, a.confidence)
+}
+
+/// [`run_case`] with the whole result.
+fn run_auto(c: &Case) -> (String, Option<bool>, AutoHarmonics) {
     let (kind, order) = if c.m == 16 {
         ("qam", "16".to_string())
     } else {
@@ -265,7 +271,7 @@ fn run_case(c: &Case) -> (String, Option<bool>, Option<Confidence>) {
         c.band,
         summary(&a)
     );
-    (what, right, a.confidence)
+    (what, right, a)
 }
 
 /// Runs the cases in parallel; asserts no wrong High, at least `min_right` (fraction) right,
@@ -295,20 +301,20 @@ fn check_sweep(cases: &[Case], min_right: f64) {
     assert!(wrong * 10 <= out.len(), "{wrong} of {} wrong", out.len());
 }
 
-/// Fc sweep (the rules must not be fitted to 1800 Hz): rect / RRC PSK-2/4/8 at 1500, 1800,
-/// 2100 Hz, with and without the generator's multipath channel, the Br given or not, at
-/// 11025 Hz (2400 Bd), 8000 Hz (1200 Bd) and 48000 Hz (2400 Bd), H band 300–3300 Hz. Every
-/// suggestion is the right n-Ary with the carrier within 3 Hz, or there is none; a wrong one
-/// is never High, and most are right. These carriers are multiples of Br/8: their carrier
-/// lines lie at clock multiples, where a line through multipath (a flat comb, no dominant
-/// line, X^{2N} itself at a clock multiple) gives no suggestion.
+/// Fc sweep (the rules must not be fitted to 1800 Hz): rect / RRC PSK-2/4/8 at 1500–2100 Hz
+/// in steps of 150 Hz, with and without the generator's multipath channel, the Br given or
+/// not, at 11025 Hz (2400 Bd), 8000 Hz (1200 Bd) and 48000 Hz (2400 Bd), H band 300–3300 Hz.
+/// Every suggestion is the right n-Ary with the carrier within 3 Hz, or there is none; a
+/// wrong one is never High, and most are right. Many of these carriers are multiples of
+/// Br/N (their carrier lines lie at clock multiples) and 8000 Hz is a multiple of 400 Hz
+/// (every line of PSK-8 at a multiple of 150 Hz lies at a folded clock multiple).
 #[test]
 fn fc_sweep_is_right_or_silent_never_wrong_high() {
     let mut cases = Vec::new();
     for (sr, br) in [(11025u32, 2400u32), (8000, 1200), (48000, 2400)] {
         for pulse in ["rect", "rrc"] {
             for m in [2u32, 4, 8] {
-                for fc in [1500u32, 1800, 2100] {
+                for fc in (1500u32..=2100).step_by(150) {
                     for multipath in [false, true] {
                         cases.push(Case {
                             sr,
@@ -317,8 +323,8 @@ fn fc_sweep_is_right_or_silent_never_wrong_high() {
                             m,
                             fc,
                             multipath,
-                            // The Br is given for every other case.
-                            given: (fc / 300 + m) % 2 == 0,
+                            // The Br is given for every other carrier.
+                            given: (fc / 150) % 2 == 0,
                             band: (300.0, 3300.0),
                         });
                     }
@@ -326,7 +332,110 @@ fn fc_sweep_is_right_or_silent_never_wrong_high() {
             }
         }
     }
-    check_sweep(&cases, 0.6);
+    check_sweep(&cases, 0.7);
+}
+
+/// Clean RRC PSK-8 at 8000 Hz, 1200 Bd (review of H-4): the X⁸ line of a carrier at a
+/// multiple of 150 Hz lies at a multiple of Br folded at the sample rate (1600 Hz: X⁸
+/// 12800 Hz = 8000 + 4·Br). RRC pulses do not alias, the envelope has no folded clock line:
+/// the line is the carrier's (it was rejected and X¹⁶ took a sideline, 1675 Hz).
+#[test]
+fn rrc_psk8_at_8000_hz_folded_multiples_are_carriers() {
+    for fc in [1300u32, 1600, 1750, 1900, 2050] {
+        let c = Case {
+            sr: 8000,
+            br: 1200,
+            pulse: "rrc",
+            m: 8,
+            fc,
+            multipath: false,
+            given: false,
+            band: (300.0, 3300.0),
+        };
+        let (what, right, _) = run_case(&c);
+        eprintln!("{what}");
+        assert_eq!(right, Some(true), "{what}");
+    }
+}
+
+/// RRC QPSK at 1200 Bd through multipath (review of H-4): at 1800 Hz the X⁴ line 7200 Hz =
+/// 6·Br is a clock multiple and the multipath comb is flat (X⁸ 14400 Hz = 12·Br no
+/// independent confirmation), but `|z|²` of RRC pulses is band-limited to (1 + α)·Br: no
+/// clock line reaches 6·Br, the centred line is kept, medium. 1650 / 1950 Hz (X⁴ at 5.5 /
+/// 6.5·Br) are no clock multiples. The rect pulse at 1800 Hz must not say "first line at
+/// X^12: probably QAM" when X⁴ had the carrier and lost it to the clock rule.
+#[test]
+fn commensurate_qpsk_through_multipath_is_kept_medium() {
+    for (pulse, fc, given) in [
+        ("rrc", 1800u32, false),
+        ("rrc", 1800, true),
+        ("rrc", 1650, false),
+        ("rrc", 1950, true),
+        ("rect", 1800, false),
+    ] {
+        let c = Case {
+            sr: 11025,
+            br: 1200,
+            pulse,
+            m: 4,
+            fc,
+            multipath: true,
+            given,
+            band: (300.0, 3300.0),
+        };
+        let (what, right, a) = run_auto(&c);
+        eprintln!("{what}; {}", a.qam_note());
+        if pulse == "rrc" {
+            assert_eq!(right, Some(true), "{what}");
+            assert!(a.confidence <= Some(Confidence::Medium), "{what}");
+        } else {
+            assert_ne!(right, Some(false), "{what}");
+            assert!(!(a.order == Some(12) && a.qam_hint), "{what}");
+        }
+    }
+}
+
+/// Rule 1 never keeps the clock line at Br itself, except that a line holding
+/// [`involution::CARRIER_SHARE`] of z^N's power is not tested as a clock line at all: BPSK with
+/// Fc = Br/2 (I/Q, 600 Hz, 1200 Bd) has its X² carrier line at Br.
+#[test]
+fn bpsk_at_half_br_escapes_the_clock_rule_by_its_share() {
+    let s = make(&[
+        "psk",
+        "--order",
+        "2",
+        "--pulse",
+        "rrc",
+        "--complex",
+        "--sr",
+        "9600",
+        "--freq",
+        "600",
+        "--baud",
+        "1200",
+        "--dur",
+        "4",
+        "--amp",
+        "0.3",
+        "--snr",
+        "20",
+    ]);
+    let sel = Selection::default().with_freq(-400.0, 1600.0);
+    for br in [None, Some(1200.0)] {
+        let a = involution::auto_with(&s, &sel, br, &no_progress).unwrap();
+        let what = format!("Br {br:?}: {}", summary(&a));
+        eprintln!("{what}");
+        assert_eq!(a.n_ary, Some(2), "{what}");
+        assert!((a.carrier.unwrap() - 600.0).abs() < 0.1, "{what}");
+        let line = a.chosen().and_then(|o| o.line).unwrap();
+        assert!(line.share >= involution::CARRIER_SHARE, "{what}");
+        assert!(
+            !a.rejected
+                .iter()
+                .any(|r| matches!(r.reason, RejectReason::ClockLine { .. })),
+            "{what}"
+        );
+    }
 }
 
 /// Off-grid Fc sweep (review of H-4): sample rates 9600 / 22050 Hz, Br 600 / 1800 Bd,

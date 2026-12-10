@@ -587,8 +587,18 @@ rejected when:
    is not a clock line itself (2k·Br in X^{2N} is the same clock evidence as k·Br in X^N):
    at a clock multiple it needs a large share or 2 dB over its ±Br neighbours. Without a
    line in X^{2N} the line must be a local maximum of its comb (2 dB over both ±Br
-   neighbours). The clock line at Br itself is never taken. Br is the one given (session
-   Br, `--br`), else the order's sidelines or one found at a lower order;
+   neighbours). A line of X⁴, X⁸, … that lies beyond N/2 times the reach of the envelope
+   |z|² (the width of the selected band; below 2·Br for an RRC pulse, whose envelope has
+   no harmonic at 2·Br) cannot be a clock line and is kept, at most medium, when its
+   carrier is the comb line nearest the clock-feature centre (QPSK at 1800 Hz, 1200 Bd
+   through multipath: X⁴ 7200 Hz = 6·Br). A line folded at the sample
+   rate counts as a clock line only when the record is aliased (the envelope shows the
+   folded pattern of rect pulses at a few samples per symbol); at 8000 Hz, 1200 Bd every
+   multiple of 400 Hz is a folded multiple, so RRC PSK-8 there is not affected. The clock
+   line at Br itself is never taken, unless it holds a large share of the power of z^N
+   (BPSK with Fc = Br/2). A line of a higher order Br/N from a carrier rejected as a clock
+   line is the next line of the same comb and is rejected too. Br is the one given
+   (session Br, `--br`), else the order's sidelines or one found at a lower order;
 2. its carrier f/N is a tone of the plain spectrum, unless the line is at the centre with
    symmetric ±Br sidelines or survived the tone's removal with a clear line in X^{2N} (a
    residual carrier);

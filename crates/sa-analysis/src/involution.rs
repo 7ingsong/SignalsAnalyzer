@@ -54,12 +54,15 @@
 //! 9. **Robust selection** (H-4, [`auto_with`]): the plain (X¹) spectrum is examined first;
 //!    strong discrete lines (CW tones, pilots; [`PlainTone`]) are subtracted from `z` before
 //!    powering. A clear line of an order is then rejected ([`RejectReason`]) when it lies at
-//!    `k·Br` (also folded at the sample rate: rect pulses at 4.6 samples per symbol alias the
-//!    clock lines) unless it holds much of z^N's power, or the envelope `|z|²` has no line
-//!    there, X^{2N} has a line at the same carrier that is no clock line itself (`2k·Br` in
-//!    X^{2N} would be the same evidence again) and the carrier is at the clock-feature centre
-//!    (a carrier at a multiple of Br/N puts its lines at clock multiples); the clock line at
-//!    Br itself is never taken; when its
+//!    `k·Br` (also folded at the sample rate when the record is aliased: rect pulses at 4.6
+//!    samples per symbol alias the clock lines) unless it holds much of z^N's power, or the
+//!    envelope `|z|²` has no line there, X^{2N} has a line at the same carrier that is no
+//!    clock line itself (`2k·Br` in X^{2N} would be the same evidence again) and the carrier
+//!    is at the clock-feature centre (a carrier at a multiple of Br/N puts its lines at clock
+//!    multiples), or the line lies beyond `N/2` times the reach of `|z|²` (the band width,
+//!    below 2·Br with a band-limited pulse), where `|z|^N` has no clock line, with the
+//!    carrier at the centre; the clock line at Br itself
+//!    is never taken, nor a higher order's line Br/N from a rejected clock line; when its
 //!    carrier is a tone of the plain spectrum, unless the line is a centred carrier with
 //!    symmetric ±Br sidelines or survived the tone's removal; when its carrier lies
 //!    outside the occupied band centre ± Br/2; or when a comparable non-clock line lies within
@@ -1547,6 +1550,8 @@ pub fn auto_with(
     let mut rejected = Vec::new();
     let mut last = None;
     let mut msk = None;
+    // A lower order dividing the chosen one had the same carrier, rejected as a clock line.
+    let mut clock_lower = false;
     // Whether a DC line of z^N may be an I/Q artefact (computed on the first DC line).
     let mut artefact: Option<bool> = None;
     for (i, &n) in AUTO_ORDERS.iter().enumerate() {
@@ -1594,9 +1599,14 @@ pub fn auto_with(
             // A line at the same carrier rejected at a lower order dividing N: N may be a
             // multiple of the n-Ary, so not high.
             let fc = r2.line.map_or(f64::NAN, |l| l.carrier);
-            let lower = rejected
+            let same = |x: &&Rejection| {
+                x.n < n && n % x.n == 0 && (x.carrier - fc).abs() <= SAME_CARRIER_HZ
+            };
+            let lower = rejected.iter().any(|x| same(&x));
+            clock_lower = rejected
                 .iter()
-                .any(|x| x.n < n && n % x.n == 0 && (x.carrier - fc).abs() <= SAME_CARRIER_HZ);
+                .filter(same)
+                .any(|x| matches!(x.reason, RejectReason::ClockLine { .. }));
             chosen = Some(r2);
             confidence = Some(if lower { c.min(Confidence::Medium) } else { c });
             break;
@@ -1614,7 +1624,8 @@ pub fn auto_with(
         n_ary: order.map(|n| if n == 12 { 4 } else { n }),
         order,
         carrier: line.map(|l| l.carrier).or(msk.map(|p| p.carrier)),
-        qam_hint: order == Some(12)
+        // Not "first line at X^12" when X⁴ had the carrier and lost it to the clock rule only.
+        qam_hint: (order == Some(12) && !clock_lower)
             || (order == Some(4) && line.is_some_and(|l| l.share < QAM_SHARE)),
         msk_like: msk,
         confidence,
@@ -1679,6 +1690,8 @@ struct Plain {
     bin: f64,
     /// Spectrum of the envelope `|z|²` and the prominence (dB) of a line of it.
     env: Option<(PowerSpectrum, f64)>,
+    /// Width (Hz) of the band `z` was taken from: `|z|²` has no line beyond it.
+    width_z: f64,
     /// [`clock_centre`] of the selection (absolute Hz) at the given Br and at the Br of the
     /// envelope's clock line, computed up front (`z` is not kept).
     clock: Vec<(f64, Option<f64>)>,
@@ -1706,7 +1719,78 @@ impl Plain {
         let pad = (s.fft_len / s.seg_len.max(1)).max(1);
         s.prominence_near(f, 2 * pad) >= *thr
     }
+
+    /// The record is aliased at its sample rate `sr` (rect pulses at a few samples per
+    /// symbol: the symbol transitions fall on the sample grid, a timing pattern at
+    /// `|sr − k·Br|`): the envelope has a line at such a frequency that is no multiple of
+    /// `br` itself. Only then is a line folded at the sample rate a clock line (rule 1); RRC
+    /// pulses have no such lines, and at 8000 Hz, 1200 Bd every 150 Hz of carrier puts the
+    /// X⁸ line at a folded multiple (PSK-8 at 1600 Hz: X⁸ 12800 Hz = 8000 + 4·Br). The test
+    /// is sensitive on purpose (a line from the envelope's line threshold on): a noise peak
+    /// of an RRC record there (up to ≈ 12 dB in the sweeps, rect ≥ 15 dB at 4.6 samples per
+    /// symbol) only brings back the strict folded rule, never a wrong carrier.
+    fn aliased(&self, br: f64, sr: f64) -> bool {
+        self.folded_line_db(br, sr) >= self.env.as_ref().map_or(f64::INFINITY, |e| e.1)
+    }
+
+    /// Strongly aliased: a folded line of [`ENV_HARMONIC_DB`] (rect pulses at 4.6 samples per
+    /// symbol: ≥ 15 dB; the noise peaks of RRC records up to ≈ 12 dB).
+    fn strongly_aliased(&self, br: f64, sr: f64) -> bool {
+        self.folded_line_db(br, sr) >= ENV_HARMONIC_DB
+    }
+
+    /// Highest prominence (dB) of the envelope at the folded positions `|sr − k·br|`
+    /// (k ≤ [`MAX_FOLDED_K`]) that are no multiples of `br`, inside the envelope's range.
+    fn folded_line_db(&self, br: f64, sr: f64) -> f64 {
+        let Some((s, _)) = &self.env else {
+            return f64::NEG_INFINITY;
+        };
+        let tol = 2.0 * s.sample_rate / s.seg_len.max(1) as f64;
+        let pad = (s.fft_len / s.seg_len.max(1)).max(1);
+        (0..=MAX_FOLDED_K as u32)
+            .map(|k| (sr - f64::from(k) * br).abs())
+            .filter(|&f| {
+                f >= DC_LINE_HZ
+                    && f <= 0.9 * s.sample_rate / 2.0
+                    && clock_multiple(f, br, &[], tol).is_none()
+            })
+            .map(|f| s.prominence_near(f, 2 * pad))
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Bound (Hz) of the spectrum of the envelope `|z|²`: the width of the band of `z`, and
+    /// below 2·Br with a band-limited pulse ([`Self::band_limited`]: `(1 + α)·Br`, α < 1).
+    /// The clock lines of z^N for an even N are those of `|z|^N = (|z|²)^{N/2}` (the terms of
+    /// z^N without the carrier), so none lies beyond `N/2` times this.
+    fn clock_reach(&self, br: f64) -> f64 {
+        if self.band_limited(br) {
+            self.width_z.min(2.0 * br)
+        } else {
+            self.width_z
+        }
+    }
+
+    /// The pulse is band-limited (RRC): the envelope has its clock line at `br` but no
+    /// harmonic of [`ENV_HARMONIC_DB`] at `2·br`, where one would be seen (inside the
+    /// envelope's range and the band of `z`; rect pulses have lines at every multiple):
+    /// `|z|²` occupies `(1 + α)·Br` < 2·Br.
+    fn band_limited(&self, br: f64) -> bool {
+        let Some((s, _)) = &self.env else {
+            return false;
+        };
+        let f2 = 2.0 * br;
+        let pad = (s.fft_len / s.seg_len.max(1)).max(1);
+        f2 <= 0.9 * s.sample_rate / 2.0
+            && f2 <= 0.9 * self.width_z
+            && self.envelope_line(br)
+            && s.prominence_near(f2, 2 * pad) < ENV_HARMONIC_DB
+    }
 }
+
+/// Prominence (dB) of a clock harmonic `2·Br` of the envelope that marks a pulse as not
+/// band-limited ([`Plain::band_limited`]). Where 2·Br is observable the Fc sweeps gave
+/// ≥ 15 dB for rect pulses and ≤ 7 dB (the noise peaks of the envelope spectrum) for RRC.
+const ENV_HARMONIC_DB: f64 = 10.0;
 
 /// A precomputed clock centre serves a Br within this (Hz): [`clock_centre`] tolerates an
 /// error of Br of ≈ 0.2 Hz.
@@ -1863,6 +1947,7 @@ fn plain_spectrum(
         width,
         bin,
         env,
+        width_z: 2.0 * half,
         clock,
     })
 }
@@ -1979,6 +2064,15 @@ pub enum RejectReason {
     },
     /// A DC line of an I/Q record that is a receiver artefact ([`dc_artefact_possible`]).
     DcArtefact,
+    /// A line whose carrier is Br/N away from a carrier that a lower order dividing N
+    /// rejected as a clock line (rule 1): the next line of that comb, not a carrier of its
+    /// own (PSK-8 at 1600 Hz, 8000 Hz, 1200 Bd: X⁸ 12800 Hz rejected, X¹⁶ took 1675 Hz).
+    NearClockLine {
+        /// The lower order.
+        order: u32,
+        /// Its rejected carrier (Hz).
+        carrier: f64,
+    },
 }
 
 impl std::fmt::Display for RejectReason {
@@ -2012,6 +2106,11 @@ impl std::fmt::Display for RejectReason {
                 write!(f, "no line at the same carrier in X^{order}")
             }
             RejectReason::DcArtefact => f.write_str("DC line of an I/Q record: receiver artefact"),
+            RejectReason::NearClockLine { order, carrier } => write!(
+                f,
+                "Br/N from the carrier {carrier:.3} Hz rejected as a clock line at X^{order}: the \
+                 next line of its comb"
+            ),
         }
     }
 }
@@ -2339,7 +2438,12 @@ impl Rules<'_> {
         };
         let s = &r2.spectrum;
         let tol = 4.0 * s.sample_rate / s.seg_len.max(1) as f64;
-        if clock_multiple(f, b, &[self.sr], tol).is_none() {
+        let rates: &[f64] = if self.plain.aliased(b, self.sr) {
+            &[self.sr]
+        } else {
+            &[]
+        };
+        if clock_multiple(f, b, rates, tol).is_none() {
             return c;
         }
         let share = r2
@@ -2407,8 +2511,11 @@ impl Rules<'_> {
         let seg_bin = spec.sample_rate / spec.seg_len.max(1) as f64;
         // Folded at the record's sample rate only: z^N is computed at a rate of its own
         // (`sr_w`, e.g. 15000 Hz = 6.25·2400), and lines folded there were carrier lines more
-        // often than clock lines in the Fc sweeps.
-        let rates = [self.sr];
+        // often than clock lines in the Fc sweeps. And only when the record is aliased
+        // ([`Plain::aliased`]): otherwise a folded multiple is a coincidence (8000 Hz,
+        // 1200 Bd: every multiple of 400 Hz).
+        let aliased = b.is_some_and(|b| self.plain.aliased(b, self.sr));
+        let rates: &[f64] = if aliased { &[self.sr] } else { &[] };
         let clock_tol = 4.0 * seg_bin;
         // A line that holds much of z^N's power is no clock line (only the order's own line
         // has a measured share).
@@ -2418,7 +2525,7 @@ impl Rules<'_> {
             .map_or(0.0, |l| l.share);
         let clock = b
             .filter(|_| may_be_clock_line(share))
-            .and_then(|b| clock_multiple(freq_n, b, &rates, clock_tol));
+            .and_then(|b| clock_multiple(freq_n, b, rates, clock_tol));
         // Distance of the carrier from the clock-feature centre, in units of Br/N.
         let dist = b.and_then(|b| self.clock_centre(r, b).map(|cc| (fc - cc).abs() / (b / nf)));
         let confirm = std::cell::OnceCell::new();
@@ -2434,11 +2541,30 @@ impl Rules<'_> {
         // there), also a folded DC line (an image of the sample rate; QPSK at 2000 Hz, 8000 Hz:
         // X⁴ 8000 Hz), needs a clear X^{2N} line and the narrow centre tolerance.
         if let Some((k, folded)) = clock {
-            // The clock line at Br itself (X² of PSK-8 / QAM) is never a carrier line.
+            // The clock line at Br itself (X² of PSK-8 / QAM) is never a carrier line: no
+            // centre, X^{2N} or dominance test is waived for it. A carrier line there that
+            // holds much of z^N's power ([`CARRIER_SHARE`]: BPSK with Fc = Br/2, X² at Br) is
+            // not tested as a clock line at all (`clock` is `None` above).
             let at_br = k == 1 && !folded;
             let envelope = self.plain.envelope_line(freq_n);
             let dominant = b.is_some_and(|b| Self::dominant(r, freq_n, b));
-            if at_br || envelope || !clock_line_kept(folded, confirm(), dominant, dist) {
+            // Beyond the reach of `|z|^N` ([`Plain::clock_reach`]) no clock line of an even
+            // order N can lie: like a clear X^{2N} line, enough with the carrier within
+            // [`CENTRE_BR_N_CONFIRMED`] of the clock centre, the nearest line of the comb (RRC QPSK
+            // at 1800 Hz, 1200 Bd through multipath: X⁴ 7200 Hz = 6·Br, its comb flat, X⁸
+            // 12·Br no confirmation). At most medium: a line at a clock multiple has no
+            // balanced sidelines. Not in a strongly aliased record (its folded energy is
+            // outside any bound), and not at X²: the X² lines of rect PSK-4/8 at 11025 Hz, 2400 Bd through
+            // multipath lie at 2·Br = 4800 Hz, beyond the 3000 Hz band, so the bound does not
+            // hold there (the X² line at Br is never kept anyway).
+            let beyond = !folded
+                && b.is_none_or(|b| !self.plain.strongly_aliased(b, self.sr))
+                && r.n.is_multiple_of(2)
+                && r.n >= 4
+                && b.is_some_and(|b| freq_n.abs() > f64::from(r.n / 2) * self.plain.clock_reach(b))
+                && dist.is_some_and(|d| d <= CENTRE_BR_N_CONFIRMED);
+            if at_br || envelope || !(beyond || clock_line_kept(folded, confirm(), dominant, dist))
+            {
                 return Err(RejectReason::ClockLine {
                     k,
                     br: b.unwrap_or(f64::NAN),
@@ -2492,7 +2618,7 @@ impl Rules<'_> {
                 (p.freq - bb).abs() > min_sep
                     && p.prominence_db >= own - COMB_DB
                     && f.abs() >= DC_LINE_HZ
-                    && b.is_none_or(|b| clock_multiple(f, b, &rates, clock_tol).is_none())
+                    && b.is_none_or(|b| clock_multiple(f, b, rates, clock_tol).is_none())
             }) {
                 return Err(RejectReason::LineComb {
                     spacing: (p.freq - bb).abs(),
@@ -2548,7 +2674,9 @@ fn select_line(
 ) -> Option<(HarmonicsResult, Confidence)> {
     let nf = f64::from(r.n.max(1));
     let bin_tol = 4.0 * r.spectrum.sample_rate / r.spectrum.seg_len.max(1) as f64;
-    let mut reject = |f: f64, reason: RejectReason| {
+    // Carrier tolerance of the comb step Br/N ([`near_clock_line`]).
+    let near_tol = (bin_tol / nf).max(NEAR_CLOCK_TOL_HZ);
+    let reject = |rejected: &mut Vec<Rejection>, f: f64, reason: RejectReason| {
         rejected.push(Rejection {
             n: r.n,
             freq_n: f,
@@ -2560,21 +2688,29 @@ fn select_line(
         if l.freq_n.abs() < DC_LINE_HZ
             && *artefact.get_or_insert_with(|| dc_artefact_possible(ctx.sig, ctx.sel))
         {
-            reject(l.freq_n, RejectReason::DcArtefact);
+            reject(rejected, l.freq_n, RejectReason::DcArtefact);
             // The DC line is a receiver artefact: another line of the same order.
             if let Some(r2) = next_line(ctx.sig, ctx.sel, r, ctx.tones)
                 && let Some(l2) = r2.line
             {
                 match rules.judge(&r2, l2.freq_n, true) {
                     Ok(ev) => return Some((r2, ev.confidence())),
-                    Err(e) => reject(l2.freq_n, e),
+                    Err(e) => reject(rejected, l2.freq_n, e),
                 }
             }
             return None;
         }
+        // (Not a line with much of z^N's power: QPSK at 1800 Hz, 2400 Bd has its X⁴ line,
+        // share 0.27, Br/4 from the X² clock line at Br, "carrier 1200".)
+        if may_be_clock_line(l.share)
+            && let Some(reason) = near_clock_line(rejected, r.n, l.carrier, near_tol)
+        {
+            reject(rejected, l.freq_n, reason);
+            return None;
+        }
         match rules.judge(r, l.freq_n, true) {
             Ok(ev) => return Some((r.clone(), ev.confidence())),
-            Err(e) => reject(l.freq_n, e),
+            Err(e) => reject(rejected, l.freq_n, e),
         }
     }
     // Another clear line of the same order (strongest first) with symmetric sidelines.
@@ -2584,16 +2720,44 @@ fn select_line(
             && c.freq_n.abs() >= DC_LINE_HZ
             && own.is_none_or(|g| (g - c.freq_n).abs() > bin_tol)
     }) {
+        if let Some(reason) = near_clock_line(rejected, r.n, c.freq_n / nf, near_tol) {
+            reject(rejected, c.freq_n, reason);
+            continue;
+        }
         match rules.judge(r, c.freq_n, false) {
             Ok(ev) => {
                 if let Some(out) = take_candidate(ctx, r, c, bin_tol) {
                     return Some((out, ev.confidence()));
                 }
             }
-            Err(e) => reject(c.freq_n, e),
+            Err(e) => reject(rejected, c.freq_n, e),
         }
     }
     None
+}
+
+/// Least carrier tolerance (Hz) of [`near_clock_line`] (the carriers are measured to
+/// ≈ 0.01 Hz, a measured Br/N to less).
+const NEAR_CLOCK_TOL_HZ: f64 = 0.1;
+
+/// [`RejectReason::NearClockLine`] for a carrier `fc` of order `n`: a lower order dividing
+/// `n` rejected a carrier `Br/n ± tol` (Hz) from `fc` as a clock line (the lines of a comb at
+/// clock multiples are `Br/n` apart in carrier units; a carrier of its own lies there only by
+/// coincidence).
+fn near_clock_line(rejected: &[Rejection], n: u32, fc: f64, tol: f64) -> Option<RejectReason> {
+    rejected.iter().find_map(|x| match x.reason {
+        RejectReason::ClockLine { br, .. }
+            if x.n < n
+                && n.is_multiple_of(x.n)
+                && ((x.carrier - fc).abs() - br / f64::from(n)).abs() <= tol =>
+        {
+            Some(RejectReason::NearClockLine {
+                order: x.n,
+                carrier: x.carrier,
+            })
+        }
+        _ => None,
+    })
 }
 
 /// `r` with the candidate `c` as its line (re-measured with Measurement of Freq, the plain

@@ -275,12 +275,9 @@ fn wrong_known_br_falls_back_to_the_measured_spacing() {
         let ch: Vec<_> = r.candidates.iter().filter(|c| c.chosen).collect();
         assert_eq!(ch.len(), 1, "br {br}");
         assert!((ch[0].freq_n - r.line.unwrap().freq_n).abs() <= 2.0 * r.spectrum.df * 2.0);
-        // H-4: the X⁴ line 7200 Hz = 6·Br is at a clock multiple and the multipath comb is
-        // flat (X⁸ 14400 Hz = 12·Br is no independent confirmation), so `auto` may give no
-        // suggestion; a wrong Br must never make it give a wrong carrier.
         let a = involution::auto_with(&s, &sel, Some(br), &no_progress).unwrap();
         assert!(
-            a.carrier.is_none_or(|c| (c - 1800.0).abs() < 0.05) && a.n_ary.is_none_or(|n| n == 4),
+            (a.carrier.unwrap() - 1800.0).abs() < 0.05,
             "auto br {br}: {a:?}"
         );
     }
