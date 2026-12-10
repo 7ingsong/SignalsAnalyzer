@@ -15,9 +15,10 @@
 //! SA asks for two H markers on the extreme channels of the grid and reports the grid size
 //! N (4…~400 frequencies, *not* the number of occupied channels), and Δf when the scale is in
 //! Hz. The algorithm:
-//! 0. the *lines* are the peaks above [`significance_floor`] and above 10 % of the strongest
-//!    peak's prominence ([`SNAP_NEIGHBOUR_REL`]; with fewer than 4 peaks the significance floor
-//!    is 0, and a 2 % bump of the transitions must not become a channel). Weaker peaks only
+//! 0. the *lines* are the peaks above [`significance_floor`] and above 10 % of the median
+//!    peak prominence ([`SNAP_NEIGHBOUR_REL`]; with fewer than 4 peaks the significance floor
+//!    is 0, and a 2 % bump of the transitions must not become a channel; the median, not the
+//!    strongest peak, so an idle tone holding most of the time does not hide the others). Weaker peaks only
 //!    count as weak lines between channels (`weak_midlines`), or as a weak extreme channel
 //!    under a marker;
 //! 1. both markers are snapped to the nearest line within 25 % of that line's distance to its
@@ -640,10 +641,33 @@ pub struct CountFreqs {
     pub weak_midlines: usize,
     /// All peaks between the markers.
     pub peaks: Vec<HistPeak>,
+    /// The only occupied channels are split pairs at both extremes (`0, 1, N−2, N−1`, N ≥ 6):
+    /// it looks like FSK-2 whose two tones each show as two close lines; the value is the
+    /// shift between the pairs' centres. Shown as a warning (D-32).
+    #[serde(default)]
+    pub split_fsk2_shift: Option<f64>,
+}
+
+/// The shift of an FSK-2 whose tones show as split pairs at both extremes of the grid `g`
+/// (occupied channels exactly `0, 1, N−2, N−1`, N ≥ 6), else `None`.
+pub fn split_fsk2_shift(g: &GridFit) -> Option<f64> {
+    let n = g.n;
+    (n >= 6 && g.channels == [0, 1, n - 2, n - 1]).then(|| (n - 2) as f64 * g.step)
+}
+
+/// Median of `v` (0 when empty).
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    match s.len() {
+        0 => 0.0,
+        l if l % 2 == 1 => s[l / 2],
+        l => 0.5 * (s[l / 2 - 1] + s[l / 2]),
+    }
 }
 
 /// Count freqs: a peak is a line only when its prominence is at least this fraction of the
-/// strongest peak's (step 0), and a neighbouring line limits the snapping distance of a line
+/// median peak prominence (step 0), and a neighbouring line limits the snapping distance of a line
 /// only when its prominence is at least this fraction of the line's (step 1).
 pub const SNAP_NEIGHBOUR_REL: f64 = 0.1;
 
@@ -859,12 +883,13 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     let _ = sigma;
     // (Peaks as in [`count_peaks`].) One relative floor for the lines everywhere below (marker
     // snapping, tolerance, grid selection): the significance floor, and at least
-    // [`SNAP_NEIGHBOUR_REL`] of the strongest line — with fewer than 4 peaks
+    // [`SNAP_NEIGHBOUR_REL`] of the median peak prominence — with fewer than 4 peaks
     // [`significance_floor`] is 0 and a 2 % bump of the transitions would count as a channel.
-    // Peaks below it only count as weak lines between channels.
-    let top = peaks.iter().map(|p| p.prominence).fold(0.0, f64::max);
-    let pfloor = significance_floor(&peaks.iter().map(|p| p.prominence).collect::<Vec<_>>())
-        .max(SNAP_NEIGHBOUR_REL * top);
+    // The median, not the strongest peak: an idle tone holding 60–80 % of the time must not
+    // push the other channels below the floor. Peaks below it only count as weak lines
+    // between channels.
+    let proms: Vec<f64> = peaks.iter().map(|p| p.prominence).collect();
+    let pfloor = significance_floor(&proms).max(SNAP_NEIGHBOUR_REL * median(&proms));
     let sig: Vec<HistPeak> = peaks
         .iter()
         .copied()
@@ -964,7 +989,9 @@ pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountF
     if weak_midlines >= 2 && 2 * g.n - 1 <= MAX_GRID && !alternatives.contains(&(2 * g.n - 1)) {
         alternatives.insert(0, 2 * g.n - 1);
     }
+    let split_fsk2_shift = split_fsk2_shift(&g);
     Ok(CountFreqs {
+        split_fsk2_shift,
         grid: g,
         markers: (pa, pb),
         tolerance: tol_abs,

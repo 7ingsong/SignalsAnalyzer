@@ -638,7 +638,9 @@ and in saved files).
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
-  may be 2N−1" is shown when weak peaks sit on the midlines of the grid. Moving a marker or the
+  may be 2N−1" is shown when weak peaks sit on the midlines of the grid; "looks like FSK-2
+  with split tones (shift X Hz)" when the only channels are two close pairs at both ends (an
+  FSK-2 whose tones each show as two lines: not an N-tone grid). Moving a marker or the
   V fragment clears the result.
 * The markers need not be exactly on the lines: each one snaps to the nearest line within a
   quarter of the line spacing (also to a weak extreme channel outside the strong lines), and

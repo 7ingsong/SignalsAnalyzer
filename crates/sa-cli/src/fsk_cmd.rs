@@ -311,6 +311,7 @@ fn count_freqs_json(
             "markers_given": given,
             "ambiguous": !c.alternatives.is_empty(), "alternatives": c.alternatives,
             "weak_midlines": c.weak_midlines,
+            "split_fsk2_shift": c.split_fsk2_shift,
         }),
         Err(e) => serde_json::json!({
             "ok": false, "error": e.to_string(), "hz_scale": hz, "markers_given": given,
@@ -352,6 +353,12 @@ fn print_count_freqs(
             out,
             "  markers snapped to the lines: {:.4} / {:.4}{unit} (given {g0:.4} / {g1:.4})",
             c.markers.0, c.markers.1
+        )?;
+    }
+    if let Some(shift) = c.split_fsk2_shift {
+        writeln!(
+            out,
+            "  warning: looks like FSK-2 with split tones (shift {shift:.3}{unit})"
         )?;
     }
     if c.weak_midlines >= 2 {

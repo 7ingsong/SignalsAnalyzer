@@ -255,7 +255,10 @@ Count freqs snaps each marker to the nearest line of the histogram within 25 % o
 line's spacing (a weak extreme channel outside the strong lines counts too) and prints the
 snapped values (`markers snapped to the lines: …`; JSON `markers` and `markers_given`). A
 marker with no line near it is an error that names the marker, its value and the nearest
-line; a histogram without distinct lines (a noisy discriminator output) says so.
+line; a histogram without distinct lines (a noisy discriminator output) says so. Peaks
+weaker than 10 % of the median line are not lines (only weak lines between channels). When
+the only occupied channels are split pairs at both ends (`0, 1, N−2, N−1`) it warns
+`looks like FSK-2 with split tones (shift X Hz)` (JSON `split_fsk2_shift`, else null).
 
 AOF (approximation by one frequency): points, the tones and their spacing, the recommended
 block length. `--block` and `--step` set L and S in samples, `--hist` prints the histogram.

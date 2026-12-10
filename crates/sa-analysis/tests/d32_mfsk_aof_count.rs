@@ -206,6 +206,80 @@ fn transition_bump_is_not_a_channel() {
     assert_eq!(r.unwrap_err(), CountFreqsError::TooFew(2));
     let r = histogram::count_freqs_values(&x, 2085.0, 2885.0);
     assert_eq!(r.unwrap_err(), CountFreqsError::TooFew(2));
+    // DHFCS-like: unequal lines (≈ 4:3) and a bump of ≈ 2 % of them.
+    let mut x = Vec::new();
+    cluster(&mut x, &mut rng, 2100.0, 50_000, 6.0);
+    cluster(&mut x, &mut rng, 2900.0, 37_000, 6.0);
+    cluster(&mut x, &mut rng, 2160.0, 1_000, 5.0);
+    let r = histogram::count_freqs_values(&x, 2101.0, 2915.0);
+    println!("DHFCS-like: {r:?}");
+    assert_eq!(r.unwrap_err(), CountFreqsError::TooFew(2));
+}
+
+/// Dwell runs of 24 samples on the channels `f0 + k·d`, k < `n`: a fraction `idle` of the
+/// symbols on channel `idle_k` (an idle tone), the rest uniform; jitter 4 % of `d`.
+fn idle_mfsk(n: usize, f0: f64, d: f64, idle_k: usize, idle: f64, seed: u64) -> Vec<f32> {
+    let mut rng = sa_gen::Rng::new(seed);
+    let mut u = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let mut x = Vec::new();
+    for _ in 0..16_000 {
+        let k = if u() < idle {
+            idle_k
+        } else {
+            ((u() * n as f64) as usize).min(n - 1)
+        };
+        for _ in 0..24 {
+            let j: f64 = (0..4).map(|_| u() - 0.5).sum();
+            x.push((f0 + k as f64 * d + 1.73 * 0.04 * d * j) as f32);
+        }
+    }
+    x
+}
+
+/// D-32 re-review: an idle tone holding 60–80 % of the time (a middle or an extreme channel)
+/// must not push the other channels below the line floor (the floor follows the median line,
+/// not the strongest one).
+#[test]
+fn idle_tone_keeps_the_grid() {
+    for (n, idle_k, idle) in [
+        (8, 3, 0.6),
+        (8, 0, 0.6),
+        (8, 7, 0.6),
+        (16, 5, 0.8),
+        (8, 0, 0.0),
+    ] {
+        let (f0, d) = (1000.0, 100.0);
+        let x = idle_mfsk(n, f0, d, idle_k, idle, 17 + n as u64 + idle_k as u64);
+        let hi = f0 + (n - 1) as f64 * d;
+        let r = histogram::count_freqs_values(&x, f0 + 3.0, hi - 3.0);
+        println!("{n} tones, idle {idle} on {idle_k}: {r:?}");
+        let c = r.unwrap();
+        assert_eq!(c.grid.n, n, "{n} tones, idle {idle} on {idle_k}");
+        assert!((c.grid.step - d).abs() < 0.5, "{}", c.grid.step);
+        assert_eq!(c.split_fsk2_shift, None);
+    }
+}
+
+/// D-32 re-review: FSK-2 whose tones each show as two close lines (channels 0, 1, N−2, N−1
+/// of a fine grid) gets the "looks like FSK-2 with split tones" warning with the shift.
+#[test]
+fn split_fsk2_is_flagged() {
+    let mut rng = sa_gen::Rng::new(21);
+    let mut x = Vec::new();
+    // Lines 1600/1608 and 1900/1908: a grid of 38 with step 8, the pairs' centres 300 apart.
+    for f in [1600.0, 1608.0, 1900.0, 1908.0] {
+        for _ in 0..200 {
+            cluster(&mut x, &mut rng, f, 100, 0.4);
+        }
+    }
+    let c = histogram::count_freqs_values(&x, 1600.0, 1908.0).unwrap();
+    println!(
+        "split FSK-2: N {} step {} {:?}",
+        c.grid.n, c.grid.step, c.grid.channels
+    );
+    assert_eq!(c.grid.channels, [0, 1, c.grid.n - 2, c.grid.n - 1]);
+    let shift = c.split_fsk2_shift.expect("split FSK-2 warning");
+    assert!((shift - 300.0).abs() < 1.0, "{shift}");
 }
 
 /// D-32 review: the adaptive quality does not invent tones — white noise gives no grid, a
