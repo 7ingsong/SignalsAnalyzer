@@ -246,8 +246,13 @@ pub fn scroll_bar_at(
     let hot = tr.hovered() || tr.dragged();
     paint_thumb(&p, thumb, horizontal, hot);
     let coord = |q: egui::Pos2| if horizontal { q.x } else { q.y };
+    // The grabbed point is where the button went down: `drag_started` comes only once the
+    // pointer is past egui's drag threshold, so the current position would make the thumb
+    // trail the pointer (or jump when the pointer has already left the thumb).
     if tr.drag_started()
-        && let Some(q) = tr.interact_pointer_pos()
+        && let Some(q) = ui
+            .input(|i| i.pointer.press_origin())
+            .or(tr.interact_pointer_pos())
     {
         let grab = if thumb.contains(q) {
             coord(q) - coord(thumb.min)
@@ -284,6 +289,90 @@ pub fn scroll_bar_at(
     }
     *pos = pos.clamp(0.0, max);
     *pos != old
+}
+
+/// What [`scroll_row`] drew.
+pub struct ScrollRow<R> {
+    /// The value returned by the row's contents.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub inner: R,
+    /// The visible part of the row (the viewport of the icons).
+    pub row: Rect,
+    /// The scroll bar under the row, when the row does not fit.
+    pub bar: Option<Rect>,
+}
+
+/// Overflow, points, above which a hidden row scroll bar appears (U-22); a shown bar stays
+/// until the row fits again, so a width at the boundary does not make it blink.
+const ROW_OVERFLOW_SHOW: f32 = 1.0;
+
+/// A one-row toolbar that scrolls sideways when it does not fit the width (U-22, GitHub
+/// issue #16). The row's contents are drawn by `add`; egui's floating scroll bar (dark, over
+/// the bottom of the icons) is never shown: when the row is wider than the space, the classic
+/// [`scroll_bar_at`] bar (arrows, light-green thumb, track per theme) is placed **below** the
+/// row and takes [`BAR`] points of height; a row that fits takes no extra space. A sideways
+/// wheel / trackpad swipe (or Shift + wheel) over the row still scrolls it, as before.
+pub fn scroll_row<R>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> ScrollRow<R> {
+    let pending_key = id.with("row_bar_pending");
+    let shown_key = id.with("row_bar_shown");
+    let pending: Option<(egui::Id, f32)> = ui.data_mut(|d| {
+        let p = d.get_temp(pending_key);
+        d.remove::<(egui::Id, f32)>(pending_key);
+        p
+    });
+    let was_shown: bool = ui.data(|d| d.get_temp(shown_key)).unwrap_or(false);
+    let mut area = egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if let Some((area_id, x)) = pending {
+        // A move by our bar wins over a running fling or a smooth-scroll animation: egui 0.37
+        // keeps the fling velocity and the animation target private, so the area's state is
+        // reset to the default (velocity 0, no target; the rest is derived again in this
+        // frame, the bar of the area is hidden) before the new offset is set. macOS momentum
+        // wheel events that still arrive after the click scroll on from there, as with any
+        // scroll bar.
+        egui::scroll_area::State::default().store(ui.ctx(), area_id);
+        area = area.horizontal_scroll_offset(x);
+    }
+    // The scope's rectangle is what the row takes in the layout (`inner_rect` is the whole
+    // space offered to the area).
+    let scoped = ui.scope(|ui| area.show(ui, add));
+    let out = scoped.inner;
+    let row = scoped.response.rect;
+    let page = out.inner_rect.width();
+    let total = out.content_size.x;
+    let over = total - page;
+    let show = over > ROW_OVERFLOW_SHOW || (was_shown && over > 0.0);
+    ui.data_mut(|d| d.insert_temp(shown_key, show));
+    let bar = show.then(|| {
+        let (space, _) = ui.allocate_exact_size(Vec2::new(page, BAR), Sense::hover());
+        let rect = Rect::from_min_size(egui::pos2(row.left(), space.top()), Vec2::new(page, BAR));
+        let mut pos = f64::from(out.state.clamped_offset().x);
+        if scroll_bar_at(
+            ui,
+            id.with("row_bar"),
+            rect,
+            true,
+            &mut pos,
+            f64::from(page),
+            f64::from(total),
+        ) {
+            // Applied by the scroll area in the next frame.
+            ui.data_mut(|d| d.insert_temp(pending_key, (out.id, pos as f32)));
+            ui.ctx().request_repaint();
+        }
+        rect
+    });
+    ScrollRow {
+        inner: out.inner,
+        row,
+        bar,
+    }
 }
 
 // Bright icons colours (U-12) live in `icon_style` (self-contained: `mdi.rs` and its
@@ -995,5 +1084,258 @@ mod tests {
         assert_eq!(plot_ink(&light, navy), navy);
         let faint = Color32::from_rgba_unmultiplied(80, 230, 80, 40);
         assert!(plot_ink(&light, faint).a() >= 70);
+    }
+
+    /// A row of `n` 40-point buttons in a `w`-point-wide column at (100, 100), the U-22 row
+    /// helper, then a label under it. Returns the helper's output (inner: the first button's
+    /// rectangle) and the label's rectangle.
+    fn u22_row(ui: &mut egui::Ui, w: f32, n: usize) -> (ScrollRow<Rect>, Rect) {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    egui::pos2(100.0, 100.0),
+                    egui::vec2(w, 300.0),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let out = scroll_row(&mut child, egui::Id::unique("u22_row"), |ui| {
+            ui.horizontal(|ui| {
+                let mut first = Rect::NOTHING;
+                for k in 0..n {
+                    let r = ui.add_sized([40.0, 24.0], egui::Button::new(format!("{k}")));
+                    if k == 0 {
+                        first = r.rect;
+                    }
+                }
+                first
+            })
+            .inner
+        });
+        let next = child.label("next").rect;
+        (out, next)
+    }
+
+    /// One frame of [`u22_row`]: (bar, row, first button, next widget).
+    fn u22_frame(
+        h: &mut Harness,
+        events: Vec<egui::Event>,
+        w: f32,
+        n: usize,
+    ) -> (Option<Rect>, Rect, Rect, Rect) {
+        let mut got = None;
+        h.frame(events, &mut |ui| {
+            let (o, next) = u22_row(ui, w, n);
+            got = Some((o.bar, o.row, o.inner, next));
+        });
+        got.unwrap()
+    }
+
+    /// U-22: a row that fits draws no scroll bar and takes no extra height.
+    #[test]
+    fn u22_row_that_fits_has_no_bar() {
+        let mut h = Harness::new();
+        for _ in 0..3 {
+            let (bar, row, first, next) = u22_frame(&mut h, Vec::new(), 800.0, 10);
+            assert!(bar.is_none());
+            assert!((row.height() - 24.0).abs() < 0.5, "{row:?}");
+            assert!(first.is_positive());
+            // The next widget follows the row directly.
+            assert!(next.top() - row.bottom() < 10.0, "{row:?} {next:?}");
+        }
+    }
+
+    /// U-22: a row wider than the space gets the classic bar below the icons, as wide as the
+    /// row, BAR points high; the next widget comes after the bar.
+    #[test]
+    fn u22_overflow_bar_is_below_the_icons() {
+        let mut h = Harness::new();
+        for _ in 0..3 {
+            let (bar, row, first, next) = u22_frame(&mut h, Vec::new(), 300.0, 20);
+            let bar = bar.expect("the row overflows: a bar is shown");
+            assert!(
+                bar.top() >= row.bottom(),
+                "bar {bar:?} overlaps the row {row:?}"
+            );
+            assert!(
+                bar.top() >= first.bottom(),
+                "bar {bar:?} overlaps an icon {first:?}"
+            );
+            assert_eq!(bar.height(), BAR);
+            assert!((bar.left() - row.left()).abs() < 0.5);
+            assert!((bar.width() - row.width()).abs() < 0.5);
+            assert!((row.width() - 300.0).abs() < 0.5, "{row:?}");
+            assert!(next.top() >= bar.bottom(), "{next:?} under {bar:?}");
+        }
+    }
+
+    /// U-22: an overflow at the boundary (under a point) shows no bar; the bar stays while
+    /// the row still overflows once it was shown (no blinking at the boundary).
+    #[test]
+    fn u22_boundary_hysteresis() {
+        let mut h = Harness::new();
+        // Content width of 7 buttons: 7·40 + 6·spacing.
+        let content = 7.0 * 40.0 + 6.0 * egui::Style::default().spacing.item_spacing.x;
+        for _ in 0..3 {
+            assert!(u22_frame(&mut h, Vec::new(), content - 0.5, 7).0.is_none());
+        }
+        for _ in 0..3 {
+            assert!(u22_frame(&mut h, Vec::new(), content - 5.0, 7).0.is_some());
+        }
+        for _ in 0..3 {
+            assert!(u22_frame(&mut h, Vec::new(), content - 0.5, 7).0.is_some());
+        }
+        for _ in 0..3 {
+            assert!(u22_frame(&mut h, Vec::new(), content + 5.0, 7).0.is_none());
+        }
+    }
+
+    /// U-22: the bar's arrow and the wheel scroll the row sideways.
+    #[test]
+    fn u22_bar_and_wheel_scroll_the_row() {
+        let mut h = Harness::new();
+        let (bar, _, first0, _) = u22_frame(&mut h, Vec::new(), 300.0, 20);
+        let bar = bar.unwrap();
+        let arrow = egui::pos2(bar.right() - BAR / 2.0, bar.center().y);
+        let mut f = |ui: &mut egui::Ui| {
+            u22_row(ui, 300.0, 20);
+        };
+        h.click(arrow, PointerButton::Primary, &mut f);
+        let mut first1 = first0;
+        for _ in 0..3 {
+            first1 = u22_frame(&mut h, Vec::new(), 300.0, 20).2;
+        }
+        assert!(
+            first1.left() < first0.left() - 1.0,
+            "{first0:?} -> {first1:?}"
+        );
+        // A sideways wheel / trackpad swipe over the icons scrolls the row too.
+        let p = egui::pos2(200.0, first1.center().y);
+        let wheel = vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(-120.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        u22_frame(&mut h, wheel, 300.0, 20);
+        let mut first2 = first1;
+        for _ in 0..30 {
+            first2 = u22_frame(&mut h, Vec::new(), 300.0, 20).2;
+        }
+        assert!(
+            first2.left() < first1.left() - 1.0,
+            "{first1:?} -> {first2:?}"
+        );
+    }
+
+    /// U-22: the bar is drawn in the program's style: the track in the theme's colour and the
+    /// light-green thumb, on the light and the dark theme.
+    #[test]
+    fn u22_bar_uses_the_themed_style() {
+        for dark in [false, true] {
+            let visuals = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            let ctx = egui::Context::default();
+            ctx.set_visuals(visuals.clone());
+            let mut bar = None;
+            let mut shapes = Vec::new();
+            for k in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    time: Some(0.05 * f64::from(k)),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    bar = u22_row(ui, 300.0, 20).0.bar;
+                });
+                shapes = out.shapes.clone();
+                out.drop_without_applying_deltas();
+            }
+            let bar = bar.unwrap();
+            let fills: Vec<(Rect, Color32)> = shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) => Some((r.rect, r.fill)),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                fills
+                    .iter()
+                    .any(|&(r, c)| r == bar && c == track_color(&visuals)),
+                "dark {dark}: no themed track at {bar:?}"
+            );
+            assert!(
+                fills
+                    .iter()
+                    .any(|&(r, c)| bar.contains_rect(r) && c == THUMB_FILL),
+                "dark {dark}: no light-green thumb"
+            );
+        }
+    }
+
+    /// U-22 review: a click on the bar's arrow while the row is still animating towards a
+    /// smooth-scroll target is not lost (the bar's position wins, the animation stops).
+    #[test]
+    fn u22_bar_click_wins_over_a_running_scroll_animation() {
+        let mut h = Harness::new();
+        let kick = std::cell::Cell::new(false);
+        let first = std::cell::Cell::new(Rect::NOTHING);
+        let bar = std::cell::Cell::new(None);
+        let mut f = |ui: &mut egui::Ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        egui::pos2(100.0, 100.0),
+                        egui::vec2(300.0, 300.0),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let out = scroll_row(&mut child, egui::Id::unique("u22_anim"), |ui| {
+                if kick.replace(false) {
+                    // A 2-second smooth scroll by 1000 points to the right.
+                    ui.scroll_with_delta_animation(
+                        Vec2::new(-1000.0, 0.0),
+                        egui::style::ScrollAnimation::new(1000.0, egui::Rangef::new(2.0, 2.0)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    for k in 0..200 {
+                        let r = ui.add_sized([40.0, 24.0], egui::Button::new(format!("{k}")));
+                        if k == 0 {
+                            first.set(r.rect);
+                        }
+                    }
+                });
+            });
+            bar.set(out.bar);
+        };
+        h.frame(Vec::new(), &mut f);
+        h.frame(Vec::new(), &mut f);
+        let x0 = first.get().left();
+        kick.set(true);
+        h.frame(Vec::new(), &mut f);
+        let b = bar.get().unwrap();
+        let arrow = egui::pos2(b.right() - BAR / 2.0, b.center().y);
+        h.click(arrow, PointerButton::Primary, &mut f);
+        // Well past the end of the animation.
+        for _ in 0..60 {
+            h.frame(Vec::new(), &mut f);
+        }
+        let moved = x0 - first.get().left();
+        assert!(moved > 1.0, "the click scrolled: {moved}");
+        assert!(
+            moved < 500.0,
+            "the animation went on to its target after the click: {moved}"
+        );
     }
 }

@@ -312,6 +312,12 @@ pub struct SonogramView {
     /// The Remove DC offset button of the last frame (tests).
     #[cfg_attr(not(test), allow(dead_code))]
     last_dc_button: Rect,
+    /// Visible part of the lower toolbar's icon row and its scroll bar (U-22), last frame
+    /// (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_lower_row: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_lower_bar: Option<Rect>,
     /// The Spectrum button of the last frame (tests).
     #[cfg_attr(not(test), allow(dead_code))]
     last_spectrum_button: Rect,
@@ -459,6 +465,8 @@ impl SonogramView {
             wave_in_bottom: 0.0,
             last_wave_box: Rect::NOTHING,
             last_dc_button: Rect::NOTHING,
+            last_lower_row: Rect::NOTHING,
+            last_lower_bar: None,
             last_spectrum_button: Rect::NOTHING,
             info_on: false,
             hres: false,
@@ -787,6 +795,13 @@ impl SonogramView {
         self.last_dc_button
     }
 
+    /// Visible part of the lower toolbar's icon row and the scroll bar under it, shown only
+    /// when the row does not fit (U-22), as drawn in the last frame (tests).
+    #[cfg(test)]
+    pub fn last_lower_bar(&self) -> (Rect, Option<Rect>) {
+        (self.last_lower_row, self.last_lower_bar)
+    }
+
     /// The lower toolbar's Spectrum button of the last frame (tests).
     #[cfg(test)]
     pub fn last_spectrum_button(&self) -> Rect {
@@ -1006,8 +1021,14 @@ impl SonogramView {
         self.scrollbar(ui, plot);
         self.follow_markers(ui.ctx(), sel);
         lower(self, ui, sel, busy, &mut actions);
-        self.bottom_h =
-            (ui.cursor().top() - outer.bottom() + ui.spacing().item_spacing.y).max(30.0);
+        let bottom_h = (ui.cursor().top() - outer.bottom() + ui.spacing().item_spacing.y).max(30.0);
+        // The plot height of this frame used the last frame's `bottom_h`: when the part below
+        // the plot grows or shrinks (the toolbar's scroll bar appears or goes away, U-22),
+        // draw once more so the layout settles at once, not at the next input event.
+        if (bottom_h - self.bottom_h).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        self.bottom_h = bottom_h;
 
         // Parameter changes start a new generation; any change resumes a stopped computation.
         let params = self.params();
@@ -2716,253 +2737,253 @@ impl SonogramView {
             }
         };
         // One row, as in SA: narrow windows use a compact indicator and value field, and the
-        // row scrolls sideways if it still does not fit.
+        // row scrolls sideways if it still does not fit, with the program's scroll bar below
+        // the icons (U-22).
         self.compact_bar = ui.available_width() < 1250.0;
         let id = Id::unique(("sa_lower_bar", self.model_id));
-        egui::ScrollArea::horizontal()
-            .id_salt(id)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            self.zoom_tools(ui, sel, busy, actions);
-            // 6–7: playback (T-2).
-            if tool(
-                ui,
-                Icon::Play,
-                Some(6),
-                "Play the V fragment through the default audio device (the whole signal \
-                 without V markers; I/Q plays its real part). Any other function stops it.",
-                "",
-                Ok(()),
-            ) {
-                actions.push(ViewAction::Play);
-            }
-            let playing_ok = if self.playing {
-                Ok(())
-            } else {
-                Err("nothing is playing".to_string())
-            };
-            if tool(ui, Icon::StopPlay, Some(7), "Stop playback", "", playing_ok) {
-                actions.push(ViewAction::StopPlay);
-            }
-            // 8–10: band operations (T-3, T-5, T-4).
-            for (n, icon, kind) in [
-                (8, Icon::KeepBand, OpKind::Filter),
-                (9, Icon::RemoveRect, OpKind::RemoveRect),
-                (10, Icon::RemoveBand, OpKind::RemoveBand),
-            ] {
-                let mut op = Operation::new(kind);
-                op.params.transition_hz = Some(edge);
-                self.op_tool(ui, icon, Some(n), op, signal, sel, actions);
-            }
-            // Double half-wave detector (SA 6.2.1.2), left of the clock detectors.
-            self.op_tool(
-                ui,
-                Icon::DoubleHalfWave,
-                None,
-                Operation::new(OpKind::DoubleHalfWave),
-                signal,
-                sel,
-                actions,
-            );
-            // 11–12: clock detectors (T-6, T-7).
-            self.op_tool(
-                ui,
-                Icon::AmDet,
-                Some(11),
-                Operation::new(OpKind::Envelope),
-                signal,
-                sel,
-                actions,
-            );
-            self.op_tool(
-                ui,
-                Icon::ModAmDet,
-                Some(12),
-                Operation::new(OpKind::MfskClock),
-                signal,
-                sel,
-                actions,
-            );
-            self.op_tool(
-                ui,
-                Icon::Derivative,
-                None,
-                Operation::new(OpKind::Derivative),
-                signal,
-                sel,
-                actions,
-            );
-            // Spectrum of the V fragment (U-17, user request; SA has no such button — its
-            // spectrum viewer is PhasePlane's spectrum mode): next to the spectral modules
-            // 13–14, enabled exactly as Tools ▸ Spectrum (this window is a document window).
-            let r = ui.scope(|ui| {
-                tool(
+        let out = ui_kit::scroll_row(ui, id, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                self.zoom_tools(ui, sel, busy, actions);
+                // 6–7: playback (T-2).
+                if tool(
                     ui,
-                    Icon::Spectrum,
-                    None,
-                    crate::spectrum_view::SPECTRUM_TIP,
+                    Icon::Play,
+                    Some(6),
+                    "Play the V fragment through the default audio device (the whole signal \
+                 without V markers; I/Q plays its real part). Any other function stops it.",
                     "",
-                    crate::spectrum_view::spectrum_check(true),
-                )
-            });
-            self.last_spectrum_button = r.response.rect;
-            if r.inner {
-                actions.push(ViewAction::Spectrum);
-            }
-            // 13–14: Harmonics and PhasePlane.
-            if tool(
-                ui,
-                Icon::Xn,
-                Some(13),
-                "St^n: Harmonics module (involution X^N) of the V × H selection — opens the \
+                    Ok(()),
+                ) {
+                    actions.push(ViewAction::Play);
+                }
+                let playing_ok = if self.playing {
+                    Ok(())
+                } else {
+                    Err("nothing is playing".to_string())
+                };
+                if tool(ui, Icon::StopPlay, Some(7), "Stop playback", "", playing_ok) {
+                    actions.push(ViewAction::StopPlay);
+                }
+                // 8–10: band operations (T-3, T-5, T-4).
+                for (n, icon, kind) in [
+                    (8, Icon::KeepBand, OpKind::Filter),
+                    (9, Icon::RemoveRect, OpKind::RemoveRect),
+                    (10, Icon::RemoveBand, OpKind::RemoveBand),
+                ] {
+                    let mut op = Operation::new(kind);
+                    op.params.transition_hz = Some(edge);
+                    self.op_tool(ui, icon, Some(n), op, signal, sel, actions);
+                }
+                // Double half-wave detector (SA 6.2.1.2), left of the clock detectors.
+                self.op_tool(
+                    ui,
+                    Icon::DoubleHalfWave,
+                    None,
+                    Operation::new(OpKind::DoubleHalfWave),
+                    signal,
+                    sel,
+                    actions,
+                );
+                // 11–12: clock detectors (T-6, T-7).
+                self.op_tool(
+                    ui,
+                    Icon::AmDet,
+                    Some(11),
+                    Operation::new(OpKind::Envelope),
+                    signal,
+                    sel,
+                    actions,
+                );
+                self.op_tool(
+                    ui,
+                    Icon::ModAmDet,
+                    Some(12),
+                    Operation::new(OpKind::MfskClock),
+                    signal,
+                    sel,
+                    actions,
+                );
+                self.op_tool(
+                    ui,
+                    Icon::Derivative,
+                    None,
+                    Operation::new(OpKind::Derivative),
+                    signal,
+                    sel,
+                    actions,
+                );
+                // Spectrum of the V fragment (U-17, user request; SA has no such button — its
+                // spectrum viewer is PhasePlane's spectrum mode): next to the spectral modules
+                // 13–14, enabled exactly as Tools ▸ Spectrum (this window is a document window).
+                let r = ui.scope(|ui| {
+                    tool(
+                        ui,
+                        Icon::Spectrum,
+                        None,
+                        crate::spectrum_view::SPECTRUM_TIP,
+                        "",
+                        crate::spectrum_view::spectrum_check(true),
+                    )
+                });
+                self.last_spectrum_button = r.response.rect;
+                if r.inner {
+                    actions.push(ViewAction::Spectrum);
+                }
+                // 13–14: Harmonics and PhasePlane.
+                if tool(
+                    ui,
+                    Icon::Xn,
+                    Some(13),
+                    "St^n: Harmonics module (involution X^N) of the V × H selection — opens the \
                  (q) window; carrier = centre of the H markers, N = 2, recompute with St^n",
-                "V and H markers",
-                vh_check(),
-            ) {
-                actions.push(ViewAction::Harmonics);
-            }
-            if tool(
-                ui,
-                Icon::Ph,
-                Some(14),
-                "Ph: PhasePlane — phase viewer / PSK demodulator on the V × H selection; BR \
+                    "V and H markers",
+                    vh_check(),
+                ) {
+                    actions.push(ViewAction::Harmonics);
+                }
+                if tool(
+                    ui,
+                    Icon::Ph,
+                    Some(14),
+                    "Ph: PhasePlane — phase viewer / PSK demodulator on the V × H selection; BR \
                  and Carrier default to Br and Sc of the Info overlay",
-                "V and H markers",
-                vh_check(),
-            ) {
-                actions.push(ViewAction::PhasePlane);
-            }
-            // 15–16 and the later correlation / OFDM modules.
-            self.op_tool(
-                ui,
-                Icon::Acf,
-                Some(15),
-                Operation::new(OpKind::Acf),
-                signal,
-                sel,
-                actions,
-            );
-            if tool(
-                ui,
-                Icon::Aof,
-                Some(16),
-                "AOF — approximation by one frequency: a sliding block of the V × H \
+                    "V and H markers",
+                    vh_check(),
+                ) {
+                    actions.push(ViewAction::PhasePlane);
+                }
+                // 15–16 and the later correlation / OFDM modules.
+                self.op_tool(
+                    ui,
+                    Icon::Acf,
+                    Some(15),
+                    Operation::new(OpKind::Acf),
+                    signal,
+                    sel,
+                    actions,
+                );
+                if tool(
+                    ui,
+                    Icon::Aof,
+                    Some(16),
+                    "AOF — approximation by one frequency: a sliding block of the V × H \
                  selection is fitted by one tone; histogram mode gives the number of tones \
                  and spacing",
-                "V and H markers",
-                vh_check(),
-            ) {
-                actions.push(ViewAction::Aof);
-            }
-            let ccf = Operation::new(OpKind::Ccf);
-            if tool(
-                ui,
-                Icon::Ccf,
-                None,
-                OpKind::Ccf.tooltip(),
-                needs_text(OpKind::Ccf),
-                ccf.check(signal, sel),
-            ) {
-                actions.push(ViewAction::Ccf);
-            }
-            if tool(
-                ui,
-                Icon::Ofdm,
-                None,
-                "OFDM module on the V × H selection: Find CT (correlation triangle), ADP \
+                    "V and H markers",
+                    vh_check(),
+                ) {
+                    actions.push(ViewAction::Aof);
+                }
+                let ccf = Operation::new(OpKind::Ccf);
+                if tool(
+                    ui,
+                    Icon::Ccf,
+                    None,
+                    OpKind::Ccf.tooltip(),
+                    needs_text(OpKind::Ccf),
+                    ccf.check(signal, sel),
+                ) {
+                    actions.push(ViewAction::Ccf);
+                }
+                if tool(
+                    ui,
+                    Icon::Ofdm,
+                    None,
+                    "OFDM module on the V × H selection: Find CT (correlation triangle), ADP \
                  (exact Br, offset, channels), Calculator K, channel constellations. Keep 2–3 \
                  empty channels on each side of the H band and no pauses in the V fragment",
-                "V and H markers",
-                vh_check(),
-            ) {
-                actions.push(ViewAction::Ofdm);
-            }
-            let pd = Operation::new(OpKind::PhaseDetector);
-            if tool(
-                ui,
-                Icon::PhaseDet,
-                Some(17),
-                OpKind::PhaseDetector.tooltip(),
-                needs_text(OpKind::PhaseDetector),
-                pd.check(signal, sel),
-            ) {
-                actions.push(ViewAction::OpWave(pd));
-            }
-            // 18–22: signal preparation (T-13, T-14, T-15, T-16, T-17, T-18).
-            self.op_tool(
-                ui,
-                Icon::Limiter,
-                Some(18),
-                Operation::new(OpKind::Limiter),
-                signal,
-                sel,
-                actions,
-            );
-            self.op_tool(
-                ui,
-                Icon::IqReal,
-                Some(19),
-                Operation::new(OpKind::IqToReal),
-                signal,
-                sel,
-                actions,
-            );
-            for (n, icon, kind) in [
-                (20, Icon::ShiftDown, OpKind::ShiftDown),
-                (21, Icon::ShiftDownInv, OpKind::ShiftDownInverted),
-            ] {
-                let mut op = Operation::new(kind);
-                op.params.transition_hz = Some(edge);
-                self.op_tool(ui, icon, Some(n), op, signal, sel, actions);
-            }
-            let mut inv = Operation::new(OpKind::Invert);
-            inv.params.transition_hz = Some(edge);
-            self.op_tool(ui, Icon::Invert, None, inv, signal, sel, actions);
-            self.op_tool(
-                ui,
-                Icon::Copy,
-                Some(22),
-                Operation::new(OpKind::Copy),
-                signal,
-                sel,
-                actions,
-            );
-            // 23–25: R · value · S (T-19, T-20).
-            self.rs_controls(ui, sel, signal, edge, actions);
-            // Not an SA function (user request): Shift & resample to the H band, at the end.
-            ui.add_space(6.0);
-            self.op_tool(
-                ui,
-                Icon::ShiftResample,
-                None,
-                Operation::new(OpKind::ShiftResampleBand),
-                signal,
-                sel,
-                actions,
-            );
-            // Remove DC offset (U-1, user request): the same as Tools ▸ Lower toolbar ▸
-            // Remove DC offset.
-            let dc = Operation::new(OpKind::RemoveDc);
-            let check = dc.check(signal, sel);
-            let r = ui.scope(|ui| {
-                tool_key(
+                    "V and H markers",
+                    vh_check(),
+                ) {
+                    actions.push(ViewAction::Ofdm);
+                }
+                let pd = Operation::new(OpKind::PhaseDetector);
+                if tool(
                     ui,
-                    Icon::RemoveDc,
+                    Icon::PhaseDet,
+                    Some(17),
+                    OpKind::PhaseDetector.tooltip(),
+                    needs_text(OpKind::PhaseDetector),
+                    pd.check(signal, sel),
+                ) {
+                    actions.push(ViewAction::OpWave(pd));
+                }
+                // 18–22: signal preparation (T-13, T-14, T-15, T-16, T-17, T-18).
+                self.op_tool(
+                    ui,
+                    Icon::Limiter,
+                    Some(18),
+                    Operation::new(OpKind::Limiter),
+                    signal,
+                    sel,
+                    actions,
+                );
+                self.op_tool(
+                    ui,
+                    Icon::IqReal,
+                    Some(19),
+                    Operation::new(OpKind::IqToReal),
+                    signal,
+                    sel,
+                    actions,
+                );
+                for (n, icon, kind) in [
+                    (20, Icon::ShiftDown, OpKind::ShiftDown),
+                    (21, Icon::ShiftDownInv, OpKind::ShiftDownInverted),
+                ] {
+                    let mut op = Operation::new(kind);
+                    op.params.transition_hz = Some(edge);
+                    self.op_tool(ui, icon, Some(n), op, signal, sel, actions);
+                }
+                let mut inv = Operation::new(OpKind::Invert);
+                inv.params.transition_hz = Some(edge);
+                self.op_tool(ui, Icon::Invert, None, inv, signal, sel, actions);
+                self.op_tool(
+                    ui,
+                    Icon::Copy,
+                    Some(22),
+                    Operation::new(OpKind::Copy),
+                    signal,
+                    sel,
+                    actions,
+                );
+                // 23–25: R · value · S (T-19, T-20).
+                self.rs_controls(ui, sel, signal, edge, actions);
+                // Not an SA function (user request): Shift & resample to the H band, at the end.
+                ui.add_space(6.0);
+                self.op_tool(
+                    ui,
+                    Icon::ShiftResample,
                     None,
-                    "Remove DC offset: subtract the mean of the record (I and Q separately)",
-                    "",
-                    check,
-                    Some(Command::RemoveDc),
-                )
-            });
-            self.last_dc_button = r.response.rect;
-            if r.inner {
-                actions.push(ViewAction::Op(dc));
-            }
-        })
-            });
+                    Operation::new(OpKind::ShiftResampleBand),
+                    signal,
+                    sel,
+                    actions,
+                );
+                // Remove DC offset (U-1, user request): the same as Tools ▸ Lower toolbar ▸
+                // Remove DC offset.
+                let dc = Operation::new(OpKind::RemoveDc);
+                let check = dc.check(signal, sel);
+                let r = ui.scope(|ui| {
+                    tool_key(
+                        ui,
+                        Icon::RemoveDc,
+                        None,
+                        "Remove DC offset: subtract the mean of the record (I and Q separately)",
+                        "",
+                        check,
+                        Some(Command::RemoveDc),
+                    )
+                });
+                self.last_dc_button = r.response.rect;
+                if r.inner {
+                    actions.push(ViewAction::Op(dc));
+                }
+            })
+        });
+        self.last_lower_row = out.row;
+        self.last_lower_bar = out.bar;
     }
 
     /// `R · [value ▾] · S` (SA 6.2.1.8+): an editable combo whose list fills the value from
