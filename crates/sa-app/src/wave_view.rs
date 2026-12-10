@@ -259,6 +259,13 @@ pub struct WaveView {
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
+    /// The X, Y and CCF-overlay scale ticks of the last frame (U-21; empty without scales,
+    /// the third without a CCF overlay). The buffers are reused from frame to frame.
+    last_ticks: [Vec<crate::scales::Tick>; 3],
+    /// Rectangles of the X, Y and CCF labels drawn in the last frame, and of the Info panel
+    /// (U-21: labels never overlap each other or the panel).
+    last_labels: [Vec<Rect>; 3],
+    last_info: Option<Rect>,
     /// Buffers of the sinc reconstruction (U-9).
     sinc: crate::plot_util::SincScratch,
 }
@@ -403,6 +410,9 @@ impl WaveView {
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
+            last_ticks: [Vec::new(), Vec::new(), Vec::new()],
+            last_labels: [Vec::new(), Vec::new(), Vec::new()],
+            last_info: None,
             sinc: crate::plot_util::SincScratch::default(),
         }
     }
@@ -692,6 +702,18 @@ impl WaveView {
         self.locked = at;
     }
 
+    /// The plot rectangle of the last frame (tests).
+    #[cfg(test)]
+    pub fn plot_rect(&self) -> Rect {
+        self.last_canvas
+    }
+
+    /// The X and Y scale ticks of the last frame (tests; empty without scales, U-21).
+    #[cfg(test)]
+    pub fn scale_ticks_shown(&self) -> &[Vec<crate::scales::Tick>; 3] {
+        &self.last_ticks
+    }
+
     /// Markers moved by pans (U-13) since the last call: `(before, after)`; the app keeps
     /// them out of Undo.
     pub fn take_marker_follow(&mut self) -> Option<(Selection, Selection)> {
@@ -699,10 +721,16 @@ impl WaveView {
     }
 
     /// Time (s) or lag (ms) text of sample `i`.
-    fn x_text(&self, i: f64) -> String {
-        match self.mode {
-            WaveMode::Signal => format_mmss(i / self.sr),
-            WaveMode::Lag => lag_text(i / self.sr),
+    /// `fine`: a sample and a pixel are both shorter than 1 µs (a high sample rate zoomed in):
+    /// the text resolves nanoseconds so it agrees with the sub-µs scale labels (U-21);
+    /// otherwise the usual µs text.
+    fn x_text(&self, i: f64, fine: bool) -> String {
+        let t = i / self.sr;
+        match (self.mode, fine) {
+            (WaveMode::Signal, false) => format_mmss(t),
+            (WaveMode::Signal, true) => mmss_ns(t),
+            (WaveMode::Lag, false) => lag_text(t),
+            (WaveMode::Lag, true) => lag_text_ns(t),
         }
     }
 
@@ -1031,6 +1059,116 @@ impl WaveView {
         });
     }
 
+    /// Plot, X scale and Y scale rectangles in `outer` (the plot area with its scroll bars):
+    /// with `scales` (U-21) the Y scale is the [`crate::scales::AXIS_W`] strip left of the
+    /// plot and the X scale the [`crate::scales::AXIS_H`] strip between the plot and the
+    /// horizontal scroll bar; without, the plot is exactly what it was before the scales.
+    fn layout(outer: Rect, scales: bool) -> (Rect, Option<Rect>, Option<Rect>) {
+        use crate::scales::{AXIS_H, AXIS_W};
+        let (aw, ah) = if scales { (AXIS_W, AXIS_H) } else { (0.0, 0.0) };
+        // A very narrow / low area keeps at least a 1-point plot.
+        let right = outer.right() - ui_kit::BAR;
+        let bottom = outer.bottom() - ui_kit::BAR - ah;
+        let rect = Rect::from_min_max(
+            Pos2::new((outer.left() + aw).min(right - 1.0), outer.top()),
+            Pos2::new(right, bottom.max(outer.top() + 1.0)),
+        );
+        if !scales {
+            return (rect, None, None);
+        }
+        let xaxis = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.right(), rect.bottom() + ah),
+        );
+        let yaxis = Rect::from_min_max(
+            Pos2::new(outer.left(), rect.top()),
+            Pos2::new(rect.left(), rect.bottom()),
+        );
+        (rect, Some(xaxis), Some(yaxis))
+    }
+
+    /// Ticks of the X scale (time, or lag in lag mode) and the Y scale (value, or Hz after
+    /// the phase detector) of the plot `rect` with the view `v` and the vertical mapping
+    /// `ym` (U-21). A tick's position is exactly where the cursor read-out shows its value.
+    fn scale_ticks(&self, rect: Rect, v: HView, ym: YMap, out: &mut [Vec<crate::scales::Tick>; 3]) {
+        use crate::scales::{Tick, XUnit, YUnit, x_ticks, y_ticks};
+        let [xs, ys, cs] = out;
+        xs.clear();
+        ys.clear();
+        cs.clear();
+        // The CCF overlay's own correlation scale (W-7), at the plot's right edge.
+        if self.ccf.is_some() {
+            let (lo, hi) = self.ccf_range();
+            cs.extend(
+                y_ticks(YUnit::Value, lo, hi, rect.height())
+                    .into_iter()
+                    .map(|(val, label)| Tick {
+                        pos: ccf_y(rect, (lo, hi), val),
+                        value: val,
+                        label,
+                    }),
+            );
+        }
+        if self.sr > 0.0 {
+            let unit = match self.mode {
+                WaveMode::Signal => XUnit::Time,
+                WaveMode::Lag => XUnit::Lag,
+            };
+            let w = f64::from(rect.width());
+            let (lo, hi) = (v.x0 / self.sr, (v.x0 + w * v.spp) / self.sr);
+            xs.extend(
+                x_ticks(unit, lo, hi, rect.width())
+                    .into_iter()
+                    .map(|(t, label)| Tick {
+                        pos: rect.left() + ((t * self.sr - v.x0) / v.spp) as f32,
+                        value: t,
+                        label,
+                    }),
+            );
+        }
+        let unit = if self.hz_scale && self.mode == WaveMode::Signal {
+            YUnit::Hz
+        } else {
+            YUnit::Value
+        };
+        ys.extend(
+            y_ticks(unit, ym.v(rect.bottom()), ym.v(rect.top()), rect.height())
+                .into_iter()
+                .map(|(val, label)| Tick {
+                    pos: ym.y(val),
+                    value: val,
+                    label,
+                }),
+        );
+    }
+
+    /// Paint the X and Y scales (U-21) around the plot `rect`.
+    fn paint_scales(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        xaxis: Rect,
+        yaxis: Rect,
+        v: HView,
+        ym: YMap,
+    ) {
+        let mut ticks = std::mem::take(&mut self.last_ticks);
+        self.scale_ticks(rect, v, ym, &mut ticks);
+        self.last_labels[0] = crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
+        self.last_labels[1] = crate::scales::paint_y(ui, rect, yaxis, &ticks[1]);
+        // The CCF overlay's labels are painted after the Info panel, around it.
+        self.last_ticks = ticks;
+    }
+
+    /// Fixed vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
+    fn ccf_range(&self) -> (f64, f64) {
+        if self.kind == SignalKind::Complex {
+            (-0.05, 1.1)
+        } else {
+            (-1.1, 1.1)
+        }
+    }
+
     /// Width of the plot in the last frame (zoom buttons).
     fn last_width(&self) -> f64 {
         self.visible_px.max(100.0)
@@ -1045,10 +1183,10 @@ impl WaveView {
         signal: &Signal,
         actions: &mut Vec<ViewAction>,
     ) {
-        let rect = Rect::from_min_max(
-            outer.min,
-            Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR),
-        );
+        // Options ▸ Show scales (U-21): the Y scale left of the plot, the X scale between the
+        // plot and the horizontal scroll bar; off: the plot fills the space (as before).
+        let scales = crate::scales::show_scales(ui.ctx());
+        let (rect, xaxis, yaxis) = Self::layout(outer, scales);
         let w = f64::from(rect.width()).max(1.0);
         self.visible_px = w;
         let len = self.len.max(1);
@@ -1068,7 +1206,7 @@ impl WaveView {
             ui,
             ("wf_h", self.salt),
             Rect::from_min_max(
-                Pos2::new(rect.left(), rect.bottom()),
+                Pos2::new(rect.left(), xaxis.map_or(rect.bottom(), |a| a.bottom())),
                 Pos2::new(rect.right(), outer.bottom()),
             ),
             true,
@@ -1097,13 +1235,39 @@ impl WaveView {
             egui::Id::unique(("wf_canvas", self.salt)),
             Sense::click_and_drag(),
         );
+        // The scales (U-21): the X scale works the V markers as the top band (U-5) and
+        // takes a right click on a marker (lock, U-13); a double-click on either scale gives
+        // the full view (U-10). The Y scale has no markers.
+        let tresp = xaxis.map(|a| {
+            ui.interact(
+                a,
+                egui::Id::unique(("wf_xscale", self.salt)),
+                Sense::click_and_drag(),
+            )
+        });
+        let yresp = yaxis.map(|a| {
+            ui.interact(
+                a,
+                egui::Id::unique(("wf_yscale", self.salt)),
+                Sense::click(),
+            )
+        });
+        let on_scale =
+            |r: &Option<egui::Response>, f: fn(&egui::Response) -> bool| r.as_ref().is_some_and(f);
+        let scale_hovered =
+            on_scale(&tresp, egui::Response::hovered) || on_scale(&yresp, egui::Response::hovered);
         // Wheel / trackpad (U-10, as every plot): scroll pans, pinch or Cmd/Ctrl + wheel
-        // zooms at the cursor, Alt + wheel zooms the vertical scale; inside the signal.
-        let wheel = crate::plot_util::read_wheel(ui, resp.hovered());
+        // zooms at the cursor, Alt + wheel zooms the vertical scale; inside the signal. The
+        // same over the scales.
+        let wheel = crate::plot_util::read_wheel(ui, resp.hovered() || scale_hovered);
         if !wheel.is_idle() {
             let at = resp
                 .hover_pos()
-                .map_or(w / 2.0, |p| f64::from(p.x - rect.left()));
+                .or_else(|| {
+                    ui.input(|i| i.pointer.hover_pos())
+                        .filter(|_| scale_hovered)
+                })
+                .map_or(w / 2.0, |p| f64::from(p.x - rect.left()).clamp(0.0, w));
             if wheel.zoom_x != 1.0 || wheel.pan != 0.0 {
                 let v_before_spp = v.spp;
                 // At most 64 points per sample.
@@ -1296,9 +1460,8 @@ impl WaveView {
         }
         // CCF over the dimmed signal (full height ±1, I/Q: 0…1).
         if let Some(c) = &self.ccf {
-            let complex = self.kind == SignalKind::Complex;
-            let (lo, hi) = if complex { (-0.05, 1.1) } else { (-1.1, 1.1) };
-            let cy = |val: f64| rect.bottom() - ((val - lo) / (hi - lo)) as f32 * rect.height();
+            let range = self.ccf_range();
+            let cy = |val: f64| ccf_y(rect, range, val);
             let vals = &c.values;
             let raw = |i: usize| vals[i];
             let pts = decimate(
@@ -1384,8 +1547,20 @@ impl WaveView {
                 ));
             }
         }
+        // Scales (U-21), painted over the strips around the plot.
+        if let (Some(xa), Some(ya)) = (xaxis, yaxis) {
+            self.paint_scales(ui, rect, xa, ya, v, ym);
+        } else {
+            self.last_ticks.iter_mut().for_each(Vec::clear);
+            self.last_labels.iter_mut().for_each(Vec::clear);
+        }
         // Interaction.
-        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let tr = tresp.as_ref();
+        let pointer = resp
+            .interact_pointer_pos()
+            .or_else(|| tr.and_then(egui::Response::interact_pointer_pos))
+            .or(resp.hover_pos())
+            .or_else(|| tr.and_then(egui::Response::hover_pos));
         let hist_took = (self.sum || self.hz_scale)
             && self.mode == WaveMode::Signal
             && self.hist.interact(ui, &resp, ym);
@@ -1409,7 +1584,7 @@ impl WaveView {
         let mut marker_click = hist_took && resp.secondary_clicked();
         let mut unlocked_to = None;
         if !hist_took {
-            if resp.secondary_clicked()
+            if (resp.secondary_clicked() || tr.is_some_and(egui::Response::secondary_clicked))
                 && let Some(pp) = pointer
                 && let Some(t) = near_marker(pp.x)
             {
@@ -1443,7 +1618,8 @@ impl WaveView {
             }
             // The press point decides (egui reports the drag a few points later, which could
             // already be off the grabbed marker).
-            if resp.drag_started_by(PointerButton::Primary)
+            let scale_drag = tr.is_some_and(|r| r.drag_started_by(PointerButton::Primary));
+            if (resp.drag_started_by(PointerButton::Primary) || scale_drag)
                 && let Some(pp) = ui.input(|i| i.pointer.press_origin()).or(pointer)
             {
                 let at = s_of(pp.x);
@@ -1454,7 +1630,8 @@ impl WaveView {
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
                 // between them both; elsewhere (also on a marker line below the band) a drag
                 // sets a new pair. A locked marker stays put, as everywhere.
-                let in_band = pp.y <= rect.top() + TRI_BAND;
+                // The X scale under the plot works the same way (U-21).
+                let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
                 self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
@@ -1470,7 +1647,8 @@ impl WaveView {
                     _ => Some(one(at)),
                 };
             }
-            if resp.dragged_by(PointerButton::Primary)
+            if (resp.dragged_by(PointerButton::Primary)
+                || tr.is_some_and(|r| r.dragged_by(PointerButton::Primary)))
                 && let (Some(d), Some(pp)) = (self.drag, pointer)
             {
                 // Dragging past an edge scrolls the view.
@@ -1496,7 +1674,7 @@ impl WaveView {
                 };
                 ui.ctx().request_repaint();
             }
-            if resp.drag_stopped() {
+            if resp.drag_stopped() || tr.is_some_and(egui::Response::drag_stopped) {
                 self.drag = None;
             }
         }
@@ -1510,15 +1688,41 @@ impl WaveView {
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
-            self.readout = format!("{}   {:.6}", self.x_text(i as f64), ym.v(pp.y));
+            // Enough decimals to resolve one pixel (at least 6), so the read-out agrees
+            // with the finest scale labels (U-21).
+            let d = ((-ym.upp.abs().log10()).ceil() + 1.0).clamp(6.0, 15.0) as usize;
+            let fine = 1.0 / self.sr < 1e-6 && v0.spp / self.sr < 1e-6;
+            self.readout = format!("{}   {:.d$}", self.x_text(i as f64, fine), ym.v(pp.y));
+            if self.ccf.is_some() {
+                // The CCF overlay's scale value at the pointer (its right-edge labels).
+                let (lo, hi) = self.ccf_range();
+                let c = lo + f64::from((rect.bottom() - pp.y) / rect.height().max(1.0)) * (hi - lo);
+                self.readout.push_str(&format!("   CCF {c:.4}"));
+            }
         }
-        self.set_cursor(ui, &resp, sel, ym, x_of);
+        let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
+        let scale_hover = tr.and_then(egui::Response::hover_pos);
+        self.set_cursor(ui, &resp, scale_hover, dragging, sel, ym, x_of);
         self.view = Some(v);
-        // Info overlay.
-        if self.info {
-            let lines = self.info_lines(sel, ym);
-            crate::info_overlay::paint_lines(&p, rect, &lines);
+        // Double-click on a scale: the full view (U-10, as the other windows' scales).
+        if on_scale(&tresp, egui::Response::double_clicked)
+            || on_scale(&yresp, egui::Response::double_clicked)
+        {
+            self.full_view();
         }
+        // Info overlay.
+        self.last_info = if self.info {
+            let lines = self.info_lines(sel, ym);
+            crate::info_overlay::paint_lines(&p, rect, &lines)
+        } else {
+            None
+        };
+        // The CCF overlay's correlation labels (U-21), kept clear of the Info panel.
+        self.last_labels[2] = if self.last_ticks[2].is_empty() {
+            Vec::new()
+        } else {
+            crate::scales::paint_overlay_y(ui, rect, &self.last_ticks[2], CCF_COLOR, self.last_info)
+        };
         if self.sum && self.mode == WaveMode::Signal {
             for a in self.hist.label_ui(ui, rect, self.hz_scale) {
                 match a {
@@ -1708,53 +1912,72 @@ impl WaveView {
     /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
     /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
     /// markers). Uses the same pick distances as the mouse handling in [`Self::canvas`].
+    #[allow(clippy::too_many_arguments)]
     fn set_cursor(
         &self,
         ui: &egui::Ui,
         resp: &egui::Response,
+        scale_hover: Option<Pos2>,
+        dragging: bool,
         sel: &Selection,
         ym: YMap,
         x_of: impl Fn(f64) -> f32,
     ) {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
         let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
-        let hit = resp.hover_pos().map(|pp| {
-            if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
-                return if fixed {
-                    PlotHit::Locked
-                } else {
-                    PlotHit::HMarker
-                };
-            }
+        let rect = self.last_canvas;
+        // The X scale (U-21) as the sonogram's time scale: NotAllowed on the locked marker,
+        // resize on a marker and elsewhere (a drag sets a new pair, or with a locked marker
+        // the other end), grab between the markers (a drag moves both).
+        let scale_hit = scale_hover.map(|pp| {
             let Some((s, e)) = sel.time else {
-                return PlotHit::Select;
+                return PlotHit::VMarker;
             };
-            let rect = self.last_canvas;
-            // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
-            // line (U-13): crosshair.
-            if pp.y > rect.top() + TRI_BAND {
-                return PlotHit::Select;
-            }
             let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
             match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
                 Some(t) if self.locked == Some(t) => PlotHit::Locked,
-                Some(_) => PlotHit::VMarker,
-                // The top band of the triangles between the markers: a drag moves both
-                // (U-5), the same condition as the drag start in `canvas`.
-                None if self.locked.is_none()
-                    && pp.y <= rect.top() + TRI_BAND
-                    && pp.x > xs[0]
-                    && pp.x < xs[1] =>
-                {
-                    PlotHit::Pair
-                }
-                None => PlotHit::Select,
+                None if self.locked.is_none() && pp.x > xs[0] && pp.x < xs[1] => PlotHit::Pair,
+                _ => PlotHit::VMarker,
             }
+        });
+        let hit = scale_hit.or_else(|| {
+            resp.hover_pos().map(|pp| {
+                if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
+                    return if fixed {
+                        PlotHit::Locked
+                    } else {
+                        PlotHit::HMarker
+                    };
+                }
+                let Some((s, e)) = sel.time else {
+                    return PlotHit::Select;
+                };
+                // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
+                // line (U-13): crosshair.
+                if pp.y > rect.top() + TRI_BAND {
+                    return PlotHit::Select;
+                }
+                let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
+                match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
+                    Some(t) if self.locked == Some(t) => PlotHit::Locked,
+                    Some(_) => PlotHit::VMarker,
+                    // The top band of the triangles between the markers: a drag moves both
+                    // (U-5), the same condition as the drag start in `canvas`.
+                    None if self.locked.is_none()
+                        && pp.y <= rect.top() + TRI_BAND
+                        && pp.x > xs[0]
+                        && pp.x < xs[1] =>
+                    {
+                        PlotHit::Pair
+                    }
+                    None => PlotHit::Select,
+                }
+            })
         });
         let drag = if hist_on && self.hist.dragging() {
             Some(PlotDrag::HMarker)
         } else {
-            self.drag.filter(|_| resp.dragged()).map(|d| match d.both {
+            self.drag.filter(|_| dragging).map(|d| match d.both {
                 Some(_) => PlotDrag::Pair,
                 None => PlotDrag::VMarker,
             })
@@ -1771,6 +1994,11 @@ fn marker_x(rect: Rect, x: f32, locked: bool) -> f32 {
     } else {
         x
     }
+}
+
+/// Screen y of the CCF value `val` in the plot `rect` with the overlay's range `(lo, hi)`.
+fn ccf_y(rect: Rect, (lo, hi): (f64, f64), val: f64) -> f32 {
+    rect.bottom() - ((val - lo) / (hi - lo)) as f32 * rect.height()
 }
 
 /// A lower-toolbar operation button (disabled with the reason when `check` fails).
@@ -1790,6 +2018,30 @@ fn op_tool(
     };
     if ui_kit::tool(ui, check.is_ok(), label, &tip).clicked() {
         actions.push(ViewAction::OpWave(*op));
+    }
+}
+
+/// `format_mmss` with a nanosecond group: `"00:05.000.300.400"` (U-21, high sample rates).
+pub fn mmss_ns(t: f64) -> String {
+    if !t.is_finite() {
+        return format_mmss(t);
+    }
+    let n = (t.abs() * 1e9).round();
+    let us = (n / 1000.0).floor();
+    let ns = n - us * 1000.0;
+    format!(
+        "{}{}.{ns:03.0}",
+        if t < 0.0 && n > 0.0 { "-" } else { "" },
+        format_mmss(us * 1e-6)
+    )
+}
+
+/// [`lag_text`] with ns resolution: `"0.300400 ms"` (U-21, high sample rates).
+pub fn lag_text_ns(t: f64) -> String {
+    if t.abs() >= 10.0 {
+        format!("{} s", trim_num(t, 9))
+    } else {
+        format!("{:.6} ms", t * 1000.0)
     }
 }
 
@@ -1850,6 +2102,16 @@ mod tests {
         assert_eq!(p[1].lag, 200);
         assert_eq!(lag_text(0.0123456), "12.346 ms");
         assert_eq!(lag_text(12.5), "12.5 s");
+    }
+
+    /// U-21: the X read-out of a high sample rate zoomed in resolves nanoseconds.
+    #[test]
+    fn ns_readout_texts() {
+        assert_eq!(mmss_ns(5.000_300_4), "00:05.000.300.400");
+        assert_eq!(mmss_ns(65.000_000_999_6), "01:05.000.001.000");
+        assert_eq!(mmss_ns(-0.000_000_05), "-00:00.000.000.050");
+        assert_eq!(lag_text_ns(0.000_300_4), "0.300400 ms");
+        assert_eq!(lag_text_ns(12.5), "12.5 s");
     }
 
     #[test]
@@ -2449,5 +2711,531 @@ mod tests {
         let c = at(&mut h, &mut f, q + Vec2::new(20.0, 8.0));
         drop(f);
         assert_ne!(c, CursorIcon::Crosshair, "the popup is on top");
+    }
+    // ------------------------------------------------------------------ U-21 scales
+
+    /// Seconds of a `format_mmss` text (`"mm:ss.mmm.uuu"`).
+    fn parse_mmss(t: &str) -> f64 {
+        let (neg, t) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+        let (m, rest) = t.split_once(':').unwrap();
+        let p: Vec<&str> = rest.split('.').collect();
+        let v = m.parse::<f64>().unwrap() * 60.0
+            + p[0].parse::<f64>().unwrap()
+            + p[1].parse::<f64>().unwrap() * 1e-3
+            + p[2].parse::<f64>().unwrap() * 1e-6
+            + p.get(3).map_or(0.0, |ns| ns.parse::<f64>().unwrap() * 1e-9);
+        if neg { -v } else { v }
+    }
+
+    /// Half the last digit of an X read-out text (s): µs texts 0.5e-6, ns texts 0.5e-9.
+    fn x_res(x: &str) -> f64 {
+        if let Some(ms) = x.strip_suffix(" ms") {
+            let d = ms.split('.').nth(1).map_or(0, str::len);
+            0.5 * 10f64.powi(-(d as i32)) * 1e-3
+        } else if x.contains(':') && x.split('.').count() == 4 {
+            0.5e-9
+        } else {
+            0.5e-6
+        }
+    }
+
+    /// Seconds of a `lag_text` text (`"12.345 ms"` / `"12.5 s"`).
+    fn parse_lag(t: &str) -> f64 {
+        match t.strip_suffix(" ms") {
+            Some(ms) => ms.parse::<f64>().unwrap() * 1e-3,
+            None => t.strip_suffix(" s").unwrap().parse().unwrap(),
+        }
+    }
+
+    /// Draw `w` for a few frames.
+    fn settle(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        s: &Signal,
+    ) {
+        // The overview job sets the value range (the vertical mapping): wait for it.
+        let t0 = std::time::Instant::now();
+        while !w.is_settled() {
+            assert!(t0.elapsed().as_secs() < 30, "overview job");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, s);
+        };
+        for _ in 0..4 {
+            h.frame(Vec::new(), &mut f);
+        }
+    }
+
+    /// The cursor read-out `(x text, value)` with the pointer at `p`.
+    fn readout_at(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        s: &Signal,
+        p: Pos2,
+    ) -> (String, f64, Option<f64>) {
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, s);
+        };
+        h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let parts: Vec<&str> = w.readout.split("   ").collect();
+        assert!(parts.len() >= 2, "read-out {}", w.readout);
+        let ccf = parts
+            .get(2)
+            .map(|c| c.strip_prefix("CCF ").unwrap().parse().unwrap());
+        (parts[0].to_string(), parts[1].trim().parse().unwrap(), ccf)
+    }
+
+    /// Every label of `ticks` parses back within half the grid step of its value.
+    fn check_labels(ticks: &[crate::scales::Tick]) {
+        if ticks.len() < 2 {
+            return;
+        }
+        let step = (ticks[1].value - ticks[0].value).abs();
+        assert!(
+            ticks.windows(2).all(|k| k[0].label != k[1].label),
+            "labels repeat: {ticks:?}"
+        );
+        for t in ticks {
+            let back = crate::scales::parse_label(&t.label);
+            assert!(
+                (back - t.value).abs() <= step / 2.0,
+                "label {} vs value {} (step {step})",
+                t.label,
+                t.value
+            );
+        }
+    }
+
+    /// Check every tick of the scales against the cursor read-out at its position: the X
+    /// value within a sample, the Y value within half a pixel, the CCF overlay's ticks against
+    /// the read-out's CCF value; every label parses back within half a step (U-21). Returns
+    /// the ticks.
+    fn check_ticks_against_readout(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        s: &Signal,
+        parse_x: fn(&str) -> f64,
+    ) -> [Vec<crate::scales::Tick>; 3] {
+        settle(h, w, sel, s);
+        let ticks = w.last_ticks.clone();
+        let r = w.last_canvas;
+        assert!(ticks[0].len() >= 2 && ticks[1].len() >= 2, "{ticks:?}");
+        ticks.iter().for_each(|t| check_labels(t));
+        let sr = w.sr;
+        let per_px = |y: &[crate::scales::Tick]| {
+            (y[1].value - y[0].value).abs() / f64::from((y[1].pos - y[0].pos).abs())
+        };
+        for t in &ticks[0] {
+            if t.pos < r.left() + 1.0 || t.pos > r.right() - 1.0 {
+                continue;
+            }
+            let (x, ..) = readout_at(h, w, sel, s, Pos2::new(t.pos, r.center().y + 7.0));
+            let got = parse_x(&x);
+            assert!(
+                (got - t.value).abs() <= 0.5 / sr + x_res(&x) + 1e-12,
+                "X tick {} ({}) vs read-out {x}",
+                t.label,
+                t.value
+            );
+        }
+        for (k, tol) in [(1, per_px(&ticks[1])), (2, 0.0)] {
+            let tol = if k == 2 && ticks[2].len() >= 2 {
+                per_px(&ticks[2]) * 0.6 + 6e-5
+            } else {
+                tol * 0.6
+            };
+            for t in &ticks[k] {
+                if t.pos < r.top() + 1.0 || t.pos > r.bottom() - 1.0 {
+                    continue;
+                }
+                let (_, v, c) = readout_at(h, w, sel, s, Pos2::new(r.center().x + 3.0, t.pos));
+                let got = if k == 1 { v } else { c.expect("CCF read-out") };
+                // The read-out's own rounding: at least 6 decimals, finer than a pixel.
+                let round = if k == 1 { 0.5e-6_f64.min(tol) } else { 0.0 };
+                assert!(
+                    (got - t.value).abs() <= tol + round,
+                    "tick {} ({}) of scale {k} vs read-out {got} (tol {tol})",
+                    t.label,
+                    t.value
+                );
+            }
+        }
+        ticks
+    }
+
+    /// U-21: the WF time and amplitude scales agree with the cursor read-out, also after the
+    /// vertical zoom and the right scroll bar's offset; a pan moves the time ticks; after
+    /// the phase detector the Y scale is in Hz.
+    #[test]
+    fn wf_scales_agree_with_the_readout() {
+        let x: Vec<f32> = (0..8000).map(|k| 0.7 * (k as f32 * 0.05).sin()).collect();
+        let s = Signal::new(x.into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((0.2, 0.6));
+        let mut sel = Selection::default();
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[0].iter().all(|k| k.label.ends_with(" s")), "{:?}", t[0]);
+        assert!(
+            t[0].iter().any(|k| (k.value - 0.4).abs() < 1e-9),
+            "{:?}",
+            t[0]
+        );
+        assert!(t[1].iter().any(|k| k.value == 0.0), "zero on the scale");
+        // Vertical zoom and offset (▲▼ / the right scroll bar).
+        w.vzoom = 4.0;
+        w.vpos = 0.3;
+        let t2 = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert_ne!(
+            t2[1].iter().map(|k| k.value).collect::<Vec<_>>(),
+            t[1].iter().map(|k| k.value).collect::<Vec<_>>(),
+            "the Y scale follows vzoom / vpos"
+        );
+        // A pan moves the time ticks.
+        w.set_time_span((0.5, 0.9));
+        let t3 = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(
+            t3[0]
+                .iter()
+                .all(|k| k.value >= 0.5 - 1e-9 && k.value <= 0.9 + 1e-9),
+            "{:?}",
+            t3[0]
+        );
+        // Phase-detector output: Hz.
+        let hz: Vec<f32> = (0..8000)
+            .map(|k| 1500.0 + 400.0 * (k as f32 * 0.01).sin())
+            .collect();
+        let s = Signal::new(hz.into(), 8000.0, "pd");
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        w.hz_scale = true;
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[1].iter().all(|k| k.label.ends_with("Hz")), "{:?}", t[1]);
+        assert!(t[1].iter().any(|k| k.value == 1500.0), "{:?}", t[1]);
+    }
+
+    /// U-21 at the extremes: a 2 MHz recording zoomed in to 64 points per sample (a sub-µs
+    /// grid), a constant signal (its Y range is ±1e-7 around the value), and a CCF overlay with
+    /// its own correlation scale at the right edge; every scale agrees with the read-out and
+    /// every label is distinct and exact.
+    #[test]
+    fn scales_at_high_rate_constant_signal_and_ccf() {
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default();
+        let x: Vec<f32> = (0..200_000).map(|k| (k as f32 * 0.3).sin()).collect();
+        let s = Signal::new(x.into(), 2e6, "fast");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((0.05, 0.05 + 1e-6));
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert_eq!(w.view.unwrap().spp, 1.0 / 64.0, "64 points per sample");
+        assert!(
+            t[0].iter().all(|k| k.label.len() > "0.050000 s".len()),
+            "sub-µs labels: {:?}",
+            t[0]
+        );
+        // A constant signal.
+        let s = Signal::new(vec![0.1f32; 8000].into(), 8000.0, "dc");
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(
+            t[1].iter().all(|k| (k.value - 0.1).abs() < 1e-6),
+            "{:?}",
+            t[1]
+        );
+        // A CCF overlay: its own right-edge scale, the signal's on the left.
+        let x: Vec<f32> = (0..8000).map(|k| 3.0 * (k as f32 * 0.05).sin()).collect();
+        let s = Signal::new(x.into(), 8000.0, "sig");
+        let vals: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.01).cos()).collect();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        let mut w = WaveView::new(3, &s, WaveMode::Signal);
+        w.ccf = Some(CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag: (100, 400),
+        });
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[2].len() >= 3, "CCF ticks {:?}", t[2]);
+        assert!(t[2].iter().any(|k| k.value == 0.0), "{:?}", t[2]);
+        assert!(t[2].iter().all(|k| k.value.abs() <= 1.1), "{:?}", t[2]);
+        assert!(
+            t[1].iter().any(|k| k.value.abs() > 1.5),
+            "the left scale is the signal's: {:?}",
+            t[1]
+        );
+        // Without the overlay its ticks are gone.
+        w.ccf = None;
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[2].is_empty());
+    }
+
+    /// U-21: labels never overlap — at 10 MHz zoomed to 64 points per sample the long sub-µs
+    /// time labels are thinned out — and the CCF overlay's labels stay clear of the Info panel.
+    #[test]
+    fn labels_never_overlap_and_avoid_the_info_panel() {
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default();
+        let apart = |rs: &[Rect]| {
+            rs.windows(2)
+                .all(|w| !w[0].intersects(w[1]) && w[0].min != w[1].min)
+        };
+        let x: Vec<f32> = (0..400_000).map(|k| (k as f32 * 0.3).sin()).collect();
+        let s = Signal::new(x.into(), 1e7, "fast");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((0.012_345_6, 0.012_345_6 + 1e-7));
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert_eq!(w.view.unwrap().spp, 1.0 / 64.0);
+        assert!(w.last_labels[0].len() >= 2, "{:?}", w.last_ticks[0]);
+        assert!(apart(&w.last_labels[0]), "{:?}", w.last_labels[0]);
+        assert!(apart(&w.last_labels[1]), "{:?}", w.last_labels[1]);
+        // CCF overlay with the Info panel (top right).
+        let x: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.05).sin()).collect();
+        let s = Signal::new(x.into(), 8000.0, "sig");
+        let vals: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.01).cos()).collect();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        w.ccf = Some(CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag: (100, 400),
+        });
+        settle(&mut h, &mut w, &mut sel, &s);
+        let all = w.last_labels[2].len();
+        assert!(
+            all >= 3 && apart(&w.last_labels[2]),
+            "{:?}",
+            w.last_labels[2]
+        );
+        w.info = true;
+        settle(&mut h, &mut w, &mut sel, &s);
+        let info = w.last_info.expect("Info panel");
+        assert!(
+            w.last_labels[2].iter().all(|r| !r.intersects(info)),
+            "{info:?} {:?}",
+            w.last_labels[2]
+        );
+        assert!(
+            w.last_labels[2].len() < all,
+            "the labels under the panel are left out"
+        );
+    }
+
+    /// U-21: in lag mode (ACF / CCF) X is the lag in ms and Y the correlation value, both as
+    /// the read-out.
+    #[test]
+    fn lag_scales_agree_with_the_readout() {
+        let r: Vec<f32> = (0..4000)
+            .map(|k| {
+                let t = k as f32 / 100.0;
+                (std::f32::consts::TAU * t).cos() * (-t / 10.0).exp()
+            })
+            .collect();
+        let s = Signal::new(r.into(), 8000.0, "acf");
+        let mut w = WaveView::new(1, &s, WaveMode::Lag);
+        let mut sel = Selection::default();
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_lag);
+        assert!(t[0].iter().all(|k| k.label.ends_with(" ms")), "{:?}", t[0]);
+        assert_eq!(t[0][0].label, "0 ms");
+        assert!(t[1].iter().any(|k| k.label == "0.4"), "{:?}", t[1]);
+    }
+
+    /// U-21: with the option off the plot is exactly the area of the layout without scales
+    /// (outer minus the scroll bars) and no ticks are kept; on, the plot gives the Y scale
+    /// its width on the left and the X scale its height at the bottom.
+    #[test]
+    fn scales_option_layout() {
+        use crate::scales::{AXIS_H, AXIS_W};
+        let outer = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(600.0, 300.0));
+        let (r, x, y) = WaveView::layout(outer, false);
+        assert_eq!(
+            r,
+            Rect::from_min_max(
+                outer.min,
+                Pos2::new(outer.right() - ui_kit::BAR, outer.bottom() - ui_kit::BAR)
+            )
+        );
+        assert!(x.is_none() && y.is_none());
+        let (on, x, y) = WaveView::layout(outer, true);
+        let (x, y) = (x.unwrap(), y.unwrap());
+        assert_eq!(on.left(), r.left() + AXIS_W);
+        assert_eq!(on.bottom(), r.bottom() - AXIS_H);
+        assert_eq!((on.top(), on.right()), (r.top(), r.right()));
+        assert_eq!(x.min, Pos2::new(on.left(), on.bottom()));
+        assert_eq!(x.max, Pos2::new(on.right(), r.bottom()));
+        assert_eq!(y.min, Pos2::new(outer.left(), on.top()));
+        assert_eq!(y.max, Pos2::new(on.left(), on.bottom()));
+        // Tiny areas never give an inverted plot.
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(50.0, 20.0));
+        let (t, ..) = WaveView::layout(tiny, true);
+        assert!(t.width() >= 1.0 && t.height() >= 1.0, "{t:?}");
+        // In a window: switching the option changes the plot at once.
+        let s = Signal::new(vec![0.1f32; 8000].into(), 8000.0, "t");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut sel = Selection::default();
+        let mut h = crate::ui_kit::harness::Harness::new();
+        settle(&mut h, &mut w, &mut sel, &s);
+        let r_on = w.last_canvas;
+        assert!(!w.last_ticks[0].is_empty());
+        crate::scales::set_show_scales(&h.ctx, false);
+        settle(&mut h, &mut w, &mut sel, &s);
+        let r_off = w.last_canvas;
+        assert_eq!(r_off.left(), r_on.left() - AXIS_W);
+        assert_eq!(r_off.bottom(), r_on.bottom() + AXIS_H);
+        assert_eq!((r_off.top(), r_off.right()), (r_on.top(), r_on.right()));
+        assert!(w.last_ticks.iter().all(Vec::is_empty));
+    }
+
+    /// One left drag from `p0` to `p1` in a few steps.
+    fn drag_in(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        s: &Signal,
+        p0: Pos2,
+        p1: Pos2,
+    ) {
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, s);
+        };
+        h.frame(vec![egui::Event::PointerMoved(p0)], &mut f);
+        h.frame(vec![btn(p0, true)], &mut f);
+        for k in 1..=5 {
+            let q = p0 + (p1 - p0) * (k as f32 / 5.0);
+            h.frame(vec![egui::Event::PointerMoved(q)], &mut f);
+        }
+        h.frame(vec![btn(p1, false)], &mut f);
+        h.frame(Vec::new(), &mut f);
+    }
+
+    /// The mouse cursor with the pointer at `p`.
+    fn cursor_at(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        s: &Signal,
+        p: Pos2,
+    ) -> egui::CursorIcon {
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, s);
+        };
+        h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        h.cursor
+    }
+
+    /// U-21 with U-5 / U-13 / U-14 on the X scale: a drag between the markers moves both, on
+    /// a marker only it, elsewhere a new pair; a right click on a marker locks it without the
+    /// popup; a locked marker anchors; cursors as on the sonogram's time scale.
+    #[test]
+    fn x_scale_works_the_markers() {
+        use egui::CursorIcon;
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let ya = r.bottom() + crate::scales::AXIS_H / 2.0;
+        let v = w.view.unwrap();
+        let x_at = |i: usize| r.left() + ((i as f64 - v.x0) / v.spp) as f32;
+        let at = |i: usize| Pos2::new(x_at(i), ya);
+        assert_eq!(
+            cursor_at(&mut h, &mut w, &mut sel, &s, at(22_000)),
+            CursorIcon::Grab
+        );
+        for i in [24_000, 28_000] {
+            assert_eq!(
+                cursor_at(&mut h, &mut w, &mut sel, &s, at(i)),
+                CursorIcon::ResizeHorizontal
+            );
+        }
+        // Between: both move, dT kept.
+        let p0 = at(22_000);
+        drag_in(&mut h, &mut w, &mut sel, &s, p0, p0 + Vec2::new(100.0, 0.0));
+        let (a, b) = sel.time.unwrap();
+        assert_eq!(b - a, 4000, "both moved");
+        assert!(a > 20_500, "moved right: {a}");
+        // On a marker: only it.
+        let p0 = at(b);
+        drag_in(&mut h, &mut w, &mut sel, &s, p0, p0 + Vec2::new(40.0, 0.0));
+        let (a2, b2) = sel.time.unwrap();
+        assert_eq!(a2, a);
+        assert!(b2 > b, "{b2} > {b}");
+        // Elsewhere: a new pair from the press.
+        let p0 = at(30_000);
+        drag_in(&mut h, &mut w, &mut sel, &s, p0, p0 + Vec2::new(60.0, 0.0));
+        let (a3, b3) = sel.time.unwrap();
+        assert!(
+            a3.abs_diff(30_000) <= 12 && b3 > a3 + 100,
+            "new pair {a3}..{b3}"
+        );
+        // A right click on a marker on the scale locks it, no popup.
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.click(at(a3), PointerButton::Secondary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert_eq!(w.locked, Some(a3));
+        assert!(!egui::Popup::is_any_open(&h.ctx), "no popup");
+        assert_eq!(
+            cursor_at(&mut h, &mut w, &mut sel, &s, at(a3)),
+            CursorIcon::NotAllowed
+        );
+        // The locked marker anchors a drag between the markers too.
+        let p0 = at((a3 + b3) / 2);
+        drag_in(&mut h, &mut w, &mut sel, &s, p0, p0 + Vec2::new(80.0, 0.0));
+        let (a4, b4) = sel.time.unwrap();
+        assert_eq!(a4, a3, "locked marker kept");
+        assert!(b4 > b3, "the other end follows: {b4}");
+    }
+
+    /// U-21 with U-10: the wheel over a scale pans as over the plot; a double-click on the X
+    /// or the Y scale gives the full view and keeps the markers.
+    #[test]
+    fn scales_wheel_and_double_click() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let ya = r.bottom() + crate::scales::AXIS_H / 2.0;
+        let x0 = w.view.unwrap().x0;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(u13_wheel(Pos2::new(r.center().x, ya), -200.0), &mut f);
+        for _ in 0..20 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert!(w.view.unwrap().x0 > x0 + 100.0, "panned from the scale");
+        for p in [
+            Pos2::new(r.center().x, ya),
+            Pos2::new(r.left() - 30.0, r.center().y),
+        ] {
+            w.set_time_span((2.0, 4.0));
+            settle(&mut h, &mut w, &mut sel, &s);
+            assert!(w.time_span().is_some(), "zoomed");
+            let before = sel;
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, &mut sel, &s);
+            };
+            h.click(p, PointerButton::Primary, &mut f);
+            h.click(p, PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+            h.frame(Vec::new(), &mut f);
+            drop(f);
+            assert_eq!(
+                w.time_span(),
+                None,
+                "full view after a double-click at {p:?}"
+            );
+            assert_eq!(sel, before, "the markers stay");
+        }
     }
 }

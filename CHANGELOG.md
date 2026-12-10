@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **Scales in the WaveForm and ACF / CCF windows** (U-21, GitHub issue #13). The WaveForm window has a time scale under the plot (labelled as the sonogram's time scale) and an amplitude scale left of it (in Hz after the phase detector); they follow scrolling, zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll bar's offset. In the ACF window the lower scale is the lag in ms and the left one the correlation value; a CCF drawn over a signal gets its own correlation labels at the right edge of the plot, in the CCF colour, and the cursor read-out adds the CCF value. The sonogram's frequency scale has fewer, better spaced labels (one per 64 points, as the new scales), and fine time grids (high sample rates, deep zoom) no longer show repeated labels. The time scale works the V markers like the band of the ▼ triangles (drag on a marker moves it, between the markers moves both, elsewhere sets a new pair; right click on a marker fixes it), a double-click on a scale shows the full view. **Options ▸ Show scales** (on by default, remembered) hides them in every such window. The Harmonics window keeps its time and frequency scales as before.
+
 ### Fixed
 - **Lower toolbar scroll bar below the icons** (U-22, GitHub issue #16). In a window too narrow for the sonogram's lower toolbar, the bar that scrolls the icons sideways appeared on hover as a black strip over the bottom of the icons. It is now the program's usual scroll bar (arrows, light-green thumb, light / dark theme colours), placed under the icons, and shown only while the icons do not fit; a wide window looks as before. A sideways wheel / trackpad swipe over the toolbar still scrolls it.
 

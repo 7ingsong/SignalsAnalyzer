@@ -345,9 +345,9 @@ pub fn panel(painter: &egui::Painter, plot: Rect, size: Vec2) -> Option<Rect> {
 }
 
 /// An Info block of plain text lines (WaveForm / VMW), monospace so the values line up.
-pub fn paint_lines(painter: &egui::Painter, plot: Rect, lines: &[String]) {
+pub fn paint_lines(painter: &egui::Painter, plot: Rect, lines: &[String]) -> Option<Rect> {
     if lines.is_empty() {
-        return;
+        return None;
     }
     let font = egui::FontId::monospace(12.0);
     let galleys: Vec<_> = lines
@@ -357,9 +357,7 @@ pub fn paint_lines(painter: &egui::Painter, plot: Rect, lines: &[String]) {
     let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 12.0;
     let lh = galleys.first().map_or(14.0, |g| g.size().y);
     let h = lh * galleys.len() as f32 + 8.0;
-    let Some(r) = panel(painter, plot, Vec2::new(w, h)) else {
-        return;
-    };
+    let r = panel(painter, plot, Vec2::new(w, h))?;
     for (k, g) in galleys.into_iter().enumerate() {
         painter.galley(
             pos2(r.left() + 6.0, r.top() + 4.0 + k as f32 * lh),
@@ -367,6 +365,7 @@ pub fn paint_lines(painter: &egui::Painter, plot: Rect, lines: &[String]) {
             Color32::WHITE,
         );
     }
+    Some(r)
 }
 
 /// Parse a typed value (`,` accepted as the decimal separator, as in SA's Russian locale).

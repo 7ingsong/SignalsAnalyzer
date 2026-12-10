@@ -162,7 +162,7 @@ fn time_tick_labels_never_show_60_seconds() {
         let count = (7200.0 / step) as i64;
         for i in (0..=count).step_by(if step < 0.1 { 997 } else { 1 }) {
             let t = i as f64 * step;
-            let l = time_tick_label(t, step);
+            let l = time_tick_label(t, step, t);
             assert!(!l.contains(":60"), "t {t} step {step}: {l}");
         }
     }
@@ -171,7 +171,7 @@ fn time_tick_labels_never_show_60_seconds() {
 /// Off-grid value just under a minute boundary (latent: ticks are normally on the grid).
 #[test]
 fn time_tick_label_carry_off_grid() {
-    let l = time_tick_label(119.9999, 0.1);
+    let l = time_tick_label(119.9999, 0.1, 120.0);
     assert!(!l.contains(":60"), "{l}");
 }
 

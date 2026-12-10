@@ -142,6 +142,7 @@ fn settings_every_combination_round_trips() {
                         bright_icons,
                         markers_on_screen: true,
                         info_default: false,
+                        show_scales: true,
                     };
                     s.save_to(&f).unwrap();
                     assert_eq!(Settings::load_from(&f), s);
@@ -199,6 +200,7 @@ fn settings_corrupt_theme_value_falls_back_to_system() {
                 bright_icons: true,
                 markers_on_screen: true,
                 info_default: false,
+                show_scales: true,
             },
             "theme {bad:?}"
         );
@@ -278,6 +280,7 @@ fn settings_unknown_fields_are_ignored() {
             bright_icons: true,
             markers_on_screen: true,
             info_default: false,
+            show_scales: true,
         }
     );
     s.save_to(&f).unwrap();

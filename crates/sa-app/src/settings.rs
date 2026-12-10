@@ -1,7 +1,8 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default. Unknown or missing fields take their defaults, so older and newer files both load.
+//! default, Show scales (U-21). Unknown or missing fields take their defaults, so older and
+//! newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,9 @@ pub struct Settings {
     /// Options ▸ Info by default: the Info overlay is on in new sonogram, Harmonics and WF
     /// windows. Off by default, also for a file written before this option.
     pub info_default: bool,
+    /// Options ▸ Show scales (U-21): X / Y scales in the WF and ACF / CCF windows. On by
+    /// default, also for a file written before this option.
+    pub show_scales: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +75,7 @@ impl Default for Settings {
             bright_icons: false,
             markers_on_screen: true,
             info_default: false,
+            show_scales: true,
         }
     }
 }
@@ -150,6 +155,7 @@ mod tests {
             bright_icons: true,
             markers_on_screen: false,
             info_default: true,
+            show_scales: false,
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);
@@ -227,6 +233,31 @@ mod tests {
             assert_eq!(Settings::load_from(&f), s);
             let text = std::fs::read_to_string(&f).unwrap();
             assert!(text.contains(&format!(r#""info_default": {on}"#)), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U-21: Show scales is on by default, also for a settings.json written before the
+    /// option; off is remembered.
+    #[test]
+    fn show_scales_defaults_on_and_round_trips() {
+        assert!(Settings::default().show_scales);
+        let dir = std::env::temp_dir().join(format!("sa-settings-u21-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&f, r#"{"file_colors": false, "info_default": true}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(old.show_scales, "older files load as on");
+        assert!(!old.file_colors && old.info_default);
+        for on in [false, true] {
+            let s = Settings {
+                show_scales: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(text.contains(&format!(r#""show_scales": {on}"#)), "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -63,10 +63,10 @@ mod wave_strip;
 pub use wave_strip::IqTrace;
 use wave_strip::WaveStrip;
 
-/// Width of the frequency axis gutter.
-const AXIS_W: f32 = 70.0;
-/// Height of the time axis gutter.
-const AXIS_H: f32 = 18.0;
+/// Width of the frequency axis gutter (the same as the WF window's Y scale, U-21).
+const AXIS_W: f32 = crate::scales::AXIS_W;
+/// Height of the time axis gutter (the same as the WF window's X scale, U-21).
+const AXIS_H: f32 = crate::scales::AXIS_H;
 /// Height of the time scroll bar (U-6).
 const SCROLL_H: f32 = 16.0;
 
@@ -2358,7 +2358,7 @@ impl SonogramView {
         let font = FontId::proportional(11.0);
         let r = self.view.r;
         // Frequency axis.
-        let n = ((plot.height() / 40.0) as usize).max(2);
+        let n = ((plot.height() / crate::scales::Y_TICK_PX) as usize).max(2);
         let (ticks, step) = nice_ticks(r.f_lo, r.f_hi, n);
         for f in ticks {
             let y = self.f_to_y(plot, f);
@@ -2372,13 +2372,15 @@ impl SonogramView {
             );
         }
         // Time axis.
-        let n = ((plot.width() / 90.0) as usize).max(2);
+        let n = ((plot.width() / crate::scales::X_TICK_PX) as usize).max(2);
         let (ticks, step) = time_ticks(r.t0, r.t1, n);
+        // One notation per axis (m:ss for all ticks once one reaches a minute).
+        let tmax = ticks.iter().fold(0.0f64, |m, t| m.max(t.abs()));
         for t in ticks {
             let x = self.t_to_x(plot, t);
             painter.line_segment([pos2(x, plot.bottom()), pos2(x, plot.bottom() + 4.0)], tick);
             // Keep edge labels inside the axis area.
-            let label = time_tick_label(t, step);
+            let label = time_tick_label(t, step, tmax);
             let half = 3.2 * label.len() as f32;
             let lx = x.clamp(taxis.left() + half, taxis.right() - half);
             painter.text(

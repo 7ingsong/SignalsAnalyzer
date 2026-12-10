@@ -70,6 +70,10 @@ mod u19_tester_tests;
 #[cfg(test)]
 mod u19_tests;
 #[cfg(test)]
+mod u21_tester_tests;
+#[cfg(test)]
+mod u21_tests;
+#[cfg(test)]
 mod u22_tester_tests;
 #[cfg(test)]
 mod u22_tests;
@@ -611,6 +615,8 @@ impl SaApp {
         crate::ui_kit::set_bright_icons(&app.ctx, settings.bright_icons || opts.bright_icons);
         // Options ▸ Markers stay on screen when scrolling (U-13).
         crate::plot_util::set_markers_on_screen(&app.ctx, settings.markers_on_screen);
+        // Options ▸ Show scales (U-21).
+        crate::scales::set_show_scales(&app.ctx, settings.show_scales);
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
@@ -3405,7 +3411,8 @@ impl SaApp {
     }
 
     /// Options ▸ New windows and Colour windows by file (G-10), Theme and Bright icons
-    /// (U-12), Markers stay on screen when scrolling (U-13), remembered between runs.
+    /// (U-12), Markers stay on screen when scrolling (U-13), Show scales (U-21), remembered
+    /// between runs.
     fn window_options(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         ui.menu_button("New windows", |ui| {
@@ -3486,6 +3493,19 @@ impl SaApp {
             self.choose_markers_on_screen(ui.ctx(), on_screen);
             changed = true;
         }
+        let mut scales = crate::scales::show_scales(ui.ctx());
+        if ui
+            .checkbox(&mut scales, "Show scales")
+            .on_hover_text(
+                "X / Y scales (axes with values) in the WaveForm and ACF / CCF windows: time or \
+                 lag under the plot, amplitude (Hz after the phase detector) or correlation left \
+                 of it. The sonogram, Harmonics and Spectrum windows always have theirs",
+            )
+            .changed()
+        {
+            self.choose_show_scales(ui.ctx(), scales);
+            changed = true;
+        }
         if changed && self.persist_settings {
             self.settings.save();
         }
@@ -3527,6 +3547,13 @@ impl SaApp {
     pub(crate) fn choose_markers_on_screen(&mut self, ctx: &egui::Context, on: bool) {
         crate::plot_util::set_markers_on_screen(ctx, on);
         self.settings.markers_on_screen = on;
+    }
+
+    /// Options ▸ Show scales (U-21): every WF / ACF / CCF window shows or hides its scales at
+    /// once; remembered.
+    pub(crate) fn choose_show_scales(&mut self, ctx: &egui::Context, on: bool) {
+        crate::scales::set_show_scales(ctx, on);
+        self.settings.show_scales = on;
     }
 
     /// Tools: the functions of this program that SA does not have (on the active window).

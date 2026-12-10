@@ -442,6 +442,11 @@ out / Dock and Close. Several PhasePlane windows can be open at the same time.
 gives its cascaded place) or **Cascaded** (normal size, cascaded over the others as in SA).
 The choice is remembered between runs.
 
+**Options ▸ Show scales** (on by default) shows the time / lag and amplitude scales of the
+WaveForm, ACF and CCF windows (see [WaveForm window](#waveform-window)); off, these plots have
+no scales, as before. The sonogram, Harmonics and the egui plot windows (Spectrum, AOF, FSK,
+OFDM) always have theirs. Remembered between runs.
+
 **Options ▸ Theme** switches the look of every window at once: **System** (the default,
 follows the light / dark setting of the operating system), **Light** or **Dark**. **Options ▸
 Bright icons** gives the toolbar buttons of every window a brighter face and brighter,
@@ -550,6 +555,22 @@ and |z| for I/Q signals) with:
 
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
 
+**Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
+reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
+left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
+follow scrolling and zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll
+bar's offset; a value on a scale is the value the cursor read-out shows at that place. In the
+**ACF** window (lag mode) the lower scale is the lag in ms (s from 10 s on) and the left one the
+correlation value. A **CCF** drawn over the signal keeps its own ±1 range (I/Q: 0…1): its
+correlation values are labelled inside the plot at the right edge in the CCF colour, the left
+scale stays the signal's, and the cursor read-out adds `CCF` with the curve scale's value at the
+pointer. The time scale works the V markers like the band of the ▼ triangles:
+a drag on a marker moves it, between the markers moves both, elsewhere sets a new pair (a red,
+fixed marker stays and the other one moves); a right click on a marker fixes / frees it. A
+double-click on either scale shows the full view; the wheel over a scale works as over the
+plot. **Options ▸ Show scales** (on by default, remembered between runs) hides the scales in
+every WF, ACF and CCF window at once; the plot then fills their space as before.
+
 ## PSK/QAM analysis
 
 ### Harmonics (X^N)
@@ -562,9 +583,10 @@ power N (normalized as `z^N/|z|^(N−1)` by default) with a marker at N·Fc:
 * **Measurement of Freq** of the line (the result is divided by N), **Set as Carrier**,
   **Set n-Ary**, **PhasePlane**.
 
-The (q) window is complex and its axis is relative to the Carrier field: a component at f of
-the signal appears at N·(f − Carrier), so 0 Hz is the Carrier field and every offset is N
-times larger (as in SA). The Info overlay shows each marker also as the original frequency
+The (q) window is a sonogram with the usual time scale under it and the frequency scale left
+of it (always shown; Options ▸ Show scales does not hide them). It is complex and its axis
+is relative to the Carrier field: a component at f of the signal appears at N·(f − Carrier),
+so 0 Hz is the Carrier field and every offset is N times larger (as in SA). The Info overlay shows each marker also as the original frequency
 (`100.00 → 1800.00` = Carrier + f/N), the cursor read-out adds it as well, and Measurement of Freq
 gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
