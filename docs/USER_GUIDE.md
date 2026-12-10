@@ -559,9 +559,11 @@ Results of the WF functions open as WF windows; **Sonogram** switches the view.
 left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
 follow scrolling and zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll
 bar's offset; a value on a scale is the value the cursor read-out shows at that place. In the
-**ACF / CCF** windows (lag mode) the lower scale is the lag in ms (s from 10 s on) and the left
-one the correlation value (the CCF curve drawn over a signal keeps its own ±1 range; the left
-scale shows the signal). The time scale works the V markers like the band of the ▼ triangles:
+**ACF** window (lag mode) the lower scale is the lag in ms (s from 10 s on) and the left one the
+correlation value. A **CCF** drawn over the signal keeps its own ±1 range (I/Q: 0…1): its
+correlation values are labelled inside the plot at the right edge in the CCF colour, the left
+scale stays the signal's, and the cursor read-out adds `CCF` with the curve scale's value at the
+pointer. The time scale works the V markers like the band of the ▼ triangles:
 a drag on a marker moves it, between the markers moves both, elsewhere sets a new pair (a red,
 fixed marker stays and the other one moves); a right click on a marker fixes / frees it. A
 double-click on either scale shows the full view; the wheel over a scale works as over the

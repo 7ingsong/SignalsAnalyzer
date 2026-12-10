@@ -259,9 +259,9 @@ pub struct WaveView {
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
-    /// The X and Y scale ticks of the last frame (U-21; empty without scales). The buffers
-    /// are reused from frame to frame.
-    last_ticks: [Vec<crate::scales::Tick>; 2],
+    /// The X, Y and CCF-overlay scale ticks of the last frame (U-21; empty without scales,
+    /// the third without a CCF overlay). The buffers are reused from frame to frame.
+    last_ticks: [Vec<crate::scales::Tick>; 3],
     /// Buffers of the sinc reconstruction (U-9).
     sinc: crate::plot_util::SincScratch,
 }
@@ -406,7 +406,7 @@ impl WaveView {
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
-            last_ticks: [Vec::new(), Vec::new()],
+            last_ticks: [Vec::new(), Vec::new(), Vec::new()],
             sinc: crate::plot_util::SincScratch::default(),
         }
     }
@@ -704,7 +704,7 @@ impl WaveView {
 
     /// The X and Y scale ticks of the last frame (tests; empty without scales, U-21).
     #[cfg(test)]
-    pub fn scale_ticks_shown(&self) -> &[Vec<crate::scales::Tick>; 2] {
+    pub fn scale_ticks_shown(&self) -> &[Vec<crate::scales::Tick>; 3] {
         &self.last_ticks
     }
 
@@ -1078,11 +1078,25 @@ impl WaveView {
     /// Ticks of the X scale (time, or lag in lag mode) and the Y scale (value, or Hz after
     /// the phase detector) of the plot `rect` with the view `v` and the vertical mapping
     /// `ym` (U-21). A tick's position is exactly where the cursor read-out shows its value.
-    fn scale_ticks(&self, rect: Rect, v: HView, ym: YMap, out: &mut [Vec<crate::scales::Tick>; 2]) {
+    fn scale_ticks(&self, rect: Rect, v: HView, ym: YMap, out: &mut [Vec<crate::scales::Tick>; 3]) {
         use crate::scales::{Tick, XUnit, YUnit, x_ticks, y_ticks};
-        let [xs, ys] = out;
+        let [xs, ys, cs] = out;
         xs.clear();
         ys.clear();
+        cs.clear();
+        // The CCF overlay's own correlation scale (W-7), at the plot's right edge.
+        if self.ccf.is_some() {
+            let (lo, hi) = self.ccf_range();
+            cs.extend(
+                y_ticks(YUnit::Value, lo, hi, rect.height())
+                    .into_iter()
+                    .map(|(val, label)| Tick {
+                        pos: ccf_y(rect, (lo, hi), val),
+                        value: val,
+                        label,
+                    }),
+            );
+        }
         if self.sr > 0.0 {
             let unit = match self.mode {
                 WaveMode::Signal => XUnit::Time,
@@ -1130,7 +1144,17 @@ impl WaveView {
         self.scale_ticks(rect, v, ym, &mut ticks);
         crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
         crate::scales::paint_y(ui, rect, yaxis, &ticks[1]);
+        crate::scales::paint_overlay_y(ui, rect, &ticks[2], CCF_COLOR);
         self.last_ticks = ticks;
+    }
+
+    /// Fixed vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
+    fn ccf_range(&self) -> (f64, f64) {
+        if self.kind == SignalKind::Complex {
+            (-0.05, 1.1)
+        } else {
+            (-1.1, 1.1)
+        }
     }
 
     /// Width of the plot in the last frame (zoom buttons).
@@ -1424,9 +1448,8 @@ impl WaveView {
         }
         // CCF over the dimmed signal (full height ±1, I/Q: 0…1).
         if let Some(c) = &self.ccf {
-            let complex = self.kind == SignalKind::Complex;
-            let (lo, hi) = if complex { (-0.05, 1.1) } else { (-1.1, 1.1) };
-            let cy = |val: f64| rect.bottom() - ((val - lo) / (hi - lo)) as f32 * rect.height();
+            let range = self.ccf_range();
+            let cy = |val: f64| ccf_y(rect, range, val);
             let vals = &c.values;
             let raw = |i: usize| vals[i];
             let pts = decimate(
@@ -1652,7 +1675,16 @@ impl WaveView {
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
-            self.readout = format!("{}   {:.6}", self.x_text(i as f64), ym.v(pp.y));
+            // Enough decimals to resolve one pixel (at least 6), so the read-out agrees
+            // with the finest scale labels (U-21).
+            let d = ((-ym.upp.abs().log10()).ceil() + 1.0).clamp(6.0, 15.0) as usize;
+            self.readout = format!("{}   {:.d$}", self.x_text(i as f64), ym.v(pp.y));
+            if self.ccf.is_some() {
+                // The CCF overlay's scale value at the pointer (its right-edge labels).
+                let (lo, hi) = self.ccf_range();
+                let c = lo + f64::from((rect.bottom() - pp.y) / rect.height().max(1.0)) * (hi - lo);
+                self.readout.push_str(&format!("   CCF {c:.4}"));
+            }
         }
         let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
         let scale_hover = tr.and_then(egui::Response::hover_pos);
@@ -1940,6 +1972,11 @@ fn marker_x(rect: Rect, x: f32, locked: bool) -> f32 {
     } else {
         x
     }
+}
+
+/// Screen y of the CCF value `val` in the plot `rect` with the overlay's range `(lo, hi)`.
+fn ccf_y(rect: Rect, (lo, hi): (f64, f64), val: f64) -> f32 {
+    rect.bottom() - ((val - lo) / (hi - lo)) as f32 * rect.height()
 }
 
 /// A lower-toolbar operation button (disabled with the reason when `check` fails).
@@ -2648,6 +2685,12 @@ mod tests {
         sel: &mut Selection,
         s: &Signal,
     ) {
+        // The overview job sets the value range (the vertical mapping): wait for it.
+        let t0 = std::time::Instant::now();
+        while !w.is_settled() {
+            assert!(t0.elapsed().as_secs() < 30, "overview job");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, sel, s);
         };
@@ -2663,38 +2706,67 @@ mod tests {
         sel: &mut Selection,
         s: &Signal,
         p: Pos2,
-    ) -> (String, f64) {
+    ) -> (String, f64, Option<f64>) {
         let mut f = |ui: &mut egui::Ui| {
             let _ = w.ui(ui, sel, s);
         };
         h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
         h.frame(Vec::new(), &mut f);
         drop(f);
-        let (x, v) = w.readout.split_once("   ").expect("read-out");
-        (x.to_string(), v.trim().parse().unwrap())
+        let parts: Vec<&str> = w.readout.split("   ").collect();
+        assert!(parts.len() >= 2, "read-out {}", w.readout);
+        let ccf = parts
+            .get(2)
+            .map(|c| c.strip_prefix("CCF ").unwrap().parse().unwrap());
+        (parts[0].to_string(), parts[1].trim().parse().unwrap(), ccf)
     }
 
-    /// Check every tick of both scales against the cursor read-out at its position: the X
-    /// value within a sample, the Y value within half a pixel (U-21). Returns the ticks.
+    /// Every label of `ticks` parses back within half the grid step of its value.
+    fn check_labels(ticks: &[crate::scales::Tick]) {
+        if ticks.len() < 2 {
+            return;
+        }
+        let step = (ticks[1].value - ticks[0].value).abs();
+        assert!(
+            ticks.windows(2).all(|k| k[0].label != k[1].label),
+            "labels repeat: {ticks:?}"
+        );
+        for t in ticks {
+            let back = crate::scales::parse_label(&t.label);
+            assert!(
+                (back - t.value).abs() <= step / 2.0,
+                "label {} vs value {} (step {step})",
+                t.label,
+                t.value
+            );
+        }
+    }
+
+    /// Check every tick of the scales against the cursor read-out at its position: the X
+    /// value within a sample, the Y value within half a pixel, the CCF overlay's ticks against
+    /// the read-out's CCF value; every label parses back within half a step (U-21). Returns
+    /// the ticks.
     fn check_ticks_against_readout(
         h: &mut crate::ui_kit::harness::Harness,
         w: &mut WaveView,
         sel: &mut Selection,
         s: &Signal,
         parse_x: fn(&str) -> f64,
-    ) -> [Vec<crate::scales::Tick>; 2] {
+    ) -> [Vec<crate::scales::Tick>; 3] {
         settle(h, w, sel, s);
         let ticks = w.last_ticks.clone();
         let r = w.last_canvas;
         assert!(ticks[0].len() >= 2 && ticks[1].len() >= 2, "{ticks:?}");
+        ticks.iter().for_each(|t| check_labels(t));
         let sr = w.sr;
-        let y = &ticks[1];
-        let per_px = (y[1].value - y[0].value).abs() / f64::from((y[1].pos - y[0].pos).abs());
+        let per_px = |y: &[crate::scales::Tick]| {
+            (y[1].value - y[0].value).abs() / f64::from((y[1].pos - y[0].pos).abs())
+        };
         for t in &ticks[0] {
             if t.pos < r.left() + 1.0 || t.pos > r.right() - 1.0 {
                 continue;
             }
-            let (x, _) = readout_at(h, w, sel, s, Pos2::new(t.pos, r.center().y + 7.0));
+            let (x, ..) = readout_at(h, w, sel, s, Pos2::new(t.pos, r.center().y + 7.0));
             let got = parse_x(&x);
             assert!(
                 (got - t.value).abs() <= 1.0 / sr + 1e-6,
@@ -2703,17 +2775,27 @@ mod tests {
                 t.value
             );
         }
-        for t in &ticks[1] {
-            if t.pos < r.top() + 1.0 || t.pos > r.bottom() - 1.0 {
-                continue;
+        for (k, tol) in [(1, per_px(&ticks[1])), (2, 0.0)] {
+            let tol = if k == 2 && ticks[2].len() >= 2 {
+                per_px(&ticks[2]) * 0.6 + 6e-5
+            } else {
+                tol * 0.6
+            };
+            for t in &ticks[k] {
+                if t.pos < r.top() + 1.0 || t.pos > r.bottom() - 1.0 {
+                    continue;
+                }
+                let (_, v, c) = readout_at(h, w, sel, s, Pos2::new(r.center().x + 3.0, t.pos));
+                let got = if k == 1 { v } else { c.expect("CCF read-out") };
+                // The read-out's own rounding: at least 6 decimals, finer than a pixel.
+                let round = if k == 1 { 0.5e-6_f64.min(tol) } else { 0.0 };
+                assert!(
+                    (got - t.value).abs() <= tol + round,
+                    "tick {} ({}) of scale {k} vs read-out {got} (tol {tol})",
+                    t.label,
+                    t.value
+                );
             }
-            let (_, v) = readout_at(h, w, sel, s, Pos2::new(r.center().x + 3.0, t.pos));
-            assert!(
-                (v - t.value).abs() <= 0.6 * per_px + 1e-6,
-                "Y tick {} ({}) vs read-out {v} ({per_px}/px)",
-                t.label,
-                t.value
-            );
         }
         ticks
     }
@@ -2768,6 +2850,60 @@ mod tests {
         assert!(t[1].iter().any(|k| k.value == 1500.0), "{:?}", t[1]);
     }
 
+    /// U-21 at the extremes: a 2 MHz recording zoomed in to 64 points per sample (a sub-µs
+    /// grid), a constant signal (its Y range is ±1e-7 around the value), and a CCF overlay with
+    /// its own correlation scale at the right edge; every scale agrees with the read-out and
+    /// every label is distinct and exact.
+    #[test]
+    fn scales_at_high_rate_constant_signal_and_ccf() {
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default();
+        let x: Vec<f32> = (0..200_000).map(|k| (k as f32 * 0.3).sin()).collect();
+        let s = Signal::new(x.into(), 2e6, "fast");
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_time_span((0.05, 0.05 + 1e-6));
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert_eq!(w.view.unwrap().spp, 1.0 / 64.0, "64 points per sample");
+        assert!(
+            t[0].iter().all(|k| k.label.len() > "0.050000 s".len()),
+            "sub-µs labels: {:?}",
+            t[0]
+        );
+        // A constant signal.
+        let s = Signal::new(vec![0.1f32; 8000].into(), 8000.0, "dc");
+        let mut w = WaveView::new(2, &s, WaveMode::Signal);
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(
+            t[1].iter().all(|k| (k.value - 0.1).abs() < 1e-6),
+            "{:?}",
+            t[1]
+        );
+        // A CCF overlay: its own right-edge scale, the signal's on the left.
+        let x: Vec<f32> = (0..8000).map(|k| 3.0 * (k as f32 * 0.05).sin()).collect();
+        let s = Signal::new(x.into(), 8000.0, "sig");
+        let vals: Vec<f32> = (0..8000).map(|k| (k as f32 * 0.01).cos()).collect();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        let mut w = WaveView::new(3, &s, WaveMode::Signal);
+        w.ccf = Some(CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag: (100, 400),
+        });
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[2].len() >= 3, "CCF ticks {:?}", t[2]);
+        assert!(t[2].iter().any(|k| k.value == 0.0), "{:?}", t[2]);
+        assert!(t[2].iter().all(|k| k.value.abs() <= 1.1), "{:?}", t[2]);
+        assert!(
+            t[1].iter().any(|k| k.value.abs() > 1.5),
+            "the left scale is the signal's: {:?}",
+            t[1]
+        );
+        // Without the overlay its ticks are gone.
+        w.ccf = None;
+        let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_mmss);
+        assert!(t[2].is_empty());
+    }
+
     /// U-21: in lag mode (ACF / CCF) X is the lag in ms and Y the correlation value, both as
     /// the read-out.
     #[test]
@@ -2785,7 +2921,7 @@ mod tests {
         let t = check_ticks_against_readout(&mut h, &mut w, &mut sel, &s, parse_lag);
         assert!(t[0].iter().all(|k| k.label.ends_with(" ms")), "{:?}", t[0]);
         assert_eq!(t[0][0].label, "0 ms");
-        assert!(t[1].iter().any(|k| k.label == "0.5"), "{:?}", t[1]);
+        assert!(t[1].iter().any(|k| k.label == "0.4"), "{:?}", t[1]);
     }
 
     /// U-21: with the option off the plot is exactly the area of the layout without scales

@@ -180,18 +180,22 @@ pub fn time_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
     ((first..=last).map(|i| i as f64 * step).collect(), step)
 }
 
-/// Number of decimals needed to show values on a grid of `step` in units of `unit`.
+/// Number of decimals needed to show values on a grid of `step` in units of `unit`: the
+/// fewest that show the step itself (never fewer than its first significant digit, so a grid
+/// finer than 1e-6 does not round to 0 decimals) and keep every grid value exact; at most 15.
 fn decimals_for(step: f64, unit: f64) -> usize {
     let s = (step / unit).abs();
     if !(s.is_finite() && s > 0.0) {
         return 0;
     }
-    (0..9)
+    // First decimal that shows the step at all (s = 2e-7 → 7).
+    let first = (-s.log10() - 1e-6).ceil().max(0.0) as usize;
+    (first..=15)
         .find(|&d| {
             let v = s * 10f64.powi(d as i32);
-            (v - v.round()).abs() < 1e-6 * v.max(1.0)
+            v.round() >= 1.0 && (v - v.round()).abs() < 1e-6 * v.max(1.0)
         })
-        .unwrap_or(9)
+        .unwrap_or(first.min(15))
 }
 
 /// Frequency axis label for a tick at `hz` on a grid of `step` Hz; units chosen from the
@@ -229,27 +233,46 @@ pub fn time_tick_label(t: f64, step: f64) -> String {
 }
 
 /// Value axis label (amplitude, correlation, milliseconds of lag…) for a tick at `v` on a grid
-/// of `step`: as many decimals as the step needs (`"0.25"`, `"-1.5"`, `"200"`); grids finer
-/// than 1e-4 or values from 1e7 up in powers of ten (`"2.5e-6"`). Never `"-0"`.
-pub fn value_tick_label(v: f64, step: f64) -> String {
+/// of `step`; `max_abs` is the largest |value| of the axis (its visible range), so every label of
+/// an axis has the same form. Fixed notation with as many decimals as the step needs (`"0.25"`,
+/// `"-1.5"`, `"0.10000002"`) while the axis stays below 1e7 and the step is at least 1e-12;
+/// otherwise one power of ten for the whole axis (`"2.5e-6"`, `"-3e7"`). Never `"-0"`.
+pub fn value_tick_label(v: f64, step: f64, max_abs: f64) -> String {
     if !v.is_finite() {
         return "-".into();
     }
     let step = if step.is_finite() { step.abs() } else { 0.0 };
-    let big = v.abs().max(step);
-    let s = if step == 0.0 || (step >= 1e-4 && big < 1e7) {
+    let max_abs = if max_abs.is_finite() {
+        max_abs.abs()
+    } else {
+        0.0
+    }
+    .max(v.abs());
+    let s = if step == 0.0 || (step >= 1e-12 && max_abs < 1e7) {
         let d = decimals_for(step, 1.0);
         format!("{v:.d$}")
-    } else if v == 0.0 {
-        "0".into()
     } else {
-        let e = v.abs().log10().floor();
-        let unit = 10f64.powf(e);
-        let d = decimals_for(step, unit).min(6);
-        format!("{:.d$}e{}", v / unit, e as i32)
+        // One exponent per axis, from its largest value (rounded to the grid, so the
+        // mantissa never reads "10.0").
+        let mut e = max_abs.max(step).log10().floor();
+        let mut d = decimals_for(step, 10f64.powf(e));
+        let top = (max_abs / step).round() * step;
+        if format!("{:.d$}", top / 10f64.powf(e)).starts_with("10") {
+            e += 1.0;
+            d = decimals_for(step, 10f64.powf(e));
+        }
+        format!("{:.d$}e{}", v / 10f64.powf(e), e as i32)
     };
     match s.strip_prefix('-') {
         Some(rest) if rest.chars().all(|c| matches!(c, '0' | '.')) => rest.to_string(),
+        Some(rest)
+            if rest
+                .split('e')
+                .next()
+                .is_some_and(|m| m.chars().all(|c| matches!(c, '0' | '.'))) =>
+        {
+            rest.to_string()
+        }
         _ => s,
     }
 }
@@ -352,20 +375,101 @@ mod tests {
         assert_eq!(time_tick_label(120.0, 30.0), "2:00");
     }
 
+    /// Parse a tick label of this module back to its value (tests).
+    fn parse_label(l: &str) -> f64 {
+        if let Some((n, u)) = l.rsplit_once(' ') {
+            let k = match u {
+                "s" | "Hz" => 1.0,
+                "ms" => 1e-3,
+                "kHz" => 1e3,
+                "MHz" => 1e6,
+                "GHz" => 1e9,
+                _ => panic!("unit {u}"),
+            };
+            return n.parse::<f64>().unwrap() * k;
+        }
+        if let Some((m, sec)) = l.split_once(':') {
+            let neg = m.starts_with('-');
+            let v = m.trim_start_matches('-').parse::<f64>().unwrap() * 60.0
+                + sec.parse::<f64>().unwrap();
+            return if neg { -v } else { v };
+        }
+        l.parse().unwrap()
+    }
+
+    /// Every label of the grid of `lo..hi` is distinct from its neighbours and parses back
+    /// within half a step.
+    fn check_grid(lo: f64, hi: f64, label: &dyn Fn(f64, f64) -> String) {
+        let (t, step) = nice_ticks(lo, hi, 6);
+        assert!(t.len() >= 2, "{lo} {hi}");
+        let l: Vec<String> = t.iter().map(|&v| label(v, step)).collect();
+        assert!(l.windows(2).all(|w| w[0] != w[1]), "{lo}..{hi}: {l:?}");
+        for (v, s) in t.iter().zip(&l) {
+            let back = parse_label(s);
+            assert!(
+                (back - v).abs() <= step / 2.0,
+                "{lo}..{hi}: {s} vs {v} (step {step})"
+            );
+        }
+    }
+
+    /// Fine grids keep enough decimals (a 2 MHz / 10 MHz recording zoomed to 64 points per
+    /// sample: steps of 1e-7 … 1e-9 s), and value axes use one form per axis.
+    #[test]
+    fn fine_grids_are_distinct_and_exact() {
+        for (lo, hi) in [
+            (0.050_000_1, 0.050_000_7),
+            (1.000_000_001, 1.000_000_007),
+            (12.000_000_01, 12.000_000_05),
+        ] {
+            check_grid(lo, hi, &|v, st| time_tick_label(v, st));
+        }
+        check_grid(1_000_000.000_1, 1_000_000.000_7, &|v, st| {
+            freq_tick_label(v, st, 1e6)
+        });
+        let max = |lo: f64, hi: f64| lo.abs().max(hi.abs());
+        for (lo, hi) in [
+            (0.1 - 1.1e-7, 0.1 + 1.1e-7),
+            (0.999_98, 1.000_02),
+            (-1e-9, 1e-9),
+            (2e-13, 9e-13),
+            (-3e7, 5e7),
+            (0.25, 0.75),
+            (-1.0, 1.0),
+        ] {
+            let m = max(lo, hi);
+            check_grid(lo, hi, &|v, st| value_tick_label(v, st, m));
+        }
+        // One exponent per axis, never a "10.0" mantissa.
+        let (t, st) = nice_ticks(2e-13, 9.99e-13, 6);
+        let l: Vec<String> = t
+            .iter()
+            .map(|&v| value_tick_label(v, st, 9.99e-13))
+            .collect();
+        let exps: Vec<&str> = l.iter().map(|s| s.split('e').nth(1).unwrap()).collect();
+        assert!(exps.windows(2).all(|w| w[0] == w[1]), "{l:?}");
+        assert!(l.iter().all(|s| !s.starts_with("10")), "{l:?}");
+    }
+
     #[test]
     fn value_tick_labels() {
-        assert_eq!(value_tick_label(0.25, 0.05), "0.25");
-        assert_eq!(value_tick_label(-1.5, 0.5), "-1.5");
-        assert_eq!(value_tick_label(200.0, 100.0), "200");
-        assert_eq!(value_tick_label(-0.0, 0.1), "0.0");
-        assert_eq!(value_tick_label(-1e-12, 0.1), "0.0");
-        assert_eq!(value_tick_label(2.5e-6, 5e-7), "2.5e-6");
-        assert_eq!(value_tick_label(0.0, 5e-7), "0");
-        assert_eq!(value_tick_label(-3e7, 1e7), "-3e7");
-        assert_eq!(value_tick_label(f64::NAN, 1.0), "-");
+        assert_eq!(value_tick_label(0.25, 0.05, 1.0), "0.25");
+        assert_eq!(value_tick_label(-1.5, 0.5, 2.0), "-1.5");
+        assert_eq!(value_tick_label(200.0, 100.0, 500.0), "200");
+        assert_eq!(value_tick_label(-0.0, 0.1, 1.0), "0.0");
+        assert_eq!(value_tick_label(-1e-12, 0.1, 1.0), "0.0");
+        assert_eq!(value_tick_label(2.5e-6, 5e-7, 3e-6), "0.0000025");
+        assert_eq!(value_tick_label(0.1, 2e-8, 0.1), "0.10000000");
+        assert_eq!(value_tick_label(2.5e-13, 5e-14, 9e-13), "2.5e-13");
+        assert_eq!(value_tick_label(0.0, 5e-14, 9e-13), "0.0e-13");
+        assert_eq!(value_tick_label(-3e7, 1e7, 5e7), "-3e7");
+        assert_eq!(value_tick_label(f64::NAN, 1.0, 1.0), "-");
         // Every label of a grid differs from its neighbours.
         let (t, step) = nice_ticks(-0.0013, 0.0021, 6);
-        let l: Vec<String> = t.iter().map(|&v| value_tick_label(v, step)).collect();
+        let l: Vec<String> = t
+            .iter()
+            .map(|&v| value_tick_label(v, step, 0.0021))
+            .collect();
         assert!(l.windows(2).all(|w| w[0] != w[1]), "{l:?}");
     }
 }

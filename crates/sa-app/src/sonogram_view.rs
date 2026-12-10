@@ -2337,7 +2337,7 @@ impl SonogramView {
         let font = FontId::proportional(11.0);
         let r = self.view.r;
         // Frequency axis.
-        let n = ((plot.height() / 40.0) as usize).max(2);
+        let n = ((plot.height() / crate::scales::Y_TICK_PX) as usize).max(2);
         let (ticks, step) = nice_ticks(r.f_lo, r.f_hi, n);
         for f in ticks {
             let y = self.f_to_y(plot, f);
@@ -2351,7 +2351,7 @@ impl SonogramView {
             );
         }
         // Time axis.
-        let n = ((plot.width() / 90.0) as usize).max(2);
+        let n = ((plot.width() / crate::scales::X_TICK_PX) as usize).max(2);
         let (ticks, step) = time_ticks(r.t0, r.t1, n);
         for t in ticks {
             let x = self.t_to_x(plot, t);
