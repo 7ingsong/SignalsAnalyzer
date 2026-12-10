@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **Lower toolbar scroll bar below the icons** (U-22, GitHub issue #16). In a window too narrow for the sonogram's lower toolbar, the bar that scrolls the icons sideways appeared on hover as a black strip over the bottom of the icons. It is now the program's usual scroll bar (arrows, light-green thumb, light / dark theme colours), placed under the icons, and shown only while the icons do not fit; a wide window looks as before. A sideways wheel / trackpad swipe over the toolbar still scrolls it.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
