@@ -14,7 +14,8 @@ use sa_dsp::Cancelled;
 use sa_dsp::resample::{IQ_TO_REAL_CUTOFF, ResampleParams, iq_to_real, resample};
 use sa_dsp::spectral::{BandSpec, filter_band, invert, remove_rect, shift, translate_down};
 
-type Run<'a> = Box<dyn Fn(&(dyn Fn(f32) -> ControlFlow<()> + Sync)) -> Result<(), Cancelled> + 'a>;
+type Run<'a> =
+    Box<dyn Fn(&(dyn Fn(f32) -> ControlFlow<()> + Sync)) -> Result<(), Cancelled> + Sync + 'a>;
 
 fn big_real(n: usize) -> Samples {
     (0..n)
@@ -79,6 +80,28 @@ fn ops<'a>(r: &'a Samples, c: &'a Samples, cv: &'a [Complex32]) -> Vec<(&'static
     ]
 }
 
+/// One cancelled run: stop at the first report ≥ 20 %; returns the result, the whole run time
+/// and the time from the stop request to the return of the call.
+fn cancelled_run(run: &Run<'_>) -> (Result<(), Cancelled>, Duration, Duration) {
+    let asked: Mutex<Option<Instant>> = Mutex::new(None);
+    let cb = |f: f32| {
+        let mut a = asked.lock().unwrap();
+        if a.is_some() {
+            return ControlFlow::Break(());
+        }
+        if f >= 0.2 {
+            *a = Some(Instant::now());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    };
+    let t = Instant::now();
+    let res = run(&cb);
+    let end = Instant::now();
+    let latency = asked.lock().unwrap().map_or(Duration::ZERO, |a| end - a);
+    (res, end - t, latency)
+}
+
 #[test]
 fn g6_every_long_op_cancels_promptly() {
     let n = if cfg!(debug_assertions) {
@@ -89,42 +112,46 @@ fn g6_every_long_op_cancels_promptly() {
     let r = big_real(n);
     let c = big_complex(n);
     let cv = c.as_complex().unwrap();
+    // The ops run on rayon. On the global pool, a worker waiting inside this op's
+    // `try_for_each` may steal the root job of a parallel test in this binary (the
+    // progress test below) and can only return after finishing it: on a slow CI runner
+    // that showed up as a 10 s "stop latency" that was not the op's own. A dedicated pool
+    // keeps the measurement to this op's own chunks.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("m2-cancel-{i}"))
+        .build()
+        .unwrap();
     let mut failures = Vec::new();
     for (name, run) in ops(&r, &c, cv) {
-        // Full run for reference.
-        let t = Instant::now();
-        run(&|_| ControlFlow::Continue(())).unwrap();
-        let full = t.elapsed();
-        // Cancel at the first report ≥ 20 %.
-        let asked: Mutex<Option<Instant>> = Mutex::new(None);
-        let calls_after = Mutex::new(0usize);
-        let cb = |f: f32| {
-            let mut a = asked.lock().unwrap();
-            if a.is_some() {
-                *calls_after.lock().unwrap() += 1;
-                return ControlFlow::Break(());
+        pool.install(|| {
+            // Full run for reference.
+            let t = Instant::now();
+            run(&|_| ControlFlow::Continue(())).unwrap();
+            let full = t.elapsed();
+            // Cancel at the first report ≥ 20 %. One retry absorbs a single preemption
+            // spike on a loaded runner; a real uncancellable stretch fails both runs.
+            let report = |(res, total, latency): &(Result<(), Cancelled>, Duration, Duration),
+                          tag: &str| {
+                println!(
+                    "{name}: full {:.0} ms; cancelled run {:.0} ms, stop latency {:.1} ms, \
+                     result {:?}{tag}",
+                    full.as_secs_f64() * 1e3,
+                    total.as_secs_f64() * 1e3,
+                    latency.as_secs_f64() * 1e3,
+                    res.as_ref().err(),
+                );
+            };
+            let mut attempt = cancelled_run(&run);
+            report(&attempt, "");
+            if attempt.0 == Err(Cancelled) && attempt.2 > Duration::from_millis(200) {
+                attempt = cancelled_run(&run);
+                report(&attempt, " (retry)");
             }
-            if f >= 0.2 {
-                *a = Some(Instant::now());
-                return ControlFlow::Break(());
+            let (res, _, latency) = attempt;
+            if res != Err(Cancelled) || latency > Duration::from_millis(200) {
+                failures.push(format!("{name}: {res:?} latency {latency:?}"));
             }
-            ControlFlow::Continue(())
-        };
-        let t = Instant::now();
-        let res = run(&cb);
-        let end = Instant::now();
-        let total = end - t;
-        let latency = asked.lock().unwrap().map_or(Duration::ZERO, |a| end - a);
-        println!(
-            "{name}: full {:.0} ms; cancelled run {:.0} ms, stop latency {:.1} ms, result {:?}",
-            full.as_secs_f64() * 1e3,
-            total.as_secs_f64() * 1e3,
-            latency.as_secs_f64() * 1e3,
-            res.as_ref().err()
-        );
-        if res != Err(Cancelled) || latency > Duration::from_millis(200) {
-            failures.push(format!("{name}: {res:?} latency {latency:?}"));
-        }
+        });
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
