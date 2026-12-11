@@ -120,6 +120,7 @@ impl SaApp {
         let view = self.views.get(&id)?;
         Some(DocState {
             selection: node.selection,
+            wave_h: view.wave.as_ref().map_or([None, None], |w| w.h_markers()),
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
         })
     }
@@ -1027,6 +1028,9 @@ impl SaApp {
             n.selection = s.selection;
             if let Some(st) = &s.sono {
                 v.sono.set_settings(st);
+            }
+            if let Some(w) = v.wave.as_mut() {
+                w.set_h_markers(s.wave_h);
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);

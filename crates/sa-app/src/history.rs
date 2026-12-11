@@ -7,7 +7,8 @@
 //!   of the samples when that is still in memory, else by replaying the operation from the
 //!   parent (or source).
 //! * **Closed** (the user closed one window, or a branch): Undo reopens, Redo closes again.
-//! * **Edit** of a window by the user: V/H markers and the sonogram toolbar settings
+//! * **Edit** of a window by the user: V/H markers (also the H markers of a phase-detector
+//!   WF window, U-25) and the sonogram toolbar settings
 //!   (SizeFFT, Shear, WinF, Image…). A change is committed when no mouse button is down, so a
 //!   marker drag is one step; further changes of the same kind on the same window within
 //!   [`COALESCE_SECS`] merge into that step (typing, scrolling a combo) — never across an Undo
@@ -42,6 +43,9 @@ pub const KEEP_MAX_BYTES: u64 = 256 << 20;
 pub struct DocState {
     /// V/H markers.
     pub selection: Selection,
+    /// The WF window's own H markers (Sum / phase-detector output, U-25); `[None, None]`
+    /// without a WF window.
+    pub wave_h: [Option<f64>; 2],
     /// Sonogram toolbar settings (`None` for a window without a sonogram).
     pub sono: Option<SonoSettings>,
 }
@@ -57,7 +61,10 @@ pub enum EditKind {
 impl EditKind {
     fn of(a: &DocState, b: &DocState) -> Option<EditKind> {
         let k = [
-            (a.selection != b.selection, EditKind::Markers),
+            (
+                a.selection != b.selection || a.wave_h != b.wave_h,
+                EditKind::Markers,
+            ),
             (a.sono != b.sono, EditKind::Settings),
         ];
         let mut changed = k.iter().filter(|(c, _)| *c).map(|(_, k)| *k);
@@ -484,6 +491,7 @@ mod tests {
     fn st(t: usize) -> DocState {
         DocState {
             selection: Selection::default().with_time(0, t),
+            wave_h: [None, None],
             sono: None,
         }
     }
