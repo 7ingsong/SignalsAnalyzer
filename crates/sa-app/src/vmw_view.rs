@@ -256,16 +256,21 @@ pub fn effective_spread(ext: (f32, f32)) -> f64 {
 /// The automatic levels (V-6): Bottom / Top at the 1 % / 99 % quantiles `q`, at least a
 /// thousandth of the raster's spread `ext` apart (a flat raster still maps).
 pub fn auto_levels(q: (f32, f32), ext: (f32, f32)) -> (f32, f32) {
-    let spread = (ext.1 - ext.0).abs();
-    let min = (spread * 1e-3)
-        .max(ext.0.abs().max(ext.1.abs()) * 1e-6)
-        .max(f32::MIN_POSITIVE * 1e6);
+    // f64: spreads of values near f32::MAX overflow f32.
+    let (e0, e1) = (f64::from(ext.0), f64::from(ext.1));
+    let min = ((e1 - e0).abs() * 1e-3)
+        .max(e0.abs().max(e1.abs()) * 1e-6)
+        .max(f64::from(f32::MIN_POSITIVE) * 1e6);
     let (lo, hi) = (q.0.min(q.1), q.0.max(q.1));
-    if hi - lo >= min {
+    if f64::from(hi) - f64::from(lo) >= min {
         (lo, hi)
     } else {
-        let c = 0.5 * (lo + hi);
-        (c - 0.5 * min, c + 0.5 * min)
+        let c = 0.5 * (f64::from(lo) + f64::from(hi));
+        let lim = f64::from(f32::MAX);
+        (
+            (c - 0.5 * min).clamp(-lim, lim) as f32,
+            (c + 0.5 * min).clamp(-lim, lim) as f32,
+        )
     }
 }
 
@@ -281,13 +286,16 @@ fn raster_stats(values: &[f32]) -> RasterStats {
     let q = (v[v.len() / 100], v[(v.len() * 99) / 100]);
     let median = v[v.len() / 2];
     let ext = (v[0], v[v.len() - 1]);
-    let bin = ((ext.1 - ext.0) / HIST_BINS as f32).max(f32::MIN_POSITIVE);
-    let n = (((ext.1 - ext.0) / bin).floor() as usize + 1).clamp(1, HIST_BINS + 1);
+    // f64: the spread of values near f32::MAX overflows f32.
+    let spread = f64::from(ext.1) - f64::from(ext.0);
+    let bin = (spread / HIST_BINS as f64).max(f64::from(f32::MIN_POSITIVE));
+    let n = ((spread / bin).floor() as usize + 1).clamp(1, HIST_BINS + 1);
     let mut counts = vec![0u32; n];
     for &x in &v {
-        let i = (((x - ext.0) / bin).floor().max(0.0) as usize).min(n - 1);
+        let i = (((f64::from(x) - f64::from(ext.0)) / bin).floor().max(0.0) as usize).min(n - 1);
         counts[i] += 1;
     }
+    let bin = bin as f32;
     let hist = Histogram {
         lo_db: ext.0,
         bin_db: bin,
@@ -412,8 +420,8 @@ impl VmwPanel {
         if fin(s.angle_step) && s.angle_step > 0.0 {
             self.angle_step = s.angle_step;
         }
-        self.step = s.step.max(1);
-        self.row_px = s.row_px.max(1);
+        self.step = s.step.clamp(1, 1000);
+        self.row_px = s.row_px.clamp(1, 10);
         if fin(s.start_s) && s.start_s >= 0.0 {
             self.start_s = s.start_s;
         }
@@ -951,7 +959,7 @@ impl VmwPanel {
     fn level_bar(&mut self, ui: &mut egui::Ui, bar: egui::Rect) {
         let ext = self.raster.as_ref().map_or((0.0, 1.0), |r| r.ext);
         let (b, t) = self.levels;
-        let range = f64::from(t - b).max(1e-30);
+        let range = (f64::from(t) - f64::from(b)).max(1e-30);
         let hi = f64::from(ext.1) + range;
         let lo = f64::from(ext.0) - range;
         let total = (hi - lo).max(range);
@@ -966,8 +974,9 @@ impl VmwPanel {
             total,
         ) && self.raster.is_some()
         {
-            let top = (hi - pos) as f32;
-            self.levels = (top - (t - b), top);
+            let lim = f64::from(f32::MAX);
+            let top = (hi - pos).clamp(-lim, lim);
+            self.levels = ((top - range).clamp(-lim, lim) as f32, top as f32);
             self.auto_levels = false;
         }
     }
@@ -1028,13 +1037,14 @@ impl VmwPanel {
     /// Colour of a raster value with the levels and the palette (V-6).
     fn colour_fn(&self) -> impl Fn(f32) -> Color32 + use<> {
         let lut = self.palette.lut();
-        let (b, t) = self.levels;
-        let span = (t - b).max(f32::MIN_POSITIVE);
+        let (b, t) = (f64::from(self.levels.0), f64::from(self.levels.1));
+        // f64: Top − Bottom of values near f32::MAX overflows f32.
+        let span = (t - b).max(f64::MIN_POSITIVE);
         move |v: f32| {
             if !v.is_finite() {
                 return BACKGROUND;
             }
-            let c = lut[LevelMap::lut_index((v - b) / span)];
+            let c = lut[LevelMap::lut_index(((f64::from(v) - b) / span) as f32)];
             Color32::from_rgb(c[0], c[1], c[2])
         }
     }

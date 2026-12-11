@@ -582,6 +582,13 @@ right after Peak and the **ACF peaks** list (lag and 1/lag) show the refined val
 (e.g. `106.6669 ms`), and VMW opened from this window takes the refined Δt as its line time
 T (`As time` too). Moving the marker by hand drops its refinement.
 
+*Frame periods: take the ACF of the demodulated signal.* The ACF of raw audio (a carrier
+keyed by the data) oscillates at the carrier frequency, so near the frame peak there are
+carrier crests only a fraction of a millisecond apart; Peak lands on the highest crest, which
+may be next to the true frame peak, and a VMW opened with that lag slants. For a frame period
+take the ACF of the phase-detector output (or of the envelope, |z|) instead: its peak is the
+frame peak itself and Peak gives the exact value.
+
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
 left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
@@ -832,13 +839,16 @@ between the peaks), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° �
 0.1° steps), stroboscopic step 1…1000, row height 2…10 px, a start
 slider and the wheel. Right-drag along a slanted feature corrects TS. **Auto align** measures the
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
-frame is enough, with about 1e-7 relative accuracy.
+frame is enough, with about 1e-7 relative accuracy. A purely periodic waveform (a fax-like
+image) and asynchronous characters (Baudot: start and stop bits around random data) work too.
 
 **From the ACF.** The ACF window has its own **- VMW -** button: it opens the VMW of the
 signal the ACF was made from, with TS = the Δlag of the ACF's V markers (after **Peak** the
-refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set. The button is disabled when that
-lag is 8 samples or less (too short for a line). The raster starts at the first V marker of
-the signal.
+refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set.
+The button is disabled when that lag is 8 samples or less (too short for a line). The raster
+starts at the first V marker of the signal. Use the ACF of the phase-detector or envelope
+output for frame periods (see *Peak* above): on a raw-audio ACF the peak may sit one carrier
+crest off and the raster slants.
 
 **Colour.** At the right of the raster is the sonogram's colour strip: the histogram of the
 raster values (in the signal's units, Hz after the phase detector), the Top (orange) and

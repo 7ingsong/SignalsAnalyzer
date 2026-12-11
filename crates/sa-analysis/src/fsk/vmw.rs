@@ -107,6 +107,11 @@ pub struct PeriodFit {
 pub const MAX_ALIGN_SAMPLES: usize = 1 << 21;
 /// Significance (robust σ of the autocorrelation around the period) a period must reach.
 pub const ALIGN_Z: f64 = 6.0;
+/// Share of the zero-lag autocorrelation a purely periodic waveform repeats at the period.
+pub const ALIGN_REPEAT: f64 = 0.5;
+/// How far the period's peak of a purely periodic waveform must stand above every lag at
+/// 0.3…0.7 of the line length.
+pub const ALIGN_ABOVE: f64 = 1.25;
 
 /// Automatic alignment ([`measure_period_with`] without progress).
 pub fn measure_period(
@@ -130,8 +135,11 @@ pub fn measure_period(
 /// The autocorrelation of the stretch (mean removed) is computed for every lag with one FFT
 /// (`O(N log N)`, at most [`MAX_ALIGN_SAMPLES`]) and normalized per lag. Only the part of a
 /// frame that repeats (a sync word — 5 % of a frame is enough) contributes at the lag `P`;
-/// the random rest only adds noise, whose level is measured robustly (MAD) at the lags
-/// 0.3…0.7·`t` between the multiples of the period. The highest peak within ±5 % of `t` must exceed [`ALIGN_Z`]·σ. It is then refined
+/// the random rest only adds noise, whose level is measured robustly (median and MAD around
+/// it) at the lags 0.3…0.7·`t` between the multiples of the period. The highest peak within
+/// ±5 % of `t` must exceed that median by [`ALIGN_Z`]·σ — or, for a purely periodic waveform (whose correlation at those lags
+/// is no noise), repeat at least [`ALIGN_REPEAT`] of the zero-lag value and stand
+/// [`ALIGN_ABOVE`] times above every lag there. It is then refined
 /// on the peaks at `2P, 4P, 8P, …` (each predicted from the current estimate, parabolic
 /// interpolation): the error of one peak position (a fraction of a sample) is divided by the
 /// number of periods spanned, ≈ 1e-7 relative over 100 frames.
@@ -215,15 +223,33 @@ pub fn measure_period_with(
         return Some(None);
     };
     // Noise baseline: lags between the multiples of the line length (0.3…0.7·T), where a
-    // frame structure does not correlate.
+    // frame structure does not correlate: their median (a constant offset there, e.g. the
+    // start / stop bits of asynchronous characters against the mean) and the robust spread
+    // around it (MAD).
     let (b0, b1) = ((0.3 * tp) as usize, (0.7 * tp) as usize);
     let stride = ((b1 - b0) / 20_000).max(1);
-    let mut dev: Vec<f64> = (b0..b1).step_by(stride).map(|l| rn(l).abs()).collect();
+    let mut band: Vec<f64> = (b0..b1).step_by(stride).map(rn).collect();
+    band.sort_by(f64::total_cmp);
+    let med = band.get(band.len() / 2).copied().unwrap_or(0.0);
+    let band_max = band
+        .first()
+        .map_or(0.0, |v| v.abs())
+        .max(band.last().map_or(0.0, |v| v.abs()));
+    let mut dev: Vec<f64> = band.iter().map(|v| (v - med).abs()).collect();
     dev.sort_by(f64::total_cmp);
     let sigma = 1.4826 * dev.get(dev.len() / 2).copied().unwrap_or(0.0) + 1e-12;
-    if c1 < ALIGN_Z * sigma {
+    // A purely periodic waveform (the same line every period, a fax-like image) correlates
+    // at every lag, so the baseline above is not noise there. It is accepted instead when
+    // most of the power repeats at the period (≥ [`ALIGN_REPEAT`] of the zero-lag value) and
+    // the peak stands clearly above every lag between the multiples (a slowly varying or
+    // low-pass signal correlates there as much and is still rejected).
+    let by_noise = c1 - med >= ALIGN_Z * sigma;
+    let periodic = c1 >= ALIGN_REPEAT && c1 >= ALIGN_ABOVE * band_max;
+    if !by_noise && !periodic {
         return Some(None);
     }
+    // The noise level the refinement peaks must exceed (none for a periodic waveform).
+    let (base, floor) = if by_noise { (med, sigma) } else { (0.0, 0.0) };
     // A quarter of the dominant oscillation period of the ACF around the peak (the distance
     // from the peak to the nearest local minimum ≈ half a period): the refinement windows stay
     // below it, so they cannot jump by a carrier cycle on a raw carrier-modulated input.
@@ -245,7 +271,7 @@ pub fn measure_period_with(
         let w = ((3.0 + mult as f64 * 0.3).ceil() as usize).min(quarter);
         let c = pred.round() as usize;
         match peak(c.saturating_sub(w), c + w) {
-            Some((l, v)) if v >= 0.5 * c1 && v >= 4.0 * sigma => {
+            Some((l, v)) if v >= 0.5 * c1 && v - base >= 4.0 * floor => {
                 p = l / mult as f64;
                 spanned = mult;
             }
@@ -336,5 +362,77 @@ mod tests {
         assert!((pp - 0.1 * (1.0 + 0.1 * 4.0 / 400.0)).abs() < 1e-15);
         assert_eq!(period_from_slant(t, 1.0, 0.0, 4.0, 400.0, 1), t);
         assert!((period_from_angle(t, 45.0, 4.0, 400.0, 1) - t * 1.01).abs() < 1e-12);
+    }
+
+    /// A purely periodic waveform (the same 106.667-ms line repeated: 40 harmonics) is
+    /// found and refined to 1e-6 although it correlates at every lag; white and low-pass
+    /// noise are still rejected.
+    #[test]
+    fn periodic_waveform_accepted_noise_rejected() {
+        let sr = 8000.0;
+        let p = 0.106_667;
+        let tones: Vec<(f64, f64, f64)> = (1..=40)
+            .map(|h| {
+                let h = f64::from(h);
+                (
+                    h / p,
+                    0.02 / h.sqrt(),
+                    (h * 2.399).rem_euclid(std::f64::consts::TAU),
+                )
+            })
+            .collect();
+        let x: Vec<f32> = match sa_gen::multitone(sr, 80_000, &tones) {
+            sa_core::Samples::Real(v) => v.to_vec(),
+            sa_core::Samples::Complex(_) => unreachable!(),
+        };
+        for t in [0.105, 0.108] {
+            let f = measure_period(&x, sr, 0.0, t, 200, 1).expect("periodic accepted");
+            assert!((f.period_s / p - 1.0).abs() < 1e-6, "{t}: {}", f.period_s);
+            assert!(f.rows >= 8, "refined over {} periods", f.rows);
+        }
+        // White noise and low-pass (strongly correlated, aperiodic) noise: no period.
+        let mut rng = sa_gen::Rng::new(11);
+        let white: Vec<f32> = (0..80_000)
+            .map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        assert!(measure_period(&white, sr, 0.0, 0.105, 200, 1).is_none());
+        let mut acc = 0.0f32;
+        let lowpass: Vec<f32> = white
+            .iter()
+            .map(|&w| {
+                acc = 0.999 * acc + 0.001 * w;
+                acc
+            })
+            .collect();
+        assert!(measure_period(&lowpass, sr, 0.0, 0.105, 200, 1).is_none());
+    }
+
+    /// Asynchronous Baudot (50 Bd, 5 random data bits between a start bit and 1.5 stop bits:
+    /// 150-ms characters, sent back to back), the discriminator output ±1 with noise: Auto
+    /// align finds the character period from 145 ms.
+    #[test]
+    fn async_baudot_character_period() {
+        let sr = 8000.0;
+        let bit = 160usize; // 20 ms
+        let ch = bit * 15 / 2; // 7.5 bits = 150 ms
+        let mut rng = sa_gen::Rng::new(3);
+        let mut x = Vec::new();
+        while x.len() < 8000 * 20 {
+            let data: Vec<f32> = (0..5)
+                .map(|_| if rng.next_u64() & 1 == 1 { 1.0 } else { -1.0 })
+                .collect();
+            for i in 0..ch {
+                let b = i / bit;
+                let v = match b {
+                    0 => -1.0,
+                    1..=5 => data[b - 1],
+                    _ => 1.0,
+                };
+                let n = (rng.next_u64() % 1001) as f32 / 1000.0 - 0.5;
+                x.push(v + 0.3 * n);
+            }
+        }
+        let f = measure_period(&x, sr, 0.0, 0.145, 100, 1).expect("character period");
+        assert!((f.period_s / 0.15 - 1.0).abs() < 1e-4, "{}", f.period_s);
     }
 }
