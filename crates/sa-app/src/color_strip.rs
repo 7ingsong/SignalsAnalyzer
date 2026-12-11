@@ -18,9 +18,11 @@
 //! tested without a UI.
 //!
 //! The VMW raster (V-6) uses the same strip on its raw values instead of dB
-//! ([`StripScale::values`]): the strip then works in *display units* (the values times a power
-//! of ten chosen by the raster, so the range floor of [`LevelMap`] never bites) and labels
-//! them back in the signal's units; there is no smooth-drawing option.
+//! ([`StripScale::values`]): the strip then works in *display units* (`(value − origin) ×
+//! unit`, with an origin and a power of ten chosen from the raster, so the display values stay
+//! near 100…1000 for f32 and the range floor of [`LevelMap`] never bites) and labels them back
+//! in the signal's units; there is no smooth-drawing option, and the strip widens to its
+//! labels ([`ColorStrip::needed_width`]).
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 use sa_analysis::levels::Histogram;
@@ -53,8 +55,10 @@ pub struct StripScale {
     pub span: (f32, f32),
     /// Raw values (VMW) instead of dB: labels, tooltips.
     pub values: bool,
-    /// Display units per signal unit (labels show `value / unit`); 1 for dB.
+    /// Display units per signal unit; 1 for dB.
     pub unit: f32,
+    /// Signal value at display 0 (labels show `origin + value / unit`); 0 for dB.
+    pub origin: f64,
 }
 
 impl StripScale {
@@ -65,18 +69,20 @@ impl StripScale {
         span: (5.0, 1000.0),
         values: false,
         unit: 1.0,
+        origin: 0.0,
     };
 
-    /// Raw values shown in display units of `unit` per signal unit; the raster's spread in
+    /// Raw values shown in display units `(value − origin) × unit`; the raster's spread in
     /// display units is 100…1000, so the range may be 0.1 (the floor of [`LevelMap`]) …
     /// 1e7 display units.
-    pub fn values(unit: f32) -> StripScale {
+    pub fn values(unit: f32, origin: f64) -> StripScale {
         StripScale {
             range: (0.1, 1e7),
             level: (-1e9, 1e9),
             span: (1.0, 1e8),
             values: true,
             unit,
+            origin,
         }
     }
 
@@ -90,9 +96,9 @@ impl StripScale {
         } else {
             1.0
         };
-        let s = (step / u).max(1e-30);
+        let s = f64::from((step / u).max(1e-30));
         let dec = (-s.log10()).ceil().max(0.0) as usize + extra;
-        let x = v / u;
+        let x = self.origin + f64::from(v) / f64::from(u);
         // No "-0.00" for a tick at zero.
         let x = if x.abs() < s * 1e-3 { 0.0 } else { x };
         format!("{x:.prec$}", prec = dec.min(12))
@@ -266,9 +272,25 @@ pub struct ColorStrip {
     /// Axis used while the user has not scrolled / zoomed it, instead of
     /// [`StripAxis::default_for`] (VMW: the raster's values).
     pub fallback: Option<StripAxis>,
+    /// Widest tick / level label of the last frame (points).
+    label_w: f32,
 }
 
+/// Most ticks drawn on the strip's axis.
+const MAX_TICKS: i64 = 200;
+
 impl ColorStrip {
+    /// Width the strip needs for the labels of the last frame (at least [`STRIP_W`]): the
+    /// palette column (11 points), the label and a 5-point margin. Values mode only; the dB
+    /// strip keeps [`STRIP_W`].
+    pub fn needed_width(&self) -> f32 {
+        if self.scale.values {
+            (self.label_w + 16.0).clamp(STRIP_W, 160.0).ceil()
+        } else {
+            STRIP_W
+        }
+    }
+
     /// Draw the strip in `rect` and handle its input. `auto_on`: the automatic levels are on
     /// (the Auto button is highlighted).
     #[allow(clippy::too_many_arguments)]
@@ -378,21 +400,27 @@ impl ColorStrip {
         // dB ticks.
         let font = FontId::proportional(9.5);
         let step = nice_step(axis.db_per_px(body.height()) * 28.0);
-        let mut t = (axis.lo / step).ceil() * step;
-        while t <= axis.hi {
+        // Integer tick index: `t += step` can stall in f32 for large values.
+        let i0 = f64::from(axis.lo / step).ceil();
+        let mut label_w: f32 = 0.0;
+        for i in 0..MAX_TICKS {
+            let t = ((i0 + i as f64) * f64::from(step)) as f32;
+            if !t.is_finite() || t > axis.hi {
+                break;
+            }
             let y = y_of(t);
             painter.line_segment(
                 [pos2(body.right() - 4.0, y), pos2(body.right(), y)],
                 Stroke::new(1.0, Color32::from_gray(150)),
             );
-            painter.text(
+            let r = painter.text(
                 pos2(body.right() - 5.0, y),
                 Align2::RIGHT_CENTER,
                 scale.label(t, step, 0),
                 font.clone(),
                 Color32::from_gray(170),
             );
-            t += step;
+            label_w = label_w.max(r.width());
         }
         // The lines with their values.
         for (yv, v, c, below) in [
@@ -412,7 +440,7 @@ impl ColorStrip {
                 [pos2(body.left(), yv), pos2(body.right(), yv)],
                 Stroke::new(1.5, c),
             );
-            painter.text(
+            let r = painter.text(
                 pos2(bar.right() + 2.0, if below { yv + 1.0 } else { yv - 1.0 }),
                 if below {
                     Align2::LEFT_TOP
@@ -423,7 +451,9 @@ impl ColorStrip {
                 FontId::proportional(10.0),
                 c,
             );
+            label_w = label_w.max(r.width());
         }
+        self.label_w = label_w;
 
         // Input.
         // Cursor (U-14): resize on a line or the axis, grab between the lines (moves both),

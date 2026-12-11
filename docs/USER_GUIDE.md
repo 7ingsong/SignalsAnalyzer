@@ -836,7 +836,9 @@ frame is enough, with about 1e-7 relative accuracy.
 
 **From the ACF.** The ACF window has its own **- VMW -** button: it opens the VMW of the
 signal the ACF was made from, with TS = the Δlag of the ACF's V markers (after **Peak** the
-refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set.
+refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set. The button is disabled when that
+lag is 8 samples or less (too short for a line). The raster starts at the first V marker of
+the signal.
 
 **Colour.** At the right of the raster is the sonogram's colour strip: the histogram of the
 raster values (in the signal's units, Hz after the phase detector), the Top (orange) and
@@ -847,10 +849,11 @@ levels are saved in sessions (sessions saved before open with the grey palette a
 automatic levels). This replaces Bright and Contrast.
 
 **V markers.** The document's V markers are drawn in the raster as in SA (green ▼ at the top,
-a line through the rows) at the place where their time lies in the rows. Drag one to move it
-(by the drag's share of TS), or left-drag elsewhere for a new pair; WaveForm and the sonogram
-show the same markers. A fixed (red) marker does not move. **Info** shows `dT`, `S = 1/dT`
-and `TSs = 1/TS`.
+a line through the rows) at the place where their time lies in the rows. Drag a marker by its
+▼ at the top of the raster to move it (by the drag's share of TS); a left-drag in the raster
+(also on a marker's line) sets a new pair. A fixed (red) marker does not move: a drag in the
+raster then puts the other marker at the time under the pointer. WaveForm and the sonogram
+show the same markers. **Info** shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 
 **As time.** With As time on, TS is a whole multiple of the markers' dT and the regulator
 below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to it). Measure a bit

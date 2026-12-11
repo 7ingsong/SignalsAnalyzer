@@ -94,7 +94,8 @@ fn periodic() -> sa_core::Samples {
 
 /// ACF of the signal, Peak on the first period, `- VMW -` in the ACF window: the source's
 /// WaveForm opens in the VMW mode with TS = the refined lag (106.667 ms, not the whole-sample
-/// 106.625 ms). The VMW palette is saved in the session and restored.
+/// 106.625 ms) and the rows start at the source's first V marker. The VMW palette is saved in
+/// the session and restored.
 #[test]
 fn acf_to_vmw_with_the_refined_lag_and_session() {
     let d = tmp("acf");
@@ -138,6 +139,7 @@ fn acf_to_vmw_with_the_refined_lag_and_session() {
         "{}",
         v.period()
     );
+    assert_eq!(v.start(), 1.0, "rows start at the source's first marker");
     // Colour settings in the session.
     v.apply_kv("palette", "Inferno");
     let st = r.wave(src).session_state();
