@@ -107,7 +107,7 @@ fn fax_like_periodic_line_with_noise() {
             let c = i % line;
             let v = if c < 200 {
                 -1.0
-            } else if (c / 150) % 3 == 0 {
+            } else if (c / 150).is_multiple_of(3) {
                 0.8
             } else {
                 0.2
@@ -192,4 +192,46 @@ fn edge_inputs_and_a_chirp() {
         .collect();
     let got = measure_period(&chirp, SR, 0.0, 0.105, 200, 1);
     assert!(got.is_none(), "chirp: {got:?}");
+}
+
+/// Asynchronous Baudot carrying text (a repeated message, not random bits): 50 Bd, start
+/// bit, 5 data bits, 1.5 stop bits = 150-ms characters back to back, the discriminator
+/// output ±1 with noise. Besides the character period, the bit structure of the text also
+/// correlates at 0.3…0.7 T, where the noise path measures its "noise". Auto align must
+/// still find ≈ 150 ms from 145, 149.7 and 155 ms.
+#[test]
+fn async_baudot_with_text() {
+    let bit = 160usize; // 20 ms at 8 kHz
+    let ch = bit * 15 / 2;
+    let msg = b"THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG 0123456789 RYRYRY CQ CQ DE ";
+    let mut r = Rnd(21);
+    let mut x = Vec::new();
+    let mut k = 0usize;
+    while x.len() < 8000 * 40 {
+        let code = (u32::from(msg[k % msg.len()]) * 7) % 32;
+        k += 1;
+        for i in 0..ch {
+            let b = i / bit;
+            let v = match b {
+                0 => -1.0,
+                1..=5 => {
+                    if (code >> (b - 1)) & 1 == 1 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                _ => 1.0,
+            };
+            x.push(v + 0.3 * r.uni());
+        }
+    }
+    let mut missed = Vec::new();
+    for t in [0.145, 0.1497, 0.155] {
+        match measure_period(&x, SR, 0.0, t, 200, 1) {
+            Some(f) => assert!(rel(f.period_s, 0.15) < 1e-4, "{t}: {}", f.period_s),
+            None => missed.push(t),
+        }
+    }
+    assert!(missed.is_empty(), "no character period from {missed:?}");
 }
