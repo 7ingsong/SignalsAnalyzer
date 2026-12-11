@@ -380,7 +380,7 @@ const PSK: &[Step] = &[
     step(
         "X^4: n-Ary and carrier",
         "Set N to 4 (the > button or the N field) and press Stⁿ. PSK-4 and QAM give a line at \
-         4·Fc, and the side lines at ±Br; a weak line at N = 4 hints at QAM. When several lines \
+         4·Fc, and the side lines at ±Br; a weak line at N = 4 may mean QAM (or QPSK through multipath). When several lines \
          stand out, the carrier is the one at the centre of the signal's band, not simply the \
          strongest (SA article on QAM-16, item101).",
         Anchor::Control(Win::Harmonics("src"), "icon:Stn"),
