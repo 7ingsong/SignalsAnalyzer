@@ -1005,7 +1005,10 @@ impl WaveView {
             freq: self.hist.pair(),
         };
         let full = self.h_full(ym);
+        // A press on the fixed marker itself (its ▶ triangle, its place on the Hz scale) does
+        // nothing, as in Sum (D-20): the drag is swallowed ([`MDrag::Pan`] moves no marker).
         let on_scale = |p: Pos2| match anchor {
+            Some(a) if (ym.y(a) - p.y).abs() <= PICK_PX => MDrag::Pan,
             Some(a) => MDrag::H(a),
             None => crate::markers::begin_scale(
                 &local,
@@ -1040,7 +1043,7 @@ impl WaveView {
             self.marker_stash = None;
             self.h_stash = None;
         }
-        let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. })) = self.h_drag else {
+        let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
             return false;
         };
         let dragging = resp.dragged() || yresp.is_some_and(egui::Response::dragged);
@@ -2744,14 +2747,21 @@ impl WaveView {
                 }
             })
         });
+        // A press on the fixed H marker (no drag, U-25): NotAllowed until the release.
+        let hit = if dragging && matches!(self.h_drag, Some(MDrag::Pan)) {
+            Some(PlotHit::Locked)
+        } else {
+            hit
+        };
         let drag = if hist_on && self.hist.dragging() {
             Some(PlotDrag::HMarker)
         } else if let Some(d) = self.h_drag.filter(|_| dragging) {
-            Some(match d {
-                MDrag::MoveH { .. } => PlotDrag::Pair,
-                MDrag::Rect { .. } => PlotDrag::Select,
-                _ => PlotDrag::HMarker,
-            })
+            match d {
+                MDrag::Pan => None,
+                MDrag::MoveH { .. } => Some(PlotDrag::Pair),
+                MDrag::Rect { .. } => Some(PlotDrag::Select),
+                _ => Some(PlotDrag::HMarker),
+            }
         } else {
             self.drag.filter(|_| dragging).map(|d| match d.both {
                 Some(_) => PlotDrag::Pair,

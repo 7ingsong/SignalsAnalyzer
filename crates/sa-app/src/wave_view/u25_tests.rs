@@ -497,3 +497,44 @@ fn session_state_keeps_the_markers() {
     w3.w.restore_session(&back, &s, &sel);
     assert_eq!(w3.w.h_markers(), [None, None]);
 }
+
+/// A press on the fixed marker's own ▶ triangle (or its place on the Hz scale) does nothing,
+/// as in Sum (D-20): no marker moves, the cursor stays NotAllowed; a press on the other
+/// triangle still moves the other one.
+#[test]
+fn press_on_the_fixed_marker_does_nothing() {
+    let mut w = Win::new(true);
+    w.sel = Selection::default().with_time(1000, 5000);
+    w.set_h(1100.0, 1200.0);
+    let (bx, sx) = (w.band_x(), w.scale_x());
+    w.click(Pos2::new(bx, w.y(1100.0)), PointerButton::Secondary);
+    let fixed = w.w.hist.fixed_value().expect("fixed");
+    let before = (w.sel, w.w.h_markers());
+    for x in [bx, sx] {
+        let (p0, p1) = (Pos2::new(x, w.y(fixed)), Pos2::new(x + 5.0, w.y(1280.0)));
+        w.frame(vec![Event::PointerMoved(p0)]);
+        w.frame(vec![Event::PointerButton {
+            pos: p0,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(w.h.cursor, CursorIcon::NotAllowed, "x {x}: pressed");
+        for k in 1..=5 {
+            w.frame(vec![Event::PointerMoved(p0 + (p1 - p0) * (k as f32 / 5.0))]);
+        }
+        assert_eq!(w.h.cursor, CursorIcon::NotAllowed, "x {x}: while dragging");
+        w.frame(vec![Event::PointerButton {
+            pos: p1,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        w.frame(Vec::new());
+        assert_eq!((w.sel, w.w.h_markers()), before, "x {x}: nothing moved");
+    }
+    // The other marker's triangle: that one moves, the fixed one stays.
+    w.left_drag(Pos2::new(bx, w.y(1200.0)), Pos2::new(bx, w.y(1250.0)));
+    assert_eq!(w.pair().unwrap().0, fixed);
+    assert!(near(w.pair().unwrap().1, 1250.0), "{:?}", w.pair());
+}

@@ -2,6 +2,7 @@
 //! rectangle drag sets them (not the document's sonogram H markers), Undo / Redo, sessions.
 
 use super::*;
+use crate::history::DocState;
 use crate::loader::LoadSource;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use std::time::{Duration, Instant};
@@ -212,5 +213,37 @@ fn rectangle_drag_undo_redo_and_session() {
         m,
         "the session keeps the H markers"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Undo / Redo of an H-marker step on a closed WF document writes the pair into its record:
+/// reopening it shows that pair.
+#[test]
+fn closed_record_keeps_the_h_markers() {
+    let d = tmp("closed");
+    let mut r = Run::new();
+    let (_, pd) = pd_window(&mut r, &d);
+    r.wave(pd).set_h_markers([Some(1300.0), Some(1700.0)]);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    r.a.close_docs(&[pd], Some("close pd".into()));
+    r.frames(2);
+    assert!(!r.a.graph.contains(pd));
+    let st = DocState {
+        selection: r.a.history.closed[&pd].record.selection,
+        wave_h: [Some(1250.0), Some(1750.0)],
+        sono: None,
+    };
+    assert!(r.a.apply_state(pd, &st));
+    let view = &r.a.history.closed[&pd].record.view;
+    assert_eq!(
+        view["wave"]["hist_markers"],
+        serde_json::json!([1250.0, 1750.0])
+    );
+    // Undo of the close reopens it with that pair.
+    r.command(Command::Undo);
+    r.pump("reopen", |a| a.graph.contains(pd) && !a.history.busy());
+    r.frames(3);
+    assert_eq!(r.wave(pd).h_markers(), [Some(1250.0), Some(1750.0)]);
     let _ = std::fs::remove_dir_all(&d);
 }

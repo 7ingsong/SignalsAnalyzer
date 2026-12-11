@@ -577,15 +577,17 @@ the document. The window opens without them; they appear when you select:
 |---|---|
 | Left-drag in the plot | The dragged rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing |
 | Shift + left-drag or right-drag | New H markers; the V markers stay |
-| Left-drag in the left band (the ▶ triangles) or the right band | On a triangle moves that marker, between the two triangles moves both (dF kept); elsewhere in the band a plain press (a rectangle from the edge) |
+| Left-drag in the left band (the ▶ triangles) | On a triangle moves that marker, between the two triangles moves both (dF kept); elsewhere in the band a plain press (a rectangle from the edge). The right band works as the Hz scale (it has no triangles) |
 | Left-drag on the Hz scale left of the plot | The same: on a marker that one, between both, elsewhere a new pair |
 | A press on an H line inside the plot | A press on the empty plot (the line is moved only by its triangle) |
-| Right click on a ▶ triangle | Fixes the marker (red; one at a time): it stays put and every H drag moves the other one. Again: frees it |
+| Right click on a ▶ triangle | Fixes the marker (red; one at a time): a press on its triangle or its place on the Hz scale does nothing, and every other H drag moves the other one. Again: frees it |
 | Double-click in the plot | This window's V and H markers off; again: back on |
 
 Moving them is an Undo step (⌘Z), and sessions keep them. With them set, Info shows `Fu`,
 `Fc`, `Fl`, `dF` and `Hz/pix`; **Sum**'s histogram, **Count freqs** and **FSK dem** use the
 same pair. In a WF window of any other signal the H markers exist only in Sum (below).
+Here Shift held at the press starts a new H pair; to snap a dragged V marker to a peak
+(**Peak**, U-23) press Shift only at the release.
 
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
 
