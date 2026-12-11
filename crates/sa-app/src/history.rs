@@ -46,6 +46,9 @@ pub struct DocState {
     /// The WF window's own H markers (Sum / phase-detector output, U-25); `[None, None]`
     /// without a WF window.
     pub wave_h: [Option<f64>; 2],
+    /// Value of the WF window's fixed (red) H marker (D-20, U-25). Fixing / freeing a marker
+    /// is not an Undo step of its own; a step that changes the markers keeps it.
+    pub wave_h_fixed: Option<f64>,
     /// Sonogram toolbar settings (`None` for a window without a sonogram).
     pub sono: Option<SonoSettings>,
 }
@@ -295,6 +298,10 @@ impl History {
             return false;
         };
         let Some(kind) = EditKind::of(old, &now_state) else {
+            // Only the fixed H marker changed: no step, but the next step's `before` has it.
+            if old.wave_h_fixed != now_state.wave_h_fixed {
+                self.committed.insert(doc, now_state);
+            }
             return false;
         };
         let before = old.clone();
@@ -492,6 +499,7 @@ mod tests {
         DocState {
             selection: Selection::default().with_time(0, t),
             wave_h: [None, None],
+            wave_h_fixed: None,
             sono: None,
         }
     }

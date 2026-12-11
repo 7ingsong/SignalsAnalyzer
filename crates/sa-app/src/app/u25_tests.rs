@@ -232,6 +232,7 @@ fn closed_record_keeps_the_h_markers() {
     let st = DocState {
         selection: r.a.history.closed[&pd].record.selection,
         wave_h: [Some(1250.0), Some(1750.0)],
+        wave_h_fixed: None,
         sono: None,
     };
     assert!(r.a.apply_state(pd, &st));
@@ -245,5 +246,58 @@ fn closed_record_keeps_the_h_markers() {
     r.pump("reopen", |a| a.graph.contains(pd) && !a.history.busy());
     r.frames(3);
     assert_eq!(r.wave(pd).h_markers(), [Some(1250.0), Some(1750.0)]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The fixed H marker (D-20) through Undo / Redo and a session: fixing it is no step of its
+/// own; a step that turns the markers off and Undo bring it back fixed; Redo of a step keeps
+/// it; a session keeps it.
+#[test]
+fn fixed_h_marker_through_undo_and_session() {
+    let d = tmp("fixed");
+    let mut r = Run::new();
+    let (_, pd) = pd_window(&mut r, &d);
+    let m = [Some(1300.0), Some(1700.0)];
+    r.wave(pd).set_h_markers(m);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    let steps = r.a.history.undo_label().map(str::to_string);
+    r.wave(pd).set_h_fixed(Some(1700.0));
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    assert_eq!(
+        r.a.history.undo_label().map(str::to_string),
+        steps,
+        "fixing a marker is not an Undo step"
+    );
+    // The markers off (as a double-click does): one step; Undo brings them back fixed.
+    r.wave(pd).set_h_markers([None, None]);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    assert_eq!(r.wave(pd).h_fixed(), None);
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_markers(), m, "Undo");
+    assert_eq!(r.wave(pd).h_fixed(), Some(1700.0), "Undo: fixed again");
+    r.command(Command::Redo);
+    assert_eq!(r.wave(pd).h_markers(), [None, None], "Redo");
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_fixed(), Some(1700.0));
+
+    // Session round trip.
+    let snap = r.a.session_snapshot();
+    let choices = snap
+        .sources
+        .iter()
+        .map(|s| sa_session::SourceChoice::Use(s.path.clone()))
+        .collect();
+    let mut s = Run::new();
+    s.a.restore_session(snap, choices);
+    s.pump("restore", |a| {
+        a.graph.len() == 2 && a.views.values().any(|v| v.wave.is_some())
+    });
+    s.frames(4);
+    let pd2 = *s.a.graph.ids().last().unwrap();
+    assert_eq!(s.wave(pd2).h_markers(), m);
+    assert_eq!(s.wave(pd2).h_fixed(), Some(1700.0), "the session keeps it");
     let _ = std::fs::remove_dir_all(&d);
 }

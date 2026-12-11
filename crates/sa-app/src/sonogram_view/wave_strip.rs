@@ -359,7 +359,7 @@ impl SonogramView {
         crate::plot_cursor::apply(ui.ctx(), hit, drag);
         // Double-click: this window's markers off, again: back on (U-2, as the sonogram).
         if resp.double_clicked() {
-            markers::toggle(sel, &mut self.stash);
+            self.toggle_markers(sel);
         }
         on_marker
     }

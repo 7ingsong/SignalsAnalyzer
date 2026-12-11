@@ -874,3 +874,93 @@ fn spectrum_markers_follow_frequency_pans() {
     r.set_on_screen(true);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// U-2 with U-13: a double-click in the sonogram hides the markers, a second one shows them
+/// with the fixed (red) V marker fixed again; markers set while hidden forget it.
+#[test]
+fn double_click_keeps_the_fixed_marker() {
+    let d = tmp("dbl");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    let sel = Selection::default()
+        .with_time(20_000, 24_000)
+        .with_freq(1000.0, 2500.0);
+    r.settle_sel(id, sel);
+    let plot = r.plot(id);
+    let y = plot.center().y;
+    r.right_click(pos2(r.x_of(id, 24_000) + 1.0, y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(24_000));
+    let double_click = |r: &mut Run, p: Pos2| {
+        r.time += 1.0;
+        r.frame(vec![Event::PointerMoved(p)]);
+        for _ in 0..2 {
+            r.button(p, PointerButton::Primary, true);
+            r.button(p, PointerButton::Primary, false);
+        }
+        r.frames(3);
+        r.time += 2.0 * crate::history::COALESCE_SECS;
+        r.frames(1);
+    };
+    let p = pos2(plot.left() + plot.width() * 0.8, plot.top() + 30.0);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id), Selection::default(), "hidden");
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id), sel, "shown");
+    assert_eq!(
+        r.a.views[&id].sono.fixed_marker(),
+        Some(24_000),
+        "comes back fixed"
+    );
+    // A pan keeps the fixed one (the lock works again, not only its colour).
+    r.wheel(plot.center(), egui::vec2(0.0, -200.0), Modifiers::NONE);
+    assert_eq!(
+        r.sel(id).time.unwrap().1,
+        24_000,
+        "fixed marker kept its time"
+    );
+    // Hidden, new markers, hidden and shown: not fixed.
+    double_click(&mut r, p);
+    r.settle_sel(id, Selection::default().with_time(30_000, 31_000));
+    double_click(&mut r, p);
+    double_click(&mut r, p);
+    assert_eq!(r.sel(id).time, Some((30_000, 31_000)));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Sessions keep the sonogram's fixed V marker; older sessions (no `fixed_v`) load unfixed.
+#[test]
+fn session_keeps_the_fixed_marker() {
+    let d = tmp("sess");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    r.settle_sel(id, Selection::default().with_time(20_000, 24_000));
+    let y = r.plot(id).center().y;
+    r.right_click(pos2(r.x_of(id, 20_000) + 1.0, y));
+    let st = r.a.views[&id].sono.session_state();
+    assert_eq!(st.fixed_v.map(|f| f.0), Some(20_000));
+    let json = serde_json::to_value(&st).unwrap();
+    let back: SonoState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, st);
+    // Restored on a fresh window of the same file.
+    let mut s = Run::new();
+    let id2 = s.open(&wav(&d, "a.wav", 3, 80_000));
+    s.frames(3);
+    s.settle_sel(id2, Selection::default().with_time(20_000, 24_000));
+    s.a.views.get_mut(&id2).unwrap().sono.restore_session(&back);
+    s.frames(2);
+    assert_eq!(s.a.views[&id2].sono.fixed_marker(), Some(20_000));
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("fixed_v");
+    let old: SonoState = serde_json::from_value(old).unwrap();
+    assert_eq!(old.fixed_v, None);
+    s.a.views.get_mut(&id2).unwrap().sono.restore_session(&old);
+    s.frames(2);
+    assert_eq!(s.a.views[&id2].sono.fixed_marker(), None, "older session");
+    let _ = std::fs::remove_dir_all(&d);
+}

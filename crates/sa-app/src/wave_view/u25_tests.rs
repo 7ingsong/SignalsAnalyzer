@@ -538,3 +538,87 @@ fn press_on_the_fixed_marker_does_nothing() {
     assert_eq!(w.pair().unwrap().0, fixed);
     assert!(near(w.pair().unwrap().1, 1250.0), "{:?}", w.pair());
 }
+
+/// Right click on the ▼ triangle of the V marker at sample `t` (locks / unlocks it, U-13).
+fn lock_v(w: &mut Win, t: usize) {
+    let p = Pos2::new(w.x(t as f64), w.rect().top() + 4.0);
+    w.click(p, PointerButton::Secondary);
+}
+
+/// A double-click hides the markers and a second one shows them: the locked V marker and
+/// the fixed H marker come back locked / fixed (U-2, U-13, U-25, D-20).
+#[test]
+fn double_click_keeps_the_locks() {
+    let mut w = Win::new(true);
+    w.sel = Selection::default().with_time(3000, 7000);
+    w.set_h(1100.0, 1200.0);
+    lock_v(&mut w, 3000);
+    assert_eq!(w.w.locked_marker(), Some(3000));
+    w.click(Pos2::new(w.band_x(), w.y(1200.0)), PointerButton::Secondary);
+    let fixed = w.w.h_fixed().expect("H fixed");
+    let (v, h) = (w.sel.time, w.w.h_markers());
+    let c = w.at(12_000.0, 1150.0);
+    w.double_click(c);
+    assert_eq!((w.sel.time, w.pair()), (None, None), "hidden");
+    assert_eq!(w.w.locked_marker(), None);
+    assert_eq!(w.w.h_fixed(), None);
+    w.double_click(c);
+    assert_eq!((w.sel.time, w.w.h_markers()), (v, h), "shown");
+    assert_eq!(w.w.locked_marker(), Some(3000), "V comes back locked");
+    assert_eq!(w.w.h_fixed(), Some(fixed), "H comes back fixed");
+    // And once more: the round trip holds.
+    w.double_click(c);
+    w.double_click(c);
+    assert_eq!(w.w.locked_marker(), Some(3000));
+    assert_eq!(w.w.h_fixed(), Some(fixed));
+    // New markers while hidden: the old locks do not come back on them.
+    w.double_click(c);
+    w.set_h(1000.0, 1300.0);
+    w.double_click(c);
+    w.double_click(c);
+    assert_pair(w.pair(), (1000.0, 1300.0), "the new pair");
+    assert_eq!(w.w.h_fixed(), None, "the new pair is not fixed");
+    assert_eq!(w.w.locked_marker(), None);
+}
+
+/// A plain WF (no Hz scale): a double-click hides only the V markers; the locked one comes
+/// back locked.
+#[test]
+fn plain_wf_double_click_keeps_the_lock() {
+    let mut w = Win::new(false);
+    w.sel = Selection::default().with_time(3000, 7000);
+    w.frame(Vec::new());
+    lock_v(&mut w, 7000);
+    assert_eq!(w.w.locked_marker(), Some(7000));
+    let c = w.at(12_000.0, 1150.0);
+    w.double_click(c);
+    assert_eq!(w.sel.time, None);
+    assert_eq!(w.w.locked_marker(), None);
+    w.double_click(c);
+    assert_eq!(w.sel.time, Some((3000, 7000)));
+    assert_eq!(w.w.locked_marker(), Some(7000), "V comes back locked");
+}
+
+/// Sessions keep the fixed H marker; older sessions (no `hist_fixed`) load it unfixed.
+#[test]
+fn session_state_keeps_the_fixed_h_marker() {
+    let mut w = Win::new(true);
+    w.set_h(1100.0, 1200.0);
+    w.click(Pos2::new(w.band_x(), w.y(1100.0)), PointerButton::Secondary);
+    let fixed = w.w.h_fixed().expect("fixed");
+    let json = serde_json::to_value(w.w.session_state()).unwrap();
+    assert_eq!(json["hist_fixed"], serde_json::json!(fixed));
+    let back: WaveState = serde_json::from_value(json.clone()).unwrap();
+    let mut w2 = Win::new(true);
+    let (s, sel) = (w2.s.clone(), w2.sel);
+    w2.w.restore_session(&back, &s, &sel);
+    assert_eq!(w2.w.h_markers(), w.w.h_markers());
+    assert_eq!(w2.w.h_fixed(), Some(fixed), "restored fixed");
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("hist_fixed");
+    let back: WaveState = serde_json::from_value(old).unwrap();
+    let mut w3 = Win::new(true);
+    w3.w.restore_session(&back, &s, &sel);
+    assert_eq!(w3.w.h_markers(), w.w.h_markers());
+    assert_eq!(w3.w.h_fixed(), None, "older session: unfixed");
+}

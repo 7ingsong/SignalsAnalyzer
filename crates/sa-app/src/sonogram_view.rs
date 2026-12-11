@@ -230,6 +230,9 @@ pub struct SonoState {
     pub rs_text: Option<String>,
     /// Floating measurement labels `(t, f, text, offset)`.
     pub labels: Vec<(f64, f64, String, [f32; 2])>,
+    /// The fixed (red) V marker (U-13): its sample and its place on the screen when it was
+    /// fixed (fraction of the plot width); absent in older sessions (unfixed).
+    pub fixed_v: Option<(usize, f64)>,
 }
 
 /// A floating measurement label (SA help item22: "the small floating window, which can be
@@ -347,6 +350,9 @@ pub struct SonogramView {
     pub mode: SonoMode,
     /// Markers hidden by a double-click (M-1, U-2).
     stash: Option<Selection>,
+    /// The fixed V marker of the markers a double-click hid ([`Self::fixed_v`]): they come
+    /// back with it fixed (U-13).
+    stash_fixed: Option<(usize, f64)>,
     drag: Option<Drag>,
     /// The fixed (red) V marker (U-13): its sample and its place on the screen when it was
     /// fixed (fraction of the plot width), where it returns when freed off screen.
@@ -482,6 +488,7 @@ impl SonogramView {
             last_plot_w: None,
             mode: SonoMode::Main,
             stash: None,
+            stash_fixed: None,
             drag: None,
             fixed_v: None,
             other_fixed: None,
@@ -653,6 +660,7 @@ impl SonogramView {
                 .iter()
                 .map(|l| (l.t, l.f, l.text.clone(), [l.offset.x, l.offset.y]))
                 .collect(),
+            fixed_v: self.fixed_v,
         }
     }
 
@@ -698,6 +706,10 @@ impl SonogramView {
                 offset: vec2(*dx, *dy),
             })
             .collect();
+        // A fixed marker that is not one of the restored markers is dropped in the next frame.
+        self.fixed_v = s
+            .fixed_v
+            .filter(|(m, frac)| *m <= self.info.len && frac.is_finite());
     }
 
     /// The display settings a derived window takes over from this one (U-19).
@@ -1478,6 +1490,26 @@ impl SonogramView {
         self.fixed_v.map(|f| f.0)
     }
 
+    /// Double-click in the plot or the Waveform strip (M-1, U-2): this window's markers off
+    /// (remembered with the fixed V marker), or the hidden ones back on — the fixed marker
+    /// fixed again (U-13).
+    fn toggle_markers(&mut self, sel: &mut Selection) {
+        let shown = |s: &Selection| s.time.is_some() || s.freq.is_some();
+        let before = shown(sel);
+        markers::toggle(sel, &mut self.stash);
+        match (before, shown(sel)) {
+            (true, false) => self.stash_fixed = self.fixed_v.take(),
+            (false, true) => {
+                if let Some(f) = self.stash_fixed.take()
+                    && sel.time.is_some_and(|(s, e)| s == f.0 || e == f.0)
+                {
+                    self.fixed_v = Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The popup menu is open (tests).
     #[cfg(test)]
     pub fn menu_open(&self) -> bool {
@@ -1880,7 +1912,7 @@ impl SonogramView {
         // Double-click in the plot: this window's markers off, again: back on (M-1, U-2);
         // on a scale: the full view (U-10).
         if resp.double_clicked() {
-            markers::toggle(sel, &mut self.stash);
+            self.toggle_markers(sel);
         }
         if fresp.double_clicked() || tresp.double_clicked() {
             self.view.reset();

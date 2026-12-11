@@ -121,6 +121,7 @@ impl SaApp {
         Some(DocState {
             selection: node.selection,
             wave_h: view.wave.as_ref().map_or([None, None], |w| w.h_markers()),
+            wave_h_fixed: view.wave.as_ref().and_then(|w| w.h_fixed()),
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
         })
     }
@@ -1031,6 +1032,7 @@ impl SaApp {
             }
             if let Some(w) = v.wave.as_mut() {
                 w.set_h_markers(s.wave_h);
+                w.set_h_fixed(s.wave_h_fixed);
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
@@ -1041,6 +1043,7 @@ impl SaApp {
             // The WF window's H markers (U-25) live in its view state: a reopen restores them.
             if let Some(w) = c.record.view.get_mut("wave").and_then(Value::as_object_mut) {
                 w.insert("hist_markers".into(), json!(s.wave_h));
+                w.insert("hist_fixed".into(), json!(s.wave_h_fixed));
             }
             return true;
         }
