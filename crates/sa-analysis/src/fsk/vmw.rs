@@ -124,8 +124,8 @@ pub const ALIGN_PERSIST: f64 = 0.5;
 pub const ALIGN_COMB: f64 = 1.5;
 /// Multiples of the period averaged by the comb of the repeating-structure path.
 pub const ALIGN_COMB_K: usize = 16;
-/// Most multiples the fine comb of the repeating-structure path averages (its cost grows
-/// with the square).
+/// Most multiples the fine comb of the repeating-structure path averages (each doubling
+/// stage costs about 17 comb evaluations of its multiples: linear in the multiples).
 pub const ALIGN_FINE_K: usize = 1024;
 /// Fewest multiples the comb of the repeating-structure path needs.
 pub const ALIGN_COMB_MIN_K: usize = 4;
@@ -209,7 +209,7 @@ pub fn measure_period_with(
         return None;
     }
     let r0 = buf[0].re;
-    if r0 <= 0.0 {
+    if !r0.is_finite() || r0 <= 0.0 {
         return Some(None);
     }
     // Normalized per lag (unbiased).
@@ -299,7 +299,7 @@ pub fn measure_period_with(
     if !by_noise && !periodic {
         // Neither: a repeating structure under a strong deterministic one (the bits of
         // asynchronous text) or under a tone, judged on the comb of the multiples.
-        let fit = repeating_structure(&rn, n, tp, lo, hi, c1, (b0, b1, stride));
+        let fit = repeating_structure(&rn, n, tp, (lo, hi), c1, (b0, b1, stride), progress)?;
         let _ = progress(1.0);
         return Some(fit.map(|(p, rows)| PeriodFit {
             period_s: p / sr,
@@ -383,24 +383,27 @@ fn comb(rn: &impl Fn(usize) -> f64, l: f64, d: f64, k: usize) -> f64 {
 /// at most [`ALIGN_FINE_K`]) while that comb keeps [`ALIGN_PERSIST`] of the first one's
 /// peak: the error of the peak is divided by the number of multiples (1e-4 relative on
 /// asynchronous text whose characters are not strictly periodic over the whole stretch,
-/// ≈ 1e-6 on frames). Returns the period in samples and the multiples used.
+/// ≈ 1e-6 on frames). Returns the period in samples and the multiples used; outer `None`:
+/// cancelled through `progress` (checked between the coarse and the fine stage).
 fn repeating_structure(
     rn: &impl Fn(usize) -> f64,
     n: usize,
     tp: f64,
-    lo: usize,
-    hi: usize,
+    (lo, hi): (usize, usize),
     c1: f64,
     (b0, b1, stride): (usize, usize, usize),
-) -> Option<(f64, usize)> {
-    if c1 < ALIGN_FLOOR {
-        return None;
+    progress: sa_dsp::Progress<'_>,
+) -> Option<Option<(f64, usize)>> {
+    if !c1.is_finite() || c1 < ALIGN_FLOOR {
+        return Some(None);
     }
     // Multiples the comb may use: the farthest lag (with the offsets) stays inside the record.
     let fits = |l: f64, extra: f64| ((n as f64 - 3.0 - extra) / l).floor().max(0.0) as usize;
-    let k = fits(hi as f64, 0.7 * tp).min(ALIGN_COMB_K);
+    // The coarse comb (the acceptance test) only uses lags up to n/2: past it the unbiased
+    // normalization n/(n−l) inflates the noise of a short record into false peaks.
+    let k = (((0.5 * n as f64 - 0.7 * tp) / hi as f64).floor().max(0.0) as usize).min(ALIGN_COMB_K);
     if k < ALIGN_COMB_MIN_K {
-        return None;
+        return Some(None);
     }
     // Coarse: the comb over ±5 %, steps of 1/k sample (the m-th multiple moves ≤ 1 sample).
     let steps = (hi - lo) * k;
@@ -414,10 +417,10 @@ fn repeating_structure(
     }
     let step = 1.0 / k as f64;
     if lc <= lo as f64 + step || lc >= hi as f64 - step {
-        return None;
+        return Some(None);
     }
     if cp < ALIGN_PERSIST * c1 {
-        return None;
+        return Some(None);
     }
     let mut cb = 0.0f64;
     let mut d = b0;
@@ -426,6 +429,9 @@ fn repeating_structure(
         d += stride;
     }
     if cp < ALIGN_COMB * cb {
+        return Some(None);
+    }
+    if progress(0.9).is_break() {
         return None;
     }
     // Fine: the comb over 2k, 4k, … multiples (within 0.9 of the record), each searched
@@ -438,19 +444,22 @@ fn repeating_structure(
     let mut p = best_comb(rn, lc, step, k).0;
     let mut rows = k;
     while rows * 2 <= kmax {
-        let (l, v) = best_comb(rn, p, 2.0 / rows as f64, rows * 2);
-        if v < ALIGN_PERSIST * cp {
+        let (l, v, edge) = best_comb(rn, p, 2.0 / rows as f64, rows * 2);
+        // Below the persistence, or the best point at the edge of the search (no peak
+        // inside it): keep the last estimate.
+        if v < ALIGN_PERSIST * cp || edge {
             break;
         }
         p = l;
         rows *= 2;
     }
-    Some((p, rows))
+    Some(Some((p, rows)))
 }
 
 /// The maximum of the comb mean of `k` multiples within `l0 ± half` (steps of 1/(4k)
-/// sample, a parabola through the best step and its neighbours): lag and value.
-fn best_comb(rn: &impl Fn(usize) -> f64, l0: f64, half: f64, k: usize) -> (f64, f64) {
+/// sample, a parabola through the best step and its neighbours): lag, value, and whether the
+/// best step lies at the edge of the search.
+fn best_comb(rn: &impl Fn(usize) -> f64, l0: f64, half: f64, k: usize) -> (f64, f64, bool) {
     let fs = 1.0 / (4.0 * k as f64);
     let m = (half / fs).ceil() as i64;
     let at = |j: i64| comb(rn, l0 + j as f64 * fs, 0.0, k);
@@ -468,7 +477,7 @@ fn best_comb(rn: &impl Fn(usize) -> f64, l0: f64, half: f64, k: usize) -> (f64, 
     } else {
         0.0
     };
-    (l0 + (jb as f64 + frac) * fs, vb)
+    (l0 + (jb as f64 + frac) * fs, vb, jb.abs() == m)
 }
 
 #[cfg(test)]
@@ -683,6 +692,27 @@ mod tests {
             let got = measure_period(&y, sr, 0.0, t, 200, 1);
             assert!(got.is_none(), "{t}: {got:?}");
         }
+    }
+
+    /// White noise in very short records (10 periods of a 10-sample line): false periods stay
+    /// as rare as before the repeating-structure path (whose comb stops at n/2, where the
+    /// unbiased normalization does not yet inflate the noise).
+    #[test]
+    fn white_noise_short_records_rarely_give_a_period() {
+        let sr = 1000.0;
+        let mut rng = sa_gen::Rng::new(77);
+        let mut hits = 0;
+        for _ in 0..2000 {
+            let x: Vec<f32> = (0..100)
+                .map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            if measure_period(&x, sr, 0.0, 0.01, 200, 1).is_some() {
+                hits += 1;
+            }
+        }
+        println!("white noise, short records: {hits}/2000");
+        // 11/2000 with the noise and periodic paths alone (22 with the comb up to n − 3).
+        assert!(hits <= 15, "{hits}/2000 false periods");
     }
 
     /// A tone of period T/2 is no period T: its correlation at T/2 is as high as at T (the

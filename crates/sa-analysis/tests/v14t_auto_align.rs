@@ -124,8 +124,8 @@ fn fax_like_periodic_line_with_noise() {
 }
 
 /// Rectangular pulses with period T (a fax line with a black / white bar, a 1:1 reversal
-/// keyed at T): duty 10 %, 30 % and 50 %. The 50 % wave anti-correlates fully at T/2, so the
-/// periodic path's "1.25 × above every |lag| at 0.3…0.7 T" cannot hold for it.
+/// keyed at T): duty 10 %, 30 % and 50 %. The 50 % wave anti-correlates fully at T/2; the
+/// periodic path ignores that anti-correlation (0.4…0.6 T), so it passes there too.
 #[test]
 fn rectangular_pulses_at_t() {
     let n = 800usize; // 100 ms
