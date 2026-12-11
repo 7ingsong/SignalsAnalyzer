@@ -9,7 +9,7 @@
 //! X^12) and of the hint. `scripts/test.sh slow` (release) runs it.
 
 use rayon::prelude::*;
-use sa_analysis::involution;
+use sa_analysis::involution::{self, QamEvidence};
 use sa_core::{Selection, Signal};
 use sa_dsp::no_progress;
 use sa_gen::{Constellation, Pulse, ShapedExtra, ShapedParams};
@@ -50,8 +50,10 @@ struct Case {
     seed: u64,
 }
 
-/// One result: (case, suggested n-Ary 4, old rule, hint, description).
-fn run(k: &Case, chs: &[(&'static str, Channel)]) -> (bool, bool, bool, String) {
+/// One result: (suggested n-Ary 4, old rule, hint, evidence, description).
+type Out = (bool, bool, bool, Option<QamEvidence>, String);
+
+fn run(k: &Case, chs: &[(&'static str, Channel)]) -> Out {
     let p = ShapedParams {
         constellation: k.c,
         pulse: if k.rect {
@@ -99,7 +101,13 @@ fn run(k: &Case, chs: &[(&'static str, Channel)]) -> (bool, bool, bool, String) 
         a.qam_hint,
         a.qam_evidence
     );
-    (a.n_ary == Some(4), a.qam_line, a.qam_hint, what)
+    (
+        a.n_ary == Some(4),
+        a.qam_line,
+        a.qam_hint,
+        a.qam_evidence,
+        what,
+    )
 }
 
 #[test]
@@ -148,7 +156,16 @@ fn qam_hint_confusion() {
     // [class][old hint, new hint, n-Ary 4]
     let mut tab = [[0usize; 4]; 3];
     let mut bad = Vec::new();
-    for (k, (n4, old, new, what)) in &out {
+    // Evidence ranges per class: (k4 min, k4 max, llr min, llr max), all and from 12 dB.
+    let mut ranges = [[[
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ]; 2]; 3];
+    // Largest llr of a QPSK whose k4 passes the threshold.
+    let mut qpsk_llr_k4 = f64::NEG_INFINITY;
+    for (k, (n4, old, new, ev, what)) in &out {
         let i = match k.c {
             Constellation::Qpsk => 0,
             Constellation::Qam16 => 1,
@@ -158,6 +175,20 @@ fn qam_hint_confusion() {
         tab[i][1] += usize::from(*n4);
         tab[i][2] += usize::from(*old);
         tab[i][3] += usize::from(*new);
+        if let Some(e) = ev {
+            for (j, r) in ranges[i].iter_mut().enumerate() {
+                if j == 1 && k.snr < 12.0 {
+                    continue;
+                }
+                r[0] = r[0].min(e.k4);
+                r[1] = r[1].max(e.k4);
+                r[2] = r[2].min(e.llr);
+                r[3] = r[3].max(e.llr);
+            }
+            if i == 0 && e.k4 >= involution::QAM_K4_MIN {
+                qpsk_llr_k4 = qpsk_llr_k4.max(e.llr);
+            }
+        }
         if i == 0 && *new {
             eprintln!("QPSK hinted QAM: {what}");
             // From 12 dB, or a 4 s record, a QPSK is never hinted QAM.
@@ -179,11 +210,28 @@ fn qam_hint_confusion() {
             t[0], t[1], t[2], t[3]
         );
     }
+    for (name, r) in ["QPSK", "QAM-16", "QAM-64"].iter().zip(&ranges) {
+        for (j, x) in r.iter().enumerate() {
+            eprintln!(
+                "{name:7} {}: k4 {:.3}…{:.3}  llr {:+.4}…{:+.4}",
+                if j == 0 { "all     " } else { "≥ 12 dB " },
+                x[0],
+                x[1],
+                x[2],
+                x[3]
+            );
+        }
+    }
+    eprintln!("QPSK with k4 ≥ QAM_K4_MIN: largest llr {qpsk_llr_k4:+.4}");
     let qpsk_false = tab[0][3];
     assert!(
         qpsk_false * 100 <= tab[0][1],
         "QPSK hinted QAM in {qpsk_false} of {}",
         tab[0][1]
     );
+    // Every QAM whose line suggested it keeps the note (USER_GUIDE / CHANGELOG claim).
+    for t in &tab[1..] {
+        assert_eq!(t[3], t[2], "QAM lost the note: {} of {}", t[2] - t[3], t[2]);
+    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

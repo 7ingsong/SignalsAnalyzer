@@ -37,8 +37,8 @@
 //!    (BPSK → 2, QPSK → 4, PSK-8 → 8, PSK-16 → 16). QAM-16 also gives 4 but with a much
 //!    weaker line (share ≈ 0.03 against ≈ 0.3 for QPSK, RRC 0.35 at 20 dB SNR); below
 //!    [`QAM_SHARE`] at N = 4 the line suggests QAM. A first clear line at N = 12 (none at
-//!    4 or 8) also suggests a π/2-symmetric constellation (no PSK has a line at 12 only):
-//!    n-Ary 4. Multipath, noise or a short fragment weaken the X⁴ line of QPSK as much, so
+//!    2, 3, 4, 6 or 8) also suggests a π/2-symmetric constellation: n-Ary 4 (PSK-12 also has
+//!    its first line at 12; without QAM evidence the confidence is Low). Multipath, noise or a short fragment weaken the X⁴ line of QPSK as much, so
 //!    the QAM hint needs the equalized constellation to agree ([`qam_evidence`]: ISD
 //!    corrector in AM mode, then `E|y|⁴` ≥ [`QAM_K4_MIN`] and a QAM model fitting better than
 //!    QPSK). If an order fails (e.g. too many samples), the orders found so far are returned.
@@ -1346,6 +1346,7 @@ impl AutoHarmonics {
             } else {
                 "Weak X^4 line"
             };
+            let x12 = self.order == Some(12);
             out.push(match self.qam_evidence {
                 Some(e) => format!(
                     "{what}; equalized constellation (ISD corrector, AM, {} symbols): E|y|^4 \
@@ -1353,11 +1354,23 @@ impl AutoHarmonics {
                     e.symbols,
                     e.k4,
                     e.llr,
-                    if e.is_qam() {
-                        "QAM-like"
-                    } else {
-                        "not QAM-like (QPSK through multipath / noise?), no QAM hint"
+                    match (e.is_qam(), x12) {
+                        (true, _) => "QAM-like",
+                        (false, false) => {
+                            "not QAM-like (QPSK through multipath / noise?), no QAM hint"
+                        }
+                        (false, true) if e.k4 < QAM_K4_MIN => {
+                            "constant modulus after equalization: not QAM (PSK-12?); X^12 \
+                             alone does not fix the n-Ary, confidence low"
+                        }
+                        (false, true) => {
+                            "not QAM-like; X^12 alone does not fix the n-Ary, confidence low"
+                        }
                     }
+                ),
+                None if x12 => format!(
+                    "{what}, but the fragment could not be equalized to check for QAM: X^12 \
+                     alone does not fix the n-Ary, confidence low"
                 ),
                 None => format!(
                     "{what}, but the fragment could not be equalized to check for QAM: no QAM \
@@ -1596,7 +1609,7 @@ pub fn auto_with(
         Ok(r)
     };
     let k = AUTO_ORDERS.len() as f32;
-    let span = |a: f32| PLAIN_PROGRESS + (1.0 - PLAIN_PROGRESS) * a;
+    let span = |a: f32| PLAIN_PROGRESS + (ORDERS_PROGRESS_END - PLAIN_PROGRESS) * a;
     // The X^{2N} of a confirmation, with the progress share of its own turn; a cancellation
     // is kept and returned after the order's rules.
     let cancelled = std::cell::Cell::new(false);
@@ -1713,7 +1726,8 @@ pub fn auto_with(
     let qam_evidence = match (qam_line, line, chosen.as_ref()) {
         (true, Some(l), Some(r)) => {
             let brs = evidence_brs(&plain, &rules, r);
-            let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed));
+            let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed))
+                .clamp(ORDERS_PROGRESS_END, 0.99);
             let k = brs.len().max(1) as f32;
             let mut best: Option<QamEvidence> = None;
             for (i, &b) in brs.iter().enumerate() {
@@ -1737,12 +1751,21 @@ pub fn auto_with(
     if progress(1.0).is_break() || stopped() {
         return Err(OpError::Cancelled);
     }
+    let qam_hint = qam_line && qam_evidence.is_some_and(|e| e.is_qam());
+    // A first line at X^12 without QAM evidence (a constant modulus after the equalizer, e.g.
+    // PSK-12, or no evidence at all): X^12 alone does not fix the n-Ary.
+    let confidence = if order == Some(12) && !qam_hint {
+        confidence.map(|c| c.min(Confidence::Low))
+    } else {
+        confidence
+    };
     Ok(AutoHarmonics {
-        // N = 12 first: a π/2-symmetric constellation (QAM), PhasePlane n-Ary 4.
+        // N = 12 first: a π/2-symmetric constellation (QAM, PhasePlane n-Ary 4) when the
+        // equalized constellation agrees; PSK-12 has its first line at 12 too.
         n_ary: order.map(|n| if n == 12 { 4 } else { n }),
         order,
         carrier: line.map(|l| l.carrier).or(msk.map(|p| p.carrier)),
-        qam_hint: qam_line && qam_evidence.is_some_and(|e| e.is_qam()),
+        qam_hint,
         qam_line,
         qam_evidence,
         msk_like: msk,
@@ -1760,6 +1783,8 @@ pub fn auto_with(
 
 /// Most Br candidates [`evidence_brs`] returns.
 const EVIDENCE_MAX_BRS: usize = 4;
+/// Relative distance below which two Br candidates of [`evidence_brs`] are the same.
+const EVIDENCE_BR_TOL: f64 = 1e-3;
 
 /// Br candidates for [`qam_evidence`], at most [`EVIDENCE_MAX_BRS`]: the given Br, the clock
 /// lines of the envelope `|z|²` (most prominent first) and the rules' Br. The equalizer of
@@ -1776,7 +1801,7 @@ fn evidence_brs(plain: &Plain, rules: &Rules<'_>, r: &HarmonicsResult) -> Vec<f6
         .chain(plain.clock.iter().map(|x| x.0))
         .chain(rules.br(r));
     for b in all.filter(|b| b.is_finite() && *b >= MIN_BR) {
-        if out.len() < EVIDENCE_MAX_BRS && out.iter().all(|c| (c - b).abs() > CLOCK_CENTRE_BR_TOL) {
+        if out.len() < EVIDENCE_MAX_BRS && out.iter().all(|c| (c - b).abs() > EVIDENCE_BR_TOL * b) {
             out.push(b);
         }
     }
@@ -1788,6 +1813,9 @@ const SAME_CARRIER_HZ: f64 = 1.0;
 
 /// Share of [`auto_with`]'s progress spent on the plain spectrum.
 const PLAIN_PROGRESS: f32 = 0.05;
+/// End of the orders' share of [`auto_with`]'s progress; the rest is the QAM evidence
+/// (equalizer passes, [`qam_evidence`]) when the line suggests QAM.
+const ORDERS_PROGRESS_END: f32 = 0.85;
 
 /// A discrete line of the plain (X¹) spectrum of the selection (H-4 rule 2): a CW tone, a
 /// pilot, a DC offset, a line of periodic data. Its N-th power is a line of every X^N that a

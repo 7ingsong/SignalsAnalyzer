@@ -692,7 +692,9 @@ Known limits of the suggestion (generated test signals):
   6–30 dB, 0.4 and 4 s) QPSK got the note in 1 of 353 suggestions (205 before), every QAM
   that had it keeps it. Still possible on short (0.4 s) QPSK fragments at about 6 dB, where
   the two cannot be told apart. A fragment too short for the equalizer (under about 150
-  symbols) gets no note.
+  symbols) gets no note. A first line at X^12 without the QAM evidence (PSK-12 also has
+  its first line there and equalizes to a constant modulus) is reported as n-Ary 4 with low
+  confidence: X^12 alone does not fix the n-Ary.
 
 ### PhasePlane
 
