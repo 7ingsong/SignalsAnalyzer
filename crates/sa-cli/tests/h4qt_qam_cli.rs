@@ -72,7 +72,7 @@ fn both(extra: &[&str]) -> (Value, String) {
     let v = json(&a);
     let what = format!("{extra:?}\n{t}\n{v:#}");
     // The fields exist with their types.
-    for k in ["qam_hint", "qam_line"] {
+    for k in ["qam_hint", "qam_line", "qam_off_centre"] {
         assert!(v[k].is_boolean(), "{k} missing: {what}");
     }
     assert!(
@@ -82,6 +82,14 @@ fn both(extra: &[&str]) -> (Value, String) {
     let hint = v["qam_hint"].as_bool().unwrap();
     let line = v["qam_line"].as_bool().unwrap();
     let ev = &v["qam_evidence"];
+    // qam_off_centre: a QAM line whose carrier no Br candidate centres the band on: not
+    // checked, no evidence, no hint, its reason in the text.
+    if v["qam_off_centre"] == true {
+        assert!(line && ev.is_null() && !hint, "{what}");
+        assert!(t.contains("not centred on its carrier"), "{what}");
+    } else {
+        assert!(!t.contains("not centred on its carrier"), "{what}");
+    }
     if ev.is_null() {
         assert!(!hint, "hint without evidence: {what}");
     } else {
@@ -363,5 +371,97 @@ fn edge_inputs_and_exit_codes() {
     let empty = d.join("empty.wav");
     std::fs::write(&empty, b"").unwrap();
     fails(&["harmonics", empty.to_str().unwrap(), "--auto", "--json"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Writes `x` as a float WAV.
+fn write_f32(d: &Path, name: &str, x: &sa_core::Samples, sr: f64) -> String {
+    let p = d.join(name);
+    sa_io::writer::write_wav_file(&p, x, sr, sa_io::writer::WavSampleFormat::Float32).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+/// The fixed bug from the CLI: rect QPSK, 22050 Hz, 2400 Bd, Fc 3011.3 Hz, 20 dB through a
+/// one-symbol echo [1, (−0.5 + 0.4j)] (sa-gen library, written as a float WAV), band Fc ±
+/// 0.9·Br: no "probably QAM"; the wrong carrier Fc − Br/2 gives `qam_off_centre: true` with
+/// the reason in the text. A QAM-16 gets `qam_off_centre: false`.
+#[test]
+fn qam_off_centre_in_json_and_text() {
+    let d = dir("offc");
+    let p = sa_gen::ShapedParams {
+        constellation: sa_gen::Constellation::Qpsk,
+        pulse: sa_gen::Pulse::Rect,
+        sample_rate: 22050.0,
+        carrier: 3011.3,
+        baud: 2400.0,
+        len: 22050 * 4,
+        amp: 0.3,
+        complex: false,
+        seed: 329,
+    };
+    let x = sa_gen::shaped_with(
+        &p,
+        &sa_gen::ShapedExtra {
+            channel: vec![(0.0, (1.0, 0.0)), (1.0, (-0.5, 0.4))],
+            ..sa_gen::ShapedExtra::default()
+        },
+    );
+    let x = sa_gen::add_awgn(&x, 20.0, 329 + 77);
+    let w = write_f32(&d, "qpsk_echo.wav", &x, 22050.0);
+    let (v, t) = both(&[w.as_str(), "--f", "851.3:5171.3"]);
+    eprintln!("QPSK echo:\n{t}");
+    assert_eq!(v["qam_hint"], false, "{t}");
+    assert!(!t.contains("probably QAM"), "{t}");
+    let c = v["carrier"].as_f64().unwrap_or(f64::NAN);
+    if (c - 3011.3).abs() > 600.0 && v["qam_line"] == true {
+        assert_eq!(v["qam_off_centre"], true, "{t}");
+    }
+    let q = make_wav(
+        &d,
+        "qam16.wav",
+        &[
+            "qam", "--order", "16", "--pulse", "rrc", "--sr", "11025", "--freq", "1733", "--baud",
+            "1200", "--dur", "4", "--amp", "0.3", "--snr", "20",
+        ],
+    );
+    let (v, t) = both(&[q.as_str(), "--f", "1013:2813"]);
+    eprintln!("QAM-16 asymmetric band:\n{t}");
+    assert_eq!(v["qam_off_centre"], false, "{t}");
+    assert_eq!(v["qam_hint"], true, "{t}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// NaN / Inf samples in a float WAV of QAM-16 (11025 Hz, 1200 Bd, 1733 Hz, 20 dB): the same
+/// suggestion as without them: n-Ary 4 at 1733 Hz with "probably QAM"; exit 0.
+#[test]
+fn nan_samples_in_a_float_wav() {
+    let d = dir("nan");
+    let p = sa_gen::ShapedParams {
+        constellation: sa_gen::Constellation::Qam16,
+        pulse: sa_gen::Pulse::rrc(0.35),
+        sample_rate: 11025.0,
+        carrier: 1733.0,
+        baud: 1200.0,
+        len: 11025 * 4,
+        amp: 0.3,
+        complex: false,
+        seed: 11,
+    };
+    let x = sa_gen::add_awgn(&sa_gen::shaped(&p), 20.0, 12);
+    let mut y: Vec<f32> = match &x {
+        sa_core::Samples::Real(v) => v.to_vec(),
+        sa_core::Samples::Complex(_) => unreachable!(),
+    };
+    y[500] = f32::NAN;
+    y[9000] = f32::INFINITY;
+    for v in &mut y[20_000..20_300] {
+        *v = f32::NAN;
+    }
+    let w = write_f32(&d, "nan.wav", &sa_core::Samples::Real(y.into()), 11025.0);
+    let (v, t) = both(&[w.as_str(), "--f", "653:2813"]);
+    eprintln!("QAM-16 with NaN:\n{t}");
+    assert_eq!(v["n_ary"], 4, "{t}");
+    assert!((v["carrier"].as_f64().unwrap() - 1733.0).abs() < 0.5, "{t}");
+    assert_eq!(v["qam_hint"], true, "{t}");
     let _ = std::fs::remove_dir_all(&d);
 }

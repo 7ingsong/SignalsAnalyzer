@@ -177,13 +177,15 @@ fn make(args: &[&str]) -> Signal {
 
 fn summary(a: &AutoHarmonics) -> String {
     format!(
-        "n_ary {:?} order {:?} carrier {:?} conf {:?} qam_line {} hint {} ev {:?}; {}",
+        "n_ary {:?} order {:?} carrier {:?} conf {:?} qam_line {} hint {} off_centre {} ev {:?}; \
+         {}",
         a.n_ary,
         a.order,
         a.carrier,
         a.confidence,
         a.qam_line,
         a.qam_hint,
+        a.qam_off_centre,
         a.qam_evidence,
         a.reasons().join(" | ")
     )
@@ -717,8 +719,9 @@ fn noise_tone_silence_get_no_note() {
     }
 }
 
-/// NaN samples (a few scattered, a run of 1000) in a QAM-16 record: no panic, no hang; a
-/// result is consistent (a NaN evidence never makes the note) and serializes.
+/// NaN samples (a few scattered, a run of 1000) and one +inf in a QAM-16 record: no panic,
+/// no hang, and (non-finite samples count as 0) the same suggestion as the clean record:
+/// n-Ary 4 at 1733 Hz (±0.5) with the QAM note and finite evidence.
 #[test]
 fn nan_samples_do_not_panic_or_fake_the_note() {
     let s = Spec::new(Constellation::Qam16, 11025.0, 1733.0, 1200.0);
@@ -743,20 +746,19 @@ fn nan_samples_do_not_panic_or_fake_the_note() {
         let t = Instant::now();
         let r = involution::auto_with(&sig, &sel, Some(1200.0), &no_progress);
         let dt = t.elapsed().as_secs_f64();
-        match r {
-            Ok(a) => {
-                let what = format!("NaN {name} ({dt:.1} s): {}", summary(&a));
-                eprintln!("{what}");
-                check_consistency(&a, &what);
-                if let Some(e) = a.qam_evidence {
-                    assert!(
-                        e.k4.is_finite() && e.llr.is_finite() || !a.qam_hint,
-                        "{what}"
-                    );
-                }
-            }
-            Err(e) => eprintln!("NaN {name} ({dt:.1} s): Err {e:?}"),
-        }
+        let a = r.unwrap_or_else(|e| panic!("NaN {name}: {e:?}"));
+        let what = format!("NaN {name} ({dt:.1} s): {}", summary(&a));
+        eprintln!("{what}");
+        check_consistency(&a, &what);
+        // Since c8a2db1 non-finite samples count as 0: the suggestion is the clean one.
+        assert_eq!(a.n_ary, Some(4), "{what}");
+        assert!(
+            a.carrier.is_some_and(|c| (c - 1733.0).abs() < 0.5),
+            "{what}"
+        );
+        assert!(a.qam_hint, "{what}");
+        let e = a.qam_evidence.unwrap();
+        assert!(e.k4.is_finite() && e.llr.is_finite(), "{what}");
         assert!(dt < 120.0, "NaN {name}: {dt} s");
     }
 }
@@ -990,9 +992,11 @@ fn runtime_20s_at_48k() {
                 e.map(|e| e.is_ok())
             );
             check_consistency(&a, &s.name());
-            // The whole suggestion (the orders dominate: ≈ 4.5 s on an idle machine, debug
-            // and release alike) and the evidence passes added by the QAM-hint fix (≈ 0.1 s).
-            assert!(total < 20.0, "{} took {total:.1} s", s.name());
+            // The whole suggestion (the orders dominate: ≈ 4.5 s alone, debug and release
+            // alike; up to 30 s while the other tests of this file load every core) and the
+            // evidence passes added by the QAM-hint fix (≈ 0.1–0.25 s). The total bound only
+            // catches a hang; the evidence bound is the one of the fix.
+            assert!(total < 90.0, "{} took {total:.1} s", s.name());
             assert!(
                 total - oe < 2.0,
                 "{}: evidence took {:.1} s",
@@ -1049,4 +1053,241 @@ fn bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam() {
     eprintln!("{what}");
     check_consistency(&a, &what);
     assert!(!a.qam_hint, "QPSK hinted QAM: {what}");
+}
+
+// ---------------------------------------------------------------------------------------
+// Re-test of c8a2db1: Br candidates must centre the band on the carrier (qam_off_centre)
+// ---------------------------------------------------------------------------------------
+
+/// Bands around a true carrier: symmetric, shifted ±0.3·Br, asymmetric, wide, none.
+fn bands(fc: f64, br: f64, sr: f64) -> Vec<(&'static str, Option<(f64, f64)>)> {
+    let clip = |a: f64, b: f64| Some((a.max(20.0), b.min(sr / 2.0 - 20.0)));
+    vec![
+        ("sym", clip(fc - 0.9 * br, fc + 0.9 * br)),
+        ("up0.3", clip(fc - 0.6 * br, fc + 1.2 * br)),
+        ("down0.3", clip(fc - 1.2 * br, fc + 0.6 * br)),
+        ("asym-lo", clip(fc - 0.55 * br, fc + 0.9 * br)),
+        ("asym-hi", clip(fc - 0.9 * br, fc + 0.55 * br)),
+        ("wide-up", clip(fc - 0.7 * br, fc + 2.0 * br)),
+        ("wide", clip(100.0, sr / 2.0 - 100.0)),
+        ("none", None),
+    ]
+}
+
+fn run_band(sig: &Signal, band: Option<(f64, f64)>, br: Option<f64>) -> AutoHarmonics {
+    let sel = match band {
+        Some((a, b)) => Selection::default().with_freq(a, b),
+        None => Selection::default(),
+    };
+    involution::auto_with(sig, &sel, br, &no_progress).unwrap()
+}
+
+/// A band selected asymmetrically (or wide, or none) around a true QAM carrier, clean, 20 dB:
+/// RRC QAM-16 / QAM-64 at 11025 / 1200, 9600 / 1800, 22050 / 2400, and rect QAM-16 at 8000 /
+/// 2400 (aliased: no clock feature, the centroid rule decides). Wherever the suggestion is
+/// n-Ary 4 at the right carrier (±1 Hz) with a QAM line, the note is kept (not
+/// `qam_off_centre`). Cases with another result are printed.
+#[test]
+fn asymmetric_band_around_true_qam_carrier_keeps_the_note() {
+    let mut cases = Vec::new();
+    for c in [Constellation::Qam16, Constellation::Qam64] {
+        for (sr, br, fc) in [
+            (11025.0, 1200.0, 1733.0),
+            (9600.0, 1800.0, 2333.0),
+            (22050.0, 2400.0, 3011.3),
+        ] {
+            let mut s = Spec::new(c, sr, fc, br);
+            s.seed = 6000 + cases.len() as u64;
+            cases.push(s);
+        }
+    }
+    let mut r = Spec::new(Constellation::Qam16, 8000.0, 1911.0, 2400.0);
+    r.rect = true;
+    r.seed = 6100;
+    cases.push(r);
+    let mut r = Spec::new(Constellation::Qam16, 11025.0, 1733.0, 1200.0);
+    r.rect = true;
+    r.seed = 6101;
+    cases.push(r);
+    let jobs: Vec<_> = cases
+        .iter()
+        .flat_map(|s| {
+            bands(s.fc, s.br, s.sr)
+                .into_iter()
+                .flat_map(move |b| [None, Some(s.br)].map(move |br| (s.clone(), b, br)))
+        })
+        .collect();
+    let sigs: Vec<Signal> = cases.par_iter().map(|s| s.signal()).collect();
+    let out: Vec<_> = jobs
+        .par_iter()
+        .map(|(s, (name, band), br)| {
+            let i = cases.iter().position(|c| c.seed == s.seed).unwrap();
+            (s, *name, *br, run_band(&sigs[i], *band, *br))
+        })
+        .collect();
+    let mut bad = Vec::new();
+    let (mut right, mut kept) = (0, 0);
+    for (s, name, br, a) in &out {
+        let what = format!("{} band {name} Br {br:?}: {}", s.name(), summary(a));
+        check_consistency(a, &what);
+        let ok = a.n_ary == Some(4) && a.carrier.is_some_and(|c| (c - s.fc).abs() < 1.0);
+        if ok && a.qam_line {
+            right += 1;
+            if a.qam_hint {
+                kept += 1;
+            } else {
+                bad.push(what.clone());
+            }
+        } else {
+            eprintln!("other: {what}");
+        }
+    }
+    eprintln!(
+        "asymmetric bands: {} runs, right carrier with a QAM line {right}, note kept {kept}",
+        out.len()
+    );
+    assert!(
+        right * 2 >= out.len(),
+        "too few right suggestions to test the rule"
+    );
+    assert!(bad.is_empty(), "QAM lost the note:\n{}", bad.join("\n"));
+}
+
+/// QAM-16 / QAM-64 (RRC, 20 / 25 dB) through four multipath profiles, symmetric and
+/// off-centre band selections (shifted ±0.3·Br): wherever the carrier is right (±1 Hz) with
+/// a QAM line, the note is kept (the new centring rule measured up to 0.245·Br for QAM
+/// through multipath, tolerance 0.35).
+#[test]
+fn qam_through_multipath_off_centre_band_keeps_the_note() {
+    let chs = channels();
+    let mut cases = Vec::new();
+    for c in [Constellation::Qam16, Constellation::Qam64] {
+        for ch in [0usize, 1, 2, 4] {
+            for (sr, br, fc) in [(11025.0, 1200.0, 1733.0), (22050.0, 2400.0, 3011.3)] {
+                for snr in [20.0, 25.0] {
+                    let mut s = Spec::new(c, sr, fc, br);
+                    s.channel = chs[ch].1.clone();
+                    s.snr = Some(snr);
+                    s.seed = 7000 + cases.len() as u64;
+                    cases.push((ch, s));
+                }
+            }
+        }
+    }
+    let out: Vec<_> = cases
+        .par_iter()
+        .flat_map(|(ch, s)| {
+            let sig = s.signal();
+            let bs: Vec<_> = bands(s.fc, s.br, s.sr).into_iter().take(3).collect();
+            bs.into_iter()
+                .map(|(name, b)| (*ch, s.clone(), name, run_band(&sig, b, None)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut bad = Vec::new();
+    let (mut right, mut kept, mut off) = (0, 0, 0);
+    for (ch, s, name, a) in &out {
+        let what = format!("{} {} band {name}: {}", chs[*ch].0, s.name(), summary(a));
+        check_consistency(a, &what);
+        off += usize::from(a.qam_off_centre);
+        let ok = a.n_ary == Some(4) && a.carrier.is_some_and(|c| (c - s.fc).abs() < 1.0);
+        if ok && a.qam_line {
+            right += 1;
+            if a.qam_hint {
+                kept += 1;
+            } else {
+                bad.push(what.clone());
+            }
+        } else {
+            eprintln!("other: {what}");
+        }
+        if ok && a.qam_off_centre {
+            bad.push(format!("off-centre at the right carrier: {what}"));
+        }
+    }
+    eprintln!(
+        "QAM multipath: {} runs, right carrier with a QAM line {right}, note kept {kept}, \
+         qam_off_centre {off}",
+        out.len()
+    );
+    assert!(right > 0, "no QAM through multipath got a right suggestion");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The fixed bug over 12 more seeds: rect QPSK, 22050 Hz, 2400 Bd, one-symbol echo, no Br:
+/// never the QAM note; a suggestion at the wrong carrier Fc − Br/2 (the documented H-4
+/// limit) is `qam_off_centre` with the "not centred on its carrier" reason, never High.
+#[test]
+fn qpsk_echo_wrong_carrier_is_off_centre_across_seeds() {
+    let chs = channels();
+    let mut s = Spec::new(Constellation::Qpsk, 22050.0, 3011.3, 2400.0);
+    s.rect = true;
+    s.channel = chs[3].1.clone();
+    let out: Vec<_> = (1..=12u64)
+        .into_par_iter()
+        .flat_map(|k| {
+            let mut t = s.clone();
+            t.seed = 5000 + k;
+            let sig = t.signal();
+            let (a, b) = t.band();
+            [None, Some((a, b)), Some((a + 300.0, b + 300.0))]
+                .into_iter()
+                .map(|band| (k, band, run_band(&sig, band, None)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut off = 0;
+    for (k, band, a) in &out {
+        let what = format!("seed {k} band {band:?}: {}", summary(a));
+        eprintln!("{what}");
+        check_consistency(a, &what);
+        assert!(!a.qam_hint, "{what}");
+        let wrong = a.carrier.is_some_and(|c| (c - s.fc).abs() > 0.25 * s.br);
+        if wrong {
+            assert_ne!(a.confidence, Some(Confidence::High), "{what}");
+            if a.qam_line {
+                assert!(a.qam_off_centre, "wrong carrier checked for QAM: {what}");
+                off += 1;
+            }
+        }
+    }
+    eprintln!("wrong carrier and off-centre: {off} of {}", out.len());
+}
+
+/// I/Q record with NaN samples (re or im NaN, and a run): the clean suggestion.
+#[test]
+fn iq_nan_samples_give_the_clean_suggestion() {
+    let mut s = Spec::new(Constellation::Qam16, 11025.0, -1733.0, 1200.0);
+    s.complex = true;
+    let mut x: Vec<sa_core::Complex32> = match s.samples() {
+        Samples::Complex(x) => x.to_vec(),
+        Samples::Real(_) => unreachable!(),
+    };
+    x[10].re = f32::NAN;
+    x[777].im = f32::NEG_INFINITY;
+    for v in &mut x[30_000..30_500] {
+        *v = sa_core::Complex32::new(f32::NAN, f32::NAN);
+    }
+    let sig = Signal::new(Samples::Complex(x.into()), s.sr, "iq-nan");
+    let a = run_band(&sig, Some(s.band()), None);
+    let what = summary(&a);
+    eprintln!("{what}");
+    check_consistency(&a, &what);
+    assert_eq!(a.n_ary, Some(4), "{what}");
+    assert!(
+        a.carrier.is_some_and(|c| (c + 1733.0).abs() < 0.5),
+        "{what}"
+    );
+    assert!(a.qam_hint, "{what}");
+    // An all-NaN record: no suggestion, no panic.
+    let all = Signal::new(
+        Samples::Real(vec![f32::NAN; 22050].into()),
+        11025.0,
+        "all-nan",
+    );
+    let a = involution::auto_with(&all, &Selection::default(), None, &no_progress);
+    eprintln!("all NaN: {:?}", a.as_ref().map(summary));
+    if let Ok(a) = a {
+        assert!(a.n_ary.is_none() && !a.qam_hint);
+    }
 }
