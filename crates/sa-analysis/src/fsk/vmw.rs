@@ -109,9 +109,26 @@ pub const MAX_ALIGN_SAMPLES: usize = 1 << 21;
 pub const ALIGN_Z: f64 = 6.0;
 /// Share of the zero-lag autocorrelation a purely periodic waveform repeats at the period.
 pub const ALIGN_REPEAT: f64 = 0.5;
-/// How far the period's peak of a purely periodic waveform must stand above every lag at
-/// 0.3…0.7 of the line length.
+/// How far the period's peak of a purely periodic waveform must stand above every |lag| at
+/// 0.3…0.7 of the line length (a negative lag at 0.4…0.6 of it, the anti-correlation of a
+/// 50 % square wave, does not count).
 pub const ALIGN_ABOVE: f64 = 1.25;
+/// Least correlation at the period for the repeating-structure path (asynchronous text:
+/// the start / stop bits repeat, the data bits do not).
+pub const ALIGN_FLOOR: f64 = 0.15;
+/// Repeating-structure path: share of the peak at one period the mean over the first
+/// [`ALIGN_COMB_K`] multiples must keep (the structure persists, it does not decay).
+pub const ALIGN_PERSIST: f64 = 0.5;
+/// Repeating-structure path: how far the comb mean at the period must stand above the comb
+/// mean at every offset 0.3…0.7 of the line length from the multiples.
+pub const ALIGN_COMB: f64 = 1.5;
+/// Multiples of the period averaged by the comb of the repeating-structure path.
+pub const ALIGN_COMB_K: usize = 16;
+/// Most multiples the fine comb of the repeating-structure path averages (its cost grows
+/// with the square).
+pub const ALIGN_FINE_K: usize = 1024;
+/// Fewest multiples the comb of the repeating-structure path needs.
+pub const ALIGN_COMB_MIN_K: usize = 4;
 
 /// Automatic alignment ([`measure_period_with`] without progress).
 pub fn measure_period(
@@ -137,9 +154,13 @@ pub fn measure_period(
 /// frame that repeats (a sync word — 5 % of a frame is enough) contributes at the lag `P`;
 /// the random rest only adds noise, whose level is measured robustly (median and MAD around
 /// it) at the lags 0.3…0.7·`t` between the multiples of the period. The highest peak within
-/// ±5 % of `t` must exceed that median by [`ALIGN_Z`]·σ — or, for a purely periodic waveform (whose correlation at those lags
-/// is no noise), repeat at least [`ALIGN_REPEAT`] of the zero-lag value and stand
-/// [`ALIGN_ABOVE`] times above every lag there. It is then refined
+/// ±5 % of `t` must be an interior local maximum of that window and exceed that median by
+/// [`ALIGN_Z`]·σ — or, for a purely periodic waveform (whose correlation at those lags is no
+/// noise), repeat at least [`ALIGN_REPEAT`] of the zero-lag value and stand [`ALIGN_ABOVE`]
+/// times above every |lag| there (the anti-correlation at 0.4…0.6·`t` of a 50 % square wave
+/// aside). Failing both, the repeating-structure test on the comb of the multiples decides
+/// (asynchronous text, a frame structure under a tone; see [`repeating_structure`]). The
+/// first two are then refined
 /// on the peaks at `2P, 4P, 8P, …` (each predicted from the current estimate, parabolic
 /// interpolation): the error of one peak position (a fraction of a sample) is divided by the
 /// number of periods spanned, ≈ 1e-7 relative over 100 frames.
@@ -240,11 +261,22 @@ pub fn measure_period_with(
     let mut band: Vec<f64> = (b0..b1).step_by(stride).map(rn).collect();
     band.sort_by(f64::total_cmp);
     let med = band.get(band.len() / 2).copied().unwrap_or(0.0);
-    let band_max = band
-        .first()
-        .map_or(0.0, |v| v.abs())
-        .max(band.last().map_or(0.0, |v| v.abs()));
     let band_top = band.last().copied().unwrap_or(0.0);
+    // The largest |rn| there for the purely periodic test, without the anti-correlation
+    // around T/2 (0.4…0.6·T): a waveform of half mark, half space (a 50 % square wave)
+    // correlates to −1 there and is still a period. A positive correlation there (a period of
+    // T/2) still counts.
+    let band_max_periodic = (b0..b1)
+        .step_by(stride)
+        .map(|l| {
+            let v = rn(l);
+            if (l as f64 / tp - 0.5).abs() <= 0.1 {
+                v.max(0.0)
+            } else {
+                v.abs()
+            }
+        })
+        .fold(0.0f64, f64::max);
     // The spread of |rn| there (the rule before the median was taken out): a peak over a
     // deep, flat trough (a tone, narrow-band noise) is high above the median but not above
     // the band itself.
@@ -263,9 +295,17 @@ pub fn measure_period_with(
     // there, or ALIGN_Z·σ of |rn|): a flat positive plateau (asynchronous characters) passes,
     // a trough under the median does not lift a low peak.
     let by_noise = c1 - med >= ALIGN_Z * sigma && (c1 > band_top || c1 >= ALIGN_Z * sigma_abs);
-    let periodic = c1 >= ALIGN_REPEAT && c1 >= ALIGN_ABOVE * band_max;
+    let periodic = c1 >= ALIGN_REPEAT && c1 >= ALIGN_ABOVE * band_max_periodic;
     if !by_noise && !periodic {
-        return Some(None);
+        // Neither: a repeating structure under a strong deterministic one (the bits of
+        // asynchronous text) or under a tone, judged on the comb of the multiples.
+        let fit = repeating_structure(&rn, n, tp, lo, hi, c1, (b0, b1, stride));
+        let _ = progress(1.0);
+        return Some(fit.map(|(p, rows)| PeriodFit {
+            period_s: p / sr,
+            rows,
+            correlation: c1,
+        }));
     }
     // The noise level the refinement peaks must exceed (none for a periodic waveform).
     let (base, floor) = if by_noise { (med, sigma) } else { (0.0, 0.0) };
@@ -304,6 +344,131 @@ pub fn measure_period_with(
         rows: spanned,
         correlation: c1,
     }))
+}
+
+/// `rn` (the normalized autocorrelation, zero past `n`) at a fractional lag, linearly
+/// interpolated.
+fn rn_at(rn: &impl Fn(usize) -> f64, l: f64) -> f64 {
+    let i = l.floor();
+    let f = l - i;
+    let i = i as usize;
+    rn(i) * (1.0 - f) + rn(i + 1) * f
+}
+
+/// Comb mean of `rn` at the first `k` multiples of the fractional lag `l`, shifted by `d`.
+fn comb(rn: &impl Fn(usize) -> f64, l: f64, d: f64, k: usize) -> f64 {
+    (1..=k).map(|m| rn_at(rn, m as f64 * l + d)).sum::<f64>() / k as f64
+}
+
+/// The repeating-structure path of [`measure_period_with`], taken when neither the noise nor
+/// the purely periodic test passed.
+///
+/// The signal is a periodic part (start / stop bits, a sync word, the mean of each data bit
+/// over the text) plus a random part. The random part only correlates near zero lag, while
+/// the periodic part correlates at every multiple of the period, and nowhere more than
+/// there. Between the multiples (0.3…0.7·T) the periodic part has its own deterministic
+/// structure, which the median + MAD of the noise path takes for noise. A tone adds its own
+/// cosine at every lag and biases the single peak.
+///
+/// The comb mean `C(l)` of the autocorrelation at the first [`ALIGN_COMB_K`] multiples of
+/// `l` is used: there, a tone's contribution averages out (its phase turns at every
+/// multiple), while the periodic part adds up. The period is accepted when
+/// * the single peak `c1` is at least [`ALIGN_FLOOR`] (white noise, chirps: near 0);
+/// * the comb's peak keeps [`ALIGN_PERSIST`] of `c1` (an aperiodic correlation — low-pass
+///   or narrow-band noise — decays over the multiples);
+/// * the comb's peak stands [`ALIGN_COMB`] times above `|C|` at every offset 0.3…0.7·T
+///   from the multiples (a period of T/2 or T/3 has a peak there as high).
+///
+/// The period is then refined on the comb over 2k, 4k, … multiples (up to 0.9 of the record,
+/// at most [`ALIGN_FINE_K`]) while that comb keeps [`ALIGN_PERSIST`] of the first one's
+/// peak: the error of the peak is divided by the number of multiples (1e-4 relative on
+/// asynchronous text whose characters are not strictly periodic over the whole stretch,
+/// ≈ 1e-6 on frames). Returns the period in samples and the multiples used.
+fn repeating_structure(
+    rn: &impl Fn(usize) -> f64,
+    n: usize,
+    tp: f64,
+    lo: usize,
+    hi: usize,
+    c1: f64,
+    (b0, b1, stride): (usize, usize, usize),
+) -> Option<(f64, usize)> {
+    if c1 < ALIGN_FLOOR {
+        return None;
+    }
+    // Multiples the comb may use: the farthest lag (with the offsets) stays inside the record.
+    let fits = |l: f64, extra: f64| ((n as f64 - 3.0 - extra) / l).floor().max(0.0) as usize;
+    let k = fits(hi as f64, 0.7 * tp).min(ALIGN_COMB_K);
+    if k < ALIGN_COMB_MIN_K {
+        return None;
+    }
+    // Coarse: the comb over ±5 %, steps of 1/k sample (the m-th multiple moves ≤ 1 sample).
+    let steps = (hi - lo) * k;
+    let (mut lc, mut cp) = (lo as f64, f64::NEG_INFINITY);
+    for j in 0..=steps {
+        let l = lo as f64 + j as f64 / k as f64;
+        let c = comb(rn, l, 0.0, k);
+        if c > cp {
+            (lc, cp) = (l, c);
+        }
+    }
+    let step = 1.0 / k as f64;
+    if lc <= lo as f64 + step || lc >= hi as f64 - step {
+        return None;
+    }
+    if cp < ALIGN_PERSIST * c1 {
+        return None;
+    }
+    let mut cb = 0.0f64;
+    let mut d = b0;
+    while d < b1 {
+        cb = cb.max(comb(rn, lc, d as f64, k).abs());
+        d += stride;
+    }
+    if cp < ALIGN_COMB * cb {
+        return None;
+    }
+    // Fine: the comb over 2k, 4k, … multiples (within 0.9 of the record), each searched
+    // around the previous estimate. Asynchronous characters are not strictly periodic over a
+    // long stretch (a pause shifts every later character): the doubling stops where the comb
+    // no longer keeps [`ALIGN_PERSIST`] of its peak over the first k multiples.
+    let kmax = (((0.9 * n as f64) / lc).floor() as usize)
+        .min(fits(lc + step, 1.0))
+        .min(ALIGN_FINE_K);
+    let mut p = best_comb(rn, lc, step, k).0;
+    let mut rows = k;
+    while rows * 2 <= kmax {
+        let (l, v) = best_comb(rn, p, 2.0 / rows as f64, rows * 2);
+        if v < ALIGN_PERSIST * cp {
+            break;
+        }
+        p = l;
+        rows *= 2;
+    }
+    Some((p, rows))
+}
+
+/// The maximum of the comb mean of `k` multiples within `l0 ± half` (steps of 1/(4k)
+/// sample, a parabola through the best step and its neighbours): lag and value.
+fn best_comb(rn: &impl Fn(usize) -> f64, l0: f64, half: f64, k: usize) -> (f64, f64) {
+    let fs = 1.0 / (4.0 * k as f64);
+    let m = (half / fs).ceil() as i64;
+    let at = |j: i64| comb(rn, l0 + j as f64 * fs, 0.0, k);
+    let (mut jb, mut vb) = (0i64, f64::NEG_INFINITY);
+    for j in -m..=m {
+        let v = at(j);
+        if v > vb {
+            (jb, vb) = (j, v);
+        }
+    }
+    let (ym, yp) = (at(jb - 1), at(jb + 1));
+    let den = ym - 2.0 * vb + yp;
+    let frac = if den < 0.0 {
+        (0.5 * (ym - yp) / den).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    (l0 + (jb as f64 + frac) * fs, vb)
 }
 
 #[cfg(test)]
@@ -453,6 +618,85 @@ mod tests {
         }
         let f = measure_period(&x, sr, 0.0, 0.145, 100, 1).expect("character period");
         assert!((f.period_s / 0.15 - 1.0).abs() < 1e-4, "{}", f.period_s);
+    }
+
+    /// Asynchronous Baudot carrying 5-figure groups (the digits on the Q…P keys, a space
+    /// after each group): 50 Bd, start bit, 5 data bits, 1.5 stop bits, 220 samples per bit
+    /// at 11025 Hz (149.66-ms characters), a moving-average LPF of half a bit (the phase
+    /// detector's) and noise. The data bits of so few characters have strong means per bit
+    /// position: between the multiples of the period the autocorrelation swings ±0.15
+    /// around 0.3 at the period, so neither the median + MAD noise test nor the purely
+    /// periodic one passes; the comb of the multiples finds the period (to 1e-4).
+    #[test]
+    fn async_figure_groups_repeating_structure() {
+        // ITA2 codes (bit 0 = first data bit) of Q W E R T Y U I O P and space.
+        const DIGITS: [u32; 10] = [0x17, 0x13, 0x01, 0x0A, 0x10, 0x15, 0x07, 0x06, 0x18, 0x16];
+        const SPACE: u32 = 0x04;
+        let sr = 11025.0;
+        let bit = 220usize;
+        let mut rng = sa_gen::Rng::new(5);
+        let mut x = Vec::new();
+        let mut k = 0usize;
+        while x.len() < 60 * 11025 {
+            let code = if k % 6 == 5 {
+                SPACE
+            } else {
+                DIGITS[(rng.next_u64() % 10) as usize]
+            };
+            k += 1;
+            for i in 0..bit * 15 / 2 {
+                let b = i / bit;
+                x.push(match b {
+                    0 => -1.0f32,
+                    1..=5 if (code >> (b - 1)) & 1 == 1 => 1.0,
+                    1..=5 => -1.0,
+                    _ => 1.0,
+                });
+            }
+        }
+        let lpf = bit / 2;
+        let mut acc = 0.0f32;
+        let y: Vec<f32> = (0..x.len())
+            .map(|i| {
+                acc += x[i];
+                if i >= lpf {
+                    acc -= x[i - lpf];
+                }
+                acc / lpf as f32 + 0.5 * ((rng.next_u64() % 2001) as f32 / 1000.0 - 1.0)
+            })
+            .collect();
+        let p = 1650.0 / sr;
+        for t in [0.145, 0.14966, 0.155] {
+            for start in [0.0, 7.3] {
+                let f = measure_period(&y, sr, start, t, 200, 1)
+                    .unwrap_or_else(|| panic!("no period from {t} at {start} s"));
+                assert!(f.correlation < ALIGN_REPEAT, "c1 {}", f.correlation);
+                assert!(
+                    (f.period_s / p - 1.0).abs() < 1e-4,
+                    "{t} at {start}: {}",
+                    f.period_s
+                );
+            }
+        }
+        // No period at lags that are not a multiple of the character.
+        for t in [0.1, 0.12, 0.2] {
+            let got = measure_period(&y, sr, 0.0, t, 200, 1);
+            assert!(got.is_none(), "{t}: {got:?}");
+        }
+    }
+
+    /// A tone of period T/2 is no period T: its correlation at T/2 is as high as at T (the
+    /// anti-correlation around T/2 a 50 % square wave has is tolerated, a positive one not).
+    #[test]
+    fn tone_at_half_the_line_is_rejected() {
+        let sr = 8000.0;
+        let x: Vec<f32> = (0..160_000)
+            .map(|i| (std::f64::consts::TAU * 20.0 * i as f64 / sr).sin() as f32)
+            .collect();
+        for t in [0.1, 0.102] {
+            let got = measure_period(&x, sr, 0.0, t, 200, 1);
+            assert!(got.is_none(), "{t}: {got:?}");
+        }
     }
 
     /// AR(2) narrow-band noise centred at `f0` Hz with correlation time `tau` s.
