@@ -348,7 +348,15 @@ fn v11_zoomed_out_keeps_an_isolated_pulse() {
         );
         let ro = r.p.readout_at(p, rect);
         assert_eq!(ro.value, Some(v));
-        assert_eq!(ro.row as u32 / ras.key.merge, j as u32);
+        assert_eq!(
+            ro.row as u32,
+            j as u32 * ras.key.merge,
+            "first row of the pixel row"
+        );
+        assert_eq!(ro.rows, ras.key.merge);
+        let text = r.p.readout_text(&ro);
+        let want = format!("rows {}…{}", ro.row, ro.row + i64::from(ro.rows) - 1);
+        assert!(text.starts_with(&want), "{text}");
     }
 }
 
@@ -549,4 +557,37 @@ fn v13_cursor_readout() {
     let ro = r.p.readout_at(p, rect);
     assert!(ro.value.is_none());
     assert!((ro.offset - (0.5 + 0.3 * 0.5) * ts).abs() < 1e-4);
+}
+
+/// V-11 review: a raster job for an older view is cancelled and replaced by one for the
+/// current view; a shown raster remembers the row height it was made for (a stale image is
+/// drawn with it, not with the new zoom) and a new row height asks for a new raster.
+#[test]
+fn v11_stale_jobs_and_images() {
+    let n = 600 * 8000;
+    let x: Vec<f32> = (0..n).map(|k| ((k / 97) % 2) as f32).collect();
+    let s = Signal::new(x.into(), SR, "long");
+    let mut r = Rig::new(VmwPanel::new(1, &s, 0, Some(0.1), 0.0));
+    r.settle();
+    assert_eq!(r.p.raster.as_ref().unwrap().row_h, 2.0);
+    // Zoomed out over the whole record (a long job), then at once another X view.
+    r.p.yzoom = 1e-6;
+    r.frame(Vec::new());
+    assert!(r.p.job_key.is_some(), "a job runs");
+    r.p.set_x_view(0.5, 0.5);
+    r.frame(Vec::new());
+    assert_eq!(
+        r.p.job_key.map(|k| k.0),
+        r.p.view_key,
+        "the running job is for the current view"
+    );
+    r.settle();
+    let ras = r.p.raster.as_ref().unwrap();
+    assert_eq!(Some(ras.key), r.p.view_key);
+    assert!(ras.key.merge > 1);
+    // A new Y scale preset: the old image keeps its row height until the new one is ready.
+    r.p.set_y_scale(5);
+    assert_ne!(r.p.raster.as_ref().unwrap().row_h, 5.0);
+    r.settle();
+    assert_eq!(r.p.raster.as_ref().unwrap().row_h, 5.0);
 }

@@ -65,6 +65,8 @@ use crate::ui_kit;
 /// Raster values and the parameters they were made with.
 struct Raster {
     key: RasterView,
+    /// Points per data row it was made for (drawn with it while a new one is computed).
+    row_h: f32,
     values: Vec<f32>,
     /// 1 % / 99 % quantiles (the automatic levels).
     q: (f32, f32),
@@ -210,8 +212,11 @@ enum Hover {
 /// Cursor read-out (V-13).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Readout {
-    /// Data row under the pointer (0 = the first row of the view).
+    /// Data row under the pointer (0 = the first row of the view); zoomed out the first of
+    /// the pixel row's rows.
     pub row: i64,
+    /// Data rows merged into that pixel row (V-11).
+    pub rows: u32,
     /// Absolute time of the row's start, s.
     pub row_time: f64,
     /// Offset within the line, s (past TS when the X view runs past the line).
@@ -319,6 +324,8 @@ pub struct VmwPanel {
     /// The raster whose histogram the strip shows (its key), `None` after `disp` changed.
     strip_key: Option<RasterView>,
     job: Option<JobHandle<Raster>>,
+    /// What the running raster job computes (a stale one is cancelled, V-11).
+    job_key: Option<(RasterView, f32)>,
     raster: Option<Raster>,
     tex: Option<TextureHandle>,
     tex_key: Option<(RasterView, u32, u32, Palette)>,
@@ -502,6 +509,7 @@ impl VmwPanel {
             strip_w: color_strip::STRIP_W,
             strip_key: None,
             job: None,
+            job_key: None,
             raster: None,
             tex: None,
             tex_key: None,
@@ -906,6 +914,7 @@ impl VmwPanel {
             && let Some(o) = h.take_result()
         {
             self.job = None;
+            self.job_key = None;
             if let JobOutcome::Done(r) = o {
                 if r.hist.is_some() {
                     self.update_display(r.ext, r.median);
@@ -1524,11 +1533,13 @@ impl VmwPanel {
         self.xv.0 + f64::from(x - rect.left()) / f64::from(rect.width().max(1.0)) * self.xv.1
     }
 
-    /// Data row (0 = row 0) under the screen y `y` (V-11: `merge` rows per pixel zoomed out).
+    /// Data row (0 = row 0) under the screen y `y`; zoomed out (V-11: `merge` rows per pixel
+    /// row) the first row of the pixel row.
     fn row_at(&self, y: f32, rect: egui::Rect) -> f64 {
-        (f64::from(y - rect.top()) / f64::from(self.row_h()))
+        let j = (f64::from(y - rect.top()) / f64::from(self.tex_row_h()))
             .max(0.0)
-            .floor()
+            .floor();
+        j * f64::from(self.merge())
     }
 
     /// Absolute time (s) under the point `p` of the raster.
@@ -1561,6 +1572,7 @@ impl VmwPanel {
             .filter(|v| v.is_finite());
         Readout {
             row: row as i64,
+            rows: self.merge(),
             row_time: self.start_s + row * self.row_step(),
             offset: u * self.period(),
             time: self.time_at(p, rect),
@@ -1580,9 +1592,13 @@ impl VmwPanel {
             }
             None => "…".into(),
         };
+        let row = if r.rows > 1 {
+            format!("rows {}…{}", r.row, r.row + i64::from(r.rows) - 1)
+        } else {
+            format!("row {}", r.row)
+        };
         format!(
-            "row {}  {:.6} s  +{:.4} ms  value {value}",
-            r.row,
+            "{row}  {:.6} s  +{:.4} ms  value {value}",
             r.row_time,
             r.offset * 1e3
         )
@@ -1706,17 +1722,30 @@ impl VmwPanel {
             combine: self.combine,
         };
         self.view_key = Some(key);
-        if self.raster.as_ref().is_none_or(|r| r.key != key)
+        let rh = self.row_h();
+        // A job for an older view is cancelled: the view changed while it ran (V-11).
+        if self.job.is_some() && self.job_key != Some((key, rh)) {
+            if let Some(h) = self.job.take() {
+                h.cancel();
+            }
+            self.job_key = None;
+        }
+        if self
+            .raster
+            .as_ref()
+            .is_none_or(|r| r.key != key || r.row_h != rh)
             && self.job.is_none()
             && let Some(x) = self.x.clone()
         {
             let sr = self.sr;
+            self.job_key = Some((key, rh));
             self.job = Some(sa_jobs::spawn("VMW raster", move |ctx| {
                 let prog = crate::loader::job_progress(ctx, 1.0);
                 let values = vmw::raster_view(&x, sr, &key, &prog).ok_or(sa_jobs::Cancelled)?;
                 let (q, ext, median, hist) = raster_stats(&values);
                 Ok(Raster {
                     key,
+                    row_h: rh,
                     values,
                     q,
                     ext,
@@ -1749,8 +1778,7 @@ impl VmwPanel {
             if let Some(t) = &self.tex {
                 // Drawn with the zoom it was made for (an older image stays until the new one
                 // is ready).
-                let rh = if r.key.merge > 1 { 1.0 } else { self.row_h() };
-                let h = r.key.rows as f32 * rh;
+                let h = r.key.rows as f32 * r.row_h * r.key.merge.max(1) as f32;
                 let dst = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), h));
                 painter.image(
                     t.id(),

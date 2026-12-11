@@ -1,6 +1,7 @@
 //! V-11 cost: zoomed-out VMW views of a 10-min record at 48 kHz (the whole record merged
 //! into an 800-pixel-high raster, the X view up to 8 lines). Each view is computed in the
-//! app's background job; this measures one job.
+//! app's background job; this measures one job. A slow test (release build, `scripts/test.sh
+//! slow`).
 
 use sa_analysis::fsk::vmw::{self, Combine, RasterView};
 use std::ops::ControlFlow;
@@ -52,6 +53,5 @@ fn zoomed_out_views_of_a_long_record() {
         );
         worst = worst.max(el);
     }
-    let limit = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
-    assert!(worst < limit, "zoomed-out raster {worst} s");
+    assert!(worst < 2.0, "zoomed-out raster {worst} s");
 }
