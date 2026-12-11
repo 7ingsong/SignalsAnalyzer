@@ -7,7 +7,9 @@
 //!   too; in RRC mode the combo is the RRC's Br) · `RRC` α field + slider (RRC mode only) ·
 //!   frequency read-out of the V fragment (W-5) ·
 //!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
-//!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner);
+//!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner). The ACF window has
+//!   `- VMW -` too (V-9): it opens the VMW of the signal the ACF was made from, TS = the
+//!   refined Δlag of the markers (else the strongest peak's refined lag);
 //! * **plot**: black, light-blue trace (green after the phase detector), min/max-decimated
 //!   through a background-built [`Pyramid`] so spikes stay visible at any zoom (W-1). V
 //!   markers are lines with green ▼ triangles at the top; left-drag moves / sets them, a
@@ -57,7 +59,7 @@ use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
-use crate::vmw_view::VmwPanel;
+use crate::vmw_view::{VmwMarkers, VmwPanel};
 
 /// Largest V fragment for the quick (zero-crossing) frequency read-out.
 const QUICK_MAX: usize = 1 << 21;
@@ -305,6 +307,8 @@ pub struct WaveView {
     vmw: Option<VmwPanel>,
     /// The back icon pressed (U-24; `<==` before): the app raises the initial signal's window.
     back: bool,
+    /// `- VMW -` pressed in the ACF window (V-9): the line time for the source's VMW.
+    vmw_request: Option<f64>,
     /// Last visible sample range (Sum mode, Count freqs).
     visible: (usize, usize),
     /// Width of the plot in the last frame, pixels.
@@ -464,6 +468,7 @@ impl WaveView {
             vmw_mode: false,
             vmw: None,
             back: false,
+            vmw_request: None,
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
@@ -805,13 +810,20 @@ impl WaveView {
     /// Switch to the VMW mode (spec §4.6): the line time is the Δt of the V markers (the last
     /// dT measured in WF), the raster starts at the first V marker.
     pub fn open_vmw(&mut self, signal: &Signal, sel: &Selection) {
+        self.open_vmw_with(signal, sel, None);
+    }
+
+    /// [`WaveView::open_vmw`] with the line time `ts` (s) instead of the markers' Δt: VMW
+    /// opened from the ACF window of this signal (V-9) takes the ACF's refined lag.
+    pub fn open_vmw_with(&mut self, signal: &Signal, sel: &Selection, ts: Option<f64>) {
         if self.mode != WaveMode::Signal {
             return;
         }
         // The refined Δt of a peak snap (U-23), else the markers' samples.
         self.check_curve(signal);
         self.prune_refined(sel);
-        let t = self.marker_dt(sel);
+        let explicit = ts.filter(|t| t.is_finite() && *t > 0.0);
+        let t = explicit.or(self.marker_dt(sel));
         let start = sel.time.map(|(a, _)| self.marker_pos(a) / self.sr);
         let comp = self.primary();
         match &mut self.vmw {
@@ -819,7 +831,8 @@ impl WaveView {
             // the component selection (no copy of the record on the UI thread).
             Some(v) => {
                 v.set_source(signal, comp);
-                v.retarget(t, start);
+                // An explicit TS (the ACF's lag) switches As time off: it is not N × dT.
+                v.retarget(t, start, explicit.is_some());
             }
             None => {
                 self.vmw = Some(VmwPanel::new(
@@ -847,6 +860,17 @@ impl WaveView {
     /// Name of [`Self::primary`] for the overlay (`None` for real records).
     fn primary_name(&self) -> Option<&'static str> {
         (self.kind == SignalKind::Complex).then_some(if self.show_mag { "|z|" } else { "I" })
+    }
+
+    /// TS for the VMW of the ACF's source (V-9): the refined Δlag of the V markers (U-23),
+    /// else the strongest peak's refined lag; `None` outside the ACF window or without either.
+    pub fn acf_vmw_period(&self, sel: &Selection) -> Option<f64> {
+        if self.mode != WaveMode::Lag {
+            return None;
+        }
+        self.marker_dt(sel)
+            .or_else(|| self.peaks.first().map(|p| p.lagf / self.sr))
+            .filter(|t| t.is_finite() && *t > 0.0)
     }
 
     /// The VMW state (screenshot mode).
@@ -1053,17 +1077,31 @@ impl WaveView {
         self.prune_refined(sel);
         let mut actions = Vec::new();
         let dt = self.marker_dt(sel);
+        // `As time`: the refined Δt of a peak snap (U-23); the V markers are drawn and moved
+        // in the raster too (V-7).
+        let marks = VmwMarkers {
+            span: self.marker_span(sel),
+            samples: sel.time_clamped(self.len),
+            locked: self.locked,
+        };
         if self.vmw_mode
             && let Some(v) = self.vmw.as_mut()
         {
-            // `As time`: the refined Δt of a peak snap (U-23).
-            if v.ui(ui, dt, self.info).back {
+            let out = v.ui(ui, dt, marks, self.info);
+            if let Some((a, b)) = out.markers {
+                *sel = sel.with_time(a, b);
+                self.prune_refined(sel);
+            }
+            if out.back {
                 self.vmw_mode = false;
             }
             return actions;
         }
         self.vmw_mode = false;
         self.top_toolbar(ui, sel, signal);
+        if let Some(t) = self.vmw_request.take() {
+            actions.push(ViewAction::VmwPeriod(t));
+        }
         let low_h = 26.0;
         let side = if self.mode == WaveMode::Lag && self.show_peaks && !self.peaks.is_empty() {
             300.0
@@ -1104,7 +1142,30 @@ impl WaveView {
                     ))
                     .weak(),
                 );
-                ui.add_space(ui.available_width() - 60.0);
+                let ts = self.acf_vmw_period(sel);
+                // A VMW line needs more than 8 samples (as TS everywhere).
+                let ok = ts.filter(|t| t * sr > 8.0);
+                ui.add_space((ui.available_width() - 150.0).max(0.0));
+                let r = ui
+                    .add_enabled(
+                        ok.is_some(),
+                        egui::Button::new(RichText::new("- VMW -").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(60, 120, 210)),
+                    )
+                    .on_hover_text(
+                        "VMW raster of the signal this ACF was made from, TS = the refined \
+                         Δlag of the V markers (else the strongest peak's lag)",
+                    )
+                    .on_disabled_hover_text(if ts.is_some() {
+                        "The lag between the V markers is 8 samples or less: too short for a \
+                         VMW line"
+                    } else {
+                        "Set the V markers on a peak first"
+                    });
+                crate::tour::anchor(ui, "tool:ACF VMW", r.rect);
+                if r.clicked() {
+                    self.vmw_request = ok;
+                }
                 ui.checkbox(&mut self.info, "Info");
                 return;
             }
@@ -3703,10 +3764,10 @@ mod tests {
     // ---- U-23 (GitHub issue #15): peak snapping with a refined lag ----
 
     /// 106.667 ms at 8 kHz: 853.336 samples, not a whole number.
-    const U23_P: f64 = 0.106_667 * 8000.0;
+    pub(super) const U23_P: f64 = 0.106_667 * 8000.0;
 
     /// A frame-periodic signal (harmonics 1…40 of 1/106.667 ms, fixed phases), 5 s at 8 kHz.
-    fn u23_periodic() -> Samples {
+    pub(super) fn u23_periodic() -> Samples {
         let f0 = 8000.0 / U23_P;
         let tones: Vec<(f64, f64, f64)> = (1..=40)
             .map(|h| {
@@ -3722,7 +3783,7 @@ mod tests {
     }
 
     /// The ACF window of [`u23_periodic`] (lags up to 4000), settled.
-    fn u23_acf_window() -> (WaveView, Signal, crate::ui_kit::harness::Harness) {
+    pub(super) fn u23_acf_window() -> (WaveView, Signal, crate::ui_kit::harness::Harness) {
         let r = sa_dsp::correlate::acf(&u23_periodic(), 4000, true, &sa_dsp::no_progress).unwrap();
         let s = Signal::new(r.into(), 8000.0, "acf");
         let mut w = WaveView::new(1, &s, WaveMode::Lag);
@@ -4070,3 +4131,360 @@ mod tests {
         assert_eq!(w3.rrc_br, 1200.0, "the RRC's Br from the LPF value");
     }
 }
+
+#[cfg(test)]
+mod vmw_tests {
+    //! VMW rework stage 1 (GitHub issue #14): V markers in the raster (V-7), As time with the
+    //! markers (V-8), VMW from the ACF window (V-9).
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+    const SR: f64 = 8000.0;
+
+    fn signal() -> Signal {
+        let x: Vec<f32> = (0..16_000)
+            .map(|k| (k as f32 * 0.05).sin() + if (k / 160) % 2 == 0 { 0.5 } else { 0.0 })
+            .collect();
+        Signal::new(x.into(), SR, "x")
+    }
+
+    fn settle(h: &mut crate::ui_kit::harness::Harness, w: &mut WaveView, sel: &mut Selection) {
+        let s = signal();
+        let t0 = std::time::Instant::now();
+        loop {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = w.ui(ui, sel, &s);
+            });
+            if w.is_settled() {
+                break;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "jobs");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut |ui| {
+                let _ = w.ui(ui, sel, &s);
+            });
+        }
+    }
+
+    fn btn(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Left-drag from `a` to `b` in the window (press, six moves, release).
+    fn drag(
+        h: &mut crate::ui_kit::harness::Harness,
+        w: &mut WaveView,
+        sel: &mut Selection,
+        a: Pos2,
+        b: Pos2,
+    ) {
+        let s = signal();
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, sel, &s);
+        };
+        h.frame(vec![Event::PointerMoved(a)], &mut f);
+        h.frame(vec![btn(a, true)], &mut f);
+        for k in 1..=6 {
+            h.frame(
+                vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))],
+                &mut f,
+            );
+        }
+        h.frame(vec![btn(b, false)], &mut f);
+        h.frame(Vec::new(), &mut f);
+    }
+
+    /// V-7: the document's V markers in the raster; as in U-13 a marker is grabbed by its ▼
+    /// in the band at the top, a press on its line in the plot is a press on the empty plot.
+    /// With TS = dT both sit on one column; dragging their ▼ opens the pair (the second
+    /// marker moves by dx / width × TS), the other one is dragged the same way; Info shows
+    /// dT / S of the moved markers. With a locked marker it stays: a drag on the other ▼
+    /// moves that one, a drag in the plot puts the other marker at the time under the
+    /// pointer; both ▼ within reach: the unlocked one is taken. A left-drag elsewhere sets a
+    /// new pair from the time under the press.
+    #[test]
+    fn v7_markers_in_the_raster() {
+        let s = signal();
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default().with_time(800, 1000);
+        w.open_vmw(&s, &sel);
+        settle(&mut h, &mut w, &mut sel);
+        let v = w.vmw_mut().unwrap();
+        assert!((v.period() - 0.025).abs() < 1e-12, "TS = dT");
+        // V-9: row 0 starts at the first marker, though the whole 2 s fit in the raster.
+        assert_eq!(v.start(), 0.1);
+        let start = 0.1;
+        let r = v.raster_rect();
+        let (band, plot) = (r.top() + 4.0, r.top() + 40.0);
+        let x = |col: f32| r.left() + col * r.width();
+        // Both ▼ on column 0: the second marker moves (a quarter line = 50 samples).
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.0) + 1.0, band),
+            pos2(x(0.25) + 1.0, band),
+        );
+        assert_eq!(sel.time, Some((800, 1050)));
+        // The first marker (still on column 0), half a line to the right.
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.0) + 1.0, band),
+            pos2(x(0.5) + 1.0, band),
+        );
+        assert_eq!(sel.time, Some((900, 1050)));
+        let dt = w.marker_dt(&sel).unwrap();
+        assert_eq!(dt, 150.0 / SR);
+        let info = w.vmw_mut().unwrap().info_text(Some(dt));
+        assert_eq!(info[0], "dT = 00:018.750.000", "{info:?}");
+        assert!(info[1].starts_with("S = 53.33"), "{info:?}");
+        assert!(info[2].starts_with("TSs = 40"), "{info:?}");
+        // TS unchanged by the marker drags (As time off).
+        assert!((w.vmw_mut().unwrap().period() - 0.025).abs() < 1e-12);
+        // On the second marker's line in the plot (row 20, column 0.25): a new pair.
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.25), plot),
+            pos2(x(0.3), plot),
+        );
+        let (a, b) = sel.time.unwrap();
+        let want = ((start + 20.25 * 0.025) * SR).round() as usize;
+        assert!(
+            a.abs_diff(want) <= 1 && b.abs_diff(want + 10) <= 1,
+            "{a} {b} (want {want})"
+        );
+        // Locked (U-13): the other ▼ moves, a drag in the plot puts the other marker under
+        // the pointer; the locked one stays.
+        sel = Selection::default().with_time(900, 1050);
+        w.set_locked(Some(900));
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.25), band),
+            pos2(x(0.5), band),
+        );
+        assert_eq!(sel.time, Some((900, 1100)), "the unlocked ▼ moves");
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.6), r.top() + 21.0),
+            pos2(x(0.8), r.top() + 21.0),
+        );
+        let (a, b) = sel.time.unwrap();
+        let want = ((start + 10.8 * 0.025) * SR).round() as usize;
+        assert!(a == 900 && b.abs_diff(want) <= 1, "{a} {b} (want {want})");
+        // Both ▼ on one column, the second locked: the first (unlocked) one is taken.
+        sel = Selection::default().with_time(800, 1000);
+        w.set_locked(Some(1000));
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(0.0) + 1.0, band),
+            pos2(x(0.25) + 1.0, band),
+        );
+        assert_eq!(sel.time, Some((850, 1000)), "the unlocked one of two");
+        w.set_locked(None);
+        // A new pair: row 10 (2 px rows), column 0.8 → t = start + 10.8 × 25 ms; a tenth of
+        // a line long (20 samples).
+        let p0 = pos2(x(0.8), r.top() + 21.0);
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            p0,
+            p0 + egui::vec2(0.1 * r.width(), 0.0),
+        );
+        let (a, b) = sel.time.unwrap();
+        assert!(
+            a.abs_diff(want) <= 1 && b.abs_diff(want + 20) <= 1,
+            "{a} {b} (want {want})"
+        );
+        // Back in WaveForm the markers are the same.
+        w.vmw_mode = false;
+        assert_eq!(w.marker_dt(&sel), Some((b - a) as f64 / SR));
+    }
+
+    /// V-8 with the markers: As time on → TS = N × dT; dragging a marker in the raster keeps
+    /// TS during the drag, on release TS = N × the new dT.
+    #[test]
+    fn v8_as_time_follows_the_raster_markers() {
+        let s = signal();
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        let mut sel = Selection::default().with_time(800, 1997);
+        w.open_vmw(&s, &sel);
+        let dt = 1197.0 / SR;
+        {
+            let v = w.vmw_mut().unwrap();
+            v.set_as_time(true, Some(dt));
+            assert_eq!(v.as_time(), (true, 1));
+            v.set_mult(5);
+        }
+        settle(&mut h, &mut w, &mut sel);
+        let ts = w.vmw_mut().unwrap().period();
+        assert!((ts - 5.0 * dt).abs() < 1e-12, "{ts}");
+        // Drag the second marker (its ▼) an eighth of a line to the right.
+        let v = w.vmw_mut().unwrap();
+        let r = v.raster_rect();
+        let col = crate::vmw_view::marker_column(1997.0 / SR, v.start(), ts) as f32;
+        let a = pos2(r.left() + col * r.width(), r.top() + 4.0);
+        let b = a + egui::vec2(0.125 * r.width(), 0.0);
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![Event::PointerMoved(a)], &mut f);
+        h.frame(vec![btn(a, true)], &mut f);
+        for k in 1..=6 {
+            h.frame(
+                vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))],
+                &mut f,
+            );
+        }
+        drop(f);
+        assert_eq!(sel.time, Some((800, 2745)), "moved by 1/8 × 5 dT");
+        assert!(
+            (w.vmw_mut().unwrap().period() - ts).abs() < 1e-12,
+            "TS stays during the drag"
+        );
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![btn(b, false)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let v = w.vmw_mut().unwrap();
+        assert_eq!(v.as_time(), (true, 5));
+        assert!(
+            (v.period() - 5.0 * 1945.0 / SR).abs() < 1e-12,
+            "{}",
+            v.period()
+        );
+        // Back to WaveForm, new markers, VMW again: As time stays, TS = 5 × the new dT.
+        w.vmw_mode = false;
+        sel = Selection::default().with_time(1000, 1800);
+        w.open_vmw(&s, &sel);
+        let v = w.vmw_mut().unwrap();
+        assert_eq!(v.as_time(), (true, 5));
+        assert!(
+            (v.period() - 5.0 * 800.0 / SR).abs() < 1e-12,
+            "{}",
+            v.period()
+        );
+        assert_eq!(v.start(), 1000.0 / SR);
+    }
+
+    /// V-9: the ACF window's `- VMW -` asks for the source's VMW with TS = the refined lag of
+    /// the markers (U-23), or the strongest peak's refined lag without markers; the source's
+    /// WF opens VMW with that TS. Disabled outside the ACF / without either.
+    #[test]
+    fn v9_vmw_from_the_acf_takes_the_refined_lag() {
+        let (mut w, s, mut h) = super::tests::u23_acf_window();
+        crate::tour::set_active(&h.ctx, true);
+        let mut sel = Selection::default().with_time(0, 848);
+        assert!(w.snap_markers(&mut sel, &s, None));
+        let lag = w.marker_dt(&sel).unwrap();
+        assert!((lag * SR - super::tests::U23_P).abs() < 0.01);
+        assert_eq!(w.acf_vmw_period(&sel), Some(lag));
+        // Without markers: the strongest peak (the first period), refined too.
+        let p = w.acf_vmw_period(&Selection::default()).unwrap();
+        assert!((p * SR - super::tests::U23_P).abs() < 0.01, "{}", p * SR);
+        // The button.
+        let mut acts = Vec::new();
+        let mut f = |ui: &mut egui::Ui| {
+            acts.extend(w.ui(ui, &mut sel, &s));
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut f);
+        }
+        let b = crate::tour::find_anchor(&h.ctx, "tool:ACF VMW", None).expect("ACF VMW button");
+        h.click(b.center(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let got: Vec<f64> = acts
+            .iter()
+            .filter_map(|a| match a {
+                ViewAction::VmwPeriod(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![lag], "one request with the refined lag");
+        // A lag of 8 samples or less: the button is disabled (no silent 100 ms fallback).
+        let mut short = Selection::default().with_time(0, 8);
+        assert_eq!(w.acf_vmw_period(&short), Some(8.0 / SR));
+        let mut acts = Vec::new();
+        let mut f = |ui: &mut egui::Ui| {
+            acts.extend(w.ui(ui, &mut short, &s));
+        };
+        h.click(b.center(), PointerButton::Primary, &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        assert!(
+            !acts.iter().any(|a| matches!(a, ViewAction::VmwPeriod(_))),
+            "disabled at 8 samples"
+        );
+        // The source's WF: VMW with TS = the lag (markers there are not used for TS).
+        let src = Signal::new(super::tests::u23_periodic(), SR, "x");
+        let mut wf = WaveView::new(2, &src, WaveMode::Signal);
+        let ssel = Selection::default().with_time(4000, 4400);
+        assert_eq!(wf.acf_vmw_period(&ssel), None, "not an ACF window");
+        wf.open_vmw_with(&src, &ssel, Some(lag));
+        assert!(wf.in_vmw());
+        let v = wf.vmw_mut().unwrap();
+        assert!((v.period() - lag).abs() < 1e-15);
+        assert!((v.period() * 1000.0 - 106.667).abs() < 0.001);
+        assert_eq!(v.start(), 0.5, "rows start at the source's first marker");
+        // As time on in the source's VMW (5 × its markers' 50 ms): the ACF's lag still wins,
+        // As time goes off and TS stays the lag over the next frames.
+        let mut sel2 = ssel;
+        {
+            let v = wf.vmw_mut().unwrap();
+            v.set_as_time(true, Some(0.05));
+            v.set_mult(5);
+        }
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert!(
+            (wf.vmw_mut().unwrap().period() - 0.25).abs() < 1e-12,
+            "5 × 50 ms"
+        );
+        wf.vmw_mode = false;
+        wf.open_vmw_with(&src, &sel2, Some(lag));
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..4 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let v = wf.vmw_mut().unwrap();
+        assert!(!v.as_time().0, "an explicit TS switches As time off");
+        assert!(
+            (v.period() - lag).abs() < 1e-15,
+            "TS {} vs {lag}",
+            v.period()
+        );
+    }
+}
+
+#[cfg(test)]
+mod v14_tester_tests;

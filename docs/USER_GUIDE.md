@@ -582,6 +582,13 @@ right after Peak and the **ACF peaks** list (lag and 1/lag) show the refined val
 (e.g. `106.6669 ms`), and VMW opened from this window takes the refined Δt as its line time
 T (`As time` too). Moving the marker by hand drops its refinement.
 
+*Frame periods: take the ACF of the demodulated signal.* The ACF of raw audio (a carrier
+keyed by the data) oscillates at the carrier frequency, so near the frame peak there are
+carrier crests only a fraction of a millisecond apart; Peak lands on the highest crest, which
+may be next to the true frame peak, and a VMW opened with that lag slants. For a frame period
+take the ACF of the phase-detector output (or of the envelope, |z|) instead: its peak is the
+frame peak itself and Peak gives the exact value.
+
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
 left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
@@ -865,12 +872,45 @@ saved before keep their fixed value.
 
 ### VMW
 
-Rows of length T (the V-marker Δt; after **Peak** in WaveForm with a CCF, the refined Δt
+Rows of length TS (the V-marker Δt; after **Peak** in WaveForm with a CCF, the refined Δt
 between the peaks), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
-0.1° steps), stroboscopic step 1…1000, row height 2…10 px, γ / offset / contrast, a start
-slider and the wheel. Right-drag along a slanted feature corrects T. **Auto align** measures the
+0.1° steps), stroboscopic step 1…1000, row height 2…10 px, a start
+slider and the wheel. Right-drag along a slanted feature corrects TS. **Auto align** measures the
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
-frame is enough, with about 1e-7 relative accuracy.
+frame is enough, with about 1e-7 relative accuracy. A purely periodic waveform (a fax-like
+image) and asynchronous characters (Baudot: start and stop bits around random data) work too.
+Not found: a waveform that is the negative of itself half a period later (a square wave, only
+odd harmonics) correlates as strongly at half the line time, so it is not taken for a period
+of TS; neither is a tone or narrow-band noise whose period lies outside ±5 % of TS.
+
+**From the ACF.** The ACF window has its own **- VMW -** button: it opens the VMW of the
+signal the ACF was made from, with TS = the Δlag of the ACF's V markers (after **Peak** the
+refined lag, e.g. `106.6669 ms`), or the strongest ACF peak's lag when no markers are set.
+The button is disabled when that lag is 8 samples or less (too short for a line). The raster
+starts at the first V marker of the signal. Use the ACF of the phase-detector or envelope
+output for frame periods (see *Peak* above): on a raw-audio ACF the peak may sit one carrier
+crest off and the raster slants.
+
+**Colour.** At the right of the raster is the sonogram's colour strip: the histogram of the
+raster values (in the signal's units, Hz after the phase detector), the Top (orange) and
+Bottom (blue) lines to drag (between them: both), **Auto** (or a double-click: Bottom / Top
+at the 1st / 99th percentile of the raster, recomputed whenever the raster changes) and the
+palette on a right click. The right scroll bar of the raster moves both levels. Palette and
+levels are saved in sessions (sessions saved before open with the grey palette and
+automatic levels). This replaces Bright and Contrast.
+
+**V markers.** The document's V markers are drawn in the raster as in SA (green ▼ at the top,
+a line through the rows) at the place where their time lies in the rows. Drag a marker by its
+▼ at the top of the raster to move it (by the drag's share of TS); a left-drag in the raster
+(also on a marker's line) sets a new pair. A fixed (red) marker does not move: a drag in the
+raster then puts the other marker at the time under the pointer. WaveForm and the sonogram
+show the same markers. **Info** shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
+
+**As time.** With As time on, TS is a whole multiple of the markers' dT and the regulator
+below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to it). Measure a bit
+or a frame with the markers, switch As time on and move the regulator to look at 5, 10 or 20
+frames per row. Typing TS, clicking its digits, the slant line or Auto align switch As time
+off.
 
 ### Bit viewer
 

@@ -673,7 +673,7 @@ fn vmw_ts_round_trip() {
     let mut h = Harness::new();
     let id = egui::Id::unique(("vmw_ts", 5u64));
     let mut f = |ui: &mut egui::Ui| {
-        p.ui(ui, None, false);
+        p.ui(ui, None, Default::default(), false);
     };
     for _ in 0..3 {
         h.frame(Vec::new(), &mut f);
@@ -694,7 +694,7 @@ fn vmw_ts_round_trip() {
     assert_eq!(p.period(), period, "unedited: period unchanged");
     // Type a new TS and Enter.
     let mut f = |ui: &mut egui::Ui| {
-        p.ui(ui, None, false);
+        p.ui(ui, None, Default::default(), false);
     };
     h.click(field.center(), PointerButton::Primary, &mut f);
     h.key(Key::End, &mut f);
@@ -709,7 +709,7 @@ fn vmw_ts_round_trip() {
     assert_eq!(crate::ui_kit::ts_field_text(p.period()), "0:250.000.000");
     // A plain number (seconds).
     let mut f = |ui: &mut egui::Ui| {
-        p.ui(ui, None, false);
+        p.ui(ui, None, Default::default(), false);
     };
     h.click(field.center(), PointerButton::Primary, &mut f);
     h.key(Key::End, &mut f);
