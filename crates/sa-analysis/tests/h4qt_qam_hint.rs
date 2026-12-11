@@ -245,8 +245,19 @@ fn check_consistency(a: &AutoHarmonics, what: &str) {
                 r.contains("not QAM") || r.contains("not QAM-like"),
                 "{what}"
             ),
+            // No Br candidate centres the band on the carrier (a sideline taken as the
+            // carrier): not checked.
+            None if a.qam_off_centre => {
+                assert!(r.contains("not centred on its carrier"), "{what}")
+            }
             None => assert!(r.contains("could not be equalized"), "{what}"),
         }
+    }
+    if a.qam_off_centre {
+        assert!(
+            a.qam_line && a.qam_evidence.is_none() && !a.qam_hint,
+            "{what}"
+        );
     }
     serde_json::to_string(a).unwrap_or_else(|e| panic!("{what}: JSON {e}"));
 }
@@ -335,7 +346,7 @@ fn qam64_llr_margin_across_seeds_and_snr() {
 /// never "probably QAM" (the sweep's claim: from 12 dB or 4 s a QPSK is never hinted QAM).
 /// A wrong suggestion (n-Ary 8 or a wrong carrier) is printed and must not be High.
 ///
-/// FAILS (bug, see `bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam`).
+/// Was the bug of `bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam` (fixed).
 #[test]
 fn qpsk_through_multipath_profiles_gets_no_note() {
     let chs = channels();
@@ -1000,7 +1011,9 @@ fn runtime_20s_at_48k() {
 /// one-symbol echo `[1, (−0.5 + 0.4j) at 1 symbol]`, H band Fc ± 0.9·Br, no Br given: the
 /// suggestion is n-Ary 4 at a wrong carrier 1811.3 Hz (Fc − Br/2, Medium) and the evidence,
 /// equalized at that carrier with Br 3300 (an envelope line), gives k4 1.27, llr +0.026: the
-/// QPSK gets "(weak line: probably QAM)". Expected: no QAM note for a 20 dB, 4 s QPSK.
+/// QPSK got "(weak line: probably QAM)". Fixed: a carrier the band's clock feature is not
+/// centred on is not checked for QAM (`qam_off_centre`); the wrong carrier itself remains an
+/// H-4 limit (USER_GUIDE).
 #[test]
 fn bug_qpsk_echo_rect_22050_wrong_carrier_hinted_qam() {
     let chs = channels();

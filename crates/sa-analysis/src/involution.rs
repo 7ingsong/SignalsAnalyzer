@@ -1278,6 +1278,9 @@ pub struct AutoHarmonics {
     /// The equalized constellation's evidence, measured when [`Self::qam_line`] (`None`
     /// otherwise, or when the fragment is too short for the equalizer).
     pub qam_evidence: Option<QamEvidence>,
+    /// [`Self::qam_line`], but no Br candidate centres the signal's band on the carrier (the
+    /// line may be a sideline, not the carrier): not checked for QAM, no hint.
+    pub qam_off_centre: bool,
     /// MSK / GMSK-like: a line pair spaced Br at X² (carrier = centre); no n-Ary suggested.
     pub msk_like: Option<LinePair>,
     /// Confidence of the suggested n-Ary (H-4; `None` without one).
@@ -1367,6 +1370,11 @@ impl AutoHarmonics {
                             "not QAM-like; X^12 alone does not fix the n-Ary, confidence low"
                         }
                     }
+                ),
+                None if self.qam_off_centre => format!(
+                    "{what}, but the band is not centred on its carrier (a sideline?): not \
+                     checked for QAM, no QAM hint{}",
+                    if x12 { ", confidence low" } else { "" }
                 ),
                 None if x12 => format!(
                     "{what}, but the fragment could not be equalized to check for QAM: X^12 \
@@ -1545,6 +1553,10 @@ pub fn auto_with(
     br: Option<f64>,
     progress: Progress<'_>,
 ) -> Result<AutoHarmonics, OpError> {
+    // A NaN / ±inf sample spreads over every spectrum it enters (one sample wiped out the
+    // whole suggestion): such samples count as 0.
+    let cleaned = finite_copy(sig);
+    let sig = cleaned.as_ref().unwrap_or(sig);
     let known = br.filter(|b| b.is_finite() && *b >= MIN_BR);
     // Progress never goes back (an X^{2N} of a confirmation is computed ahead of its turn).
     let reached = std::sync::atomic::AtomicU32::new(0.0f32.to_bits());
@@ -1578,6 +1590,7 @@ pub fn auto_with(
             qam_hint: false,
             qam_line: false,
             qam_evidence: None,
+            qam_off_centre: false,
             msk_like: None,
             confidence: None,
             rejected: Vec::new(),
@@ -1723,9 +1736,11 @@ pub fn auto_with(
         || (order == Some(4) && line.is_some_and(|l| l.share < QAM_SHARE));
     // … which multipath, noise or a short fragment also give QPSK: the equalized
     // constellation decides.
+    let mut qam_off_centre = false;
     let qam_evidence = match (qam_line, line, chosen.as_ref()) {
         (true, Some(l), Some(r)) => {
-            let brs = evidence_brs(&plain, &rules, r);
+            let brs = evidence_brs(&plain, &rules, r, l.carrier);
+            qam_off_centre = brs.is_empty();
             let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed))
                 .clamp(ORDERS_PROGRESS_END, 0.99);
             let k = brs.len().max(1) as f32;
@@ -1768,6 +1783,7 @@ pub fn auto_with(
         qam_hint,
         qam_line,
         qam_evidence,
+        qam_off_centre,
         msk_like: msk,
         confidence,
         rejected,
@@ -1781,6 +1797,44 @@ pub fn auto_with(
 // ---------------------------------------------------------------------------------------
 // H-4: robust selection of the suggested line.
 
+/// `sig` with its non-finite samples set to 0, or `None` when every sample is finite.
+fn finite_copy(sig: &Signal) -> Option<Signal> {
+    let samples = match &sig.samples {
+        Samples::Real(x) if x.iter().any(|v| !v.is_finite()) => Samples::Real(
+            x.iter()
+                .map(|v| if v.is_finite() { *v } else { 0.0 })
+                .collect(),
+        ),
+        Samples::Complex(x) if x.iter().any(|v| !(v.re.is_finite() && v.im.is_finite())) => {
+            Samples::Complex(
+                x.iter()
+                    .map(|v| {
+                        if v.re.is_finite() && v.im.is_finite() {
+                            *v
+                        } else {
+                            sa_core::Complex32::new(0.0, 0.0)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        _ => return None,
+    };
+    let mut out = Signal::new(samples, sig.info.sample_rate, sig.info.source.clone());
+    out.info = sig.info.clone();
+    Some(out)
+}
+
+/// A Br candidate of [`evidence_brs`] fits the carrier `fc` when the clock feature at it is
+/// centred within this fraction of Br of `fc`. Measured (slow_qam_hint): QAM-16 / QAM-64
+/// through multipath up to 0.245; the wrong carrier Fc − Br/2 of a rect QPSK through a
+/// one-symbol echo (22050 Hz, 2400 Bd, h4qt) 0.49.
+pub const EVIDENCE_CLOCK_CENTRE_TOL: f64 = 0.35;
+/// Without any clock feature (aliased rect pulses), the carrier must lie within this
+/// fraction of Br of the spectral centroid. Measured: QAM ≤ 0.03; QPSK with a wrong carrier
+/// or Br that looked QAM-like 0.21–0.44.
+pub const EVIDENCE_CENTROID_TOL: f64 = 0.15;
+
 /// Most Br candidates [`evidence_brs`] returns.
 const EVIDENCE_MAX_BRS: usize = 4;
 /// Relative distance below which two Br candidates of [`evidence_brs`] are the same.
@@ -1793,14 +1847,33 @@ const EVIDENCE_BR_TOL: f64 = 1e-3;
 /// often none (aliased clock feature), and was Br/2 for a rect QPSK through multipath at
 /// 8 dB; the envelope's strongest line was the folded `sr − 2·Br` for a rect QPSK at 8000 Hz,
 /// 2400 Bd.
-fn evidence_brs(plain: &Plain, rules: &Rules<'_>, r: &HarmonicsResult) -> Vec<f64> {
+///
+/// Only candidates that fit the carrier `fc` are returned: with a clock feature anywhere, its
+/// centre at that Br within [`EVIDENCE_CLOCK_CENTRE_TOL`]·Br of `fc`; without one, the
+/// spectral centroid within [`EVIDENCE_CENTROID_TOL`]·Br. A carrier the band does not centre
+/// on (a sideline taken as the carrier) is no basis for a QAM check: the equalizer then
+/// sees half the band and a QPSK looked QAM-like (rect QPSK through a one-symbol echo, 22050
+/// Hz, 2400 Bd: "4 @ Fc − Br/2" with k4 1.27, llr +0.03 at Br 3300).
+fn evidence_brs(plain: &Plain, rules: &Rules<'_>, r: &HarmonicsResult, fc: f64) -> Vec<f64> {
+    let any_clock = plain.clock.iter().any(|x| x.1.is_some());
+    let fits = |b: f64| {
+        if any_clock {
+            plain
+                .clock_centre(b)
+                .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CLOCK_CENTRE_TOL * b)
+        } else {
+            plain
+                .centre
+                .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CENTROID_TOL * b)
+        }
+    };
     let mut out: Vec<f64> = Vec::new();
     let all = rules
         .known
         .into_iter()
         .chain(plain.clock.iter().map(|x| x.0))
         .chain(rules.br(r));
-    for b in all.filter(|b| b.is_finite() && *b >= MIN_BR) {
+    for b in all.filter(|b| b.is_finite() && *b >= MIN_BR && fits(*b)) {
         if out.len() < EVIDENCE_MAX_BRS && out.iter().all(|c| (c - b).abs() > EVIDENCE_BR_TOL * b) {
             out.push(b);
         }
@@ -3434,6 +3507,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Non-finite samples count as 0: one NaN no longer wipes out the suggestion.
+    #[test]
+    fn non_finite_samples_are_zeroed() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.37,
+            baud: 1200.0,
+            len: 24_000,
+            amp: 0.3,
+            complex: false,
+            seed: 3,
+        };
+        let mut x: Vec<f32> = match sa_gen::shaped(&p) {
+            Samples::Real(x) => x.to_vec(),
+            Samples::Complex(_) => unreachable!(),
+        };
+        let clean = Signal::new(Samples::Real(x.clone().into()), 8000.0, "t");
+        assert!(finite_copy(&clean).is_none());
+        x[100] = f32::NAN;
+        x[5000] = f32::INFINITY;
+        let s = Signal::new(Samples::Real(x.into()), 8000.0, "t");
+        let c = finite_copy(&s).unwrap();
+        let Samples::Real(y) = &c.samples else {
+            unreachable!()
+        };
+        assert!(y.iter().all(|v| v.is_finite()) && y[100] == 0.0 && y[5000] == 0.0);
+        assert_eq!(c.info, s.info);
+        let a = auto_with(&s, &Selection::default(), None, &sa_dsp::no_progress).unwrap();
+        assert_eq!(a.n_ary, Some(4), "{a:?}");
+        assert!((a.carrier.unwrap() - 1800.37).abs() < 0.1);
     }
 
     #[test]

@@ -694,7 +694,12 @@ Known limits of the suggestion (generated test signals):
   the two cannot be told apart. A fragment too short for the equalizer (under about 150
   symbols) gets no note. A first line at X^12 without the QAM evidence (PSK-12 also has
   its first line there and equalizes to a constant modulus) is reported as n-Ary 4 with low
-  confidence: X^12 alone does not fix the n-Ary.
+  confidence: X^12 alone does not fix the n-Ary. The check is skipped (no note) when no Br
+  candidate centres the band on the suggested carrier: the line is then probably a
+  sideline.
+- Rect QPSK at 22050 Hz, 2400 Bd, 3011 Hz through a strong one-symbol echo, no Br given:
+  mostly "4 @ 1811, medium" (Fc − Br/2, a sideline at the edge of the occupied-band rule);
+  with the Br given "8, medium". Check the carrier with PhasePlane.
 
 ### PhasePlane
 
