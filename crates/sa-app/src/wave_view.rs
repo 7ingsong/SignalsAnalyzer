@@ -191,6 +191,8 @@ pub struct WaveState {
     pub refined: Vec<(usize, f64)>,
     pub sum: bool,
     pub hist_markers: [Option<f64>; 2],
+    /// Value of the fixed (red) H marker (D-20, U-25); `None` in older sessions (unfixed).
+    pub hist_fixed: Option<f64>,
     pub info: bool,
     pub locked: Option<usize>,
     /// Where the locked marker was on the screen when it was locked (fraction of the plot
@@ -218,6 +220,7 @@ impl Default for WaveState {
             refined: Vec::new(),
             sum: false,
             hist_markers: [None, None],
+            hist_fixed: None,
             info: false,
             locked: None,
             locked_frac: None,
@@ -286,6 +289,9 @@ pub struct WaveView {
     h_drag: Option<MDrag>,
     /// V and H markers hidden by a double-click on a Hz scale (U-25; `freq` = the H pair).
     h_stash: Option<Selection>,
+    /// The locked V marker (sample, screen fraction) and the fixed H marker's value of the
+    /// markers a double-click hid (U-2, U-13, U-25): they come back locked / fixed.
+    lock_stash: (Option<(usize, f64)>, Option<f64>),
     /// The locked (red) V marker, as its sample position.
     locked: Option<usize>,
     /// Where the locked marker was on the screen when it was locked (fraction of the plot
@@ -470,6 +476,7 @@ impl WaveView {
             marker_stash: None,
             h_drag: None,
             h_stash: None,
+            lock_stash: (None, None),
             locked: None,
             locked_frac: f64::NAN,
             other_fixed: None,
@@ -534,6 +541,7 @@ impl WaveView {
             refined: self.refined.clone(),
             sum: self.sum,
             hist_markers: self.hist.markers,
+            hist_fixed: self.hist.fixed_value(),
             info: self.info,
             locked: self.locked,
             locked_frac: self.locked_frac.is_finite().then_some(self.locked_frac),
@@ -590,6 +598,7 @@ impl WaveView {
         self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
         self.hist.set_markers(st.hist_markers);
+        self.hist.set_fixed_value(st.hist_fixed);
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
         self.locked_frac = st.locked_frac.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
@@ -925,6 +934,73 @@ impl WaveView {
     /// Set the H markers (Undo / Redo, U-25).
     pub fn set_h_markers(&mut self, m: [Option<f64>; 2]) {
         self.hist.set_markers(m);
+    }
+
+    /// Value of the fixed (red) H marker (Undo, sessions; D-20, U-25).
+    pub fn h_fixed(&self) -> Option<f64> {
+        self.hist.fixed_value()
+    }
+
+    /// Fix the H marker at value `v`, or free it (Undo / Redo).
+    pub fn set_h_fixed(&mut self, v: Option<f64>) {
+        self.hist.set_fixed_value(v);
+    }
+
+    /// Double-click in the plot (U-2): this window's V markers off, again: back on; on a Hz
+    /// scale (`h_mode`, U-25) its H markers too. A locked V marker (U-13) and a fixed H
+    /// marker (D-20) come back locked / fixed.
+    fn toggle_markers(&mut self, sel: &mut Selection, h_mode: bool) {
+        let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
+        let before = if h_mode {
+            shown(sel, &self.hist)
+        } else {
+            sel.time.is_some()
+        };
+        let locks = (
+            self.locked.map(|l| (l, self.locked_frac)),
+            if h_mode {
+                self.hist.fixed_value()
+            } else {
+                None
+            },
+        );
+        if h_mode {
+            let mut local = Selection {
+                time: sel.time,
+                freq: self.hist.pair(),
+            };
+            crate::markers::toggle(&mut local, &mut self.h_stash);
+            sel.time = local.time;
+            self.hist.set_pair(local.freq);
+        } else {
+            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
+        }
+        let after = if h_mode {
+            shown(sel, &self.hist)
+        } else {
+            sel.time.is_some()
+        };
+        match (before, after) {
+            (true, false) => {
+                // Hidden: the locks go with the markers.
+                self.lock_stash = locks;
+                self.locked = None;
+                self.locked_frac = f64::NAN;
+            }
+            (false, true) => {
+                let (v, h) = std::mem::take(&mut self.lock_stash);
+                if let Some((l, frac)) = v
+                    && sel.time.is_some_and(|(s, e)| s == l || e == l)
+                {
+                    self.locked = Some(l);
+                    self.locked_frac = frac;
+                }
+                if h.is_some() {
+                    self.hist.set_fixed_value(h);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The H markers work as the sonogram's (U-25): a WF of a phase-detector output (Hz).
@@ -2395,17 +2471,7 @@ impl WaveView {
         // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
         // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
         if resp.double_clicked() {
-            if h_mode {
-                let mut local = Selection {
-                    time: sel.time,
-                    freq: self.hist.pair(),
-                };
-                crate::markers::toggle(&mut local, &mut self.h_stash);
-                sel.time = local.time;
-                self.hist.set_pair(local.freq);
-            } else {
-                crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
-            }
+            self.toggle_markers(sel, h_mode);
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2892,6 +2958,9 @@ mod u25_tests;
 
 #[cfg(test)]
 mod u25_tester_tests;
+
+#[cfg(test)]
+mod lock_tester_tests;
 
 #[cfg(test)]
 mod tests {

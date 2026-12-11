@@ -33,6 +33,8 @@ mod g10_tests;
 mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
+#[cfg(test)]
+mod lock_tester_tests;
 mod session;
 mod tours;
 #[cfg(test)]

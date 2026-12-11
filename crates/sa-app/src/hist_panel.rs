@@ -397,6 +397,12 @@ impl HistPanel {
         self.fixed.and_then(|i| self.markers[i])
     }
 
+    /// Fix the H marker at value `v` (red, D-20), or free it (`None`). A value that is not
+    /// one of the markers leaves no marker fixed (an older session, a stale Undo step).
+    pub fn set_fixed_value(&mut self, v: Option<f64>) {
+        self.fixed = v.and_then(|f| self.markers.iter().position(|m| *m == Some(f)));
+    }
+
     /// Set the H markers to `p` (lower, upper; `None`: off). The fixed marker stays fixed
     /// when a marker keeps its value; a change clears the Count freqs result (it was fitted
     /// between the old markers).
