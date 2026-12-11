@@ -88,6 +88,8 @@ mod u8_tester_tests;
 #[cfg(test)]
 mod u8_tests;
 #[cfg(test)]
+mod v14_tester_tests;
+#[cfg(test)]
 mod v14_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).

@@ -1848,3 +1848,6 @@ mod tests {
         assert_eq!(StripScale::DB.label(42.44, 10.0, 1), "42.4");
     }
 }
+
+#[cfg(test)]
+mod v14_tester_tests;
