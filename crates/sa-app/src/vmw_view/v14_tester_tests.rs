@@ -1132,12 +1132,12 @@ fn scroll_to_the_end_of_the_record() {
         assert!(guard < 50, "wheel never reaches 0: {}", r.p.start());
     }
     assert_eq!(r.p.start(), 0.0);
-    // The bottom bar's right arrow steps forward.
+    // The bottom bar's right arrow steps forward (under the X scale, V-10).
     let rr = r.rect();
     r.click(
         pos2(
             rr.right() - ui_kit::BAR / 2.0,
-            rr.bottom() + ui_kit::BAR / 2.0,
+            rr.bottom() + crate::scales::AXIS_H + ui_kit::BAR / 2.0,
         ),
         PointerButton::Primary,
     );

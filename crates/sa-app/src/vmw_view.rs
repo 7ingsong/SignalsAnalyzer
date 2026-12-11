@@ -31,9 +31,29 @@
 //!
 //! The initial TS (V-9) is the Δt of the V markers with their sub-sample refinement (U-23):
 //! from WaveForm the refined Δt of a peak snap, from the ACF window the refined lag.
+//!
+//! Stage 2 (#14, not in SA except the scales' look):
+//! * **Scales** (V-10, the U-21 code of [`crate::scales`], Options ▸ Show scales): X = the
+//!   offset within the line, 0…TS (`ms`), with `TS`, `2 TS` … labels where the view runs past
+//!   the line's end; Y = the absolute file time of each row.
+//! * **Zoom / pan** (V-11, the rule of every plot): pinch or ⌘/Ctrl + wheel zooms X around the
+//!   pointer (a window of the line, or up to [`X_MAX_LINES`] lines), Alt + wheel zooms Y
+//!   (pixels per row; below 1 px several rows merge into one pixel row — their mean, or
+//!   min / max with `Peak` — nothing is dropped). Vertical scroll pans the rows in whole rows
+//!   over the whole record (the phase of row 0 stays), horizontal scroll (Shift + wheel) pans
+//!   X. A double-click on a scale resets that axis (X: 0…TS; Y: the `Y scale` preset). `Y
+//!   scale - N` and the strobe step stay as presets. The right scroll bar stays the colour
+//!   shift of V-6; the bottom scroll bar stays the navigation in the file.
+//! * **Row markers** (V-12): two horizontal markers on rows (absolute times of their rows'
+//!   starts), with ▶ triangles in the band at the left of the raster: on a triangle that
+//!   marker moves, between the two both move, Shift + left-drag in the raster sets a new pair.
+//!   With the V markers they form a crosshair. Info shows `H1`, `H2` and `dH` (rows, s). They
+//!   are saved in sessions and are Undo steps (as the V markers).
+//! * **Cursor read-out** (V-13): row, row time, offset within the line and the value under
+//!   the pointer (as on the colour strip), in a box at the bottom of the raster.
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, Stroke, TextureHandle};
-use sa_analysis::fsk::vmw::{self, RasterParams};
+use sa_analysis::fsk::vmw::{self, Combine, RasterView};
 use sa_analysis::levels::Histogram;
 use sa_core::Signal;
 use sa_jobs::{JobHandle, JobOutcome};
@@ -44,7 +64,7 @@ use crate::ui_kit;
 
 /// Raster values and the parameters they were made with.
 struct Raster {
-    key: RasterParams,
+    key: RasterView,
     values: Vec<f32>,
     /// 1 % / 99 % quantiles (the automatic levels).
     q: (f32, f32),
@@ -73,6 +93,16 @@ const LOCKED: Color32 = Color32::from_rgb(235, 50, 50);
 const BACKGROUND: Color32 = Color32::from_rgb(0, 0, 40);
 /// Bins of the raster histogram (V-6).
 const HIST_BINS: usize = 400;
+/// Widest X view (V-11), in lines (TS).
+pub const X_MAX_LINES: f64 = 8.0;
+/// Fewest samples the X view spans (V-11).
+const X_MIN_SAMPLES: f64 = 8.0;
+/// Largest Y zoom (V-11), pixels per row.
+pub const Y_MAX_PX: f64 = 40.0;
+/// Colour of the row markers (V-12).
+const ROW_MK: Color32 = Color32::from_rgb(240, 200, 60);
+/// Colour of the `TS` multiples on the X scale (V-10).
+const TS_TICK: Color32 = Color32::from_rgb(240, 200, 60);
 
 /// What the WF window must do after the VMW panel was drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +165,85 @@ pub struct VmwState {
     /// `As time` multiple N (TS = N × Δt, V-8).
     #[serde(default = "yes_one")]
     pub mult: u32,
+    /// X view (V-11): left edge and span in lines (TS = 1); `None`: 0…TS.
+    #[serde(default)]
+    pub x_view: Option<(f64, f64)>,
+    /// Y zoom (V-11), pixels per row; `None`: `row_px`.
+    #[serde(default)]
+    pub y_zoom: Option<f64>,
+    /// How merged rows / samples are combined (V-11).
+    #[serde(default)]
+    pub combine: Combine,
+    /// Row markers (V-12): absolute times (s) of their rows' starts.
+    #[serde(default)]
+    pub row_markers: Option<(f64, f64)>,
+}
+
+/// A row-marker drag (V-12).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowDrag {
+    /// Marker `i` follows the row under the pointer.
+    One(usize),
+    /// Both move by whole rows (Δt kept): their times and the row of the press.
+    Both { orig: (f64, f64), press_row: f64 },
+    /// A new pair from the row of the press (Shift + left-drag).
+    New { orig: f64 },
+}
+
+/// What the ▶ band at the left of the raster has under the pointer (V-12).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowHit {
+    One(usize),
+    Between,
+}
+
+/// What the pointer is over in the raster (cursor shape).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hover {
+    None,
+    /// A V marker's ▼ (locked or not).
+    V(bool),
+    /// The row markers' ▶ band.
+    Row(RowHit),
+}
+
+/// Cursor read-out (V-13).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Readout {
+    /// Data row under the pointer (0 = the first row of the view).
+    pub row: i64,
+    /// Absolute time of the row's start, s.
+    pub row_time: f64,
+    /// Offset within the line, s (past TS when the X view runs past the line).
+    pub offset: f64,
+    /// Absolute time under the pointer, s.
+    pub time: f64,
+    /// Value of the pixel under the pointer (signal units), `None` while it is recomputed.
+    pub value: Option<f32>,
+}
+
+/// Wheel / trackpad of one frame over the raster (V-11): vertical scroll pans the rows,
+/// horizontal scroll (Shift + wheel) pans X, pinch or ⌘/Ctrl + wheel zooms X, Alt + wheel
+/// zooms Y.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VmwWheel {
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub zoom_x: f64,
+    pub zoom_y: f64,
+}
+
+/// [`VmwWheel`] from egui's scroll delta, zoom delta and Alt (the shared rule of
+/// [`crate::plot_util::wheel_from`], with the scroll split by direction).
+pub fn vmw_wheel(scroll: [f32; 2], zoom: f32, alt: bool) -> VmwWheel {
+    let w = crate::plot_util::wheel_from(scroll, zoom, alt);
+    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+    VmwWheel {
+        pan_x: if alt { 0.0 } else { fin(scroll[0]) },
+        pan_y: if alt { 0.0 } else { fin(scroll[1]) },
+        zoom_x: w.zoom_x,
+        zoom_y: w.zoom_y,
+    }
 }
 
 /// What a left-drag in the raster does (V-7).
@@ -159,6 +268,8 @@ struct MarkDrag {
     ts: f64,
     /// Width of the raster (points).
     width: f32,
+    /// Lines spanned by the width (V-11).
+    xspan: f64,
 }
 
 /// VMW state of a WF window.
@@ -206,11 +317,29 @@ pub struct VmwPanel {
     /// the labels again …
     strip_w: f32,
     /// The raster whose histogram the strip shows (its key), `None` after `disp` changed.
-    strip_key: Option<RasterParams>,
+    strip_key: Option<RasterView>,
     job: Option<JobHandle<Raster>>,
     raster: Option<Raster>,
     tex: Option<TextureHandle>,
-    tex_key: Option<(RasterParams, u32, u32, Palette)>,
+    tex_key: Option<(RasterView, u32, u32, Palette)>,
+    /// X view (V-11): left edge and span, in lines (TS = 1).
+    xv: (f64, f64),
+    /// Y zoom (V-11): pixels per data row; below 1 several rows merge ([`VmwPanel::merge`]).
+    yzoom: f64,
+    combine: Combine,
+    /// Vertical wheel pan not yet a whole row (points).
+    pan_acc: f32,
+    /// Row markers (V-12): absolute times (s) of their rows' starts.
+    rmarks: Option<(f64, f64)>,
+    rdrag: Option<RowDrag>,
+    /// Values in Hz (a phase-detector output): the read-out's unit (V-13).
+    hz: bool,
+    /// Cursor read-out of the last frame (V-13).
+    readout: Option<Readout>,
+    /// The raster this frame's view needs (V-13: the read-out only reads a matching one).
+    view_key: Option<RasterView>,
+    /// Ticks of the X / Y scales of the last frame (V-10).
+    last_ticks: [Vec<crate::scales::Tick>; 2],
     line: Option<(egui::Pos2, egui::Pos2)>,
     /// V-marker drag in the raster (V-7).
     mdrag: Option<MarkDrag>,
@@ -376,6 +505,16 @@ impl VmwPanel {
             raster: None,
             tex: None,
             tex_key: None,
+            xv: (0.0, 1.0),
+            yzoom: 2.0,
+            combine: Combine::Mean,
+            pan_acc: 0.0,
+            rmarks: None,
+            rdrag: None,
+            hz: false,
+            readout: None,
+            view_key: None,
+            last_ticks: [Vec::new(), Vec::new()],
             line: None,
             mdrag: None,
             status: None,
@@ -401,6 +540,10 @@ impl VmwPanel {
             palette: Some(self.palette),
             levels: (!self.auto_levels).then_some(self.levels),
             mult: self.mult,
+            x_view: (self.xv != (0.0, 1.0)).then_some(self.xv),
+            y_zoom: (self.yzoom != f64::from(self.row_px)).then_some(self.yzoom),
+            combine: self.combine,
+            row_markers: self.rmarks,
         }
     }
 
@@ -422,9 +565,31 @@ impl VmwPanel {
         }
         self.step = s.step.clamp(1, 1000);
         self.row_px = s.row_px.clamp(1, 10);
-        if fin(s.start_s) && s.start_s >= 0.0 {
+        // V-11: row 0 may start up to one row before the record (whole rows, phase kept).
+        let kt = self.period() * f64::from(self.step);
+        if fin(s.start_s) && s.start_s >= -kt {
             self.start_s = s.start_s;
         }
+        self.yzoom = match s.y_zoom {
+            Some(z) if fin(z) && z > 0.0 => z.min(Y_MAX_PX),
+            _ => f64::from(self.row_px),
+        };
+        self.xv = match s.x_view {
+            Some((a, w)) if fin(a) && fin(w) && w > 0.0 => {
+                let (lo, hi) = crate::plot_util::clamp_range(
+                    (a, a + w),
+                    (0.0, X_MAX_LINES),
+                    self.x_min_span(),
+                );
+                (lo, hi - lo)
+            }
+            _ => (0.0, 1.0),
+        };
+        self.combine = s.combine;
+        self.rmarks = s
+            .row_markers
+            .filter(|(a, b)| fin(*a) && fin(*b))
+            .map(|(a, b)| (a.min(b), a.max(b)));
         self.as_time = s.as_time;
         self.mult = s.mult.clamp(1, MAX_MULT);
         // Older sessions: the grey look they had.
@@ -535,6 +700,151 @@ impl VmwPanel {
         }
     }
 
+    /// `Y scale - N` (V-3 preset): N pixels per row, the Y zoom goes back to it (V-11).
+    pub fn set_y_scale(&mut self, n: u32) {
+        self.row_px = n.clamp(1, 10);
+        self.yzoom = f64::from(self.row_px);
+    }
+
+    /// Data rows merged into one pixel row (V-11): 1 from 1 px per row up, else the nearest
+    /// whole number of rows per pixel.
+    pub fn merge(&self) -> u32 {
+        if self.yzoom >= 1.0 || !self.yzoom.is_finite() {
+            1
+        } else {
+            ((1.0 / self.yzoom).round().min(1e9) as u32).max(1)
+        }
+    }
+
+    /// Points per data row (V-11): the Y zoom, `1 / merge` when rows merge.
+    pub fn row_h(&self) -> f32 {
+        match self.merge() {
+            1 => self.yzoom.clamp(1.0, Y_MAX_PX) as f32,
+            m => 1.0 / m as f32,
+        }
+    }
+
+    /// Points per texture row: [`Self::row_h`] × [`Self::merge`].
+    fn tex_row_h(&self) -> f32 {
+        self.row_h() * self.merge() as f32
+    }
+
+    /// Time between the starts of two rows, k·TS (s).
+    fn row_step(&self) -> f64 {
+        self.period() * f64::from(self.step.max(1))
+    }
+
+    /// Smallest X span (lines): [`X_MIN_SAMPLES`], at most one line.
+    fn x_min_span(&self) -> f64 {
+        (X_MIN_SAMPLES / (self.period() * self.sr)).min(1.0)
+    }
+
+    /// X view (V-11): left edge `a` and span `w` in lines, kept within 0…[`X_MAX_LINES`].
+    pub fn set_x_view(&mut self, a: f64, w: f64) {
+        if !(a.is_finite() && w.is_finite() && w > 0.0) {
+            return;
+        }
+        let (lo, hi) =
+            crate::plot_util::clamp_range((a, a + w), (0.0, X_MAX_LINES), self.x_min_span());
+        self.xv = (lo, hi - lo);
+    }
+
+    /// The X view: left edge and span in lines (TS = 1; tests).
+    #[cfg(test)]
+    pub fn x_view(&self) -> (f64, f64) {
+        self.xv
+    }
+
+    /// Range of the start of row 0 (V-11): from the first row that holds the record's first
+    /// sample (up to one row before 0) to the last row of the record, both on the current
+    /// phase of the rows.
+    fn start_range(&self, dur: f64) -> (f64, f64) {
+        let kt = self.row_step();
+        if !(kt > 0.0 && kt.is_finite() && self.start_s.is_finite()) {
+            return (0.0, self.last_start(dur));
+        }
+        let phase = self.start_s.rem_euclid(kt);
+        let lo = if phase > kt * 1e-9 && kt - phase > kt * 1e-9 {
+            phase - kt
+        } else {
+            0.0
+        };
+        let last = self.last_start(dur).max(lo);
+        (lo, lo + ((last - lo) / kt + 1e-9).floor() * kt)
+    }
+
+    /// Move row 0 by `n` whole rows, within [`Self::start_range`].
+    fn pan_rows(&mut self, n: f64, dur: f64) {
+        if n == 0.0 || !n.is_finite() {
+            return;
+        }
+        let (lo, hi) = self.start_range(dur);
+        let s = self.start_s + n * self.row_step();
+        self.start_s = if s < lo {
+            lo
+        } else if s > hi {
+            hi.max(lo)
+        } else {
+            s
+        };
+    }
+
+    /// Smallest Y zoom (V-11): the whole record in `h` points.
+    fn y_min(&self, dur: f64, h: f32) -> f64 {
+        let kt = self.row_step();
+        let total = ((dur + kt) / kt).ceil().max(1.0);
+        let m = (total / f64::from(h.max(1.0))).ceil().max(1.0);
+        if m <= 1.0 { 1.0 } else { 1.0 / m }
+    }
+
+    /// Apply a wheel / trackpad gesture over the raster `rect` with the pointer at `p`
+    /// (V-11).
+    fn apply_wheel(&mut self, w: VmwWheel, p: egui::Pos2, rect: egui::Rect, dur: f64) {
+        if w.zoom_y != 1.0 && w.zoom_y.is_finite() && w.zoom_y > 0.0 {
+            // The row under the pointer stays put (whole rows: the phase of row 0 stays).
+            let py = f64::from((p.y - rect.top()).clamp(0.0, rect.height()));
+            let before = py / f64::from(self.row_h());
+            self.yzoom = (self.yzoom * w.zoom_y).clamp(self.y_min(dur, rect.height()), Y_MAX_PX);
+            let after = py / f64::from(self.row_h());
+            self.pan_rows((before - after).round(), dur);
+            self.pan_acc = 0.0;
+            // The whole record fits: it is shown from its first row.
+            let (lo, _) = self.start_range(dur);
+            let shown = f64::from(rect.height()) / f64::from(self.row_h()) * self.row_step();
+            if w.zoom_y < 1.0 && shown >= dur - lo {
+                self.start_s = lo;
+            }
+        }
+        if w.zoom_x != 1.0 || w.pan_x != 0.0 {
+            let anchor = f64::from((p.x - rect.left()) / rect.width().max(1.0));
+            let wh = crate::plot_util::Wheel {
+                pan: w.pan_x,
+                zoom_x: w.zoom_x,
+                zoom_y: 1.0,
+            };
+            let (lo, hi) = crate::plot_util::nav_range(
+                (self.xv.0, self.xv.0 + self.xv.1),
+                (0.0, X_MAX_LINES),
+                self.x_min_span(),
+                &wh,
+                anchor,
+                rect.width(),
+            );
+            self.xv = (lo, hi - lo);
+        }
+        if w.pan_y != 0.0 {
+            // Whole rows (whole pixel rows when merged); the rest waits for the next frame.
+            self.pan_acc -= w.pan_y;
+            let rh = f64::from(self.row_h());
+            let m = f64::from(self.merge());
+            let n = ((f64::from(self.pan_acc) / rh) / m).trunc() * m;
+            if n != 0.0 {
+                self.pan_acc -= (n * rh) as f32;
+                self.pan_rows(n, dur);
+            }
+        }
+    }
+
     /// No job running and the image matches the settings.
     pub fn is_settled(&mut self) -> bool {
         self.poll();
@@ -552,7 +862,21 @@ impl VmwPanel {
             ("period", Some(ms)) => self.set_period(ms / 1000.0),
             ("detune", Some(f)) => self.fine = f,
             ("step", Some(s)) => self.step = (s as u32).clamp(1, 1000),
-            ("rows" | "row_px", Some(r)) => self.row_px = (r as u32).clamp(1, 10),
+            ("rows" | "row_px", Some(r)) => self.set_y_scale((r as u32).clamp(1, 10)),
+            ("yzoom", Some(z)) if z > 0.0 => self.yzoom = z.min(Y_MAX_PX),
+            ("xview", _) => {
+                let mut it = v.split(',').filter_map(|s| s.trim().parse::<f64>().ok());
+                if let (Some(a), Some(w)) = (it.next(), it.next()) {
+                    self.set_x_view(a, w);
+                }
+            }
+            ("combine", _) => {
+                self.combine = if v.eq_ignore_ascii_case("peak") {
+                    Combine::Peak
+                } else {
+                    Combine::Mean
+                }
+            }
             ("start", Some(s)) => self.start_s = s,
             ("align", _) => self.auto_align(),
             ("palette", _) => match Palette::ALL
@@ -671,14 +995,20 @@ impl VmwPanel {
                 .on_hover_text("Build of image: stroboscopic step, rows advance by step × TS");
             egui::ComboBox::from_id_salt(("vmw_y", self.salt))
                 .width(96.0)
-                .selected_text(format!("Y scale - {}", self.row_px))
+                .selected_text(self.y_scale_text())
                 .show_ui(ui, |ui| {
                     for n in 1..=10u32 {
-                        ui.selectable_value(&mut self.row_px, n, format!("Y scale - {n}"));
+                        let on = self.yzoom == f64::from(n);
+                        if ui.selectable_label(on, format!("Y scale - {n}")).clicked() {
+                            self.set_y_scale(n);
+                        }
                     }
                 })
                 .response
-                .on_hover_text("Stretching of a line to N pixels");
+                .on_hover_text(
+                    "Stretching of a line to N pixels (Alt + wheel zooms Y: below 1 pixel \
+                     several rows merge into one, averaged or min / max)",
+                );
             let r = ui
                 .add_enabled(
                     dt.is_some(),
@@ -710,6 +1040,15 @@ impl VmwPanel {
                 ui.spinner();
             }
         });
+    }
+
+    /// Text of the Y scale combo: the preset `Y scale - N`, or the zoom (V-11).
+    fn y_scale_text(&self) -> String {
+        match self.merge() {
+            1 if self.yzoom == f64::from(self.row_px) => format!("Y scale - {}", self.row_px),
+            1 => format!("Y scale - {:.1}", self.row_h()),
+            m => format!("Y scale - 1/{m}"),
+        }
     }
 
     /// `As time` was switched: on, N = the multiple of Δt nearest to TS (V-8).
@@ -744,8 +1083,14 @@ impl VmwPanel {
                         ui.selectable_value(&mut self.angle_step, a, format!("{a}°"));
                     }
                 });
-            let w = self.tex_key.map_or(800.0, |k| k.0.width as f64);
-            let (k, rp) = (self.step, f64::from(self.row_px));
+            // Pixels per line and per row of the view (V-11).
+            let pw = f64::from(self.last_rect.width());
+            let w = if pw.is_finite() && pw > 0.0 {
+                pw
+            } else {
+                800.0
+            } / self.xv.1;
+            let (k, rp) = (self.step, f64::from(self.row_h()));
             if ui
                 .button("◀")
                 .on_hover_text("Straighten a slant to the left")
@@ -765,6 +1110,38 @@ impl VmwPanel {
                 self.set_period(t);
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Zoomed out");
+            ui.selectable_value(&mut self.combine, Combine::Mean, "Mean")
+                .on_hover_text("Rows / samples merged into one pixel: their mean");
+            ui.selectable_value(&mut self.combine, Combine::Peak, "Peak")
+                .on_hover_text(
+                    "Rows / samples merged into one pixel: their min or max (the one farther \
+                     from the median) — a short pulse keeps its full height",
+                );
+        });
+        if ui
+            .add_enabled(
+                self.xv != (0.0, 1.0) || self.yzoom != f64::from(self.row_px),
+                egui::Button::new("Zoom: X 0…TS, Y scale preset"),
+            )
+            .clicked()
+        {
+            self.xv = (0.0, 1.0);
+            self.yzoom = f64::from(self.row_px);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                self.rmarks.is_some(),
+                egui::Button::new("Clear row markers"),
+            )
+            .on_hover_text("Shift + left-drag in the raster sets a new pair")
+            .clicked()
+        {
+            self.rmarks = None;
+            ui.close();
+        }
         if self.align_job.is_some() {
             if ui.button("■ Stop auto align").clicked() {
                 self.align_job = None;
@@ -819,11 +1196,19 @@ impl VmwPanel {
         // The strip widens to its labels (values mode), never narrower (no resize loop).
         self.strip_w = self.strip_w.max(self.strip.needed_width());
         let strip_w = self.strip_w + color_strip::STRIP_GAP;
+        // V-10: the Y scale (row times) left of the raster, the X scale (offset in the
+        // line) under it, above the bottom scroll bar.
+        let scales = crate::scales::show_scales(ui.ctx());
+        let (ax_w, ax_h) = if scales {
+            (crate::scales::AXIS_W, crate::scales::AXIS_H)
+        } else {
+            (0.0, 0.0)
+        };
         let rect = egui::Rect::from_min_max(
-            outer.min,
+            egui::pos2(outer.left() + ax_w, outer.top()),
             egui::pos2(
                 outer.right() - ui_kit::BAR - strip_w,
-                outer.bottom() - ui_kit::BAR,
+                outer.bottom() - ui_kit::BAR - ax_h,
             ),
         );
         self.last_rect = rect;
@@ -832,6 +1217,46 @@ impl VmwPanel {
             egui::Id::unique(("vmw_canvas", self.salt)),
             Sense::click_and_drag(),
         );
+        let xaxis = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom()),
+            egui::pos2(rect.right(), rect.bottom() + ax_h),
+        );
+        let yaxis = egui::Rect::from_min_max(
+            egui::pos2(outer.left(), rect.top()),
+            egui::pos2(rect.left(), rect.bottom()),
+        );
+        let (xresp, yresp) = if scales {
+            let s = Sense::click();
+            (
+                Some(ui.interact(xaxis, egui::Id::unique(("vmw_xaxis", self.salt)), s)),
+                Some(ui.interact(yaxis, egui::Id::unique(("vmw_yaxis", self.salt)), s)),
+            )
+        } else {
+            (None, None)
+        };
+        // V-11: a double-click on a scale resets that axis.
+        if xresp.as_ref().is_some_and(|r| r.double_clicked()) {
+            self.xv = (0.0, 1.0);
+        }
+        if yresp.as_ref().is_some_and(|r| r.double_clicked()) {
+            self.yzoom = f64::from(self.row_px);
+        }
+        // V-11: wheel / trackpad over the raster or its scales.
+        let over = resp.hovered()
+            || xresp.as_ref().is_some_and(|r| r.hovered())
+            || yresp.as_ref().is_some_and(|r| r.hovered());
+        if over && let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+            let w = ui.input(|i| {
+                vmw_wheel(
+                    [i.smooth_scroll_delta.x, i.smooth_scroll_delta.y],
+                    i.zoom_delta(),
+                    i.modifiers.alt,
+                )
+            });
+            self.apply_wheel(w, p, rect, dur);
+        }
+        // Never zoomed out past the whole record (a session, a longer TS or strobe step).
+        self.yzoom = self.yzoom.max(self.y_min(dur, rect.height()));
         // Right scroll bar: shift relative to zero = both colour levels move (V-6).
         self.level_bar(
             ui,
@@ -842,15 +1267,16 @@ impl VmwPanel {
         );
         // Bottom scroll bar: navigation in the file; row 0 may start anywhere up to the last
         // row of the record (V-9: at the first V marker even when the record fits).
-        let rows = ((rect.height() / self.row_px as f32) as usize).max(1);
-        let page = (rows as f64 * self.period() * f64::from(self.step)).min(dur);
+        // Pixel rows of the raster (V-11: each merges `merge` data rows when zoomed out).
+        let rows = ((rect.height() / self.tex_row_h()) as usize).max(1);
+        let page = (rows as f64 * f64::from(self.merge()) * self.row_step()).min(dur);
         let last = self.last_start(dur);
-        let mut start = self.start_s;
+        let mut start = self.start_s.max(0.0);
         if ui_kit::scroll_bar_at(
             ui,
             ("vmw_nav", self.salt),
             egui::Rect::from_min_max(
-                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.left(), xaxis.bottom()),
                 egui::pos2(rect.right(), outer.bottom()),
             ),
             true,
@@ -861,6 +1287,14 @@ impl VmwPanel {
             self.start_s = start;
         }
         self.raster_view(ui, rect, &resp, rows, dur, marks, &mut out);
+        if scales {
+            let ticks = [self.x_scale_ticks(rect), self.y_scale_ticks(rect)];
+            crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
+            crate::scales::paint_y(ui, rect, yaxis, &ticks[1]);
+            self.last_ticks = ticks;
+        } else {
+            self.last_ticks = [Vec::new(), Vec::new()];
+        }
         self.colour_strip(
             ui,
             egui::Rect::from_min_max(
@@ -947,6 +1381,19 @@ impl VmwPanel {
         ];
         if self.as_time && dt.is_some() {
             lines.push(format!("TS = {} × dT", self.mult));
+        }
+        // V-12: the row markers.
+        if let Some((a, b)) = self.rmarks {
+            let d = b - a;
+            let rows = d / self.row_step();
+            let rows = if (rows - rows.round()).abs() < 1e-6 {
+                format!("{}", rows.round())
+            } else {
+                format!("{rows:.2}")
+            };
+            lines.push(format!("H1 = {a:.6} s"));
+            lines.push(format!("H2 = {b:.6} s"));
+            lines.push(format!("dH = {rows} rows = {d:.6} s"));
         }
         if self.complex {
             lines.push(format!("of {}", if self.comp == 0 { "I" } else { "|z|" }));
@@ -1049,17 +1496,184 @@ impl VmwPanel {
         }
     }
 
-    /// x of the absolute sample position `pos` in the raster `rect` (V-7).
-    fn marker_x(&self, pos: f64, rect: egui::Rect) -> f32 {
+    /// x of every copy of the absolute sample position `pos` in the raster `rect` (V-7): the
+    /// column `frac((t − start) / TS)` of each line the X view shows (V-11: one copy at 0…TS;
+    /// none when zoomed in elsewhere; several when the view spans several lines).
+    fn marker_xs(&self, pos: f64, rect: egui::Rect) -> Vec<f32> {
         let c = marker_column(pos / self.sr, self.start_s, self.period());
-        rect.left() + (c * f64::from(rect.width())) as f32
+        let (x0, xs) = self.xv;
+        let mut out = Vec::new();
+        let mut u = c + (x0 - c).ceil();
+        while u < x0 + xs - 1e-12 && out.len() < 64 {
+            out.push(rect.left() + ((u - x0) / xs * f64::from(rect.width())) as f32);
+            u += 1.0;
+        }
+        out
+    }
+
+    /// Distance (points) from `x` to the nearest copy of the marker at `pos` (∞: none shown).
+    fn marker_dist(&self, x: f32, pos: f64, rect: egui::Rect) -> f32 {
+        self.marker_xs(pos, rect)
+            .into_iter()
+            .map(|m| (x - m).abs())
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Offset within the line (lines, TS = 1) at the screen x `x` (V-11).
+    fn line_offset(&self, x: f32, rect: egui::Rect) -> f64 {
+        self.xv.0 + f64::from(x - rect.left()) / f64::from(rect.width().max(1.0)) * self.xv.1
+    }
+
+    /// Data row (0 = row 0) under the screen y `y` (V-11: `merge` rows per pixel zoomed out).
+    fn row_at(&self, y: f32, rect: egui::Rect) -> f64 {
+        (f64::from(y - rect.top()) / f64::from(self.row_h()))
+            .max(0.0)
+            .floor()
     }
 
     /// Absolute time (s) under the point `p` of the raster.
     fn time_at(&self, p: egui::Pos2, rect: egui::Rect) -> f64 {
-        let col = f64::from(p.x - rect.left()) / f64::from(rect.width());
-        let row = ((p.y - rect.top()) / self.row_px as f32).max(0.0).floor() as f64;
-        self.start_s + (row * f64::from(self.step) + col) * self.period()
+        self.start_s
+            + self.row_at(p.y, rect) * self.row_step()
+            + self.line_offset(p.x, rect) * self.period()
+    }
+
+    /// Cursor read-out at `p` (V-13): the row, its start time, the offset within the line,
+    /// the time under the pointer and the value of the pixel there (`None` while the raster
+    /// of this view is being computed).
+    pub fn readout_at(&self, p: egui::Pos2, rect: egui::Rect) -> Readout {
+        let row = self.row_at(p.y, rect);
+        let u = self.line_offset(p.x, rect);
+        let value = self
+            .raster
+            .as_ref()
+            .filter(|r| Some(r.key) == self.view_key)
+            .and_then(|r| {
+                let j = (f64::from(p.y - rect.top()) / f64::from(self.tex_row_h())).floor();
+                let c = (f64::from(p.x - rect.left()) / f64::from(rect.width().max(1.0))
+                    * r.key.width as f64)
+                    .floor();
+                if j < 0.0 || c < 0.0 || j >= r.key.rows as f64 || c >= r.key.width as f64 {
+                    return None;
+                }
+                r.values.get(j as usize * r.key.width + c as usize).copied()
+            })
+            .filter(|v| v.is_finite());
+        Readout {
+            row: row as i64,
+            row_time: self.start_s + row * self.row_step(),
+            offset: u * self.period(),
+            time: self.time_at(p, rect),
+            value,
+        }
+    }
+
+    /// Text of a read-out (V-13): the value as on the colour strip (signal units; Hz after
+    /// the phase detector).
+    pub fn readout_text(&self, r: &Readout) -> String {
+        let value = match r.value {
+            Some(v) => {
+                let (k, o) = self.disp.unwrap_or((1.0, 0.0));
+                let d = ((f64::from(v) - o) * f64::from(k)) as f32;
+                let s = StripScale::values(k, o).label(d, 1.0, 0);
+                if self.hz { format!("{s} Hz") } else { s }
+            }
+            None => "…".into(),
+        };
+        format!(
+            "row {}  {:.6} s  +{:.4} ms  value {value}",
+            r.row,
+            r.row_time,
+            r.offset * 1e3
+        )
+    }
+
+    /// Ticks of the X scale (V-10): the offset within the line (`ms`) and the multiples of TS
+    /// past 0 (`TS`, `2 TS` …), plain ticks too close to those left out.
+    fn x_scale_ticks(&self, rect: egui::Rect) -> Vec<crate::scales::Tick> {
+        use crate::scales::{Tick, XUnit, x_ticks};
+        let t = self.period();
+        let (x0, xs) = self.xv;
+        let w = rect.width();
+        let to_x = |u: f64| rect.left() + ((u - x0) / xs * f64::from(w)) as f32;
+        let n0 = x0.ceil().max(1.0) as i64;
+        let n1 = (x0 + xs + 1e-9).floor() as i64;
+        let mut ticks: Vec<Tick> = (n0..=n1)
+            .map(|n| Tick {
+                pos: to_x(n as f64),
+                value: n as f64 * t,
+                label: if n == 1 {
+                    "TS".to_string()
+                } else {
+                    format!("{n} TS")
+                },
+            })
+            .collect();
+        let ts_pos: Vec<f32> = ticks.iter().map(|k| k.pos).collect();
+        ticks.extend(
+            x_ticks(XUnit::Lag, x0 * t, (x0 + xs) * t, w)
+                .into_iter()
+                .map(|(v, label)| Tick {
+                    pos: to_x(v / t),
+                    value: v,
+                    label,
+                })
+                .filter(|k| ts_pos.iter().all(|p| (p - k.pos).abs() > 50.0)),
+        );
+        ticks.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        ticks
+    }
+
+    /// Ticks of the Y scale (V-10): the absolute file time; a row's start time is at its top
+    /// edge (rows advance by k·TS).
+    fn y_scale_ticks(&self, rect: egui::Rect) -> Vec<crate::scales::Tick> {
+        use crate::scales::{Tick, X_TICK_PX, XUnit, Y_TICK_PX, x_ticks};
+        let kt = self.row_step();
+        let rh = f64::from(self.row_h());
+        let lo = self.start_s;
+        let hi = lo + f64::from(rect.height()) / rh * kt;
+        x_ticks(XUnit::Time, lo, hi, rect.height() * X_TICK_PX / Y_TICK_PX)
+            .into_iter()
+            .filter(|(t, _)| *t >= 0.0)
+            .map(|(t, label)| Tick {
+                pos: rect.top() + ((t - lo) / kt * rh) as f32,
+                value: t,
+                label,
+            })
+            .collect()
+    }
+
+    /// Screen y of the row marker at the absolute time `t` (V-12): the middle of its row.
+    fn row_marker_y(&self, t: f64, rect: egui::Rect) -> f32 {
+        let r = (t - self.start_s) / self.row_step();
+        rect.top() + ((r + 0.5) * f64::from(self.row_h())) as f32
+    }
+
+    /// Start time of the row under the screen y `y`, within the record (V-12).
+    fn row_time_at(&self, y: f32, rect: egui::Rect, dur: f64) -> f64 {
+        let kt = self.row_step();
+        let mut t = self.start_s + self.row_at(y, rect) * kt;
+        if t < 0.0 {
+            t += (-t / kt).ceil() * kt;
+        }
+        if t > dur {
+            t -= ((t - dur) / kt).ceil() * kt;
+        }
+        t.max(0.0)
+    }
+
+    /// What the ▶ band at the left of the raster has under `p` (V-12).
+    fn hit_row_marker(&self, p: egui::Pos2, rect: egui::Rect) -> Option<RowHit> {
+        if p.x > rect.left() + TRI_BAND || p.y < rect.top() || p.y > rect.bottom() {
+            return None;
+        }
+        let (a, b) = self.rmarks?;
+        let (ya, yb) = (self.row_marker_y(a, rect), self.row_marker_y(b, rect));
+        let (da, db) = ((p.y - ya).abs(), (p.y - yb).abs());
+        if da.min(db) <= PICK {
+            return Some(RowHit::One(usize::from(db < da)));
+        }
+        (ya.min(yb) < p.y && p.y < ya.max(yb)).then_some(RowHit::Between)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1073,21 +1687,33 @@ impl VmwPanel {
         marks: VmwMarkers,
         out: &mut VmwOut,
     ) {
-        let width = (rect.width() as usize).clamp(64, 2048);
-        let key = RasterParams {
+        let merge = self.merge();
+        let width = vmw::useful_width(
+            (rect.width() as usize).clamp(64, 2048),
+            self.xv.1,
+            self.period() * self.sr,
+            merge,
+        );
+        let key = RasterView {
             start_s: self.start_s,
             period_s: self.period(),
             step: self.step,
             rows,
             width,
+            x0: self.xv.0,
+            xspan: self.xv.1,
+            merge,
+            combine: self.combine,
         };
+        self.view_key = Some(key);
         if self.raster.as_ref().is_none_or(|r| r.key != key)
             && self.job.is_none()
             && let Some(x) = self.x.clone()
         {
             let sr = self.sr;
-            self.job = Some(sa_jobs::spawn("VMW raster", move |_ctx| {
-                let values = vmw::raster(&x, sr, &key);
+            self.job = Some(sa_jobs::spawn("VMW raster", move |ctx| {
+                let prog = crate::loader::job_progress(ctx, 1.0);
+                let values = vmw::raster_view(&x, sr, &key, &prog).ok_or(sa_jobs::Cancelled)?;
                 let (q, ext, median, hist) = raster_stats(&values);
                 Ok(Raster {
                     key,
@@ -1098,14 +1724,6 @@ impl VmwPanel {
                     hist,
                 })
             }));
-        }
-        // Wheel / trackpad (U-10): the X axis (one period per row) is fixed, so any scroll
-        // moves through the file (rows), inside it; a pinch does nothing.
-        let w = crate::plot_util::read_wheel(ui, resp.hovered());
-        if w.pan != 0.0 {
-            let rows_per = f64::from(-w.pan) / f64::from(self.row_px);
-            self.start_s = (self.start_s + rows_per * self.period() * f64::from(self.step))
-                .clamp(0.0, self.last_start(dur));
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, BACKGROUND);
@@ -1129,7 +1747,10 @@ impl VmwPanel {
                 self.tex_key = Some(tk);
             }
             if let Some(t) = &self.tex {
-                let h = r.key.rows as f32 * self.row_px as f32;
+                // Drawn with the zoom it was made for (an older image stays until the new one
+                // is ready).
+                let rh = if r.key.merge > 1 { 1.0 } else { self.row_h() };
+                let h = r.key.rows as f32 * rh;
                 let dst = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), h));
                 painter.image(
                     t.id(),
@@ -1139,8 +1760,21 @@ impl VmwPanel {
                 );
             }
         }
-        let hover_marker = self.markers_input(ui, rect, resp, marks, out);
+        // V-10: the ends of the lines inside a view wider than TS.
+        let (x0, xs) = self.xv;
+        let mut n = x0.floor() + 1.0;
+        while n < x0 + xs - 1e-9 {
+            let x = rect.left() + ((n - x0) / xs * f64::from(rect.width())) as f32;
+            painter.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.0, TS_TICK.gamma_multiply(0.45)),
+            );
+            n += 1.0;
+        }
+        let hover_marker = self.markers_input(ui, rect, resp, marks, dur, out);
         self.paint_markers(&painter, rect, marks, out.markers);
+        self.paint_row_markers(&painter, rect);
         // V-4: right-drag a line along a slanted feature.
         if resp.drag_started_by(egui::PointerButton::Secondary)
             && let Some(p) = resp.interact_pointer_pos()
@@ -1160,12 +1794,13 @@ impl VmwPanel {
         {
             let (dx, dy) = (f64::from(b.x - a.x), f64::from(b.y - a.y));
             if dy.abs() >= 8.0 {
-                let w = rect.width() as f64;
+                // Points per line and per row of the view (V-11).
+                let w = f64::from(rect.width()) / self.xv.1;
                 let t = vmw::period_from_slant(
                     self.period(),
                     dx,
                     dy,
-                    f64::from(self.row_px),
+                    f64::from(self.row_h()),
                     w,
                     self.step,
                 );
@@ -1179,14 +1814,19 @@ impl VmwPanel {
                 self.set_period(t);
             }
         }
-        // Cursor (U-14): resize on a V marker, crosshair elsewhere over the raster (a left
-        // drag sets a new pair, a right-drag draws the slant line).
+        // Cursor (U-14): resize on a V marker / row marker, crosshair elsewhere over the
+        // raster (a left drag sets a new pair, a right-drag draws the slant line).
         use crate::plot_cursor::{PlotDrag, PlotHit};
         let drag = if self
             .mdrag
             .is_some_and(|d| matches!(d.kind, DragKind::Move { .. }))
         {
             Some(PlotDrag::VMarker)
+        } else if let Some(d) = self.rdrag {
+            Some(match d {
+                RowDrag::Both { .. } => PlotDrag::Pair,
+                _ => PlotDrag::HMarker,
+            })
         } else if self.mdrag.is_some()
             || self
                 .line
@@ -1199,23 +1839,39 @@ impl VmwPanel {
         crate::plot_cursor::apply(
             ui.ctx(),
             resp.hover_pos().map(|_| match hover_marker {
-                Some(true) => PlotHit::Locked,
-                Some(false) => PlotHit::VMarker,
-                None => PlotHit::Select,
+                Hover::V(true) => PlotHit::Locked,
+                Hover::V(false) => PlotHit::VMarker,
+                Hover::Row(RowHit::One(_)) => PlotHit::HMarker,
+                Hover::Row(RowHit::Between) => PlotHit::Pair,
+                Hover::None => PlotHit::Select,
             }),
             drag,
         );
-        if let Some(p) = resp.hover_pos() {
-            let row = ((p.y - rect.top()) / self.row_px as f32) as usize;
-            let t = self.time_at(p, rect);
-            resp.clone().on_hover_text_at_pointer(format!(
-                "row {row}, t {t:.6} s  (drag a ▼ at the top: move that V marker; left-drag: \
-                 new V markers; right-drag along a slant to align)"
-            ));
+        // V-13: the read-out in a box at the bottom, away from the pointer.
+        self.readout = resp.hover_pos().map(|p| self.readout_at(p, rect));
+        if let (Some(r), Some(p)) = (self.readout, resp.hover_pos()) {
+            let text = self.readout_text(&r);
+            let font = egui::FontId::monospace(11.0);
+            let g = painter.layout_no_wrap(text, font, Color32::from_rgb(230, 230, 230));
+            let size = g.size() + egui::vec2(8.0, 4.0);
+            let x = if p.x < rect.center().x {
+                rect.right() - size.x - 2.0
+            } else {
+                rect.left() + TRI_BAND + 2.0
+            };
+            let bx = egui::Rect::from_min_size(egui::pos2(x, rect.bottom() - size.y - 2.0), size);
+            painter.rect_filled(bx, 2.0, Color32::from_black_alpha(170));
+            painter.galley(bx.min + egui::vec2(4.0, 2.0), g, Color32::WHITE);
+            resp.clone().on_hover_text_at_pointer(
+                "Drag a ▼ at the top: move that V marker; left-drag: new V markers; \
+                 Shift + left-drag: new row markers (▶ at the left: move them); right-drag \
+                 along a slant to align; scroll: rows; pinch / ⌘ + wheel: zoom X; Alt + \
+                 wheel: zoom Y",
+            );
         }
     }
 
-    /// The marker whose ▼ is under `p` (U-13: only the band at the top of the raster grabs a
+    /// The V marker whose ▼ is under `p` (U-13: only the band at the top of the raster grabs a
     /// marker, not its line in the plot): `(index 0 / 1, locked)`. Both within reach: the
     /// unlocked one, else (two markers on one column, TS = dT) the second one, so a drag
     /// opens the pair.
@@ -1230,8 +1886,8 @@ impl VmwPanel {
         }
         let (a, b) = marks.span?;
         let d = [
-            (p.x - self.marker_x(a, rect)).abs(),
-            (p.x - self.marker_x(b, rect)).abs(),
+            self.marker_dist(p.x, a, rect),
+            self.marker_dist(p.x, b, rect),
         ];
         let lk = [marks.is_locked(0), marks.is_locked(1)];
         let i = match (d[0] <= PICK, d[1] <= PICK) {
@@ -1244,30 +1900,57 @@ impl VmwPanel {
         Some((i, lk[i]))
     }
 
-    /// Left-drag in the raster (V-7, U-13): an unlocked marker grabbed by its ▼ moves by
-    /// `dx / width × TS`; elsewhere (also on a marker's line in the plot) a new pair from the
-    /// time under the press, or with a locked marker the pair (locked, the time under the
-    /// pointer). Returns what the pointer is over (`Some(locked)` on a ▼).
+    /// Left-drag in the raster (V-7, U-13, V-12): an unlocked V marker grabbed by its ▼ moves
+    /// by `dx / width × span of the view`; a row marker grabbed by its ▶ follows the row under
+    /// the pointer, between the two ▶ both move by whole rows; Shift + drag elsewhere sets a
+    /// new pair of row markers; elsewhere (also on a marker's line in the plot) a new pair of
+    /// V markers from the time under the press, or with a locked marker the pair (locked, the
+    /// time under the pointer). Returns what the pointer is over.
     fn markers_input(
         &mut self,
         ui: &egui::Ui,
         rect: egui::Rect,
         resp: &egui::Response,
         marks: VmwMarkers,
+        dur: f64,
         out: &mut VmwOut,
-    ) -> Option<bool> {
-        let hover = resp
-            .hover_pos()
-            .and_then(|p| self.hit_marker(p, rect, marks))
-            .map(|h| h.1);
+    ) -> Hover {
+        let hover = match resp.hover_pos() {
+            Some(p) => match self.hit_marker(p, rect, marks) {
+                Some((_, locked)) => Hover::V(locked),
+                None => self.hit_row_marker(p, rect).map_or(Hover::None, Hover::Row),
+            },
+            None => Hover::None,
+        };
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
+            let shift = ui.input(|i| i.modifiers.shift);
             let t = self.time_at(p, rect) * self.sr;
-            let kind = match (self.hit_marker(p, rect, marks), marks.span, marks.samples) {
+            let vhit = self.hit_marker(p, rect, marks);
+            self.rdrag = None;
+            self.mdrag = None;
+            let kind = match (vhit, marks.span, marks.samples) {
                 (Some((i, false)), Some((a, b)), Some((ka, kb))) => {
                     let (orig, other) = if i == 0 { (a, kb) } else { (b, ka) };
                     Some(DragKind::Move { orig, other })
+                }
+                _ if vhit.is_none() && self.hit_row_marker(p, rect).is_some() => {
+                    self.rdrag = match self.hit_row_marker(p, rect) {
+                        Some(RowHit::One(i)) => Some(RowDrag::One(i)),
+                        Some(RowHit::Between) => self.rmarks.map(|orig| RowDrag::Both {
+                            orig,
+                            press_row: self.row_at(p.y, rect),
+                        }),
+                        None => None,
+                    };
+                    None
+                }
+                _ if vhit.is_none() && shift => {
+                    self.rdrag = Some(RowDrag::New {
+                        orig: self.row_time_at(p.y, rect, dur),
+                    });
+                    None
                 }
                 _ => match marks.locked_marker() {
                     Some(locked) => Some(DragKind::ToPointer { locked }),
@@ -1283,6 +1966,7 @@ impl VmwPanel {
                 kind,
                 ts: self.period(),
                 width: rect.width(),
+                xspan: self.xv.1,
             });
         }
         if let Some(d) = self.mdrag
@@ -1290,7 +1974,7 @@ impl VmwPanel {
             && let Some(p) = resp.interact_pointer_pos()
         {
             let dx = f64::from(p.x - d.press_x);
-            let shift = dx / f64::from(d.width.max(1.0)) * d.ts * self.sr;
+            let shift = dx / f64::from(d.width.max(1.0)) * d.xspan * d.ts * self.sr;
             let clamp = |v: f64| v.round().clamp(0.0, self.len as f64) as usize;
             out.markers = match d.kind {
                 DragKind::Move { orig, other } => Some((clamp(orig + shift), other)),
@@ -1303,13 +1987,51 @@ impl VmwPanel {
                 }
             };
         }
+        if let Some(d) = self.rdrag
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let t = self.row_time_at(p.y, rect, dur);
+            match d {
+                RowDrag::One(i) => {
+                    if let Some(m) = self.rmarks.as_mut() {
+                        if i == 0 {
+                            m.0 = t;
+                        } else {
+                            m.1 = t;
+                        }
+                    }
+                }
+                RowDrag::Both { orig, press_row } => {
+                    let kt = self.row_step();
+                    let (lo, hi) = (orig.0.min(orig.1), orig.0.max(orig.1));
+                    let n = (self.row_at(p.y, rect) - press_row).clamp(
+                        (-lo / kt).ceil(),
+                        ((dur - hi) / kt).floor().max((-lo / kt).ceil()),
+                    );
+                    self.rmarks = Some((orig.0 + n * kt, orig.1 + n * kt));
+                }
+                RowDrag::New { orig } => {
+                    // A new pair once the pointer left the row of the press.
+                    if t != orig || self.rmarks.is_some_and(|m| m.0 == orig) {
+                        self.rmarks = Some((orig, t));
+                    }
+                }
+            }
+        }
         if resp.drag_stopped_by(egui::PointerButton::Primary) || !resp.dragged() {
             self.mdrag = None;
+            if self.rdrag.take().is_some()
+                && let Some((a, b)) = self.rmarks
+            {
+                self.rmarks = Some((a.min(b), a.max(b)));
+            }
         }
         hover
     }
 
-    /// The V markers (V-7): a line through the rows and a green ▼ at the top (red: locked).
+    /// The V markers (V-7): a line through the rows and a green ▼ at the top (red: locked),
+    /// at every line of the X view (V-11).
     fn paint_markers(
         &self,
         painter: &egui::Painter,
@@ -1325,20 +2047,44 @@ impl VmwPanel {
             return;
         };
         for (pos, k) in [(a, ka), (b, kb)] {
-            let x = self.marker_x(pos, rect);
             let locked = marks.locked == Some(k);
-            painter.line_segment(
-                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                Stroke::new(1.0, if locked { LOCKED } else { MARKER }),
-            );
-            let tri = if locked { LOCKED } else { MARK_TRI };
+            for x in self.marker_xs(pos, rect) {
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    Stroke::new(1.0, if locked { LOCKED } else { MARKER }),
+                );
+                let tri = if locked { LOCKED } else { MARK_TRI };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(x - 5.0, rect.top()),
+                        egui::pos2(x + 5.0, rect.top()),
+                        egui::pos2(x, rect.top() + 8.0),
+                    ],
+                    tri,
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+
+    /// The row markers (V-12): a line across the raster and a ▶ at its left edge.
+    fn paint_row_markers(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let Some((a, b)) = self.rmarks else {
+            return;
+        };
+        for t in [a, b] {
+            let y = self.row_marker_y(t, rect);
+            if !(rect.top()..=rect.bottom()).contains(&y) {
+                continue;
+            }
+            painter.hline(rect.x_range(), y, Stroke::new(1.0, ROW_MK));
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    egui::pos2(x - 5.0, rect.top()),
-                    egui::pos2(x + 5.0, rect.top()),
-                    egui::pos2(x, rect.top() + 8.0),
+                    egui::pos2(rect.left(), y - 5.0),
+                    egui::pos2(rect.left() + 8.0, y),
+                    egui::pos2(rect.left(), y + 5.0),
                 ],
-                tri,
+                ROW_MK,
                 Stroke::NONE,
             ));
         }
@@ -1348,6 +2094,35 @@ impl VmwPanel {
     #[cfg(test)]
     pub fn raster_rect(&self) -> egui::Rect {
         self.last_rect
+    }
+
+    /// The row markers (V-12): absolute times (s) of their rows' starts (Undo, sessions).
+    pub fn row_markers(&self) -> Option<(f64, f64)> {
+        self.rmarks
+    }
+
+    /// Set the row markers (Undo / Redo, V-12).
+    pub fn set_row_markers(&mut self, m: Option<(f64, f64)>) {
+        if self.rdrag.is_none() {
+            self.rmarks = m.filter(|(a, b)| a.is_finite() && b.is_finite());
+        }
+    }
+
+    /// The values are frequencies (a phase-detector output): the read-out shows Hz (V-13).
+    pub fn set_hz_units(&mut self, hz: bool) {
+        self.hz = hz;
+    }
+
+    /// Cursor read-out of the last frame (V-13; tests).
+    #[cfg(test)]
+    pub fn readout(&self) -> Option<Readout> {
+        self.readout
+    }
+
+    /// Ticks of the X / Y scales of the last frame (V-10; tests).
+    #[cfg(test)]
+    pub fn scale_ticks(&self) -> &[Vec<crate::scales::Tick>; 2] {
+        &self.last_ticks
     }
 
     /// Colour levels `(Bottom, Top)` in the signal's units and whether they are automatic.
@@ -1861,3 +2636,6 @@ mod tests {
 
 #[cfg(test)]
 mod v14_tester_tests;
+
+#[cfg(test)]
+mod v14_stage2_tests;

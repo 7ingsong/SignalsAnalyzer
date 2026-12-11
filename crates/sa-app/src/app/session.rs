@@ -123,6 +123,11 @@ impl SaApp {
             wave_h: view.wave.as_ref().map_or([None, None], |w| w.h_markers()),
             wave_h_fixed: view.wave.as_ref().and_then(|w| w.h_fixed()),
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
+            vmw_rows: view
+                .wave
+                .as_ref()
+                .and_then(|w| w.vmw_panel())
+                .and_then(|v| v.row_markers()),
         })
     }
 
@@ -1041,6 +1046,9 @@ impl SaApp {
                 if was_off || (changed && w.h_fixed().is_none()) {
                     w.set_h_fixed(s.wave_h_fixed);
                 }
+                if let Some(p) = w.vmw_mut() {
+                    p.set_row_markers(s.vmw_rows);
+                }
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
@@ -1052,6 +1060,10 @@ impl SaApp {
             if let Some(w) = c.record.view.get_mut("wave").and_then(Value::as_object_mut) {
                 w.insert("hist_markers".into(), json!(s.wave_h));
                 w.insert("hist_fixed".into(), json!(s.wave_h_fixed));
+                // The VMW row markers (V-12) live in its state.
+                if let Some(v) = w.get_mut("vmw").and_then(Value::as_object_mut) {
+                    v.insert("row_markers".into(), json!(s.vmw_rows));
+                }
             }
             return true;
         }
