@@ -5,6 +5,7 @@
 //!   real document in Hz (`SignalParams::hz_scale`), low-passed (Gaussian, −6 dB at 1.5·Br, at Br for n-Ary 2) when
 //!   Br is known (W-3, [`AUTO_LPF_BR_FACTOR`]).
 //! * [`aof`]: approximation by one frequency, histogram mode, tones and spacing (A-1…A-4).
+//! * [`input_filter`]: the dem's input filter (LPF / RRC, `▶F` / `↺`, U-26).
 //! * [`histogram`]: level histograms and Count freqs (W-8, D-20…D-23).
 //! * [`demod`]: FSK-2 and universal MFSK demodulators with auto phase sync, levels display,
 //!   bit mapping and the inversion check (D-1…D-4, D-10…D-14).
@@ -16,12 +17,16 @@ pub mod aof;
 pub mod bitview;
 pub mod demod;
 pub mod histogram;
+pub mod input_filter;
 pub mod shape;
 pub mod vmw;
 
 pub use aof::{AofParams, AofResult, aof};
-pub use demod::{BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate};
+pub use demod::{
+    BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate, demodulate_at,
+};
 pub use histogram::{CountFreqs, CountFreqsError, Histogram, count_freqs, count_freqs_values};
+pub use input_filter::{FilteredInput, InputFilter, filter_input};
 pub use shape::{FskShape, fsk_shape};
 
 /// Default LPF cut-off after the phase detector for a known Br (W-3), MFSK: 1.5·Br, Gaussian

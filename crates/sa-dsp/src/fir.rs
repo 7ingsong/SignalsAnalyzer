@@ -135,16 +135,23 @@ pub fn rrc_fits(sps: f64) -> bool {
     sps.is_finite() && 2.0 * (RRC_SPAN as f64 * sps / 2.0).round() + 1.0 <= MAX_TAPS as f64
 }
 
+/// Number of taps (odd, 3…[`MAX_TAPS`]) of [`rrc_filter_taps`] for `sps` samples per symbol
+/// and roll-off `alpha`: `2·round(span·sps/2) + 1` with [`rrc_span`] symbols, capped.
+pub fn rrc_filter_len(sps: f64, alpha: f64) -> usize {
+    // Clamped in f64 (an infinite / huge `sps` must not reach an integer multiply).
+    let half = (rrc_span(alpha) as f64 * sps.max(1e-9) / 2.0)
+        .round()
+        .clamp(1.0, ((MAX_TAPS - 1) / 2) as f64) as usize;
+    2 * half + 1
+}
+
 /// Taps of the WF RRC filter ([`rrc_filter`]) for `sps` samples per symbol: as [`rrc_taps`]
 /// over [`rrc_span`] symbols (the extra length of a small α capped at [`MAX_TAPS`] taps; the
 /// operation refuses rates where even [`RRC_SPAN`] symbols do not fit, [`rrc_fits`]),
 /// normalized to unit sum.
 pub fn rrc_filter_taps(sps: f64, alpha: f64) -> Vec<f64> {
     let sps = sps.max(1e-9);
-    // Clamped in f64 (an infinite / huge `sps` must not reach an integer multiply).
-    let half = (rrc_span(alpha) as f64 * sps / 2.0)
-        .round()
-        .clamp(1.0, ((MAX_TAPS - 1) / 2) as f64) as usize;
+    let half = rrc_filter_len(sps, alpha) / 2;
     let h: Vec<f64> = (0..=2 * half)
         .map(|i| rrc((i as f64 - half as f64) / sps, alpha))
         .collect();
@@ -501,6 +508,25 @@ mod tests {
     use super::*;
     use crate::progress::no_progress;
     use std::ops::ControlFlow;
+
+    /// U-26: the length helper is the taps' length (odd, capped at MAX_TAPS, at least 3).
+    #[test]
+    fn rrc_filter_len_matches_the_taps() {
+        for (sps, a) in [
+            (20.0, 0.5),
+            (10.3, 0.1),
+            (1.0, 1.0),
+            (4096.0, 0.5),
+            (1e9, 0.05),
+        ] {
+            let n = rrc_filter_len(sps, a);
+            assert_eq!(n % 2, 1);
+            assert!((3..=MAX_TAPS).contains(&n));
+            assert_eq!(n, rrc_filter_taps(sps, a).len(), "sps {sps}, α {a}");
+        }
+        assert_eq!(rrc_filter_len(20.0, 0.5), 2 * 160 + 1);
+        assert_eq!(rrc_filter_len(f64::INFINITY, 0.5), MAX_TAPS);
+    }
 
     /// U-24 golden test: an RRC-shaped BPSK (α 0.5, 20 samples per symbol) in white noise
     /// through the WF RRC filter: the SNR improves by > 10 dB, nothing is shifted in time
