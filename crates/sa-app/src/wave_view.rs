@@ -904,6 +904,11 @@ impl WaveView {
             .filter(|t| t.is_finite() && *t > 0.0)
     }
 
+    /// The VMW panel, if it was opened (its row markers: Undo, V-12).
+    pub fn vmw_panel(&self) -> Option<&VmwPanel> {
+        self.vmw.as_ref()
+    }
+
     /// The VMW state (screenshot mode).
     pub fn vmw_mut(&mut self) -> Option<&mut VmwPanel> {
         self.vmw.as_mut()
@@ -1323,6 +1328,7 @@ impl WaveView {
         if self.vmw_mode
             && let Some(v) = self.vmw.as_mut()
         {
+            v.set_hz_units(self.hz_scale);
             let out = v.ui(ui, dt, marks, self.info);
             if let Some((a, b)) = out.markers {
                 *sel = sel.with_time(a, b);

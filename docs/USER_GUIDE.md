@@ -363,8 +363,9 @@ OFDM triangle and review):
 * a double-click on a scale gives the full view, a double-click in the plot hides that
   window's markers (again: shows them);
 * the red ✕ button (**Zoom: full reset**) next to the zoom buttons gives the full view.
-* Exceptions: VMW keeps its X axis (one period per row), so any scroll moves through the
-  file; the FSK level display zooms by octaves of bits per pixel (halving or doubling).
+* Exceptions: in VMW a vertical scroll moves through the rows of the file and a horizontal
+  scroll (Shift + wheel) pans X (see *VMW*); the FSK level display zooms by octaves of bits
+  per pixel (halving or doubling).
 
 **Windows made by an operation** open with the time span of the window they came from when
 the result has the same duration (a resampled result: the same seconds); the frequency zoom is
@@ -897,7 +898,7 @@ saved before keep their fixed value.
 
 Rows of length TS (the V-marker Δt; after **Peak** in WaveForm with a CCF, the refined Δt
 between the peaks), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
-0.1° steps), stroboscopic step 1…1000, row height 2…10 px, a start
+0.1° steps), stroboscopic step 1…1000, row height 1…10 px (and the zoom below), a start
 slider and the wheel. Right-drag along a slanted feature corrects TS. **Auto align** measures the
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
 frame is enough, with about 1e-7 relative accuracy. A purely periodic waveform (a fax-like
@@ -934,6 +935,38 @@ below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to i
 or a frame with the markers, switch As time on and move the regulator to look at 5, 10 or 20
 frames per row. Typing TS, clicking its digits, the slant line or Auto align switch As time
 off.
+
+**Scales.** With **Options ▸ Show scales** on, the raster has an X scale under it — the offset
+within the line, 0…TS in ms, with `TS` at the end of the line (and `2 TS`, `3 TS` … with a
+faint line where the view runs past it) — and a Y scale at its left with the absolute time of
+the rows in the file (a row's start time is at its top edge; with a strobe step k the rows are
+k·TS apart).
+
+**Zoom and pan.** As in the other plots: pinch or ⌘/Ctrl + wheel zooms X around the pointer
+(down to 8 samples, out to 8 lines: the samples after the line's end follow it in the same
+row, and the V markers are drawn on every line shown); ⌥/Alt + wheel zooms Y (up to 40 pixels
+per row; below 1 pixel per row several rows are merged into one pixel row, down to the whole
+record in the raster). Nothing is dropped when zoomed out: a pixel shows the mean of all the
+rows and samples it covers, or with **More ▾ › Zoomed out: Peak** their minimum or maximum
+(whichever is farther from the median), so a short isolated pulse keeps its full height. A
+vertical scroll moves the rows in whole rows (the phase of row 0 stays) over the whole record;
+a horizontal scroll (Shift + wheel) pans X. A double-click on the X scale goes back to 0…TS,
+on the Y scale to the `Y scale - N` preset; **More ▾ › Zoom: X 0…TS, Y scale preset** does
+both. `Y scale - N` and the strobe step stay quick presets; the combo shows `Y scale - 1/N`
+when N rows share a pixel. The bottom scroll bar still moves row 0 anywhere in the file, the
+right one still shifts the colour levels.
+
+**Row markers.** Shift + left-drag in the raster sets two horizontal row markers (yellow,
+with ▶ at the left edge) on the rows where the drag starts and ends. Drag a ▶ to move that
+marker, or press between the two ▶ to move both by whole rows. **Info** shows their absolute
+times `H1`, `H2` and `dH` in rows and seconds. With the V markers they form a crosshair: the
+time of a dropout or any detail is the row's time plus the V marker's offset. They keep their
+times when TS changes, are saved in sessions and are Undo / Redo steps like the V markers;
+**More ▾ › Clear row markers** removes them. (Not in SA.)
+
+**Read-out.** Over the raster a box at the bottom shows the row, the row's start time, the
+offset within the line (ms) and the value under the pointer, as on the colour strip (Hz after
+the phase detector; `…` while the raster of a new view is computed).
 
 ### Bit viewer
 

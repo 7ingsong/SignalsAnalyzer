@@ -94,6 +94,8 @@ mod u8_tester_tests;
 #[cfg(test)]
 mod u8_tests;
 #[cfg(test)]
+mod v14_stage2_tester_tests;
+#[cfg(test)]
 mod v14_tester_tests;
 #[cfg(test)]
 mod v14_tests;

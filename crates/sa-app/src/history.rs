@@ -8,7 +8,7 @@
 //!   parent (or source).
 //! * **Closed** (the user closed one window, or a branch): Undo reopens, Redo closes again.
 //! * **Edit** of a window by the user: V/H markers (also the H markers of a phase-detector
-//!   WF window, U-25) and the sonogram toolbar settings
+//!   WF window, U-25, and the VMW raster's row markers, V-12) and the sonogram toolbar settings
 //!   (SizeFFT, Shear, WinF, Image…). A change is committed when no mouse button is down, so a
 //!   marker drag is one step; further changes of the same kind on the same window within
 //!   [`COALESCE_SECS`] merge into that step (typing, scrolling a combo) — never across an Undo
@@ -51,6 +51,8 @@ pub struct DocState {
     pub wave_h_fixed: Option<f64>,
     /// Sonogram toolbar settings (`None` for a window without a sonogram).
     pub sono: Option<SonoSettings>,
+    /// The VMW raster's row markers (V-12), absolute times (s); `None` without them.
+    pub vmw_rows: Option<(f64, f64)>,
 }
 
 /// Kind of an edit (coalescing groups only edits of one kind).
@@ -65,7 +67,7 @@ impl EditKind {
     fn of(a: &DocState, b: &DocState) -> Option<EditKind> {
         let k = [
             (
-                a.selection != b.selection || a.wave_h != b.wave_h,
+                a.selection != b.selection || a.wave_h != b.wave_h || a.vmw_rows != b.vmw_rows,
                 EditKind::Markers,
             ),
             (a.sono != b.sono, EditKind::Settings),
@@ -510,6 +512,7 @@ mod tests {
             wave_h: [None, None],
             wave_h_fixed: None,
             sono: None,
+            vmw_rows: None,
         }
     }
 

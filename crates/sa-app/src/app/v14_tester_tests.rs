@@ -514,3 +514,93 @@ fn v6_sessions_new_and_old() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// V-12 (stage 2): a Shift + left-drag in the raster sets the row markers as one Undo step
+/// (the document's V markers untouched); Undo / Redo take them away / back; a session and the
+/// record of a closed window keep them (with the zoom of V-11).
+#[test]
+fn v12_row_markers_undo_and_session() {
+    let d = tmp("rows");
+    let mut r = Run::new();
+    let id = r.open(&write(&d, "p.wav", &periodic(None)));
+    r.frames(2);
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(8000, 8400);
+    r.frames(2);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    r.a.handle_action(id, ViewAction::Vmw);
+    r.settle_vmw(id);
+    let depth = r.a.history.depth();
+    let (rect, rh) = {
+        let v = r.wave(id).vmw_mut().unwrap();
+        (v.raster_rect(), v.row_h())
+    };
+    let y = |row: f32| rect.top() + (row + 0.5) * rh;
+    let x = rect.center().x;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+    r.drag(pos2(x, y(2.0)), pos2(x + 1.0, y(6.0)));
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    // TS = dT = 400 samples = 50 ms from the first V marker (1 s): rows 2 and 6.
+    let rows = r
+        .wave(id)
+        .vmw_panel()
+        .unwrap()
+        .row_markers()
+        .expect("row markers");
+    assert!(
+        (rows.0 - 1.1).abs() < 1e-9 && (rows.1 - 1.3).abs() < 1e-9,
+        "{rows:?}"
+    );
+    assert_eq!(r.sel(id).time, Some((8000, 8400)), "V markers untouched");
+    assert_eq!(r.a.history.depth().0, depth.0 + 1, "one Undo step");
+    let ctx = r.a.ctx.clone();
+    r.a.run_command(&ctx, Command::Undo);
+    r.frames(2);
+    assert_eq!(r.wave(id).vmw_panel().unwrap().row_markers(), None);
+    r.a.run_command(&ctx, Command::Redo);
+    r.frames(2);
+    assert_eq!(r.wave(id).vmw_panel().unwrap().row_markers(), Some(rows));
+    // Session: the pair and the zoom.
+    r.wave(id).vmw_mut().unwrap().apply_kv("xview", "0.25,0.5");
+    r.frames(2);
+    let snap = r.a.session_snapshot();
+    let json = serde_json::to_value(&snap).unwrap();
+    let n = edit_vmw(&mut json.clone(), &|m| {
+        assert_eq!(m["row_markers"], serde_json::json!([rows.0, rows.1]));
+        assert_eq!(m["x_view"], serde_json::json!([0.25, 0.5]));
+    });
+    assert!(n >= 1, "a VMW state in the session");
+    let choices: Vec<_> = snap
+        .sources
+        .iter()
+        .map(|s| sa_session::SourceChoice::Use(s.path.clone()))
+        .collect();
+    let s: sa_session::Session = serde_json::from_value(json).expect("session parses");
+    let mut q = Run::new();
+    q.a.restore_session(s, choices);
+    q.pump("restore", |a| {
+        a.graph.len() == 1 && a.views.values().all(|v| v.wave.is_some())
+    });
+    let id2 = *q.a.graph.ids().first().unwrap();
+    q.settle_vmw(id2);
+    let v = q.wave(id2).vmw_mut().unwrap();
+    assert_eq!(v.row_markers(), Some(rows));
+    assert_eq!(v.x_view(), (0.25, 0.5));
+    // A closed window's record takes an Undo state's row markers.
+    r.a.close_docs(&[id], Some("close".into()));
+    r.frames(2);
+    let ds = crate::history::DocState {
+        selection: r.a.history.closed[&id].record.selection,
+        wave_h: [None, None],
+        wave_h_fixed: None,
+        sono: None,
+        vmw_rows: Some((2.0, 2.5)),
+    };
+    assert!(r.a.apply_state(id, &ds));
+    let view = &r.a.history.closed[&id].record.view;
+    assert_eq!(
+        view["wave"]["vmw"]["row_markers"],
+        serde_json::json!([2.0, 2.5])
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

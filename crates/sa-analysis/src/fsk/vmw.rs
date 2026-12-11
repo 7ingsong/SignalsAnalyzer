@@ -7,7 +7,12 @@
 //!
 //! * [`raster`] builds the pixel values for the visible rows only: each pixel is the mean of
 //!   at most [`MAX_TAPS`] equally spaced (linearly interpolated) samples of its time span, so
-//!   the cost is `O(width · rows)` whatever the file length or `T` (V-5: large files).
+//!   the cost is `O(width · rows)` whatever the file length or `T` (V-5: large files); a
+//!   pixel spanning more samples averages every one of them.
+//! * [`raster_view`] (V-11): the same with zoom and pan on both axes — an X window within the
+//!   line (or past its end, several TS), and zoomed out in Y several rows merged into one
+//!   pixel row (their mean, or min / max): nothing is dropped, an isolated pulse stays
+//!   visible.
 //! * [`period_from_slant`]: a line drawn along a slanted feature (`dx`, `dy` pixels, V-4)
 //!   gives the period `P = T·(1 + (dx/dy)·h/(W·k))` (`h` pixels per row, `W` pixels per row
 //!   length).
@@ -51,30 +56,239 @@ fn lin(x: &[f32], t: f64) -> f32 {
     x[i] + (x[i + 1] - x[i]) * mu
 }
 
-/// Pixel values `rows × width` (row-major); NaN where the row is outside the signal.
+/// Pixel values `rows × width` (row-major); NaN where the row is outside the signal. The
+/// plain view of [`raster_view`]: one line per row, one row per pixel row.
 pub fn raster(x: &[f32], sr: f64, p: &RasterParams) -> Vec<f32> {
-    let w = p.width.max(1);
-    let mut out = vec![f32::NAN; w * p.rows];
-    let spp = p.period_s * sr / w as f64; // samples per pixel
-    let taps = (spp.ceil() as usize).clamp(1, MAX_TAPS);
-    for r in 0..p.rows {
-        let t_row = (p.start_s + r as f64 * f64::from(p.step.max(1)) * p.period_s) * sr;
-        for c in 0..w {
-            let t0 = t_row + c as f64 * spp;
-            let (mut s, mut n) = (0.0f32, 0u32);
-            for j in 0..taps {
-                let v = lin(x, t0 + (j as f64 + 0.5) * spp / taps as f64);
+    raster_view(x, sr, &RasterView::from(*p), &|_| {
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap_or_default()
+}
+
+/// How the samples and rows merged into one pixel are combined (V-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Combine {
+    /// The mean of everything the pixel covers.
+    #[default]
+    Mean,
+    /// Min / max: the extreme of the pixel (its min or its max) farther from the median of
+    /// all pixels' means, so an isolated narrow pulse keeps its full height zoomed out.
+    Peak,
+}
+
+/// A zoomed / panned view of the raster (V-11): the geometry of [`RasterParams`] plus the X
+/// window within a line and the data rows merged into one pixel row.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RasterView {
+    /// Start of data row 0, s.
+    pub start_s: f64,
+    /// Line length T (TS), s.
+    pub period_s: f64,
+    /// Stroboscopic step k (data rows advance by k·T).
+    pub step: u32,
+    /// Pixel rows.
+    pub rows: usize,
+    /// Pixel columns.
+    pub width: usize,
+    /// Left edge of the view within a line, in lines (TS = 1; 0 = the row's start).
+    pub x0: f64,
+    /// Lines spanned by the width (1 = one TS; more shows the samples after the line too).
+    pub xspan: f64,
+    /// Data rows merged into one pixel row (≥ 1; > 1 zoomed out in Y).
+    pub merge: u32,
+    pub combine: Combine,
+}
+
+impl From<RasterParams> for RasterView {
+    fn from(p: RasterParams) -> RasterView {
+        RasterView {
+            start_s: p.start_s,
+            period_s: p.period_s,
+            step: p.step,
+            rows: p.rows,
+            width: p.width,
+            x0: 0.0,
+            xspan: 1.0,
+            merge: 1,
+            combine: Combine::Mean,
+        }
+    }
+}
+
+impl RasterView {
+    /// Start (s) of data row `r` (rows advance by k·T).
+    pub fn row_start(&self, r: f64) -> f64 {
+        self.start_s + r * f64::from(self.step.max(1)) * self.period_s
+    }
+}
+
+/// Pixel columns worth computing for a view that merges several rows (V-11): when a column
+/// covers less than half a sample, two columns per sample carry everything and the image is
+/// stretched to `width` — the cost stays `O(samples in view)` for a short TS zoomed out over
+/// the whole record. With one row per pixel row the width is kept (stage 1).
+pub fn useful_width(width: usize, xspan: f64, line_samples: f64, merge: u32) -> usize {
+    let width = width.max(1);
+    let need = (2.0 * xspan * line_samples).ceil().max(16.0);
+    if merge <= 1 || !need.is_finite() || need >= width as f64 {
+        width
+    } else {
+        need as usize
+    }
+}
+
+/// Running sum / min / max of the values a pixel covers.
+#[derive(Clone, Copy)]
+struct Acc {
+    sum: f64,
+    n: u64,
+    min: f32,
+    max: f32,
+}
+
+impl Acc {
+    const EMPTY: Acc = Acc {
+        sum: 0.0,
+        n: 0,
+        min: f32::INFINITY,
+        max: f32::NEG_INFINITY,
+    };
+
+    fn add(&mut self, v: f32) {
+        self.sum += f64::from(v);
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+    }
+
+    fn add_slice(&mut self, s: &[f32]) {
+        // f32 sums of short blocks, f64 across them: zoomed out a pixel may cover millions
+        // of samples. Non-finite samples are skipped (as by the taps path).
+        for c in s.chunks(256) {
+            let (mut sum, mut n) = (0.0f32, 0u32);
+            let (mut lo, mut hi) = (self.min, self.max);
+            for &v in c {
                 if v.is_finite() {
-                    s += v;
+                    sum += v;
                     n += 1;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
                 }
             }
-            if n > 0 {
-                out[r * w + c] = s / n as f32;
+            self.sum += f64::from(sum);
+            self.n += u64::from(n);
+            self.min = lo;
+            self.max = hi;
+        }
+    }
+
+    fn mean(&self) -> f32 {
+        if self.n == 0 {
+            f32::NAN
+        } else {
+            (self.sum / self.n as f64) as f32
+        }
+    }
+}
+
+/// The view `v` of the raster (V-1, V-5, V-11): `rows × width` pixel values (row-major), NaN
+/// where no sample is covered. `None`: cancelled through `progress`.
+///
+/// Pixel row `j` merges the data rows `j·merge … (j+1)·merge − 1`; data row `r` starts at
+/// `start + r·k·T`; pixel column `c` covers the offsets `[x0 + c·xspan/width, x0 +
+/// (c+1)·xspan/width)` lines from the row's start. Nothing is dropped:
+/// * a column of up to [`MAX_TAPS`] samples: `ceil(spp)` linearly interpolated taps, at most
+///   one sample apart (the stage-1 raster within float rounding — sums in `f64` now —,
+///   sub-sample exact for any T);
+/// * a wider column: every finite sample of its span (stage 1: 32 taps);
+/// * merged rows: all of them — [`Combine::Mean`] the mean, [`Combine::Peak`] the extreme
+///   farther from the median of the pixels' means.
+///
+/// Cost: `O(pixels)` with one row per pixel row and columns of up to [`MAX_TAPS`] samples
+/// (V-5), else `O(samples in view)` (with [`useful_width`] at most ≈ 2 operations per sample
+/// of the record); the pixel rows run in parallel.
+pub fn raster_view(
+    x: &[f32],
+    sr: f64,
+    v: &RasterView,
+    progress: sa_dsp::Progress<'_>,
+) -> Option<Vec<f32>> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let w = v.width.max(1);
+    let merge = v.merge.max(1) as usize;
+    let xspan = if v.xspan.is_finite() && v.xspan > 0.0 {
+        v.xspan
+    } else {
+        1.0
+    };
+    let x0 = if v.x0.is_finite() { v.x0 } else { 0.0 };
+    let line = v.period_s * sr;
+    let spp = xspan * line / w as f64; // samples per pixel column
+    let exact = spp > MAX_TAPS as f64;
+    let taps = (spp.ceil().max(1.0) as usize).min(MAX_TAPS);
+    let n = x.len() as f64;
+    let (done, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let rows: Vec<Vec<Acc>> = (0..v.rows)
+        .into_par_iter()
+        .map(|j| {
+            let mut acc = vec![Acc::EMPTY; w];
+            if stop.load(Ordering::Relaxed) {
+                return acc;
+            }
+            for r in j * merge..(j + 1) * merge {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let t_row = v.row_start(r as f64) * sr + x0 * line;
+                if !t_row.is_finite() || t_row + xspan * line < -1.0 || t_row >= n {
+                    continue;
+                }
+                for (c, a) in acc.iter_mut().enumerate() {
+                    let t0 = t_row + c as f64 * spp;
+                    if exact {
+                        let i0 = t0.ceil().clamp(0.0, n) as usize;
+                        let i1 = (t0 + spp).ceil().clamp(0.0, n) as usize;
+                        if i1 > i0 {
+                            a.add_slice(&x[i0..i1]);
+                        }
+                    } else {
+                        for k in 0..taps {
+                            let s = lin(x, t0 + (k as f64 + 0.5) * spp / taps as f64);
+                            if s.is_finite() {
+                                a.add(s);
+                            }
+                        }
+                    }
+                }
+            }
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if progress(d as f32 / v.rows.max(1) as f32).is_break() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            acc
+        })
+        .collect();
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut out: Vec<f32> = rows.iter().flatten().map(Acc::mean).collect();
+    if v.combine == Combine::Peak {
+        let mut m: Vec<f32> = out.iter().copied().filter(|v| v.is_finite()).collect();
+        if !m.is_empty() {
+            let mid = m.len() / 2;
+            let median = *m.select_nth_unstable_by(mid, f32::total_cmp).1;
+            for (o, a) in out.iter_mut().zip(rows.iter().flatten()) {
+                if a.n > 0 && a.min.is_finite() && a.max.is_finite() {
+                    *o = if a.max - median >= median - a.min {
+                        a.max
+                    } else {
+                        a.min
+                    };
+                }
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// V-4: period from a line drawn along a feature, `dx` pixels to the right over `dy` pixels
@@ -775,5 +989,205 @@ mod tests {
             .collect();
         let f = measure_period(&x, sr, 0.0, 0.102, 200, 1).expect("a tone at T");
         assert!((f.period_s / t - 1.0).abs() < 1e-5, "{}", f.period_s);
+    }
+
+    fn go(_: f32) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn view(start_s: f64, period_s: f64, rows: usize, width: usize) -> RasterView {
+        RasterView::from(RasterParams {
+            start_s,
+            period_s,
+            step: 1,
+            rows,
+            width,
+        })
+    }
+
+    /// The stage-1 raster (before V-11), kept as the reference: the mean of `ceil(spp)` ≤
+    /// [`MAX_TAPS`] interpolated taps per pixel, summed in `f32`.
+    fn stage1_raster(x: &[f32], sr: f64, p: &RasterParams) -> Vec<f32> {
+        let w = p.width.max(1);
+        let mut out = vec![f32::NAN; w * p.rows];
+        let spp = p.period_s * sr / w as f64;
+        let taps = (spp.ceil() as usize).clamp(1, MAX_TAPS);
+        for r in 0..p.rows {
+            let t_row = (p.start_s + r as f64 * f64::from(p.step.max(1)) * p.period_s) * sr;
+            for c in 0..w {
+                let t0 = t_row + c as f64 * spp;
+                let (mut s, mut n) = (0.0f32, 0u32);
+                for j in 0..taps {
+                    let v = lin(x, t0 + (j as f64 + 0.5) * spp / taps as f64);
+                    if v.is_finite() {
+                        s += v;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    out[r * w + c] = s / n as f32;
+                }
+            }
+        }
+        out
+    }
+
+    /// V-11: the plain view equals the stage-1 raster within float rounding while a column
+    /// spans up to MAX_TAPS samples (its sums are in f64 now), for any start, T and step.
+    #[test]
+    fn plain_view_is_the_stage1_raster() {
+        let sr = 8000.0;
+        let x = bursts(sr, 6.0, 0.108);
+        for (start_s, period_s, step, width) in [
+            (0.013, 0.1037, 1, 300),
+            (0.0, 0.108, 3, 200),
+            (-0.05, 0.02, 1, 64),
+            (0.5, 0.11, 7, 1000),
+        ] {
+            let rp = RasterParams {
+                start_s,
+                period_s,
+                step,
+                rows: 20,
+                width,
+            };
+            let a = raster(&x, sr, &rp);
+            let b = stage1_raster(&x, sr, &rp);
+            assert_eq!(a.len(), b.len());
+            for (i, (p, q)) in a.iter().zip(&b).enumerate() {
+                assert!(
+                    p.is_nan() && q.is_nan() || (p - q).abs() <= 1e-6 * (1.0 + q.abs()),
+                    "{rp:?} pixel {i}: {p} vs {q}"
+                );
+            }
+        }
+    }
+
+    /// Non-finite samples are skipped in a column wider than MAX_TAPS samples (the exact
+    /// path), as by the taps: plain view (TS 1 s at 48 kHz on 1200 px), merged rows, Mean and
+    /// Peak.
+    #[test]
+    fn non_finite_samples_are_skipped() {
+        let sr = 48_000.0;
+        let mut x = vec![0.25f32; 3 * 48_000];
+        x[100] = f32::NAN;
+        x[101] = f32::INFINITY;
+        x[48_000 + 1000] = f32::NEG_INFINITY;
+        x[48_000 + 1001] = f32::NAN;
+        for combine in [Combine::Mean, Combine::Peak] {
+            for merge in [1u32, 2] {
+                let v = RasterView {
+                    merge,
+                    combine,
+                    ..view(0.0, 1.0, 2, 1200)
+                };
+                let img = raster_view(&x, sr, &v, &go).unwrap();
+                assert!(
+                    img[..1200].iter().all(|p| *p == 0.25),
+                    "{combine:?} merge {merge}: {:?}",
+                    &img[..4]
+                );
+                if merge == 1 {
+                    assert!(img[1200..].iter().all(|p| *p == 0.25), "{combine:?}");
+                }
+            }
+        }
+        // A column with nothing finite: NaN (background), not 0.
+        let y = vec![f32::NAN; 48_000];
+        let img = raster_view(&y, sr, &view(0.0, 1.0, 1, 1200), &go).unwrap();
+        assert!(img.iter().all(|p| p.is_nan()));
+    }
+
+    /// V-11: a column of more than MAX_TAPS samples averages all of them; X windows within
+    /// and past the line; merged rows; Peak keeps an isolated one-sample pulse at full height.
+    #[test]
+    fn zoom_and_merge_drop_nothing() {
+        let sr = 1000.0;
+        // Ramp x[i] = i: means are exact.
+        let x: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+        // T = 1 s = 1000 samples on 10 columns: 100 samples each (exact path).
+        let img = raster_view(&x, sr, &view(0.0, 1.0, 2, 10), &go).unwrap();
+        assert_eq!(img[0], 49.5);
+        assert_eq!(img[10 + 3], 1000.0 + 349.5);
+        // X window: the second half of the line, then two lines (the next line's samples).
+        let v = RasterView {
+            x0: 0.5,
+            xspan: 0.5,
+            ..view(0.0, 1.0, 1, 5)
+        };
+        let img = raster_view(&x, sr, &v, &go).unwrap();
+        assert_eq!(img[0], 549.5);
+        let v = RasterView {
+            xspan: 2.0,
+            ..view(0.0, 1.0, 1, 4)
+        };
+        let img = raster_view(&x, sr, &v, &go).unwrap();
+        assert_eq!(img[3], 1749.5);
+        // Merged rows: pixel row 0 = data rows 0…3 (step 1: 0…4000 samples).
+        let v = RasterView {
+            merge: 4,
+            ..view(0.0, 1.0, 2, 10)
+        };
+        let img = raster_view(&x, sr, &v, &go).unwrap();
+        assert_eq!(img[0], 1549.5, "mean of rows 0…3, column 0");
+        assert_eq!(img[10], 5549.5, "rows 4…7");
+        // Beyond the record: NaN.
+        let v = RasterView {
+            merge: 4,
+            ..view(8.0, 1.0, 2, 10)
+        };
+        let img = raster_view(&x, sr, &v, &go).unwrap();
+        assert!(img[0].is_finite() && img[10].is_nan());
+        // An isolated one-sample pulse in 10 min @ 8 kHz of noise, the whole record in 100
+        // pixel rows of a 1-s line on 200 columns (40 samples × 60 rows per pixel).
+        let sr = 8000.0;
+        let mut rng = sa_gen::Rng::new(9);
+        let mut x: Vec<f32> = (0..600 * 8000)
+            .map(|_| ((rng.next_u64() >> 40) as f32 / 16_777_216.0 - 0.5) * 0.2)
+            .collect();
+        let at = 123 * 8000 + 4567; // row 123, 4567 samples in → column 114
+        x[at] = 1.0;
+        let (j, c) = (123 / 6, 4567 / 40);
+        let v = RasterView {
+            merge: 6,
+            combine: Combine::Peak,
+            ..view(0.0, 1.0, 100, 200)
+        };
+        let img = raster_view(&x, sr, &v, &go).unwrap();
+        let p = img[j * 200 + c];
+        let others = img
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != j * 200 + c)
+            .fold(0.0f32, |m, (_, v)| m.max(v.abs()));
+        assert_eq!(p, 1.0, "Peak: the pulse at full height");
+        assert!(others <= 0.1, "{others}");
+        // Mean on a silent background: the pulse's 1/240 share, every other pixel 0.
+        let mut z = vec![0.0f32; x.len()];
+        z[at] = 1.0;
+        let img = raster_view(
+            &z,
+            sr,
+            &RasterView {
+                combine: Combine::Mean,
+                ..v
+            },
+            &go,
+        )
+        .unwrap();
+        assert!((img[j * 200 + c] - 1.0 / 240.0).abs() < 1e-7);
+        assert_eq!(img.iter().filter(|v| **v != 0.0).count(), 1);
+        // Cancelled.
+        let stop = |_: f32| std::ops::ControlFlow::Break(());
+        assert!(raster_view(&x, sr, &view(0.0, 1.0, 64, 200), &stop).is_none());
+    }
+
+    #[test]
+    fn useful_width_only_when_merging() {
+        assert_eq!(useful_width(1200, 1.0, 48.0, 1), 1200);
+        assert_eq!(useful_width(1200, 1.0, 48.0, 10), 96);
+        assert_eq!(useful_width(1200, 0.1, 48.0, 10), 16);
+        assert_eq!(useful_width(1200, 1.0, 4800.0, 10), 1200);
+        assert_eq!(useful_width(0, 1.0, f64::NAN, 10), 1);
     }
 }
