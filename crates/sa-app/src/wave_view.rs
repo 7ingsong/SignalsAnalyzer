@@ -2891,6 +2891,9 @@ fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
 mod u25_tests;
 
 #[cfg(test)]
+mod u25_tester_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
