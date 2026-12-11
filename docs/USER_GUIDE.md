@@ -841,6 +841,9 @@ slider and the wheel. Right-drag along a slanted feature corrects TS. **Auto ali
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
 frame is enough, with about 1e-7 relative accuracy. A purely periodic waveform (a fax-like
 image) and asynchronous characters (Baudot: start and stop bits around random data) work too.
+Not found: a waveform that is the negative of itself half a period later (a square wave, only
+odd harmonics) correlates as strongly at half the line time, so it is not taken for a period
+of TS; neither is a tone or narrow-band noise whose period lies outside ±5 % of TS.
 
 **From the ACF.** The ACF window has its own **- VMW -** button: it opens the VMW of the
 signal the ACF was made from, with TS = the Δlag of the ACF's V markers (after **Peak** the

@@ -222,6 +222,15 @@ pub fn measure_period_with(
     let Some((l1, c1)) = peak(lo, hi) else {
         return Some(None);
     };
+    // The highest lag must be a local maximum inside the window: at its edge it is only the
+    // flank of a peak outside ±5 % (a tone or narrow-band noise of another period).
+    let hi_eff = hi.min(n - 2);
+    let kb = (lo..=hi_eff)
+        .max_by(|&a, &b| rn(a).total_cmp(&rn(b)))
+        .unwrap_or(lo);
+    if kb <= lo || kb >= hi_eff || rn(kb) < rn(kb - 1) || rn(kb) < rn(kb + 1) {
+        return Some(None);
+    }
     // Noise baseline: lags between the multiples of the line length (0.3…0.7·T), where a
     // frame structure does not correlate: their median (a constant offset there, e.g. the
     // start / stop bits of asynchronous characters against the mean) and the robust spread
@@ -235,6 +244,13 @@ pub fn measure_period_with(
         .first()
         .map_or(0.0, |v| v.abs())
         .max(band.last().map_or(0.0, |v| v.abs()));
+    let band_top = band.last().copied().unwrap_or(0.0);
+    // The spread of |rn| there (the rule before the median was taken out): a peak over a
+    // deep, flat trough (a tone, narrow-band noise) is high above the median but not above
+    // the band itself.
+    let mut abs: Vec<f64> = band.iter().map(|v| v.abs()).collect();
+    abs.sort_by(f64::total_cmp);
+    let sigma_abs = 1.4826 * abs.get(abs.len() / 2).copied().unwrap_or(0.0) + 1e-12;
     let mut dev: Vec<f64> = band.iter().map(|v| (v - med).abs()).collect();
     dev.sort_by(f64::total_cmp);
     let sigma = 1.4826 * dev.get(dev.len() / 2).copied().unwrap_or(0.0) + 1e-12;
@@ -243,7 +259,10 @@ pub fn measure_period_with(
     // most of the power repeats at the period (≥ [`ALIGN_REPEAT`] of the zero-lag value) and
     // the peak stands clearly above every lag between the multiples (a slowly varying or
     // low-pass signal correlates there as much and is still rejected).
-    let by_noise = c1 - med >= ALIGN_Z * sigma;
+    // Above the band's median by ALIGN_Z·σ, and above the band itself (higher than every lag
+    // there, or ALIGN_Z·σ of |rn|): a flat positive plateau (asynchronous characters) passes,
+    // a trough under the median does not lift a low peak.
+    let by_noise = c1 - med >= ALIGN_Z * sigma && (c1 > band_top || c1 >= ALIGN_Z * sigma_abs);
     let periodic = c1 >= ALIGN_REPEAT && c1 >= ALIGN_ABOVE * band_max;
     if !by_noise && !periodic {
         return Some(None);
@@ -434,5 +453,53 @@ mod tests {
         }
         let f = measure_period(&x, sr, 0.0, 0.145, 100, 1).expect("character period");
         assert!((f.period_s / 0.15 - 1.0).abs() < 1e-4, "{}", f.period_s);
+    }
+
+    /// AR(2) narrow-band noise centred at `f0` Hz with correlation time `tau` s.
+    fn narrow_band(sr: f64, n: usize, f0: f64, tau: f64, seed: u64) -> Vec<f32> {
+        let r = (-1.0 / (tau * sr)).exp();
+        let a1 = 2.0 * r * (std::f64::consts::TAU * f0 / sr).cos();
+        let a2 = -r * r;
+        let mut rng = sa_gen::Rng::new(seed);
+        let (mut y1, mut y2) = (0.0f64, 0.0f64);
+        (0..n)
+            .map(|_| {
+                let w = (rng.next_u64() % 2001) as f64 / 1000.0 - 1.0;
+                let y = a1 * y1 + a2 * y2 + w;
+                y2 = y1;
+                y1 = y;
+                y as f32
+            })
+            .collect()
+    }
+
+    /// No period for a tone or narrow-band noise whose period lies outside ±5 % of T (the
+    /// highest lag in the window is only the flank of a peak outside it).
+    #[test]
+    fn tones_and_narrow_band_noise_outside_the_window_are_rejected() {
+        let sr = 8000.0;
+        let t = 0.1;
+        let n = 180_000;
+        for k in [1.1, 0.92] {
+            let f = 1.0 / (k * t);
+            let x: Vec<f32> = (0..n)
+                .map(|i| (std::f64::consts::TAU * f * i as f64 / sr).sin() as f32)
+                .collect();
+            let got = measure_period(&x, sr, 0.0, t, 200, 1);
+            assert!(got.is_none(), "tone at {k}·T: {got:?}");
+        }
+        for tau in [t, 3.0 * t] {
+            for seed in [1, 2, 3] {
+                let x = narrow_band(sr, n, 1.0 / (1.1 * t), tau, seed);
+                let got = measure_period(&x, sr, 0.0, t, 200, 1);
+                assert!(got.is_none(), "narrow-band τ {tau}, seed {seed}: {got:?}");
+            }
+        }
+        // A tone right at T is a period (the periodic path).
+        let x: Vec<f32> = (0..n)
+            .map(|i| (std::f64::consts::TAU * 10.0 * i as f64 / sr).sin() as f32)
+            .collect();
+        let f = measure_period(&x, sr, 0.0, 0.102, 200, 1).expect("a tone at T");
+        assert!((f.period_s / t - 1.0).abs() < 1e-5, "{}", f.period_s);
     }
 }
