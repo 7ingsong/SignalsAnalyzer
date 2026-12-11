@@ -618,7 +618,8 @@ so 0 Hz is the Carrier field and every offset is N times larger (as in SA). The 
 gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
 The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
-line at N = 4 hints at QAM). The sidelines N·Fc ± Br give Br. A pair of lines without a
+line at N = 4 hints at QAM when the equalized constellation agrees, see the known limits
+below). The sidelines N·Fc ± Br give Br. A pair of lines without a
 centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing). For
 PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid
 of the signal.
@@ -681,8 +682,17 @@ Known limits of the suggestion (generated test signals):
 - 2400 Bd in a 300–3300 Hz band at 11025 Hz: 2·Br lies outside the band, the pulse shape
   cannot be told and a line at a clock multiple needs X^{2N} or a dominant line; carriers at
   multiples of Br/N (e.g. 8-PSK at 1500 or 2100 Hz) then give no suggestion.
-- QPSK through multipath may carry the note "weak line: probably QAM" (its X⁴ line holds
-  little of the power of z⁴).
+- The QAM note ("weak line: probably QAM", "first line at X^12: probably QAM") needs the
+  constellation to agree: a weak X⁴ line alone also comes from QPSK through multipath, at a
+  low SNR or in a short fragment. The fragment is equalized blind at the suggested carrier
+  and Br (the ISD corrector in AM mode, up to 4000 symbols) and the note is given only when
+  the symbols keep QAM's amplitude rings (E|y|⁴ ≥ 1.25; QPSK equalizes to a constant
+  modulus) and a QAM grid fits them better than QPSK; the reasons show the measurement. On
+  the generated sweep (QPSK / QAM-16 / QAM-64, 8000–48000 Hz, 1200–2400 Bd, five channels,
+  6–30 dB, 0.4 and 4 s) QPSK got the note in 1 of 353 suggestions (205 before), every QAM
+  that had it keeps it. Still possible on short (0.4 s) QPSK fragments at about 6 dB, where
+  the two cannot be told apart. A fragment too short for the equalizer (under about 150
+  symbols) gets no note.
 
 ### PhasePlane
 

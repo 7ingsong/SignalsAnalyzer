@@ -1077,7 +1077,7 @@ fn documented_limits_are_medium_or_none_never_high() {
             fc: 2100.0,
         },
         L {
-            what: "QPSK multipath (weak line: probably QAM)",
+            what: "QPSK multipath (weak X⁴ line, no QAM note)",
             args: vec![
                 "psk",
                 "--order",
@@ -1148,5 +1148,45 @@ fn documented_limits_are_medium_or_none_never_high() {
     eprintln!("{what}");
     if v != Some(true) {
         assert_ne!(a.confidence, Some(Confidence::High), "{what}");
+    }
+}
+
+/// QPSK through the sa-gen `--multipath` channel (11025 Hz, 1200 Bd, 1733 Hz, 20 dB): its X⁴
+/// line is weak (share below `QAM_SHARE`), which used to give "n-Ary 4 (weak line: probably
+/// QAM)". The equalized constellation is constant-modulus: n-Ary 4 without the QAM note. A
+/// QAM-16 of the same rate keeps the note (through this channel QAM-16 gets no suggestion at
+/// all, before and after the fix; clean here).
+#[test]
+fn qpsk_through_multipath_is_not_hinted_qam() {
+    for (kind, qam) in [("psk", false), ("qam", true)] {
+        let order = if qam { "16" } else { "4" };
+        let mut args = vec![
+            kind, "--order", order, "--pulse", "rrc", "--sr", "11025", "--freq", "1733", "--baud",
+            "1200", "--dur", "4", "--amp", "0.3", "--snr", "20",
+        ];
+        if !qam {
+            args.push("--multipath");
+        }
+        let s = make(&args);
+        for br in [Some(1200.0), None] {
+            let a = run(&s, Some((300.0, 3300.0)), br);
+            let what = format!("{kind} {order} (Br {br:?}): {}", summary(&a));
+            eprintln!("{what}; {}", a.qam_note());
+            assert_eq!(verdict(&a, 4, 1733.0, 0.5), Some(true), "{what}");
+            assert!(a.qam_line, "the line alone suggests QAM: {what}");
+            assert_eq!(a.qam_hint, qam, "{what}");
+            let e = a.qam_evidence.expect("measured");
+            assert!((e.br - 1200.0).abs() < 1.0, "{what}");
+            assert_eq!(e.is_qam(), qam, "{what}");
+            if qam {
+                assert_eq!(a.qam_note(), " (weak line: probably QAM)");
+            } else {
+                assert_eq!(a.qam_note(), "");
+                assert!(
+                    a.reasons().iter().any(|r| r.contains("not QAM-like")),
+                    "{what}"
+                );
+            }
+        }
     }
 }

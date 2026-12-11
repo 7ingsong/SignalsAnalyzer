@@ -1134,6 +1134,8 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             let v = serde_json::json!({
                 "n_ary": r.n_ary, "order": r.order, "carrier": r.carrier,
                 "qam_hint": r.qam_hint,
+                "qam_line": r.qam_line,
+                "qam_evidence": r.qam_evidence,
                 "msk_like": r.msk_like,
                 "orders": r.orders,
                 "br": r.result.as_ref().and_then(|x| x.br),

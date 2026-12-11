@@ -36,10 +36,12 @@
 //!    step 8)
 //!    (BPSK → 2, QPSK → 4, PSK-8 → 8, PSK-16 → 16). QAM-16 also gives 4 but with a much
 //!    weaker line (share ≈ 0.03 against ≈ 0.3 for QPSK, RRC 0.35 at 20 dB SNR); below
-//!    [`QAM_SHARE`] at N = 4 the result hints at QAM. A first clear line at N = 12 (none at
-//!    4 or 8) also means a π/2-symmetric constellation (QAM; no PSK has a line at 12 only):
-//!    n-Ary 4 with the QAM hint. If an order fails (e.g. too many samples), the orders found
-//!    so far are returned.
+//!    [`QAM_SHARE`] at N = 4 the line suggests QAM. A first clear line at N = 12 (none at
+//!    4 or 8) also suggests a π/2-symmetric constellation (no PSK has a line at 12 only):
+//!    n-Ary 4. Multipath, noise or a short fragment weaken the X⁴ line of QPSK as much, so
+//!    the QAM hint needs the equalized constellation to agree ([`qam_evidence`]: ISD
+//!    corrector in AM mode, then `E|y|⁴` ≥ [`QAM_K4_MIN`] and a QAM model fitting better than
+//!    QPSK). If an order fails (e.g. too many samples), the orders found so far are returned.
 //! 8. **Candidates** ([`LineCandidate`]): every line of `z^N` that stands out of the noise
 //!    peaks of the spectrum ([`noise_peak_db`]), strongest first, with its implied carrier
 //!    and the levels of its sidelines `N·Fc ± Br`. The strongest line is not necessarily the
@@ -1266,8 +1268,16 @@ pub struct AutoHarmonics {
     pub order: Option<u32>,
     /// Carrier from that line.
     pub carrier: Option<f64>,
-    /// Probably QAM (weak line at N = 4, or the first clear line at N = 12).
+    /// Probably QAM: the line suggests it ([`Self::qam_line`]) and the equalized
+    /// constellation confirms it ([`QamEvidence::is_qam`]).
     pub qam_hint: bool,
+    /// The line suggests QAM: a weak line at N = 4 (share below [`QAM_SHARE`]) or the first
+    /// clear line at N = 12. Not enough alone: QPSK through multipath, at a low SNR or in a
+    /// short fragment has a weak X⁴ line too.
+    pub qam_line: bool,
+    /// The equalized constellation's evidence, measured when [`Self::qam_line`] (`None`
+    /// otherwise, or when the fragment is too short for the equalizer).
+    pub qam_evidence: Option<QamEvidence>,
     /// MSK / GMSK-like: a line pair spaced Br at X² (carrier = centre); no n-Ary suggested.
     pub msk_like: Option<LinePair>,
     /// Confidence of the suggested n-Ary (H-4; `None` without one).
@@ -1330,6 +1340,31 @@ impl AutoHarmonics {
             )
         }));
         out.extend(self.rejected.iter().map(|r| r.to_string()));
+        if self.qam_line {
+            let what = if self.order == Some(12) {
+                "First line at X^12"
+            } else {
+                "Weak X^4 line"
+            };
+            out.push(match self.qam_evidence {
+                Some(e) => format!(
+                    "{what}; equalized constellation (ISD corrector, AM, {} symbols): E|y|^4 \
+                     {:.2}, QAM vs QPSK fit {:+.3}/symbol: {}",
+                    e.symbols,
+                    e.k4,
+                    e.llr,
+                    if e.is_qam() {
+                        "QAM-like"
+                    } else {
+                        "not QAM-like (QPSK through multipath / noise?), no QAM hint"
+                    }
+                ),
+                None => format!(
+                    "{what}, but the fragment could not be equalized to check for QAM: no QAM \
+                     hint"
+                ),
+            });
+        }
         out
     }
 
@@ -1528,6 +1563,8 @@ pub fn auto_with(
             order: None,
             carrier: None,
             qam_hint: false,
+            qam_line: false,
+            qam_evidence: None,
             msk_like: None,
             confidence: None,
             rejected: Vec::new(),
@@ -1665,19 +1702,49 @@ pub fn auto_with(
         }
         last = Some(r);
     }
+    let line = chosen.as_ref().and_then(|r| r.line);
+    let order = chosen.as_ref().map(|r| r.n);
+    // The line suggests QAM: the first line at X^12 (not when X⁴ had the carrier and lost
+    // it to the clock rule only), or a weak line at X⁴ …
+    let qam_line = (order == Some(12) && !clock_lower)
+        || (order == Some(4) && line.is_some_and(|l| l.share < QAM_SHARE));
+    // … which multipath, noise or a short fragment also give QPSK: the equalized
+    // constellation decides.
+    let qam_evidence = match (qam_line, line, chosen.as_ref()) {
+        (true, Some(l), Some(r)) => {
+            let brs = evidence_brs(&plain, &rules, r);
+            let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed));
+            let k = brs.len().max(1) as f32;
+            let mut best: Option<QamEvidence> = None;
+            for (i, &b) in brs.iter().enumerate() {
+                let a = from + (1.0 - from) * i as f32 / k;
+                let z = from + (1.0 - from) * (i + 1) as f32 / k;
+                match qam_evidence(sig, sel, l.carrier, b, &stage(progress, a, z)) {
+                    Ok(e) => {
+                        if best.is_none_or(|x| e.k4 < x.k4) {
+                            best = Some(e);
+                        }
+                    }
+                    Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                    // Too short for the equalizer: no evidence.
+                    Err(_) => {}
+                }
+            }
+            best
+        }
+        _ => None,
+    };
     if progress(1.0).is_break() || stopped() {
         return Err(OpError::Cancelled);
     }
-    let line = chosen.as_ref().and_then(|r| r.line);
-    let order = chosen.as_ref().map(|r| r.n);
     Ok(AutoHarmonics {
         // N = 12 first: a π/2-symmetric constellation (QAM), PhasePlane n-Ary 4.
         n_ary: order.map(|n| if n == 12 { 4 } else { n }),
         order,
         carrier: line.map(|l| l.carrier).or(msk.map(|p| p.carrier)),
-        // Not "first line at X^12" when X⁴ had the carrier and lost it to the clock rule only.
-        qam_hint: (order == Some(12) && !clock_lower)
-            || (order == Some(4) && line.is_some_and(|l| l.share < QAM_SHARE)),
+        qam_hint: qam_line && qam_evidence.is_some_and(|e| e.is_qam()),
+        qam_line,
+        qam_evidence,
         msk_like: msk,
         confidence,
         rejected,
@@ -1690,6 +1757,31 @@ pub fn auto_with(
 
 // ---------------------------------------------------------------------------------------
 // H-4: robust selection of the suggested line.
+
+/// Most Br candidates [`evidence_brs`] returns.
+const EVIDENCE_MAX_BRS: usize = 4;
+
+/// Br candidates for [`qam_evidence`], at most [`EVIDENCE_MAX_BRS`]: the given Br, the clock
+/// lines of the envelope `|z|²` (most prominent first) and the rules' Br. The equalizer of
+/// the right Br gives the most compact constellation (lowest `E|y|⁴`); a wrong one leaves a
+/// noise-like cloud that looks like QAM: the rules' Br of rect QAM without a given Br is
+/// often none (aliased clock feature), and was Br/2 for a rect QPSK through multipath at
+/// 8 dB; the envelope's strongest line was the folded `sr − 2·Br` for a rect QPSK at 8000 Hz,
+/// 2400 Bd.
+fn evidence_brs(plain: &Plain, rules: &Rules<'_>, r: &HarmonicsResult) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let all = rules
+        .known
+        .into_iter()
+        .chain(plain.clock.iter().map(|x| x.0))
+        .chain(rules.br(r));
+    for b in all.filter(|b| b.is_finite() && *b >= MIN_BR) {
+        if out.len() < EVIDENCE_MAX_BRS && out.iter().all(|c| (c - b).abs() > CLOCK_CENTRE_BR_TOL) {
+            out.push(b);
+        }
+    }
+    out
+}
 
 /// Carriers of two orders within this (Hz) are the same carrier.
 const SAME_CARRIER_HZ: f64 = 1.0;
@@ -3134,9 +3226,268 @@ fn q_from(
     })
 }
 
+// ---------------------------------------------------------------------------------------
+// QAM evidence of the hint (H-4).
+
+/// Symbols of the equalized fragment measured by [`qam_evidence`] (at most).
+pub const QAM_EVIDENCE_SYMBOLS: usize = 4000;
+/// ISD corrector Auto steps of [`qam_evidence`].
+const QAM_EVIDENCE_STEPS: usize = 8;
+/// `E|y|⁴` of the unit-power equalized symbols from which the constellation is not a
+/// constant-modulus one ([`QamEvidence::is_qam`]). Noise-free: PSK 1, QAM-16 1.32, QAM-64
+/// 1.38. Measured (slow_qam_hint sweep, 8000–48000 Hz, 1200–2400 Bd, five channels, 6–30 dB,
+/// 0.4 / 4 s): QAM-16 / QAM-64 ≥ 1.29; QPSK ≤ 1.19 from 12 dB, up to 1.31 at 6–8 dB (where
+/// the likelihood test decides).
+pub const QAM_K4_MIN: f64 = 1.25;
+
+/// Evidence for the QAM hint of [`auto_with`]: the selection equalized blind (ISD
+/// corrector, AM mode = constant modulus, at the suggested carrier and Br) and its symbols
+/// measured.
+///
+/// A weak X⁴ line alone does not tell QAM from a QPSK whose line multipath, a short fragment
+/// or noise weakened (QPSK through the sa-gen test channel has a share ≈ 0.06, below
+/// [`QAM_SHARE`]). After the equalizer QPSK has a constant modulus (`E|y|⁴` ≈ 1 plus noise)
+/// and fits Gaussian clusters around 4 points better than around a QAM grid; QAM keeps its
+/// rings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct QamEvidence {
+    /// Carrier (Hz) and Br (Bd) the fragment was equalized with.
+    pub carrier: f64,
+    /// Br (Bd).
+    pub br: f64,
+    /// Symbols measured.
+    pub symbols: usize,
+    /// `E|y|⁴` of the unit-power equalized symbols (1 for PSK, 1.32 for QAM-16, 1.38 for
+    /// QAM-64 without noise; Gaussian noise alone gives 2).
+    pub k4: f64,
+    /// Mean log-likelihood per symbol of the best QAM model (16 or 64 points) minus that of
+    /// QPSK, each a mixture of circular Gaussian clusters around the unit-power points with
+    /// the noise variance fitted (maximum likelihood); > 0 favours QAM.
+    pub llr: f64,
+}
+
+impl QamEvidence {
+    /// The constellation is QAM-like: [`QAM_K4_MIN`] and a QAM model fits better than QPSK.
+    pub fn is_qam(&self) -> bool {
+        self.k4 >= QAM_K4_MIN && self.llr > 0.0
+    }
+}
+
+/// [`QamEvidence`] of the selection's time range for a carrier and Br (ISD corrector in AM
+/// mode, [`QAM_EVIDENCE_SYMBOLS`] training symbols, a few Auto steps). Fails like
+/// [`crate::isd::IsdSession::new`] (e.g. a fragment too short for the equalizer).
+pub fn qam_evidence(
+    sig: &Signal,
+    sel: &Selection,
+    carrier: f64,
+    br: f64,
+    progress: Progress<'_>,
+) -> Result<QamEvidence, OpError> {
+    use crate::isd::{IsdParams, IsdSession};
+    use crate::phaseplane::{Constellation, ConstellationKind};
+    let p = IsdParams {
+        carrier,
+        br,
+        am: true,
+        xn: false,
+        improved: false,
+        kind: ConstellationKind::Psk,
+        n_ary: 4,
+        training: QAM_EVIDENCE_SYMBOLS,
+        ..IsdParams::default()
+    };
+    let mut s = IsdSession::new(sig, sel, &p, &stage(progress, 0.0, 0.5))?;
+    s.auto(QAM_EVIDENCE_STEPS, &stage(progress, 0.5, 0.9))?;
+    let y: Vec<(f64, f64)> = s
+        .constellation(usize::MAX)
+        .iter()
+        .map(|v| (f64::from(v.re), f64::from(v.im)))
+        .collect();
+    let n = y.len().max(1) as f64;
+    let pw = y.iter().map(|v| v.0 * v.0 + v.1 * v.1).sum::<f64>() / n;
+    let k = if pw > 0.0 { 1.0 / pw.sqrt() } else { 1.0 };
+    let y: Vec<(f64, f64)> = y.iter().map(|v| (v.0 * k, v.1 * k)).collect();
+    let k4 = y
+        .iter()
+        .map(|v| (v.0 * v.0 + v.1 * v.1).powi(2))
+        .sum::<f64>()
+        / n;
+    let points = |kind, m| -> Vec<(f64, f64)> {
+        Constellation::new(kind, m)
+            .points()
+            .iter()
+            .map(|p| (f64::from(p.re), f64::from(p.im)))
+            .collect()
+    };
+    let psk4 = mixture_log_likelihood(&y, &points(ConstellationKind::Psk, 4));
+    let qam = mixture_log_likelihood(&y, &points(ConstellationKind::Qam16, 16)).max(
+        mixture_log_likelihood(&y, &points(ConstellationKind::Qam64, 64)),
+    );
+    if progress(1.0).is_break() {
+        return Err(OpError::Cancelled);
+    }
+    Ok(QamEvidence {
+        carrier,
+        br,
+        symbols: y.len(),
+        k4,
+        llr: qam - psk4,
+    })
+}
+
+/// Mean log-likelihood per symbol of unit-power symbols `y` under equiprobable circular
+/// Gaussian clusters of variance `σ²` around `points·√(1 − σ²)` (unit total power), maximized
+/// over `σ²` ∈ [0.002, 0.6] (golden-section search on `ln σ²`).
+fn mixture_log_likelihood(y: &[(f64, f64)], points: &[(f64, f64)]) -> f64 {
+    if y.is_empty() || points.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let m = points.len() as f64;
+    let ll = |ls2: f64| {
+        let s2 = ls2.exp();
+        let g = (1.0 - s2).max(0.05).sqrt();
+        let norm = (m * std::f64::consts::PI * s2).ln();
+        let sum: f64 = y
+            .iter()
+            .map(|&(vr, vi)| {
+                // Log-sum-exp around the nearest point (no underflow at small σ²).
+                let dist =
+                    |&(pr, pi): &(f64, f64)| ((vr - g * pr).powi(2) + (vi - g * pi).powi(2)) / s2;
+                let d0 = points.iter().map(dist).fold(f64::INFINITY, f64::min);
+                let acc: f64 = points.iter().map(|p| (d0 - dist(p)).exp()).sum();
+                acc.ln() - d0
+            })
+            .sum();
+        sum / y.len() as f64 - norm
+    };
+    let (mut a, mut b) = (0.002f64.ln(), 0.6f64.ln());
+    let r = (5f64.sqrt() - 1.0) / 2.0;
+    let mut c = b - r * (b - a);
+    let mut d = a + r * (b - a);
+    let (mut fc, mut fd) = (ll(c), ll(d));
+    for _ in 0..18 {
+        if fc > fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - r * (b - a);
+            fc = ll(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + r * (b - a);
+            fd = ll(d);
+        }
+    }
+    fc.max(fd).max(ll(0.002f64.ln())).max(ll(0.6f64.ln()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unit-power points of a constellation with complex Gaussian noise of variance `s2`.
+    fn noisy(kind: crate::phaseplane::ConstellationKind, m: u32, s2: f64) -> Vec<(f64, f64)> {
+        let c = crate::phaseplane::Constellation::new(kind, m);
+        let pts = c.points();
+        let n = sa_gen::white_noise(4000, 1.0, true, 9);
+        let noise = n.as_complex().unwrap();
+        let p = noise.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / noise.len() as f64;
+        let k = (s2 / p).sqrt();
+        let g = (1.0 - s2).sqrt();
+        (0..4000)
+            .map(|i| {
+                let a = pts[(i * 7 + i / 3) % pts.len()];
+                let v = noise[i];
+                (
+                    g * f64::from(a.re) + k * f64::from(v.re),
+                    g * f64::from(a.im) + k * f64::from(v.im),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixture_likelihood_prefers_the_true_constellation() {
+        use crate::phaseplane::ConstellationKind as K;
+        let pts = |kind, m| -> Vec<(f64, f64)> {
+            crate::phaseplane::Constellation::new(kind, m)
+                .points()
+                .iter()
+                .map(|p| (f64::from(p.re), f64::from(p.im)))
+                .collect()
+        };
+        for s2 in [0.01, 0.05, 0.15] {
+            let q = noisy(K::Psk, 4, s2);
+            let a = mixture_log_likelihood(&q, &pts(K::Psk, 4));
+            let b = mixture_log_likelihood(&q, &pts(K::Qam16, 16));
+            assert!(a > b, "QPSK σ² {s2}: {a} vs QAM-16 {b}");
+            let q = noisy(K::Qam16, 16, s2);
+            let a = mixture_log_likelihood(&q, &pts(K::Psk, 4));
+            let b = mixture_log_likelihood(&q, &pts(K::Qam16, 16));
+            assert!(b > a, "QAM-16 σ² {s2}: {b} vs QPSK {a}");
+        }
+        assert_eq!(
+            mixture_log_likelihood(&[], &pts(K::Psk, 4)),
+            f64::NEG_INFINITY
+        );
+    }
+
+    /// The QAM evidence (H-4 QAM hint): QPSK through the sa-gen `--multipath` channel (its
+    /// X⁴ line share ≈ 0.06, below [`QAM_SHARE`]) equalizes to a constant modulus; QAM-16
+    /// through the same channel keeps its rings.
+    #[test]
+    fn qam_evidence_tells_qpsk_through_multipath_from_qam16() {
+        let a = 0.7f64;
+        let ch = vec![
+            (0.0, (1.0, 0.0)),
+            (1.0, (0.4 * a.cos(), 0.4 * a.sin())),
+            (2.0, (-0.2, 0.0)),
+        ];
+        let (sr, fc, br) = (11025.0, 1733.0, 1200.0);
+        for (c, qam) in [
+            (sa_gen::Constellation::Qpsk, false),
+            (sa_gen::Constellation::Qam16, true),
+        ] {
+            let p = sa_gen::ShapedParams {
+                constellation: c,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: sr,
+                carrier: fc,
+                baud: br,
+                len: 22_050,
+                amp: 0.3,
+                complex: false,
+                seed: 4,
+            };
+            let x = sa_gen::shaped_with(
+                &p,
+                &sa_gen::ShapedExtra {
+                    channel: ch.clone(),
+                    ..sa_gen::ShapedExtra::default()
+                },
+            );
+            let s = Signal::new(sa_gen::add_awgn(&x, 20.0, 5), sr, "t");
+            let e = qam_evidence(&s, &Selection::default(), fc, br, &sa_dsp::no_progress).unwrap();
+            assert_eq!(e.is_qam(), qam, "{c:?}: {e:?}");
+            assert!(e.symbols >= 2000 && e.br == br && e.carrier == fc, "{e:?}");
+        }
+        // Too short for the equalizer: an error, not a guess.
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam16,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: fc,
+            baud: br,
+            len: 600,
+            amp: 0.3,
+            complex: false,
+            seed: 4,
+        };
+        let s = Signal::new(sa_gen::shaped(&p), sr, "t");
+        assert!(qam_evidence(&s, &Selection::default(), fc, br, &sa_dsp::no_progress).is_err());
+    }
 
     #[test]
     fn noise_peak_levels() {
