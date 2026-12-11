@@ -25,8 +25,8 @@
 //! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000; the automatic fit
 //!   is shown with its fractional value and marked `auto`), vertical zoom, progress, `▶F`
 //!   (run the input filter on the dem's input as a cancellable job, then demodulate the
-//!   filtered signal; U-26), `■` (stop the filter), `↺` (back to the initial, unfiltered
-//!   input), `D` = output the bit stream (opens the bit viewer, D-30).
+//!   filtered signal; U-26), `↺` (back to the initial, unfiltered input; also stops a
+//!   running filter), `D` = output the bit stream (opens the bit viewer, D-30).
 
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points, VLine};
@@ -124,6 +124,9 @@ pub struct FskState {
     /// The combo value (LPF cut-off or RRC Br); 0 in older sessions (then the dem's Br).
     #[serde(default)]
     filter_value: f64,
+    /// The value was edited by hand (otherwise it follows the dem's Br); older sessions: no.
+    #[serde(default)]
+    filter_value_set: bool,
     /// The filter applied by `▶F` (the dem works on the filtered input); `None` = the initial
     /// input (older sessions).
     #[serde(default)]
@@ -203,9 +206,12 @@ pub struct FskWin {
     rrc_alpha: f64,
     /// The `RRC` check box of the input filter group (off = LPF).
     filter_rrc: bool,
-    /// The combo of the input filter group: LPF cut-off (Hz) or RRC Br (Bd); the dem's Br at
-    /// open.
+    /// The combo of the input filter group: LPF cut-off (Hz) or RRC Br (Bd); follows the
+    /// dem's Br until it is edited by hand ([`FskWin::filter_value_set`]).
     filter_value: f64,
+    /// The combo value was edited by hand: it no longer follows the dem's Br (picking the
+    /// `(Br)` entry of its list makes it follow again).
+    filter_value_set: bool,
     /// The filter `signal` was made with (`None` = the initial input).
     filtered: Option<InputFilter>,
     /// The input filter job (`▶F`) and its filter.
@@ -634,6 +640,7 @@ impl FskWin {
             rrc_alpha: fsk::input_filter::DEFAULT_ALPHA,
             filter_rrc: false,
             filter_value: br,
+            filter_value_set: false,
             filtered: None,
             filt_job: None,
             filter_msg: None,
@@ -662,6 +669,7 @@ impl FskWin {
             rrc_alpha: self.rrc_alpha,
             filter_rrc: self.filter_rrc,
             filter_value: self.filter_value,
+            filter_value_set: self.filter_value_set,
             filtered: self.filtered,
         }
     }
@@ -690,12 +698,14 @@ impl FskWin {
             self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
         }
         self.filter_rrc = st.filter_rrc;
-        if st.filter_value.is_finite() && st.filter_value > 0.0 {
-            self.filter_value = st.filter_value;
+        self.filter_value_set =
+            st.filter_value_set && st.filter_value.is_finite() && st.filter_value > 0.0;
+        self.filter_value = if self.filter_value_set {
+            st.filter_value
         } else {
-            // An older session: the dem's Br (the default at open).
-            self.filter_value = self.params.br;
-        }
+            // Not edited by hand (also an older session): the dem's Br.
+            self.params.br
+        };
         // The filtered input is made again from the initial one (the demodulation waits for
         // it); an older session works on the initial input.
         self.reset_filter();
@@ -717,6 +727,7 @@ impl FskWin {
     pub fn set_filter_controls(&mut self, rrc: bool, value: f64, alpha: f64) {
         self.filter_rrc = rrc;
         self.filter_value = value;
+        self.filter_value_set = true;
         self.rrc_alpha = alpha;
     }
 
@@ -770,21 +781,14 @@ impl FskWin {
         ));
     }
 
-    /// `■`: stop the input filter job (the input stays as it was).
-    pub fn cancel_filter(&mut self) {
+    /// `↺` (U-26): back to the initial (unfiltered) input; a running filter job is stopped
+    /// ("Input filter stopped"). The dem demodulates the initial input again.
+    pub fn reset_filter(&mut self) {
+        self.filter_msg = None;
         if let Some((_, h)) = self.filt_job.take() {
             h.cancel();
             self.filter_msg = Some("Input filter stopped".into());
         }
-    }
-
-    /// `↺` (U-26): back to the initial (unfiltered) input; a running filter job is stopped.
-    /// The dem demodulates the initial input again.
-    pub fn reset_filter(&mut self) {
-        if let Some((_, h)) = self.filt_job.take() {
-            h.cancel();
-        }
-        self.filter_msg = None;
         if self.filtered.take().is_some() {
             self.signal = self.source.clone();
             self.dirty = self.input != fsk::DemodInput::Iq;
@@ -1020,6 +1024,10 @@ impl FskWin {
         let mut actions = Vec::new();
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
+        // The input filter's value follows the dem's Br until it is edited by hand (U-26).
+        if !self.filter_value_set {
+            self.filter_value = self.params.br;
+        }
         if self.params != before {
             self.dirty = true;
         }
@@ -1255,6 +1263,7 @@ impl FskWin {
                 );
                 let rrc = self.filter_rrc;
                 let mut value = self.filter_value;
+                let mut follow_br = false;
                 let (ch, r) = ui_kit::edit_combo(
                     ui,
                     ("fsk_filter", self.id),
@@ -1271,6 +1280,7 @@ impl FskWin {
                                 .clicked()
                         {
                             *v = br;
+                            follow_br = true;
                             ui.close();
                         }
                         for f in FILTER_LIST {
@@ -1288,18 +1298,24 @@ impl FskWin {
                 if rrc {
                     r.on_hover_text(format!(
                         "RRC mode: Br of the RRC matched filter, {} … Fd/2 Bd (type and press \
-                         Enter, or pick from the list; the dem's Br by default). ▶F runs the \
-                         zero-phase root-raised cosine, α {}, −3 dB at Br/2",
+                         Enter, or pick from the list; follows the dem's Br until edited, the \
+                         (Br) entry makes it follow again). ▶F runs the zero-phase root-raised \
+                         cosine, α {}, −3 dB at Br/2",
                         fsk::input_filter::RRC_MIN_BR,
                         crate::plot_util::trim_num(self.rrc_alpha, 2)
                     ));
                 } else {
                     r.on_hover_text(
                         "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
-                         the dem's Br by default). ▶F runs the zero-phase Butterworth LPF",
+                         follows the dem's Br until edited, the (Br) entry makes it follow \
+                         again). ▶F runs the zero-phase Butterworth LPF",
                     );
                 }
-                if ch && value.is_finite() {
+                if follow_br {
+                    self.filter_value_set = false;
+                    self.filter_value = br;
+                } else if ch && value.is_finite() {
+                    self.filter_value_set = true;
                     let hi = (sr / 2.0).max(1.0);
                     self.filter_value = if rrc {
                         value.clamp(fsk::input_filter::RRC_MIN_BR.min(hi), hi)
@@ -2136,8 +2152,8 @@ impl FskWin {
             )
             .on_hover_text(stats);
             ui.add_space(6.0);
-            // Input filter (U-26): ▶F runs it on the dem's input, ■ stops it, ↺ goes back to
-            // the initial input.
+            // Input filter (U-26): ▶F runs it on the dem's input, ↺ goes back to the initial
+            // input (and stops a running filter). SA has no stop button here.
             let can_filter = self.input != fsk::DemodInput::Iq && !busy_filter;
             let run_tip = format!(
                 "Start the input filter ({}) on the dem's input; the dem then works on the \
@@ -2154,11 +2170,9 @@ impl FskWin {
             {
                 self.run_filter();
             }
-            if ui_kit::tool(ui, busy_filter, "■", "Stop the input filter").clicked() {
-                self.cancel_filter();
-            }
             let back = self.filtered.is_some() || busy_filter;
             let back_tip = match self.filtered {
+                _ if busy_filter => "Stop the input filter and stay on the initial signal".into(),
                 Some(f) => format!("Back to the initial signal (unfiltered; now {})", f.label()),
                 None => "Back to the initial signal (unfiltered)".to_string(),
             };

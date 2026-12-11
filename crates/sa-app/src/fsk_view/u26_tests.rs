@@ -68,7 +68,6 @@ fn win(g: &Gen, levels: u32) -> FskWin {
         None,
     );
     w.params.br = g.br;
-    w.filter_value = g.br;
     w
 }
 
@@ -188,6 +187,64 @@ impl Rig {
                 })
             })
             .unwrap_or_else(|| panic!("no button {label}"))
+    }
+
+    /// Whether a button labelled `label` is drawn.
+    fn has_button(&self, label: &str) -> bool {
+        let upd = self.upd.as_ref().expect("accesskit update");
+        upd.nodes
+            .iter()
+            .any(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some(label))
+    }
+
+    /// Enabled state of the nodes with `role` whose value / numeric value matches.
+    fn nodes(
+        &self,
+        role: accesskit::Role,
+        pick: &dyn Fn(&accesskit::Node) -> bool,
+    ) -> Vec<(Rect, bool)> {
+        let upd = self.upd.as_ref().expect("accesskit update");
+        upd.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == role && pick(n))
+            .map(|(_, n)| {
+                let b = n.bounds().expect("bounds");
+                (
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ),
+                    !n.is_disabled(),
+                )
+            })
+            .collect()
+    }
+
+    fn key(&mut self, w: &mut FskWin, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            self.frame(
+                w,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+    }
+
+    fn click_at(&mut self, w: &mut FskWin, p: Pos2) {
+        let ev = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(w, vec![egui::Event::PointerMoved(p)]);
+        self.frame(w, vec![ev(true)]);
+        self.frame(w, vec![ev(false)]);
     }
 
     fn click(&mut self, w: &mut FskWin, label: &str) {
@@ -400,7 +457,7 @@ fn session_round_trip_and_old_sessions() {
 
     // Older session: the new keys are missing.
     let mut old = json;
-    for k in ["filter_rrc", "filter_value", "filtered"] {
+    for k in ["filter_rrc", "filter_value", "filter_value_set", "filtered"] {
         old.as_object_mut().unwrap().remove(k);
     }
     let old: FskState = serde_json::from_value(old).expect("an older session loads");
@@ -420,9 +477,9 @@ fn session_round_trip_and_old_sessions() {
     assert_eq!(w.signal.samples, g.sig.samples);
 }
 
-/// The filter job is cancellable: ■ stops it (the input stays, a message says so), ↺ during
-/// the job stops it too, and the job's own cancellation is reported; the demodulation waits
-/// for a running filter. A long record (8 M samples) and the longest RRC (α 0.05 → 65 537
+/// The filter job is cancellable: ↺ stops it (the input stays, a message says so; SA's lower
+/// bar has no stop button, so there is no ■), and the job's own cancellation is reported; the
+/// demodulation waits for a running filter. A long record (8 M samples) and the longest RRC (α 0.05 → 65 537
 /// taps), so the job is still running when it is stopped; the dem's own demodulation is
 /// switched off (`dirty = false`) to keep the test light.
 #[test]
@@ -447,25 +504,22 @@ fn filter_job_cancellation() {
     assert!(w.filter_running());
     rig.frame(&mut w, Vec::new());
     assert!(w.filter_running(), "still running");
-    assert!(rig.button("■").1, "■ enabled while the filter runs");
+    assert!(!rig.has_button("■"), "no stop button (as in SA)");
     assert!(!rig.button("▶F").1, "▶F disabled while the filter runs");
     assert!(rig.button("↺").1, "↺ enabled while the filter runs");
-    rig.click(&mut w, "■");
+    rig.click(&mut w, "↺");
     assert!(!w.filter_running());
     assert_eq!(w.filter_message(), Some("Input filter stopped"));
     assert!(w.filtered().is_none());
     assert_eq!(w.signal.samples, s.samples);
     assert!(w.job.is_none(), "nothing demodulated");
-
-    // ↺ while it runs.
+    // ▶F again: the message goes; ↺ by the method stops it the same way.
     w.run_filter();
     assert!(w.filter_running());
     assert!(w.filter_message().is_none());
-    rig.frame(&mut w, Vec::new());
-    rig.click(&mut w, "↺");
+    w.reset_filter();
     assert!(!w.filter_running());
-    assert!(w.filtered().is_none());
-    assert_eq!(w.signal.samples, s.samples);
+    assert_eq!(w.filter_message(), Some("Input filter stopped"));
 
     // The job's own cancellation (outcome Cancelled) is reported.
     w.run_filter();
@@ -504,4 +558,82 @@ fn iq_input_has_no_filter() {
     w.run_filter();
     assert!(!w.filter_running());
     assert!(w.filter_message().is_some());
+}
+
+/// As in SA 6.2.6.7: the α field and slider are disabled while RRC is unchecked and enabled
+/// when it is checked; the value combo is always enabled.
+#[test]
+fn alpha_enabled_only_with_rrc() {
+    let g = make_sig(2, 600.0, 600.0, 0.2, 10.0, 7);
+    let mut w = win(&g, 2);
+    w.rrc_alpha = 0.77;
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    let alpha = |rig: &Rig| {
+        let v = rig.nodes(accesskit::Role::Slider, &|n| {
+            n.numeric_value().is_some_and(|v| (v - 0.77).abs() < 1e-9)
+        });
+        assert_eq!(v.len(), 1, "one α slider");
+        v[0].1
+    };
+    let value = |rig: &Rig| {
+        let v = rig.nodes(accesskit::Role::TextInput, &|n| n.value() == Some("600"));
+        assert_eq!(v.len(), 1, "one value field");
+        v[0].1
+    };
+    assert!(!w.filter_rrc);
+    assert!(!alpha(&rig), "α disabled with RRC unchecked");
+    assert!(value(&rig), "the value combo is enabled");
+    w.filter_rrc = true;
+    rig.frame(&mut w, Vec::new());
+    rig.frame(&mut w, Vec::new());
+    assert!(alpha(&rig), "α enabled with RRC checked");
+    assert!(value(&rig));
+}
+
+/// The value follows later Br edits until it is edited by hand (typed into the combo); the
+/// `(Br)` list entry (here: clearing the flag) makes it follow again. The flag is saved.
+#[test]
+fn value_follows_br_until_edited() {
+    let g = make_sig(2, 600.0, 600.0, 0.2, 10.0, 8);
+    let mut w = win(&g, 2);
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    assert_eq!(w.filter_value, 600.0);
+    // A Br edit (BR field / spin buttons) moves the value.
+    w.params.br = 1200.0;
+    rig.frame(&mut w, Vec::new());
+    assert_eq!(w.filter_value, 1200.0);
+    assert_eq!(w.filter_controls(), InputFilter::Lpf { cutoff: 1200.0 });
+    rig.settle(&mut w);
+    // Typed by hand: 300 + Enter.
+    rig.frame(&mut w, Vec::new());
+    let f = rig.nodes(accesskit::Role::TextInput, &|n| n.value() == Some("1200"));
+    assert_eq!(f.len(), 1, "the value field");
+    rig.click_at(&mut w, f[0].0.center());
+    rig.key(&mut w, egui::Key::A, egui::Modifiers::COMMAND);
+    rig.frame(&mut w, vec![egui::Event::Text("300".into())]);
+    rig.key(&mut w, egui::Key::Enter, egui::Modifiers::NONE);
+    rig.frame(&mut w, Vec::new());
+    assert_eq!(w.filter_value, 300.0);
+    assert!(w.filter_value_set);
+    // Now a Br edit leaves it.
+    w.params.br = 600.0;
+    rig.settle(&mut w);
+    assert_eq!(w.filter_value, 300.0);
+    // Saved with the flag; an unedited value is restored as the Br.
+    let st = w.session_state();
+    let mut w2 = win(&g, 2);
+    w2.restore_session(&st);
+    assert_eq!(w2.filter_value, 300.0);
+    w.filter_value_set = false;
+    rig.frame(&mut w, Vec::new());
+    assert_eq!(w.filter_value, 600.0, "follows the Br again");
+    let st = w.session_state();
+    let mut w3 = win(&g, 2);
+    w3.params.br = 750.0;
+    let mut st3 = st.clone();
+    st3.params.br = 750.0;
+    w3.restore_session(&st3);
+    assert_eq!(w3.filter_value, 750.0);
 }
