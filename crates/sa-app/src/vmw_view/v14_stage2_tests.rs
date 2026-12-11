@@ -591,3 +591,54 @@ fn v11_stale_jobs_and_images() {
     r.settle();
     assert_eq!(r.p.raster.as_ref().unwrap().row_h, 5.0);
 }
+
+/// V-12 tester review: row markers on the row that starts before the record keep that row
+/// (its negative start time); the ▶ band between two markers both off screen is a plain
+/// press; the read-out tells "no data" (`—`) from "computing" (`…`).
+#[test]
+fn v12_row_before_the_record_and_band() {
+    let s = keyed(80_000);
+    let ts = 0.01;
+    let mut r = Rig::new(VmwPanel::new(1, &s, 0, Some(ts), 0.0037));
+    r.settle();
+    r.p.pan_rows(-5.0, 10.0);
+    assert!((r.p.start() - (0.0037 - ts)).abs() < 1e-12);
+    r.p.set_y_scale(10);
+    r.settle();
+    let rect = r.rect();
+    let x = rect.center().x;
+    r.drag(pos2(x, r.y(0.0)), pos2(x, r.y(5.0)), Modifiers::SHIFT);
+    let (a, b) = r.p.row_markers().unwrap();
+    assert!((a - (0.0037 - ts)).abs() < 1e-12, "H1 keeps row 0: {a}");
+    assert!((b - (0.0037 + 4.0 * ts)).abs() < 1e-12, "{b}");
+    assert!((r.p.row_marker_y(a, rect) - r.y(0.0)).abs() < 0.01);
+    assert!(
+        r.p.info_text(None)
+            .contains(&"dH = 5 rows = 0.050000 s".to_string())
+    );
+    // Both moved up past the record: they stop with H1 on row 0.
+    let left = rect.left() + 4.0;
+    r.drag(pos2(left, r.y(2.0)), pos2(left, r.y(0.0)), Modifiers::NONE);
+    let (a2, b2) = r.p.row_markers().unwrap();
+    assert!(
+        (a2 - a).abs() < 1e-12 && (b2 - b).abs() < 1e-12,
+        "{a2} {b2}"
+    );
+    // Both off screen (one above, one below): the band between them is a plain press.
+    r.p.set_row_markers(Some((-1.0, 9.0)));
+    r.p.start_s = 3.0;
+    assert_eq!(r.p.hit_row_marker(pos2(left, r.y(5.0)), rect), None);
+    r.p.start_s = 0.0037 - ts;
+    r.p.set_row_markers(Some((a, b)));
+    assert_eq!(
+        r.p.hit_row_marker(pos2(left, r.y(2.0)), rect),
+        Some(RowHit::Between)
+    );
+    // No data vs computing.
+    let mut ro = r.p.readout_at(pos2(x, r.y(0.0)), rect);
+    ro.value = None;
+    ro.pending = false;
+    assert!(r.p.readout_text(&ro).ends_with("value —"));
+    ro.pending = true;
+    assert!(r.p.readout_text(&ro).ends_with("value …"));
+}

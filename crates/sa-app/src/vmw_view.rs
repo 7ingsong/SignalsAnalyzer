@@ -223,8 +223,11 @@ pub struct Readout {
     pub offset: f64,
     /// Absolute time under the pointer, s.
     pub time: f64,
-    /// Value of the pixel under the pointer (signal units), `None` while it is recomputed.
+    /// Value of the pixel under the pointer (signal units); `None` while the raster of the
+    /// view is computed (`pending`) or where the pixel has no data (past the record, NaN).
     pub value: Option<f32>,
+    /// The raster of this view is not ready yet.
+    pub pending: bool,
 }
 
 /// Wheel / trackpad of one frame over the raster (V-11): vertical scroll pans the rows,
@@ -1570,7 +1573,12 @@ impl VmwPanel {
                 r.values.get(j as usize * r.key.width + c as usize).copied()
             })
             .filter(|v| v.is_finite());
+        let pending = self
+            .raster
+            .as_ref()
+            .is_none_or(|r| Some(r.key) != self.view_key);
         Readout {
+            pending,
             row: row as i64,
             rows: self.merge(),
             row_time: self.start_s + row * self.row_step(),
@@ -1590,7 +1598,9 @@ impl VmwPanel {
                 let s = StripScale::values(k, o).label(d, 1.0, 0);
                 if self.hz { format!("{s} Hz") } else { s }
             }
-            None => "…".into(),
+            None if r.pending => "…".into(),
+            // No data under the pointer (past the record, NaN / Inf samples).
+            None => "—".into(),
         };
         let row = if r.rows > 1 {
             format!("rows {}…{}", r.row, r.row + i64::from(r.rows) - 1)
@@ -1669,13 +1679,16 @@ impl VmwPanel {
     fn row_time_at(&self, y: f32, rect: egui::Rect, dur: f64) -> f64 {
         let kt = self.row_step();
         let mut t = self.start_s + self.row_at(y, rect) * kt;
-        if t < 0.0 {
-            t += (-t / kt).ceil() * kt;
+        // A row starting before 0 holds the record's first samples (V-11: row 0 may start up
+        // to one row early): it keeps its own start time. Only rows wholly before the record
+        // move down to the first such row.
+        if t <= -kt * (1.0 - 1e-9) {
+            t += ((-t / kt) - (1.0 - 1e-9)).ceil() * kt;
         }
         if t > dur {
             t -= ((t - dur) / kt).ceil() * kt;
         }
-        t.max(0.0)
+        t
     }
 
     /// What the ▶ band at the left of the raster has under `p` (V-12).
@@ -1689,7 +1702,11 @@ impl VmwPanel {
         if da.min(db) <= PICK {
             return Some(RowHit::One(usize::from(db < da)));
         }
-        (ya.min(yb) < p.y && p.y < ya.max(yb)).then_some(RowHit::Between)
+        // Between the two only with one of them on screen: with both off it (one above, one
+        // below) a press in the band is a plain press.
+        let shown = |y: f32| (rect.top()..=rect.bottom()).contains(&y);
+        (ya.min(yb) < p.y && p.y < ya.max(yb) && (shown(ya) || shown(yb)))
+            .then_some(RowHit::Between)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2033,10 +2050,10 @@ impl VmwPanel {
                 RowDrag::Both { orig, press_row } => {
                     let kt = self.row_step();
                     let (lo, hi) = (orig.0.min(orig.1), orig.0.max(orig.1));
-                    let n = (self.row_at(p.y, rect) - press_row).clamp(
-                        (-lo / kt).ceil(),
-                        ((dur - hi) / kt).floor().max((-lo / kt).ceil()),
-                    );
+                    // Both stay on rows holding the record (a start above −k·TS, V-11).
+                    let n_lo = ((-kt - lo) / kt + 1e-9).floor() + 1.0;
+                    let n = (self.row_at(p.y, rect) - press_row)
+                        .clamp(n_lo, ((dur - hi) / kt).floor().max(n_lo));
                     self.rmarks = Some((orig.0 + n * kt, orig.1 + n * kt));
                 }
                 RowDrag::New { orig } => {

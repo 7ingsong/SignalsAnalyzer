@@ -353,7 +353,7 @@ fn merged_rows_find_a_pulse_and_snap_markers() {
 
 /// Edge: a record shorter than TS (50 ms, TS 200 ms) — scales, zoom to every limit, pan, row
 /// markers and the read-out all work without a panic; beyond the data the read-out has no
-/// value (`…`); the row markers stay within the record.
+/// value (`—`, no data); the row markers stay within the record.
 #[test]
 fn record_shorter_than_ts() {
     let x: Vec<f32> = (0..400).map(|k| (k as f32 * 0.3).sin()).collect();
@@ -365,7 +365,7 @@ fn record_shorter_than_ts() {
     assert!(ro.value.is_some(), "the data at 10 % of the line");
     let ro = r.hover(pos2(r.x(0.9), r.y(0.0)));
     assert!(ro.value.is_none(), "past the record: {ro:?}");
-    assert!(r.p.readout_text(&ro).ends_with("value …"));
+    assert!(r.p.readout_text(&ro).ends_with("value —"));
     let ro = r.hover(pos2(r.x(0.1), r.y(3.0)));
     assert!(ro.value.is_none());
     // Zoom to every limit and past it.
@@ -548,7 +548,9 @@ fn nan_and_inf_blocks() {
         r.settle();
         let ro = r.hover(pos2(r.x(0.5), r.y(5.0)));
         assert!(ro.value.is_none(), "row {}: {ro:?}", first + 5.0);
-        assert_eq!(r.p.readout_text(&ro).rsplit(' ').next(), Some("…"));
+        // No data (not "computing"): `—`.
+        assert!(!ro.pending);
+        assert_eq!(r.p.readout_text(&ro).rsplit(' ').next(), Some("—"));
         let ro = r.hover(pos2(r.x(0.5), r.y(0.0)));
         assert!(ro.value.is_some_and(f32::is_finite), "row {first}");
         let (lv, _) = r.p.levels();
