@@ -2667,3 +2667,6 @@ mod v14_tester_tests;
 
 #[cfg(test)]
 mod v14_stage2_tests;
+
+#[cfg(test)]
+mod v14_stage2_tester_tests;
