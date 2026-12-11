@@ -766,6 +766,20 @@ and in saved files).
 ### FSK-2 / MFSK demodulator
 
 * Br (Enter), levels 2…256.
+* **Input filter** (left group of the top bar, as in SA 6.2.1.4): the **RRC** check box, the
+  value box (type and press Enter, or pick from the list; the dem's Br by default) and, under
+  it, α with its slider. RRC unchecked: a zero-phase LPF (as the WaveForm's ▶LPF, one pass)
+  with the value as cut-off, 1 Hz … Fd/2. RRC checked: the zero-phase RRC matched filter (as
+  the WaveForm's ▶RRC) with the value as Br, 5 Hz … Fd/2, and α 0.05 … 1 (default 0.5); a Br
+  below SR/4096 is refused ("Br too low for this sample rate: resample (decimate) first").
+  Nothing changes until you press **▶F** in the lower bar: the filter then runs on the dem's
+  input (the phase detector output it was opened with; only the V fragment and a margin
+  around it) with progress, **■** stops it, and the dem demodulates the filtered signal. A
+  second ▶F replaces the first filter (filters are not stacked). **↺** goes back to the
+  initial (unfiltered) input. The text panel shows the filter in use, e.g.
+  `Filter: RRC Br 75.00, α 0.50`. Settings and the filtered state are saved in sessions (the
+  filter runs again when the session opens). On noisy input the LPF or RRC at about the Br
+  narrows the level clouds and removes decision errors.
 * **Auto phase sync** (default): the clock line of the transitions with a coarse Br search
   ±2 %; bursts and idle runs are timed segment by segment; "Clock line weak: check Br" when it
   is not clear. Or a coarse phase slider, plus a fine phase.

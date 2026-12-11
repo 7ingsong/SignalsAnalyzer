@@ -1,8 +1,10 @@
 //! FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) demodulator window, laid out as SA's
 //! `SA - MFSK dem` (6.2.3.8, shots item232_1, item192_2; spec §5.4).
 //!
-//! * **Top bar**, left to right: the input filter group (`RRC` + cut-off combo, α field +
-//!   slider — shown as in SA, not available yet) · **BR** field (type, Enter; copied from the
+//! * **Top bar**, left to right: the input filter group (U-26, SA 6.2.1.4: `RRC` check box +
+//!   cut-off combo, α field + slider; unchecked = LPF with the combo value as cut-off
+//!   1 Hz … Fd/2, checked = RRC matched filter with the combo value as Br 5 Hz … Fd/2 and α
+//!   0.05 … 1; the value defaults to the dem's Br) · **BR** field (type, Enter; copied from the
 //!   global Br when the window opens, spec §3.3) with columns of ▲/▼ spin buttons, one per
 //!   digit (±10, ±1 │ ±0.1 … ±0.00001 Bd) · phase tools: auto phase sync checkbox + `A`
 //!   (adopt the automatic phase and switch to manual), `<= Exactly` (fine phase of the
@@ -21,13 +23,14 @@
 //! * **Text output** on the right (cyan on black): `SA - MFSK dem`, Levels, Fd, Br, Data as,
 //!   Data (popup: Copy, Save, Bit viewer).
 //! * **Bottom bar**: X scale `< ◀ [bits/pixel] ▶ >` (1…1000; the automatic fit
-//!   is shown with its fractional value and marked `auto`), vertical zoom, progress, filter
-//!   start / back to initial (shown as in SA, not available), `D` = output the bit stream
-//!   (opens the bit viewer, D-30).
+//!   is shown with its fractional value and marked `auto`), vertical zoom, progress, `▶F`
+//!   (run the input filter on the dem's input as a cancellable job, then demodulate the
+//!   filtered signal; U-26), `■` (stop the filter), `↺` (back to the initial, unfiltered
+//!   input), `D` = output the bit stream (opens the bit viewer, D-30).
 
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotPoints, Points, VLine};
-use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, demod};
+use sa_analysis::fsk::{self, BitMapping, FskDemodParams, FskDemodResult, InputFilter, demod};
 use sa_analysis::phaseplane::BitFormat;
 use sa_core::{DocId, Selection, Signal, SignalParams};
 use std::sync::Arc;
@@ -53,6 +56,13 @@ const MAX_BPP: usize = 1000;
 const NUM_W: f32 = 40.0;
 /// Most symbols drawn into one level-display image (caps bits/pixel × width).
 const MAX_IMG_SYMBOLS: usize = 2_000_000;
+/// Preset list of the input filter's value combo (cut-off / Br; SA's list is not described:
+/// the WF LPF's values, U-24). The dem's Br is offered first.
+const FILTER_LIST: [f64; 10] = [
+    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+];
+/// Colour of the input filter's refusal / failure message in the lower bar.
+const FILTER_ERR: Color32 = Color32::from_rgb(255, 120, 90);
 /// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
 const BR_STEPS: [&[f64]; 2] = [&[10.0, 1.0], &[0.1, 0.01, 0.001, 0.0001, 0.00001]];
 
@@ -108,6 +118,16 @@ pub struct FskState {
     bright: f64,
     display: FskDisplay,
     rrc_alpha: f64,
+    /// Input filter group (U-26): the `RRC` check box (off = LPF); older sessions: off.
+    #[serde(default)]
+    filter_rrc: bool,
+    /// The combo value (LPF cut-off or RRC Br); 0 in older sessions (then the dem's Br).
+    #[serde(default)]
+    filter_value: f64,
+    /// The filter applied by `▶F` (the dem works on the filtered input); `None` = the initial
+    /// input (older sessions).
+    #[serde(default)]
+    filtered: Option<InputFilter>,
 }
 
 /// A demodulator window.
@@ -117,7 +137,10 @@ pub struct FskWin {
     doc_title: String,
     pub open: bool,
     sel: Selection,
+    /// The signal the dem works on: [`FskWin::source`], or its filtered copy after `▶F`.
     signal: Signal,
+    /// The initial input (what the window was opened with; `↺` returns to it, U-26).
+    source: Signal,
     pub params: FskDemodParams,
     preset: MapPreset,
     map_text: String,
@@ -176,8 +199,19 @@ pub struct FskWin {
     lv_wanted: Option<TexKey>,
     /// Width of the display in the last frame.
     disp_w: usize,
-    /// RRC roll-off of SA's input filter group (not available: shown disabled, cut-off blank).
+    /// RRC roll-off α of the input filter group (0.05…1, U-26).
     rrc_alpha: f64,
+    /// The `RRC` check box of the input filter group (off = LPF).
+    filter_rrc: bool,
+    /// The combo of the input filter group: LPF cut-off (Hz) or RRC Br (Bd); the dem's Br at
+    /// open.
+    filter_value: f64,
+    /// The filter `signal` was made with (`None` = the initial input).
+    filtered: Option<InputFilter>,
+    /// The input filter job (`▶F`) and its filter.
+    filt_job: Option<(InputFilter, JobHandle<Result<Signal, String>>)>,
+    /// Refusal / failure of the input filter (shown in the lower bar until the next `▶F`).
+    filter_msg: Option<String>,
     /// What the window was opened on: an I/Q document is not demodulated (SA's FSK dem works
     /// on the phase-detector output in Hz).
     input: fsk::DemodInput,
@@ -558,6 +592,7 @@ impl FskWin {
             doc_title: title.to_string(),
             open: true,
             sel,
+            source: signal.clone(),
             signal,
             params: p,
             preset: MapPreset::Natural,
@@ -596,7 +631,12 @@ impl FskWin {
             lv_job: None,
             lv_wanted: None,
             disp_w: 600,
-            rrc_alpha: 0.5,
+            rrc_alpha: fsk::input_filter::DEFAULT_ALPHA,
+            filter_rrc: false,
+            filter_value: br,
+            filtered: None,
+            filt_job: None,
+            filter_msg: None,
             input,
             pd_pending: false,
         }
@@ -620,6 +660,9 @@ impl FskWin {
             bright: self.bright,
             display: self.display,
             rrc_alpha: self.rrc_alpha,
+            filter_rrc: self.filter_rrc,
+            filter_value: self.filter_value,
+            filtered: self.filtered,
         }
     }
 
@@ -644,10 +687,131 @@ impl FskWin {
         }
         self.display = st.display;
         if st.rrc_alpha.is_finite() {
-            self.rrc_alpha = st.rrc_alpha;
+            self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
+        }
+        self.filter_rrc = st.filter_rrc;
+        if st.filter_value.is_finite() && st.filter_value > 0.0 {
+            self.filter_value = st.filter_value;
+        } else {
+            // An older session: the dem's Br (the default at open).
+            self.filter_value = self.params.br;
+        }
+        // The filtered input is made again from the initial one (the demodulation waits for
+        // it); an older session works on the initial input.
+        self.reset_filter();
+        if let Some(f) = st.filtered {
+            self.start_filter(f);
         }
         self.dirty = self.input != fsk::DemodInput::Iq;
         self.tex_key = None;
+    }
+
+    /// The filter of the input filter group's controls (U-26).
+    pub fn filter_controls(&self) -> InputFilter {
+        InputFilter::from_controls(self.filter_rrc, self.filter_value, self.rrc_alpha)
+    }
+
+    /// Set the input filter group's controls (`rrc` = the check box, `value` = cut-off / Br,
+    /// `alpha` = RRC roll-off).
+    #[cfg(test)]
+    pub fn set_filter_controls(&mut self, rrc: bool, value: f64, alpha: f64) {
+        self.filter_rrc = rrc;
+        self.filter_value = value;
+        self.rrc_alpha = alpha;
+    }
+
+    /// The filter the dem's input was made with (`None` = the initial input).
+    #[cfg(test)]
+    pub fn filtered(&self) -> Option<InputFilter> {
+        self.filtered
+    }
+
+    /// The input filter's refusal / failure message, if any.
+    #[cfg(test)]
+    pub fn filter_message(&self) -> Option<&str> {
+        self.filter_msg.as_deref()
+    }
+
+    /// The input filter job runs.
+    #[cfg(test)]
+    pub fn filter_running(&self) -> bool {
+        self.filt_job.is_some()
+    }
+
+    /// `▶F` (U-26): run the group's filter on the initial input (never cumulative: a second
+    /// `▶F` replaces the first filter) as a cancellable job; the dem then demodulates the
+    /// filtered signal. A filter out of range (e.g. a Br below the RRC limit) is refused with
+    /// a message and nothing changes.
+    pub fn run_filter(&mut self) {
+        self.start_filter(self.filter_controls());
+    }
+
+    fn start_filter(&mut self, f: InputFilter) {
+        self.filter_msg = None;
+        if self.input == fsk::DemodInput::Iq {
+            self.filter_msg = Some("the input filter needs the phase detector output".into());
+            return;
+        }
+        if let Err(e) = f.check(self.source.info.sample_rate) {
+            self.filter_msg = Some(e);
+            return;
+        }
+        let (s, sel) = (self.source.clone(), self.sel);
+        self.filt_job = Some((
+            f,
+            sa_jobs::spawn("FSK input filter", move |ctx| {
+                let prog = crate::loader::job_progress(ctx, 1.0);
+                match fsk::filter_input(&s, &sel, &f, &prog) {
+                    Ok(y) => Ok(Ok(y)),
+                    Err(sa_analysis::ops::OpError::Cancelled) => Err(sa_jobs::Cancelled),
+                    Err(e) => Ok(Err(e.to_string())),
+                }
+            }),
+        ));
+    }
+
+    /// `■`: stop the input filter job (the input stays as it was).
+    pub fn cancel_filter(&mut self) {
+        if let Some((_, h)) = self.filt_job.take() {
+            h.cancel();
+            self.filter_msg = Some("Input filter stopped".into());
+        }
+    }
+
+    /// `↺` (U-26): back to the initial (unfiltered) input; a running filter job is stopped.
+    /// The dem demodulates the initial input again.
+    pub fn reset_filter(&mut self) {
+        if let Some((_, h)) = self.filt_job.take() {
+            h.cancel();
+        }
+        self.filter_msg = None;
+        if self.filtered.take().is_some() {
+            self.signal = self.source.clone();
+            self.dirty = self.input != fsk::DemodInput::Iq;
+            self.tex_key = None;
+        }
+    }
+
+    fn poll_filter(&mut self) {
+        let Some((f, h)) = &mut self.filt_job else {
+            return;
+        };
+        let f = *f;
+        let Some(o) = h.take_result() else {
+            return;
+        };
+        self.filt_job = None;
+        match o {
+            JobOutcome::Done(Ok(y)) => {
+                self.signal = y;
+                self.filtered = Some(f);
+                self.dirty = self.input != fsk::DemodInput::Iq;
+                self.tex_key = None;
+            }
+            JobOutcome::Done(Err(e)) => self.filter_msg = Some(e),
+            JobOutcome::Panicked(m) => self.filter_msg = Some(format!("internal error: {m}")),
+            JobOutcome::Cancelled => self.filter_msg = Some("Input filter stopped".into()),
+        }
     }
 
     /// The input check of the window (I/Q / plain real values / phase-detector output).
@@ -663,7 +827,7 @@ impl FskWin {
             || (self.lv_job.is_none()
                 && self.lv_wanted.is_some()
                 && self.lv_wanted == self.tex_key);
-        self.job.is_none() && !self.dirty && image_ok
+        self.job.is_none() && self.filt_job.is_none() && !self.dirty && image_ok
     }
 
     /// Window title (follows the number of levels).
@@ -723,6 +887,7 @@ impl FskWin {
     }
 
     fn poll(&mut self) {
+        self.poll_filter();
         if let Some(h) = &mut self.job
             && let Some(o) = h.take_result()
         {
@@ -868,8 +1033,12 @@ impl FskWin {
         {
             self.params.level_lines = None;
         }
-        if self.dirty {
+        // The demodulation waits for a running input filter (it then works on its output).
+        if self.dirty && self.filt_job.is_none() {
             self.start();
+        }
+        if self.filt_job.is_some() {
+            ui.ctx().request_repaint();
         }
         let bottom_h = 28.0;
         let h = (ui.available_height() - bottom_h).max(160.0);
@@ -914,7 +1083,7 @@ impl FskWin {
         let mut rect = None;
         let iq = self.input == fsk::DemodInput::Iq;
         let check = sa_analysis::ops::Operation::new(sa_analysis::ops::OpKind::PhaseDetector)
-            .check(&self.signal, doc_sel);
+            .check(&self.source, doc_sel);
         egui::Frame::new()
             .fill(if iq {
                 Color32::from_rgb(90, 20, 10)
@@ -976,39 +1145,9 @@ impl FskWin {
                 .show(ui, |ui| add(ui));
         };
         ui.horizontal(|ui| {
-            // Input filter group (as in SA; not available yet).
-            group(ui, &mut |ui| {
-                ui.add_enabled_ui(false, |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let mut on = false;
-                            ui.checkbox(&mut on, "RRC");
-                            // No input filter runs here, so no cut-off is shown (a number
-                            // would suggest one is applied).
-                            egui::ComboBox::from_id_salt(("fsk_rrc_cut", self.id))
-                                .selected_text("")
-                                .width(64.0)
-                                .show_ui(ui, |_| {});
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.rrc_alpha)
-                                    .min_decimals(2)
-                                    .max_decimals(2),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0)
-                                    .show_value(false),
-                            );
-                        });
-                    });
-                })
-                .response
-                .on_disabled_hover_text(
-                    "Input filter of the dem (LPF / RRC, SA 6.2.1.4): not available here — \
-                     filter in the WaveForm (▶LPF) before sending the fragment",
-                );
-            });
+            // Input filter group (U-26, SA 6.2.1.4): `RRC` + value combo, α + slider; ▶F in the
+            // lower bar runs it.
+            group(ui, &mut |ui| self.filter_group(ui));
             // BR field + spin columns.
             group(ui, &mut |ui| {
                 br_control(ui, self.id, &mut self.params.br);
@@ -1098,6 +1237,92 @@ impl FskWin {
             if self.job.is_some() {
                 ui.spinner();
             }
+        });
+    }
+
+    /// The input filter group (U-26): `RRC` check box (off = LPF) + editable value combo (LPF
+    /// cut-off or RRC Br, with a preset list and the dem's Br), under it α field + slider
+    /// (RRC only). Nothing runs until `▶F`.
+    fn filter_group(&mut self, ui: &mut egui::Ui) {
+        let sr = self.source.info.sample_rate;
+        let br = self.params.br;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.filter_rrc, "RRC").on_hover_text(
+                    "Input filter type: checked = RRC matched filter (the value is its Br, \
+                     α below), unchecked = LPF (the value is its cut-off). ▶F in the lower \
+                     bar runs it on the dem's input, ↺ returns to the initial input",
+                );
+                let rrc = self.filter_rrc;
+                let mut value = self.filter_value;
+                let (ch, r) = ui_kit::edit_combo(
+                    ui,
+                    ("fsk_filter", self.id),
+                    &mut value,
+                    |v| crate::plot_util::trim_num(v, 3),
+                    54.0,
+                    |ui, v| {
+                        if br < sr / 2.0
+                            && ui
+                                .selectable_label(
+                                    false,
+                                    format!("{} (Br)", crate::plot_util::fmt_freq_upto(br, 5)),
+                                )
+                                .clicked()
+                        {
+                            *v = br;
+                            ui.close();
+                        }
+                        for f in FILTER_LIST {
+                            if f < sr / 2.0
+                                && ui
+                                    .selectable_label(*v == f, crate::plot_util::trim_num(f, 0))
+                                    .clicked()
+                            {
+                                *v = f;
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                if rrc {
+                    r.on_hover_text(format!(
+                        "RRC mode: Br of the RRC matched filter, {} … Fd/2 Bd (type and press \
+                         Enter, or pick from the list; the dem's Br by default). ▶F runs the \
+                         zero-phase root-raised cosine, α {}, −3 dB at Br/2",
+                        fsk::input_filter::RRC_MIN_BR,
+                        crate::plot_util::trim_num(self.rrc_alpha, 2)
+                    ));
+                } else {
+                    r.on_hover_text(
+                        "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
+                         the dem's Br by default). ▶F runs the zero-phase Butterworth LPF",
+                    );
+                }
+                if ch && value.is_finite() {
+                    let hi = (sr / 2.0).max(1.0);
+                    self.filter_value = if rrc {
+                        value.clamp(fsk::input_filter::RRC_MIN_BR.min(hi), hi)
+                    } else {
+                        value.clamp(fsk::input_filter::LPF_MIN_HZ, (sr / 2.0 * 0.98).max(1.0))
+                    };
+                }
+            });
+            ui.add_enabled_ui(self.filter_rrc, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.rrc_alpha)
+                            .range(0.05..=1.0)
+                            .speed(0.01)
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text("RRC roll-off α (0.05 … 1)");
+                    ui.add(egui::Slider::new(&mut self.rrc_alpha, 0.05..=1.0).show_value(false))
+                        .on_hover_text("RRC roll-off α (0.05 … 1)");
+                });
+            })
+            .response
+            .on_disabled_hover_text("RRC roll-off α: check RRC first");
         });
     }
 
@@ -1749,34 +1974,45 @@ impl FskWin {
         }
     }
 
-    fn text_panel(&mut self, ui: &mut egui::Ui, size: Vec2, actions: &mut Vec<FskAction>) {
-        let header = {
-            let r = self.result.as_ref();
-            let lv = r.map_or(self.params.levels, |r| r.params.levels);
-            let br = r.map_or(self.params.br, |r| r.params.br);
-            let mut h = format!(
-                "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\nData as: {}\n",
-                crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
-                crate::plot_util::fmt_freq_upto(br, 5),
-                match self.format {
-                    BitFormat::Symbols => "Default map",
-                    BitFormat::Hex => "Raw",
-                    BitFormat::Bits => "Bits",
-                    BitFormat::Bytes => "Bytes (HEX)",
-                }
-            );
-            if let Some(r) = r
-                && r.params.auto_phase
-                && !r.timing.locked
-            {
-                h.push_str(&format!(
-                    "Clock line weak ({:.1} dB): check Br\n",
-                    r.timing.line_db
-                ));
+    /// Header of the text output panel (SA's `SA - MFSK dem` lines, plus `Filter: …` while
+    /// the input filter is applied, U-26).
+    pub(crate) fn header(&self) -> String {
+        let r = self.result.as_ref();
+        let lv = r.map_or(self.params.levels, |r| r.params.levels);
+        let br = r.map_or(self.params.br, |r| r.params.br);
+        let mut h = format!(
+            "SA - MFSK dem\nLevels: {lv}\nFd: {}\nBr: {}\n",
+            crate::plot_util::trim_num(self.signal.info.sample_rate, 3),
+            crate::plot_util::fmt_freq_upto(br, 5),
+        );
+        // The input filter in use (U-26).
+        if let Some(f) = self.filtered {
+            h.push_str(&format!("Filter: {}\n", f.label()));
+        }
+        h.push_str(&format!(
+            "Data as: {}\n",
+            match self.format {
+                BitFormat::Symbols => "Default map",
+                BitFormat::Hex => "Raw",
+                BitFormat::Bits => "Bits",
+                BitFormat::Bytes => "Bytes (HEX)",
             }
-            h.push_str("Data:\n");
-            h
-        };
+        ));
+        if let Some(r) = r
+            && r.params.auto_phase
+            && !r.timing.locked
+        {
+            h.push_str(&format!(
+                "Clock line weak ({:.1} dB): check Br\n",
+                r.timing.line_db
+            ));
+        }
+        h.push_str("Data:\n");
+        h
+    }
+
+    fn text_panel(&mut self, ui: &mut egui::Ui, size: Vec2, actions: &mut Vec<FskAction>) {
+        let header = self.header();
         let data = self.bits().map(|c| c.text.clone()).unwrap_or_default();
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter_at(rect).rect_filled(rect, 0.0, Color32::BLACK);
@@ -1870,7 +2106,8 @@ impl FskWin {
                 self.set_vzoom(self.vzoom / 1.5);
             }
             ui.add_space(6.0);
-            let busy = self.job.is_some();
+            let busy_filter = self.filt_job.is_some();
+            let busy = self.job.is_some() || busy_filter;
             let stats = self.result.as_ref().map_or_else(
                 || "no result yet".to_string(),
                 |r| {
@@ -1886,28 +2123,51 @@ impl FskWin {
                     )
                 },
             );
+            let frac = self
+                .filt_job
+                .as_ref()
+                .map_or(if busy { 0.5 } else { 0.0 }, |(_, h)| h.progress());
             ui.add(
-                egui::ProgressBar::new(if busy { 0.5 } else { 0.0 })
+                egui::ProgressBar::new(frac)
                     .desired_width(80.0)
                     .desired_height(12.0)
                     .corner_radius(0.0)
-                    .animate(busy),
+                    .animate(busy && !busy_filter),
             )
             .on_hover_text(stats);
             ui.add_space(6.0);
-            ui_kit::tool(
-                ui,
-                false,
-                "▶F",
-                "Start the input filter (SA): not available here — filter in the WaveForm",
+            // Input filter (U-26): ▶F runs it on the dem's input, ■ stops it, ↺ goes back to
+            // the initial input.
+            let can_filter = self.input != fsk::DemodInput::Iq && !busy_filter;
+            let run_tip = format!(
+                "Start the input filter ({}) on the dem's input; the dem then works on the \
+                 filtered signal",
+                self.filter_controls().label()
             );
-            ui_kit::tool(
-                ui,
-                false,
-                "↺",
-                "Back to the initial signal (SA): the window always works on the signal it was \
-                 opened with",
-            );
+            if ui_kit::tool(ui, can_filter, "▶F", &run_tip)
+                .on_disabled_hover_text(if busy_filter {
+                    "The input filter runs"
+                } else {
+                    "The input filter needs the phase detector output"
+                })
+                .clicked()
+            {
+                self.run_filter();
+            }
+            if ui_kit::tool(ui, busy_filter, "■", "Stop the input filter").clicked() {
+                self.cancel_filter();
+            }
+            let back = self.filtered.is_some() || busy_filter;
+            let back_tip = match self.filtered {
+                Some(f) => format!("Back to the initial signal (unfiltered; now {})", f.label()),
+                None => "Back to the initial signal (unfiltered)".to_string(),
+            };
+            if ui_kit::tool(ui, back, "↺", &back_tip)
+                .on_disabled_hover_text("Back to the initial signal: no filter applied")
+                .clicked()
+            {
+                self.reset_filter();
+            }
             ui.add_space(6.0);
             let has = self.result.is_some();
             if ui_kit::tool(
@@ -1922,6 +2182,9 @@ impl FskWin {
                 actions.push(FskAction::BitViewer(c.bits.clone(), self.title()));
             }
             ui.add_space(8.0);
+            if let Some(m) = &self.filter_msg {
+                ui.label(RichText::new(m).color(FILTER_ERR));
+            }
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).weak());
             }
@@ -3564,3 +3827,6 @@ mod tests {
 
 #[cfg(test)]
 mod u20_tester_tests;
+
+#[cfg(test)]
+mod u26_tests;

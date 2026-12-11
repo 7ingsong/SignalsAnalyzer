@@ -713,8 +713,25 @@ pub fn run_fsk_demod(
         p.level_lines = Some(v.context("bad --lines (comma-separated values)")?);
     }
     let sel = cli_selection(sr, time, None);
-    let r = fsk::demodulate(&d.signal, &sel, &p, &sa_dsp::no_progress)
-        .map_err(|e| op_error("Demodulation", e))?;
+    let filt = o
+        .input_filter
+        .as_deref()
+        .map(parse_input_filter)
+        .transpose()?;
+    let filtered = match &filt {
+        Some(f) => Some(
+            fsk::filter_input(&d.signal, &sel, f, &sa_dsp::no_progress)
+                .map_err(|e| op_error("Input filter", e))?,
+        ),
+        None => None,
+    };
+    let r = fsk::demodulate(
+        filtered.as_ref().unwrap_or(&d.signal),
+        &sel,
+        &p,
+        &sa_dsp::no_progress,
+    )
+    .map_err(|e| op_error("Demodulation", e))?;
     let map = BitMapping {
         gray: o.gray,
         invert: o.invert,
@@ -741,6 +758,7 @@ pub fn run_fsk_demod(
     if json {
         let v = serde_json::json!({
             "levels": levels,
+            "input_filter": filt.map(|f| f.label()),
             "symbols": r.symbols.len(),
             "bits": bits.len(),
             "lines": r.lines,
@@ -769,6 +787,9 @@ pub fn run_fsk_demod(
         br,
         bits.len()
     )?;
+    if let Some(f) = &filt {
+        writeln!(out, "  input filter: {}", f.label())?;
+    }
     writeln!(
         out,
         "  timing: {} phase {:.3} symbol, clock line {:.1} dB, tracked Br {:.4} Bd",
@@ -866,9 +887,37 @@ pub struct FskDemodOpts {
     /// FSK/MFSK: custom bits per level, e.g. `0:11,1:10,2:00,3:01` or `apco25`.
     #[arg(long)]
     pub map: Option<String>,
+    /// FSK/MFSK: input filter of the dem (U-26, the window's `RRC` group + ▶F) on the
+    /// fragment before the demodulation: `lpf=F` (zero-phase LPF, cut-off F Hz) or
+    /// `rrc=BR[,ALPHA]` (zero-phase RRC matched filter for BR Bd, roll-off α, default 0.5).
+    #[arg(long, value_name = "lpf=F|rrc=BR[,ALPHA]")]
+    pub input_filter: Option<String>,
     /// Manual clock phase (symbols); set from the PSK option of the same name.
     #[arg(skip)]
     pub clock_phase: f64,
+}
+
+/// Parse `--input-filter`: `lpf=F` or `rrc=BR[,ALPHA]`.
+pub fn parse_input_filter(s: &str) -> Result<fsk::InputFilter> {
+    let (k, v) = s
+        .split_once('=')
+        .with_context(|| format!("bad --input-filter '{s}' (lpf=F or rrc=BR[,ALPHA])"))?;
+    let num = |t: &str| -> Result<f64> {
+        t.trim()
+            .parse::<f64>()
+            .with_context(|| format!("bad number '{t}' in --input-filter"))
+    };
+    Ok(match k.trim().to_ascii_lowercase().as_str() {
+        "lpf" => fsk::InputFilter::Lpf { cutoff: num(v)? },
+        "rrc" => {
+            let (br, alpha) = match v.split_once(',') {
+                Some((b, a)) => (num(b)?, num(a)?),
+                None => (num(v)?, fsk::input_filter::DEFAULT_ALPHA),
+            };
+            fsk::InputFilter::Rrc { br, alpha }
+        }
+        _ => bail!("bad --input-filter '{s}' (lpf=F or rrc=BR[,ALPHA])"),
+    })
 }
 
 #[derive(Debug, Subcommand)]
@@ -1003,4 +1052,35 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
         writeln!(out, "{:>8} {s}", r * w)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// U-26: `--input-filter lpf=F | rrc=BR[,ALPHA]`.
+    #[test]
+    fn input_filter_parsing() {
+        assert_eq!(
+            parse_input_filter("lpf=1200").unwrap(),
+            fsk::InputFilter::Lpf { cutoff: 1200.0 }
+        );
+        assert_eq!(
+            parse_input_filter("RRC=75").unwrap(),
+            fsk::InputFilter::Rrc {
+                br: 75.0,
+                alpha: 0.5
+            }
+        );
+        assert_eq!(
+            parse_input_filter("rrc=75,0.35").unwrap(),
+            fsk::InputFilter::Rrc {
+                br: 75.0,
+                alpha: 0.35
+            }
+        );
+        for bad in ["lpf", "hpf=100", "rrc=x", "rrc=75,y"] {
+            assert!(parse_input_filter(bad).is_err(), "{bad}");
+        }
+    }
 }

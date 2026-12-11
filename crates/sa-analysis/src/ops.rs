@@ -1617,7 +1617,7 @@ impl Operation {
 
 /// The WF RRC filter needs at least 16 symbols within its longest length
 /// ([`sa_dsp::fir::rrc_fits`]): a Br too low for the sample rate is refused.
-fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
+pub(crate) fn rrc_rate_ok(sr: f64, br: f64) -> Result<(), String> {
     if sa_dsp::fir::rrc_fits(sr / br) {
         Ok(())
     } else {
