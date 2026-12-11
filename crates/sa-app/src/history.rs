@@ -300,8 +300,15 @@ impl History {
             return false;
         };
         let Some(kind) = EditKind::of(old, &now_state) else {
-            // Only the fixed H marker changed: no step, but the next step's `before` has it.
+            // Only the fixed H marker changed: no step, but the next step's `before` has it,
+            // and so does the `after` of the step that led here (its Redo brings it back).
             if old.wave_h_fixed != now_state.wave_h_fixed {
+                if let Some(UndoEntry::Edit { doc: d, after, .. }) = self.undo.back_mut()
+                    && *d == doc
+                    && **after == *old
+                {
+                    after.wave_h_fixed = now_state.wave_h_fixed;
+                }
                 self.committed.insert(doc, now_state);
             }
             return false;

@@ -617,9 +617,8 @@ fn pd_undo_of_a_hide_and_the_v_lock() {
 }
 
 /// A fix made right after an H step: Undo of that step turns the markers off, Redo brings
-/// them back. Observed: unfixed (the step's `after` predates the fix). A free made after a
-/// step and Undo of an unrelated (V) step: observed — the marker is fixed again. Both pinned
-/// and reported.
+/// them back fixed (the step's `after` takes the fix). A free made after a step and Undo of
+/// an unrelated (V) step: the marker stays free.
 #[test]
 fn pd_fix_vs_undo_redo_of_its_own_step() {
     let d = tmp("ownstep");
@@ -647,18 +646,18 @@ fn pd_fix_vs_undo_redo_of_its_own_step() {
     r.command(Command::Undo);
     assert_ne!(r.sel(pd).time, Some((2000, 6000)), "V step undone");
     let after_free_undo = r.wave(pd).h_fixed();
-    eprintln!(
-        "OBSERVED: Redo of own step → {after_redo:?}; free then Undo of V → {after_free_undo:?}"
-    );
     assert_eq!(
-        after_redo, None,
-        "observed: Redo of its own step brings it back unfixed"
-    );
-    assert_eq!(
-        after_free_undo,
+        after_redo,
         Some(1700.0),
-        "observed: Undo of an unrelated V step fixes a freed marker again"
+        "Redo of its own step brings it back fixed"
     );
+    assert_eq!(
+        after_free_undo, None,
+        "Undo of an unrelated V step leaves a freed marker free"
+    );
+    r.command(Command::Redo);
+    assert_eq!(r.sel(pd).time, Some((2000, 6000)), "V step redone");
+    assert_eq!(r.wave(pd).h_fixed(), None, "Redo leaves it free too");
     let _ = std::fs::remove_dir_all(&d);
 }
 

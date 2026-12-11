@@ -1031,11 +1031,14 @@ impl SaApp {
                 v.sono.set_settings(st);
             }
             if let Some(w) = v.wave.as_mut() {
+                // A step holds the fixed marker as it was when it was recorded (fixing /
+                // freeing is no step): it is taken only where the markers come back (they
+                // were off) or changed and lost their fix; otherwise a fix / free made
+                // since stays.
+                let was_off = w.h_markers() == [None, None];
+                let changed = w.h_markers() != s.wave_h;
                 w.set_h_markers(s.wave_h);
-                // The steps hold the fixed marker as it was when they were recorded (fixing
-                // is no step): a marker the user has fixed since stays fixed; only markers
-                // that lost it (e.g. turned off and back on) take the step's.
-                if w.h_fixed().is_none() {
+                if was_off || (changed && w.h_fixed().is_none()) {
                     w.set_h_fixed(s.wave_h_fixed);
                 }
             }
