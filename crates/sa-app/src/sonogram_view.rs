@@ -3343,7 +3343,12 @@ const EDGE_BAND: f32 = 10.0;
 /// scale, the left / right band with an H ▶ triangle → the frequency scale. Any other press,
 /// in a band too, is `None` = the plain plot (a rectangle / V / H selection, so a drag can
 /// start at the very edge). In a corner an H triangle wins unless a V triangle is there too.
-fn edge_zone(plot: Rect, p: Pos2, lines: &LinePos, fixed_x: Option<f32>) -> Option<Zone> {
+pub(crate) fn edge_zone(
+    plot: Rect,
+    p: Pos2,
+    lines: &LinePos,
+    fixed_x: Option<f32>,
+) -> Option<Zone> {
     if !plot.contains(p) {
         return None;
     }

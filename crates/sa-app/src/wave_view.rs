@@ -35,6 +35,15 @@
 //! lower toolbar raises the window of the signal before the WF processing chain instead of
 //! undoing in place.
 //!
+//! H markers on a Hz scale (U-25, phase-detector output): the window's own pair of H markers
+//! (the frequencies of the output, not the document's sonogram H markers), worked as the
+//! sonogram's ([`crate::markers`]): none on open; a left-drag rectangle in the plot sets V and
+//! H in one motion (an axis moved ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift
+//! / right-drag a new H pair, the left band of the ▶ triangles and the Hz scale move one
+//! marker (on its triangle) or both (between them), a double-click hides / shows V and H;
+//! Undo covers them, sessions keep them. Sum's histogram, Count freqs and FSK dem use this
+//! pair ([`HistPanel`]); a plain WF keeps Sum's own H-marker handling.
+//!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
 //! list of the strongest ACF peaks with their lag and 1/lag.
 //!
@@ -56,6 +65,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::markers::{Drag as MDrag, LinePos, PICK_PX, Zone};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
@@ -270,6 +280,12 @@ pub struct WaveView {
     drag: Option<Drag>,
     /// V markers hidden by a double-click (U-2).
     marker_stash: Option<(usize, usize)>,
+    /// The H-marker part of a drag on a Hz scale (U-25): a new pair / one marker
+    /// ([`MDrag::H`]), both ([`MDrag::MoveH`]) or the V × H rectangle ([`MDrag::Rect`], its V
+    /// side run by the V-marker drag).
+    h_drag: Option<MDrag>,
+    /// V and H markers hidden by a double-click on a Hz scale (U-25; `freq` = the H pair).
+    h_stash: Option<Selection>,
     /// The locked (red) V marker, as its sample position.
     locked: Option<usize>,
     /// Where the locked marker was on the screen when it was locked (fraction of the plot
@@ -315,6 +331,9 @@ pub struct WaveView {
     visible_px: f64,
     /// The plot rectangle of the last frame (tests).
     last_canvas: Rect,
+    /// The vertical mapping of the last frame (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_ym: Option<YMap>,
     /// The X, Y and CCF-overlay scale ticks of the last frame (U-21; empty without scales,
     /// the third without a CCF overlay). The buffers are reused from frame to frame.
     last_ticks: [Vec<crate::scales::Tick>; 3],
@@ -449,6 +468,8 @@ impl WaveView {
             fullscreen: false,
             drag: None,
             marker_stash: None,
+            h_drag: None,
+            h_stash: None,
             locked: None,
             locked_frac: f64::NAN,
             other_fixed: None,
@@ -472,6 +493,7 @@ impl WaveView {
             visible: (0, len),
             visible_px: 800.0,
             last_canvas: Rect::NOTHING,
+            last_ym: None,
             last_ticks: [Vec::new(), Vec::new(), Vec::new()],
             last_labels: [Vec::new(), Vec::new(), Vec::new()],
             last_info: None,
@@ -567,7 +589,7 @@ impl WaveView {
             .collect();
         self.refined_key = None;
         self.sum = st.sum && self.mode == WaveMode::Signal;
-        self.hist.markers = st.hist_markers;
+        self.hist.set_markers(st.hist_markers);
         self.info = st.info;
         self.locked = st.locked.filter(|&p| p <= self.len);
         self.locked_frac = st.locked_frac.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
@@ -892,10 +914,148 @@ impl WaveView {
 
     /// Markers of the histogram (for the demodulators, W-6).
     pub fn hist_markers(&self) -> Option<(f64, f64)> {
-        match self.hist.markers {
-            [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
-            _ => None,
+        self.hist.pair()
+    }
+
+    /// The window's H markers as stored (Undo, U-25): Sum's / the phase detector's pair.
+    pub fn h_markers(&self) -> [Option<f64>; 2] {
+        self.hist.markers
+    }
+
+    /// Set the H markers (Undo / Redo, U-25).
+    pub fn set_h_markers(&mut self, m: [Option<f64>; 2]) {
+        self.hist.set_markers(m);
+    }
+
+    /// The H markers work as the sonogram's (U-25): a WF of a phase-detector output (Hz).
+    fn h_mode(&self) -> bool {
+        self.hz_scale && self.mode == WaveMode::Signal
+    }
+
+    /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
+    /// the locked V marker (its red edge mark off screen).
+    fn line_pos(
+        &self,
+        sel: &Selection,
+        ym: YMap,
+        x_of: &impl Fn(f64) -> f32,
+    ) -> (LinePos, Option<f32>) {
+        let lines = LinePos {
+            v: sel.time.map(|(s, e)| (x_of(s as f64), x_of(e as f64))),
+            h: self.hist.pair().map(|(lo, hi)| (ym.y(lo), ym.y(hi))),
+        };
+        let fixed_x = self.locked.map(|l| marker_x(ym.rect, x_of(l as f64), true));
+        (lines, fixed_x)
+    }
+
+    /// Value at screen `y`, clamped to the plot (the H markers stay where they can be seen).
+    fn h_value(ym: YMap, y: f32) -> f64 {
+        ym.v(y.clamp(ym.rect.top(), ym.rect.bottom()))
+    }
+
+    /// Range a pair moved as a whole stays in: the visible values, widened to the pair.
+    fn h_full(&self, ym: YMap) -> (f64, f64) {
+        let (lo, hi) = (
+            Self::h_value(ym, ym.rect.bottom()),
+            Self::h_value(ym, ym.rect.top()),
+        );
+        match self.hist.pair() {
+            Some((a, b)) => (lo.min(a), hi.max(b)),
+            None => (lo, hi),
         }
+    }
+
+    /// Mouse handling of the H markers on a Hz scale (U-25), as the sonogram's: right click
+    /// on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in the plot →
+    /// a new pair; a left drag on the Hz scale, or in the left / right band on a triangle or
+    /// between the two (the sonogram's [`crate::sonogram_view::edge_zone`]) → that marker /
+    /// both / a new pair (U-5). A fixed marker anchors every H drag. The rectangle drag is
+    /// started with the V markers in [`Self::canvas`]. `true`: the pointer action is the H
+    /// markers'.
+    fn h_input(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        yresp: Option<&egui::Response>,
+        ym: YMap,
+        sel: &Selection,
+        x_of: &impl Fn(f64) -> f32,
+    ) -> bool {
+        if self.h_drag.is_some() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        {
+            self.h_drag = None;
+        }
+        if resp.secondary_clicked()
+            && let Some(pp) = resp.interact_pointer_pos()
+            && self.hist.toggle_fixed_at(ym, pp)
+        {
+            return true;
+        }
+        let (lines, fixed_x) = self.line_pos(sel, ym, x_of);
+        let (press, shift, command) = ui.input(|i| {
+            (
+                i.pointer.press_origin(),
+                i.modifiers.shift,
+                i.modifiers.command,
+            )
+        });
+        let anchor = self.hist.fixed_value();
+        let local = Selection {
+            time: None,
+            freq: self.hist.pair(),
+        };
+        let full = self.h_full(ym);
+        // A press on the fixed marker itself (its ▶ triangle, its place on the Hz scale) does
+        // nothing, as in Sum (D-20): the drag is swallowed ([`MDrag::Pan`] moves no marker).
+        let on_scale = |p: Pos2| match anchor {
+            Some(a) if (ym.y(a) - p.y).abs() <= PICK_PX => MDrag::Pan,
+            Some(a) => MDrag::H(a),
+            None => crate::markers::begin_scale(
+                &local,
+                Zone::FreqAxis,
+                crate::markers::scale_hit(lines.h, p.y, PICK_PX),
+                0,
+                Self::h_value(ym, p.y),
+                0,
+                full,
+            ),
+        };
+        let started = if resp.drag_started_by(PointerButton::Secondary)
+            || (shift && resp.drag_started_by(PointerButton::Primary))
+        {
+            press
+                .or(resp.interact_pointer_pos())
+                .map(|p| MDrag::H(anchor.unwrap_or(Self::h_value(ym, p.y))))
+        } else if let Some(r) = yresp.filter(|r| r.drag_started_by(PointerButton::Primary)) {
+            press.or(r.interact_pointer_pos()).map(on_scale)
+        } else if resp.drag_started_by(PointerButton::Primary) && !command {
+            press.or(resp.interact_pointer_pos()).and_then(|p| {
+                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x)
+                    == Some(Zone::FreqAxis))
+                .then(|| on_scale(p))
+            })
+        } else {
+            None
+        };
+        if let Some(d) = started {
+            self.h_drag = Some(d);
+            // New markers: a double-click no longer brings back the old ones.
+            self.marker_stash = None;
+            self.h_stash = None;
+        }
+        let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
+            return false;
+        };
+        let dragging = resp.dragged() || yresp.is_some_and(egui::Response::dragged);
+        if dragging && let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let out = crate::markers::update_moved(d, local, 0, Self::h_value(ym, p.y), None);
+            self.hist.set_pair(out.freq);
+            ui.ctx().request_repaint();
+        }
+        if resp.drag_stopped() || yresp.is_some_and(egui::Response::drag_stopped) {
+            self.h_drag = None;
+        }
+        true
     }
 
     /// Grid size found by Count freqs.
@@ -1483,7 +1643,7 @@ impl WaveView {
                     true,
                     "FSK dem",
                     "Send the V fragment (whole signal without V markers) to the FSK-2 / MFSK \
-                     demodulator (W-6); levels from Count freqs (else 2), the Sum H markers \
+                     demodulator (W-6); levels from Count freqs (else 2), the window's H markers \
                      become its level markers. It works on the phase-detector output (Hz); an \
                      I/Q signal is not demodulated — the window offers the Phase detector",
                 )
@@ -1708,13 +1868,15 @@ impl WaveView {
                 Sense::click_and_drag(),
             )
         });
-        let yresp = yaxis.map(|a| {
-            ui.interact(
-                a,
-                egui::Id::unique(("wf_yscale", self.salt)),
-                Sense::click(),
-            )
-        });
+        // On a Hz scale the Y scale works the H markers (U-25, as the sonogram's frequency
+        // scale).
+        let ysense = if self.h_mode() {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let yresp =
+            yaxis.map(|a| ui.interact(a, egui::Id::unique(("wf_yscale", self.salt)), ysense));
         let on_scale =
             |r: &Option<egui::Response>, f: fn(&egui::Response) -> bool| r.as_ref().is_some_and(f);
         let scale_hovered =
@@ -1962,6 +2124,7 @@ impl WaveView {
             self.hist.draw_markers(&p, ym);
         }
         self.last_canvas = rect;
+        self.last_ym = Some(ym);
         // ACF peaks (lag mode).
         if self.mode == WaveMode::Lag {
             for (k, pk) in self.peaks.iter().take(3).enumerate() {
@@ -2024,9 +2187,12 @@ impl WaveView {
             .or_else(|| tr.and_then(egui::Response::interact_pointer_pos))
             .or(resp.hover_pos())
             .or_else(|| tr.and_then(egui::Response::hover_pos));
-        let hist_took = (self.sum || self.hz_scale)
-            && self.mode == WaveMode::Signal
-            && self.hist.interact(ui, &resp, ym);
+        let h_mode = self.h_mode();
+        let hist_took = if h_mode {
+            self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of)
+        } else {
+            self.sum && self.mode == WaveMode::Signal && self.hist.interact(ui, &resp, ym)
+        };
         let locked = self.locked;
         let near_marker = |x: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
@@ -2096,6 +2262,14 @@ impl WaveView {
                 // The X scale under the plot works the same way (U-21).
                 let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
+                // On a Hz scale (U-25) a press in the plot that does not grab the V markers
+                // (a triangle, between them in the band, the X scale) is the V × H
+                // rectangle, as in the sonogram; its V side is this drag.
+                let between = sel
+                    .time
+                    .is_some_and(|(s, e)| pp.x > x_of(s as f64) && pp.x < x_of(e as f64));
+                let rect_drag =
+                    h_mode && !scale_drag && !(in_band && (on_tri.is_some() || between));
                 self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
                     (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
@@ -2109,12 +2283,29 @@ impl WaveView {
                     }
                     _ => Some(one(at)),
                 };
-                // The moved markers leave their peaks (U-23): their refinements go.
+                // The moved markers leave their peaks (U-23): their refinements go (a
+                // rectangle: once it moves the V markers).
                 self.drag_to = None;
                 match self.drag {
+                    _ if rect_drag => {}
                     Some(Drag { fixed, both: None }) => self.refined.retain(|(k, _)| *k == fixed),
                     _ => self.refined.clear(),
                 }
+                self.h_drag = match self.drag {
+                    Some(Drag { fixed, both: None }) if rect_drag => {
+                        self.h_stash = None;
+                        Some(MDrag::Rect {
+                            s0: fixed,
+                            f0: self.hist.fixed_value().unwrap_or(Self::h_value(ym, pp.y)),
+                            orig: Selection {
+                                time: sel.time,
+                                freq: self.hist.pair(),
+                            },
+                            scale: None,
+                        })
+                    }
+                    _ => None,
+                };
             }
             if (resp.dragged_by(PointerButton::Primary)
                 || tr.is_some_and(|r| r.dragged_by(PointerButton::Primary)))
@@ -2139,10 +2330,41 @@ impl WaveView {
                         );
                         sel.with_time(a.round() as usize, b.round() as usize)
                     }
-                    None => {
-                        self.drag_to = Some(to);
-                        sel.with_time(d.fixed, to)
-                    }
+                    None => match self.h_drag {
+                        // The V × H rectangle (U-25): an axis moved ≤ MIN_RECT_PX keeps its
+                        // markers.
+                        Some(r @ MDrag::Rect { orig, .. }) => {
+                            let moved = ui
+                                .input(|i| i.pointer.press_origin())
+                                .map(|o| (pp.x - o.x, pp.y - o.y));
+                            let local = Selection {
+                                time: sel.time,
+                                freq: self.hist.pair(),
+                            };
+                            let out = crate::markers::update_moved(
+                                r,
+                                local,
+                                to,
+                                Self::h_value(ym, pp.y),
+                                moved,
+                            );
+                            self.hist.set_pair(out.freq);
+                            if out.time != orig.time {
+                                self.drag_to = Some(to);
+                                self.refined.retain(|(k, _)| *k == d.fixed);
+                            } else {
+                                self.drag_to = None;
+                            }
+                            Selection {
+                                time: out.time,
+                                ..*sel
+                            }
+                        }
+                        _ => {
+                            self.drag_to = Some(to);
+                            sel.with_time(d.fixed, to)
+                        }
+                    },
                 };
                 ui.ctx().request_repaint();
             }
@@ -2164,15 +2386,26 @@ impl WaveView {
                 }
                 self.drag = None;
                 self.drag_to = None;
+                self.h_drag = None;
             }
         }
         if let Some((a, b)) = unlocked_to {
             *sel = sel.with_time(a, b);
         }
-        // Double-click in the plot: this window's V markers off, again: back on (U-2). The
-        // H markers (not shown here) stay.
+        // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
+        // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
         if resp.double_clicked() {
-            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
+            if h_mode {
+                let mut local = Selection {
+                    time: sel.time,
+                    freq: self.hist.pair(),
+                };
+                crate::markers::toggle(&mut local, &mut self.h_stash);
+                sel.time = local.time;
+                self.hist.set_pair(local.freq);
+            } else {
+                crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
+            }
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2189,8 +2422,18 @@ impl WaveView {
             }
         }
         let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
+        let dragging = dragging || yresp.as_ref().is_some_and(egui::Response::dragged);
         let scale_hover = tr.and_then(egui::Response::hover_pos);
-        self.set_cursor(ui, &resp, scale_hover, dragging, sel, ym, x_of);
+        let yscale_hover = yresp.as_ref().and_then(egui::Response::hover_pos);
+        self.set_cursor(
+            ui,
+            &resp,
+            (scale_hover, yscale_hover),
+            dragging,
+            sel,
+            ym,
+            x_of,
+        );
         self.view = Some(v);
         // Double-click on a scale: the full view (U-10, as the other windows' scales).
         if on_scale(&tresp, egui::Response::double_clicked)
@@ -2417,21 +2660,45 @@ impl WaveView {
     /// NotAllowed on the locked (red) marker (also at its edge mark off screen), grab in the top
     /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
     /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
-    /// markers). Uses the same pick distances as the mouse handling in [`Self::canvas`].
+    /// markers). On a Hz scale (U-25) the left / right band and the Hz scale (`scale_hover.1`)
+    /// as the sonogram's frequency scale: grab between the H markers, resize-vertical on one
+    /// or elsewhere. Uses the same pick distances as the mouse handling in [`Self::canvas`].
     #[allow(clippy::too_many_arguments)]
     fn set_cursor(
         &self,
         ui: &egui::Ui,
         resp: &egui::Response,
-        scale_hover: Option<Pos2>,
+        scale_hover: (Option<Pos2>, Option<Pos2>),
         dragging: bool,
         sel: &Selection,
         ym: YMap,
         x_of: impl Fn(f64) -> f32,
     ) {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
-        let hist_on = (self.sum || self.hz_scale) && self.mode == WaveMode::Signal;
+        let (scale_hover, yscale_hover) = scale_hover;
+        let h_mode = self.h_mode();
+        let hist_on = self.sum && self.mode == WaveMode::Signal && !h_mode;
         let rect = self.last_canvas;
+        // The H markers' scale (U-25): NotAllowed on the fixed marker; a drag between the
+        // markers moves both, elsewhere one / a new pair (with a fixed one: the other).
+        let fixed_y = self.hist.fixed_value().map(|v| ym.y(v));
+        let h_scale = |p: Pos2| {
+            if fixed_y.is_some_and(|y| (y - p.y).abs() <= PICK_PX) {
+                return PlotHit::Locked;
+            }
+            let pair = self.hist.pair().map(|(lo, hi)| (ym.y(lo), ym.y(hi)));
+            match crate::markers::scale_hit(pair, p.y, PICK_PX) {
+                crate::markers::ScaleHit::Between if fixed_y.is_none() => PlotHit::Pair,
+                _ => PlotHit::HMarker,
+            }
+        };
+        let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.command);
+        let h_hit = yscale_hover.filter(|_| h_mode).map(h_scale).or_else(|| {
+            let p = resp.hover_pos().filter(|_| h_mode && plain)?;
+            let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
+            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x) == Some(Zone::FreqAxis))
+                .then(|| h_scale(p))
+        });
         // The X scale (U-21) as the sonogram's time scale: NotAllowed on the locked marker,
         // resize on a marker and elsewhere (a drag sets a new pair, or with a locked marker
         // the other end), grab between the markers (a drag moves both).
@@ -2446,7 +2713,7 @@ impl WaveView {
                 _ => PlotHit::VMarker,
             }
         });
-        let hit = scale_hit.or_else(|| {
+        let hit = h_hit.or(scale_hit).or_else(|| {
             resp.hover_pos().map(|pp| {
                 if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
                     return if fixed {
@@ -2480,8 +2747,21 @@ impl WaveView {
                 }
             })
         });
+        // A press on the fixed H marker (no drag, U-25): NotAllowed until the release.
+        let hit = if dragging && matches!(self.h_drag, Some(MDrag::Pan)) {
+            Some(PlotHit::Locked)
+        } else {
+            hit
+        };
         let drag = if hist_on && self.hist.dragging() {
             Some(PlotDrag::HMarker)
+        } else if let Some(d) = self.h_drag.filter(|_| dragging) {
+            match d {
+                MDrag::Pan => None,
+                MDrag::MoveH { .. } => Some(PlotDrag::Pair),
+                MDrag::Rect { .. } => Some(PlotDrag::Select),
+                _ => Some(PlotDrag::HMarker),
+            }
         } else {
             self.drag.filter(|_| dragging).map(|d| match d.both {
                 Some(_) => PlotDrag::Pair,
@@ -2606,6 +2886,12 @@ fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
     }
     out
 }
+
+#[cfg(test)]
+mod u25_tests;
+
+#[cfg(test)]
+mod u25_tester_tests;
 
 #[cfg(test)]
 mod tests {

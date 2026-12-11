@@ -1,0 +1,249 @@
+//! U-25: H markers in the phase-detector WF window on the whole app — none on open, a
+//! rectangle drag sets them (not the document's sonogram H markers), Undo / Redo, sessions.
+
+use super::*;
+use crate::history::DocState;
+use crate::loader::LoadSource;
+use egui::{Event, Modifiers, PointerButton, Pos2};
+use std::time::{Duration, Instant};
+
+const SR: f64 = 8000.0;
+
+struct Run {
+    a: SaApp,
+    time: f64,
+}
+
+impl Run {
+    fn new() -> Run {
+        Run {
+            a: SaApp::with_context(egui::Context::default(), None, Default::default()),
+            time: 0.0,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.03;
+        let ctx = self.a.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut f = eframe::Frame::_new_kittest();
+        let out = ctx.run_ui(input, |ui| eframe::App::ui(&mut self.a, ui, &mut f));
+        out.drop_without_applying_deltas();
+    }
+
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.frame(Vec::new());
+        }
+    }
+
+    fn pump(&mut self, what: &str, done: impl Fn(&SaApp) -> bool) {
+        let t0 = Instant::now();
+        loop {
+            self.a.poll_jobs();
+            if done(&self.a) && self.a.jobs.is_empty() {
+                return;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "{what}: timed out; errors {:?}",
+                self.a.errors
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(&mut self, path: &Path) -> DocId {
+        let n = self.a.graph.len();
+        self.a
+            .start_load(path.to_path_buf(), LoadSource::Wav(ChannelSelection::LEFT));
+        self.pump("open", |a| a.graph.len() == n + 1);
+        *self.a.graph.ids().last().unwrap()
+    }
+
+    fn wave(&mut self, id: DocId) -> &mut WaveView {
+        self.a.views.get_mut(&id).unwrap().wave.as_mut().unwrap()
+    }
+
+    /// Frames until the WF window of `id` has its overview (the vertical mapping).
+    fn settle(&mut self, id: DocId) {
+        let t0 = Instant::now();
+        loop {
+            self.frames(1);
+            if self.wave(id).is_settled() {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "WF overview");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.frames(4);
+    }
+
+    /// A left drag from `p0` to `p1` in five steps.
+    fn drag(&mut self, p0: Pos2, p1: Pos2) {
+        let btn = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(p0)]);
+        self.frame(vec![btn(p0, true)]);
+        for k in 1..=5 {
+            self.frame(vec![Event::PointerMoved(p0 + (p1 - p0) * (k as f32 / 5.0))]);
+        }
+        self.frame(vec![btn(p1, false)]);
+        self.frames(2);
+    }
+
+    fn command(&mut self, c: Command) {
+        self.time += 2.0 * crate::history::COALESCE_SECS;
+        self.frames(1);
+        let ctx = self.a.ctx.clone();
+        self.a.run_command(&ctx, c);
+        self.frames(2);
+    }
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sa-u25-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// FSK-2 at 1300 / 1700 Hz → phase detector, opened as a WF window.
+fn pd_window(r: &mut Run, d: &Path) -> (DocId, DocId) {
+    let p = sa_gen::FskParams {
+        sample_rate: SR,
+        carrier: 1500.0,
+        shift: 400.0,
+        levels: 2,
+        baud: 50.0,
+        len: 16_000,
+        amp: 0.5,
+        complex: false,
+        seed: 5,
+    };
+    let x = sa_gen::add_awgn(&sa_gen::fsk(&p), 25.0, 6);
+    let path = d.join("fsk.wav");
+    sa_io::write_wav_file_meta(&path, &x, SR, sa_io::WavSampleFormat::Float32, None).unwrap();
+    let src = r.open(&path);
+    r.frames(2);
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default()
+        .with_time(0, 16_000)
+        .with_freq(1000.0, 2000.0);
+    let n = r.a.graph.len();
+    r.a.start_op(src, Operation::new(OpKind::PhaseDetector), OpenAs::Wave);
+    r.pump("phase detector", |a| a.graph.len() == n + 1);
+    let pd = *r.a.graph.ids().last().unwrap();
+    r.frames(3);
+    r.settle(pd);
+    (src, pd)
+}
+
+/// No markers on open; a rectangle drag in the plot sets V and the window's H markers (the
+/// document's sonogram H markers stay off); Undo / Redo cover the H markers; a session keeps
+/// them.
+#[test]
+fn rectangle_drag_undo_redo_and_session() {
+    let d = tmp("wf");
+    let mut r = Run::new();
+    let (_, pd) = pd_window(&mut r, &d);
+    assert!(r.wave(pd).hz_scale, "Hz scale after the phase detector");
+    assert_eq!(r.wave(pd).h_markers(), [None, None], "no H markers on open");
+    let freq0 = r.a.graph.get(pd).unwrap().selection.freq;
+
+    let rect = r.wave(pd).plot_rect();
+    let p0 = rect.left_top() + egui::vec2(rect.width() * 0.3, rect.height() * 0.3);
+    let p1 = rect.left_top() + egui::vec2(rect.width() * 0.6, rect.height() * 0.7);
+    r.drag(p0, p1);
+    let (lo, hi) = r
+        .wave(pd)
+        .hist_markers()
+        .expect("H markers set by the rectangle");
+    assert!(hi - lo > 1.0, "{lo}..{hi}");
+    let sel = r.a.graph.get(pd).unwrap().selection;
+    assert!(sel.time.is_some(), "V markers set too");
+    assert_eq!(sel.freq, freq0, "the document's H markers are not these");
+    let set = r.wave(pd).h_markers();
+
+    // Undo: markers (V and H) back to before; Redo: again.
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_markers(), [None, None], "Undo");
+    r.command(Command::Redo);
+    assert_eq!(r.wave(pd).h_markers(), set, "Redo");
+
+    // A change of the H markers alone is one more Undo step.
+    let m = [Some(1300.0), Some(1700.0)];
+    r.wave(pd).set_h_markers(m);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_markers(), set, "Undo of the H change");
+    r.command(Command::Redo);
+    assert_eq!(r.wave(pd).h_markers(), m);
+    // FSK dem / Count freqs take this pair.
+    assert_eq!(r.wave(pd).hist_markers(), Some((1300.0, 1700.0)));
+
+    // Session round trip.
+    let snap = r.a.session_snapshot();
+    let choices = snap
+        .sources
+        .iter()
+        .map(|s| sa_session::SourceChoice::Use(s.path.clone()))
+        .collect();
+    let mut s = Run::new();
+    s.a.restore_session(snap, choices);
+    s.pump("restore", |a| {
+        a.graph.len() == 2 && a.views.values().any(|v| v.wave.is_some())
+    });
+    s.frames(4);
+    let pd2 = *s.a.graph.ids().last().unwrap();
+    assert_eq!(
+        s.wave(pd2).h_markers(),
+        m,
+        "the session keeps the H markers"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Undo / Redo of an H-marker step on a closed WF document writes the pair into its record:
+/// reopening it shows that pair.
+#[test]
+fn closed_record_keeps_the_h_markers() {
+    let d = tmp("closed");
+    let mut r = Run::new();
+    let (_, pd) = pd_window(&mut r, &d);
+    r.wave(pd).set_h_markers([Some(1300.0), Some(1700.0)]);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    r.a.close_docs(&[pd], Some("close pd".into()));
+    r.frames(2);
+    assert!(!r.a.graph.contains(pd));
+    let st = DocState {
+        selection: r.a.history.closed[&pd].record.selection,
+        wave_h: [Some(1250.0), Some(1750.0)],
+        sono: None,
+    };
+    assert!(r.a.apply_state(pd, &st));
+    let view = &r.a.history.closed[&pd].record.view;
+    assert_eq!(
+        view["wave"]["hist_markers"],
+        serde_json::json!([1250.0, 1750.0])
+    );
+    // Undo of the close reopens it with that pair.
+    r.command(Command::Undo);
+    r.pump("reopen", |a| a.graph.contains(pd) && !a.history.busy());
+    r.frames(3);
+    assert_eq!(r.wave(pd).h_markers(), [Some(1250.0), Some(1750.0)]);
+    let _ = std::fs::remove_dir_all(&d);
+}

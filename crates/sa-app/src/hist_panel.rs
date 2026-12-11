@@ -11,6 +11,10 @@
 //!   (or Shift-drag) sets them, a marker is dragged by its triangle (as in SA, U-13: a press on
 //!   the line inside the plot does not grab it); right-click on a triangle fixes the
 //!   marker (green → red) — only one marker can be fixed, a fixed marker does not move (D-20).
+//!   On a Hz scale (phase-detector output) this is the one H-marker pair of the WF window,
+//!   worked like the sonogram's H markers by [`crate::wave_view`] (U-25: rectangle drag, the
+//!   left band and the Hz scale, double-click, Undo); [`HistPanel::interact`] is the mouse
+//!   handling of Sum on a plain WF.
 //! * Count freqs (popup of the plot) runs in a job; the result is a small floating label
 //!   `Freq grid: N / Delta: Δf Hz` that can be moved with the mouse and is removed by a right
 //!   click, with −/+ (manual correction, D-23) and `Set n-Ary`. The fitted grid is drawn over
@@ -380,6 +384,56 @@ impl HistPanel {
         self.draw_markers(p, m);
     }
 
+    /// The H markers as `(lower, upper)` when both are set.
+    pub fn pair(&self) -> Option<(f64, f64)> {
+        match self.markers {
+            [Some(a), Some(b)] => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+
+    /// Value of the fixed (red) H marker.
+    pub fn fixed_value(&self) -> Option<f64> {
+        self.fixed.and_then(|i| self.markers[i])
+    }
+
+    /// Set the H markers to `p` (lower, upper; `None`: off). The fixed marker stays fixed
+    /// when a marker keeps its value; a change clears the Count freqs result (it was fitted
+    /// between the old markers).
+    pub fn set_pair(&mut self, p: Option<(f64, f64)>) {
+        self.set_markers(match p {
+            Some((a, b)) => [Some(a.min(b)), Some(a.max(b))],
+            None => [None, None],
+        });
+    }
+
+    /// [`Self::set_pair`] with the raw marker values (Undo / Redo, sessions); non-finite
+    /// values are dropped.
+    pub fn set_markers(&mut self, m: [Option<f64>; 2]) {
+        let m = m.map(|v| v.filter(|v| v.is_finite()));
+        if m == self.markers {
+            return;
+        }
+        let fv = self.fixed_value();
+        self.fixed = fv.and_then(|f| m.iter().position(|v| *v == Some(f)));
+        self.markers = m;
+        self.manual = None;
+        self.result = None;
+    }
+
+    /// Right click at `p`: on the ▶ triangle of an H marker (within [`TRI_W`] of the left
+    /// edge) it fixes the marker, or frees the fixed one (D-20). `true` when it hit one.
+    pub fn toggle_fixed_at(&mut self, m: YMap, p: Pos2) -> bool {
+        if p.x > m.rect.left() + TRI_W {
+            return false;
+        }
+        let Some(i) = self.near(m, p.y) else {
+            return false;
+        };
+        self.fixed = if self.fixed == Some(i) { None } else { Some(i) };
+        true
+    }
+
     /// Draw only the H markers (phase-detector WF outside Sum, spec §4.3).
     pub fn draw_markers(&self, p: &egui::Painter, m: YMap) {
         let rect = m.rect;
@@ -437,15 +491,14 @@ impl HistPanel {
         let mut mine = false;
         if resp.secondary_clicked()
             && let Some(pp) = pointer
-            && pp.x <= m.rect.left() + TRI_W
-            && let Some(i) = self.near(m, pp.y)
+            && self.toggle_fixed_at(m, pp)
         {
-            self.fixed = if self.fixed == Some(i) { None } else { Some(i) };
             return true;
         }
         let new_pair = resp.drag_started_by(egui::PointerButton::Secondary)
             || (shift && resp.drag_started_by(egui::PointerButton::Primary));
-        if let Some(pp) = pointer
+        // The press position decides (egui reports the drag a few points later).
+        if let Some(pp) = ui.input(|i| i.pointer.press_origin()).or(pointer)
             && (new_pair || resp.drag_started_by(egui::PointerButton::Primary))
         {
             let v = m.v(pp.y);

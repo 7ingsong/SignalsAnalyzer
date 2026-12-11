@@ -316,7 +316,7 @@ own Info state and does not change Options ▸ Info by default.
 | Left-drag on the frequency scale | The same for the H markers |
 | Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (10 points each) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
 | Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll and never moves by a drag (also with Shift or ⌘): a drag on its triangle, between the triangles or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
-| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; after the phase detector V and H, otherwise the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
@@ -568,6 +568,27 @@ and |z| for I/Q signals) with:
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
 
+**H markers after the phase detector.** A WF window of a phase-detector output (values in Hz)
+has its own pair of H markers, worked with the mouse as the sonogram's (see the mouse table of
+the sonogram). They are the frequencies of this window's output, not the sonogram H markers of
+the document. The window opens without them; they appear when you select:
+
+| Action | Effect |
+|---|---|
+| Left-drag in the plot | The dragged rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing |
+| Shift + left-drag or right-drag | New H markers; the V markers stay |
+| Left-drag in the left band (the ▶ triangles) | On a triangle moves that marker, between the two triangles moves both (dF kept); elsewhere in the band a plain press (a rectangle from the edge). The right band works as the Hz scale (it has no triangles) |
+| Left-drag on the Hz scale left of the plot | The same: on a marker that one, between both, elsewhere a new pair |
+| A press on an H line inside the plot | A press on the empty plot (the line is moved only by its triangle) |
+| Right click on a ▶ triangle | Fixes the marker (red; one at a time): a press on its triangle or its place on the Hz scale does nothing, and every other H drag moves the other one. Again: frees it |
+| Double-click in the plot | This window's V and H markers off; again: back on |
+
+Moving them is an Undo step (⌘Z), and sessions keep them. With them set, Info shows `Fu`,
+`Fc`, `Fl`, `dF` and `Hz/pix`; **Sum**'s histogram, **Count freqs** and **FSK dem** use the
+same pair. In a WF window of any other signal the H markers exist only in Sum (below).
+Here Shift held at the press starts a new H pair; to snap a dragged V marker to a peak
+(**Peak**, U-23) press Shift only at the release.
+
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
 
 **Peak** (ACF window, or a CCF drawn over the signal). It is not easy to put a marker exactly
@@ -768,7 +789,9 @@ and in saved files).
 * **Sum** shows the level histogram (green on a Hz scale, light blue otherwise) with two H
   markers (Shift-drag or right-drag sets them, a marker is moved by its ▶ triangle at the left
   edge; right-click a marker's triangle to fix it, one at a time), Hz/px zoom
-  0.5…0.01 and a pan slider.
+  0.5…0.01 and a pan slider. After the phase detector these are the window's H markers
+  described above (all the mouse actions of the sonogram's H markers, kept when Sum is
+  turned off).
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
@@ -1014,7 +1037,7 @@ replay` do the same on the command line.
 ### Undo and redo
 
 **Tools ▸ Undo** (⌘Z) / **Redo** (⇧⌘Z) cover the operation graph (new windows, reopen), closing
-windows (one or a branch), moving the V/H markers and the sonogram settings (SizeFFT, Shear,
+windows (one or a branch), moving the V/H markers (also the H markers of a WF window) and the sonogram settings (SizeFFT, Shear,
 WinF, Image and so on). Br, Sc, the carrier and n-Ary are not undone: they are written by the
 program (measurements, ADP) and tied to the session-wide Br / Sc.
 

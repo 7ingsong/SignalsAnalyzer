@@ -81,6 +81,10 @@ mod u22_tests;
 mod u23_tester_tests;
 #[cfg(test)]
 mod u23_tests;
+#[cfg(test)]
+mod u25_tester_tests;
+#[cfg(test)]
+mod u25_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]

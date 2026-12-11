@@ -120,6 +120,7 @@ impl SaApp {
         let view = self.views.get(&id)?;
         Some(DocState {
             selection: node.selection,
+            wave_h: view.wave.as_ref().map_or([None, None], |w| w.h_markers()),
             sono: (view.body == OpenAs::Sonogram).then(|| view.sono.settings()),
         })
     }
@@ -1022,11 +1023,14 @@ impl SaApp {
     }
 
     /// Write a tracked state into a document (live; or the record of a closed one).
-    fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
+    pub(crate) fn apply_state(&mut self, doc: DocId, s: &DocState) -> bool {
         if let (Some(n), Some(v)) = (self.graph.get_mut(doc), self.views.get_mut(&doc)) {
             n.selection = s.selection;
             if let Some(st) = &s.sono {
                 v.sono.set_settings(st);
+            }
+            if let Some(w) = v.wave.as_mut() {
+                w.set_h_markers(s.wave_h);
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
@@ -1034,6 +1038,10 @@ impl SaApp {
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {
             c.record.selection = s.selection;
+            // The WF window's H markers (U-25) live in its view state: a reopen restores them.
+            if let Some(w) = c.record.view.get_mut("wave").and_then(Value::as_object_mut) {
+                w.insert("hist_markers".into(), json!(s.wave_h));
+            }
             return true;
         }
         false
