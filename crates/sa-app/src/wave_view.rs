@@ -2960,6 +2960,9 @@ mod u25_tests;
 mod u25_tester_tests;
 
 #[cfg(test)]
+mod lock_tester_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
