@@ -1554,9 +1554,24 @@ pub fn auto_with(
     progress: Progress<'_>,
 ) -> Result<AutoHarmonics, OpError> {
     // A NaN / ±inf sample spreads over every spectrum it enters (one sample wiped out the
-    // whole suggestion): such samples count as 0.
-    let cleaned = finite_copy(sig);
-    let sig = cleaned.as_ref().unwrap_or(sig);
+    // whole suggestion): such samples count as 0 (the selected range is copied).
+    if let Some((frag, fsel, start)) = finite_fragment(sig, sel) {
+        let mut a = auto_with_finite(&frag, &fsel, br, progress)?;
+        if let Some(r) = a.result.as_mut() {
+            r.range = (r.range.0 + start, r.range.1 + start);
+        }
+        return Ok(a);
+    }
+    auto_with_finite(sig, sel, br, progress)
+}
+
+/// [`auto_with`] on finite samples.
+fn auto_with_finite(
+    sig: &Signal,
+    sel: &Selection,
+    br: Option<f64>,
+    progress: Progress<'_>,
+) -> Result<AutoHarmonics, OpError> {
     let known = br.filter(|b| b.is_finite() && *b >= MIN_BR);
     // Progress never goes back (an X^{2N} of a confirmation is computed ahead of its turn).
     let reached = std::sync::atomic::AtomicU32::new(0.0f32.to_bits());
@@ -1739,7 +1754,7 @@ pub fn auto_with(
     let mut qam_off_centre = false;
     let qam_evidence = match (qam_line, line, chosen.as_ref()) {
         (true, Some(l), Some(r)) => {
-            let brs = evidence_brs(&plain, &rules, r, l.carrier);
+            let brs = evidence_brs(&plain, rules.known, rules.br(r), l.carrier);
             qam_off_centre = brs.is_empty();
             let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed))
                 .clamp(ORDERS_PROGRESS_END, 0.99);
@@ -1797,17 +1812,26 @@ pub fn auto_with(
 // ---------------------------------------------------------------------------------------
 // H-4: robust selection of the suggested line.
 
-/// `sig` with its non-finite samples set to 0, or `None` when every sample is finite.
-fn finite_copy(sig: &Signal) -> Option<Signal> {
+/// The selected time range of `sig` as its own record with the non-finite samples set to 0,
+/// the selection without V markers and the range's start; `None` when every sample of the
+/// range is finite (only the range is scanned and copied).
+fn finite_fragment(sig: &Signal, sel: &Selection) -> Option<(Signal, Selection, usize)> {
+    let (a, b) = selection_range(sig, sel);
     let samples = match &sig.samples {
-        Samples::Real(x) if x.iter().any(|v| !v.is_finite()) => Samples::Real(
-            x.iter()
+        Samples::Real(x) if x[a..b].iter().any(|v| !v.is_finite()) => Samples::Real(
+            x[a..b]
+                .iter()
                 .map(|v| if v.is_finite() { *v } else { 0.0 })
                 .collect(),
         ),
-        Samples::Complex(x) if x.iter().any(|v| !(v.re.is_finite() && v.im.is_finite())) => {
+        Samples::Complex(x)
+            if x[a..b]
+                .iter()
+                .any(|v| !(v.re.is_finite() && v.im.is_finite())) =>
+        {
             Samples::Complex(
-                x.iter()
+                x[a..b]
+                    .iter()
                     .map(|v| {
                         if v.re.is_finite() && v.im.is_finite() {
                             *v
@@ -1821,8 +1845,13 @@ fn finite_copy(sig: &Signal) -> Option<Signal> {
         _ => return None,
     };
     let mut out = Signal::new(samples, sig.info.sample_rate, sig.info.source.clone());
-    out.info = sig.info.clone();
-    Some(out)
+    out.info.source_path = sig.info.source_path.clone();
+    out.info.source_format = sig.info.source_format.clone();
+    let sel = Selection {
+        time: None,
+        freq: sel.freq,
+    };
+    Some((out, sel, a))
 }
 
 /// A Br candidate of [`evidence_brs`] fits the carrier `fc` when the clock feature at it is
@@ -1848,37 +1877,43 @@ const EVIDENCE_BR_TOL: f64 = 1e-3;
 /// 8 dB; the envelope's strongest line was the folded `sr − 2·Br` for a rect QPSK at 8000 Hz,
 /// 2400 Bd.
 ///
-/// Only candidates that fit the carrier `fc` are returned: with a clock feature anywhere, its
-/// centre at that Br within [`EVIDENCE_CLOCK_CENTRE_TOL`]·Br of `fc`; without one, the
-/// spectral centroid within [`EVIDENCE_CENTROID_TOL`]·Br. A carrier the band does not centre
+/// Only candidates that fit the carrier `fc` are returned ([`br_fits`]): the clock feature
+/// at that Br centred within [`EVIDENCE_CLOCK_CENTRE_TOL`]·Br of `fc`; without a clock
+/// feature at that Br (the given Br, or no clock feature anywhere), the spectral centroid
+/// within [`EVIDENCE_CENTROID_TOL`]·Br. A carrier the band does not centre
 /// on (a sideline taken as the carrier) is no basis for a QAM check: the equalizer then
 /// sees half the band and a QPSK looked QAM-like (rect QPSK through a one-symbol echo, 22050
 /// Hz, 2400 Bd: "4 @ Fc − Br/2" with k4 1.27, llr +0.03 at Br 3300).
-fn evidence_brs(plain: &Plain, rules: &Rules<'_>, r: &HarmonicsResult, fc: f64) -> Vec<f64> {
-    let any_clock = plain.clock.iter().any(|x| x.1.is_some());
-    let fits = |b: f64| {
-        if any_clock {
-            plain
-                .clock_centre(b)
-                .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CLOCK_CENTRE_TOL * b)
-        } else {
-            plain
-                .centre
-                .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CENTROID_TOL * b)
-        }
-    };
+fn evidence_brs(plain: &Plain, known: Option<f64>, rules_br: Option<f64>, fc: f64) -> Vec<f64> {
     let mut out: Vec<f64> = Vec::new();
-    let all = rules
-        .known
+    let all = known
         .into_iter()
         .chain(plain.clock.iter().map(|x| x.0))
-        .chain(rules.br(r));
-    for b in all.filter(|b| b.is_finite() && *b >= MIN_BR && fits(*b)) {
+        .chain(rules_br);
+    for b in all.filter(|b| b.is_finite() && *b >= MIN_BR && br_fits(plain, *b, fc, known)) {
         if out.len() < EVIDENCE_MAX_BRS && out.iter().all(|c| (c - b).abs() > EVIDENCE_BR_TOL * b) {
             out.push(b);
         }
     }
     out
+}
+
+/// The band fits the carrier `fc` at Br `b` ([`evidence_brs`]): the clock feature at `b`, if
+/// there is one, centred within [`EVIDENCE_CLOCK_CENTRE_TOL`]·b of `fc`; else the spectral
+/// centroid within [`EVIDENCE_CENTROID_TOL`]·b — for the given Br `known` always, for another
+/// candidate only when no Br has a clock feature. An envelope line without a clock feature
+/// of its own while another Br has one is no symbol rate (rect QPSK through an HF channel,
+/// 11025 Hz, 1200 Bd: "4 @ Fc − Br/4" equalized at a line 975 Hz looked QAM-like, k4 1.34,
+/// llr +0.01).
+fn br_fits(plain: &Plain, b: f64, fc: f64, known: Option<f64>) -> bool {
+    let given = known.is_some_and(|k| (k - b).abs() <= EVIDENCE_BR_TOL * b);
+    match plain.clock_centre(b) {
+        Some(c) => (fc - c).abs() <= EVIDENCE_CLOCK_CENTRE_TOL * b,
+        None if given || plain.clock.iter().all(|x| x.1.is_none()) => plain
+            .centre
+            .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CENTROID_TOL * b),
+        None => false,
+    }
 }
 
 /// Carriers of two orders within this (Hz) are the same carrier.
@@ -3528,19 +3563,86 @@ mod tests {
             Samples::Complex(_) => unreachable!(),
         };
         let clean = Signal::new(Samples::Real(x.clone().into()), 8000.0, "t");
-        assert!(finite_copy(&clean).is_none());
+        assert!(finite_fragment(&clean, &Selection::default()).is_none());
         x[100] = f32::NAN;
         x[5000] = f32::INFINITY;
+        x[20_000] = f32::NAN;
         let s = Signal::new(Samples::Real(x.into()), 8000.0, "t");
-        let c = finite_copy(&s).unwrap();
+        // Only the selected range is scanned and copied: a NaN outside it needs no copy.
+        let sel = Selection::default()
+            .with_time(1000, 19_000)
+            .with_freq(1000.0, 2600.0);
+        assert!(finite_fragment(&s, &Selection::default().with_time(6000, 19_000)).is_none());
+        let (c, csel, start) = finite_fragment(&s, &sel).unwrap();
         let Samples::Real(y) = &c.samples else {
             unreachable!()
         };
-        assert!(y.iter().all(|v| v.is_finite()) && y[100] == 0.0 && y[5000] == 0.0);
-        assert_eq!(c.info, s.info);
-        let a = auto_with(&s, &Selection::default(), None, &sa_dsp::no_progress).unwrap();
+        assert_eq!((y.len(), start), (18_000, 1000));
+        assert!(y.iter().all(|v| v.is_finite()) && y[4000] == 0.0);
+        assert_eq!((csel.time, csel.freq), (None, sel.freq));
+        let a = auto_with(&s, &sel, None, &sa_dsp::no_progress).unwrap();
         assert_eq!(a.n_ary, Some(4), "{a:?}");
         assert!((a.carrier.unwrap() - 1800.37).abs() < 0.1);
+        // The analysed range is reported in the record's samples.
+        let r = a.result.unwrap().range;
+        assert!(r.0 >= 1000 && r.1 <= 19_000 && r.1 > r.0, "{r:?}");
+        let b = auto_with(&s, &Selection::default(), None, &sa_dsp::no_progress).unwrap();
+        assert_eq!(b.n_ary, Some(4), "{b:?}");
+    }
+
+    /// Each Br candidate is checked on its own: its clock feature's centre if it has one,
+    /// else the spectral centroid (a given Br without a clock feature of its own is not
+    /// dropped because another Br has one).
+    #[test]
+    fn br_fits_each_candidate_on_its_own() {
+        let plain = Plain {
+            tones: Vec::new(),
+            centre: Some(3000.0),
+            width: None,
+            bin: 1.0,
+            env: None,
+            width_z: 4000.0,
+            tone_only: false,
+            clock: vec![(2400.0, Some(2975.0)), (3300.0, None)],
+        };
+        // Clock centre 2975: the carrier within 0.35·2400 = 840 Hz.
+        assert!(br_fits(&plain, 2400.0, 3011.0, None));
+        assert!(!br_fits(&plain, 2400.0, 1811.0, None));
+        // The given Br 1800 has no clock feature of its own: the centroid 3000 within 0.15·Br
+        // (it is not dropped because 2400 has a clock feature).
+        assert!(br_fits(&plain, 1800.0, 3100.0, Some(1800.0)));
+        assert!(!br_fits(&plain, 1800.0, 3400.0, Some(1800.0)));
+        // An envelope line without a clock feature while 2400 has one: no symbol rate.
+        assert!(!br_fits(&plain, 3300.0, 3011.0, None));
+        assert!(!br_fits(&plain, 3300.0, 1811.0, Some(3300.0)));
+        assert_eq!(
+            evidence_brs(&plain, Some(1800.0), None, 3011.0),
+            vec![1800.0, 2400.0]
+        );
+        // A sideline (Fc − Br/2) gets no candidate at all.
+        assert!(evidence_brs(&plain, None, Some(3300.0), 1811.0).is_empty());
+        // Without any clock feature every candidate uses the centroid.
+        let flat = Plain {
+            tones: Vec::new(),
+            centre: Some(3000.0),
+            width: None,
+            bin: 1.0,
+            env: None,
+            width_z: 4000.0,
+            tone_only: false,
+            clock: vec![(2400.0, None), (3300.0, None)],
+        };
+        assert!(br_fits(&flat, 3300.0, 3011.0, None));
+        assert_eq!(
+            evidence_brs(&flat, None, None, 3011.0),
+            vec![2400.0, 3300.0]
+        );
+        let none = Plain {
+            centre: None,
+            clock: Vec::new(),
+            ..plain
+        };
+        assert!(!br_fits(&none, 2400.0, 3011.0, Some(2400.0)));
     }
 
     #[test]
