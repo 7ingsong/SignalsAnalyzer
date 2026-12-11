@@ -215,7 +215,10 @@ pub struct FskWin {
     /// The filter `signal` was made with (`None` = the initial input).
     filtered: Option<InputFilter>,
     /// The input filter job (`▶F`) and its filter.
-    filt_job: Option<(InputFilter, JobHandle<Result<Signal, String>>)>,
+    filt_job: Option<(InputFilter, JobHandle<Result<fsk::FilteredInput, String>>)>,
+    /// Index in the record of `signal`'s first sample: 0 for the initial input, the crop's
+    /// offset after `▶F` (only the V fragment plus a margin is filtered and kept, U-26).
+    sig_off: usize,
     /// Refusal / failure of the input filter (shown in the lower bar until the next `▶F`).
     filter_msg: Option<String>,
     /// What the window was opened on: an I/Q document is not demodulated (SA's FSK dem works
@@ -599,6 +602,7 @@ impl FskWin {
             open: true,
             sel,
             source: signal.clone(),
+            sig_off: 0,
             signal,
             params: p,
             preset: MapPreset::Natural,
@@ -704,7 +708,7 @@ impl FskWin {
             st.filter_value
         } else {
             // Not edited by hand (also an older session): the dem's Br.
-            self.params.br
+            self.clamp_filter_value(self.params.br)
         };
         // The filtered input is made again from the initial one (the demodulation waits for
         // it); an older session works on the initial input.
@@ -714,6 +718,24 @@ impl FskWin {
         }
         self.dirty = self.input != fsk::DemodInput::Iq;
         self.tex_key = None;
+    }
+
+    /// `v` clamped to the value range of the input filter's mode: LPF cut-off 1 Hz … 0.49·Fd,
+    /// RRC Br 5 Hz … Fd/2 (U-26).
+    fn clamp_filter_value(&self, v: f64) -> f64 {
+        let sr = self.source.info.sample_rate;
+        let (lo, hi) = if self.filter_rrc {
+            (fsk::input_filter::RRC_MIN_BR, sr / 2.0)
+        } else {
+            (
+                fsk::input_filter::LPF_MIN_HZ,
+                fsk::input_filter::lpf_max(sr),
+            )
+        };
+        if !(hi.is_finite() && hi >= lo) || !v.is_finite() {
+            return v;
+        }
+        v.clamp(lo, hi)
     }
 
     /// The filter of the input filter group's controls (U-26).
@@ -791,6 +813,7 @@ impl FskWin {
         }
         if self.filtered.take().is_some() {
             self.signal = self.source.clone();
+            self.sig_off = 0;
             self.dirty = self.input != fsk::DemodInput::Iq;
             self.tex_key = None;
         }
@@ -807,7 +830,8 @@ impl FskWin {
         self.filt_job = None;
         match o {
             JobOutcome::Done(Ok(y)) => {
-                self.signal = y;
+                self.signal = y.signal;
+                self.sig_off = y.offset;
                 self.filtered = Some(f);
                 self.dirty = self.input != fsk::DemodInput::Iq;
                 self.tex_key = None;
@@ -938,7 +962,12 @@ impl FskWin {
 
     fn start(&mut self) {
         self.dirty = false;
-        let (s, sel, p) = (self.signal.clone(), self.sel, self.params.clone());
+        let (s, sel, p, off) = (
+            self.signal.clone(),
+            self.sel,
+            self.params.clone(),
+            self.sig_off,
+        );
         if let Err(e) = p.check(s.info.sample_rate) {
             self.error = Some(e);
             self.clear_result();
@@ -947,7 +976,7 @@ impl FskWin {
         }
         self.job = Some(sa_jobs::spawn("FSK demodulator", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            Ok(fsk::demodulate(&s, &sel, &p, &prog).map_err(|e| e.to_string()))
+            Ok(fsk::demodulate_at(&s, off, &sel, &p, &prog).map_err(|e| e.to_string()))
         }));
     }
 
@@ -1026,7 +1055,7 @@ impl FskWin {
         self.top_bar(ui, &mut actions);
         // The input filter's value follows the dem's Br until it is edited by hand (U-26).
         if !self.filter_value_set {
-            self.filter_value = self.params.br;
+            self.filter_value = self.clamp_filter_value(self.params.br);
         }
         if self.params != before {
             self.dirty = true;
@@ -1155,7 +1184,12 @@ impl FskWin {
         ui.horizontal(|ui| {
             // Input filter group (U-26, SA 6.2.1.4): `RRC` + value combo, α + slider; ▶F in the
             // lower bar runs it.
-            group(ui, &mut |ui| self.filter_group(ui));
+            group(ui, &mut |ui| {
+                let ok = self.input != fsk::DemodInput::Iq;
+                ui.add_enabled_ui(ok, |ui| self.filter_group(ui))
+                    .response
+                    .on_disabled_hover_text("I/Q input: not available");
+            });
             // BR field + spin columns.
             group(ui, &mut |ui| {
                 br_control(ui, self.id, &mut self.params.br);
@@ -1256,11 +1290,15 @@ impl FskWin {
         let br = self.params.br;
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.filter_rrc, "RRC").on_hover_text(
+                let rrc_box = ui.checkbox(&mut self.filter_rrc, "RRC").on_hover_text(
                     "Input filter type: checked = RRC matched filter (the value is its Br, \
                      α below), unchecked = LPF (the value is its cut-off). ▶F in the lower \
                      bar runs it on the dem's input, ↺ returns to the initial input",
                 );
+                if rrc_box.changed() {
+                    // The value's range depends on the mode (LPF ≤ 0.49·Fd, RRC ≥ 5 Bd).
+                    self.filter_value = self.clamp_filter_value(self.filter_value);
+                }
                 let rrc = self.filter_rrc;
                 let mut value = self.filter_value;
                 let mut follow_br = false;
@@ -1306,22 +1344,17 @@ impl FskWin {
                     ));
                 } else {
                     r.on_hover_text(
-                        "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
+                        "LPF cut-off, 1 Hz … 0.49·Fd (type and press Enter, or pick from the list; \
                          follows the dem's Br until edited, the (Br) entry makes it follow \
                          again). ▶F runs the zero-phase Butterworth LPF",
                     );
                 }
                 if follow_br {
                     self.filter_value_set = false;
-                    self.filter_value = br;
+                    self.filter_value = self.clamp_filter_value(br);
                 } else if ch && value.is_finite() {
                     self.filter_value_set = true;
-                    let hi = (sr / 2.0).max(1.0);
-                    self.filter_value = if rrc {
-                        value.clamp(fsk::input_filter::RRC_MIN_BR.min(hi), hi)
-                    } else {
-                        value.clamp(fsk::input_filter::LPF_MIN_HZ, (sr / 2.0 * 0.98).max(1.0))
-                    };
+                    self.filter_value = self.clamp_filter_value(value);
                 }
             });
             ui.add_enabled_ui(self.filter_rrc, |ui| {
@@ -1715,8 +1748,9 @@ impl FskWin {
                 ui.input(|i| i.pointer.any_down()) && self.tex_key.is_some_and(|k| k.3 != size);
             self.lv_wanted = Some(key);
             if self.tex_key != Some(key) && self.lv_job.is_none() && !resizing {
-                let (s, pos, boost) = (
+                let (s, off, pos, boost) = (
                     self.signal.clone(),
+                    self.sig_off,
                     self.pos,
                     (1.0 - self.bright / 0.9) as f32,
                 );
@@ -1725,7 +1759,15 @@ impl FskWin {
                     key,
                     sa_jobs::spawn("FSK level display", move |ctx| {
                         ctx.check()?;
-                        Ok(level_image(&s, &rr, pos, spp, size, (vlo, vhi), boost))
+                        Ok(level_image(
+                            (&s, off),
+                            &rr,
+                            pos,
+                            spp,
+                            size,
+                            (vlo, vhi),
+                            boost,
+                        ))
                     }),
                 ));
             }
@@ -2245,10 +2287,12 @@ impl FskWin {
             // Never demodulated (no result to plot).
             sa_core::Samples::Complex(_) => &[],
         };
-        let b = (t1.max(0.0) as usize + 2).min(full.len());
-        let a = (t0.max(0.0) as usize).min(b);
-        let x = &full[a..b];
-        let base = t0.max(0.0).floor();
+        // `signal` starts at record sample `sig_off` (a filtered crop, U-26).
+        let off = self.sig_off;
+        let b = (t1.max(0.0) as usize + 2).clamp(off, off + full.len());
+        let a = (t0.max(0.0) as usize).clamp(off, b);
+        let x = &full[a - off..b - off];
+        let base = a as f64;
         let centre = r.params.rect_centre();
         let rect = r.params.rectify;
         let pts: PlotPoints<'_> = x
@@ -2592,9 +2636,10 @@ fn levels_nav(
 /// pixel column (below 1 a symbol spans several columns and its samples spread over them),
 /// the samples within ±0.3 symbol of every decision instant are accumulated per pixel and
 /// coloured green → yellow → white; `boost` (−1…1) is the brightness. At most
-/// [`MAX_IMG_SYMBOLS`] symbols are read.
+/// [`MAX_IMG_SYMBOLS`] symbols are read. `signal` starts at sample `offset` of the record (the
+/// instants are record indices).
 fn level_image(
-    signal: &Signal,
+    (signal, offset): (&Signal, usize),
     r: &FskDemodResult,
     pos: usize,
     spp: f64,
@@ -2615,7 +2660,7 @@ fn level_image(
     let rect = r.params.rectify;
     let get = |i: usize| -> Option<f64> {
         let v = match &signal.samples {
-            sa_core::Samples::Real(x) => f64::from(*x.get(i)?),
+            sa_core::Samples::Real(x) => f64::from(*x.get(i.checked_sub(offset)?)?),
             sa_core::Samples::Complex(_) => return None,
         };
         Some(if rect { (v - centre).abs() } else { v })
@@ -2921,7 +2966,7 @@ mod tests {
         let s = fsk_signal(3);
         let dp = FskDemodParams::new(100.0, 2, 1400.0, 1600.0);
         let r = fsk::demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
-        let img = level_image(&s, &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image((&s, 0), &r, 0, 1.0, [100, 60], (1300.0, 1700.0), 0.0);
         let lit = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..100).map(move |x| (x, y)))
                 .filter(|&(x, y)| img.pixels[y * 100 + x] != Color32::BLACK)
@@ -2931,7 +2976,7 @@ mod tests {
         assert!(top > 50 && bottom > 50, "top {top}, bottom {bottom}");
         assert!(mid < top / 4, "the gap between the bands is dark: {mid}");
         // Few symbols (zoomed in, 0.1 symbol per pixel): the image is filled to the right.
-        let img = level_image(&s, &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
+        let img = level_image((&s, 0), &r, 0, 0.1, [100, 60], (1300.0, 1700.0), 0.0);
         let right = (0..60)
             .filter(|&y| (90..100).any(|x| img.pixels[y * 100 + x] != Color32::BLACK))
             .count();

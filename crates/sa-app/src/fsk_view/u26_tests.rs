@@ -339,7 +339,8 @@ fn rrc_and_lpf_lower_fsk2_errors_and_back_restores() {
         &sa_dsp::no_progress,
     )
     .unwrap();
-    assert_eq!(w.signal.samples, direct.samples, "not cumulative");
+    assert_eq!(direct.offset, 0);
+    assert_eq!(w.signal.samples, direct.signal.samples, "not cumulative");
 
     rig.click(&mut w, "↺");
     rig.settle(&mut w);
@@ -378,6 +379,19 @@ fn rrc_below_the_limit_is_refused() {
     w.set_filter_controls(false, 30_000.0, 0.5);
     w.run_filter();
     assert!(w.filter_message().unwrap().starts_with("LPF cut-off"));
+    // The LPF's top is 0.49·Fd (where the IIR clamps): 23 600 Hz at 48 kHz is refused,
+    // 23 520 accepted (the label is the cut-off used).
+    w.set_filter_controls(false, 23_600.0, 0.5);
+    w.run_filter();
+    assert_eq!(
+        w.filter_message(),
+        Some("LPF cut-off must be 1 Hz … 0.49·Fd (23520.00 Hz)")
+    );
+    w.set_filter_controls(false, 23_520.0, 0.5);
+    w.run_filter();
+    assert!(w.filter_message().is_none());
+    rig.settle(&mut w);
+    assert_eq!(w.filtered(), Some(InputFilter::Lpf { cutoff: 23_520.0 }));
     // A valid one clears the message.
     w.set_filter_controls(false, 600.0, 0.5);
     w.run_filter();
@@ -555,9 +569,116 @@ fn iq_input_has_no_filter() {
     rig.frame(&mut w, Vec::new());
     rig.frame(&mut w, Vec::new());
     assert!(!rig.button("▶F").1);
+    // The whole filter group is greyed: check box, value field, α slider.
+    let rrc = rig.nodes(accesskit::Role::CheckBox, &|n| n.label() == Some("RRC"));
+    assert_eq!(rrc.len(), 1);
+    assert!(!rrc[0].1, "RRC check box disabled for I/Q");
+    let v = rig.nodes(accesskit::Role::TextInput, &|n| n.value() == Some("33.33"));
+    assert_eq!(v.len(), 1, "the value field (default Br 33.33)");
+    assert!(!v[0].1, "value field disabled for I/Q");
+    let a = rig.nodes(accesskit::Role::Slider, &|n| {
+        n.numeric_value().is_some_and(|v| (v - 0.5).abs() < 1e-9)
+    });
+    assert!(a.iter().all(|x| !x.1), "α disabled for I/Q");
+    // A click on the check box does nothing.
+    rig.click_at(&mut w, rrc[0].0.center());
+    assert!(!w.filter_rrc);
     w.run_filter();
     assert!(!w.filter_running());
     assert!(w.filter_message().is_some());
+}
+
+/// Switching the RRC check box re-clamps the value to the new mode's range: an RRC Br of
+/// Fd/2 becomes the LPF's top 0.49·Fd, an LPF cut-off of 2 Hz becomes the RRC's 5 Hz floor.
+#[test]
+fn rrc_box_reclamps_the_value() {
+    let g = make_sig(2, 600.0, 600.0, 0.2, 10.0, 9);
+    let mut w = win(&g, 2);
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    let box_at = |rig: &Rig| {
+        let b = rig.nodes(accesskit::Role::CheckBox, &|n| n.label() == Some("RRC"));
+        assert_eq!(b.len(), 1);
+        assert!(b[0].1);
+        b[0].0.center()
+    };
+    w.set_filter_controls(true, 24_000.0, 0.5);
+    rig.frame(&mut w, Vec::new());
+    let p = box_at(&rig);
+    rig.click_at(&mut w, p);
+    assert!(!w.filter_rrc);
+    assert_eq!(w.filter_value, 23_520.0, "LPF top 0.49·Fd");
+    w.set_filter_controls(false, 2.0, 0.5);
+    rig.frame(&mut w, Vec::new());
+    rig.click_at(&mut w, p);
+    assert!(w.filter_rrc);
+    assert_eq!(w.filter_value, 5.0, "RRC floor");
+    // A value inside both ranges is kept.
+    w.set_filter_controls(true, 600.0, 0.5);
+    rig.click_at(&mut w, p);
+    assert_eq!(w.filter_value, 600.0);
+}
+
+/// With a V fragment, ▶F keeps only the filtered fragment plus margin (no full-length copy):
+/// the dem's result equals the demodulation of the whole record with that piece filtered, and
+/// the trace and level displays (record indices) draw from the crop.
+#[test]
+fn v_fragment_keeps_only_the_crop() {
+    let g = make_sig(2, 600.0, 600.0, 2.0, -3.0, 13);
+    let sel = Selection::default().with_time(30_000, 70_000);
+    let mut w = FskWin::new(
+        5,
+        DocId(1),
+        "mfsk",
+        g.sig.clone(),
+        sel,
+        &g.params,
+        &Shared::default(),
+        2,
+        None,
+    );
+    w.params.br = g.br;
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    w.set_filter_controls(true, 600.0, 0.5);
+    w.run_filter();
+    rig.settle(&mut w);
+    let f = InputFilter::Rrc {
+        br: 600.0,
+        alpha: 0.5,
+    };
+    let m = f.margin(48_000.0);
+    assert_eq!(w.sig_off, 30_000 - m);
+    assert_eq!(w.signal.info.len, 40_000 + 2 * m, "only the crop is kept");
+    // The record with the crop spliced in, demodulated as a whole.
+    let sa_core::Samples::Real(x) = &g.sig.samples else {
+        panic!()
+    };
+    let sa_core::Samples::Real(c) = &w.signal.samples else {
+        panic!()
+    };
+    let mut full = x.to_vec();
+    full[w.sig_off..w.sig_off + c.len()].copy_from_slice(c);
+    let rec = Signal::new(full.into(), 48_000.0, "rec");
+    let r = fsk::demodulate(&rec, &sel, &w.params, &sa_dsp::no_progress).unwrap();
+    let got = result(&w);
+    assert_eq!(got.symbols, r.symbols);
+    assert_eq!(got.range, r.range);
+    for (a, b) in got.instants.iter().zip(&r.instants) {
+        assert!((a - b).abs() < 1e-6);
+    }
+    // The displays draw (trace plot and level image) from the crop.
+    w.display = FskDisplay::Trace;
+    rig.frame(&mut w, Vec::new());
+    rig.frame(&mut w, Vec::new());
+    w.display = FskDisplay::Levels;
+    rig.settle(&mut w);
+    assert!(w.tex.is_some());
+    // ↺: the record again.
+    w.reset_filter();
+    rig.settle(&mut w);
+    assert_eq!(w.sig_off, 0);
+    assert_eq!(w.signal.samples, g.sig.samples);
 }
 
 /// As in SA 6.2.6.7: the α field and slider are disabled while RRC is unchecked and enabled

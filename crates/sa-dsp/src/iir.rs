@@ -24,6 +24,13 @@ use crate::progress::{Cancelled, Progress, no_progress};
 /// Largest number of low-pass cycles.
 pub const MAX_CYCLES: u32 = 64;
 
+/// Highest cut-off of the IIR filters as a fraction of the sample rate (higher values are
+/// clamped to it).
+pub const MAX_FC_RATIO: f64 = 0.49;
+
+/// Samples a filter pass runs between two progress / cancellation checks.
+const CHECK_EVERY: usize = 1 << 16;
+
 /// 2nd-order section `(b0, b1, b2, a1, a2)` of a Butterworth low-pass at `fc` (Hz).
 fn butter2(fc: f64, sr: f64) -> [f64; 5] {
     let k = (std::f64::consts::PI * fc / sr).tan();
@@ -40,21 +47,33 @@ fn butter2(fc: f64, sr: f64) -> [f64; 5] {
 }
 
 /// Run the section over `x` in place (direct form II transposed), starting in the steady
-/// state of `x[0]`.
-fn run(c: &[f64; 5], x: &mut [f64]) {
+/// state of `x[0]`. Every [`CHECK_EVERY`] samples `check` gets the fraction done and may stop
+/// the run (a long pass can be cancelled).
+fn run(
+    c: &[f64; 5],
+    x: &mut [f64],
+    check: &dyn Fn(f64) -> Result<(), Cancelled>,
+) -> Result<(), Cancelled> {
     let [b0, b1, b2, a1, a2] = *c;
     let Some(&x0) = x.first() else {
-        return;
+        return Ok(());
     };
+    let n = x.len();
     let mut z2 = (b2 - a2) * x0;
     let mut z1 = (b1 - a1) * x0 + z2;
-    for v in x.iter_mut() {
-        let xi = *v;
-        let y = b0 * xi + z1;
-        z1 = b1 * xi - a1 * y + z2;
-        z2 = b2 * xi - a2 * y;
-        *v = y;
+    for (k, chunk) in x.chunks_mut(CHECK_EVERY).enumerate() {
+        if k > 0 {
+            check((k * CHECK_EVERY) as f64 / n as f64)?;
+        }
+        for v in chunk.iter_mut() {
+            let xi = *v;
+            let y = b0 * xi + z1;
+            z1 = b1 * xi - a1 * y + z2;
+            z2 = b2 * xi - a2 * y;
+            *v = y;
+        }
     }
+    Ok(())
 }
 
 /// Reports `done / total` passes; `Err` when the callback asks to stop.
@@ -65,6 +84,16 @@ struct Passes<'a> {
 }
 
 impl Passes<'_> {
+    /// Progress inside the current pass (`frac` 0…1 of it); `Err` when asked to stop.
+    fn within(&self, frac: f64) -> Result<(), Cancelled> {
+        let d = self.done.load(Ordering::Relaxed) as f64 + frac.clamp(0.0, 1.0);
+        if (self.p)((d / self.total.max(1) as f64) as f32).is_break() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
     fn tick(&self) -> Result<(), Cancelled> {
         let d = self.done.fetch_add(1, Ordering::Relaxed) + 1;
         if (self.p)(d as f32 / self.total.max(1) as f32).is_break() {
@@ -94,9 +123,9 @@ fn lowpass_component(
     v.extend(x.iter().map(|&s| f64::from(s)));
     v.extend((1..=p).map(|i| 2.0 * last - f64::from(x[n - 1 - i])));
     for _ in 0..cycles {
-        run(c, &mut v);
+        run(c, &mut v, &|f| passes.within(0.5 * f))?;
         v.reverse();
-        run(c, &mut v);
+        run(c, &mut v, &|f| passes.within(0.5 + 0.5 * f))?;
         v.reverse();
         passes.tick()?;
     }
@@ -106,9 +135,9 @@ fn lowpass_component(
 /// Clamp a cut-off to `(0, 0.49·sr]`.
 fn clamp_fc(fc: f64, sr: f64) -> f64 {
     if fc.is_finite() && fc > 0.0 {
-        fc.min(0.49 * sr)
+        fc.min(MAX_FC_RATIO * sr)
     } else {
-        0.49 * sr
+        MAX_FC_RATIO * sr
     }
 }
 
@@ -262,6 +291,43 @@ mod tests {
 
     fn rms(v: &[f32]) -> f64 {
         (v.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+    }
+
+    /// U-26: a long pass reports progress inside the pass (every CHECK_EVERY samples,
+    /// increasing, below 1 until the pass ends) and stops there when asked, not only between
+    /// passes; the checks do not change the result.
+    #[test]
+    fn lowpass_progress_and_cancel_inside_a_pass() {
+        use std::ops::ControlFlow;
+        use std::sync::Mutex;
+        let n = 1_000_000;
+        let x = sa_gen::white_noise(n, 1.0, false, 4);
+        let seen = Mutex::new(Vec::new());
+        let log = |f: f32| {
+            seen.lock().unwrap().push(f);
+            ControlFlow::Continue(())
+        };
+        let y = lowpass_cycles_with(&x, 8000.0, 100.0, 1, &log).unwrap();
+        assert_eq!(y, lowpass_cycles(&x, 8000.0, 100.0, 1), "same result");
+        let seen = seen.into_inner().unwrap();
+        // Two runs (forward, backward) of ~n samples: ≈ 2·n / CHECK_EVERY checks + the tick.
+        assert!(seen.len() >= 2 * (n / CHECK_EVERY), "{} checks", seen.len());
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "increasing");
+        assert!(seen[..seen.len() - 1].iter().all(|&f| f > 0.0 && f < 1.0));
+        assert_eq!(*seen.last().unwrap(), 1.0);
+        // Stop at the 3rd check: inside the first (and only) pass.
+        let calls = Mutex::new(0usize);
+        let stop = |_: f32| {
+            let mut c = calls.lock().unwrap();
+            *c += 1;
+            if *c >= 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        assert!(lowpass_cycles_with(&x, 8000.0, 100.0, 1, &stop).is_err());
+        assert_eq!(*calls.lock().unwrap(), 3, "stopped inside the pass");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //!
 //! * **LPF** (RRC unchecked): the WF's zero-phase Butterworth low-pass (W-3,
 //!   [`sa_dsp::iir::lowpass_cycles_with`], one pass) with the combo value as cut-off,
-//!   1 Hz … Fd/2.
+//!   1 Hz … 0.49·Fd (the IIR's limit, [`sa_dsp::iir::MAX_FC_RATIO`]; SA: "to Fd/2").
 //! * **RRC** (checked): the WF's zero-phase root-raised-cosine matched filter (U-24,
 //!   [`sa_dsp::fir::rrc_filter`]) with the combo value as Br (5 Hz … Fd/2; a Br for which
 //!   16 symbols do not fit in 65 537 taps is refused, [`sa_dsp::fir::rrc_fits`]) and roll-off
@@ -13,10 +13,11 @@
 //! Both are zero-phase with DC gain 1: no time shift (the decision instants, the manual phase
 //! and the V fragment keep their meaning) and the Hz scale of a phase-detector output is
 //! kept. Only the dem's V fragment plus a margin (the RRC's half length, or 10 time constants
-//! of the LPF) is filtered, so a long record does not cost a whole-record filter; inside the
-//! fragment the result equals the filter of the whole record (the edge transients of the
-//! crop are beyond the margin's decay: < 1e-6 relative for the LPF, exactly equal for the
-//! FIR RRC). Samples outside the crop are kept unfiltered (the dem never reads them).
+//! of the LPF) is filtered and kept ([`FilteredInput`]: the crop and its offset in the record;
+//! the dem runs on it with [`super::demodulate_at`]), so a long record costs neither a
+//! whole-record filter nor a full-length copy; inside the fragment the result equals the
+//! filter of the whole record (the edge transients of the crop are beyond the margin's decay:
+//! < 1e-6 relative for the LPF, exactly equal for the FIR RRC).
 
 use sa_core::{Samples, Selection, Signal};
 use sa_dsp::progress::Progress;
@@ -33,6 +34,16 @@ pub const DEFAULT_ALPHA: f64 = 0.5;
 /// Margin of the LPF crop in time constants `1/fc` (the 2nd-order Butterworth's envelope
 /// decays as `e^{−4.4·fc·t}`: 10/fc → e^{−44}).
 const LPF_MARGIN_PERIODS: f64 = 10.0;
+
+/// The filtered dem input: the filtered V fragment plus margin (`signal`, the record's sample
+/// rate and metadata) starting at sample `offset` of the record.
+#[derive(Debug, Clone)]
+pub struct FilteredInput {
+    /// The filtered crop.
+    pub signal: Signal,
+    /// Index of the crop's first sample in the record.
+    pub offset: usize,
+}
 
 /// The input filter of the dem.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,9 +82,10 @@ impl InputFilter {
         let nyq = sr / 2.0;
         match *self {
             InputFilter::Lpf { cutoff } => {
-                if !(cutoff.is_finite() && (LPF_MIN_HZ..nyq).contains(&cutoff)) {
+                let hi = lpf_max(sr);
+                if !(cutoff.is_finite() && (LPF_MIN_HZ..=hi).contains(&cutoff)) {
                     return Err(format!(
-                        "LPF cut-off must be {LPF_MIN_HZ} Hz … Fd/2 ({nyq:.2} Hz)"
+                        "LPF cut-off must be {LPF_MIN_HZ} Hz … 0.49·Fd ({hi:.2} Hz)"
                     ));
                 }
             }
@@ -113,16 +125,21 @@ impl InputFilter {
     }
 }
 
+/// Highest LPF cut-off of the input filter at sample rate `sr`: 0.49·sr, where the IIR clamps
+/// ([`sa_dsp::iir::MAX_FC_RATIO`]), so the label is the cut-off actually used.
+pub fn lpf_max(sr: f64) -> f64 {
+    sa_dsp::iir::MAX_FC_RATIO * sr
+}
+
 /// Filter the dem's input `signal` (a real discriminator output) with `f` over the V fragment
-/// of `sel` (the whole record without one) plus [`InputFilter::margin`]; returns a signal of
-/// the same length, sample rate and metadata whose fragment is filtered. Cancellable through
-/// `progress`.
+/// of `sel` (the whole record without one) plus [`InputFilter::margin`]; returns that
+/// filtered crop and its offset (no full-length copy). Cancellable through `progress`.
 pub fn filter_input(
     signal: &Signal,
     sel: &Selection,
     f: &InputFilter,
     progress: Progress<'_>,
-) -> Result<Signal, OpError> {
+) -> Result<FilteredInput, OpError> {
     let sr = signal.info.sample_rate;
     f.check(sr).map_err(OpError::Invalid)?;
     let x: &[f32] = match &signal.samples {
@@ -137,21 +154,18 @@ pub fn filter_input(
     let (a, b) = sel.time_clamped(len).unwrap_or((0, len));
     let m = f.margin(sr);
     let (ca, cb) = (a.saturating_sub(m), b.saturating_add(m).min(len));
-    let crop: Samples = x[ca..cb].to_vec().into();
+    let crop = Samples::Real(std::sync::Arc::from(&x[ca..cb]));
     let y = match *f {
         InputFilter::Lpf { cutoff } => {
             sa_dsp::iir::lowpass_cycles_with(&crop, sr, cutoff, 1, progress)?
         }
         InputFilter::Rrc { br, alpha } => sa_dsp::fir::rrc_filter(&crop, sr, br, alpha, progress)?,
     };
-    let Samples::Real(y) = y else {
-        unreachable!("a real input gives a real output")
-    };
-    let mut out = x.to_vec();
-    out[ca..cb].copy_from_slice(&y);
-    Ok(Signal {
-        samples: out.into(),
-        info: signal.info.clone(),
+    let mut info = signal.info.clone();
+    info.len = cb - ca;
+    Ok(FilteredInput {
+        signal: Signal { samples: y, info },
+        offset: ca,
     })
 }
 
@@ -189,6 +203,11 @@ mod tests {
         assert!(InputFilter::Lpf { cutoff: 1.0 }.check(sr).is_ok());
         assert!(InputFilter::Lpf { cutoff: 0.5 }.check(sr).is_err());
         assert!(InputFilter::Lpf { cutoff: 4000.0 }.check(sr).is_err());
+        // The IIR clamps at 0.49·SR: 3920 Hz at 8 kHz is the top, 3990 is refused (it would be
+        // labelled 3990 but filter at 3920).
+        assert!(InputFilter::Lpf { cutoff: 3920.0 }.check(sr).is_ok());
+        let e = InputFilter::Lpf { cutoff: 3990.0 }.check(sr).unwrap_err();
+        assert_eq!(e, "LPF cut-off must be 1 Hz … 0.49·Fd (3920.00 Hz)");
         assert!(
             InputFilter::Rrc {
                 br: 75.0,
@@ -259,8 +278,8 @@ mod tests {
         );
     }
 
-    /// The fragment's filtered samples equal the whole-record filter (the crop's margin);
-    /// outside the crop the samples are the input's.
+    /// The fragment's filtered samples equal the whole-record filter (the crop's margin); only
+    /// the crop (fragment + margin) is kept, with its offset.
     #[test]
     fn crop_equals_whole_record_filter() {
         let sr = 8000.0;
@@ -279,19 +298,22 @@ mod tests {
         ] {
             let part = filter_input(&s, &sel, &f, &sa_dsp::no_progress).unwrap();
             let whole = filter_input(&s, &Selection::default(), &f, &sa_dsp::no_progress).unwrap();
-            let (Samples::Real(p), Samples::Real(w), Samples::Real(x)) =
-                (&part.samples, &whole.samples, &s.samples)
+            assert_eq!(whole.offset, 0);
+            let (Samples::Real(p), Samples::Real(w)) =
+                (&part.signal.samples, &whole.signal.samples)
             else {
                 panic!()
             };
-            assert_eq!(p.len(), x.len());
+            assert_eq!(w.len(), 40_000);
+            let (off, m) = (part.offset, f.margin(sr));
+            assert_eq!(off, 15_000 - m);
+            assert_eq!(p.len(), (25_000 + m).min(40_000) - off);
+            assert_eq!(part.signal.info.len, p.len());
+            assert_eq!(part.signal.info.sample_rate, sr);
             let err = (15_000..25_000)
-                .map(|i| (p[i] - w[i]).abs())
+                .map(|i| (p[i - off] - w[i]).abs())
                 .fold(0.0f32, f32::max);
             assert!(err < 1e-3, "{f:?}: {err}");
-            assert_eq!(p[0], x[0], "outside the crop: unchanged");
-            assert_eq!(p[39_999], x[39_999]);
-            assert_eq!(part.info, s.info);
         }
     }
 
@@ -323,7 +345,7 @@ mod tests {
             InputFilter::Rrc { br, alpha: 0.5 },
         ] {
             let y = filter_input(&s, &Selection::default(), &f, &sa_dsp::no_progress).unwrap();
-            let sp = spread(&y);
+            let sp = spread(&y.signal);
             assert!(sp < 0.6 * raw, "{f:?}: spread {sp:.1} vs raw {raw:.1}");
         }
     }

@@ -744,6 +744,49 @@ impl DemodInput {
     }
 }
 
+/// [`demodulate`] on `crop`, a piece of a record that starts at sample `offset` of it (the
+/// U-26 input filter's output: only the V fragment and a margin are filtered and kept). `sel`,
+/// the manual phase and the result (range, decision instants, timing phase and track) are in
+/// the record's sample indices, so the result is the one of the record with that piece
+/// filtered — without a full-length copy of the record. `sel` must lie inside the crop.
+pub fn demodulate_at(
+    crop: &Signal,
+    offset: usize,
+    sel: &Selection,
+    p: &FskDemodParams,
+    progress: Progress<'_>,
+) -> Result<FskDemodResult, OpError> {
+    if offset == 0 {
+        return demodulate(crop, sel, p, progress);
+    }
+    let sr = crop.info.sample_rate;
+    // The crop's sample 0 is `shift` symbols after the record's.
+    let shift = offset as f64 * p.br / sr;
+    let mut q = p.clone();
+    q.phase = (p.phase - shift).rem_euclid(1.0);
+    let sel_c = Selection {
+        time: sel
+            .time
+            .map(|(s, e)| (s.saturating_sub(offset), e.saturating_sub(offset))),
+        ..*sel
+    };
+    let mut r = demodulate(crop, &sel_c, &q, progress)?;
+    let off = offset as f64;
+    r.params.phase = p.phase;
+    r.range = (r.range.0 + offset, r.range.1 + offset);
+    for t in &mut r.instants {
+        *t += off;
+    }
+    // u(n) = Br·n/sr + φ(n)/2π keeps its boundaries: φ = φ' − 2π·Br·offset/sr (up to whole
+    // turns, which only renumber the symbols: the fractional part keeps φ small).
+    r.timing.phase = (r.timing.phase + shift).rem_euclid(1.0);
+    for (t, ph, _) in &mut r.timing.track {
+        *t += off;
+        *ph -= std::f64::consts::TAU * shift.fract();
+    }
+    Ok(r)
+}
+
 /// Demodulate the V fragment (whole record without V markers) of a real signal — the
 /// phase-detector output in Hz. An I/Q signal is refused ([`IQ_INPUT_MSG`]): demodulating its
 /// I component would give a meaningless smear.
@@ -1097,6 +1140,60 @@ pub fn run_stats(bits: &[u8]) -> RunStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-26: demodulating a crop of the record (starting at a fractional number of symbols)
+    /// with [`demodulate_at`] gives the record's result: same symbols, instants, timing
+    /// phase and track (auto and manual phase).
+    #[test]
+    fn demodulate_at_matches_the_record() {
+        let p = sa_gen::FskParams {
+            sample_rate: 8000.0,
+            carrier: 1500.0,
+            shift: 200.0,
+            levels: 2,
+            baud: 75.0,
+            len: 80_000,
+            amp: 0.5,
+            complex: false,
+            seed: 9,
+        };
+        let z = sa_dsp::discriminator::phase_detector(
+            &sa_gen::fsk(&p),
+            8000.0,
+            Some((1200.0, 1800.0)),
+            None,
+            true,
+            &sa_dsp::no_progress,
+        )
+        .unwrap();
+        let rec = Signal::new(z.clone().into(), 8000.0, "pd");
+        let sel = Selection::default().with_time(20_000, 60_000);
+        let off = 17_333;
+        let crop = Signal::new(z[off..63_001].to_vec().into(), 8000.0, "crop");
+        for auto in [true, false] {
+            let mut dp = FskDemodParams::new(75.0, 2, 1400.0, 1600.0);
+            dp.auto_phase = auto;
+            dp.phase = 0.37;
+            let a = demodulate(&rec, &sel, &dp, &sa_dsp::no_progress).unwrap();
+            let b = demodulate_at(&crop, off, &sel, &dp, &sa_dsp::no_progress).unwrap();
+            assert_eq!(b.range, a.range);
+            assert_eq!(b.params, a.params);
+            assert_eq!(b.symbols, a.symbols, "auto {auto}");
+            assert_eq!(b.instants.len(), a.instants.len());
+            for (x, y) in a.instants.iter().zip(&b.instants) {
+                assert!((x - y).abs() < 1e-6, "auto {auto}: {x} vs {y}");
+            }
+            let dph = (a.timing.phase - b.timing.phase).rem_euclid(1.0);
+            assert!(dph.min(1.0 - dph) < 1e-9, "auto {auto}");
+            assert_eq!(a.timing.track.len(), b.timing.track.len());
+            for (x, y) in a.timing.track.iter().zip(&b.timing.track) {
+                // φ up to whole turns.
+                let d = (x.1 - y.1).rem_euclid(std::f64::consts::TAU);
+                let d = d.min(std::f64::consts::TAU - d);
+                assert!((x.0 - y.0).abs() < 1e-6 && d < 1e-6, "{x:?} {y:?}");
+            }
+        }
+    }
 
     /// An I/Q input is classified as such and refused (never demodulated as its I
     /// component); a phase-detector output (Hz scale) and plain real values are accepted.

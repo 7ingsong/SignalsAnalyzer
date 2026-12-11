@@ -22,9 +22,11 @@ pub mod shape;
 pub mod vmw;
 
 pub use aof::{AofParams, AofResult, aof};
-pub use demod::{BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate};
+pub use demod::{
+    BitMapping, DemodInput, FskDemodParams, FskDemodResult, demodulate, demodulate_at,
+};
 pub use histogram::{CountFreqs, CountFreqsError, Histogram, count_freqs, count_freqs_values};
-pub use input_filter::{InputFilter, filter_input};
+pub use input_filter::{FilteredInput, InputFilter, filter_input};
 pub use shape::{FskShape, fsk_shape};
 
 /// Default LPF cut-off after the phase detector for a known Br (W-3), MFSK: 1.5·Br, Gaussian

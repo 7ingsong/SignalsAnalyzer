@@ -725,12 +725,10 @@ pub fn run_fsk_demod(
         ),
         None => None,
     };
-    let r = fsk::demodulate(
-        filtered.as_ref().unwrap_or(&d.signal),
-        &sel,
-        &p,
-        &sa_dsp::no_progress,
-    )
+    let r = match &filtered {
+        Some(f) => fsk::demodulate_at(&f.signal, f.offset, &sel, &p, &sa_dsp::no_progress),
+        None => fsk::demodulate(&d.signal, &sel, &p, &sa_dsp::no_progress),
+    }
     .map_err(|e| op_error("Demodulation", e))?;
     let map = BitMapping {
         gray: o.gray,
