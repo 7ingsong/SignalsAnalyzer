@@ -276,7 +276,9 @@ impl History {
         {
             *a0 = after.clone();
             *t0 = *at;
-            if a0 == b0 {
+            // The fixed H marker alone is not an edit (no step of its own).
+            let same = a0.selection == b0.selection && a0.wave_h == b0.wave_h && a0.sono == b0.sono;
+            if same {
                 // Back where it started: nothing to undo.
                 self.undo.pop_back();
             }

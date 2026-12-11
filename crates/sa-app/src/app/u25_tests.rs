@@ -301,3 +301,53 @@ fn fixed_h_marker_through_undo_and_session() {
     assert_eq!(s.wave(pd2).h_fixed(), Some(1700.0), "the session keeps it");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Undo / Redo of a step recorded before a marker was fixed do not free it: (A) a V step,
+/// the fix after it; (B) an H step, the fix after its Undo.
+#[test]
+fn undo_redo_keep_a_later_fix() {
+    let d = tmp("fixlater");
+    let mut r = Run::new();
+    let (_, pd) = pd_window(&mut r, &d);
+    let settle = |r: &mut Run| {
+        r.time += 2.0 * crate::history::COALESCE_SECS;
+        r.frames(2);
+    };
+    r.wave(pd).set_h_markers([Some(1300.0), Some(1700.0)]);
+    settle(&mut r);
+
+    // A: move V (step S), fix 1700 (no step), Undo and Redo of S.
+    r.a.graph.get_mut(pd).unwrap().selection = Selection::default().with_time(1000, 5000);
+    settle(&mut r);
+    r.wave(pd).set_h_fixed(Some(1700.0));
+    settle(&mut r);
+    r.command(Command::Undo);
+    assert_ne!(
+        r.a.graph.get(pd).unwrap().selection.time,
+        Some((1000, 5000)),
+        "A: the V step was undone"
+    );
+    assert_eq!(r.wave(pd).h_fixed(), Some(1700.0), "A: Undo keeps the fix");
+    r.command(Command::Redo);
+    assert_eq!(
+        r.a.graph.get(pd).unwrap().selection.time,
+        Some((1000, 5000))
+    );
+    assert_eq!(r.wave(pd).h_fixed(), Some(1700.0), "A: Redo keeps the fix");
+
+    // B: free 1700, H step [1300, 1700] → [1300, 1800], Undo, fix 1300, Redo.
+    r.wave(pd).set_h_fixed(None);
+    settle(&mut r);
+    r.wave(pd).set_h_markers([Some(1300.0), Some(1800.0)]);
+    settle(&mut r);
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_markers(), [Some(1300.0), Some(1700.0)]);
+    r.wave(pd).set_h_fixed(Some(1300.0));
+    settle(&mut r);
+    r.command(Command::Redo);
+    assert_eq!(r.wave(pd).h_markers(), [Some(1300.0), Some(1800.0)]);
+    assert_eq!(r.wave(pd).h_fixed(), Some(1300.0), "B: Redo keeps the fix");
+    r.command(Command::Undo);
+    assert_eq!(r.wave(pd).h_fixed(), Some(1300.0), "B: Undo keeps the fix");
+    let _ = std::fs::remove_dir_all(&d);
+}

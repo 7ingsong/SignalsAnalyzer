@@ -1032,7 +1032,12 @@ impl SaApp {
             }
             if let Some(w) = v.wave.as_mut() {
                 w.set_h_markers(s.wave_h);
-                w.set_h_fixed(s.wave_h_fixed);
+                // The steps hold the fixed marker as it was when they were recorded (fixing
+                // is no step): a marker the user has fixed since stays fixed; only markers
+                // that lost it (e.g. turned off and back on) take the step's.
+                if w.h_fixed().is_none() {
+                    w.set_h_fixed(s.wave_h_fixed);
+                }
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
