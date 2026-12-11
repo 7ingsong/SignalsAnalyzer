@@ -822,9 +822,8 @@ impl WaveView {
         // The refined Δt of a peak snap (U-23), else the markers' samples.
         self.check_curve(signal);
         self.prune_refined(sel);
-        let t = ts
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .or(self.marker_dt(sel));
+        let explicit = ts.filter(|t| t.is_finite() && *t > 0.0);
+        let t = explicit.or(self.marker_dt(sel));
         let start = sel.time.map(|(a, _)| self.marker_pos(a) / self.sr);
         let comp = self.primary();
         match &mut self.vmw {
@@ -832,7 +831,8 @@ impl WaveView {
             // the component selection (no copy of the record on the UI thread).
             Some(v) => {
                 v.set_source(signal, comp);
-                v.retarget(t, start);
+                // An explicit TS (the ACF's lag) switches As time off: it is not N × dT.
+                v.retarget(t, start, explicit.is_some());
             }
             None => {
                 self.vmw = Some(VmwPanel::new(
@@ -4448,5 +4448,40 @@ mod vmw_tests {
         assert!((v.period() - lag).abs() < 1e-15);
         assert!((v.period() * 1000.0 - 106.667).abs() < 0.001);
         assert_eq!(v.start(), 0.5, "rows start at the source's first marker");
+        // As time on in the source's VMW (5 × its markers' 50 ms): the ACF's lag still wins,
+        // As time goes off and TS stays the lag over the next frames.
+        let mut sel2 = ssel;
+        {
+            let v = wf.vmw_mut().unwrap();
+            v.set_as_time(true, Some(0.05));
+            v.set_mult(5);
+        }
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        assert!(
+            (wf.vmw_mut().unwrap().period() - 0.25).abs() < 1e-12,
+            "5 × 50 ms"
+        );
+        wf.vmw_mode = false;
+        wf.open_vmw_with(&src, &sel2, Some(lag));
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = wf.ui(ui, &mut sel2, &src);
+        };
+        for _ in 0..4 {
+            h.frame(Vec::new(), &mut f);
+        }
+        drop(f);
+        let v = wf.vmw_mut().unwrap();
+        assert!(!v.as_time().0, "an explicit TS switches As time off");
+        assert!(
+            (v.period() - lag).abs() < 1e-15,
+            "TS {} vs {lag}",
+            v.period()
+        );
     }
 }

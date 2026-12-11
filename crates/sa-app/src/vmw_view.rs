@@ -200,6 +200,11 @@ pub struct VmwPanel {
     /// raster's spread leaves [`DISPLAY_BAND`] display units.
     disp: Option<(f32, f64)>,
     strip: ColorStrip,
+    /// Width of the strip (points): it only grows to the labels' need, and goes back to
+    /// [`color_strip::STRIP_W`] when the source or the display unit changes — a width that
+    /// followed every frame's labels would resize the raster, start a new raster job, change
+    /// the labels again …
+    strip_w: f32,
     /// The raster whose histogram the strip shows (its key), `None` after `disp` changed.
     strip_key: Option<RasterParams>,
     job: Option<JobHandle<Raster>>,
@@ -357,6 +362,7 @@ impl VmwPanel {
             auto_levels: true,
             disp: None,
             strip,
+            strip_w: color_strip::STRIP_W,
             strip_key: None,
             job: None,
             raster: None,
@@ -447,6 +453,7 @@ impl VmwPanel {
         self.raster = None;
         self.tex_key = None;
         self.disp = None;
+        self.strip_w = color_strip::STRIP_W;
         self.strip_key = None;
         self.strip.axis = None;
         match &signal.samples {
@@ -475,7 +482,12 @@ impl VmwPanel {
 
     /// The WF's V markers changed: TS = their Δt (V-9; with `As time` on, N × Δt, V-8) and
     /// the raster starts at the first one (only what is given; the other settings stay).
-    pub fn retarget(&mut self, t: Option<f64>, start: Option<f64>) {
+    /// `explicit`: `t` is a line time of its own (the ACF's lag, V-9), not the markers' Δt:
+    /// As time goes off and TS = `t`.
+    pub fn retarget(&mut self, t: Option<f64>, start: Option<f64>, explicit: bool) {
+        if explicit {
+            self.as_time = false;
+        }
         if let Some(t) = t.filter(|t| *t * self.sr > 8.0) {
             if self.as_time {
                 let dur = self.len as f64 / self.sr;
@@ -608,7 +620,11 @@ impl VmwPanel {
         if self.strip.axis.is_some() && in_band {
             return;
         }
-        self.disp = Some((display_unit(ext), f64::from(median)));
+        let k = display_unit(ext);
+        if self.disp.is_some_and(|(k0, _)| k0 != k) {
+            self.strip_w = color_strip::STRIP_W;
+        }
+        self.disp = Some((k, f64::from(median)));
         self.strip.axis = None;
         self.strip_key = None;
     }
@@ -792,8 +808,9 @@ impl VmwPanel {
             egui::vec2(avail.x.max(200.0), (avail.y - bottom_h).max(120.0)),
             Sense::hover(),
         );
-        // The strip widens to its labels (values mode).
-        let strip_w = self.strip.needed_width() + color_strip::STRIP_GAP;
+        // The strip widens to its labels (values mode), never narrower (no resize loop).
+        self.strip_w = self.strip_w.max(self.strip.needed_width());
+        let strip_w = self.strip_w + color_strip::STRIP_GAP;
         let rect = egui::Rect::from_min_max(
             outer.min,
             egui::pos2(
@@ -1511,10 +1528,8 @@ mod tests {
     fn strip_rects(p: &VmwPanel) -> (egui::Rect, f32, f32) {
         let r = p.raster_rect();
         let left = r.right() + ui_kit::BAR + color_strip::STRIP_GAP;
-        let rect = egui::Rect::from_min_max(
-            pos2(left, r.top()),
-            pos2(left + p.strip.needed_width(), r.bottom()),
-        );
+        let rect =
+            egui::Rect::from_min_max(pos2(left, r.top()), pos2(left + p.strip_w, r.bottom()));
         (rect, rect.top() + 18.0 + 6.0 + 4.0, rect.bottom() - 4.0)
     }
 
@@ -1741,6 +1756,27 @@ mod tests {
                 }
             }
             assert!(p.strip.needed_width() >= color_strip::STRIP_W);
+            // The width settles (it only grows, a few steps at most): then more frames do not
+            // resize the raster or start a new job.
+            let mut grows = 0;
+            loop {
+                let w = p.strip_w;
+                settle(&mut h, &mut p, None, VmwMarkers::default());
+                if p.strip_w == w {
+                    break;
+                }
+                grows += 1;
+                assert!(grows < 5, "{c}: the strip keeps growing ({})", p.strip_w);
+            }
+            let (w0, key0) = (p.strip_w, p.raster.as_ref().map(|r| r.key));
+            for _ in 0..4 {
+                h.frame(Vec::new(), &mut |ui| {
+                    p.ui(ui, None, VmwMarkers::default(), true);
+                });
+            }
+            assert_eq!(p.strip_w, w0, "{c}: strip width stable");
+            assert!(p.job.is_none(), "{c}: no new raster job");
+            assert_eq!(p.raster.as_ref().map(|r| r.key), key0);
             let ((b, t), _) = p.levels();
             assert!(t > b && (b - c).abs() < 1e-3 * c && (t - c).abs() < 1e-3 * c);
         }
