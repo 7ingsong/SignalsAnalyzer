@@ -14,8 +14,13 @@
 //! * **Right click**: palette (SA, Gray, Viridis, Inferno, Green) and the smooth (bicubic)
 //!   interpolation of stretched images (GitHub issue #1).
 //!
-//! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to`]),
+//! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to_in`]),
 //! tested without a UI.
+//!
+//! The VMW raster (V-6) uses the same strip on its raw values instead of dB
+//! ([`StripScale::values`]): the strip then works in *display units* (the values times a power
+//! of ten chosen by the raster, so the range floor of [`LevelMap`] never bites) and labels
+//! them back in the signal's units; there is no smooth-drawing option.
 
 use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, Sense, Stroke, pos2, vec2};
 use sa_analysis::levels::Histogram;
@@ -35,6 +40,70 @@ const PICK: f32 = 5.0;
 pub const RANGE_DB: (f32, f32) = (5.0, 200.0);
 /// Level limits (dB).
 pub const LEVEL_DB: (f32, f32) = (-300.0, 100.0);
+
+/// Units and limits of a strip's axis: the sonogram's dB ([`StripScale::DB`]) or the raw
+/// values of a VMW raster ([`StripScale::values`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripScale {
+    /// Limits of Top − Bottom.
+    pub range: (f32, f32),
+    /// Limits of a level.
+    pub level: (f32, f32),
+    /// Limits of the axis span (zoom).
+    pub span: (f32, f32),
+    /// Raw values (VMW) instead of dB: labels, tooltips.
+    pub values: bool,
+    /// Display units per signal unit (labels show `value / unit`); 1 for dB.
+    pub unit: f32,
+}
+
+impl StripScale {
+    /// The sonogram's dB scale.
+    pub const DB: StripScale = StripScale {
+        range: RANGE_DB,
+        level: LEVEL_DB,
+        span: (5.0, 1000.0),
+        values: false,
+        unit: 1.0,
+    };
+
+    /// Raw values shown in display units of `unit` per signal unit; the raster's spread in
+    /// display units is 100…1000, so the range may be 0.1 (the floor of [`LevelMap`]) …
+    /// 1e7 display units.
+    pub fn values(unit: f32) -> StripScale {
+        StripScale {
+            range: (0.1, 1e7),
+            level: (-1e9, 1e9),
+            span: (1.0, 1e8),
+            values: true,
+            unit,
+        }
+    }
+
+    /// Text of a value `v` (display units) on ticks `step` apart; `extra` more decimals.
+    pub fn label(&self, v: f32, step: f32, extra: usize) -> String {
+        if !self.values {
+            return format!("{v:.prec$}", prec = extra);
+        }
+        let u = if self.unit.is_finite() && self.unit > 0.0 {
+            self.unit
+        } else {
+            1.0
+        };
+        let s = (step / u).max(1e-30);
+        let dec = (-s.log10()).ceil().max(0.0) as usize + extra;
+        let x = v / u;
+        // No "-0.00" for a tick at zero.
+        let x = if x.abs() < s * 1e-3 { 0.0 } else { x };
+        format!("{x:.prec$}", prec = dec.min(12))
+    }
+}
+
+impl Default for StripScale {
+    fn default() -> Self {
+        StripScale::DB
+    }
+}
 
 const TOP_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 const BOTTOM_COLOR: Color32 = Color32::from_rgb(80, 200, 255);
@@ -79,11 +148,17 @@ impl StripAxis {
     }
 
     /// Zoom by `factor` (> 1 zooms in) around `db`; the span stays within 5 … 1000 dB.
+    #[cfg(test)]
     pub fn zoom(&mut self, factor: f32, db: f32) {
+        self.zoom_in(factor, db, StripScale::DB.span);
+    }
+
+    /// [`StripAxis::zoom`] with the span limits `span`.
+    pub fn zoom_in(&mut self, factor: f32, db: f32, span: (f32, f32)) {
         if !(factor.is_finite() && factor > 0.0) {
             return;
         }
-        let span = ((self.hi - self.lo) / factor).clamp(5.0, 1000.0);
+        let span = ((self.hi - self.lo) / factor).clamp(span.0, span.1);
         let a = (db - self.lo) / (self.hi - self.lo).max(1e-3);
         self.lo = db - a * span;
         self.hi = self.lo + span;
@@ -120,21 +195,30 @@ pub fn hit(y: f32, y_top: f32, y_bottom: f32, alc: bool) -> Grab {
     }
 }
 
-/// Clamp `v` to the level limits, but never pull back a value whose start `v0` was already
-/// outside them.
-fn clamp_level(v: f32, v0: f32) -> f32 {
-    v.clamp(LEVEL_DB.0.min(v0), LEVEL_DB.1.max(v0))
+/// Clamp `v` to the level limits `lim`, but never pull back a value whose start `v0` was
+/// already outside them.
+fn clamp_level(v: f32, v0: f32, lim: (f32, f32)) -> f32 {
+    v.clamp(lim.0.min(v0), lim.1.max(v0))
 }
 
 /// The levels after dragging `grab` by `d_db` (dB, positive = up) from `start` (the map at the
 /// press). Top: Bottom stays; Bottom: Top stays; Both: the range stays. The range stays within
 /// [`RANGE_DB`] (a moved line stops there). `Axis` returns `start`.
+#[cfg(test)]
 pub fn drag_to(start: &LevelMap, grab: Grab, d_db: f32) -> LevelMap {
+    drag_to_in(&StripScale::DB, start, grab, d_db)
+}
+
+/// The levels after dragging `grab` by `d_db` (axis units, positive = up) from `start`, with
+/// the range and level limits of `scale` (the rules of `drag_to`, the dB case).
+pub fn drag_to_in(scale: &StripScale, start: &LevelMap, grab: Grab, d_db: f32) -> LevelMap {
     let mut m = *start;
     if !d_db.is_finite() {
         return m;
     }
-    let (r0, r1) = RANGE_DB;
+    let (r0, r1) = scale.range;
+    let lim = scale.level;
+    let clamp_level = |v: f32, v0: f32| clamp_level(v, v0, lim);
     let top0 = start.top();
     let bottom0 = top0 - start.range_db;
     match grab {
@@ -177,6 +261,11 @@ pub struct ColorStrip {
     drag: Option<(Grab, LevelMap, StripAxis)>,
     /// Histogram of the visible levels.
     pub hist: Option<Histogram>,
+    /// Units and limits of the axis (dB by default).
+    pub scale: StripScale,
+    /// Axis used while the user has not scrolled / zoomed it, instead of
+    /// [`StripAxis::default_for`] (VMW: the raster's values).
+    pub fallback: Option<StripAxis>,
 }
 
 impl ColorStrip {
@@ -190,9 +279,10 @@ impl ColorStrip {
         id: Id,
         map: &mut LevelMap,
         palette: &mut Palette,
-        interp: &mut bool,
+        interp: Option<&mut bool>,
         auto_on: bool,
     ) -> StripResponse {
+        let scale = self.scale;
         let mut out = StripResponse::default();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_gray(22));
@@ -205,14 +295,17 @@ impl ColorStrip {
             auto_rect.shrink(1.0).size(),
             egui::Button::new(egui::RichText::new("Auto").size(11.0)).selected(auto_on),
         );
-        if b.on_hover_text(
+        let auto_tip = if scale.values {
+            "Automatic levels from the raster: Bottom = 1st percentile, Top = 99th percentile \
+             of the values shown; recomputed whenever the raster changes (TS, strobe, \
+             scrolling). Double-click the strip does the same."
+        } else {
             "Automatic levels from the visible picture: Top = 99.5th percentile + 5 dB (at \
              least median + 35 dB), the range 30–120 dB with the noise floor 6 dB above \
              Bottom; recomputed when the view or SizeFFT, Shear, WinF change. Double-click \
-             the strip does the same.",
-        )
-        .clicked()
-        {
+             the strip does the same."
+        };
+        if b.on_hover_text(auto_tip).clicked() {
             out.auto = true;
         }
         let body = Rect::from_min_max(pos2(rect.left(), rect.top() + AUTO_H + 6.0), rect.max)
@@ -220,7 +313,10 @@ impl ColorStrip {
         let (top_y, bot_y) = (body.top(), body.bottom());
         let axis = match self.drag {
             Some((_, _, a)) => a,
-            None => self.axis.unwrap_or_else(|| StripAxis::default_for(map)),
+            None => self
+                .axis
+                .or(self.fallback)
+                .unwrap_or_else(|| StripAxis::default_for(map)),
         };
         let y_of = |db: f32| axis.y(db, top_y, bot_y);
 
@@ -292,7 +388,7 @@ impl ColorStrip {
             painter.text(
                 pos2(body.right() - 5.0, y),
                 Align2::RIGHT_CENTER,
-                format!("{t:.0}"),
+                scale.label(t, step, 0),
                 font.clone(),
                 Color32::from_gray(170),
             );
@@ -323,7 +419,7 @@ impl ColorStrip {
                 } else {
                     Align2::LEFT_BOTTOM
                 },
-                format!("{v:.1}"),
+                scale.label(v, step, 1),
                 FontId::proportional(10.0),
                 c,
             );
@@ -363,7 +459,7 @@ impl ColorStrip {
                         hi: a0.hi - d_db,
                     });
                 } else {
-                    let m = drag_to(&m0, grab, d_db);
+                    let m = drag_to_in(&scale, &m0, grab, d_db);
                     if m != *map {
                         *map = m;
                         out.manual = true;
@@ -385,19 +481,25 @@ impl ColorStrip {
                 && let Some(p) = resp.hover_pos()
             {
                 let mut a = self.axis.unwrap_or(axis);
-                a.zoom(f, a.db(p.y, top_y, bot_y));
+                a.zoom_in(f, a.db(p.y, top_y, bot_y), scale.span);
                 self.axis = Some(a);
             }
         }
         if resp.double_clicked() {
             out.auto = true;
         }
-        let resp = resp.on_hover_text(
+        let resp = resp.on_hover_text(if scale.values {
+            "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear \
+             in the raster values between (the signal's units; Hz after the phase detector). \
+             The histogram is that of the raster shown. Drag a line to move it, between them \
+             to move both, elsewhere to scroll the axis; wheel: zoom the axis; double-click \
+             or Auto: automatic levels; right-click: palette."
+        } else {
             "Colour control: Bottom (blue) → first palette colour, Top (orange) → last, linear \
              in dB between (SA's level 20·log10(|X|/N + 1): 0 dB = silence). Drag a line to \
              move it, between them to move both, elsewhere to scroll the axis; wheel: zoom \
-             the axis; double-click or Auto: automatic levels; right-click: palette.",
-        );
+             the axis; double-click or Auto: automatic levels; right-click: palette."
+        });
         resp.context_menu(|ui| {
             for p in Palette::ALL {
                 if ui.radio(*palette == p, p.name()).clicked() {
@@ -406,12 +508,14 @@ impl ColorStrip {
                 }
             }
             ui.separator();
-            ui.checkbox(interp, "Smooth (bicubic) when stretched")
-                .on_hover_text(
-                    "Draw stretched images (few FFT bins or columns per many pixels) with \
-                     bicubic interpolation instead of blocks. Display only; compressed images \
-                     always keep the maximum so narrow lines stay visible.",
-                );
+            if let Some(interp) = interp {
+                ui.checkbox(interp, "Smooth (bicubic) when stretched")
+                    .on_hover_text(
+                        "Draw stretched images (few FFT bins or columns per many pixels) with \
+                         bicubic interpolation instead of blocks. Display only; compressed \
+                         images always keep the maximum so narrow lines stay visible.",
+                    );
+            }
             if ui.button("Reset axis").clicked() {
                 self.axis = None;
                 ui.close();
@@ -423,7 +527,7 @@ impl ColorStrip {
 
 /// A 1-2-5 step not smaller than `x`.
 fn nice_step(x: f32) -> f32 {
-    let x = x.max(1e-3);
+    let x = x.max(1e-30);
     let p = 10f32.powf(x.log10().floor());
     for m in [1.0, 2.0, 5.0, 10.0] {
         if m * p >= x {

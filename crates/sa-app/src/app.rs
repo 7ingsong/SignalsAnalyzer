@@ -87,6 +87,8 @@ mod u7_tests;
 mod u8_tester_tests;
 #[cfg(test)]
 mod u8_tests;
+#[cfg(test)]
+mod v14_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1422,6 +1424,20 @@ impl SaApp {
                     self.views.get_mut(&id).and_then(|v| v.wave.as_mut()),
                 ) {
                     w.open_vmw(&node.signal, &node.selection);
+                }
+            }
+            ViewAction::VmwPeriod(ts) => {
+                // V-9: the ACF's refined lag becomes TS of the source signal's VMW.
+                if let Some(src) = self.graph.live_parent(id) {
+                    self.open_wave(src);
+                    if let (Some(node), Some(w)) = (
+                        self.graph.get(src),
+                        self.views.get_mut(&src).and_then(|v| v.wave.as_mut()),
+                    ) {
+                        w.open_vmw_with(&node.signal, &node.selection, Some(ts));
+                    }
+                } else {
+                    self.status_msg = Some("VMW: the signal of this ACF is closed".into());
                 }
             }
             ViewAction::Ofdm => self.open_ofdm(id, None),

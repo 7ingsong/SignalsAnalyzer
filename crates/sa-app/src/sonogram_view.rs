@@ -120,6 +120,8 @@ pub enum ViewAction {
     },
     /// Open the VMW raster window (V-1).
     Vmw,
+    /// From the ACF window: open the VMW of the ACF's source with this line time, s (V-9).
+    VmwPeriod(f64),
     /// Open the OFDM window on the V × H selection (O-1…O-36).
     Ofdm,
     /// Set n-Ary and shift of the document (Count freqs / AOF).
@@ -1006,7 +1008,7 @@ impl SonogramView {
             Id::unique(("color_strip", self.model_id)),
             &mut self.map,
             &mut self.palette,
-            &mut self.interp,
+            Some(&mut self.interp),
             auto_on,
         );
         if strip.manual {
