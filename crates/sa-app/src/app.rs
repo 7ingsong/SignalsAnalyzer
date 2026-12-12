@@ -1850,13 +1850,8 @@ impl SaApp {
                                 auto.confidence.map_or("low", |c| c.label())
                             )
                         }
-                        _ => match auto.msk_like {
-                            Some(p) => format!(
-                                "X^N auto: MSK/GMSK-like line pair, carrier {:.3} Hz, Br {:.3}",
-                                p.carrier, p.br
-                            ),
-                            None => "X^N auto: no clear line for N = 2…16".to_string(),
-                        },
+                        // MSK / FSK-like, or why there is no n-Ary.
+                        _ => format!("X^N auto: {}", auto.verdict()),
                     };
                     // H-4: the reasons (tones removed, rejected lines; why nothing qualified).
                     let reasons = auto.reasons();

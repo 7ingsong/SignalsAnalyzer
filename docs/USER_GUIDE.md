@@ -764,13 +764,56 @@ gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
 line at N = 4 hints at QAM when the equalized constellation agrees, see the known limits
 below). The sidelines N·Fc ± Br give Br. A pair of lines without a
-centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing). For
-PSK-16 the comb of lines is almost flat; the carrier line is chosen with the spectral centroid
-of the signal.
+centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
+spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
+a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK
+gives the same pair, and its symbol rate is Br/2. A pair is no MSK when the spectrum within
+±1.5·Br of its centre is less than 4 dB above the spectrum 1.5–4·Br away (an MSK is a hump of
+about ±0.75·Br; 7.5 dB and more even at 0 dB SNR in a wide selection): two 1200 Bd BPSK on
+carriers 40 Hz apart have X² lines 80 Hz apart without a centre line in a flat band of
+1600 Hz (about 0.3 dB); nor when the hump at its centre is more than 2.5·Br wide (at 10 %
+of its height over the floor; an MSK about 1.2·Br). When the selection holds nothing beyond
+±1.5·Br the pair passes. A slow MSK over a few hundred bits (50 Bd over 4 s) has a weak line
+at its centre (the mean of its phase walk, 12–15 dB below the pair); a centre line counts
+only when it is within 10 dB of the pair in both prominence and level. Their X⁴
+line at the pair's centre (2·f₁ + 2·f₂, six times stronger than 4·f₁ and 4·f₂) is then
+rejected too ("co-channel centre"), and the result is the stronger carrier or none. An X^N line at a sum of two strong,
+comparable tones of the plain spectrum, a·f₁ + (N − a)·f₂ with 0 < a < N (the midpoint for
+even N), is an FSK with an integer index (h = 1: shift = Br, the tones are lines and z² has
+a line at f₁ + f₂): the result is FSK-like with the two tones, no n-Ary. Only when the
+tones switch (the power at each tone over 3/shift seconds, with its slow fading removed and
+the variance the noise floor adds subtracted, correlates below −0.4 between the two tones:
+FSK h = 1–4 −0.65…−0.9 from 10 down to −5 dB SNR, also on fading HF; two CWs on a PSK
+−0.1…+0.8; on a record too short for that, when each tone with its gating lines holds at
+least 12.5 % of the power) and the shift is a
+whole multiple (1–4) of the signal's Br (the envelope's clock line, or its 2nd / 3rd
+harmonic), or no Br is found: a PSK with a residual
+carrier or a pilot and a CW interferer (Br 1200, the tones 500 Hz apart) keeps its n-Ary.
+A line of the plain spectrum is a tone at 20 dB over its surroundings, or at 15 dB when it
+holds at least 10 % of the power (a faded tone is spread over about ±1 Hz). With such an
+FSK pair an X² / X⁴ line pair is no MSK (it is two members of the FSK's comb 2·f₁, f₁ + f₂,
+2·f₂ when fading hides the third): the result stays FSK-like. Nor is a pair an MSK when
+the plain spectrum is a line comb (periodic data: its z^N is a comb too). For PSK-16 the comb of lines is almost flat; the carrier line is chosen with the
+spectral centroid of the signal.
+
+A given Br (`--br`, the session's Br) is used when the signal has a clock feature at it. A
+stale 2·Br is caught because Br/2 has a clock feature too; periodic data (the probe frames of
+a serial-tone modem repeat every 160 symbols) also has features at Br/2, so the given Br is
+still used when the envelope |z|² has a line at it at least 6 dB stronger than at Br/2. The
+reported Br is the given one (when confirmed), the spacing of the MSK pair, or the sidelines'
+spacing when a clock line of the envelope confirms it (a pair at 3·Br reports the envelope's
+Br); sidelines that no clock feature confirms (a comb of periodic data) are reported as a
+spacing, not as Br.
 
 The search does not take every clear line (H-4). Strong tones of the plain spectrum (a CW
-tone, a pilot) are subtracted before the signal is raised to the power N, and a clear line is
-rejected when:
+tone, a pilot) are subtracted before the signal is raised to the power N; when the plain
+spectrum has five or more such lines inside the occupied band it has a line comb (periodic
+data) and the lines in the band are not subtracted (removing its strongest members bent the
+X^N lines of the modulation), unless they all lie close (within 5 % of the shift) around
+two strong tones: an FSK pair in bursts, whose gating adds lines next to each tone. A hum
+or spur comb outside the band is subtracted as usual. The
+occupied band (rule 3) is taken from the plain spectrum with its narrow lines median-filtered
+out, so a hum comb no longer pulls the band centre. A clear line is rejected when:
 
 1. it lies at k·Br (also folded at the sample rate, sr ± k·Br with k ≤ 8): a clock line, e.g. the X²
    line at Br of an 8-PSK. A carrier at a multiple of Br/N puts the carrier line there too
@@ -795,11 +838,23 @@ rejected when:
    (session Br, `--br`), else the order's sidelines or one found at a lower order;
 2. its carrier f/N is a tone of the plain spectrum, unless the line is at the centre with
    symmetric ±Br sidelines or survived the tone's removal with a clear line in X^{2N} (a
-   residual carrier);
+   residual carrier). After a tone was removed, the order's own X² line must also hold at least 10 %
+   of the power of z²: the residue of a removed tone gives a weak line at 2·f with no
+   modulation behind it; at a higher order N the line is the residue when an order that N
+   is no multiple of also has a clear line there (X² and X³: a PSK-M has lines only at
+   multiples of M). A line Br away
+   from N·f of a removed tone is the tone's sideline when the tone is nearer the band
+   centre than the line's carrier. The line is at a sum of two strong comparable tones (FSK
+   with an integer index, see above);
 3. its carrier is outside the occupied band centre ± Br/2 (± 0.25·Br with a given Br that
    the signal confirms; without a Br ± 0.25 of the occupied bandwidth);
 4. a comparable line (not a clock line) lies closer than about Br/2: a comb of lines from
    periodic data (test patterns, preambles) or FSK, not a carrier line with its sidelines.
+   The comb's carrier is kept: the order's strongest line, with symmetric ±Br sidelines, at
+   the centre of the clock feature of an envelope clock line (within 0.4·Br/N), at least
+   3 dB above every comb line within the window (8-PSK at 1800 Hz, 2400 Bd with probe frames:
+   X⁸ 36 dB, the comb 4 dB lower); it is then at most medium. The X² combs of such a PSK are
+   flat (their strongest line leads by about 1 dB) and stay rejected.
    A line other than the strongest of its order is taken only with symmetric ±Br sidelines.
    PSK-3 / PSK-6 lines need a line at the same carrier in X⁶ / X¹².
 
@@ -814,7 +869,44 @@ PhasePlane. The status bar and `sa harmonics --auto` give the reasons (tones rem
 rejected line with its rule); if no line passes, no n-Ary is suggested. Giving Br (ADP first)
 makes the rules sharper.
 
+`sa harmonics --auto` lists every order's lines; the tags are `strongest`, `band centre`,
+`clear`, `suggested` (only the line of the suggestion) and `rejected: <rule>`; an order's own
+line that was not taken is printed as "not taken". The last line is always a one-line
+`Verdict:` (n-Ary with carrier and confidence, MSK/GMSK/OQPSK-like, FSK-like, or why there is
+none). `sa harmonics --n N --br X` lists the sidelines at the given Br and says so in the
+table header ("Br X given", or "given (not confirmed as the symbol clock)": a clock feature at Br/2 as strong, or none at Br); when the order's line is the
+comb member nearest the band centre rather than the strongest peak, the strongest is named
+under it.
+
 Known limits of the suggestion (generated test signals):
+- The line comb that keeps its tones is counted inside the occupied band taken as its power
+  centroid ± half its width; on a tilted or lopsided spectrum comb lines near an edge may
+  fall outside and be removed. Only the 8 most prominent lines of the plain spectrum are
+  looked at as tones (at most 4 removed), plus lines outside the occupied band among the 20
+  most prominent (up to 10 removed in all, a 50 Hz hum comb), so a strong hum comb outside
+  the band can take most of the 8 and hide an in-band comb.
+- Two signals on close carriers (co-channel) are one spectrum to the search: the suggestion
+  follows the stronger one, and with equal levels there may be none (or one of the carriers
+  when its X² line stands out, e.g. two BPSK 20 Hz apart). Their X² pair is no MSK when its
+  hump is more than 2.5 times the pair's Br wide (two 600 Bd BPSK 65–100 Hz apart: 800 Hz
+  for a pair Br of 130–200) or stands less than 4 dB out of its surroundings; two signals
+  further apart than about Br/2 of the pair can still look like an MSK.
+- An FSK with a strong CW near one of its tones (30 Hz away) is not recognised: only the two
+  strongest lines are tried as the tone pair (the CW and the nearer tone, which do not
+  switch), and the FSK's X² line at its midpoint gives a false n-Ary 2.
+- A rect PSK with two CWs exactly ±Br/2 from its carrier is, with suitable CW phases, an FSK
+  with h = 1 in all but the pulse (FSK h = 1 = two tones + a BPSK at the midpoint): the
+  switching test then may call it FSK-like (the generator's CWs at phase 0 on a 1200 Bd
+  BPSK: correlation −0.55). Other phases keep the PSK's n-Ary.
+- A carrier outside the band that holds 80 % of the signal's power above the noise floor
+  (10 % cut off on each side), by more than a tenth of that band's width, is rejected
+  whatever the clock feature says. Inside that band the order's strongest line holding at
+  least 30 % of z^N's power is not rejected by the clock-feature centre of a Br that was
+  not given (a measured Br can be wrong: a clean BPSK at 1800 Hz, 1200 Bd measured 1600).
+- A clipped real record (noise at full scale, e.g. a 16-bit WAV of a −5 dB signal with 8 %
+  of the samples clipped) has non-Gaussian noise, whose fourth power has a line at the
+  sample rate: X⁴ suggests "n-Ary 4 at sr/4" over the whole band. Select the signal's band
+  (H markers) to avoid it.
 - Rect pulses that alias weakly are not detected as aliased (8-PSK at 24000 Hz, 1800 Bd,
   1875 Hz: "6 @ 2200, medium" from an aliased X⁶ line at ≈ 13 samples per symbol; through
   multipath also at 5–7 samples per symbol, e.g. 9600 Hz, 1800 Bd, 1133 Hz: "4 @ 1950,
@@ -830,8 +922,8 @@ Known limits of the suggestion (generated test signals):
   constellation to agree: a weak X⁴ line alone also comes from QPSK through multipath, at a
   low SNR or in a short fragment. The fragment is equalized blind at the suggested carrier
   and Br (the ISD corrector in AM mode, up to 4000 symbols) and the note is given only when
-  the symbols keep QAM's amplitude rings (E|y|⁴ ≥ 1.25; QPSK equalizes to a constant
-  modulus) and a QAM grid fits them better than QPSK; the reasons show the measurement. On
+  the symbols keep QAM's amplitude rings (1.25 ≤ E|y|⁴ ≤ 1.8; QPSK equalizes to a constant modulus, bursts with gaps between them give far more than 1.8)
+  and a QAM grid fits them better than QPSK; the reasons show the measurement. On
   the generated sweep (QPSK / QAM-16 / QAM-64, 8000–48000 Hz, 1200–2400 Bd, five channels,
   6–30 dB, 0.4 and 4 s) QPSK got the note in 1 of 353 suggestions (205 before), every QAM
   that had it keeps it. Still possible on short (0.4 s) QPSK fragments at about 6 dB, where
