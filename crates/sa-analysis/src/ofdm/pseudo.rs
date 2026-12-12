@@ -13,7 +13,9 @@
 //!   floor and the signal level); SA's formula `BW = (N − 1)·dF + 2·Br` gives
 //!   `N = (BW − 2·Br)/dF + 1`, and the tones of the comb grid (phase of the comb) are counted
 //!   directly: from the outermost grid points above the threshold, every grid point between
-//!   them whose level (maximum within ±dF/4) is [`TONE_OVER_FLOOR_DB`] above the floor.
+//!   them whose level (maximum within ±dF/4) is [`TONE_OVER_FLOOR_DB`] above the floor and
+//!   at most [`TONE_BELOW_MEDIAN_DB`] below the median line level (a noise maximum in a gap
+//!   of the comb is no channel).
 //! * **Plausibility**: the comb *contrast* — mean level on the tone grid minus the mean level
 //!   halfway between the tones, dB — is the quality figure (white noise: ≈ 0 dB; a keyed tone
 //!   comb: ≳ 3 dB, deeper the narrower the tones are against their spacing — MT63's windowed
@@ -93,6 +95,10 @@ pub struct PseudoOfdmResult {
 /// A grid point between the comb's outer tones counts as a channel this far above the
 /// spectrum floor (the 10th percentile of the band), dB.
 pub const TONE_OVER_FLOOR_DB: f64 = 3.0;
+
+/// A grid point between the comb's outer tones counts as a channel at most this far below
+/// the median level of the grid points of the span, dB.
+pub const TONE_BELOW_MEDIAN_DB: f64 = 10.0;
 
 /// Comb contrast below which the "comb" is not a tone comb, dB.
 pub const MIN_CONTRAST_DB: f64 = 2.0;
@@ -250,8 +256,9 @@ pub fn pseudo_ofdm(
     // spectrum scatters by a few dB from bin to bin, and the grid may drift by a bin over
     // many tones). The comb's ends are the outermost grid points above the occupied-band
     // threshold; between them every grid point at least TONE_OVER_FLOOR_DB above the floor
-    // is a channel (a keyed tone idle or faded during a short fragment still is one — the
-    // span is what BW = (N − 1)·dF + 2·Br measures).
+    // and at most TONE_BELOW_MEDIAN_DB below the median line level of the span is a channel
+    // (a keyed tone idle or faded during a short fragment still is one — the span is what
+    // BW = (N − 1)·dF + 2·Br measures — but a noise maximum in a gap of the comb is not).
     let peak_near = |f: f64| -> Option<f32> {
         let lo = spec.bin_of(f - spacing / 4.0).ceil().max(0.0) as usize;
         let hi = (spec.bin_of(f + spacing / 4.0).floor().max(0.0) as usize).min(spec.db.len() - 1);
@@ -281,11 +288,17 @@ pub fn pseudo_ofdm(
         grid.iter().position(|g| g.1 > thr),
         grid.iter().rposition(|g| g.1 > thr),
     ) {
-        (Some(i0), Some(i1)) => grid[i0..=i1]
-            .iter()
-            .filter(|g| f64::from(g.1) >= f64::from(floor) + TONE_OVER_FLOOR_DB)
-            .map(|g| g.0)
-            .collect(),
+        (Some(i0), Some(i1)) => {
+            let mut lv: Vec<f32> = grid[i0..=i1].iter().map(|g| g.1).collect();
+            lv.sort_by(f32::total_cmp);
+            let median = f64::from(lv[lv.len() / 2]);
+            let min = (f64::from(floor) + TONE_OVER_FLOOR_DB).max(median - TONE_BELOW_MEDIAN_DB);
+            grid[i0..=i1]
+                .iter()
+                .filter(|g| f64::from(g.1) >= min)
+                .map(|g| g.0)
+                .collect()
+        }
         _ => Vec::new(),
     };
     // Br from the envelope (classical ADP).
@@ -473,6 +486,22 @@ mod tests {
         let r = pseudo_ofdm(&s, &sel, &p, &sa_dsp::no_progress).unwrap();
         assert!((r.spacing_hz - 12.5).abs() < 0.5, "{r:?}");
         assert!(r.br.is_none() && !r.plausible, "{r:?}");
+    }
+
+    /// A comb of 24 steady tones with 6 missing in the middle: the noise in the gap is no
+    /// channel (18 counted).
+    #[test]
+    fn gap_in_the_comb_is_not_counted() {
+        let tones: Vec<(f64, f64, f64)> = (0..24)
+            .filter(|k| !(9..15).contains(k))
+            .map(|k| (1000.0 + 50.0 * f64::from(k), 0.05, 0.7 * f64::from(k * k)))
+            .collect();
+        let x = add_awgn(&sa_gen::multitone(8000.0, 8000 * 4, &tones), 25.0, 8);
+        let s = Signal::new(x, 8000.0, "gap");
+        let sel = Selection::default().with_freq(900.0, 2300.0);
+        let r = pseudo_ofdm(&s, &sel, &PseudoParams::default(), &sa_dsp::no_progress).unwrap();
+        assert!((r.spacing_hz - 50.0).abs() < 1.0, "{r:?}");
+        assert_eq!(r.channels_counted, 18, "{r:?}");
     }
 
     /// White noise is no tone comb: low contrast, marked implausible with a warning.

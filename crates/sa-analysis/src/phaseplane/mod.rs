@@ -787,11 +787,20 @@ pub const MAX_GAIN: f64 = 1e12;
 /// Lowest S/N reported by the decision-free M2M4 estimate (no signal), dB.
 pub const M2M4_FLOOR_DB: f64 = -10.0;
 
-/// Standard deviations (of the M2M4 signal power on noise, √(20/n) of M2²) the signal
-/// power must exceed for an unlocked result to count as a constellation (`mer_floor`).
-/// With 1000 symbols an S/N of about 2 dB at the strobes; pure noise of any seed stays
-/// below it.
-pub const M2M4_SIGNIFICANCE: f64 = 2.5;
+/// Standard deviations the decision-free signal power must exceed for an unlocked result to
+/// count as a constellation (`mer_floor`; [`m2m4_significant`]). With 1000 symbols an S/N
+/// of about 0 dB at the strobes (constant-modulus constellation), with 150 symbols about
+/// 6 dB; pure noise of any seed stays below it.
+pub const M2M4_SIGNIFICANCE: f64 = 4.0;
+
+/// The M2M4 signal power is significant: `T = 2 − M4/M2²` (the signal power
+/// `(2·M2² − M4)/M2²` relative to the measured M2²) exceeds [`M2M4_SIGNIFICANCE`] standard
+/// deviations of its value on complex Gaussian noise. There `E|z|² = 1`, `E|z|⁴ = 2` and,
+/// with `Var|z|² = 1`, `Var|z|⁴ = 20`, `Cov(|z|², |z|⁴) = 4`, the delta method gives
+/// `Var T = (20 + 16 − 2·4·4)/n = 4/n`: σ = 2/√n (`n` the number of strobes).
+pub fn m2m4_significant(m2: f64, m4: f64, n: usize) -> bool {
+    n > 0 && m2 > 0.0 && 2.0 - m4 / (m2 * m2) > M2M4_SIGNIFICANCE * 2.0 / (n as f64).sqrt()
+}
 
 /// Normalized carrier-lock metric above which the carrier counts as locked (measured: 0.50…0.82
 /// at the BER 1e-3…1e-2 operating points of BPSK 5 dB, QPSK 9 dB, PSK-8 14 dB, PSK-16 20 dB,
@@ -1618,9 +1627,8 @@ impl SymbolSync {
             0.0
         };
         // M2M4 S/N (no decisions): S = √((2·M2² − M4)/(2 − k_a)), N = M2 − S.
-        // Significance of S: on complex Gaussian noise E|z|⁴ = 2·M2² and Var|z|⁴ = 20·M2⁴,
-        // so (2·M2² − M4)/M2² scatters around 0 with a standard deviation ≈ √(20/n); a
-        // signal power within M2M4_SIGNIFICANCE of those is no evidence of a constellation.
+        // Significance of S (`m2m4_significant`): on noise (2·M2² − M4)/M2² scatters around 0
+        // with σ = 2/√n; within M2M4_SIGNIFICANCE·σ it is no evidence of a constellation.
         let (m2m4, m2m4_significant) = if self.moments.2 > 0 {
             let n = self.moments.2 as f64;
             let (m2, m4) = (self.moments.0 / n, self.moments.1 / n);
@@ -1628,8 +1636,7 @@ impl SymbolSync {
             let excess = 2.0 * m2 * m2 - m4;
             let s = (excess.max(0.0) / (2.0 - ka).max(0.05)).sqrt();
             let nn = (m2 - s).max(1e-12 * m2.max(1e-30));
-            let significant =
-                m2 > 0.0 && excess / (m2 * m2) > M2M4_SIGNIFICANCE * (20.0 / n).sqrt();
+            let significant = m2m4_significant(m2, m4, self.moments.2);
             (
                 (10.0 * (s.max(1e-12 * m2) / nn).log10()).max(M2M4_FLOOR_DB),
                 significant,
@@ -2241,6 +2248,51 @@ mod tests {
         let r = demodulate(&clean, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
         assert!(!r.stats.mer_floor, "{:?}", r.stats);
         assert!(r.stats.mer_db > 10.0, "{:?}", r.stats);
+    }
+
+    /// The significance threshold: σ = 2/√n of `2 − M4/M2²` on noise (delta method). Noise
+    /// moments (M4 = 2·M2²) are never significant; a clean constant-modulus constellation
+    /// (M4 = M2², T = 1) is from 65 strobes on (4·2/√65 < 1); a 6 dB one (signal 0.8 of M2:
+    /// T = 0.64) from 160.
+    #[test]
+    fn m2m4_significance_threshold() {
+        assert!(!m2m4_significant(1.0, 2.0, 100_000));
+        assert!(!m2m4_significant(0.0, 0.0, 1000));
+        assert!(!m2m4_significant(1.0, 1.0, 0));
+        assert!(m2m4_significant(1.0, 1.0, 150));
+        assert!(!m2m4_significant(1.0, 1.0, 60));
+        // Constant modulus s = 0.8 plus Gaussian noise 0.2: M4 = s² + 4·s·σ² + 2·σ⁴.
+        let (s, v) = (0.8, 0.2);
+        let m4 = s * s + 4.0 * s * v + 2.0 * v * v;
+        assert!(m2m4_significant(1.0, m4, 200));
+        assert!(!m2m4_significant(1.0, m4, 100));
+    }
+
+    /// A short (≈ 150-symbol) clean PSK that the carrier loop does not lock (a 40 Hz carrier
+    /// error) is a constellation, not noise.
+    #[test]
+    fn short_clean_unlocked_psk_is_not_flagged() {
+        let sr = 8000.0;
+        let p = sa_gen::PskParams {
+            modulation: sa_gen::Psk::Bpsk,
+            sample_rate: sr,
+            carrier: 1540.0,
+            baud: 250.0,
+            len: 8000 * 6 / 10,
+            amp: 0.3,
+            complex: false,
+            seed: 21,
+        };
+        let x = Signal::new(sa_gen::add_awgn(&sa_gen::psk(&p), 30.0, 22), sr, "s");
+        let dp = DemodParams {
+            carrier: 1500.0,
+            br: 250.0,
+            n_ary: 2,
+            ..DemodParams::default()
+        };
+        let r = demodulate(&x, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(r.stats.symbols <= 200, "{:?}", r.stats);
+        assert!(!r.stats.mer_floor, "{:?}", r.stats);
     }
 
     /// P-20: weak but real BPSK / QPSK (5…10 dB S/N over the 4 kHz band) is still measured,
