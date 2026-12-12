@@ -50,6 +50,8 @@ use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, RichText, Sense, St
 use sa_analysis::{OpKind, Operation};
 use sa_core::format::format_mmss;
 use sa_core::{Samples, Selection, Signal, SignalKind, SignalParams};
+// ACF peaks of the lag mode, shared with `sa op acf --peaks`.
+use sa_dsp::peak::{LagPeak, lag_peaks};
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
@@ -127,15 +129,6 @@ enum Pyr {
     Building(JobHandle<OverviewData>),
     Ready(Arc<Vec<Pyramid>>),
     Failed,
-}
-
-/// An ACF peak (lag mode).
-#[derive(Debug, Clone, Copy)]
-struct LagPeak {
-    lag: usize,
-    /// Sub-sample lag (parabolic refinement, U-23).
-    lagf: f64,
-    value: f32,
 }
 
 /// Horizontal view: first visible sample and samples per pixel.
@@ -2512,38 +2505,6 @@ pub fn lag_text(t: f64) -> String {
     } else {
         format!("{:.3} ms", t * 1000.0)
     }
-}
-
-/// The strongest ACF peaks beyond the zero-lag lobe (first local minimum), at least that far
-/// apart, best first.
-fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
-    if r.len() < 4 {
-        return Vec::new();
-    }
-    let mut k0 = 1;
-    while k0 + 1 < r.len() && r[k0 + 1] <= r[k0] {
-        k0 += 1;
-    }
-    let sep = k0.max(2);
-    let mut cand: Vec<LagPeak> = (k0.max(1)..r.len() - 1)
-        .filter(|&k| r[k] > r[k - 1] && r[k] >= r[k + 1] && r[k] > 0.0)
-        .map(|k| LagPeak {
-            lag: k,
-            lagf: sa_dsp::peak::refine_peak(|i| f64::from(r[i]), r.len(), k),
-            value: r[k],
-        })
-        .collect();
-    cand.sort_by(|a, b| b.value.total_cmp(&a.value));
-    let mut out: Vec<LagPeak> = Vec::new();
-    for c in cand {
-        if out.iter().all(|o| o.lag.abs_diff(c.lag) >= sep) {
-            out.push(c);
-            if out.len() == n {
-                break;
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

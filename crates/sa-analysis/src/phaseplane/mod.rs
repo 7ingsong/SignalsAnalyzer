@@ -1639,12 +1639,18 @@ impl SymbolSync {
             && mer >= base_mer + LOCK_MER_MARGIN_DB;
         // Without lock the decision-directed MER is biased up by the geometry (QAM-64 on noise
         // reads ≈ 11.6 dB): report the smaller of it and the decision-free M2M4 estimate.
-        let (mer, evm) = if carrier_locked || !mer.is_finite() || m2m4.is_nan() || m2m4 >= mer {
-            (mer, evm)
-        } else {
-            // EVM consistent with the reported MER.
-            (m2m4, 100.0 * 10f64.powf(-m2m4 / 20.0))
-        };
+        let mer_dd = mer;
+        let (mer, evm, mer_floor) =
+            if carrier_locked || !mer.is_finite() || m2m4.is_nan() || m2m4 >= mer {
+                (mer, evm, false)
+            } else {
+                // EVM consistent with the reported MER.
+                (
+                    m2m4,
+                    100.0 * 10f64.powf(-m2m4 / 20.0),
+                    m2m4 <= M2M4_FLOOR_DB,
+                )
+            };
         let vbar = if self.period_sum.1 > 0 {
             self.period_sum.0 / self.period_sum.1 as f64
         } else {
@@ -1656,6 +1662,8 @@ impl SymbolSync {
             mer_db: mer,
             evm_pct: evm,
             snr_db: mer,
+            mer_dd_db: mer_dd,
+            mer_floor,
             carrier_lock: if self.pll_on() { lock } else { f64::NAN },
             carrier_locked,
             clock_lock_db: clock_db,
@@ -1685,6 +1693,13 @@ pub struct DemodStats {
     pub evm_pct: f64,
     /// S/N estimate (P-20), dB: the MER (Es/N0 at the matched-filter output).
     pub snr_db: f64,
+    /// The decision-directed MER, dB (biased up by the constellation geometry without lock).
+    pub mer_dd_db: f64,
+    /// `mer_db` is [`M2M4_FLOOR_DB`], not a measurement: without carrier lock the
+    /// decision-free M2M4 estimate found no constant-modulus signal at all (the strobes look
+    /// like noise — wrong Fc / Br / band, or not this modulation). Report "no constellation"
+    /// rather than the floor value.
+    pub mer_floor: bool,
     /// Carrier lock metric `E[cos(S·φ_err)]` (S the symmetry, last 256 symbols) referenced
     /// to its value on noise for this constellation: `(m − m_noise)/(1 − m_noise)`
     /// (1 = locked, ≈ 0 = noise or rotating).
@@ -2170,6 +2185,39 @@ pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-20: on noise the reported MER is the M2M4 floor and flagged (`mer_floor`), so it is
+    /// shown as "no constellation", with the decision-directed value kept; a clean BPSK is
+    /// never flagged.
+    #[test]
+    fn mer_floor_is_flagged_on_noise() {
+        let sr = 8000.0;
+        let dp = DemodParams {
+            carrier: 1500.0,
+            br: 250.0,
+            n_ary: 2,
+            ..DemodParams::default()
+        };
+        let noise = Signal::new(sa_gen::white_noise(8000 * 3, 0.2, false, 9), sr, "n");
+        let r = demodulate(&noise, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(r.stats.mer_floor, "{:?}", r.stats);
+        assert_eq!(r.stats.mer_db, M2M4_FLOOR_DB);
+        assert!(r.stats.mer_dd_db.is_finite(), "{:?}", r.stats);
+        let p = sa_gen::PskParams {
+            modulation: sa_gen::Psk::Bpsk,
+            sample_rate: sr,
+            carrier: 1500.0,
+            baud: 250.0,
+            len: 8000 * 3,
+            amp: 0.3,
+            complex: false,
+            seed: 3,
+        };
+        let clean = Signal::new(sa_gen::add_awgn(&sa_gen::psk(&p), 20.0, 4), sr, "b");
+        let r = demodulate(&clean, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+        assert!(!r.stats.mer_floor, "{:?}", r.stats);
+        assert!(r.stats.mer_db > 10.0, "{:?}", r.stats);
+    }
 
     #[test]
     fn loop_gains_are_small_and_positive() {

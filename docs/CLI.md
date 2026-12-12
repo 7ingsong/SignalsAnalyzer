@@ -63,6 +63,9 @@ sa info q.wav                     # format, chunks, duration, peak / RMS per cha
 sa preview q.wav -o p.png         # the explorer's quick preview (bounded, strided read)
 ```
 
+Bytes after the last valid chunk (junk a recorder appended after `data`) are summarized as
+`N unknown/trailing chunks (X bytes, ignored)` after the chunk list.
+
 `sa preview` reads at most `--budget-mb` of the file (multi-GB recordings preview at once)
 and prints the detected format, the envelope peak and the strongest line; `-o` writes the
 quick sonogram as a PNG.
@@ -130,6 +133,15 @@ full-scale tone). Top and the range (`--image`) are automatic, as in the app's c
 unless `--top DB` / `--image DB` are given. `--hres` applies SA's HRes (sharpening along
 frequency).
 
+Without `--hop` the Shear is automatic: about 1024 columns over the record (at most
+`--max-width`), between SizeFFT/8 and SizeFFT (the report prints `hop N auto`); `--hop N`
+fixes it. `--f LO:HI` draws only the rows of that band (a vertical zoom; the report gives the
+bins and their frequency range). `-o /dev/null` prints the report without writing a PNG.
+
+```sh
+sa sonogram rec.wav --f 1000:2500 -o zoom.png     # rows 1000…2500 Hz only
+```
+
 ## Operations
 
 `sa op NAME FILE -o OUT` applies one of the app's operations and writes the result (with the
@@ -146,6 +158,24 @@ SigMF 1.2.0, the operation in the `sa:meta` extension key; for a SigMF source, t
 Dashes and underscores are
 interchangeable. Further parameters are given as `--param KEY=VALUE` or as bare `KEY=VALUE`
 arguments.
+
+`--t A:B` (V markers) is honoured by every operation: the detectors, ACF / CCF, Copy and
+Remove rectangle use the fragment themselves, and the operations of the whole record
+(filter, remove_band, shift, shift_down, resample, invert, limiter…) run on the fragment cut
+first — the result starts at A and the `Op:` record has `"time": [a, b]` (samples). `copy`
+without `--t` copies the whole record. `-o /dev/null` (`NUL` on Windows) computes and reports
+without writing a file.
+
+`acf` / `ccf` with `--peaks N` also print the N strongest peaks: lag (samples, ms), the
+refined lag (parabola through three samples, as the app's ACF peak list), 1/lag and the
+level. ACF peaks start beyond the zero-lag lobe; CCF lags are counted from the fragment's
+start (signed: a repetition before or after it), its match with itself is left out:
+
+```sh
+sa op envelope rec.wav --f 300:3300 -o env.wav
+sa op acf env.wav --param max_lag=0.3 --peaks 5 -o /dev/null   # frame period = 1st lag
+sa op ccf rec.wav --t 1.0:1.2 --peaks 4 -o /dev/null           # where the fragment repeats
+```
 
 ```sh
 sa op filter q.wav --f 1500:2100 -o filtered.wav
@@ -183,7 +213,13 @@ sa measure spectrum env.wav --fft 65536 --avg max --peaks 5 --csv s.csv
 ```
 
 `measure spectrum` options: `--fft` (up to 1048576), `--zero-pad`, `--win`, `--overlap`,
-`--avg mean|max`, `--peaks N`, `--csv FILE` (the whole spectrum as `freq_hz,level_db`).
+`--avg mean|max`, `--peaks N`, `--rank prominence|level`, `--csv FILE` (the whole spectrum as
+`freq_hz,level_db`). The peak list skips DC (below 2 Hz, at least 4 bins) and the Nyquist
+edge, lists a weaker peak only when the spectrum dips at least 3 dB between it and a stronger
+one (no sub-peaks of one line) and, with `--rank level`, only peaks with a positive
+prominence. The report also gives the occupied bandwidth of the band (`--f`, else the whole
+spectrum): −3 dB and −10 dB (the outermost bins within x dB of the strongest) and the 99 %
+power bandwidth, with their edges (JSON `occupied_bandwidth`).
 `measure adp` takes `--br-range LO:HI` to limit the candidates.
 
 ## PSK/QAM: Harmonics, PhasePlane, ISD
@@ -201,6 +237,17 @@ window "(q)" signal).
 16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast`, `--no-clock`, `--clock-phase`,
 `--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`, `--pi4-dqpsk`,
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
+`--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
+filter` followed by `sa demod`:
+
+```sh
+sa demod psk rec.wav --t 2:22 --f 1797:1897 --fc 1847.4 --br 100 --n-ary 2
+```
+
+When the symbols look like noise (wrong Fc / Br / band, or not this modulation) the
+decision-free MER estimate is at its −10 dB floor; this is reported as `no constellation
+found: MER below -10 dB` with the decision-directed value, not as a measured MER (JSON
+`stats.mer_floor`, `stats.mer_dd_db`).
 
 `--isd KEY=VALUE` runs the ISD corrector first and then demodulates the corrected signal (the
 PhasePlane's Auto ×N, then Start with Corr-ON). Keys: `mode=am|xn|both` (default `xn`),
@@ -254,13 +301,25 @@ sa demod fsk2 c4fm_pd.wav --rectify --rect-centre 12000 --lo 600 --hi 1800
 ```
 
 Count freqs snaps each marker to the nearest line of the histogram within 25 % of that
-line's spacing (a weak extreme channel outside the strong lines counts too) and prints the
+line's spacing (a weak extreme channel outside the strong lines counts too; a marker within
+the line's own half width is always on it, and needle-thin peaks — the flat runs of a
+declicked detector — neither limit the snap nor count as channels) and prints the
 snapped values (`markers snapped to the lines: …`; JSON `markers` and `markers_given`). A
 marker with no line near it is an error that names the marker, its value and the nearest
 line; a histogram without distinct lines (a noisy discriminator output) says so. Peaks
 weaker than 10 % of the median line are not lines (only weak lines between channels). When
 the only occupied channels are split pairs at both ends (`0, 1, N−2, N−1`) it warns
 `looks like FSK-2 with split tones (shift X Hz)` (JSON `split_fsk2_shift`, else null).
+Two levels (FSK-2) are no grid of 4…400: the report gives the levels and the shift instead
+of an error (3 lines stay the error "fewer than 4 frequencies") (`Count freqs: 2 levels only (no grid of 4…400): FSK-2`, `levels … / … Hz`,
+`shift … Hz`; JSON `ok: true`, `few_levels`, `levels`, exit 0).
+
+`sa demod fsk2|mfsk --f LO:HI` on a recording runs the phase detector of the band first
+(its LPF from `--br`); `--lo` / `--hi` are then in Hz:
+
+```sh
+sa demod fsk2 f2.wav --f 1550:2050 --br 100 --lo 1650 --hi 1950
+```
 
 AOF (approximation by one frequency): points, the tones and their spacing, the recommended
 block length. `--block` and `--step` set L and S in samples, `--hist` prints the histogram.
@@ -313,7 +372,9 @@ sa bits view b.txt --width 120 --pattern 0x5575F5 --format hex
 sa bits search b.txt --pattern 0x5575F5 --errors 1
 ```
 
-`bits view` prints the raster with suggested row widths; `--pattern` highlights a sync word.
+`bits view` prints the raster with suggested row widths (`none` when no width repeats
+significantly; a width with a score below 0.3 is marked `weak`, JSON `weak`); `--pattern`
+highlights a sync word.
 `bits search` finds a sync word with an error tolerance. The input format (`--format
 text|hex|bytes`) is guessed if not given.
 
@@ -332,10 +393,19 @@ sa ofdm calc --shift 200 --br 120 --n 12
 * `find-ct`: the 2-D LS/LU search of the correlation triangle, results sorted by Am.
 * `adp`: the exact Br, fractional LU, frequency offset, the channel count and whether the
   triangle is positive; `--shift-out` writes the signal shifted to the optimal position.
+  LU / LG come from `--lu` / `--lg`, else from the file's OFDM parameters (a file saved after
+  ADP), else Find CT runs first on the selection (around `--ls` if given) and its best
+  candidate is used and printed (`Find CT (no --lu/--lg given): LU … LG … (Am …)`; below Am
+  0.35 flagged as a weak triangle); a triangle with Am < 0.25 (not OFDM, or the wrong band /
+  interval) is an error naming the best LU / LG, which `--lu` / `--lg` can still force. The same holds for `channels`.
 * `k-list`: the List of K with the Magic K references; `--resample N -o FILE` resamples the
   signal to the Fd of row N (Fd = LS·Br).
 * `channels`: the channel analysis at Fd (pilots, model A/B/C, modulation per channel);
-  `--auto` finds the pilots.
+  the offset is ADP's unless `--offset` is given. `--auto` corrects the frequency from the
+  pilots (or the service symbols), starting from that offset, and prints the correction; a
+  correction beyond 3× the offset's uncertainty (ADP's, k = 2; at least 5 % of the spacing)
+  is refused as an alias (the rotation is known only modulo Br/N) and the offset is kept
+  (JSON `auto`).
 * `calc`: the Shift / Br / K calculator.
 
 Pseudo-OFDM (multi-tone signals without a cyclic prefix, such as MT63):
@@ -344,6 +414,15 @@ Pseudo-OFDM (multi-tone signals without a cyclic prefix, such as MT63):
 sa gen pseudo-ofdm --sr 8000 --freq 500 --tones 64 --shift 15.625 --baud 10 --dur 10 --format f32 -o mt63.wav
 sa ofdm pseudo mt63.wav --f 300:1700 --min-br 3 --max-br 40
 ```
+
+`pseudo` prints the spacing dF, Br, the band, the counted tones and N from SA's formula
+(rounded; the raw value in brackets, `none` when below 1), and a quality line: the comb
+contrast (mean level on the tone grid over the level halfway between, dB; white noise ≈ 0 dB, a keyed tone comb ≳ 3 dB; below 2 dB the comb is weak)
+and `plausible pseudo-OFDM` or `WEAK / IMPLAUSIBLE` with the reasons — weak comb (< 2 dB),
+fewer than 3 tones, N < 1, Br > 2·dF, no Br from the envelope (only a warning for a VFT-like comb:
+≥ 6 dB deep, ≥ 50 Hz spacing, ≤ 32 tones — independently keyed tones have no common clock line,
+while a repeated sequence gives many lines close together), N and the counted tones
+disagree. JSON: `channels_n`, `contrast_db`, `plausible`, `warnings`.
 
 ## CSV and JSON output
 

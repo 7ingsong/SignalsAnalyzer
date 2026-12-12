@@ -240,7 +240,9 @@ neighbours); where it is compressed every pixel keeps the maximum, so narrow lin
 disappear. For a Filter result the statistics come only from the
 kept band (otherwise the stop band would be the median and the pass band would saturate).
 Typing a Top value switches the automatic level off (`--top DB` on the command line).
-`sa sonogram` uses the same automatic level unless `--top` is given.
+`sa sonogram` uses the same automatic level unless `--top` is given. On the command line
+`--f LO:HI` draws only the rows of a band, and without `--hop` the Shear is chosen for about
+1024 columns (see [CLI.md](CLI.md#sonogram)).
 
 ### Waveform strip
 
@@ -580,7 +582,8 @@ peak's lag is refined between samples with a parabola through the three samples 
 Info (`lag1`, `lag2`, `dlag` with 4 or more decimals, `S` = 1/dlag), the lower read-out
 right after Peak and the **ACF peaks** list (lag and 1/lag) show the refined value
 (e.g. `106.6669 ms`), and VMW opened from this window takes the refined Δt as its line time
-T (`As time` too). Moving the marker by hand drops its refinement.
+T (`As time` too). Moving the marker by hand drops its refinement. On the command line
+`sa op acf --peaks N` (and `sa op ccf --peaks N`) prints the same peak list.
 
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
@@ -758,7 +761,11 @@ and in saved files).
   AOF's extreme tones therefore work even though the phase detector shows the lines a few Hz
   elsewhere. A marker with no line near it gives "marker 1 (…) is not on a line … (nearest
   line …)"; a histogram without distinct lines (a noisy phase-detector output: narrow the H
-  band or give Br for the LPF) says so.
+  band or give Br for the LPF) says so. A marker within a line's own half width is always on
+  it, and needle-thin peaks between the lines (flat runs a declicked phase detector holds at
+  intermediate values) do not limit the snap and are not channels.
+* Two levels (FSK-2) are no grid: `sa count-freqs` then reports the levels and the shift
+  (`2 levels only … FSK-2`, `shift … Hz`) instead of "fewer than 4 frequencies".
 * **Set n-Ary** writes n-Ary and Shift.
 * **FSK-2 / MFSK** send the V fragment to a demodulator (the histogram markers become its
   level markers); **VMW** opens the raster.
@@ -879,8 +886,11 @@ tabs:
   * **Bin numbers** appear under the channel strip when they fit; zoom in when they are
     hidden.
 
-Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`. All heavy
-work runs in background jobs.
+Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`; it prints
+a quality figure (the comb contrast) and says `WEAK / IMPLAUSIBLE`, with the reasons, when
+the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `sa ofdm adp`
+/ `ofdm channels` without `--lu` / `--lg` (and without OFDM parameters in the file) run Find
+CT first and use its best candidate. All heavy work runs in background jobs.
 
 ## Signal generator
 

@@ -24,7 +24,10 @@ pub enum OfdmCmd {
     /// Find CT (O-1…O-5): 2-D search of the correlation triangle; ranked candidates
     /// (Am, SR, LU, LG, LS, Br, Shift, K) and the stability of the best one.
     FindCt(FindCtArgs),
-    /// ADP for OFDM (O-10, O-11): exact Br, fractional LU, frequency offset, channels.
+    /// ADP for OFDM (O-10, O-11): exact Br, fractional LU, frequency offset, channels. Needs
+    /// LU / LG: --lu/--lg, the file's OFDM parameters (a file saved by `sa`/the app after
+    /// ADP), or else Find CT runs first on the selection (optionally around --ls); a
+    /// triangle with Am < 0.25 is an error, below 0.35 it is flagged weak.
     Adp(AdpArgs),
     /// List of K (O-20, O-21): SRnew = n·Br in [SR, 2·SR] with integer LU/LG, Magic K matches;
     /// optionally resample to the chosen Fd (O-23).
@@ -94,6 +97,73 @@ fn lu_lg(
     }
 }
 
+/// Below this Am the best Find CT triangle is not used when LU / LG are not given (an error).
+const FIND_CT_MIN_AM: f64 = 0.25;
+
+/// LU / LG (and the fractional LS of Find CT) for `ofdm adp` / `ofdm channels`: the
+/// arguments, else the file's OFDM parameters, else Find CT on the selection (O-1…O-5, its
+/// best candidate; with `--ls` in an LS range of ±1 sample around it). The note says where
+/// they came from (`None`: given or from the file).
+fn lu_lg_or_find_ct(
+    lu: Option<usize>,
+    lg: Option<usize>,
+    ls: Option<f64>,
+    info: Option<sa_core::OfdmInfo>,
+    pr: &Prepared,
+) -> Result<(usize, usize, Option<f64>, Option<String>)> {
+    if let Ok((u, g)) = lu_lg(lu, lg, info) {
+        return Ok((u, g, ls, None));
+    }
+    let mut p = CtParams::default();
+    if let Some(l) = ls.filter(|l| l.is_finite() && *l > 2.0) {
+        p.ls_range = Some((l.floor() as usize - 1, l.ceil() as usize + 1));
+    }
+    let r = ofdm::find_ct(&pr.z, pr.sr, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("Find CT", e))?;
+    let Some(c) = r
+        .candidates
+        .iter()
+        .find(|c| lu.is_none_or(|u| u == c.lu) && lg.is_none_or(|g| g == c.lg))
+    else {
+        bail!(
+            "no LU / LG: give --lu and --lg (or --ls), or a file with OFDM parameters; Find CT \
+             found no correlation triangle{} in the selection",
+            if lu.is_some() || lg.is_some() {
+                " matching the given value"
+            } else {
+                ""
+            }
+        );
+    };
+    // A triangle this weak is no OFDM guess to build on: say what was found and fail (D-32),
+    // the user can still force it with --lu/--lg. Short CP-OFDM bursts (30–40 symbols) reach
+    // only Am ≈ 0.3, non-OFDM signals stay below ≈ 0.2.
+    if c.am < FIND_CT_MIN_AM {
+        bail!(
+            "no LU / LG given and Find CT found no OFDM structure: the best triangle LU {} LG {} \
+             LS {} has Am {:.3} < {FIND_CT_MIN_AM} (not OFDM, or the band / interval is wrong); \
+             give --lu and --lg to analyse it anyway",
+            c.lu,
+            c.lg,
+            c.ls,
+            c.am,
+        );
+    }
+    let note = format!(
+        "Find CT (no --lu/--lg given): LU {} LG {} LS {} (Am {:.3}){}",
+        c.lu,
+        c.lg,
+        c.ls,
+        c.am,
+        if c.am < ofdm::adp::WEAK_AM {
+            " — weak triangle, the structure may not be OFDM"
+        } else {
+            ""
+        }
+    );
+    Ok((c.lu, c.lg, ls.or(Some(c.ls_frac)), Some(note)))
+}
+
 #[derive(Debug, Args)]
 pub struct FindCtArgs {
     #[command(flatten)]
@@ -125,13 +195,15 @@ pub struct FindCtArgs {
 pub struct AdpArgs {
     #[command(flatten)]
     input: Input,
-    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    /// Useful length LU, samples. Default: the file's OFDM parameters, else Find CT on the
+    /// selection (its best candidate; printed).
     #[arg(long)]
     lu: Option<usize>,
-    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    /// Guard interval LG, samples (default: as --lu).
     #[arg(long)]
     lg: Option<usize>,
-    /// Symbol length LS (fractional allowed; default LU + LG).
+    /// Symbol length LS (fractional allowed; default LU + LG, or Find CT's LS). Without
+    /// --lu/--lg Find CT searches LS ± 1 sample around it.
     #[arg(long)]
     ls: Option<f64>,
     /// Symbols per block of the Br refinement (≥ 6).
@@ -231,10 +303,11 @@ pub struct CalcArgs {
 pub struct ChannelsArgs {
     #[command(flatten)]
     input: Input,
-    /// Useful length LU, samples (default: the file's OFDM parameters, if any).
+    /// Useful length LU, samples. Default: the file's OFDM parameters, else Find CT on the
+    /// selection (its best candidate; printed).
     #[arg(long)]
     lu: Option<usize>,
-    /// Guard interval LG, samples (default: the file's OFDM parameters, if any).
+    /// Guard interval LG, samples (default: as --lu).
     #[arg(long)]
     lg: Option<usize>,
     /// Symbol length LS (default: from ADP).
@@ -243,7 +316,8 @@ pub struct ChannelsArgs {
     /// Start of the useful part of a symbol, samples into the fragment (default: from ADP).
     #[arg(long)]
     timing: Option<f64>,
-    /// Virtual frequency shift, Hz (default: the ADP offset).
+    /// Virtual frequency shift, Hz (default: the ADP offset). With --auto the correction
+    /// starts from it.
     #[arg(long, allow_negative_numbers = true)]
     offset: Option<f64>,
     /// FFT window start before the useful part, samples (default LG/4).
@@ -264,7 +338,9 @@ pub struct ChannelsArgs {
     /// Offset 0…N−1 of --each.
     #[arg(long, default_value_t = 0)]
     start_plus: usize,
-    /// Correct the frequency from the pilots first (O-36).
+    /// Correct the frequency from the pilots (or the service symbols) first (O-36), starting
+    /// from the offset in use. A correction beyond 3× the offset's uncertainty (ADP's, k = 2;
+    /// at least 5 % of the spacing) is refused as an alias and reported.
     #[arg(long)]
     auto: bool,
     /// Assume K = LG/LU exactly (N/D) for ADP's fine frequency stage (see `ofdm adp`).
@@ -560,9 +636,16 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
 
 fn adp(a: &AdpArgs, out: &mut impl Write) -> Result<()> {
     let (sig, _, pr, info) = a.input.load_with_params()?;
-    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let (lu, lg, ls, note) = lu_lg_or_find_ct(a.lu, a.lg, a.ls, info, &pr)?;
+    if let Some(n) = &note {
+        if a.input.json {
+            eprintln!("{n}");
+        } else {
+            writeln!(out, "{n}")?;
+        }
+    }
     let mut p = OfdmAdpParams::new(lu, lg);
-    p.ls = a.ls;
+    p.ls = ls;
     p.block = a.block;
     p.iterations = a.iterations;
     p.band = pr.band;
@@ -784,15 +867,30 @@ fn calc(a: &CalcArgs, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Largest offset move `ofdm channels --auto` accepts: 3× the (k = 2) uncertainty of the
+/// offset it starts from, at least 5 % of the channel spacing `shift` (a given --offset has
+/// no stated uncertainty).
+fn auto_bound(unc: f64, shift: f64) -> f64 {
+    (3.0 * unc).max(0.05 * shift.abs())
+}
+
 fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     if let Some(path) = &a.matrix {
         crate::guard_output(path, &a.input.file)?;
     }
     let (_, _, pr, info) = a.input.load_with_params()?;
-    let (lu, lg) = lu_lg(a.lu, a.lg, info)?;
+    let (lu, lg, ls_given, note) = lu_lg_or_find_ct(a.lu, a.lg, a.ls, info, &pr)?;
+    if let Some(n) = &note
+        && !a.input.json
+        && a.input.out_format != TableFormat::Csv
+    {
+        writeln!(out, "{n}")?;
+    } else if let Some(n) = &note {
+        eprintln!("{n}");
+    }
     let need_adp = a.timing.is_none() || a.offset.is_none() || a.ls.is_none();
     let adp = if need_adp {
-        Some(run_adp_k(&pr, lu, lg, a.ls, a.assume_k)?)
+        Some(run_adp_k(&pr, lu, lg, ls_given, a.assume_k)?)
     } else {
         None
     };
@@ -820,18 +918,68 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     cp.max_symbols = a.symbols;
     let mut ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
         .map_err(|e| op_error("channels", e))?;
-    if a.auto
-        && let Some(s) = ch.auto_correct()
-    {
-        if let Some(w) = &s.warning
-            && !a.input.json
-        {
-            writeln!(out, "warning: auto: {w}")?;
+    // O-36 --auto: the pilot / service-symbol correction starts from the offset in use (the
+    // given --offset, else ADP's). The rotation it measures is known only modulo Br/N, so a
+    // move far beyond the uncertainty of that offset is an alias: refused (`auto_bound`).
+    let mut auto_report = serde_json::Value::Null;
+    if a.auto {
+        match ch.auto_correct() {
+            Some(s) => {
+                let before = cp.offset_hz;
+                let unc = match (a.offset, &adp) {
+                    (None, Some(r)) if r.offset_unc_hz.is_finite() => r.offset_unc_hz,
+                    _ => 0.0,
+                };
+                let bound = auto_bound(unc, ch.shift);
+                let moved = s.offset_hz - before;
+                let accept = moved.abs() <= bound;
+                if !a.input.json {
+                    if let Some(w) = &s.warning {
+                        writeln!(out, "warning: auto: {w}")?;
+                    }
+                    if accept {
+                        writeln!(
+                            out,
+                            "auto: frequency correction {moved:+.4} Hz ({before:+.4} → {:+.4} \
+                             Hz), LS {:.4}",
+                            s.offset_hz, s.ls
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "warning: auto: correction {moved:+.4} Hz refused — beyond ±{bound:.4} \
+                             Hz ({}; the pilot / service-symbol rotation is known only modulo \
+                             Br/N, so this is likely an alias); kept {before:+.4} Hz",
+                            if a.offset.is_some() {
+                                "5 % of the spacing around the given --offset".to_string()
+                            } else {
+                                format!("ADP's offset {} (k = 2)", pm(unc, 4))
+                            }
+                        )?;
+                    }
+                }
+                auto_report = serde_json::json!({
+                    "applied": accept, "offset_before_hz": before,
+                    "offset_suggested_hz": s.offset_hz, "bound_hz": bound,
+                    "ls": s.ls, "warning": s.warning,
+                });
+                if accept {
+                    cp.offset_hz = s.offset_hz;
+                    cp.ls = s.ls;
+                    ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
+                        .map_err(|e| op_error("channels", e))?;
+                }
+            }
+            None => {
+                if !a.input.json {
+                    writeln!(
+                        out,
+                        "auto: no pilots or service symbols to correct from; offset unchanged"
+                    )?;
+                }
+                auto_report = serde_json::json!({"applied": false});
+            }
         }
-        cp.offset_hz = s.offset_hz;
-        cp.ls = s.ls;
-        ch = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &cp, &sa_dsp::no_progress)
-            .map_err(|e| op_error("channels", e))?;
     }
     if let Some(path) = &a.matrix {
         let m = ch.matrix(MatrixKind::Amplitude);
@@ -862,6 +1010,9 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             });
         }
         v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
+        if a.auto {
+            v["auto"] = auto_report;
+        }
         if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
             v["hint"] = serde_json::json!(h);
         }
@@ -982,8 +1133,25 @@ fn pseudo(a: &PseudoArgs, out: &mut impl Write) -> Result<()> {
         r.channels_counted,
         r.tones_hz.0,
         r.tones_hz.1,
-        r.channels_formula.map_or("-".into(), |n| format!("{n:.2}"))
+        match (r.channels_n, r.channels_formula) {
+            (Some(n), Some(f)) => format!("{n} ({f:.2})"),
+            (None, Some(f)) => format!("none ({f:.2} < 1)"),
+            _ => "- (no Br)".into(),
+        }
     )?;
+    writeln!(
+        out,
+        "Quality: comb contrast {:.1} dB — {}",
+        r.contrast_db,
+        if r.plausible {
+            "plausible pseudo-OFDM"
+        } else {
+            "WEAK / IMPLAUSIBLE"
+        }
+    )?;
+    for w in &r.warnings {
+        writeln!(out, "warning: {w}")?;
+    }
     Ok(())
 }
 
@@ -1081,6 +1249,82 @@ mod tests {
         assert_eq!(parse_fraction("17/64"), Ok((17, 64)));
         assert!(parse_fraction("0/64").is_err());
         assert!(parse_fraction("17").is_err());
+    }
+
+    /// O-36 `channels --auto`: the bound on the correction (3× the offset's k = 2
+    /// uncertainty, at least 5 % of the spacing).
+    #[test]
+    fn auto_correction_bound() {
+        assert!((super::auto_bound(1.3275, 86.1328) - 4.3066).abs() < 1e-3);
+        assert!((super::auto_bound(2.0, 86.1328) - 6.0).abs() < 1e-12);
+        assert!((super::auto_bound(0.0, -50.0) - 2.5).abs() < 1e-12);
+    }
+
+    /// O-10: `ofdm adp` / `channels` on a plain WAV (no OFDM parameters) without --lu/--lg
+    /// run Find CT first and use its best candidate; `channels --auto` reports what it did.
+    /// O-35: `ofdm pseudo` on noise is flagged.
+    #[test]
+    fn adp_without_lu_lg_and_pseudo_quality() {
+        let dir = std::env::temp_dir().join(format!("sa_m6_cli_nolu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("g.wav");
+        run(&[
+            "gen",
+            "ofdm",
+            "--preset",
+            "test2",
+            "--sr",
+            "6400",
+            "--dur",
+            "8",
+            "--amp",
+            "0.3",
+            "--offset",
+            "5",
+            "--format",
+            "f32",
+            "-o",
+            g.to_str().unwrap(),
+        ])
+        .unwrap();
+        // The same samples without any Signals Analyzer metadata.
+        let x = sa_io::WavFile::open(&g)
+            .unwrap()
+            .read(sa_io::ChannelSelection::Single(0))
+            .unwrap();
+        let f = dir.join("plain.wav");
+        sa_io::write_wav_file(&f, &x, 6400.0, sa_io::WavSampleFormat::Float32).unwrap();
+        let fs = f.to_str().unwrap();
+        let o = run(&["ofdm", "adp", fs]).unwrap();
+        assert!(
+            o.contains("Find CT (no --lu/--lg given): LU 80 LG 16"),
+            "{o}"
+        );
+        assert!(o.contains("Br 66.66"), "{o}");
+        let o = run(&["ofdm", "adp", fs, "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!((v["offset_hz"].as_f64().unwrap() - 5.0).abs() < 0.2, "{o}");
+        let o = run(&["ofdm", "channels", fs, "--auto"]).unwrap();
+        assert!(o.contains("Find CT (no --lu/--lg given)"), "{o}");
+        assert!(o.contains("auto:"), "{o}");
+        let o = run(&["ofdm", "channels", fs, "--auto", "--json"]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert!(v["auto"].is_object(), "{o}");
+        // Noise: no triangle worth a result, and pseudo-OFDM says it is implausible.
+        let n = dir.join("noise.wav");
+        sa_io::write_wav_file(
+            &n,
+            &sa_gen::white_noise(6400 * 6, 0.1, false, 3),
+            6400.0,
+            sa_io::WavSampleFormat::Float32,
+        )
+        .unwrap();
+        let o = run(&["ofdm", "pseudo", n.to_str().unwrap(), "--f", "300:2800"]);
+        if let Ok(o) = o {
+            assert!(o.contains("WEAK / IMPLAUSIBLE"), "{o}");
+            assert!(o.contains("warning: weak comb"), "{o}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

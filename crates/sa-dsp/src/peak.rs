@@ -75,9 +75,131 @@ pub fn snap_peak(
     best.map(|(k, _)| k)
 }
 
+/// A peak of a correlation curve (T-10 ACF / T-22 CCF peak list).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LagPeak {
+    /// Sample index of the peak.
+    pub lag: usize,
+    /// Sub-sample position (parabolic refinement, [`refine_peak`]; U-23).
+    pub lagf: f64,
+    /// Correlation value at `lag`.
+    pub value: f32,
+}
+
+/// The `n` strongest positive local maxima of `r` outside the samples `skip.0..=skip.1`, at
+/// least `sep` samples apart, best first; levels equal to 4 decimals (a strictly periodic
+/// signal) put the peak nearer to `origin` first, so the fundamental period leads.
+fn strongest_peaks(
+    r: &[f32],
+    skip: (usize, usize),
+    origin: usize,
+    sep: usize,
+    n: usize,
+) -> Vec<LagPeak> {
+    if r.len() < 3 {
+        return Vec::new();
+    }
+    let mut cand: Vec<LagPeak> = (1..r.len() - 1)
+        .filter(|&k| k < skip.0 || k > skip.1)
+        .filter(|&k| r[k] > r[k - 1] && r[k] >= r[k + 1] && r[k] > 0.0)
+        .map(|k| LagPeak {
+            lag: k,
+            lagf: refine_peak(|i| f64::from(r[i]), r.len(), k),
+            value: r[k],
+        })
+        .collect();
+    let level = |p: &LagPeak| (f64::from(p.value) * 1e4).round() as i64;
+    cand.sort_by(|a, b| {
+        level(b)
+            .cmp(&level(a))
+            .then(a.lag.abs_diff(origin).cmp(&b.lag.abs_diff(origin)))
+    });
+    let mut out: Vec<LagPeak> = Vec::new();
+    for c in cand {
+        if out.iter().all(|o| o.lag.abs_diff(c.lag) >= sep) {
+            out.push(c);
+            if out.len() == n {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The `n` strongest peaks of an ACF `r` (lag 0 first) beyond the zero-lag lobe (up to its
+/// first local minimum), at least as far apart as that lobe is wide (≥ 2 samples), best
+/// first — the ACF peak panel of the app and `sa op acf --peaks`.
+pub fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
+    if r.len() < 4 {
+        return Vec::new();
+    }
+    let mut k0 = 1;
+    while k0 + 1 < r.len() && r[k0 + 1] <= r[k0] {
+        k0 += 1;
+    }
+    strongest_peaks(r, (0, k0.saturating_sub(1)), 0, k0.max(2), n)
+}
+
+/// The `n` strongest peaks of a CCF `c` (`c[k]` = the fragment against the record at start
+/// `k`) other than the fragment's match with itself at `at`: the samples of that lobe (down
+/// to the first local minimum on each side) are skipped, and the peaks are at least as far
+/// apart as the lobe's half width (≥ 2 samples), best first. The lag of a peak relative to
+/// the fragment is `lag − at` (`sa op ccf --peaks`).
+pub fn ccf_peaks(c: &[f32], at: usize, n: usize) -> Vec<LagPeak> {
+    if c.len() < 4 || at >= c.len() {
+        return Vec::new();
+    }
+    let mut l = at;
+    while l > 0 && c[l - 1] <= c[l] {
+        l -= 1;
+    }
+    let mut r = at;
+    while r + 1 < c.len() && c[r + 1] <= c[r] {
+        r += 1;
+    }
+    let sep = (at - l).max(r - at).max(2);
+    strongest_peaks(c, (l, r), at, sep, n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slowly decaying cosine of period 100.25 samples: the ACF peaks are at the multiples of the
+    /// period, the zero-lag lobe skipped, the refined lag on the true peak.
+    #[test]
+    fn lag_peaks_skip_zero_lobe_and_refine() {
+        let r: Vec<f32> = (0..2000)
+            .map(|k| {
+                let t = k as f32 / 100.25;
+                (std::f32::consts::TAU * t).cos() * (-t / 200.0).exp()
+            })
+            .collect();
+        let p = lag_peaks(&r, 3);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].lag, 100);
+        assert!((p[0].lagf - 100.25).abs() < 0.05, "{}", p[0].lagf);
+        assert_eq!(p[1].lag, 200);
+        assert!(p[0].value > p[1].value);
+        assert!(lag_peaks(&[1.0, 0.5], 3).is_empty());
+    }
+
+    /// The CCF of a fragment against a periodic record: the self-match at its start is not a
+    /// peak; the repetitions one period before and after are.
+    #[test]
+    fn ccf_peaks_skip_the_self_match() {
+        let c: Vec<f32> = (0..1000)
+            .map(|k| {
+                let d = (k as f32 - 400.0) / 150.0;
+                (std::f32::consts::TAU * d).cos().max(0.0) * (1.0 - 0.1 * d.abs())
+            })
+            .collect();
+        let p = ccf_peaks(&c, 400, 4);
+        assert!(p.iter().all(|q| q.lag != 400), "{p:?}");
+        let lags: Vec<i64> = p.iter().map(|q| q.lag as i64 - 400).collect();
+        assert!(lags.contains(&150) && lags.contains(&-150), "{lags:?}");
+        assert!(ccf_peaks(&c, 2000, 4).is_empty());
+    }
     use std::f64::consts::TAU;
 
     /// A smooth periodic correlation: harmonics 1…20 of the period `p` samples.

@@ -358,6 +358,132 @@ impl PowerSpectrum {
         }
         out
     }
+
+    /// The peak list of `sa measure spectrum` (SP-2): [`PowerSpectrum::peaks_by`] without
+    /// the junk a reader does not want first —
+    /// * bins within [`PowerSpectrum::edge_guard_hz`] of 0 Hz (DC offset, sub-audio drift) and
+    ///   of the Nyquist edges (anti-alias filter skirts) are skipped, also inside a given
+    ///   `band` that reaches them;
+    /// * with level ranking only peaks with a positive prominence count (a bin that is no
+    ///   higher than its surroundings is not a line);
+    /// * a *sub-peak* of an accepted stronger peak — no dip of at least [`SUB_PEAK_DIP_DB`]
+    ///   below the weaker one between them (the ripple on the skirt of a modulated line) — is
+    ///   dropped, besides the usual 4-bin separation.
+    pub fn clean_peaks(
+        &self,
+        n: usize,
+        band: Option<(f64, f64)>,
+        ranking: PeakRanking,
+    ) -> Vec<SpectralPeak> {
+        let guard = self.edge_guard_hz();
+        let nyq = self.sample_rate / 2.0;
+        let keep = |f: f64| match self.kind {
+            SignalKind::Real => f >= guard && f <= nyq - guard,
+            SignalKind::Complex => f.abs() >= guard && f.abs() <= nyq - guard,
+        };
+        let min_prom = match ranking {
+            PeakRanking::Prominence => DEFAULT_MIN_PROMINENCE_DB,
+            PeakRanking::Level => 0.0,
+        };
+        // All candidates in their order (the separation pass below is ours).
+        let cands = self.peaks_by(usize::MAX, band, Some(0.0), ranking, min_prom);
+        let sep = 4.0 * self.sample_rate / self.seg_len.max(1) as f64;
+        let mut out: Vec<SpectralPeak> = Vec::new();
+        for c in cands.into_iter().filter(|c| keep(c.freq)) {
+            let distinct = out.iter().all(|o| {
+                if (o.freq - c.freq).abs() < sep {
+                    return false;
+                }
+                let (a, b) = (o.bin.min(c.bin), o.bin.max(c.bin));
+                let dip = self.db[a..=b].iter().copied().fold(f32::INFINITY, f32::min);
+                f64::from(dip) <= c.level_db.min(o.level_db) - SUB_PEAK_DIP_DB
+            });
+            if distinct {
+                out.push(c);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Width of the edge zones [`PowerSpectrum::clean_peaks`] skips: 2 Hz, at least 4
+    /// segment bins.
+    pub fn edge_guard_hz(&self) -> f64 {
+        (4.0 * self.sample_rate / self.seg_len.max(1) as f64).max(2.0)
+    }
+
+    /// Occupied bandwidth (SP-1) inside `band` (Hz; `None` → the whole spectrum without the
+    /// [`PowerSpectrum::edge_guard_hz`] zones at 0 Hz and Nyquist): the −3 dB and −10 dB
+    /// bandwidths (ITU "x dB": the outermost bins at most x dB below the strongest bin) and
+    /// the 99 % power bandwidth (0.5 % of the power below, 0.5 % above). `None` when the band
+    /// holds fewer than 3 bins. Accuracy: ± one bin (`df`) at each edge.
+    pub fn occupied_bandwidth(&self, band: Option<(f64, f64)>) -> Option<OccupiedBandwidth> {
+        let guard = self.edge_guard_hz();
+        let nyq = self.sample_rate / 2.0;
+        let (lo, hi) = band.map_or(
+            match self.kind {
+                SignalKind::Real => (guard, nyq - guard),
+                SignalKind::Complex => (-nyq, nyq),
+            },
+            |(a, b)| (a.min(b), a.max(b)),
+        );
+        let k0 = self.bin_of(lo).ceil().max(0.0) as usize;
+        let k1 = (self.bin_of(hi).floor().max(0.0) as usize).min(self.db.len().saturating_sub(1));
+        if k1 < k0 + 2 {
+            return None;
+        }
+        let db = &self.db[k0..=k1];
+        let (imax, &top) = db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        let xdb = |x: f32| {
+            let a = db.iter().position(|&v| v >= top - x).unwrap_or(imax);
+            let b = db.iter().rposition(|&v| v >= top - x).unwrap_or(imax);
+            (self.freq(k0 + a), self.freq(k0 + b))
+        };
+        let p: Vec<f64> = db
+            .iter()
+            .map(|&v| 10f64.powf(f64::from(v) / 10.0))
+            .collect();
+        let total: f64 = p.iter().sum();
+        let mut cum = 0.0;
+        let (mut a, mut b) = (0, p.len() - 1);
+        let mut found_a = false;
+        for (i, v) in p.iter().enumerate() {
+            cum += v;
+            if !found_a && cum >= 0.005 * total {
+                a = i;
+                found_a = true;
+            }
+            if cum >= 0.995 * total {
+                b = i;
+                break;
+            }
+        }
+        Some(OccupiedBandwidth {
+            peak_hz: self.freq(k0 + imax),
+            x3_db: xdb(3.0),
+            x10_db: xdb(10.0),
+            p99: (self.freq(k0 + a), self.freq(k0 + b)),
+        })
+    }
+}
+
+/// A weaker peak is a separate line only when the spectrum between it and a stronger one
+/// dips at least this far below it, dB ([`PowerSpectrum::clean_peaks`]).
+pub const SUB_PEAK_DIP_DB: f64 = 3.0;
+
+/// Occupied bandwidth ([`PowerSpectrum::occupied_bandwidth`]): `(low, high)` edges in Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OccupiedBandwidth {
+    /// Frequency of the strongest bin, Hz.
+    pub peak_hz: f64,
+    /// −3 dB edges.
+    pub x3_db: (f64, f64),
+    /// −10 dB edges.
+    pub x10_db: (f64, f64),
+    /// 99 % power edges.
+    pub p99: (f64, f64),
 }
 
 /// Segment length actually used for a selection of `len` samples.
@@ -535,6 +661,82 @@ mod tests {
             window: w,
             ..Default::default()
         }
+    }
+
+    /// SP-2 clean peak list: a DC offset (with a sub-audio drift) and the Nyquist edge are
+    /// never listed; a tone with a ripple skirt gives one peak, not its sub-peaks; with
+    /// level ranking no negative-prominence bin. SP-1: the −3 dB band of a tone is a few
+    /// bins, the 99 % band of flat band-limited noise its width.
+    #[test]
+    fn clean_peaks_and_occupied_bandwidth() {
+        let sr = 8000.0;
+        let n = 8000 * 8;
+        let tone = sa_gen::tone(sr, n, 1000.0, 0.3, 0.0);
+        let tone = tone.as_real().unwrap();
+        let am = sa_gen::tone(sr, n, 1030.0, 0.01, 0.0);
+        let am = am.as_real().unwrap();
+        let y: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                tone[i] + am[i] + 0.5 + 0.2 * (std::f32::consts::TAU * 0.7 * t).sin()
+            })
+            .collect();
+        let x = Samples::Real(y.into());
+        let s = welch(
+            &x,
+            (0, n),
+            sr,
+            &params(16384, WindowKind::BlackmanHarris),
+            &no_progress,
+        )
+        .unwrap();
+        for r in [PeakRanking::Prominence, PeakRanking::Level] {
+            let p = s.clean_peaks(5, None, r);
+            assert!(!p.is_empty());
+            assert!((p[0].freq - 1000.0).abs() < 0.5, "{r:?}: {p:?}");
+            assert!(
+                p.iter().all(|q| q.freq >= s.edge_guard_hz()),
+                "{r:?}: {p:?}"
+            );
+            assert!(p.iter().all(|q| q.prominence_db > 0.0), "{r:?}: {p:?}");
+            // The weak 1030 Hz tone is a separate line (a deep dip in between).
+            assert!(
+                p.iter().any(|q| (q.freq - 1030.0).abs() < 0.5),
+                "{r:?}: {p:?}"
+            );
+            // No sub-peak of the 1000 Hz line.
+            assert_eq!(
+                p.iter().filter(|q| (q.freq - 1000.0).abs() < 20.0).count(),
+                1,
+                "{r:?}: {p:?}"
+            );
+        }
+        // The plain peak list (without the cleaning) starts at DC.
+        let raw = s.peaks_by(3, None, None, PeakRanking::Level, f64::NEG_INFINITY);
+        assert!(raw[0].freq < 2.0, "{raw:?}");
+        let o = s.occupied_bandwidth(Some((500.0, 1500.0))).unwrap();
+        assert!((o.peak_hz - 1000.0).abs() < 0.5, "{o:?}");
+        assert!(o.x3_db.1 - o.x3_db.0 < 4.0, "{o:?}");
+        // Band-limited flat noise 1000…2000 Hz (sum of tones on a fine grid).
+        let tones: Vec<(f64, f64, f64)> = (0..500)
+            .map(|k| (1000.0 + 2.0 * k as f64, 0.01, (k * k) as f64 * 0.37))
+            .collect();
+        let z = sa_gen::multitone(sr, n, &tones);
+        let s = welch(
+            &z,
+            (0, n),
+            sr,
+            &params(4096, WindowKind::Hann),
+            &no_progress,
+        )
+        .unwrap();
+        let o = s.occupied_bandwidth(None).unwrap();
+        assert!(
+            (o.p99.0 - 1000.0).abs() < 15.0 && (o.p99.1 - 2000.0).abs() < 15.0,
+            "{o:?}"
+        );
+        assert!((o.x10_db.1 - o.x10_db.0 - 1000.0).abs() < 20.0, "{o:?}");
+        assert!(s.occupied_bandwidth(Some((100.0, 100.5))).is_none());
     }
 
     #[test]

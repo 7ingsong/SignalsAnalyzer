@@ -147,6 +147,18 @@ pub struct PeriodCandidate {
     pub score: f64,
 }
 
+/// A suggested row width whose score (normalized correlation) is below this is *weak*: the
+/// rows repeat only a little (a short sync word in long frames, or noise that just passed
+/// the significance test) — check it in the raster before trusting it.
+pub const WEAK_PERIOD_SCORE: f64 = 0.3;
+
+impl PeriodCandidate {
+    /// Score below [`WEAK_PERIOD_SCORE`].
+    pub fn weak(&self) -> bool {
+        self.score < WEAK_PERIOD_SCORE
+    }
+}
+
 /// Suggested row widths (module docs), best first, at most `n`.
 pub fn find_periods(bits: &[u8], max: usize, n: usize) -> Vec<PeriodCandidate> {
     find_periods_with(bits, max, n, &|_| std::ops::ControlFlow::Continue(())).unwrap_or_default()
@@ -340,6 +352,15 @@ pub fn search(bits: &[u8], pattern: &[u8], max_errors: usize, inverted: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-30: a width with a score below 0.3 is weak.
+    #[test]
+    fn weak_widths() {
+        let c = |score| PeriodCandidate { period: 45, score };
+        assert!(c(0.2).weak());
+        assert!(!c(WEAK_PERIOD_SCORE).weak());
+        assert!(!c(0.9).weak());
+    }
 
     #[test]
     fn parse_and_transform() {

@@ -380,6 +380,36 @@ fn print_count_freqs(
     Ok(())
 }
 
+/// The text report of a Count freqs result with only 2 levels (below SA's grid of 4): the
+/// FSK-2 levels and the shift.
+fn print_few_levels(
+    out: &mut impl Write,
+    c: &histogram::CountFreqs,
+    hz: bool,
+    given: (f64, f64),
+) -> Result<()> {
+    let unit = if hz { " Hz" } else { "" };
+    let levels: Vec<String> = c.grid.lines().iter().map(|v| format!("{v:.4}")).collect();
+    writeln!(
+        out,
+        "Count freqs: 2 levels only (no grid of {}…{}): FSK-2",
+        histogram::MIN_GRID,
+        histogram::MAX_GRID
+    )?;
+    writeln!(out, "  levels {}{unit}", levels.join(" / "))?;
+    writeln!(out, "  shift {:.4}{unit}", c.grid.step)?;
+    let (g0, g1) = (given.0.min(given.1), given.0.max(given.1));
+    let moved = (c.markers.0 - g0).abs().max((c.markers.1 - g1).abs());
+    if moved > 1e-9 * (g1 - g0).abs().max(1e-300) {
+        writeln!(
+            out,
+            "  markers snapped to the lines: {:.4} / {:.4}{unit} (given {g0:.4} / {g1:.4})",
+            c.markers.0, c.markers.1
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
     let d = load_doc(&a.file, &a.raw, a.channel)?;
     if a.from_aof {
@@ -396,13 +426,27 @@ pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
     let sel = cli_selection(d.signal.info.sample_rate, a.time, None);
     let (s0, s1) = sel.time_clamped(x.len()).unwrap_or((0, x.len()));
     let hz = a.hz || d.params.hz_scale;
-    let r = histogram::count_freqs_values(&x[s0..s1], lo, hi);
+    let mut r = histogram::count_freqs_values(&x[s0..s1], lo, hi);
+    // Two levels (FSK-2) are no grid of SA's 4…400, but the levels and the shift are still
+    // the answer the user needs (D-32); 3 lines, or 2 neighbouring lines of more, stay an
+    // error.
+    let mut few = false;
+    if matches!(r, Err(histogram::CountFreqsError::TooFew(_)))
+        && let Some(c) = histogram::fsk2_levels(&x[s0..s1], lo, hi)
+    {
+        r = Ok(c);
+        few = true;
+    }
     if a.out_format == TableFormat::Csv {
         let c = r.map_err(|e| anyhow::anyhow!("Count freqs: {e}"))?;
         return print_csv(out, &export::count_freqs_table(&c.grid, &c.peaks, hz));
     }
     if a.json || a.out_format == TableFormat::Json {
-        let v = count_freqs_json(&r, hz, (lo, hi));
+        let mut v = count_freqs_json(&r, hz, (lo, hi));
+        if let (true, Ok(c)) = (few, &r) {
+            v["few_levels"] = serde_json::json!(c.grid.n);
+            v["levels"] = serde_json::json!(c.grid.lines());
+        }
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         // A failure is a failure in every output mode (non-zero exit, D-32).
         return r
@@ -410,6 +454,7 @@ pub fn run_count_freqs(a: &CountFreqsArgs, out: &mut impl Write) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Count freqs: {e}"));
     }
     match r {
+        Ok(c) if few => print_few_levels(out, &c, hz, (lo, hi)),
         Ok(c) => print_count_freqs(out, &c, hz, (lo, hi)),
         Err(e) => bail!("Count freqs: {e}"),
     }
@@ -676,17 +721,46 @@ pub fn run_fsk_demod(
     fsk2: bool,
     o: &FskDemodOpts,
     time: Option<(f64, f64)>,
+    band: Option<(f64, f64)>,
     bits_path: Option<&PathBuf>,
     bits_format: &str,
     differential: bool,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let d = load_doc(file, raw, channel)?;
+    let mut d = load_doc(file, raw, channel)?;
     let sr = d.signal.info.sample_rate;
     let br =
         o.br.or(d.params.baud_rate.map(|b| b.value))
             .context("enter --br (symbol rate)")?;
+    // --f: the phase detector of the recording's band first (its output in Hz; the --t
+    // fragment is cut by the detector), then the demodulator on it.
+    let mut time = time;
+    if let Some(band) = band {
+        use sa_analysis::{OpKind, Operation};
+        if d.params.hz_scale {
+            bail!(
+                "--f is the band of the recording, and this file is already a phase-detector \
+                 output: omit --f"
+            );
+        }
+        let mut op = Operation::new(OpKind::PhaseDetector);
+        op.params.br = Some(br);
+        op.params.n_ary = Some(if fsk2 { 2 } else { o.levels });
+        let pd = op
+            .apply(
+                &d.signal,
+                &cli_selection(sr, time, Some(band)),
+                &d.params,
+                &sa_dsp::no_progress,
+            )
+            .map_err(|e| op_error("phase detector", e))?;
+        eprintln!("{} (--f): demodulating the detector output", pd.label);
+        d.signal = pd.signal;
+        d.params = pd.params;
+        time = None;
+    }
+    let sr = d.signal.info.sample_rate;
     let levels = if fsk2 { 2 } else { o.levels };
     let (lo, hi) = (
         o.lo.context("put --lo on the lowest level")?,
@@ -946,7 +1020,10 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
     if a.json {
         let v = serde_json::json!({
             "bits": bits.len(), "format": format!("{fmt:?}"),
-            "periods": periods, "matches": matches,
+            "periods": periods.iter().map(|p| serde_json::json!({
+                "period": p.period, "score": p.score, "weak": p.weak(),
+            })).collect::<Vec<_>>(),
+            "matches": matches,
             "match_spacing": matches.windows(2).map(|w| w[1].pos - w[0].pos).collect::<Vec<_>>(),
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
@@ -956,11 +1033,22 @@ pub fn run_bits(c: &BitsCmd, out: &mut impl Write) -> Result<()> {
     writeln!(
         out,
         "Suggested row widths: {}",
-        periods
-            .iter()
-            .map(|p| format!("{} ({:.2})", p.period, p.score))
-            .collect::<Vec<_>>()
-            .join(", ")
+        if periods.is_empty() {
+            "none (no significant repetition period up to --max-period)".to_string()
+        } else {
+            periods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} ({:.2}{})",
+                        p.period,
+                        p.score,
+                        if p.weak() { ", weak" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
     )?;
     if search {
         writeln!(out, "{} matches:", matches.len())?;

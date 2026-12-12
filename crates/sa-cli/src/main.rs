@@ -43,6 +43,8 @@ enum Command {
     /// (--param fc=… [--param cycles=…]), rrc (--param br=… [--param alpha=…]: the WF RRC
     /// filter, zero-phase), phase_detector, isd_correct, double_half_wave
     /// (alias dhw: full-wave rectifier of a real detector output, for the clock line).
+    /// --t A:B applies to every operation (whole-record ones run on the fragment cut first);
+    /// copy without --t copies the whole record; acf / ccf --peaks N print the peak list.
     Op(OpArgs),
     /// Measurements on the selection: Measurement of Freq (freq), ADP baud rate (adp), averaged
     /// spectrum with peak list (spectrum).
@@ -182,6 +184,11 @@ struct DemodArgs {
     /// V markers: time interval A:B in seconds.
     #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz of the recording. PSK/QAM: the band is filtered
+    /// first (Filter, T-3; with --t only the fragment); FSK-2/MFSK: the phase detector of
+    /// the band runs first (with --br as its LPF) and --lo/--hi/--lines are then in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
     /// Write the bit stream to this file.
     #[arg(long, value_name = "FILE")]
     bits: Option<PathBuf>,
@@ -255,7 +262,11 @@ struct MeasureArgs {
     /// Spectrum: averaging, mean or max (max-hold).
     #[arg(long, default_value = "mean")]
     avg: String,
-    /// Spectrum: number of peaks to list (in the H band if given).
+    /// Spectrum: number of peaks to list (in the H band if given). DC (< 2 Hz, at least 4
+    /// bins) and the Nyquist edge are skipped, a weaker peak counts only when the spectrum
+    /// dips ≥ 3 dB between it and a stronger one (no sub-peaks of one line), and only peaks
+    /// with a positive prominence are listed. The occupied bandwidth (−3 / −10 dB, 99 % power)
+    /// of the band is printed too.
     #[arg(long, default_value_t = 10)]
     peaks: usize,
     /// Spectrum: rank the peaks by prominence (lines first, ≥ 6 dB) or by level.
@@ -288,7 +299,8 @@ struct OpArgs {
     /// WAV channel to load (0 = L); ignored with --iq.
     #[arg(long, default_value_t = 0)]
     channel: u16,
-    /// V markers: time interval A:B in seconds.
+    /// V markers: time interval A:B in seconds. Operations of the whole record (filter,
+    /// shift, resample…) run on this fragment, cut first; copy without --t: the whole record.
     #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     time: Option<(f64, f64)>,
     /// H markers: frequency band LO:HI in Hz.
@@ -320,7 +332,13 @@ struct OpArgs {
     /// (I/Q → stereo WAV or interleaved RAW / cf32_le SigMF).
     #[arg(long, value_enum, default_value_t = SaveFormat::WavF32)]
     format: SaveFormat,
-    /// Output file.
+    /// acf / ccf: also print the N strongest peaks — lag (samples, ms), refined lag
+    /// (parabola through 3 samples), 1/lag and level — as the app's ACF peak panel. ACF:
+    /// beyond the zero-lag lobe; CCF: lags from the fragment's start, its match with itself
+    /// left out.
+    #[arg(long, value_name = "N")]
+    peaks: Option<usize>,
+    /// Output file (`-o /dev/null` to only print the result, e.g. with --peaks).
     #[arg(short, long)]
     output: PathBuf,
 }
@@ -398,9 +416,14 @@ struct SonogramArgs {
     /// SizeFFT (power of two, 16..65536).
     #[arg(long, default_value_t = 1024)]
     fft: usize,
-    /// Shear (step between FFT blocks in samples); default = SizeFFT.
+    /// Shear (step between FFT blocks in samples). Default: automatic — about 1024 columns
+    /// over the record (at most --max-width), between SizeFFT/8 and SizeFFT.
     #[arg(long)]
     hop: Option<usize>,
+    /// Frequency range LO:HI in Hz: only these rows are drawn (a vertical zoom; the height
+    /// is the bins of the band, max-pooled to --max-height).
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
     /// WinF: kaiser, hann, hamming, blackman, blackman-harris, flattop, triangular, rect.
     #[arg(long, default_value = "kaiser")]
     win: String,
@@ -437,7 +460,7 @@ struct SonogramArgs {
     /// Maximum image height; bins are max-pooled to fit.
     #[arg(long, default_value_t = 2048)]
     max_height: usize,
-    /// Output PNG.
+    /// Output PNG (`-o /dev/null`: only print the report).
     #[arg(short, long)]
     output: PathBuf,
 }
@@ -985,16 +1008,9 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                 "level" => sa_dsp::spectrum::PeakRanking::Level,
                 r => bail!("unknown ranking '{r}' (prominence, level)"),
             };
-            let peaks = match ranking {
-                sa_dsp::spectrum::PeakRanking::Prominence => s.peaks(a.peaks, band, None),
-                sa_dsp::spectrum::PeakRanking::Level => s.peaks_by(
-                    a.peaks,
-                    band,
-                    None,
-                    sa_dsp::spectrum::PeakRanking::Level,
-                    f64::NEG_INFINITY,
-                ),
-            };
+            // No DC / Nyquist-edge junk, no sub-peaks of one line, no negative prominence.
+            let peaks = s.clean_peaks(a.peaks, band, ranking);
+            let occ = s.occupied_bandwidth(band);
             if csv {
                 print_csv(out, &sa_analysis::export::spectrum_peaks_table(&peaks))?;
             } else if json {
@@ -1009,6 +1025,12 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                     "peaks": peaks.iter().map(|p| serde_json::json!({
                         "freq_hz": p.freq, "level_db": p.level_db, "prominence_db": p.prominence_db
                     })).collect::<Vec<_>>(),
+                    "occupied_bandwidth": occ.map(|o| serde_json::json!({
+                        "peak_hz": o.peak_hz,
+                        "x3_db": {"lo": o.x3_db.0, "hi": o.x3_db.1, "bw": o.x3_db.1 - o.x3_db.0},
+                        "x10_db": {"lo": o.x10_db.0, "hi": o.x10_db.1, "bw": o.x10_db.1 - o.x10_db.0},
+                        "p99": {"lo": o.p99.0, "hi": o.p99.1, "bw": o.p99.1 - o.p99.0},
+                    })),
                 });
                 writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             } else {
@@ -1024,7 +1046,29 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                     s.df,
                     s.enbw_hz
                 )?;
+                if let Some(o) = occ {
+                    let bw = |e: (f64, f64)| format!("{:.2} Hz ({:.2}–{:.2})", e.1 - e.0, e.0, e.1);
+                    writeln!(
+                        out,
+                        "Occupied bandwidth: −3 dB {}, −10 dB {}, 99 % power {}",
+                        bw(o.x3_db),
+                        bw(o.x10_db),
+                        bw(o.p99)
+                    )?;
+                }
                 writeln!(out, "Peaks:")?;
+                if peaks.is_empty() {
+                    writeln!(
+                        out,
+                        "  none{}",
+                        if ranking == sa_dsp::spectrum::PeakRanking::Prominence {
+                            " (no line ≥ 6 dB above its surroundings; --rank level lists the \
+                             strongest maxima)"
+                        } else {
+                            ""
+                        }
+                    )?;
+                }
                 for (i, p) in peaks.iter().enumerate() {
                     writeln!(
                         out,
@@ -1363,6 +1407,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             matches!(a.kind, DemodKind::Fsk2),
             &o,
             a.time,
+            a.freq,
             a.bits.as_ref(),
             &a.bits_format,
             a.differential,
@@ -1372,8 +1417,16 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     }
     let fc = a.fc.context("enter --fc (carrier)")?;
     let br = a.br.context("enter --br (symbol rate)")?;
-    let sig = load_signal(&a.file, &a.raw, a.channel)?;
-    let sel = cli_selection(sig.info.sample_rate, a.time, None);
+    let mut sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let mut sel = cli_selection(sig.info.sample_rate, a.time, None);
+    // --f: Filter the band first (T-3, on the --t fragment only); the demodulator then runs
+    // on the filtered fragment.
+    if let Some(band) = a.freq {
+        let (f, label) = band_fragment(&sig, a.time, band)?;
+        eprintln!("{label} (--f): demodulating the filtered signal");
+        sig = f;
+        sel = sa_core::Selection::default();
+    }
     let kind = match a.kind {
         DemodKind::Psk if a.pi4_dqpsk => ConstellationKind::Pi4Dqpsk,
         DemodKind::Psk => ConstellationKind::Psk,
@@ -1514,15 +1567,34 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
         return Ok(());
     }
-    writeln!(
-        out,
-        "PhasePlane {}: {} symbols, MER {:.2} dB (EVM {:.2} %), S/N {:.2} dB",
-        r.constellation.describe(),
-        st.symbols,
-        st.mer_db,
-        st.evm_pct,
-        st.snr_db
-    )?;
+    if st.mer_floor {
+        // The M2M4 floor is no measurement: say what it means.
+        writeln!(
+            out,
+            "PhasePlane {}: {} symbols, no constellation found: MER below {:.0} dB (the \
+             decision-free estimate sees noise; decision-directed {:.2} dB is biased without \
+             lock)",
+            r.constellation.describe(),
+            st.symbols,
+            phaseplane::M2M4_FLOOR_DB,
+            st.mer_dd_db
+        )?;
+        writeln!(
+            out,
+            "  check --fc, --br and the band (--f), or the signal is not {}",
+            r.constellation.describe()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "PhasePlane {}: {} symbols, MER {:.2} dB (EVM {:.2} %), S/N {:.2} dB",
+            r.constellation.describe(),
+            st.symbols,
+            st.mer_db,
+            st.evm_pct,
+            st.snr_db
+        )?;
+    }
     writeln!(
         out,
         "  carrier {} ({:.2}), clock {} ({:.1} dB)",
@@ -1607,17 +1679,61 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
         kv.push((k.into(), v.into()));
     }
     let op = Operation::parse(&a.name, &kv).map_err(anyhow::Error::msg)?;
+    if a.peaks.is_some() && !matches!(op.kind, sa_analysis::OpKind::Acf | sa_analysis::OpKind::Ccf)
+    {
+        bail!("--peaks is for the acf and ccf operations");
+    }
     guard_save(&a.output, a.format, &a.file)?;
     // Parameters (Br, Hz scale…) of a file written by Signals Analyzer carry over (G-5).
     let doc = fsk_cmd::load_doc(&a.file, &a.raw.with_segment(&a.seg), a.channel)?;
-    let sig = doc.signal;
-    let sel = cli_selection(sig.info.sample_rate, a.time, a.freq);
-    let d = op
-        .apply(&sig, &sel, &doc.params, &sa_dsp::no_progress)
-        .map_err(|e| match e {
-            OpError::Cancelled => anyhow::anyhow!("cancelled"),
-            OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", op.kind.name()),
-        })?;
+    let mut sig = doc.signal;
+    let mut params = doc.params;
+    let sr = sig.info.sample_rate;
+    let len = sig.info.len;
+    let mut sel = cli_selection(sr, a.time, a.freq);
+    let op_err = |e: OpError, kind: sa_analysis::OpKind| match e {
+        OpError::Cancelled => anyhow::anyhow!("cancelled"),
+        OpError::Invalid(m) => anyhow::anyhow!("{}: {m}", kind.name()),
+    };
+    // Copy without --t: the whole record (T-18).
+    if op.kind == sa_analysis::OpKind::Copy && a.time.is_none() {
+        sel = sel.with_time(0, len);
+    }
+    // --t on an operation that processes the whole record (Filter, Shift, Resample…): cut the
+    // V fragment first, as the detectors do; time 0 of the result is A.
+    let mut cut: Option<(usize, usize)> = None;
+    if a.time.is_some() && !op.kind.uses_time() {
+        let t = sel
+            .time_clamped(len)
+            .context("the V interval (--t) is empty or outside the record")?;
+        if t != (0, len) {
+            let c = Operation::new(sa_analysis::OpKind::Copy)
+                .apply(
+                    &sig,
+                    &sa_core::Selection::default().with_time(t.0, t.1),
+                    &params,
+                    &sa_dsp::no_progress,
+                )
+                .map_err(|e| op_err(e, sa_analysis::OpKind::Copy))?;
+            sig = c.signal;
+            params = c.params;
+            cut = Some(t);
+        }
+        sel.time = None;
+    }
+    let mut d = op
+        .apply(&sig, &sel, &params, &sa_dsp::no_progress)
+        .map_err(|e| op_err(e, op.kind))?;
+    if let Some((t0, t1)) = cut {
+        if let Some(o) = d.record.params.as_object_mut() {
+            o.insert("time".into(), serde_json::json!([t0, t1]));
+        }
+        d.label.push_str(&format!(
+            ", {}–{} s",
+            fmt_secs(t0 as f64 / sr),
+            fmt_secs(t1 as f64 / sr)
+        ));
+    }
     let y = &d.signal;
     let mut meta = sa_analysis::ops::doc_meta(&d.record, &d.params);
     // The level band follows the chain (e.g. a Copy of an up-sampled file).
@@ -1657,6 +1773,120 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
         "Op: {}",
         serde_json::json!({"name": d.record.name, "params": d.record.params})
     )?;
+    if let Some(n) = a.peaks {
+        let r = y.samples.as_real().unwrap_or(&[]);
+        if op.kind == sa_analysis::OpKind::Acf {
+            print_lag_peaks(out, &sa_dsp::peak::lag_peaks(r, n), 0, rate, "ACF")?;
+        } else {
+            let at = sel.time_clamped(len).map_or(0, |t| t.0);
+            print_lag_peaks(out, &sa_dsp::peak::ccf_peaks(r, at, n), at, rate, "CCF")?;
+        }
+    }
+    Ok(())
+}
+
+/// The --t fragment of `sig` (all of it without --t) filtered to `band` (T-3 Filter): the
+/// signal and the operation label.
+fn band_fragment(
+    sig: &sa_core::Signal,
+    time: Option<(f64, f64)>,
+    band: (f64, f64),
+) -> Result<(sa_core::Signal, String)> {
+    use sa_analysis::{OpKind, Operation};
+    let sr = sig.info.sample_rate;
+    let len = sig.info.len;
+    let params = sa_core::SignalParams::default();
+    let t = match time {
+        Some(_) => Some(
+            cli_selection(sr, time, None)
+                .time_clamped(len)
+                .context("the V interval (--t) is empty or outside the record")?,
+        ),
+        None => None,
+    };
+    let mut span = String::new();
+    let cut = match t {
+        Some(t) if t != (0, len) => {
+            span = format!(
+                ", {}–{} s",
+                fmt_secs(t.0 as f64 / sr),
+                fmt_secs(t.1 as f64 / sr)
+            );
+            Some(
+                Operation::new(OpKind::Copy)
+                    .apply(
+                        sig,
+                        &sa_core::Selection::default().with_time(t.0, t.1),
+                        &params,
+                        &sa_dsp::no_progress,
+                    )
+                    .map_err(|e| op_error("Copy", e))?
+                    .signal,
+            )
+        }
+        _ => None,
+    };
+    let f = Operation::new(OpKind::Filter)
+        .apply(
+            cut.as_ref().unwrap_or(sig),
+            &sa_core::Selection::default().with_freq(band.0, band.1),
+            &params,
+            &sa_dsp::no_progress,
+        )
+        .map_err(|e| op_error("Filter", e))?;
+    Ok((f.signal, format!("{}{span}", f.label)))
+}
+
+/// Seconds with up to 3 decimals, trailing zeros trimmed (`"1.5"`, `"2"`).
+fn fmt_secs(t: f64) -> String {
+    let s = format!("{t:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_string()
+}
+
+/// The peak list of an ACF / CCF (T-10, T-22) as the app's ACF peak panel: lag (sample and
+/// ms), the refined lag (parabola through the 3 samples, U-23), 1/lag and the level. `at` is
+/// the sample of lag 0 (CCF: the fragment's start; its own match is not listed).
+fn print_lag_peaks(
+    out: &mut impl Write,
+    peaks: &[sa_dsp::peak::LagPeak],
+    at: usize,
+    sr: f64,
+    what: &str,
+) -> Result<()> {
+    // ms decimals for a thousandth of a sample (as the app's refined lag), 4…9.
+    let dec = ((-(1.0 / sr).log10()).ceil()).clamp(4.0, 9.0) as usize;
+    if peaks.is_empty() {
+        writeln!(out, "{what} peaks: none")?;
+        return Ok(());
+    }
+    writeln!(out, "{what} peaks (lag, refined lag, 1/lag, level):")?;
+    // CCF lags are signed (a match before or after the fragment).
+    let signed = what == "CCF";
+    for (i, p) in peaks.iter().enumerate() {
+        let lag = p.lag as i64 - at as i64;
+        let t = (p.lagf - at as f64) / sr;
+        let (l, ms, rf) = if signed {
+            (
+                format!("{lag:+}"),
+                format!("{:+.3}", lag as f64 / sr * 1e3),
+                format!("{:+.dec$}", t * 1e3),
+            )
+        } else {
+            (
+                lag.to_string(),
+                format!("{:.3}", lag as f64 / sr * 1e3),
+                format!("{:.dec$}", t * 1e3),
+            )
+        };
+        writeln!(
+            out,
+            "  {}. {l} samples ({ms} ms)  refined {rf} ms  1/lag {:.4} Hz  level {:.4}",
+            i + 1,
+            1.0 / t.abs(),
+            p.value
+        )?;
+    }
     Ok(())
 }
 
@@ -1670,6 +1900,9 @@ fn save_signal(
     meta: Option<&str>,
 ) -> Result<()> {
     let ctx = || format!("writing {}", path.display());
+    if is_discard(path) {
+        return Ok(());
+    }
     // Readers open the file as I/Q when its metadata says so.
     let meta = meta.map(|m| sa_core::DocMeta::with_iq(m, matches!(s, Samples::Complex(_))));
     let meta = meta.as_deref();
@@ -1856,6 +2089,24 @@ fn pool_bins(data: &[f32], bins: usize, factor: usize) -> (Vec<f32>, usize) {
     (out, out_bins)
 }
 
+/// Columns the automatic Shear of `sa sonogram` aims at (at most `--max-width`).
+const AUTO_COLUMNS: usize = 1024;
+
+/// The automatic Shear (hop) of `sa sonogram` without `--hop`: about [`AUTO_COLUMNS`] columns
+/// (at most `max_width`) over `len` samples, between SizeFFT/8 (no finer: the columns would
+/// only repeat each other) and SizeFFT (no gaps; long records are then max-pooled to the
+/// width).
+fn auto_hop(len: usize, fft: usize, max_width: usize) -> usize {
+    let target = AUTO_COLUMNS.min(max_width.max(1));
+    len.div_ceil(target).clamp((fft / 8).max(1), fft.max(1))
+}
+
+/// `-o /dev/null` (`NUL` on Windows): compute and report, write nothing.
+pub(crate) fn is_discard(p: &std::path::Path) -> bool {
+    p == std::path::Path::new("/dev/null")
+        || (cfg!(windows) && p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("NUL")))
+}
+
 fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     let window = sa_dsp::WindowKind::parse(&a.win, a.beta)
         .with_context(|| format!("unknown window '{}'", a.win))?;
@@ -1866,25 +2117,77 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         "dbfs" => false,
         other => bail!("unknown scale '{other}' (sa, dbfs)"),
     };
-    let params = sa_dsp::StftParams {
-        fft_size: a.fft,
-        hop: a.hop.unwrap_or(a.fft),
-        window,
-    };
     let doc = fsk_cmd::load_doc(&a.file, &a.raw.with_segment(&a.seg), a.channel)?;
     let sig = doc.signal;
+    let hop = a
+        .hop
+        .unwrap_or_else(|| auto_hop(sig.samples.len(), a.fft, a.max_width));
+    let params = sa_dsp::StftParams {
+        fft_size: a.fft,
+        hop,
+        window,
+    };
     let stft = sa_dsp::Stft::new(params, sig.samples.kind())?;
     let cols = stft.n_columns(sig.samples.len());
     if cols == 0 {
         bail!("the signal is empty");
     }
+    let (sr, n) = (sig.info.sample_rate, a.fft as f64);
+    let complex = sig.samples.kind() == sa_core::SignalKind::Complex;
+    // Frequency of (fractional) bin `b` of the full STFT column.
+    let bin_freq = move |b: f64| {
+        if complex {
+            (b - n / 2.0) * sr / n
+        } else {
+            b * sr / n
+        }
+    };
+    // --f: only the rows of the band (a vertical zoom).
+    let all_bins = stft.n_bins();
+    let (k0, k1) = match a.freq {
+        Some((lo, hi)) => {
+            let (lo, hi) = (lo.min(hi), lo.max(hi));
+            let k0 = (0..all_bins).find(|&k| bin_freq(k as f64) >= lo);
+            let k1 = (0..all_bins).rev().find(|&k| bin_freq(k as f64) <= hi);
+            match (k0, k1) {
+                (Some(k0), Some(k1)) if k1 > k0 => (k0, k1 + 1),
+                _ => bail!(
+                    "--f {lo}:{hi}: no FFT bins in the band (the sonogram spans {:.3}…{:.3} Hz, \
+                     {:.4} Hz/bin)",
+                    bin_freq(0.0),
+                    bin_freq((all_bins - 1) as f64),
+                    sr / n
+                ),
+            }
+        }
+        None => (0, all_bins),
+    };
     let pool = cols.div_ceil(a.max_width.max(1)).max(1);
-    let factor = stft.n_bins().div_ceil(a.max_height.max(1)).max(1);
+    let factor = (k1 - k0).div_ceil(a.max_height.max(1)).max(1);
     let spec = stft.compute_all(&sig.samples, pool);
-    let (data, bins) = if factor > 1 {
-        pool_bins(&spec.data, spec.bins, factor)
+    let cropped: Vec<f32>;
+    let (full, full_bins) = if (k0, k1) == (0, all_bins) {
+        (&spec.data, spec.bins)
     } else {
-        (spec.data, spec.bins)
+        cropped = spec
+            .data
+            .chunks(spec.bins.max(1))
+            .flat_map(|col| col[k0..k1].iter().copied())
+            .collect();
+        (&cropped, k1 - k0)
+    };
+    let (data, bins) = if factor > 1 {
+        pool_bins(full, full_bins, factor)
+    } else {
+        (full.clone(), full_bins)
+    };
+    // The column peaks (ALC) of the shown rows.
+    let col_peaks: Vec<f32> = if full_bins == spec.bins {
+        spec.peaks.clone()
+    } else {
+        full.chunks(full_bins.max(1))
+            .map(|c| c.iter().copied().fold(sa_dsp::FLOOR_DB, f32::max))
+            .collect()
     };
     let k = sa_dsp::level::sa_level_k(&params, sig.samples.kind()) as f32;
     if let Some(t) = a.top
@@ -1905,16 +2208,8 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             // A Filter / up-sampling result (or a child of one): the band saved with the
             // file (as the app, `levels::level_band_of_meta`).
             let band = doc.level_band;
-            let (sr, n) = (sig.info.sample_rate, a.fft as f64);
-            let complex = sig.samples.kind() == sa_core::SignalKind::Complex;
-            let freq_of = |k: usize| {
-                let b = (k * factor) as f64 + (factor as f64 - 1.0) / 2.0;
-                if complex {
-                    (b - n / 2.0) * sr / n
-                } else {
-                    b * sr / n
-                }
-            };
+            let freq_of =
+                |k: usize| bin_freq((k0 + k * factor) as f64 + (factor as f64 - 1.0) / 2.0);
             if sa_scale {
                 let keep: Vec<bool> = (0..bins)
                     .map(|i| band.is_none_or(|(lo, hi)| (lo..=hi).contains(&freq_of(i))))
@@ -1964,7 +2259,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             1.0,
         );
         let mut d = data;
-        let mut p = spec.peaks;
+        let mut p = col_peaks;
         let mut scratch = Vec::new();
         for (col, pk) in d.chunks_mut(bins.max(1)).zip(p.iter_mut()) {
             for v in col.iter_mut() {
@@ -1980,7 +2275,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         }
         (d, p)
     } else {
-        (data, spec.peaks)
+        (data, col_peaks)
     };
     let map = sa_render::LevelMap {
         top_db,
@@ -1995,16 +2290,29 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
         palette,
         if sa_scale { k } else { 0.0 },
     );
-    img.save_png(&a.output)
-        .with_context(|| format!("writing {}", a.output.display()))?;
+    if !is_discard(&a.output) {
+        img.save_png(&a.output)
+            .with_context(|| format!("writing {}", a.output.display()))?;
+    }
     writeln!(
         out,
-        "Wrote {}x{} sonogram ({} FFT columns, {} per pixel; {} bins, {} per pixel; {} Hz/bin) to {}",
+        "Wrote {}x{} sonogram ({} FFT columns, hop {hop}{}, {} per pixel; {} bins{}, {} per pixel; \
+         {} Hz/bin) to {}",
         img.width,
         img.height,
         cols,
+        if a.hop.is_none() { " auto" } else { "" },
         pool,
-        stft.n_bins(),
+        k1 - k0,
+        if (k0, k1) == (0, all_bins) {
+            String::new()
+        } else {
+            format!(
+                " of {all_bins}, {:.3}…{:.3} Hz",
+                bin_freq(k0 as f64),
+                bin_freq((k1 - 1) as f64)
+            )
+        },
         factor,
         sig.info.sample_rate / a.fft as f64,
         a.output.display()
@@ -2343,7 +2651,7 @@ fn info(a: &InfoArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "Sample rate: {} Hz", f.sample_rate)?;
     writeln!(out, "Frames: {}", f.frames)?;
     writeln!(out, "Duration: {:.6} s", f.duration_secs())?;
-    writeln!(out, "Chunks: {}", f.chunks.join(", "))?;
+    writeln!(out, "Chunks: {}", f.chunks_summary())?;
     if f.truncated {
         writeln!(out, "Warning: data chunk is truncated")?;
     }
@@ -2919,7 +3227,7 @@ mod tests {
         .unwrap();
         // 1 + ceil((16000 − 256) / 128) = 124 columns → 3 per pixel → 42 px wide; 129 bins.
         assert!(
-            text.contains("Wrote 42x129 sonogram (124 FFT columns, 3 per pixel"),
+            text.contains("Wrote 42x129 sonogram (124 FFT columns, hop 128, 3 per pixel"),
             "{text}"
         );
         let bytes = std::fs::read(&png).unwrap();
