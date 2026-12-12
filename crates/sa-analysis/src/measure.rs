@@ -127,8 +127,14 @@
 //!      on/off blocks, pulses shorter than a block: the duty from the depth, `sinc d`);
 //!    * **tone beat**: an envelope line whose `C(f)` is explained (between ¼ and 2 times) by
 //!      `Σ aᵢ·aⱼ` over the pairs of stationary lines of `z` (≥ 15 dB, amplitudes `aᵢ`) spaced
-//!      `f` — two simultaneous tones beat exactly so; FSK tones that alternate do not
-//!      (steady fragments only: the lines of a gated tone are the gating's comb). Whatever
+//!      `f` — two simultaneous tones beat exactly so; FSK tones that alternate do not. In
+//!      fragments of [`BEAT_SEGMENTS_MIN_S`] or more also summed over [`STATIONARY_SEG_S`]
+//!      segments (tones drifting together beat steadily but smear in a long spectrum). In
+//!      bursty fragments (the lines of a gated tone are the gating's comb) the test runs
+//!      inside the bursts for a line of ≥ [`GATED_MIN_PERIODS`] periods per burst: lines of
+//!      `z` in Welch segments no longer than a burst, `C(f)` of `|z|²` gated with each
+//!      burst's mean removed (tones keyed together, DTMF). These two use strong pairs only
+//!      (`aᵢ·aⱼ ≥ `[`BEAT_STRONG_PAIR`]` · mean p`). Whatever
 //!      the detector (T-7 sees a beat too); a T-7 line the envelope does not see only from
 //!      pairs with `aᵢ·aⱼ ≥ `[`BEAT_STRONG_PAIR`]` · mean p`, and a T-7 frame-rate line (below)
 //!      stays a frame period. A clock line at `|m·b₁ ± n·b₂|` (m, n ≤ 2) of two beat lines,
@@ -1539,32 +1545,172 @@ pub const STATIONARY_LONG_S: f64 = 15.0;
 fn stationary_lines(z: &[sa_core::Complex32], c: &RunCtx, band: (f64, f64)) -> Vec<(f64, f64)> {
     let x: Samples = z.to_vec().into();
     let long = c.n as f64 >= STATIONARY_LONG_S * c.sr;
+    let fft = if long {
+        c.wp.fft_size.min(
+            ((c.sr * STATIONARY_SEG_S) as usize)
+                .next_power_of_two()
+                .max(16),
+        )
+    } else {
+        c.wp.fft_size
+    };
+    welch_lines(&x, (0, c.n), c, fft, band).0
+}
+
+/// Lines (frequency, amplitude) of `x[range]` in a Welch spectrum of `fft`-sample segments,
+/// and its segment bin (Hz).
+fn welch_lines(
+    x: &Samples,
+    range: (usize, usize),
+    c: &RunCtx,
+    fft: usize,
+    band: (f64, f64),
+) -> (Vec<(f64, f64)>, f64) {
     let wp = WelchParams {
-        fft_size: if long {
-            c.wp.fft_size.min(
-                ((c.sr * STATIONARY_SEG_S) as usize)
-                    .next_power_of_two()
-                    .max(16),
-            )
-        } else {
-            c.wp.fft_size
-        },
+        fft_size: fft,
         ..c.wp
     };
-    let Ok(s) = spectrum::welch(&x, (0, c.n), c.sr, &wp, &sa_dsp::no_progress) else {
-        return Vec::new();
+    let Ok(s) = spectrum::welch(x, range, c.sr, &wp, &sa_dsp::no_progress) else {
+        return (Vec::new(), c.sr / fft.max(1) as f64);
     };
     let seg_bin = c.sr / s.seg_len as f64;
-    s.peaks_by(
-        BEAT_LINES,
-        Some(band),
-        Some(2.0 * seg_bin),
-        spectrum::PeakRanking::Level,
-        BEAT_LINE_PROMINENCE_DB,
-    )
-    .iter()
-    .map(|p| (p.freq, 10f64.powf(p.level_db / 20.0)))
-    .collect()
+    let lines = s
+        .peaks_by(
+            BEAT_LINES,
+            Some(band),
+            Some(2.0 * seg_bin),
+            spectrum::PeakRanking::Level,
+            BEAT_LINE_PROMINENCE_DB,
+        )
+        .iter()
+        .map(|p| (p.freq, 10f64.powf(p.level_db / 20.0)))
+        .collect();
+    (lines, seg_bin)
+}
+
+/// Shortest fragment (s) whose tone-beat test also runs per [`STATIONARY_SEG_S`] segment
+/// ([`SegmentLines`]): tones drifting together (0.1 Hz/s) beat at a steady rate, but smear
+/// over many bins of a long spectrum, so their beat is not predicted from it.
+pub const BEAT_SEGMENTS_MIN_S: f64 = 4.0;
+/// Most segments of [`BEAT_SEGMENTS_MIN_S`]'s test (evenly spread over the fragment).
+pub const BEAT_SEGMENTS_MAX: usize = 16;
+
+/// Sample range of a segment and its stationary lines (frequency, amplitude).
+type SegmentLine = ((usize, usize), Vec<(f64, f64)>);
+
+/// Stationary lines of `z` in [`STATIONARY_SEG_S`] segments (fragments of
+/// [`BEAT_SEGMENTS_MIN_S`] or more): a tone drifting by `0.1 Hz/s` moves 0.2 Hz in one, less
+/// than its ≈ 2 Hz bin (Welch over half-segments).
+struct SegmentLines {
+    /// Sample range and lines of each segment.
+    segs: Vec<SegmentLine>,
+    /// Bin of the segments' spectra, Hz.
+    bin: f64,
+}
+
+fn segment_lines(z: &[sa_core::Complex32], c: &RunCtx, band: (f64, f64)) -> Option<SegmentLines> {
+    let len = (STATIONARY_SEG_S * c.sr) as usize;
+    if (c.n as f64) < BEAT_SEGMENTS_MIN_S * c.sr || len < 64 {
+        return None;
+    }
+    let count = c.n / len;
+    let used = count.min(BEAT_SEGMENTS_MAX);
+    let fft = c.wp.fft_size.min(prev_pow2(len / 2).max(16));
+    let x: Samples = z.to_vec().into();
+    let mut segs = Vec::with_capacity(used);
+    let mut bin = c.sr / fft as f64;
+    for k in 0..used {
+        let s = (k * count / used) * len;
+        let (lines, b) = welch_lines(&x, (s, s + len), c, fft, band);
+        bin = b;
+        segs.push(((s, s + len), lines));
+    }
+    Some(SegmentLines { segs, bin })
+}
+
+/// Largest power of two `≤ v` (1 for `v` = 0).
+fn prev_pow2(v: usize) -> usize {
+    if v <= 1 {
+        1
+    } else {
+        1 << (usize::BITS - 1 - v.leading_zeros())
+    }
+}
+
+/// The run inside the bursts' view for the tone-beat test (bursty fragments): two tones
+/// keyed together beat inside each burst, but the lines of the whole `z` are the gating's
+/// comb, and the power envelope's line is the comb's too.
+struct GatedBeat {
+    /// Power envelope `|z|²` zeroed outside the bursts, each burst's own mean removed (no
+    /// gating comb).
+    power: Vec<f32>,
+    /// Mean power inside the bursts.
+    mean: f64,
+    /// `n / n_on`: a gated coefficient over the fragment times this is the in-burst one.
+    scale: f64,
+    /// Stationary lines of `z` inside the bursts (Welch segments no longer than a burst),
+    /// amplitudes inside the bursts.
+    lines: Vec<(f64, f64)>,
+    /// Tolerance unit of the beat test (a quarter of the segments' bin: interpolated peaks).
+    bin: f64,
+}
+
+/// [`GatedBeat`] of a bursty fragment (`None` if the bursts are shorter than 64 samples).
+fn gated_beat(
+    z: &[sa_core::Complex32],
+    power: &[f32],
+    a: &Activity,
+    c: &RunCtx,
+    band: (f64, f64),
+) -> Option<GatedBeat> {
+    let mask = sample_mask(a, c.n);
+    let n_on = mask.iter().filter(|&&m| m).count();
+    let fft =
+        c.wp.fft_size
+            .min(prev_pow2((a.median_on_s * c.sr) as usize));
+    if n_on == 0 || fft < 64 {
+        return None;
+    }
+    let scale = c.n as f64 / n_on as f64;
+    let x: Samples = z
+        .iter()
+        .zip(&mask)
+        .map(|(&v, &on)| {
+            if on {
+                v
+            } else {
+                sa_core::Complex32::new(0.0, 0.0)
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let (lines, bin) = welch_lines(&x, (0, c.n), c, fft, band);
+    let lines = lines
+        .into_iter()
+        .map(|(f, v)| (f, v * scale.sqrt()))
+        .collect();
+    let mean = power
+        .iter()
+        .zip(&mask)
+        .filter(|(_, m)| **m)
+        .map(|(&v, _)| f64::from(v))
+        .sum::<f64>()
+        / n_on as f64;
+    let mut p = power.to_vec();
+    gate_output(&mut p, &mask, 2 * a.edge);
+    Some(GatedBeat {
+        power: p,
+        mean,
+        scale,
+        lines,
+        bin: 0.25 * bin,
+    })
+}
+
+/// The predicted beat `pred` explains a power-envelope coefficient `cm` (within a factor
+/// 0.5…4: FSK tones that alternate predict a beat the envelope does not have).
+fn beat_explains(pred: f64, cm: f64) -> bool {
+    pred > 0.0 && pred >= 0.5 * cm && pred <= 4.0 * cm
 }
 
 /// Sum of `aᵢ·aⱼ` over the pairs of stationary lines spaced `f` (within 0.1 % or 2 bins)
@@ -1773,6 +1919,10 @@ struct Evidence<'a> {
     power: Option<(&'a [f32], f64)>,
     /// Stationary lines of `z`.
     lines: Vec<(f64, f64)>,
+    /// Stationary lines of `z` per segment (long fragments).
+    seg_lines: Option<SegmentLines>,
+    /// The bursts' view (bursty fragments).
+    gated: Option<GatedBeat>,
     /// Envelope lines at a mains frequency that the T-7 output confirms (no hum).
     t7_confirmed: Vec<f64>,
     activity: Option<&'a Activity>,
@@ -1856,7 +2006,35 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
             BEAT_STRONG_PAIR * mean
         };
         let pred = beat_prediction(&ev.lines, f, ev.bin, min_pair);
-        if pred > 0.0 && pred >= 0.5 * cm && pred <= 4.0 * cm {
+        if beat_explains(pred, cm) {
+            return LineKind::ToneBeat;
+        }
+        // Per segment (tones drifting together: one line in each segment, a smear in the
+        // whole fragment), summed over the segments; strong pairs only (the many weak lines
+        // of an MFSK's tones predict, by chance, a beat of the size of its clock line).
+        if let Some(sl) = &ev.seg_lines
+            && let Some((p, _)) = ev.power
+        {
+            let (mut pred, mut cm) = (0.0, 0.0);
+            for &((s, e), ref lines) in &sl.segs {
+                pred += beat_prediction(lines, f, sl.bin, BEAT_STRONG_PAIR * mean);
+                cm += line_coef(&p[s..e], ev.sr, f);
+            }
+            if beat_explains(pred, cm) {
+                return LineKind::ToneBeat;
+            }
+        }
+    }
+    // Bursty fragments: the same test inside the bursts, for a line with enough periods per
+    // burst (two tones keyed together, DTMF).
+    if let (Some(g), Some(a)) = (&ev.gated, ev.activity)
+        && f * a.median_on_s >= GATED_MIN_PERIODS
+        && !(c.detector != Detector::Envelope && frame_rate && !ev.user_range)
+    {
+        let cm = line_coef(&g.power, ev.sr, f) * g.scale;
+        // (Strong pairs only, as in the segments.)
+        let min_pair = BEAT_STRONG_PAIR * g.mean;
+        if beat_explains(beat_prediction(&g.lines, f, g.bin, min_pair), cm) {
             return LineKind::ToneBeat;
         }
     }
@@ -2382,6 +2560,15 @@ pub fn adp(
     } else {
         stationary_lines(&z0, &ctx, band)
     };
+    let seg_lines = if params.hz_scale || act.is_some() {
+        None
+    } else {
+        segment_lines(&z0, &ctx, band)
+    };
+    let gated = match (&act, &power) {
+        (Some(a), Some(p)) => gated_beat(&z0, p, a, &ctx, band),
+        _ => None,
+    };
     let ev = Evidence {
         power: power.as_deref().map(|p| {
             (
@@ -2390,6 +2577,8 @@ pub fn adp(
             )
         }),
         lines,
+        seg_lines,
+        gated,
         t7_confirmed,
         activity: act.as_ref(),
         obw,
@@ -2470,6 +2659,23 @@ pub fn adp(
     let mut beat_tones = ev.power.map_or_else(Vec::new, |(_, mean)| {
         beating_tones(&ev.lines, &beats, ev.bin, BEAT_STRONG_PAIR * mean)
     });
+    // Else as the segments (drifting tones) or the bursts see them: the most tones of one.
+    if beat_tones.is_empty()
+        && let Some((_, mean)) = ev.power
+    {
+        let seg = ev.seg_lines.iter().flat_map(|sl| {
+            sl.segs
+                .iter()
+                .map(|(_, l)| beating_tones(l, &beats, sl.bin, BEAT_STRONG_PAIR * mean))
+        });
+        let gated = ev
+            .gated
+            .iter()
+            .map(|g| beating_tones(&g.lines, &beats, g.bin, BEAT_STRONG_PAIR * g.mean));
+        if let Some(v) = seg.chain(gated).max_by_key(Vec::len) {
+            beat_tones = v;
+        }
+    }
     // Two strong tones beating are enough for the dominance cap; the grid cap needs
     // BEAT_GRID_TONES.
     let tones_beating = !beat_tones.is_empty();

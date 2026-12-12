@@ -821,3 +821,85 @@ fn low_index_pm_keeps_the_clock() {
         show(&r)
     );
 }
+
+/// Two tones `a1·cos(2π·f1·t) + a2·cos(2π·f2·t)` drifting together by `drift` Hz/s, `secs`
+/// long (no noise).
+fn two_tones(sr: f64, secs: f64, f: (f64, f64), a: (f64, f64), drift: f64) -> Samples {
+    let tau = std::f64::consts::TAU;
+    let x: Vec<f32> = (0..(secs * sr) as usize)
+        .map(|i| {
+            let t = i as f64 / sr;
+            let off = 0.5 * drift * t * t;
+            (a.0 * (tau * (f.0 * t + off)).cos() + a.1 * (tau * (f.1 * t + off) + 1.0).cos()) as f32
+        })
+        .collect();
+    Samples::from(x)
+}
+
+/// Two tones drifting together by 0.1 Hz/s beat at a steady 300 Hz, but smear over the
+/// bins of the whole fragment's spectrum: no clock (or a capped one), in 12 s and 30 s.
+#[test]
+fn fast_drifting_tones_are_not_br() {
+    let sr = 8000.0;
+    let mut fails = Vec::new();
+    for secs in [12.0, 30.0] {
+        let x = sa_gen::add_awgn(
+            &two_tones(sr, secs, (1400.0, 1700.0), (0.2, 0.06), 0.1),
+            30.0,
+            95,
+        );
+        let r = run(x, sr, Some((1200.0, 1900.0)));
+        println!("{secs} s: {}", show(&r));
+        check_order(&r);
+        if r.best.is_some() && r.confidence > 0.45 {
+            fails.push(format!("{secs} s: {}", show(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Two tones keyed together in bursts (every 0.45 s, duty 0.13 and 0.6) beat at 300 Hz
+/// inside each burst: a tone beat, not a clock. The noise is keyed too (silent gaps), or
+/// fills the gaps.
+#[test]
+fn bursty_two_tones_are_not_br() {
+    let sr = 8000.0;
+    let mut fails = Vec::new();
+    for on in [0.06, 0.27] {
+        for keyed_noise in [true, false] {
+            let x = two_tones(sr, 20.0, (1400.0, 1700.0), (0.2, 0.06), 0.0);
+            let x = if keyed_noise {
+                bursts(&sa_gen::add_awgn(&x, 30.0, 96), sr, 0.45, on)
+            } else {
+                sa_gen::add_awgn(&bursts(&x, sr, 0.45, on), 30.0, 96)
+            };
+            let r = run(x, sr, Some((1200.0, 1900.0)));
+            println!("on {on} keyed noise {keyed_noise}: {}", show(&r));
+            check_order(&r);
+            if r.best.is_some() && r.confidence > 0.45 {
+                fails.push(format!("on {on} keyed noise {keyed_noise}: {}", show(&r)));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// DTMF-like bursts (697 + 1209 Hz, 70 ms on every 140 ms): their 512 Hz beat is no clock
+/// (not even a capped one).
+#[test]
+fn dtmf_bursts_are_not_br() {
+    let sr = 8000.0;
+    let mut fails = Vec::new();
+    for band in [None, Some((600.0, 1300.0))] {
+        let x = two_tones(sr, 20.0, (697.0, 1209.0), (0.13, 0.13), 0.0);
+        let x = sa_gen::add_awgn(&bursts(&x, sr, 0.14, 0.07), 28.0, 97);
+        let r = run(x, sr, band);
+        println!("{band:?}: {}", show(&r));
+        check_order(&r);
+        let beat = r.best.is_some_and(|b| near(b.br, 512.0, 1e-2));
+        if beat || (r.best.is_some() && r.confidence > 0.45) {
+            fails.push(format!("{band:?}: {}", show(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

@@ -560,6 +560,8 @@ ADP tells each candidate line's kind, and Br is only ever taken from a **clock**
   whichever detector sees it, a mix of two such beats (90 and 170 Hz beats give 10 Hz), a
   harmonic of a beat folded about Fs/2, or a pair of sidebands of a beat around it at ± the
   clock (BPSK 100 Bd with CWs 380 Hz apart: 280 and 480 Hz; the clock itself stays).
+  Tones drifting together are checked in 2 s pieces of the fragment, and tones keyed on
+  and off together (DTMF, bursts of two carriers) inside the bursts.
   With 3 or more strong beating tones, a Br commensurate with their spacings gets at most
   0.45, and so does, with 2 or more, a line of one detector more than 15 dB below their
   strongest beat. Low harmonics of a beat (2·b … 4·b, weaker than it) are beats too. A true Br that
