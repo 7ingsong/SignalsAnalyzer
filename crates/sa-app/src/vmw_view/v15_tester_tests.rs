@@ -342,9 +342,9 @@ fn v15t_drag_to_columns_0_and_n_for_n_samples_per_line() {
 
 // ---------------------------------------------------------------- snap threshold
 
-/// The 4 pt threshold, exactly: `move_target` snaps at |x − edge| = 4.0 (inclusive) and not
-/// at 4.0 + 1/64 pt (then the raw position on its sample, as moved by the pointer); both
-/// edges, both sides of each edge.
+/// The 4 pt threshold, exactly: `move_target` snaps at 4.0 pt inside an edge (inclusive) and
+/// not at 4.0 + 1/64 pt inside (then the raw position on its sample, as moved by the
+/// pointer); on or past an edge it stops on the edge (far past: `v15_drag_past_an_edge_stops_on_it`, where `raw` moves with the pointer); both edges.
 #[test]
 fn v15t_snap_threshold_exact() {
     let sr = SR_B;
@@ -367,7 +367,7 @@ fn v15t_snap_threshold_exact() {
         (rect.left() + SNAP_EDGE, true),
         (rect.left() - SNAP_EDGE, true),
         (rect.left() + SNAP_EDGE + eps, false),
-        (rect.left() - SNAP_EDGE - eps, false),
+        (rect.left() - SNAP_EDGE - eps, true),
     ] {
         let pos = p.move_target(&d, raw, x, other, rect);
         if snap {
@@ -381,7 +381,7 @@ fn v15t_snap_threshold_exact() {
         (rect.right() - SNAP_EDGE, true),
         (rect.right() + SNAP_EDGE, true),
         (rect.right() - SNAP_EDGE - eps, false),
-        (rect.right() + SNAP_EDGE + eps, false),
+        (rect.right() + SNAP_EDGE + eps, true),
     ] {
         let pos = p.move_target(&d, raw, x, other, rect);
         if snap {

@@ -349,9 +349,9 @@ fn v7_raster_drag_is_the_documents_markers_with_undo() {
     assert!(rect.width() > 100.0, "raster drawn: {rect:?}");
     // TS = dT: the second ▼ on the right edge (V-15), moved a quarter line (50 samples).
     let a = pos2(rect.right() - 1.0, rect.top() + 4.0);
-    r.drag(a, a + egui::vec2(rect.width() / 4.0, 0.0));
+    r.drag(a, a - egui::vec2(rect.width() / 4.0, 0.0));
     let after = r.sel(id);
-    assert_eq!(after.time, Some((8000, 8250)), "document markers moved");
+    assert_eq!(after.time, Some((8000, 8150)), "document markers moved");
     assert_eq!(r.a.history.depth().0, depth.0 + 1, "one Undo step");
     let ctx = r.a.ctx.clone();
     r.a.run_command(&ctx, Command::Undo);

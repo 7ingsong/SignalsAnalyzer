@@ -966,8 +966,8 @@ show the same markers. **Info** shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 
 The later marker is drawn relative to the earlier one: when it is exactly one line after it,
 it sits on the right edge of that line instead of wrapping to the left edge. Drag the left ▼
-to the left edge and the right ▼ to the right edge: released within 4 px of an edge a marker
-snaps onto it exactly (between samples if needed), so `dT` reads TS exactly (e.g.
+to the left edge and the right ▼ to the right edge: as in SA a ▼ dragged to or past an edge
+stops on it (within 4 px counts as on it; it never wraps round to the other side), exactly (between samples if needed), so `dT` reads TS exactly (e.g.
 `dT = 00:149.735.513` for TS = 149.735513 ms, and `S` = `TSs`). A marker more than one line
 after the other wraps as before. The snapped position is kept with the marker (Undo / Redo
 included) until it is moved by hand or a new pair is set; computing or clearing a CCF in the
