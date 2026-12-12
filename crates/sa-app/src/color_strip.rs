@@ -11,7 +11,7 @@
 //!   Range 5–200 dB; levels limited to −300 … +100 dB (a level already outside is not pulled
 //!   back). With ALC Top stays at 0 dB and only the range changes.
 //! * **Auto** button / double click: automatic levels (`sa_analysis::levels::auto_levels`).
-//! * **Right click**: palette (SA, Gray, Viridis, Inferno, Green) and the smooth (bicubic)
+//! * **Right click**: palette (SA, Gray, Viridis, Inferno, Green, SA red, SA violet) and the smooth (bicubic)
 //!   interpolation of stretched images (GitHub issue #1).
 //!
 //! The geometry and the drag rules are pure functions ([`StripAxis`], [`hit`], [`drag_to_in`]),
@@ -256,6 +256,8 @@ pub struct StripResponse {
     pub auto: bool,
     /// The user moved a line: manual levels.
     pub manual: bool,
+    /// The user clicked a palette in the menu (also the one already shown, V-14).
+    pub palette: bool,
 }
 
 /// State of one strip.
@@ -534,6 +536,7 @@ impl ColorStrip {
             for p in Palette::ALL {
                 if ui.radio(*palette == p, p.name()).clicked() {
                     *palette = p;
+                    out.palette = true;
                     ui.close();
                 }
             }

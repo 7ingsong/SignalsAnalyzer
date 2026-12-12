@@ -846,6 +846,31 @@ fn v6_auto_double_click_and_palette_menu() {
     assert_eq!(r.p.palette(), Palette::Inferno, "the user's choice is kept");
 }
 
+/// V-14: re-selecting the palette already shown (SA violet on a Hz source) in the strip menu
+/// is a choice too: it stays when the units change and is saved as chosen.
+#[test]
+fn v14_reselecting_the_default_palette_is_a_choice() {
+    let s = keyed(40_000);
+    let mut p = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+    p.set_hz_units(true);
+    let mut r = Rig::new(p, None, VmwMarkers::default());
+    r.settle();
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase);
+    assert_eq!(r.p.session_state().palette_default, Some(true));
+    let rr = r.rect();
+    let left = rr.right() + ui_kit::BAR + color_strip::STRIP_GAP;
+    let strip = Rect::from_min_max(pos2(left, rr.top()), pos2(left + r.p.strip_w, rr.bottom()));
+    r.click(strip.center(), PointerButton::Secondary);
+    let sh = r.frame(Vec::new());
+    let at = find_text(&sh, "SA violet").expect("SA violet in the menu");
+    r.click(at.center(), PointerButton::Primary);
+    r.frames(2);
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase);
+    assert_eq!(r.p.session_state().palette_default, Some(false));
+    r.p.set_hz_units(false);
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase, "the choice is kept");
+}
+
 /// Sessions: bad values are ignored or clamped (levels reversed / NaN → automatic, mult 0 →
 /// 1, mult 5000 → 1000, a NaN line time keeps the panel's TS), strobe and Y scale stay in
 /// their ranges (V-2 1…1000, V-3 1…10).

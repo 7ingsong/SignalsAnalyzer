@@ -1505,7 +1505,6 @@ impl VmwPanel {
             alc: false,
         };
         let before = map;
-        let pal_before = self.palette;
         let r = self.strip.ui(
             ui,
             rect,
@@ -1515,7 +1514,7 @@ impl VmwPanel {
             None,
             self.auto_levels,
         );
-        if self.palette != pal_before {
+        if r.palette {
             self.palette_chosen = true;
         }
         if r.manual || map != before {

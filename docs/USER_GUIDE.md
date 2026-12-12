@@ -218,8 +218,8 @@ Areas without data (before the start or after the end of the file) are black, as
 of the visible levels, and two lines — Bottom (blue, first palette colour) and Top (orange,
 last colour), linear in dB between. Drag a line to move it, between them to move both,
 elsewhere to scroll the axis; the wheel zooms the axis. **Auto** (or a double-click) sets
-automatic levels; right-click chooses the palette (SA, Gray, Viridis, Inferno, Green) and the
-smooth (bicubic) drawing of stretched images. With ALC Top is the column peak (0 dB) and only
+automatic levels; right-click chooses the palette (SA, Gray, Viridis, Inferno, Green, SA red, SA
+violet) and the smooth (bicubic) drawing of stretched images. With ALC Top is the column peak (0 dB) and only
 the range changes.
 
 **Automatic level.** By default the display level is automatic: Top = the 99.5th percentile
