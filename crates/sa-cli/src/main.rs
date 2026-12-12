@@ -539,8 +539,9 @@ struct PreviewArgs {
 #[derive(Debug, Clone, Args)]
 struct RawArgs {
     /// Read the file as headerless samples ("Open As Data"). Implied by --type and by a raw
-    /// extension (.cf32, .cs16, .cs8, .cu8, .raw, .iq, .bin…); other files without a RIFF
-    /// header are refused with a hint to use --raw. SDR file-name hints (`_48000SPS`,
+    /// extension (.cf32, .cs16, .cs8, .cu8, .raw, .iq, .bin…), a Save As sidecar or a file
+    /// name with the sample type and the rate; other files without a RIFF header are "not a
+    /// sound file" and need the format (--type, --raw-sr…). SDR file-name hints (`_48000SPS`,
     /// `_10845000HZ`, `_14485kHz`, gqrx) fill in the format and the sample rate unless given
     /// explicitly.
     #[arg(long)]
@@ -638,10 +639,40 @@ impl RawArgs {
             || self.raw_channel.is_some()
     }
 
+    /// `true` if any data option (SA's Use options) is given: the format of a file that is
+    /// not a sound file is then the user's (F-12).
+    fn any_data_option(&self) -> bool {
+        self.forced_raw() || self.iq || self.raw_sr.is_some() || self.endian.is_some()
+    }
+
     /// `true` if `file` is read as headerless data (a `.sigmf-data` with its metadata is
-    /// SigMF unless data options are given).
+    /// SigMF unless data options are given): options that force data (`--raw`, `--type`,
+    /// `--data-start`, `--prescale`, `--raw-channels`, `--raw-channel`); a file with a RIFF
+    /// header that does not parse as WAV, with any data option (F-12: the user's format); a
+    /// file without a RIFF header that has a raw extension, any data option, or a known
+    /// format (sidecar, file name with the sample type and the rate). Other files are opened
+    /// as WAV, which fails with the "not a sound file" / "damaged WAV header" error. A valid
+    /// WAV is read by its header whatever its extension, never as data by `--iq`,
+    /// `--raw-sr` or `--endian` alone.
     fn is_raw(&self, file: &std::path::Path) -> bool {
-        self.forced_raw() || (sa_io::looks_raw(file) && !sa_io::sigmf::is_sigmf(file))
+        if self.forced_raw() {
+            return true;
+        }
+        if sa_io::sigmf::is_sigmf(file) {
+            return false;
+        }
+        // A valid WAV is read by its header whatever its extension; a RIFF that does not
+        // parse is data only with the user's options.
+        if sa_io::has_riff_header(file) {
+            return self.any_data_option() && WavFile::open(file).is_err();
+        }
+        if sa_io::looks_raw(file) {
+            return true;
+        }
+        if !file.is_file() {
+            return false;
+        }
+        self.any_data_option() || sa_io::FileProbe::probe(file).is_ok_and(|p| p.format_confirmed())
     }
 
     /// `true` if `file` is read as a SigMF recording (by its metadata).
@@ -2020,18 +2051,33 @@ fn raw_format(file: &std::path::Path, r: &RawArgs) -> Result<RawFormat> {
     Ok(f)
 }
 
-/// Open a WAV file; when it has no RIFF header the error says how to read it as data.
+/// The F-12 error of a file whose format is unknown (no WAV header and nothing known, or a
+/// damaged WAV header): SA's "Please set/use options." with the CLI's option names.
+fn not_sound_message(file: &std::path::Path, what: &str) -> String {
+    format!(
+        "opening {}: {what}: give the format with --type TYPE (u8, i16, f32, cf32, cs16…) and \
+         --raw-sr HZ, and if needed --data-start BYTES, --raw-channels N, --endian (Use \
+         options); --raw reads it with the defaults (i16, 8000 Hz)",
+        file.display()
+    )
+}
+
+/// Open a WAV file; a file without a RIFF/WAVE header ("not a sound file") or with a
+/// damaged one gets an error that says which options give its format (F-12).
 fn open_wav(file: &std::path::Path) -> Result<WavFile> {
-    WavFile::open(file).with_context(|| {
-        if sa_io::not_wav_hint(file) {
-            format!(
-                "opening {}: not a WAV file — to read it as raw samples use --raw (or --type \
-                 cf32/cs16/cu8/i16…) with --raw-sr",
-                file.display()
-            )
+    WavFile::open(file).map_err(|e| {
+        let msg = if sa_io::not_wav_hint(file)
+            || (file.is_file() && matches!(e, sa_io::Error::NotWav(_)))
+        {
+            not_sound_message(file, "not a sound file")
+        } else if let Some(v) = sa_io::riff_variant(file) {
+            not_sound_message(file, &format!("unsupported WAV variant ({v})"))
+        } else if file.is_file() && matches!(e, sa_io::Error::InvalidWav(_)) {
+            not_sound_message(file, "damaged WAV header")
         } else {
             format!("opening {}", file.display())
-        }
+        };
+        anyhow::Error::new(e).context(msg)
     })
 }
 
@@ -2353,15 +2399,7 @@ fn preview(a: &PreviewArgs, out: &mut impl Write) -> Result<()> {
     for l in probe.express_lines() {
         writeln!(out, "  {l}")?;
     }
-    let use_options = a.raw.raw
-        || a.raw.sample_type.is_some()
-        || a.raw.iq
-        || a.raw.raw_sr.is_some()
-        || a.raw.endian.is_some()
-        || a.raw.data_start.is_some()
-        || a.raw.prescale.is_some()
-        || a.raw.raw_channels.is_some()
-        || a.raw.raw_channel.is_some();
+    let use_options = a.raw.any_data_option();
     let fmt = if use_options {
         let f = raw_format(&a.file, &a.raw)?;
         writeln!(

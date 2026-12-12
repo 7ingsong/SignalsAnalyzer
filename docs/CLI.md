@@ -52,8 +52,20 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 Raw files are recognised by their extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm
 .sigmf-data`). The format and the sample rate are taken from a Save As sidecar
 (`<file>.json`) or from SDR file-name hints (`_48000SPS`, `2.4Msps`, `_10845000HZ`,
-`_14485kHz`, gqrx names) unless given explicitly. Other files without a RIFF header are
-refused with a hint to use `--raw`.
+`_14485kHz`, gqrx names) unless given explicitly. A file with another extension is read as
+data without options only if a sidecar or its name gives the format (the sample type and the
+rate). Any other file without a RIFF header, and a WAV with a damaged header, is **not a sound
+file** (SA's "Please set/use options."): the command fails (exit code 1) with
+
+```text
+opening dump.txt: not a sound file: give the format with --type TYPE (u8, i16, f32, cf32,
+cs16…) and --raw-sr HZ, and if needed --data-start BYTES, --raw-channels N, --endian (Use
+options); --raw reads it with the defaults (i16, 8000 Hz)
+```
+
+Any of the RAW options above (`--type`, `--raw-sr`, `--raw`, `--data-start`, `--endian`,
+`--iq`…) counts as the format given, and the file opens with it. `sa preview` still shows
+such a file with a guess, labelled `Not a sound file … preview guess`.
 
 ## Files: info, preview, raw I/Q, SigMF
 

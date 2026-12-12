@@ -5,6 +5,11 @@
 //!   extension … it will be identified as wav"): a RIFF/RF64 header → WAV with its header
 //!   info; anything else → data, with the format guessed from a Save As sidecar, the SDR
 //!   extension / file-name hints, or SA's default (int16, 8000 Hz).
+//! * F-12: a data file's format is **confirmed** ([`FileProbe::format_confirmed`]) only by a
+//!   raw extension, a Save As sidecar, or a file name that gives both the sample type and the
+//!   rate. Anything else (a text file, a damaged WAV header…) is "Not a sound file": the
+//!   guess is still used for the preview, labelled as a guess, but opening needs the user's
+//!   Use options (SA: "Please set/use options.").
 //! * [`DataOptions`] is SA's "Use options" panel (Bits, Channels `All - I/Q` / `Ch - N`,
 //!   Data start, Freq rate, pre-scaler) and maps to a [`RawFormat`].
 //! * [`read_strided`] reads a preview of a file of any size: one chunk per preview column,
@@ -57,6 +62,15 @@ pub enum ProbeKind {
     Sigmf(Box<Recording>),
     /// Headerless data with the guessed format.
     Data {
+        /// F-12: the format is known (raw extension, sidecar, or file-name type and rate);
+        /// `false`: "Not a sound file" — opening needs Use options.
+        confirmed: bool,
+        /// The file starts with a RIFF/WAVE header that does not parse (a RIFF of another
+        /// type, e.g. AVI, is not "damaged").
+        damaged_wav: bool,
+        /// The file starts with an RF64 / BW64 signature (not supported yet): labelled
+        /// "Unsupported WAV variant (RF64)".
+        riff_variant: Option<&'static str>,
         /// Guessed format (sidecar, else file-name hints applied to SA's default).
         guess: RawFormat,
         /// Where the type came from.
@@ -105,7 +119,11 @@ impl FileProbe {
                 Err(e) => return Err(e),
             }
         }
-        if has_riff_header(path) {
+        let riff = has_riff_header(path);
+        // A RIFF header whose WAV does not parse: damaged, unless it is another RIFF type
+        // (AVI, RMID…), which is simply not a sound file.
+        let mut damaged_wav = false;
+        if riff {
             match WavFile::open(path) {
                 Ok(w) => {
                     return Ok(FileProbe {
@@ -115,13 +133,18 @@ impl FileProbe {
                         note: None,
                     });
                 }
-                Err(e) => note = Some(format!("Damaged WAV header ({e}): read as data")),
+                Err(e @ Error::NotWav(_)) => {
+                    note = Some(format!("Not a sound file ({e}): set / use options"));
+                }
+                Err(e) => {
+                    damaged_wav = true;
+                    note = Some(format!("Damaged WAV header ({e}): set / use options"));
+                }
             }
-        } else if !has_raw_extension(path) {
-            note = Some("No WAV header: read as data — check Use options".into());
         }
         let hints = RawHints::from_path(path);
-        let (guess, type_source, rate_source) = match read_sidecar(path) {
+        let sidecar = read_sidecar(path);
+        let (guess, type_source, rate_source) = match sidecar {
             Some(f) => (f, GuessSource::Sidecar, GuessSource::Sidecar),
             None => {
                 let src = |known: bool| {
@@ -138,10 +161,32 @@ impl FileProbe {
                 )
             }
         };
+        // F-12: a damaged WAV header is never a confirmed data format.
+        let confirmed = !riff
+            && (has_raw_extension(path)
+                || sidecar.is_some()
+                || (hints.sample_type.is_some() && hints.sample_rate.is_some()));
+        if !riff && note.is_none() {
+            if !confirmed {
+                note = Some("Not a sound file: set / use options".into());
+            } else if !has_raw_extension(path) {
+                note = Some(format!(
+                    "No WAV header: read as data with the format from the {}",
+                    type_source.label()
+                ));
+            }
+        }
         Ok(FileProbe {
             path: path.to_path_buf(),
             file_len,
             kind: ProbeKind::Data {
+                confirmed,
+                damaged_wav,
+                riff_variant: if riff {
+                    crate::hints::riff_variant(path)
+                } else {
+                    None
+                },
                 guess,
                 type_source,
                 rate_source,
@@ -175,6 +220,37 @@ impl FileProbe {
         matches!(self.kind, ProbeKind::Wav(_) | ProbeKind::Sigmf(_))
     }
 
+    /// F-12: `true` if the file can be opened without the user's Use options: a WAV header,
+    /// SigMF metadata, or data whose format is known (raw extension, sidecar, file name with
+    /// the sample type and the rate). `false` for "Not a sound file" (no header and nothing
+    /// known, or a damaged WAV header) — [`FileProbe::default_format`] is then only a guess
+    /// for the preview.
+    pub fn format_confirmed(&self) -> bool {
+        match &self.kind {
+            ProbeKind::Wav(_) | ProbeKind::Sigmf(_) => true,
+            ProbeKind::Data { confirmed, .. } => *confirmed,
+        }
+    }
+
+    /// SA's first info line of an unconfirmed file: `Not a sound file` or `Damaged WAV
+    /// header`; `None` when the format is confirmed.
+    pub fn not_sound_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            ProbeKind::Data {
+                confirmed: false,
+                damaged_wav,
+                riff_variant,
+                ..
+            } => Some(match riff_variant {
+                Some("RF64") => "Unsupported WAV variant (RF64)",
+                Some(_) => "Unsupported WAV variant (BW64)",
+                None if *damaged_wav => "Damaged WAV header",
+                None => "Not a sound file",
+            }),
+            _ => None,
+        }
+    }
+
     /// The file whose bytes [`FileProbe::default_format`] reads: the `.sigmf-data` of a SigMF
     /// pair (also when the `.sigmf-meta` was chosen), else the file itself.
     pub fn data_path(&self) -> &Path {
@@ -197,7 +273,9 @@ impl FileProbe {
 
     /// The format the file is previewed and opened with when Use options is off: the WAV
     /// header (two channels as `All - I/Q`, like SA's default), or the guessed data format.
-    /// `None` for compressed WAV codecs (they cannot be read as data).
+    /// `None` for compressed WAV codecs (they cannot be read as data). For an unconfirmed
+    /// file ([`FileProbe::format_confirmed`] `false`) this is only a guess for the preview:
+    /// opening needs Use options (F-12).
     pub fn default_format(&self) -> Option<RawFormat> {
         match &self.kind {
             ProbeKind::Wav(f) => wav_as_data(f),
@@ -253,9 +331,14 @@ impl FileProbe {
                 type_source,
                 rate_source,
                 hints,
+                ..
             } => {
                 let frames = guess.frames_in(self.file_len);
-                let mut s = format!(
+                let mut s = match self.not_sound_label() {
+                    Some(l) => format!("{l}, {} bytes; preview guess: ", self.file_len),
+                    None => String::new(),
+                };
+                s += &format!(
                     "{} ({}), {} Hz ({}), {}",
                     guess.short_description(),
                     type_source.label(),
@@ -313,7 +396,21 @@ impl FileProbe {
                 type_source,
                 rate_source,
                 hints,
+                ..
             } => {
+                if let Some(l) = self.not_sound_label() {
+                    // SA: "Not sound file" / "Data size = N"; the preview guess below.
+                    return vec![
+                        l.to_string(),
+                        format!("Data size = {}", self.file_len),
+                        format!(
+                            "Preview guess: {}{}, {} Hz",
+                            guess.sample_type,
+                            if guess.interleaved_iq { " I/Q" } else { "" },
+                            num(guess.sample_rate)
+                        ),
+                    ];
+                }
                 let mut v = vec![
                     "Data (no WAV header)".to_string(),
                     format!(
@@ -858,6 +955,107 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// F-12: which data files open without Use options.
+    #[test]
+    fn f12_format_confirmed() {
+        let d = tmp("f12");
+        let probe = |name: &str, bytes: &[u8]| {
+            let p = d.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            FileProbe::probe(&p).unwrap()
+        };
+        let text = b"Hello, this is a plain text file.\nNot samples at all.\n";
+        // Text-like bytes without a header: not a sound file, SA's info lines.
+        let pr = probe("notes.txt", text);
+        assert!(!pr.format_confirmed());
+        assert!(!pr.opens_by_header());
+        assert_eq!(pr.not_sound_label(), Some("Not a sound file"));
+        let lines = pr.express_lines();
+        assert_eq!(lines[0], "Not a sound file");
+        assert_eq!(lines[1], format!("Data size = {}", text.len()));
+        assert!(lines[2].starts_with("Preview guess: "), "{lines:?}");
+        assert!(pr.format_line().starts_with("Not a sound file"));
+        assert!(pr.note.as_deref().unwrap().contains("set / use options"));
+        // The guess still previews.
+        assert_eq!(pr.default_format(), Some(RawFormat::default()));
+        // No extension at all.
+        assert!(!probe("capture", &[0u8; 64]).format_confirmed());
+        // Raw extensions are confirmed, also with SA's default type / rate.
+        for n in ["a.raw", "b.iq", "c.cf32", "d.bin", "e.cs16", "f.dat"] {
+            let pr = probe(n, &[0u8; 64]);
+            assert!(pr.format_confirmed(), "{n}");
+            assert_eq!(pr.not_sound_label(), None);
+        }
+        // A sidecar confirms any extension.
+        let p = d.join("export.txt");
+        std::fs::write(&p, [0u8; 64]).unwrap();
+        crate::raw::write_sidecar(
+            &p,
+            &RawFormat {
+                sample_type: SampleType::F32,
+                sample_rate: 12_000.0,
+                ..RawFormat::default()
+            },
+        )
+        .unwrap();
+        let pr = FileProbe::probe(&p).unwrap();
+        assert!(pr.format_confirmed());
+        assert_eq!(pr.default_format().unwrap().sample_rate, 12_000.0);
+        assert!(pr.note.as_deref().unwrap().contains("sidecar"));
+        // File name with the sample type and the rate (gqrx `fc`): confirmed.
+        let pr = probe("gqrx_20250101_120000_145000000_2400000_fc.dump", &[0u8; 64]);
+        assert!(pr.format_confirmed());
+        let ProbeKind::Data {
+            type_source,
+            rate_source,
+            ..
+        } = pr.kind
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (type_source, rate_source),
+            (GuessSource::FileName, GuessSource::FileName)
+        );
+        // Only the rate in the name: not confirmed.
+        let pr = probe("rec_48000SPS.txt", &[0u8; 64]);
+        assert!(!pr.format_confirmed());
+        assert_eq!(pr.default_format().unwrap().sample_rate, 48_000.0);
+        // A damaged WAV header: not confirmed, whatever the extension.
+        for n in ["broken.wav", "broken.raw"] {
+            let pr = probe(n, b"RIFF\x10\x00\x00\x00WAVEjunkjunkjunk");
+            assert!(!pr.format_confirmed(), "{n}");
+            assert_eq!(pr.not_sound_label(), Some("Damaged WAV header"));
+            assert_eq!(pr.express_lines()[0], "Damaged WAV header");
+        }
+        // RF64 / BW64 (not supported yet): their own label, not confirmed.
+        for (sig, label) in [
+            (b"RF64", "Unsupported WAV variant (RF64)"),
+            (b"BW64", "Unsupported WAV variant (BW64)"),
+        ] {
+            let mut b = sig.to_vec();
+            b.extend_from_slice(b"\xff\xff\xff\xffWAVEds64junkjunk");
+            let pr = probe("big.wav", &b);
+            assert!(!pr.format_confirmed());
+            assert_eq!(pr.not_sound_label(), Some(label));
+        }
+        // A RIFF of another type (AVI): not a sound file, not "damaged".
+        let pr = probe("clip.avi", b"RIFF\x10\x00\x00\x00AVI LIST0000junk");
+        assert!(!pr.format_confirmed());
+        assert_eq!(pr.not_sound_label(), Some("Not a sound file"));
+        // WAV and SigMF are confirmed by their headers.
+        let w = d.join("ok.txt");
+        write_wav_file(
+            &w,
+            &Samples::Real(vec![0.1f32; 100].into()),
+            8000.0,
+            WavSampleFormat::Pcm16,
+        )
+        .unwrap();
+        assert!(FileProbe::probe(&w).unwrap().format_confirmed());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn wav_detected_by_content_whatever_the_extension() {
         let d = tmp("ext");
@@ -942,11 +1140,13 @@ mod tests {
             (SampleType::I16, true)
         );
         assert_eq!(rate_source, GuessSource::Default);
-        // No WAV header on a non-data extension: data with a note.
+        // No WAV header on a non-data extension: "Not a sound file" (F-12); the default
+        // format is only the preview guess.
         let p = d.join("unknown.xyz");
         std::fs::write(&p, [1u8; 64]).unwrap();
         let pr = FileProbe::probe(&p).unwrap();
         assert!(pr.note.is_some());
+        assert!(!pr.format_confirmed());
         assert_eq!(pr.default_format(), Some(RawFormat::default()));
         // A sidecar wins over the name.
         let p = d.join("x_96000SPS.cu8");

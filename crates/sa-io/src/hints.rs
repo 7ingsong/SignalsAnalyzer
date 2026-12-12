@@ -82,6 +82,20 @@ pub fn has_riff_header(path: &Path) -> bool {
         && matches!(&buf, b"RIFF" | b"RF64" | b"BW64")
 }
 
+/// `Some("RF64")` / `Some("BW64")` if the file starts with that (not yet supported) WAV
+/// variant signature; `None` for a plain RIFF, any other file, or an unreadable one.
+pub fn riff_variant(path: &Path) -> Option<&'static str> {
+    let mut buf = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .ok()?;
+    match &buf {
+        b"RF64" => Some("RF64"),
+        b"BW64" => Some("BW64"),
+        _ => None,
+    }
+}
+
 /// `true` if `path` should be opened as headerless data: it has a raw extension. Any other
 /// file is opened as WAV; when that fails and the file has no RIFF header, the error says to
 /// open it as data explicitly (see [`not_wav_hint`]).

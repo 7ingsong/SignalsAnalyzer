@@ -17,7 +17,12 @@
 //!   channel (`All - I/Q`, `Ch - N`), Data start, Freq rate and the pre-scaler. Every change
 //!   updates the preview, so the right format / rate of an unknown record can be found by
 //!   looking at the sonogram. With Use options on, Ok opens the file as data with these
-//!   options; off, by its header (WAV) or the guessed data format.
+//!   options; off, by its header (WAV) or the data format of a raw extension, a Save As
+//!   sidecar or a file name with the sample type and the rate.
+//! * F-12: any other file is "Not a sound file" (info: `Not a sound file`, `Data size = N`;
+//!   the preview uses a guess): Ok / double-click do not open it but say "Please set / use
+//!   options.", switch Use options on and put the focus on its fields; Ok then opens it with
+//!   the options.
 //! * `Remove DC offset` (U-1, off by default, not remembered between runs): the opened
 //!   document has the exact mean of the record removed (I and Q separately); its open record
 //!   says so, so Reopen and sessions read the file the same way.
@@ -503,6 +508,11 @@ pub struct Explorer {
     pub sigmf_pick: (usize, u16),
     /// The last choice came from Segment… (U-7).
     segment_requested: bool,
+    /// F-12: "Please set / use options." shown for this file (Ok on a file that is not a
+    /// sound file).
+    options_message: Option<PathBuf>,
+    /// F-12: put the keyboard focus on Data start once.
+    focus_options: bool,
 }
 
 impl std::fmt::Debug for Explorer {
@@ -552,6 +562,8 @@ impl Explorer {
             scroll_to_selected: false,
             sigmf_pick: (0, 0),
             segment_requested: false,
+            options_message: None,
+            focus_options: false,
         }
     }
 
@@ -605,6 +617,27 @@ impl Explorer {
             ctx.check()?;
             Ok(r)
         }));
+    }
+
+    /// F-12: the message for a file that is not a sound file: "Please set / use options.",
+    /// Use options on (prefilled with the preview guess) and the focus on its fields.
+    pub fn ask_options(&mut self) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        self.use_options = true;
+        if self.opts_for.as_ref() != Some(&sel) {
+            // Options of another file (or none): prefill from this file's preview guess.
+            self.opts_for = None;
+            self.sync_options();
+        }
+        self.options_message = Some(sel);
+        self.focus_options = true;
+    }
+
+    /// The "Please set / use options." message is shown (tests, screenshots).
+    pub fn asks_options(&self) -> bool {
+        self.options_message.is_some() && self.options_message == self.selected
     }
 
     fn select(&mut self, path: PathBuf) {
@@ -763,15 +796,26 @@ impl Explorer {
         self.hover = None;
     }
 
-    /// The choice for Ok on the selected file.
-    fn choice(&self) -> Option<ExplorerAction> {
+    /// The choice for Ok on the selected file. A file that is not a sound file (F-12) with
+    /// Use options off opens nothing: [`Explorer::ask_options`] instead.
+    fn choice(&mut self) -> Option<ExplorerAction> {
         let path = self.selected.clone()?;
+        let action = self.choice_for(path)?;
+        if action.is_none() {
+            self.ask_options();
+        }
+        action
+    }
+
+    /// [`Explorer::choice`] without side effects: `Some(None)` if the file needs Use options.
+    fn choice_for(&self, path: PathBuf) -> Option<Option<ExplorerAction>> {
         // What the file is: from its preview, else (Ok / Enter before the preview arrived)
         // a quick header probe. `data`: the file the samples are read from (the .sigmf-data
         // of a SigMF pair whose metadata is selected).
-        let (by_header, default, data, sigmf) = match self.preview.shown() {
+        let (by_header, confirmed, default, data, sigmf) = match self.preview.shown() {
             Some((k, Ok(d))) if k.path == path => (
                 d.probe.opens_by_header(),
+                d.probe.format_confirmed(),
                 d.format,
                 d.probe.data_path().to_path_buf(),
                 matches!(d.probe.kind, sa_io::ProbeKind::Sigmf(_)),
@@ -779,37 +823,44 @@ impl Explorer {
             _ => match FileProbe::probe(&path) {
                 Ok(p) => (
                     p.opens_by_header(),
+                    p.format_confirmed(),
                     p.default_format(),
                     p.data_path().to_path_buf(),
                     matches!(p.kind, sa_io::ProbeKind::Sigmf(_)),
                 ),
-                Err(_) => return Some(ExplorerAction::OpenHeader(path)),
+                Err(_) => return Some(Some(ExplorerAction::OpenHeader(path))),
             },
         };
         if self.use_options && self.opts_for.as_ref() == Some(&path) {
-            return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
+            return Some(Some(ExplorerAction::OpenData(data, self.opts.to_format())));
         }
         if self.use_options {
             if self.keeps_options(&path, by_header) {
-                return Some(ExplorerAction::OpenData(data, self.opts.to_format()));
+                return Some(Some(ExplorerAction::OpenData(data, self.opts.to_format())));
             }
-            if let Some(f) = default {
-                return Some(ExplorerAction::OpenData(data, f));
+            // Not for a file that is not a sound file: its guess is not on show in the
+            // options yet (F-12).
+            if confirmed && let Some(f) = default {
+                return Some(Some(ExplorerAction::OpenData(data, f)));
             }
+        }
+        // F-12: not a sound file — the guess is not opened; ask for the options.
+        if !confirmed {
+            return Some(None);
         }
         if sigmf {
             let (recording, channel) = self.sigmf_pick;
-            return Some(ExplorerAction::OpenSigmf {
+            return Some(Some(ExplorerAction::OpenSigmf {
                 path,
                 recording,
                 channel,
-            });
+            }));
         }
-        // A data file (no WAV header / SigMF metadata) opens with its guessed format.
-        match default {
+        // A data file with a known format (raw extension, sidecar, file name) opens with it.
+        Some(match default {
             Some(f) if !by_header => Some(ExplorerAction::OpenData(data, f)),
             _ => Some(ExplorerAction::OpenHeader(path)),
-        }
+        })
     }
 
     fn body(&mut self, ui: &mut egui::Ui) -> Option<ExplorerAction> {
@@ -1238,6 +1289,26 @@ impl Explorer {
         ui.add_space(4.0);
         self.sigmf_picker(ui);
         let can = self.selected.is_some();
+        if self.asks_options() {
+            // F-12: SA's "Please set/use options." for a file that is not a sound file.
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, warn))
+                .corner_radius(RADIUS)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Please set / use options.")
+                            .strong()
+                            .color(warn),
+                    )
+                    .on_hover_text(
+                        "This is not a sound file: its format is unknown. Set Data start, \
+                             Channels, Bits and Freq rate (check them on the preview), then Ok",
+                    );
+                });
+            ui.add_space(2.0);
+        }
         let r = ui.add_enabled(
             can,
             egui::Checkbox::new(&mut self.use_options, "Use options"),
@@ -1251,6 +1322,9 @@ impl Explorer {
             self.opts_for = None;
             self.sync_options();
         }
+        if r.changed() && !self.use_options {
+            self.options_message = None;
+        }
         let before = self.opts;
         let mut new = self.opts;
         ui.add_enabled_ui(self.use_options && can, |ui| {
@@ -1260,7 +1334,7 @@ impl Explorer {
                 .show(ui, |ui| {
                     ui.label("Data start");
                     let mut ds = new.data_start as f64;
-                    let (ch, _) = crate::ui_kit::num_field(
+                    let (ch, r) = crate::ui_kit::num_field(
                         ui,
                         "explorer_data_start",
                         &mut ds,
@@ -1268,6 +1342,10 @@ impl Explorer {
                         110.0,
                         false,
                     );
+                    if std::mem::take(&mut self.focus_options) {
+                        // F-12: the options to set start here.
+                        r.request_focus();
+                    }
                     if ch && ds.is_finite() && ds >= 0.0 {
                         new.data_start = ds.round() as u64;
                         // A new start changes the data: read to the end of the file.
@@ -1618,6 +1696,9 @@ fn date_text(t: SystemTime) -> String {
 }
 
 #[cfg(test)]
+mod f12_tester_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sa_core::SignalKind;
@@ -1943,6 +2024,67 @@ mod tests {
         assert_eq!(p, raw);
         assert_eq!(f.sample_rate, 50_000.0);
         assert!(f.interleaved_iq);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// F-12: Ok / double-click on a file that is not a sound file opens nothing: the message,
+    /// Use options on (prefilled with the preview guess), focus on the fields; Ok again opens
+    /// it with the options. Also before the preview arrived (quick probe).
+    #[test]
+    fn ok_on_not_a_sound_file_asks_for_options() {
+        let d = tmp("f12");
+        let txt = std::path::absolute(d.join("notes.txt")).unwrap();
+        std::fs::write(&txt, b"Just some text.\nNo samples here.\n").unwrap();
+        let mut ex = Explorer::new(false);
+        ex.show_file(&txt, None);
+        wait(|| {
+            ex.poll();
+            (!ex.busy() && ex.preview.shown().is_some_and(|(k, _)| k.path == txt)).then_some(())
+        });
+        // The info box: SA's "Not sound file" / "Data size = N".
+        let Some((_, Ok(pd))) = ex.preview.shown() else {
+            panic!()
+        };
+        let lines = pd.probe.express_lines();
+        assert_eq!(lines[0], "Not a sound file");
+        assert_eq!(lines[1], "Data size = 33");
+        assert!(pd.preview.is_some(), "the guess is previewed");
+        assert!(!ex.use_options);
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options() && ex.focus_options);
+        assert_eq!(ex.opts_for.as_ref(), Some(&txt));
+        // The user sets the options; Ok opens with them.
+        ex.opts.sample_type = SampleType::U8;
+        ex.opts.sample_rate = 11_025.0;
+        let Some(ExplorerAction::OpenData(p, f)) = ex.choice() else {
+            panic!()
+        };
+        assert_eq!(p, txt);
+        assert_eq!((f.sample_type, f.sample_rate), (SampleType::U8, 11_025.0));
+        // Use options off again: asks again. Another file: no message.
+        ex.use_options = false;
+        ex.options_message = None;
+        assert_eq!(ex.choice(), None);
+        assert!(ex.asks_options());
+        // Before the preview: the quick probe gives the same answer.
+        let other = std::path::absolute(d.join("other.log")).unwrap();
+        std::fs::write(&other, b"more text").unwrap();
+        let mut ex = Explorer::new(false);
+        ex.selected = Some(other.clone());
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options());
+        ex.select(txt.clone());
+        assert!(!ex.asks_options(), "the message belongs to the other file");
+        // Use options on for another file (a .cs16), Ok on the text file before its preview:
+        // the hidden guess is not opened, the explorer asks.
+        let cs16 = std::path::absolute(d.join("rec.cs16")).unwrap();
+        std::fs::write(&cs16, [0u8; 64]).unwrap();
+        let mut ex = Explorer::new(false);
+        ex.use_options = true;
+        ex.opts_for = Some(cs16);
+        ex.selected = Some(other.clone());
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

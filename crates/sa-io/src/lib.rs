@@ -31,7 +31,7 @@ pub mod writer;
 pub use error::{Error, Result};
 pub use hints::{
     RawHints, guess_raw_format, has_raw_extension, has_riff_header, looks_raw, not_wav_hint,
-    parse_raw_kind,
+    parse_raw_kind, riff_variant,
 };
 pub use probe::{
     ChannelPick, DataOptions, DataOverrides, FileProbe, GuessSource, ProbeKind, ReadPlan,

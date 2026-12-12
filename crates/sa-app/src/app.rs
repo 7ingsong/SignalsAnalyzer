@@ -28,6 +28,10 @@ use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
+mod f12_tester_tests;
+#[cfg(test)]
+mod f12_tests;
+#[cfg(test)]
 mod g10_tests;
 #[cfg(test)]
 mod hz_save_tests;
@@ -724,7 +728,8 @@ impl SaApp {
 
     /// Start opening a file: parse the WAV header in the background first; data files (raw
     /// extension, or forced by command-line RAW options) go to the Open file explorer with
-    /// Use options (F-3, F-9).
+    /// Use options (F-3, F-9); a file that is not a sound file goes there with "Please set /
+    /// use options." (F-12) unless command-line data options are given.
     fn open_wav(&mut self, path: PathBuf) {
         self.open_wav_with(path, loader::LoadOptions::default());
     }
@@ -1906,6 +1911,7 @@ impl SaApp {
                     mut format,
                     hints,
                     wav,
+                    confirmed,
                 })) => {
                     let cli = self.cli_files.contains(&path);
                     if cli {
@@ -1920,8 +1926,14 @@ impl SaApp {
                     // Command-line RAW options / screenshot mode open at once; otherwise the
                     // explorer shows the file with Use options, so the guessed format can be
                     // checked on the preview first.
-                    let direct = self.screenshot.is_some() || (cli && self.cli_has_data_options());
-                    if direct {
+                    // F-12: a file that is not a sound file opens directly only with the
+                    // user's command-line options; else the explorer asks for Use options.
+                    let user_options = cli && self.cli_has_data_options();
+                    let direct = user_options || (confirmed && self.screenshot.is_some());
+                    if !direct && !confirmed {
+                        self.explorer.show_file(&path, Some(format));
+                        self.explorer.ask_options();
+                    } else if direct {
                         if !wav
                             && hints.sample_rate.is_none()
                             && !(cli && self.cli_raw_sr.is_some())
