@@ -651,10 +651,12 @@ line at N = 4 hints at QAM when the equalized constellation agrees, see the know
 below). The sidelines N·Fc ± Br give Br. A pair of lines without a
 centre line at X² is reported as MSK/GMSK-like (carrier = the centre, Br = the spacing, the
 tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over a few peaks
-and when the selection spans a gap between bursts. An X^N line at the midpoint of two strong,
-comparable tones of the plain spectrum is an FSK with an integer index (h = 1: shift = Br, the
-tones are lines and z² has a line at f₁ + f₂): the result is FSK-like with the two tones, no
-n-Ary. For PSK-16 the comb of lines is almost flat; the carrier line is chosen with the
+and when the selection spans a gap between bursts. An X^N line at a sum of two strong,
+comparable tones of the plain spectrum, a·f₁ + (N − a)·f₂ with 0 < a < N (the midpoint for
+even N), is an FSK with an integer index (h = 1: shift = Br, the tones are lines and z² has
+a line at f₁ + f₂): the result is FSK-like with the two tones, no n-Ary. Only when the shift
+is a whole multiple (1–4) of the signal's Br, or no Br is found: a PSK with a residual
+carrier or a pilot and a CW interferer (Br 1200, the tones 500 Hz apart) keeps its n-Ary. For PSK-16 the comb of lines is almost flat; the carrier line is chosen with the
 spectral centroid of the signal.
 
 A given Br (`--br`, the session's Br) is used when the signal has a clock feature at it. A
@@ -668,10 +670,11 @@ spacing, not as Br.
 
 The search does not take every clear line (H-4). Strong tones of the plain spectrum (a CW
 tone, a pilot) are subtracted before the signal is raised to the power N; when the plain
-spectrum has five or more such lines it is a line comb of periodic data and nothing is
-subtracted (removing its strongest members bent the X^N lines of the modulation), unless
-they all lie close (within 5 % of the shift) around two strong tones: an FSK pair in
-bursts, whose gating adds lines next to each tone. The
+spectrum has five or more such lines inside the occupied band it has a line comb (periodic
+data) and the lines in the band are not subtracted (removing its strongest members bent the
+X^N lines of the modulation), unless they all lie close (within 5 % of the shift) around
+two strong tones: an FSK pair in bursts, whose gating adds lines next to each tone. A hum
+or spur comb outside the band is subtracted as usual. The
 occupied band (rule 3) is taken from the plain spectrum with its narrow lines median-filtered
 out, so a hum comb no longer pulls the band centre. A clear line is rejected when:
 
@@ -698,14 +701,14 @@ out, so a hum comb no longer pulls the band centre. A clear line is rejected whe
    (session Br, `--br`), else the order's sidelines or one found at a lower order;
 2. its carrier f/N is a tone of the plain spectrum, unless the line is at the centre with
    symmetric ±Br sidelines or survived the tone's removal with a clear line in X^{2N} (a
-   residual carrier). After a tone was removed, its X² line must also hold at least 10 %
+   residual carrier). After a tone was removed, the order's own X² line must also hold at least 10 %
    of the power of z²: the residue of a removed tone gives a weak line at 2·f with no
    modulation behind it; at a higher order N the line is the residue when an order that N
    is no multiple of also has a clear line there (X² and X³: a PSK-M has lines only at
    multiples of M). A line Br away
    from N·f of a removed tone is the tone's sideline when the tone is nearer the band
-   centre than the line's carrier. Its carrier is the midpoint of two strong comparable tones (FSK
-   with h = 1, see above);
+   centre than the line's carrier. The line is at a sum of two strong comparable tones (FSK
+   with an integer index, see above);
 3. its carrier is outside the occupied band centre ± Br/2 (± 0.25·Br with a given Br that
    the signal confirms; without a Br ± 0.25 of the occupied bandwidth);
 4. a comparable line (not a clock line) lies closer than about Br/2: a comb of lines from
@@ -734,7 +737,7 @@ makes the rules sharper.
 line that was not taken is printed as "not taken". The last line is always a one-line
 `Verdict:` (n-Ary with carrier and confidence, MSK/GMSK-like, FSK-like, or why there is
 none). `sa harmonics --n N --br X` lists the sidelines at the given Br and says so in the
-table header ("Br X given", or "given (no clock feature at it)"); when the order's line is the
+table header ("Br X given", or "given (not confirmed as the symbol clock)": a clock feature at Br/2 as strong, or none at Br); when the order's line is the
 comb member nearest the band centre rather than the strongest peak, the strongest is named
 under it.
 

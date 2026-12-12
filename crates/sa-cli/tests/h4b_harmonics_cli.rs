@@ -75,10 +75,15 @@ fn given_br_is_shown_in_the_table_header() {
         "250:3500",
     ]);
     assert!(
-        t.contains("Br 1000.000 given (no clock feature at it)"),
+        t.contains("Br 1000.000 given (not confirmed as the symbol clock)"),
         "{t}"
     );
-    assert!(t.contains("the signal has no clock feature at it"), "{t}");
+    assert!(
+        t.contains(
+            "not confirmed as the symbol clock (a clock feature at Br/2 too, or none at Br)"
+        ),
+        "{t}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -150,5 +155,45 @@ fn only_the_suggestion_is_tagged() {
     assert_eq!(t.matches("suggested").count(), 1, "{t}");
     let last = t.lines().last().unwrap_or_default();
     assert!(last.starts_with("Verdict: n-Ary 4, carrier 1717.3"), "{t}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The line tagged `suggested` is the suggestion's line (its Fc is the suggested carrier),
+/// also when hum lines under the band are removed before powering.
+#[test]
+fn the_suggested_tag_is_on_the_suggested_line() {
+    let d = dir("sugg");
+    let hum: Vec<String> = (0..7).map(|k| format!("{}:0.06", 484 + 100 * k)).collect();
+    let mut psk8 = vec![
+        "psk", "--order", "8", "--sr", "8000", "--freq", "1800", "--baud", "1200", "--pulse",
+        "rrc", "--dur", "4", "--amp", "0.3", "--snr", "20",
+    ];
+    for h in &hum {
+        psk8.extend(["--add-tone", h.as_str()]);
+    }
+    let qpsk = [
+        "psk", "--order", "4", "--sr", "11025", "--freq", "1717.3", "--baud", "1200", "--pulse",
+        "rrc", "--dur", "4", "--snr", "25",
+    ];
+    for (name, args) in [("hum8.wav", &psk8[..]), ("qpsk.wav", &qpsk[..])] {
+        let w = make_wav(&d, name, args);
+        let t = ok(&["harmonics", &w, "--auto"]);
+        let carrier: f64 = t
+            .lines()
+            .find_map(|l| l.strip_prefix("Suggested n-Ary "))
+            .and_then(|l| l.split("carrier ").nth(1))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no suggestion: {t}"));
+        let tagged: Vec<f64> = t
+            .lines()
+            .filter(|l| l.contains("suggested"))
+            .filter_map(|l| l.split("→ Fc").nth(1))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        assert_eq!(tagged.len(), 1, "{name}: {t}");
+        assert!((tagged[0] - carrier).abs() < 0.05, "{name}: {t}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

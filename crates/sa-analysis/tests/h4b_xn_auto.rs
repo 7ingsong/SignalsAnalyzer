@@ -371,3 +371,124 @@ fn bursty_symbols_are_no_qam_evidence() {
     assert!(!e(1.32, -0.1).is_qam());
     assert!(!e(1.1, 0.1).is_qam());
 }
+
+/// The whole record (no H band).
+fn run_full(s: &Signal) -> AutoHarmonics {
+    involution::auto_with(s, &Selection::default(), None, &no_progress).unwrap()
+}
+
+/// Slow MSK / GMSK over the whole record (no H band) at 8000 and 48000 Hz: the X² pair is
+/// only Br apart (50–300 Hz) and must not be merged into one line (it gave "2 @ Fc ± Br/4").
+#[test]
+fn slow_msk_without_a_band_is_msk_like() {
+    let cases = [
+        ("msk", 8000.0, 50.0, 1500.0),
+        ("msk", 8000.0, 100.0, 1500.0),
+        ("gmsk", 8000.0, 100.0, 1500.0),
+        ("msk", 8000.0, 300.0, 1500.0),
+        ("msk", 48000.0, 300.0, 6000.0),
+    ];
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|&(kind, sr, br, fc)| {
+            let (r, b, f) = (format!("{sr}"), format!("{br}"), format!("{fc}"));
+            let mut args = vec![
+                kind, "--sr", &r, "--freq", &f, "--baud", &b, "--dur", "4", "--snr", "20",
+            ];
+            if kind == "gmsk" {
+                args.extend(["--bt", "0.3"]);
+            }
+            let a = run_full(&make(&args));
+            let what = format!("{kind} {br} Bd at {sr} Hz: {}", summary(&a));
+            (br, fc, what, a)
+        })
+        .collect();
+    for (br, fc, what, a) in &out {
+        eprintln!("{what}");
+        assert_eq!(a.n_ary, None, "{what}");
+        let p = a.msk_like.unwrap_or_else(|| panic!("MSK-like: {what}"));
+        assert!((p.carrier - fc).abs() < 0.5, "{what}");
+        assert!((p.br - br).abs() < 0.01 * br, "{what}");
+    }
+}
+
+/// BPSK / QPSK with a residual carrier and a CW interferer, and QPSK between two CWs (the
+/// carrier at their midpoint): two strong tones, but no FSK pair (their spacing is no whole
+/// multiple of the measured Br): the PSK's n-Ary at its carrier, never FSK-like.
+#[test]
+fn psk_with_cw_tones_is_no_fsk() {
+    let cases: [(&str, &[&str], u32); 4] = [
+        (
+            "bpsk",
+            &["--add-tone", "1800:0.2", "--add-tone", "2300:0.15"],
+            2,
+        ),
+        (
+            "qpsk",
+            &["--add-tone", "1800:0.2", "--add-tone", "2300:0.15"],
+            4,
+        ),
+        (
+            "qpsk",
+            &["--add-tone", "1500:0.2", "--add-tone", "2100:0.2"],
+            4,
+        ),
+        (
+            "qpsk",
+            &[
+                "--amp",
+                "0.3",
+                "--add-tone",
+                "2100:0.1",
+                "--add-tone",
+                "1500:0.07",
+            ],
+            4,
+        ),
+    ];
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|&(c, extra, m)| {
+            let mut args = vec![
+                c, "--pulse", "rrc", "--alpha", "0.35", "--sr", "8000", "--freq", "1800", "--baud",
+                "1200", "--dur", "4",
+            ];
+            args.extend(extra);
+            let a = run_full(&make(&args));
+            (m, format!("{c} {extra:?}: {}", summary(&a)), a)
+        })
+        .collect();
+    for (m, what, a) in &out {
+        eprintln!("{what}");
+        assert!(a.fsk_like.is_none(), "{what}");
+        assert_eq!(a.n_ary, Some(*m), "{what}");
+        assert!(
+            a.carrier.is_some_and(|f| (f - 1800.0).abs() < 0.5),
+            "{what}"
+        );
+    }
+}
+
+/// A hum comb below the band (seven tones 484…1084 Hz, 100 Hz apart) under 8-PSK at 1800 Hz,
+/// 1200 Bd: no line comb of the signal; the hum is removed and the carrier stays 1800 Hz (it
+/// gave "8 @ 1712.5" with the comb kept).
+#[test]
+fn hum_comb_below_the_band_is_removed() {
+    let mut args = vec![
+        "psk", "--order", "8", "--pulse", "rrc", "--alpha", "0.35", "--sr", "8000", "--freq",
+        "1800", "--baud", "1200", "--dur", "4", "--amp", "0.3", "--snr", "20",
+    ];
+    let tones: Vec<String> = (0..7).map(|k| format!("{}:0.06", 484 + 100 * k)).collect();
+    for t in &tones {
+        args.extend(["--add-tone", t.as_str()]);
+    }
+    let a = run_full(&make(&args));
+    let what = summary(&a);
+    eprintln!("{what}");
+    assert!(!a.plain_comb, "{what}");
+    assert_eq!(a.n_ary, Some(8), "{what}");
+    assert!(
+        a.carrier.is_some_and(|f| (f - 1800.0).abs() < 0.5),
+        "{what}"
+    );
+}

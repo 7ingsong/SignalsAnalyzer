@@ -1161,7 +1161,15 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             let msk = r
                 .msk_like
                 .filter(|_| r.result.as_ref().is_some_and(|x| x.n == o.n));
-            match (msk, &o.line) {
+            // The suggested order's line and pick are those of the suggestion (a comb member
+            // other than the order's own strongest line may have been taken).
+            let res = r
+                .result
+                .as_ref()
+                .filter(|x| suggested && x.n == o.n && x.line.is_some());
+            let line = res.map_or(&o.line, |x| &x.line);
+            let cands = res.map_or(&o.candidates, |x| &x.candidates);
+            match (msk, line) {
                 // One line of the MSK pair is no carrier: print the pair.
                 (Some(p), _) => writeln!(
                     out,
@@ -1185,12 +1193,12 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                         "  (no clear line)"
                     }
                 )?,
-                _ => print_line(out, o.n, &o.line)?,
+                _ => print_line(out, o.n, line)?,
             }
             print_candidates(
                 out,
                 o.n,
-                &o.candidates,
+                cands,
                 o.centre.filter(|_| o.centre_clock),
                 o.br_used,
                 None,
@@ -1285,7 +1293,8 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
     {
         writeln!(
             out,
-            "  Br {g:.3} given: the signal has no clock feature at it{}",
+            "  Br {g:.3} given: not confirmed as the symbol clock (a clock feature at Br/2 too, or \
+             none at Br){}",
             r.br_used
                 .map(|b| format!(" (band centre from the measured {b:.3})"))
                 .unwrap_or_default()
@@ -1342,7 +1351,7 @@ fn print_candidates(
             head.push_str(&format!("; sidelines N·Fc ± Br, Br {g:.3} given"));
         }
         (Some(g), _) => head.push_str(&format!(
-            "; sidelines N·Fc ± Br, Br {g:.3} given (no clock feature at it)"
+            "; sidelines N·Fc ± Br, Br {g:.3} given (not confirmed as the symbol clock)"
         )),
         (None, Some(b)) => head.push_str(&format!("; sidelines N·Fc ± Br, Br {b:.3}")),
         (None, None) => {}
