@@ -459,6 +459,8 @@ fn v6_sessions_new_and_old() {
         st.as_time = true;
         st.mult = 3;
         v.restore_session(&st);
+        // V-15: a restore keeps the saved TS (here 1 × dT); the regulator sets 3 × dT.
+        v.set_mult(3);
     }
     r.settle_vmw(id);
     let ts = r.wave(id).vmw_mut().unwrap().period();

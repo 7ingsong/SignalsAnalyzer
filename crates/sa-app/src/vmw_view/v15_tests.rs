@@ -324,6 +324,124 @@ fn v15_as_time_keeps_a_left_edge_marker_of_a_later_row() {
     assert_eq!(r.p.start(), start);
 }
 
+/// A rig with the left ▼ at the start of row 0 and dT = TS / 7.3.
+fn rig_ts_7_3() -> (Rig, f64) {
+    let start = 0.5;
+    let s = start * SR;
+    let r = Rig::new(start, marks_at(s, s + TS * SR / 7.3, None));
+    let dt = r.dt().unwrap();
+    assert!((TS / dt - 7.3).abs() < 1e-9);
+    (r, dt)
+}
+
+/// V-15 ("the check box breaks nothing"): switching As time on with TS = 7.3 × dT leaves TS
+/// bit-identical and row 0 in place; Info reads `TS ≈ 7.3 × dT`; switching it off keeps TS.
+/// Then › goes to 8 × dT, and from 7.3 × dT ‹ goes to 7 × dT.
+#[test]
+fn v15_as_time_on_keeps_ts_and_arrows_go_to_the_next_multiple() {
+    let (mut r, dt) = rig_ts_7_3();
+    let before = r.p.period().to_bits();
+    r.p.set_as_time(true, Some(dt));
+    r.frames_settle();
+    assert_eq!(
+        r.p.period().to_bits(),
+        before,
+        "TS unchanged by the switch-on"
+    );
+    assert_eq!(r.p.start(), 0.5);
+    assert_eq!(
+        r.p.as_time(),
+        (true, 7),
+        "the regulator shows the nearest multiple"
+    );
+    let info = r.p.info_text(Some(dt));
+    assert!(info.contains(&"TS ≈ 7.3 × dT".to_string()), "{info:?}");
+    r.p.set_as_time(false, Some(dt));
+    r.frames_settle();
+    assert_eq!(
+        r.p.period().to_bits(),
+        before,
+        "TS unchanged by the switch-off"
+    );
+    r.p.set_as_time(true, Some(dt));
+    r.frames_settle();
+    let up = crate::tour::find_anchor(&r.ctx, "vmw:as_time_up", None).expect("›");
+    r.click(up.center());
+    r.frames_settle();
+    assert_eq!(r.p.as_time(), (true, 8));
+    assert!((r.p.period() - 8.0 * dt).abs() < 1e-12, "{}", r.p.period());
+    assert_eq!(r.p.start(), 0.5, "the ▼ at column 0 stays there");
+    let info = r.p.info_text(Some(dt));
+    assert!(info.contains(&"TS = 8 × dT".to_string()), "{info:?}");
+    // Bound now: › steps N by one.
+    r.click(up.center());
+    r.frames_settle();
+    assert_eq!(r.p.as_time(), (true, 9));
+    // ‹ from 7.3 × dT.
+    let (mut r, dt) = rig_ts_7_3();
+    r.p.set_as_time(true, Some(dt));
+    r.frames_settle();
+    let down = crate::tour::find_anchor(&r.ctx, "vmw:as_time_down", None).expect("‹");
+    r.click(down.center());
+    r.frames_settle();
+    assert_eq!(r.p.as_time(), (true, 7));
+    assert!((r.p.period() - 7.0 * dt).abs() < 1e-12, "{}", r.p.period());
+    // Below 1 × dT: › gives 1 × dT, ‹ also stays at 1 × dT.
+    for up in [true, false] {
+        let (mut r, _) = rig_ts_7_3();
+        let d = TS / 0.4;
+        r.p.set_as_time(true, Some(d));
+        r.p.step_as_time(up, d);
+        assert_eq!(r.p.as_time(), (true, 1), "up {up}");
+        assert_eq!(r.p.period(), d);
+    }
+}
+
+/// V-15: with both ▼ on the edges (dT = TS), switching As time on gives N = 1, TS unchanged,
+/// the ▼ still on both edges and Info `TS = 1 × dT`.
+#[test]
+fn v15_as_time_on_with_markers_on_the_edges_is_n_1() {
+    let mut r = rig_in_row0(0.5);
+    to_both_edges(&mut r);
+    let dt = r.dt().unwrap();
+    let before = r.p.period().to_bits();
+    r.p.set_as_time(true, Some(dt));
+    r.frames_settle();
+    assert_eq!(r.p.as_time(), (true, 1));
+    assert_eq!(r.p.period().to_bits(), before);
+    let rect = r.rect();
+    assert_tri(&r.triangles(), &[rect.left(), rect.right()], "N = 1");
+    let info = r.p.info_text(Some(dt));
+    assert!(info.contains(&"TS = 1 × dT".to_string()), "{info:?}");
+}
+
+/// V-15: a session restored with As time on keeps its TS when that is not a multiple of dT,
+/// and keeps the saved N × dT when it is.
+#[test]
+fn v15_session_with_as_time_keeps_ts() {
+    let (mut r, dt) = rig_ts_7_3();
+    let before = r.p.period().to_bits();
+    let mut st = r.p.session_state();
+    st.as_time = true;
+    st.mult = 3;
+    r.p.restore_session(&st);
+    r.frames_settle();
+    assert_eq!(r.p.period().to_bits(), before, "restore keeps TS");
+    assert!(r.p.as_time().0);
+    // A saved 3 × dT stays 3 × dT.
+    r.p.set_mult(3);
+    r.frames_settle();
+    let ts = r.p.period();
+    assert!((ts - 3.0 * dt).abs() < 1e-12);
+    let st = r.p.session_state();
+    let (mut q, _) = rig_ts_7_3();
+    q.p.restore_session(&st);
+    q.frames_settle();
+    assert_eq!(q.p.period(), ts);
+    assert_eq!(q.p.as_time(), (true, 3));
+    assert!(q.p.info_text(Some(dt)).contains(&"TS = 3 × dT".to_string()));
+}
+
 /// V-15 pair rule: the later marker is drawn at `x_s + (e − s) / TS × width` when that is
 /// on or left of the right edge, else wrapped (V-7): e − s = 1.5 TS, 2 TS, and s off the
 /// left edge with e = s + TS (→ wrapped onto s's column).
