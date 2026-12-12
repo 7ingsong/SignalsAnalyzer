@@ -69,8 +69,8 @@ Every change updates the preview.
 
 **Not a sound file.** A file without a WAV header whose format is not known (see [Raw and
 SDR files](#raw-and-sdr-files)) — a text file, an unknown dump, a WAV with a damaged
-header — shows `Not a sound file` (or `Damaged WAV header`) and `Data size = N` (bytes) in
-the info box; the preview uses a guess (16-bit, 8000 Hz), labelled as such. Ok or a
+header — shows `Not a sound file` (or `Damaged WAV header`, `Unsupported WAV variant
+(RF64)`) and `Data size = N` (bytes) in the info box; the preview uses a guess (16-bit, 8000 Hz), labelled as such. Ok or a
 double-click does not open it with that guess: the explorer says **Please set / use
 options.**, switches **Use options** on and puts the cursor in Data start. Set Data start,
 Channels, Bits and Freq rate (check them on the preview), then Ok opens the file with these
@@ -127,7 +127,8 @@ frequency is shown in the file info.
 
 Files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm`, and a
 `.sigmf-data` without its `.sigmf-meta`) that are dropped on the window or given on the
-command line open the explorer with **Use options** switched on. The format of a file is
+command line open the explorer with **Use options** switched on (a valid WAV, whatever its
+extension, opens by its header). The format of a file is
 known from its WAV header, its SigMF metadata, a raw extension, a Save As sidecar, or a file
 name that gives both the sample type and the rate; any other file is *not a sound file*:
 dropped or given on the command line it opens the explorer with **Please set / use

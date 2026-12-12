@@ -40,6 +40,37 @@ fn dropped_text_file_goes_to_the_explorer_and_asks_for_options() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A valid WAV opens by its header whatever its extension: dropped as `.raw`, or given on
+/// the command line with `--sr` (which only applies to data), it opens at its header rate.
+#[test]
+fn valid_wav_with_a_raw_extension_opens_as_wav() {
+    let d = tmp("f12wavraw");
+    let p = d.join("ok.raw");
+    let x = sa_core::Samples::Real(vec![0.1f32; 1000].into());
+    sa_io::write_wav_file(&p, &x, 11_025.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+    let mut a = app();
+    a.open_wav(p.clone());
+    pump(&mut a, "open dropped", |a| !a.graph.ids().is_empty());
+    assert!(!a.explorer.open);
+    let n = a.graph.get(*a.graph.ids().last().unwrap()).unwrap();
+    assert_eq!(n.signal.info.sample_rate, 11_025.0);
+    assert_eq!(n.signal.samples.len(), 1000);
+    let mut a = SaApp::with_context(
+        egui::Context::default(),
+        None,
+        StartupOptions {
+            files: vec![p.clone()],
+            raw_sr: Some(16_000.0),
+            ..Default::default()
+        },
+    );
+    pump(&mut a, "open with --sr", |a| !a.graph.ids().is_empty());
+    let n = a.graph.get(*a.graph.ids().last().unwrap()).unwrap();
+    assert_eq!(n.signal.info.sample_rate, 11_025.0);
+    assert_eq!(n.signal.samples.len(), 1000);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Command line: without data options the explorer asks; with `--sr` (or `--data-start`)
 /// the user's options open the file directly.
 #[test]

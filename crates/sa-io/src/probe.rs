@@ -68,6 +68,9 @@ pub enum ProbeKind {
         /// The file starts with a RIFF/WAVE header that does not parse (a RIFF of another
         /// type, e.g. AVI, is not "damaged").
         damaged_wav: bool,
+        /// The file starts with an RF64 / BW64 signature (not supported yet): labelled
+        /// "Unsupported WAV variant (RF64)".
+        riff_variant: Option<&'static str>,
         /// Guessed format (sidecar, else file-name hints applied to SA's default).
         guess: RawFormat,
         /// Where the type came from.
@@ -179,6 +182,11 @@ impl FileProbe {
             kind: ProbeKind::Data {
                 confirmed,
                 damaged_wav,
+                riff_variant: if riff {
+                    crate::hints::riff_variant(path)
+                } else {
+                    None
+                },
                 guess,
                 type_source,
                 rate_source,
@@ -231,11 +239,13 @@ impl FileProbe {
             ProbeKind::Data {
                 confirmed: false,
                 damaged_wav,
+                riff_variant,
                 ..
-            } => Some(if *damaged_wav {
-                "Damaged WAV header"
-            } else {
-                "Not a sound file"
+            } => Some(match riff_variant {
+                Some("RF64") => "Unsupported WAV variant (RF64)",
+                Some(_) => "Unsupported WAV variant (BW64)",
+                None if *damaged_wav => "Damaged WAV header",
+                None => "Not a sound file",
             }),
             _ => None,
         }
@@ -1017,6 +1027,17 @@ mod tests {
             assert!(!pr.format_confirmed(), "{n}");
             assert_eq!(pr.not_sound_label(), Some("Damaged WAV header"));
             assert_eq!(pr.express_lines()[0], "Damaged WAV header");
+        }
+        // RF64 / BW64 (not supported yet): their own label, not confirmed.
+        for (sig, label) in [
+            (b"RF64", "Unsupported WAV variant (RF64)"),
+            (b"BW64", "Unsupported WAV variant (BW64)"),
+        ] {
+            let mut b = sig.to_vec();
+            b.extend_from_slice(b"\xff\xff\xff\xffWAVEds64junkjunk");
+            let pr = probe("big.wav", &b);
+            assert!(!pr.format_confirmed());
+            assert_eq!(pr.not_sound_label(), Some(label));
         }
         // A RIFF of another type (AVI): not a sound file, not "damaged".
         let pr = probe("clip.avi", b"RIFF\x10\x00\x00\x00AVI LIST0000junk");

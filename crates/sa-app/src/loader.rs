@@ -386,7 +386,9 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             ctx,
         );
     }
-    if force_raw || sa_io::looks_raw(&path) {
+    // A valid WAV opens by its header whatever its extension; a raw extension on a RIFF
+    // that does not parse goes through the WAV path to the "not a sound file" probe below.
+    if force_raw || (sa_io::looks_raw(&path) && !sa_io::has_riff_header(&path)) {
         let hints = sa_io::RawHints::from_path(&path);
         // A WAV that cannot be read as data (compressed codec) is an error, never a byte-0
         // guess.
@@ -394,15 +396,13 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             Ok(v) => v,
             Err(e) => return Ok(Err(e.to_string())),
         };
-        // A raw extension confirms the format, unless the file has a damaged WAV header.
-        let confirmed =
-            force_raw || sa_io::FileProbe::probe(&path).is_ok_and(|p| p.format_confirmed());
+        // Forced by the command line, or a raw extension without a RIFF header: known.
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
             hints,
             wav,
-            confirmed,
+            confirmed: true,
         }));
     }
     let e = match WavFile::open(&path) {
