@@ -509,3 +509,62 @@ fn short_pulses_with_a_carrier_give_no_clock() {
     let k = (p.br / prf).round();
     assert!(k >= 1.0 && near(p.br, k * prf, 1e-3), "{}", show(&r));
 }
+
+/// QPSK 1200 Bd in 300 ms bursts every 500 ms, full band: the burst cycle (2 Hz) and its low
+/// harmonics (a few periods per burst) are far stronger than the clock, which the run inside
+/// the bursts finds; it is the result.
+#[test]
+fn bursty_psk_full_band_finds_the_clock() {
+    let sr = 8000.0;
+    let x = psk(
+        sr,
+        1800.0,
+        1200.0,
+        sa_gen::Constellation::Qpsk,
+        sa_gen::Pulse::rrc(0.35),
+        20.0,
+        101,
+    );
+    let x = sa_gen::add_awgn(&bursts(&x, sr, 0.5, 0.3), 30.0, 102);
+    let r = run(x, sr, None);
+    println!("{}", show(&r));
+    check_order(&r);
+    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert!(near(b.br, 1200.0, 1e-4), "{}", show(&r));
+    assert!(r.confidence >= 0.5, "{}", show(&r));
+}
+
+/// Integer-index FSK (100 Bd, shift 200 Hz: its envelope beats at multiples of 200 Hz) in
+/// 300 ms bursts every 450 ms (45 symbols: Br is a multiple of the burst rate). The result is
+/// Br, or anything else only with a confidence below 0.5.
+#[test]
+fn bursty_integer_index_fsk() {
+    let sr = 8000.0;
+    let x = fsk(sr, 1500.0, 200.0, 100.0, 20.0, 111);
+    let x = sa_gen::add_awgn(&bursts(&x, sr, 0.45, 0.3), 25.0, 112);
+    let r = run(x, sr, Some((1000.0, 2000.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    let ok = match r.best {
+        Some(b) => near(b.br, 100.0, 1e-3) || r.confidence < 0.5,
+        None => true,
+    };
+    assert!(ok, "{}", show(&r));
+}
+
+/// Bursts of noise (300 ms every 500 ms): the run inside the bursts lists only stray lines,
+/// far below the burst cycle's line — no clock, the burst cycle is the periodicity.
+#[test]
+fn noise_bursts_give_no_clock() {
+    let sr = 8000.0;
+    let noise = sa_gen::white_noise((20.0 * sr) as usize, 0.3, false, 121);
+    let x = sa_gen::add_awgn(&bursts(&noise, sr, 0.5, 0.3), 30.0, 122);
+    for band in [None, Some((1000.0, 2000.0))] {
+        let r = run(x.clone(), sr, band);
+        println!("{band:?}: {}", show(&r));
+        check_order(&r);
+        assert!(r.best.is_none(), "{band:?}: {}", show(&r));
+        let p = r.periodicity.unwrap_or_else(|| panic!("{}", show(&r)));
+        assert_eq!(p.kind, LineKind::BurstFrame, "{band:?}: {}", show(&r));
+    }
+}

@@ -559,12 +559,15 @@ places the clocks leave. The confidence (0–1) grows with the line's SNR over t
 threshold (full 7 dB above it), the number of symbol periods in the time the signal is on
 (full at 100), the agreement of the two detectors (an envelope line alone counts 0.9), and
 the margin over unrelated lines (harmonics, the other detector's view of the same line,
-symmetric sidelines and sidelines at up to 3 times a burst or pulse rate are no rivals); a
-crowd of comparable lines (OFDM, noise) or a comb with an ambiguous fundamental lowers it,
-and a rate commensurate with steady tone lines (integer-index FSK) is capped at 0.45. A
-clock more than 10 dB below the strongest line, when that line is a burst/frame period or a
-pulse train, is a stray line of their comb unless the search inside the bursts found it:
-its confidence is 0. Below 0.1 the result is **No clock found** and the strongest
+symmetric sidelines and sidelines at ½ to 3 times a burst or pulse rate are no rivals); a
+crowd of comparable lines (OFDM, noise) or a comb with an ambiguous fundamental lowers it
+(4 or more lines within 3 dB of the best: no clock), and a rate commensurate with steady
+tone lines (integer-index FSK) is capped at 0.45. When the strongest line is a burst/frame
+period or a pulse train, every clock line more than 10 dB below it is taken for a stray
+line of its comb and flagged, unless it is one of the two strongest lines of the search
+inside the bursts (with at least 10 periods per burst, not one of a crowd); the next clock
+line is then the result. A low line with fewer than 10 periods per burst at up to 16 times
+the burst rate is a line of the burst comb. Below 0.1 the result is **No clock found** and the strongest
 periodicity is shown instead, with its kind, so you can tell a burst cycle from a clock too
 weak to trust; the global Br is then left as it was. Steady tones only (their lines hold
 90 % of the band's power and their beat is the strongest line) also give **No clock

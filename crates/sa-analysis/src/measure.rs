@@ -89,15 +89,14 @@
 //!    competing clock — an unrelated line *or* a lower line that Br is a multiple of (a
 //!    different fundamental); harmonics `k·Br` are consistent and do not compete, nor do a
 //!    line within 1 % of Br (the other detector's view of the same clock), a symmetric pair
-//!    `Br ± d` (sidelines of a framed clock) and `Br ± k·g`, k ≤ 3, for a burst / pulse rate
-//!    `g` (gating sidelines); if the top lines (within [`COMB_AMBIGUITY_DB`]) form a comb on
+//!    `Br ± d` (sidelines of a framed clock) and `Br ± k·g`, k = ½, 1, 2, 3, for a burst /
+//!    pulse rate `g` (gating sidelines); the stray lines of step 8 (last item) do compete; if
+//!    the top lines (within [`COMB_AMBIGUITY_DB`]) form a comb on
 //!    a grid `g` with Br a multiple of `g`, the margin is 0; `s_crowd = 1/(1 + ¼·(m − 1))`
 //!    for `m ≥ 1` competing clock lines within [`CROWD_DB`] (OFDM and noise-like signals have
-//!    many comparable lines). An envelope (or X²) Br commensurate with the spacing of two
+//!    many comparable lines), and [`CROWD_NO_CLOCK`] or more such lines give 0. An envelope (or X²) Br commensurate with the spacing of two
 //!    significant tone lines (`s/k`, `m·s`, k, m ≤ 8: integer-index FSK) gets at most
-//!    [`TONE_GRID_CONFIDENCE`]. A clock more than [`GATING_DOMINANCE_DB`] below the strongest
-//!    line, when that line is a burst / pulse rate, gets 0 unless the run inside the bursts
-//!    found it (or it is the step-10 line): a stray line under a pulse comb. Heuristic: ADP
+//!    [`TONE_GRID_CONFIDENCE`]. Heuristic: ADP
 //!    is not guaranteed to be right, the UI always allows manual entry and asks for
 //!    confirmation below 0.5.
 //! 8. **What each line is** ([`LineKind`]; the strongest 16 lines), in this order. `p = |z|²`
@@ -128,12 +127,19 @@
 //!      multiples of `g` listed (a framed signal's clock is a multiple of its frame rate but
 //!      much stronger than the frame's lines), or, in a bursty fragment, has
 //!      [`COMB_FREE_PERIODS`] periods per burst (far past the gating comb, which falls off as
-//!      `1/k`);
+//!      `1/k`) or is a clock of the run inside the bursts ([`gated_clocks`]: one of its 2
+//!      strongest lines with [`GATED_MIN_PERIODS`] periods per burst, not in a crowd); a line
+//!      with fewer than [`GATED_MIN_PERIODS`] periods per burst at `k ≤`
+//!      [`FEW_PERIODS_MAX_K`] times a burst / pulse rate is a member even if it stands out;
 //!    * a clock line within [`NEAR_KIND_REL`] of a stronger line of another kind is that line
 //!      seen by the other detector and takes its kind;
 //!    * an X² pair spaced `k·f` (k ≥ 2) for another clock line `f` (at most
 //!      [`PAIR_BASE_DB`] less prominent) is the tone pair of an FSK with `2h = k` (MSK,
-//!      `h = ½`, has its pair spaced Br): it ranks just below `f`.
+//!      `h = ½`, has its pair spaced Br): it ranks just below `f`;
+//!    * when the strongest line is a burst / pulse rate, every clock line more than
+//!      [`GATING_DOMINANCE_DB`] below it takes its kind (a stray line of the comb or of the
+//!      noise) unless it is a clock of the run inside the bursts or the step-10 line; the
+//!      next clock is then the best.
 //! 9. **Result.** The candidates are the clock lines by score, then the other lines by score
 //!    (at most [`MAX_CANDIDATES`]: the clocks first, at least 2 places kept for the other
 //!    lines when there are any, the rest of the list filled by them); a step-10 line first,
@@ -1231,8 +1237,8 @@ const BEAT_LINE_PROMINENCE_DB: f64 = 15.0;
 /// Span (dB) of the line SNR over which its confidence factor grows from 0 (3 dB below the
 /// detection threshold) to 1 (7 dB above it).
 pub const LINE_SNR_SPAN_DB: f64 = 10.0;
-/// A clock more than this (dB) below the strongest line, when that line is a burst / pulse
-/// rate, is not credible unless the run inside the bursts found it.
+/// A clock line more than this (dB) below the strongest line, when that line is a burst /
+/// pulse rate, is a stray line of its comb unless it is a clock of the run inside the bursts.
 pub const GATING_DOMINANCE_DB: f64 = 10.0;
 /// A clock within this fraction of a stronger line of another kind takes that kind (the
 /// detectors see one line slightly apart).
@@ -1248,6 +1254,8 @@ pub const TONES_ONLY_SHARE: f64 = 0.9;
 pub const FULL_CONFIDENCE_PERIODS: f64 = 100.0;
 /// Unrelated clock lines within this many dB of the best one make a crowd (confidence step 7).
 pub const CROWD_DB: f64 = 3.0;
+/// This many rivals within [`CROWD_DB`] of the best clock: no clock (a crowd).
+pub const CROWD_NO_CLOCK: usize = 4;
 /// Confidence factor of a clock seen by the envelope only (both detectors, or T-7 alone — the
 /// expected view of a constant-envelope FSK — 1).
 pub const SINGLE_DETECTOR_FACTOR: f64 = 0.9;
@@ -1538,6 +1546,46 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
 /// Periods per burst from which a line is past the gating comb ([`comb_of_periodicity`]).
 pub const COMB_FREE_PERIODS: f64 = 100.0;
 
+/// Least periods per burst of a line of the run inside the bursts to count as its clock
+/// ([`gated_clocks`]); fewer, and a line is likely a low harmonic of the burst rate.
+pub const GATED_MIN_PERIODS: f64 = 10.0;
+/// Lines of the run inside the bursts taken as its clock (the strongest ones).
+pub const GATED_TOP: usize = 2;
+/// A line of the run inside the bursts with [`GATED_CROWD`] or more other lines of that run
+/// within this many dB of it is one of a crowd, not a clock.
+pub const GATED_CROWD_DB: f64 = 6.0;
+/// See [`GATED_CROWD_DB`].
+pub const GATED_CROWD: usize = 3;
+/// Largest `k` of the burst rate `g` for which a line with fewer than
+/// [`GATED_MIN_PERIODS`] periods per burst is a member of the gating comb outright.
+pub const FEW_PERIODS_MAX_K: f64 = 16.0;
+
+/// The clock lines of the run inside the bursts (`gated`, sorted by score): of its
+/// [`GATED_TOP`] strongest lines with at least [`GATED_MIN_PERIODS`] periods per burst
+/// (`on_s` long), those not in a crowd. Only they are spared the gating comb tests
+/// ([`comb_of_periodicity`], [`GATING_DOMINANCE_DB`]): the gated detector outputs hold no
+/// gating comb, but a weak run still lists stray lines.
+fn gated_clocks(gated: &[BrCandidate], on_s: f64) -> Vec<f64> {
+    let mut v: Vec<BrCandidate> = gated.to_vec();
+    v.sort_by(|x, y| y.score_db.total_cmp(&x.score_db));
+    v.iter()
+        .filter(|c| c.br * on_s >= GATED_MIN_PERIODS)
+        .take(GATED_TOP)
+        .filter(|c| {
+            v.iter()
+                .filter(|o| o.br != c.br && o.score_db >= c.score_db - GATED_CROWD_DB)
+                .count()
+                < GATED_CROWD
+        })
+        .map(|c| c.br)
+        .collect()
+}
+
+/// `f` within 0.1 % of one of `set`.
+fn in_set(set: &[f64], f: f64) -> bool {
+    set.iter().any(|&g| (g - f).abs() < 1e-3 * f)
+}
+
 /// Score window (dB) of the comb members in [`comb_of_periodicity`].
 pub const COMB_MEMBER_DB: f64 = 6.0;
 
@@ -1551,8 +1599,11 @@ pub const COMB_MEMBER_DB: f64 = 6.0;
 /// In a bursty fragment a line with [`COMB_FREE_PERIODS`] or more periods per burst `L` is
 /// past the gating's comb (its `k`-th line falls off as `1/(π·k·g·L)`, ≈ −50 dB there): a
 /// clock inside the bursts is not judged as a member even if the comb's first lines are
-/// stronger.
-fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>) {
+/// stronger, nor is a clock of the run inside the bursts (`gated`, [`gated_clocks`]). A line
+/// with fewer than [`GATED_MIN_PERIODS`] periods per burst at `k ≤` [`FEW_PERIODS_MAX_K`]
+/// times a burst / pulse rate is a member even if it stands out of the comb (a low harmonic
+/// of the gating).
+fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>, gated: &[f64]) {
     let roots: Vec<(f64, LineKind)> = cands
         .iter()
         .filter(|c| c.kind != LineKind::Clock)
@@ -1562,11 +1613,19 @@ fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>) {
     let past_gating = |f: f64| activity.is_some_and(|a| f * a.median_on_s >= COMB_FREE_PERIODS);
     for c in cands
         .iter_mut()
-        .filter(|c| c.kind == LineKind::Clock && !past_gating(c.br))
+        .filter(|c| c.kind == LineKind::Clock && !past_gating(c.br) && !in_set(gated, c.br))
     {
+        let few = activity.is_some_and(|a| c.br * a.median_on_s < GATED_MIN_PERIODS);
         for &(g, kind) in &roots {
             if c.br < 1.5 * g || !comb_multiple(c.br, g) {
                 continue;
+            }
+            if few
+                && matches!(kind, LineKind::BurstFrame | LineKind::PulseTrain)
+                && (c.br / g).round() <= FEW_PERIODS_MAX_K
+            {
+                c.kind = kind;
+                break;
             }
             // Mains hum has harmonics (100 Hz of rectifiers): a low multiple of the measured
             // hum line, within the line accuracy, is hum whatever else is listed.
@@ -1791,8 +1850,8 @@ pub fn adp(
         None,
         &stage(progress, 0.3, 0.55),
     )?;
-    // Lines the run inside the bursts found (step 9: a clock under a burst / pulse comb).
-    let mut gated_brs: Vec<f64> = Vec::new();
+    // The run inside the bursts' best lines (step 8: a clock under a burst / pulse comb).
+    let mut gated_top: Vec<f64> = Vec::new();
     if let Some(a) = &act {
         let lo_g = lo.max(MIN_PERIODS_PER_BURST / a.median_on_s);
         if lo_g < hi && a.median_on_s >= MIN_GATED_BURST_S {
@@ -1804,7 +1863,7 @@ pub fn adp(
                 Some(a),
                 &stage(progress, 0.55, 0.65),
             )?;
-            gated_brs.extend(gated.iter().map(|c| c.br));
+            gated_top = gated_clocks(&gated, a.median_on_s);
             merge_run(&mut cands, gated, &[]);
         }
     }
@@ -1933,9 +1992,36 @@ pub fn adp(
             return Err(OpError::Cancelled);
         }
     }
-    comb_of_periodicity(&mut candidates, act.as_ref());
+    comb_of_periodicity(&mut candidates, act.as_ref(), &gated_top);
     near_periodicity(&mut candidates, pinned);
     fsk_tone_pairs(&mut candidates);
+    // Under a burst or pulse comb far stronger than them, clock lines that are no clock of the
+    // run inside the bursts (nor step 10's line) are stray lines of the comb or of the noise:
+    // they take its kind, and the next clock is the best. They still count as rivals of the
+    // best clock (comparable unexplained lines: a crowd).
+    let mut stray: Vec<f64> = Vec::new();
+    if let Some(s) = candidates
+        .iter()
+        .max_by(|x, y| x.score_db.total_cmp(&y.score_db))
+        .copied()
+        && matches!(s.kind, LineKind::PulseTrain | LineKind::BurstFrame)
+    {
+        for c in candidates.iter_mut().filter(|c| {
+            c.kind == LineKind::Clock
+                && c.score_db < s.score_db - GATING_DOMINANCE_DB
+                && !in_set(&gated_top, c.br)
+                && pinned != Some(c.br)
+        }) {
+            c.kind = s.kind;
+            stray.push(c.br);
+        }
+    }
+    // Each line's own score (before step 10's line and `prefer_fundamental` take the best
+    // one's): the confidence and the strongest periodicity use it.
+    let mut own: Vec<(f64, f64)> = candidates.iter().map(|c| (c.br, c.score_db)).collect();
+    let own_of = |own: &[(f64, f64)], c: &BrCandidate| {
+        own.iter().find(|o| o.0 == c.br).map_or(c.score_db, |o| o.1)
+    };
     let bin = ev.bin;
     // Share of the power held by stationary lines: steady tones only carry no symbols.
     let tone_share = ev.power.map_or(0.0, |(_, mean)| {
@@ -1955,10 +2041,8 @@ pub fn adp(
         .count();
     // The step-10 line ranks first with the best clock score (as `prefer_fundamental` does);
     // its own score still sets the confidence.
-    let mut pinned_score = None;
     if let Some(i) = pinned.and_then(|h| candidates[..n_clock].iter().position(|c| c.br == h)) {
         candidates[..=i].rotate_right(1);
-        pinned_score = Some(candidates[0].score_db);
         candidates[0].score_db = candidates[..n_clock]
             .iter()
             .map(|c| c.score_db)
@@ -1967,7 +2051,7 @@ pub fn adp(
     prefer_fundamental(&mut candidates[..n_clock], lo);
     // The reported lines are refined (only the top lines of each run were, before step 8).
     let strongest_i = (0..candidates.len())
-        .max_by(|&x, &y| candidates[x].score_db.total_cmp(&candidates[y].score_db));
+        .max_by(|&x, &y| own_of(&own, &candidates[x]).total_cmp(&own_of(&own, &candidates[y])));
     for i in [(n_clock > 0).then_some(0), strongest_i]
         .into_iter()
         .flatten()
@@ -1975,8 +2059,15 @@ pub fn adp(
         if candidates[i].snr_db.is_none() {
             let was = candidates[i].br;
             refine_late(&z0, &ctx, &mut candidates[i])?;
+            let now = candidates[i].br;
             if pinned == Some(was) {
-                pinned = Some(candidates[i].br);
+                pinned = Some(now);
+            }
+            for o in own.iter_mut().filter(|o| o.0 == was) {
+                o.0 = now;
+            }
+            for o in stray.iter_mut().filter(|o| **o == was) {
+                *o = now;
             }
         }
     }
@@ -1992,10 +2083,7 @@ pub fn adp(
     // Time the signal is on: a burst's clock ticks only inside the bursts.
     let on_dur = dur * act.as_ref().map_or(1.0, |a| a.duty);
     let mut confidence = clocks.first().map_or(0.0, |b| {
-        let b_score = match pinned_score {
-            Some(s) if pinned == Some(b.br) => s,
-            _ => b.score_db,
-        };
+        let b_score = own_of(&own, b);
         let thr = line_threshold_db((hi - lo).max(bin) / bin) + MULTI_DETECTOR_DB;
         let snr = b.snr_db.unwrap_or(b.prominence_db);
         let s_line = ((snr - (thr - 3.0)) / LINE_SNR_SPAN_DB).clamp(0.0, 1.0);
@@ -2017,7 +2105,8 @@ pub fn adp(
         // lower fundamental); harmonics k·Br of the best are consistent with it.
         // Not rivals either: a line within 1 % of Br (the same clock seen slightly apart by
         // the other detector), a symmetric pair Br ± d (sidelines of a clock modulated by a
-        // frame or pattern) and Br ± k·g, k ≤ 3, for a burst / pulse rate g (gating sidelines).
+        // frame or pattern) and Br ± k·g, k = ½, 1, 2, 3, for a burst / pulse rate g (gating
+        // sidelines; ½: a rate g measured on bursts that alternate in two kinds).
         let sideline = |c: &BrCandidate| {
             let d = c.br - b.br;
             let tol = 1e-3 * b.br;
@@ -2025,18 +2114,21 @@ pub fn adp(
                 .iter()
                 .any(|o| (o.br - (b.br - d)).abs() < tol && (o.br - c.br).abs() > 1e-6)
                 || gating.iter().any(|&g| {
-                    (1..=3).any(|k| (d.abs() - f64::from(k) * g).abs() < tol.max(2.0 * bin))
+                    [0.5, 1.0, 2.0, 3.0]
+                        .iter()
+                        .any(|&k| (d.abs() - k * g).abs() < tol.max(2.0 * bin))
                 })
         };
         let rivals: Vec<f64> = clocks
             .iter()
             .skip(1)
+            .chain(others.iter().filter(|c| stray.contains(&c.br)))
             .filter(|c| {
                 !(c.br > b.br && related(c.br, b.br))
                     && (c.br - b.br).abs() >= 0.01 * b.br
                     && !sideline(c)
             })
-            .map(|c| b_score - c.score_db)
+            .map(|c| b_score - own_of(&own, c))
             .collect();
         let margin = rivals.iter().copied().fold(20.0, f64::min);
         // Comb: the top lines lie on a grid g with Br a multiple of it — Br is ambiguous.
@@ -2047,7 +2139,11 @@ pub fn adp(
         };
         // A crowd of comparable unrelated lines (OFDM, noise-like signals) is no clock.
         let crowd = rivals.iter().filter(|&&m| m < CROWD_DB).count();
-        let s_crowd = 1.0 / (1.0 + 0.25 * crowd.saturating_sub(1) as f64);
+        let s_crowd = if crowd >= CROWD_NO_CLOCK {
+            0.0
+        } else {
+            1.0 / (1.0 + 0.25 * crowd.saturating_sub(1) as f64)
+        };
         let mut c = s_line
             * s_len
             * s_u
@@ -2060,17 +2156,6 @@ pub fn adp(
         // not beat.)
         if b.detector != Detector::MfskClock && commensurate_with_tones(b.br, &tone_lines, lo) {
             c = c.min(TONE_GRID_CONFIDENCE);
-        }
-        // Under a burst or pulse comb far stronger than it, a clock line that the run inside
-        // the bursts did not find (nor step 10) is a stray line of the comb or of the noise.
-        let gated = gated_brs.iter().any(|&g| (g - b.br).abs() < 1e-3 * b.br);
-        if let Some(s) = strongest
-            && matches!(s.kind, LineKind::PulseTrain | LineKind::BurstFrame)
-            && b_score < s.score_db - GATING_DOMINANCE_DB
-            && !gated
-            && pinned != Some(b.br)
-        {
-            c = 0.0;
         }
         c
     });
