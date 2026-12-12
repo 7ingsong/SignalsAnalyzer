@@ -358,6 +358,41 @@ fn v15_wrap_when_the_pair_is_longer_than_ts() {
     assert_tri(&r.triangles(), &w, "two lines");
 }
 
+/// V-15 (tester): a view one line wide but shifted, (0.5, 1.0) — its left and right edges
+/// are the same column 0.5. The later ▼ snapped to the right edge (column 0.5, 0.2 line after
+/// the earlier) is drawn on the right edge, not on the left one, and is grabbed there.
+#[test]
+fn v15_right_edge_of_a_shifted_one_line_view() {
+    let start = 0.5;
+    let s = ((start + 0.3 * TS) * SR).round();
+    let e = ((start + 0.4 * TS) * SR).round();
+    let mut r = Rig::new(start, marks_at(s, e, None));
+    r.p.set_x_view(0.5, 1.0);
+    r.frames_settle();
+    let rect = r.rect();
+    let band = r.band();
+    // View offsets: s at u = 1.3, e at u = 1.4 (x = 0.8 and 0.9 of the width).
+    let xe = r.x(marker_column(e / SR, start, TS) + 0.5);
+    r.drag(pos2(xe, band), pos2(rect.right() - 2.0, band));
+    let (a, b) = r.span();
+    assert_eq!(a, s);
+    assert!(
+        (b / SR - (start + 0.5 * TS)).abs() < 1e-12,
+        "right edge = column 0.5: {}",
+        b / SR
+    );
+    let xs = r.x(marker_column(s / SR, start, TS) + 0.5);
+    assert_tri(&r.triangles(), &[xs, rect.right()], "shifted one-line view");
+    let hit =
+        r.p.hit_marker(pos2(rect.right() - 1.0, band), rect, r.marks);
+    assert_eq!(hit, Some((1, false)), "grabbed on the right edge");
+    // Not on the left edge.
+    assert_eq!(
+        r.p.hit_marker(pos2(rect.left() + 1.0, band), rect, r.marks),
+        None
+    );
+}
+
 /// V-15 snap tolerance: released within 4 px of an edge the ▼ snaps onto it (exact line
 /// position); 7 px off it stays on the sample under it (no fraction).
 #[test]
@@ -470,4 +505,13 @@ fn v15_step_mult() {
     assert_eq!(step_mult(395, true, 400), 400);
     assert_eq!(step_mult(1000, true, 1000), 1000);
     assert_eq!(step_mult(7, true, 0), 1);
+    // ‹ undoes › wherever › did not stop at max.
+    for max in [10u32, 57, 400, 1000] {
+        for n in 1..max {
+            let u = step_mult(n, true, max);
+            if u < max {
+                assert_eq!(step_mult(u, false, max), n, "› ‹ from {n} (max {max})");
+            }
+        }
+    }
 }

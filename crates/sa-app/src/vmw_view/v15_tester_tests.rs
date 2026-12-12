@@ -585,7 +585,8 @@ fn v15t_as_time_marker_off_the_edge_keeps_row_0() {
 
 // ---------------------------------------------------------------- step_mult
 
-/// `step_mult` limits, hand-computed: 1…10 by one, then + n / 10 up and − (n − 1) / 10 down;
+/// `step_mult` limits, hand-computed: 1…10 by one, then + n / 10 up; down is the inverse of up
+/// (the largest m with up(m) ≤ n);
 /// the result is always within 1…max; n outside 1…max is clamped first; max 0 counts as 1;
 /// u32::MAX does not overflow; from 1 the arrows reach max, from max they reach 1.
 #[test]
@@ -603,16 +604,16 @@ fn v15t_step_mult_limits() {
         (19, true, 1000, 20),
         (21, false, 1000, 19),
         (99, true, 1000, 108),
-        (108, false, 1000, 98),
+        (108, false, 1000, 99),
         (999, true, 1000, 1000),
-        (1000, false, 1000, 901),
-        (2000, false, 1000, 901),
+        (1000, false, 1000, 909),
+        (2000, false, 1000, 909),
         (2000, true, 1000, 1000),
         (3, true, 3, 3),
         (2, true, 3, 3),
         (5, true, 0, 1),
         (u32::MAX, true, u32::MAX, u32::MAX),
-        (u32::MAX, false, u32::MAX, u32::MAX - (u32::MAX - 1) / 10),
+        (u32::MAX, false, u32::MAX, 3_904_515_723),
         (u32::MAX - 1, true, u32::MAX, u32::MAX),
     ];
     for (n, up, max, want) in table {
@@ -658,7 +659,7 @@ fn v15t_step_mult_limits() {
         println!("v15t step_mult max {max}: {k} clicks up, {j} clicks down");
         assert!(k <= 100 && j <= 100, "max {max}: {k} / {j} clicks");
     }
-    // Reversibility (not required, informative): n → › → ‹ comes back for n ≤ 28.
+    // Reversibility: n → › → ‹ comes back wherever › did not stop at max.
     let back: Vec<u32> = (1..=1000)
         .filter(|&n| step_mult(step_mult(n, true, 1000), false, 1000) != n)
         .collect();
@@ -668,6 +669,10 @@ fn v15t_step_mult_limits() {
         &back[..back.len().min(8)]
     );
     assert!((1..=28).all(|n| !back.contains(&n)));
+    assert!(
+        back.iter().all(|&n| step_mult(n, true, 1000) == 1000),
+        "› then ‹ returns except at max: {back:?}"
+    );
 }
 
 // ---------------------------------------------------------------- locked markers

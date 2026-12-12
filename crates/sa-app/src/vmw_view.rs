@@ -20,7 +20,7 @@
 //!   raster (not by its line); dragging it by `dx` pixels moves it by `dx / width × TS`. A
 //!   left-drag elsewhere sets a new pair, or, with a locked marker, moves the other marker to
 //!   the time under the pointer. Info shows `dT`, `S = 1/dT` and `TSs = 1/TS`. V-15: the
-//!   later marker is drawn relative to the earlier ([`pair_columns`]): exactly one line
+//!   later marker is drawn relative to the earlier (`pair_columns`): exactly one line
 //!   after it, on the right edge; a ▼ released within [`SNAP_EDGE`] of an edge snaps onto it
 //!   exactly (a sub-sample position), so dT = TS can be set by hand as in SA;
 //! * bottom row: `TS` field (type, Enter) + the extremely non-linear line-time regulator; with
@@ -501,16 +501,28 @@ pub fn nearest_multiple(ts: f64, dt: f64, max: u32) -> u32 {
     ((ts / dt).round().clamp(1.0, f64::from(max.max(1)))) as u32
 }
 
-/// One click on an arrow of the As time regulator (V-8, V-15): N ± 1 up to 10 (1×, 2×, 3× …
-/// as SA's scroll arrows), then about ±10 % (non-linear), within 1…`max`.
+/// One click on an arrow of the As time regulator (V-8, V-15): up = N + 1 up to 10 (1×, 2×,
+/// 3× … as SA's scroll arrows), then N + ⌊N / 10⌋ (about +10 %, non-linear), within
+/// 1…`max`; down = the exact inverse: the largest M < N whose up step is at most N (so ‹
+/// undoes ›, except where › stopped at `max`), at least 1.
 pub fn step_mult(n: u32, up: bool, max: u32) -> u32 {
     let max = max.max(1);
     let n = n.clamp(1, max);
+    // The up step without the `max` limit (u64: no overflow).
+    let up_of = |m: u64| m + (m / 10).max(1);
     if up {
-        n.saturating_add((n / 10).max(1)).min(max)
-    } else {
-        n.saturating_sub((n.saturating_sub(1) / 10).max(1)).max(1)
+        return up_of(u64::from(n)).min(u64::from(max)) as u32;
     }
+    let n64 = u64::from(n);
+    // up(m) ≈ 1.1 m: start near n / 1.1 and correct by a few steps.
+    let mut m = (n64 * 10 / 11).clamp(1, n64.saturating_sub(1).max(1));
+    while m + 1 < n64 && up_of(m + 1) <= n64 {
+        m += 1;
+    }
+    while m > 1 && up_of(m) > n64 {
+        m -= 1;
+    }
+    m as u32
 }
 
 /// Columns (0…1 of the line) of the V markers `s ≤ e` (absolute times, s) in a raster from
@@ -519,6 +531,7 @@ pub fn step_mult(n: u32, up: bool, max: u32) -> u32 {
 /// of the earlier one's line — so `s` at a row start and `e = s + TS` show on both edges —
 /// else at its own [`marker_column`] (wrapped, as V-7). The `bool` is `true` for a later
 /// marker on the right edge (column 1).
+#[cfg(test)]
 pub fn pair_columns(s: f64, e: f64, start: f64, ts: f64) -> (f64, (f64, bool)) {
     let cs = marker_column(s, start, ts);
     if !(ts > 0.0 && ts.is_finite()) {
@@ -1616,15 +1629,15 @@ impl VmwPanel {
     }
 
     /// x of every copy of the column `c` in the X view: `c + n` for whole `n` within the view,
-    /// left edge included, right edge excluded; `right_edge` (V-15, `c` = 1: a later marker
-    /// one line after the earlier): left edge excluded, right edge included.
+    /// left edge included, right edge excluded; `right_edge` (V-15: a marker on the view's
+    /// right-edge column): left edge excluded, right edge included. Both within 1e-9 line.
     fn column_xs(&self, c: f64, right_edge: bool, rect: egui::Rect) -> Vec<f32> {
         let (x0, xs) = self.xv;
         let mut out = Vec::new();
         let (mut u, end) = if right_edge {
-            (c + (x0 - c).floor() + 1.0, x0 + xs + 1e-12)
+            (c + (x0 - c + EDGE_EPS).floor() + 1.0, x0 + xs + EDGE_EPS)
         } else {
-            (c + (x0 - c).ceil(), x0 + xs - 1e-12)
+            (c + (x0 - c - EDGE_EPS).ceil(), x0 + xs - EDGE_EPS)
         };
         while u < end && out.len() < 64 {
             out.push(rect.left() + ((u - x0) / xs * f64::from(rect.width())) as f32);
@@ -1634,14 +1647,42 @@ impl VmwPanel {
     }
 
     /// x of every copy of both V markers `span` (samples, either order), in the order of
-    /// `span` (V-15, [`pair_columns`]): the later one exactly one line after the earlier is
-    /// drawn on the right edge of that line, not wrapped to its left edge.
+    /// `span` (V-15). A marker on the column of the view's right edge is drawn on the right
+    /// edge — where [`Self::move_target`] snaps it — instead of on the left edge: always when
+    /// the view is not a whole number of lines wide (its left edge is another column), else
+    /// (the left edge is the same column) for the later marker when it lies on or left of the
+    /// right edge counted from a copy of the earlier one, `x_s + (e − s) / TS` (full-line view:
+    /// `pair_columns`, the later one exactly one line after the earlier). Otherwise wrapped
+    /// (V-7).
     fn pair_xs(&self, span: (f64, f64), rect: egui::Rect) -> [Vec<f32>; 2] {
         let (a, b) = span;
         let (s, e) = (a.min(b) / self.sr, a.max(b) / self.sr);
-        let (cs, (ce, edge)) = pair_columns(s, e, self.start_s, self.period());
-        let xs = self.column_xs(cs, false, rect);
-        let xe = self.column_xs(ce, edge, rect);
+        let ts = self.period();
+        let (x0, xsp) = self.xv;
+        let cs = marker_column(s, self.start_s, ts);
+        let ce = marker_column(e, self.start_s, ts);
+        let cr = {
+            let c = (x0 + xsp).rem_euclid(1.0);
+            if c < EDGE_EPS || 1.0 - c < EDGE_EPS {
+                0.0
+            } else {
+                c
+            }
+        };
+        let on_right = |c: f64| {
+            let d = (c - cr).abs();
+            d < EDGE_EPS || 1.0 - d < EDGE_EPS
+        };
+        let whole = (xsp - xsp.round()).abs() < EDGE_EPS;
+        let d = if ts > 0.0 && ts.is_finite() {
+            (e - s) / ts
+        } else {
+            0.0
+        };
+        let edge_s = on_right(cs) && !whole;
+        let edge_e = on_right(ce) && (!whole || (d > EDGE_EPS && d <= xsp + EDGE_EPS));
+        let xs = self.column_xs(cs, edge_s, rect);
+        let xe = self.column_xs(ce, edge_e, rect);
         if a <= b { [xs, xe] } else { [xe, xs] }
     }
 
