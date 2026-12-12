@@ -380,3 +380,78 @@ impl ResultWin {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Tester B-2: the ADP result window's text (Copy) for a clock, "no clock found" with the
+    //! strongest periodicity and its kind, and a weak clock line.
+
+    use super::*;
+    use sa_analysis::measure::{BrCandidate, Detector};
+
+    fn cand(br: f64, kind: LineKind) -> BrCandidate {
+        BrCandidate {
+            br,
+            score_db: 30.0,
+            prominence_db: 25.0,
+            snr_db: Some(28.0),
+            uncertainty: Some(0.0125),
+            detector: Detector::Envelope,
+            both: false,
+            kind,
+        }
+    }
+
+    fn win(best: Option<BrCandidate>, conf: f64, periodicity: Option<BrCandidate>) -> ResultWin {
+        let r = AdpResult {
+            best,
+            confidence: conf,
+            candidates: best.into_iter().chain(periodicity).collect(),
+            periodicity,
+            activity: None,
+            range: (0, 8000),
+            band: (1000.0, 2600.0),
+            carriers_removed: Vec::new(),
+        };
+        ResultWin::new(1, DocId(1), "x".into(), 8000.0, ResultKind::Adp(r))
+    }
+
+    #[test]
+    fn adp_text_clock() {
+        let w = win(Some(cand(1200.0001, LineKind::Clock)), 0.93, None);
+        assert_eq!(
+            w.text(),
+            "Br 1200.000100 Bd ± 0.012500, confidence 0.93, Envelope"
+        );
+        assert!(w.warning().is_none());
+        let w = win(Some(cand(1200.0, LineKind::Clock)), 0.3, None);
+        assert!(w.warning().unwrap().contains("30 %"));
+    }
+
+    #[test]
+    fn adp_text_no_clock_with_each_kind() {
+        for kind in [
+            LineKind::BurstFrame,
+            LineKind::PulseTrain,
+            LineKind::MainsHum,
+            LineKind::ToneBeat,
+        ] {
+            let w = win(None, 0.0, Some(cand(150.0, kind)));
+            assert_eq!(
+                w.text(),
+                format!(
+                    "ADP: no clock found; strongest periodicity 150.000000 Hz ({})",
+                    kind.note()
+                )
+            );
+            assert!(w.text().contains("not Br"), "{kind:?}");
+        }
+        let w = win(None, 0.0, Some(cand(37.5, LineKind::Clock)));
+        assert_eq!(
+            w.text(),
+            "ADP: no clock found; strongest periodicity 37.500000 Hz (a weak clock line)"
+        );
+        assert_eq!(win(None, 0.0, None).text(), "ADP: no clock found");
+        assert_eq!(win(None, 0.0, None).title(), "ADP — Br");
+    }
+}
