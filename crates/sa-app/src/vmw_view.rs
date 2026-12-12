@@ -2730,3 +2730,6 @@ mod v14_stage2_tester_tests;
 
 #[cfg(test)]
 mod v14_palette_tests;
+
+#[cfg(test)]
+mod v14_more_tester_tests;
