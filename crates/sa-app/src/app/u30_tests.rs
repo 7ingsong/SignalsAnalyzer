@@ -326,3 +326,71 @@ fn ccf_stays_an_overlay_on_the_source_wf() {
     assert!(!r.wave(src).is_lag());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A Copy / LPF of an ACF sonogram keeps the lag axis (`SignalParams::lag`): its WaveForm is
+/// the ACF window too.
+#[test]
+fn copy_of_an_acf_opens_a_lag_wf() {
+    let d = tmp("acfcopy");
+    let mut r = Run::new();
+    let src = r.open(&periodic_file(&d));
+    r.frames(2);
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default().with_time(0, 16_000);
+    r.a.focus = Some(src);
+    r.a.active = Some(src);
+    let acf = r.command_op(Command::Acf, "acf");
+    assert!(r.a.graph.get(acf).unwrap().params.lag);
+    r.a.graph.get_mut(acf).unwrap().selection = Selection::default().with_time(0, 4000);
+    let mut lp = Operation::new(OpKind::Lowpass);
+    lp.params.cutoff_hz = Some(1000.0);
+    for op in [Operation::new(OpKind::Copy), lp] {
+        let n = r.a.graph.len();
+        r.a.start_op(acf, op, OpenAs::Sonogram);
+        r.pump("op of the ACF", |a| a.graph.len() == n + 1);
+        r.frames(3);
+        let res = *r.a.graph.ids().last().unwrap();
+        assert!(r.a.graph.get(res).unwrap().params.lag, "{:?}", op.kind);
+        r.a.handle_action(res, ViewAction::OpenWave);
+        r.frames(2);
+        assert!(
+            r.wave(res).is_lag(),
+            "{:?}: its WF is the ACF window",
+            op.kind
+        );
+    }
+    assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Undo then Redo of an ACF sonogram whose WaveForm is open brings the WF back in lag mode.
+#[test]
+fn undo_redo_of_an_acf_with_its_wf_open() {
+    let d = tmp("acfundo");
+    let mut r = Run::new();
+    let src = r.open(&periodic_file(&d));
+    r.frames(2);
+    r.a.graph.get_mut(src).unwrap().selection = Selection::default().with_time(0, 16_000);
+    r.a.focus = Some(src);
+    r.a.active = Some(src);
+    let acf = r.command_op(Command::Acf, "acf");
+    r.a.handle_action(acf, ViewAction::OpenWave);
+    r.frames(2);
+    r.settle(acf);
+    assert!(r.wave(acf).is_lag());
+    let ctx = r.a.ctx.clone();
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(1);
+    while r.a.graph.contains(acf) {
+        r.a.run_command(&ctx, Command::Undo);
+        r.frames(2);
+    }
+    r.a.run_command(&ctx, Command::Redo);
+    r.pump("redo", |a| a.graph.contains(acf));
+    r.frames(3);
+    let v = &r.a.views[&acf];
+    assert_eq!(v.body, OpenAs::Sonogram);
+    assert!(v.wave_open, "its WF open again");
+    assert!(r.wave(acf).is_lag(), "in lag mode");
+    assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+    let _ = std::fs::remove_dir_all(&d);
+}

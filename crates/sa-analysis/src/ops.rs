@@ -1580,6 +1580,9 @@ impl Operation {
                             );
                             (g - 1.0).abs() < DC_KEPT_TOL
                         })))),
+            // A lag axis (U-30): the ACF's output, kept by every operation of it (they keep
+            // the time axis, which is the lag).
+            lag: self.kind == OpKind::Acf || parent.lag,
             // OFDM structure (M6): kept where the signal is still the same OFDM signal; LU / LG
             // are tagged with their sample rate, so after Resample they are not used as they
             // are. The frequency offset changes with frequency-moving operations.
@@ -1842,6 +1845,34 @@ mod tests {
         assert_eq!(r.op.params["sr_out"], json!(8061.58));
         assert_eq!(r.title, "q.wav ▸ Resample 8061.58 Hz");
         assert_eq!(g.children(root), ids);
+    }
+
+    /// U-30: the ACF's output has a lag axis, kept by the operations of it.
+    #[test]
+    fn acf_output_and_its_derivatives_have_a_lag_axis() {
+        let s = sig();
+        let sel = Selection::default().with_time(0, 4000);
+        let acf = Operation::new(OpKind::Acf)
+            .apply(&s, &sel, &SignalParams::default(), &no_progress)
+            .unwrap();
+        assert!(acf.params.lag);
+        let mut lp = Operation::new(OpKind::Lowpass);
+        lp.params.cutoff_hz = Some(500.0);
+        for op in [Operation::new(OpKind::Copy), lp] {
+            let d = op
+                .apply(
+                    &acf.signal,
+                    &Selection::default().with_time(0, 1000),
+                    &acf.params,
+                    &no_progress,
+                )
+                .unwrap();
+            assert!(d.params.lag, "{:?}", op.kind);
+        }
+        let d = Operation::new(OpKind::Copy)
+            .apply(&s, &sel, &SignalParams::default(), &no_progress)
+            .unwrap();
+        assert!(!d.params.lag);
     }
 
     #[test]

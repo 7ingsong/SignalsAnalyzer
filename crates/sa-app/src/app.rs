@@ -968,8 +968,10 @@ impl SaApp {
                     StartupOpen::Spectrum => self.handle_action(id, ViewAction::Spectrum),
                     StartupOpen::Wave => self.handle_action(id, ViewAction::OpenWave),
                     StartupOpen::Acf => {
-                        self.startup_acf_wave = true;
-                        self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)))
+                        let n = self.jobs.len();
+                        self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)));
+                        // Only while its job runs (a refused ACF leaves nothing to open).
+                        self.startup_acf_wave = self.jobs.len() > n;
                     }
                     StartupOpen::Ccf => self.handle_action(id, ViewAction::Ccf),
                     StartupOpen::PhasePlane => {
@@ -1157,13 +1159,9 @@ impl SaApp {
         let info = self.info_default;
         // The LPF cut-off follows the session's Br when the module opens: the window takes
         // it in its first `set_doc_params` (spec §3.3).
-        // The WaveForm of an ACF document is the ACF window (lag mode, U-30); a phase-detector
-        // output gets its Hz scale from the document's params.
-        let mode = if node.op.name == OpKind::Acf.name() {
-            WaveMode::Lag
-        } else {
-            WaveMode::Signal
-        };
+        // The WaveForm of an ACF document (or of a Copy / LPF … of one) is the ACF window
+        // (lag mode, U-30); a phase-detector output gets its Hz scale from the document's params.
+        let mode = wave_mode_of(node);
         let w = view.wave.get_or_insert_with(|| {
             let mut w = WaveView::new(id.0, &node.signal, mode);
             w.info = info;
@@ -1682,6 +1680,14 @@ impl SaApp {
                 && let Some(w) = self.fsks.iter_mut().find(|w| w.id == *replace)
             {
                 w.pd_pending = false;
+            }
+            // Screenshot `--open acf`: an ACF that failed or was cancelled opens no WaveForm
+            // later on another document.
+            if self.startup_acf_wave
+                && label.starts_with(OpKind::Acf.label())
+                && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
+            {
+                self.startup_acf_wave = false;
             }
             if let Some((w, kind)) = win
                 && !matches!(outcome, JobOutcome::Done(Ok(_)))
@@ -5013,6 +5019,16 @@ impl SaApp {
 /// Results of the ISD corrector (also reopened from a file with Signals Analyzer metadata)
 /// are re-timed and matched-filtered: clock recovery and RRC off, the constellation known,
 /// demodulated at once.
+/// The mode of a document's WaveForm (U-30): lag for the ACF's output and documents derived
+/// from it (`SignalParams::lag`; the op name covers ACF documents of older saved files).
+fn wave_mode_of(node: &sa_core::DocNode) -> WaveMode {
+    if node.params.lag || node.op.name == OpKind::Acf.name() {
+        WaveMode::Lag
+    } else {
+        WaveMode::Signal
+    }
+}
+
 fn apply_demod_hints(pp: &mut PhasePlaneWin, op: &sa_core::OpRecord) {
     let hints = sa_analysis::ops::demod_hints(op);
     pp.hints = hints.clone();
