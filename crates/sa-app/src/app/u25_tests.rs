@@ -235,7 +235,7 @@ fn closed_record_keeps_the_h_markers() {
         wave_h_fixed: None,
         sono: None,
         vmw_rows: None,
-        wave_refined: Vec::new(),
+        wave_refined: (None, Vec::new()),
     };
     assert!(r.a.apply_state(pd, &st));
     let view = &r.a.history.closed[&pd].record.view;

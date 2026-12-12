@@ -55,8 +55,10 @@ pub struct DocState {
     pub vmw_rows: Option<(f64, f64)>,
     /// Sub-sample refinements of the WF window's V markers `(sample, offset)` (U-23 Peak,
     /// V-15 VMW edge snap): carried with the markers so that Undo / Redo of a snap give the
-    /// exact dT back. Not an edit of its own (like the fixed H marker).
-    pub wave_refined: Vec<(usize, f64)>,
+    /// exact dT back, with the key of the correlation curve they were measured on (a step
+    /// restored after the curve changed drops them). Not an edit of its own (like the fixed
+    /// H marker).
+    pub wave_refined: (Option<usize>, Vec<(usize, f64)>),
 }
 
 /// Kind of an edit (coalescing groups only edits of one kind).
@@ -282,8 +284,12 @@ impl History {
         {
             *a0 = after.clone();
             *t0 = *at;
-            // The fixed H marker alone is not an edit (no step of its own).
-            let same = a0.selection == b0.selection && a0.wave_h == b0.wave_h && a0.sono == b0.sono;
+            // The fixed H marker and the markers' refinements alone are not edits (no step of
+            // their own): left out of the comparison.
+            let same = a0.selection == b0.selection
+                && a0.wave_h == b0.wave_h
+                && a0.vmw_rows == b0.vmw_rows
+                && a0.sono == b0.sono;
             if same {
                 // Back where it started: nothing to undo.
                 self.undo.pop_back();
@@ -521,7 +527,7 @@ mod tests {
             wave_h_fixed: None,
             sono: None,
             vmw_rows: None,
-            wave_refined: Vec::new(),
+            wave_refined: (None, Vec::new()),
         }
     }
 
@@ -627,6 +633,31 @@ mod tests {
         assert_eq!(h.depth(), (3, 0));
         // No change → nothing.
         assert!(!h.track(d, p, "a", 9.0));
+    }
+
+    /// A coalesced marker step whose V markers come back to the start but whose VMW row
+    /// markers changed is kept (V-12); one whose only other change is the refinements is
+    /// dropped (not an edit of its own, V-15).
+    #[test]
+    fn coalescing_back_to_start_keeps_row_marker_changes() {
+        let mut h = History::default();
+        let d = DocId(1);
+        h.track(d, st(10), "a", 0.0);
+        let mut moved = st(20);
+        moved.vmw_rows = Some((1.0, 2.0));
+        assert!(h.track(d, moved, "a", 1.0));
+        let mut back = st(10);
+        back.vmw_rows = Some((1.0, 2.0));
+        h.track(d, back, "a", 1.2);
+        assert_eq!(h.depth(), (1, 0), "row markers changed: the step stays");
+        // Refinements only: back to the start drops the step.
+        let mut h = History::default();
+        h.track(d, st(10), "a", 0.0);
+        assert!(h.track(d, st(20), "a", 1.0));
+        let mut back = st(10);
+        back.wave_refined = (Some(0), vec![(10, 0.25)]);
+        h.track(d, back, "a", 1.2);
+        assert_eq!(h.depth(), (0, 0), "refinements are no edit of their own");
     }
 
     #[test]

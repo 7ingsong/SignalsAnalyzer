@@ -243,7 +243,8 @@ fn v15_markers_on_samples_drop_stale_refinements() {
     let mut w = WaveView::new(1, &s, WaveMode::Signal);
     let mut sel = Selection::default().with_time(800, 1000);
     // Both markers carry snap fractions.
-    w.set_refinements(vec![(800, 0.25), (1000, -0.3)]);
+    let key = w.refinements().0;
+    w.set_refinements(key, vec![(800, 0.25), (1000, -0.3)]);
     // A new pair ending on 1000 (integer positions): 1000's fraction goes.
     let out = VmwOut {
         markers: Some((900, 1000)),
@@ -253,10 +254,10 @@ fn v15_markers_on_samples_drop_stale_refinements() {
     w.apply_vmw_markers(&mut sel, &out);
     assert_eq!(sel.time, Some((900, 1000)));
     assert_eq!(w.marker_dt(&sel), Some(100.0 / SR), "no stale fraction");
-    assert!(w.refinements().is_empty(), "{:?}", w.refinements());
+    assert!(w.refinements().1.is_empty(), "{:?}", w.refinements());
     // Locked 900 with a fraction, the pointer's marker on 800 (which had one): the locked one
     // keeps its fraction, the pointer's is on its sample.
-    w.set_refinements(vec![(900, 0.2), (800, 0.4)]);
+    w.set_refinements(key, vec![(900, 0.2), (800, 0.4)]);
     let out = VmwOut {
         markers: Some((900, 800)),
         marker_pos: Some((900.2, 800.0)),
@@ -276,4 +277,65 @@ fn v15_markers_on_samples_drop_stale_refinements() {
     w.apply_vmw_markers(&mut sel, &out);
     let (_, b) = w.marker_span(&sel).unwrap();
     assert!((b - 1234.6).abs() < 1e-12, "{b}");
+    // The pointer's marker rounded onto the locked sample: the locked fraction stays.
+    let mut sel = Selection::default().with_time(900, 1000);
+    w.set_refinements(key, vec![(900, 0.2)]);
+    let out = VmwOut {
+        markers: Some((900, 900)),
+        marker_pos: Some((900.2, 900.0)),
+        ..Default::default()
+    };
+    w.apply_vmw_markers(&mut sel, &out);
+    assert_eq!(sel.time, Some((900, 900)));
+    // (A zero-length pair has no span: the marker's own position.)
+    let p = w.marker_pos(900);
+    assert!((p - 900.2).abs() < 1e-12, "locked fraction kept: {p}");
+}
+
+/// V-15 (review): refinements restored by Undo were measured on CCF A; a CCF B computed
+/// since must not take them (the step's offsets carry A's key and are dropped).
+#[test]
+fn v15_undo_refinements_of_a_replaced_ccf_are_dropped() {
+    use super::tests::u23_periodic;
+    let x = u23_periodic();
+    let s = Signal::new(x.clone(), 8000.0, "x");
+    let overlay = |frag: (usize, usize)| {
+        let vals = sa_dsp::correlate::ccf(&x, frag, &sa_dsp::no_progress).unwrap();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag,
+        }
+    };
+    let mut win = Win {
+        ctx: egui::Context::default(),
+        time: 0.0,
+        w: WaveView::new(1, &s, WaveMode::Signal),
+        s: s.clone(),
+        sel: Selection::default().with_time(3995, 4860),
+    };
+    win.w.ccf = Some(overlay((4000, 4400)));
+    win.settle();
+    let mut sel = win.sel;
+    assert!(win.w.snap_markers(&mut sel, &s, None));
+    win.sel = sel;
+    win.frame(Vec::new());
+    assert!(win.w.has_refined(&win.sel), "snapped on CCF A");
+    // The state an Undo step holds (A's offsets with A's key).
+    let (key_a, list_a) = win.w.refinements();
+    let list_a = list_a.to_vec();
+    assert!(!list_a.is_empty());
+    // CCF B: the refinements go.
+    win.w.ccf = Some(overlay((8000, 8400)));
+    win.frame(Vec::new());
+    assert!(!win.w.has_refined(&win.sel), "new CCF");
+    // Undo writes A's state back: dropped, B is not A.
+    win.w.set_refinements(key_a, list_a.clone());
+    win.frame(Vec::new());
+    assert!(!win.w.has_refined(&win.sel), "stale A offsets on B");
+    // With the curve of now they are taken.
+    let key_b = win.w.refinements().0;
+    win.w.set_refinements(key_b, list_a);
+    assert!(win.w.has_refined(&win.sel));
 }

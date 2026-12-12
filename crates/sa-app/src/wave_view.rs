@@ -941,15 +941,21 @@ impl WaveView {
         self.hist.set_markers(m);
     }
 
-    /// Sub-sample refinements of the V markers `(sample, offset)` (Undo; U-23, V-15).
-    pub fn refinements(&self) -> &[(usize, f64)] {
-        &self.refined
+    /// Sub-sample refinements of the V markers `(sample, offset)` with the key of the
+    /// correlation curve they were measured on (Undo; U-23, V-15).
+    pub fn refinements(&self) -> (Option<usize>, &[(usize, f64)]) {
+        (self.refined_key, &self.refined)
     }
 
-    /// Set the refinements (Undo / Redo): those of samples no marker is on are dropped on the
-    /// next frame.
-    pub fn set_refinements(&mut self, r: Vec<(usize, f64)>) {
-        self.refined = r;
+    /// Set the refinements (Undo / Redo) measured on the curve `key`: dropped when that is not
+    /// the curve of now (a CCF computed / cleared since, U-23: stale offsets must not feed
+    /// Info, the Δt or VMW); those of samples no marker is on are dropped on the next frame.
+    pub fn set_refinements(&mut self, key: Option<usize>, r: Vec<(usize, f64)>) {
+        self.refined = if key == self.refined_key {
+            r
+        } else {
+            Vec::new()
+        };
     }
 
     /// Value of the fixed (red) H marker (Undo, sessions; D-20, U-25).
@@ -1385,7 +1391,10 @@ impl WaveView {
         *sel = sel.with_time(a, b);
         self.prune_refined(sel);
         if let Some((pa, pb)) = out.marker_pos {
-            for (k, pos) in [(a, pa), (b, pb)] {
+            // Both on one sample (the pointer's marker rounded onto the locked one): the
+            // first (the moved / locked marker's position) decides.
+            let n = if a == b { 1 } else { 2 };
+            for (k, pos) in [(a, pa), (b, pb)].into_iter().take(n) {
                 let off = pos - k as f64;
                 if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
                     self.set_refined(k, off);

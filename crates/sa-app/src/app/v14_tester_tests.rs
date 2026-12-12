@@ -595,7 +595,7 @@ fn v12_row_markers_undo_and_session() {
         wave_h_fixed: None,
         sono: None,
         vmw_rows: Some((2.0, 2.5)),
-        wave_refined: Vec::new(),
+        wave_refined: (None, Vec::new()),
     };
     assert!(r.a.apply_state(id, &ds));
     let view = &r.a.history.closed[&id].record.view;
