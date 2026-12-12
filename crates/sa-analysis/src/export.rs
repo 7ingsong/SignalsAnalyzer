@@ -226,7 +226,8 @@ pub fn freq_table(m: &FreqMeasurement, sr: f64) -> Table {
     t
 }
 
-/// ADP (B-2): the candidates, best first; `best` = 1 on the chosen one.
+/// ADP (B-2): the candidates (clock lines by score, then the other periodicities); `best` = 1
+/// on the chosen one; `kind` = what the line is taken for.
 pub fn adp_table(r: &AdpResult) -> Table {
     let mut t = Table::new(&[
         "rank",
@@ -237,6 +238,7 @@ pub fn adp_table(r: &AdpResult) -> Table {
         "uncertainty_bd",
         "detector",
         "both_detectors",
+        "kind",
         "best",
         "confidence",
     ]);
@@ -253,6 +255,7 @@ pub fn adp_table(r: &AdpResult) -> Table {
             opt(c.uncertainty),
             c.detector.name().into(),
             yes(c.both),
+            c.kind.name().into(),
             yes(best),
             if best {
                 num(r.confidence)
@@ -422,7 +425,7 @@ pub fn count_freqs_table(g: &GridFit, peaks: &[HistPeak], hz: bool) -> Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::measure::{BrCandidate, Detector};
+    use crate::measure::{BrCandidate, Detector, LineKind};
 
     fn round_trip(t: &Table) -> Table {
         let csv = t.to_csv();
@@ -475,22 +478,31 @@ mod tests {
             uncertainty: None,
             detector: det,
             both: true,
+            kind: LineKind::Clock,
         }
     }
 
     #[test]
     fn adp_table_round_trip() {
         let best = cand(2_400.000_123, Detector::Envelope);
+        let frame = BrCandidate {
+            kind: LineKind::BurstFrame,
+            ..cand(2.25, Detector::Envelope)
+        };
         let r = AdpResult {
             best: Some(best),
             confidence: 0.87,
-            candidates: vec![best, cand(1200.5, Detector::MfskClock)],
+            candidates: vec![best, cand(1200.5, Detector::MfskClock), frame],
+            periodicity: None,
+            activity: None,
             range: (0, 8000),
             band: (100.0, 3000.0),
             carriers_removed: Vec::new(),
         };
         let t = round_trip(&adp_table(&r));
-        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!(t.get(0, "kind"), Some("clock"));
+        assert_eq!(t.get(2, "kind"), Some("burst/frame period"));
         assert_eq!(t.num(0, "br_bd"), Some(2_400.000_123));
         assert_eq!(t.get(0, "best"), Some("1"));
         assert_eq!(t.num(0, "confidence"), Some(0.87));

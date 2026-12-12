@@ -526,13 +526,38 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 | ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
 | Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
-| Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
+| Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates sorted by score, each with its kind (clock or another periodicity); "No clock found" when no line is credible; **Set as Br** |
 | Measurement of Freq | popup menu | The strongest line in V × H, better than 0.01 Hz on clean tones, with SNR and accuracy; **Set as Br / Set as Carrier / Copy** |
 | Correction of BR | popup menu | Resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) |
 
 Every window has a **Params bar** with the current **Br** and **Carrier** and their source
 (measured, ADP or manual). Typing a value makes it manual. Derived windows inherit the
 parameters, and the History panel shows them.
+
+**Reading the ADP result** (B-2). Not every line of the clock detectors is a symbol clock.
+ADP tells each candidate line's kind, and Br is only ever taken from a **clock** line:
+
+* **burst/frame period**: the signal is switched on and off (bursts, TDMA frames) and the
+  line is that cycle: a deep line of the power envelope, fewer than 3 periods per burst, a
+  rate under 10 Bd seen by the envelope only, a rate under 1/150 of the occupied bandwidth,
+  or a multiple of such a rate in a comb of comparable lines. When the bursts last 50 ms or
+  more, ADP also searches for the clock inside the bursts only (the gaps are blanked);
+* **pulse train PRF**: the same, with pulses shorter than 5 ms or on less than 25 % of the
+  time (radar);
+* **mains hum**: an envelope line at 50 or 60 Hz;
+* **tone beat**: an envelope line explained by two steady tones of the band beating.
+
+The list is sorted clocks first, then by score; flagged lines are kept (up to 2) with a note.
+The confidence (0–1) grows with the line's SNR over the detection threshold, the number of
+symbol periods in the time the signal is on (full at 100), the agreement of the two detectors,
+and the margin over unrelated lines; a crowd of comparable lines (OFDM, noise) or a comb with
+an ambiguous fundamental lowers it, and a rate commensurate with steady tone lines
+(integer-index FSK) is capped at 0.45. Below 0.1 the result is **No clock found** and the
+strongest periodicity is shown instead, with its kind, so you can tell a burst cycle from a
+clock too weak to trust. Steady tones only (their lines hold 90 % of the band's power and
+their beat is the strongest line) also give **No clock found**. The CLI (`sa measure adp`) prints the same, plus a `bursts:` line
+(time on, typical burst length) when the signal is bursty. With `--br-range` you assert where
+Br is: lines inside the range are not flagged as burst/frame periods or pulse trains.
 
 ### WaveForm window
 

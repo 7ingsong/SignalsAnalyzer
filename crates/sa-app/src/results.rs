@@ -2,7 +2,7 @@
 //! "Set as Carrier" (G-5, B-4) and "Copy".
 
 use eframe::egui::{self, Color32, RichText};
-use sa_analysis::measure::{AdpResult, FreqMeasurement};
+use sa_analysis::measure::{AdpResult, FreqMeasurement, LineKind};
 use sa_core::format::format_mmss;
 use sa_core::{DocId, ParamSource};
 
@@ -99,7 +99,18 @@ impl ResultWin {
                     r.confidence,
                     b.detector.name()
                 ),
-                None => "ADP: no clock line found".into(),
+                None => match r.periodicity {
+                    Some(p) if p.kind != LineKind::Clock => format!(
+                        "ADP: no clock found; strongest periodicity {:.6} Hz ({})",
+                        p.br,
+                        p.kind.note()
+                    ),
+                    Some(p) => format!(
+                        "ADP: no clock found; strongest periodicity {:.6} Hz (a weak clock line)",
+                        p.br
+                    ),
+                    None => "ADP: no clock found".into(),
+                },
             },
         }
     }
@@ -259,9 +270,20 @@ impl ResultWin {
                     }
                     None => {
                         ui.label(
-                            RichText::new("No clock line found")
+                            RichText::new("No clock found")
                                 .color(crate::ui_kit::error_text(ui.visuals())),
                         );
+                        if let Some(p) = r.periodicity {
+                            ui.label(format!(
+                                "Strongest periodicity {:.6} Hz (period {:.3} ms): {}",
+                                p.br,
+                                1000.0 / p.br,
+                                match p.kind {
+                                    LineKind::Clock => "a clock line too weak to trust",
+                                    k => k.note(),
+                                }
+                            ));
+                        }
                     }
                 }
                 ui.label(
@@ -294,11 +316,19 @@ impl ResultWin {
                                     .map(|s| format!("{s:.1} dB"))
                                     .unwrap_or_else(|| "-".into()),
                             );
-                            ui.label(format!(
-                                "{}{}",
+                            let det = ui.label(format!(
+                                "{}{}{}",
                                 c.detector.name(),
-                                if c.both { " +" } else { "" }
+                                if c.both { " +" } else { "" },
+                                if c.kind == LineKind::Clock {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", c.kind.name())
+                                }
                             ));
+                            if c.kind != LineKind::Clock {
+                                det.on_hover_text(c.kind.note());
+                            }
                             if ui.small_button("Set as Br").clicked() {
                                 pick = Some(c.br);
                             }

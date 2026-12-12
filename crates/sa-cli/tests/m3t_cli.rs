@@ -105,11 +105,13 @@ fn measure_json_schema_and_library_parity() {
     assert_eq!(
         keys(&v),
         [
+            "activity",
             "band",
             "best",
             "candidates",
             "carriers_removed",
             "confidence",
+            "periodicity",
             "range"
         ]
     );
@@ -119,6 +121,7 @@ fn measure_json_schema_and_library_parity() {
             "both",
             "br",
             "detector",
+            "kind",
             "prominence_db",
             "score_db",
             "snr_db",

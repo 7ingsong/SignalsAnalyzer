@@ -4,6 +4,13 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+- **ADP tells a symbol clock from other periodicities** (B-2). Burst cycles, TDMA frames, radar PRFs, 50/60 Hz hum and the beat of two steady tones were returned as Br. Every candidate now has a kind (clock, burst/frame period, pulse train PRF, mains hum, tone beat; GUI grid, `sa measure adp`, JSON `kind`, CSV column `kind`): a line is flagged when it is a deep line of the power envelope or has fewer than 3 periods per burst (on/off activity in 1 ms blocks), lies under 10 Bd (envelope only) or under OBW/150, is 50/60 Hz on the envelope only, is explained by the beat of stationary lines of the band, or is a member of the comb of such a periodicity. Br is the best-scoring clock line; the list is sorted clocks first, then by score (a 1800 Bd line was chosen over a stronger line before). For bursts of 50 ms or more the detectors also run inside the bursts only, so the clock of a bursty PSK is found under its burst cycle. When `--br-range` / min–max Br is given, lines inside it are not flagged as burst or pulse periods.
+- **ADP confidence is calibrated** (B-2): it follows the line's SNR over the detection threshold, the number of symbol periods while the signal is on (full at 100), agreement of the two detectors and the margin over unrelated lines (harmonics, sidelines and the other detector's view of the same line are not rivals); a crowd of comparable lines lowers it. The 0.45 cap for a rate commensurate with steady tones no longer applies to the MFSK-clock detector's lines. Below 0.1, or for steady tones only (90 % of the power in stationary lines and their beat the strongest line), ADP reports **no clock found** and shows the strongest periodicity with its kind (CLI `strongest periodicity: …`, JSON `periodicity`); the CLI also prints a `bursts:` line (time on, typical burst) for bursty signals (JSON `activity`).
+
+### Fixed
+- **ADP finds high symbol rates near Fs/4…Fs/2** (B-2): 2400 Bd at 11025 Hz (PSK and MSK) was missed or replaced by a sub-multiple. The harmonic bonus only counts harmonics inside the band (capped at 6 dB, none in a forest of lines), and the MSK X² line pair is also found as a line and its mirror about the band centre when the strict pair test fails. An X² pair spaced a multiple of another clock line (the tone pair of an FSK with 2h integer, e.g. 1700 Hz for 100 Bd with an 850 Hz shift) ranks below that line. In wideband signals whose best low line is a frame rate (GSM-like), the clock found by the search from OBW/4 (or its strong sub-harmonic) is ranked first.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

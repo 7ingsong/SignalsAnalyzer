@@ -1,0 +1,430 @@
+//! B-2 ADP: the result is the best-scoring symbol clock, periodicities that are not Br (burst /
+//! frame cycles, the PRF of a pulse train, mains hum, the beat of two tones) are flagged and
+//! never chosen, the confidence follows the line's strength, and a high Br near Fs/4…Fs/2
+//! (2400 Bd at 11025 Hz) is found. Synthetic signals from `sa-gen` with known parameters.
+
+use sa_analysis::measure::{AdpParams, AdpResult, BrCandidate, LineKind, adp};
+use sa_core::{Samples, Selection, Signal};
+use sa_dsp::no_progress;
+
+fn run(x: Samples, sr: f64, band: Option<(f64, f64)>) -> AdpResult {
+    let sel = match band {
+        Some((lo, hi)) => Selection::default().with_freq(lo, hi),
+        None => Selection::default(),
+    };
+    adp(
+        &Signal::new(x, sr, "x"),
+        &sel,
+        &AdpParams::default(),
+        &no_progress,
+    )
+    .unwrap()
+}
+
+fn show(r: &AdpResult) -> String {
+    format!(
+        "best {:?} conf {:.2} periodicity {:?} activity {:?}\n{}",
+        r.best.map(|b| b.br),
+        r.confidence,
+        r.periodicity.map(|p| (p.br, p.kind)),
+        r.activity.as_ref().map(|a| (a.duty, a.median_on_s)),
+        r.candidates
+            .iter()
+            .map(|c| format!(
+                "  {:.4} score {:.1} prom {:.1} {:?}{} {:?}",
+                c.br,
+                c.score_db,
+                c.prominence_db,
+                c.detector,
+                if c.both { "+" } else { "" },
+                c.kind
+            ))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+fn near(a: f64, b: f64, rel: f64) -> bool {
+    ((a - b) / b).abs() < rel
+}
+
+/// Clock candidates come first, sorted by score; the best is the first of them.
+fn check_order(r: &AdpResult) {
+    let clocks: Vec<&BrCandidate> = r
+        .candidates
+        .iter()
+        .take_while(|c| c.kind == LineKind::Clock)
+        .collect();
+    assert!(
+        r.candidates[clocks.len()..]
+            .iter()
+            .all(|c| c.kind != LineKind::Clock),
+        "clocks first: {}",
+        show(r)
+    );
+    for w in clocks.windows(2) {
+        assert!(w[0].score_db >= w[1].score_db, "sorted: {}", show(r));
+    }
+    if let Some(b) = r.best {
+        assert_eq!(Some(&b), r.candidates.first(), "{}", show(r));
+    }
+}
+
+fn fsk(sr: f64, fc: f64, shift: f64, baud: f64, secs: f64, seed: u64) -> Samples {
+    sa_gen::fsk(&sa_gen::FskParams {
+        sample_rate: sr,
+        carrier: fc,
+        shift,
+        levels: 2,
+        baud,
+        len: (secs * sr) as usize,
+        amp: 0.3,
+        complex: false,
+        seed,
+    })
+}
+
+fn psk(
+    sr: f64,
+    fc: f64,
+    baud: f64,
+    c: sa_gen::Constellation,
+    pulse: sa_gen::Pulse,
+    secs: f64,
+    seed: u64,
+) -> Samples {
+    sa_gen::shaped(&sa_gen::ShapedParams {
+        constellation: c,
+        pulse,
+        sample_rate: sr,
+        carrier: fc,
+        baud,
+        len: (secs * sr) as usize,
+        amp: 0.3,
+        complex: false,
+        seed,
+    })
+}
+
+fn msk(sr: f64, fc: f64, baud: f64, secs: f64, seed: u64) -> Samples {
+    sa_gen::msk(&sa_gen::MskParams {
+        sample_rate: sr,
+        carrier: fc,
+        baud,
+        len: (secs * sr) as usize,
+        amp: 0.3,
+        bt: None,
+        complex: false,
+        seed,
+    })
+}
+
+/// `x` (real) multiplied by an on/off gate: on for `on_s` every `period_s`, 2 ms ramps.
+fn bursts(x: &Samples, sr: f64, period_s: f64, on_s: f64) -> Samples {
+    let v = x.as_real().unwrap();
+    let ramp = 2e-3;
+    let g: Vec<f32> = v
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let t = (i as f64 / sr) % period_s;
+            let w = if t >= on_s {
+                0.0
+            } else {
+                (t / ramp).min((on_s - t) / ramp).min(1.0)
+            };
+            (f64::from(s) * w) as f32
+        })
+        .collect();
+    g.into()
+}
+
+/// Name, signal, sample rate, H band, true Br.
+type Case = (&'static str, Samples, f64, (f64, f64), f64);
+
+#[test]
+fn clean_clocks_are_found_with_high_confidence() {
+    let cases: Vec<Case> = vec![
+        (
+            "FSK-2 75 Bd shift 170",
+            fsk(8000.0, 1800.0, 170.0, 75.0, 20.0, 1),
+            8000.0,
+            (1600.0, 2000.0),
+            75.0,
+        ),
+        (
+            "FSK-2 100 Bd shift 850",
+            fsk(8000.0, 1800.0, 850.0, 100.0, 15.0, 2),
+            8000.0,
+            (1250.0, 2350.0),
+            100.0,
+        ),
+        (
+            "QPSK RRC 1200 Bd",
+            psk(
+                8000.0,
+                1800.0,
+                1200.0,
+                sa_gen::Constellation::Qpsk,
+                sa_gen::Pulse::rrc(0.35),
+                5.0,
+                3,
+            ),
+            8000.0,
+            (1000.0, 2600.0),
+            1200.0,
+        ),
+        (
+            "8-PSK RRC 2400 Bd at 11025 Hz",
+            psk(
+                11025.0,
+                1800.0,
+                2400.0,
+                sa_gen::Constellation::Psk8,
+                sa_gen::Pulse::rrc(0.2),
+                5.0,
+                4,
+            ),
+            11025.0,
+            (250.0, 3400.0),
+            2400.0,
+        ),
+        (
+            "BPSK 2400 Bd at 11025 Hz",
+            psk(
+                11025.0,
+                1800.0,
+                2400.0,
+                sa_gen::Constellation::Bpsk,
+                sa_gen::Pulse::rrc(0.35),
+                5.0,
+                5,
+            ),
+            11025.0,
+            (200.0, 3400.0),
+            2400.0,
+        ),
+        (
+            "MSK 1200 Bd",
+            msk(8000.0, 1800.0, 1200.0, 5.0, 6),
+            8000.0,
+            (1000.0, 2600.0),
+            1200.0,
+        ),
+        (
+            "MSK 2400 Bd at 11025 Hz",
+            msk(11025.0, 1800.0, 2400.0, 5.0, 7),
+            11025.0,
+            (500.0, 3200.0),
+            2400.0,
+        ),
+    ];
+    let mut fails = Vec::new();
+    for (name, x, sr, band, br) in cases {
+        let x = sa_gen::add_awgn(&x, 25.0, 11);
+        let r = run(x, sr, Some(band));
+        println!("{name}: {}", show(&r));
+        check_order(&r);
+        match r.best {
+            Some(b) if near(b.br, br, 1e-4) && r.confidence >= 0.6 => {}
+            _ => fails.push(format!("{name}: {}", show(&r))),
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The upper X² line of MSK near Fs/2 is cut by the record's anti-alias roll-off (−20 dB):
+/// the pair is still found from the line the pair's centre predicts.
+#[test]
+fn msk_2400_at_11025_with_rolloff() {
+    let sr = 11025.0;
+    let x = msk(sr, 1800.0, 2400.0, 6.0, 8);
+    let taps = sa_dsp::fir::lowpass(2150.0 / sr, 400.0 / sr, 60.0);
+    let y = sa_dsp::fir::Fir::from_real(&taps)
+        .filter_real(x.as_real().unwrap(), &no_progress)
+        .unwrap();
+    let y = sa_gen::add_awgn(&Samples::from(y), 30.0, 12);
+    let r = run(y, sr, Some((500.0, 3200.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert!(near(b.br, 2400.0, 1e-4), "{}", show(&r));
+}
+
+/// SITOR-like: FSK-2 at 100 Bd in bursts of 210 ms every 450 ms. The burst cycle (2.22 Hz)
+/// and its low harmonics are flagged, never the result.
+#[test]
+fn bursty_fsk_burst_cycle_is_not_br() {
+    let sr = 8000.0;
+    let x = bursts(&fsk(sr, 1700.0, 170.0, 100.0, 15.0, 21), sr, 0.45, 0.21);
+    let x = sa_gen::add_awgn(&x, 25.0, 22);
+    let r = run(x, sr, Some((1500.0, 1900.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    let act = r.activity.as_ref().expect("bursts detected");
+    assert!(
+        (act.median_on_s - 0.21).abs() < 0.02,
+        "burst length {}",
+        act.median_on_s
+    );
+    for c in &r.candidates {
+        if c.br < 10.0 {
+            assert_ne!(c.kind, LineKind::Clock, "{}", show(&r));
+        }
+    }
+    if let Some(b) = r.best {
+        assert!(near(b.br, 100.0, 1e-3), "{}", show(&r));
+    }
+    let cycle = r
+        .candidates
+        .iter()
+        .chain(r.periodicity.iter())
+        .find(|c| near(c.br, 1.0 / 0.45, 1e-2));
+    if let Some(c) = cycle {
+        assert_eq!(c.kind, LineKind::BurstFrame, "{}", show(&r));
+    }
+}
+
+/// QPSK 1200 Bd in 300 ms bursts every 500 ms: the clock inside the bursts is the result.
+#[test]
+fn bursty_psk_finds_the_clock_inside_the_bursts() {
+    let sr = 8000.0;
+    let x = psk(
+        sr,
+        1800.0,
+        1200.0,
+        sa_gen::Constellation::Qpsk,
+        sa_gen::Pulse::rrc(0.35),
+        10.0,
+        31,
+    );
+    let x = sa_gen::add_awgn(&bursts(&x, sr, 0.5, 0.3), 25.0, 32);
+    let r = run(x, sr, Some((1000.0, 2600.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert!(near(b.br, 1200.0, 1e-4), "{}", show(&r));
+    assert!(r.confidence >= 0.5, "{}", show(&r));
+}
+
+/// A pulse train (1 ms tone pulses, PRF 150 Hz): no clock; the PRF is the periodicity.
+#[test]
+fn pulse_train_prf_is_not_br() {
+    let sr = 11025.0;
+    let n = (8.0 * sr) as usize;
+    let tone = sa_gen::tone(sr, n, 1500.0, 0.5, 0.0);
+    let x = bursts(&tone, sr, 1.0 / 150.0, 1e-3);
+    let x = sa_gen::add_awgn(&x, 20.0, 41);
+    let r = run(x, sr, None);
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(r.best.is_none(), "{}", show(&r));
+    let p = r.periodicity.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert_eq!(p.kind, LineKind::PulseTrain, "{}", show(&r));
+    assert!(
+        near(p.br, 150.0, 1e-3) || (p.br / 150.0 - (p.br / 150.0).round()).abs() < 1e-3,
+        "{}",
+        show(&r)
+    );
+}
+
+/// With a user-given Br range the user asserts the rate is there: the same pulse train's PRF
+/// is then the result (as an on/off keyed signal measured on purpose).
+#[test]
+fn user_range_is_not_flagged_as_gating() {
+    let sr = 11025.0;
+    let n = (8.0 * sr) as usize;
+    let tone = sa_gen::tone(sr, n, 1500.0, 0.5, 0.0);
+    let x = sa_gen::add_awgn(&bursts(&tone, sr, 1.0 / 150.0, 1e-3), 20.0, 41);
+    let params = AdpParams {
+        min_br: Some(100.0),
+        max_br: Some(200.0),
+        ..AdpParams::default()
+    };
+    let r = adp(
+        &Signal::new(x, sr, "x"),
+        &Selection::default(),
+        &params,
+        &no_progress,
+    )
+    .unwrap();
+    println!("{}", show(&r));
+    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert!(near(b.br, 150.0, 1e-3), "{}", show(&r));
+    assert_eq!(b.kind, LineKind::Clock);
+}
+
+/// Noise with 50 Hz amplitude modulation (mains hum): flagged, not a Br.
+#[test]
+fn mains_hum_is_not_br() {
+    let sr = 8000.0;
+    let n = (20.0 * sr) as usize;
+    let noise = sa_gen::white_noise(n, 0.1, false, 51);
+    let v = noise.as_real().unwrap();
+    let x: Vec<f32> = v
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let t = i as f64 / sr;
+            (f64::from(s) * (1.0 + 0.2 * (std::f64::consts::TAU * 50.0 * t).cos())) as f32
+        })
+        .collect();
+    let r = run(x.into(), sr, Some((300.0, 3300.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(
+        r.best.is_none_or(|b| !near(b.br, 50.0, 5e-3)),
+        "{}",
+        show(&r)
+    );
+    let hum = r
+        .candidates
+        .iter()
+        .find(|c| near(c.br, 50.0, 5e-3))
+        .unwrap_or_else(|| panic!("the hum line is listed: {}", show(&r)));
+    assert_eq!(hum.kind, LineKind::MainsHum, "{}", show(&r));
+}
+
+/// Two steady tones: their beat is no clock.
+#[test]
+fn tone_beat_is_not_br() {
+    let sr = 8000.0;
+    for (f2, a2) in [(1800.0, 0.3), (1800.0, 0.075), (2319.5, 0.15)] {
+        let x = sa_gen::multitone(sr, 80_000, &[(1500.0, 0.3, 0.0), (f2, a2, 0.4)]);
+        let x = sa_gen::add_awgn(&x, 30.0, 61);
+        let r = run(x, sr, Some((1000.0, 2600.0)));
+        println!("{f2} {a2}: {}", show(&r));
+        check_order(&r);
+        assert!(r.best.is_none(), "{f2} {a2}: {}", show(&r));
+        if let Some(c) = r.candidates.iter().find(|c| near(c.br, f2 - 1500.0, 2e-3)) {
+            assert_eq!(c.kind, LineKind::ToneBeat, "{f2} {a2}: {}", show(&r));
+        }
+    }
+}
+
+/// A slow reversal FSK (5 Bd) is a clean T-7 clock, not a frame period.
+#[test]
+fn slow_fsk_reversals_are_a_clock() {
+    let sr = 8000.0;
+    let n = (8.0 * sr) as usize;
+    // Reversals 1010…: the tone switches every 0.2 s (phase-continuous).
+    let mut ph = 0.0f64;
+    let x: Vec<f32> = (0..n)
+        .map(|i| {
+            let f = if ((i as f64 / sr * 5.0) as u64).is_multiple_of(2) {
+                1100.0
+            } else {
+                1270.0
+            };
+            ph += std::f64::consts::TAU * f / sr;
+            (0.3 * ph.cos()) as f32
+        })
+        .collect();
+    let x = sa_gen::add_awgn(&Samples::from(x), 25.0, 71);
+    let r = run(x, sr, Some((1050.0, 1320.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert!(near(b.br, 5.0, 1e-3), "{}", show(&r));
+    assert!(r.confidence >= 0.3, "{}", show(&r));
+}
