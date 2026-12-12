@@ -11,8 +11,9 @@
 //!   synchronously, so the envelope has a clock line).
 //! * **Bandwidth and channel count**: the occupied band (above the dB midpoint, at most 10 dB below the level, between the
 //!   floor and the signal level); SA's formula `BW = (N − 1)·dF + 2·Br` gives
-//!   `N = (BW − 2·Br)/dF + 1`, and the tones of the comb grid (phase of the comb) above the
-//!   threshold are counted directly.
+//!   `N = (BW − 2·Br)/dF + 1`, and the tones of the comb grid (phase of the comb) are counted
+//!   directly: from the outermost grid points above the threshold, every grid point between
+//!   them whose level (maximum within ±dF/4) is [`TONE_OVER_FLOOR_DB`] above the floor.
 //! * **Plausibility**: the comb *contrast* — mean level on the tone grid minus the mean level
 //!   halfway between the tones, dB — is the quality figure (white noise: ≈ 0 dB; a keyed tone
 //!   comb: ≳ 3 dB, deeper the narrower the tones are against their spacing — MT63's windowed
@@ -88,6 +89,10 @@ pub struct PseudoOfdmResult {
     /// Why the result is weak or implausible.
     pub warnings: Vec<String>,
 }
+
+/// A grid point between the comb's outer tones counts as a channel this far above the
+/// spectrum floor (the 10th percentile of the band), dB.
+pub const TONE_OVER_FLOOR_DB: f64 = 3.0;
 
 /// Comb contrast below which the "comb" is not a tone comb, dB.
 pub const MIN_CONTRAST_DB: f64 = 2.0;
@@ -241,22 +246,48 @@ pub fn pseudo_ofdm(
         ci += v * ph.sin();
     }
     let f0 = (ci.atan2(cr) / std::f64::consts::TAU * spacing).rem_euclid(spacing);
-    let mut tones = Vec::new();
+    // Tones: the level of each grid point is the maximum within ±dF/4 (a short fragment's
+    // spectrum scatters by a few dB from bin to bin, and the grid may drift by a bin over
+    // many tones). The comb's ends are the outermost grid points above the occupied-band
+    // threshold; between them every grid point at least TONE_OVER_FLOOR_DB above the floor
+    // is a channel (a keyed tone idle or faded during a short fragment still is one — the
+    // span is what BW = (N − 1)·dF + 2·Br measures).
+    let peak_near = |f: f64| -> Option<f32> {
+        let lo = spec.bin_of(f - spacing / 4.0).ceil().max(0.0) as usize;
+        let hi = (spec.bin_of(f + spacing / 4.0).floor().max(0.0) as usize).min(spec.db.len() - 1);
+        (lo <= hi).then(|| {
+            spec.db[lo..=hi]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max)
+        })
+    };
+    let mut grid: Vec<(f64, f32)> = Vec::new();
     let mut k = ((occ_band.0 - f0) / spacing).floor() as i64 - 1;
     loop {
         let f = f0 + k as f64 * spacing;
         if f > occ_band.1 + spacing {
             break;
         }
-        if let Some(v) = spec.level_at(f)
-            && v > thr
-            && f >= band.0
+        if f >= band.0
             && f <= band.1
+            && let Some(v) = peak_near(f)
         {
-            tones.push(f);
+            grid.push((f, v));
         }
         k += 1;
     }
+    let tones: Vec<f64> = match (
+        grid.iter().position(|g| g.1 > thr),
+        grid.iter().rposition(|g| g.1 > thr),
+    ) {
+        (Some(i0), Some(i1)) => grid[i0..=i1]
+            .iter()
+            .filter(|g| f64::from(g.1) >= f64::from(floor) + TONE_OVER_FLOOR_DB)
+            .map(|g| g.0)
+            .collect(),
+        _ => Vec::new(),
+    };
     // Br from the envelope (classical ADP).
     let adp = crate::measure::adp(
         sig,

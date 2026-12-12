@@ -245,9 +245,10 @@ filter` followed by `sa demod`:
 sa demod psk rec.wav --t 2:22 --f 1797:1897 --fc 1847.4 --br 100 --n-ary 2
 ```
 
-When the symbols look like noise (wrong Fc / Br / band, or not this modulation) the
-decision-free MER estimate is at its −10 dB floor; this is reported as `no constellation
-found: MER below -10 dB` with the decision-directed value, not as a measured MER (JSON
+When the symbols look like noise (wrong Fc / Br / band, or not this modulation) — no carrier
+lock and the decision-free (M2M4) signal power not significantly above zero (2.5 standard
+deviations of its value on noise), or at its −10 dB floor — the result is reported as `no
+constellation found` with the decision-directed value, not as a measured MER (JSON
 `stats.mer_floor`, `stats.mer_dd_db`).
 
 `--isd KEY=VALUE` runs the ISD corrector first and then demodulates the corrected signal (the

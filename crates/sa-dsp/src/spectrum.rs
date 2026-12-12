@@ -365,6 +365,7 @@ impl PowerSpectrum {
     ///   skirts) and, for a real signal, of 0 Hz (DC offset, sub-audio drift) are skipped,
     ///   also inside a given `band` that reaches them — an I/Q signal keeps its 0 Hz line (the
     ///   carrier tuned to the centre, or LO leakage: a line either way);
+    /// * with prominence ranking peaks below [`NUMERIC_NOISE_DB`] are skipped (numerical noise);
     /// * with level ranking only peaks with a positive prominence count (a bin that is no
     ///   higher than its surroundings is not a line);
     /// * a *sub-peak* of an accepted stronger peak — no dip of at least [`SUB_PEAK_DIP_DB`]
@@ -390,7 +391,11 @@ impl PowerSpectrum {
         let cands = self.peaks_by(usize::MAX, band, Some(0.0), ranking, min_prom);
         let sep = 4.0 * self.sample_rate / self.seg_len.max(1) as f64;
         let mut out: Vec<SpectralPeak> = Vec::new();
-        for c in cands.into_iter().filter(|c| keep(c.freq)) {
+        // Prominence ranking: bumps of the numerical noise (the spectrum of digital silence or
+        // of a filter's stop band, far below any recorded signal) are no lines.
+        let audible =
+            |c: &SpectralPeak| ranking == PeakRanking::Level || c.level_db >= NUMERIC_NOISE_DB;
+        for c in cands.into_iter().filter(|c| keep(c.freq) && audible(c)) {
             let distinct = out.iter().all(|o| {
                 if (o.freq - c.freq).abs() < sep {
                     return false;
@@ -473,6 +478,10 @@ impl PowerSpectrum {
 /// A weaker peak is a separate line only when the spectrum between it and a stronger one
 /// dips at least this far below it, dB ([`PowerSpectrum::clean_peaks`]).
 pub const SUB_PEAK_DIP_DB: f64 = 3.0;
+
+/// [`PowerSpectrum::clean_peaks`] with prominence ranking skips peaks below this level, dB
+/// (numerical noise: an f32 record's quantization is ≈ −150 dB, 24-bit PCM −144 dB).
+pub const NUMERIC_NOISE_DB: f64 = -120.0;
 
 /// Occupied bandwidth ([`PowerSpectrum::occupied_bandwidth`]): `(low, high)` edges in Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -738,6 +747,29 @@ mod tests {
         );
         assert!((o.x10_db.1 - o.x10_db.0 - 1000.0).abs() < 20.0, "{o:?}");
         assert!(s.occupied_bandwidth(Some((100.0, 100.5))).is_none());
+    }
+
+    /// Prominence ranking skips lines in the numerical noise (below −120 dB); level ranking
+    /// still lists them.
+    #[test]
+    fn clean_peaks_skip_numerical_noise() {
+        let sr = 8000.0;
+        let n = 8000 * 2;
+        let x = sa_gen::tone(sr, n, 1000.0, 1e-7, 0.0);
+        let s = welch(
+            &x,
+            (0, n),
+            sr,
+            &params(4096, WindowKind::BlackmanHarris),
+            &no_progress,
+        )
+        .unwrap();
+        let p = s.clean_peaks(3, None, PeakRanking::Prominence);
+        assert!(p.iter().all(|q| q.level_db >= NUMERIC_NOISE_DB), "{p:?}");
+        assert!(p.iter().all(|q| (q.freq - 1000.0).abs() > 5.0), "{p:?}");
+        let p = s.clean_peaks(3, None, PeakRanking::Level);
+        assert!((p[0].freq - 1000.0).abs() < 2.0, "{p:?}");
+        assert!(p[0].level_db < NUMERIC_NOISE_DB, "{p:?}");
     }
 
     /// An I/Q signal keeps its 0 Hz line (a carrier at the centre), a real one skips DC.

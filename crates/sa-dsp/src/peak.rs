@@ -96,7 +96,7 @@ fn strongest_peaks(
     sep: usize,
     n: usize,
 ) -> Vec<LagPeak> {
-    if r.len() < 3 {
+    if n == 0 || r.len() < 3 {
         return Vec::new();
     }
     let mut cand: Vec<LagPeak> = (1..r.len() - 1)
@@ -130,7 +130,7 @@ fn strongest_peaks(
 /// first local minimum), at least as far apart as that lobe is wide (≥ 2 samples), best
 /// first — the ACF peak panel of the app and `sa op acf --peaks`.
 pub fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
-    if r.len() < 4 {
+    if n == 0 || r.len() < 4 {
         return Vec::new();
     }
     let mut k0 = 1;
@@ -146,7 +146,7 @@ pub fn lag_peaks(r: &[f32], n: usize) -> Vec<LagPeak> {
 /// apart as the lobe's half width (≥ 2 samples), best first. The lag of a peak relative to
 /// the fragment is `lag − at` (`sa op ccf --peaks`).
 pub fn ccf_peaks(c: &[f32], at: usize, n: usize) -> Vec<LagPeak> {
-    if c.len() < 4 || at >= c.len() {
+    if n == 0 || c.len() < 4 || at >= c.len() {
         return Vec::new();
     }
     let mut l = at;

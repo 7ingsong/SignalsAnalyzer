@@ -2287,11 +2287,11 @@ pub fn density_image(
 }
 
 /// The MER of the status-bar tooltip (P-20): at the floor of the decision-free estimate
-/// (`mer_floor`: noise, or no constellation found) `MER < −10 dB (no constellation found)`
-/// instead of a measured-looking `MER −10.00 dB`.
+/// (`mer_floor`: noise, or no constellation found) `MER — (no constellation found)`
+/// instead of a measured-looking value.
 fn mer_text(mer_db: f64, mer_floor: bool) -> String {
     if mer_floor {
-        "MER < −10 dB (no constellation found)".into()
+        "MER — (no constellation found)".into()
     } else {
         format!("MER {mer_db:.2} dB")
     }
@@ -2304,7 +2304,7 @@ mod tests {
         assert_eq!(super::mer_text(12.345, false), "MER 12.35 dB");
         assert_eq!(
             super::mer_text(-10.0, true),
-            "MER < −10 dB (no constellation found)"
+            "MER — (no constellation found)"
         );
     }
 

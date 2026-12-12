@@ -1571,12 +1571,11 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         // The M2M4 floor is no measurement: say what it means.
         writeln!(
             out,
-            "PhasePlane {}: {} symbols, no constellation found: MER below {:.0} dB (the \
-             decision-free estimate sees noise; decision-directed {:.2} dB is biased without \
-             lock)",
+            "PhasePlane {}: {} symbols, no constellation found: no carrier lock and no signal \
+             power above the noise in the decision-free estimate (decision-directed {:.2} dB is \
+             biased without lock)",
             r.constellation.describe(),
             st.symbols,
-            phaseplane::M2M4_FLOOR_DB,
             st.mer_dd_db
         )?;
         writeln!(
@@ -1702,10 +1701,18 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
     // --t on an operation that processes the whole record (Filter, Shift, Resample…): cut the
     // V fragment first, as the detectors do; time 0 of the result is A.
     let mut cut: Option<(usize, usize)> = None;
-    if a.time.is_some() && !op.kind.uses_time() {
-        let t = sel
-            .time_clamped(len)
-            .context("the V interval (--t) is empty or outside the record")?;
+    // An empty or wholly outside --t is an error for every operation (the operations that
+    // use the selection would otherwise fall back to the whole record).
+    let given_t = match a.time {
+        Some(_) => Some(
+            sel.time_clamped(len)
+                .context("the V interval (--t) is empty or outside the record")?,
+        ),
+        None => None,
+    };
+    if let Some(t) = given_t
+        && !op.kind.uses_time()
+    {
         if t != (0, len) {
             let c = Operation::new(sa_analysis::OpKind::Copy)
                 .apply(
