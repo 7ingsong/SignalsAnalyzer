@@ -3148,9 +3148,6 @@ pub enum RejectReason {
         /// Br of the pair (Bd).
         br: f64,
     },
-    /// A weak line at z^N's DC of a real record taken over its whole band (carrier sr/4):
-    /// the noise at 0 and sr/2 folded by the even power, no carrier.
-    EdgeAlias,
     /// An X² / X⁴ line pair whose centre is no MSK hump: the spectrum within ±1.5·Br of the
     /// centre is less than [`MSK_CONTRAST_DB`] above the spectrum 1.5–4·Br away. Two signals
     /// on close carriers (two 1200 Bd BPSK 40 Hz apart: X² lines 80 Hz apart without a centre
@@ -3236,10 +3233,6 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "line pair implying Br {br:.3} is no MSK pair: the plain spectrum is a line \
                  comb (periodic data)"
-            ),
-            RejectReason::EdgeAlias => write!(
-                f,
-                "a weak line at sr/4: the band edges 0 and sr/2 folded by the power, no carrier"
             ),
             RejectReason::NotMskSpectrum { br, contrast_db } => write!(
                 f,
@@ -3362,12 +3355,14 @@ pub const MAX_FOLDED_K: f64 = 8.0;
 /// 8-PSK at 6011 Hz, 2400 Bd, 48000 Hz: a wrong Br 4800 put a "centre" at 12000 Hz; rect
 /// OQPSK there an X² line 3·Br off at 9611 Hz).
 const BAND_OUT_MARGIN: f64 = 0.1;
-/// Share of the power above the floor cut off either side of [`Plain::power_band`] (a rect
-/// pulse's sinc² holds 90 % within ±Br: the 5 % edges lie at about ±2·Br).
+/// Share of the power above the floor cut off either side of [`Plain::power_band`] (10 %
+/// each side: the band holds 80 % of the excess power; noise and a rect pulse's sinc² tails
+/// widen a 90 % band far beyond the signal).
 const POWER_BAND_CUT: f64 = 0.1;
-/// Largest share of z^N's power of a line at its DC that is the band edges' alias
-/// ([`RejectReason::EdgeAlias`]): rect QPSK 0.000, FSK at −5 dB 0.006; BPSK at sr/4 0.3.
-const EDGE_ALIAS_SHARE: f64 = 0.03;
+/// Share of z^N's power from which the order's strongest line inside the power band is not
+/// rejected by the clock-feature centre of a Br that was not given (rule 3; a clean BPSK's
+/// X² line holds 0.5–0.9, a clock or comb line well under 0.1).
+const DOMINANT_LINE_SHARE: f64 = 0.3;
 /// Rule 3 tolerance with a Br that is not confirmed by the clock feature: Br/2.
 pub const BAND_TOL_BR: f64 = 0.5;
 /// … at least this fraction of the occupied bandwidth with a measured Br (it can be wrong).
@@ -3807,19 +3802,6 @@ impl Rules<'_> {
             .line
             .filter(|l| l.freq_n == freq_n)
             .map_or(0.0, |l| l.share);
-        // A real record over its whole band: z (centred at sr/4) holds the noise at 0 and sr/2
-        // at its own Nyquist frequency, and an even power of it folds that into a weak line at
-        // z^N's DC, the "carrier" sr/4 (rect QPSK at 48000 Hz: X² 24000 Hz, "BPSK at 12000";
-        // FSK at −5 dB, 8000 Hz: X⁴ 8000 Hz). A carrier at sr/4 has a line with much of the
-        // power.
-        let whole = r.band.0.abs() < 1.0 && (r.band.1 - self.sr / 2.0).abs() < 1.0;
-        if whole
-            && r.n.is_multiple_of(2)
-            && (freq_n - r.offset_hz).abs() <= 2.0 * seg_bin
-            && share < EDGE_ALIAS_SHARE
-        {
-            return Err(RejectReason::EdgeAlias);
-        }
         let clock = b
             .filter(|_| may_be_clock_line(share))
             .and_then(|b| clock_multiple(freq_n, b, rates, clock_tol));
@@ -3978,12 +3960,26 @@ impl Rules<'_> {
                 tol: 0.5 * (hi - lo) + margin,
             });
         }
-        // Rule 3: inside the occupied band.
+        // Rule 3: inside the occupied band. Not against the order's strongest line holding
+        // much of z^N's power inside the power band when the centre comes from a Br that was
+        // not given (BPSK at 1800 Hz, 1200 Bd, 15 dB: X² 3600 Hz with share 0.74 rejected by
+        // a centre 2997 Hz of a measured Br 1600).
+        let top_line = r
+            .candidates
+            .first()
+            .is_some_and(|c| (c.freq_n - freq_n).abs() <= 4.0 * seg_bin);
+        let dominant = top_line
+            && share >= DOMINANT_LINE_SHARE
+            && self
+                .plain
+                .power_band
+                .is_some_and(|(lo, hi)| (lo..=hi).contains(&fc));
         if let Some(c) = c {
             let known = b.is_some() && b == self.known;
             let tol = band_tol(b, known, known && r.br_known && r.centre_clock, occ);
             if let Some(tol) = tol
                 && (fc - c).abs() > tol
+                && !(dominant && !known)
             {
                 return Err(RejectReason::OutsideBand { centre: c, tol });
             }
@@ -3993,10 +3989,6 @@ impl Rules<'_> {
         // among them: the order's strongest line with symmetric ±Br sidelines at the
         // clock-feature centre is the carrier, and only a comb line at least as prominent
         // rejects it (8-PSK at 1800 Hz, 2400 Bd, X⁸ 36 dB with lines 4 dB down 345 Hz away).
-        let top_line = r
-            .candidates
-            .first()
-            .is_some_and(|c| (c.freq_n - freq_n).abs() <= 4.0 * seg_bin);
         let comb_carrier = top_line
             && balanced
             && dist.is_some_and(|d| d <= CENTRE_BR_N_CONFIRMED)

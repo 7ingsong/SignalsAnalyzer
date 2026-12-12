@@ -707,3 +707,97 @@ fn hum_below_the_band_with_an_in_band_comb() {
         "{what}"
     );
 }
+
+/// PSK-2/4/8 with the carrier at sr/4 (8000 Hz: 2000 Hz; 44100 Hz: 11025 Hz), rect and RRC,
+/// at low SNR over the whole record: the carrier line at z^N's DC keeps its n-Ary (a rule
+/// that took a weak line there for the band edges' alias rejected these).
+#[test]
+fn psk_at_quarter_sample_rate_keeps_its_n_ary() {
+    let cases: [(u32, &[&str]); 8] = [
+        (2, &["--freq", "2000", "--baud", "600", "--snr", "-5"]),
+        (
+            4,
+            &[
+                "--freq", "2000", "--baud", "600", "--dur", "2", "--snr", "3", "--seed", "3",
+            ],
+        ),
+        (
+            8,
+            &[
+                "--freq", "2000", "--baud", "1200", "--pulse", "rrc", "--dur", "2", "--snr", "14",
+            ],
+        ),
+        (
+            8,
+            &[
+                "--freq", "2000", "--baud", "1200", "--pulse", "rrc", "--dur", "2", "--snr", "11",
+            ],
+        ),
+        (
+            4,
+            &[
+                "--freq", "11025", "--baud", "2400", "--sr", "44100", "--pulse", "rrc", "--dur",
+                "1", "--snr", "3",
+            ],
+        ),
+        (
+            2,
+            &[
+                "--freq", "11025", "--baud", "2400", "--sr", "44100", "--pulse", "rect", "--dur",
+                "1", "--snr", "3",
+            ],
+        ),
+        // Rect at 8000 Hz (not 1200 Bd: X⁴ 8000 Hz is then also a folded clock line).
+        (
+            4,
+            &[
+                "--freq", "2000", "--baud", "900", "--pulse", "rect", "--dur", "2", "--snr", "6",
+            ],
+        ),
+        (
+            8,
+            &[
+                "--freq", "2000", "--baud", "600", "--pulse", "rect", "--dur", "2", "--snr", "8",
+            ],
+        ),
+    ];
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|&(m, extra)| {
+            let order = m.to_string();
+            let mut a = vec!["psk", "--order", order.as_str()];
+            a.extend_from_slice(extra);
+            let s = make(&a);
+            let fc = s.info.sample_rate / 4.0;
+            let r = run_full(&s);
+            let ok = r.n_ary == Some(m) && r.carrier.is_some_and(|f| (f - fc).abs() < 0.1);
+            (ok, format!("PSK-{m} {extra:?}: {}", summary(&r)))
+        })
+        .collect();
+    for (_, what) in &out {
+        eprintln!("{what}");
+    }
+    let bad: Vec<_> = out
+        .iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, w)| w.as_str())
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A clean BPSK (1800 Hz, 1200 Bd, 8000 Hz, 15 dB, whole record): its X² line at 3600 Hz
+/// holds most of z²'s power and is the strongest; a clock-feature centre from a measured Br
+/// (1600) must not reject it ("n-Ary 2 at 3400 Hz" before, then "n-Ary 4 at 1800 Hz").
+#[test]
+fn clean_bpsk_keeps_its_dominant_line() {
+    let s = make(&[
+        "psk", "--order", "2", "--freq", "1800", "--baud", "1200", "--dur", "2", "--snr", "15",
+    ]);
+    let r = run_full(&s);
+    let what = summary(&r);
+    assert_eq!(r.n_ary, Some(2), "{what}");
+    assert!(
+        r.carrier.is_some_and(|f| (f - 1800.0).abs() < 0.1),
+        "{what}"
+    );
+}

@@ -785,10 +785,13 @@ Known limits of the suggestion (generated test signals):
   BPSK: correlation −0.55). Other phases keep the PSK's n-Ary.
 - A carrier outside the band that holds 80 % of the signal's power above the noise floor
   (10 % cut off on each side), by more than a tenth of that band's width, is rejected
-  whatever the clock feature says, and on a real record taken over its whole band a weak
-  line at sr/4 of an even order (share of z^N under 3 %: the band edges 0 and sr/2 folded by
-  the power) is no carrier. A PSK whose carrier is exactly sr/4 keeps its line (its share is
-  far higher).
+  whatever the clock feature says. Inside that band the order's strongest line holding at
+  least 30 % of z^N's power is not rejected by the clock-feature centre of a Br that was
+  not given (a measured Br can be wrong: a clean BPSK at 1800 Hz, 1200 Bd measured 1600).
+- A clipped real record (noise at full scale, e.g. a 16-bit WAV of a −5 dB signal with 8 %
+  of the samples clipped) has non-Gaussian noise, whose fourth power has a line at the
+  sample rate: X⁴ suggests "n-Ary 4 at sr/4" over the whole band. Select the signal's band
+  (H markers) to avoid it.
 - Rect pulses that alias weakly are not detected as aliased (8-PSK at 24000 Hz, 1800 Bd,
   1875 Hz: "6 @ 2200, medium" from an aliased X⁶ line at ≈ 13 samples per symbol; through
   multipath also at 5–7 samples per symbol, e.g. 9600 Hz, 1800 Bd, 1133 Hz: "4 @ 1950,

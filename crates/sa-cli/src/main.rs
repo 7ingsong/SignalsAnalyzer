@@ -1416,7 +1416,6 @@ fn short_reason(r: &sa_analysis::involution::RejectReason) -> &'static str {
         | R::NotMskSpectrum { .. }
         | R::NotMskWidth { .. }
         | R::NotMskComb { .. } => "no MSK pair",
-        R::EdgeAlias => "band-edge alias",
         R::FskTones { .. } => "FSK tones",
         R::CochannelCentre { .. } => "co-channel centre",
         R::NearClockLine { .. } => "clock comb",

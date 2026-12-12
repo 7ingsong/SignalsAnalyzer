@@ -13,8 +13,8 @@
 //! with a strong CW next to a tone, rect PSK with phase-matched CWs at exactly ±Br/2,
 //! co-channel signals of equal level) are not asserted against.
 //!
-//! The `bug_*` tests reproduce defects found by this suite (see the report); they fail until
-//! the defect is fixed.
+//! The tests marked "Regression" reproduce defects this suite found (now fixed); their doc
+//! comments describe the old wrong result and the expected one.
 
 use rayon::prelude::*;
 use sa_analysis::involution::{self, AutoHarmonics, BrSource, Confidence, RejectReason};
@@ -308,12 +308,12 @@ fn oqpsk_is_msk_like_or_n_ary_4() {
     });
 }
 
-/// BUG: RRC OQPSK at 48000 Hz, 300 Bd, Fc 3333.3 Hz (whole record, 10–30 dB, seeds 2–5;
+/// Regression (H-4 tester bug, fixed): RRC OQPSK at 48000 Hz, 300 Bd, Fc 3333.3 Hz (whole record, 10–30 dB, seeds 2–5;
 /// also with the band Fc ± 0.8·Br and the Br given, seed 6) is suggested as "n-Ary 2"
 /// on one line of its X² pair (carrier Fc ± Br/2 = 3183.3 or 3483.3 Hz, low). Expected:
 /// MSK/GMSK/OQPSK-like at 3333.3 Hz (Br 600) or n-Ary 4 at 3333.3 Hz.
 #[test]
-fn bug_oqpsk_rrc_300_bd_at_48k_is_bpsk_on_a_pair_line() {
+fn oqpsk_rrc_300_bd_at_48k_is_msk_like_or_qpsk() {
     let cases = [
         (2u64, false, None),
         (5, false, None),
@@ -332,7 +332,7 @@ fn bug_oqpsk_rrc_300_bd_at_48k_is_bpsk_on_a_pair_line() {
     });
 }
 
-/// BUG: rect QPSK / 8-PSK at 48000 Hz, 2400 Bd, Fc 6011 Hz over the whole record at 10 dB
+/// Regression (H-4 tester bug, fixed): rect QPSK / 8-PSK at 48000 Hz, 2400 Bd, Fc 6011 Hz over the whole record at 10 dB
 /// (seeds 2, 4, 5, 6) get "n-Ary 2, carrier 12000 Hz, medium": the X² line at 24000 Hz
 /// (the Nyquist frequency, 10·Br) is taken although its carrier is 6 kHz outside the
 /// occupied band (centre 6012.6 Hz); no line is reported as rejected. Rect OQPSK (seed 13)
@@ -340,7 +340,7 @@ fn bug_oqpsk_rrc_300_bd_at_48k_is_bpsk_on_a_pair_line() {
 /// (OQPSK: MSK-like or n-Ary 4 at 6011 Hz) or no suggestion; never a carrier outside the band
 /// (rule 3).
 #[test]
-fn bug_rect_psk_at_48k_takes_the_nyquist_line() {
+fn rect_psk_at_48k_keeps_its_carrier_not_the_nyquist_line() {
     let cases = [("4", 2u64), ("8", 2), ("8", 4), ("oq", 13)];
     check_all(&cases, |&(k, seed)| {
         let s = make(&psk(k, "rect", 48000.0, 2400.0, 6011.0, "10", seed, "4"));
@@ -415,13 +415,13 @@ fn msk_and_gmsk_are_msk_like() {
     });
 }
 
-/// BUG: slow MSK over the whole record at 48000 Hz with an off-grid carrier (Fc 6011.7 Hz,
+/// Regression (H-4 tester bug, fixed): slow MSK over the whole record at 48000 Hz with an off-grid carrier (Fc 6011.7 Hz,
 /// seed 5, 20 dB): 50 Bd gives "n-Ary 2, carrier 6024.2 Hz" and 100 Bd "n-Ary 2, carrier
 /// 6036.7 Hz" (one MSK tone Fc + Br/4, low), with no rejected line. The guide and the
 /// CHANGELOG promise slow MSK down to 50 Bd over the whole record. Expected: MSK-like at
 /// 6011.7 Hz, Br 50 / 100.
 #[test]
-fn bug_slow_msk_at_48k_whole_record_is_bpsk_on_a_tone() {
+fn slow_msk_at_48k_whole_record_is_msk_like() {
     let cases = [50.0, 100.0];
     check_all(&cases, |&br| {
         let fc = 6011.7;
@@ -449,13 +449,13 @@ fn bug_slow_msk_at_48k_whole_record_is_bpsk_on_a_tone() {
     });
 }
 
-/// BUG: GMSK (B·T 0.3) at 8000 Hz, 50 Bd, Fc 1711.3 Hz, 20 dB, seed 5: in the band
+/// Regression (H-4 tester bug, fixed): GMSK (B·T 0.3) at 8000 Hz, 50 Bd, Fc 1711.3 Hz, 20 dB, seed 5: in the band
 /// Fc ± 0.75·Br both X² pair lines are rejected as "outside the occupied band centre
 /// 1712.7 ± 8.8 Hz" and the X⁴ line at the carrier gives "n-Ary 4, medium"; over the whole
 /// record it is "n-Ary 2, carrier 1723.8 Hz" (a tone, low). Expected: MSK-like at 1711.3 Hz,
 /// Br 50.
 #[test]
-fn bug_slow_gmsk_at_8k_is_qpsk_or_bpsk() {
+fn slow_gmsk_at_8k_is_msk_like() {
     let cases = [true, false];
     check_all(&cases, |&band| {
         let (fc, br) = (1711.3, 50.0);
@@ -694,14 +694,14 @@ fn short_fsk_records_are_fsk_like() {
     });
 }
 
-/// BUG: a short FSK record (0.5 s = 50 symbols at 100 Bd, 8000 Hz, Fc 1811.3 Hz, 0 dB,
+/// Regression (H-4 tester bug, fixed): a short FSK record (0.5 s = 50 symbols at 100 Bd, 8000 Hz, Fc 1811.3 Hz, 0 dB,
 /// whole record) with h = 3 or 4 gets "n-Ary 2, carrier 1811.3 Hz, medium" (the X² line at
 /// the tones' midpoint): both tones are removed as lines (shares 0.143 / 0.108 for h = 3),
 /// but the FSK pair is not recognised (one share is below the 12.5 % gate for short
 /// records). The midpoint line of an FSK is the very case the FSK rule exists for.
 /// Expected: FSK-like (tones 1661.3 / 1961.3 Hz) or at least no PSK n-Ary.
 #[test]
-fn bug_short_fsk_at_0_db_is_bpsk_at_the_midpoint() {
+fn short_fsk_at_0_db_is_no_bpsk_at_the_midpoint() {
     let cases = [3.0, 4.0];
     check_all(&cases, |&h| {
         let (br, fc) = (100.0, 1811.3);
@@ -990,7 +990,7 @@ fn edge_records_do_not_panic() {
     }
 }
 
-/// BUG: 8-PSK (RRC 0.35, 1200 Bd, 8000 Hz, Fc 1800 Hz, amplitude 0.3, 20 dB) with a
+/// Regression (H-4 tester bug, fixed): 8-PSK (RRC 0.35, 1200 Bd, 8000 Hz, Fc 1800 Hz, amplitude 0.3, 20 dB) with a
 /// residual carrier at Fc of amplitude 0.1 (share 0.09; also 0.15, and 0.05 with seed 3;
 /// the whole record or the band 1000…2600 Hz with Br 1200 given) gets no n-Ary: the X⁸
 /// line at 14400 Hz is rejected as "a tone of the plain spectrum at 1800 Hz, not a
@@ -998,7 +998,7 @@ fn edge_records_do_not_panic() {
 /// Expected (CHANGELOG: "a PSK with a residual carrier … keeps its n-Ary"): n-Ary 8 at
 /// 1800 Hz.
 #[test]
-fn bug_8psk_with_residual_carrier_gets_no_n_ary() {
+fn psk8_with_residual_carrier_keeps_its_n_ary() {
     let cases = [("0.1", false), ("0.15", true)];
     check_all(&cases, |&(amp, band)| {
         let a = args(&[
@@ -1041,7 +1041,7 @@ fn bug_8psk_with_residual_carrier_gets_no_n_ary() {
     });
 }
 
-/// BUG: a 50 Hz hum comb below the band is not removed well enough: 8-PSK (RRC 0.35,
+/// Regression (H-4 tester bug, fixed): a 50 Hz hum comb below the band is not removed well enough: 8-PSK (RRC 0.35,
 /// 1200 Bd, 8000 Hz, Fc 1800 Hz, amplitude 0.3, 20 dB, seed 4) under nine hum lines 50…450 Hz
 /// of 0.05 each (−16 dB each re the PSK) gets no n-Ary: only four hum lines are removed, the
 /// others mix into z⁸ and the X⁸ carrier line is rejected as "a comparable line 250 Hz away
@@ -1049,7 +1049,7 @@ fn bug_8psk_with_residual_carrier_gets_no_n_ary() {
 /// "n-Ary 3, carrier 2366.67 Hz, low" (correct with Br given or with 7 / 9 lines).
 /// Expected: the PSK's n-Ary at 1800 Hz.
 #[test]
-fn bug_hum_comb_below_the_band_hides_the_psk() {
+fn hum_comb_below_the_band_does_not_hide_the_psk() {
     let cases = [("8", 9, None), ("8", 9, Some(1200.0)), ("4", 5, None)];
     check_all(&cases, |&(m, lines, given)| {
         let mut a = args(&[
@@ -1068,7 +1068,7 @@ fn bug_hum_comb_below_the_band_hides_the_psk() {
     });
 }
 
-/// BUG: periodic data over the whole record (no H band): QPSK at 2400 Bd, 11025 Hz,
+/// Regression (H-4 tester bug, fixed): periodic data over the whole record (no H band): QPSK at 2400 Bd, 11025 Hz,
 /// Fc 1801.2 Hz, a frame of 160 symbols (seed 44, 25 dB) gets "n-Ary 4, carrier 2401.2 Hz,
 /// medium" (a wrong carrier: X² 3602.4 Hz, the real carrier line, is rejected as "outside the
 /// occupied band centre 2631.8 ± 826.7 Hz"). The plain spectrum of periodic data is a line
@@ -1077,7 +1077,7 @@ fn bug_hum_comb_below_the_band_hides_the_psk() {
 /// centre 2631.8 Hz; with the H band 100…3700 Hz the same signal is right). Expected:
 /// n-Ary 4 at 1801.2 Hz (or none; never a wrong carrier at medium).
 #[test]
-fn bug_periodic_data_whole_record_takes_a_wrong_carrier() {
+fn periodic_data_whole_record_keeps_its_carrier() {
     let cases = [4u32];
     check_all(&cases, |&m| {
         let (sr, fc) = (11025.0, 1801.2);
@@ -1094,7 +1094,7 @@ fn bug_periodic_data_whole_record_takes_a_wrong_carrier() {
     });
 }
 
-/// BUG: two equal-level BPSK at 600 Bd (RRC 0.35, 8000 Hz, 1800 Hz and 1800 + d Hz, d = 65…100
+/// Regression (H-4 tester bug, fixed): two equal-level BPSK at 600 Bd (RRC 0.35, 8000 Hz, 1800 Hz and 1800 + d Hz, d = 65…100
 /// Hz, a little noise; whole record and the band f₁ − 0.8·Br … f₂ + 0.8·Br) are reported as
 /// "MSK/GMSK/OQPSK-like, carrier f₁ + d/2, Br 2·d". The MSK hump test compares the spectrum
 /// within ±1.5·Br' of the pair's centre with that 1.5–4·Br' away, Br' = 2·d = 130…200 Bd: the
@@ -1102,7 +1102,7 @@ fn bug_periodic_data_whole_record_takes_a_wrong_carrier() {
 /// unequal levels the sweep has no MSK. Expected: never MSK-like (the task's requirement for
 /// co-channel BPSK 10–100 Hz apart); none or one of the carriers is fine.
 #[test]
-fn bug_cochannel_600_bd_bpsk_pair_is_msk_like() {
+fn cochannel_600_bd_bpsk_pair_is_no_msk() {
     let cases = [65.0, 80.0, 100.0];
     check_all(&cases, |&d| {
         let (f1, br) = (1800.0, 600.0);
@@ -1144,12 +1144,12 @@ fn bug_cochannel_600_bd_bpsk_pair_is_msk_like() {
     });
 }
 
-/// BUG: FSK h = 1 at 50 Bd (shift 50 Hz, 8000 Hz, Fc 1811.3 Hz, 4 s = 200 symbols, seed 7)
+/// Regression (H-4 tester bug, fixed): FSK h = 1 at 50 Bd (shift 50 Hz, 8000 Hz, Fc 1811.3 Hz, 4 s = 200 symbols, seed 7)
 /// at −5 and 0 dB gets "n-Ary 2, carrier 1811.3 Hz, medium" (the X² line at the tones'
 /// midpoint); at 5…20 dB, and at 100 / 300 Bd down to −5 dB, it is FSK-like. Expected:
 /// FSK-like (tones 1786.3 / 1836.3 Hz) or at least no PSK n-Ary.
 #[test]
-fn bug_fsk_h1_50_bd_at_low_snr_is_bpsk() {
+fn fsk_h1_50_bd_at_low_snr_is_fsk_like() {
     let cases = ["-5", "0"];
     check_all(&cases, |&snr| {
         let fc = 1811.3;
