@@ -2,7 +2,7 @@
 //! "Set as Carrier" (G-5, B-4) and "Copy".
 
 use eframe::egui::{self, Color32, RichText};
-use sa_analysis::measure::{AdpResult, FreqMeasurement};
+use sa_analysis::measure::{AdpResult, FreqMeasurement, LineKind};
 use sa_core::format::format_mmss;
 use sa_core::{DocId, ParamSource};
 
@@ -99,7 +99,18 @@ impl ResultWin {
                     r.confidence,
                     b.detector.name()
                 ),
-                None => "ADP: no clock line found".into(),
+                None => match r.periodicity {
+                    Some(p) if p.kind != LineKind::Clock => format!(
+                        "ADP: no clock found; strongest periodicity {:.6} Hz ({})",
+                        p.br,
+                        p.kind.note()
+                    ),
+                    Some(p) => format!(
+                        "ADP: no clock found; strongest periodicity {:.6} Hz (a weak clock line)",
+                        p.br
+                    ),
+                    None => "ADP: no clock found".into(),
+                },
             },
         }
     }
@@ -119,13 +130,16 @@ impl ResultWin {
             ResultKind::Freq(m) => {
                 (!m.line.status.is_ok()).then(|| m.line.status.warning().to_string())
             }
-            ResultKind::Adp(r) => (r.confidence < ADP_CONFIRM_BELOW).then(|| {
-                format!(
-                    "Low confidence ({:.0} %): the line may be noise, a harmonic, or the \
+            // "No clock found" says it already (no Br to confirm).
+            ResultKind::Adp(r) => {
+                (r.best.is_some() && r.confidence < ADP_CONFIRM_BELOW).then(|| {
+                    format!(
+                        "Low confidence ({:.0} %): the line may be noise, a harmonic, or the \
                      fragment too short",
-                    100.0 * r.confidence
-                )
-            }),
+                        100.0 * r.confidence
+                    )
+                })
+            }
         }
     }
 
@@ -259,9 +273,20 @@ impl ResultWin {
                     }
                     None => {
                         ui.label(
-                            RichText::new("No clock line found")
+                            RichText::new("No clock found")
                                 .color(crate::ui_kit::error_text(ui.visuals())),
                         );
+                        if let Some(p) = r.periodicity {
+                            ui.label(format!(
+                                "Strongest periodicity {:.6} Hz (period {:.3} ms): {}",
+                                p.br,
+                                1000.0 / p.br,
+                                match p.kind {
+                                    LineKind::Clock => "a clock line too weak to trust",
+                                    k => k.note(),
+                                }
+                            ));
+                        }
                     }
                 }
                 ui.label(
@@ -294,11 +319,19 @@ impl ResultWin {
                                     .map(|s| format!("{s:.1} dB"))
                                     .unwrap_or_else(|| "-".into()),
                             );
-                            ui.label(format!(
-                                "{}{}",
+                            let det = ui.label(format!(
+                                "{}{}{}",
                                 c.detector.name(),
-                                if c.both { " +" } else { "" }
+                                if c.both { " +" } else { "" },
+                                if c.kind == LineKind::Clock {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", c.kind.name())
+                                }
                             ));
+                            if c.kind != LineKind::Clock {
+                                det.on_hover_text(c.kind.note());
+                            }
                             if ui.small_button("Set as Br").clicked() {
                                 pick = Some(c.br);
                             }
@@ -348,5 +381,81 @@ impl ResultWin {
             ui.label(RichText::new(n).color(Color32::from_rgb(120, 220, 120)));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tester B-2: the ADP result window's text (Copy) for a clock, "no clock found" with the
+    //! strongest periodicity and its kind, and a weak clock line.
+
+    use super::*;
+    use sa_analysis::measure::{BrCandidate, Detector};
+
+    fn cand(br: f64, kind: LineKind) -> BrCandidate {
+        BrCandidate {
+            br,
+            score_db: 30.0,
+            prominence_db: 25.0,
+            snr_db: Some(28.0),
+            uncertainty: Some(0.0125),
+            detector: Detector::Envelope,
+            both: false,
+            kind,
+        }
+    }
+
+    fn win(best: Option<BrCandidate>, conf: f64, periodicity: Option<BrCandidate>) -> ResultWin {
+        let r = AdpResult {
+            best,
+            confidence: conf,
+            candidates: best.into_iter().chain(periodicity).collect(),
+            periodicity,
+            activity: None,
+            range: (0, 8000),
+            band: (1000.0, 2600.0),
+            carriers_removed: Vec::new(),
+        };
+        ResultWin::new(1, DocId(1), "x".into(), 8000.0, ResultKind::Adp(r))
+    }
+
+    #[test]
+    fn adp_text_clock() {
+        let w = win(Some(cand(1200.0001, LineKind::Clock)), 0.93, None);
+        assert_eq!(
+            w.text(),
+            "Br 1200.000100 Bd ± 0.012500, confidence 0.93, Envelope"
+        );
+        assert!(w.warning().is_none());
+        let w = win(Some(cand(1200.0, LineKind::Clock)), 0.3, None);
+        assert!(w.warning().unwrap().contains("30 %"));
+    }
+
+    #[test]
+    fn adp_text_no_clock_with_each_kind() {
+        for kind in [
+            LineKind::BurstFrame,
+            LineKind::PulseTrain,
+            LineKind::MainsHum,
+            LineKind::ToneBeat,
+        ] {
+            let w = win(None, 0.0, Some(cand(150.0, kind)));
+            assert_eq!(
+                w.text(),
+                format!(
+                    "ADP: no clock found; strongest periodicity 150.000000 Hz ({})",
+                    kind.note()
+                )
+            );
+            assert!(w.text().contains("not Br"), "{kind:?}");
+        }
+        let w = win(None, 0.0, Some(cand(37.5, LineKind::Clock)));
+        assert_eq!(
+            w.text(),
+            "ADP: no clock found; strongest periodicity 37.500000 Hz (a weak clock line)"
+        );
+        assert_eq!(win(None, 0.0, None).text(), "ADP: no clock found");
+        assert!(win(None, 0.0, None).warning().is_none());
+        assert_eq!(win(None, 0.0, None).title(), "ADP — Br");
     }
 }

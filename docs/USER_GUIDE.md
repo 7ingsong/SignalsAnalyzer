@@ -550,13 +550,76 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 | ACF | 15 | Normalized autocorrelation of the V fragment. As in SA it opens as a sonogram document; its **Wave Form module** (popup) is the ACF window: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
 | Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
-| Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
+| Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates sorted by score, each with its kind (clock or another periodicity); "No clock found" when no line is credible; **Set as Br** |
 | Measurement of Freq | popup menu | The strongest line in V × H, better than 0.01 Hz on clean tones, with SNR and accuracy; **Set as Br / Set as Carrier / Copy** |
 | Correction of BR | popup menu | Resample so that the document's Br becomes the nominal one (SR unchanged, all frequencies × nominal/measured) |
 
 Every window has a **Params bar** with the current **Br** and **Carrier** and their source
 (measured, ADP or manual). Typing a value makes it manual. Derived windows inherit the
 parameters, and the History panel shows them.
+
+**Reading the ADP result** (B-2). Not every line of the clock detectors is a symbol clock.
+ADP tells each candidate line's kind, and Br is only ever taken from a **clock** line:
+
+* **burst/frame period**: the signal is switched on and off (bursts, TDMA frames) and the
+  line is that cycle: a deep line of the power envelope, fewer than 3 periods per burst (with
+  a line of some depth), a rate under 10 Bd seen by the envelope only, a rate under 1/150 of
+  the occupied bandwidth, or a low multiple (up to the 64th) of such a rate in a comb of
+  comparable lines. On/off activity is measured in blocks of at least 1 ms and 10/B (B the
+  analysed band), so the noise of a continuous signal, even a slow one in a narrow band, is
+  not taken for bursts; gaps that keep the signal off less than 30 % of the time must also
+  show in blocks 4 times longer (the dips of a slow PSK at its phase reversals do not). A
+  signal much narrower than the analysed band must keep its on/off contrast in blocks long
+  enough for its own bandwidth (narrow noise in the whole band is no bursts) unless the
+  on/off pattern is periodic (pulses); a record that is on only at its start or end is not
+  bursty. When the bursts last 50 ms or more, ADP also searches for the clock inside the
+  bursts only (the gaps are blanked). A clock switched on and off regularly has sidelines at
+  Br ± the burst rate nearly as strong as Br: ADP takes the centre of that comb;
+* **pulse train PRF**: the same, with pulses shorter than 5 ms or on less than 25 % of the
+  time (radar);
+* **mains hum**: an envelope line at 50, 60, 100 or 120 Hz (rectifier ripple) that is not
+  an on/off gating and that the MFSK-clock detector does not see: hum modulates the
+  amplitude only, while a 50 Bd PSK or on/off keying also moves the instantaneous frequency;
+* **tone beat**: a line explained by two steady tones of the band beating (CW interferers),
+  whichever detector sees it, a mix of two such beats (90 and 170 Hz beats give 10 Hz), a
+  harmonic of a beat folded about Fs/2, or a pair of sidebands of a beat around it at ± the
+  clock (BPSK 100 Bd with CWs 380 Hz apart: 280 and 480 Hz; the clock itself stays).
+  Tones drifting together are checked in 2 s pieces of the fragment, and tones keyed on
+  and off together (DTMF, bursts of two carriers) inside the bursts.
+  With 3 or more strong beating tones, a Br commensurate with their spacings gets at most
+  0.45, and so does, with 2 or more, a line of one detector more than 15 dB below their
+  strongest beat. Low harmonics of a beat (2·b … 4·b, weaker than it) are beats too. A true Br that
+  is exactly the sum or difference of two beats is flagged as well and hidden ("No clock
+  found"): with CW interferers in the band, cut them out with the H markers (a band around
+  the signal without the tones) and run ADP again. The same helps when two CWs are spaced
+  commensurate with Br (Br = k·s or s/k, k ≤ 8): they look like FSK tone lines and cap the
+  confidence at 0.45.
+
+A clock line within 0.5 % of a stronger flagged line is the same periodicity seen by the
+other detector and takes its kind. The list holds up to 8 lines, clocks first, each group by
+score; flagged lines (with a note) get at least 2 places when there are any, and fill the
+places the clocks leave. The confidence (0–1) grows with the line's SNR over the detection
+threshold (full 7 dB above it), the number of symbol periods in the time the signal is on
+(full at 100), the agreement of the two detectors (an envelope line alone counts 0.9), and
+the margin over unrelated lines (harmonics, the other detector's view of the same line,
+symmetric sidelines and sidelines at ½ to 3 times a burst or pulse rate are no rivals); a
+crowd of comparable lines (OFDM, noise) or a comb with an ambiguous fundamental lowers it
+(4 or more lines within 3 dB of the best: no clock), and a rate commensurate with steady
+tone lines (integer-index FSK) is capped at 0.45 (a tone line must hold 0.3 % of the power
+and keep its amplitude and phase over the fragment). Harmonics of Br above Fs/2 that fold
+back (2400 Bd at 8000 Hz: 2·Br seen at 3200 Hz) are no rivals either. When the strongest line is a burst/frame
+period or a pulse train, every clock line more than 10 dB below it is taken for a stray
+line of its comb and flagged, unless it is one of the two strongest lines of the search
+inside the bursts (with at least 10 periods per burst, not one of a crowd); the next clock
+line is then the result. A low line with fewer than 10 periods per burst at up to 64 times
+the burst rate is a line of the burst comb. Below 0.1 the result is **No clock found** and the strongest
+periodicity is shown instead, with its kind, so you can tell a burst cycle from a clock too
+weak to trust; the global Br is then left as it was. Steady tones only (their lines hold
+90 % of the band's power and their beat is the strongest line), or a single steady tone
+with 99.9 % of it and no clock line fully trusted by both detectors, also give **No clock found** (the result window then shows no low-confidence
+warning). The CLI (`sa measure adp`) prints the same, plus a `bursts:` line (time on,
+typical burst length) when the signal is bursty. With `--br-range` you assert where Br is:
+lines inside the range are not flagged as burst/frame periods or pulse trains.
 
 ### WaveForm window
 

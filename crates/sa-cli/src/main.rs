@@ -997,7 +997,31 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                     b.detector.name(),
                     if b.both { ", both detectors" } else { "" }
                 )?,
-                None => writeln!(out, "ADP: no clock line found (enter Br manually)")?,
+                None => writeln!(out, "ADP: no clock found (enter Br manually)")?,
+            }
+            if let Some(p) = r.periodicity {
+                writeln!(
+                    out,
+                    "  strongest periodicity: {:.6} Hz (period {:.3} ms, {}{}): {}",
+                    p.br,
+                    1000.0 / p.br,
+                    p.detector.name(),
+                    if p.both { ", both detectors" } else { "" },
+                    match p.kind {
+                        measure::LineKind::Clock => "a clock line too weak to trust",
+                        k => k.note(),
+                    }
+                )?;
+            }
+            if let Some(act) = &r.activity {
+                writeln!(
+                    out,
+                    "  bursts: on {:.0} % of the time, typical burst {:.1} ms ({} on-runs, {:.0} dB on/off)",
+                    100.0 * act.duty,
+                    1000.0 * act.median_on_s,
+                    act.runs,
+                    act.contrast_db
+                )?;
             }
             writeln!(out, "  band {:.3}–{:.3} Hz, {span}", r.band.0, r.band.1)?;
             if !r.candidates.is_empty() {
@@ -1017,6 +1041,9 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                     c.detector.name(),
                     if c.both { " (both)" } else { "" }
                 )?;
+                if c.kind != measure::LineKind::Clock {
+                    writeln!(out, "     [{}] {}", c.kind.name(), c.kind.note())?;
+                }
             }
         }
         MeasureKind::Spectrum => {
