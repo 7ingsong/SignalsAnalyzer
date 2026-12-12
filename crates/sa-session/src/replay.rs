@@ -467,6 +467,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// F-12: a file that is not a sound file, opened with the user's Use options, reopens
+    /// from the session with those options, without asking again.
+    #[test]
+    fn not_a_sound_file_reopens_with_saved_options() {
+        let dir = tmpdir("f12");
+        let p = dir.join("dump.txt");
+        std::fs::write(&p, b"0123456789abcdef").unwrap();
+        assert!(!sa_io::FileProbe::probe(&p).unwrap().format_confirmed());
+        let fmt = sa_io::RawFormat {
+            sample_type: sa_io::SampleType::U8,
+            sample_rate: 11_025.0,
+            data_start: 4,
+            ..Default::default()
+        };
+        let s = open_source(&p, &OpenSpec::raw(&fmt), &|_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(s.samples.len(), 12);
+        assert_eq!(s.info.sample_rate, 11_025.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// U-1: an open recipe with `remove_dc` reads the file and removes its exact mean, like
     /// the Remove DC offset operation on the plain open; the JSON keeps old files valid.
     #[test]

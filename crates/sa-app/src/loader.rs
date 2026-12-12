@@ -104,6 +104,10 @@ pub enum JobResult {
         /// The format comes from a WAV header (forced with `--raw` / `--data-start` /
         /// `--prescale`).
         wav: bool,
+        /// F-12: the format is known (raw extension, sidecar, file name, forced by the
+        /// command line); `false`: not a sound file, `format` is only a guess and the file
+        /// opens only with the user's options.
+        confirmed: bool,
     },
     /// The file is large (or Segment… asked): the segment dialog picks what to read (U-7).
     NeedsSegment {
@@ -368,7 +372,8 @@ pub type JobBody = Result<JobValue, Cancelled>;
 /// Parse a WAV header. A SigMF recording opens at once by its metadata (channel 1 / the first
 /// recording of an archive; the others are listed in the file info). `opts` (segment, Remove
 /// DC offset) travel with the result to the load (a raw file goes back to the explorer, where
-/// they are chosen again).
+/// they are chosen again). A file that is neither WAV nor SigMF probes as data
+/// ([`JobResult::ProbedRaw`], `confirmed: false` when it is not a sound file, F-12).
 pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext) -> JobBody {
     if !force_raw && sa_io::sigmf::is_sigmf(&path) {
         return load_with(
@@ -389,27 +394,42 @@ pub fn probe(path: PathBuf, force_raw: bool, opts: LoadOptions, ctx: &JobContext
             Ok(v) => v,
             Err(e) => return Ok(Err(e.to_string())),
         };
+        // A raw extension confirms the format, unless the file has a damaged WAV header.
+        let confirmed =
+            force_raw || sa_io::FileProbe::probe(&path).is_ok_and(|p| p.format_confirmed());
         return Ok(Ok(JobResult::ProbedRaw {
             path,
             format,
             hints,
             wav,
+            confirmed,
         }));
     }
-    Ok(WavFile::open(&path)
-        .map(|w| JobResult::Probed {
-            path: path.clone(),
-            format: w.format().clone(),
-            opts,
-        })
-        .map_err(|e| {
-            let hint = if sa_io::not_wav_hint(&path) {
-                " — use File ▸ Open file... with Use options to read it as data"
-            } else {
-                ""
-            };
-            format!("{}: {e}{hint}", path.display())
-        }))
+    let e = match WavFile::open(&path) {
+        Ok(w) => {
+            return Ok(Ok(JobResult::Probed {
+                path,
+                format: w.format().clone(),
+                opts,
+            }));
+        }
+        Err(e) => e,
+    };
+    // F-12: not a WAV — data with a known format (sidecar, file name), or not a sound file
+    // (no header, damaged header) that goes to the explorer with Use options.
+    match sa_io::FileProbe::probe(&path) {
+        Ok(p) => match (&p.kind, p.default_format()) {
+            (sa_io::ProbeKind::Data { hints, .. }, Some(format)) => Ok(Ok(JobResult::ProbedRaw {
+                hints: *hints,
+                confirmed: p.format_confirmed(),
+                path,
+                format,
+                wav: false,
+            })),
+            _ => Ok(Err(format!("{}: {e}", path.display()))),
+        },
+        Err(_) => Ok(Err(format!("{}: {e}", path.display()))),
+    }
 }
 
 /// Decode a file and compute its overview; a file with more than

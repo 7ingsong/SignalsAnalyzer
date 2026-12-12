@@ -67,6 +67,15 @@ multi-gigabyte recordings preview at once. The last folder is remembered.
 
 Every change updates the preview.
 
+**Not a sound file.** A file without a WAV header whose format is not known (see [Raw and
+SDR files](#raw-and-sdr-files)) — a text file, an unknown dump, a WAV with a damaged
+header — shows `Not a sound file` (or `Damaged WAV header`) and `Data size = N` (bytes) in
+the info box; the preview uses a guess (16-bit, 8000 Hz), labelled as such. Ok or a
+double-click does not open it with that guess: the explorer says **Please set / use
+options.**, switches **Use options** on and puts the cursor in Data start. Set Data start,
+Channels, Bits and Freq rate (check them on the preview), then Ok opens the file with these
+options.
+
 **Remove DC offset** (off by default, not remembered between runs) opens the record with its
 DC offset removed: the exact mean of the whole record (of the segment, when only a segment is
 opened) is subtracted (of I and Q separately for
@@ -117,9 +126,14 @@ frequency is shown in the file info.
 ### Raw and SDR files
 
 Files with a raw extension (`.cf32 .cs16 .cs8 .cu8 .raw .iq .bin .dat .pcm`, and a
-`.sigmf-data` without its `.sigmf-meta`) that are dropped on the window or given on the command line open the explorer with **Use
-options** switched on. Other files without a RIFF header are refused, with a hint to use
-Use options (or `sa ... --raw` on the command line).
+`.sigmf-data` without its `.sigmf-meta`) that are dropped on the window or given on the
+command line open the explorer with **Use options** switched on. The format of a file is
+known from its WAV header, its SigMF metadata, a raw extension, a Save As sidecar, or a file
+name that gives both the sample type and the rate; any other file is *not a sound file*:
+dropped or given on the command line it opens the explorer with **Please set / use
+options.** and Use options on, and is opened only with the options you set (or with the
+command-line options below). `sa` refuses it with an error that names the options
+(`--type`, `--raw-sr`…).
 
 The options are prefilled from:
 
@@ -134,6 +148,7 @@ On the command line, `--raw cf32 --sr 48000` (and optionally `--data-start BYTES
 ```sh
 signals-analyzer rec_48000SPS.cf32               # explorer with Use options prefilled
 signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
+signals-analyzer dump.txt                        # not a sound file: explorer asks for options
 ```
 
 ### Large files: open a segment
