@@ -28,6 +28,8 @@ use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
 #[cfg(test)]
+mod f12_tester_tests;
+#[cfg(test)]
 mod f12_tests;
 #[cfg(test)]
 mod g10_tests;
