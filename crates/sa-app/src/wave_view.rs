@@ -2981,6 +2981,9 @@ mod u25_tester_tests;
 mod u27_tests;
 
 #[cfg(test)]
+mod u27_tester_tests;
+
+#[cfg(test)]
 mod lock_tester_tests;
 
 #[cfg(test)]
