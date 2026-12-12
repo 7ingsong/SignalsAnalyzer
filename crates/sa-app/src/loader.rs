@@ -800,8 +800,11 @@ pub fn run_op(op: Operation, input: OpInput, ctx: &JobContext) -> JobBody {
         details,
         parent: Some(input.parent),
         params: d.params,
-        open_as: if op.kind == OpKind::Acf {
-            OpenAs::Lag
+        // ACF asked for as a WF (the WF window's ACF button) opens as a sonogram document like
+        // every op, as in SA (U-30); its WaveForm is then in lag mode. A restored / redone
+        // window keeps its body (`lag` from older sessions).
+        open_as: if op.kind == OpKind::Acf && input.open_as == OpenAs::Wave {
+            OpenAs::Sonogram
         } else {
             input.open_as
         },

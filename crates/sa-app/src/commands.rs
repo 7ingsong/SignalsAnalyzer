@@ -528,7 +528,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         sep: false,
         keys: &[k(SHIFT_CMD, Key::P)],
         needs: Needs::Tool,
-        tip: "17. Phase (frequency) detector of the H band; the result opens as WaveForm",
+        tip: "17. Phase (frequency) detector of the H band; the result opens as a sonogram, \
+              its WaveForm (popup ▸ Wave Form module) on a Hz scale",
     },
     CommandInfo {
         cmd: Command::ShiftDown,

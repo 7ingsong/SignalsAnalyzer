@@ -680,13 +680,15 @@ impl SaApp {
             .get("wave")
             .and_then(from_value::<crate::wave_view::WaveState>)
         {
-            let w = view.wave.get_or_insert_with(|| {
-                crate::wave_view::WaveView::new(
-                    id.0,
-                    &node.signal,
-                    crate::wave_view::WaveMode::Signal,
-                )
-            });
+            // The WaveForm of an ACF sonogram document is the ACF window (U-30).
+            let mode = if node.op.name == sa_analysis::OpKind::Acf.name() {
+                crate::wave_view::WaveMode::Lag
+            } else {
+                crate::wave_view::WaveMode::Signal
+            };
+            let w = view
+                .wave
+                .get_or_insert_with(|| crate::wave_view::WaveView::new(id.0, &node.signal, mode));
             w.restore_session(&st, &node.signal, &node.selection);
             if view.body == OpenAs::Sonogram {
                 view.wave_open = v.get("wave_open").and_then(Value::as_bool) == Some(true);

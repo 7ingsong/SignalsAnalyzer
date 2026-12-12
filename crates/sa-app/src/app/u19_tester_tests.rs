@@ -585,7 +585,7 @@ fn copy_longer_than_the_source_span() {
 
 /// Every operation (fixed Top source): the fixed Top exactly for the level-preserving ones
 /// (op_keeps_levels), the automatic level for the others; WinF / Image / ALC / palette /
-/// HRes / smooth drawing inherited in all cases; ACF / CCF keep their own defaults. An
+/// HRes / smooth drawing inherited in all cases (the ACF too since U-30; CCF is an overlay). An
 /// automatic-level source gives automatic-level results for every operation.
 #[test]
 fn fixed_top_per_operation_and_look_always_inherited() {
@@ -597,7 +597,6 @@ fn fixed_top_per_operation_and_look_always_inherited() {
         let mut r = Run::new();
         let src = r.open(&real, ChannelSelection::LEFT);
         let csrc = r.open(&iq, ChannelSelection::IQ);
-        let defaults = r.settings(src);
         let mut want = custom(1024);
         if auto_src {
             want.auto_level = true;
@@ -644,10 +643,7 @@ fn fixed_top_per_operation_and_look_always_inherited() {
             let res = r.run_op(on, op);
             let s = r.settings(res);
             let tag = format!("{name} (auto source {auto_src})");
-            if name == "acf" {
-                assert_eq!(s, defaults, "{tag}: a Lag window keeps its own settings");
-                continue;
-            }
+            // U-30: the ACF opens as a sonogram document and inherits like the others.
             let keeps = crate::view_state::op_keeps_levels(&name);
             println!(
                 "U-19 {tag}: keeps levels {keeps}: auto {} top {} fft {} hop {}",

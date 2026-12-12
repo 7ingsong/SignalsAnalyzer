@@ -319,6 +319,9 @@ impl SaApp {
             Task::InfoOn { doc: d } => doc(d)
                 .and_then(|id| self.views.get(&id))
                 .is_some_and(|v| v.sono.info_on),
+            Task::OpenWave { doc: d } => doc(d)
+                .and_then(|id| self.views.get(&id))
+                .is_some_and(|v| v.wave.is_some()),
             Task::ZoomIn { doc: d } => doc(d).and_then(|id| self.views.get(&id)).is_some_and(|v| {
                 let (lo, hi) = v.sono.view.freq_changed();
                 lo || hi || v.sono.view.span_t() < 0.9 * v.sono.view.duration()
@@ -518,6 +521,10 @@ impl SaApp {
                 if let Some(v) = self.views.get_mut(&id) {
                     v.sono.info_on = true;
                 }
+            }
+            Task::OpenWave { doc } => {
+                let id = need(self, doc)?;
+                self.handle_action(id, ViewAction::OpenWave);
             }
             Task::ZoomIn { doc } => {
                 let id = need(self, doc)?;
@@ -771,6 +778,14 @@ impl SaApp {
         let doc = |d: D| self.tour_doc(t, d);
         Some(match w {
             Win::Doc(d) => doc_window_id(doc(d)?),
+            // A WF opened from the sonogram is its own window; a WF body is the doc window.
+            Win::Wave(d) => {
+                let id = doc(d)?;
+                match self.views.get(&id) {
+                    Some(v) if v.body == OpenAs::Sonogram => wave_window_id(id),
+                    _ => doc_window_id(id),
+                }
+            }
             Win::PhasePlane(d) => {
                 let id = doc(d)?;
                 let w = self.phaseplanes.iter().rev().find(|w| w.doc == id)?;

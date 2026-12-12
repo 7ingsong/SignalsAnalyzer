@@ -91,6 +91,8 @@ mod u25_tests;
 mod u27_tester_tests;
 #[cfg(test)]
 mod u27_tests;
+#[cfg(test)]
+mod u30_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -387,6 +389,9 @@ pub struct SaApp {
     /// Screenshot mode: popup menu / R-S preset list of the target window.
     startup_popup: bool,
     startup_presets: bool,
+    /// Screenshot mode `--open acf`: the ACF result's WaveForm (lag) opens over its sonogram
+    /// (U-30), so the shot shows the ACF window as before.
+    startup_acf_wave: bool,
     /// File › Generate signal… (GEN-1, GEN-2).
     generator: crate::gen_dialog::GenDialog,
     /// Help › Keyboard Shortcuts (X-2).
@@ -586,6 +591,7 @@ impl SaApp {
             top_win: None,
             startup_popup: opts.show_popup,
             startup_presets: opts.show_presets,
+            startup_acf_wave: false,
             generator: {
                 // `--generate` also preselects the dialog (screenshots of its settings).
                 let mut g = opts
@@ -877,7 +883,10 @@ impl SaApp {
                 &pv.sono.display_settings(),
                 crate::view_state::op_keeps_levels(&op_name),
             );
-            sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+            // An ACF's axis is a lag, not the source's time: no view taken over (U-4, U-30).
+            if op_name != OpKind::Acf.name() {
+                sono.inherit_from(&pv.sono, crate::view_state::op_keeps_frequencies(&op_name));
+            }
         }
         if parent.is_none()
             && let Some(shot) = &self.screenshot
@@ -939,6 +948,13 @@ impl SaApp {
         self.active = Some(id);
         self.focus = Some(id);
 
+        if parent.is_some()
+            && op_name == OpKind::Acf.name()
+            && std::mem::take(&mut self.startup_acf_wave)
+        {
+            self.handle_action(id, ViewAction::OpenWave);
+        }
+
         // Screenshot mode: the target is the `--op` result, else the first document.
         let is_target = parent.is_some() || self.startup_op.is_none();
         if parent.is_none()
@@ -952,6 +968,7 @@ impl SaApp {
                     StartupOpen::Spectrum => self.handle_action(id, ViewAction::Spectrum),
                     StartupOpen::Wave => self.handle_action(id, ViewAction::OpenWave),
                     StartupOpen::Acf => {
+                        self.startup_acf_wave = true;
                         self.handle_action(id, ViewAction::Op(Operation::new(OpKind::Acf)))
                     }
                     StartupOpen::Ccf => self.handle_action(id, ViewAction::Ccf),
@@ -1140,8 +1157,15 @@ impl SaApp {
         let info = self.info_default;
         // The LPF cut-off follows the session's Br when the module opens: the window takes
         // it in its first `set_doc_params` (spec §3.3).
+        // The WaveForm of an ACF document is the ACF window (lag mode, U-30); a phase-detector
+        // output gets its Hz scale from the document's params.
+        let mode = if node.op.name == OpKind::Acf.name() {
+            WaveMode::Lag
+        } else {
+            WaveMode::Signal
+        };
         let w = view.wave.get_or_insert_with(|| {
-            let mut w = WaveView::new(id.0, &node.signal, WaveMode::Signal);
+            let mut w = WaveView::new(id.0, &node.signal, mode);
             w.info = info;
             w
         });

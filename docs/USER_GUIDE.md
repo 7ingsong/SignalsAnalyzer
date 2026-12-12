@@ -371,7 +371,8 @@ OFDM triangle and review):
 the result has the same duration (a resampled result: the same seconds); the frequency zoom is
 kept only when the operation does not move frequencies (filters, Copy, Resample, limiter,
 derivative) and the band still fits. A source showing its whole record gives a result showing
-its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with their own view.
+its whole record. An ACF result (its axis is a lag), Redo, Reopen and sessions open with their
+own view.
 
 They also open with the **sonogram settings** of the window they came from: SizeFFT, Shear,
 WinF (and Kaiser β), Image / Top / ALC, the automatic level, the palette, HRes and smooth
@@ -387,7 +388,7 @@ keep / remove, shifts, Resample, I/Q → Real, Shift & resample, Correction of B
 derivative and the limiter open with the automatic level. Results made from the WF window,
 PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info,
 the Waveform strip and the band Edge follow their own defaults. Redo, Reopen and sessions
-bring back each window's own saved settings; ACF / CCF results keep their own.
+bring back each window's own saved settings.
 
 Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
 window frames are 4 points wide in the colour of their file.
@@ -524,7 +525,7 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 |---|---|---|
 | Envelope (quadrature amplitude detector) | 11 | \|z\| of the analytic signal of the H band (the whole band without H), V fragment or whole record, mean removed. Its spectrum shows a line at Br for PSK/QAM |
 | MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
-| ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
+| ACF | 15 | Normalized autocorrelation of the V fragment. As in SA it opens as a sonogram document; its **Wave Form module** (popup) is the ACF window: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
 | Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
 | Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
@@ -615,6 +616,11 @@ carrier crests only a fraction of a millisecond apart; Peak lands on the highest
 may be next to the true frame peak, and a VMW opened with that lag slants. For a frame period
 take the ACF of the phase-detector output (or of the envelope, |z|) instead: its peak is the
 frame peak itself and Peak gives the exact value.
+
+**The ACF window.** ACF (15, or the WF window's ACF button) opens its result as a sonogram
+document, as every function in SA; right-click it ▸ **Wave Form module** opens the ACF window
+(lag mode). Sessions saved by earlier versions, where the ACF opened as this window directly,
+restore as they were.
 
 **H markers in the ACF window.** The ACF window (lag mode, as SA's WF-type ACF window) has the
 same pair of H markers and the same mouse handling as every WF window above: none when it
@@ -805,8 +811,11 @@ Toolbar 17 (⇧⌘P), needs H. Output: the instantaneous frequency of the H band
 * For FSK the lowest implementation loss comes from a tight H band: the tones ± Br/2 (the
   demodulator shows this tip).
 
-The result opens as a WF window whose values are marked as Hz (kept by Copy, LPF, Resample
-and in saved files).
+The result opens as a sonogram document, as in SA; its values are marked as Hz (kept by Copy,
+LPF, Resample and in saved files). Right-click it ▸ **Wave Form module** for the WaveForm on a
+Hz scale (green trace), where Sum, Count freqs and FSK dem work on the frequency levels. The
+FSK demodulator's own phase detector still opens its output as a WaveForm. Sessions saved by
+earlier versions, where the phase detector opened a WaveForm directly, restore as they were.
 
 ### WF window: Sum and Count freqs
 

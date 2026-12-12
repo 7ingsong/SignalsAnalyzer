@@ -924,6 +924,12 @@ impl WaveView {
             .filter(|t| t.is_finite() && *t > 0.0)
     }
 
+    /// The window is an ACF window (lag mode).
+    #[cfg(test)]
+    pub fn is_lag(&self) -> bool {
+        self.mode == WaveMode::Lag
+    }
+
     /// The VMW panel, if it was opened (its row markers: Undo, V-12).
     pub fn vmw_panel(&self) -> Option<&VmwPanel> {
         self.vmw.as_ref()
