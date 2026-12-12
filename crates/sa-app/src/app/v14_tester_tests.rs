@@ -347,8 +347,8 @@ fn v7_raster_drag_is_the_documents_markers_with_undo() {
     let depth = r.a.history.depth();
     let rect = r.wave(id).vmw_mut().unwrap().raster_rect();
     assert!(rect.width() > 100.0, "raster drawn: {rect:?}");
-    // TS = dT: both ▼ on column 0; the second one is taken, moved a quarter line (50 samples).
-    let a = pos2(rect.left() + 1.0, rect.top() + 4.0);
+    // TS = dT: the second ▼ on the right edge (V-15), moved a quarter line (50 samples).
+    let a = pos2(rect.right() - 1.0, rect.top() + 4.0);
     r.drag(a, a + egui::vec2(rect.width() / 4.0, 0.0));
     let after = r.sel(id);
     assert_eq!(after.time, Some((8000, 8250)), "document markers moved");
@@ -595,12 +595,66 @@ fn v12_row_markers_undo_and_session() {
         wave_h_fixed: None,
         sono: None,
         vmw_rows: Some((2.0, 2.5)),
+        wave_refined: (None, Vec::new()),
     };
     assert!(r.a.apply_state(id, &ds));
     let view = &r.a.history.closed[&id].record.view;
     assert_eq!(
         view["wave"]["vmw"]["row_markers"],
         serde_json::json!([2.0, 2.5])
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// V-15 (review): a ▼ snapped to the VMW raster's right edge sits between samples (its
+/// refinement); Undo brings the old pair back, Redo the snapped one with its fraction, so dT
+/// is TS exactly again (the refinements travel with the marker step).
+#[test]
+fn v15_edge_snap_survives_undo_redo() {
+    let d = tmp("v15undo");
+    let mut r = Run::new();
+    let id = r.open(&write(&d, "p.wav", &periodic(None)));
+    r.frames(2);
+    let before = Selection::default().with_time(8000, 8200);
+    r.a.graph.get_mut(id).unwrap().selection = before;
+    r.frames(2);
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+    r.a.handle_action(id, ViewAction::Vmw);
+    r.settle_vmw(id);
+    let ts = 0.026_345_678;
+    r.wave(id)
+        .vmw_mut()
+        .unwrap()
+        .apply_kv("period", "26.345678");
+    r.settle_vmw(id);
+    let v = r.wave(id).vmw_mut().unwrap();
+    let rect = v.raster_rect();
+    let col = crate::vmw_view::marker_column(8200.0 / SR, v.start(), ts) as f32;
+    let band = rect.top() + 4.0;
+    r.drag(
+        pos2(rect.left() + col * rect.width(), band),
+        pos2(rect.right() - 2.0, band),
+    );
+    let dt = |r: &mut Run| {
+        let s = r.sel(id);
+        r.wave(id).marker_dt(&s).unwrap()
+    };
+    let snapped = r.sel(id);
+    assert_ne!(snapped, before, "moved");
+    assert!((dt(&mut r) - ts).abs() < 1e-9, "snapped: dT = TS");
+    let ctx = r.a.ctx.clone();
+    r.a.run_command(&ctx, Command::Undo);
+    r.frames(2);
+    assert_eq!(r.sel(id), before, "Undo");
+    assert_eq!(dt(&mut r), 200.0 / SR);
+    r.a.run_command(&ctx, Command::Redo);
+    r.frames(2);
+    assert_eq!(r.sel(id), snapped, "Redo");
+    let got = dt(&mut r);
+    assert!(
+        (got - ts).abs() < 1e-9,
+        "Redo: dT = TS with the fraction, {got}"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

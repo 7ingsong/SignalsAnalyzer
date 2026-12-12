@@ -101,6 +101,8 @@ mod v14_stage2_tester_tests;
 mod v14_tester_tests;
 #[cfg(test)]
 mod v14_tests;
+#[cfg(test)]
+mod v15_tester_tests;
 
 /// A window to open on the target document in screenshot mode (`--open`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1870,11 +1872,11 @@ impl SaApp {
                         self.open_wave(doc);
                         if let Some(w) = self.views.get_mut(&doc).and_then(|v| v.wave.as_mut()) {
                             w.show_all();
-                            w.ccf = Some(CcfOverlay {
+                            w.set_ccf(Some(CcfOverlay {
                                 values,
                                 pyr: std::sync::Arc::new(pyr),
                                 frag,
-                            });
+                            }));
                         }
                     }
                 }

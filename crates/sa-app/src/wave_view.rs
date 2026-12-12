@@ -274,6 +274,15 @@ pub struct WaveView {
     /// after a session restore (the next curve seen is taken as theirs). A replaced / cleared
     /// CCF overlay or a rebuilt lag signal clears them.
     refined_key: Option<usize>,
+    /// Generation of the shown correlation curve ([`Self::curve_key`]): bumped by
+    /// [`Self::set_ccf`] and whenever [`Self::check_curve`] sees another curve (a CCF overlay
+    /// assigned directly, a rebuilt lag signal). A counter, not the buffer's address: a freed
+    /// curve's address may be reused by a later one, and Undo compares keys across several
+    /// replacements (V-15).
+    curve_gen: usize,
+    /// The curve `check_curve` saw last: its buffer's address and length (`None`: not yet,
+    /// or [`Self::set_ccf`] already counted the change).
+    curve_seen: Option<(usize, usize)>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
     /// Quick frequency of the V fragment, cached per fragment.
@@ -469,6 +478,8 @@ impl WaveView {
             refined: Vec::new(),
             drag_to: None,
             refined_key: None,
+            curve_gen: 0,
+            curve_seen: None,
             ccf: None,
             quick: None,
             fullscreen: false,
@@ -704,16 +715,40 @@ impl WaveView {
             .retain(|(k, _)| keep.is_some_and(|(s, e)| *k == s || *k == e));
     }
 
-    /// Identity of the shown correlation (U-23): the lag signal's samples in the ACF window,
-    /// the CCF overlay's values in WF (0 without one).
-    fn curve_key(&self, signal: &Signal) -> usize {
+    /// Buffer of the shown correlation (U-23): the lag signal's samples in the ACF window, the
+    /// CCF overlay's values in WF (0 without one); address and length.
+    fn curve_ident(&self, signal: &Signal) -> (usize, usize) {
         match self.mode {
             WaveMode::Lag => match &signal.samples {
-                Samples::Real(v) => v.as_ptr() as usize,
-                Samples::Complex(v) => v.as_ptr() as usize,
+                Samples::Real(v) => (v.as_ptr() as usize, v.len()),
+                Samples::Complex(v) => (v.as_ptr() as usize, v.len()),
             },
-            WaveMode::Signal => self.ccf.as_ref().map_or(0, |c| c.values.as_ptr() as usize),
+            WaveMode::Signal => self
+                .ccf
+                .as_ref()
+                .map_or((0, 0), |c| (c.values.as_ptr() as usize, c.values.len())),
         }
+    }
+
+    /// Key of the shown correlation curve (U-23, V-15): its generation, counted up by
+    /// [`Self::check_curve`] / [`Self::set_ccf`].
+    fn curve_key(&mut self, signal: &Signal) -> usize {
+        let id = self.curve_ident(signal);
+        if self.curve_seen != Some(id) {
+            if self.curve_seen.is_some() {
+                self.curve_gen += 1;
+            }
+            self.curve_seen = Some(id);
+        }
+        self.curve_gen
+    }
+
+    /// Set or clear the CCF overlay (W-7): a new curve generation (U-23 refinements of the
+    /// old one are dropped on the next frame).
+    pub fn set_ccf(&mut self, c: Option<CcfOverlay>) {
+        self.ccf = c;
+        self.curve_gen += 1;
+        self.curve_seen = None;
     }
 
     /// Drop the refinements when the curve they were measured on is gone (a new / cleared
@@ -939,6 +974,25 @@ impl WaveView {
     /// Set the H markers (Undo / Redo, U-25).
     pub fn set_h_markers(&mut self, m: [Option<f64>; 2]) {
         self.hist.set_markers(m);
+    }
+
+    /// Sub-sample refinements of the V markers `(sample, offset)` with the key of the
+    /// correlation curve they were measured on (Undo; U-23, V-15).
+    pub fn refinements(&self) -> (Option<usize>, &[(usize, f64)]) {
+        (self.refined_key, &self.refined)
+    }
+
+    /// Set the refinements (Undo / Redo) measured on the curve `key`: dropped when that is not
+    /// the curve of now (a CCF computed / cleared since, U-23: stale offsets must not feed
+    /// Info, the Δt or VMW); those of samples no marker is on are dropped on the next frame.
+    /// A step captured before the window's first frame (key `None`) loses its refinements on
+    /// Undo once the window has drawn — the safe side.
+    pub fn set_refinements(&mut self, key: Option<usize>, r: Vec<(usize, f64)>) {
+        self.refined = if key == self.refined_key {
+            r
+        } else {
+            Vec::new()
+        };
     }
 
     /// Value of the fixed (red) H marker (Undo, sessions; D-20, U-25).
@@ -1330,10 +1384,7 @@ impl WaveView {
         {
             v.set_hz_units(self.hz_scale);
             let out = v.ui(ui, dt, marks, self.info);
-            if let Some((a, b)) = out.markers {
-                *sel = sel.with_time(a, b);
-                self.prune_refined(sel);
-            }
+            self.apply_vmw_markers(sel, &out);
             if out.back {
                 self.vmw_mode = false;
             }
@@ -1364,6 +1415,31 @@ impl WaveView {
         });
         self.lower_toolbar(ui, sel, signal, &mut actions);
         actions
+    }
+
+    /// The V markers moved in the VMW raster (V-7) become the document's; V-15: a ▼ snapped
+    /// to a raster edge sits between samples (dT = TS exactly): its fraction is kept as the
+    /// marker's refinement (U-23); a marker on its sample (a hand move, a new pair, the
+    /// pointer's marker of a locked drag) loses any refinement that sample had.
+    fn apply_vmw_markers(&mut self, sel: &mut Selection, out: &crate::vmw_view::VmwOut) {
+        let Some((a, b)) = out.markers else {
+            return;
+        };
+        *sel = sel.with_time(a, b);
+        self.prune_refined(sel);
+        if let Some((pa, pb)) = out.marker_pos {
+            // Both on one sample (the pointer's marker rounded onto the locked one): the
+            // first (the moved / locked marker's position) decides.
+            let n = if a == b { 1 } else { 2 };
+            for (k, pos) in [(a, pa), (b, pb)].into_iter().take(n) {
+                let off = pos - k as f64;
+                if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
+                    self.set_refined(k, off);
+                } else {
+                    self.refined.retain(|(j, _)| *j != k);
+                }
+            }
+        }
     }
 
     /// Set the active filter of the top toolbar (U-24, tests).
@@ -2681,7 +2757,7 @@ impl WaveView {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
             }
             if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
-                self.ccf = None;
+                self.set_ccf(None);
                 ui.close();
             }
             ui.separator();
@@ -4564,8 +4640,8 @@ mod vmw_tests {
 
     /// V-7: the document's V markers in the raster; as in U-13 a marker is grabbed by its ▼
     /// in the band at the top, a press on its line in the plot is a press on the empty plot.
-    /// With TS = dT both sit on one column; dragging their ▼ opens the pair (the second
-    /// marker moves by dx / width × TS), the other one is dragged the same way; Info shows
+    /// With TS = dT they sit on both edges (V-15); dragging a ▼ moves that marker by
+    /// dx / width × TS, the other one is dragged the same way; Info shows
     /// dT / S of the moved markers. With a locked marker it stays: a drag on the other ▼
     /// moves that one, a drag in the plot puts the other marker at the time under the
     /// pointer; both ▼ within reach: the unlocked one is taken. A left-drag elsewhere sets a
@@ -4586,13 +4662,14 @@ mod vmw_tests {
         let r = v.raster_rect();
         let (band, plot) = (r.top() + 4.0, r.top() + 40.0);
         let x = |col: f32| r.left() + col * r.width();
-        // Both ▼ on column 0: the second marker moves (a quarter line = 50 samples).
+        // TS = dT: the second ▼ on the right edge (V-15); it moves a quarter line (50
+        // samples, past the edge: no snap).
         drag(
             &mut h,
             &mut w,
             &mut sel,
-            pos2(x(0.0) + 1.0, band),
-            pos2(x(0.25) + 1.0, band),
+            pos2(x(1.0) - 1.0, band),
+            pos2(x(1.25) - 1.0, band),
         );
         assert_eq!(sel.time, Some((800, 1050)));
         // The first marker (still on column 0), half a line to the right.
@@ -4849,3 +4926,9 @@ mod vmw_tests {
 
 #[cfg(test)]
 mod v14_tester_tests;
+
+#[cfg(test)]
+mod v15_tests;
+
+#[cfg(test)]
+mod v15_tester_tests;

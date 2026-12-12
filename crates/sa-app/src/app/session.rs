@@ -128,6 +128,10 @@ impl SaApp {
                 .as_ref()
                 .and_then(|w| w.vmw_panel())
                 .and_then(|v| v.row_markers()),
+            wave_refined: view.wave.as_ref().map_or((None, Vec::new()), |w| {
+                let (k, r) = w.refinements();
+                (k, r.to_vec())
+            }),
         })
     }
 
@@ -1049,6 +1053,7 @@ impl SaApp {
                 if let Some(p) = w.vmw_mut() {
                     p.set_row_markers(s.vmw_rows);
                 }
+                w.set_refinements(s.wave_refined.0, s.wave_refined.1.clone());
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
@@ -1060,6 +1065,7 @@ impl SaApp {
             if let Some(w) = c.record.view.get_mut("wave").and_then(Value::as_object_mut) {
                 w.insert("hist_markers".into(), json!(s.wave_h));
                 w.insert("hist_fixed".into(), json!(s.wave_h_fixed));
+                w.insert("refined".into(), json!(s.wave_refined.1));
                 // The VMW row markers (V-12) live in its state.
                 if let Some(v) = w.get_mut("vmw").and_then(Value::as_object_mut) {
                     v.insert("row_markers".into(), json!(s.vmw_rows));
