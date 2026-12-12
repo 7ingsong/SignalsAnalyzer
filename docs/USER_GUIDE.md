@@ -560,8 +560,9 @@ ADP tells each candidate line's kind, and Br is only ever taken from a **clock**
   whichever detector sees it, a mix of two such beats (90 and 170 Hz beats give 10 Hz), a
   harmonic of a beat folded about Fs/2, or a pair of sidebands of a beat around it at ± the
   clock (BPSK 100 Bd with CWs 380 Hz apart: 280 and 480 Hz; the clock itself stays).
-  With 3 or more strong beating tones, a Br commensurate with their spacings, or a line of
-  one detector more than 15 dB below their strongest beat, gets at most 0.45. A true Br that
+  With 3 or more strong beating tones, a Br commensurate with their spacings gets at most
+  0.45, and so does, with 2 or more, a line of one detector more than 15 dB below their
+  strongest beat. Low harmonics of a beat (2·b … 4·b, weaker than it) are beats too. A true Br that
   is exactly the sum or difference of two beats is flagged as well and hidden ("No clock
   found"): with CW interferers in the band, cut them out with the H markers (a band around
   the signal without the tones) and run ADP again. The same helps when two CWs are spaced
@@ -589,7 +590,7 @@ the burst rate is a line of the burst comb. Below 0.1 the result is **No clock f
 periodicity is shown instead, with its kind, so you can tell a burst cycle from a clock too
 weak to trust; the global Br is then left as it was. Steady tones only (their lines hold
 90 % of the band's power and their beat is the strongest line), or a single steady tone
-with 99 % of it, also give **No clock found** (the result window then shows no low-confidence
+with 99.9 % of it and no clock line fully trusted by both detectors, also give **No clock found** (the result window then shows no low-confidence
 warning). The CLI (`sa measure adp`) prints the same, plus a `bursts:` line (time on,
 typical burst length) when the signal is bursty. With `--br-range` you assert where Br is:
 lines inside the range are not flagged as burst/frame periods or pulse trains.

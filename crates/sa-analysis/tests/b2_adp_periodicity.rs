@@ -731,3 +731,93 @@ fn cw_interferers_beats_are_not_br() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// Two tones 300 Hz apart drifting together (0, 0.01, 0.05 Hz/s over 30 s): their beat is no
+/// confident Br, whether the drift smears their lines or not.
+#[test]
+fn drifting_tones_are_not_br() {
+    let sr = 8000.0;
+    let n = (30.0 * sr) as usize;
+    let tau = std::f64::consts::TAU;
+    let mut fails = Vec::new();
+    for drift in [0.0, 0.01, 0.05] {
+        for a2 in [0.3, 0.1] {
+            let x: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / sr;
+                    let off = 0.5 * drift * t * t;
+                    (0.2 * (tau * (1400.0 * t + off)).cos()
+                        + 0.2 * a2 * (tau * (1700.0 * t + off) + 1.0).cos())
+                        as f32
+                })
+                .collect();
+            let x = sa_gen::add_awgn(&Samples::from(x), 30.0, 91);
+            let r = run(x, sr, Some((1200.0, 1900.0)));
+            println!("drift {drift} a2 {a2}: {}", show(&r));
+            check_order(&r);
+            if r.best.is_some() && r.confidence > 0.45 {
+                fails.push(format!("drift {drift} a2 {a2}: {}", show(&r)));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// BPSK 300 Bd in 66 ms bursts every 0.37 s (duty 0.18): the clock and its gating sidelines
+/// (Br ± k·g, within a few dB of each other) are no crowd; the clock is found.
+#[test]
+fn low_duty_bursty_psk_keeps_the_clock() {
+    let sr = 8000.0;
+    let x = psk(
+        sr,
+        1800.0,
+        300.0,
+        sa_gen::Constellation::Bpsk,
+        sa_gen::Pulse::rrc(0.35),
+        20.0,
+        93,
+    );
+    let x = sa_gen::add_awgn(&bursts(&x, sr, 0.37, 0.066), 25.0, 94);
+    let r = run(x, sr, Some((900.0, 2700.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(
+        r.best.is_some_and(|b| near(b.br, 300.0, 1e-4)),
+        "{}",
+        show(&r)
+    );
+}
+
+/// NRZ PM at 300 bit/s with a 0.1 rad index: the residual carrier holds 99 % of the power,
+/// but the clock line is strong on both detectors — a clock, not a steady tone.
+#[test]
+fn low_index_pm_keeps_the_clock() {
+    let sr = 8000.0;
+    let n = (20.0 * sr) as usize;
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut last = usize::MAX;
+    let mut sym = 1.0;
+    let x: Vec<f32> = (0..n)
+        .map(|i| {
+            let k = (i as f64 * 300.0 / sr) as usize;
+            if k != last {
+                last = k;
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                sym = if state & 1 == 0 { 1.0 } else { -1.0 };
+            }
+            let t = i as f64 / sr;
+            (0.3 * (std::f64::consts::TAU * 1500.0 * t + 0.1 * sym).cos()) as f32
+        })
+        .collect();
+    let x = sa_gen::add_awgn(&Samples::from(x), 30.0, 95);
+    let r = run(x, sr, Some((1000.0, 2000.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(
+        r.best.is_some_and(|b| near(b.br, 300.0, 1e-4)) && r.confidence >= 0.8,
+        "{}",
+        show(&r)
+    );
+}

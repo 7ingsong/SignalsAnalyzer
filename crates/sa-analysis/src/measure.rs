@@ -106,7 +106,7 @@
 //!    [`TONE_GRID_CONFIDENCE`], and so does an envelope (or both-detector) Br commensurate
 //!    with the spacings of [`BEAT_GRID_TONES`] or more strong steady tones seen beating (CW
 //!    interferers), and a single-detector clock more than [`BEAT_DOMINANCE_DB`] below the
-//!    strongest tone-beat line of such tones. Heuristic: ADP
+//!    strongest tone-beat line of strong beating tones (two or more). Heuristic: ADP
 //!    is not guaranteed to be right, the UI always allows manual entry and asks for
 //!    confirmation below 0.5.
 //! 8. **What each line is** ([`LineKind`]; the strongest 16 lines), in this order. `p = |z|²`
@@ -167,7 +167,8 @@
 //!    run did not refine them. The best is the first clock. A best clock below
 //!    [`MIN_CREDIBLE_CONFIDENCE`] is not credible, nor is any clock when the stationary lines
 //!    of `z` hold [`TONES_ONLY_SHARE`] of its power and the strongest line is their beat
-//!    (steady tones only), or one line holds [`STEADY_TONES_SHARE`] of it: the result is "no clock found" (`best` = `None`) and the strongest
+//!    (steady tones only), or one line holds [`STEADY_TONES_SHARE`] of it and no clock line is
+//!    fully trusted (7 dB over the threshold) by both detectors: the result is "no clock found" (`best` = `None`) and the strongest
 //!    line of any kind is reported as the periodicity.
 //! 10. (Step 6½, before 8.) Default range only: a best line below `OBW/`[`LOW_BR_RATIO`]
 //!     triggers a second search from OBW/4; a strong line there (or its strong sub-harmonic
@@ -1302,7 +1303,7 @@ pub const MIN_CREDIBLE_CONFIDENCE: f64 = 0.1;
 pub const TONES_ONLY_SHARE: f64 = 0.9;
 /// Share of the power in a single stationary line (no other with [`detect::SIGNIFICANT_LINE_SHARE`]) from which
 /// there is no clock whatever the lines ([`TONES_ONLY_SHARE`] needs a beat as the strongest).
-pub const STEADY_TONES_SHARE: f64 = 0.99;
+pub const STEADY_TONES_SHARE: f64 = 0.999;
 /// Symbols in the fragment (in the bursts) for full confidence (`√(N/·)` below).
 pub const FULL_CONFIDENCE_PERIODS: f64 = 100.0;
 /// Unrelated clock lines within this many dB of the best one make a crowd (confidence step 7).
@@ -1525,10 +1526,32 @@ fn line_coef(p: &[f32], sr: f64, f: f64) -> f64 {
     acc.iter().map(|a| a.norm() / n as f64).fold(0.0, f64::max)
 }
 
+/// Segment length (s) of the spectrum [`stationary_lines`] are found in, in fragments of
+/// [`STATIONARY_LONG_S`] or more: a tone drifting slowly (0.05 Hz/s over 30 s) stays a line,
+/// which it is not in the fragment's full resolution (its spread `drift·T` grows with the
+/// length, the bin `1/T` shrinks).
+pub const STATIONARY_SEG_S: f64 = 2.0;
+/// Shortest fragment (s) whose stationary lines are looked for in [`STATIONARY_SEG_S`]
+/// segments; shorter ones use their full resolution.
+pub const STATIONARY_LONG_S: f64 = 15.0;
+
 /// Stationary lines of `z` (frequency, amplitude) for the tone-beat test.
 fn stationary_lines(z: &[sa_core::Complex32], c: &RunCtx, band: (f64, f64)) -> Vec<(f64, f64)> {
     let x: Samples = z.to_vec().into();
-    let Ok(s) = spectrum::welch(&x, (0, c.n), c.sr, &c.wp, &sa_dsp::no_progress) else {
+    let long = c.n as f64 >= STATIONARY_LONG_S * c.sr;
+    let wp = WelchParams {
+        fft_size: if long {
+            c.wp.fft_size.min(
+                ((c.sr * STATIONARY_SEG_S) as usize)
+                    .next_power_of_two()
+                    .max(16),
+            )
+        } else {
+            c.wp.fft_size
+        },
+        ..c.wp
+    };
+    let Ok(s) = spectrum::welch(&x, (0, c.n), c.sr, &wp, &sa_dsp::no_progress) else {
         return Vec::new();
     };
     let seg_bin = c.sr / s.seg_len as f64;
@@ -1736,7 +1759,8 @@ fn beating_tones(lines: &[(f64, f64)], beats: &[f64], bin: f64, min_pair: f64) -
 pub const BEAT_STRONG_PAIR: f64 = 0.1;
 
 /// A single-detector clock more than this (dB) below the strongest tone-beat line, with
-/// [`BEAT_GRID_TONES`] or more strong tones beating, gets at most [`TONE_GRID_CONFIDENCE`].
+/// strong tones beating (two are enough: their distortion products beat too), gets at most
+/// [`TONE_GRID_CONFIDENCE`].
 pub const BEAT_DOMINANCE_DB: f64 = 15.0;
 
 /// Stationary lines from which steady tones (whose beats are seen) put the clock lines
@@ -1877,6 +1901,9 @@ pub const GATED_TOP: usize = 2;
 pub const GATED_CROWD_DB: f64 = 6.0;
 /// See [`GATED_CROWD_DB`].
 pub const GATED_CROWD: usize = 3;
+/// Tolerance (in units of the burst rate, which [`Activity`] gives to a few %) of a gating
+/// sideline in [`gated_clocks`].
+pub const GATED_SIDELINE_TOL: f64 = 0.15;
 /// Largest `k` of the burst rate `g` for which a line with fewer than
 /// [`GATED_MIN_PERIODS`] periods per burst is a member of the gating comb outright.
 pub const FEW_PERIODS_MAX_K: f64 = MAX_MULTIPLE;
@@ -1885,8 +1912,20 @@ pub const FEW_PERIODS_MAX_K: f64 = MAX_MULTIPLE;
 /// [`GATED_TOP`] strongest lines with at least [`GATED_MIN_PERIODS`] periods per burst
 /// (`on_s` long), those not in a crowd. Only they are spared the gating comb tests
 /// ([`comb_of_periodicity`], [`GATING_DOMINANCE_DB`]): the gated detector outputs hold no
-/// gating comb, but a weak run still lists stray lines.
-fn gated_clocks(gated: &[BrCandidate], on_s: f64) -> Vec<f64> {
+/// gating comb, but a weak run still lists stray lines. A line's own gating sidelines
+/// (`±k·g`, k ≤ 3, `g` the burst rate: at low duty nearly as strong as the line), its
+/// harmonics up to the 3rd and their sidelines are no crowd.
+fn gated_clocks(gated: &[BrCandidate], on_s: f64, g: f64) -> Vec<f64> {
+    // `o` at `m·c + k·g`, m = 1…3, |k| ≤ 3 (not `c` itself): a harmonic of the line or a
+    // sideline of it or of a harmonic.
+    let sideline = |c: f64, o: f64| {
+        let m = (o / c).round();
+        let k = (o - m * c) / g;
+        (1.0..=3.0).contains(&m)
+            && k.abs().round() <= 3.0
+            && (m > 1.0 || k.abs().round() >= 1.0)
+            && (k - k.round()).abs() < GATED_SIDELINE_TOL
+    };
     let mut v: Vec<BrCandidate> = gated.to_vec();
     v.sort_by(|x, y| y.score_db.total_cmp(&x.score_db));
     v.iter()
@@ -1894,7 +1933,11 @@ fn gated_clocks(gated: &[BrCandidate], on_s: f64) -> Vec<f64> {
         .take(GATED_TOP)
         .filter(|c| {
             v.iter()
-                .filter(|o| o.br != c.br && o.score_db >= c.score_db - GATED_CROWD_DB)
+                .filter(|o| {
+                    o.br != c.br
+                        && o.score_db >= c.score_db - GATED_CROWD_DB
+                        && !sideline(c.br, o.br)
+                })
                 .count()
                 < GATED_CROWD
         })
@@ -1925,10 +1968,10 @@ pub const COMB_MEMBER_DB: f64 = 6.0;
 /// times a burst / pulse rate is a member even if it stands out of the comb (a low harmonic
 /// of the gating).
 fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>, gated: &[f64]) {
-    let roots: Vec<(f64, LineKind)> = cands
+    let roots: Vec<(f64, LineKind, f64)> = cands
         .iter()
         .filter(|c| c.kind != LineKind::Clock)
-        .map(|c| (c.br, c.kind))
+        .map(|c| (c.br, c.kind, c.score_db))
         .collect();
     let snapshot: Vec<BrCandidate> = cands.to_vec();
     let past_gating = |f: f64| activity.is_some_and(|a| f * a.median_on_s >= COMB_FREE_PERIODS);
@@ -1937,7 +1980,7 @@ fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>, g
         .filter(|c| c.kind == LineKind::Clock && !past_gating(c.br) && !in_set(gated, c.br))
     {
         let few = activity.is_some_and(|a| c.br * a.median_on_s < GATED_MIN_PERIODS);
-        for &(g, kind) in &roots {
+        for &(g, kind, g_score) in &roots {
             if c.br < 1.5 * g || !comb_multiple(c.br, g) {
                 continue;
             }
@@ -1951,6 +1994,16 @@ fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>, g
             // Mains hum has harmonics (100 Hz of rectifiers): a low multiple of the measured
             // hum line, within the line accuracy, is hum whatever else is listed.
             if kind == LineKind::MainsHum && c.br <= 4.5 * g && is_multiple(c.br, g) {
+                c.kind = kind;
+                break;
+            }
+            // So has a beat of two tones, below it (the detectors are not linear: unequal
+            // tones' instantaneous frequency ripples at 2·b, 3·b…).
+            if kind == LineKind::ToneBeat
+                && c.br <= 4.5 * g
+                && is_multiple(c.br, g)
+                && c.score_db < g_score
+            {
                 c.kind = kind;
                 break;
             }
@@ -2196,7 +2249,7 @@ pub fn adp(
                 Some(a),
                 &stage(progress, 0.55, 0.65),
             )?;
-            gated_top = gated_clocks(&gated, a.median_on_s);
+            gated_top = gated_clocks(&gated, a.median_on_s, a.duty / a.median_on_s);
             merge_run(&mut cands, gated, &[]);
         }
     }
@@ -2324,6 +2377,11 @@ pub fn adp(
     };
     let power: Option<Vec<f32>> =
         (!params.hz_scale).then(|| z0.iter().map(|c| c.norm_sqr()).collect());
+    let lines = if params.hz_scale {
+        Vec::new()
+    } else {
+        stationary_lines(&z0, &ctx, band)
+    };
     let ev = Evidence {
         power: power.as_deref().map(|p| {
             (
@@ -2331,11 +2389,7 @@ pub fn adp(
                 p.iter().map(|&v| f64::from(v)).sum::<f64>() / p.len().max(1) as f64,
             )
         }),
-        lines: if params.hz_scale {
-            Vec::new()
-        } else {
-            stationary_lines(&z0, &ctx, band)
-        },
+        lines,
         t7_confirmed,
         activity: act.as_ref(),
         obw,
@@ -2416,6 +2470,9 @@ pub fn adp(
     let mut beat_tones = ev.power.map_or_else(Vec::new, |(_, mean)| {
         beating_tones(&ev.lines, &beats, ev.bin, BEAT_STRONG_PAIR * mean)
     });
+    // Two strong tones beating are enough for the dominance cap; the grid cap needs
+    // BEAT_GRID_TONES.
+    let tones_beating = !beat_tones.is_empty();
     if beat_tones.len() < BEAT_GRID_TONES {
         beat_tones.clear();
     }
@@ -2622,7 +2679,7 @@ pub fn adp(
             .filter(|o| o.kind == LineKind::ToneBeat)
             .map(|o| own_of(&own, o))
             .fold(f64::NEG_INFINITY, f64::max);
-        if !beat_tones.is_empty() && !b.both && b_score < strongest_beat - BEAT_DOMINANCE_DB {
+        if tones_beating && !b.both && b_score < strongest_beat - BEAT_DOMINANCE_DB {
             c = c.min(TONE_GRID_CONFIDENCE);
         }
         c
@@ -2630,10 +2687,18 @@ pub fn adp(
     let mut best = clocks.first().copied();
     // Steady tones only: the strongest line is their beat and the tones hold the power (a slow
     // FSK's alternating tones hold it too, but do not beat).
-    // One steady tone with all but 1 % of the power: nothing carries symbols (the T-7 lines of
+    // One steady tone with all but 0.1 % of the power: nothing carries symbols (the T-7 lines of
     // a clean tone are the ripple of its analytic image, at 2f and its aliases). (Two or more
     // lines with that share may be an FSK's alternating tones.)
-    let tones_only = (tone_share >= STEADY_TONES_SHARE && single_tone)
+    // (Not under a clock line fully trusted by both detectors: the clock of a low-index PM,
+    // 0.1 rad, whose residual carrier holds 99 % of the power.)
+    let strong_clock = clocks.first().is_some_and(|b| {
+        b.both
+            && b.snr_db.unwrap_or(b.prominence_db)
+                >= line_threshold_db((hi - lo).max(bin) / bin) + MULTI_DETECTOR_DB - 3.0
+                    + LINE_SNR_SPAN_DB
+    });
+    let tones_only = (tone_share >= STEADY_TONES_SHARE && single_tone && !strong_clock)
         || (tone_share >= TONES_ONLY_SHARE
             && strongest.is_some_and(|s| s.kind == LineKind::ToneBeat));
     if confidence < MIN_CREDIBLE_CONFIDENCE || tones_only {
