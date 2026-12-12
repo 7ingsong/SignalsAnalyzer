@@ -538,26 +538,39 @@ parameters, and the History panel shows them.
 ADP tells each candidate line's kind, and Br is only ever taken from a **clock** line:
 
 * **burst/frame period**: the signal is switched on and off (bursts, TDMA frames) and the
-  line is that cycle: a deep line of the power envelope, fewer than 3 periods per burst, a
-  rate under 10 Bd seen by the envelope only, a rate under 1/150 of the occupied bandwidth,
-  or a multiple of such a rate in a comb of comparable lines. When the bursts last 50 ms or
-  more, ADP also searches for the clock inside the bursts only (the gaps are blanked);
+  line is that cycle: a deep line of the power envelope, fewer than 3 periods per burst (with
+  a line of some depth), a rate under 10 Bd seen by the envelope only, a rate under 1/150 of
+  the occupied bandwidth, or a low multiple (up to the 64th) of such a rate in a comb of
+  comparable lines. On/off activity is measured in blocks of at least 1 ms and 10/B (B the
+  analysed band), so the noise of a continuous signal, even a slow one in a narrow band, is
+  not taken for bursts; gaps that keep the signal off less than 30 % of the time must also
+  show in blocks 4 times longer (the dips of a slow PSK at its phase reversals do not). When the bursts last 50 ms or more, ADP also searches for the clock
+  inside the bursts only (the gaps are blanked);
 * **pulse train PRF**: the same, with pulses shorter than 5 ms or on less than 25 % of the
   time (radar);
-* **mains hum**: an envelope line at 50 or 60 Hz;
+* **mains hum**: an envelope line at 50 or 60 Hz that is shallow, or has its 100 / 120 Hz
+  harmonic (a deep line alone may be an on/off keying at 50 Bd);
 * **tone beat**: an envelope line explained by two steady tones of the band beating.
 
-The list is sorted clocks first, then by score; flagged lines are kept (up to 2) with a note.
-The confidence (0–1) grows with the line's SNR over the detection threshold, the number of
-symbol periods in the time the signal is on (full at 100), the agreement of the two detectors,
-and the margin over unrelated lines; a crowd of comparable lines (OFDM, noise) or a comb with
-an ambiguous fundamental lowers it, and a rate commensurate with steady tone lines
-(integer-index FSK) is capped at 0.45. Below 0.1 the result is **No clock found** and the
-strongest periodicity is shown instead, with its kind, so you can tell a burst cycle from a
-clock too weak to trust. Steady tones only (their lines hold 90 % of the band's power and
-their beat is the strongest line) also give **No clock found**. The CLI (`sa measure adp`) prints the same, plus a `bursts:` line
-(time on, typical burst length) when the signal is bursty. With `--br-range` you assert where
-Br is: lines inside the range are not flagged as burst/frame periods or pulse trains.
+A clock line within 0.5 % of a stronger flagged line is the same periodicity seen by the
+other detector and takes its kind. The list holds up to 8 lines, clocks first, each group by
+score; flagged lines (with a note) get at least 2 places when there are any, and fill the
+places the clocks leave. The confidence (0–1) grows with the line's SNR over the detection
+threshold (full 7 dB above it), the number of symbol periods in the time the signal is on
+(full at 100), the agreement of the two detectors (an envelope line alone counts 0.9), and
+the margin over unrelated lines (harmonics, the other detector's view of the same line,
+symmetric sidelines and sidelines at up to 3 times a burst or pulse rate are no rivals); a
+crowd of comparable lines (OFDM, noise) or a comb with an ambiguous fundamental lowers it,
+and a rate commensurate with steady tone lines (integer-index FSK) is capped at 0.45. A
+clock more than 10 dB below the strongest line, when that line is a burst/frame period or a
+pulse train, is a stray line of their comb unless the search inside the bursts found it:
+its confidence is 0. Below 0.1 the result is **No clock found** and the strongest
+periodicity is shown instead, with its kind, so you can tell a burst cycle from a clock too
+weak to trust; the global Br is then left as it was. Steady tones only (their lines hold
+90 % of the band's power and their beat is the strongest line) also give **No clock
+found**. The CLI (`sa measure adp`) prints the same, plus a `bursts:` line (time on,
+typical burst length) when the signal is bursty. With `--br-range` you assert where Br is:
+lines inside the range are not flagged as burst/frame periods or pulse trains.
 
 ### WaveForm window
 

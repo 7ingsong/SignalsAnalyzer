@@ -28,11 +28,13 @@
 //!    X² runs only on a signal without tone lines (with them it gives the doubled tone
 //!    spacing).
 //!
-//!    2a. **Bursts.** The power of `z` in [`BURST_BLOCK_S`] blocks is split at the middle (in
-//!    dB) of its 10th and 99th percentiles; with at least [`BURST_CONTRAST_DB`] between them,
-//!    gaps of up to [`MAX_GAP_BLOCKS`] or [`GAP_CLOSE_RATIO`] of the typical burst (at most
-//!    [`MAX_DIP_BLOCKS`]) closed, and at least [`MIN_OFF_FRACTION`] of the time off, the
-//!    fragment is *bursty* ([`Activity`]: duty, the on-time-weighted median burst length
+//!    2a. **Bursts.** The power of `z` in blocks of `max(`[`BURST_BLOCK_S`]`,
+//!    `[`BURST_BLOCK_BT`]`/B)` (`B` the analysed band, so that noise alone spreads only a few
+//!    dB) is split at the middle (in dB) of its 10th and 99th percentiles; with at least
+//!    [`BURST_CONTRAST_DB`] between them, dips closed (off gaps no longer than [`DIP_RATIO`]
+//!    of their shorter neighbouring on-run) and at least [`MIN_OFF_FRACTION`] of the time off
+//!    (below [`DIP_OFF_FRACTION`] the contrast must also hold in blocks [`COARSE_BLOCKS`]
+//!    times longer: the dips of a slow linear modulation do not), the fragment is *bursty* ([`Activity`]: duty, the on-time-weighted median burst length
 //!    `L`). A further run then analyses only the bursts (each burst's detector output
 //!    minus its own mean, edges tapered, the gaps zeroed — the noise of the gaps no longer
 //!    dilutes the clock) from `MIN_PERIODS_PER_BURST / L`, if `L ≥ `[`MIN_GATED_BURST_S`].
@@ -77,63 +79,76 @@
 //!    Freq ([`sa_dsp::measure::line`]) on their detector's output (±3 bins).
 //! 7. **Confidence** (0…1) of the best clock =
 //!    `s_line · s_len · s_u · s_agree · s_crowd · (½ + ½·s_margin)`:
-//!    `s_line = clamp((SNR − (T − 3 dB))/15 dB)` of the refined line, `T` the detection
-//!    threshold of step 3 (a line 18 dB above it is fully trusted); `s_len =
+//!    `s_line = clamp((SNR − (T − 3 dB))/`[`LINE_SNR_SPAN_DB`]`)` of the refined line, `T`
+//!    the detection threshold of step 3 (a line 7 dB above it is fully trusted); `s_len =
 //!    √clamp(N/`[`FULL_CONFIDENCE_PERIODS`]`)` with `N = Br·T_on` periods in the fragment's
-//!    on-time; `s_u` = 0.7 if the uncertainty exceeds 0.1 % of Br; `s_agree` = 1 when both
-//!    detectors (or the X² pair) see the line, [`SINGLE_DETECTOR_FACTOR`] otherwise;
+//!    on-time; `s_u` = 0.7 if the uncertainty exceeds 0.1 % of Br; `s_agree` =
+//!    [`SINGLE_DETECTOR_FACTOR`] for a line of the envelope alone, 1 otherwise (both
+//!    detectors, the X² pair, or T-7 alone — the expected view of a constant-envelope FSK);
 //!    `s_margin = clamp(margin/6 dB)` where the margin is the score gap to the strongest
 //!    competing clock — an unrelated line *or* a lower line that Br is a multiple of (a
 //!    different fundamental); harmonics `k·Br` are consistent and do not compete, nor do a
-//!    line within 1 % of Br (the other detector's view of the same clock) and a symmetric
-//!    pair `Br ± d` (sidelines of a framed clock); if the top lines (within
-//!    [`COMB_AMBIGUITY_DB`]) form a comb on a grid `g` with Br a multiple of `g`, the margin
-//!    is 0; `s_crowd = 1/(1 + ¼·(m − 1))` for `m ≥ 1` competing clock lines within
-//!    [`CROWD_DB`] (OFDM and noise-like signals have many comparable lines). An envelope (or
-//!    X²) Br commensurate
-//!    with the spacing of two significant tone lines (`s/k`, `m·s`, k, m ≤ 8: integer-index
-//!    FSK) gets at most [`TONE_GRID_CONFIDENCE`]. Heuristic: ADP is not guaranteed to be
-//!    right, the UI always allows manual entry and asks for confirmation below 0.5.
-//! 8. **What each line is** ([`LineKind`]; the strongest 16 lines). `p = |z|²` is the power
-//!    envelope and `C(f) = |(1/N)·Σ p·e^{−j2πft}|` its line at `f`:
-//!    * **mains hum**: an envelope-only line within 0.5 % of 50 or 60 Hz, and a clock line
-//!      at 2–4 times such a line within 0.02 % (rectifier hum);
+//!    line within 1 % of Br (the other detector's view of the same clock), a symmetric pair
+//!    `Br ± d` (sidelines of a framed clock) and `Br ± k·g`, k ≤ 3, for a burst / pulse rate
+//!    `g` (gating sidelines); if the top lines (within [`COMB_AMBIGUITY_DB`]) form a comb on
+//!    a grid `g` with Br a multiple of `g`, the margin is 0; `s_crowd = 1/(1 + ¼·(m − 1))`
+//!    for `m ≥ 1` competing clock lines within [`CROWD_DB`] (OFDM and noise-like signals have
+//!    many comparable lines). An envelope (or X²) Br commensurate with the spacing of two
+//!    significant tone lines (`s/k`, `m·s`, k, m ≤ 8: integer-index FSK) gets at most
+//!    [`TONE_GRID_CONFIDENCE`]. A clock more than [`GATING_DOMINANCE_DB`] below the strongest
+//!    line, when that line is a burst / pulse rate, gets 0 unless the run inside the bursts
+//!    found it (or it is the step-10 line): a stray line under a pulse comb. Heuristic: ADP
+//!    is not guaranteed to be right, the UI always allows manual entry and asks for
+//!    confirmation below 0.5.
+//! 8. **What each line is** ([`LineKind`]; the strongest 16 lines), in this order. `p = |z|²`
+//!    is the power envelope and `C(f) = |(1/N)·Σ p·e^{−j2πft}|` its line at `f`, the depth
+//!    `C(f)/mean p`:
+//!    * **burst/frame period**: the low line below which the second search of step 10 found
+//!      a strong unrelated line;
+//!    * **mains hum**: an envelope-only line within 0.5 % of 50 or 60 Hz that is shallow
+//!      (depth below [`HUM_MAX_DEPTH`]; a deep one may be an OOK keyed at 50 Bd) or has its
+//!      100/120 Hz harmonic listed, and a clock line at 2–4 times a hum line within 0.02 %
+//!      (rectifier hum);
+//!    * **pulse train PRF / burst-frame period**: on/off gating — a depth ≥ [`GATING_DEPTH`]
+//!      (rectangular gating of duty `d` gives `|sinc d|`, a band-limited clock line at most
+//!      ≈ 0.5, two tones exactly 0.5), or fewer than [`MIN_PERIODS_PER_BURST`] periods per
+//!      burst of a bursty fragment with a depth ≥ [`FEW_PERIODS_DEPTH`]; a pulse train if the
+//!      bursts are shorter than [`PULSE_MAX_S`] or the duty below [`PULSE_DUTY`];
 //!    * **tone beat**: an envelope line whose `C(f)` is explained (between ¼ and 2 times) by
 //!      `Σ aᵢ·aⱼ` over the pairs of stationary lines of `z` (≥ 15 dB, amplitudes `aᵢ`) spaced
 //!      `f` — two simultaneous tones beat exactly so; FSK tones that alternate do not
 //!      (steady fragments only: the lines of a gated tone are the gating's comb);
-//!    * **pulse train PRF / burst-frame period**: on/off gating — a depth `C(f)/mean p ≥`
-//!      [`GATING_DEPTH`] (rectangular gating of duty `d` gives `|sinc d|`, a band-limited
-//!      clock line at most ≈ 0.5), or fewer than [`MIN_PERIODS_PER_BURST`] periods per burst
-//!      of a bursty fragment; a pulse train if the bursts are shorter than [`PULSE_MAX_S`] or
-//!      the duty below [`PULSE_DUTY`];
-//!    * **burst/frame period** also: an envelope-only rate below [`LOW_RATE_BD`], a rate below
-//!      `OBW / `[`FRAME_BW_RATIO`] (sweeps, hops, frames of wideband signals), or (first of
-//!      all, before the beat test) the low line below which the second search of step 10
-//!      found a strong unrelated line;
-//!    * with a user-given Br range (`min_br` / `max_br`) only hum, beats and the step-10 frame
-//!      line are flagged: the user asserts the clock is in the range;
-//!    * a clock line at a multiple `k·g` of such a periodicity `g` (any kind) is a member of
-//!      its comb (a sweep, a pulse train or a beat has strong lines at many multiples of its
-//!      rate) unless it stands [`COMB_MEMBER_DB`] above the other multiples of `g` listed (a
-//!      framed signal's clock is a multiple of its frame rate but much stronger than the
-//!      frame's lines), or, in a bursty fragment, has [`COMB_FREE_PERIODS`] periods per
-//!      burst (far past the gating comb, which falls off as `1/k`).
+//!    * **burst/frame period** also: an envelope-only rate below [`LOW_RATE_BD`] or a rate
+//!      below `OBW / `[`FRAME_BW_RATIO`] (sweeps, hops, frames of wideband signals);
+//!    * with a user-given Br range (`min_br` / `max_br`) only the step-10 line, hum and beats
+//!      are flagged: the user asserts the clock is in the range;
+//!    * a clock line at a multiple `k·g` (2 ≤ k ≤ [`MAX_MULTIPLE`]) of such a periodicity `g`
+//!      (any kind) is a member of its comb (a sweep, a pulse train or a beat has strong lines
+//!      at many multiples of its rate) unless it stands [`COMB_MEMBER_DB`] above the other
+//!      multiples of `g` listed (a framed signal's clock is a multiple of its frame rate but
+//!      much stronger than the frame's lines), or, in a bursty fragment, has
+//!      [`COMB_FREE_PERIODS`] periods per burst (far past the gating comb, which falls off as
+//!      `1/k`);
+//!    * a clock line within [`NEAR_KIND_REL`] of a stronger line of another kind is that line
+//!      seen by the other detector and takes its kind;
 //!    * an X² pair spaced `k·f` (k ≥ 2) for another clock line `f` (at most
-//!      [`PAIR_BASE_DB`] less prominent) is the tone pair of an FSK
-//!      with `2h = k` (MSK, `h = ½`, has its pair spaced Br): it ranks just below `f`.
+//!      [`PAIR_BASE_DB`] less prominent) is the tone pair of an FSK with `2h = k` (MSK,
+//!      `h = ½`, has its pair spaced Br): it ranks just below `f`.
 //! 9. **Result.** The candidates are the clock lines by score, then the other lines by score
-//!    (at most [`MAX_CANDIDATES`]; a step-10 line first); the best is the first clock. A best
-//!    clock below [`MIN_CREDIBLE_CONFIDENCE`] is not credible, nor is any clock when the
-//!    stationary lines of `z` hold [`TONES_ONLY_SHARE`] of its power and the strongest line
-//!    is their beat (steady tones only):
-//!    the result is "no clock found" and the strongest line of any kind is reported as the
-//!    periodicity.
+//!    (at most [`MAX_CANDIDATES`]: the clocks first, at least 2 places kept for the other
+//!    lines when there are any, the rest of the list filled by them); a step-10 line first,
+//!    with the best clock score. The best clock and the strongest line are refined if their
+//!    run did not refine them. The best is the first clock. A best clock below
+//!    [`MIN_CREDIBLE_CONFIDENCE`] is not credible, nor is any clock when the stationary lines
+//!    of `z` hold [`TONES_ONLY_SHARE`] of its power and the strongest line is their beat
+//!    (steady tones only): the result is "no clock found" (`best` = `None`) and the strongest
+//!    line of any kind is reported as the periodicity.
 //! 10. (Step 6½, before 8.) Default range only: a best line below `OBW/`[`LOW_BR_RATIO`]
 //!     triggers a second search from OBW/4; a strong line there (or its strong sub-harmonic
-//!     at 1/2 or 1/3) that is not a harmonic of the low one is added and ranked first among
-//!     the clocks, with its own score; the low line is the frame rate (GSM: the TDMA burst
-//!     rate 1733 Hz in a 270833 Bd signal; the burst comb's lines can outscore the clock).
+//!     at 1/2 or 1/3) that is not a harmonic of the low one (`exact_multiple`, up to the
+//!     256th) is added and ranked first among the clocks; the low line is the frame rate
+//!     (GSM: the TDMA burst rate 1733 Hz in a 270833 Bd signal; the burst comb's lines can
+//!     outscore the clock).
 
 use sa_core::{Samples, Selection, Signal, SignalKind};
 use sa_dsp::measure::{self, LineMeasurement};
@@ -358,7 +373,7 @@ impl LineKind {
 }
 
 /// On/off structure of the analysed fragment (bursts or pulses), from the power of `z` in
-/// [`BURST_BLOCK_S`] blocks (module docs, step 2a).
+/// blocks of at least [`BURST_BLOCK_S`] (module docs, step 2a).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Activity {
     /// Fraction of the time the signal is on.
@@ -372,6 +387,9 @@ pub struct Activity {
     /// Block length, samples.
     #[serde(skip)]
     block: usize,
+    /// Samples dropped at each edge of a burst by the gated run (at most 5 ms).
+    #[serde(skip)]
+    edge: usize,
     /// On/off per block.
     #[serde(skip)]
     on: Vec<bool>,
@@ -712,7 +730,7 @@ struct RunCtx {
 }
 
 /// Per-sample on-mask of a bursty fragment: the on blocks of `a`, each on-run shortened by
-/// one block at both ends (filter transients at the burst edges).
+/// `edge` samples (one block, at most 5 ms) at both ends (filter transients at the edges).
 fn sample_mask(a: &Activity, n: usize) -> Vec<bool> {
     let mut m = vec![false; n];
     let nb = a.on.len();
@@ -726,9 +744,12 @@ fn sample_mask(a: &Activity, n: usize) -> Vec<bool> {
         while b < nb && a.on[b] {
             b += 1;
         }
-        let (s, e) = (start + 1, b.saturating_sub(1));
+        let (s, e) = (
+            start * a.block + a.edge,
+            (b * a.block).saturating_sub(a.edge),
+        );
         if e > s {
-            for v in &mut m[(s * a.block).min(n)..(e * a.block).min(n)] {
+            for v in &mut m[s.min(n)..e.min(n)] {
                 *v = true;
             }
         }
@@ -785,7 +806,7 @@ fn run_detectors(
     let mut clk = detect::mfsk_clock_from(z, sr, c.centre, c.smooth, &stage(progress, 0.0, 0.4))?;
     let mask = gate.map(|a| sample_mask(a, n));
     let zg: Option<Vec<sa_core::Complex32>> = mask.as_ref().map(|m| {
-        let taper = gate.map_or(1, |a| 2 * a.block);
+        let taper = gate.map_or(1, |a| 2 * a.edge);
         gate_output(&mut env, m, taper);
         gate_output(&mut clk, m, taper);
         z.iter()
@@ -948,7 +969,8 @@ fn run_detectors(
 }
 
 /// `true` if at least 3 of the top 4 candidates are integer multiples of a common spacing
-/// `g ≥ lo` (their smallest pairwise difference) and the best one is `k·g` with `k ≥ 2`: the
+/// `g ≥ lo` (their smallest pairwise difference, `k ≤` [`MAX_MULTIPLE`]: a fine grid holds
+/// any line by chance) and the best one is `k·g` with `k ≥ 2`: the
 /// lines are a comb of some fundamental and the best line is only one of its harmonics.
 /// Lines more than [`COMB_AMBIGUITY_DB`] below the best do not make it ambiguous.
 fn comb_ambiguous(cands: &[BrCandidate], lo: f64) -> bool {
@@ -978,7 +1000,7 @@ fn comb_ambiguous(cands: &[BrCandidate], lo: f64) -> bool {
     }
     let on_grid = |f: f64| {
         let k = (f / g).round();
-        k >= 1.0 && (f - k * g).abs() < 2e-3 * f
+        (1.0..=MAX_MULTIPLE).contains(&k) && (f - k * g).abs() < (2e-3 * f).min(0.05 * g)
     };
     top.iter().filter(|&&f| on_grid(f)).count() >= 3 && on_grid(top[0]) && top[0] / g >= 1.5
 }
@@ -1063,19 +1085,35 @@ pub const LOW_BR_RATIO: f64 = 50.0;
 /// Least prominence of the line found by that second search, dB.
 pub const HIGH_BR_MIN_PROMINENCE_DB: f64 = 20.0;
 
-/// `a` within 0.02 % (at most 5 % of `b`) of an integer multiple `k·b`, 1 ≤ k ≤ 1024 (both
-/// are refined lines, accurate to mHz; the cap keeps a high `k` from making almost any `a` a
-/// multiple). A sweep or frame comb at 25 Hz has strong members up to 72·25 = 1800 Hz.
+/// Highest harmonic number taken for a multiple ([`is_multiple`], [`comb_multiple`]): with
+/// k up to 1024 and a 0.1 % tolerance about one frequency in ten was a "multiple" of a
+/// 2.4 Hz line.
+pub const MAX_MULTIPLE: f64 = 64.0;
+
+/// `a` within 0.02 % (at most 5 % of `b`) of an integer multiple `k·b`, 1 ≤ k ≤
+/// [`MAX_MULTIPLE`] (both are refined lines, accurate to mHz).
 fn is_multiple(a: f64, b: f64) -> bool {
     let k = (a / b).round();
-    (1.0..=1024.0).contains(&k) && (a - k * b).abs() < (2e-4 * a).min(0.05 * b)
+    (1.0..=MAX_MULTIPLE).contains(&k) && (a - k * b).abs() < (2e-4 * a).min(0.05 * b)
+}
+
+/// Largest `k` of [`exact_multiple`].
+pub const MAX_EXACT_MULTIPLE: f64 = 256.0;
+
+/// `a` within 0.005 % of `k·b`, 1 ≤ k ≤ [`MAX_EXACT_MULTIPLE`] (at most 5 % of `b`): the
+/// tolerance is tight enough that an unrelated line falls on the grid of `b` by chance less
+/// than 3 % of the time (`2·5e-5·k`), so a high multiple of a frame rate (a 1800 Hz line on
+/// a 25 Hz sweep, k = 72) is still told from a clock of its own (GSM: 156.25).
+fn exact_multiple(a: f64, b: f64) -> bool {
+    let k = (a / b).round();
+    (1.0..=MAX_EXACT_MULTIPLE).contains(&k) && (a - k * b).abs() < (5e-5 * a).min(0.05 * b)
 }
 
 /// As [`is_multiple`] within 0.1 % (at most 5 % of `b`): comb members of the candidate list
 /// are not all refined (an unrefined line is off by a fraction of a bin).
 fn comb_multiple(a: f64, b: f64) -> bool {
     let k = (a / b).round();
-    (1.0..=1024.0).contains(&k) && (a - k * b).abs() < (1e-3 * a).min(0.05 * b)
+    (1.0..=MAX_MULTIPLE).contains(&k) && (a - k * b).abs() < (1e-3 * a).min(0.05 * b)
 }
 
 /// Occupied bandwidth of `z` inside `band` (Hz): the span of the averaged spectrum within
@@ -1129,23 +1167,34 @@ fn dedupe(cands: Vec<BrCandidate>) -> Vec<BrCandidate> {
 /// Candidates kept per detector run (before the classification of step 8).
 const RUN_CANDIDATES: usize = 12;
 /// Candidates refined with Measurement of Freq per run.
-const REFINED_CANDIDATES: usize = 6;
+const REFINED_CANDIDATES: usize = 4;
 /// Candidates reported.
 pub const MAX_CANDIDATES: usize = 8;
 
-/// Block length of the burst analysis (step 2a), s.
+/// Shortest block of the burst analysis (step 2a), s.
 pub const BURST_BLOCK_S: f64 = 1e-3;
-/// Least on/off contrast of the block power for a fragment to be bursty, dB.
+/// Least time-bandwidth product `B·T` of a block (step 2a): the power of noise (or of a
+/// noise-like modulation) in a block of `B·T` degrees of freedom spreads ≈ 5 dB between its
+/// 10th and 99th percentiles at 10, but 16–23 dB at `B·T ≤ 1` — a 1 ms block of a 200 Hz band
+/// made steady signals look bursty.
+pub const BURST_BLOCK_BT: f64 = 10.0;
+/// Least on/off contrast of the block power for a fragment to be bursty, dB (twice the
+/// spread of noise at [`BURST_BLOCK_BT`]).
 pub const BURST_CONTRAST_DB: f64 = 10.0;
 /// Least fraction of the time off for a fragment to be bursty.
 pub const MIN_OFF_FRACTION: f64 = 0.15;
-/// Off gaps of at most this many blocks are closed (envelope dips, not gaps).
-pub const MAX_GAP_BLOCKS: usize = 3;
-/// Off gaps shorter than this fraction of the typical burst are closed too (dips of a slow
-/// linear modulation; the gaps of a pulse train or of OOK are as long as the pulses).
-pub const GAP_CLOSE_RATIO: f64 = 0.25;
-/// Longest dip closed by [`GAP_CLOSE_RATIO`], blocks (a gap of more than 8 ms is a gap).
-pub const MAX_DIP_BLOCKS: usize = 8;
+/// Below this fraction of the time off, the gaps must keep [`BURST_CONTRAST_DB`] in blocks
+/// [`COARSE_BLOCKS`] times longer (the dips of a slow BPSK in full band are off ≈ 25 % of
+/// the time and vanish in longer blocks; real gaps do not).
+pub const DIP_OFF_FRACTION: f64 = 0.3;
+/// See [`DIP_OFF_FRACTION`].
+pub const COARSE_BLOCKS: usize = 4;
+/// An off gap no longer than this fraction of the shorter of its two neighbouring on-runs is
+/// a dip, not a gap (the dips of a linear modulation are short against the signal around
+/// them; the gaps of a pulse train or of OOK are as long as the pulses or longer, and with
+/// blocks a few ms long a pulse spans only a few blocks: one off block between runs of 2–3
+/// must stay a gap).
+pub const DIP_RATIO: f64 = 0.25;
 /// Shortest typical burst for which the gated run looks for a clock inside the bursts, s
 /// (shorter on-runs are pulses or fragments of fades).
 pub const MIN_GATED_BURST_S: f64 = 0.05;
@@ -1165,6 +1214,12 @@ pub const LOW_RATE_BD: f64 = 10.0;
 /// A rate below `OBW / FRAME_BW_RATIO` is a frame, sweep or hop period (MFSK-64 at 25 Bd
 /// spans ≈ 64·Br, the widest common clock-to-bandwidth ratio).
 pub const FRAME_BW_RATIO: f64 = 150.0;
+/// Least depth of the power envelope's line for "fewer than [`MIN_PERIODS_PER_BURST`]
+/// periods per burst" to flag it as gating (a clock line of a bursty signal is shallow).
+pub const FEW_PERIODS_DEPTH: f64 = 0.3;
+/// An envelope-only 50/60 Hz line is hum if shallower than this (or with its 100/120 Hz
+/// harmonic listed); a deeper one may be an OOK keyed at 50/60 Bd.
+pub const HUM_MAX_DEPTH: f64 = 0.3;
 /// Mains frequencies (Hz) and the relative tolerance of a hum line.
 pub const MAINS_HZ: [f64; 2] = [50.0, 60.0];
 /// See [`MAINS_HZ`].
@@ -1173,6 +1228,15 @@ pub const MAINS_TOL: f64 = 0.005;
 const BEAT_LINES: usize = 48;
 /// Least prominence of a stationary line of `z` for the tone-beat test, dB.
 const BEAT_LINE_PROMINENCE_DB: f64 = 15.0;
+/// Span (dB) of the line SNR over which its confidence factor grows from 0 (3 dB below the
+/// detection threshold) to 1 (7 dB above it).
+pub const LINE_SNR_SPAN_DB: f64 = 10.0;
+/// A clock more than this (dB) below the strongest line, when that line is a burst / pulse
+/// rate, is not credible unless the run inside the bursts found it.
+pub const GATING_DOMINANCE_DB: f64 = 10.0;
+/// A clock within this fraction of a stronger line of another kind takes that kind (the
+/// detectors see one line slightly apart).
+pub const NEAR_KIND_REL: f64 = 5e-3;
 /// A best clock below this confidence is not credible: "no clock found" with the note.
 pub const MIN_CREDIBLE_CONFIDENCE: f64 = 0.1;
 
@@ -1184,27 +1248,30 @@ pub const TONES_ONLY_SHARE: f64 = 0.9;
 pub const FULL_CONFIDENCE_PERIODS: f64 = 100.0;
 /// Unrelated clock lines within this many dB of the best one make a crowd (confidence step 7).
 pub const CROWD_DB: f64 = 3.0;
-/// Confidence factor of a clock seen by one detector only (two agreeing detectors: 1).
-pub const SINGLE_DETECTOR_FACTOR: f64 = 0.85;
+/// Confidence factor of a clock seen by the envelope only (both detectors, or T-7 alone — the
+/// expected view of a constant-envelope FSK — 1).
+pub const SINGLE_DETECTOR_FACTOR: f64 = 0.9;
 
-/// Burst analysis (module docs, step 2a): `None` for a continuous fragment.
-/// Marks as on the off runs of at most `max_gap` blocks between two on runs.
-fn close_gaps(on: &mut [bool], max_gap: usize) {
-    let nb = on.len();
-    let mut i = 0;
-    while i < nb {
-        if on[i] {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < nb && !on[i] {
-            i += 1;
-        }
-        if s > 0 && i < nb && i - s <= max_gap {
-            on[s..i].iter_mut().for_each(|v| *v = true);
+/// Marks as on the off runs between two on runs that are no longer than [`DIP_RATIO`] of
+/// the shorter of the two (run lengths before this pass). `true` if anything changed.
+fn close_dips(on: &mut [bool]) -> bool {
+    // Runs as (value, start, len).
+    let mut runs: Vec<(bool, usize, usize)> = Vec::new();
+    for (i, &v) in on.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if r.0 == v => r.2 += 1,
+            _ => runs.push((v, i, 1)),
         }
     }
+    let mut changed = false;
+    for w in runs.windows(3) {
+        let (l, g, r) = (w[0], w[1], w[2]);
+        if l.0 && !g.0 && r.0 && g.2 as f64 <= DIP_RATIO * l.2.min(r.2) as f64 {
+            on[g.1..g.1 + g.2].iter_mut().for_each(|v| *v = true);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Number of on runs and the length of the run a typical on block lies in (the
@@ -1235,8 +1302,12 @@ fn on_runs(on: &[bool]) -> (usize, usize) {
     (runs.len(), typical)
 }
 
-fn activity(z: &[sa_core::Complex32], sr: f64) -> Option<Activity> {
-    let block = ((sr * BURST_BLOCK_S).round() as usize).max(1);
+/// Burst analysis (module docs, step 2a): `None` for a continuous fragment. Blocks are
+/// at least [`BURST_BLOCK_BT`]`/bw` long, so a block's noise power has that many degrees of
+/// freedom and steady noise does not swing past the on/off contrast.
+fn activity(z: &[sa_core::Complex32], sr: f64, bw: f64) -> Option<Activity> {
+    let t = BURST_BLOCK_S.max(BURST_BLOCK_BT / bw.max(1e-9));
+    let block = ((sr * t).round() as usize).max(1);
     let nb = z.len() / block;
     if nb < 16 {
         return None;
@@ -1261,18 +1332,39 @@ fn activity(z: &[sa_core::Complex32], sr: f64) -> Option<Activity> {
     }
     let thr = off + 0.5 * contrast;
     let mut on: Vec<bool> = db.iter().map(|&d| d >= thr).collect();
-    // Close short gaps (envelope dips of linear modulations, fading), then gaps short against
-    // the typical burst (the dips of a slow BPSK at its phase reversals last a few ms).
-    close_gaps(&mut on, MAX_GAP_BLOCKS);
-    let (_, first) = on_runs(&on);
-    close_gaps(
-        &mut on,
-        ((GAP_CLOSE_RATIO * first as f64) as usize).clamp(MAX_GAP_BLOCKS, MAX_DIP_BLOCKS),
-    );
+    // Close dips (envelope dips of linear modulations, fades): short against the signal on
+    // both sides. Merged runs can make further dips short against them: a few passes.
+    for _ in 0..4 {
+        if !close_dips(&mut on) {
+            break;
+        }
+    }
     let n_on = on.iter().filter(|&&v| v).count();
     let duty = n_on as f64 / nb as f64;
     if n_on == 0 || 1.0 - duty < MIN_OFF_FRACTION {
         return None;
+    }
+    // Off a small part of the time: the dips of a slow linear modulation (an RRC-BPSK passes
+    // through zero at its phase reversals) look the same in short blocks; real gaps keep
+    // their contrast in blocks COARSE_BLOCKS times longer, the dips are averaged away.
+    if 1.0 - duty < DIP_OFF_FRACTION {
+        let mut c: Vec<f64> = db
+            .as_chunks::<COARSE_BLOCKS>()
+            .0
+            .iter()
+            .map(|w| {
+                let p = w.iter().map(|d| 10f64.powf(d / 10.0)).sum::<f64>();
+                10.0 * (p / COARSE_BLOCKS as f64).log10()
+            })
+            .collect();
+        if c.len() < 4 {
+            return None;
+        }
+        c.sort_by(f64::total_cmp);
+        let q = |x: f64| c[((c.len() - 1) as f64 * x).round() as usize];
+        if q(0.99) - q(0.10) < BURST_CONTRAST_DB {
+            return None;
+        }
     }
     let (runs, typical) = on_runs(&on);
     let median_on_s = typical as f64 * block as f64 / sr;
@@ -1282,35 +1374,43 @@ fn activity(z: &[sa_core::Complex32], sr: f64) -> Option<Activity> {
         runs,
         contrast_db: contrast,
         block,
+        edge: block.min((0.005 * sr).round() as usize).max(1),
         on,
     })
 }
 
-/// `|(1/N)·Σ p[n]·e^{−j2πfn/sr}|`, the largest over `f` and `f ± ¼, ½` of a bin of the
-/// fragment (the line frequency is known to a fraction of a bin).
+/// `|(1/N)·Σ p[n]·e^{−j2πfn/sr}|`, the largest over `f` and `f ± ⅓` of a bin of the
+/// fragment (the line frequency is known to a fraction of a bin); one pass over `p`.
 fn line_coef(p: &[f32], sr: f64, f: f64) -> f64 {
+    use sa_dsp::fir::C64;
     let n = p.len();
     if n == 0 {
         return 0.0;
     }
     let bin = sr / n as f64;
-    [-0.5, -0.25, 0.0, 0.25, 0.5]
+    let offs = [-1.0 / 3.0, 0.0, 1.0 / 3.0];
+    let step: Vec<C64> = offs
         .iter()
         .map(|d| {
             let w = std::f64::consts::TAU * (f + d * bin) / sr;
-            let step = sa_dsp::fir::C64::new(w.cos(), -w.sin());
-            let mut rot = sa_dsp::fir::C64::new(1.0, 0.0);
-            let mut acc = sa_dsp::fir::C64::new(0.0, 0.0);
-            for (i, &v) in p.iter().enumerate() {
-                acc += rot * f64::from(v);
-                rot *= step;
-                if i % 1024 == 1023 {
-                    rot /= rot.norm();
-                }
-            }
-            acc.norm() / n as f64
+            C64::new(w.cos(), -w.sin())
         })
-        .fold(0.0, f64::max)
+        .collect();
+    let mut rot = [C64::new(1.0, 0.0); 3];
+    let mut acc = [C64::new(0.0, 0.0); 3];
+    for (i, &v) in p.iter().enumerate() {
+        let v = f64::from(v);
+        for k in 0..3 {
+            acc[k] += rot[k] * v;
+            rot[k] *= step[k];
+        }
+        if i % 1024 == 1023 {
+            for r in &mut rot {
+                *r /= r.norm();
+            }
+        }
+    }
+    acc.iter().map(|a| a.norm() / n as f64).fold(0.0, f64::max)
 }
 
 /// Stationary lines of `z` (frequency, amplitude) for the tone-beat test.
@@ -1353,6 +1453,8 @@ struct Evidence<'a> {
     power: Option<(&'a [f32], f64)>,
     /// Stationary lines of `z`.
     lines: Vec<(f64, f64)>,
+    /// Frequencies of all the candidate lines.
+    lines_br: Vec<f64>,
     activity: Option<&'a Activity>,
     obw: Option<f64>,
     /// Rates found to be the frame rate below a strong unrelated high-rate line.
@@ -1368,41 +1470,34 @@ struct Evidence<'a> {
 fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
     let f = c.br;
     let envelope_only = c.detector == Detector::Envelope && !c.both;
-    if ev.power.is_some()
-        && envelope_only
-        && MAINS_HZ.iter().any(|m| (f - m).abs() <= MAINS_TOL * m)
-    {
-        return LineKind::MainsHum;
-    }
     if ev.frames.iter().any(|g| (f - g).abs() < 1e-3 * g) {
         return LineKind::BurstFrame;
     }
-    let coef = ev.power.map(|(p, mean)| (line_coef(p, ev.sr, f), mean));
-    // (Envelope lines only: a T-7 line is a rate of frequency transitions, and the tones of
-    // FSK/MFSK, which alternate, are lines of `z` whose "beat" is no line of the envelope.
-    // Steady signals only: the lines of `z` of a gated tone are the gating's own comb, which
-    // "beats" at the gating rate.)
-    if let Some((cm, _)) = coef
-        && c.detector == Detector::Envelope
-        && ev.activity.is_none()
+    // Depth of the power envelope's line at f.
+    let depth = ev
+        .power
+        .map(|(p, mean)| line_coef(p, ev.sr, f) / mean.max(1e-30));
+    // Mains hum: a shallow modulation (a 50 Bd OOK would be deep), or with its rectifier
+    // harmonic at 100 / 120 Hz listed.
+    if let Some(d) = depth
+        && envelope_only
+        && MAINS_HZ.iter().any(|m| (f - m).abs() <= MAINS_TOL * m)
+        && (d < HUM_MAX_DEPTH
+            || ev
+                .lines_br
+                .iter()
+                .any(|&o| (o - 2.0 * f).abs() <= MAINS_TOL * 2.0 * f))
     {
-        // Two simultaneous tones beat at their spacing; their predicted beat explains the
-        // line if it is of the same size (FSK tones that alternate predict a beat the power
-        // envelope does not have).
-        let pred = beat_prediction(&ev.lines, f, ev.bin);
-        if pred > 0.0 && pred >= 0.5 * cm && pred <= 4.0 * cm {
-            return LineKind::ToneBeat;
-        }
+        return LineKind::MainsHum;
     }
-    // On/off gating: a deep line of the power envelope, or fewer than 3 periods per burst.
-    let depth = coef.map_or(0.0, |(cm, mean)| cm / mean.max(1e-30));
+    let depth = depth.unwrap_or(0.0);
+    // On/off gating: a deep line of the power envelope, or fewer than 3 periods per burst of
+    // a line that is gating-deep at least in part (two tones beat at most 0.5 deep, so this
+    // comes before the beat test).
     let few_periods = ev
         .activity
         .is_some_and(|a| f * a.median_on_s < MIN_PERIODS_PER_BURST);
-    if ev.user_range {
-        return LineKind::Clock;
-    }
-    if depth >= GATING_DEPTH || few_periods {
+    if !ev.user_range && (depth >= GATING_DEPTH || (few_periods && depth >= FEW_PERIODS_DEPTH)) {
         let pulses = match ev.activity {
             Some(a) => a.median_on_s < PULSE_MAX_S || a.duty < PULSE_DUTY,
             // Narrow pulses: the line is nearly as strong as the mean (|sinc d| → 1).
@@ -1413,6 +1508,26 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
         } else {
             LineKind::BurstFrame
         };
+    }
+    // (Envelope lines only: a T-7 line is a rate of frequency transitions, and the tones of
+    // FSK/MFSK, which alternate, are lines of `z` whose "beat" is no line of the envelope.
+    // Steady signals only: the lines of `z` of a gated tone are the gating's own comb, which
+    // "beats" at the gating rate.)
+    if let Some((_, mean)) = ev.power
+        && c.detector == Detector::Envelope
+        && ev.activity.is_none()
+    {
+        // Two simultaneous tones beat at their spacing; their predicted beat explains the
+        // line if it is of the same size (FSK tones that alternate predict a beat the power
+        // envelope does not have).
+        let cm = depth * mean;
+        let pred = beat_prediction(&ev.lines, f, ev.bin);
+        if pred > 0.0 && pred >= 0.5 * cm && pred <= 4.0 * cm {
+            return LineKind::ToneBeat;
+        }
+    }
+    if ev.user_range {
+        return LineKind::Clock;
     }
     if (f < LOW_RATE_BD && envelope_only) || ev.obw.is_some_and(|w| f < w / FRAME_BW_RATIO) {
         return LineKind::BurstFrame;
@@ -1470,6 +1585,58 @@ fn comb_of_periodicity(cands: &mut [BrCandidate], activity: Option<&Activity>) {
             }
         }
     }
+}
+
+/// A clock line within [`NEAR_KIND_REL`] of a stronger line of another kind is that line seen
+/// by the other detector (a PRF seen at 313.00 by the envelope and 312.57 by T-7): it takes
+/// its kind. The step-10 line keeps its own.
+fn near_periodicity(cands: &mut [BrCandidate], pinned: Option<f64>) {
+    let others: Vec<BrCandidate> = cands
+        .iter()
+        .filter(|c| c.kind != LineKind::Clock)
+        .copied()
+        .collect();
+    for c in cands
+        .iter_mut()
+        .filter(|c| c.kind == LineKind::Clock && pinned != Some(c.br))
+    {
+        if let Some(o) = others
+            .iter()
+            .filter(|o| o.score_db > c.score_db && (o.br - c.br).abs() <= NEAR_KIND_REL * c.br)
+            .max_by(|x, y| x.score_db.total_cmp(&y.score_db))
+        {
+            c.kind = o.kind;
+        }
+    }
+}
+
+/// Refines a candidate that was not refined in its run, on the (ungated) output of its
+/// detector.
+fn refine_late(
+    z: &[sa_core::Complex32],
+    c: &RunCtx,
+    cand: &mut BrCandidate,
+) -> Result<(), OpError> {
+    let x: Samples = match cand.detector {
+        Detector::Envelope => detect::envelope_from(z, true).into(),
+        Detector::MfskClock => {
+            detect::mfsk_clock_from(z, c.sr, c.centre, c.smooth, &sa_dsp::no_progress)?.into()
+        }
+        Detector::Square => return Ok(()),
+    };
+    let bin = c.sr / c.wp.fft_size.min(c.n) as f64;
+    if let Some(m) = measure::line(
+        &x,
+        (0, c.n),
+        c.sr,
+        (cand.br - 3.0 * bin, cand.br + 3.0 * bin),
+        &sa_dsp::no_progress,
+    )? {
+        cand.br = m.freq;
+        cand.snr_db = Some(m.snr_db);
+        cand.uncertainty = Some(m.uncertainty_hz);
+    }
+    Ok(())
 }
 
 /// Most `2h` of an FSK whose X² tone pair [`fsk_tone_pairs`] tells from an MSK pair.
@@ -1610,7 +1777,7 @@ pub fn adp(
     let act = if params.hz_scale {
         None
     } else {
-        activity(&z0, sr)
+        activity(&z0, sr, band.1 - band.0)
     };
     if progress(0.3).is_break() {
         return Err(OpError::Cancelled);
@@ -1624,6 +1791,8 @@ pub fn adp(
         None,
         &stage(progress, 0.3, 0.55),
     )?;
+    // Lines the run inside the bursts found (step 9: a clock under a burst / pulse comb).
+    let mut gated_brs: Vec<f64> = Vec::new();
     if let Some(a) = &act {
         let lo_g = lo.max(MIN_PERIODS_PER_BURST / a.median_on_s);
         if lo_g < hi && a.median_on_s >= MIN_GATED_BURST_S {
@@ -1635,6 +1804,7 @@ pub fn adp(
                 Some(a),
                 &stage(progress, 0.55, 0.65),
             )?;
+            gated_brs.extend(gated.iter().map(|c| c.br));
             merge_run(&mut cands, gated, &[]);
         }
     }
@@ -1708,7 +1878,7 @@ pub fn adp(
             };
             if let Some(h) = high.first().copied().map(fundamental)
                 && h.prominence_db >= HIGH_BR_MIN_PROMINENCE_DB
-                && !is_multiple(h.br, b.br)
+                && !exact_multiple(h.br, b.br)
             {
                 frames.push(b.br);
                 // The high line is the clock and the low one its frame rate: it ranks first
@@ -1748,6 +1918,7 @@ pub fn adp(
         } else {
             stationary_lines(&z0, &ctx, band)
         },
+        lines_br: candidates.iter().map(|c| c.br).collect(),
         activity: act.as_ref(),
         obw,
         frames,
@@ -1755,10 +1926,15 @@ pub fn adp(
         sr,
         bin: sr / fft_size.min(n) as f64,
     };
-    for c in &mut candidates {
+    let nc = candidates.len().max(1);
+    for (k, c) in candidates.iter_mut().enumerate() {
         c.kind = classify(c, &ev);
+        if progress(0.9 + 0.05 * k as f32 / nc as f32).is_break() {
+            return Err(OpError::Cancelled);
+        }
     }
     comb_of_periodicity(&mut candidates, act.as_ref());
+    near_periodicity(&mut candidates, pinned);
     fsk_tone_pairs(&mut candidates);
     let bin = ev.bin;
     // Share of the power held by stationary lines: steady tones only carry no symbols.
@@ -1767,7 +1943,6 @@ pub fn adp(
     });
     drop(ev);
     drop(power);
-    drop(z0);
     // Step 9: clocks by score, then the other periodicities by score.
     candidates.sort_by(|x, y| {
         (y.kind == LineKind::Clock)
@@ -1778,21 +1953,52 @@ pub fn adp(
         .iter()
         .filter(|c| c.kind == LineKind::Clock)
         .count();
+    // The step-10 line ranks first with the best clock score (as `prefer_fundamental` does);
+    // its own score still sets the confidence.
+    let mut pinned_score = None;
     if let Some(i) = pinned.and_then(|h| candidates[..n_clock].iter().position(|c| c.br == h)) {
         candidates[..=i].rotate_right(1);
+        pinned_score = Some(candidates[0].score_db);
+        candidates[0].score_db = candidates[..n_clock]
+            .iter()
+            .map(|c| c.score_db)
+            .fold(f64::NEG_INFINITY, f64::max);
     }
     prefer_fundamental(&mut candidates[..n_clock], lo);
+    // The reported lines are refined (only the top lines of each run were, before step 8).
+    let strongest_i = (0..candidates.len())
+        .max_by(|&x, &y| candidates[x].score_db.total_cmp(&candidates[y].score_db));
+    for i in [(n_clock > 0).then_some(0), strongest_i]
+        .into_iter()
+        .flatten()
+    {
+        if candidates[i].snr_db.is_none() {
+            let was = candidates[i].br;
+            refine_late(&z0, &ctx, &mut candidates[i])?;
+            if pinned == Some(was) {
+                pinned = Some(candidates[i].br);
+            }
+        }
+    }
+    drop(z0);
     let (clocks, others) = candidates.split_at(n_clock);
-    let strongest = candidates
+    let strongest = strongest_i.map(|i| candidates[i]);
+    // Periodicities a clock can be gated by: its sidelines at ±k·g are no rivals.
+    let gating: Vec<f64> = others
         .iter()
-        .copied()
-        .max_by(|x, y| x.score_db.total_cmp(&y.score_db));
+        .filter(|c| matches!(c.kind, LineKind::PulseTrain | LineKind::BurstFrame))
+        .map(|c| c.br)
+        .collect();
     // Time the signal is on: a burst's clock ticks only inside the bursts.
     let on_dur = dur * act.as_ref().map_or(1.0, |a| a.duty);
     let mut confidence = clocks.first().map_or(0.0, |b| {
+        let b_score = match pinned_score {
+            Some(s) if pinned == Some(b.br) => s,
+            _ => b.score_db,
+        };
         let thr = line_threshold_db((hi - lo).max(bin) / bin) + MULTI_DETECTOR_DB;
         let snr = b.snr_db.unwrap_or(b.prominence_db);
-        let s_line = ((snr - (thr - 3.0)) / 15.0).clamp(0.0, 1.0);
+        let s_line = ((snr - (thr - 3.0)) / LINE_SNR_SPAN_DB).clamp(0.0, 1.0);
         let s_len = (b.br * on_dur / FULL_CONFIDENCE_PERIODS)
             .clamp(0.0, 1.0)
             .sqrt();
@@ -1800,7 +2006,9 @@ pub fn adp(
             Some(u) if u > 1e-3 * b.br => 0.7,
             _ => 1.0,
         };
-        let s_agree = if b.both || b.detector == Detector::Square {
+        // T-7 alone is the expected view of a constant-envelope FSK; an envelope line alone
+        // is less specific (beats, hum, AM).
+        let s_agree = if b.both || b.detector != Detector::Envelope {
             1.0
         } else {
             SINGLE_DETECTOR_FACTOR
@@ -1808,13 +2016,17 @@ pub fn adp(
         // Competitors: unrelated clock candidates, and sub-multiples of Br (a different,
         // lower fundamental); harmonics k·Br of the best are consistent with it.
         // Not rivals either: a line within 1 % of Br (the same clock seen slightly apart by
-        // the other detector) and a symmetric pair Br ± d (sidelines of a clock modulated by a
-        // frame or pattern).
+        // the other detector), a symmetric pair Br ± d (sidelines of a clock modulated by a
+        // frame or pattern) and Br ± k·g, k ≤ 3, for a burst / pulse rate g (gating sidelines).
         let sideline = |c: &BrCandidate| {
             let d = c.br - b.br;
+            let tol = 1e-3 * b.br;
             clocks
                 .iter()
-                .any(|o| (o.br - (b.br - d)).abs() < 1e-3 * b.br && (o.br - c.br).abs() > 1e-6)
+                .any(|o| (o.br - (b.br - d)).abs() < tol && (o.br - c.br).abs() > 1e-6)
+                || gating.iter().any(|&g| {
+                    (1..=3).any(|k| (d.abs() - f64::from(k) * g).abs() < tol.max(2.0 * bin))
+                })
         };
         let rivals: Vec<f64> = clocks
             .iter()
@@ -1824,7 +2036,7 @@ pub fn adp(
                     && (c.br - b.br).abs() >= 0.01 * b.br
                     && !sideline(c)
             })
-            .map(|c| b.score_db - c.score_db)
+            .map(|c| b_score - c.score_db)
             .collect();
         let margin = rivals.iter().copied().fold(20.0, f64::min);
         // Comb: the top lines lie on a grid g with Br a multiple of it — Br is ambiguous.
@@ -1836,7 +2048,7 @@ pub fn adp(
         // A crowd of comparable unrelated lines (OFDM, noise-like signals) is no clock.
         let crowd = rivals.iter().filter(|&&m| m < CROWD_DB).count();
         let s_crowd = 1.0 / (1.0 + 0.25 * crowd.saturating_sub(1) as f64);
-        let c = s_line
+        let mut c = s_line
             * s_len
             * s_u
             * s_agree
@@ -1847,10 +2059,20 @@ pub fn adp(
         // tell Br from them. (A T-7 line is a frequency transition rate: alternating tones do
         // not beat.)
         if b.detector != Detector::MfskClock && commensurate_with_tones(b.br, &tone_lines, lo) {
-            c.min(TONE_GRID_CONFIDENCE)
-        } else {
-            c
+            c = c.min(TONE_GRID_CONFIDENCE);
         }
+        // Under a burst or pulse comb far stronger than it, a clock line that the run inside
+        // the bursts did not find (nor step 10) is a stray line of the comb or of the noise.
+        let gated = gated_brs.iter().any(|&g| (g - b.br).abs() < 1e-3 * b.br);
+        if let Some(s) = strongest
+            && matches!(s.kind, LineKind::PulseTrain | LineKind::BurstFrame)
+            && b_score < s.score_db - GATING_DOMINANCE_DB
+            && !gated
+            && pinned != Some(b.br)
+        {
+            c = 0.0;
+        }
+        c
     });
     let mut best = clocks.first().copied();
     // Steady tones only: the strongest line is their beat and the tones hold the power (a slow

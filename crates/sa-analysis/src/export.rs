@@ -227,7 +227,7 @@ pub fn freq_table(m: &FreqMeasurement, sr: f64) -> Table {
 }
 
 /// ADP (B-2): the candidates (clock lines by score, then the other periodicities); `best` = 1
-/// on the chosen one; `kind` = what the line is taken for.
+/// on the chosen one; `kind` (last column, added in B-2) = what the line is taken for.
 pub fn adp_table(r: &AdpResult) -> Table {
     let mut t = Table::new(&[
         "rank",
@@ -238,9 +238,9 @@ pub fn adp_table(r: &AdpResult) -> Table {
         "uncertainty_bd",
         "detector",
         "both_detectors",
-        "kind",
         "best",
         "confidence",
+        "kind",
     ]);
     for (i, c) in r.candidates.iter().enumerate() {
         let best = r
@@ -255,13 +255,13 @@ pub fn adp_table(r: &AdpResult) -> Table {
             opt(c.uncertainty),
             c.detector.name().into(),
             yes(c.both),
-            c.kind.name().into(),
             yes(best),
             if best {
                 num(r.confidence)
             } else {
                 String::new()
             },
+            c.kind.name().into(),
         ]);
     }
     t
@@ -503,6 +503,7 @@ mod tests {
         assert_eq!(t.rows.len(), 3);
         assert_eq!(t.get(0, "kind"), Some("clock"));
         assert_eq!(t.get(2, "kind"), Some("burst/frame period"));
+        assert_eq!(t.header.last().map(String::as_str), Some("kind"));
         assert_eq!(t.num(0, "br_bd"), Some(2_400.000_123));
         assert_eq!(t.get(0, "best"), Some("1"));
         assert_eq!(t.num(0, "confidence"), Some(0.87));

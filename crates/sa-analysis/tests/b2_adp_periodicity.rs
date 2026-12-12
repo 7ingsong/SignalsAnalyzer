@@ -428,3 +428,84 @@ fn slow_fsk_reversals_are_a_clock() {
     assert!(near(b.br, 5.0, 1e-3), "{}", show(&r));
     assert!(r.confidence >= 0.3, "{}", show(&r));
 }
+
+/// Continuous slow signals are no bursts: the noise power of a block holds `B·T ≥ 10`
+/// degrees of freedom, so it does not swing past the on/off contrast at any SNR or band, and
+/// the dips of an RRC-BPSK at its phase reversals (full band, high SNR) are not gaps.
+/// RRC-BPSK 50 Bd and FSK-2 75 Bd (shift 170), SNR 0 and 10 dB in a 3 kHz band, analysed in
+/// a narrow band around the signal and in the full band: never any activity; in the narrow
+/// band (and in the full band for the BPSK at 10 dB) the right Br with confidence ≥ 0.6. In
+/// the full band the other lines are too weak to be found: no clock, or the right one.
+/// Noise alone: no activity, no clock.
+#[test]
+fn continuous_signals_are_not_bursty() {
+    let sr = 8000.0;
+    let secs = 20.0;
+    let bpsk = psk(
+        sr,
+        1500.0,
+        50.0,
+        sa_gen::Constellation::Bpsk,
+        sa_gen::Pulse::rrc(0.35),
+        secs,
+        81,
+    );
+    let fsk75 = fsk(sr, 1500.0, 170.0, 75.0, secs, 82);
+    let cases: [(&str, &Samples, f64, (f64, f64)); 2] = [
+        ("BPSK 50", &bpsk, 50.0, (1420.0, 1580.0)),
+        ("FSK 75", &fsk75, 75.0, (1350.0, 1650.0)),
+    ];
+    let mut fails = Vec::new();
+    for (name, x, br, narrow) in cases {
+        for snr in [0.0, 10.0] {
+            // `add_awgn` sets the SNR over 0…sr/2: 3 kHz of it is the channel.
+            let y = sa_gen::add_awgn(x, snr - 10.0 * (sr / 2.0 / 3000.0f64).log10(), 83);
+            for band in [Some(narrow), None] {
+                let r = run(y.clone(), sr, band);
+                let tag = format!("{name} SNR {snr} band {band:?}");
+                println!("{tag}: {}", show(&r));
+                check_order(&r);
+                let right = r.best.is_some_and(|b| near(b.br, br, 1e-3));
+                let must_find = band.is_some() || (name == "BPSK 50" && snr >= 10.0);
+                let ok = r.activity.is_none()
+                    && if must_find {
+                        right && r.confidence >= 0.6
+                    } else {
+                        r.best.is_none() || right
+                    };
+                if !ok {
+                    fails.push(format!("{tag}: {}", show(&r)));
+                }
+            }
+        }
+    }
+    let noise = sa_gen::white_noise((secs * sr) as usize, 0.1, false, 84);
+    for band in [Some((1420.0, 1580.0)), None] {
+        let r = run(noise.clone(), sr, band);
+        println!("noise {band:?}: {}", show(&r));
+        if r.activity.is_some() || r.best.is_some() {
+            fails.push(format!("noise {band:?}: {}", show(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// 2 ms pulses of a carrier at PRF 150.24 Hz (a radar-like train), full band: no clock, the
+/// PRF is the strongest periodicity and a pulse train. The pulses are not fused into one
+/// burst, and no stray line under the comb is taken for Br.
+#[test]
+fn short_pulses_with_a_carrier_give_no_clock() {
+    let sr = 11025.0;
+    let n = (10.0 * sr) as usize;
+    let tone = sa_gen::tone(sr, n, 2000.0, 0.5, 0.0);
+    let prf = 150.24;
+    let x = sa_gen::add_awgn(&bursts(&tone, sr, 1.0 / prf, 2e-3), 15.0, 91);
+    let r = run(x, sr, None);
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(r.best.is_none(), "{}", show(&r));
+    let p = r.periodicity.unwrap_or_else(|| panic!("{}", show(&r)));
+    assert_eq!(p.kind, LineKind::PulseTrain, "{}", show(&r));
+    let k = (p.br / prf).round();
+    assert!(k >= 1.0 && near(p.br, k * prf, 1e-3), "{}", show(&r));
+}
