@@ -65,7 +65,8 @@ pub enum ProbeKind {
         /// F-12: the format is known (raw extension, sidecar, or file-name type and rate);
         /// `false`: "Not a sound file" — opening needs Use options.
         confirmed: bool,
-        /// The file starts with a RIFF header that does not parse as WAV.
+        /// The file starts with a RIFF/WAVE header that does not parse (a RIFF of another
+        /// type, e.g. AVI, is not "damaged").
         damaged_wav: bool,
         /// Guessed format (sidecar, else file-name hints applied to SA's default).
         guess: RawFormat,
@@ -116,6 +117,9 @@ impl FileProbe {
             }
         }
         let riff = has_riff_header(path);
+        // A RIFF header whose WAV does not parse: damaged, unless it is another RIFF type
+        // (AVI, RMID…), which is simply not a sound file.
+        let mut damaged_wav = false;
         if riff {
             match WavFile::open(path) {
                 Ok(w) => {
@@ -126,7 +130,13 @@ impl FileProbe {
                         note: None,
                     });
                 }
-                Err(e) => note = Some(format!("Damaged WAV header ({e}): set / use options")),
+                Err(e @ Error::NotWav(_)) => {
+                    note = Some(format!("Not a sound file ({e}): set / use options"));
+                }
+                Err(e) => {
+                    damaged_wav = true;
+                    note = Some(format!("Damaged WAV header ({e}): set / use options"));
+                }
             }
         }
         let hints = RawHints::from_path(path);
@@ -168,7 +178,7 @@ impl FileProbe {
             file_len,
             kind: ProbeKind::Data {
                 confirmed,
-                damaged_wav: riff,
+                damaged_wav,
                 guess,
                 type_source,
                 rate_source,
@@ -1008,6 +1018,10 @@ mod tests {
             assert_eq!(pr.not_sound_label(), Some("Damaged WAV header"));
             assert_eq!(pr.express_lines()[0], "Damaged WAV header");
         }
+        // A RIFF of another type (AVI): not a sound file, not "damaged".
+        let pr = probe("clip.avi", b"RIFF\x10\x00\x00\x00AVI LIST0000junk");
+        assert!(!pr.format_confirmed());
+        assert_eq!(pr.not_sound_label(), Some("Not a sound file"));
         // WAV and SigMF are confirmed by their headers.
         let w = d.join("ok.txt");
         write_wav_file(

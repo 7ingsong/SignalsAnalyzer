@@ -107,6 +107,29 @@ fn damaged_wav_header_is_not_a_sound_file() {
     assert!(!o.status.success());
     assert!(err.contains("damaged WAV header"), "{err}");
     assert!(err.contains("--type"), "{err}");
+    // Any RAW option is the user's format, also those that do not force --raw.
+    let text = ok(&["info", s(&p), "--raw-sr", "8000"]);
+    assert_eq!(line(&text, "Sample rate: "), "8000 Hz", "{text}");
+    ok(&["info", s(&p), "--iq"]);
+    // A raw extension does not hide a damaged header.
+    let r = d.join("broken.raw");
+    std::fs::copy(&p, &r).unwrap();
+    let o = sa(&["info", s(&r)]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("damaged WAV header"));
+    ok(&["info", s(&r), "--raw-sr", "8000"]);
+    // Another RIFF type (AVI) is not a sound file.
+    let a = d.join("clip.avi");
+    std::fs::write(&a, b"RIFF\x10\x00\x00\x00AVI LIST0000junk").unwrap();
+    let o = sa(&["info", s(&a)]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not a sound file"));
+    // A valid WAV is not read as data by --raw-sr / --iq alone.
+    let w = d.join("ok.wav");
+    let x = sa_core::Samples::Real(vec![0.1f32; 100].into());
+    sa_io::write_wav_file(&w, &x, 11025.0, sa_io::WavSampleFormat::Pcm16).unwrap();
+    let text = ok(&["info", s(&w), "--raw-sr", "8000"]);
+    assert_eq!(line(&text, "Sample rate: "), "11025 Hz", "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

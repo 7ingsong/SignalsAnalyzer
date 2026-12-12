@@ -625,8 +625,9 @@ impl Explorer {
         let Some(sel) = self.selected.clone() else {
             return;
         };
-        if !self.use_options {
-            self.use_options = true;
+        self.use_options = true;
+        if self.opts_for.as_ref() != Some(&sel) {
+            // Options of another file (or none): prefill from this file's preview guess.
             self.opts_for = None;
             self.sync_options();
         }
@@ -837,7 +838,9 @@ impl Explorer {
             if self.keeps_options(&path, by_header) {
                 return Some(Some(ExplorerAction::OpenData(data, self.opts.to_format())));
             }
-            if let Some(f) = default {
+            // Not for a file that is not a sound file: its guess is not on show in the
+            // options yet (F-12).
+            if confirmed && let Some(f) = default {
                 return Some(Some(ExplorerAction::OpenData(data, f)));
             }
         }
@@ -2069,6 +2072,16 @@ mod tests {
         assert!(ex.use_options && ex.asks_options());
         ex.select(txt.clone());
         assert!(!ex.asks_options(), "the message belongs to the other file");
+        // Use options on for another file (a .cs16), Ok on the text file before its preview:
+        // the hidden guess is not opened, the explorer asks.
+        let cs16 = std::path::absolute(d.join("rec.cs16")).unwrap();
+        std::fs::write(&cs16, [0u8; 64]).unwrap();
+        let mut ex = Explorer::new(false);
+        ex.use_options = true;
+        ex.opts_for = Some(cs16);
+        ex.selected = Some(other.clone());
+        assert_eq!(ex.choice(), None);
+        assert!(ex.use_options && ex.asks_options());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

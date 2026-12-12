@@ -151,6 +151,10 @@ signals-analyzer --raw cf32 --sr 48000 rec.bin   # opens directly
 signals-analyzer dump.txt                        # not a sound file: explorer asks for options
 ```
 
+Only `--raw`, `--sr`, `--data-start` and `--prescale` count as the format of a file that is
+not a sound file. The app's `--iq` only loads a stereo WAV as I/Q and does not count (in
+`sa`, `--iq` is a RAW option and does).
+
 ### Large files: open a segment
 
 A file with more than **300 MB** of sample data (WAV, raw / SDR, SigMF) does not load whole.

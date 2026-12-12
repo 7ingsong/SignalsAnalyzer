@@ -623,17 +623,32 @@ impl RawArgs {
     }
 
     /// `true` if `file` is read as headerless data (a `.sigmf-data` with its metadata is
-    /// SigMF unless data options are given): data options, a raw extension, or a file
-    /// without a RIFF header whose format is known (sidecar, file name with the sample type
-    /// and the rate) or given by any data option (F-12). Other files are opened as WAV, which
-    /// fails with the "not a sound file" error.
+    /// SigMF unless data options are given): options that force data; a raw extension
+    /// (unless the file has a RIFF header that does not parse as WAV and no data option is
+    /// given); a file that is not a valid WAV / SigMF with any data option (F-12: the user's
+    /// format); a file without a RIFF header whose format is known (sidecar, file name with
+    /// the sample type and the rate). Other files are opened as WAV, which fails with the
+    /// "not a sound file" / "damaged WAV header" error. A valid WAV is never read as data by
+    /// `--iq`, `--raw-sr` or `--endian` alone.
     fn is_raw(&self, file: &std::path::Path) -> bool {
-        self.forced_raw()
-            || (sa_io::looks_raw(file) && !sa_io::sigmf::is_sigmf(file))
-            || (sa_io::not_wav_hint(file)
-                && !sa_io::sigmf::is_sigmf(file)
-                && (self.any_data_option()
-                    || sa_io::FileProbe::probe(file).is_ok_and(|p| p.format_confirmed())))
+        if self.forced_raw() {
+            return true;
+        }
+        if sa_io::sigmf::is_sigmf(file) {
+            return false;
+        }
+        let riff = sa_io::has_riff_header(file);
+        let wav_ok = || WavFile::open(file).is_ok();
+        if sa_io::looks_raw(file) {
+            return !riff || self.any_data_option() || wav_ok();
+        }
+        if !file.is_file() {
+            return false;
+        }
+        if riff {
+            return self.any_data_option() && !wav_ok();
+        }
+        self.any_data_option() || sa_io::FileProbe::probe(file).is_ok_and(|p| p.format_confirmed())
     }
 
     /// `true` if `file` is read as a SigMF recording (by its metadata).
@@ -1806,17 +1821,20 @@ fn not_sound_message(file: &std::path::Path, what: &str) -> String {
     )
 }
 
-/// Open a WAV file; a file without a RIFF header (or with a damaged one) is "not a sound
-/// file" and the error says which options give its format (F-12).
+/// Open a WAV file; a file without a RIFF/WAVE header ("not a sound file") or with a
+/// damaged one gets an error that says which options give its format (F-12).
 fn open_wav(file: &std::path::Path) -> Result<WavFile> {
-    WavFile::open(file).with_context(|| {
-        if sa_io::not_wav_hint(file) {
+    WavFile::open(file).map_err(|e| {
+        let msg = if sa_io::not_wav_hint(file)
+            || (file.is_file() && matches!(e, sa_io::Error::NotWav(_)))
+        {
             not_sound_message(file, "not a sound file")
-        } else if file.is_file() && sa_io::has_riff_header(file) {
+        } else if file.is_file() && matches!(e, sa_io::Error::InvalidWav(_)) {
             not_sound_message(file, "damaged WAV header")
         } else {
             format!("opening {}", file.display())
-        }
+        };
+        anyhow::Error::new(e).context(msg)
     })
 }
 
