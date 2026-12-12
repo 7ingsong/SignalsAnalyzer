@@ -161,6 +161,10 @@ pub struct VmwState {
     /// Palette of the raster (V-6); `None` in older sessions.
     #[serde(default)]
     pub palette: Option<Palette>,
+    /// The palette follows SA's default ([`default_palette`], V-14): not chosen by the user.
+    /// Absent (older sessions): `palette` is the user's choice, except the old default SA.
+    #[serde(default)]
+    pub palette_default: Option<bool>,
     /// Manual Bottom / Top levels in the signal's units; `None`: automatic.
     #[serde(default)]
     pub levels: Option<(f32, f32)>,
@@ -309,6 +313,9 @@ pub struct VmwPanel {
     mult: u32,
     /// Palette of the raster (V-6).
     palette: Palette,
+    /// The user chose `palette` (strip menu, screenshot key, session); otherwise it follows
+    /// [`default_palette`] of the source's units (V-14).
+    palette_chosen: bool,
     /// Bottom / Top colour levels in the signal's units (V-6).
     levels: (f32, f32),
     /// The levels follow each new raster (1 % / 99 % quantiles).
@@ -365,6 +372,16 @@ impl std::fmt::Debug for VmwPanel {
         f.debug_struct("VmwPanel")
             .field("salt", &self.salt)
             .finish_non_exhaustive()
+    }
+}
+
+/// SA's VMW palette for a source (V-14): "SA violet" for a phase-detector output (values in
+/// Hz), "SA red" otherwise.
+pub fn default_palette(hz: bool) -> Palette {
+    if hz {
+        Palette::SaVmwPhase
+    } else {
+        Palette::SaVmwRed
     }
 }
 
@@ -504,7 +521,8 @@ impl VmwPanel {
             start_s: start,
             as_time: false,
             mult: 1,
-            palette: Palette::Sa,
+            palette: default_palette(false),
+            palette_chosen: false,
             levels: (0.0, 1.0),
             auto_levels: true,
             disp: None,
@@ -549,6 +567,7 @@ impl VmwPanel {
             start_s: self.start_s,
             as_time: self.as_time,
             palette: Some(self.palette),
+            palette_default: Some(!self.palette_chosen),
             levels: (!self.auto_levels).then_some(self.levels),
             mult: self.mult,
             x_view: (self.xv != (0.0, 1.0)).then_some(self.xv),
@@ -603,8 +622,18 @@ impl VmwPanel {
             .map(|(a, b)| (a.min(b), a.max(b)));
         self.as_time = s.as_time;
         self.mult = s.mult.clamp(1, MAX_MULT);
-        // Older sessions: the grey look they had.
-        self.palette = s.palette.unwrap_or(Palette::Grayscale);
+        // Sessions before V-6: the grey look they had; before V-14: the old default SA
+        // becomes SA's VMW default, any other palette was the user's choice.
+        self.palette_chosen = match (s.palette_default, s.palette) {
+            (Some(d), Some(_)) => !d,
+            (_, Some(p)) => p != Palette::Sa,
+            (_, None) => true,
+        };
+        self.palette = match s.palette {
+            _ if !self.palette_chosen => default_palette(self.hz),
+            Some(p) => p,
+            None => Palette::Grayscale,
+        };
         match s.levels {
             Some((b, t)) if b.is_finite() && t.is_finite() && t > b => {
                 self.levels = (b, t);
@@ -890,11 +919,15 @@ impl VmwPanel {
             }
             ("start", Some(s)) => self.start_s = s,
             ("align", _) => self.auto_align(),
-            ("palette", _) => match Palette::ALL
-                .into_iter()
-                .find(|p| p.name().eq_ignore_ascii_case(v))
-            {
-                Some(p) => self.palette = p,
+            ("palette", _) => match Palette::parse(v).or_else(|| {
+                Palette::ALL
+                    .into_iter()
+                    .find(|p| p.name().eq_ignore_ascii_case(v))
+            }) {
+                Some(p) => {
+                    self.palette = p;
+                    self.palette_chosen = true;
+                }
                 None => eprintln!("unknown VMW palette '{v}'"),
             },
             _ => eprintln!("unknown VMW key '{k}'"),
@@ -1472,6 +1505,7 @@ impl VmwPanel {
             alc: false,
         };
         let before = map;
+        let pal_before = self.palette;
         let r = self.strip.ui(
             ui,
             rect,
@@ -1481,6 +1515,9 @@ impl VmwPanel {
             None,
             self.auto_levels,
         );
+        if self.palette != pal_before {
+            self.palette_chosen = true;
+        }
         if r.manual || map != before {
             self.levels = (from_d(map.bottom()), from_d(map.top()));
             self.auto_levels = false;
@@ -2154,8 +2191,12 @@ impl VmwPanel {
     }
 
     /// The values are frequencies (a phase-detector output): the read-out shows Hz (V-13).
+    /// The default palette follows the units (V-14) until the user chooses one.
     pub fn set_hz_units(&mut self, hz: bool) {
         self.hz = hz;
+        if !self.palette_chosen {
+            self.palette = default_palette(hz);
+        }
     }
 
     /// Cursor read-out of the last frame (V-13; tests).
@@ -2377,8 +2418,8 @@ mod tests {
         let ((b, t), auto) = p.levels();
         assert!(auto, "automatic by default");
         assert!((b + 1.0).abs() < 1e-3 && (t - 1.0).abs() < 1e-3, "{b} {t}");
-        assert_eq!(p.palette(), Palette::Sa);
-        let lut = Palette::Sa.lut();
+        assert_eq!(p.palette(), Palette::SaVmwRed);
+        let lut = Palette::SaVmwRed.lut();
         let rgb = |c: [u8; 4]| Color32::from_rgb(c[0], c[1], c[2]);
         assert_eq!(p.colour_of(t), rgb(lut[255]));
         assert_eq!(p.colour_of(b), rgb(lut[0]));
@@ -2474,7 +2515,7 @@ mod tests {
             "{b} {t}"
         );
         assert_eq!(p.disp.map(|d| d.0), Some(1e6));
-        let lut = Palette::Sa.lut();
+        let lut = Palette::SaVmwRed.lut();
         assert_eq!(
             p.colour_of(0.5e-4),
             Color32::from_rgb(lut[128][0], lut[128][1], lut[128][2])
@@ -2687,3 +2728,6 @@ mod v14_stage2_tests;
 
 #[cfg(test)]
 mod v14_stage2_tester_tests;
+
+#[cfg(test)]
+mod v14_palette_tests;

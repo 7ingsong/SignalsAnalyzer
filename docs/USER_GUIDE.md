@@ -923,6 +923,13 @@ palette on a right click. The right scroll bar of the raster moves both levels. 
 levels are saved in sessions (sessions saved before open with the grey palette and
 automatic levels). This replaces Bright and Contrast.
 
+The raster opens in SA's colours: **SA red** (black → dark red → red → orange → light orange)
+for an amplitude or any other signal, **SA violet** (near black → blue → violet → magenta →
+orange → yellow) for a phase-detector output (Hz scale). Both palettes are in every palette
+menu (sonogram too). A palette you pick in the VMW's strip menu replaces this default for
+that window, whatever the source, and is kept in sessions; until then the VMW follows the
+source's units.
+
 **V markers.** The document's V markers are drawn in the raster as in SA (green ▼ at the top,
 a line through the rows) at the place where their time lies in the rows. Drag a marker by its
 ▼ at the top of the raster to move it (by the drag's share of TS); a left-drag in the raster
