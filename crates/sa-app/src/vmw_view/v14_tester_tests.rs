@@ -3,7 +3,8 @@
 //! * V-7: the marker column is `frac((t − start) / TS)` and lands on the raster pixel where
 //!   that time is drawn, for strobe steps 1, 3 and 1000; ▼ drags move by `dx / width × TS`
 //!   whatever the strobe step; a press on a marker's line in the plot is a new pair; the
-//!   locked-marker rules (U-13) and the tie-break of two ▼ on one column;
+//!   locked-marker rules (U-13) and the tie-break of two ▼ on one column (dT = 2 TS: at
+//!   dT = TS the second ▼ is on the right edge, V-15);
 //! * V-8: As time steps TS in whole multiples of dT (the Baudot steps 149.7 → 748.5 → 1497 →
 //!   2994 ms), switching on takes the nearest multiple, the regulator only gives whole
 //!   multiples up to the record (or 1000×); TS field, TS digits, slant line, straighten by
@@ -368,8 +369,9 @@ fn v7_locked_marker_and_tie_break() {
         .expect("ToPointer");
     assert!(got.0 == 50 || got.1 == 50, "{got:?}");
     assert!(got.0.max(got.1) <= 16_000, "clamped to the record: {got:?}");
-    // Both unlocked on column 0 (TS = dT): the second moves.
-    r.marks = marks(400, 600, None);
+    // Both unlocked on column 0 (dT = 2 TS; V-15: at dT = TS the second is drawn on the
+    // right edge): the second moves.
+    r.marks = marks(400, 800, None);
     r.p.apply_kv("period", "25");
     r.settle();
     let got = r
@@ -379,9 +381,9 @@ fn v7_locked_marker_and_tie_break() {
             PointerButton::Primary,
         )
         .unwrap();
-    assert_eq!(got, (400, 650), "the second of two unlocked ▼");
+    assert_eq!(got, (400, 850), "the second of two unlocked ▼");
     // The first locked, both on one column: the second (unlocked) moves.
-    r.marks = marks(400, 600, Some(400));
+    r.marks = marks(400, 800, Some(400));
     let got = r
         .drag(
             pos2(r.x(0.0) + 1.0, band),
@@ -389,7 +391,7 @@ fn v7_locked_marker_and_tie_break() {
             PointerButton::Primary,
         )
         .unwrap();
-    assert_eq!(got, (400, 650), "first locked: the second moves");
+    assert_eq!(got, (400, 850), "first locked: the second moves");
     // A locked sample that is not one of the pair: both markers move freely.
     r.marks = marks(400, 650, Some(123));
     let got = r

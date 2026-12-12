@@ -930,10 +930,19 @@ a line through the rows) at the place where their time lies in the rows. Drag a 
 raster then puts the other marker at the time under the pointer. WaveForm and the sonogram
 show the same markers. **Info** shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 
+The later marker is drawn relative to the earlier one: when it is exactly one line after it,
+it sits on the right edge of that line instead of wrapping to the left edge. Drag the left ▼
+to the left edge and the right ▼ to the right edge: released within 4 px of an edge a marker
+snaps onto it exactly (between samples if needed), so `dT` reads TS exactly (e.g.
+`dT = 00:149.735.513` for TS = 149.735513 ms, and `S` = `TSs`). A marker more than one line
+after the other wraps as before.
+
 **As time.** With As time on, TS is a whole multiple of the markers' dT and the regulator
-below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to it). Measure a bit
-or a frame with the markers, switch As time on and move the regulator to look at 5, 10 or 20
-frames per row. Typing TS, clicking its digits, the slant line or Auto align switch As time
+below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to it); the ‹ ›
+arrows beside it step N by one up to 10, then by about 10 %. Measure a bit or a frame with the
+markers, switch As time on and move the regulator to look at 5, 10 or 20 frames per row. With
+the markers on both edges (dT = TS) each › gives TS = 2, 3, 4 … × dT and the markers stay at
+the left edge and at 1/2, 1/3, 1/4 … of the width. Typing TS, clicking its digits, the slant line or Auto align switch As time
 off.
 
 **Scales.** With **Options ▸ Show scales** on, the raster has an X scale under it — the offset

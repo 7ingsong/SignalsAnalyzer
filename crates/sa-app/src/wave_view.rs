@@ -1333,6 +1333,19 @@ impl WaveView {
             if let Some((a, b)) = out.markers {
                 *sel = sel.with_time(a, b);
                 self.prune_refined(sel);
+                // V-15: a ▼ snapped to a raster edge sits between samples (dT = TS exactly):
+                // its fraction is kept as the marker's refinement (U-23); a hand move without
+                // a snap is on its sample.
+                if let Some((pa, pb)) = out.marker_pos {
+                    for (k, pos) in [(a, pa), (b, pb)] {
+                        let off = pos - k as f64;
+                        if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
+                            self.set_refined(k, off);
+                        } else {
+                            self.refined.retain(|(j, _)| *j != k);
+                        }
+                    }
+                }
             }
             if out.back {
                 self.vmw_mode = false;
@@ -4564,8 +4577,8 @@ mod vmw_tests {
 
     /// V-7: the document's V markers in the raster; as in U-13 a marker is grabbed by its ▼
     /// in the band at the top, a press on its line in the plot is a press on the empty plot.
-    /// With TS = dT both sit on one column; dragging their ▼ opens the pair (the second
-    /// marker moves by dx / width × TS), the other one is dragged the same way; Info shows
+    /// With TS = dT they sit on both edges (V-15); dragging a ▼ moves that marker by
+    /// dx / width × TS, the other one is dragged the same way; Info shows
     /// dT / S of the moved markers. With a locked marker it stays: a drag on the other ▼
     /// moves that one, a drag in the plot puts the other marker at the time under the
     /// pointer; both ▼ within reach: the unlocked one is taken. A left-drag elsewhere sets a
@@ -4586,13 +4599,14 @@ mod vmw_tests {
         let r = v.raster_rect();
         let (band, plot) = (r.top() + 4.0, r.top() + 40.0);
         let x = |col: f32| r.left() + col * r.width();
-        // Both ▼ on column 0: the second marker moves (a quarter line = 50 samples).
+        // TS = dT: the second ▼ on the right edge (V-15); it moves a quarter line (50
+        // samples, past the edge: no snap).
         drag(
             &mut h,
             &mut w,
             &mut sel,
-            pos2(x(0.0) + 1.0, band),
-            pos2(x(0.25) + 1.0, band),
+            pos2(x(1.0) - 1.0, band),
+            pos2(x(1.25) - 1.0, band),
         );
         assert_eq!(sel.time, Some((800, 1050)));
         // The first marker (still on column 0), half a line to the right.
@@ -4849,3 +4863,6 @@ mod vmw_tests {
 
 #[cfg(test)]
 mod v14_tester_tests;
+
+#[cfg(test)]
+mod v15_tests;

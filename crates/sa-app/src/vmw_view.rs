@@ -19,7 +19,10 @@
 //!   raster's rows. As in U-13, a marker is grabbed by its ▼ in the band at the top of the
 //!   raster (not by its line); dragging it by `dx` pixels moves it by `dx / width × TS`. A
 //!   left-drag elsewhere sets a new pair, or, with a locked marker, moves the other marker to
-//!   the time under the pointer. Info shows `dT`, `S = 1/dT` and `TSs = 1/TS`;
+//!   the time under the pointer. Info shows `dT`, `S = 1/dT` and `TSs = 1/TS`. V-15: the
+//!   later marker is drawn relative to the earlier ([`pair_columns`]): exactly one line
+//!   after it, on the right edge; a ▼ released within [`SNAP_EDGE`] of an edge snaps onto it
+//!   exactly (a sub-sample position), so dT = TS can be set by hand as in SA;
 //! * bottom row: `TS` field (type, Enter) + the extremely non-linear line-time regulator; with
 //!   `As time` on, the regulator steps TS in whole multiples of the markers' Δt (1×, 2×, 3× …,
 //!   V-8).
@@ -86,6 +89,10 @@ pub const MAX_MULT: u32 = 1000;
 const PICK: f32 = 5.0;
 /// Height of the ▼ band at the top of the raster where a marker is grabbed (points, U-13).
 const TRI_BAND: f32 = 12.0;
+/// A dragged ▼ released within this distance of a raster edge snaps to it (points, V-15).
+pub const SNAP_EDGE: f32 = 4.0;
+/// Tolerance (lines) of "the later marker is exactly one line after the earlier" (V-15).
+const EDGE_EPS: f64 = 1e-9;
 /// Accepted spread of the raster in display units before the strip's unit and origin are
 /// chosen again ([`display_unit`]).
 const DISPLAY_BAND: (f64, f64) = (10.0, 1e5);
@@ -107,12 +114,18 @@ const ROW_MK: Color32 = Color32::from_rgb(240, 200, 60);
 const TS_TICK: Color32 = Color32::from_rgb(240, 200, 60);
 
 /// What the WF window must do after the VMW panel was drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VmwOut {
     /// `WaveForm` pressed: back to the WF mode.
     pub back: bool,
     /// The V markers were moved in the raster (V-7): their new samples.
     pub markers: Option<(usize, usize)>,
+    /// The same pair at sub-sample positions (samples, V-15), in the order of `markers`: a
+    /// ▼ snapped to a raster edge lands between samples (start + n·TS, or one line after the
+    /// start of the other marker's line) so that dT = TS exactly; the WF keeps the fraction
+    /// as the marker's sub-sample refinement (U-23). A marker moved by hand without a snap
+    /// is on its sample (no fraction); the other marker keeps its refined position.
+    pub marker_pos: Option<(f64, f64)>,
 }
 
 /// The document's V markers as the WF window passes them to the raster (V-7).
@@ -258,8 +271,15 @@ pub fn vmw_wheel(scroll: [f32; 2], zoom: f32, alt: bool) -> VmwWheel {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DragKind {
     /// One marker, grabbed by its ▼: `orig` = its refined position at the press (samples),
-    /// `other` = the other marker's sample (unchanged).
-    Move { orig: f64, other: usize },
+    /// `other` = the other marker's sample (unchanged), `other_pos` its refined position,
+    /// `grab_dx` = press x − x of the grabbed copy of the ▼ (V-15: the ▼'s screen x during the
+    /// drag is the pointer's x − `grab_dx`).
+    Move {
+        orig: f64,
+        other: usize,
+        other_pos: f64,
+        grab_dx: f32,
+    },
     /// A new pair from `orig` (the time under the press, samples).
     NewPair { orig: f64 },
     /// U-13: with a locked marker the pair becomes (locked, the time under the pointer).
@@ -358,6 +378,8 @@ pub struct VmwPanel {
     align_job: Option<JobHandle<(f64, Option<vmw::PeriodFit>)>>,
     /// The raster rectangle of the last frame (tests).
     last_rect: egui::Rect,
+    /// The earlier V marker of this frame (s), the anchor of a TS change by As time (V-15).
+    pair_start: Option<f64>,
 }
 
 impl std::fmt::Debug for VmwPanel {
@@ -476,6 +498,37 @@ pub fn nearest_multiple(ts: f64, dt: f64, max: u32) -> u32 {
     ((ts / dt).round().clamp(1.0, f64::from(max.max(1)))) as u32
 }
 
+/// One click on an arrow of the As time regulator (V-8, V-15): N ± 1 up to 10 (1×, 2×, 3× …
+/// as SA's scroll arrows), then about ±10 % (non-linear), within 1…`max`.
+pub fn step_mult(n: u32, up: bool, max: u32) -> u32 {
+    let max = max.max(1);
+    let n = n.clamp(1, max);
+    if up {
+        n.saturating_add((n / 10).max(1)).min(max)
+    } else {
+        n.saturating_sub((n.saturating_sub(1) / 10).max(1)).max(1)
+    }
+}
+
+/// Columns (0…1 of the line) of the V markers `s ≤ e` (absolute times, s) in a raster from
+/// `start` with line time `ts` (V-15): the earlier at [`marker_column`]; the later at
+/// `col(s) + (e − s) / TS` when that is exactly 1 (within 1e-9 line), i.e. on the right edge
+/// of the earlier one's line — so `s` at a row start and `e = s + TS` show on both edges —
+/// else at its own [`marker_column`] (wrapped, as V-7). The `bool` is `true` for a later
+/// marker on the right edge (column 1).
+pub fn pair_columns(s: f64, e: f64, start: f64, ts: f64) -> (f64, (f64, bool)) {
+    let cs = marker_column(s, start, ts);
+    if !(ts > 0.0 && ts.is_finite()) {
+        return (cs, (marker_column(e, start, ts), false));
+    }
+    let ce = cs + (e - s) / ts;
+    if (ce - 1.0).abs() <= EDGE_EPS {
+        (cs, (1.0, true))
+    } else {
+        (cs, (marker_column(e, start, ts), false))
+    }
+}
+
 impl VmwPanel {
     /// New panel on component `comp` (I/Q: 0 = I, 2 = |z|): T = `t` (the last Δt measured
     /// in WF, V-9) or 100 ms, starting at `start` s.
@@ -531,6 +584,7 @@ impl VmwPanel {
             status: None,
             align_job: None,
             last_rect: egui::Rect::NOTHING,
+            pair_start: None,
         };
         p.set_source(signal, comp);
         p
@@ -1070,8 +1124,34 @@ impl VmwPanel {
         {
             let dur = self.len as f64 / self.sr;
             self.mult = nearest_multiple(self.period(), d, max_multiple(d, dur));
-            self.set_period(multiple_period(d, self.mult));
+            self.set_as_time_period(multiple_period(d, self.mult));
         }
+    }
+
+    /// TS = `t` set by As time (V-8). V-15: an earlier V marker on the left edge (column 0,
+    /// a row start) stays there — row 0 moves to the start of a line of the new TS that is
+    /// one of the marker's (less than one new line later than before) — so with dT = TS the
+    /// markers stay at column 0 and 1 / N.
+    fn set_as_time_period(&mut self, t: f64) {
+        let old = self.period();
+        if let Some(s) = self.pair_start
+            && t.is_finite()
+            && t > 0.0
+            && t != old
+            && marker_column(s, self.start_s, old) == 0.0
+        {
+            let j = ((s - self.start_s) / t + EDGE_EPS).floor();
+            self.start_s = s - j * t;
+        }
+        self.set_period(t);
+    }
+
+    /// One click on an arrow of the As time regulator (V-15): N ± 1 for small N (SA's scroll
+    /// arrows), ≈ ±10 % for large N.
+    fn step_as_time(&mut self, up: bool, dt: f64) {
+        let dur = self.len as f64 / self.sr;
+        self.mult = step_mult(self.mult, up, max_multiple(dt, dur));
+        self.set_as_time_period(multiple_period(dt, self.mult));
     }
 
     /// Our extras without a place in SA's VMW toolbar.
@@ -1187,6 +1267,7 @@ impl VmwPanel {
         if dt.is_none() {
             self.as_time = false;
         }
+        self.pair_start = marks.span.map(|(a, b)| a.min(b) / self.sr);
         // V-8: TS = N × Δt; it stays while a marker is dragged in the raster.
         if self.as_time
             && self.mdrag.is_none()
@@ -1195,7 +1276,7 @@ impl VmwPanel {
             self.mult = self.mult.clamp(1, max_multiple(d, dur));
             let t = multiple_period(d, self.mult);
             if (t - self.period()).abs() > 1e-15 {
-                self.set_period(t);
+                self.set_as_time_period(t);
             }
         }
         self.top_row(ui, dt, &mut out);
@@ -1340,11 +1421,18 @@ impl VmwPanel {
                 self.as_time = false;
                 self.set_period(t);
             }
-            ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(120.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 300.0).max(120.0);
             match dt.filter(|_| self.as_time) {
                 Some(d) => {
-                    // V-8: whole multiples of Δt.
+                    // V-8: whole multiples of Δt; V-15: SA's scroll arrows (‹ ›) step N by one.
                     let max = max_multiple(d, dur);
+                    let down = ui
+                        .add_enabled(self.mult > 1, egui::Button::new("‹").small())
+                        .on_hover_text("As time: N − 1 (larger steps for large N)");
+                    crate::tour::anchor(ui, "vmw:as_time_down", down.rect);
+                    if down.clicked() {
+                        self.step_as_time(false, d);
+                    }
                     let r = ui
                         .add(
                             egui::Slider::new(&mut self.mult, 1..=max)
@@ -1356,7 +1444,14 @@ impl VmwPanel {
                         );
                     crate::tour::anchor(ui, "vmw:regulator", r.rect);
                     if r.changed() {
-                        self.set_period(multiple_period(d, self.mult));
+                        self.set_as_time_period(multiple_period(d, self.mult));
+                    }
+                    let up = ui
+                        .add_enabled(self.mult < max, egui::Button::new("›").small())
+                        .on_hover_text("As time: N + 1 (larger steps for large N)");
+                    crate::tour::anchor(ui, "vmw:as_time_up", up.rect);
+                    if up.clicked() {
+                        self.step_as_time(true, d);
                     }
                     ui.label(RichText::new(format!("{} × dT", self.mult)).monospace());
                 }
@@ -1511,24 +1606,40 @@ impl VmwPanel {
     /// x of every copy of the absolute sample position `pos` in the raster `rect` (V-7): the
     /// column `frac((t − start) / TS)` of each line the X view shows (V-11: one copy at 0…TS;
     /// none when zoomed in elsewhere; several when the view spans several lines).
+    #[cfg(test)]
     fn marker_xs(&self, pos: f64, rect: egui::Rect) -> Vec<f32> {
         let c = marker_column(pos / self.sr, self.start_s, self.period());
+        self.column_xs(c, false, rect)
+    }
+
+    /// x of every copy of the column `c` in the X view: `c + n` for whole `n` within the view,
+    /// left edge included, right edge excluded; `right_edge` (V-15, `c` = 1: a later marker
+    /// one line after the earlier): left edge excluded, right edge included.
+    fn column_xs(&self, c: f64, right_edge: bool, rect: egui::Rect) -> Vec<f32> {
         let (x0, xs) = self.xv;
         let mut out = Vec::new();
-        let mut u = c + (x0 - c).ceil();
-        while u < x0 + xs - 1e-12 && out.len() < 64 {
+        let (mut u, end) = if right_edge {
+            (c + (x0 - c).floor() + 1.0, x0 + xs + 1e-12)
+        } else {
+            (c + (x0 - c).ceil(), x0 + xs - 1e-12)
+        };
+        while u < end && out.len() < 64 {
             out.push(rect.left() + ((u - x0) / xs * f64::from(rect.width())) as f32);
             u += 1.0;
         }
         out
     }
 
-    /// Distance (points) from `x` to the nearest copy of the marker at `pos` (∞: none shown).
-    fn marker_dist(&self, x: f32, pos: f64, rect: egui::Rect) -> f32 {
-        self.marker_xs(pos, rect)
-            .into_iter()
-            .map(|m| (x - m).abs())
-            .fold(f32::INFINITY, f32::min)
+    /// x of every copy of both V markers `span` (samples, either order), in the order of
+    /// `span` (V-15, [`pair_columns`]): the later one exactly one line after the earlier is
+    /// drawn on the right edge of that line, not wrapped to its left edge.
+    fn pair_xs(&self, span: (f64, f64), rect: egui::Rect) -> [Vec<f32>; 2] {
+        let (a, b) = span;
+        let (s, e) = (a.min(b) / self.sr, a.max(b) / self.sr);
+        let (cs, (ce, edge)) = pair_columns(s, e, self.start_s, self.period());
+        let xs = self.column_xs(cs, false, rect);
+        let xe = self.column_xs(ce, edge, rect);
+        if a <= b { [xs, xe] } else { [xe, xs] }
     }
 
     /// Offset within the line (lines, TS = 1) at the screen x `x` (V-11).
@@ -1818,7 +1929,7 @@ impl VmwPanel {
             n += 1.0;
         }
         let hover_marker = self.markers_input(ui, rect, resp, marks, dur, out);
-        self.paint_markers(&painter, rect, marks, out.markers);
+        self.paint_markers(&painter, rect, marks, out);
         self.paint_row_markers(&painter, rect);
         // V-4: right-drag a line along a slanted feature.
         if resp.drag_started_by(egui::PointerButton::Secondary)
@@ -1929,11 +2040,13 @@ impl VmwPanel {
         if p.y > rect.top() + TRI_BAND {
             return None;
         }
-        let (a, b) = marks.span?;
-        let d = [
-            self.marker_dist(p.x, a, rect),
-            self.marker_dist(p.x, b, rect),
-        ];
+        let xs = self.pair_xs(marks.span?, rect);
+        let dist = |v: &[f32]| {
+            v.iter()
+                .map(|m| (p.x - m).abs())
+                .fold(f32::INFINITY, f32::min)
+        };
+        let d = [dist(&xs[0]), dist(&xs[1])];
         let lk = [marks.is_locked(0), marks.is_locked(1)];
         let i = match (d[0] <= PICK, d[1] <= PICK) {
             (true, true) if lk[0] != lk[1] => usize::from(lk[0]),
@@ -1977,8 +2090,18 @@ impl VmwPanel {
             self.mdrag = None;
             let kind = match (vhit, marks.span, marks.samples) {
                 (Some((i, false)), Some((a, b)), Some((ka, kb))) => {
-                    let (orig, other) = if i == 0 { (a, kb) } else { (b, ka) };
-                    Some(DragKind::Move { orig, other })
+                    let (orig, other, other_pos) = if i == 0 { (a, kb, b) } else { (b, ka, a) };
+                    // The copy of the ▼ that was grabbed (the nearest to the press).
+                    let grab_dx = self.pair_xs((a, b), rect)[i]
+                        .iter()
+                        .map(|x| p.x - x)
+                        .fold(f32::INFINITY, |m, d| if d.abs() < m.abs() { d } else { m });
+                    Some(DragKind::Move {
+                        orig,
+                        other,
+                        other_pos,
+                        grab_dx: if grab_dx.is_finite() { grab_dx } else { 0.0 },
+                    })
                 }
                 _ if vhit.is_none() && self.hit_row_marker(p, rect).is_some() => {
                     self.rdrag = match self.hit_row_marker(p, rect) {
@@ -2014,15 +2137,30 @@ impl VmwPanel {
                 xspan: self.xv.1,
             });
         }
+        // The release frame too (V-15: the snap of the last position stays).
         if let Some(d) = self.mdrag
-            && resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(p) = resp.interact_pointer_pos()
+            && (resp.dragged_by(egui::PointerButton::Primary)
+                || resp.drag_stopped_by(egui::PointerButton::Primary))
+            && let Some(p) = resp
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
         {
             let dx = f64::from(p.x - d.press_x);
             let shift = dx / f64::from(d.width.max(1.0)) * d.xspan * d.ts * self.sr;
             let clamp = |v: f64| v.round().clamp(0.0, self.len as f64) as usize;
+            out.marker_pos = None;
             out.markers = match d.kind {
-                DragKind::Move { orig, other } => Some((clamp(orig + shift), other)),
+                DragKind::Move {
+                    orig,
+                    other,
+                    other_pos,
+                    grab_dx,
+                } => {
+                    let pos = self.move_target(&d, orig + shift, p.x - grab_dx, other_pos, rect);
+                    let k = (pos.round().clamp(0.0, self.len as f64)) as usize;
+                    out.marker_pos = Some((pos, other_pos));
+                    Some((k, other))
+                }
                 DragKind::NewPair { orig } if dx.abs() >= 3.0 => {
                     Some((clamp(orig), clamp(orig + shift)))
                 }
@@ -2075,6 +2213,51 @@ impl VmwPanel {
         hover
     }
 
+    /// Where a ▼ dragged in the raster lands (V-15), in samples: `raw` = its position moved
+    /// by the pointer, `x` = the ▼'s screen x now, `other` = the other marker (samples). Within
+    /// [`SNAP_EDGE`] points of the left edge: exactly on that edge's column of the nearest
+    /// line (`start + n·TS` for the full line view); of the right edge: exactly one line after
+    /// the start of the other marker's line (`other` at a row start: `other + TS`, so dT = TS
+    /// to 1e-9 s and more, a sub-sample position); for a zoomed X view whose right edge is
+    /// not a line's end, that edge's column of the nearest line. Elsewhere `raw` on its
+    /// sample (a hand move drops a sub-sample refinement, U-23).
+    fn move_target(&self, d: &MarkDrag, raw: f64, x: f32, other: f64, rect: egui::Rect) -> f64 {
+        let len = self.len as f64;
+        let ts = d.ts;
+        let start = self.start_s;
+        let (x0, xs) = self.xv;
+        let frac = |u: f64| {
+            let c = u.rem_euclid(1.0);
+            if 1.0 - c < EDGE_EPS { 0.0 } else { c }
+        };
+        // The time of the ▼ moved exactly onto the screen x `edge` (s).
+        let at_edge =
+            |edge: f32| raw / self.sr + f64::from(edge - x) / f64::from(d.width.max(1.0)) * xs * ts;
+        // The column `c` of the line nearest to the time `t` (s).
+        let on_column = |t: f64, c: f64| start + (((t - start) / ts - c).round() + c) * ts;
+        let t = if !(ts > 0.0 && ts.is_finite()) {
+            None
+        } else if (x - rect.left()).abs() <= SNAP_EDGE {
+            Some(on_column(at_edge(rect.left()), frac(x0)))
+        } else if (x - rect.right()).abs() <= SNAP_EDGE {
+            let cr = frac(x0 + xs);
+            Some(if cr == 0.0 {
+                // The end of the other marker's line: drawn on the right edge (pair rule).
+                let n = ((other / self.sr - start) / ts + EDGE_EPS).floor();
+                start + (n + 1.0) * ts
+            } else {
+                on_column(at_edge(rect.right()), cr)
+            })
+        } else {
+            None
+        };
+        match t.map(|t| t * self.sr) {
+            Some(v) if (0.0..=len).contains(&v) => v,
+            Some(v) if v.is_finite() => v.round().clamp(0.0, len),
+            _ => raw.round().clamp(0.0, len),
+        }
+    }
+
     /// The V markers (V-7): a line through the rows and a green ▼ at the top (red: locked),
     /// at every line of the X view (V-11).
     fn paint_markers(
@@ -2082,18 +2265,22 @@ impl VmwPanel {
         painter: &egui::Painter,
         rect: egui::Rect,
         marks: VmwMarkers,
-        moved: Option<(usize, usize)>,
+        out: &VmwOut,
     ) {
-        let (span, ks) = match moved {
-            Some((a, b)) => (Some((a as f64, b as f64)), Some((a, b))),
+        let (span, ks) = match out.markers {
+            Some((a, b)) => (
+                Some(out.marker_pos.unwrap_or((a as f64, b as f64))),
+                Some((a, b)),
+            ),
             None => (marks.span, marks.samples),
         };
-        let (Some((a, b)), Some((ka, kb))) = (span, ks) else {
+        let (Some(span), Some((ka, kb))) = (span, ks) else {
             return;
         };
-        for (pos, k) in [(a, ka), (b, kb)] {
+        let [xa, xb] = self.pair_xs(span, rect);
+        for (xs, k) in [(xa, ka), (xb, kb)] {
             let locked = marks.locked == Some(k);
-            for x in self.marker_xs(pos, rect) {
+            for x in xs {
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                     Stroke::new(1.0, if locked { LOCKED } else { MARKER }),
@@ -2687,3 +2874,6 @@ mod v14_stage2_tests;
 
 #[cfg(test)]
 mod v14_stage2_tester_tests;
+
+#[cfg(test)]
+mod v15_tests;

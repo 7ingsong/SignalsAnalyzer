@@ -347,8 +347,8 @@ fn v7_raster_drag_is_the_documents_markers_with_undo() {
     let depth = r.a.history.depth();
     let rect = r.wave(id).vmw_mut().unwrap().raster_rect();
     assert!(rect.width() > 100.0, "raster drawn: {rect:?}");
-    // TS = dT: both ▼ on column 0; the second one is taken, moved a quarter line (50 samples).
-    let a = pos2(rect.left() + 1.0, rect.top() + 4.0);
+    // TS = dT: the second ▼ on the right edge (V-15), moved a quarter line (50 samples).
+    let a = pos2(rect.right() - 1.0, rect.top() + 4.0);
     r.drag(a, a + egui::vec2(rect.width() / 4.0, 0.0));
     let after = r.sel(id);
     assert_eq!(after.time, Some((8000, 8250)), "document markers moved");
