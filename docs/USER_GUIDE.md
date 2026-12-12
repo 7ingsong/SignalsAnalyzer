@@ -814,7 +814,8 @@ and in saved files).
   window's H markers described above (Shift-drag or right-drag sets them, a rectangle drag
   too, a marker is moved by its ▶ triangle at the left edge; right-click a marker's triangle
   to fix it, one at a time; kept when Sum is turned off), Hz/px zoom 0.5…0.01 and a pan
-  slider.
+  slider. In Sum a left-drag rectangle in the plot (or any new pair) replaces the H pair and
+  clears the Count freqs result, which was fitted between the old markers.
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N

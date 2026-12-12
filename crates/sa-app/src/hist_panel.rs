@@ -436,7 +436,7 @@ impl HistPanel {
         true
     }
 
-    /// Draw only the H markers (phase-detector WF outside Sum, spec §4.3).
+    /// Draw only the H markers (every WF outside Sum, U-28; spec §4.3).
     pub fn draw_markers(&self, p: &egui::Painter, m: YMap) {
         let rect = m.rect;
         for (i, mk) in self.markers.iter().enumerate() {

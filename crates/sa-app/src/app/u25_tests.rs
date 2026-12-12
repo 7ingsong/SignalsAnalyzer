@@ -352,3 +352,52 @@ fn undo_redo_keep_a_later_fix() {
     assert_eq!(r.wave(pd).h_fixed(), Some(1300.0), "B: Undo keeps the fix");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// U-28 on the whole app: a plain (not Hz) WF window — a rectangle drag sets V and the
+/// window's H markers, ⌘Z restores both, ⇧⌘Z redoes them with a fix made after the step kept.
+#[test]
+fn plain_wf_rectangle_undo_redo_keeps_the_fix() {
+    let d = tmp("plain");
+    let mut r = Run::new();
+    let x: Vec<f32> = (0..16_000).map(|k| 0.5 * (k as f32 * 0.03).sin()).collect();
+    let path = d.join("plain.wav");
+    sa_io::write_wav_file_meta(
+        &path,
+        &sa_core::Samples::Real(x.into()),
+        SR,
+        sa_io::WavSampleFormat::Float32,
+        None,
+    )
+    .unwrap();
+    let id = r.open(&path);
+    r.frames(2);
+    r.a.handle_action(id, ViewAction::OpenWave);
+    r.frames(3);
+    r.settle(id);
+    assert!(!r.wave(id).hz_scale, "a plain WF");
+    assert_eq!(r.wave(id).h_markers(), [None, None]);
+    let before = r.a.graph.get(id).unwrap().selection.time;
+
+    let rect = r.wave(id).plot_rect();
+    let p0 = rect.left_top() + egui::vec2(rect.width() * 0.3, rect.height() * 0.3);
+    let p1 = rect.left_top() + egui::vec2(rect.width() * 0.6, rect.height() * 0.7);
+    r.drag(p0, p1);
+    let (lo, hi) = r.wave(id).hist_markers().expect("H markers on a plain WF");
+    let set = r.wave(id).h_markers();
+    let v = r.a.graph.get(id).unwrap().selection.time;
+    assert!(v.is_some() && v != before, "V set too");
+    // Fix the upper marker after the step (no step of its own).
+    r.wave(id).set_h_fixed(Some(hi));
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(2);
+
+    r.command(Command::Undo);
+    assert_eq!(r.wave(id).h_markers(), [None, None], "Undo: H");
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, before, "Undo: V");
+    r.command(Command::Redo);
+    assert_eq!(r.wave(id).h_markers(), set, "Redo: H");
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, v, "Redo: V");
+    assert_eq!(r.wave(id).h_fixed(), Some(hi), "Redo keeps the fix");
+    assert!(lo < hi);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -301,11 +301,11 @@ pub struct WaveView {
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
     drag: Option<Drag>,
-    /// The H-marker part of a drag on a Hz scale (U-25): a new pair / one marker
+    /// The H-marker part of a drag (U-25, U-28: every WF): a new pair / one marker
     /// ([`MDrag::H`]), both ([`MDrag::MoveH`]) or the V × H rectangle ([`MDrag::Rect`], its V
     /// side run by the V-marker drag).
     h_drag: Option<MDrag>,
-    /// V and H markers hidden by a double-click on a Hz scale (U-25; `freq` = the H pair).
+    /// V and H markers hidden by a double-click (U-2, U-28; `freq` = the H pair).
     h_stash: Option<Selection>,
     /// The locked V marker (sample, screen fraction) and the fixed H marker's value of the
     /// markers a double-click hid (U-2, U-13, U-25): they come back locked / fixed.
@@ -1045,9 +1045,9 @@ impl WaveView {
         }
     }
 
-    /// Mouse handling of the H markers on a Hz scale (U-25), as the sonogram's: right click
-    /// on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in the plot →
-    /// a new pair; a left drag on the Hz scale, or in the left / right band on a triangle or
+    /// Mouse handling of the H markers of every WF (U-25, U-27, U-28), as the sonogram's:
+    /// right click on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in
+    /// the plot → a new pair; a left drag on the Y scale, or in the left / right band on a triangle or
     /// between the two (the sonogram's [`crate::sonogram_view::edge_zone`]) → that marker /
     /// both / a new pair (U-5). A fixed marker anchors every H drag. The rectangle drag is
     /// started with the V markers in [`Self::canvas`]. `true`: the pointer action is the H
@@ -2429,7 +2429,7 @@ impl WaveView {
                 // The X scale under the plot works the same way (U-21).
                 let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
-                // On a Hz scale (U-25) and in the ACF (U-27) a press in the plot that does not
+                // In every WF (U-25, U-27, U-28) a press in the plot that does not
                 // grab the V markers (a triangle, between them in the band, the X scale) is the
                 // V × H rectangle, as in the sonogram; its V side is this drag.
                 let between = sel
@@ -2558,8 +2558,8 @@ impl WaveView {
         if let Some((a, b)) = unlocked_to {
             *sel = sel.with_time(a, b);
         }
-        // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
-        // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
+        // Double-click in the plot: this window's V and H markers off, again: back on (U-2,
+        // as the sonogram's; U-25, U-28).
         if resp.double_clicked() {
             // On the CCF's labels at the right edge: the CCF back to ±1 (U-29).
             let on_ccf_scale = self.ccf.is_some()
@@ -2832,9 +2832,10 @@ impl WaveView {
 
     /// Mouse cursor over the plot (U-14): resize near a V marker (and while dragging one),
     /// NotAllowed on the locked (red) marker (also at its edge mark off screen), grab in the top
-    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
-    /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
-    /// markers). On a Hz scale (U-25) the left / right band and the Hz scale (`scale_hover.1`)
+    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers
+    /// (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V markers or the
+    /// V × H rectangle). In every WF (U-25, U-28) the left / right band and the Y scale
+    /// (`scale_hover.1`)
     /// as the sonogram's frequency scale: grab between the H markers, resize-vertical on one
     /// or elsewhere. Uses the same pick distances as the mouse handling in [`Self::canvas`].
     #[allow(clippy::too_many_arguments)]
