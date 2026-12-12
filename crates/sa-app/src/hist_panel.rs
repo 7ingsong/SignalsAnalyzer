@@ -561,6 +561,37 @@ impl HistPanel {
         out
     }
 
+    /// Info lines of the H markers as levels (the ACF window, U-27): `A` the upper marker,
+    /// `B` the lower one, `A-B`, and `B/A` — with `10·log10(B/A)` dB when both are positive
+    /// (a normalized ACF is a power ratio: a component holding the fraction p of the power
+    /// gives a peak of height p). As many decimals as resolve a pixel of `m` (at least 4).
+    /// Empty without the pair.
+    pub fn level_lines(&self, m: YMap) -> Vec<String> {
+        let Some((b, a)) = self.pair() else {
+            return Vec::new();
+        };
+        let d = (-m.upp.abs().log10()).ceil() + 1.0;
+        let d = if d.is_nan() {
+            4
+        } else {
+            d.clamp(4.0, 12.0) as usize
+        };
+        let mut out = vec![
+            format!("A = {a:.d$}"),
+            format!("B = {b:.d$}"),
+            format!("A-B = {:.d$}", a - b),
+        ];
+        let r = b / a;
+        out.push(if !r.is_finite() {
+            "B/A = -".to_string()
+        } else if a > 0.0 && b > 0.0 {
+            format!("B/A = {r:.4} ({:.2} dB)", 10.0 * r.log10())
+        } else {
+            format!("B/A = {r:.4}")
+        });
+        out
+    }
+
     /// The floating Count freqs label (help 6.2.5.0): left-drag moves it, right click
     /// removes it.
     pub fn label_ui(&mut self, ui: &mut egui::Ui, rect: Rect, hz: bool) -> Vec<HistAction> {

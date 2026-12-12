@@ -45,7 +45,13 @@
 //! pair ([`HistPanel`]); a plain WF keeps Sum's own H-marker handling.
 //!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
-//! list of the strongest ACF peaks with their lag and 1/lag.
+//! list of the strongest ACF peaks with their lag and 1/lag. H markers in the ACF window
+//! (U-27, as SA's WF-type ACF window): the same pair and mouse handling as on a Hz scale
+//! (rectangle, Shift / right-drag, the ▶ band and the Y scale, right click fixes, double-click,
+//! Undo, sessions), their values are correlation levels; Info shows `A` (upper), `B` (lower),
+//! `A-B` and `B/A` (with dB when both are positive) to compare peak heights. Shift held from
+//! the press is an H drag here; Shift held at the release of a V drag still snaps (U-23).
+//! Sum, Count freqs and FSK dem stay unavailable in the ACF window.
 //!
 //! Peak snapping (U-23, GitHub issue #15): `Peak`, or Shift held while a V-marker drag is
 //! released, moves a marker to the highest local maximum of the shown correlation (the ACF
@@ -952,7 +958,7 @@ impl WaveView {
     }
 
     /// Double-click in the plot (U-2): this window's V markers off, again: back on; on a Hz
-    /// scale (`h_mode`, U-25) its H markers too. A locked V marker (U-13) and a fixed H
+    /// scale and in the ACF window (`h_mode`, U-25, U-27) its H markers too. A locked V marker (U-13) and a fixed H
     /// marker (D-20) come back locked / fixed.
     fn toggle_markers(&mut self, sel: &mut Selection, h_mode: bool) {
         let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
@@ -1008,9 +1014,10 @@ impl WaveView {
         }
     }
 
-    /// The H markers work as the sonogram's (U-25): a WF of a phase-detector output (Hz).
+    /// The H markers work as the sonogram's: a WF of a phase-detector output (Hz, U-25) and
+    /// the ACF window (lag mode, U-27: correlation levels).
     fn h_mode(&self) -> bool {
-        self.hz_scale && self.mode == WaveMode::Signal
+        self.mode == WaveMode::Lag || (self.hz_scale && self.mode == WaveMode::Signal)
     }
 
     /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
@@ -1950,8 +1957,8 @@ impl WaveView {
                 Sense::click_and_drag(),
             )
         });
-        // On a Hz scale the Y scale works the H markers (U-25, as the sonogram's frequency
-        // scale).
+        // On a Hz scale (U-25) and in the ACF window (U-27) the Y scale works the H markers,
+        // as the sonogram's frequency scale.
         let ysense = if self.h_mode() {
             Sense::click_and_drag()
         } else {
@@ -2201,8 +2208,9 @@ impl WaveView {
             self.hist.ensure(signal, self.visible, self.primary());
             self.hist
                 .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
-        } else if self.hz_scale && self.mode == WaveMode::Signal {
-            // After the phase detector the H markers measure frequencies (spec §4.3).
+        } else if self.h_mode() {
+            // After the phase detector the H markers measure frequencies (spec §4.3); in the
+            // ACF window correlation levels (U-27).
             self.hist.draw_markers(&p, ym);
         }
         self.last_canvas = rect;
@@ -2344,7 +2352,7 @@ impl WaveView {
                 // The X scale under the plot works the same way (U-21).
                 let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
-                // On a Hz scale (U-25) a press in the plot that does not grab the V markers
+                // On a Hz scale (U-25) and in the ACF (U-27) a press in the plot that does not grab the V markers
                 // (a triangle, between them in the band, the X scale) is the V × H
                 // rectangle, as in the sonogram; its V side is this drag.
                 let between = sel
@@ -2539,12 +2547,16 @@ impl WaveView {
     }
 
     /// Lines of the Info overlay: on a Hz scale (Sum or the phase detector's H markers)
-    /// `Fu Fc Fl dF Hz/pix` first, then `t1 t2 dT S Br` (without V markers t1/t2 are the
-    /// view's range), and the component of Sum / VMW for I/Q.
+    /// `Fu Fc Fl dF Hz/pix` first, in the ACF window with H markers (U-27) `A B A-B B/A`,
+    /// then `t1 t2 dT S Br` / `lag1 lag2 dlag S` (without V markers t1/t2 are the view's
+    /// range), and the component of Sum / VMW for I/Q.
     fn info_lines(&self, sel: &Selection, ym: YMap) -> Vec<String> {
         let mut lines = Vec::new();
         if self.mode == WaveMode::Signal && self.hz_scale {
             lines.extend(self.hist.info_lines(ym, true));
+        }
+        if self.mode == WaveMode::Lag {
+            lines.extend(self.hist.level_lines(ym));
         }
         // The markers at their refined positions after a peak snap (U-23), shown with enough
         // decimals for a thousandth of a sample.
@@ -2964,6 +2976,9 @@ mod u25_tests;
 
 #[cfg(test)]
 mod u25_tester_tests;
+
+#[cfg(test)]
+mod u27_tests;
 
 #[cfg(test)]
 mod lock_tester_tests;

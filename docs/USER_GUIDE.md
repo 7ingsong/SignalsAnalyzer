@@ -316,7 +316,7 @@ own Info state and does not change Options ▸ Info by default.
 | Left-drag on the frequency scale | The same for the H markers |
 | Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (10 points each) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
 | Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll and never moves by a drag (also with Shift or ⌘): a drag on its triangle, between the triangles or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
-| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; after the phase detector V and H, otherwise the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; after the phase detector and in the ACF window V and H, otherwise the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
@@ -610,6 +610,21 @@ carrier crests only a fraction of a millisecond apart; Peak lands on the highest
 may be next to the true frame peak, and a VMW opened with that lag slants. For a frame period
 take the ACF of the phase-detector output (or of the envelope, |z|) instead: its peak is the
 frame peak itself and Peak gives the exact value.
+
+**H markers in the ACF window.** The ACF window (lag mode, as SA's WF-type ACF window) has the
+same pair of H markers and the same mouse handling as the phase-detector WF above: none when it
+opens; a left-drag rectangle in the plot sets the V and H markers in one motion (a flat drag
+only V, a thin vertical one only H), Shift + left-drag or right-drag sets a new H pair, the ▶
+triangles at the left edge and the correlation scale left of the plot move one marker or both,
+a right click on a ▶ triangle fixes / frees it, and a double-click hides / shows this window's
+V and H markers. Their values are correlation levels (the left scale), so they compare ACF
+peak heights: with them set, Info shows `A` (the upper marker's level), `B` (the lower one's),
+`A-B` and `B/A`, with `10·log10(B/A)` in dB when both levels are positive (the normalized ACF
+is a power ratio: a component holding a fraction p of the power gives a peak of height p).
+Undo / Redo cover them and sessions keep them. The peak list, Δlag / 1/Δlag, **Peak** and
+**- VMW -** work as before; Shift held at the press starts an H pair, so press Shift only at
+the release to snap a dragged V marker. Sum, Count freqs and FSK dem are not offered in the
+ACF window.
 
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
