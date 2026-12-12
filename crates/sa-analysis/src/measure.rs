@@ -124,7 +124,10 @@
 //!      ≈ 0.5, two tones exactly 0.5), or fewer than [`MIN_PERIODS_PER_BURST`] periods per
 //!      burst of a bursty fragment with a depth ≥ [`FEW_PERIODS_DEPTH`]; a pulse train if the
 //!      bursts are shorter than [`PULSE_MAX_S`] or the duty below [`PULSE_DUTY`] (without
-//!      on/off blocks, pulses shorter than a block: the duty from the depth, `sinc d`);
+//!      on/off blocks, pulses shorter than a block: the duty from the depth, `sinc d`).
+//!      Not if the envelope's 2nd and 3rd harmonics are below [`SMOOTH_KEYING_RATIO`] of the
+//!      line: a smooth (half-sine) keying envelope, as of tones keyed in parallel
+//!      (pseudo-OFDM), is a clock (a tone beat if steady tones explain it);
 //!    * **tone beat**: an envelope line whose `C(f)` is explained (between ¼ and 2 times) by
 //!      `Σ aᵢ·aⱼ` over the pairs of stationary lines of `z` (≥ 15 dB, amplitudes `aᵢ`) spaced
 //!      `f` — two simultaneous tones beat exactly so; FSK tones that alternate do not. In
@@ -1268,6 +1271,10 @@ pub const LOW_RATE_BD: f64 = 10.0;
 /// A rate below `OBW / FRAME_BW_RATIO` is a frame, sweep or hop period (MFSK-64 at 25 Bd
 /// spans ≈ 64·Br, the widest common clock-to-bandwidth ratio).
 pub const FRAME_BW_RATIO: f64 = 150.0;
+/// A gating-deep line of the power envelope whose 2nd and 3rd harmonics are both below this
+/// fraction of it is a smooth keying envelope, not on/off gating (rectangular gating of any
+/// duty has a harmonic ≥ ≈ 0.25 of the line; half-sine symbols ≈ 0.01).
+pub const SMOOTH_KEYING_RATIO: f64 = 0.1;
 /// Least depth of the power envelope's line for "fewer than [`MIN_PERIODS_PER_BURST`]
 /// periods per burst" to flag it as gating (a clock line of a bursty signal is shallow).
 pub const FEW_PERIODS_DEPTH: f64 = 0.3;
@@ -1965,7 +1972,25 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
     let few_periods = ev
         .activity
         .is_some_and(|a| f * a.median_on_s < MIN_PERIODS_PER_BURST);
-    if !ev.user_range && (depth >= GATING_DEPTH || (few_periods && depth >= FEW_PERIODS_DEPTH)) {
+    // A smooth keying envelope (half-sine symbols: the power envelope is a sinusoid at the
+    // symbol rate, no harmonics) is no on/off gating, which has a comb of harmonics: the
+    // keying clock of tones keyed in parallel (pseudo-OFDM). Unless steady tones beat there.
+    let gating = depth >= GATING_DEPTH || (few_periods && depth >= FEW_PERIODS_DEPTH);
+    let smooth = gating
+        && ev.power.is_some_and(|(p, mean)| {
+            let h = [2.0, 3.0]
+                .iter()
+                .map(|k| line_coef(p, ev.sr, k * f) / mean.max(1e-30))
+                .fold(0.0, f64::max);
+            h < SMOOTH_KEYING_RATIO * depth
+        });
+    if smooth
+        && let Some((_, mean)) = ev.power
+        && beat_explains(beat_prediction(&ev.lines, f, ev.bin, 0.0), depth * mean)
+    {
+        return LineKind::ToneBeat;
+    }
+    if !ev.user_range && gating && !smooth {
         let pulses = match ev.activity {
             Some(a) => a.median_on_s < PULSE_MAX_S || a.duty < PULSE_DUTY,
             // No on/off blocks (pulses shorter than a block): the duty d from the depth
