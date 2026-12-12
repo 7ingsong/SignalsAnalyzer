@@ -393,6 +393,95 @@ fn v15_right_edge_of_a_shifted_one_line_view() {
     );
 }
 
+/// V-15 as in SA (user report): a ▼ dragged past an edge — 20, 100, 400 pt — stops exactly on
+/// it, never wraps to the other side: the left one at the row start, the right one at
+/// dT = TS; also with a locked left marker, in a zoomed view (0.25, 0.5) and for the
+/// pointer's marker of a locked drag / the end of a new pair (clamped to the edge's time).
+#[test]
+fn v15_drag_past_an_edge_stops_on_it() {
+    let start = 0.5;
+    for over in [20.0f32, 100.0, 400.0] {
+        let mut r = rig_in_row0(start);
+        let (a, b) = r.span();
+        let band = r.band();
+        let rect = r.rect();
+        let xa = r.x(marker_column(a / SR, start, TS));
+        r.drag(pos2(xa, band), pos2(rect.left() - over, band));
+        let (na, nb) = r.span();
+        assert_eq!(nb, b, "{over}: the other stays");
+        assert!((na / SR - start).abs() < 1e-12, "{over}: left {na}");
+        let xb = r.x(marker_column(nb / SR, start, TS));
+        r.drag(pos2(xb, band), pos2(rect.right() + over, band));
+        let (sa, sb) = r.span();
+        assert_eq!(sa, na);
+        assert!(((sb - sa) / SR - TS).abs() < 1e-9, "{over}: dT = TS");
+        assert_tri(
+            &r.triangles(),
+            &[rect.left(), rect.right()],
+            "past the edges",
+        );
+        // Dragged further out from the edges: they stay.
+        r.drag(
+            pos2(rect.right() - 1.0, band),
+            pos2(rect.right() + over, band),
+        );
+        r.drag(
+            pos2(rect.left() + 1.0, band),
+            pos2(rect.left() - over, band),
+        );
+        assert_eq!(r.span(), (sa, sb), "{over}: stay on the edges");
+    }
+    // A locked left marker on the row start: the other past the right edge → dT = TS.
+    let s = 1183.0;
+    let mut r = Rig::new(s / SR, marks_at(s, s + 100.0, Some(1183)));
+    let (band, rect) = (r.band(), r.rect());
+    let xe = r.x(marker_column((s + 100.0) / SR, s / SR, TS));
+    r.drag(pos2(xe, band), pos2(rect.right() + 100.0, band));
+    let (a, b) = r.span();
+    assert_eq!(a, s);
+    assert!(((b - a) / SR - TS).abs() < 1e-9, "locked: dT = TS");
+    // The locked ▼ pressed, the pointer past the right edge: the other at the edge's time of
+    // the pointer's row (not wrapped into the next line).
+    let to = pos2(rect.right() + 100.0, band);
+    r.drag(pos2(rect.left() + 1.0, band), to);
+    let (a, b) = r.span();
+    assert_eq!(a, s);
+    let want = r.p.time_at(pos2(rect.right(), band), rect) * SR;
+    assert!((b - want).abs() <= 1.0, "pointer marker {b} vs {want}");
+    // Zoomed view (0.25, 0.5): past the edges = columns 0.25 and 0.75.
+    let mut r = rig_in_row0(start);
+    r.p.set_x_view(0.25, 0.5);
+    r.frames_settle();
+    let (band, rect) = (r.band(), r.rect());
+    let (a, b) = r.span();
+    let xu = |r: &Rig, c: f64| r.x((c - 0.25) / 0.5);
+    let xa = xu(&r, marker_column(a / SR, start, TS));
+    r.drag(pos2(xa, band), pos2(rect.left() - 100.0, band));
+    let xb = xu(&r, marker_column(b / SR, start, TS));
+    r.drag(pos2(xb, band), pos2(rect.right() + 100.0, band));
+    let (a, b) = r.span();
+    assert!(
+        (a / SR - (start + 0.25 * TS)).abs() < 1e-12,
+        "zoomed left {a}"
+    );
+    assert!(
+        (b / SR - (start + 0.75 * TS)).abs() < 1e-12,
+        "zoomed right {b}"
+    );
+    assert_tri(&r.triangles(), &[rect.left(), rect.right()], "zoomed");
+    // A new pair dragged past the right edge ends at the edge's time of the press row.
+    let mut r = rig_in_row0(start);
+    let rect = r.rect();
+    let y = rect.top() + 60.0;
+    let p0 = pos2(r.x(0.5), y);
+    r.drag(p0, pos2(rect.right() + 100.0, y));
+    let (a, b) = r.span();
+    assert!(
+        ((b - a) / SR - 0.5 * TS).abs() <= 1.5 / SR,
+        "new pair {a} {b}"
+    );
+}
+
 /// V-15 snap tolerance: released within 4 px of an edge the ▼ snaps onto it (exact line
 /// position); 7 px off it stays on the sample under it (no fraction).
 #[test]

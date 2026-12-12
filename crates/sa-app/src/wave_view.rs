@@ -4623,8 +4623,8 @@ mod vmw_tests {
         let r = v.raster_rect();
         let (band, plot) = (r.top() + 4.0, r.top() + 40.0);
         let x = |col: f32| r.left() + col * r.width();
-        // TS = dT: the second ▼ on the right edge (V-15); it moves a quarter line (50
-        // samples, past the edge: no snap).
+        // TS = dT: the second ▼ on the right edge (V-15); dragged past it, it stays there
+        // (SA); a quarter line to the left: 50 samples.
         drag(
             &mut h,
             &mut w,
@@ -4632,7 +4632,15 @@ mod vmw_tests {
             pos2(x(1.0) - 1.0, band),
             pos2(x(1.25) - 1.0, band),
         );
-        assert_eq!(sel.time, Some((800, 1050)));
+        assert_eq!(sel.time, Some((800, 1000)), "stopped on the right edge");
+        drag(
+            &mut h,
+            &mut w,
+            &mut sel,
+            pos2(x(1.0) - 1.0, band),
+            pos2(x(0.75) - 1.0, band),
+        );
+        assert_eq!(sel.time, Some((800, 950)));
         // The first marker (still on column 0), half a line to the right.
         drag(
             &mut h,
@@ -4641,12 +4649,12 @@ mod vmw_tests {
             pos2(x(0.0) + 1.0, band),
             pos2(x(0.5) + 1.0, band),
         );
-        assert_eq!(sel.time, Some((900, 1050)));
+        assert_eq!(sel.time, Some((900, 950)));
         let dt = w.marker_dt(&sel).unwrap();
-        assert_eq!(dt, 150.0 / SR);
+        assert_eq!(dt, 50.0 / SR);
         let info = w.vmw_mut().unwrap().info_text(Some(dt));
-        assert_eq!(info[0], "dT = 00:018.750.000", "{info:?}");
-        assert!(info[1].starts_with("S = 53.33"), "{info:?}");
+        assert_eq!(info[0], "dT = 00:006.250.000", "{info:?}");
+        assert!(info[1].starts_with("S = 160"), "{info:?}");
         assert!(info[2].starts_with("TSs = 40"), "{info:?}");
         // TS unchanged by the marker drags (As time off).
         assert!((w.vmw_mut().unwrap().period() - 0.025).abs() < 1e-12);

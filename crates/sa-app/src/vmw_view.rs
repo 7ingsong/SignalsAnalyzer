@@ -21,7 +21,7 @@
 //!   left-drag elsewhere sets a new pair, or, with a locked marker, moves the other marker to
 //!   the time under the pointer. Info shows `dT`, `S = 1/dT` and `TSs = 1/TS`. V-15: the
 //!   later marker is drawn relative to the earlier (`pair_columns`): exactly one line
-//!   after it, on the right edge; a ▼ released within [`SNAP_EDGE`] of an edge snaps onto it
+//!   after it, on the right edge; a ▼ released within [`SNAP_EDGE`] of an edge or past it stops on it
 //!   exactly (a sub-sample position), so dT = TS can be set by hand as in SA;
 //! * bottom row: `TS` field (type, Enter) + the extremely non-linear line-time regulator; with
 //!   `As time` on, the regulator steps TS in whole multiples of the markers' Δt (1×, 2×, 3× …,
@@ -2251,13 +2251,21 @@ impl VmwPanel {
                 // A new pair and the pointer's marker are on their samples (no fraction: a
                 // sample that carried a snap's refinement must not pass it on, V-15).
                 DragKind::NewPair { orig } if dx.abs() >= 3.0 => {
-                    let (a, b) = (clamp(orig), clamp(orig + shift));
+                    // The pointer past an edge counts as on it (no wrap to the other side).
+                    let xc = p.x.clamp(rect.left(), rect.right());
+                    let sh = f64::from(xc - d.press_x) / f64::from(d.width.max(1.0))
+                        * d.xspan
+                        * d.ts
+                        * self.sr;
+                    let (a, b) = (clamp(orig), clamp(orig + sh));
                     out.marker_pos = Some((a as f64, b as f64));
                     Some((a, b))
                 }
                 DragKind::NewPair { .. } => None,
                 DragKind::ToPointer { locked, locked_pos } => {
-                    let b = clamp(self.time_at(p, rect) * self.sr);
+                    // The pointer past the left / right edge counts as on it (no wrap).
+                    let pc = egui::pos2(p.x.clamp(rect.left(), rect.right()), p.y);
+                    let b = clamp(self.time_at(pc, rect) * self.sr);
                     out.marker_pos = Some((locked_pos, b as f64));
                     Some((locked, b))
                 }
@@ -2307,9 +2315,9 @@ impl VmwPanel {
     }
 
     /// Where a ▼ dragged in the raster lands (V-15), in samples: `raw` = its position moved
-    /// by the pointer, `x` = the ▼'s screen x now, `other` = the other marker (samples). Within
-    /// [`SNAP_EDGE`] points of the left edge: exactly on that edge's column of the nearest
-    /// line (`start + n·TS` for the full line view); of the right edge: exactly one line after
+    /// by the pointer, `x` = the ▼'s screen x now, `other` = the other marker (samples). As in
+    /// SA a ▼ cannot be dragged past an edge: within [`SNAP_EDGE`] points of the left edge or
+    /// past it, exactly on that edge's column of the marker's line (`start + n·TS` for the full line view); of the right edge: exactly one line after
     /// the start of the other marker's line (`other` at a row start: `other + TS`, so dT = TS
     /// to 1e-9 s and more, a sub-sample position); for a zoomed X view whose right edge is
     /// not a line's end, that edge's column of the nearest line. Elsewhere `raw` on its
@@ -2334,9 +2342,10 @@ impl VmwPanel {
         let on_column = |t: f64, c: f64| start + (((t - start) / ts - c).round() + c) * ts;
         let t = if !(ts > 0.0 && ts.is_finite()) {
             None
-        } else if (x - rect.left()).abs() <= SNAP_EDGE {
+        } else if x <= rect.left() + SNAP_EDGE {
+            // On, near or past the left edge: it stops on the edge (SA).
             Some(on_column(at_edge(rect.left()), frac(x0)))
-        } else if (x - rect.right()).abs() <= SNAP_EDGE {
+        } else if x >= rect.right() - SNAP_EDGE {
             let cr = frac(x0 + xs);
             Some(if cr == 0.0 {
                 // The end of the other marker's line: drawn on the right edge (pair rule).
