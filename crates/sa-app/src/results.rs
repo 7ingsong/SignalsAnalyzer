@@ -130,13 +130,16 @@ impl ResultWin {
             ResultKind::Freq(m) => {
                 (!m.line.status.is_ok()).then(|| m.line.status.warning().to_string())
             }
-            ResultKind::Adp(r) => (r.confidence < ADP_CONFIRM_BELOW).then(|| {
-                format!(
-                    "Low confidence ({:.0} %): the line may be noise, a harmonic, or the \
+            // "No clock found" says it already (no Br to confirm).
+            ResultKind::Adp(r) => {
+                (r.best.is_some() && r.confidence < ADP_CONFIRM_BELOW).then(|| {
+                    format!(
+                        "Low confidence ({:.0} %): the line may be noise, a harmonic, or the \
                      fragment too short",
-                    100.0 * r.confidence
-                )
-            }),
+                        100.0 * r.confidence
+                    )
+                })
+            }
         }
     }
 
@@ -452,6 +455,7 @@ mod tests {
             "ADP: no clock found; strongest periodicity 37.500000 Hz (a weak clock line)"
         );
         assert_eq!(win(None, 0.0, None).text(), "ADP: no clock found");
+        assert!(win(None, 0.0, None).warning().is_none());
         assert_eq!(win(None, 0.0, None).title(), "ADP — Br");
     }
 }
