@@ -973,9 +973,11 @@ after the other wraps as before. The snapped position is kept with the marker (U
 included) until it is moved by hand or a new pair is set; computing or clearing a CCF in the
 WaveForm window drops it, as it drops the positions of **Peak**.
 
-**As time.** With As time on, TS is a whole multiple of the markers' dT and the regulator
-below the raster steps it: 1×, 2×, 3× … dT (the multiple is shown next to it); the ‹ ›
-arrows beside it step N by one up to 10, then by about 10 %. Measure a bit or a frame with the
+**As time.** With As time on, the regulator below the raster steps TS in whole multiples of
+the markers' dT: 1×, 2×, 3× … dT (the multiple is shown next to it); the ‹ ›
+arrows beside it step N by one up to 10, then by about 10 %. Switching As time on or off does
+not change TS: if TS is not a multiple of dT, Info reads e.g. `TS ≈ 7.3 × dT` and TS stays
+until you use the regulator or an arrow (› then goes to 8 × dT, ‹ to 7 × dT). Measure a bit or a frame with the
 markers, switch As time on and move the regulator to look at 5, 10 or 20 frames per row. With
 the markers on both edges (dT = TS) each › gives TS = 2, 3, 4 … × dT and the markers stay at
 the left edge and at 1/2, 1/3, 1/4 … of the width. To keep a marker on the left edge at

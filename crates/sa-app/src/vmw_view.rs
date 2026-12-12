@@ -330,9 +330,19 @@ pub struct VmwPanel {
     step: u32,
     row_px: u32,
     start_s: f64,
-    /// `As time`: the line time is `mult` × Δt of the V markers (V-8).
+    /// `As time`: the regulator steps the line time in multiples `mult` × Δt of the V markers
+    /// (V-8). Switching it on does not change TS (V-15, "the check box breaks nothing").
     as_time: bool,
     mult: u32,
+    /// TS is bound to `mult` × Δt (V-8): it follows a new Δt of the markers. Set when TS is
+    /// a multiple at the switch-on (or the session restore) and by the arrows / regulator;
+    /// `false` while As time is on with a TS of the user's that is not a multiple.
+    bound: bool,
+    /// The Δt TS was last bound to (a new Δt sets TS = `mult` × it).
+    bound_dt: Option<f64>,
+    /// Check on the next frame (with the markers' Δt) whether TS is a multiple: a restored
+    /// session with As time on, or the switch-on without markers' Δt at hand.
+    bind_check: bool,
     /// Palette of the raster (V-6).
     palette: Palette,
     /// The user chose `palette` (strip menu, screenshot key, session); otherwise it follows
@@ -518,6 +528,11 @@ pub fn nearest_multiple(ts: f64, dt: f64, max: u32) -> u32 {
     ((ts / dt).round().clamp(1.0, f64::from(max.max(1)))) as u32
 }
 
+/// Whether `ts` is `n` × `dt` within 1e-9 relative (V-15: As time keeps a TS that is not).
+pub fn is_multiple(ts: f64, dt: f64, n: u32) -> bool {
+    n >= 1 && dt > 0.0 && (ts - multiple_period(dt, n)).abs() <= 1e-9 * ts.abs()
+}
+
 /// One click on an arrow of the As time regulator (V-8, V-15): up = N + 1 up to 10 (1×, 2×,
 /// 3× … as SA's scroll arrows), then N + ⌊N / 10⌋ (about +10 %, non-linear), within
 /// 1…`max`; down = the exact inverse: the largest M < N whose up step is at most N (so ‹
@@ -590,6 +605,9 @@ impl VmwPanel {
             start_s: start,
             as_time: false,
             mult: 1,
+            bound: false,
+            bound_dt: None,
+            bind_check: false,
             palette: default_palette(false),
             palette_chosen: false,
             levels: (0.0, 1.0),
@@ -692,6 +710,10 @@ impl VmwPanel {
             .map(|(a, b)| (a.min(b), a.max(b)));
         self.as_time = s.as_time;
         self.mult = s.mult.clamp(1, MAX_MULT);
+        // The saved TS stays (V-15): bound only if it is a multiple of the markers' Δt.
+        self.bound = false;
+        self.bound_dt = None;
+        self.bind_check = s.as_time;
         // Sessions before V-6: the grey look they had; before V-14: the old default SA
         // becomes SA's VMW default, any other palette was the user's choice.
         self.palette_chosen = match (s.palette_default, s.palette) {
@@ -776,6 +798,9 @@ impl VmwPanel {
                 let dur = self.len as f64 / self.sr;
                 self.mult = self.mult.clamp(1, max_multiple(t, dur));
                 self.set_period(multiple_period(t, self.mult));
+                self.bound = true;
+                self.bound_dt = Some(t);
+                self.bind_check = false;
             } else {
                 self.set_period(t);
             }
@@ -1166,15 +1191,31 @@ impl VmwPanel {
         }
     }
 
-    /// `As time` was switched: on, N = the multiple of Δt nearest to TS (V-8).
+    /// `As time` was switched (V-8, V-15): TS never changes. On: N = the multiple of Δt
+    /// nearest to TS (shown by the regulator); TS is bound to N × Δt only if it already is
+    /// that multiple ([`is_multiple`]), else the arrows / regulator go to whole multiples
+    /// once used. Off: unbound.
     fn as_time_toggled(&mut self, dt: Option<f64>) {
-        if self.as_time
-            && let Some(d) = dt.filter(|d| *d > 0.0)
-        {
-            let dur = self.len as f64 / self.sr;
-            self.mult = nearest_multiple(self.period(), d, max_multiple(d, dur));
-            self.set_as_time_period(multiple_period(d, self.mult));
+        self.bound = false;
+        self.bound_dt = None;
+        self.bind_check = false;
+        if !self.as_time {
+            return;
         }
+        match dt.filter(|d| *d > 0.0 && d.is_finite()) {
+            Some(d) => self.bind_if_multiple(d),
+            None => self.bind_check = true,
+        }
+    }
+
+    /// N = the multiple of `d` nearest to TS; bound when TS is that multiple (V-15).
+    fn bind_if_multiple(&mut self, d: f64) {
+        let dur = self.len as f64 / self.sr;
+        let max = max_multiple(d, dur);
+        let ts = self.period();
+        self.mult = nearest_multiple(ts, d, max);
+        self.bound = is_multiple(ts, d, self.mult);
+        self.bound_dt = self.bound.then_some(d);
     }
 
     /// TS = `t` set by As time (V-8). V-15: an earlier V marker on the left edge (column 0,
@@ -1195,12 +1236,33 @@ impl VmwPanel {
         self.set_period(t);
     }
 
-    /// One click on an arrow of the As time regulator (V-15): N ± 1 for small N (SA's scroll
-    /// arrows), ≈ ±10 % for large N.
+    /// One click on an arrow of the As time regulator (V-15): with TS = N × dT, N ± 1 for
+    /// small N (SA's scroll arrows), ≈ ±10 % for large N ([`step_mult`]); with a TS between
+    /// multiples, › goes to the smallest multiple above it and ‹ to the largest below it (at
+    /// least 1 × dT). TS is then bound to N × dT.
     fn step_as_time(&mut self, up: bool, dt: f64) {
+        if !(dt > 0.0 && dt.is_finite()) {
+            return;
+        }
         let dur = self.len as f64 / self.sr;
-        self.mult = step_mult(self.mult, up, max_multiple(dt, dur));
+        let max = max_multiple(dt, dur);
+        let ts = self.period();
+        let n = nearest_multiple(ts, dt, max);
+        self.mult = if self.bound || is_multiple(ts, dt, n) {
+            step_mult(if self.bound { self.mult } else { n }, up, max)
+        } else {
+            let q = (ts / dt).floor().clamp(0.0, f64::from(max)) as u32;
+            if up { q + 1 } else { q }.clamp(1, max)
+        };
+        self.bind_to(dt);
+    }
+
+    /// TS = `mult` × `dt`, bound (the regulator was used, V-8).
+    fn bind_to(&mut self, dt: f64) {
         self.set_as_time_period(multiple_period(dt, self.mult));
+        self.bound = true;
+        self.bound_dt = Some(dt);
+        self.bind_check = false;
     }
 
     /// Our extras without a place in SA's VMW toolbar.
@@ -1317,15 +1379,23 @@ impl VmwPanel {
             self.as_time = false;
         }
         self.pair_start = marks.span.map(|(a, b)| a.min(b) / self.sr);
-        // V-8: TS = N × Δt; it stays while a marker is dragged in the raster.
+        // V-8: a bound TS follows N × a new Δt; it stays while a marker is dragged in the
+        // raster. V-15: a TS that is not a multiple stays until the regulator is used.
         if self.as_time
             && self.mdrag.is_none()
             && let Some(d) = dt
         {
-            self.mult = self.mult.clamp(1, max_multiple(d, dur));
-            let t = multiple_period(d, self.mult);
-            if (t - self.period()).abs() > 1e-15 {
-                self.set_as_time_period(t);
+            if self.bind_check {
+                self.bind_check = false;
+                self.bind_if_multiple(d);
+            }
+            if self.bound && self.bound_dt != Some(d) {
+                self.mult = self.mult.clamp(1, max_multiple(d, dur));
+                self.bind_to(d);
+            } else if self.bound && !is_multiple(self.period(), d, self.mult) {
+                // TS was set another way (TS field, raster drag): it stays, unbound.
+                self.bound = false;
+                self.bound_dt = None;
             }
         }
         self.top_row(ui, dt, &mut out);
@@ -1475,8 +1545,9 @@ impl VmwPanel {
                 Some(d) => {
                     // V-8: whole multiples of Δt; V-15: SA's scroll arrows (‹ ›) step N by one.
                     let max = max_multiple(d, dur);
+                    let unbound = !self.bound;
                     let down = ui
-                        .add_enabled(self.mult > 1, egui::Button::new("‹").small())
+                        .add_enabled(unbound || self.mult > 1, egui::Button::new("‹").small())
                         .on_hover_text("As time: N − 1 (larger steps for large N)");
                     crate::tour::anchor(ui, "vmw:as_time_down", down.rect);
                     if down.clicked() {
@@ -1493,16 +1564,16 @@ impl VmwPanel {
                         );
                     crate::tour::anchor(ui, "vmw:regulator", r.rect);
                     if r.changed() {
-                        self.set_as_time_period(multiple_period(d, self.mult));
+                        self.bind_to(d);
                     }
                     let up = ui
-                        .add_enabled(self.mult < max, egui::Button::new("›").small())
+                        .add_enabled(unbound || self.mult < max, egui::Button::new("›").small())
                         .on_hover_text("As time: N + 1 (larger steps for large N)");
                     crate::tour::anchor(ui, "vmw:as_time_up", up.rect);
                     if up.clicked() {
                         self.step_as_time(true, d);
                     }
-                    ui.label(RichText::new(format!("{} × dT", self.mult)).monospace());
+                    ui.label(RichText::new(self.as_time_text(d)).monospace());
                 }
                 None => {
                     let r = ui
@@ -1516,6 +1587,16 @@ impl VmwPanel {
             }
         });
         out
+    }
+
+    /// `N × dT` when TS is that multiple (bound, or exactly one), else `≈ 7.3 × dT` (V-15).
+    fn as_time_text(&self, d: f64) -> String {
+        let ts = self.period();
+        if self.bound || is_multiple(ts, d, self.mult) {
+            format!("= {} × dT", self.mult)
+        } else {
+            format!("≈ {:.1} × dT", ts / d)
+        }
     }
 
     /// Latest start of row 0: the last row of the record (`dur − step × TS`).
@@ -1535,8 +1616,10 @@ impl VmwPanel {
                 crate::plot_util::fmt_freq_upto(1.0 / self.period(), 6)
             ),
         ];
-        if self.as_time && dt.is_some() {
-            lines.push(format!("TS = {} × dT", self.mult));
+        if self.as_time
+            && let Some(d) = dt
+        {
+            lines.push(format!("TS {}", self.as_time_text(d)));
         }
         // V-12: the row markers.
         if let Some((a, b)) = self.rmarks {
@@ -2490,6 +2573,9 @@ impl VmwPanel {
     #[cfg(test)]
     pub fn set_mult(&mut self, n: u32) {
         self.mult = n.max(1);
+        self.bound = true;
+        self.bound_dt = None;
+        self.bind_check = false;
     }
 
     /// The palette (tests).
@@ -2778,8 +2864,8 @@ mod tests {
         );
     }
 
-    /// V-8: with As time on, TS = N × dT; switching it on takes the nearest multiple; the
-    /// regulator steps N (the right end: the largest multiple within the record); typing a
+    /// V-8: with As time on, TS = N × dT; switching it on keeps TS (V-15) and shows the
+    /// nearest multiple; the regulator steps N (the right end: the largest multiple within the record); typing a
     /// TS switches As time off.
     #[test]
     fn v8_as_time_steps_whole_multiples() {
@@ -2792,7 +2878,12 @@ mod tests {
         settle(&mut h, &mut p, Some(dt), marks);
         p.set_as_time(true, Some(dt));
         assert_eq!(p.as_time(), (true, 5), "0.7 s ≈ 5 × dT");
-        assert!((p.period() - 5.0 * dt).abs() < 1e-12);
+        // V-15: switching on keeps TS (0.7 s is not a multiple).
+        h.frame(Vec::new(), &mut |ui| {
+            p.ui(ui, Some(dt), marks, true);
+        });
+        assert_eq!(p.period(), 0.7);
+        assert!(p.info_text(Some(dt)).contains(&"TS ≈ 4.7 × dT".to_string()));
         for n in [1, 10, 20] {
             p.set_mult(n);
             h.frame(Vec::new(), &mut |ui| {

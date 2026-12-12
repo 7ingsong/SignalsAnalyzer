@@ -451,14 +451,15 @@ fn v8_baudot_steps_and_whole_multiples() {
     let mut q = VmwPanel::new(3, &s, 0, Some(10.0), 0.0);
     q.set_as_time(true, Some(0.002));
     assert_eq!(q.as_time(), (true, MAX_MULT));
-    assert!((q.period() - 2.0).abs() < 1e-12);
+    assert_eq!(q.period(), 10.0, "V-15: switching on keeps TS");
 }
 
 /// Start an As-time panel (5 × 149.7 ms) on a 60 s keyed record, settled.
 fn as_time_rig() -> Rig {
     let dt = 0.1497;
     let s = keyed(480_000);
-    let mut p = VmwPanel::new(1, &s, 0, Some(0.75), 0.0);
+    // V-15: switching on keeps TS, so it starts at 5 × dT.
+    let mut p = VmwPanel::new(1, &s, 0, Some(multiple_period(dt, 5)), 0.0);
     p.set_as_time(true, Some(dt));
     let mut r = Rig::new(p, Some(dt), VmwMarkers::default());
     r.settle();
@@ -1091,7 +1092,7 @@ fn auto_align_on_a_purely_periodic_signal() {
 fn info_overlay_values() {
     let dt = 0.1497;
     let s = keyed(480_000);
-    let mut p = VmwPanel::new(1, &s, 0, Some(0.75), 0.0);
+    let mut p = VmwPanel::new(1, &s, 0, Some(multiple_period(dt, 5)), 0.0);
     p.set_as_time(true, Some(dt));
     let info = p.info_text(Some(dt));
     assert_eq!(info[0], "dT = 00:149.700.000");

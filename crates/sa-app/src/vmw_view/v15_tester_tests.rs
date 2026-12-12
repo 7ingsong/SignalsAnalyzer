@@ -536,7 +536,9 @@ fn v15t_as_time_arrows_up_and_back_ui() {
     let rect = r.rect();
     let check = |r: &mut Rig, n: u32| {
         assert_eq!(r.p.as_time(), (true, n));
-        assert_eq!(r.p.period(), dt * f64::from(n), "N {n}");
+        // V-15: switching on keeps TS = dT as measured (equal within 1e-9); a step sets N × dT.
+        let want = dt * f64::from(n);
+        assert!((r.p.period() - want).abs() <= 1e-9 * want, "N {n}");
         assert_eq!(r.p.start(), start, "N {n}: row 0 fixed");
         let want = if n == 1 {
             rect.right()
