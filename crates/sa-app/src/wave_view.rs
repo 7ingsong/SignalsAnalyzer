@@ -292,6 +292,10 @@ pub struct WaveView {
     refined_key: Option<usize>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
+    /// Vertical zoom of the CCF overlay (U-29, issue #21): 1 = ±1 (I/Q 0…1) with a margin.
+    ccf_zoom: f64,
+    /// Centre of the CCF overlay's vertical range (NaN: the middle of the full range).
+    ccf_centre: f64,
     /// Quick frequency of the V fragment, cached per fragment.
     quick: Option<((usize, usize), String)>,
     /// Full-screen toggle (W-2): the app maximizes the window.
@@ -485,6 +489,8 @@ impl WaveView {
             drag_to: None,
             refined_key: None,
             ccf: None,
+            ccf_zoom: 1.0,
+            ccf_centre: f64::NAN,
             quick: None,
             fullscreen: false,
             drag: None,
@@ -1612,11 +1618,29 @@ impl WaveView {
             if ui_kit::tool(ui, true, "▶◀", "Horizontal scale: shrink").clicked() {
                 self.view = Some(zoom_view(v, 2.0, w / 2.0, w, len.max(1)));
             }
-            if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
-                self.vzoom = (self.vzoom * 2.0).min(1e6);
+            // With a CCF overlay the vertical scale is the CCF's (U-29, issue #21).
+            let ccf = self.ccf.is_some();
+            let (up, down) = if ccf {
+                (
+                    "CCF vertical scale: stretch (the pink trace; the signal keeps its scale)",
+                    "CCF vertical scale: shrink (the pink trace; the signal keeps its scale)",
+                )
+            } else {
+                ("Vertical scale: stretch", "Vertical scale: shrink")
+            };
+            if ui_kit::tool(ui, true, "▲▼", up).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(2.0, None);
+                } else {
+                    self.vzoom = (self.vzoom * 2.0).min(1e6);
+                }
             }
-            if ui_kit::tool(ui, true, "▼▲", "Vertical scale: shrink").clicked() {
-                self.vzoom = (self.vzoom / 2.0).max(1e-3);
+            if ui_kit::tool(ui, true, "▼▲", down).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(0.5, None);
+                } else {
+                    self.vzoom = (self.vzoom / 2.0).max(1e-3);
+                }
             }
             let zin = sel.time_clamped(len).is_some_and(|(a, b)| b > a);
             if ui_kit::tool(
@@ -1687,17 +1711,23 @@ impl WaveView {
                     actions,
                 );
                 // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
-                if crate::sa_icons::icon_button(
-                    ui,
-                    crate::sa_icons::Icon::Back,
+                // With a CCF overlay the first press only clears it (U-29, issue #21).
+                let tip = if self.ccf.is_some() {
+                    "Clear the CCF (the pink trace); the next press goes back to the signal \
+                     before the filter"
+                } else {
                     "Back to the signal before the filter: raise the window of the signal before \
                      the WF processing (LPF / RRC / HPF / Copy) — every filter here made a new \
-                     window",
-                    Ok(()),
-                )
-                .clicked()
+                     window"
+                };
+                if crate::sa_icons::icon_button(ui, crate::sa_icons::Icon::Back, tip, Ok(()))
+                    .clicked()
                 {
-                    self.back = true;
+                    if self.ccf.is_some() {
+                        self.clear_ccf();
+                    } else {
+                        self.back = true;
+                    }
                 }
                 if ui_kit::tool(ui, true, "■", "Stop the current process").clicked() {
                     actions.push(ViewAction::StopJobs);
@@ -1861,13 +1891,63 @@ impl WaveView {
         self.last_ticks = ticks;
     }
 
-    /// Fixed vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
-    fn ccf_range(&self) -> (f64, f64) {
+    /// Full vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
+    fn ccf_full_range(&self) -> (f64, f64) {
         if self.kind == SignalKind::Complex {
             (-0.05, 1.1)
         } else {
             (-1.1, 1.1)
         }
+    }
+
+    /// Shown vertical range of the CCF overlay: the full range zoomed by `ccf_zoom` about
+    /// `ccf_centre` (U-29).
+    fn ccf_range(&self) -> (f64, f64) {
+        let (lo, hi) = self.ccf_full_range();
+        let c = if self.ccf_centre.is_finite() {
+            self.ccf_centre
+        } else {
+            0.5 * (lo + hi)
+        };
+        let half = 0.5 * (hi - lo) / self.ccf_zoom;
+        (c - half, c + half)
+    }
+
+    /// Zoom the CCF overlay vertically by `factor` (> 1 stretches), keeping the CCF value
+    /// `at` where it is on the screen (`None`: the centre). 1…10⁴.
+    pub fn ccf_zoom_by(&mut self, factor: f64, at: Option<f64>) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let (lo, hi) = self.ccf_range();
+        let c = 0.5 * (lo + hi);
+        let z = (self.ccf_zoom * factor).clamp(1.0, 1e4);
+        if z == 1.0 {
+            self.reset_ccf_zoom();
+            return;
+        }
+        let a = at.filter(|a| a.is_finite()).unwrap_or(c);
+        self.ccf_centre = a - (a - c) * self.ccf_zoom / z;
+        self.ccf_zoom = z;
+    }
+
+    /// The CCF overlay back to its full range ±1 (I/Q 0…1) (U-29).
+    pub fn reset_ccf_zoom(&mut self) {
+        self.ccf_zoom = 1.0;
+        self.ccf_centre = f64::NAN;
+    }
+
+    /// Show the CCF overlay `c` (W-7) at its full range (a new CCF, U-29).
+    pub fn set_ccf(&mut self, c: Option<CcfOverlay>) {
+        self.ccf = c;
+        self.reset_ccf_zoom();
+    }
+
+    /// Clear the CCF overlay (popup `Clear CCF`, or the back icon while it is shown, U-29):
+    /// its peak refinements (U-23) go with it.
+    pub fn clear_ccf(&mut self) {
+        self.set_ccf(None);
+        self.refined.clear();
     }
 
     /// Width of the plot in the last frame (zoom buttons).
@@ -2022,7 +2102,16 @@ impl WaveView {
                 }
             }
             if wheel.zoom_y != 1.0 {
-                self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                if self.ccf.is_some() {
+                    // The CCF's vertical scale (U-29), at the pointer's CCF value.
+                    let (lo, hi) = self.ccf_range();
+                    let at = ui.input(|i| i.pointer.hover_pos()).map(|p| {
+                        lo + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (hi - lo)
+                    });
+                    self.ccf_zoom_by(wheel.zoom_y, at);
+                } else {
+                    self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                }
             }
         }
         self.follow_markers(ui.ctx(), sel);
@@ -2472,7 +2561,20 @@ impl WaveView {
         // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
         // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
         if resp.double_clicked() {
-            self.toggle_markers(sel);
+            // On the CCF's labels at the right edge: the CCF back to ±1 (U-29).
+            let on_ccf_scale = self.ccf.is_some()
+                && resp.interact_pointer_pos().is_some_and(|p| {
+                    let left = self.last_labels[2]
+                        .iter()
+                        .map(|r| r.left())
+                        .fold(rect.right() - 30.0, f32::min);
+                    p.x >= left - 4.0
+                });
+            if on_ccf_scale {
+                self.reset_ccf_zoom();
+            } else {
+                self.toggle_markers(sel);
+            }
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2681,7 +2783,7 @@ impl WaveView {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
             }
             if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
-                self.ccf = None;
+                self.clear_ccf();
                 ui.close();
             }
             ui.separator();
@@ -2959,6 +3061,9 @@ mod u27_tests;
 
 #[cfg(test)]
 mod u28_tests;
+
+#[cfg(test)]
+mod u29_tests;
 
 #[cfg(test)]
 mod u27_tester_tests;

@@ -565,7 +565,9 @@ and |z| for I/Q signals) with:
   resample (decimate) first"). The filter type, α and both values are kept in sessions;
 * the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
   the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
-  filter opened a new window, nothing is undone); **HPF** / DC block (popup ▸ More);
+  filter opened a new window, nothing is undone). While a CCF is drawn over the signal the
+  first press only clears the CCF (as popup ▸ More ▸ Clear CCF; its tooltip says so), the next
+  one goes back; **HPF** / DC block (popup ▸ More);
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
 
@@ -635,10 +637,13 @@ left of it the amplitude scale in the signal's units, in Hz after the phase dete
 follow scrolling and zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll
 bar's offset; a value on a scale is the value the cursor read-out shows at that place. In the
 **ACF** window (lag mode) the lower scale is the lag in ms (s from 10 s on) and the left one the
-correlation value. A **CCF** drawn over the signal keeps its own ±1 range (I/Q: 0…1): its
-correlation values are labelled inside the plot at the right edge in the CCF colour, the left
-scale stays the signal's, and the cursor read-out adds `CCF` with the curve scale's value at the
-pointer. The time scale works the V markers like the band of the ▼ triangles:
+correlation value. A **CCF** drawn over the signal has its own range, ±1 (I/Q: 0…1) when it
+appears: its correlation values are labelled inside the plot at the right edge in the CCF
+colour, the left scale stays the signal's, and the cursor read-out adds `CCF` with the curve
+scale's value at the pointer. While the CCF is shown, **▲▼** / **▼▲** and ⌥ + wheel zoom the
+pink CCF trace (the wheel at the pointer's CCF value), not the signal, and its labels follow;
+a double-click on its labels at the right edge returns it to ±1 (I/Q: 0…1). Once the CCF is
+cleared they act on the signal again. The time scale works the V markers like the band of the ▼ triangles:
 a drag on a marker moves it, between the markers moves both, elsewhere sets a new pair (a red,
 fixed marker stays and the other one moves); a right click on a marker fixes / frees it. A
 double-click on either scale shows the full view; the wheel over a scale works as over the
