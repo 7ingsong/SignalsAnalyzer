@@ -1712,14 +1712,7 @@ impl WaveView {
                 );
                 // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
                 // With a CCF overlay the first press only clears it (U-29, issue #21).
-                let tip = if self.ccf.is_some() {
-                    "Clear the CCF (the pink trace); the next press goes back to the signal \
-                     before the filter"
-                } else {
-                    "Back to the signal before the filter: raise the window of the signal before \
-                     the WF processing (LPF / RRC / HPF / Copy) — every filter here made a new \
-                     window"
-                };
+                let tip = self.back_tip();
                 if crate::sa_icons::icon_button(ui, crate::sa_icons::Icon::Back, tip, Ok(()))
                     .clicked()
                 {
@@ -1929,6 +1922,17 @@ impl WaveView {
         let a = at.filter(|a| a.is_finite()).unwrap_or(c);
         self.ccf_centre = a - (a - c) * self.ccf_zoom / z;
         self.ccf_zoom = z;
+    }
+
+    /// Tooltip of the back icon: while a CCF is shown its first press clears it (U-29).
+    fn back_tip(&self) -> &'static str {
+        if self.ccf.is_some() {
+            "Clear the CCF (the pink trace); the next press goes back to the signal before the \
+             filter"
+        } else {
+            "Back to the signal before the filter: raise the window of the signal before the WF \
+             processing (LPF / RRC / HPF / Copy) — every filter here made a new window"
+        }
     }
 
     /// The CCF overlay back to its full range ±1 (I/Q 0…1) (U-29).
@@ -2561,14 +2565,14 @@ impl WaveView {
         // Double-click in the plot: this window's V and H markers off, again: back on (U-2,
         // as the sonogram's; U-25, U-28).
         if resp.double_clicked() {
-            // On the CCF's labels at the right edge: the CCF back to ±1 (U-29).
+            // On a CCF label at the right edge of a zoomed CCF: the CCF back to ±1 (U-29);
+            // otherwise (also at ±1) the markers as everywhere.
             let on_ccf_scale = self.ccf.is_some()
+                && self.ccf_zoom != 1.0
                 && resp.interact_pointer_pos().is_some_and(|p| {
-                    let left = self.last_labels[2]
+                    self.last_labels[2]
                         .iter()
-                        .map(|r| r.left())
-                        .fold(rect.right() - 30.0, f32::min);
-                    p.x >= left - 4.0
+                        .any(|r| r.expand(3.0).contains(p))
                 });
             if on_ccf_scale {
                 self.reset_ccf_zoom();
@@ -2587,7 +2591,15 @@ impl WaveView {
                 // The CCF overlay's scale value at the pointer (its right-edge labels).
                 let (lo, hi) = self.ccf_range();
                 let c = lo + f64::from((rect.bottom() - pp.y) / rect.height().max(1.0)) * (hi - lo);
-                self.readout.push_str(&format!("   CCF {c:.4}"));
+                // Enough decimals to resolve a pixel of the zoomed CCF (U-29), at least 4.
+                let upp = (hi - lo) / f64::from(rect.height().max(1.0));
+                let dc = (-upp.log10()).ceil() + 1.0;
+                let dc = if dc.is_nan() {
+                    4
+                } else {
+                    dc.clamp(4.0, 15.0) as usize
+                };
+                self.readout.push_str(&format!("   CCF {c:.dc$}"));
             }
         }
         let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
