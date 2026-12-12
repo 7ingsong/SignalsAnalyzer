@@ -3,11 +3,12 @@
 //! `WaveForm`; this panel is the body of the WF window in that mode.
 //!
 //! Layout as in SA 6.2.1.8+ (shots item12_6, item203_2):
-//! * top row: strobe combo (step 1…1000) · `Y scale - N` (row height 1…10 px) · `As time`
-//!   (line time = N × Δt of the V markers, V-8) · `WaveForm` (back to WF) · big
-//!   `TS SS:mmm.uuu.nnn` read-out where a left / right click on a digit adds / subtracts one
-//!   unit of that digit (6.0.5.21) · `More ▾` (our extras: fine regulator, straighten by
-//!   angle, Auto align);
+//! * top row: strobe combo (list `S 1 … S 1000` of SA 6.2.6.7, any step 1…1000 typed;
+//!   U-28) · `Y scale - N` (row height 1…10 px) · `As time` (line time = N × Δt of the V
+//!   markers, V-8) · `WaveForm` (back to WF) · big `TS SS:mmm.uuu.nnn` read-out where a left /
+//!   right click on a digit adds / subtracts one unit of that digit (6.0.5.21) · `Info` (the
+//!   window's one Info flag, shared with WF, U-28) · `More ▾` (our extras: fine regulator,
+//!   straighten by angle, Auto align);
 //! * the raster with the right scroll bar = shift relative to zero (it moves both colour
 //!   levels) and the bottom scroll bar = navigation in the file; at the right the colour strip
 //!   of the sonogram (V-6, [`crate::color_strip`]): histogram of the raster values, draggable
@@ -78,8 +79,9 @@ struct Raster {
     hist: Option<Histogram>,
 }
 
-/// Strobe steps offered in the list (any 1…1000 can be typed).
-const STROBES: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1000];
+/// Strobe steps offered in the list, SA 6.2.6.7's `S 1 … S 1000` (any 1…1000 can be typed,
+/// U-28).
+pub const STROBES: [u32; 10] = [1, 10, 20, 40, 80, 150, 300, 500, 800, 1000];
 /// Largest multiple of Δt offered by the As time regulator (V-8).
 pub const MAX_MULT: u32 = 1000;
 /// Pick distance of a V marker (points).
@@ -113,6 +115,9 @@ pub struct VmwOut {
     pub back: bool,
     /// The V markers were moved in the raster (V-7): their new samples.
     pub markers: Option<(usize, usize)>,
+    /// The `Info` check box was switched (U-28): the window's one Info flag, shared with the
+    /// WaveForm mode.
+    pub info: Option<bool>,
 }
 
 /// The document's V markers as the WF window passes them to the raster (V-7).
@@ -991,14 +996,14 @@ impl VmwPanel {
     }
 
     /// Top row of the VMW mode.
-    fn top_row(&mut self, ui: &mut egui::Ui, dt: Option<f64>, out: &mut VmwOut) {
+    fn top_row(&mut self, ui: &mut egui::Ui, dt: Option<f64>, info: &mut bool, out: &mut VmwOut) {
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt(("vmw_strobe", self.salt))
                 .width(56.0)
-                .selected_text(self.step.to_string())
+                .selected_text(format!("S {}", self.step))
                 .show_ui(ui, |ui| {
                     for s in STROBES {
-                        ui.selectable_value(&mut self.step, s, s.to_string());
+                        ui.selectable_value(&mut self.step, s, format!("S {s}"));
                     }
                     ui.add(egui::DragValue::new(&mut self.step).range(1..=1000))
                         .on_hover_text("Any step 1…1000");
@@ -1046,6 +1051,14 @@ impl VmwPanel {
             if let Some(t) = ui_kit::ts_digits(ui, self.period(), 20.0) {
                 self.as_time = false;
                 self.set_period(t);
+            }
+            // SA's VMW row ends with Info (U-28): the overlay `dT S TSs`.
+            let r = ui
+                .checkbox(info, "Info")
+                .on_hover_text("Info overlay: dT and S = 1/dT of the V markers, TSs = 1/TS");
+            crate::tour::anchor(ui, "vmw:Info", r.rect);
+            if r.changed() {
+                out.info = Some(*info);
             }
             ui.menu_button("More ▾", |ui| self.more_menu(ui));
             if self.job.is_some() || self.align_job.is_some() || self.src_job.is_some() {
@@ -1198,7 +1211,8 @@ impl VmwPanel {
                 self.set_period(t);
             }
         }
-        self.top_row(ui, dt, &mut out);
+        let mut info = info;
+        self.top_row(ui, dt, &mut info, &mut out);
         let bottom_h = 26.0 + ui_kit::BAR;
         let avail = ui.available_size();
         let (outer, _) = ui.allocate_exact_size(

@@ -7,14 +7,12 @@
 //!   axis — the WF's vertical zoom buttons give the 0.5…0.01 Hz/pixel scale (D-21) and its
 //!   right scroll bar the shift. Yellow on a Hz scale (phase-detector output), green
 //!   otherwise (SA's colour cue, 6.0.5.6).
-//! * H markers: horizontal lines across the plot with ▶ triangles on the left edge. Right-drag
-//!   (or Shift-drag) sets them, a marker is dragged by its triangle (as in SA, U-13: a press on
-//!   the line inside the plot does not grab it); right-click on a triangle fixes the
-//!   marker (green → red) — only one marker can be fixed, a fixed marker does not move (D-20).
-//!   On a Hz scale (phase-detector output) this is the one H-marker pair of the WF window,
-//!   worked like the sonogram's H markers by [`crate::wave_view`] (U-25: rectangle drag, the
-//!   left band and the Hz scale, double-click, Undo); [`HistPanel::interact`] is the mouse
-//!   handling of Sum on a plain WF.
+//! * H markers: horizontal lines across the plot with ▶ triangles on the left edge — the one
+//!   H-marker pair of every WF window (U-28), worked like the sonogram's H markers by
+//!   [`crate::wave_view`] (U-25: rectangle drag, Shift- / right-drag, the left band and the Y
+//!   scale, double-click, Undo); right-click on a triangle fixes the marker (green → red) —
+//!   only one marker can be fixed, a fixed marker does not move (D-20). Sum's histogram and
+//!   Count freqs use this pair.
 //! * Count freqs (popup of the plot) runs in a job; the result is a small floating label
 //!   `Freq grid: N / Delta: Δf Hz` that can be moved with the mouse and is removed by a right
 //!   click, with −/+ (manual correction, D-23) and `Set n-Ary`. The fitted grid is drawn over
@@ -111,7 +109,6 @@ pub struct HistPanel {
     pub markers: [Option<f64>; 2],
     /// Index of the fixed marker.
     fixed: Option<usize>,
-    drag: Option<usize>,
     cf_job: Option<JobHandle<Result<CountFreqs, String>>>,
     result: Option<Result<CountFreqs, String>>,
     /// Manually corrected grid (D-23).
@@ -235,7 +232,6 @@ impl HistPanel {
             range: None,
             markers: [None, None],
             fixed: None,
-            drag: None,
             cf_job: None,
             result: None,
             manual: None,
@@ -466,84 +462,12 @@ impl HistPanel {
         }
     }
 
-    /// The H marker whose ▶ triangle is under the pointer at `p` for the cursor (U-14):
-    /// `Some(true)` when it is the fixed one, which a drag does not move. Its line inside the
-    /// plot is not a grab (U-13).
-    pub fn hover_hit(&self, m: YMap, p: Pos2) -> Option<bool> {
-        (p.x <= m.rect.left() + TRI_W)
-            .then(|| self.near(m, p.y))
-            .flatten()
-            .map(|i| self.fixed == Some(i))
-    }
-
-    /// `true` while an H marker is being dragged.
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
-    }
-
     fn near(&self, m: YMap, y: f32) -> Option<usize> {
         (0..2)
             .filter_map(|i| self.markers[i].map(|v| (i, (m.y(v) - y).abs())))
             .filter(|(_, d)| *d <= 5.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
-    }
-
-    /// Mouse handling of the H markers on the plot response `resp`. Returns `true` when the
-    /// pointer action belongs to the H markers (the WF must not treat it as a V-marker drag).
-    pub fn interact(&mut self, ui: &egui::Ui, resp: &egui::Response, m: YMap) -> bool {
-        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        let shift = ui.input(|i| i.modifiers.shift);
-        let mut mine = false;
-        if resp.secondary_clicked()
-            && let Some(pp) = pointer
-            && self.toggle_fixed_at(m, pp)
-        {
-            return true;
-        }
-        let new_pair = resp.drag_started_by(egui::PointerButton::Secondary)
-            || (shift && resp.drag_started_by(egui::PointerButton::Primary));
-        // The press position decides (egui reports the drag a few points later).
-        if let Some(pp) = ui.input(|i| i.pointer.press_origin()).or(pointer)
-            && (new_pair || resp.drag_started_by(egui::PointerButton::Primary))
-        {
-            let v = m.v(pp.y);
-            // A marker is grabbed only by its ▶ triangle at the left edge (U-13, SA).
-            let on_tri = pp.x <= m.rect.left() + TRI_W;
-            match self.near(m, pp.y).filter(|_| on_tri) {
-                Some(i) if !new_pair || self.fixed != Some(i) => {
-                    if self.fixed != Some(i) {
-                        self.drag = Some(i);
-                    }
-                    mine = true;
-                }
-                _ if new_pair => {
-                    // A new pair: the fixed marker stays, the other follows the pointer.
-                    match self.fixed {
-                        Some(f) => self.drag = Some(1 - f),
-                        None => {
-                            self.markers = [Some(v), Some(v)];
-                            self.drag = Some(1);
-                        }
-                    }
-                    mine = true;
-                }
-                _ => {}
-            }
-        }
-        if let (Some(i), Some(pp)) = (self.drag, pointer)
-            && resp.dragged()
-        {
-            self.markers[i] = Some(m.v(pp.y));
-            // Moved markers invalidate the grid (it was fitted between the old ones).
-            self.manual = None;
-            self.result = None;
-            mine = true;
-        }
-        if resp.drag_stopped() && self.drag.take().is_some() {
-            mine = true;
-        }
-        mine
     }
 
     /// Hz/pixel and frequency read-outs of the H markers for the Info overlay.

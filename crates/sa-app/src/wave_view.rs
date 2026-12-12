@@ -1,10 +1,11 @@
 //! WaveForm (WF) window (W-1..W-9, spec §4) and, in lag mode, the ACF window (T-10).
 //!
 //! Layout as in SA 6.2.5.9 (shots item272_3, item195_1, item12_5):
-//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list; copied from
-//!   the global Br when the window opens, spec §3.3) · `<==` / `==>`, the filter switch (U-24,
-//!   SA 6.2.1.4: the arrow points at the active filter, LPF or RRC; clicking a caption switches
-//!   too; in RRC mode the combo is the RRC's Br) · `RRC` α field + slider (RRC mode only) ·
+//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list `Fr 5 …
+//!   Fr 9600` of SA 6.2.6.7, U-28; copied from the global Br when the window opens, spec
+//!   §3.3) · `<==` / `==>`, the filter switch (U-24, SA 6.2.1.4: the arrow points at the
+//!   active filter, LPF or RRC; clicking a caption switches too; in RRC mode the combo is the
+//!   RRC's Br) · `RRC` α field + slider (RRC mode only) ·
 //!   frequency read-out of the V fragment (W-5) ·
 //!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
 //!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner). The ACF window has
@@ -29,29 +30,32 @@
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
 //!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
 //!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
-//!   double-click in the plot hides this window's V markers, the next one shows them (U-2).
+//!   double-click in the plot hides this window's V and H markers, the next one shows them
+//!   (U-2).
 //!
 //! Every filter / copy / correlation produces a new document (G-3); the back icon of the
 //! lower toolbar raises the window of the signal before the WF processing chain instead of
 //! undoing in place.
 //!
-//! H markers on a Hz scale (U-25, phase-detector output): the window's own pair of H markers
-//! (the frequencies of the output, not the document's sonogram H markers), worked as the
-//! sonogram's ([`crate::markers`]): none on open; a left-drag rectangle in the plot sets V and
-//! H in one motion (an axis moved ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift
-//! / right-drag a new H pair, the left band of the ▶ triangles and the Hz scale move one
-//! marker (on its triangle) or both (between them), a double-click hides / shows V and H;
-//! Undo covers them, sessions keep them. Sum's histogram, Count freqs and FSK dem use this
-//! pair ([`HistPanel`]); a plain WF keeps Sum's own H-marker handling.
+//! H markers (U-25 on a Hz scale, U-27 in the ACF, U-28 in every WF, as in SA where every WF
+//! has ▶ H markers): the window's own pair of H markers (values of the plot's Y axis — Hz
+//! after the phase detector, correlation levels in the ACF, the signal's units otherwise —
+//! not the document's sonogram H markers), worked as the sonogram's ([`crate::markers`]):
+//! none on open; a left-drag rectangle in the plot sets V and H in one motion (an axis moved
+//! ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift / right-drag a new H pair, the
+//! left band of the ▶ triangles and the Y scale move one marker (on its triangle) or both
+//! (between them), right click on a triangle fixes it, a double-click hides / shows V and H;
+//! Undo covers them, sessions keep them. Shift held from the press is an H drag; Shift held
+//! at the release of a V drag still snaps (U-23). Sum's histogram, Count freqs and FSK dem
+//! use this pair ([`HistPanel`]). Info shows their values only on a Hz scale (`Fu Fc Fl dF`)
+//! and in the ACF (`A B A-B B/A`); a plain WF shows the markers without values, as SA's
+//! browse mode ("values of horizontal markers are not displayed").
 //!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
 //! list of the strongest ACF peaks with their lag and 1/lag. H markers in the ACF window
-//! (U-27, as SA's WF-type ACF window): the same pair and mouse handling as on a Hz scale
-//! (rectangle, Shift / right-drag, the ▶ band and the Y scale, right click fixes, double-click,
-//! Undo, sessions), their values are correlation levels; Info shows `A` (upper), `B` (lower),
-//! `A-B` and `B/A` (with dB when both are positive) to compare peak heights. Shift held from
-//! the press is an H drag here; Shift held at the release of a V drag still snaps (U-23).
-//! Sum, Count freqs and FSK dem stay unavailable in the ACF window.
+//! (U-27, as SA's WF-type ACF window): the pair above, their values are correlation levels;
+//! Info shows `A` (upper), `B` (lower), `A-B` and `B/A` (with dB when both are positive) to
+//! compare peak heights. Sum, Count freqs and FSK dem stay unavailable in the ACF window.
 //!
 //! Peak snapping (U-23, GitHub issue #15): `Peak`, or Shift held while a V-marker drag is
 //! released, moves a marker to the highest local maximum of the shown correlation (the ACF
@@ -88,9 +92,10 @@ const TRACE: Color32 = Color32::from_rgb(40, 220, 240);
 const TRACE_HZ: Color32 = Color32::from_rgb(60, 230, 60);
 const HIST: Color32 = Color32::from_rgb(60, 220, 60);
 const HIST_HZ: Color32 = Color32::from_rgb(250, 230, 40);
-/// LPF list (SA's list contents are not described).
-const LPF_LIST: [f64; 10] = [
-    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+/// LPF list, SA 6.2.6.7's `Fr 5 … Fr 9600` (U-28); items below Fd/2 are offered.
+pub const LPF_LIST: [f64; 15] = [
+    5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 200.0, 300.0, 600.0, 800.0, 1200.0, 2400.0, 4800.0,
+    9600.0,
 ];
 /// Pixels of a marker's hit zone.
 const HIT: f32 = 5.0;
@@ -292,8 +297,6 @@ pub struct WaveView {
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
     drag: Option<Drag>,
-    /// V markers hidden by a double-click (U-2).
-    marker_stash: Option<(usize, usize)>,
     /// The H-marker part of a drag on a Hz scale (U-25): a new pair / one marker
     /// ([`MDrag::H`]), both ([`MDrag::MoveH`]) or the V × H rectangle ([`MDrag::Rect`], its V
     /// side run by the V-marker drag).
@@ -485,7 +488,6 @@ impl WaveView {
             quick: None,
             fullscreen: false,
             drag: None,
-            marker_stash: None,
             h_drag: None,
             h_stash: None,
             lock_stash: (None, None),
@@ -963,40 +965,24 @@ impl WaveView {
         self.hist.set_fixed_value(v);
     }
 
-    /// Double-click in the plot (U-2): this window's V markers off, again: back on; on a Hz
-    /// scale and in the ACF window (`h_mode`, U-25, U-27) its H markers too. A locked V
-    /// marker (U-13) and a fixed H marker (D-20) come back locked / fixed.
-    fn toggle_markers(&mut self, sel: &mut Selection, h_mode: bool) {
+    /// Double-click in the plot (U-2): this window's V and H markers off (U-25, U-27, U-28),
+    /// again: back on. A locked V marker (U-13) and a fixed H marker (D-20) come back
+    /// locked / fixed.
+    fn toggle_markers(&mut self, sel: &mut Selection) {
         let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
-        let before = if h_mode {
-            shown(sel, &self.hist)
-        } else {
-            sel.time.is_some()
-        };
+        let before = shown(sel, &self.hist);
         let locks = (
             self.locked.map(|l| (l, self.locked_frac)),
-            if h_mode {
-                self.hist.fixed_value()
-            } else {
-                None
-            },
+            self.hist.fixed_value(),
         );
-        if h_mode {
-            let mut local = Selection {
-                time: sel.time,
-                freq: self.hist.pair(),
-            };
-            crate::markers::toggle(&mut local, &mut self.h_stash);
-            sel.time = local.time;
-            self.hist.set_pair(local.freq);
-        } else {
-            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
-        }
-        let after = if h_mode {
-            shown(sel, &self.hist)
-        } else {
-            sel.time.is_some()
+        let mut local = Selection {
+            time: sel.time,
+            freq: self.hist.pair(),
         };
+        crate::markers::toggle(&mut local, &mut self.h_stash);
+        sel.time = local.time;
+        self.hist.set_pair(local.freq);
+        let after = shown(sel, &self.hist);
         match (before, after) {
             (true, false) => {
                 // Hidden: the locks go with the markers.
@@ -1018,12 +1004,6 @@ impl WaveView {
             }
             _ => {}
         }
-    }
-
-    /// The H markers work as the sonogram's: a WF of a phase-detector output (Hz, U-25) and
-    /// the ACF window (lag mode, U-27: correlation levels).
-    fn h_mode(&self) -> bool {
-        self.mode == WaveMode::Lag || (self.hz_scale && self.mode == WaveMode::Signal)
     }
 
     /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
@@ -1134,7 +1114,6 @@ impl WaveView {
         if let Some(d) = started {
             self.h_drag = Some(d);
             // New markers: a double-click no longer brings back the old ones.
-            self.marker_stash = None;
             self.h_stash = None;
         }
         let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
@@ -1343,6 +1322,9 @@ impl WaveView {
         {
             v.set_hz_units(self.hz_scale);
             let out = v.ui(ui, dt, marks, self.info);
+            if let Some(i) = out.info {
+                self.info = i;
+            }
             if let Some((a, b)) = out.markers {
                 *sel = sel.with_time(a, b);
                 self.prune_refined(sel);
@@ -1473,7 +1455,8 @@ impl WaveView {
                         ui.close();
                     }
                     for f in LPF_LIST {
-                        if f < sr / 2.0 && ui.selectable_label(*v == f, trim_num(f, 0)).clicked() {
+                        let label = format!("Fr {}", trim_num(f, 0));
+                        if f < sr / 2.0 && ui.selectable_label(*v == f, label).clicked() {
                             *v = f;
                             ui.close();
                         }
@@ -1967,15 +1950,15 @@ impl WaveView {
                 Sense::click_and_drag(),
             )
         });
-        // On a Hz scale (U-25) and in the ACF window (U-27) the Y scale works the H markers,
-        // as the sonogram's frequency scale.
-        let ysense = if self.h_mode() {
-            Sense::click_and_drag()
-        } else {
-            Sense::click()
-        };
-        let yresp =
-            yaxis.map(|a| ui.interact(a, egui::Id::unique(("wf_yscale", self.salt)), ysense));
+        // The Y scale works the H markers (U-25, U-27, U-28), as the sonogram's frequency
+        // scale.
+        let yresp = yaxis.map(|a| {
+            ui.interact(
+                a,
+                egui::Id::unique(("wf_yscale", self.salt)),
+                Sense::click_and_drag(),
+            )
+        });
         let on_scale =
             |r: &Option<egui::Response>, f: fn(&egui::Response) -> bool| r.as_ref().is_some_and(f);
         let scale_hovered =
@@ -2218,9 +2201,9 @@ impl WaveView {
             self.hist.ensure(signal, self.visible, self.primary());
             self.hist
                 .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
-        } else if self.h_mode() {
-            // After the phase detector the H markers measure frequencies (spec §4.3); in the
-            // ACF window correlation levels (U-27).
+        } else {
+            // Every WF has the H markers (U-28): frequencies after the phase detector (spec
+            // §4.3), correlation levels in the ACF (U-27), the signal's values otherwise.
             self.hist.draw_markers(&p, ym);
         }
         self.last_canvas = rect;
@@ -2287,12 +2270,7 @@ impl WaveView {
             .or_else(|| tr.and_then(egui::Response::interact_pointer_pos))
             .or(resp.hover_pos())
             .or_else(|| tr.and_then(egui::Response::hover_pos));
-        let h_mode = self.h_mode();
-        let hist_took = if h_mode {
-            self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of)
-        } else {
-            self.sum && self.mode == WaveMode::Signal && self.hist.interact(ui, &resp, ym)
-        };
+        let hist_took = self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of);
         let locked = self.locked;
         let near_marker = |x: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
@@ -2353,7 +2331,7 @@ impl WaveView {
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
-                self.marker_stash = None;
+                self.h_stash = None;
                 let one = |fixed| Drag { fixed, both: None };
                 // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
@@ -2368,8 +2346,7 @@ impl WaveView {
                 let between = sel
                     .time
                     .is_some_and(|(s, e)| pp.x > x_of(s as f64) && pp.x < x_of(e as f64));
-                let rect_drag =
-                    h_mode && !scale_drag && !(in_band && (on_tri.is_some() || between));
+                let rect_drag = !scale_drag && !(in_band && (on_tri.is_some() || between));
                 self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
                     (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
@@ -2495,7 +2472,7 @@ impl WaveView {
         // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
         // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
         if resp.double_clicked() {
-            self.toggle_markers(sel, h_mode);
+            self.toggle_markers(sel);
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2771,8 +2748,6 @@ impl WaveView {
     ) {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
         let (scale_hover, yscale_hover) = scale_hover;
-        let h_mode = self.h_mode();
-        let hist_on = self.sum && self.mode == WaveMode::Signal && !h_mode;
         let rect = self.last_canvas;
         // The H markers' scale (U-25): NotAllowed on the fixed marker; a drag between the
         // markers moves both, elsewhere one / a new pair (with a fixed one: the other).
@@ -2788,8 +2763,8 @@ impl WaveView {
             }
         };
         let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.command);
-        let h_hit = yscale_hover.filter(|_| h_mode).map(h_scale).or_else(|| {
-            let p = resp.hover_pos().filter(|_| h_mode && plain)?;
+        let h_hit = yscale_hover.map(h_scale).or_else(|| {
+            let p = resp.hover_pos().filter(|_| plain)?;
             let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
             (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x) == Some(Zone::FreqAxis))
                 .then(|| h_scale(p))
@@ -2810,13 +2785,6 @@ impl WaveView {
         });
         let hit = h_hit.or(scale_hit).or_else(|| {
             resp.hover_pos().map(|pp| {
-                if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
-                    return if fixed {
-                        PlotHit::Locked
-                    } else {
-                        PlotHit::HMarker
-                    };
-                }
                 let Some((s, e)) = sel.time else {
                     return PlotHit::Select;
                 };
@@ -2848,9 +2816,7 @@ impl WaveView {
         } else {
             hit
         };
-        let drag = if hist_on && self.hist.dragging() {
-            Some(PlotDrag::HMarker)
-        } else if let Some(d) = self.h_drag.filter(|_| dragging) {
+        let drag = if let Some(d) = self.h_drag.filter(|_| dragging) {
             match d {
                 MDrag::Pan => None,
                 MDrag::MoveH { .. } => Some(PlotDrag::Pair),
@@ -2990,6 +2956,9 @@ mod u25_tester_tests;
 
 #[cfg(test)]
 mod u27_tests;
+
+#[cfg(test)]
+mod u28_tests;
 
 #[cfg(test)]
 mod u27_tester_tests;

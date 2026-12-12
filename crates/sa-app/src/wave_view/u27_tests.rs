@@ -193,16 +193,6 @@ impl Win {
     }
 }
 
-/// The ACF window has the H-marker mode; a plain WF does not (Signal mode unchanged).
-#[test]
-fn lag_mode_is_an_h_mode() {
-    let w = Win::new();
-    assert!(w.w.h_mode());
-    let s = Signal::new(super::tests::u23_periodic(), SR, "x");
-    let wf = WaveView::new(2, &s, WaveMode::Signal);
-    assert!(!wf.h_mode(), "a plain WF keeps Sum's own handling");
-}
-
 /// No H markers when the ACF window opens; Info starts with the lag lines as before.
 #[test]
 fn no_h_markers_on_open() {

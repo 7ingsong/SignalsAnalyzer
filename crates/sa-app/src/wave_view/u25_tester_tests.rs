@@ -14,7 +14,7 @@
 //! * VMW switched on and off with H markers set (VMW unaffected, the markers kept);
 //! * a CCF overlay (U-23 Peak): Shift at release snaps only the V side of a rectangle, a
 //!   Shift-drag (new H pair) snaps nothing;
-//! * a plain WF: the Y scale and the left band do nothing to H;
+//! * a plain WF: since U-28 the Y scale and the left band work H as on a Hz scale;
 //! * I/Q on a Hz scale; very short records (0, 1, 3 samples).
 
 use super::*;
@@ -813,8 +813,9 @@ fn ccf_overlay_shift_release() {
     assert_eq!(w.w.h_markers(), h, "a V triangle drag leaves H");
 }
 
-/// A plain WF (no Hz scale): the Y scale and the left band do nothing to H; Sum's H markers
-/// (right-drag) are not moved by a left-band drag or a drag on the Y scale.
+/// A plain WF (no Hz scale), since U-28 as on a Hz scale: the Y scale sets a new H pair, a
+/// press in the left band off the triangles is a rectangle from the edge; Info shows no H
+/// values (SA's browse mode); Sum uses the same pair and the Y scale moves it.
 #[test]
 fn plain_wf_y_scale_and_band() {
     let mut w = Win::new(levels_signal(&[1000.0, 1300.0], 2.0, 16_000), false);
@@ -823,15 +824,15 @@ fn plain_wf_y_scale_and_band() {
         w.at_frac(0.0, 0.2) + Vec2::new(x - w.rect().left(), 0.0),
         w.at_frac(0.0, 0.7) + Vec2::new(x - w.rect().left(), 0.0),
     );
-    assert_eq!(w.w.h_markers(), [None, None], "Y scale: no H on a plain WF");
+    assert!(w.pair().is_some(), "Y scale: a new H pair (U-28)");
+    assert_eq!(w.sel.time, None, "the Y scale leaves V");
     let b = w.band_x();
-    let (p0, p1) = (Pos2::new(b, w.at_frac(0.0, 0.3).y), w.at_frac(0.5, 0.6));
+    let (p0, p1) = (Pos2::new(b, w.at_frac(0.0, 0.1).y), w.at_frac(0.5, 0.95));
     w.left_drag(p0, p1);
-    assert_eq!(w.w.h_markers(), [None, None], "left band: no H");
     assert_eq!(
         w.sel.time,
         Some((w.sample(p0.x), w.sample(p1.x))),
-        "V as before"
+        "the band off the triangles: a rectangle from the edge"
     );
     // Info: no Fu / Hz/pix on a plain WF.
     let lines = w.w.info_lines(&w.sel, w.ym());
@@ -841,23 +842,20 @@ fn plain_wf_y_scale_and_band() {
             .any(|l| l.starts_with("Fu") || l.starts_with("Hz/pix")),
         "{lines:?}"
     );
-    // Sum: its own pair, a left-band drag on its marker does not move it (plain WF: Sum
-    // markers are dragged in Sum's way, U-13 — here only a check that the band is not the
-    // Hz scale's).
+    // Sum: the same pair; a drag between the markers on the Y scale moves both.
     w.w.sum = true;
     w.settle();
     let (q0, q1) = (w.at_frac(0.3, 0.3), w.at_frac(0.4, 0.6));
     w.drag(q0, q1, PointerButton::Secondary, Modifiers::NONE);
-    let h = w.w.h_markers();
-    assert!(w.pair().is_some());
+    let (lo, hi) = w.pair().expect("Sum right-drag");
     w.left_drag(
         Pos2::new(x, w.at_frac(0.0, 0.45).y),
-        Pos2::new(x, w.at_frac(0.0, 0.9).y),
+        Pos2::new(x, w.at_frac(0.0, 0.5).y),
     );
-    assert_eq!(
-        w.w.h_markers(),
-        h,
-        "Y scale of a plain WF does not move Sum's pair"
+    let (lo2, hi2) = w.pair().unwrap();
+    assert!(
+        lo2 < lo && ((hi2 - lo2) - (hi - lo)).abs() < 1e-9,
+        "both moved down"
     );
 }
 
