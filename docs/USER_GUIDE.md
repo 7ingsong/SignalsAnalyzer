@@ -552,8 +552,13 @@ ADP tells each candidate line's kind, and Br is only ever taken from a **clock**
   harmonic (a deep line alone may be an on/off keying at 50 Bd);
 * **tone beat**: a line explained by two steady tones of the band beating (CW interferers),
   whichever detector sees it, or a mix of two such beats (90 and 170 Hz beats give 10 Hz).
-  With 3 or more strong beating tones, a Br commensurate with their spacings gets at most
-  0.45.
+  With 3 or more strong beating tones, a Br commensurate with their spacings, or a line of
+  one detector more than 15 dB below their strongest beat, gets at most 0.45. A true Br that
+  is exactly the sum or difference of two beats is flagged as well and hidden ("No clock
+  found"): with CW interferers in the band, cut them out with the H markers (a band around
+  the signal without the tones) and run ADP again. The same helps when two CWs are spaced
+  commensurate with Br (Br = k·s or s/k, k ≤ 8): they look like FSK tone lines and cap the
+  confidence at 0.45.
 
 A clock line within 0.5 % of a stronger flagged line is the same periodicity seen by the
 other detector and takes its kind. The list holds up to 8 lines, clocks first, each group by

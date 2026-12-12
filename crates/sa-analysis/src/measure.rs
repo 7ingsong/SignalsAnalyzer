@@ -98,7 +98,8 @@
 //!    significant tone lines (`s/k`, `m·s`, k, m ≤ 8: integer-index FSK) gets at most
 //!    [`TONE_GRID_CONFIDENCE`], and so does an envelope (or both-detector) Br commensurate
 //!    with the spacings of [`BEAT_GRID_TONES`] or more strong steady tones seen beating (CW
-//!    interferers). Heuristic: ADP
+//!    interferers), and a single-detector clock more than [`BEAT_DOMINANCE_DB`] below the
+//!    strongest tone-beat line of such tones. Heuristic: ADP
 //!    is not guaranteed to be right, the UI always allows manual entry and asks for
 //!    confirmation below 0.5.
 //! 8. **What each line is** ([`LineKind`]; the strongest 16 lines), in this order. `p = |z|²`
@@ -1520,6 +1521,10 @@ fn beating_tones(lines: &[(f64, f64)], beats: &[f64], bin: f64, min_pair: f64) -
 /// explain a T-7 line as a tone beat.
 pub const BEAT_STRONG_PAIR: f64 = 0.1;
 
+/// A single-detector clock more than this (dB) below the strongest tone-beat line, with
+/// [`BEAT_GRID_TONES`] or more strong tones beating, gets at most [`TONE_GRID_CONFIDENCE`].
+pub const BEAT_DOMINANCE_DB: f64 = 15.0;
+
 /// Stationary lines from which steady tones (whose beats are seen) put the clock lines
 /// commensurate with their spacings under [`TONE_GRID_CONFIDENCE`].
 pub const BEAT_GRID_TONES: usize = 3;
@@ -2263,6 +2268,17 @@ pub fn adp(
         if (b.detector != Detector::MfskClock || b.both)
             && commensurate_with_tones(b.br, &beat_tones, lo)
         {
+            c = c.min(TONE_GRID_CONFIDENCE);
+        }
+        // A line of one detector far below the beats of such tones may be one of their
+        // higher products (as GATING_DOMINANCE_DB under a burst comb).
+        let strongest_beat = clocks
+            .iter()
+            .chain(others)
+            .filter(|o| o.kind == LineKind::ToneBeat)
+            .map(|o| own_of(&own, o))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !beat_tones.is_empty() && !b.both && b_score < strongest_beat - BEAT_DOMINANCE_DB {
             c = c.min(TONE_GRID_CONFIDENCE);
         }
         c

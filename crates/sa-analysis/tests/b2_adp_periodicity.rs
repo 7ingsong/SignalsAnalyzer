@@ -587,6 +587,65 @@ fn with_cws(x: &Samples, sr: f64, cws: &[(f64, f64)]) -> Samples {
 /// products of their beats, seen by both detectors) are no Br. The result is the true Br, or
 /// anything else only with a confidence below 0.5.
 #[test]
+fn weak_cw_interferers_keep_the_clock() {
+    // QPSK 1200 Bd (amplitude 0.3) with 4 weak CWs (0.08) at random 10 Hz steps in
+    // 300…3600 Hz, fixed seeds: the clock survives the beat tests. Sets with a spacing s
+    // where 1200 = s/k or k·s (k ≤ 8) are skipped: a rate commensurate with steady tone lines
+    // is capped at 0.45 by design (integer-index FSK; USER_GUIDE, ADP).
+    let sr = 8000.0;
+    let mut fails = Vec::new();
+    for seed in 1..=4u64 {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let commensurate = |s: f64| {
+            (1..=8).any(|k| {
+                let k = f64::from(k);
+                (1200.0 - s / k).abs() < 1.0 || (1200.0 - k * s).abs() < 1.0
+            })
+        };
+        let cws: Vec<(f64, f64)> = loop {
+            let mut v: Vec<(f64, f64)> = Vec::new();
+            while v.len() < 4 {
+                let f = 300.0 + 10.0 * (next() % 330) as f64;
+                if v.iter().all(|c| (c.0 - f).abs() > 5.0) {
+                    v.push((f, 0.08));
+                }
+            }
+            let grid = v
+                .iter()
+                .enumerate()
+                .any(|(i, a)| v[i + 1..].iter().any(|b| commensurate((a.0 - b.0).abs())));
+            if !grid {
+                break v;
+            }
+        };
+        let x = psk(
+            sr,
+            1800.0,
+            1200.0,
+            sa_gen::Constellation::Qpsk,
+            sa_gen::Pulse::rrc(0.35),
+            8.0,
+            140 + seed,
+        );
+        let x = sa_gen::add_awgn(&with_cws(&x, sr, &cws), 20.0, 150 + seed);
+        let r = run(x, sr, Some((250.0, 3650.0)));
+        println!("{cws:?}: {}", show(&r));
+        check_order(&r);
+        let ok = r.best.is_some_and(|b| near(b.br, 1200.0, 1e-4)) && r.confidence >= 0.6;
+        if !ok {
+            fails.push(format!("{cws:?}: {}", show(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
 fn cw_interferers_beats_are_not_br() {
     let sr = 8000.0;
     let qpsk = psk(
