@@ -586,7 +586,8 @@ the document. The window opens without them; they appear when you select:
 
 Moving them is an Undo step (⌘Z), and sessions keep them. With them set, Info shows `Fu`,
 `Fc`, `Fl`, `dF` and `Hz/pix`; **Sum**'s histogram, **Count freqs** and **FSK dem** use the
-same pair. In a WF window of any other signal the H markers exist only in Sum (below).
+same pair. In a WF window of any other signal the H markers exist only in Sum (below) and in the
+ACF window (U-27, below).
 Here Shift held at the press starts a new H pair; to snap a dragged V marker to a peak
 (**Peak**, U-23) press Shift only at the release.
 

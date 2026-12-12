@@ -958,8 +958,8 @@ impl WaveView {
     }
 
     /// Double-click in the plot (U-2): this window's V markers off, again: back on; on a Hz
-    /// scale and in the ACF window (`h_mode`, U-25, U-27) its H markers too. A locked V marker (U-13) and a fixed H
-    /// marker (D-20) come back locked / fixed.
+    /// scale and in the ACF window (`h_mode`, U-25, U-27) its H markers too. A locked V
+    /// marker (U-13) and a fixed H marker (D-20) come back locked / fixed.
     fn toggle_markers(&mut self, sel: &mut Selection, h_mode: bool) {
         let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
         let before = if h_mode {
@@ -2352,9 +2352,9 @@ impl WaveView {
                 // The X scale under the plot works the same way (U-21).
                 let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
-                // On a Hz scale (U-25) and in the ACF (U-27) a press in the plot that does not grab the V markers
-                // (a triangle, between them in the band, the X scale) is the V × H
-                // rectangle, as in the sonogram; its V side is this drag.
+                // On a Hz scale (U-25) and in the ACF (U-27) a press in the plot that does not
+                // grab the V markers (a triangle, between them in the band, the X scale) is the
+                // V × H rectangle, as in the sonogram; its V side is this drag.
                 let between = sel
                     .time
                     .is_some_and(|(s, e)| pp.x > x_of(s as f64) && pp.x < x_of(e as f64));
