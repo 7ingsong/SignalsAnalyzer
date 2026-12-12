@@ -564,8 +564,9 @@ impl HistPanel {
     /// Info lines of the H markers as levels (the ACF window, U-27): `A` the upper marker,
     /// `B` the lower one, `A-B`, and `B/A` — with `10·log10(B/A)` dB when both are positive
     /// (a normalized ACF is a power ratio: a component holding the fraction p of the power
-    /// gives a peak of height p). As many decimals as resolve a pixel of `m` (at least 4).
-    /// Empty without the pair.
+    /// gives a peak of height p). As many decimals as resolve a pixel of `m` (at least 4);
+    /// an upper level that rounds to 0 there gives no ratio (`B/A = -`), a lower one a ratio
+    /// of 0 without dB. Empty without the pair.
     pub fn level_lines(&self, m: YMap) -> Vec<String> {
         let Some((b, a)) = self.pair() else {
             return Vec::new();
@@ -581,9 +582,14 @@ impl HistPanel {
             format!("B = {b:.d$}"),
             format!("A-B = {:.d$}", a - b),
         ];
+        // A level that rounds to 0 at the shown decimals is not resolved (e.g. the ACF of a
+        // silent signal, whose scale spans ±1e-18): no ratio by it, no dB of it.
+        let unresolved = |v: f64| v.abs() < 0.5 * 10f64.powi(-(d as i32));
         let r = b / a;
-        out.push(if !r.is_finite() {
+        out.push(if !r.is_finite() || unresolved(a) {
             "B/A = -".to_string()
+        } else if unresolved(b) {
+            format!("B/A = {:.4}", 0.0)
         } else if a > 0.0 && b > 0.0 {
             format!("B/A = {r:.4} ({:.2} dB)", 10.0 * r.log10())
         } else {

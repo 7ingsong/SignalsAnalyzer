@@ -903,7 +903,6 @@ fn vmw_button_with_h_markers() {
 /// the scale) is misleading. Expected: no dB (or no ratio) when the levels are not
 /// resolvable / the ACF has no energy.
 #[test]
-#[ignore = "bug: ACF of a zero signal: Info shows a dB ratio of two levels printed as 0"]
 fn zero_signal_acf_shows_no_db_ratio() {
     let mut w = Win::new(acf_of(&Samples::Real(vec![0.0; 20_000].into()), 4000, true));
     w.left_drag(w.at_frac(0.2, 0.2), w.at_frac(0.6, 0.4));
@@ -931,7 +930,6 @@ fn zero_signal_acf_shows_no_db_ratio() {
 /// `Some`). Seen as a race in this suite: a window that drew its first frames before the
 /// overview job was done shows only lags 0…≈3200 of 0…4000.
 #[test]
-#[ignore = "bug: the full view of the ACF is cut off when the peak list appears (view keeps spp)"]
 fn peak_list_appearing_keeps_the_full_view() {
     let mut w = Win::periodic();
     w.w.show_peaks = false;

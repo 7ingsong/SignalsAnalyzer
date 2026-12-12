@@ -254,6 +254,11 @@ pub struct WaveView {
     show_mag: bool,
     /// Horizontal view (`None`: fit the whole signal in the next frame).
     view: Option<HView>,
+    /// The view stored by the last frame when it was the full view (the whole signal fitted
+    /// to the plot width): while [`Self::view`] is still that, the next frame fits again, so
+    /// a change of the plot width (the ACF peak list appearing once the overview job is done,
+    /// a resized window) keeps the whole signal in view; a zoom / pan replaces it.
+    fit_view: Option<HView>,
     /// `Z+` history for `Z-`.
     zstack: Vec<HView>,
     /// Zoom to these samples in the next frame.
@@ -462,6 +467,7 @@ impl WaveView {
             show_q: false,
             show_mag: false,
             view: None,
+            fit_view: None,
             zstack: Vec::new(),
             pending_span: None,
             vzoom: 1.0,
@@ -1902,7 +1908,11 @@ impl WaveView {
         let w = f64::from(rect.width()).max(1.0);
         self.visible_px = w;
         let len = self.len.max(1);
-        // Horizontal view.
+        // Horizontal view. Still the full view of the last frame (not zoomed or panned since):
+        // fit again, the plot's width may have changed.
+        if self.view.is_some() && self.view == self.fit_view {
+            self.view = None;
+        }
         if let Some((a, b)) = self.pending_span.take() {
             let spp = ((b - a) / w).max(1.0 / 64.0);
             self.view = Some(clamp_view(HView { x0: a, spp }, w, len));
@@ -2515,6 +2525,7 @@ impl WaveView {
             x_of,
         );
         self.view = Some(v);
+        self.fit_view = (v == clamp_view(fit, w, len)).then_some(v);
         // Double-click on a scale: the full view (U-10, as the other windows' scales).
         if on_scale(&tresp, egui::Response::double_clicked)
             || on_scale(&yresp, egui::Response::double_clicked)
