@@ -181,8 +181,8 @@ pub struct LinePair {
 }
 
 /// Two comparable peaks (the strongest two by level, within 6 dB) at least `lo` apart, no
-/// third peak comparable to them (level within 15 dB and prominence within 10 dB), and
-/// nothing at their midpoint within 15 dB of their prominence.
+/// third peak comparable to them (level within 15 dB and prominence within 8 dB), and
+/// nothing at their midpoint within [`PAIR_MID_GAP_DB`] of them in both prominence and level.
 fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64, min_sep: f64) -> Option<(f64, f64)> {
     // One peak per line: a line spread by fading or drift (or the side bins of a strong line
     // in the zero-padded spectrum) gave several peaks at one frequency, and its own second
@@ -213,21 +213,41 @@ fn line_pair(spec: &PowerSpectrum, reach: f64, lo: f64, min_sep: f64) -> Option<
     }
     let weaker = p1.prominence_db.min(p2.prominence_db);
     let weaker_level = p1.level_db.min(p2.level_db);
-    // A third line comparable to the pair (level within 15 dB, similar prominence): a comb.
-    if pk[2..]
-        .iter()
-        .any(|p3| p3.level_db > weaker_level - 15.0 && p3.prominence_db > weaker - 10.0)
-    {
+    let mid = (p1.freq + p2.freq) / 2.0;
+    // A third line comparable to the pair (level within 15 dB, prominence within 8 dB): a
+    // comb. A line at the midpoint is judged below. (GMSK at 50 Bd in a tight band has humps
+    // 4–7 dB below its pair in level but 8–9 dB in prominence; noise peaks of an FSK burst's
+    // X² are as prominent as its "pair".)
+    let bin = spec.sample_rate / spec.seg_len.max(1) as f64;
+    if pk[2..].iter().any(|p3| {
+        (p3.freq - mid).abs() > 4.0 * bin
+            && p3.level_db > weaker_level - 15.0
+            && p3.prominence_db > weaker - 8.0
+    }) {
         return None;
     }
     // No line at the midpoint (the continuous hump there may stand a few dB above its
     // surroundings, a line would be comparable to the pair).
-    let mid = (p1.freq + p2.freq) / 2.0;
-    if spec.prominence_near(mid, 4) > weaker - 15.0 {
+    let k = spec.bin_of(mid).round().max(0.0) as usize;
+    let mid_level = spec
+        .db
+        .iter()
+        .skip(k.saturating_sub(4))
+        .take(9)
+        .fold(f64::NEG_INFINITY, |m, &v| m.max(f64::from(v)));
+    if spec.prominence_near(mid, 4) > weaker - PAIR_MID_GAP_DB
+        && mid_level > weaker_level - PAIR_MID_GAP_DB
+    {
         return None;
     }
     Some((p1.freq.min(p2.freq), p1.freq.max(p2.freq)))
 }
+
+/// A line at the midpoint of a line pair must be this far below the weaker line of the pair,
+/// in prominence or in level (dB). A slow MSK has a weak line at its centre too: the mean of
+/// its random phase walk over a few hundred bits (200 bits at 50 Bd over 4 s: 12–15 dB below
+/// in level, less in prominence where the pair's lines are spread).
+const PAIR_MID_GAP_DB: f64 = 10.0;
 
 /// Margin above the significance level of the band for a *clear* line, dB.
 pub const CLEAR_MARGIN_DB: f64 = 3.0;
@@ -1286,6 +1306,25 @@ fn noise_floor(x: &Samples, sr: f64, half: f64) -> Option<f64> {
 /// Quantile of the in-band spectrum taken as the noise floor ([`noise_floor`]).
 const NOISE_FLOOR_QUANTILE: f64 = 0.1;
 
+/// The smoothed in-band spectrum the occupied band is taken from: [`smoothed_inband_robust`]
+/// (lines ignored), unless it keeps less than [`ROBUST_KEEP`] of the power of the plain
+/// [`smoothed_inband`]: then the signal is a line comb itself (periodic data over the whole
+/// record: the median left the noise floor, centred at sr/4) and the plain one is used.
+fn occupied_spectrum(x: &Samples, sr: f64, half: f64) -> Option<Vec<(f64, f64)>> {
+    let robust = smoothed_inband_robust(x, sr, half);
+    let plain = x.as_complex().and_then(|z| smoothed_inband(z, sr, half));
+    let power = |s: &[(f64, f64)]| s.iter().map(|p| 10f64.powf(p.1 / 10.0)).sum::<f64>();
+    match (robust, plain) {
+        (Some(r), Some(p)) if power(&r) < ROBUST_KEEP * power(&p) => Some(p),
+        (r, p) => r.or(p),
+    }
+}
+
+/// Least fraction of the power the robust spectrum keeps for [`occupied_spectrum`] (a hum comb
+/// of nine lines at −16 dB each takes about 20 %; a line comb of periodic data at 25 dB SNR
+/// keeps the noise floor only).
+const ROBUST_KEEP: f64 = 0.25;
+
 /// Median window of [`smoothed_inband_robust`], fraction of the in-band bins.
 const ROBUST_MEDIAN: f64 = 1.0 / 32.0;
 
@@ -2331,13 +2370,25 @@ pub struct PlainTone {
 pub const TONE_SNR_DB: f64 = 20.0;
 /// … and at least this share of the selection's power (−30 dB).
 pub const TONE_SHARE: f64 = 1e-3;
+/// A line with at least [`TONE_STRONG_SHARE`] of the power (a coherent share over the whole
+/// record that no modulation gives by chance) is a tone from this SNR on (dB).
+const TONE_STRONG_SNR_DB: f64 = 15.0;
+/// See [`TONE_STRONG_SNR_DB`].
+const TONE_STRONG_SHARE: f64 = 0.1;
 /// Tones with at least this share (−20 dB) are subtracted from the signal before powering:
 /// their N-th powers and their products with the modulation bury the X^N lines of the
 /// signal (PSK-8 + a tone at 0.6 of its amplitude: the X⁸ carrier line was 9 dB down and
 /// not clear).
 pub const TONE_REMOVE_SHARE: f64 = 0.01;
-/// Most tones subtracted.
+/// Most tones subtracted of the 2·`MAX_TONES` most prominent peaks.
 const MAX_TONES: usize = 4;
+/// Most tones subtracted in all, counting the lines outside the occupied band among the
+/// 2·`MAX_OUT_TONES` most prominent peaks (a 50 Hz hum comb below the band has up to 9 lines
+/// of a few % each: with 4 removed the rest mixed into z⁸ and hid an 8-PSK's carrier). The
+/// extra peaks count only outside the band, so the tones in the band, the comb and the FSK
+/// tests see the same lines as with `MAX_TONES` alone (a faded FSK's spread tones gave more
+/// than [`COMB_TONES`] peaks among 20 and lost its FSK verdict).
+const MAX_OUT_TONES: usize = 10;
 /// With at least this many tones (of the 2·[`MAX_TONES`] most prominent peaks) inside the
 /// occupied band the plain spectrum has a line comb (periodic data) and no in-band tone is
 /// subtracted. Pilots and CW tones
@@ -2361,6 +2412,9 @@ struct Plain {
     /// In-band power spectrum without the removed tones, not smoothed (absolute Hz, linear
     /// power), for [`Plain::msk_contrast`].
     psd: Vec<(f64, f64)>,
+    /// The band holding the middle 80 % of the power of `psd` above its noise floor
+    /// (absolute Hz, [`POWER_BAND_CUT`] either side cut off).
+    power_band: Option<(f64, f64)>,
     /// Segment bin of the spectrum the tones were found in (Hz).
     bin: f64,
     /// Spectrum of the envelope `|z|²` and the prominence (dB) of a line of it.
@@ -2385,6 +2439,44 @@ struct Plain {
 }
 
 impl Plain {
+    /// Width (Hz) of the hump of the spectrum around `carrier`: the in-band spectrum is
+    /// smoothed over Br/10, its peak within ±Br/2 of `carrier` found, and the hump followed
+    /// either way down to 10 % of the peak's excess over the floor (the 10th percentile).
+    /// `None` without a spectrum or a peak above the floor.
+    fn hump_width(&self, carrier: f64, br: f64) -> Option<f64> {
+        let n = self.psd.len();
+        if n < 8 {
+            return None;
+        }
+        let df = (self.psd[n - 1].0 - self.psd[0].0) / (n - 1) as f64;
+        let k = ((0.05 * br / df.max(1e-9)).round() as usize).max(1);
+        let mut cum = Vec::with_capacity(n + 1);
+        cum.push(0.0);
+        for &(_, p) in &self.psd {
+            cum.push(cum[cum.len() - 1] + p);
+        }
+        let sm: Vec<f64> = (0..n)
+            .map(|i| {
+                let (a, b) = (i.saturating_sub(k), (i + k + 1).min(n));
+                (cum[b] - cum[a]) / (b - a) as f64
+            })
+            .collect();
+        let mut sorted = sm.clone();
+        let q = ((n as f64 * NOISE_FLOOR_QUANTILE) as usize).min(n - 1);
+        let floor = *sorted.select_nth_unstable_by(q, f64::total_cmp).1;
+        let (ip, peak) = (0..n)
+            .filter(|&i| (self.psd[i].0 - carrier).abs() <= 0.5 * br)
+            .map(|i| (i, sm[i]))
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        if peak <= floor {
+            return None;
+        }
+        let thr = floor + 0.1 * (peak - floor);
+        let lo = (0..ip).rev().find(|&i| sm[i] < thr).map_or(0, |i| i + 1);
+        let hi = (ip + 1..n).find(|&i| sm[i] < thr).map_or(n - 1, |i| i - 1);
+        Some(self.psd[hi].0 - self.psd[lo].0)
+    }
+
     /// Contrast (dB) of an MSK hump centred on `carrier` with bit rate `br`: mean power within
     /// ±[`MSK_HUMP_BR`]·Br over the mean power [`MSK_HUMP_BR`]–[`MSK_RING_BR`]·Br away, in the
     /// selection. `None` when either has fewer than 3 bins (the selection is the hump).
@@ -2535,13 +2627,16 @@ fn plain_spectrum(
     let bin = sr / spec.seg_len.max(1) as f64;
     let thr = noise_peak_db(spec.segments, 2.0 * half / spec.df, NOISE_PEAK_P);
     let peaks = spec.peaks_by(
-        2 * MAX_TONES,
+        2 * MAX_OUT_TONES,
         Some((-half, half)),
         None,
         PeakRanking::Prominence,
         thr,
     );
     let mut tones: Vec<PlainTone> = Vec::new();
+    // The tones of the peaks past the 2·MAX_TONES most prominent: candidates for removal
+    // outside the occupied band only.
+    let mut extra: Vec<PlainTone> = Vec::new();
     for (i, p) in peaks.iter().enumerate() {
         if progress(0.5 + 0.4 * i as f32 / peaks.len() as f32).is_break() {
             return Err(OpError::Cancelled);
@@ -2556,15 +2651,30 @@ fn plain_spectrum(
         else {
             continue;
         };
-        if !m.status.is_ok() || m.snr_db < TONE_SNR_DB {
+        if !m.status.is_ok() || m.snr_db < TONE_STRONG_SNR_DB {
             continue;
         }
         let share = line_share(&x, sr, m.freq);
-        let freq = f0 + m.freq;
-        if share < TONE_SHARE || tones.iter().any(|t| (t.freq - freq).abs() < 2.0 * bin) {
+        // A line holding a large share of the power is a tone at a lower SNR too (a faded
+        // tone spreads over ±1 Hz: an FSK h = 4 at 50 Bd lost its weaker tone at 17.7 dB).
+        if m.snr_db < TONE_SNR_DB && share < TONE_STRONG_SHARE {
             continue;
         }
-        tones.push(PlainTone {
+        let freq = f0 + m.freq;
+        if share < TONE_SHARE
+            || tones
+                .iter()
+                .chain(&extra)
+                .any(|t| (t.freq - freq).abs() < 2.0 * bin)
+        {
+            continue;
+        }
+        let list = if i < 2 * MAX_TONES {
+            &mut tones
+        } else {
+            &mut extra
+        };
+        list.push(PlainTone {
             freq,
             share,
             snr_db: m.snr_db,
@@ -2599,7 +2709,7 @@ fn plain_spectrum(
         };
         fsk_switch && (tones.len() < COMB_TONES || tones.iter().all(|t| near(t, f1) || near(t, f2)))
     });
-    let band0 = smoothed_inband_robust(&x, sr, half).and_then(|s| {
+    let band0 = occupied_spectrum(&x, sr, half).and_then(|s| {
         let c = centroid_of(&s)?;
         let w = occupied_width(&s)?;
         Some((f0 + c - w / 2.0, f0 + c + w / 2.0))
@@ -2608,6 +2718,25 @@ fn plain_spectrum(
     let comb = fsk.is_none() && tones.iter().filter(|t| in_band(t.freq)).count() >= COMB_TONES;
     for t in tones.iter_mut().take(MAX_TONES) {
         t.removed = !(comb && in_band(t.freq)) && t.share >= TONE_REMOVE_SHARE;
+    }
+    // More lines outside the occupied band (a hum comb below it), up to MAX_OUT_TONES in all;
+    // not with an FSK (its gating sidelines) or without a band.
+    if fsk.is_none() && band0.is_some() {
+        extra.sort_by(|a, b| b.share.total_cmp(&a.share));
+        let mut n = tones.iter().filter(|t| t.removed).count();
+        for t in tones.iter_mut().skip(MAX_TONES) {
+            if n < MAX_OUT_TONES && !in_band(t.freq) && t.share >= TONE_REMOVE_SHARE {
+                t.removed = true;
+                n += 1;
+            }
+        }
+        for mut t in extra {
+            if n < MAX_OUT_TONES && !in_band(t.freq) && t.share >= TONE_REMOVE_SHARE {
+                t.removed = true;
+                n += 1;
+                tones.push(t);
+            }
+        }
     }
     // The occupied band and the envelope of the signal without the tones (a strong tone would
     // be the top of the spectrum).
@@ -2628,12 +2757,33 @@ fn plain_spectrum(
     let z = zs.as_complex().unwrap_or(&[]);
     // The occupied band from the spectrum without its narrow lines (a hum comb 84 + k·100 Hz
     // pulled the centroid of a flat 300–3100 Hz band to 1035 Hz).
-    let smooth = smoothed_inband_robust(&zs, sr, half);
-    let psd = inband_psd(&zs, sr, half)
+    let smooth = occupied_spectrum(&zs, sr, half);
+    let psd: Vec<(f64, f64)> = inband_psd(&zs, sr, half)
         .0
         .into_iter()
         .map(|(f, p)| (f0 + f, p))
         .collect();
+    // Over the noise floor only: white noise over a wide selection would spread the band.
+    let power_band = {
+        let mut lv: Vec<f64> = psd.iter().map(|p| p.1).collect();
+        let q = ((lv.len() as f64 * NOISE_FLOOR_QUANTILE) as usize).min(lv.len().saturating_sub(1));
+        let floor = lv
+            .get(q)
+            .is_some()
+            .then(|| *lv.select_nth_unstable_by(q, f64::total_cmp).1);
+        let excess = |p: f64| (p - floor.unwrap_or(0.0)).max(0.0);
+        let total: f64 = psd.iter().map(|p| excess(p.1)).sum();
+        let edge = |q: f64| {
+            let mut acc = 0.0;
+            psd.iter().find(|p| {
+                acc += excess(p.1);
+                acc >= q * total
+            })
+        };
+        (total > 0.0)
+            .then(|| Some((edge(POWER_BAND_CUT)?.0, edge(1.0 - POWER_BAND_CUT)?.0)))
+            .flatten()
+    };
     let width = smooth.as_deref().and_then(occupied_width);
     let centre = smooth.as_deref().and_then(centroid_of).map(|c| f0 + c);
     let p = (z.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / z.len().max(1) as f64) as f32;
@@ -2704,6 +2854,7 @@ fn plain_spectrum(
         centre,
         width,
         psd,
+        power_band,
         bin,
         env,
         width_z: 2.0 * half,
@@ -2747,7 +2898,8 @@ const FSK_SWITCH_CORR: f64 = -0.4;
 /// `Fc ± Br/2` swings with each symbol (−0.5 with two CWs at 1200 / 2400 Hz on 1200 Bd);
 /// over 3 symbols it averages out, while an FSK still holds the tones in turns.
 const SWITCH_WINDOW_SHIFTS: f64 = 3.0;
-/// [`tone_switching`] needs the record to span this many of its detrending windows.
+/// [`tone_switching`] needs the record to span this many of its detrending windows (of 4 to
+/// 16 switching windows).
 const SWITCH_MIN_WINDOWS: usize = 8;
 
 /// Correlation of the switching of two tones `f1`, `f2` (Hz of `z`): the power of `z` in a
@@ -2770,10 +2922,12 @@ fn tone_switching(
     let l = (SWITCH_WINDOW_SHIFTS * sr / (f2 - f1).abs())
         .round()
         .max(2.0) as usize;
-    let m = 16 * l;
-    if z.len() < SWITCH_MIN_WINDOWS * m + l {
+    // Detrend over 16 windows, fewer on a short record (but at least 4); at least
+    // [`SWITCH_MIN_WINDOWS`] detrending spans (0.5 s of FSK at 100 Bd, h = 3: 50 windows).
+    if z.len() < 4 * SWITCH_MIN_WINDOWS * l {
         return None;
     }
+    let m = (16 * l).min(z.len() / SWITCH_MIN_WINDOWS).max(4 * l);
     // Power in the moving window of `l` samples at a tone (cumulative sums of the mixed z).
     let power = |f: f64| -> Vec<f64> {
         let w = -std::f64::consts::TAU * f / sr;
@@ -2845,6 +2999,8 @@ const FSK_MID_TOL: f64 = 0.002;
 const FSK_MAX_H: f64 = 4.0;
 /// Tolerance of `shift = h·Br`, fraction of the shift.
 const FSK_H_TOL: f64 = 0.02;
+/// An envelope clock line may be this harmonic of an FSK's Br at most.
+const FSK_CLOCK_HARMONICS: u32 = 3;
 /// After a tone's removal, a line at its N-th power is a residual carrier's PSK only when it
 /// holds at least this share of z^N's power (BPSK / QPSK under a residual carrier 0.3–0.9;
 /// the residue of a removed comb tone 0.05).
@@ -2977,6 +3133,24 @@ pub enum RejectReason {
         /// The Br it was tested against (Bd).
         br: f64,
     },
+    /// An X² / X⁴ line pair whose hump is many times wider than an MSK of its Br
+    /// ([`MSK_HUMP_WIDTH_BR`]): two signals on close carriers (two 600 Bd BPSK 80 Hz apart:
+    /// a hump of 800 Hz for a pair Br of 160), no MSK.
+    NotMskWidth {
+        /// Br of the pair (Bd).
+        br: f64,
+        /// Width of the hump at −10 dB of its excess over the floor (Hz).
+        width: f64,
+    },
+    /// An X² / X⁴ line pair while the plain spectrum is a line comb (periodic data): two
+    /// members of the comb's z^N, no MSK (an MSK has no lines in its plain spectrum).
+    NotMskComb {
+        /// Br of the pair (Bd).
+        br: f64,
+    },
+    /// A weak line at z^N's DC of a real record taken over its whole band (carrier sr/4):
+    /// the noise at 0 and sr/2 folded by the even power, no carrier.
+    EdgeAlias,
     /// An X² / X⁴ line pair whose centre is no MSK hump: the spectrum within ±1.5·Br of the
     /// centre is less than [`MSK_CONTRAST_DB`] above the spectrum 1.5–4·Br away. Two signals
     /// on close carriers (two 1200 Bd BPSK 40 Hz apart: X² lines 80 Hz apart without a centre
@@ -3052,6 +3226,20 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "line pair spaced {spacing:.3} Hz is no MSK pair (clock lines of Br {br:.3}, or \
                  not spaced N·Br/2)"
+            ),
+            RejectReason::NotMskWidth { br, width } => write!(
+                f,
+                "line pair implying Br {br:.3} is no MSK pair: the hump at its centre is \
+                 {width:.1} Hz wide (two signals on close carriers?)"
+            ),
+            RejectReason::NotMskComb { br } => write!(
+                f,
+                "line pair implying Br {br:.3} is no MSK pair: the plain spectrum is a line \
+                 comb (periodic data)"
+            ),
+            RejectReason::EdgeAlias => write!(
+                f,
+                "a weak line at sr/4: the band edges 0 and sr/2 folded by the power, no carrier"
             ),
             RejectReason::NotMskSpectrum { br, contrast_db } => write!(
                 f,
@@ -3169,6 +3357,17 @@ const MAX_CLOCK_K: f64 = 64.0;
 /// to 8; beyond (8000 Hz, 1200 Bd: every multiple of 400 Hz is some `±k·Br ± sr`) a folded
 /// "clock line" is as often a carrier line (QPSK at 1900 Hz: X⁴ 7600 = 13·Br − sr).
 pub const MAX_FOLDED_K: f64 = 8.0;
+/// A carrier outside the band holding 80 % of the power ([`Plain::power_band`]) by more than
+/// this fraction of its width is outside the band, whatever the clock feature's centre (rect
+/// 8-PSK at 6011 Hz, 2400 Bd, 48000 Hz: a wrong Br 4800 put a "centre" at 12000 Hz; rect
+/// OQPSK there an X² line 3·Br off at 9611 Hz).
+const BAND_OUT_MARGIN: f64 = 0.1;
+/// Share of the power above the floor cut off either side of [`Plain::power_band`] (a rect
+/// pulse's sinc² holds 90 % within ±Br: the 5 % edges lie at about ±2·Br).
+const POWER_BAND_CUT: f64 = 0.1;
+/// Largest share of z^N's power of a line at its DC that is the band edges' alias
+/// ([`RejectReason::EdgeAlias`]): rect QPSK 0.000, FSK at −5 dB 0.006; BPSK at sr/4 0.3.
+const EDGE_ALIAS_SHARE: f64 = 0.03;
 /// Rule 3 tolerance with a Br that is not confirmed by the clock feature: Br/2.
 pub const BAND_TOL_BR: f64 = 0.5;
 /// … at least this fraction of the occupied bandwidth with a measured Br (it can be wrong).
@@ -3377,6 +3576,17 @@ impl Rules<'_> {
     /// X²: 2·Br); both its lines are clock multiples only around an odd multiple of Br/2
     /// (MSK at −3300 Hz, 1200 Bd: X² −7200 / −6000 Hz around −5.5·Br).
     fn not_msk_pair(&self, r: &HarmonicsResult, pr: &LinePair) -> Option<RejectReason> {
+        // Two switching tones in the plain spectrum: an FSK with an integer index, whose X^N
+        // comb (2·f₁, f₁ + f₂, 2·f₂ …) gives pairs too when fading or noise hides a member
+        // (faded FSK h = 1 / 2 / 3). An MSK has no tones.
+        if let Some((f1, f2)) = self.plain.fsk {
+            return Some(RejectReason::FskTones { f1, f2 });
+        }
+        // A line comb in the plain spectrum (periodic data): its z^N is a comb as well, any
+        // two members may pass as a pair (QPSK 1800 Bd, a frame of 160 symbols: "MSK, Br 900").
+        if self.plain.comb {
+            return Some(RejectReason::NotMskComb { br: pr.br });
+        }
         // An MSK holds its power within ±0.75·Br of its centre: its spectrum there stands
         // well above the spectrum 1.5–4·Br away. Two PSK signals on carriers 40 Hz apart have
         // X² lines `2·f₁`, `2·f₂` 80 Hz apart without a centre line too, but their spectrum is
@@ -3390,6 +3600,16 @@ impl Rules<'_> {
                 br: pr.br,
                 contrast_db,
             });
+        }
+        // The hump must be as narrow as an MSK of the pair's Br (−10 dB of its excess over
+        // the floor at about 1.2·Br): two 600 Bd BPSK 65–100 Hz apart (pair Br 130–200) have
+        // a hump of 800 Hz that stands out of the ring of the contrast test as well.
+        if let Some(width) = self.plain.hump_width(pr.carrier, pr.br)
+            && width > MSK_HUMP_WIDTH_BR * pr.br
+        {
+            self.cochannel
+                .set(Some((pr.carrier, pr.spacing / f64::from(r.n.max(1)))));
+            return Some(RejectReason::NotMskWidth { br: pr.br, width });
         }
         let s = &r.spectrum;
         let tol = 4.0 * s.sample_rate / s.seg_len.max(1) as f64;
@@ -3587,6 +3807,19 @@ impl Rules<'_> {
             .line
             .filter(|l| l.freq_n == freq_n)
             .map_or(0.0, |l| l.share);
+        // A real record over its whole band: z (centred at sr/4) holds the noise at 0 and sr/2
+        // at its own Nyquist frequency, and an even power of it folds that into a weak line at
+        // z^N's DC, the "carrier" sr/4 (rect QPSK at 48000 Hz: X² 24000 Hz, "BPSK at 12000";
+        // FSK at −5 dB, 8000 Hz: X⁴ 8000 Hz). A carrier at sr/4 has a line with much of the
+        // power.
+        let whole = r.band.0.abs() < 1.0 && (r.band.1 - self.sr / 2.0).abs() < 1.0;
+        if whole
+            && r.n.is_multiple_of(2)
+            && (freq_n - r.offset_hz).abs() <= 2.0 * seg_bin
+            && share < EDGE_ALIAS_SHARE
+        {
+            return Err(RejectReason::EdgeAlias);
+        }
         let clock = b
             .filter(|_| may_be_clock_line(share))
             .and_then(|b| clock_multiple(freq_n, b, rates, clock_tol));
@@ -3612,11 +3845,17 @@ impl Rules<'_> {
                 (1.0..=FSK_MAX_H).contains(&hr) && (h - hr).abs() * br <= FSK_H_TOL * d
             };
             // The given Br, else the clock lines of the envelope of the signal without its
-            // tones (an order's sideline spacing is no Br of an FSK).
+            // tones (an order's sideline spacing is no Br of an FSK), or its 2nd / 3rd
+            // harmonic (faded FSK h = 4 at 100 Bd, −5 dB: the envelope's clock line at 300 Hz).
             let integer_h = match self.known {
                 Some(k) => h_ok(k),
                 None => {
-                    self.plain.env_clock.is_empty() || self.plain.env_clock.iter().any(|&e| h_ok(e))
+                    self.plain.env_clock.is_empty()
+                        || self
+                            .plain
+                            .env_clock
+                            .iter()
+                            .any(|&e| (1..=FSK_CLOCK_HARMONICS).any(|m| h_ok(e / f64::from(m))))
                 }
             };
             if integer_h
@@ -3682,7 +3921,9 @@ impl Rules<'_> {
         }
         // Rule 2: a tone of the plain spectrum, unless the line is a carrier at the centre
         // with symmetric sidelines, or one that survived the tone's removal with a clear line
-        // in X^{2N} (BPSK with a residual carrier at 1800 Hz, 1200 Bd: X² 3600 Hz = 3·Br).
+        // in X^{2N} (BPSK with a residual carrier at 1800 Hz, 1200 Bd: X² 3600 Hz = 3·Br), or
+        // with symmetric sidelines although it falls on a clock multiple (8-PSK with a residual
+        // carrier at 1800 Hz, 1200 Bd: X⁸ 14400 Hz = 12·Br, X¹⁶ only present).
         // A subtracted tone leaves a residue whose N-th power is a weak line at N·f (a comb
         // tone of a spread signal: X² share 0.05 with "sidelines" from the neighbouring comb
         // tones, suggested as BPSK, high): after the removal a residual carrier's PSK holds
@@ -3716,9 +3957,26 @@ impl Rules<'_> {
             .tones
             .iter()
             .find(|t| (t.freq - fc).abs() <= tone_tol)
-            && !(centred && !residue(t) && (balanced || (t.removed && confirm() == Confirm::Clear)))
+            && !(centred
+                && !residue(t)
+                && (balanced
+                    || (t.removed
+                        && (confirm() == Confirm::Clear
+                            || (clock.is_some()
+                                && b.is_some_and(|b| Self::sidelines(r, freq_n, b)))))))
         {
             return Err(RejectReason::Tone { tone: t.freq });
+        }
+        // Rule 3 without the clock feature: outside the band that holds 80 % of the power,
+        // by more than a tenth of it (a clock centre of a wrong Br can sit anywhere).
+        if let Some((lo, hi)) = self.plain.power_band
+            && let margin = BAND_OUT_MARGIN * (hi - lo)
+            && (fc < lo - margin || fc > hi + margin)
+        {
+            return Err(RejectReason::OutsideBand {
+                centre: 0.5 * (lo + hi),
+                tol: 0.5 * (hi - lo) + margin,
+            });
         }
         // Rule 3: inside the occupied band.
         if let Some(c) = c {
@@ -3903,6 +4161,10 @@ const MSK_BR_TOL: f64 = 0.05;
 /// pair's centre over that [`MSK_HUMP_BR`]–[`MSK_RING_BR`]·Br away. MSK / GMSK 50–600 Bd at
 /// 0–20 dB SNR: 7.5–33 dB; two 1200 Bd BPSK 20–60 Hz apart: 0.3–1 dB.
 const MSK_CONTRAST_DB: f64 = 4.0;
+/// Widest MSK / GMSK / OQPSK hump at −10 dB of its excess over the floor, in units of the
+/// pair's Br ([`Plain::hump_width`]): MSK about 1.2, GMSK and OQPSK less; two 600 Bd BPSK
+/// 65–100 Hz apart 4–6, two 1200 Bd BPSK 20–60 Hz apart 13–40.
+const MSK_HUMP_WIDTH_BR: f64 = 2.5;
 /// Half width of the MSK hump of [`MSK_CONTRAST_DB`] (units of Br; the main lobe is ±0.75·Br).
 const MSK_HUMP_BR: f64 = 1.5;
 /// Outer edge of the ring [`MSK_CONTRAST_DB`] compares the hump with (units of Br).
@@ -4478,6 +4740,7 @@ mod tests {
             centre: Some(3000.0),
             width: None,
             psd: Vec::new(),
+            power_band: None,
             bin: 1.0,
             env: None,
             width_z: 4000.0,
@@ -4509,6 +4772,7 @@ mod tests {
             centre: Some(3000.0),
             width: None,
             psd: Vec::new(),
+            power_band: None,
             bin: 1.0,
             env: None,
             width_z: 4000.0,
