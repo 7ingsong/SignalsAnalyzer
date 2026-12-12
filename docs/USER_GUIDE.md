@@ -662,10 +662,11 @@ rejected too ("co-channel centre"), and the result is the stronger carrier or no
 comparable tones of the plain spectrum, a·f₁ + (N − a)·f₂ with 0 < a < N (the midpoint for
 even N), is an FSK with an integer index (h = 1: shift = Br, the tones are lines and z² has
 a line at f₁ + f₂): the result is FSK-like with the two tones, no n-Ary. Only when the
-tones switch (the power at each tone over 1/shift seconds, with its slow fading removed,
-correlates below −0.75 between the two tones: FSK about −0.95, also on fading HF; two CWs on
-a PSK −0.2…−0.5; on a record too short for that, when each tone with its gating lines holds
-at least 12.5 % of the power) and the shift is a
+tones switch (the power at each tone over 3/shift seconds, with its slow fading removed and
+the variance the noise floor adds subtracted, correlates below −0.4 between the two tones:
+FSK h = 1–4 −0.65…−0.9 from 10 down to −5 dB SNR, also on fading HF; two CWs on a PSK
+−0.1…+0.8; on a record too short for that, when each tone with its gating lines holds at
+least 12.5 % of the power) and the shift is a
 whole multiple (1–4) of the signal's Br, or no Br is found: a PSK with a residual
 carrier or a pilot and a CW interferer (Br 1200, the tones 500 Hz apart) keeps its n-Ary. For PSK-16 the comb of lines is almost flat; the carrier line is chosen with the
 spectral centroid of the signal.
@@ -761,6 +762,13 @@ Known limits of the suggestion (generated test signals):
 - Two signals on close carriers (co-channel) are one spectrum to the search: the suggestion
   follows the stronger one, and with equal levels there may be none (or one of the carriers
   when its X² line stands out, e.g. two BPSK 20 Hz apart).
+- An FSK with a strong CW near one of its tones (30 Hz away) is not recognised: only the two
+  strongest lines are tried as the tone pair (the CW and the nearer tone, which do not
+  switch), and the FSK's X² line at its midpoint gives a false n-Ary 2.
+- A rect PSK with two CWs exactly ±Br/2 from its carrier is, with suitable CW phases, an FSK
+  with h = 1 in all but the pulse (FSK h = 1 = two tones + a BPSK at the midpoint): the
+  switching test then may call it FSK-like (the generator's CWs at phase 0 on a 1200 Bd
+  BPSK: correlation −0.55). Other phases keep the PSK's n-Ary.
 - Rect pulses that alias weakly are not detected as aliased (8-PSK at 24000 Hz, 1800 Bd,
   1875 Hz: "6 @ 2200, medium" from an aliased X⁶ line at ≈ 13 samples per symbol; through
   multipath also at 5–7 samples per symbol, e.g. 9600 Hz, 1800 Bd, 1133 Hz: "4 @ 1950,

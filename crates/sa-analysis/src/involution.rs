@@ -1244,8 +1244,9 @@ fn smoothed_inband_robust(x: &Samples, sr: f64, half: f64) -> Option<Vec<(f64, f
 }
 
 /// The in-band (`±half`) power spectrum of `x` (Hz, linear power), not smoothed: Welch, Hann,
-/// as [`smoothed_inband_robust`]. Empty with fewer than 8 in-band bins.
-fn inband_psd(x: &Samples, sr: f64, half: f64) -> Vec<(f64, f64)> {
+/// as [`smoothed_inband_robust`], and the equivalent noise bandwidth of a bin (Hz). Empty
+/// with fewer than 8 in-band bins.
+fn inband_psd(x: &Samples, sr: f64, half: f64) -> (Vec<(f64, f64)>, f64) {
     let wp = WelchParams {
         fft_size: x.len().next_power_of_two().clamp(256, 1 << 14),
         zero_pad: 1,
@@ -1254,18 +1255,36 @@ fn inband_psd(x: &Samples, sr: f64, half: f64) -> Vec<(f64, f64)> {
         averaging: Averaging::Mean,
     };
     let Ok(s) = spectrum::welch(x, (0, x.len()), sr, &wp, &sa_dsp::no_progress) else {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     };
     let mut inband: Vec<(f64, f64)> = (0..s.db.len())
         .map(|k| (s.freq(k), 10f64.powf(f64::from(s.db[k]) / 10.0)))
         .filter(|(f, _)| f.abs() <= half)
         .collect();
     if inband.len() < 8 {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     inband.sort_by(|a, b| a.0.total_cmp(&b.0));
-    inband
+    (inband, s.enbw_hz)
 }
+
+/// Noise variance per sample of the complex `x` (sampled at `sr`): the
+/// [`NOISE_FLOOR_QUANTILE`] of its in-band (`±half`) spectrum as a white floor (a complex
+/// spectrum reads `PSD·ENBW` for noise of density `PSD`, variance `PSD·sr`). Over the noise
+/// floor when the signal fills the band.
+fn noise_floor(x: &Samples, sr: f64, half: f64) -> Option<f64> {
+    let (psd, enbw) = inband_psd(x, sr, half);
+    if psd.is_empty() || enbw <= 0.0 {
+        return None;
+    }
+    let mut p: Vec<f64> = psd.iter().map(|q| q.1).collect();
+    let k = ((p.len() as f64 * NOISE_FLOOR_QUANTILE) as usize).min(p.len() - 1);
+    let floor = *p.select_nth_unstable_by(k, f64::total_cmp).1;
+    Some(floor * sr / enbw)
+}
+
+/// Quantile of the in-band spectrum taken as the noise floor ([`noise_floor`]).
+const NOISE_FLOOR_QUANTILE: f64 = 0.1;
 
 /// Median window of [`smoothed_inband_robust`], fraction of the in-band bins.
 const ROBUST_MEDIAN: f64 = 1.0 / 32.0;
@@ -2572,7 +2591,9 @@ fn plain_spectrum(
         };
         // The tones of an FSK switch: when one is on the other is off. CWs on a PSK stay;
         // the share decides only when the record is too short to tell.
-        let fsk_switch = match tone_switching(x.as_complex().unwrap_or(&[]), sr, f1 - f0, f2 - f0) {
+        let noise = noise_floor(&x, sr, half);
+        let z = x.as_complex().unwrap_or(&[]);
+        let fsk_switch = match tone_switching(z, sr, f1 - f0, f2 - f0, noise) {
             Some(r) => r <= FSK_SWITCH_CORR,
             None => share(f1).min(share(f2)) >= FSK_TONE_SHARE,
         };
@@ -2609,6 +2630,7 @@ fn plain_spectrum(
     // pulled the centroid of a flat 300–3100 Hz band to 1035 Hz).
     let smooth = smoothed_inband_robust(&zs, sr, half);
     let psd = inband_psd(&zs, sr, half)
+        .0
         .into_iter()
         .map(|(f, p)| (f0 + f, p))
         .collect();
@@ -2716,20 +2738,37 @@ const FSK_CLUSTER: f64 = 0.05;
 /// and below.
 const FSK_TONE_SHARE: f64 = 0.125;
 /// Largest correlation of the two tones' switching ([`tone_switching`]) for an FSK pair: FSK
-/// (h = 1 on fading HF, gated, 300 Bd) −0.95…−0.97; two CWs on a BPSK / QPSK −0.19…−0.51.
-const FSK_SWITCH_CORR: f64 = -0.75;
+/// h = 1–4 at 10 to −5 dB SNR (full band), on fading HF and gated −0.64…−0.9 (below −1 when
+/// the noise floor is overestimated); two CWs on a BPSK / QPSK −0.07…+0.83.
+const FSK_SWITCH_CORR: f64 = -0.4;
+/// Length of the [`tone_switching`] window in units of `1 / shift` (the symbol of an FSK
+/// with h = 1): over 1 / shift what a rect PSK leaks into the windows at its CWs
+/// `Fc ± Br/2` swings with each symbol (−0.5 with two CWs at 1200 / 2400 Hz on 1200 Bd);
+/// over 3 symbols it averages out, while an FSK still holds the tones in turns.
+const SWITCH_WINDOW_SHIFTS: f64 = 3.0;
 /// [`tone_switching`] needs the record to span this many of its detrending windows.
 const SWITCH_MIN_WINDOWS: usize = 8;
 
 /// Correlation of the switching of two tones `f1`, `f2` (Hz of `z`): the power of `z` in a
-/// moving window of `1 / (f2 − f1)` (the symbol of an FSK with h = 1, half of one or less
-/// with a larger integer index) at each tone, minus its mean over 16 windows (fading and
-/// gating are slow), correlated between the tones. An FSK puts each symbol on one tone:
-/// about −1, whatever the fading. CWs added to a PSK are steady and what the PSK leaks into
-/// the two windows comes together: about 0 to −0.5. `None` when the record is shorter than
-/// [`SWITCH_MIN_WINDOWS`] detrending windows.
-fn tone_switching(z: &[sa_core::Complex32], sr: f64, f1: f64, f2: f64) -> Option<f64> {
-    let l = (sr / (f2 - f1).abs()).round().max(2.0) as usize;
+/// moving window of [`SWITCH_WINDOW_SHIFTS`]` / (f2 − f1)` at each tone, minus its mean over
+/// 16 windows (fading and gating are slow), correlated between the tones. An FSK puts each
+/// symbol on one tone: strongly negative, whatever the fading. CWs added to a PSK are steady:
+/// about 0 or positive. Noise of variance `noise` per sample ([`noise_floor`]) adds variance
+/// `N² + 2·S·N` to each window power (window noise `N`, mean signal power `S`) but nothing to
+/// the covariance: it is subtracted (FSK at −5 dB: −0.3 → −0.8); when that leaves no
+/// variance (the floor overestimated in a band the signal fills) the plain correlation is
+/// returned. `None` when the record is shorter than [`SWITCH_MIN_WINDOWS`] detrending
+/// windows.
+fn tone_switching(
+    z: &[sa_core::Complex32],
+    sr: f64,
+    f1: f64,
+    f2: f64,
+    noise: Option<f64>,
+) -> Option<f64> {
+    let l = (SWITCH_WINDOW_SHIFTS * sr / (f2 - f1).abs())
+        .round()
+        .max(2.0) as usize;
     let m = 16 * l;
     if z.len() < SWITCH_MIN_WINDOWS * m + l {
         return None;
@@ -2760,14 +2799,33 @@ fn tone_switching(z: &[sa_core::Complex32], sr: f64, f1: f64, f2: f64) -> Option
             .map(|k| p[k] - (cum[k + m / 2] - cum[k - m / 2]) / m as f64)
             .collect()
     };
-    let (a, b) = (detrend(power(f1)), detrend(power(f2)));
+    let (pa, pb) = (power(f1), power(f2));
+    let mean = |p: &[f64]| p.iter().sum::<f64>() / p.len().max(1) as f64;
+    let (ma, mb) = (mean(&pa), mean(&pb));
+    let (a, b) = (detrend(pa), detrend(pb));
+    let n = a.len().max(1) as f64;
     let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
     for (x, y) in a.iter().zip(&b) {
         ab += x * y;
         aa += x * x;
         bb += y * y;
     }
-    (aa > 0.0 && bb > 0.0).then(|| ab / (aa * bb).sqrt())
+    let (ab, aa, bb) = (ab / n, aa / n, bb / n);
+    if aa <= 0.0 || bb <= 0.0 {
+        return None;
+    }
+    let plain = ab / (aa * bb).sqrt();
+    let Some(var) = noise else {
+        return Some(plain);
+    };
+    let w = l as f64 * var;
+    let bias = |m: f64| w * w + 2.0 * (m - w).max(0.0) * w;
+    let (ca, cb) = (aa - bias(ma), bb - bias(mb));
+    Some(if ca > 0.0 && cb > 0.0 {
+        ab / (ca * cb).sqrt()
+    } else {
+        plain
+    })
 }
 /// Largest level difference (dB) of the two tones of an FSK pair ([`fsk_tones`]).
 const FSK_PAIR_DB: f64 = 10.0;

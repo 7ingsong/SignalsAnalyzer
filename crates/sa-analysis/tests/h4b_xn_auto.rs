@@ -199,6 +199,42 @@ fn fsk_h1_is_fsk_like_not_bpsk() {
     }
 }
 
+/// FSK h = 1–4 (shift 300 / 400 Hz at 1800 Hz, 8000 Hz, whole record) at 0 and −5 dB SNR
+/// over the full band (6–8 dB more in its band): the noise shrinks the tones' switching
+/// correlation (−0.3 at −5 dB before the noise correction), but it is never a PSK: no n-Ary
+/// (it gave "n-Ary 2" at the midpoint), FSK-like at 0 dB.
+#[test]
+fn noisy_fsk_is_no_psk() {
+    let cases = [
+        ("300", "300"),
+        ("150", "300"),
+        ("100", "300"),
+        ("100", "400"),
+    ];
+    let out: Vec<_> = cases
+        .par_iter()
+        .flat_map_iter(|&(br, shift)| {
+            ["0", "-5"].into_iter().map(move |snr| {
+                let s = make(&[
+                    "fsk", "--levels", "2", "--sr", "8000", "--freq", "1800", "--baud", br,
+                    "--shift", shift, "--dur", "8", "--snr", snr, "--seed", "4",
+                ]);
+                let a = run_full(&s);
+                let what = format!("FSK {br} Bd shift {shift} at {snr} dB: {}", summary(&a));
+                (snr, what, a)
+            })
+        })
+        .collect();
+    for (snr, what, a) in &out {
+        eprintln!("{what}");
+        assert_eq!(a.n_ary, None, "{what}");
+        assert!(a.msk_like.is_none(), "{what}");
+        if *snr == "0" {
+            assert!(a.fsk_like.is_some(), "{what}");
+        }
+    }
+}
+
 /// FSK h = 1 (800 Bd, shift 800, 11025 Hz) under flat Rayleigh-like fading (Doppler up to
 /// 1 Hz) at about 15 dB: the tones' line shares drop (fading spreads the lines) but each
 /// symbol still sits on one tone: FSK-like, never "n-Ary 2" at the midpoint.
@@ -560,6 +596,56 @@ fn psk_with_cw_tones_is_no_fsk() {
             args.extend(extra);
             let a = run_full(&make(&args));
             (m, format!("{c} {extra:?}: {}", summary(&a)), a)
+        })
+        .collect();
+    for (m, what, a) in &out {
+        eprintln!("{what}");
+        assert!(a.fsk_like.is_none(), "{what}");
+        assert_eq!(a.n_ary, Some(*m), "{what}");
+        assert!(
+            a.carrier.is_some_and(|f| (f - 1800.0).abs() < 0.5),
+            "{what}"
+        );
+    }
+}
+
+/// Rect BPSK / QPSK 1200 Bd at 1800 Hz with two CWs at 1200 and 2400 Hz (phases 0 / 1 rad
+/// and 2 / 0.5 rad): the CWs are 1·Br apart, symmetric about the carrier, like the tones of
+/// an FSK with h = 1; their powers over three symbols do not switch as an FSK's: the PSK's
+/// n-Ary, never FSK-like. (With CW phases that match the PSK's the sum is an FSK with
+/// h = 1 in all but its pulse, see the limits in the guide.)
+#[test]
+fn rect_psk_with_cws_one_br_apart_is_no_fsk() {
+    let mut cases = Vec::new();
+    for (c, m) in [("bpsk", 2u32), ("qpsk", 4)] {
+        for ph in [(0.0, 1.0), (2.0, 0.5)] {
+            cases.push((c, m, ph));
+        }
+    }
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|&(c, m, (p1, p2)): &(&str, u32, (f64, f64))| {
+            let s = make(&[
+                c, "--pulse", "rect", "--sr", "8000", "--freq", "1800", "--baud", "1200", "--dur",
+                "4", "--amp", "0.5", "--seed", "8",
+            ]);
+            let x = real(&s.samples);
+            let w = noise(x.len(), 0.01, 9);
+            let tau = std::f64::consts::TAU;
+            let y: Vec<f32> = (0..x.len())
+                .map(|k| {
+                    let t = k as f64 / 8000.0;
+                    let cw =
+                        0.2 * (tau * 1200.0 * t + p1).cos() + 0.18 * (tau * 2400.0 * t + p2).cos();
+                    x[k] + cw as f32 + w[k]
+                })
+                .collect();
+            let a = run_full(&Signal::new(Samples::Real(y.into()), 8000.0, "cw"));
+            let what = format!(
+                "rect {c} with CWs 1·Br apart, phases {p1} / {p2}: {}",
+                summary(&a)
+            );
+            (m, what, a)
         })
         .collect();
     for (m, what, a) in &out {
