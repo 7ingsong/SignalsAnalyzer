@@ -199,6 +199,57 @@ fn fsk_h1_is_fsk_like_not_bpsk() {
     }
 }
 
+/// FSK h = 1 (800 Bd, shift 800, 11025 Hz) under flat Rayleigh-like fading (Doppler up to
+/// 1 Hz) at about 15 dB: the tones' line shares drop (fading spreads the lines) but each
+/// symbol still sits on one tone: FSK-like, never "n-Ary 2" at the midpoint.
+#[test]
+fn faded_fsk_h1_is_fsk_like() {
+    let (sr, br, fc) = (11025.0, 800.0, 2501.02);
+    let s = make(&[
+        "fsk", "--sr", "11025", "--freq", "2501.02", "--baud", "800", "--shift", "800", "--dur",
+        "8", "--seed", "6",
+    ]);
+    let x = real(&s.samples);
+    // Sum of sinusoids per quadrature (8 terms, 0.2–1 Hz): a Rayleigh amplitude, deep fades.
+    let path = |seed: u64| {
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let terms: Vec<(f64, f64)> = (0..8)
+            .map(|_| (0.2 + 0.8 * next(), std::f64::consts::TAU * next()))
+            .collect();
+        move |t: f64| {
+            terms
+                .iter()
+                .map(|(f, p)| (std::f64::consts::TAU * f * t + p).cos())
+                .sum::<f64>()
+                / 2.0
+        }
+    };
+    let (gi, gq) = (path(21), path(22));
+    let w = noise(x.len(), 0.12, 23);
+    let y: Vec<f32> = x
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| {
+            let t = k as f64 / sr;
+            (gi(t).hypot(gq(t)) * f64::from(v)) as f32 + w[k]
+        })
+        .collect();
+    let s = Signal::new(Samples::Real(y.into()), sr, "faded");
+    let a = run(&s, (fc - 1.5 * br, fc + 1.5 * br), None);
+    let what = format!("faded FSK h=1: {}", summary(&a));
+    eprintln!("{what}");
+    assert_eq!(a.n_ary, None, "{what}");
+    let (f1, f2) = a.fsk_like.unwrap_or_else(|| panic!("FSK-like: {what}"));
+    assert!((f1 - (fc - br / 2.0)).abs() < 1.0, "{what}");
+    assert!((f2 - (fc + br / 2.0)).abs() < 1.0, "{what}");
+}
+
 // ---------------------------------------------------------------------------------------
 // Periodic data
 // ---------------------------------------------------------------------------------------
@@ -379,27 +430,33 @@ fn run_full(s: &Signal) -> AutoHarmonics {
 
 /// Slow MSK / GMSK over the whole record (no H band) at 8000 and 48000 Hz: the X² pair is
 /// only Br apart (50–300 Hz) and must not be merged into one line (it gave "2 @ Fc ± Br/4").
+/// A narrow MSK in a wide band at 5–10 dB SNR is no co-channel pair (48 kHz 100 Bd and
+/// 8 kHz 50 Bd gave "n-Ary 2" on a tone when a median-filtered band was taken for its width).
 #[test]
 fn slow_msk_without_a_band_is_msk_like() {
     let cases = [
-        ("msk", 8000.0, 50.0, 1500.0),
-        ("msk", 8000.0, 100.0, 1500.0),
-        ("gmsk", 8000.0, 100.0, 1500.0),
-        ("msk", 8000.0, 300.0, 1500.0),
-        ("msk", 48000.0, 300.0, 6000.0),
+        ("msk", 8000.0, 50.0, 1500.0, "20"),
+        ("msk", 8000.0, 50.0, 1500.0, "5"),
+        ("gmsk", 8000.0, 50.0, 1500.0, "5"),
+        ("msk", 8000.0, 100.0, 1500.0, "20"),
+        ("gmsk", 8000.0, 100.0, 1500.0, "20"),
+        ("msk", 8000.0, 300.0, 1500.0, "20"),
+        ("msk", 48000.0, 300.0, 6000.0, "20"),
+        ("msk", 48000.0, 100.0, 6000.0, "20"),
+        ("msk", 48000.0, 100.0, 6000.0, "10"),
     ];
     let out: Vec<_> = cases
         .par_iter()
-        .map(|&(kind, sr, br, fc)| {
+        .map(|&(kind, sr, br, fc, snr)| {
             let (r, b, f) = (format!("{sr}"), format!("{br}"), format!("{fc}"));
             let mut args = vec![
-                kind, "--sr", &r, "--freq", &f, "--baud", &b, "--dur", "4", "--snr", "20",
+                kind, "--sr", &r, "--freq", &f, "--baud", &b, "--dur", "4", "--snr", snr,
             ];
             if kind == "gmsk" {
                 args.extend(["--bt", "0.3"]);
             }
             let a = run_full(&make(&args));
-            let what = format!("{kind} {br} Bd at {sr} Hz: {}", summary(&a));
+            let what = format!("{kind} {br} Bd at {sr} Hz, {snr} dB: {}", summary(&a));
             (br, fc, what, a)
         })
         .collect();

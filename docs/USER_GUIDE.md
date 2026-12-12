@@ -652,15 +652,20 @@ below). The sidelines N·Fc ± Br give Br. A pair of lines without a
 centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
 spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
 a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK
-gives the same pair, and its symbol rate is Br/2. A pair is no MSK when the occupied band
-is more than 5 times its Br wide (an MSK takes about 1.2·Br): two 1200 Bd BPSK on carriers
-40 Hz apart have X² lines 80 Hz apart without a centre line in a band of 1600 Hz. Their X⁴
+gives the same pair, and its symbol rate is Br/2. A pair is no MSK when the spectrum within
+±1.5·Br of its centre is less than 4 dB above the spectrum 1.5–4·Br away (an MSK is a hump of
+about ±0.75·Br; 7.5 dB and more even at 0 dB SNR in a wide selection): two 1200 Bd BPSK on
+carriers 40 Hz apart have X² lines 80 Hz apart without a centre line in a flat band of
+1600 Hz (about 0.3 dB). When the selection holds nothing beyond ±1.5·Br the pair passes. Their X⁴
 line at the pair's centre (2·f₁ + 2·f₂, six times stronger than 4·f₁ and 4·f₂) is then
 rejected too ("co-channel centre"), and the result is the stronger carrier or none. An X^N line at a sum of two strong,
 comparable tones of the plain spectrum, a·f₁ + (N − a)·f₂ with 0 < a < N (the midpoint for
 even N), is an FSK with an integer index (h = 1: shift = Br, the tones are lines and z² has
-a line at f₁ + f₂): the result is FSK-like with the two tones, no n-Ary. Only when each tone
-(with the lines next to it from gating) holds at least 12.5 % of the power and the shift is a
+a line at f₁ + f₂): the result is FSK-like with the two tones, no n-Ary. Only when the
+tones switch (the power at each tone over 1/shift seconds, with its slow fading removed,
+correlates below −0.75 between the two tones: FSK about −0.95, also on fading HF; two CWs on
+a PSK −0.2…−0.5; on a record too short for that, when each tone with its gating lines holds
+at least 12.5 % of the power) and the shift is a
 whole multiple (1–4) of the signal's Br, or no Br is found: a PSK with a residual
 carrier or a pilot and a CW interferer (Br 1200, the tones 500 Hz apart) keeps its n-Ary. For PSK-16 the comb of lines is almost flat; the carrier line is chosen with the
 spectral centroid of the signal.

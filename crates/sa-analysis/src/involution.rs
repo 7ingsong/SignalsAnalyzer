@@ -1243,6 +1243,30 @@ fn smoothed_inband_robust(x: &Samples, sr: f64, half: f64) -> Option<Vec<(f64, f
     )
 }
 
+/// The in-band (`±half`) power spectrum of `x` (Hz, linear power), not smoothed: Welch, Hann,
+/// as [`smoothed_inband_robust`]. Empty with fewer than 8 in-band bins.
+fn inband_psd(x: &Samples, sr: f64, half: f64) -> Vec<(f64, f64)> {
+    let wp = WelchParams {
+        fft_size: x.len().next_power_of_two().clamp(256, 1 << 14),
+        zero_pad: 1,
+        window: WindowKind::Hann,
+        overlap: 0.5,
+        averaging: Averaging::Mean,
+    };
+    let Ok(s) = spectrum::welch(x, (0, x.len()), sr, &wp, &sa_dsp::no_progress) else {
+        return Vec::new();
+    };
+    let mut inband: Vec<(f64, f64)> = (0..s.db.len())
+        .map(|k| (s.freq(k), 10f64.powf(f64::from(s.db[k]) / 10.0)))
+        .filter(|(f, _)| f.abs() <= half)
+        .collect();
+    if inband.len() < 8 {
+        return Vec::new();
+    }
+    inband.sort_by(|a, b| a.0.total_cmp(&b.0));
+    inband
+}
+
 /// Median window of [`smoothed_inband_robust`], fraction of the in-band bins.
 const ROBUST_MEDIAN: f64 = 1.0 / 32.0;
 
@@ -2315,6 +2339,9 @@ struct Plain {
     centre: Option<f64>,
     /// Occupied bandwidth (Hz, [`OCCUPIED_DB`]).
     width: Option<f64>,
+    /// In-band power spectrum without the removed tones, not smoothed (absolute Hz, linear
+    /// power), for [`Plain::msk_contrast`].
+    psd: Vec<(f64, f64)>,
     /// Segment bin of the spectrum the tones were found in (Hz).
     bin: f64,
     /// Spectrum of the envelope `|z|²` and the prominence (dB) of a line of it.
@@ -2339,6 +2366,26 @@ struct Plain {
 }
 
 impl Plain {
+    /// Contrast (dB) of an MSK hump centred on `carrier` with bit rate `br`: mean power within
+    /// ±[`MSK_HUMP_BR`]·Br over the mean power [`MSK_HUMP_BR`]–[`MSK_RING_BR`]·Br away, in the
+    /// selection. `None` when either has fewer than 3 bins (the selection is the hump).
+    fn msk_contrast(&self, carrier: f64, br: f64) -> Option<f64> {
+        let (mut hump, mut ring) = ((0.0, 0usize), (0.0, 0usize));
+        for &(f, p) in &self.psd {
+            let d = (f - carrier).abs();
+            if d <= MSK_HUMP_BR * br {
+                hump = (hump.0 + p, hump.1 + 1);
+            } else if d <= MSK_RING_BR * br {
+                ring = (ring.0 + p, ring.1 + 1);
+            }
+        }
+        (hump.1 >= 3 && ring.1 >= 3 && ring.0 > 0.0).then(|| {
+            10.0 * ((hump.0 / hump.1 as f64) / (ring.0 / ring.1 as f64))
+                .max(1e-30)
+                .log10()
+        })
+    }
+
     /// Band centre of the clock feature at `br` (absolute Hz): one of the precomputed ones
     /// within [`CLOCK_CENTRE_BR_TOL`] of `br`.
     fn clock_centre(&self, br: f64) -> Option<f64> {
@@ -2523,8 +2570,13 @@ fn plain_spectrum(
                 .map(|t| t.share)
                 .sum::<f64>()
         };
-        share(f1).min(share(f2)) >= FSK_TONE_SHARE
-            && (tones.len() < COMB_TONES || tones.iter().all(|t| near(t, f1) || near(t, f2)))
+        // The tones of an FSK switch: when one is on the other is off. CWs on a PSK stay;
+        // the share decides only when the record is too short to tell.
+        let fsk_switch = match tone_switching(x.as_complex().unwrap_or(&[]), sr, f1 - f0, f2 - f0) {
+            Some(r) => r <= FSK_SWITCH_CORR,
+            None => share(f1).min(share(f2)) >= FSK_TONE_SHARE,
+        };
+        fsk_switch && (tones.len() < COMB_TONES || tones.iter().all(|t| near(t, f1) || near(t, f2)))
     });
     let band0 = smoothed_inband_robust(&x, sr, half).and_then(|s| {
         let c = centroid_of(&s)?;
@@ -2556,6 +2608,10 @@ fn plain_spectrum(
     // The occupied band from the spectrum without its narrow lines (a hum comb 84 + k·100 Hz
     // pulled the centroid of a flat 300–3100 Hz band to 1035 Hz).
     let smooth = smoothed_inband_robust(&zs, sr, half);
+    let psd = inband_psd(&zs, sr, half)
+        .into_iter()
+        .map(|(f, p)| (f0 + f, p))
+        .collect();
     let width = smooth.as_deref().and_then(occupied_width);
     let centre = smooth.as_deref().and_then(centroid_of).map(|c| f0 + c);
     let p = (z.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / z.len().max(1) as f64) as f32;
@@ -2625,6 +2681,7 @@ fn plain_spectrum(
         tones,
         centre,
         width,
+        psd,
         bin,
         env,
         width_z: 2.0 * half,
@@ -2653,10 +2710,65 @@ fn fsk_tones(tones: &[PlainTone], bin: f64, width: f64) -> Option<(f64, f64)> {
 /// fraction of its shift of one of its tones (the gating sidelines of FSK in bursts of 0.25 s
 /// every 0.5 s: ±2 Hz at a 600 Hz shift), else the tones are a comb.
 const FSK_CLUSTER: f64 = 0.05;
-/// Least share of the power each tone of an FSK pair holds, with its gating sidelines (FSK
-/// with h = 1: 0.25 clean, 0.14 on an HF recording, 0.21 gated into bursts; CWs added to a
-/// PSK: 0.12 and below).
+/// Least share of the power each tone of an FSK pair holds, with its gating sidelines, when
+/// [`tone_switching`] cannot tell (a record shorter than [`SWITCH_MIN_WINDOWS`] windows):
+/// FSK with h = 1 0.25 clean, 0.11–0.16 on a fading HF recording; CWs added to a PSK 0.12
+/// and below.
 const FSK_TONE_SHARE: f64 = 0.125;
+/// Largest correlation of the two tones' switching ([`tone_switching`]) for an FSK pair: FSK
+/// (h = 1 on fading HF, gated, 300 Bd) −0.95…−0.97; two CWs on a BPSK / QPSK −0.19…−0.51.
+const FSK_SWITCH_CORR: f64 = -0.75;
+/// [`tone_switching`] needs the record to span this many of its detrending windows.
+const SWITCH_MIN_WINDOWS: usize = 8;
+
+/// Correlation of the switching of two tones `f1`, `f2` (Hz of `z`): the power of `z` in a
+/// moving window of `1 / (f2 − f1)` (the symbol of an FSK with h = 1, half of one or less
+/// with a larger integer index) at each tone, minus its mean over 16 windows (fading and
+/// gating are slow), correlated between the tones. An FSK puts each symbol on one tone:
+/// about −1, whatever the fading. CWs added to a PSK are steady and what the PSK leaks into
+/// the two windows comes together: about 0 to −0.5. `None` when the record is shorter than
+/// [`SWITCH_MIN_WINDOWS`] detrending windows.
+fn tone_switching(z: &[sa_core::Complex32], sr: f64, f1: f64, f2: f64) -> Option<f64> {
+    let l = (sr / (f2 - f1).abs()).round().max(2.0) as usize;
+    let m = 16 * l;
+    if z.len() < SWITCH_MIN_WINDOWS * m + l {
+        return None;
+    }
+    // Power in the moving window of `l` samples at a tone (cumulative sums of the mixed z).
+    let power = |f: f64| -> Vec<f64> {
+        let w = -std::f64::consts::TAU * f / sr;
+        let mut cum = Vec::with_capacity(z.len() + 1);
+        cum.push(rustfft::num_complex::Complex64::new(0.0, 0.0));
+        for (k, v) in z.iter().enumerate() {
+            let rot = rustfft::num_complex::Complex64::from_polar(1.0, w * k as f64);
+            let s = cum[k]
+                + rustfft::num_complex::Complex64::new(f64::from(v.re), f64::from(v.im)) * rot;
+            cum.push(s);
+        }
+        (0..=z.len() - l)
+            .map(|k| (cum[k + l] - cum[k]).norm_sqr())
+            .collect()
+    };
+    // Minus the mean over `m` windows around each.
+    let detrend = |p: Vec<f64>| -> Vec<f64> {
+        let mut cum = Vec::with_capacity(p.len() + 1);
+        cum.push(0.0);
+        for &v in &p {
+            cum.push(cum[cum.len() - 1] + v);
+        }
+        (m / 2..p.len() - m / 2)
+            .map(|k| p[k] - (cum[k + m / 2] - cum[k - m / 2]) / m as f64)
+            .collect()
+    };
+    let (a, b) = (detrend(power(f1)), detrend(power(f2)));
+    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(&b) {
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    (aa > 0.0 && bb > 0.0).then(|| ab / (aa * bb).sqrt())
+}
 /// Largest level difference (dB) of the two tones of an FSK pair ([`fsk_tones`]).
 const FSK_PAIR_DB: f64 = 10.0;
 /// A carrier within this fraction of the shift of the midpoint of an FSK tone pair is the
@@ -2798,17 +2910,18 @@ pub enum RejectReason {
         /// The Br it was tested against (Bd).
         br: f64,
     },
-    /// An X² / X⁴ line pair in an occupied band many times wider than its Br
-    /// ([`MSK_WIDTH_BR`]): two signals on close carriers (two 1200 Bd BPSK 40 Hz apart: X²
-    /// lines 80 Hz apart without a centre line, a band of 1600 Hz), no MSK.
-    NotMskWidth {
+    /// An X² / X⁴ line pair whose centre is no MSK hump: the spectrum within ±1.5·Br of the
+    /// centre is less than [`MSK_CONTRAST_DB`] above the spectrum 1.5–4·Br away. Two signals
+    /// on close carriers (two 1200 Bd BPSK 40 Hz apart: X² lines 80 Hz apart without a centre
+    /// line, in a flat band of 1600 Hz), no MSK.
+    NotMskSpectrum {
         /// Br of the pair (Bd).
         br: f64,
-        /// Occupied bandwidth (Hz).
-        width: f64,
+        /// Mean power within ±1.5·Br over that 1.5–4·Br away (dB).
+        contrast_db: f64,
     },
     /// The line is at the centre of an X² / X⁴ line pair rejected by
-    /// [`RejectReason::NotMskWidth`]: the mixing product `2·f₁ + 2·f₂` of two signals on close
+    /// [`RejectReason::NotMskSpectrum`]: the mixing product `2·f₁ + 2·f₂` of two signals on close
     /// carriers, no carrier of either.
     CochannelCentre {
         /// Centre of the pair, as a carrier (Hz).
@@ -2873,10 +2986,11 @@ impl std::fmt::Display for RejectReason {
                 "line pair spaced {spacing:.3} Hz is no MSK pair (clock lines of Br {br:.3}, or \
                  not spaced N·Br/2)"
             ),
-            RejectReason::NotMskWidth { br, width } => write!(
+            RejectReason::NotMskSpectrum { br, contrast_db } => write!(
                 f,
-                "line pair implying Br {br:.3} is no MSK pair: the occupied band is {width:.1} Hz \
-                 wide (two signals on close carriers?)"
+                "line pair implying Br {br:.3} is no MSK pair: the spectrum within ±1.5·Br of its \
+                 centre is only {contrast_db:.1} dB above that 1.5–4·Br away (two signals on \
+                 close carriers?)"
             ),
             RejectReason::CochannelCentre { centre } => write!(
                 f,
@@ -3114,7 +3228,8 @@ struct Rules<'a> {
     /// The first Br confirmed by a clock feature at a lower order ([`HarmonicsResult::br_used`]):
     /// an order without sidelines of its own (PSK-8 at X⁶) still has its clock lines tested.
     seen: std::cell::Cell<Option<f64>>,
-    /// An X² / X⁴ line pair rejected as no MSK by its band ([`RejectReason::NotMskWidth`]):
+    /// An X² / X⁴ line pair rejected as no MSK by its spectrum
+    /// ([`RejectReason::NotMskSpectrum`]):
     /// two signals on close carriers, whose higher orders have a line at the pair's centre
     /// (`2·f₁ + 2·f₂` of two BPSK) that is no carrier of either: (centre, carrier spacing).
     cochannel: std::cell::Cell<Option<(f64, f64)>>,
@@ -3195,16 +3310,19 @@ impl Rules<'_> {
     /// X²: 2·Br); both its lines are clock multiples only around an odd multiple of Br/2
     /// (MSK at −3300 Hz, 1200 Bd: X² −7200 / −6000 Hz around −5.5·Br).
     fn not_msk_pair(&self, r: &HarmonicsResult, pr: &LinePair) -> Option<RejectReason> {
-        // An MSK occupies about 1.2·Br (1.1–1.2 on HF recordings, 2.5 for 50 Bd in a wide
-        // noise floor); a band many times the pair's Br is another signal: two PSK signals on
-        // carriers 40 Hz apart have X² lines `2·f₁`, `2·f₂` 80 Hz apart without a centre line
-        // too, in a band of 1600 Hz.
-        if let Some(width) = self.plain.width
-            && width > MSK_WIDTH_BR * pr.br
+        // An MSK holds its power within ±0.75·Br of its centre: its spectrum there stands
+        // well above the spectrum 1.5–4·Br away. Two PSK signals on carriers 40 Hz apart have
+        // X² lines `2·f₁`, `2·f₂` 80 Hz apart without a centre line too, but their spectrum is
+        // flat over many times that Br (0.3–1 dB; MSK 7.5 dB at 0 dB SNR, 14–33 dB above).
+        if let Some(contrast_db) = self.plain.msk_contrast(pr.carrier, pr.br)
+            && contrast_db < MSK_CONTRAST_DB
         {
             self.cochannel
                 .set(Some((pr.carrier, pr.spacing / f64::from(r.n.max(1)))));
-            return Some(RejectReason::NotMskWidth { br: pr.br, width });
+            return Some(RejectReason::NotMskSpectrum {
+                br: pr.br,
+                contrast_db,
+            });
         }
         let s = &r.spectrum;
         let tol = 4.0 * s.sample_rate / s.seg_len.max(1) as f64;
@@ -3714,9 +3832,14 @@ pub const WEAK_LINE_DB: f64 = 2.0 * HIGH_LEAD_DB;
 /// Relative tolerance of the Br of an MSK line pair against the given Br
 /// ([`Rules::not_msk_pair`]).
 const MSK_BR_TOL: f64 = 0.05;
-/// Widest occupied band of an MSK / GMSK, in units of the Br of its line pair: 1.1–1.2 on HF
-/// recordings, 2.5 for 50 Bd; two 1200 Bd BPSK 20–60 Hz apart give 13–40.
-const MSK_WIDTH_BR: f64 = 5.0;
+/// Least contrast (dB) of an MSK / GMSK hump: mean power within ±[`MSK_HUMP_BR`]·Br of the
+/// pair's centre over that [`MSK_HUMP_BR`]–[`MSK_RING_BR`]·Br away. MSK / GMSK 50–600 Bd at
+/// 0–20 dB SNR: 7.5–33 dB; two 1200 Bd BPSK 20–60 Hz apart: 0.3–1 dB.
+const MSK_CONTRAST_DB: f64 = 4.0;
+/// Half width of the MSK hump of [`MSK_CONTRAST_DB`] (units of Br; the main lobe is ±0.75·Br).
+const MSK_HUMP_BR: f64 = 1.5;
+/// Outer edge of the ring [`MSK_CONTRAST_DB`] compares the hump with (units of Br).
+const MSK_RING_BR: f64 = 4.0;
 /// A line within this fraction of the carrier spacing of the centre of a co-channel pair is
 /// their mixing product ([`RejectReason::CochannelCentre`]); the carriers themselves are ½ away.
 const COCHANNEL_CENTRE_TOL: f64 = 0.25;
@@ -4287,6 +4410,7 @@ mod tests {
             tones: Vec::new(),
             centre: Some(3000.0),
             width: None,
+            psd: Vec::new(),
             bin: 1.0,
             env: None,
             width_z: 4000.0,
@@ -4317,6 +4441,7 @@ mod tests {
             tones: Vec::new(),
             centre: Some(3000.0),
             width: None,
+            psd: Vec::new(),
             bin: 1.0,
             env: None,
             width_z: 4000.0,
