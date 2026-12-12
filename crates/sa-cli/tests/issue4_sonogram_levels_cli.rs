@@ -115,7 +115,7 @@ fn default_is_sa_scale_with_spec_auto_levels() {
         let wav = d.join(format!("{name}.wav"));
         write_wav_file(&wav, &x, sr, WavSampleFormat::Float32).unwrap();
         let png = d.join(format!("{name}.png"));
-        let mut args = vec!["sonogram", s(&wav), "-o", s(&png)];
+        let mut args = vec!["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)];
         if name == "iq" {
             args.push("--iq");
         }
@@ -163,7 +163,16 @@ fn scale_options_top_image_and_errors() {
     write_wav_file(&wav, &x, sr, WavSampleFormat::Float32).unwrap();
     let x = load(&wav);
     let png = d.join("x.png");
-    let (out, _) = ok(&["sonogram", s(&wav), "-o", s(&png), "--scale", "dbfs"]);
+    let (out, _) = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--scale",
+        "dbfs",
+    ]);
     let (top, image, unit) = parse_top(&out);
     assert_eq!(unit, "dBFS");
     assert_eq!(image, 50.0);
@@ -171,13 +180,15 @@ fn scale_options_top_image_and_errors() {
     let want = sa_analysis::levels::auto_top_db_values(&data, 50.0).unwrap();
     assert!((top - want).abs() < 0.051, "{top} vs {want}");
     // On SA's scale the same picture's Top is higher by ≈ 20·log10(k) (k ≈ 7000).
-    let (out_sa, _) = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    let (out_sa, _) = ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
     let (top_sa, _, _) = parse_top(&out_sa);
     assert!(top_sa > top + 60.0, "SA {top_sa} vs dBFS {top}");
 
     // Fixed levels on SA's scale: PNG = library rendering with those levels.
     let (out, err) = ok(&[
         "sonogram",
+        "--hop",
+        "1024",
         s(&wav),
         "-o",
         s(&png),
@@ -193,7 +204,16 @@ fn scale_options_top_image_and_errors() {
     let (data, peaks, bins) = plain(&x, p);
     assert!(std::fs::read(&png).unwrap() == png_of(&data, &peaks, bins, 60.0, 40.0, k));
     // A fixed --image with automatic Top: the Image-box rule on SA values.
-    let (out, _) = ok(&["sonogram", s(&wav), "-o", s(&png), "--image", "45"]);
+    let (out, _) = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--image",
+        "45",
+    ]);
     let (t45, i45, _) = parse_top(&out);
     assert_eq!(i45, 45.0);
     let st =
@@ -204,13 +224,24 @@ fn scale_options_top_image_and_errors() {
     );
 
     // Negative Top on SA's scale: a warning (it is almost certainly a dBFS value).
-    let (_, err) = ok(&["sonogram", s(&wav), "-o", s(&png), "--top", "-10"]);
+    let (_, err) = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--top",
+        "-10",
+    ]);
     assert!(
         err.contains("warning") && err.contains("--scale dbfs"),
         "{err}"
     );
     let (_, err) = ok(&[
         "sonogram",
+        "--hop",
+        "1024",
         s(&wav),
         "-o",
         s(&png),
@@ -222,7 +253,16 @@ fn scale_options_top_image_and_errors() {
     assert!(!err.contains("warning"), "{err}");
 
     // Unknown scale: a clean error.
-    let o = sa(&["sonogram", s(&wav), "-o", s(&png), "--scale", "linear"]);
+    let o = sa(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--scale",
+        "linear",
+    ]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && o.status.code() != Some(101), "{err}");
     assert!(
@@ -230,7 +270,16 @@ fn scale_options_top_image_and_errors() {
         "{err}"
     );
     // Case-insensitive.
-    ok(&["sonogram", s(&wav), "-o", s(&png), "--scale", "DBFS"]);
+    ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--scale",
+        "DBFS",
+    ]);
 }
 
 /// Digital silence: every pixel the bottom colour, Top 35 dB / range 41 dB (floor 0 dB);
@@ -247,7 +296,7 @@ fn digital_silence() {
     )
     .unwrap();
     let png = d.join("z.png");
-    let (out, _) = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    let (out, _) = ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
     let (top, image, _) = parse_top(&out);
     assert_eq!((top, image), (35.0, 41.0), "{out}");
     let x = load(&wav);
@@ -255,7 +304,15 @@ fn digital_silence() {
     let k = sa_level_k(&p, x.kind()) as f32;
     let (data, peaks, bins) = plain(&x, p);
     assert!(std::fs::read(&png).unwrap() == png_of(&data, &peaks, bins, 35.0, 41.0, k));
-    let (out, _) = ok(&["sonogram", s(&wav), "-o", s(&png), "--hres"]);
+    let (out, _) = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--hres",
+    ]);
     assert_eq!(parse_top(&out).0, 35.0);
     assert!(std::fs::read(&png).unwrap() == png_of(&data, &peaks, bins, 35.0, 41.0, k));
 }
@@ -276,8 +333,16 @@ fn hres_uses_plain_levels_and_sa_kernel() {
     write_wav_file(&wav, &x, sr, WavSampleFormat::Float32).unwrap();
     let x = load(&wav);
     let png = d.join("h.png");
-    let (plain_out, _) = ok(&["sonogram", s(&wav), "-o", s(&png)]);
-    let (out, _) = ok(&["sonogram", s(&wav), "-o", s(&png), "--hres"]);
+    let (plain_out, _) = ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
+    let (out, _) = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--hres",
+    ]);
     let (top, image, _) = parse_top(&out);
     assert_eq!(
         parse_top(&plain_out).0,

@@ -387,6 +387,24 @@ impl OpKind {
             complex,
         }
     }
+
+    /// `true` if the operation reads the V markers itself (a fragment, or a time range of
+    /// the record); the others process the whole record whatever the V markers. `sa op --t`
+    /// cuts the fragment first for those.
+    pub fn uses_time(self) -> bool {
+        matches!(
+            self,
+            OpKind::RemoveRect
+                | OpKind::Copy
+                | OpKind::Envelope
+                | OpKind::MfskClock
+                | OpKind::DoubleHalfWave
+                | OpKind::Acf
+                | OpKind::Ccf
+                | OpKind::IsdCorrect
+                | OpKind::PhaseDetector
+        )
+    }
 }
 
 /// Parameters of an operation; each operation reads the fields it uses (`None` → default).
@@ -1732,6 +1750,43 @@ mod tests {
             8000.0,
             "q.wav",
         )
+    }
+
+    /// `uses_time`: the operations that do not read the V markers produce the same result
+    /// with and without them (the CLI cuts the fragment first for those); the ones that do
+    /// give the fragment.
+    #[test]
+    fn uses_time_matches_apply() {
+        let s = sig();
+        let band = Selection::default().with_freq(1500.0, 2100.0);
+        let timed = band.with_time(4000, 8000);
+        let len = |k: OpKind, sel: &Selection| {
+            let mut op = Operation::new(k);
+            op.params.hz = Some(100.0);
+            op.params.sr = Some(4000.0);
+            op.apply(&s, sel, &SignalParams::default(), &no_progress)
+                .unwrap()
+                .signal
+                .info
+                .len
+        };
+        for k in [
+            OpKind::Filter,
+            OpKind::RemoveBand,
+            OpKind::ShiftDown,
+            OpKind::Invert,
+            OpKind::Limiter,
+            OpKind::Shift,
+            OpKind::Resample,
+            OpKind::RemoveDc,
+        ] {
+            assert!(!k.uses_time(), "{k:?}");
+            assert_eq!(len(k, &band), len(k, &timed), "{k:?}");
+        }
+        for k in [OpKind::Copy, OpKind::Envelope, OpKind::PhaseDetector] {
+            assert!(k.uses_time(), "{k:?}");
+            assert_eq!(len(k, &timed), 4000, "{k:?}");
+        }
     }
 
     #[test]

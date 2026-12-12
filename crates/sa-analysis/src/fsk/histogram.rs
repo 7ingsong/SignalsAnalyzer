@@ -691,6 +691,18 @@ fn median(v: &[f64]) -> f64 {
 /// only when its prominence is at least this fraction of the line's (step 1).
 pub const SNAP_NEIGHBOUR_REL: f64 = 0.1;
 
+/// Count freqs: a peak narrower than this fraction of a line's HWHM (and weaker than it) is
+/// a *spike* next to that line ([`is_spike`]).
+pub const SPIKE_REL: f64 = 0.2;
+
+/// `q` is a spike next to the line `p`: weaker than `p` and narrower than [`SPIKE_REL`] of
+/// its HWHM — the flat runs a declicked discriminator holds at intermediate values give such
+/// needle-thin peaks between the channels; real channels of one histogram have similar
+/// widths. Spikes neither limit the snapping of a marker to `p` nor count as channels.
+fn is_spike(q: &HistPeak, p: &HistPeak) -> bool {
+    q.prominence < p.prominence && q.hwhm < SPIKE_REL * p.hwhm
+}
+
 /// Count freqs: peaks below this fraction of the strongest (of the second strongest when the
 /// strongest is an idle tone over 4× it, D-32) are not considered.
 pub const COUNT_PEAK_REL: f64 = 0.01;
@@ -712,19 +724,67 @@ pub const COUNT_BINS: usize = 8192;
 /// ±5 %): Count freqs runs once more over ±[`COUNT_RETRY_MARGIN`] of the span (the snapping
 /// limit, a quarter of the finest line spacing, is unchanged).
 pub fn count_freqs_values(x: &[f32], m1: f64, m2: f64) -> Result<CountFreqs, CountFreqsError> {
-    let r = count_freqs_values_margin(x, m1, m2, COUNT_MARGIN);
+    count_freqs_values_min(x, m1, m2, MIN_GRID)
+}
+
+/// [`count_freqs_values`] accepting grids from `min_grid` (≥ 2) lines: with 2 the result of
+/// an FSK-2 discriminator output is its two levels and the shift (`grid.n` 2, `grid.step`
+/// the shift) instead of [`CountFreqsError::TooFew`]. The CLI reruns with 2 after `TooFew`
+/// to report the levels (D-32); SA's Count freqs itself (D-22) needs 4.
+pub fn count_freqs_values_min(
+    x: &[f32],
+    m1: f64,
+    m2: f64,
+    min_grid: usize,
+) -> Result<CountFreqs, CountFreqsError> {
+    let min_grid = min_grid.max(2);
+    let r = count_freqs_values_margin(x, m1, m2, COUNT_MARGIN, min_grid);
     // Only when the nearest line is on the inner side of the marker: no line was found
     // outside it, where the cut-off one would be (a line outside but too far stays an error).
     let lower = m1.min(m2);
     let cut_off = matches!(r, Err(CountFreqsError::NotOnLine { value, nearest, .. })
         if nearest.is_none_or(|l| if value == lower { l > value } else { l < value }));
     if cut_off {
-        let wide = count_freqs_values_margin(x, m1, m2, COUNT_RETRY_MARGIN);
+        let wide = count_freqs_values_margin(x, m1, m2, COUNT_RETRY_MARGIN, min_grid);
         if wide.is_ok() {
             return wide;
         }
     }
     r
+}
+
+/// [`fsk2_levels`]: a line outside the markers holding at least this fraction of the weaker
+/// level's dwell mass makes the pair no FSK-2.
+pub const FSK2_OUTER_REL: f64 = 0.2;
+
+/// The FSK-2 answer of `sa count-freqs` (D-32) when SA's grid of 4…400 is too few: the two
+/// levels and the shift ([`count_freqs_values_min`] with 2 lines), accepted only when the
+/// dwell histogram over two marker spans on each side has no other strong line (at least
+/// [`FSK2_OUTER_REL`] of the weaker level's mass, beyond a quarter span from the markers) —
+/// markers on two neighbouring lines of a 4-FSK stay an error. `None`: no FSK-2, or a level
+/// not found in the wide histogram (the check cannot be made).
+pub fn fsk2_levels(x: &[f32], m1: f64, m2: f64) -> Option<CountFreqs> {
+    let c = count_freqs_values_min(x, m1, m2, 2)
+        .ok()
+        .filter(|c| c.grid.n == 2)?;
+    let (a, b) = (c.markers.0.min(c.markers.1), c.markers.0.max(c.markers.1));
+    let span = b - a;
+    let range = (a - 2.0 * span, b + 2.0 * span);
+    let h = dwell_histogram(x, range, 4096, span / (4.0 * MAX_GRID as f64));
+    let sigma = (span / h.bin_width() / 50.0).max(0.75);
+    let peaks = find_peaks(&h, range, sigma, COUNT_PEAK_REL);
+    let level = |f: f64| {
+        peaks
+            .iter()
+            .filter(|p| (p.pos - f).abs() < 0.25 * span)
+            .map(|p| p.mass)
+            .fold(0.0, f64::max)
+    };
+    let weaker = level(a).min(level(b));
+    let outer = peaks.iter().any(|p| {
+        (p.pos < a - 0.25 * span || p.pos > b + 0.25 * span) && p.mass >= FSK2_OUTER_REL * weaker
+    });
+    (weaker > 0.0 && !outer).then_some(c)
 }
 
 /// Count freqs searches peaks over the markers ± this fraction of their span.
@@ -739,6 +799,7 @@ fn count_freqs_values_margin(
     m1: f64,
     m2: f64,
     margin: f64,
+    min_grid: usize,
 ) -> Result<CountFreqs, CountFreqsError> {
     let (a, b) = (m1.min(m2), m1.max(m2));
     if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
@@ -748,7 +809,7 @@ fn count_freqs_values_margin(
     let bins = (COUNT_BINS as f64 * (1.0 + 2.0 * margin)) as usize;
     let step = (b - a) / (4.0 * MAX_GRID as f64);
     let h = dwell_histogram(x, (a - m, b + m), bins, step);
-    let first = count_freqs_margin(&h, m1, m2, margin);
+    let first = count_freqs_margin(&h, m1, m2, margin, min_grid);
     // Pass 2: line positions from the cores of the dwells only. Every sample is assigned to
     // the nearest significant line (within 35 % of the distance to its neighbour); of each run
     // of samples on one line only the middle half is kept — the run edges carry the tails of
@@ -814,7 +875,7 @@ fn count_freqs_values_margin(
     // The second pass refines a clear first answer (same N), and replaces a failed or
     // ambiguous one; a different, unambiguous first answer is kept (dense grids can lose
     // lines in the cores when the samples jitter across the assignment limits).
-    match (count_freqs_margin(&h2, m1, m2, margin), &first) {
+    match (count_freqs_margin(&h2, m1, m2, margin, min_grid), &first) {
         (Ok(mut c), Ok(f)) if c.grid.n == f.grid.n || !f.alternatives.is_empty() => {
             // Keep the first pass's warnings for the same grid (the cores may lose weak
             // lines between the channels).
@@ -886,6 +947,17 @@ pub fn select_grid(
     pb: f64,
     tol_abs: f64,
 ) -> Result<(GridFit, Vec<usize>), CountFreqsError> {
+    select_grid_min(peaks, pa, pb, tol_abs, MIN_GRID)
+}
+
+/// [`select_grid`] accepting grids from `min_grid` lines.
+fn select_grid_min(
+    peaks: &[HistPeak],
+    pa: f64,
+    pb: f64,
+    tol_abs: f64,
+    min_grid: usize,
+) -> Result<(GridFit, Vec<usize>), CountFreqsError> {
     // Every acceptable grid; the answer is the smallest N whose absolute residual is close
     // to the best one (a finer grid that also fits has the same absolute residual; a coarser
     // wrong grid that merely tolerates the lines fits worse).
@@ -917,7 +989,7 @@ pub fn select_grid(
     else {
         return Err(CountFreqsError::TooMany);
     };
-    if g.n < MIN_GRID {
+    if g.n < min_grid {
         return Err(CountFreqsError::TooFew(g.n));
     }
     let alternatives: Vec<usize> = accepted
@@ -937,7 +1009,7 @@ pub fn select_grid(
 
 /// Count freqs on a histogram (module docs).
 pub fn count_freqs(h: &Histogram, m1: f64, m2: f64) -> Result<CountFreqs, CountFreqsError> {
-    count_freqs_margin(h, m1, m2, COUNT_MARGIN)
+    count_freqs_margin(h, m1, m2, COUNT_MARGIN, MIN_GRID)
 }
 
 /// [`count_freqs`] with peaks searched over the markers ± `margin` of their span.
@@ -946,6 +1018,7 @@ fn count_freqs_margin(
     m1: f64,
     m2: f64,
     margin: f64,
+    min_grid: usize,
 ) -> Result<CountFreqs, CountFreqsError> {
     let (a, b) = (m1.min(m2), m1.max(m2));
     let bw = h.bin_width();
@@ -970,17 +1043,27 @@ fn count_freqs_margin(
     // The finest spacing of adjacent lines bounds the grid step from above: a marker never
     // snaps by more than a quarter of it, so it cannot jump over a channel that is missing
     // from the histogram (an idle tone can leave the rare channels below every floor) onto
-    // the next line — that would be a confident wrong grid (D-32).
-    let finest = sig
-        .windows(2)
-        .map(|w| w[1].pos - w[0].pos)
-        .fold(f64::INFINITY, f64::min);
+    // the next line — that would be a confident wrong grid (D-32). Only lines that are not
+    // spikes next to the marker's line count ([`is_spike`]): the held values of a declicked
+    // discriminator make needle-thin peaks between the channels that would shrink every limit
+    // to a fraction of a hertz.
+    let finest_for = |p: &HistPeak| {
+        let real: Vec<f64> = sig
+            .iter()
+            .filter(|q| !is_spike(q, p))
+            .map(|q| q.pos)
+            .collect();
+        real.windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(f64::INFINITY, f64::min)
+    };
     // Snap the markers to the nearest line, within 25 % of the distance from that line to
     // its neighbouring line (at least 4 bins): relative to the step, not to the span, so a
     // marker never jumps to the next channel of a dense grid. Only neighbours of at least
     // [`SNAP_NEIGHBOUR_REL`] of the line's prominence set that distance (a weak bump of the
     // transitions next to a strong line must not shrink the limit to nothing), but the limit
-    // never exceeds half the distance to the nearest peak of any strength.
+    // never exceeds half the distance to the nearest peak of any strength. A marker within
+    // the line's own half width (HWHM) is on it, whatever these limits (D-32).
     let within = |lines: &[HistPeak], m: f64| -> Option<f64> {
         let (i, p) = lines
             .iter()
@@ -989,19 +1072,23 @@ fn count_freqs_margin(
         let dn = lines
             .iter()
             .enumerate()
-            .filter(|(j, q)| *j != i && q.prominence >= SNAP_NEIGHBOUR_REL * p.prominence)
+            .filter(|(j, q)| {
+                *j != i && q.prominence >= SNAP_NEIGHBOUR_REL * p.prominence && !is_spike(q, p)
+            })
             .map(|(_, q)| (q.pos - p.pos).abs())
             .fold(f64::INFINITY, f64::min);
         let d_any = peaks
             .iter()
+            .filter(|q| !is_spike(q, p))
             .map(|q| (q.pos - p.pos).abs())
             .filter(|d| *d > 0.0)
             .fold(f64::INFINITY, f64::min);
         let snap = (0.25 * dn)
-            .min(0.25 * finest)
+            .min(0.25 * finest_for(p))
             .min(0.5 * (b - a))
             .min(0.5 * d_any)
-            .max(4.0 * bw);
+            .max(4.0 * bw)
+            .max(p.hwhm.min(0.25 * dn).min(0.5 * d_any));
         ((p.pos - m).abs() <= snap).then_some(p.pos)
     };
     let (s_lo, s_hi) = (sig[0].pos, sig[sig.len() - 1].pos);
@@ -1030,10 +1117,14 @@ fn count_freqs_margin(
         return Err(CountFreqsError::MarkersTooClose);
     }
     let tol = 4.0 * bw;
+    // Spikes next to both extreme channels' lines are not channels ([`is_spike`]).
+    let marker_line = |m: f64| peaks.iter().find(|p| p.pos == m).copied();
+    let (la, lb) = (marker_line(pa), marker_line(pb));
     let between: Vec<HistPeak> = peaks
         .iter()
         .copied()
         .filter(|p| p.pos >= pa - tol && p.pos <= pb + tol)
+        .filter(|p| !(la.is_some_and(|l| is_spike(p, &l)) && lb.is_some_and(|l| is_spike(p, &l))))
         .collect();
     // The line tolerance from the significant lines' widths (weak bumps are narrow).
     let sig_between: Vec<HistPeak> = between
@@ -1052,7 +1143,7 @@ fn count_freqs_margin(
         }
     }
     lines.sort_by(|x, y| x.pos.total_cmp(&y.pos));
-    let (mut g, mut alternatives) = select_grid(&lines, pa, pb, tol_abs)?;
+    let (mut g, mut alternatives) = select_grid_min(&lines, pa, pb, tol_abs, min_grid)?;
     // A grid of 2M − 1 whose odd channels hold few lines (at most a quarter as many as the
     // even ones) that sit off their channels (mean offset ≥ 0.1 step) is the grid of M with
     // stray lines between the channels, when M fits the even channels' lines: M is the
@@ -1225,6 +1316,52 @@ mod tests {
         assert!(g41.mass_fit < 0.97);
         let g161 = evaluate_grid(&c.peaks, c.markers.0, c.markers.1, 161, c.tolerance);
         assert!(g161.mass_fit > 0.99);
+    }
+
+    /// D-32: needle-thin spikes between two wide FSK-2 lines (the flat runs of a declicked
+    /// discriminator) neither block the snapping of markers a fraction of a line width off
+    /// nor count as channels; with `min_grid` 2 the answer is the two levels and the shift.
+    #[test]
+    fn spikes_do_not_block_snapping_fsk2_levels() {
+        let mut x = clusters(&[1000.0, 1170.0], 3000, 2.5);
+        for l in [1003.0, 1012.0, 1158.0, 1166.0] {
+            x.extend(clusters(&[l], 25, 0.01));
+        }
+        // Marker 1 0.4 off its line (inside the spikes' snap limit before), marker 2 5 off.
+        let e = count_freqs_values(&x, 1000.4, 1175.0).unwrap_err();
+        assert_eq!(e, CountFreqsError::TooFew(2), "{e}");
+        let c = count_freqs_values_min(&x, 1000.4, 1175.0, 2).unwrap();
+        assert_eq!(c.grid.n, 2, "{c:?}");
+        assert!((c.grid.step - 170.0).abs() < 1.5, "{c:?}");
+        assert!((c.markers.0 - 1000.0).abs() < 1.0, "{c:?}");
+        assert!((c.markers.1 - 1170.0).abs() < 1.0, "{c:?}");
+        // A marker far off a line still fails, naming the nearest line.
+        let e = count_freqs_values_min(&x, 1000.4, 1140.0, 2).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                CountFreqsError::NotOnLine { marker: 2, .. } | CountFreqsError::NoLines
+            ),
+            "{e:?}"
+        );
+        let c = fsk2_levels(&x, 1000.4, 1175.0).expect("FSK-2");
+        assert!((c.grid.step - 170.0).abs() < 1.5, "{c:?}");
+    }
+
+    /// D-32: markers on two neighbouring lines of a 4-FSK are no FSK-2 (the outer lines are
+    /// as strong), alone the same two lines are.
+    #[test]
+    fn fsk2_levels_reject_an_inner_pair() {
+        let four = clusters(&[1000.0, 1200.0, 1400.0, 1600.0], 2000, 3.0);
+        assert!(fsk2_levels(&four, 1000.0, 1200.0).is_none());
+        assert!(fsk2_levels(&four, 1200.0, 1400.0).is_none());
+        let two = clusters(&[1000.0, 1200.0], 2000, 3.0);
+        let c = fsk2_levels(&two, 1002.0, 1198.0).expect("FSK-2");
+        assert!((c.grid.step - 200.0).abs() < 1.0, "{c:?}");
+        // A weak outer bump (a few % of a level) does not veto it.
+        let mut x = two.clone();
+        x.extend(clusters(&[1500.0], 40, 3.0));
+        assert!(fsk2_levels(&x, 1000.0, 1200.0).is_some());
     }
 
     #[test]

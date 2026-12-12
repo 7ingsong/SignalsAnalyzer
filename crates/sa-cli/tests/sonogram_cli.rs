@@ -425,6 +425,8 @@ fn raw_input_and_errors() {
         s(&png),
         "--fft",
         "256",
+        "--hop",
+        "256",
     ]);
     assert!(text.contains("Wrote 63x129 sonogram"), "{text}");
     assert_eq!(png_size(&std::fs::read(&png).unwrap()), (63, 129));
@@ -468,6 +470,8 @@ fn raw_input_and_errors() {
     // Negative top and image 0 work.
     ok(&[
         "sonogram",
+        "--hop",
+        "1024",
         s(&wav),
         "-o",
         s(&png),
@@ -478,7 +482,7 @@ fn raw_input_and_errors() {
     ]);
     // Source never modified.
     let before = std::fs::read(&wav).unwrap();
-    ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
     assert_eq!(std::fs::read(&wav).unwrap(), before);
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -554,7 +558,16 @@ fn weak_recording_auto_level() {
 
     // CLI without --top: byte-identical to the automatic level, reported as auto.
     let png = d.join("auto.png");
-    let text = ok(&["sonogram", s(&wav), "-o", s(&png), "--scale", "dbfs"]);
+    let text = ok(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--scale",
+        "dbfs",
+    ]);
     assert!(text.contains("(auto)"), "{text}");
     assert!(
         std::fs::read(&png).unwrap() == expected_png(&samples, &o(top)),
@@ -565,6 +578,8 @@ fn weak_recording_auto_level() {
     let png0 = d.join("top0.png");
     let text = ok(&[
         "sonogram",
+        "--hop",
+        "1024",
         s(&wav),
         "-o",
         s(&png0),
@@ -590,7 +605,7 @@ fn sa_scale_is_the_default() {
     let wav = d.join("tone.wav");
     write_wav_file(&wav, &samples, sr, WavSampleFormat::Float32).unwrap();
     let png = d.join("sa.png");
-    let text = ok(&["sonogram", s(&wav), "-o", s(&png)]);
+    let text = ok(&["sonogram", "--hop", "1024", s(&wav), "-o", s(&png)]);
     assert!(text.contains("dB (SA) (auto)"), "{text}");
     let p = sa_dsp::StftParams {
         fft_size: 1024,
@@ -630,10 +645,28 @@ fn sa_scale_is_the_default() {
     );
     assert!(fails(&["sonogram", s(&wav), "-o", s(&png), "--scale", "x"]).contains("scale"));
     // A negative --top on SA's scale is probably an old dBFS value: a warning, still drawn.
-    let o = sa(&["sonogram", s(&wav), "-o", s(&png), "--top", "-20"]);
+    let o = sa(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--top",
+        "-20",
+    ]);
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("--scale dbfs"));
-    let o = sa(&["sonogram", s(&wav), "-o", s(&png), "--top", "60"]);
+    let o = sa(&[
+        "sonogram",
+        "--hop",
+        "1024",
+        s(&wav),
+        "-o",
+        s(&png),
+        "--top",
+        "60",
+    ]);
     assert!(String::from_utf8_lossy(&o.stderr).is_empty());
     std::fs::remove_dir_all(&d).unwrap();
 }

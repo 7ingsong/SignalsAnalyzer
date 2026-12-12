@@ -556,7 +556,7 @@ pub fn load_with(
                 ),
                 ("Channels in file".into(), f.channels.to_string()),
                 ("Bits per sample".into(), f.bits_per_sample.to_string()),
-                ("Chunks".into(), f.chunks.join(", ")),
+                ("Chunks".into(), f.chunks_summary()),
             ];
             let sig = w.read_segment_with_progress(sel, segment, &mut progress)?;
             let sel_json = match sel {
