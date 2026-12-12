@@ -2081,10 +2081,10 @@ impl PhasePlaneWin {
                 let st = &r.stats;
                 let lock = |b: bool| if b { "locked" } else { "NOT locked" };
                 let mut t = format!(
-                    "Br = {:.4} Bd\nMER {:.2} dB, EVM {:.2} %, S/N {:.2} dB\ncarrier {} \
+                    "Br = {:.4} Bd\n{}, EVM {:.2} %, S/N {:.2} dB\ncarrier {} \
                      ({:.2})\nclock {} ({:.1} dB)\nsymbols {}",
                     st.final_br,
-                    st.mer_db,
+                    mer_text(st.mer_db, st.mer_floor),
                     st.evm_pct,
                     st.snr_db,
                     lock(st.carrier_locked),
@@ -2286,8 +2286,28 @@ pub fn density_image(
     egui::ColorImage::new([size, size], pixels)
 }
 
+/// The MER of the status-bar tooltip (P-20): at the floor of the decision-free estimate
+/// (`mer_floor`: noise, or no constellation found) `MER < −10 dB (no constellation found)`
+/// instead of a measured-looking `MER −10.00 dB`.
+fn mer_text(mer_db: f64, mer_floor: bool) -> String {
+    if mer_floor {
+        "MER < −10 dB (no constellation found)".into()
+    } else {
+        format!("MER {mer_db:.2} dB")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mer_text_at_the_floor() {
+        assert_eq!(super::mer_text(12.345, false), "MER 12.35 dB");
+        assert_eq!(
+            super::mer_text(-10.0, true),
+            "MER < −10 dB (no constellation found)"
+        );
+    }
+
     use super::*;
 
     /// N1: a new result (same symbol count) replaces the cached points, histogram and bit

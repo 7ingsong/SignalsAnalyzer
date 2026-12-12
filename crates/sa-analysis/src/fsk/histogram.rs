@@ -761,7 +761,8 @@ pub const FSK2_OUTER_REL: f64 = 0.2;
 /// levels and the shift ([`count_freqs_values_min`] with 2 lines), accepted only when the
 /// dwell histogram over two marker spans on each side has no other strong line (at least
 /// [`FSK2_OUTER_REL`] of the weaker level's mass, beyond a quarter span from the markers) —
-/// markers on two neighbouring lines of a 4-FSK stay an error. `None`: no FSK-2.
+/// markers on two neighbouring lines of a 4-FSK stay an error. `None`: no FSK-2, or a level
+/// not found in the wide histogram (the check cannot be made).
 pub fn fsk2_levels(x: &[f32], m1: f64, m2: f64) -> Option<CountFreqs> {
     let c = count_freqs_values_min(x, m1, m2, 2)
         .ok()
@@ -783,7 +784,7 @@ pub fn fsk2_levels(x: &[f32], m1: f64, m2: f64) -> Option<CountFreqs> {
     let outer = peaks.iter().any(|p| {
         (p.pos < a - 0.25 * span || p.pos > b + 0.25 * span) && p.mass >= FSK2_OUTER_REL * weaker
     });
-    (weaker <= 0.0 || !outer).then_some(c)
+    (weaker > 0.0 && !outer).then_some(c)
 }
 
 /// Count freqs searches peaks over the markers ± this fraction of their span.

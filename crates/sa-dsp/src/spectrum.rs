@@ -361,9 +361,10 @@ impl PowerSpectrum {
 
     /// The peak list of `sa measure spectrum` (SP-2): [`PowerSpectrum::peaks_by`] without
     /// the junk a reader does not want first —
-    /// * bins within [`PowerSpectrum::edge_guard_hz`] of 0 Hz (DC offset, sub-audio drift) and
-    ///   of the Nyquist edges (anti-alias filter skirts) are skipped, also inside a given
-    ///   `band` that reaches them;
+    /// * bins within [`PowerSpectrum::edge_guard_hz`] of the Nyquist edges (anti-alias filter
+    ///   skirts) and, for a real signal, of 0 Hz (DC offset, sub-audio drift) are skipped,
+    ///   also inside a given `band` that reaches them — an I/Q signal keeps its 0 Hz line (the
+    ///   carrier tuned to the centre, or LO leakage: a line either way);
     /// * with level ranking only peaks with a positive prominence count (a bin that is no
     ///   higher than its surroundings is not a line);
     /// * a *sub-peak* of an accepted stronger peak — no dip of at least [`SUB_PEAK_DIP_DB`]
@@ -379,7 +380,7 @@ impl PowerSpectrum {
         let nyq = self.sample_rate / 2.0;
         let keep = |f: f64| match self.kind {
             SignalKind::Real => f >= guard && f <= nyq - guard,
-            SignalKind::Complex => f.abs() >= guard && f.abs() <= nyq - guard,
+            SignalKind::Complex => f.abs() <= nyq - guard,
         };
         let min_prom = match ranking {
             PeakRanking::Prominence => DEFAULT_MIN_PROMINENCE_DB,
@@ -737,6 +738,33 @@ mod tests {
         );
         assert!((o.x10_db.1 - o.x10_db.0 - 1000.0).abs() < 20.0, "{o:?}");
         assert!(s.occupied_bandwidth(Some((100.0, 100.5))).is_none());
+    }
+
+    /// An I/Q signal keeps its 0 Hz line (a carrier at the centre), a real one skips DC.
+    #[test]
+    fn clean_peaks_keep_iq_dc_line() {
+        let sr = 8000.0;
+        let n = 8000 * 4;
+        let dc = sa_gen::complex_tone(sr, n, 0.0, 0.3);
+        let side = sa_gen::complex_tone(sr, n, 700.0, 0.05);
+        let z: Vec<Complex<f32>> = dc
+            .as_complex()
+            .unwrap()
+            .iter()
+            .zip(side.as_complex().unwrap().iter())
+            .map(|(a, b)| a + b)
+            .collect();
+        let s = welch(
+            &Samples::Complex(z.into()),
+            (0, n),
+            sr,
+            &params(8192, WindowKind::BlackmanHarris),
+            &no_progress,
+        )
+        .unwrap();
+        let p = s.clean_peaks(2, None, PeakRanking::Level);
+        assert!(p[0].freq.abs() < 1.0, "{p:?}");
+        assert!(p.iter().any(|q| (q.freq - 700.0).abs() < 1.0), "{p:?}");
     }
 
     #[test]

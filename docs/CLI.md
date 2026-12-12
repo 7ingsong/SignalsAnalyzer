@@ -135,7 +135,8 @@ frequency).
 
 Without `--hop` the Shear is automatic: about 1024 columns over the record (at most
 `--max-width`), between SizeFFT/8 and SizeFFT (the report prints `hop N auto`); `--hop N`
-fixes it. `--f LO:HI` draws only the rows of that band (a vertical zoom; the report gives the
+fixes it. Before, the default hop was SizeFFT: scripts that need the old picture of a short
+record pass `--hop <fft>` (e.g. `--hop 1024`). `--f LO:HI` draws only the rows of that band (a vertical zoom; the report gives the
 bins and their frequency range). `-o /dev/null` prints the report without writing a PNG.
 
 ```sh
@@ -214,7 +215,7 @@ sa measure spectrum env.wav --fft 65536 --avg max --peaks 5 --csv s.csv
 
 `measure spectrum` options: `--fft` (up to 1048576), `--zero-pad`, `--win`, `--overlap`,
 `--avg mean|max`, `--peaks N`, `--rank prominence|level`, `--csv FILE` (the whole spectrum as
-`freq_hz,level_db`). The peak list skips DC (below 2 Hz, at least 4 bins) and the Nyquist
+`freq_hz,level_db`). The peak list skips DC of a real signal (below 2 Hz, at least 4 bins; an I/Q signal keeps its 0 Hz line, the centre carrier or LO leakage) and the Nyquist
 edge, lists a weaker peak only when the spectrum dips at least 3 dB between it and a stronger
 one (no sub-peaks of one line) and, with `--rank level`, only peaks with a positive
 prominence. The report also gives the occupied bandwidth of the band (`--f`, else the whole

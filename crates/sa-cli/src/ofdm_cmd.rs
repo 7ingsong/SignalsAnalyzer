@@ -1320,9 +1320,13 @@ mod tests {
         )
         .unwrap();
         let o = run(&["ofdm", "pseudo", n.to_str().unwrap(), "--f", "300:2800"]);
-        if let Ok(o) = o {
-            assert!(o.contains("WEAK / IMPLAUSIBLE"), "{o}");
-            assert!(o.contains("warning: weak comb"), "{o}");
+        // Noise: either a comb flagged weak, or no comb at all — never a plausible result.
+        match o {
+            Ok(o) => {
+                assert!(o.contains("WEAK / IMPLAUSIBLE"), "{o}");
+                assert!(o.contains("warning: weak comb"), "{o}");
+            }
+            Err(e) => assert!(e.to_string().contains("comb"), "{e:#}"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }

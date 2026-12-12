@@ -257,25 +257,35 @@ fn demod_band_option() {
         seed: 5,
     };
     let f2 = wav(&d, "fsk.wav", &sa_gen::fsk(&fp), sr);
-    let o = sa(&[
-        "demod",
-        "fsk2",
+    let pd = d.join("pd.wav");
+    ok(&[
+        "op",
+        "phase-detector",
         s(&f2),
         "--f",
         "1000:2000",
-        "--br",
-        "100",
-        "--lo",
-        "1300",
-        "--hi",
-        "1700",
+        "br=100",
+        "n_ary=2",
+        "-o",
+        s(&pd),
     ]);
+    let dm = ["--br", "100", "--lo", "1300", "--hi", "1700"];
+    let mut args = vec!["demod", "fsk2", s(&pd)];
+    args.extend(dm);
+    let a = ok(&args);
+    let mut args = vec!["demod", "fsk2", s(&f2), "--f", "1000:2000"];
+    args.extend(dm);
+    let o = sa(&args);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("Phase detector"),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    // The same bits and levels as the explicit chain.
+    let b = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(a, b);
+    assert!(b.contains("400 bits") && b.contains("1700.000:"), "{b}");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -392,7 +402,12 @@ fn sonogram_band_auto_hop_and_discard() {
         "{t}"
     );
     let e = fails(&["sonogram", s(&f), "--f", "5000:6000", "-o", s(&png)]);
-    assert!(e.contains("no FFT bins"), "{e}");
+    assert!(e.contains("no FFT bin"), "{e}");
+    // A band holding a single bin (1000 Hz = bin 128) is one row.
+    let t = ok(&["sonogram", s(&f), "--f", "998:1002", "-o", "/dev/null"]);
+    assert!(t.contains("x1 sonogram"), "{t}");
+    let e = fails(&["sonogram", s(&f), "--f", "1001:1003", "-o", "/dev/null"]);
+    assert!(e.contains("no FFT bin"), "{e}");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -450,5 +465,28 @@ fn bits_view_none_and_weak() {
     std::fs::write(&f, &bits).unwrap();
     let t = ok(&["bits", "view", s(&f)]);
     assert!(t.contains("Suggested row widths: none"), "{t}");
+    // 45-bit frames: only an 8-bit sync repeats (the rest random) — a weak width; the whole
+    // frame repeated — a strong one.
+    let sync = "10110011";
+    let framed: String = bits
+        .as_bytes()
+        .chunks(37)
+        .take(100)
+        .map(|c| format!("{sync}{}", std::str::from_utf8(c).unwrap()))
+        .collect();
+    std::fs::write(&f, &framed).unwrap();
+    let t = ok(&["bits", "view", s(&f)]);
+    let line = t
+        .lines()
+        .find(|l| l.contains("Suggested row widths:"))
+        .unwrap_or_default();
+    assert!(
+        line.contains("widths: 45 (") && line.contains(", weak)"),
+        "{t}"
+    );
+    let frame = &bits[..45];
+    std::fs::write(&f, frame.repeat(100)).unwrap();
+    let t = ok(&["bits", "view", s(&f)]);
+    assert!(t.contains("Suggested row widths: 45 (1.00),"), "{t}");
     std::fs::remove_dir_all(&d).ok();
 }

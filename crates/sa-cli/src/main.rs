@@ -2150,9 +2150,9 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
             let k0 = (0..all_bins).find(|&k| bin_freq(k as f64) >= lo);
             let k1 = (0..all_bins).rev().find(|&k| bin_freq(k as f64) <= hi);
             match (k0, k1) {
-                (Some(k0), Some(k1)) if k1 > k0 => (k0, k1 + 1),
+                (Some(k0), Some(k1)) if k1 >= k0 => (k0, k1 + 1),
                 _ => bail!(
-                    "--f {lo}:{hi}: no FFT bins in the band (the sonogram spans {:.3}…{:.3} Hz, \
+                    "--f {lo}:{hi}: no FFT bin in the band (the sonogram spans {:.3}…{:.3} Hz, \
                      {:.4} Hz/bin)",
                     bin_freq(0.0),
                     bin_freq((all_bins - 1) as f64),
@@ -2165,29 +2165,26 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
     let pool = cols.div_ceil(a.max_width.max(1)).max(1);
     let factor = (k1 - k0).div_ceil(a.max_height.max(1)).max(1);
     let spec = stft.compute_all(&sig.samples, pool);
-    let cropped: Vec<f32>;
-    let (full, full_bins) = if (k0, k1) == (0, all_bins) {
-        (&spec.data, spec.bins)
+    // The column peaks (ALC) of the shown rows, then the rows (moved, not copied, when
+    // neither cropped nor pooled).
+    let (full, full_bins, col_peaks) = if (k0, k1) == (0, all_bins) {
+        (spec.data, spec.bins, spec.peaks)
     } else {
-        cropped = spec
+        let cropped: Vec<f32> = spec
             .data
             .chunks(spec.bins.max(1))
             .flat_map(|col| col[k0..k1].iter().copied())
             .collect();
-        (&cropped, k1 - k0)
+        let peaks = cropped
+            .chunks(k1 - k0)
+            .map(|c| c.iter().copied().fold(sa_dsp::FLOOR_DB, f32::max))
+            .collect();
+        (cropped, k1 - k0, peaks)
     };
     let (data, bins) = if factor > 1 {
-        pool_bins(full, full_bins, factor)
+        pool_bins(&full, full_bins, factor)
     } else {
-        (full.clone(), full_bins)
-    };
-    // The column peaks (ALC) of the shown rows.
-    let col_peaks: Vec<f32> = if full_bins == spec.bins {
-        spec.peaks.clone()
-    } else {
-        full.chunks(full_bins.max(1))
-            .map(|c| c.iter().copied().fold(sa_dsp::FLOOR_DB, f32::max))
-            .collect()
+        (full, full_bins)
     };
     let k = sa_dsp::level::sa_level_k(&params, sig.samples.kind()) as f32;
     if let Some(t) = a.top
