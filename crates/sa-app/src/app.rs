@@ -92,6 +92,8 @@ mod u27_tester_tests;
 #[cfg(test)]
 mod u27_tests;
 #[cfg(test)]
+mod u28_u30_tester_tests;
+#[cfg(test)]
 mod u30_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
