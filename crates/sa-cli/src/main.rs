@@ -1140,6 +1140,11 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 "msk_like": r.msk_like,
                 "orders": r.orders,
                 "br": r.result.as_ref().and_then(|x| x.br),
+                "result_br": r.br,
+                "sidelines_unconfirmed": r.sidelines_unconfirmed,
+                "fsk_like": r.fsk_like,
+                "plain_comb": r.plain_comb,
+                "verdict": r.verdict(),
                 "sidelines": r.result.as_ref().and_then(|x| x.sidelines),
                 "advice": r.advice(),
                 "confidence": r.confidence,
@@ -1152,13 +1157,44 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
             return Ok(());
         }
         for o in &r.orders {
-            print_line(out, o.n, &o.line)?;
+            let suggested = r.order == Some(o.n);
+            let msk = r
+                .msk_like
+                .filter(|_| r.result.as_ref().is_some_and(|x| x.n == o.n));
+            match (msk, &o.line) {
+                // One line of the MSK pair is no carrier: print the pair.
+                (Some(p), _) => writeln!(
+                    out,
+                    "  X^{}: line pair {:.4} / {:.4} Hz without a centre line (MSK/GMSK-like) \
+                     → centre Fc {:.6} Hz",
+                    o.n, p.lines.0, p.lines.1, p.carrier
+                )?,
+                // The order's strongest line, but not the suggestion.
+                (None, Some(l)) if !suggested => writeln!(
+                    out,
+                    "  X^{}: line {:.4} Hz (÷{} = {:.6} Hz), SNR {:.1} dB, share {:.3}{}",
+                    o.n,
+                    l.freq_n,
+                    o.n,
+                    l.carrier,
+                    l.snr_db,
+                    l.share,
+                    if l.clear {
+                        "  (not taken)"
+                    } else {
+                        "  (no clear line)"
+                    }
+                )?,
+                _ => print_line(out, o.n, &o.line)?,
+            }
             print_candidates(
                 out,
                 o.n,
                 &o.candidates,
                 o.centre.filter(|_| o.centre_clock),
                 o.br_used,
+                None,
+                Some((&r, suggested)),
             )?;
         }
         match r.n_ary {
@@ -1168,6 +1204,9 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 r.qam_note(),
                 r.carrier.unwrap_or(f64::NAN)
             )?,
+            None if r.msk_like.is_some() || r.fsk_like.is_some() => {
+                writeln!(out, "{}", r.verdict())?
+            }
             None => writeln!(
                 out,
                 "No clear line for N = 2…16 (not PSK/QAM, or select the band)"
@@ -1179,12 +1218,20 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
         for reason in r.reasons() {
             writeln!(out, "  {reason}")?;
         }
-        if let Some(br) = r.result.as_ref().and_then(|x| x.br) {
-            writeln!(out, "Sidelines: Br = {br:.6} Bd")?;
+        if let Some(b) = r.br {
+            writeln!(out, "{b}")?;
+        }
+        if let Some(d) = r.sidelines_unconfirmed {
+            writeln!(
+                out,
+                "Sidelines {d:.3} Hz apart: no clock feature of the signal confirms this as Br \
+                 (periodic data or a spur)"
+            )?;
         }
         if let Some(adv) = r.advice() {
             writeln!(out, "{adv}")?;
         }
+        writeln!(out, "Verdict: {}", r.verdict())?;
         return Ok(());
     }
     let p = HarmonicsParams {
@@ -1209,8 +1256,40 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
         r.spectrum.df
     )?;
     print_line(out, r.n, &r.line)?;
-    if let (Some((lo, hi)), Some(br)) = (r.sidelines, r.br) {
-        writeln!(out, "  sidelines {lo:.4} / {hi:.4} Hz → Br = {br:.6} Bd")?;
+    // The line is the comb member nearest the band centre, not the strongest peak.
+    if let Some(c) = r.candidates.first()
+        && r.line.is_some()
+        && !c.chosen
+    {
+        writeln!(
+            out,
+            "    (the comb line nearest the band centre; the strongest is {:.4} Hz → Fc {:.6} Hz)",
+            c.freq_n, c.carrier
+        )?;
+    }
+    if let (Some((lo, hi)), Some(d)) = (r.sidelines, r.br) {
+        // Sidelines are a Br only when a clock feature confirms them (a comb of periodic
+        // data has symmetric pairs at any multiple of its frame rate).
+        if r.br_used.is_some_and(|b| (b - d).abs() <= 2e-3 * b.max(d)) {
+            writeln!(out, "  sidelines {lo:.4} / {hi:.4} Hz → Br = {d:.6} Bd")?;
+        } else {
+            writeln!(
+                out,
+                "  sidelines {lo:.4} / {hi:.4} Hz, {d:.6} Hz apart (no clock feature confirms \
+                 this as Br)"
+            )?;
+        }
+    }
+    if let Some(g) = br
+        && !r.br_known
+    {
+        writeln!(
+            out,
+            "  Br {g:.3} given: the signal has no clock feature at it{}",
+            r.br_used
+                .map(|b| format!(" (band centre from the measured {b:.3})"))
+                .unwrap_or_default()
+        )?;
     }
     print_candidates(
         out,
@@ -1218,6 +1297,8 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
         &r.candidates,
         r.centre.filter(|_| r.centre_clock),
         r.br_used,
+        br,
+        None,
     )?;
     if r.several_lines {
         writeln!(out, "  Several lines: the strongest may not be the carrier")?;
@@ -1239,37 +1320,56 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
 }
 
 /// The significant lines of one order N (Harmonics candidates).
+///
+/// `given`: the Br of `--br` (the sidelines are listed at it). `auto`: the `--auto` result and
+/// whether this order is the suggested one: "suggested" then tags the suggestion only (an
+/// order's own line is no choice), and rejected lines carry their rule.
 fn print_candidates(
     out: &mut dyn Write,
     n: u32,
     cands: &[sa_analysis::involution::LineCandidate],
     centre: Option<f64>,
     br: Option<f64>,
+    given: Option<f64>,
+    auto: Option<(&sa_analysis::involution::AutoHarmonics, bool)>,
 ) -> Result<()> {
     if cands.is_empty() {
         return Ok(());
     }
     let mut head = format!("  X^{n} lines (strongest first");
-    if let Some(b) = br {
-        head.push_str(&format!("; sidelines N·Fc ± Br, Br {b:.3}"));
+    match (given, br) {
+        (Some(g), Some(b)) if (g - b).abs() <= 1e-9 * g => {
+            head.push_str(&format!("; sidelines N·Fc ± Br, Br {g:.3} given"));
+        }
+        (Some(g), _) => head.push_str(&format!(
+            "; sidelines N·Fc ± Br, Br {g:.3} given (no clock feature at it)"
+        )),
+        (None, Some(b)) => head.push_str(&format!("; sidelines N·Fc ± Br, Br {b:.3}")),
+        (None, None) => {}
     }
     if let Some(c) = centre {
         head.push_str(&format!("; band centre {c:.1} Hz"));
     }
     writeln!(out, "{head}):")?;
     for (i, c) in cands.iter().enumerate() {
-        let mut tags = Vec::new();
+        let mut tags: Vec<String> = Vec::new();
         if i == 0 {
-            tags.push("strongest");
+            tags.push("strongest".into());
         }
-        if c.chosen {
-            tags.push("chosen");
+        match auto {
+            Some((_, true)) if c.chosen => tags.push("suggested".into()),
+            Some(_) => {}
+            None if c.chosen => tags.push("chosen".into()),
+            None => {}
         }
         if c.at_centre {
-            tags.push("band centre");
+            tags.push("band centre".into());
         }
         if c.clear {
-            tags.push("clear");
+            tags.push("clear".into());
+        }
+        if let Some(reason) = auto.and_then(|(a, _)| a.rejection_of(n, c)) {
+            tags.push(format!("rejected: {}", short_reason(reason)));
         }
         writeln!(
             out,
@@ -1289,6 +1389,24 @@ fn print_candidates(
         )?;
     }
     Ok(())
+}
+
+/// A short name of an H-4 rejection rule for the line tags of `harmonics --auto`.
+fn short_reason(r: &sa_analysis::involution::RejectReason) -> &'static str {
+    use sa_analysis::involution::RejectReason as R;
+    match r {
+        R::ClockLine { .. } => "clock line",
+        R::Tone { .. } => "tone",
+        R::OutsideBand { .. } => "outside the band",
+        R::LineComb { .. } => "line comb",
+        R::NoSidelines => "no sidelines",
+        R::NotConfirmed { .. } => "not confirmed",
+        R::DcArtefact => "DC artefact",
+        R::WeakLine { .. } => "weak",
+        R::NotMskPair { .. } => "no MSK pair",
+        R::FskTones { .. } => "FSK tones",
+        R::NearClockLine { .. } => "clock comb",
+    }
 }
 
 /// `--isd KEY=VALUE` of `sa demod`: the corrector's parameters (carrier, Br, constellation

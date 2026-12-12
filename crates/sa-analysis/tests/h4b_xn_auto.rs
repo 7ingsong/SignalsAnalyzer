@@ -1,0 +1,373 @@
+//! H-4 (and H-2), second round: the automatic n-Ary / carrier suggestion of the X^N search
+//! (`involution::auto_with`) on signals that real recordings showed to be hard:
+//!
+//! * MSK / GMSK: the X² line pair 2·Fc ± Br/2 without a centre line is MSK/GMSK-like (also
+//!   when the selection spans a gap between bursts), never a BPSK on one of the lines;
+//! * FSK with h = 1 (shift = Br): the tones are lines of the plain spectrum and z² has a
+//!   line at their midpoint: FSK-like, never a BPSK;
+//! * BPSK / QPSK / 8-PSK whose data repeat a short frame (periodic data, as the probe frames
+//!   of serial-tone modems): the X^N spectra are line combs, the carrier line still passes;
+//! * a tone over a wideband noise-like signal: its removal leaves a residue whose X² line is
+//!   no BPSK;
+//! * bursty PSK (the selection spans gaps of noise).
+//!
+//! All signals are generated (`sa_gen`); no recordings.
+
+use rayon::prelude::*;
+use sa_analysis::involution::{self, AutoHarmonics, BrSource, Confidence, RejectReason};
+use sa_core::{Samples, Selection, Signal};
+use sa_dsp::no_progress;
+use sa_gen::{Constellation, Pulse, ShapedExtra, ShapedParams};
+
+fn make(args: &[&str]) -> Signal {
+    let spec = sa_gen::GenSpec::parse_args(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    let g = sa_gen::generate(&spec, &sa_gen::no_progress).unwrap();
+    Signal::new(g.samples, g.sample_rate, "gen")
+}
+
+fn run(s: &Signal, band: (f64, f64), br: Option<f64>) -> AutoHarmonics {
+    let sel = Selection::default().with_freq(band.0, band.1);
+    involution::auto_with(s, &sel, br, &no_progress).unwrap()
+}
+
+fn summary(a: &AutoHarmonics) -> String {
+    format!(
+        "n_ary {:?} carrier {:?} confidence {:?} msk {:?} fsk {:?}; {}",
+        a.n_ary,
+        a.carrier,
+        a.confidence,
+        a.msk_like.map(|p| (p.carrier, p.br)),
+        a.fsk_like,
+        a.reasons().join(" | ")
+    )
+}
+
+fn real(s: &Samples) -> Vec<f32> {
+    match s {
+        Samples::Real(x) => x.to_vec(),
+        Samples::Complex(_) => panic!("real signal expected"),
+    }
+}
+
+/// `x` with the samples of `[a, b)` (seconds) replaced by `noise` (the gap between bursts).
+fn gate(x: &mut [f32], noise: &[f32], sr: f64, gaps: &[(f64, f64)]) {
+    for &(a, b) in gaps {
+        let (i, j) = ((a * sr) as usize, ((b * sr) as usize).min(x.len()));
+        x[i..j].copy_from_slice(&noise[i..j]);
+    }
+}
+
+/// White noise of RMS `amp` (a zero signal plus AWGN at the SNR that gives it).
+fn noise(len: usize, amp: f32, seed: u64) -> Vec<f32> {
+    let mut rng = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut next = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    (0..len)
+        .map(|_| {
+            let (u, v) = (next(), next());
+            (amp as f64 * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// MSK / GMSK
+// ---------------------------------------------------------------------------------------
+
+/// MSK and GMSK (B·T 0.5) at 1200 / 2400 Bd, 8000 / 11025 / 12000 Hz, carriers off the grid,
+/// 15 dB, the H band wider than the signal, the Br given or not: MSK/GMSK-like with the
+/// carrier at the pair's centre (within 0.5 Hz) and Br from the pair's spacing (1 %), no
+/// n-Ary. One case spans a gap of noise between two bursts.
+#[test]
+fn msk_and_gmsk_pairs_are_msk_like() {
+    let mut cases = Vec::new();
+    for (sr, br, fc) in [
+        (11025.0_f64, 1200.0_f64, 1812.06_f64),
+        (12000.0, 1200.0, 1799.76),
+        (8000.0, 2400.0, 1801.5),
+    ] {
+        for kind in ["msk", "gmsk"] {
+            for gap in [false, true] {
+                cases.push((kind, sr, br, fc, gap));
+            }
+        }
+    }
+    let out: Vec<_> = cases
+        .par_iter()
+        .flat_map_iter(|&(kind, sr, br, fc, gap)| {
+            let (r, b, f) = (format!("{sr}"), format!("{br}"), format!("{fc}"));
+            let mut s = make(&[
+                kind, "--sr", &r, "--freq", &f, "--baud", &b, "--bt", "0.5", "--dur", "4", "--snr",
+                "15", "--seed", "3",
+            ]);
+            if gap {
+                let mut x = real(&s.samples);
+                let n = noise(x.len(), 0.05, 9);
+                gate(&mut x, &n, sr, &[(1.6, 2.4)]);
+                s = Signal::new(Samples::Real(x.into()), sr, "gated");
+            }
+            let band = (fc - 1.3 * br, (fc + 1.3 * br).min(sr / 2.0 - 50.0));
+            [None, Some(br)]
+                .into_iter()
+                .map(|given| {
+                    let a = run(&s, band, given);
+                    let what = format!(
+                        "{kind} sr {sr} Br {br} Fc {fc} gap {gap} given {}: {}",
+                        given.is_some(),
+                        summary(&a)
+                    );
+                    (fc, br, what, a)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (fc, br, what, a) in &out {
+        eprintln!("{what}");
+        assert_eq!(a.n_ary, None, "{what}");
+        let p = a.msk_like.unwrap_or_else(|| panic!("MSK-like: {what}"));
+        assert!((p.carrier - fc).abs() < 0.5, "{what}");
+        assert!((p.br - br).abs() < 0.01 * br, "{what}");
+        assert!(a.verdict().starts_with("MSK/GMSK-like"), "{what}");
+        assert!(
+            a.br.is_some_and(|b| b.source == BrSource::LinePair),
+            "{what}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// FSK with an integer index
+// ---------------------------------------------------------------------------------------
+
+/// FSK-2 with h = 1 (shift = Br: 800 Bd / 800 Hz, 600 Bd / 600 Hz), clean and at 20 dB, also
+/// gated into bursts with noise between them: the tones are lines of the plain spectrum and
+/// z² has a line at their midpoint. Never a PSK n-Ary; FSK-like with the two tones, and the
+/// midpoint line rejected with its rule.
+#[test]
+fn fsk_h1_is_fsk_like_not_bpsk() {
+    let cases = [
+        (11025.0, 800.0, 2501.02, None, false),
+        (11025.0, 800.0, 2501.02, Some("20"), false),
+        (11025.0, 600.0, 1486.47, Some("20"), true),
+    ];
+    for (sr, br, fc, snr, gated) in cases {
+        let (r, b, f) = (format!("{sr}"), format!("{br}"), format!("{fc}"));
+        let mut args = vec![
+            "fsk", "--sr", &r, "--freq", &f, "--baud", &b, "--shift", &b, "--dur", "4", "--seed",
+            "5",
+        ];
+        if let Some(x) = snr {
+            args.extend(["--snr", x]);
+        }
+        let mut s = make(&args);
+        if gated {
+            let mut x = real(&s.samples);
+            let n = noise(x.len(), 0.03, 4);
+            let gaps: Vec<(f64, f64)> = (0..8)
+                .map(|k| (0.25 + 0.5 * k as f64, 0.5 + 0.5 * k as f64))
+                .collect();
+            gate(&mut x, &n, sr, &gaps);
+            s = Signal::new(Samples::Real(x.into()), sr, "gated");
+        }
+        for given in [None, Some(br)] {
+            let a = run(&s, (fc - 2.0 * br, fc + 2.0 * br), given);
+            let what = format!(
+                "FSK h=1 {br} Bd Fc {fc} snr {snr:?} gated {gated} given {}: {}",
+                given.is_some(),
+                summary(&a)
+            );
+            eprintln!("{what}");
+            assert_eq!(a.n_ary, None, "{what}");
+            assert!(a.msk_like.is_none(), "{what}");
+            let (f1, f2) = a.fsk_like.unwrap_or_else(|| panic!("FSK-like: {what}"));
+            assert!((f1 - (fc - br / 2.0)).abs() < 1.0, "{what}");
+            assert!((f2 - (fc + br / 2.0)).abs() < 1.0, "{what}");
+            assert!(
+                a.rejected
+                    .iter()
+                    .any(|r| matches!(r.reason, RejectReason::FskTones { .. })),
+                "{what}"
+            );
+            assert!(a.verdict().starts_with("FSK-like"), "{what}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Periodic data
+// ---------------------------------------------------------------------------------------
+
+/// A PSK whose data repeat a random frame of `frame` symbols (as the probe frames of a
+/// serial-tone modem): RRC 0.35 (or rect), 25 dB.
+fn periodic_psk(c: Constellation, sr: f64, fc: f64, br: f64, frame: usize, seed: u64) -> Signal {
+    let p = ShapedParams {
+        constellation: c,
+        pulse: Pulse::rrc(0.35),
+        sample_rate: sr,
+        carrier: fc,
+        baud: br,
+        len: (sr * 4.0) as usize,
+        amp: 0.3,
+        complex: false,
+        seed,
+    };
+    let n = sa_gen::shaped_symbol_count(&p);
+    let mut rng = seed.wrapping_add(17);
+    let pattern: Vec<(f64, f64)> = (0..frame)
+        .map(|_| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            c.point(((rng >> 33) % u64::from(c.order())) as u32)
+        })
+        .collect();
+    let symbols: Vec<(f64, f64)> = (0..n).map(|k| pattern[k % frame]).collect();
+    let x = sa_gen::shaped_with(
+        &p,
+        &ShapedExtra {
+            symbols: Some(symbols),
+            ..ShapedExtra::default()
+        },
+    );
+    Signal::new(sa_gen::add_awgn(&x, 25.0, seed ^ 0x55), sr, "periodic")
+}
+
+/// BPSK / QPSK / 8-PSK at 2400 Bd (11025 Hz, Fc 1801.2) and 1800 Bd (Fc 1483.3) with the data
+/// repeating a frame of 160 symbols (lines every 15 / 11.25 Hz in every X^N): the right
+/// n-Ary at the carrier (within 0.1 Hz), the Br given or not; never a wrong High.
+#[test]
+fn periodic_data_psk_keeps_its_carrier_line() {
+    let mut cases = Vec::new();
+    for (br, fc) in [(2400.0, 1801.2), (1800.0, 1483.3)] {
+        for c in [
+            Constellation::Bpsk,
+            Constellation::Qpsk,
+            Constellation::Psk8,
+        ] {
+            cases.push((c, br, fc));
+        }
+    }
+    let out: Vec<_> = cases
+        .par_iter()
+        .flat_map_iter(|&(c, br, fc)| {
+            let s = periodic_psk(c, 11025.0, fc, br, 160, 7 + u64::from(c.order()));
+            let band = ((fc - 0.75 * br).max(150.0), (fc + 0.75 * br).min(5300.0));
+            [None, Some(br)]
+                .into_iter()
+                .map(|given| {
+                    let a = run(&s, band, given);
+                    let what = format!(
+                        "periodic PSK-{} {br} Bd Fc {fc} given {}: {}",
+                        c.order(),
+                        given.is_some(),
+                        summary(&a)
+                    );
+                    (c.order(), fc, what, a)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (m, fc, what, a) in &out {
+        eprintln!("{what}");
+        let right = a.n_ary == Some(*m) && a.carrier.is_some_and(|f| (f - fc).abs() < 0.1);
+        assert!(right, "{what}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A tone over a noise-like signal; bursty PSK
+// ---------------------------------------------------------------------------------------
+
+/// A tone (share ≈ 0.04) over a wideband noise-like signal: the tone is removed before
+/// powering and its residue lines (X², X³ …) suggest no n-Ary (it was "n-Ary 2, high").
+#[test]
+fn tone_residue_is_no_bpsk() {
+    let sr = 48000.0;
+    let len = (sr * 2.0) as usize;
+    let mut x = noise(len, 0.2, 21);
+    // The noise fills the band; the tone holds a few % of the selection's power.
+    let (f, a) = (8144.427, 0.1);
+    for (i, v) in x.iter_mut().enumerate() {
+        *v += (a * (std::f64::consts::TAU * f * i as f64 / sr).cos()) as f32;
+    }
+    let s = Signal::new(Samples::Real(x.into()), sr, "tone+noise");
+    for given in [None, Some(3200.0)] {
+        let a = run(&s, (4950.0, 11340.0), given);
+        let what = format!("tone + noise given {given:?}: {}", summary(&a));
+        eprintln!("{what}");
+        assert!(a.tones.iter().any(|t| (t.freq - f).abs() < 0.5), "{what}");
+        assert!(
+            !(a.n_ary.is_some() && a.carrier.is_some_and(|c| (c - f).abs() < 1.0)),
+            "{what}"
+        );
+        assert_ne!(a.confidence, Some(Confidence::High), "{what}");
+    }
+}
+
+/// QPSK and 8-PSK (RRC 0.35, 1200 / 2400 Bd) in bursts of 0.3 s every 0.5 s with noise in the
+/// gaps, the selection over several bursts: the right n-Ary at the carrier (0.2 Hz).
+#[test]
+fn bursty_psk_is_found() {
+    let cases = [
+        (Constellation::Qpsk, 1200.0, 1717.3),
+        (Constellation::Psk8, 2400.0, 1801.2),
+    ];
+    let out: Vec<_> = cases
+        .par_iter()
+        .map(|&(c, br, fc)| {
+            let sr = 11025.0;
+            let p = ShapedParams {
+                constellation: c,
+                pulse: Pulse::rrc(0.35),
+                sample_rate: sr,
+                carrier: fc,
+                baud: br,
+                len: (sr * 4.0) as usize,
+                amp: 0.3,
+                complex: false,
+                seed: 31,
+            };
+            let mut x = real(&sa_gen::add_awgn(&sa_gen::shaped(&p), 25.0, 5));
+            let n = noise(x.len(), 0.02, 6);
+            let gaps: Vec<(f64, f64)> = (0..8)
+                .map(|k| (0.3 + 0.5 * k as f64, 0.5 + 0.5 * k as f64))
+                .collect();
+            gate(&mut x, &n, sr, &gaps);
+            let s = Signal::new(Samples::Real(x.into()), sr, "bursts");
+            let a = run(&s, (fc - 0.8 * br, fc + 0.8 * br), None);
+            let what = format!("bursty PSK-{} {br} Bd Fc {fc}: {}", c.order(), summary(&a));
+            (c.order(), fc, what, a)
+        })
+        .collect();
+    for (m, fc, what, a) in &out {
+        eprintln!("{what}");
+        assert_eq!(a.n_ary, Some(*m), "{what}");
+        assert!(a.carrier.is_some_and(|f| (f - fc).abs() < 0.2), "{what}");
+        assert!(!a.qam_hint, "{what}");
+    }
+}
+
+/// Equalized symbols of bursts with gaps between them have `E|y|⁴` ≈ 1/duty, far above any
+/// QAM: no QAM hint however the QAM grid fits (a real 2400 Bd burst signal: 4.00, +0.08).
+#[test]
+fn bursty_symbols_are_no_qam_evidence() {
+    let e = |k4: f64, llr: f64| involution::QamEvidence {
+        carrier: 1800.0,
+        br: 2400.0,
+        symbols: 4000,
+        k4,
+        llr,
+    };
+    assert!(e(1.32, 0.1).is_qam());
+    assert!(e(1.7, 0.1).is_qam());
+    assert!(!e(4.0, 0.082).is_qam());
+    assert!(!e(involution::QAM_K4_MAX + 0.01, 0.1).is_qam());
+    assert!(!e(1.32, -0.1).is_qam());
+    assert!(!e(1.1, 0.1).is_qam());
+}

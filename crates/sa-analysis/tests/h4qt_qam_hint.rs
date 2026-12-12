@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use sa_analysis::involution::{self, AutoHarmonics, Confidence, QAM_K4_MIN};
+use sa_analysis::involution::{self, AutoHarmonics, Confidence, QAM_K4_MAX, QAM_K4_MIN};
 use sa_analysis::ops::OpError;
 use sa_core::{Samples, Selection, Signal};
 use sa_dsp::no_progress;
@@ -212,7 +212,11 @@ fn check_consistency(a: &AutoHarmonics, what: &str) {
         assert_eq!(a.n_ary, Some(4), "{what}");
     }
     if let Some(e) = a.qam_evidence {
-        assert_eq!(e.is_qam(), e.k4 >= QAM_K4_MIN && e.llr > 0.0, "{what}");
+        assert_eq!(
+            e.is_qam(),
+            (QAM_K4_MIN..=QAM_K4_MAX).contains(&e.k4) && e.llr > 0.0,
+            "{what}"
+        );
         assert!(e.br >= involution::MIN_BR, "{what}");
         // The ISD needs 4·21 + 64 = 148 input symbols; the equalized constellation it
         // measures is shorter by the taps' reach (127 symbols from a 150-symbol fragment).
