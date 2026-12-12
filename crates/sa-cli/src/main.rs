@@ -1173,7 +1173,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 // One line of the MSK pair is no carrier: print the pair.
                 (Some(p), _) => writeln!(
                     out,
-                    "  X^{}: line pair {:.4} / {:.4} Hz without a centre line (MSK/GMSK-like) \
+                    "  X^{}: line pair {:.4} / {:.4} Hz without a centre line (MSK/GMSK/OQPSK-like) \
                      → centre Fc {:.6} Hz",
                     o.n, p.lines.0, p.lines.1, p.carrier
                 )?,
@@ -1412,8 +1412,9 @@ fn short_reason(r: &sa_analysis::involution::RejectReason) -> &'static str {
         R::NotConfirmed { .. } => "not confirmed",
         R::DcArtefact => "DC artefact",
         R::WeakLine { .. } => "weak",
-        R::NotMskPair { .. } => "no MSK pair",
+        R::NotMskPair { .. } | R::NotMskWidth { .. } => "no MSK pair",
         R::FskTones { .. } => "FSK tones",
+        R::CochannelCentre { .. } => "co-channel centre",
         R::NearClockLine { .. } => "clock comb",
     }
 }

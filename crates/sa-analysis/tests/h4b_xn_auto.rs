@@ -1,7 +1,7 @@
 //! H-4 (and H-2), second round: the automatic n-Ary / carrier suggestion of the X^N search
 //! (`involution::auto_with`) on signals that real recordings showed to be hard:
 //!
-//! * MSK / GMSK: the X² line pair 2·Fc ± Br/2 without a centre line is MSK/GMSK-like (also
+//! * MSK / GMSK: the X² line pair 2·Fc ± Br/2 without a centre line is MSK/GMSK/OQPSK-like (also
 //!   when the selection spans a gap between bursts), never a BPSK on one of the lines;
 //! * FSK with h = 1 (shift = Br): the tones are lines of the plain spectrum and z² has a
 //!   line at their midpoint: FSK-like, never a BPSK;
@@ -81,7 +81,7 @@ fn noise(len: usize, amp: f32, seed: u64) -> Vec<f32> {
 // ---------------------------------------------------------------------------------------
 
 /// MSK and GMSK (B·T 0.5) at 1200 / 2400 Bd, 8000 / 11025 / 12000 Hz, carriers off the grid,
-/// 15 dB, the H band wider than the signal, the Br given or not: MSK/GMSK-like with the
+/// 15 dB, the H band wider than the signal, the Br given or not: MSK/GMSK/OQPSK-like with the
 /// carrier at the pair's centre (within 0.5 Hz) and Br from the pair's spacing (1 %), no
 /// n-Ary. One case spans a gap of noise between two bursts.
 #[test]
@@ -133,7 +133,7 @@ fn msk_and_gmsk_pairs_are_msk_like() {
         let p = a.msk_like.unwrap_or_else(|| panic!("MSK-like: {what}"));
         assert!((p.carrier - fc).abs() < 0.5, "{what}");
         assert!((p.br - br).abs() < 0.01 * br, "{what}");
-        assert!(a.verdict().starts_with("MSK/GMSK-like"), "{what}");
+        assert!(a.verdict().starts_with("MSK/GMSK/OQPSK-like"), "{what}");
         assert!(
             a.br.is_some_and(|b| b.source == BrSource::LinePair),
             "{what}"
@@ -412,6 +412,53 @@ fn slow_msk_without_a_band_is_msk_like() {
     }
 }
 
+/// Two 1200 Bd BPSK (RRC 0.35, equal levels) on carriers 20, 40 and 60 Hz apart, the whole
+/// record: their X² lines 2·f₁, 2·f₂ are a pair without a centre line, but the band (1600 Hz)
+/// is far wider than the pair's Br (40–120 Bd): no MSK, and no n-Ary at the pair's centre
+/// (the X⁴ mixing product 2·f₁ + 2·f₂). One of the carriers may be suggested. It gave
+/// "MSK/GMSK-like, carrier 1820, Br 80" for 40 Hz.
+#[test]
+fn slow_cochannel_bpsk_pair_is_no_msk() {
+    let out: Vec<_> = [20.0, 40.0, 60.0]
+        .par_iter()
+        .map(|&d| {
+            let bpsk = |fc: f64, seed: &str| {
+                let f = format!("{fc}");
+                real(
+                    &make(&[
+                        "psk", "--order", "2", "--pulse", "rrc", "--alpha", "0.35", "--sr", "8000",
+                        "--freq", &f, "--baud", "1200", "--dur", "4", "--amp", "0.3", "--seed",
+                        seed,
+                    ])
+                    .samples,
+                )
+            };
+            let (a, b) = (bpsk(1800.0, "3"), bpsk(1800.0 + d, "11"));
+            let w = noise(a.len(), 0.02, 5);
+            let x: Vec<f32> = (0..a.len()).map(|i| a[i] + b[i] + w[i]).collect();
+            let s = Signal::new(Samples::Real(x.into()), 8000.0, "cochannel");
+            let a = run_full(&s);
+            (d, format!("BPSK pair {d} Hz apart: {}", summary(&a)), a)
+        })
+        .collect();
+    for (d, what, a) in &out {
+        eprintln!("{what}");
+        assert!(a.msk_like.is_none(), "{what}");
+        let centre = 1800.0 + d / 2.0;
+        assert!(
+            a.carrier.is_none_or(|f| (f - centre).abs() > d / 4.0),
+            "{what}"
+        );
+        if let Some(f) = a.carrier {
+            assert_eq!(a.n_ary, Some(2), "{what}");
+            assert!(
+                (f - 1800.0).abs() < 0.5 || (f - 1800.0 - d).abs() < 0.5,
+                "{what}"
+            );
+        }
+    }
+}
+
 /// BPSK / QPSK with a residual carrier and a CW interferer, and QPSK between two CWs (the
 /// carrier at their midpoint): two strong tones, but no FSK pair (their spacing is no whole
 /// multiple of the measured Br): the PSK's n-Ary at its carrier, never FSK-like.
@@ -489,6 +536,31 @@ fn hum_comb_below_the_band_is_removed() {
     assert_eq!(a.n_ary, Some(8), "{what}");
     assert!(
         a.carrier.is_some_and(|f| (f - 1800.0).abs() < 0.5),
+        "{what}"
+    );
+}
+
+/// Periodic-data BPSK (2400 Bd at 1801.2 Hz, 11025 Hz, a frame of 160 symbols: a line comb
+/// 15 Hz apart inside the band) under three hum tones below the band (150, 250, 350 Hz): the
+/// in-band comb is kept and the carrier line passes; the hum is no part of the comb.
+#[test]
+fn hum_below_the_band_with_an_in_band_comb() {
+    let s = periodic_psk(Constellation::Bpsk, 11025.0, 1801.2, 2400.0, 160, 9);
+    let mut x = real(&s.samples);
+    for (k, v) in x.iter_mut().enumerate() {
+        let t = k as f64 / 11025.0;
+        let hum: f64 = [150.0, 250.0, 350.0]
+            .iter()
+            .map(|f| 0.06 * (std::f64::consts::TAU * f * t).cos())
+            .sum();
+        *v += hum as f32;
+    }
+    let a = run_full(&Signal::new(Samples::Real(x.into()), 11025.0, "hum"));
+    let what = summary(&a);
+    eprintln!("{what}");
+    assert_eq!(a.n_ary, Some(2), "{what}");
+    assert!(
+        a.carrier.is_some_and(|f| (f - 1801.2).abs() < 0.1),
         "{what}"
     );
 }

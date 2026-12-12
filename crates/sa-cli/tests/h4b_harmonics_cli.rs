@@ -1,5 +1,5 @@
 //! H-4 / H-2, second round: `sa harmonics` output. `--n N --br X` lists the sidelines at the
-//! given Br and says so in the table header; `--auto` prints the MSK/GMSK-like and FSK-like
+//! given Br and says so in the table header; `--auto` prints the MSK/GMSK/OQPSK-like and FSK-like
 //! results, tags only the suggested line as such (rejected lines with their rule) and ends
 //! with a one-line verdict. Every input is made with `sa gen` (no recordings).
 
@@ -87,7 +87,7 @@ fn given_br_is_shown_in_the_table_header() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `--auto` on MSK: the MSK/GMSK-like verdict with the centre carrier, the pair printed as a
+/// `--auto` on MSK: the MSK/GMSK/OQPSK-like verdict with the centre carrier, the pair printed as a
 /// pair (not "X^2: line … → Fc" of one tone), Br from the pair, a final verdict line, no
 /// "Suggested n-Ary". On FSK with h = 1: FSK-like with the two tones.
 #[test]
@@ -104,10 +104,11 @@ fn msk_and_fsk_verdicts() {
     let t = ok(&["harmonics", &msk, "--auto", "--f", "1000:2600"]);
     assert!(!t.contains("Suggested n-Ary"), "{t}");
     assert!(t.contains("line pair"), "{t}");
-    assert!(t.contains("MSK/GMSK-like"), "{t}");
+    assert!(t.contains("MSK/GMSK/OQPSK-like"), "{t}");
     assert!(t.contains("(spacing of the line pair)"), "{t}");
     let last = t.lines().last().unwrap_or_default();
-    assert!(last.starts_with("Verdict: MSK/GMSK-like"), "{t}");
+    assert!(last.starts_with("Verdict: MSK/GMSK/OQPSK-like"), "{t}");
+    assert!(last.contains("(bit rate; OQPSK symbol rate Br/2)"), "{t}");
     let fsk = make_wav(
         &d,
         "fsk.wav",

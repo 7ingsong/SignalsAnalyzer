@@ -29,7 +29,7 @@
 //!    floor, so the weak lines of PSK-16 (≈ 22 dB, share ≈ 0.002) count while noise peaks
 //!    (≤ 11 dB in the tests) do not. The share `|⟨w·e^{−jωn}⟩|² / ⟨|w|²⟩` is reported.
 //! 6. **MSK / GMSK** (§13.7): two comparable lines with nothing at their midpoint
-//!    ([`LinePair`]): `N·Fc ± N·Br/4`. [`auto`] reports them as MSK/GMSK-like (carrier =
+//!    ([`LinePair`]): `N·Fc ± N·Br/4`. [`auto`] reports them as MSK/GMSK/OQPSK-like (carrier =
 //!    centre / N, Br = 2·spacing/N) instead of an n-Ary.
 //! 7. **Suggested n-Ary** ([`auto`]): the smallest N in [`AUTO_ORDERS`] with a clear line
 //!    whose carrier lies near the clock band centre of a known Br ([`AUTO_CENTRE_TOL_BR`];
@@ -1456,9 +1456,9 @@ impl AutoHarmonics {
         if let Some(p) = self.msk_like {
             let n = f64::from(self.result.as_ref().map_or(2, |r| r.n).max(1));
             return format!(
-                "MSK/GMSK-like: X^{n} line pair {:.3} / {:.3} Hz without a centre line, carrier \
-                 {:.3} Hz (the centre), Br {:.3} Bd, tones {:.3} / {:.3} Hz (shift {:.3} Hz); no \
-                 PSK n-Ary",
+                "MSK/GMSK/OQPSK-like: X^{n} line pair {:.3} / {:.3} Hz without a centre line, \
+                 carrier {:.3} Hz (the centre), Br {:.3} Bd (bit rate; OQPSK symbol rate Br/2), \
+                 tones {:.3} / {:.3} Hz (shift {:.3} Hz); no PSK n-Ary",
                 p.lines.0,
                 p.lines.1,
                 p.carrier,
@@ -1856,6 +1856,7 @@ fn auto_with_finite(
         plain: &plain,
         known,
         seen: std::cell::Cell::new(None),
+        cochannel: std::cell::Cell::new(None),
         sr: sig.info.sample_rate,
         order: &lookup,
     };
@@ -2512,10 +2513,18 @@ fn plain_spectrum(
     // FSK pair gated into bursts has its tones' gating sidelines around each tone: many lines,
     // but no comb.
     let fsk = fsk_tones(&tones, bin, 2.0 * half).filter(|&(f1, f2)| {
-        tones.len() < COMB_TONES
-            || tones
+        let near = |t: &PlainTone, f: f64| (t.freq - f).abs() <= FSK_CLUSTER * (f2 - f1);
+        // The power of each tone with its gating sidelines: an FSK with h = 1 holds much of
+        // its power in its tones (≈ 0.25 each, 0.14 on HF), CWs added to a PSK less.
+        let share = |f: f64| {
+            tones
                 .iter()
-                .all(|t| (t.freq - f1).abs().min((t.freq - f2).abs()) <= FSK_CLUSTER * (f2 - f1))
+                .filter(|t| near(t, f))
+                .map(|t| t.share)
+                .sum::<f64>()
+        };
+        share(f1).min(share(f2)) >= FSK_TONE_SHARE
+            && (tones.len() < COMB_TONES || tones.iter().all(|t| near(t, f1) || near(t, f2)))
     });
     let band0 = smoothed_inband_robust(&x, sr, half).and_then(|s| {
         let c = centroid_of(&s)?;
@@ -2644,6 +2653,10 @@ fn fsk_tones(tones: &[PlainTone], bin: f64, width: f64) -> Option<(f64, f64)> {
 /// fraction of its shift of one of its tones (the gating sidelines of FSK in bursts of 0.25 s
 /// every 0.5 s: ±2 Hz at a 600 Hz shift), else the tones are a comb.
 const FSK_CLUSTER: f64 = 0.05;
+/// Least share of the power each tone of an FSK pair holds, with its gating sidelines (FSK
+/// with h = 1: 0.25 clean, 0.14 on an HF recording, 0.21 gated into bursts; CWs added to a
+/// PSK: 0.12 and below).
+const FSK_TONE_SHARE: f64 = 0.125;
 /// Largest level difference (dB) of the two tones of an FSK pair ([`fsk_tones`]).
 const FSK_PAIR_DB: f64 = 10.0;
 /// A carrier within this fraction of the shift of the midpoint of an FSK tone pair is the
@@ -2785,6 +2798,22 @@ pub enum RejectReason {
         /// The Br it was tested against (Bd).
         br: f64,
     },
+    /// An X² / X⁴ line pair in an occupied band many times wider than its Br
+    /// ([`MSK_WIDTH_BR`]): two signals on close carriers (two 1200 Bd BPSK 40 Hz apart: X²
+    /// lines 80 Hz apart without a centre line, a band of 1600 Hz), no MSK.
+    NotMskWidth {
+        /// Br of the pair (Bd).
+        br: f64,
+        /// Occupied bandwidth (Hz).
+        width: f64,
+    },
+    /// The line is at the centre of an X² / X⁴ line pair rejected by
+    /// [`RejectReason::NotMskWidth`]: the mixing product `2·f₁ + 2·f₂` of two signals on close
+    /// carriers, no carrier of either.
+    CochannelCentre {
+        /// Centre of the pair, as a carrier (Hz).
+        centre: f64,
+    },
     /// The line is a sum `a·f₁ + (N − a)·f₂` of two strong comparable tones of the plain
     /// spectrum: an FSK with an integer modulation index (h = 1 has lines at its tones; z² has
     /// one at the midpoint `f₁ + f₂`, z⁴ at `3·f₁ + f₂` …), not a PSK carrier.
@@ -2843,6 +2872,16 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "line pair spaced {spacing:.3} Hz is no MSK pair (clock lines of Br {br:.3}, or \
                  not spaced N·Br/2)"
+            ),
+            RejectReason::NotMskWidth { br, width } => write!(
+                f,
+                "line pair implying Br {br:.3} is no MSK pair: the occupied band is {width:.1} Hz \
+                 wide (two signals on close carriers?)"
+            ),
+            RejectReason::CochannelCentre { centre } => write!(
+                f,
+                "at the centre {centre:.3} Hz of a line pair of two signals on close carriers (a \
+                 mixing product of both, no carrier)"
             ),
             RejectReason::FskTones { f1, f2 } => write!(
                 f,
@@ -3075,6 +3114,10 @@ struct Rules<'a> {
     /// The first Br confirmed by a clock feature at a lower order ([`HarmonicsResult::br_used`]):
     /// an order without sidelines of its own (PSK-8 at X⁶) still has its clock lines tested.
     seen: std::cell::Cell<Option<f64>>,
+    /// An X² / X⁴ line pair rejected as no MSK by its band ([`RejectReason::NotMskWidth`]):
+    /// two signals on close carriers, whose higher orders have a line at the pair's centre
+    /// (`2·f₁ + 2·f₂` of two BPSK) that is no carrier of either: (centre, carrier spacing).
+    cochannel: std::cell::Cell<Option<(f64, f64)>>,
     /// Sample rate of the record.
     sr: f64,
     /// The result of an order (computed on demand), for the confirmation at X^{2N}.
@@ -3152,6 +3195,17 @@ impl Rules<'_> {
     /// X²: 2·Br); both its lines are clock multiples only around an odd multiple of Br/2
     /// (MSK at −3300 Hz, 1200 Bd: X² −7200 / −6000 Hz around −5.5·Br).
     fn not_msk_pair(&self, r: &HarmonicsResult, pr: &LinePair) -> Option<RejectReason> {
+        // An MSK occupies about 1.2·Br (1.1–1.2 on HF recordings, 2.5 for 50 Bd in a wide
+        // noise floor); a band many times the pair's Br is another signal: two PSK signals on
+        // carriers 40 Hz apart have X² lines `2·f₁`, `2·f₂` 80 Hz apart without a centre line
+        // too, in a band of 1600 Hz.
+        if let Some(width) = self.plain.width
+            && width > MSK_WIDTH_BR * pr.br
+        {
+            self.cochannel
+                .set(Some((pr.carrier, pr.spacing / f64::from(r.n.max(1)))));
+            return Some(RejectReason::NotMskWidth { br: pr.br, width });
+        }
         let s = &r.spectrum;
         let tol = 4.0 * s.sample_rate / s.seg_len.max(1) as f64;
         let fits = |b: f64| {
@@ -3314,6 +3368,13 @@ impl Rules<'_> {
         let occ = self.plain.width;
         let spec = &r.spectrum;
         let seg_bin = spec.sample_rate / spec.seg_len.max(1) as f64;
+        // Two BPSK on carriers f₁, f₂ give X² lines at 2·f₁, 2·f₂ (rejected as an MSK pair by
+        // the band) and an X⁴ line at 2·f₁ + 2·f₂ six times the others, a carrier of neither.
+        if let Some((centre, spacing)) = self.cochannel.get()
+            && (fc - centre).abs() <= COCHANNEL_CENTRE_TOL * spacing
+        {
+            return Err(RejectReason::CochannelCentre { centre });
+        }
         // Not far below the order's strongest line.
         if let Some(top) = r.candidates.first() {
             let own = r
@@ -3653,6 +3714,12 @@ pub const WEAK_LINE_DB: f64 = 2.0 * HIGH_LEAD_DB;
 /// Relative tolerance of the Br of an MSK line pair against the given Br
 /// ([`Rules::not_msk_pair`]).
 const MSK_BR_TOL: f64 = 0.05;
+/// Widest occupied band of an MSK / GMSK, in units of the Br of its line pair: 1.1–1.2 on HF
+/// recordings, 2.5 for 50 Bd; two 1200 Bd BPSK 20–60 Hz apart give 13–40.
+const MSK_WIDTH_BR: f64 = 5.0;
+/// A line within this fraction of the carrier spacing of the centre of a co-channel pair is
+/// their mixing product ([`RejectReason::CochannelCentre`]); the carriers themselves are ½ away.
+const COCHANNEL_CENTRE_TOL: f64 = 0.25;
 
 /// Least carrier tolerance (Hz) of [`near_clock_line`] (the carriers are measured to
 /// ≈ 0.01 Hz, a measured Br/N to less).
