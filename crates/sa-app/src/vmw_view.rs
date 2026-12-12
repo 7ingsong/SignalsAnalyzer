@@ -123,8 +123,9 @@ pub struct VmwOut {
     /// The same pair at sub-sample positions (samples, V-15), in the order of `markers`: a
     /// ▼ snapped to a raster edge lands between samples (start + n·TS, or one line after the
     /// start of the other marker's line) so that dT = TS exactly; the WF keeps the fraction
-    /// as the marker's sub-sample refinement (U-23). A marker moved by hand without a snap
-    /// is on its sample (no fraction); the other marker keeps its refined position.
+    /// as the marker's sub-sample refinement (U-23). A marker moved by hand without a snap,
+    /// a new pair and the pointer's marker of a locked-marker drag are on their samples (no
+    /// fraction); the other / locked marker keeps its refined position.
     pub marker_pos: Option<(f64, f64)>,
 }
 
@@ -282,8 +283,9 @@ enum DragKind {
     },
     /// A new pair from `orig` (the time under the press, samples).
     NewPair { orig: f64 },
-    /// U-13: with a locked marker the pair becomes (locked, the time under the pointer).
-    ToPointer { locked: usize },
+    /// U-13: with a locked marker the pair becomes (locked, the time under the pointer);
+    /// `locked_pos` = the locked marker's refined position (samples, it keeps it).
+    ToPointer { locked: usize, locked_pos: f64 },
 }
 
 /// A V-marker drag in the raster in progress.
@@ -473,8 +475,9 @@ pub fn marker_column(t: f64, start: f64, ts: f64) -> f64 {
         return 0.0;
     }
     let c = ((t - start) / ts).rem_euclid(1.0);
-    // A whole number of lines off by rounding (0.999…): column 0, not the right edge.
-    if 1.0 - c < 1e-9 { 0.0 } else { c }
+    // A whole number of lines off by rounding (0.000…1 or 0.999…): column 0, not the right
+    // edge (V-15: a row start computed as start + n·TS and stored as sample + fraction).
+    if c < 1e-9 || 1.0 - c < 1e-9 { 0.0 } else { c }
 }
 
 /// `As time` (V-8): TS = `n` × `dt`.
@@ -2121,7 +2124,14 @@ impl VmwPanel {
                     None
                 }
                 _ => match marks.locked_marker() {
-                    Some(locked) => Some(DragKind::ToPointer { locked }),
+                    Some(locked) => {
+                        let locked_pos = match (marks.span, marks.samples) {
+                            (Some((a, _)), Some((ka, _))) if ka == locked => a,
+                            (Some((_, b)), Some(_)) => b,
+                            _ => locked as f64,
+                        };
+                        Some(DragKind::ToPointer { locked, locked_pos })
+                    }
                     // A new pair, on the record's rows only.
                     None if (0.0..=self.len as f64).contains(&t) => {
                         Some(DragKind::NewPair { orig: t })
@@ -2161,12 +2171,18 @@ impl VmwPanel {
                     out.marker_pos = Some((pos, other_pos));
                     Some((k, other))
                 }
+                // A new pair and the pointer's marker are on their samples (no fraction: a
+                // sample that carried a snap's refinement must not pass it on, V-15).
                 DragKind::NewPair { orig } if dx.abs() >= 3.0 => {
-                    Some((clamp(orig), clamp(orig + shift)))
+                    let (a, b) = (clamp(orig), clamp(orig + shift));
+                    out.marker_pos = Some((a as f64, b as f64));
+                    Some((a, b))
                 }
                 DragKind::NewPair { .. } => None,
-                DragKind::ToPointer { locked } => {
-                    Some((locked, clamp(self.time_at(p, rect) * self.sr)))
+                DragKind::ToPointer { locked, locked_pos } => {
+                    let b = clamp(self.time_at(p, rect) * self.sr);
+                    out.marker_pos = Some((locked_pos, b as f64));
+                    Some((locked, b))
                 }
             };
         }
@@ -2228,7 +2244,11 @@ impl VmwPanel {
         let (x0, xs) = self.xv;
         let frac = |u: f64| {
             let c = u.rem_euclid(1.0);
-            if 1.0 - c < EDGE_EPS { 0.0 } else { c }
+            if c < EDGE_EPS || 1.0 - c < EDGE_EPS {
+                0.0
+            } else {
+                c
+            }
         };
         // The time of the ▼ moved exactly onto the screen x `edge` (s).
         let at_edge =

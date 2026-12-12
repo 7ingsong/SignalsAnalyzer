@@ -3,7 +3,7 @@
 //! As time, back in WaveForm) is TS exactly while the document's selection stays on samples.
 
 use super::*;
-use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
 use std::time::{Duration, Instant};
 
 const SR: f64 = 8000.0;
@@ -17,7 +17,7 @@ struct Win {
 }
 
 impl Win {
-    fn frame(&mut self, events: Vec<Event>) {
+    fn frame(&mut self, events: Vec<Event>) -> Vec<Shape> {
         self.time += 0.05;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
@@ -29,7 +29,40 @@ impl Win {
         let out = self.ctx.run_ui(input, |ui| {
             w.ui(ui, sel, s);
         });
+        fn flat(s: &Shape, out: &mut Vec<Shape>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| flat(s, out)),
+                s => out.push(s.clone()),
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            flat(&c.shape, &mut v);
+        }
         out.drop_without_applying_deltas();
+        v
+    }
+
+    /// Apex x of the ▼ at the top of the VMW raster, sorted.
+    fn triangles(&mut self) -> Vec<f32> {
+        let top = self.w.vmw_mut().unwrap().raster_rect().top();
+        let mut v: Vec<f32> = self
+            .frame(Vec::new())
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Path(p)
+                    if p.closed
+                        && p.points.len() == 3
+                        && (p.points[0].y - top).abs() < 0.5
+                        && (p.points[2].y - top - 8.0).abs() < 0.5 =>
+                {
+                    Some(p.points[2].x)
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort_by(f32::total_cmp);
+        v
     }
 
     fn settle(&mut self) {
@@ -121,4 +154,126 @@ fn v15_edge_snap_reaches_the_document() {
     assert_eq!(a, 800);
     let dt = win.w.marker_dt(&win.sel).expect("dT");
     assert_eq!(dt, (b - a) as f64 / SR, "no fraction after a hand move");
+}
+
+/// V-15 regression (review): the left ▼ snapped to the left edge of a later row is stored
+/// as sample + fraction in the WF; read back (/ SR) its column is a few 1e-15 off 0, which
+/// must still count as the left edge, so As time keeps it at column 0 for every N. SR
+/// 2366 Hz, TS = 149.735513 ms; row-0 start 10.0 s with the marker in row 3, 3.7 s in rows
+/// 1 and 5, 12.345 s in rows 2 and 3; N = 2…5.
+#[test]
+fn v15_as_time_keeps_a_snapped_left_marker_through_the_wf_round_trip() {
+    const SR: f64 = 2366.0;
+    const TS: f64 = 0.149_735_513;
+    let x: Vec<f32> = (0..(60.0 * SR) as usize)
+        .map(|k| if (k / 40) % 3 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let s = Signal::new(x.into(), SR, "x");
+    for (start, row) in [
+        (10.0, 3.0),
+        (3.7, 1.0),
+        (3.7, 5.0),
+        (12.345, 2.0),
+        (12.345, 3.0),
+    ] {
+        let at = |line: f64| ((start + line * TS) * SR).round() as usize;
+        let mut win = Win {
+            ctx: egui::Context::default(),
+            time: 0.0,
+            w: WaveView::new(1, &s, WaveMode::Signal),
+            s: s.clone(),
+            sel: Selection::default().with_time(at(row + 0.3), at(row + 0.6)),
+        };
+        let sel = win.sel;
+        win.w.open_vmw(&s, &sel);
+        {
+            let v = win.w.vmw_mut().unwrap();
+            v.apply_kv("period", "149.735513");
+            v.apply_kv("start", &start.to_string());
+        }
+        win.settle();
+        let r = win.w.vmw_mut().unwrap().raster_rect();
+        let band = r.top() + 4.0;
+        let col = |k: usize| crate::vmw_view::marker_column(k as f64 / SR, start, TS);
+        let x = |c: f64| r.left() + (c * f64::from(r.width())) as f32;
+        let (k0, k1) = win.sel.time.unwrap();
+        win.drag(pos2(x(col(k0)), band), pos2(r.left() + 2.0, band));
+        win.drag(pos2(x(col(k1)), band), pos2(r.right() - 2.0, band));
+        let (a, b) = win.w.marker_span(&win.sel).unwrap();
+        let what = format!("start {start}, row {row}");
+        assert!(
+            (a / SR - (start + row * TS)).abs() < 1e-9,
+            "{what}: left at the row start: {}",
+            a / SR
+        );
+        assert!(((b - a) / SR - TS).abs() < 1e-9, "{what}: dT = TS");
+        let tri = win.triangles();
+        assert_eq!(tri.len(), 2, "{what}: {tri:?}");
+        assert!(
+            (tri[0] - r.left()).abs() < 0.5 && (tri[1] - r.right()).abs() < 0.5,
+            "{what}: {tri:?}"
+        );
+        let dt = win.w.marker_dt(&win.sel).unwrap();
+        win.w.vmw_mut().unwrap().set_as_time(true, Some(dt));
+        for n in 2..=5u32 {
+            win.w.vmw_mut().unwrap().set_mult(n);
+            win.settle();
+            let ts = win.w.vmw_mut().unwrap().period();
+            assert!((ts - f64::from(n) * dt).abs() < 1e-12, "{what}: N {n}");
+            let tri = win.triangles();
+            let want = r.left() + r.width() / n as f32;
+            assert_eq!(tri.len(), 2, "{what}, N {n}: {tri:?}");
+            assert!(
+                (tri[0] - r.left()).abs() < 0.5 && (tri[1] - want).abs() < 0.5,
+                "{what}, N {n}: ▼ at {tri:?}, want {} and {want}",
+                r.left()
+            );
+        }
+    }
+}
+
+/// V-15 (review): a pair the VMW reports on samples — a new pair, or the pointer's marker of
+/// a locked-marker drag — drops a refinement its sample carried (a stale snap fraction);
+/// the locked / other marker keeps its own; a snapped position sets one.
+#[test]
+fn v15_markers_on_samples_drop_stale_refinements() {
+    use crate::vmw_view::VmwOut;
+    let x: Vec<f32> = (0..16_000).map(|k| (k as f32 * 0.01).sin()).collect();
+    let s = Signal::new(x.into(), SR, "x");
+    let mut w = WaveView::new(1, &s, WaveMode::Signal);
+    let mut sel = Selection::default().with_time(800, 1000);
+    // Both markers carry snap fractions.
+    w.set_refinements(vec![(800, 0.25), (1000, -0.3)]);
+    // A new pair ending on 1000 (integer positions): 1000's fraction goes.
+    let out = VmwOut {
+        markers: Some((900, 1000)),
+        marker_pos: Some((900.0, 1000.0)),
+        ..Default::default()
+    };
+    w.apply_vmw_markers(&mut sel, &out);
+    assert_eq!(sel.time, Some((900, 1000)));
+    assert_eq!(w.marker_dt(&sel), Some(100.0 / SR), "no stale fraction");
+    assert!(w.refinements().is_empty(), "{:?}", w.refinements());
+    // Locked 900 with a fraction, the pointer's marker on 800 (which had one): the locked one
+    // keeps its fraction, the pointer's is on its sample.
+    w.set_refinements(vec![(900, 0.2), (800, 0.4)]);
+    let out = VmwOut {
+        markers: Some((900, 800)),
+        marker_pos: Some((900.2, 800.0)),
+        ..Default::default()
+    };
+    w.apply_vmw_markers(&mut sel, &out);
+    assert_eq!(sel.time, Some((800, 900)));
+    let (a, b) = w.marker_span(&sel).unwrap();
+    assert_eq!(a, 800.0, "pointer marker on its sample");
+    assert!((b - 900.2).abs() < 1e-12, "locked keeps its fraction: {b}");
+    // A snapped position sets a fraction.
+    let out = VmwOut {
+        markers: Some((1235, 800)),
+        marker_pos: Some((1234.6, 800.0)),
+        ..Default::default()
+    };
+    w.apply_vmw_markers(&mut sel, &out);
+    let (_, b) = w.marker_span(&sel).unwrap();
+    assert!((b - 1234.6).abs() < 1e-12, "{b}");
 }

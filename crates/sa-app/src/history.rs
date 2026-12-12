@@ -53,6 +53,10 @@ pub struct DocState {
     pub sono: Option<SonoSettings>,
     /// The VMW raster's row markers (V-12), absolute times (s); `None` without them.
     pub vmw_rows: Option<(f64, f64)>,
+    /// Sub-sample refinements of the WF window's V markers `(sample, offset)` (U-23 Peak,
+    /// V-15 VMW edge snap): carried with the markers so that Undo / Redo of a snap give the
+    /// exact dT back. Not an edit of its own (like the fixed H marker).
+    pub wave_refined: Vec<(usize, f64)>,
 }
 
 /// Kind of an edit (coalescing groups only edits of one kind).
@@ -304,12 +308,16 @@ impl History {
         let Some(kind) = EditKind::of(old, &now_state) else {
             // Only the fixed H marker changed: no step, but the next step's `before` has it,
             // and so does the `after` of the step that led here (its Redo brings it back).
-            if old.wave_h_fixed != now_state.wave_h_fixed {
+            // The same for the markers' refinements (V-15).
+            if old.wave_h_fixed != now_state.wave_h_fixed
+                || old.wave_refined != now_state.wave_refined
+            {
                 if let Some(UndoEntry::Edit { doc: d, after, .. }) = self.undo.back_mut()
                     && *d == doc
                     && **after == *old
                 {
                     after.wave_h_fixed = now_state.wave_h_fixed;
+                    after.wave_refined = now_state.wave_refined.clone();
                 }
                 self.committed.insert(doc, now_state);
             }
@@ -513,6 +521,7 @@ mod tests {
             wave_h_fixed: None,
             sono: None,
             vmw_rows: None,
+            wave_refined: Vec::new(),
         }
     }
 

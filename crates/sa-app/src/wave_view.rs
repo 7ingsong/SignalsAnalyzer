@@ -941,6 +941,17 @@ impl WaveView {
         self.hist.set_markers(m);
     }
 
+    /// Sub-sample refinements of the V markers `(sample, offset)` (Undo; U-23, V-15).
+    pub fn refinements(&self) -> &[(usize, f64)] {
+        &self.refined
+    }
+
+    /// Set the refinements (Undo / Redo): those of samples no marker is on are dropped on the
+    /// next frame.
+    pub fn set_refinements(&mut self, r: Vec<(usize, f64)>) {
+        self.refined = r;
+    }
+
     /// Value of the fixed (red) H marker (Undo, sessions; D-20, U-25).
     pub fn h_fixed(&self) -> Option<f64> {
         self.hist.fixed_value()
@@ -1330,23 +1341,7 @@ impl WaveView {
         {
             v.set_hz_units(self.hz_scale);
             let out = v.ui(ui, dt, marks, self.info);
-            if let Some((a, b)) = out.markers {
-                *sel = sel.with_time(a, b);
-                self.prune_refined(sel);
-                // V-15: a ▼ snapped to a raster edge sits between samples (dT = TS exactly):
-                // its fraction is kept as the marker's refinement (U-23); a hand move without
-                // a snap is on its sample.
-                if let Some((pa, pb)) = out.marker_pos {
-                    for (k, pos) in [(a, pa), (b, pb)] {
-                        let off = pos - k as f64;
-                        if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
-                            self.set_refined(k, off);
-                        } else {
-                            self.refined.retain(|(j, _)| *j != k);
-                        }
-                    }
-                }
-            }
+            self.apply_vmw_markers(sel, &out);
             if out.back {
                 self.vmw_mode = false;
             }
@@ -1377,6 +1372,28 @@ impl WaveView {
         });
         self.lower_toolbar(ui, sel, signal, &mut actions);
         actions
+    }
+
+    /// The V markers moved in the VMW raster (V-7) become the document's; V-15: a ▼ snapped
+    /// to a raster edge sits between samples (dT = TS exactly): its fraction is kept as the
+    /// marker's refinement (U-23); a marker on its sample (a hand move, a new pair, the
+    /// pointer's marker of a locked drag) loses any refinement that sample had.
+    fn apply_vmw_markers(&mut self, sel: &mut Selection, out: &crate::vmw_view::VmwOut) {
+        let Some((a, b)) = out.markers else {
+            return;
+        };
+        *sel = sel.with_time(a, b);
+        self.prune_refined(sel);
+        if let Some((pa, pb)) = out.marker_pos {
+            for (k, pos) in [(a, pa), (b, pb)] {
+                let off = pos - k as f64;
+                if off.is_finite() && off.abs() > 1e-9 && off.abs() <= 0.5 + 1e-9 {
+                    self.set_refined(k, off);
+                } else {
+                    self.refined.retain(|(j, _)| *j != k);
+                }
+            }
+        }
     }
 
     /// Set the active filter of the top toolbar (U-24, tests).

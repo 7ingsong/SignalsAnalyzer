@@ -427,6 +427,26 @@ fn v15_locked_marker_and_edges() {
     assert_eq!(a, s, "the locked marker stays");
     let want = r.p.time_at(to, rect) * SR;
     assert!((b - want).abs() <= 1.0, "{b} vs {want}");
+    assert_eq!(b.fract(), 0.0, "the pointer's marker on its sample");
+    // A locked marker with a fraction keeps it in the reported pair.
+    r.marks = marks_at(1183.3, 1500.0, Some(1183));
+    r.drag(pos2(rect.left() + 1.0, band), to);
+    let (a, b) = r.span();
+    assert_eq!(a, 1183.3, "the locked marker keeps its position");
+    assert_eq!(b.fract(), 0.0);
+}
+
+/// V-15: a new pair (left-drag in the plot) is reported on samples (no fraction), whatever
+/// fractions the old markers had.
+#[test]
+fn v15_new_pair_on_samples() {
+    let start = 0.5;
+    let mut r = Rig::new(start, marks_at(1300.4, 1500.7, None));
+    let y = r.rect().top() + 60.0;
+    r.drag(pos2(r.x(0.2), y), pos2(r.x(0.45), y));
+    let (a, b) = r.span();
+    assert_ne!((a, b), (1300.4, 1500.7), "a new pair");
+    assert_eq!((a.fract(), b.fract()), (0.0, 0.0), "{a} {b}");
 }
 
 /// V-15: the arrows of the As time regulator — 1…10 by one (SA's 1 → 2 → 3 → 4 → 5), then
