@@ -1465,8 +1465,15 @@ impl SaApp {
                 }
             }
             ViewAction::VmwPeriod(ts) => {
-                // V-9: the ACF's refined lag becomes TS of the source signal's VMW.
-                if let Some(src) = self.graph.live_parent(id) {
+                // V-9: the ACF's refined lag becomes TS of the source signal's VMW: the first
+                // ancestor without a lag axis (past a Copy / LPF / Resample of the ACF, U-30).
+                let mut src = self.graph.live_parent(id);
+                while let Some(p) = src
+                    && self.graph.get(p).is_some_and(|n| n.params.lag)
+                {
+                    src = self.graph.live_parent(p);
+                }
+                if let Some(src) = src {
                     self.open_wave(src);
                     if let (Some(node), Some(w)) = (
                         self.graph.get(src),

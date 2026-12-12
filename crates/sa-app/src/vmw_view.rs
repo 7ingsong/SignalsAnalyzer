@@ -1000,6 +1000,8 @@ impl VmwPanel {
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt(("vmw_strobe", self.salt))
                 .width(56.0)
+                // The whole SA list and the any-step field without a scroll bar.
+                .height(400.0)
                 .selected_text(format!("S {}", self.step))
                 .show_ui(ui, |ui| {
                     for s in STROBES {
