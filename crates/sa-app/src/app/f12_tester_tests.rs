@@ -87,7 +87,8 @@ fn dropped_not_sound_files_go_to_the_explorer_and_ask() {
 fn dropped_confirmed_files_open_as_before() {
     let d = tmp("f12t-known");
     let good = wav_bytes(&d);
-    for name in ["ok.wav", "ok.txt", "ok"] {
+    // A valid WAV opens by its header whatever its extension (also a raw one).
+    for name in ["ok.wav", "ok.txt", "ok", "wav.raw"] {
         let p = write(&d, name, &good);
         let mut a = app();
         a.open_wav(p);
@@ -134,7 +135,6 @@ fn dropped_confirmed_files_open_as_before() {
             ),
             2.4e6,
         ),
-        (write(&d, "wav.raw", &good), 11_025.0),
     ] {
         let mut a = app();
         a.open_wav(p.clone());
@@ -242,7 +242,8 @@ fn screenshot_mode_never_opens_a_guess() {
         path: d.join("shot.png"),
         select_time: None,
         select_freq: None,
-        timeout: Duration::from_secs(5),
+        // Long: the watchdog exits the whole test process 15 s after the timeout.
+        timeout: Duration::from_secs(3600),
     };
     let mut a = start(StartupOptions {
         files: vec![t],
