@@ -903,3 +903,40 @@ fn dtmf_bursts_are_not_br() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// Pseudo-OFDM (32 tones 31.25 Hz apart, 15.625 Bd half-sine symbols): the envelope dips at
+/// every symbol boundary look like bursts of fewer than one period, but the smooth keying
+/// envelope (no harmonics) is the clock, not a burst period.
+#[test]
+fn pseudo_ofdm_keying_is_the_clock() {
+    let sr = 8000.0;
+    let g = sa_gen::PseudoOfdmParams {
+        sample_rate: sr,
+        tones: 32,
+        spacing: 31.25,
+        first_freq: 1000.0,
+        baud: 15.625,
+        len: (10.0 * sr) as usize,
+        amp: 0.3,
+        complex: false,
+        seed: 98,
+    };
+    let x = sa_gen::add_awgn(&sa_gen::pseudo_ofdm(&g), 20.0, 99);
+    let r = run(x.clone(), sr, Some((800.0, 2200.0)));
+    println!("{}", show(&r));
+    check_order(&r);
+    assert!(
+        r.best.is_some_and(|b| near(b.br, 15.625, 1e-3)),
+        "{}",
+        show(&r)
+    );
+    // A 3 s fragment.
+    let v = x.as_real().unwrap()[(2.0 * sr) as usize..(5.0 * sr) as usize].to_vec();
+    let r = run(Samples::from(v), sr, Some((800.0, 2200.0)));
+    println!("{}", show(&r));
+    assert!(
+        r.best.is_some_and(|b| near(b.br, 15.625, 1e-3)),
+        "{}",
+        show(&r)
+    );
+}
