@@ -319,6 +319,10 @@ impl SaApp {
             Task::InfoOn { doc: d } => doc(d)
                 .and_then(|id| self.views.get(&id))
                 .is_some_and(|v| v.sono.info_on),
+            // Open now: a WF closed again (its view kept) does not count.
+            Task::OpenWave { doc: d } => doc(d)
+                .and_then(|id| self.views.get(&id))
+                .is_some_and(|v| v.wave.is_some() && (v.body != OpenAs::Sonogram || v.wave_open)),
             Task::ZoomIn { doc: d } => doc(d).and_then(|id| self.views.get(&id)).is_some_and(|v| {
                 let (lo, hi) = v.sono.view.freq_changed();
                 lo || hi || v.sono.view.span_t() < 0.9 * v.sono.view.duration()
@@ -519,6 +523,10 @@ impl SaApp {
                     v.sono.info_on = true;
                 }
             }
+            Task::OpenWave { doc } => {
+                let id = need(self, doc)?;
+                self.handle_action(id, ViewAction::OpenWave);
+            }
             Task::ZoomIn { doc } => {
                 let id = need(self, doc)?;
                 self.doc_command(id, Command::ZoomToMarkers)?;
@@ -650,6 +658,8 @@ impl SaApp {
             }
             Task::CountFreqs { doc, .. } => {
                 let id = need(self, doc)?;
+                // On the WF the user sees: (re)open it if it was closed.
+                self.show_wave(id, false);
                 let (Some(node), Some(v)) = (self.graph.get(id), self.views.get_mut(&id)) else {
                     return Err("no window".into());
                 };
@@ -660,6 +670,7 @@ impl SaApp {
             }
             Task::FskDem { doc, levels } => {
                 let id = need(self, doc)?;
+                self.show_wave(id, false);
                 let markers = self
                     .views
                     .get(&id)
@@ -771,6 +782,14 @@ impl SaApp {
         let doc = |d: D| self.tour_doc(t, d);
         Some(match w {
             Win::Doc(d) => doc_window_id(doc(d)?),
+            // A WF opened from the sonogram is its own window; a WF body is the doc window.
+            Win::Wave(d) => {
+                let id = doc(d)?;
+                match self.views.get(&id) {
+                    Some(v) if v.body == OpenAs::Sonogram => wave_window_id(id),
+                    _ => doc_window_id(id),
+                }
+            }
             Win::PhasePlane(d) => {
                 let id = doc(d)?;
                 let w = self.phaseplanes.iter().rev().find(|w| w.doc == id)?;
@@ -1140,6 +1159,30 @@ mod tests {
         assert!(bits.len() > 1000, "{}", bits.len());
         let ones = bits.iter().filter(|b| **b == 1).count();
         assert!(ones > bits.len() / 4 && ones < bits.len() * 3 / 4);
+
+        // U-30: the "Its WaveForm" step counts only while the WF is open; Count freqs / FSK
+        // dem "Do it" reopen the closed WF instead of working on a hidden one.
+        let mut t = a.tour.take().unwrap();
+        assert!(a.task_done(&mut t, Task::OpenWave { doc: "pd" }));
+        a.views.get_mut(&pd).unwrap().wave_open = false;
+        assert!(
+            !a.task_done(&mut t, Task::OpenWave { doc: "pd" }),
+            "a closed WF is not done"
+        );
+        a.tour_action(&mut t, Task::CountFreqs { doc: "pd", n: 4 })
+            .unwrap();
+        assert!(a.views[&pd].wave_open, "Count freqs reopens the WF");
+        assert!(a.task_done(&mut t, Task::OpenWave { doc: "pd" }));
+        a.views.get_mut(&pd).unwrap().wave_open = false;
+        a.tour_action(
+            &mut t,
+            Task::FskDem {
+                doc: "pd",
+                levels: 4,
+            },
+        )
+        .unwrap();
+        assert!(a.views[&pd].wave_open, "FSK dem reopens the WF");
     }
 
     #[test]

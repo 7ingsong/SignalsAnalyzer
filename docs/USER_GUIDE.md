@@ -338,7 +338,7 @@ own Info state and does not change Options ▸ Info by default.
 | Left-drag on the frequency scale | The same for the H markers |
 | Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (10 points each) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
 | Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll and never moves by a drag (also with Shift or ⌘): a drag on its triangle, between the triangles or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
-| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF (V markers; after the phase detector V and H, otherwise the H markers stay), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
+| Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF and ACF (V and H), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
 | Wheel, two-finger scroll (vertical or horizontal) | Pan time |
 | ⌘/Ctrl + wheel, pinch | Zoom time around the pointer |
@@ -393,7 +393,8 @@ OFDM triangle and review):
 the result has the same duration (a resampled result: the same seconds); the frequency zoom is
 kept only when the operation does not move frequencies (filters, Copy, Resample, limiter,
 derivative) and the band still fits. A source showing its whole record gives a result showing
-its whole record. Lag results (ACF / CCF), Redo, Reopen and sessions open with their own view.
+its whole record. An ACF result (its axis is a lag), Redo, Reopen and sessions open with their
+own view.
 
 They also open with the **sonogram settings** of the window they came from: SizeFFT, Shear,
 WinF (and Kaiser β), Image / Top / ALC, the automatic level, the palette, HRes and smooth
@@ -409,7 +410,7 @@ keep / remove, shifts, Resample, I/Q → Real, Shift & resample, Correction of B
 derivative and the limiter open with the automatic level. Results made from the WF window,
 PhasePlane, OFDM or a demodulator take the settings of the document's sonogram window. Info,
 the Waveform strip and the band Edge follow their own defaults. Redo, Reopen and sessions
-bring back each window's own saved settings; ACF / CCF results keep their own.
+bring back each window's own saved settings.
 
 Scroll-bar handles are light green with an outline and grip marks (at least 18 points long);
 window frames are 4 points wide in the colour of their file.
@@ -546,7 +547,7 @@ Results larger than 2³¹ samples or half of the physical memory are refused wit
 |---|---|---|
 | Envelope (quadrature amplitude detector) | 11 | \|z\| of the analytic signal of the H band (the whole band without H), V fragment or whole record, mean removed. Its spectrum shows a line at Br for PSK/QAM |
 | MFSK clock (modified amplitude detector) | 12 | \|d/dt\| of the smoothed instantaneous frequency: a line at Br also for constant-envelope FSK/MFSK/GMSK |
-| ACF | 15 | Normalized autocorrelation of the V fragment: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
+| ACF | 15 | Normalized autocorrelation of the V fragment. As in SA it opens as a sonogram document; its **Wave Form module** (popup) is the ACF window: lag (ms) with a peak list (refined lag, 1/lag); **Peak** sets the V markers on the nearest peaks |
 | CCF | CCF | Normalized cross-correlation of the V fragment with the whole record, drawn over the signal in the WaveForm window with the fragment in yellow |
 | Spectrum | Tools ▸ Spectrum, or the Spectrum button of the lower toolbar | Averaged spectrum of the V fragment (whole signal without V markers): SizeFFT up to 2²⁰, zero-padding, WinF, overlap, mean or max-hold, dB or linear; Fl/Fu markers and a peak list. Fl/Fu start on the source's H markers and follow every change of them (U-17; one way: moving Fl/Fu does not move H, H off keeps Fl/Fu; I/Q: the same frequencies, negative ones included); Zoom to H and the peak list use the latest H markers; Fl/Fu stay on screen when you scroll, as the V markers. Right-click → Measurement of Freq of the Fl–Fu range |
 | Auto define params (ADP) | popup menu | Br from both clock detectors (harmonic consistency), refined; confidence and candidates; **Set as Br** |
@@ -571,11 +572,11 @@ and |z| for I/Q signals) with:
 * Zoom to V, Full, Auto Y or Scale / Offset, Full screen; the red ✕ shows the whole signal
   (vertical scale 1);
 * the wheel as in every plot: scroll pans, pinch or ⌘ + wheel zooms at the pointer,
-  ⌥ + wheel changes the vertical scale; a double-click hides this window's V markers (again: shows them);
+  ⌥ + wheel changes the vertical scale; a double-click hides this window's V and H markers (again: shows them);
 * the filter of the top toolbar, `LPF [value] <== RRC [α] [slider]` as in SA 6.2.1.4: the
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
   `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
-  caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off (with cycles in its list). **RRC**: the value is the
+  caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off; its list is SA's `Fr 5`, `Fr 10`, `Fr 20`, `Fr 35`, `Fr 50`, `Fr 75`, `Fr 100`, `Fr 200`, `Fr 300`, `Fr 600`, `Fr 800`, `Fr 1200`, `Fr 2400`, `Fr 4800`, `Fr 9600` (values below Fd/2), the current Br and the number of cycles. **RRC**: the value is the
   symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
@@ -587,29 +588,34 @@ and |z| for I/Q signals) with:
   resample (decimate) first"). The filter type, α and both values are kept in sessions;
 * the **back** icon (↩) next to ▶LPF / ▶RRC: *Back to the signal before the filter* — raises
   the window of the signal before the WF processing (LPF / RRC / HPF / Copy made here; every
-  filter opened a new window, nothing is undone); **HPF** / DC block (popup ▸ More);
+  filter opened a new window, nothing is undone). While a CCF is drawn over the signal the
+  first press only clears the CCF (as popup ▸ More ▸ Clear CCF; its tooltip says so), the next
+  one goes back; **HPF** / DC block (popup ▸ More);
 * Copy fragment, ACF, CCF, a quick **Freq** of the V fragment (zero crossings), Measurement
   of Freq, Spectrum, Save As.
 
-**H markers after the phase detector.** A WF window of a phase-detector output (values in Hz)
-has its own pair of H markers, worked with the mouse as the sonogram's (see the mouse table of
-the sonogram). They are the frequencies of this window's output, not the sonogram H markers of
-the document. The window opens without them; they appear when you select:
+**H markers.** Every WF window has its own pair of H markers (▶ triangles at the left edge,
+lines across the plot), as in SA, worked with the mouse as the sonogram's (see the mouse table
+of the sonogram). Their values are those of the plot's vertical axis: frequencies after the
+phase detector, correlation levels in the ACF window, the signal's units otherwise; they are
+not the sonogram H markers of the document. The window opens without them; they appear when
+you select:
 
 | Action | Effect |
 |---|---|
 | Left-drag in the plot | The dragged rectangle sets the V and the H markers in one motion. An axis moved 3 points or less keeps its markers: a flat drag sets only V, a thin vertical one only H, a click nothing |
 | Shift + left-drag or right-drag | New H markers; the V markers stay |
-| Left-drag in the left band (the ▶ triangles) | On a triangle moves that marker, between the two triangles moves both (dF kept); elsewhere in the band a plain press (a rectangle from the edge). The right band works as the Hz scale (it has no triangles) |
-| Left-drag on the Hz scale left of the plot | The same: on a marker that one, between both, elsewhere a new pair |
+| Left-drag in the left band (the ▶ triangles) | On a triangle moves that marker, between the two triangles moves both (their distance kept); elsewhere in the band a plain press (a rectangle from the edge). The right band works as the scale (it has no triangles) |
+| Left-drag on the scale left of the plot (Hz, correlation or amplitude) | The same: on a marker that one, between both, elsewhere a new pair |
 | A press on an H line inside the plot | A press on the empty plot (the line is moved only by its triangle) |
 | Right click on a ▶ triangle | Fixes the marker (red; one at a time): a press on its triangle or its place on the Hz scale does nothing, and every other H drag moves the other one. Again: frees it |
 | Double-click in the plot | This window's V and H markers off; again: back on |
 
-Moving them is an Undo step (⌘Z), and sessions keep them. With them set, Info shows `Fu`,
-`Fc`, `Fl`, `dF` and `Hz/pix`; **Sum**'s histogram, **Count freqs** and **FSK dem** use the
-same pair. In a WF window of any other signal the H markers exist only in Sum (below).
-Here Shift held at the press starts a new H pair; to snap a dragged V marker to a peak
+Moving them is an Undo step (⌘Z), and sessions keep them. **Sum**'s histogram, **Count
+freqs** and **FSK dem** use the same pair. Info shows their values after the phase detector
+(`Fu`, `Fc`, `Fl`, `dF` and `Hz/pix`) and in the ACF window (`A`, `B`, `A-B`, `B/A`, below);
+in any other WF window, as in SA's browse mode, the markers are shown without their values.
+Shift held at the press starts a new H pair; to snap a dragged V marker to a peak
 (**Peak**, U-23) press Shift only at the release.
 
 Results of the WF functions open as WF windows; **Sonogram** switches the view.
@@ -634,16 +640,39 @@ may be next to the true frame peak, and a VMW opened with that lag slants. For a
 take the ACF of the phase-detector output (or of the envelope, |z|) instead: its peak is the
 frame peak itself and Peak gives the exact value.
 
+**The ACF window.** ACF (15, or the WF window's ACF button) opens its result as a sonogram
+document, as every function in SA; right-click it ▸ **Wave Form module** opens the ACF window
+(lag mode). Sessions saved by earlier versions, where the ACF opened as this window directly,
+restore as they were.
+
+**H markers in the ACF window.** The ACF window (lag mode, as SA's WF-type ACF window) has the
+same pair of H markers and the same mouse handling as every WF window above: none when it
+opens; a left-drag rectangle in the plot sets the V and H markers in one motion (a flat drag
+only V, a thin vertical one only H), Shift + left-drag or right-drag sets a new H pair, the ▶
+triangles at the left edge and the correlation scale left of the plot move one marker or both,
+a right click on a ▶ triangle fixes / frees it, and a double-click hides / shows this window's
+V and H markers. Their values are correlation levels (the left scale), so they compare ACF
+peak heights: with them set, Info shows `A` (the upper marker's level), `B` (the lower one's),
+`A-B` and `B/A`, with `10·log10(B/A)` in dB when both levels are positive (the normalized ACF
+is a power ratio: a component holding a fraction p of the power gives a peak of height p).
+Undo / Redo cover them and sessions keep them. The peak list, Δlag / 1/Δlag, **Peak** and
+**- VMW -** work as before; Shift held at the press starts an H pair, so press Shift only at
+the release to snap a dragged V marker. Sum, Count freqs and FSK dem are not offered in the
+ACF window.
+
 **Scales.** Under the plot is the time scale (labelled as the sonogram's: `2.5 s`; once a tick
 reaches a minute the whole scale reads m:ss, `0:55`, `1:00`, `1:02.5`),
 left of it the amplitude scale in the signal's units, in Hz after the phase detector. Both
 follow scrolling and zooming, the vertical scale (▲▼ / ▼▲, ⌥ + wheel) and the right scroll
 bar's offset; a value on a scale is the value the cursor read-out shows at that place. In the
 **ACF** window (lag mode) the lower scale is the lag in ms (s from 10 s on) and the left one the
-correlation value. A **CCF** drawn over the signal keeps its own ±1 range (I/Q: 0…1): its
-correlation values are labelled inside the plot at the right edge in the CCF colour, the left
-scale stays the signal's, and the cursor read-out adds `CCF` with the curve scale's value at the
-pointer. The time scale works the V markers like the band of the ▼ triangles:
+correlation value. A **CCF** drawn over the signal has its own range, ±1 (I/Q: 0…1) when it
+appears: its correlation values are labelled inside the plot at the right edge in the CCF
+colour, the left scale stays the signal's, and the cursor read-out adds `CCF` with the curve
+scale's value at the pointer. While the CCF is shown, **▲▼** / **▼▲** and ⌥ + wheel zoom the
+pink CCF trace (the wheel at the pointer's CCF value), not the signal, and its labels follow;
+a double-click on its labels at the right edge returns it to ±1 (I/Q: 0…1). Once the CCF is
+cleared they act on the signal again. The time scale works the V markers like the band of the ▼ triangles:
 a drag on a marker moves it, between the markers moves both, elsewhere sets a new pair (a red,
 fixed marker stays and the other one moves); a right click on a marker fixes / frees it. A
 double-click on either scale shows the full view; the wheel over a scale works as over the
@@ -805,17 +834,20 @@ Toolbar 17 (⇧⌘P), needs H. Output: the instantaneous frequency of the H band
 * For FSK the lowest implementation loss comes from a tight H band: the tones ± Br/2 (the
   demodulator shows this tip).
 
-The result opens as a WF window whose values are marked as Hz (kept by Copy, LPF, Resample
-and in saved files).
+The result opens as a sonogram document, as in SA; its values are marked as Hz (kept by Copy,
+LPF, Resample and in saved files). Right-click it ▸ **Wave Form module** for the WaveForm on a
+Hz scale (green trace), where Sum, Count freqs and FSK dem work on the frequency levels. The
+FSK demodulator's own phase detector still opens its output as a WaveForm. Sessions saved by
+earlier versions, where the phase detector opened a WaveForm directly, restore as they were.
 
 ### WF window: Sum and Count freqs
 
-* **Sum** shows the level histogram (green on a Hz scale, light blue otherwise) with two H
-  markers (Shift-drag or right-drag sets them, a marker is moved by its ▶ triangle at the left
-  edge; right-click a marker's triangle to fix it, one at a time), Hz/px zoom
-  0.5…0.01 and a pan slider. After the phase detector these are the window's H markers
-  described above (all the mouse actions of the sonogram's H markers, kept when Sum is
-  turned off).
+* **Sum** shows the level histogram (green on a Hz scale, light blue otherwise) between the
+  window's H markers described above (Shift-drag or right-drag sets them, a rectangle drag
+  too, a marker is moved by its ▶ triangle at the left edge; right-click a marker's triangle
+  to fix it, one at a time; kept when Sum is turned off), Hz/px zoom 0.5…0.01 and a pan
+  slider. In Sum a left-drag rectangle in the plot (or any new pair) replaces the H pair and
+  clears the Count freqs result, which was fitted between the old markers.
 * **Count freqs** gives the grid size N (4…400) and Δf, draws the fitted grid and allows −/+
   correction. When another grid fits about as well it says **Ambiguous** and lists the
   alternatives (more lines or a longer fragment are needed). "Weak lines between channels: N
@@ -925,7 +957,8 @@ saved before keep their fixed value.
 
 Rows of length TS (the V-marker Δt; after **Peak** in WaveForm with a CCF, the refined Δt
 between the peaks), coarse (log) and fine regulators, *by angle* ◀ ▶ (30° …
-0.1° steps), stroboscopic step 1…1000, row height 1…10 px (and the zoom below), a start
+0.1° steps), stroboscopic step 1…1000 (list `S 1`, `S 10`, `S 20`, `S 40`, `S 80`, `S 150`,
+`S 300`, `S 500`, `S 800`, `S 1000` as in SA; any step can be typed), row height 1…10 px (and the zoom below), a start
 slider and the wheel. Right-drag along a slanted feature corrects TS. **Auto align** measures the
 period (FFT autocorrelation in the background, with Stop); a repeating sync word of 5 % of a
 frame is enough, with about 1e-7 relative accuracy. A purely periodic waveform (a fax-like
@@ -962,7 +995,8 @@ a line through the rows) at the place where their time lies in the rows. Drag a 
 ▼ at the top of the raster to move it (by the drag's share of TS); a left-drag in the raster
 (also on a marker's line) sets a new pair. A fixed (red) marker does not move: a drag in the
 raster then puts the other marker at the time under the pointer. WaveForm and the sonogram
-show the same markers. **Info** shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
+show the same markers. **Info** (the check box at the right of the top row, as in SA; one
+setting with the WaveForm mode's Info) shows `dT`, `S = 1/dT` and `TSs = 1/TS`.
 
 The later marker is drawn relative to the earlier one: when it is exactly one line after it,
 it sits on the right edge of that line instead of wrapping to the left edge. Drag the left ▼

@@ -448,14 +448,13 @@ fn module_window_results_take_the_document_settings() {
 }
 
 /// Redo brings the result back with its own settings (those it had when undone), not the
-/// source's current ones; a Lag (ACF) result keeps its own view and defaults.
+/// source's current ones; an ACF result (a sonogram document since U-30) takes the source's.
 #[test]
 fn redo_and_lag_keep_their_own_settings() {
     let d = tmp("redo");
     let mut r = Run::new();
     let src = r.open(&wav(&d, "a.wav", 16_000));
     r.frames(3);
-    let defaults = r.settings(src);
     r.set(src, &custom());
     r.frames(2);
     let mut op = Operation::new(OpKind::Shift);
@@ -501,11 +500,11 @@ fn redo_and_lag_keep_their_own_settings() {
         back.fft_size, 2048,
         "Redo must not take over the source's SizeFFT"
     );
-    // ACF: a Lag window with its own (default) sonogram settings.
+    // ACF: a sonogram document since U-30, with the source's sonogram settings (U-19).
     let acf = r.run_op(src, Operation::new(OpKind::Acf));
     r.frames(3);
-    assert_eq!(r.a.views[&acf].body, OpenAs::Lag);
-    assert_eq!(r.settings(acf).fft_size, defaults.fft_size, "ACF");
+    assert_eq!(r.a.views[&acf].body, OpenAs::Sonogram);
+    assert_eq!(r.settings(acf).fft_size, r.settings(src).fft_size, "ACF");
     let _ = std::fs::remove_dir_all(&d);
 }
 

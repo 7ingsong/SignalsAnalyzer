@@ -1,7 +1,7 @@
 //! U-25: the H markers of a WF window on a Hz scale (phase-detector output) work as the
 //! sonogram's — rectangle / thin vertical / Shift / right drags, the ▶ triangles of the left
-//! band and the Hz scale (one marker, both), double-click, Info, Count freqs — and a plain WF
-//! keeps its behaviour.
+//! band and the Hz scale (one marker, both), double-click, Info, Count freqs — and, since
+//! U-28, a plain WF has the same pair.
 
 use super::*;
 use crate::ui_kit::harness::Harness;
@@ -450,32 +450,29 @@ fn count_freqs_with_the_dragged_markers() {
     assert_eq!(w.w.hist_markers(), w.pair());
 }
 
-/// A plain WF (no Hz scale) is unchanged: a vertical drag sets V only (a new pair at the
-/// press), Shift-drag / right-drag set no H markers outside Sum, a double-click hides V only.
+/// A plain WF (no Hz scale), since U-28: the same H pair as on a Hz scale — a rectangle
+/// sets V and H, Shift-drag / right-drag a new H pair (also in Sum), a double-click hides V
+/// and H.
 #[test]
-fn plain_wf_is_unchanged() {
+fn plain_wf_has_the_h_markers_too() {
     let mut w = Win::new(false);
     let (p0, p1) = (w.at(4000.0, 1050.0), w.at(9000.0, 1250.0));
     w.left_drag(p0, p1);
     assert_eq!(w.sel.time, Some((w.sample(p0.x), w.sample(p1.x))));
-    assert_eq!(w.w.h_markers(), [None, None]);
-    w.drag(p0, p1, PointerButton::Primary, Modifiers::SHIFT);
-    w.drag(p0, p1, PointerButton::Secondary, Modifiers::NONE);
-    assert_eq!(w.w.h_markers(), [None, None], "no H outside Sum");
-    // Sum on: its own H markers by right-drag, as before.
+    assert_pair(w.pair(), (1050.0, 1250.0), "rectangle");
+    let (q0, q1) = (w.at(4000.0, 1100.0), w.at(9000.0, 1200.0));
+    w.drag(q0, q1, PointerButton::Primary, Modifiers::SHIFT);
+    assert_pair(w.pair(), (1100.0, 1200.0), "Shift-drag");
     w.w.sum = true;
     w.settle();
     w.drag(p0, p1, PointerButton::Secondary, Modifiers::NONE);
     assert_pair(w.pair(), (1050.0, 1250.0), "Sum right-drag");
-    let v = w.sel.time;
-    let (q0, q1) = (w.at(2000.0, 1100.0), w.at(3000.0, 1200.0));
-    w.left_drag(q0, q1);
-    assert_pair(w.pair(), (1050.0, 1250.0), "a left drag leaves Sum's H");
-    assert_ne!(w.sel.time, v);
     let c = w.at(12_000.0, 1150.0);
     w.double_click(c);
     assert_eq!(w.sel.time, None);
-    assert!(w.pair().is_some(), "plain WF: a double-click keeps H");
+    assert_eq!(w.pair(), None, "a double-click hides H too");
+    w.double_click(c);
+    assert_pair(w.pair(), (1050.0, 1250.0), "shown again");
 }
 
 /// Sessions keep the markers; older sessions (no `hist_markers`) load without them.

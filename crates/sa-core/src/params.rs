@@ -71,6 +71,10 @@ pub struct SignalParams {
     /// shows such a scale in Hz (green) and Count freqs reports Δf (W-8, D-22).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hz_scale: bool,
+    /// The time axis is a lag (the output of the ACF, and signals derived from it): its
+    /// WaveForm is the ACF window (lag mode, U-30).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lag: bool,
     /// OFDM structure found by the OFDM module (Find CT / ADP, M6). The symbol rate Br and the
     /// subcarrier spacing Shift are in [`SignalParams::baud_rate`] / [`SignalParams::shift`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +176,7 @@ mod tests {
             n_ary: Some(4),
             shift: Some(Param::new(242.0, ParamSource::Measured)),
             hz_scale: true,
+            lag: true,
             ofdm: Some(OfdmInfo {
                 lu: 172,
                 lg: 43,
@@ -193,6 +198,11 @@ mod tests {
             !serde_json::to_string(&SignalParams::default())
                 .unwrap()
                 .contains("hz_scale")
+        );
+        assert!(
+            !serde_json::to_string(&SignalParams::default())
+                .unwrap()
+                .contains("lag")
         );
     }
 

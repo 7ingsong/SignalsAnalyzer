@@ -7,8 +7,8 @@
 //! * a wheel pan and a zoom after a show: the lock works again (not only its colour); a drag
 //!   on the locked / fixed triangle after a show moves nothing;
 //! * a fixed H marker alone (no V markers) hidden and shown;
-//! * a plain WF with Sum: a double-click hides V only, Sum's fixed H marker stays fixed
-//!   throughout, the V lock comes back;
+//! * a plain WF with Sum: a double-click hides V and H (U-28), Sum's fixed H marker and the
+//!   V lock come back;
 //! * a session saved while the markers are hidden;
 //! * hand-edited sessions: a fixed value that is not one of the markers, NaN (in memory and
 //!   as JSON text), `null`, a fixed value with no markers.
@@ -392,8 +392,8 @@ fn h_only_fixed_round_trip() {
     fixed_near(&w, 1300.0, "comes back fixed");
 }
 
-/// A plain WF with Sum: the double-click hides only the V markers; Sum's fixed H marker stays
-/// fixed the whole time; the locked V marker comes back locked.
+/// A plain WF with Sum: since U-28 every WF has the H-marker pair, so the double-click hides V
+/// and H; the locked V marker and Sum's fixed H marker come back locked / fixed every time.
 #[test]
 fn plain_wf_with_sum_keeps_both() {
     let mut w = Win::new(false);
@@ -410,25 +410,13 @@ fn plain_wf_with_sum_keeps_both() {
     for k in 0..3 {
         w.double_click(c);
         assert_eq!(w.sel.time, None, "{k}: V hidden");
-        assert_pair(w.pair(), (1050.0, 1250.0), "H stays in Sum");
-        fixed_near(&w, 1050.0, "fixed while V hidden");
+        assert_eq!(w.pair(), None, "{k}: H hidden (U-28)");
         w.double_click(c);
         assert_eq!(w.sel.time, Some((3000, 7000)), "{k}: V shown");
+        assert_pair(w.pair(), (1050.0, 1250.0), "H shown");
         assert_eq!(w.w.locked_marker(), Some(7000), "{k}: V lock back");
         fixed_near(&w, 1050.0, "fixed after the show");
     }
-    // Freeing Sum's H marker while V is hidden sticks after the show (no stale fix).
-    w.double_click(c);
-    w.fix_h(1050.0);
-    assert_eq!(w.w.h_fixed(), None, "freed while V hidden");
-    w.double_click(c);
-    assert_eq!(w.w.h_fixed(), None, "the show does not fix it again");
-    assert_eq!(w.w.locked_marker(), Some(7000));
-    // Fixing it while V is hidden sticks too.
-    w.double_click(c);
-    w.fix_h(1250.0);
-    w.double_click(c);
-    fixed_near(&w, 1250.0, "fixed while V hidden, kept");
 }
 
 /// A session saved while the markers are hidden (Hz scale): it holds no markers and no

@@ -2570,10 +2570,8 @@ impl SonogramView {
             Command::RemoveDc => op(OpKind::RemoveDc, false),
             Command::Copy => op(OpKind::Copy, false),
             Command::Acf => op(OpKind::Acf, false),
-            Command::PhaseDetector => {
-                let pd = Operation::new(OpKind::PhaseDetector);
-                pd.check(signal, sel).map(|()| Some(ViewAction::OpWave(pd)))
-            }
+            // The result opens as a sonogram, as in SA (U-30); its WaveForm (Hz) from there.
+            Command::PhaseDetector => op(OpKind::PhaseDetector, false),
             Command::Resample => {
                 let (rs, check) = self.resample_op(signal, sel);
                 check.map(|()| Some(ViewAction::Op(rs)))
@@ -2943,7 +2941,8 @@ impl SonogramView {
                     needs_text(OpKind::PhaseDetector),
                     pd.check(signal, sel),
                 ) {
-                    actions.push(ViewAction::OpWave(pd));
+                    // A sonogram document as every op, as in SA (U-30).
+                    actions.push(ViewAction::Op(pd));
                 }
                 // 18–22: signal preparation (T-13, T-14, T-15, T-16, T-17, T-18).
                 self.op_tool(

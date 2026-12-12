@@ -36,6 +36,8 @@ pub enum Win {
     Harmonics(D),
     Fsk(D),
     Ofdm(D),
+    /// The WaveForm window of a tour document opened from its sonogram (U-30).
+    Wave(D),
 }
 
 /// What a step points at.
@@ -78,6 +80,8 @@ pub enum Task {
     },
     /// The Info overlay of `doc` is on.
     InfoOn { doc: D },
+    /// The WaveForm window of `doc` is open (popup ▸ Wave Form module, U-30).
+    OpenWave { doc: D },
     /// `doc` is zoomed in (function 1, Zoom to markers).
     ZoomIn { doc: D },
     /// A lower-toolbar function of `doc` whose result (a new window, operation `op`) becomes
@@ -532,8 +536,8 @@ const FSK: &[Step] = &[
     step(
         "Phase detector",
         "Press 17 (Phase detector, {PhaseDetector}) on the H band. The result is the instantaneous \
-         frequency in Hz and opens as a WaveForm (WF) window; the measured Br switches on its \
-         Gaussian low-pass, so the four levels are flat.",
+         frequency in Hz and opens as a sonogram, as every function; the measured Br switches on \
+         its Gaussian low-pass, so the four levels are flat.",
         Anchor::Control(Win::Doc("rs"), "icon:PhaseDet"),
         Task::Tool {
             doc: "rs",
@@ -542,11 +546,18 @@ const FSK: &[Step] = &[
         },
     ),
     step(
+        "Its WaveForm",
+        "Right-click the sonogram of the phase-detector output ▸ Wave Form module: the WaveForm \
+         (WF) window shows the frequency in Hz (green trace, Hz scale).",
+        Anchor::Win(Win::Doc("pd")),
+        Task::OpenWave { doc: "pd" },
+    ),
+    step(
         "WF: Sum and Count freqs",
         "In the WF window press Sum: the histogram of the levels. Drag its two H markers onto \
          the lowest and the highest level, then right-click ▸ Count freqs. It finds the grid of \
          4 levels (Δf = 200 Hz); Set n-Ary stores it in the document.",
-        Anchor::Control(Win::Doc("pd"), "tool:Sum"),
+        Anchor::Control(Win::Wave("pd"), "tool:Sum"),
         Task::CountFreqs { doc: "pd", n: 4 },
     ),
     step(
@@ -554,7 +565,7 @@ const FSK: &[Step] = &[
         "Press FSK dem in the WF window: the MFSK-4 demodulator opens with the levels from Count \
          freqs and the histogram markers on the extreme levels; Auto phase sync finds the clock. \
          The level display shows four clean levels and the bits are ready to copy or save.",
-        Anchor::Control(Win::Doc("pd"), "tool:FSK dem"),
+        Anchor::Control(Win::Wave("pd"), "tool:FSK dem"),
         Task::FskDem {
             doc: "pd",
             levels: 4,

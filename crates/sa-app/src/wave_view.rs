@@ -1,10 +1,11 @@
 //! WaveForm (WF) window (W-1..W-9, spec §4) and, in lag mode, the ACF window (T-10).
 //!
 //! Layout as in SA 6.2.5.9 (shots item272_3, item195_1, item12_5):
-//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list; copied from
-//!   the global Br when the window opens, spec §3.3) · `<==` / `==>`, the filter switch (U-24,
-//!   SA 6.2.1.4: the arrow points at the active filter, LPF or RRC; clicking a caption switches
-//!   too; in RRC mode the combo is the RRC's Br) · `RRC` α field + slider (RRC mode only) ·
+//! * **top toolbar**, left to right: `LPF` value combo (type + Enter, or the list `Fr 5 …
+//!   Fr 9600` of SA 6.2.6.7, U-28; copied from the global Br when the window opens, spec
+//!   §3.3) · `<==` / `==>`, the filter switch (U-24, SA 6.2.1.4: the arrow points at the
+//!   active filter, LPF or RRC; clicking a caption switches too; in RRC mode the combo is the
+//!   RRC's Br) · `RRC` α field + slider (RRC mode only) ·
 //!   frequency read-out of the V fragment (W-5) ·
 //!   `- VMW -` (this window switches to the VMW mode, §4.6) · `Sum` (histogram, §4.5) ·
 //!   `Info` (overlay `t1 t2 dT S Br` in the upper-right corner). The ACF window has
@@ -29,23 +30,32 @@
 //!   Measurement of Freq, Spectrum, I/Q traces, … — our functions without a place in SA's
 //!   toolbars. The wheel follows the rule of every plot ([`crate::plot_util`], U-10): scroll
 //!   pans, pinch or Cmd/Ctrl + wheel zooms at the cursor, Alt + wheel the vertical scale; a
-//!   double-click in the plot hides this window's V markers, the next one shows them (U-2).
+//!   double-click in the plot hides this window's V and H markers, the next one shows them
+//!   (U-2).
 //!
 //! Every filter / copy / correlation produces a new document (G-3); the back icon of the
 //! lower toolbar raises the window of the signal before the WF processing chain instead of
 //! undoing in place.
 //!
-//! H markers on a Hz scale (U-25, phase-detector output): the window's own pair of H markers
-//! (the frequencies of the output, not the document's sonogram H markers), worked as the
-//! sonogram's ([`crate::markers`]): none on open; a left-drag rectangle in the plot sets V and
-//! H in one motion (an axis moved ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift
-//! / right-drag a new H pair, the left band of the ▶ triangles and the Hz scale move one
-//! marker (on its triangle) or both (between them), a double-click hides / shows V and H;
-//! Undo covers them, sessions keep them. Sum's histogram, Count freqs and FSK dem use this
-//! pair ([`HistPanel`]); a plain WF keeps Sum's own H-marker handling.
+//! H markers (U-25 on a Hz scale, U-27 in the ACF, U-28 in every WF, as in SA where every WF
+//! has ▶ H markers): the window's own pair of H markers (values of the plot's Y axis — Hz
+//! after the phase detector, correlation levels in the ACF, the signal's units otherwise —
+//! not the document's sonogram H markers), worked as the sonogram's ([`crate::markers`]):
+//! none on open; a left-drag rectangle in the plot sets V and H in one motion (an axis moved
+//! ≤ [`crate::markers::MIN_RECT_PX`] keeps its markers), Shift / right-drag a new H pair, the
+//! left band of the ▶ triangles and the Y scale move one marker (on its triangle) or both
+//! (between them), right click on a triangle fixes it, a double-click hides / shows V and H;
+//! Undo covers them, sessions keep them. Shift held from the press is an H drag; Shift held
+//! at the release of a V drag still snaps (U-23). Sum's histogram, Count freqs and FSK dem
+//! use this pair ([`HistPanel`]). Info shows their values only on a Hz scale (`Fu Fc Fl dF`)
+//! and in the ACF (`A B A-B B/A`); a plain WF shows the markers without values, as SA's
+//! browse mode ("values of horizontal markers are not displayed").
 //!
 //! Lag mode (ACF documents): x in milliseconds of lag, marker read-out Δlag and 1/Δlag, and a
-//! list of the strongest ACF peaks with their lag and 1/lag.
+//! list of the strongest ACF peaks with their lag and 1/lag. H markers in the ACF window
+//! (U-27, as SA's WF-type ACF window): the pair above, their values are correlation levels;
+//! Info shows `A` (upper), `B` (lower), `A-B` and `B/A` (with dB when both are positive) to
+//! compare peak heights. Sum, Count freqs and FSK dem stay unavailable in the ACF window.
 //!
 //! Peak snapping (U-23, GitHub issue #15): `Peak`, or Shift held while a V-marker drag is
 //! released, moves a marker to the highest local maximum of the shown correlation (the ACF
@@ -84,9 +94,10 @@ const TRACE: Color32 = Color32::from_rgb(40, 220, 240);
 const TRACE_HZ: Color32 = Color32::from_rgb(60, 230, 60);
 const HIST: Color32 = Color32::from_rgb(60, 220, 60);
 const HIST_HZ: Color32 = Color32::from_rgb(250, 230, 40);
-/// LPF list (SA's list contents are not described).
-const LPF_LIST: [f64; 10] = [
-    10.0, 30.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 1200.0, 2400.0, 4800.0,
+/// LPF list, SA 6.2.6.7's `Fr 5 … Fr 9600` (U-28); items below Fd/2 are offered.
+pub const LPF_LIST: [f64; 15] = [
+    5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 200.0, 300.0, 600.0, 800.0, 1200.0, 2400.0, 4800.0,
+    9600.0,
 ];
 /// Pixels of a marker's hit zone.
 const HIT: f32 = 5.0;
@@ -241,6 +252,11 @@ pub struct WaveView {
     show_mag: bool,
     /// Horizontal view (`None`: fit the whole signal in the next frame).
     view: Option<HView>,
+    /// The view stored by the last frame when it was the full view (the whole signal fitted
+    /// to the plot width): while [`Self::view`] is still that, the next frame fits again, so
+    /// a change of the plot width (the ACF peak list appearing once the overview job is done,
+    /// a resized window) keeps the whole signal in view; a zoom / pan replaces it.
+    fit_view: Option<HView>,
     /// `Z+` history for `Z-`.
     zstack: Vec<HView>,
     /// Zoom to these samples in the next frame.
@@ -278,18 +294,20 @@ pub struct WaveView {
     curve_seen: Option<(usize, usize)>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
+    /// Vertical zoom of the CCF overlay (U-29, issue #21): 1 = ±1 (I/Q 0…1) with a margin.
+    ccf_zoom: f64,
+    /// Centre of the CCF overlay's vertical range (NaN: the middle of the full range).
+    ccf_centre: f64,
     /// Quick frequency of the V fragment, cached per fragment.
     quick: Option<((usize, usize), String)>,
     /// Full-screen toggle (W-2): the app maximizes the window.
     pub fullscreen: bool,
     drag: Option<Drag>,
-    /// V markers hidden by a double-click (U-2).
-    marker_stash: Option<(usize, usize)>,
-    /// The H-marker part of a drag on a Hz scale (U-25): a new pair / one marker
+    /// The H-marker part of a drag (U-25, U-28: every WF): a new pair / one marker
     /// ([`MDrag::H`]), both ([`MDrag::MoveH`]) or the V × H rectangle ([`MDrag::Rect`], its V
     /// side run by the V-marker drag).
     h_drag: Option<MDrag>,
-    /// V and H markers hidden by a double-click on a Hz scale (U-25; `freq` = the H pair).
+    /// V and H markers hidden by a double-click (U-2, U-28; `freq` = the H pair).
     h_stash: Option<Selection>,
     /// The locked V marker (sample, screen fraction) and the fixed H marker's value of the
     /// markers a double-click hid (U-2, U-13, U-25): they come back locked / fixed.
@@ -458,6 +476,7 @@ impl WaveView {
             show_q: false,
             show_mag: false,
             view: None,
+            fit_view: None,
             zstack: Vec::new(),
             pending_span: None,
             vzoom: 1.0,
@@ -474,10 +493,11 @@ impl WaveView {
             curve_gen: 0,
             curve_seen: None,
             ccf: None,
+            ccf_zoom: 1.0,
+            ccf_centre: f64::NAN,
             quick: None,
             fullscreen: false,
             drag: None,
-            marker_stash: None,
             h_drag: None,
             h_stash: None,
             lock_stash: (None, None),
@@ -742,6 +762,7 @@ impl WaveView {
         self.ccf = c;
         self.curve_gen += 1;
         self.curve_seen = None;
+        self.reset_ccf_zoom();
     }
 
     /// Drop the refinements when the curve they were measured on is gone (a new / cleared
@@ -932,6 +953,12 @@ impl WaveView {
             .filter(|t| t.is_finite() && *t > 0.0)
     }
 
+    /// The window is an ACF window (lag mode).
+    #[cfg(test)]
+    pub fn is_lag(&self) -> bool {
+        self.mode == WaveMode::Lag
+    }
+
     /// The VMW panel, if it was opened (its row markers: Undo, V-12).
     pub fn vmw_panel(&self) -> Option<&VmwPanel> {
         self.vmw.as_ref()
@@ -998,40 +1025,24 @@ impl WaveView {
         self.hist.set_fixed_value(v);
     }
 
-    /// Double-click in the plot (U-2): this window's V markers off, again: back on; on a Hz
-    /// scale (`h_mode`, U-25) its H markers too. A locked V marker (U-13) and a fixed H
-    /// marker (D-20) come back locked / fixed.
-    fn toggle_markers(&mut self, sel: &mut Selection, h_mode: bool) {
+    /// Double-click in the plot (U-2): this window's V and H markers off (U-25, U-27, U-28),
+    /// again: back on. A locked V marker (U-13) and a fixed H marker (D-20) come back
+    /// locked / fixed.
+    fn toggle_markers(&mut self, sel: &mut Selection) {
         let shown = |sel: &Selection, h: &HistPanel| sel.time.is_some() || h.pair().is_some();
-        let before = if h_mode {
-            shown(sel, &self.hist)
-        } else {
-            sel.time.is_some()
-        };
+        let before = shown(sel, &self.hist);
         let locks = (
             self.locked.map(|l| (l, self.locked_frac)),
-            if h_mode {
-                self.hist.fixed_value()
-            } else {
-                None
-            },
+            self.hist.fixed_value(),
         );
-        if h_mode {
-            let mut local = Selection {
-                time: sel.time,
-                freq: self.hist.pair(),
-            };
-            crate::markers::toggle(&mut local, &mut self.h_stash);
-            sel.time = local.time;
-            self.hist.set_pair(local.freq);
-        } else {
-            crate::markers::toggle_pair(&mut sel.time, &mut self.marker_stash);
-        }
-        let after = if h_mode {
-            shown(sel, &self.hist)
-        } else {
-            sel.time.is_some()
+        let mut local = Selection {
+            time: sel.time,
+            freq: self.hist.pair(),
         };
+        crate::markers::toggle(&mut local, &mut self.h_stash);
+        sel.time = local.time;
+        self.hist.set_pair(local.freq);
+        let after = shown(sel, &self.hist);
         match (before, after) {
             (true, false) => {
                 // Hidden: the locks go with the markers.
@@ -1053,11 +1064,6 @@ impl WaveView {
             }
             _ => {}
         }
-    }
-
-    /// The H markers work as the sonogram's (U-25): a WF of a phase-detector output (Hz).
-    fn h_mode(&self) -> bool {
-        self.hz_scale && self.mode == WaveMode::Signal
     }
 
     /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
@@ -1093,9 +1099,9 @@ impl WaveView {
         }
     }
 
-    /// Mouse handling of the H markers on a Hz scale (U-25), as the sonogram's: right click
-    /// on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in the plot →
-    /// a new pair; a left drag on the Hz scale, or in the left / right band on a triangle or
+    /// Mouse handling of the H markers of every WF (U-25, U-27, U-28), as the sonogram's:
+    /// right click on a ▶ triangle fixes / frees it (D-20); Shift + left-drag or right-drag in
+    /// the plot → a new pair; a left drag on the Y scale, or in the left / right band on a triangle or
     /// between the two (the sonogram's [`crate::sonogram_view::edge_zone`]) → that marker /
     /// both / a new pair (U-5). A fixed marker anchors every H drag. The rectangle drag is
     /// started with the V markers in [`Self::canvas`]. `true`: the pointer action is the H
@@ -1168,7 +1174,6 @@ impl WaveView {
         if let Some(d) = started {
             self.h_drag = Some(d);
             // New markers: a double-click no longer brings back the old ones.
-            self.marker_stash = None;
             self.h_stash = None;
         }
         let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
@@ -1377,6 +1382,9 @@ impl WaveView {
         {
             v.set_hz_units(self.hz_scale);
             let out = v.ui(ui, dt, marks, self.info);
+            if let Some(i) = out.info {
+                self.info = i;
+            }
             self.apply_vmw_markers(sel, &out);
             if out.back {
                 self.vmw_mode = false;
@@ -1529,7 +1537,8 @@ impl WaveView {
                         ui.close();
                     }
                     for f in LPF_LIST {
-                        if f < sr / 2.0 && ui.selectable_label(*v == f, trim_num(f, 0)).clicked() {
+                        let label = format!("Fr {}", trim_num(f, 0));
+                        if f < sr / 2.0 && ui.selectable_label(*v == f, label).clicked() {
                             *v = f;
                             ui.close();
                         }
@@ -1685,11 +1694,29 @@ impl WaveView {
             if ui_kit::tool(ui, true, "▶◀", "Horizontal scale: shrink").clicked() {
                 self.view = Some(zoom_view(v, 2.0, w / 2.0, w, len.max(1)));
             }
-            if ui_kit::tool(ui, true, "▲▼", "Vertical scale: stretch").clicked() {
-                self.vzoom = (self.vzoom * 2.0).min(1e6);
+            // With a CCF overlay the vertical scale is the CCF's (U-29, issue #21).
+            let ccf = self.ccf.is_some();
+            let (up, down) = if ccf {
+                (
+                    "CCF vertical scale: stretch (the pink trace; the signal keeps its scale)",
+                    "CCF vertical scale: shrink (the pink trace; the signal keeps its scale)",
+                )
+            } else {
+                ("Vertical scale: stretch", "Vertical scale: shrink")
+            };
+            if ui_kit::tool(ui, true, "▲▼", up).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(2.0, None);
+                } else {
+                    self.vzoom = (self.vzoom * 2.0).min(1e6);
+                }
             }
-            if ui_kit::tool(ui, true, "▼▲", "Vertical scale: shrink").clicked() {
-                self.vzoom = (self.vzoom / 2.0).max(1e-3);
+            if ui_kit::tool(ui, true, "▼▲", down).clicked() {
+                if ccf {
+                    self.ccf_zoom_by(0.5, None);
+                } else {
+                    self.vzoom = (self.vzoom / 2.0).max(1e-3);
+                }
             }
             let zin = sel.time_clamped(len).is_some_and(|(a, b)| b > a);
             if ui_kit::tool(
@@ -1760,17 +1787,16 @@ impl WaveView {
                     actions,
                 );
                 // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
-                if crate::sa_icons::icon_button(
-                    ui,
-                    crate::sa_icons::Icon::Back,
-                    "Back to the signal before the filter: raise the window of the signal before \
-                     the WF processing (LPF / RRC / HPF / Copy) — every filter here made a new \
-                     window",
-                    Ok(()),
-                )
-                .clicked()
+                // With a CCF overlay the first press only clears it (U-29, issue #21).
+                let tip = self.back_tip();
+                if crate::sa_icons::icon_button(ui, crate::sa_icons::Icon::Back, tip, Ok(()))
+                    .clicked()
                 {
-                    self.back = true;
+                    if self.ccf.is_some() {
+                        self.clear_ccf();
+                    } else {
+                        self.back = true;
+                    }
                 }
                 if ui_kit::tool(ui, true, "■", "Stop the current process").clicked() {
                     actions.push(ViewAction::StopJobs);
@@ -1934,13 +1960,68 @@ impl WaveView {
         self.last_ticks = ticks;
     }
 
-    /// Fixed vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
-    fn ccf_range(&self) -> (f64, f64) {
+    /// Full vertical range of the CCF overlay (W-7): ±1 (I/Q: 0…1) with a margin.
+    fn ccf_full_range(&self) -> (f64, f64) {
         if self.kind == SignalKind::Complex {
             (-0.05, 1.1)
         } else {
             (-1.1, 1.1)
         }
+    }
+
+    /// Shown vertical range of the CCF overlay: the full range zoomed by `ccf_zoom` about
+    /// `ccf_centre` (U-29).
+    fn ccf_range(&self) -> (f64, f64) {
+        let (lo, hi) = self.ccf_full_range();
+        let c = if self.ccf_centre.is_finite() {
+            self.ccf_centre
+        } else {
+            0.5 * (lo + hi)
+        };
+        let half = 0.5 * (hi - lo) / self.ccf_zoom;
+        (c - half, c + half)
+    }
+
+    /// Zoom the CCF overlay vertically by `factor` (> 1 stretches), keeping the CCF value
+    /// `at` where it is on the screen (`None`: the centre). 1…10⁴.
+    pub fn ccf_zoom_by(&mut self, factor: f64, at: Option<f64>) {
+        if !(factor.is_finite() && factor > 0.0) {
+            return;
+        }
+        let (lo, hi) = self.ccf_range();
+        let c = 0.5 * (lo + hi);
+        let z = (self.ccf_zoom * factor).clamp(1.0, 1e4);
+        if z == 1.0 {
+            self.reset_ccf_zoom();
+            return;
+        }
+        let a = at.filter(|a| a.is_finite()).unwrap_or(c);
+        self.ccf_centre = a - (a - c) * self.ccf_zoom / z;
+        self.ccf_zoom = z;
+    }
+
+    /// Tooltip of the back icon: while a CCF is shown its first press clears it (U-29).
+    fn back_tip(&self) -> &'static str {
+        if self.ccf.is_some() {
+            "Clear the CCF (the pink trace); the next press goes back to the signal before the \
+             filter"
+        } else {
+            "Back to the signal before the filter: raise the window of the signal before the WF \
+             processing (LPF / RRC / HPF / Copy) — every filter here made a new window"
+        }
+    }
+
+    /// The CCF overlay back to its full range ±1 (I/Q 0…1) (U-29).
+    pub fn reset_ccf_zoom(&mut self) {
+        self.ccf_zoom = 1.0;
+        self.ccf_centre = f64::NAN;
+    }
+
+    /// Clear the CCF overlay (popup `Clear CCF`, or the back icon while it is shown, U-29):
+    /// its peak refinements (U-23) go with it.
+    pub fn clear_ccf(&mut self) {
+        self.set_ccf(None);
+        self.refined.clear();
     }
 
     /// Width of the plot in the last frame (zoom buttons).
@@ -1964,7 +2045,11 @@ impl WaveView {
         let w = f64::from(rect.width()).max(1.0);
         self.visible_px = w;
         let len = self.len.max(1);
-        // Horizontal view.
+        // Horizontal view. Still the full view of the last frame (not zoomed or panned since):
+        // fit again, the plot's width may have changed.
+        if self.view.is_some() && self.view == self.fit_view {
+            self.view = None;
+        }
         if let Some((a, b)) = self.pending_span.take() {
             let spp = ((b - a) / w).max(1.0 / 64.0);
             self.view = Some(clamp_view(HView { x0: a, spp }, w, len));
@@ -2019,15 +2104,15 @@ impl WaveView {
                 Sense::click_and_drag(),
             )
         });
-        // On a Hz scale the Y scale works the H markers (U-25, as the sonogram's frequency
-        // scale).
-        let ysense = if self.h_mode() {
-            Sense::click_and_drag()
-        } else {
-            Sense::click()
-        };
-        let yresp =
-            yaxis.map(|a| ui.interact(a, egui::Id::unique(("wf_yscale", self.salt)), ysense));
+        // The Y scale works the H markers (U-25, U-27, U-28), as the sonogram's frequency
+        // scale.
+        let yresp = yaxis.map(|a| {
+            ui.interact(
+                a,
+                egui::Id::unique(("wf_yscale", self.salt)),
+                Sense::click_and_drag(),
+            )
+        });
         let on_scale =
             |r: &Option<egui::Response>, f: fn(&egui::Response) -> bool| r.as_ref().is_some_and(f);
         let scale_hovered =
@@ -2091,7 +2176,16 @@ impl WaveView {
                 }
             }
             if wheel.zoom_y != 1.0 {
-                self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                if self.ccf.is_some() {
+                    // The CCF's vertical scale (U-29), at the pointer's CCF value.
+                    let (lo, hi) = self.ccf_range();
+                    let at = ui.input(|i| i.pointer.hover_pos()).map(|p| {
+                        lo + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (hi - lo)
+                    });
+                    self.ccf_zoom_by(wheel.zoom_y, at);
+                } else {
+                    self.vzoom = (self.vzoom * wheel.zoom_y).clamp(1e-3, 1e6);
+                }
             }
         }
         self.follow_markers(ui.ctx(), sel);
@@ -2270,8 +2364,9 @@ impl WaveView {
             self.hist.ensure(signal, self.visible, self.primary());
             self.hist
                 .draw(&p, ym, if self.hz_scale { HIST_HZ } else { HIST });
-        } else if self.hz_scale && self.mode == WaveMode::Signal {
-            // After the phase detector the H markers measure frequencies (spec §4.3).
+        } else {
+            // Every WF has the H markers (U-28): frequencies after the phase detector (spec
+            // §4.3), correlation levels in the ACF (U-27), the signal's values otherwise.
             self.hist.draw_markers(&p, ym);
         }
         self.last_canvas = rect;
@@ -2338,12 +2433,7 @@ impl WaveView {
             .or_else(|| tr.and_then(egui::Response::interact_pointer_pos))
             .or(resp.hover_pos())
             .or_else(|| tr.and_then(egui::Response::hover_pos));
-        let h_mode = self.h_mode();
-        let hist_took = if h_mode {
-            self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of)
-        } else {
-            self.sum && self.mode == WaveMode::Signal && self.hist.interact(ui, &resp, ym)
-        };
+        let hist_took = self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of);
         let locked = self.locked;
         let near_marker = |x: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
@@ -2404,7 +2494,7 @@ impl WaveView {
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
-                self.marker_stash = None;
+                self.h_stash = None;
                 let one = |fixed| Drag { fixed, both: None };
                 // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
@@ -2413,14 +2503,13 @@ impl WaveView {
                 // The X scale under the plot works the same way (U-21).
                 let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
                 let on_tri = near_marker(pp.x).filter(|_| in_band);
-                // On a Hz scale (U-25) a press in the plot that does not grab the V markers
-                // (a triangle, between them in the band, the X scale) is the V × H
-                // rectangle, as in the sonogram; its V side is this drag.
+                // In every WF (U-25, U-27, U-28) a press in the plot that does not
+                // grab the V markers (a triangle, between them in the band, the X scale) is the
+                // V × H rectangle, as in the sonogram; its V side is this drag.
                 let between = sel
                     .time
                     .is_some_and(|(s, e)| pp.x > x_of(s as f64) && pp.x < x_of(e as f64));
-                let rect_drag =
-                    h_mode && !scale_drag && !(in_band && (on_tri.is_some() || between));
+                let rect_drag = !scale_drag && !(in_band && (on_tri.is_some() || between));
                 self.drag = match (sel.time, on_tri, self.locked) {
                     (Some(_), _, Some(l)) => Some(one(l)),
                     (Some((s, e)), Some(t), None) => Some(one(if t == s { e } else { s })),
@@ -2543,10 +2632,23 @@ impl WaveView {
         if let Some((a, b)) = unlocked_to {
             *sel = sel.with_time(a, b);
         }
-        // Double-click in the plot: this window's V markers off, again: back on (U-2). On a
-        // Hz scale its H markers too, as the sonogram's (U-25); otherwise they stay.
+        // Double-click in the plot: this window's V and H markers off, again: back on (U-2,
+        // as the sonogram's; U-25, U-28).
         if resp.double_clicked() {
-            self.toggle_markers(sel, h_mode);
+            // On a CCF label at the right edge of a zoomed CCF: the CCF back to ±1 (U-29);
+            // otherwise (also at ±1) the markers as everywhere.
+            let on_ccf_scale = self.ccf.is_some()
+                && self.ccf_zoom != 1.0
+                && resp.interact_pointer_pos().is_some_and(|p| {
+                    self.last_labels[2]
+                        .iter()
+                        .any(|r| r.expand(3.0).contains(p))
+                });
+            if on_ccf_scale {
+                self.reset_ccf_zoom();
+            } else {
+                self.toggle_markers(sel);
+            }
         }
         if let Some(pp) = resp.hover_pos() {
             let i = s_of(pp.x);
@@ -2559,7 +2661,15 @@ impl WaveView {
                 // The CCF overlay's scale value at the pointer (its right-edge labels).
                 let (lo, hi) = self.ccf_range();
                 let c = lo + f64::from((rect.bottom() - pp.y) / rect.height().max(1.0)) * (hi - lo);
-                self.readout.push_str(&format!("   CCF {c:.4}"));
+                // Enough decimals to resolve a pixel of the zoomed CCF (U-29), at least 4.
+                let upp = (hi - lo) / f64::from(rect.height().max(1.0));
+                let dc = (-upp.log10()).ceil() + 1.0;
+                let dc = if dc.is_nan() {
+                    4
+                } else {
+                    dc.clamp(4.0, 15.0) as usize
+                };
+                self.readout.push_str(&format!("   CCF {c:.dc$}"));
             }
         }
         let dragging = resp.dragged() || tr.is_some_and(egui::Response::dragged);
@@ -2576,6 +2686,7 @@ impl WaveView {
             x_of,
         );
         self.view = Some(v);
+        self.fit_view = (v == clamp_view(fit, w, len)).then_some(v);
         // Double-click on a scale: the full view (U-10, as the other windows' scales).
         if on_scale(&tresp, egui::Response::double_clicked)
             || on_scale(&yresp, egui::Response::double_clicked)
@@ -2608,12 +2719,16 @@ impl WaveView {
     }
 
     /// Lines of the Info overlay: on a Hz scale (Sum or the phase detector's H markers)
-    /// `Fu Fc Fl dF Hz/pix` first, then `t1 t2 dT S Br` (without V markers t1/t2 are the
-    /// view's range), and the component of Sum / VMW for I/Q.
+    /// `Fu Fc Fl dF Hz/pix` first, in the ACF window with H markers (U-27) `A B A-B B/A`,
+    /// then `t1 t2 dT S Br` / `lag1 lag2 dlag S` (without V markers t1/t2 are the view's
+    /// range), and the component of Sum / VMW for I/Q.
     fn info_lines(&self, sel: &Selection, ym: YMap) -> Vec<String> {
         let mut lines = Vec::new();
         if self.mode == WaveMode::Signal && self.hz_scale {
             lines.extend(self.hist.info_lines(ym, true));
+        }
+        if self.mode == WaveMode::Lag {
+            lines.extend(self.hist.level_lines(ym));
         }
         // The markers at their refined positions after a peak snap (U-23), shown with enough
         // decimals for a thousandth of a sample.
@@ -2750,7 +2865,7 @@ impl WaveView {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
             }
             if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
-                self.set_ccf(None);
+                self.clear_ccf();
                 ui.close();
             }
             ui.separator();
@@ -2799,9 +2914,10 @@ impl WaveView {
 
     /// Mouse cursor over the plot (U-14): resize near a V marker (and while dragging one),
     /// NotAllowed on the locked (red) marker (also at its edge mark off screen), grab in the top
-    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers of Sum / the
-    /// phase detector (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V
-    /// markers). On a Hz scale (U-25) the left / right band and the Hz scale (`scale_hover.1`)
+    /// band between the markers (a drag moves both, U-5) and grabbing while moving them, resize-vertical on the H markers
+    /// (NotAllowed on the fixed one), crosshair elsewhere (a drag sets the V markers or the
+    /// V × H rectangle). In every WF (U-25, U-28) the left / right band and the Y scale
+    /// (`scale_hover.1`)
     /// as the sonogram's frequency scale: grab between the H markers, resize-vertical on one
     /// or elsewhere. Uses the same pick distances as the mouse handling in [`Self::canvas`].
     #[allow(clippy::too_many_arguments)]
@@ -2817,8 +2933,6 @@ impl WaveView {
     ) {
         use crate::plot_cursor::{PlotDrag, PlotHit, apply, nearest};
         let (scale_hover, yscale_hover) = scale_hover;
-        let h_mode = self.h_mode();
-        let hist_on = self.sum && self.mode == WaveMode::Signal && !h_mode;
         let rect = self.last_canvas;
         // The H markers' scale (U-25): NotAllowed on the fixed marker; a drag between the
         // markers moves both, elsewhere one / a new pair (with a fixed one: the other).
@@ -2834,8 +2948,8 @@ impl WaveView {
             }
         };
         let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.command);
-        let h_hit = yscale_hover.filter(|_| h_mode).map(h_scale).or_else(|| {
-            let p = resp.hover_pos().filter(|_| h_mode && plain)?;
+        let h_hit = yscale_hover.map(h_scale).or_else(|| {
+            let p = resp.hover_pos().filter(|_| plain)?;
             let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
             (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x) == Some(Zone::FreqAxis))
                 .then(|| h_scale(p))
@@ -2856,13 +2970,6 @@ impl WaveView {
         });
         let hit = h_hit.or(scale_hit).or_else(|| {
             resp.hover_pos().map(|pp| {
-                if let Some(fixed) = hist_on.then(|| self.hist.hover_hit(ym, pp)).flatten() {
-                    return if fixed {
-                        PlotHit::Locked
-                    } else {
-                        PlotHit::HMarker
-                    };
-                }
                 let Some((s, e)) = sel.time else {
                     return PlotHit::Select;
                 };
@@ -2894,9 +3001,7 @@ impl WaveView {
         } else {
             hit
         };
-        let drag = if hist_on && self.hist.dragging() {
-            Some(PlotDrag::HMarker)
-        } else if let Some(d) = self.h_drag.filter(|_| dragging) {
+        let drag = if let Some(d) = self.h_drag.filter(|_| dragging) {
             match d {
                 MDrag::Pan => None,
                 MDrag::MoveH { .. } => Some(PlotDrag::Pair),
@@ -3003,7 +3108,22 @@ mod u25_tests;
 mod u25_tester_tests;
 
 #[cfg(test)]
+mod u27_tests;
+
+#[cfg(test)]
+mod u28_tests;
+
+#[cfg(test)]
+mod u29_tests;
+
+#[cfg(test)]
+mod u27_tester_tests;
+
+#[cfg(test)]
 mod lock_tester_tests;
+
+#[cfg(test)]
+mod u28_u30_tester_tests;
 
 #[cfg(test)]
 mod tests {

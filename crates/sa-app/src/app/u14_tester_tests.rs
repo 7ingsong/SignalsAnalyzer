@@ -397,10 +397,10 @@ fn wf_window_cursors_at_real_positions() {
         "the other"
     );
     let during = r.drag_with(PointerButton::Primary, pos2(mid, y), pos2(mid + 40.0, y));
+    // Since U-28 a press in the plot of every WF is the V x H rectangle (as the sonogram's):
+    // the selection cursor while its V side moves the other marker.
     assert!(
-        during[1..]
-            .iter()
-            .all(|c| *c == CursorIcon::ResizeHorizontal),
+        during[1..].iter().all(|c| *c == CursorIcon::Crosshair),
         "a drag with a locked marker moves the other: {during:?}"
     );
     let (s, _) = r.a.graph.get(id).unwrap().selection.time.unwrap();
