@@ -2738,8 +2738,9 @@ const FSK_CLUSTER: f64 = 0.05;
 /// and below.
 const FSK_TONE_SHARE: f64 = 0.125;
 /// Largest correlation of the two tones' switching ([`tone_switching`]) for an FSK pair: FSK
-/// h = 1–4 at 10 to −5 dB SNR (full band), on fading HF and gated −0.64…−0.9 (below −1 when
-/// the noise floor is overestimated); two CWs on a BPSK / QPSK −0.07…+0.83.
+/// h = 1–4 at 10 to −5 dB SNR (full band), on fading HF and gated −0.64…−0.9 (in a band the
+/// signal fills, where the floor is overestimated, the plain correlation, −0.4…−0.5 at −5 dB);
+/// two CWs on a BPSK / QPSK −0.07…+0.83.
 const FSK_SWITCH_CORR: f64 = -0.4;
 /// Length of the [`tone_switching`] window in units of `1 / shift` (the symbol of an FSK
 /// with h = 1): over 1 / shift what a rect PSK leaks into the windows at its CWs
@@ -2755,9 +2756,9 @@ const SWITCH_MIN_WINDOWS: usize = 8;
 /// symbol on one tone: strongly negative, whatever the fading. CWs added to a PSK are steady:
 /// about 0 or positive. Noise of variance `noise` per sample ([`noise_floor`]) adds variance
 /// `N² + 2·S·N` to each window power (window noise `N`, mean signal power `S`) but nothing to
-/// the covariance: it is subtracted (FSK at −5 dB: −0.3 → −0.8); when that leaves no
-/// variance (the floor overestimated in a band the signal fills) the plain correlation is
-/// returned. `None` when the record is shorter than [`SWITCH_MIN_WINDOWS`] detrending
+/// the covariance: it is subtracted (FSK at −5 dB: −0.3 → −0.8) and the result clamped to
+/// ±1; when that leaves less than [`SWITCH_MIN_SIGNAL_VAR`] of a variance (the floor
+/// overestimated in a band the signal fills) the plain correlation is returned. `None` when the record is shorter than [`SWITCH_MIN_WINDOWS`] detrending
 /// windows.
 fn tone_switching(
     z: &[sa_core::Complex32],
@@ -2821,12 +2822,20 @@ fn tone_switching(
     let w = l as f64 * var;
     let bias = |m: f64| w * w + 2.0 * (m - w).max(0.0) * w;
     let (ca, cb) = (aa - bias(ma), bb - bias(mb));
-    Some(if ca > 0.0 && cb > 0.0 {
-        ab / (ca * cb).sqrt()
-    } else {
-        plain
-    })
+    // A small remainder is an overestimated floor (the signal fills the band): the corrected
+    // correlation would grow without bound.
+    Some(
+        if ca >= SWITCH_MIN_SIGNAL_VAR * aa && cb >= SWITCH_MIN_SIGNAL_VAR * bb {
+            (ab / (ca * cb).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            plain
+        },
+    )
 }
+
+/// [`tone_switching`] corrects for the noise only when at least this fraction of each
+/// window power's variance is left (else the floor is taken as overestimated).
+const SWITCH_MIN_SIGNAL_VAR: f64 = 0.25;
 /// Largest level difference (dB) of the two tones of an FSK pair ([`fsk_tones`]).
 const FSK_PAIR_DB: f64 = 10.0;
 /// A carrier within this fraction of the shift of the midpoint of an FSK tone pair is the
