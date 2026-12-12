@@ -96,7 +96,9 @@
 //!    for `m ≥ 1` competing clock lines within [`CROWD_DB`] (OFDM and noise-like signals have
 //!    many comparable lines), and [`CROWD_NO_CLOCK`] or more such lines give 0. An envelope (or X²) Br commensurate with the spacing of two
 //!    significant tone lines (`s/k`, `m·s`, k, m ≤ 8: integer-index FSK) gets at most
-//!    [`TONE_GRID_CONFIDENCE`]. Heuristic: ADP
+//!    [`TONE_GRID_CONFIDENCE`], and so does an envelope (or both-detector) Br commensurate
+//!    with the spacings of [`BEAT_GRID_TONES`] or more strong steady tones seen beating (CW
+//!    interferers). Heuristic: ADP
 //!    is not guaranteed to be right, the UI always allows manual entry and asks for
 //!    confirmation below 0.5.
 //! 8. **What each line is** ([`LineKind`]; the strongest 16 lines), in this order. `p = |z|²`
@@ -116,7 +118,11 @@
 //!    * **tone beat**: an envelope line whose `C(f)` is explained (between ¼ and 2 times) by
 //!      `Σ aᵢ·aⱼ` over the pairs of stationary lines of `z` (≥ 15 dB, amplitudes `aᵢ`) spaced
 //!      `f` — two simultaneous tones beat exactly so; FSK tones that alternate do not
-//!      (steady fragments only: the lines of a gated tone are the gating's comb);
+//!      (steady fragments only: the lines of a gated tone are the gating's comb). Whatever
+//!      the detector (T-7 sees a beat too); a T-7 line the envelope does not see only from
+//!      pairs with `aᵢ·aⱼ ≥ `[`BEAT_STRONG_PAIR`]` · mean p`, and a T-7 frame-rate line (below)
+//!      stays a frame period. A clock line at `|m·b₁ ± n·b₂|` (m, n ≤ 2) of two beat lines,
+//!      below the stronger, is a beat product (the envelope `|z|` is not quadratic);
 //!    * **burst/frame period** also: an envelope-only rate below [`LOW_RATE_BD`] or a rate
 //!      below `OBW / `[`FRAME_BW_RATIO`] (sweeps, hops, frames of wideband signals);
 //!    * with a user-given Br range (`min_br` / `max_br`) only the step-10 line, hum and beats
@@ -1440,20 +1446,83 @@ fn stationary_lines(z: &[sa_core::Complex32], c: &RunCtx, band: (f64, f64)) -> V
     .collect()
 }
 
-/// Sum of `aᵢ·aⱼ` over the pairs of stationary lines spaced `f` (within 0.1 % or 2 bins):
-/// the coefficient their beats give the power envelope `|z|²` at `f`.
-fn beat_prediction(lines: &[(f64, f64)], f: f64, bin: f64) -> f64 {
+/// Sum of `aᵢ·aⱼ` over the pairs of stationary lines spaced `f` (within 0.1 % or 2 bins)
+/// with `aᵢ·aⱼ ≥ min_pair`: the coefficient their beats give the power envelope `|z|²` at
+/// `f`.
+fn beat_prediction(lines: &[(f64, f64)], f: f64, bin: f64, min_pair: f64) -> f64 {
     let tol = (1e-3 * f).max(2.0 * bin);
     let mut sum = 0.0;
     for (i, a) in lines.iter().enumerate() {
         for b in &lines[i + 1..] {
-            if ((a.0 - b.0).abs() - f).abs() <= tol {
+            if ((a.0 - b.0).abs() - f).abs() <= tol && a.1 * b.1 >= min_pair {
                 sum += a.1 * b.1;
             }
         }
     }
     sum
 }
+
+/// Clock lines at an intermodulation product `|m·b₁ ± n·b₂|` (`m, n ∈ {1, 2}`, within 0.1 %
+/// or 2 bins) of two tone-beat lines `b₁ ≠ b₂` and scoring below the stronger are tone beats:
+/// the envelope detector `|z|` is not quadratic, and the beats of steady tones mix (tones
+/// 90 Hz apart and 170 Hz apart give a line at 2·90 − 170 = 10 Hz). `true` if any changed.
+fn beat_products(cands: &mut [BrCandidate], bin: f64) -> bool {
+    let beats: Vec<(f64, f64)> = cands
+        .iter()
+        .filter(|c| c.kind == LineKind::ToneBeat)
+        .map(|c| (c.br, c.score_db))
+        .collect();
+    let mixes = [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)];
+    let mut changed = false;
+    for c in cands.iter_mut().filter(|c| c.kind == LineKind::Clock) {
+        let f = c.br;
+        let tol = (1e-3 * f).max(2.0 * bin);
+        let hit = beats.iter().enumerate().any(|(i, &(x, sx))| {
+            beats[i + 1..].iter().any(|&(y, sy)| {
+                c.score_db < sx.max(sy)
+                    && mixes.iter().any(|&(m, n)| {
+                        ((m * x - n * y).abs() - f).abs() <= tol || (m * x + n * y - f).abs() <= tol
+                    })
+            })
+        });
+        if hit {
+            c.kind = LineKind::ToneBeat;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The stationary `lines` two of which, with a beat `aᵢ·aⱼ ≥ min_pair`, are spaced as one of
+/// the tone-beat lines `beats` (within 0.1 % or 2 bins): strong steady tones seen beating.
+fn beating_tones(lines: &[(f64, f64)], beats: &[f64], bin: f64, min_pair: f64) -> Vec<f64> {
+    let mut v: Vec<f64> = Vec::new();
+    for (i, a) in lines.iter().enumerate() {
+        for b in &lines[i + 1..] {
+            let d = (a.0 - b.0).abs();
+            if a.1 * b.1 >= min_pair
+                && beats
+                    .iter()
+                    .any(|&f| (d - f).abs() <= (1e-3 * f).max(2.0 * bin))
+            {
+                for t in [a.0, b.0] {
+                    if !v.contains(&t) {
+                        v.push(t);
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Least beat `aᵢ·aⱼ` (relative to the mean power) of a pair of stationary lines that can
+/// explain a T-7 line as a tone beat.
+pub const BEAT_STRONG_PAIR: f64 = 0.1;
+
+/// Stationary lines from which steady tones (whose beats are seen) put the clock lines
+/// commensurate with their spacings under [`TONE_GRID_CONFIDENCE`].
+pub const BEAT_GRID_TONES: usize = 3;
 
 /// Everything step 8 needs to tell a clock from another periodicity.
 struct Evidence<'a> {
@@ -1517,19 +1586,33 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
             LineKind::BurstFrame
         };
     }
-    // (Envelope lines only: a T-7 line is a rate of frequency transitions, and the tones of
-    // FSK/MFSK, which alternate, are lines of `z` whose "beat" is no line of the envelope.
-    // Steady signals only: the lines of `z` of a gated tone are the gating's own comb, which
-    // "beats" at the gating rate.)
+    // (Whatever the detector: a beat of steady tones is also a rate of the instantaneous
+    // frequency, so T-7 sees it too. The power envelope's line must match the prediction:
+    // the tones of FSK/MFSK, which alternate, are lines of `z` whose "beat" is no line of
+    // the envelope. Steady signals only: the lines of `z` of a gated tone are the gating's
+    // own comb, which "beats" at the gating rate.)
+    // A T-7 frame-rate line (a sweep's period: its comb of lines of `z` "beats" at it) stays a
+    // frame period.
+    let frame_rate =
+        (f < LOW_RATE_BD && envelope_only) || ev.obw.is_some_and(|w| f < w / FRAME_BW_RATIO);
     if let Some((_, mean)) = ev.power
-        && c.detector == Detector::Envelope
         && ev.activity.is_none()
+        && !(c.detector != Detector::Envelope && frame_rate && !ev.user_range)
     {
         // Two simultaneous tones beat at their spacing; their predicted beat explains the
         // line if it is of the same size (FSK tones that alternate predict a beat the power
         // envelope does not have).
         let cm = depth * mean;
-        let pred = beat_prediction(&ev.lines, f, ev.bin);
+        // A T-7 line the envelope does not see (a transition rate, also a beat's) is tested
+        // against strong pairs only
+        // (interferers): many weak stationary lines predict, by chance, some beat of the size
+        // of a small envelope coefficient.
+        let min_pair = if c.detector == Detector::Envelope || c.both {
+            0.0
+        } else {
+            BEAT_STRONG_PAIR * mean
+        };
+        let pred = beat_prediction(&ev.lines, f, ev.bin, min_pair);
         if pred > 0.0 && pred >= 0.5 * cm && pred <= 4.0 * cm {
             return LineKind::ToneBeat;
         }
@@ -1537,7 +1620,7 @@ fn classify(c: &BrCandidate, ev: &Evidence<'_>) -> LineKind {
     if ev.user_range {
         return LineKind::Clock;
     }
-    if (f < LOW_RATE_BD && envelope_only) || ev.obw.is_some_and(|w| f < w / FRAME_BW_RATIO) {
+    if frame_rate {
         return LineKind::BurstFrame;
     }
     LineKind::Clock
@@ -1995,6 +2078,12 @@ pub fn adp(
     comb_of_periodicity(&mut candidates, act.as_ref(), &gated_top);
     near_periodicity(&mut candidates, pinned);
     fsk_tone_pairs(&mut candidates);
+    // Products mix again (a few passes).
+    for _ in 0..3 {
+        if !beat_products(&mut candidates, ev.bin) {
+            break;
+        }
+    }
     // Under a burst or pulse comb far stronger than them, clock lines that are no clock of the
     // run inside the bursts (nor step 10's line) are stray lines of the comb or of the noise:
     // they take its kind, and the next clock is the best. They still count as rivals of the
@@ -2027,6 +2116,18 @@ pub fn adp(
     let tone_share = ev.power.map_or(0.0, |(_, mean)| {
         ev.lines.iter().map(|&(_, a)| a * a).sum::<f64>() / mean.max(1e-30)
     });
+    // Steady tones whose beats are seen (the tones of the lines flagged as beats).
+    let beats: Vec<f64> = candidates
+        .iter()
+        .filter(|c| c.kind == LineKind::ToneBeat)
+        .map(|c| c.br)
+        .collect();
+    let mut beat_tones = ev.power.map_or_else(Vec::new, |(_, mean)| {
+        beating_tones(&ev.lines, &beats, ev.bin, BEAT_STRONG_PAIR * mean)
+    });
+    if beat_tones.len() < BEAT_GRID_TONES {
+        beat_tones.clear();
+    }
     drop(ev);
     drop(power);
     // Step 9: clocks by score, then the other periodicities by score.
@@ -2155,6 +2256,13 @@ pub fn adp(
         // tell Br from them. (A T-7 line is a frequency transition rate: alternating tones do
         // not beat.)
         if b.detector != Detector::MfskClock && commensurate_with_tones(b.br, &tone_lines, lo) {
+            c = c.min(TONE_GRID_CONFIDENCE);
+        }
+        // Steady tones that beat (CW interferers): a rate the envelope sees that is
+        // commensurate with their spacings may be one of their beats' products.
+        if (b.detector != Detector::MfskClock || b.both)
+            && commensurate_with_tones(b.br, &beat_tones, lo)
+        {
             c = c.min(TONE_GRID_CONFIDENCE);
         }
         c

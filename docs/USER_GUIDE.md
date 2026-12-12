@@ -550,7 +550,10 @@ ADP tells each candidate line's kind, and Br is only ever taken from a **clock**
   time (radar);
 * **mains hum**: an envelope line at 50 or 60 Hz that is shallow, or has its 100 / 120 Hz
   harmonic (a deep line alone may be an on/off keying at 50 Bd);
-* **tone beat**: an envelope line explained by two steady tones of the band beating.
+* **tone beat**: a line explained by two steady tones of the band beating (CW interferers),
+  whichever detector sees it, or a mix of two such beats (90 and 170 Hz beats give 10 Hz).
+  With 3 or more strong beating tones, a Br commensurate with their spacings gets at most
+  0.45.
 
 A clock line within 0.5 % of a stronger flagged line is the same periodicity seen by the
 other detector and takes its kind. The list holds up to 8 lines, clocks first, each group by

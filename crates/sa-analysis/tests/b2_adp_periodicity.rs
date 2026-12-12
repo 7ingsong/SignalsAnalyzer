@@ -568,3 +568,107 @@ fn noise_bursts_give_no_clock() {
         assert_eq!(p.kind, LineKind::BurstFrame, "{band:?}: {}", show(&r));
     }
 }
+
+/// `x` (real) plus steady CW tones `(freq, amp)`.
+fn with_cws(x: &Samples, sr: f64, cws: &[(f64, f64)]) -> Samples {
+    let v = x.as_real().unwrap();
+    let tones: Vec<(f64, f64, f64)> = cws
+        .iter()
+        .enumerate()
+        .map(|(i, &(f, a))| (f, a, 0.7 * i as f64))
+        .collect();
+    let t = sa_gen::multitone(sr, v.len(), &tones);
+    let t = t.as_real().unwrap();
+    let y: Vec<f32> = v.iter().zip(t).map(|(a, b)| a + b).collect();
+    y.into()
+}
+
+/// A modulated signal with 3–5 steady CW interferers in the band: their beats (and the
+/// products of their beats, seen by both detectors) are no Br. The result is the true Br, or
+/// anything else only with a confidence below 0.5.
+#[test]
+fn cw_interferers_beats_are_not_br() {
+    let sr = 8000.0;
+    let qpsk = psk(
+        sr,
+        1800.0,
+        1200.0,
+        sa_gen::Constellation::Qpsk,
+        sa_gen::Pulse::rrc(0.35),
+        10.0,
+        131,
+    );
+    let bpsk = psk(
+        sr,
+        1500.0,
+        100.0,
+        sa_gen::Constellation::Bpsk,
+        sa_gen::Pulse::rrc(0.35),
+        20.0,
+        132,
+    );
+    let fsk75 = fsk(sr, 1850.0, 170.0, 75.0, 20.0, 133);
+    let cases: Vec<Case> = vec![
+        (
+            "QPSK 1200 + 5 CWs",
+            with_cws(
+                &qpsk,
+                sr,
+                &[
+                    (520.0, 0.15),
+                    (760.0, 0.15),
+                    (1210.0, 0.15),
+                    (2700.0, 0.15),
+                    (3150.0, 0.15),
+                ],
+            ),
+            sr,
+            (300.0, 3600.0),
+            1200.0,
+        ),
+        (
+            "BPSK 100 + 4 CWs",
+            with_cws(
+                &bpsk,
+                sr,
+                &[(1330.0, 0.2), (1420.0, 0.2), (1590.0, 0.2), (1680.0, 0.2)],
+            ),
+            sr,
+            (1250.0, 1750.0),
+            100.0,
+        ),
+        (
+            "FSK 75 + 4 CWs",
+            with_cws(
+                &fsk75,
+                sr,
+                &[(1550.0, 0.2), (1670.0, 0.2), (2080.0, 0.2), (2240.0, 0.2)],
+            ),
+            sr,
+            (1450.0, 2300.0),
+            75.0,
+        ),
+        (
+            "FSK 75 + 3 CWs",
+            with_cws(&fsk75, sr, &[(1560.0, 0.2), (2090.0, 0.2), (2250.0, 0.2)]),
+            sr,
+            (1450.0, 2300.0),
+            75.0,
+        ),
+    ];
+    let mut fails = Vec::new();
+    for (name, x, sr, band, br) in cases {
+        let x = sa_gen::add_awgn(&x, 25.0, 134);
+        let r = run(x, sr, Some(band));
+        println!("{name}: {}", show(&r));
+        check_order(&r);
+        let ok = match r.best {
+            Some(b) => near(b.br, br, 1e-3) || r.confidence < 0.5,
+            None => true,
+        };
+        if !ok {
+            fails.push(format!("{name}: {}", show(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
