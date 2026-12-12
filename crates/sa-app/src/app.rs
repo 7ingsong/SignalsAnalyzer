@@ -1868,11 +1868,11 @@ impl SaApp {
                         self.open_wave(doc);
                         if let Some(w) = self.views.get_mut(&doc).and_then(|v| v.wave.as_mut()) {
                             w.show_all();
-                            w.ccf = Some(CcfOverlay {
+                            w.set_ccf(Some(CcfOverlay {
                                 values,
                                 pyr: std::sync::Arc::new(pyr),
                                 frag,
-                            });
+                            }));
                         }
                     }
                 }

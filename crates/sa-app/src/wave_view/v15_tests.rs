@@ -339,3 +339,70 @@ fn v15_undo_refinements_of_a_replaced_ccf_are_dropped() {
     win.w.set_refinements(key_b, list_a);
     assert!(win.w.has_refined(&win.sel));
 }
+
+/// V-15 (review): the curve key is a generation, not the buffer's address. CCF A, Peak snap,
+/// a marker edit (the Undo step's `before` holds A's offsets), CCF B, then CCF C sharing A's
+/// very buffer (same address and length: the worst case of an allocator reusing A's memory),
+/// Undo → A's offsets are not taken onto C. Both a direct assignment of the overlay and
+/// `set_ccf` count as a new curve.
+#[test]
+fn v15_undo_refinements_survive_no_address_reuse() {
+    use super::tests::u23_periodic;
+    let x = u23_periodic();
+    let s = Signal::new(x.clone(), 8000.0, "x");
+    let overlay = |frag: (usize, usize)| {
+        let vals = sa_dsp::correlate::ccf(&x, frag, &sa_dsp::no_progress).unwrap();
+        let pyr = Pyramid::build(vals.len(), |i| vals[i]);
+        CcfOverlay {
+            values: vals.into(),
+            pyr: Arc::new(pyr),
+            frag,
+        }
+    };
+    for direct in [false, true] {
+        let mut win = Win {
+            ctx: egui::Context::default(),
+            time: 0.0,
+            w: WaveView::new(1, &s, WaveMode::Signal),
+            s: s.clone(),
+            sel: Selection::default().with_time(3995, 4860),
+        };
+        let a = overlay((4000, 4400));
+        let set = |w: &mut WaveView, c: CcfOverlay| {
+            if direct {
+                w.ccf = Some(c);
+            } else {
+                w.set_ccf(Some(c));
+            }
+        };
+        set(&mut win.w, a.clone());
+        win.settle();
+        let mut sel = win.sel;
+        assert!(win.w.snap_markers(&mut sel, &s, None));
+        win.sel = sel;
+        win.frame(Vec::new());
+        assert!(win.w.has_refined(&win.sel), "{direct}: snapped on A");
+        // The Undo step's `before` (A's offsets with A's key); the edit moves a marker.
+        let (key_a, list_a) = win.w.refinements();
+        let list_a = list_a.to_vec();
+        let before_sel = win.sel;
+        let (l, r) = win.sel.time.unwrap();
+        win.sel = win.sel.with_time(l, r + 7);
+        win.frame(Vec::new());
+        // B, then C on A's buffer (same address and length as A).
+        set(&mut win.w, overlay((8000, 8400)));
+        win.frame(Vec::new());
+        set(&mut win.w, a.clone());
+        win.frame(Vec::new());
+        assert_eq!(
+            win.w.ccf.as_ref().unwrap().values.as_ptr(),
+            a.values.as_ptr(),
+            "C shares A's address"
+        );
+        // Undo.
+        win.sel = before_sel;
+        win.w.set_refinements(key_a, list_a);
+        win.frame(Vec::new());
+        assert!(!win.w.has_refined(&win.sel), "{direct}: A's offsets on C");
+    }
+}

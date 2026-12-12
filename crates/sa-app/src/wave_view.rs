@@ -274,6 +274,15 @@ pub struct WaveView {
     /// after a session restore (the next curve seen is taken as theirs). A replaced / cleared
     /// CCF overlay or a rebuilt lag signal clears them.
     refined_key: Option<usize>,
+    /// Generation of the shown correlation curve ([`Self::curve_key`]): bumped by
+    /// [`Self::set_ccf`] and whenever [`Self::check_curve`] sees another curve (a CCF overlay
+    /// assigned directly, a rebuilt lag signal). A counter, not the buffer's address: a freed
+    /// curve's address may be reused by a later one, and Undo compares keys across several
+    /// replacements (V-15).
+    curve_gen: usize,
+    /// The curve `check_curve` saw last: its buffer's address and length (`None`: not yet,
+    /// or [`Self::set_ccf`] already counted the change).
+    curve_seen: Option<(usize, usize)>,
     /// CCF overlay (W-7).
     pub ccf: Option<CcfOverlay>,
     /// Quick frequency of the V fragment, cached per fragment.
@@ -469,6 +478,8 @@ impl WaveView {
             refined: Vec::new(),
             drag_to: None,
             refined_key: None,
+            curve_gen: 0,
+            curve_seen: None,
             ccf: None,
             quick: None,
             fullscreen: false,
@@ -704,16 +715,40 @@ impl WaveView {
             .retain(|(k, _)| keep.is_some_and(|(s, e)| *k == s || *k == e));
     }
 
-    /// Identity of the shown correlation (U-23): the lag signal's samples in the ACF window,
-    /// the CCF overlay's values in WF (0 without one).
-    fn curve_key(&self, signal: &Signal) -> usize {
+    /// Buffer of the shown correlation (U-23): the lag signal's samples in the ACF window, the
+    /// CCF overlay's values in WF (0 without one); address and length.
+    fn curve_ident(&self, signal: &Signal) -> (usize, usize) {
         match self.mode {
             WaveMode::Lag => match &signal.samples {
-                Samples::Real(v) => v.as_ptr() as usize,
-                Samples::Complex(v) => v.as_ptr() as usize,
+                Samples::Real(v) => (v.as_ptr() as usize, v.len()),
+                Samples::Complex(v) => (v.as_ptr() as usize, v.len()),
             },
-            WaveMode::Signal => self.ccf.as_ref().map_or(0, |c| c.values.as_ptr() as usize),
+            WaveMode::Signal => self
+                .ccf
+                .as_ref()
+                .map_or((0, 0), |c| (c.values.as_ptr() as usize, c.values.len())),
         }
+    }
+
+    /// Key of the shown correlation curve (U-23, V-15): its generation, counted up by
+    /// [`Self::check_curve`] / [`Self::set_ccf`].
+    fn curve_key(&mut self, signal: &Signal) -> usize {
+        let id = self.curve_ident(signal);
+        if self.curve_seen != Some(id) {
+            if self.curve_seen.is_some() {
+                self.curve_gen += 1;
+            }
+            self.curve_seen = Some(id);
+        }
+        self.curve_gen
+    }
+
+    /// Set or clear the CCF overlay (W-7): a new curve generation (U-23 refinements of the
+    /// old one are dropped on the next frame).
+    pub fn set_ccf(&mut self, c: Option<CcfOverlay>) {
+        self.ccf = c;
+        self.curve_gen += 1;
+        self.curve_seen = None;
     }
 
     /// Drop the refinements when the curve they were measured on is gone (a new / cleared
@@ -950,6 +985,8 @@ impl WaveView {
     /// Set the refinements (Undo / Redo) measured on the curve `key`: dropped when that is not
     /// the curve of now (a CCF computed / cleared since, U-23: stale offsets must not feed
     /// Info, the Δt or VMW); those of samples no marker is on are dropped on the next frame.
+    /// A step captured before the window's first frame (key `None`) loses its refinements on
+    /// Undo once the window has drawn — the safe side.
     pub fn set_refinements(&mut self, key: Option<usize>, r: Vec<(usize, f64)>) {
         self.refined = if key == self.refined_key {
             r
@@ -2720,7 +2757,7 @@ impl WaveView {
                 ui.checkbox(&mut self.show_peaks, "ACF peaks list");
             }
             if self.ccf.is_some() && ui.button("Clear CCF").clicked() {
-                self.ccf = None;
+                self.set_ccf(None);
                 ui.close();
             }
             ui.separator();
