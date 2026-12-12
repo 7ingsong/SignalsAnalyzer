@@ -611,7 +611,7 @@ fn v6_flat_rasters_map_to_the_middle() {
             "{c}: {b} {t}"
         );
         let mid = r.p.colour_of(c);
-        let i = (0..256).find(|&i| lut(Palette::Sa, i) == mid);
+        let i = (0..256).find(|&i| lut(Palette::SaVmwRed, i) == mid);
         assert!(
             i.is_some_and(|i| (120..=136).contains(&i)),
             "{c}: index {i:?}"
@@ -754,16 +754,17 @@ fn v6_extreme_magnitudes_give_finite_levels() {
             "±{a}: levels {b} {t}"
         );
         // +a maps to the top of the palette, −a to the bottom.
-        assert_eq!(r.p.colour_of(a), lut(Palette::Sa, 255), "±{a}");
-        assert_eq!(r.p.colour_of(-a), lut(Palette::Sa, 0), "±{a}");
+        assert_eq!(r.p.colour_of(a), lut(Palette::SaVmwRed, 255), "±{a}");
+        assert_eq!(r.p.colour_of(-a), lut(Palette::SaVmwRed, 0), "±{a}");
         let ax = r.p.strip.fallback.unwrap();
         assert!(ax.lo.is_finite() && ax.hi.is_finite(), "±{a}: {ax:?}");
     }
 }
 
 /// V-6: Auto button / double-click on the strip bring back the automatic levels after a
-/// manual drag; the right-click menu lists the five palettes (SA, Grayscale, Viridis,
-/// Inferno, Green) and a click on one recolours the raster and is saved in the session.
+/// manual drag; the right-click menu lists the palettes (SA, Grayscale, Viridis, Inferno,
+/// Green, SA red, SA violet) and a click on one recolours the raster and is saved in the
+/// session.
 #[test]
 fn v6_auto_double_click_and_palette_menu() {
     let s = keyed(40_000);
@@ -810,7 +811,15 @@ fn v6_auto_double_click_and_palette_menu() {
         PointerButton::Secondary,
     );
     let sh = r.frame(Vec::new());
-    for name in ["SA", "Grayscale", "Viridis", "Inferno", "Green"] {
+    for name in [
+        "SA",
+        "Grayscale",
+        "Viridis",
+        "Inferno",
+        "Green",
+        "SA red",
+        "SA violet",
+    ] {
         assert!(find_text(&sh, name).is_some(), "palette {name} in the menu");
     }
     let at = find_text(&sh, "Inferno").unwrap();
@@ -831,6 +840,35 @@ fn v6_auto_double_click_and_palette_menu() {
         None,
         "automatic: no levels saved"
     );
+    // V-14: a palette chosen in the menu overrides SA's default, whatever the units.
+    assert_eq!(r.p.session_state().palette_default, Some(false));
+    r.p.set_hz_units(true);
+    assert_eq!(r.p.palette(), Palette::Inferno, "the user's choice is kept");
+}
+
+/// V-14: re-selecting the palette already shown (SA violet on a Hz source) in the strip menu
+/// is a choice too: it stays when the units change and is saved as chosen.
+#[test]
+fn v14_reselecting_the_default_palette_is_a_choice() {
+    let s = keyed(40_000);
+    let mut p = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+    p.set_hz_units(true);
+    let mut r = Rig::new(p, None, VmwMarkers::default());
+    r.settle();
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase);
+    assert_eq!(r.p.session_state().palette_default, Some(true));
+    let rr = r.rect();
+    let left = rr.right() + ui_kit::BAR + color_strip::STRIP_GAP;
+    let strip = Rect::from_min_max(pos2(left, rr.top()), pos2(left + r.p.strip_w, rr.bottom()));
+    r.click(strip.center(), PointerButton::Secondary);
+    let sh = r.frame(Vec::new());
+    let at = find_text(&sh, "SA violet").expect("SA violet in the menu");
+    r.click(at.center(), PointerButton::Primary);
+    r.frames(2);
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase);
+    assert_eq!(r.p.session_state().palette_default, Some(false));
+    r.p.set_hz_units(false);
+    assert_eq!(r.p.palette(), Palette::SaVmwPhase, "the choice is kept");
 }
 
 /// Sessions: bad values are ignored or clamped (levels reversed / NaN → automatic, mult 0 →
@@ -851,6 +889,7 @@ fn session_bad_values() {
             levels,
             mult,
             palette: Some(Palette::Green),
+            palette_default: Some(false),
             ..base
         });
         assert!(p.levels().1, "{levels:?}: automatic");

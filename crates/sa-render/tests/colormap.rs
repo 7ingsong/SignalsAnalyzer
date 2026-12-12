@@ -125,7 +125,13 @@ fn lut_endpoints_and_shape() {
         assert_eq!(*c, [i as u8, i as u8, i as u8, 255]);
     }
     // Perceptual palettes: luminance increases monotonically (within LUT rounding).
-    for p in [Palette::Grayscale, Palette::Viridis, Palette::Inferno] {
+    for p in [
+        Palette::Grayscale,
+        Palette::Viridis,
+        Palette::Inferno,
+        Palette::SaVmwRed,
+        Palette::SaVmwPhase,
+    ] {
         let lut = p.lut();
         let lum = |c: [u8; 4]| {
             0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
@@ -169,6 +175,51 @@ fn lut_endpoints_and_shape() {
         let lut: Vec<u8> = p.lut().into_iter().flatten().collect();
         assert_eq!(row, &lut[..], "{p:?}");
     }
+}
+
+/// V-14: SA's VMW maps — "SA red" (black → dark red → red → orange → light orange) and
+/// "SA violet" (near black → blue → violet → magenta → orange → yellow), strictly brighter
+/// towards the top, in every palette list and parseable by name.
+#[test]
+fn sa_vmw_palettes() {
+    let lum =
+        |c: [u8; 4]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+    let at = |p: Palette, t: f64| p.lut()[(t * 255.0).round() as usize];
+    for p in [Palette::SaVmwRed, Palette::SaVmwPhase] {
+        assert!(Palette::ALL.contains(&p));
+        let lut = p.lut();
+        assert!(lum(lut[0]) < 10.0, "{p:?}: near-black bottom {:?}", lut[0]);
+        assert!(lum(lut[255]) > 190.0, "{p:?}: bright top {:?}", lut[255]);
+        for i in 1..LUT_SIZE {
+            assert!(
+                lum(lut[i]) >= lum(lut[i - 1]),
+                "{p:?} luminance drops at {i}"
+            );
+        }
+        assert_eq!(Palette::parse(p.name()), Some(p));
+    }
+    let red = Palette::SaVmwRed;
+    assert_eq!(red.lut()[0], [8, 0, 0, 255]);
+    assert_eq!(red.lut()[255], [255, 215, 120, 255]);
+    // Dark red, red, orange: red dominates, no blue cast.
+    for t in [0.25, 0.5, 0.72] {
+        let c = at(red, t);
+        assert!(c[0] > 2 * c[1] && c[1] >= c[2], "red at {t}: {c:?}");
+    }
+    let c = at(red, 0.88);
+    assert!(c[0] == 255 && c[1] > 120 && c[2] < 80, "orange: {c:?}");
+    let vio = Palette::SaVmwPhase;
+    assert_eq!(vio.lut()[0], [8, 4, 24, 255]);
+    assert_eq!(vio.lut()[255], [255, 205, 50, 255]);
+    let c = at(vio, 0.2);
+    assert!(c[2] > 150 && c[0] < 60 && c[1] < 60, "blue: {c:?}");
+    let c = at(vio, 0.6);
+    assert!(c[0] > 200 && c[2] > 200 && c[1] < 100, "magenta: {c:?}");
+    let c = at(vio, 0.8);
+    assert!(c[0] > 200 && c[1] > 100 && c[2] < 60, "orange: {c:?}");
+    assert_eq!(Palette::parse("sa-red"), Some(red));
+    assert_eq!(Palette::parse("SA-Violet"), Some(vio));
+    assert_eq!(Palette::parse("sa"), Some(Palette::Sa));
 }
 
 #[test]

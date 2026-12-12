@@ -78,7 +78,7 @@ struct Args {
     /// Kaiser β for --win kaiser.
     #[arg(long, default_value_t = 8.0)]
     beta: f64,
-    /// Initial palette: sa, gray, viridis, inferno, green.
+    /// Initial palette: sa, gray, viridis, inferno, green, sa-red, sa-violet.
     #[arg(long)]
     palette: Option<String>,
     /// Initial Image (dynamic range, dB).

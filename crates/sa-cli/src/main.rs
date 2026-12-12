@@ -428,7 +428,7 @@ struct SonogramArgs {
     /// darker floor; each column is rescaled to its strongest signal (do not measure levels).
     #[arg(long)]
     hres: bool,
-    /// Palette: sa, gray, viridis, inferno, green.
+    /// Palette: sa, gray, viridis, inferno, green, sa-red, sa-violet.
     #[arg(long, default_value = "sa")]
     palette: String,
     /// Maximum image width; FFT columns are max-pooled to fit.

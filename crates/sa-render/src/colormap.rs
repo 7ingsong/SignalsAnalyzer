@@ -39,16 +39,24 @@ pub enum Palette {
     Inferno,
     /// Black → green (phosphor screen).
     Green,
+    /// SA's VMW raster map of an amplitude (or any non-frequency) source (V-14): black → dark
+    /// red → red → orange → light orange, a "fire" map estimated from SA 6.2.6.7 screenshots.
+    SaVmwRed,
+    /// SA's VMW raster map of a phase-detector (Hz) source (V-14): near black → blue → violet
+    /// → magenta → orange → yellow, estimated from SA 6.2.6.7 screenshots.
+    SaVmwPhase,
 }
 
 impl Palette {
     /// All palettes, in LUT-row order.
-    pub const ALL: [Palette; 5] = [
+    pub const ALL: [Palette; 7] = [
         Palette::Sa,
         Palette::Grayscale,
         Palette::Viridis,
         Palette::Inferno,
         Palette::Green,
+        Palette::SaVmwRed,
+        Palette::SaVmwPhase,
     ];
 
     /// Row of this palette in [`all_luts`].
@@ -59,6 +67,8 @@ impl Palette {
             Palette::Viridis => 2,
             Palette::Inferno => 3,
             Palette::Green => 4,
+            Palette::SaVmwRed => 5,
+            Palette::SaVmwPhase => 6,
         }
     }
 
@@ -70,12 +80,17 @@ impl Palette {
             Palette::Viridis => "Viridis",
             Palette::Inferno => "Inferno",
             Palette::Green => "Green",
+            Palette::SaVmwRed => "SA red",
+            Palette::SaVmwPhase => "SA violet",
         }
     }
 
-    /// Parse a CLI name (`sa`, `gray`/`grayscale`, `viridis`, `inferno`, `green`).
+    /// Parse a CLI name (`sa`, `gray`/`grayscale`, `viridis`, `inferno`, `green`, `sa-red`,
+    /// `sa-violet`; the UI names `SA red` / `SA violet` too).
     pub fn parse(s: &str) -> Option<Palette> {
         Some(match s.to_ascii_lowercase().as_str() {
+            "sa-red" | "sa_red" | "sa red" | "sared" => Palette::SaVmwRed,
+            "sa-violet" | "sa_violet" | "sa violet" | "saviolet" => Palette::SaVmwPhase,
             "sa" => Palette::Sa,
             "gray" | "grey" | "grayscale" | "greyscale" => Palette::Grayscale,
             "viridis" => Palette::Viridis,
@@ -107,6 +122,31 @@ impl Palette {
                     (0.00, [0.0, 0.0, 0.0]),
                     (0.70, [0.0, 200.0, 40.0]),
                     (1.00, [190.0, 255.0, 170.0]),
+                ],
+                t,
+            )
+            .map(|c| c / 255.0),
+            // V-14: stops eyeballed from SA's VMW window; luminance rises monotonically.
+            Palette::SaVmwRed => piecewise(
+                &[
+                    (0.00, [8.0, 0.0, 0.0]),
+                    (0.25, [90.0, 8.0, 0.0]),
+                    (0.50, [190.0, 30.0, 5.0]),
+                    (0.72, [240.0, 85.0, 15.0]),
+                    (0.88, [255.0, 150.0, 50.0]),
+                    (1.00, [255.0, 215.0, 120.0]),
+                ],
+                t,
+            )
+            .map(|c| c / 255.0),
+            Palette::SaVmwPhase => piecewise(
+                &[
+                    (0.00, [8.0, 4.0, 24.0]),
+                    (0.20, [40.0, 40.0, 200.0]),
+                    (0.40, [128.0, 48.0, 224.0]),
+                    (0.60, [230.0, 64.0, 240.0]),
+                    (0.80, [245.0, 130.0, 30.0]),
+                    (1.00, [255.0, 205.0, 50.0]),
                 ],
                 t,
             )
