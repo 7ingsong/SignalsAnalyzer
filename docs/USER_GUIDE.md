@@ -1269,7 +1269,7 @@ tabs:
     fixed point in one of the three.
   * **Channel range** (SA's CH_Up / CH_Down), to count the channels by hand: double-click a
     bin of the spectrum for the first line (magenta), then click another bin for the second
-    (yellow; the first turns red). The read-outs at the top left give `CH_Up` and `CH_Down`
+    (yellow; the first turns red). The read-outs at the top right give `CH_Up` and `CH_Down`
     (the higher and the lower line, with their frequencies), `CH_Sel` (the number of
     channels from one to the other, both included) and `dFreqs` (the distance in Hz). A new
     double-click starts again. The click still selects the channel for the constellation;

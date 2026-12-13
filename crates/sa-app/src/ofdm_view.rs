@@ -111,6 +111,8 @@ type AccKey = (u64, i64, usize, usize, usize);
 type PlayKey = (AccKey, usize);
 /// Absolute points of every symbol of a channel, keyed by (channel generation, bin).
 type ChanPts = ((u64, i64), Arc<[Complex32]>);
+/// Largest Each of the constellation field (O-32).
+const MAX_EACH: usize = 64;
 /// Default playback speed, symbols shown per second (about SA's pace).
 pub const DEFAULT_PLAY_SPEED: f64 = 30.0;
 /// Most symbols added in one frame (a slow frame does not stall the UI).
@@ -136,6 +138,8 @@ struct Play {
     acc: f64,
     /// Input time of the last advance, s.
     t: Option<f64>,
+    /// egui frame of the last advance: a gap (the window was not drawn) pauses the clock.
+    frame: u64,
 }
 
 /// First symbol `j ≥ k` with `j ≡ start_plus (mod each)` (O-32).
@@ -690,7 +694,7 @@ impl OfdmWin {
         // An older session's "All symbols": from the first symbol.
         self.const_first = st.const_first.or(st.const_all.then_some(0));
         self.const_last = st.const_last;
-        self.play_speed = if st.play_speed > 0.0 {
+        self.play_speed = if st.play_speed.is_finite() && st.play_speed > 0.0 {
             st.play_speed.clamp(1.0, 500.0)
         } else {
             DEFAULT_PLAY_SPEED
@@ -716,8 +720,9 @@ impl OfdmWin {
         self.cur_symbol = st.cur_symbol;
         self.sel_bin = st.sel_bin;
         self.relative = st.relative;
-        self.each = st.each.max(1);
+        self.each = st.each;
         self.start_plus = st.start_plus;
+        self.clamp_each();
         self.matrix_kind = match st.matrix {
             1 => MatrixKind::Phase,
             2 => MatrixKind::RelPhase,
@@ -800,8 +805,9 @@ impl OfdmWin {
             "symbols" => self.ct.symbols = num.map_or(self.ct.symbols, |n| n as usize),
             "bin" => self.sel_bin = num.map(|b| b as i64),
             "relative" => self.relative = v != "0",
-            "each" => self.each = num.map_or(1, |n| (n as usize).max(1)),
-            "start_plus" => self.start_plus = num.map_or(0, |n| n as usize),
+            "each" => self.each = num.map_or(1, |n| (n.max(0.0) as usize).clamp(1, MAX_EACH)),
+            // Clamped to Each − 1 when drawn (the keys come in any order).
+            "start_plus" => self.start_plus = num.map_or(0, |n| n.max(0.0) as usize),
             "symbol" => self.cur_symbol = num.map_or(0, |n| n as usize),
             "all_symbols" => {
                 if v != "0" {
@@ -813,7 +819,9 @@ impl OfdmWin {
             "last" => self.const_last = num.map(|n| n.max(0.0) as usize),
             "play_to" => self.play_to = num.map(|n| n.max(0.0) as usize),
             "speed" => {
-                self.play_speed = num.map_or(DEFAULT_PLAY_SPEED, |n| n.clamp(1.0, 500.0));
+                self.play_speed = num
+                    .filter(|n| n.is_finite())
+                    .map_or(DEFAULT_PLAY_SPEED, |n| n.clamp(1.0, 500.0));
             }
             "tri_start" => {
                 if let Some(n) = num {
@@ -3087,13 +3095,14 @@ impl OfdmWin {
             }
         }
         let text = ch_range_text(range.as_ref(), a.shift, a.params.offset_hz);
-        // On a translucent backing: it is drawn over the bars.
+        // On a translucent backing (it is drawn over the bars), at the top right: the red
+        // "channel bin" label holds the top left.
         let galley = painter.layout_no_wrap(
             text.join("\n"),
             egui::FontId::monospace(11.0),
             Color32::from_gray(225),
         );
-        let at = plot.left_top() + Vec2::new(4.0, 18.0);
+        let at = plot.right_top() + Vec2::new(-4.0 - galley.size().x, 4.0);
         painter.rect_filled(
             Rect::from_min_size(at, galley.size()).expand(2.0),
             2.0,
@@ -3159,6 +3168,7 @@ impl OfdmWin {
             pos,
             acc: 0.0,
             t: None,
+            frame: 0,
         });
         self.shown = Some((key, pos));
         self.cur_symbol = pos;
@@ -3183,6 +3193,7 @@ impl OfdmWin {
                 pos: next_visited(f, each, sp),
                 acc: 0.0,
                 t: p.t,
+                frame: p.frame,
             };
             if p.pos > l {
                 self.playing = None;
@@ -3216,10 +3227,18 @@ impl OfdmWin {
     /// tab so that the spectrum, the matrix cursor and "symbol k / N" of this frame show the
     /// symbol reached. Repaints while playing (when the next symbol is due, at most 60 Hz) and
     /// once more when the symbol moved or the playback stopped.
+    /// Each in 1…[`MAX_EACH`], Start+ in 0…Each − 1 (the fields' ranges, O-32).
+    fn clamp_each(&mut self) {
+        self.each = self.each.clamp(1, MAX_EACH);
+        self.start_plus = self.start_plus.min(self.each - 1);
+    }
+
     fn tick_play(&mut self, ui: &egui::Ui, a: &ChannelAnalysis) {
         let Some(b) = self.sel_bin else {
             return;
         };
+        // The fields' ranges first, so the key matches the one the constellation uses.
+        self.clamp_each();
         let key = self.play_key(a, b);
         if let Some(k) = self.play_to.take() {
             // Screenshot key: the state after playing up to symbol k.
@@ -3233,6 +3252,14 @@ impl OfdmWin {
         }
         let before = self.cur_symbol;
         let now = ui.input(|i| i.time);
+        let nr = ui.ctx().cumulative_frame_nr();
+        // Not drawn in the previous frame (window closed, collapsed or behind another tab):
+        // the clock was paused, no jump now.
+        if let Some(p) = &mut self.playing
+            && nr > p.frame + 1
+        {
+            p.t = None;
+        }
         let dt = self
             .playing
             .and_then(|p| p.t)
@@ -3241,6 +3268,7 @@ impl OfdmWin {
         match &mut self.playing {
             Some(p) => {
                 p.t = Some(now);
+                p.frame = nr;
                 let due = ((1.0 - p.acc).max(0.0) / self.play_speed).max(1.0 / 60.0);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs_f64(due));
@@ -3307,7 +3335,7 @@ impl OfdmWin {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Channel {b}")).strong());
             ui.label("Each");
-            ui.add(egui::DragValue::new(&mut self.each).range(1..=64))
+            ui.add(egui::DragValue::new(&mut self.each).range(1..=MAX_EACH))
                 .on_hover_text("Show every N-th symbol (O-32)");
             ui.label("Start+");
             let m = self.each.max(1) - 1;
@@ -4161,16 +4189,16 @@ fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
+/// Tester's channel range (O-38) / two boxes, First / Last, Show / Break (O-31, O-32, O-39)
+/// tests.
+#[cfg(test)]
+mod o39_tester_tests;
 /// Tester's Survey (O-8) / symbol stepping (O-37) tests: lead-ins, sessions, keys, edges.
 #[cfg(test)]
 mod o8_tester_tests;
 /// Survey (O-8), symbol stepping (O-37) and Centre on click (O-9) tests.
 #[cfg(test)]
 mod o8_tests;
-/// Tester's channel range (O-38) / two boxes, First / Last, Show / Break (O-31, O-32, O-39)
-/// tests.
-#[cfg(test)]
-mod o39_tester_tests;
 /// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;

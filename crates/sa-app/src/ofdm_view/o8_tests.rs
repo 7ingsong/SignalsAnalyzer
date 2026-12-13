@@ -1169,3 +1169,28 @@ fn playback_values_follow_mode_and_clock() {
         "a repaint for the final state"
     );
 }
+
+/// O-39: while the window is not drawn at all, the playback clock pauses (no jump when it is
+/// drawn again).
+#[test]
+fn playback_pauses_while_the_window_is_not_drawn() {
+    let mut h = channels_window();
+    let n = h.w.ch.as_ref().unwrap().nsym;
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(3);
+    let k = h.w.cur_symbol;
+    for _ in 0..20 {
+        h.time += 0.5;
+        let input = egui::RawInput {
+            time: Some(h.time),
+            ..Default::default()
+        };
+        h.ctx.run_ui(input, |_| {}).drop_without_applying_deltas();
+    }
+    h.frames(2);
+    let k2 = h.w.cur_symbol;
+    assert!(h.w.playing.is_some());
+    assert!(k2 >= k && k2 <= k + 4, "resumed without a jump: {k} → {k2}");
+}
