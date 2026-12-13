@@ -318,6 +318,21 @@ fn pilot_track_and_modulation_off_the_grid() {
     );
 }
 
+/// A steady DRM-like record (continuous pilots, no drift): the fixed pilots and the track
+/// agree, no disagreement warning.
+#[test]
+fn steady_pilots_no_disagreement_warning() {
+    let mut p = OfdmParams::drm(12000.0).with_duration(12.0);
+    p.offset_hz = 1.3;
+    let r = run(&prep(&p, 20.0, 81));
+    assert!(
+        !r.adp.warnings.iter().any(|w| w.contains("differ by")),
+        "{:?}",
+        r.adp.warnings
+    );
+    assert!((r.adp.offset_hz - 1.3).abs() < 0.02, "{}", r.adp.offset_hz);
+}
+
 /// O-11 with scattered pilots only and the channels whole bins off the grid (K = 1/4, m = −2,
 /// −1, +1: a rotation of π, ∓π/2 per symbol, beyond what the increments over a cycle of 3
 /// symbols resolve): the offset stays right and its uncertainty covers the error.
@@ -334,6 +349,19 @@ fn scattered_only_offset_off_the_grid() {
             r.adp.offset_hz,
             r.adp.offset_unc_hz,
             r.adp.offset_method
+        );
+        // The data's M-th power estimate stands with its own uncertainty (an aliasing
+        // scattered-pilot track does not widen it).
+        assert!(
+            r.adp.offset_unc_hz < 0.02,
+            "offset {off}: ± {} ({})",
+            r.adp.offset_unc_hz,
+            r.adp.offset_method
+        );
+        assert!(
+            !r.adp.warnings.iter().any(|w| w.contains("differ by")),
+            "{:?}",
+            r.adp.warnings
         );
     }
 }

@@ -162,6 +162,9 @@ pub const MAX_SCATTER_CYCLE: usize = 8;
 pub const SCATTER_COHERENCE: f64 = 0.7;
 /// Fewest pilot symbols per carrier for the scattered-pilot search.
 pub const SCATTER_MIN_SYMBOLS: usize = 24;
+/// Smallest difference (Hz) between the pilot track's and the values' fine offsets that
+/// counts as a disagreement (below: numerical scatter of two precise estimates).
+const DISAGREE_FLOOR_HZ: f64 = 0.01;
 /// Half width (symbols) of the window of the pilot phase tracking fits.
 const TRACK_HALF: usize = 4;
 /// Mean coherence of the tracked pilot values of a block of the pilot frequency track below
@@ -2807,15 +2810,19 @@ impl ChannelAnalysis {
         if !d.is_finite() {
             return Some((o, None));
         }
-        if d.abs() > u {
-            // One of the two is wrong (a drifting offset the fixed pilots' line fit
-            // misreads, a faded or band-edge pilot, a misled track): both are kept, each
-            // covering the other.
+        if d.abs() > u.max(DISAGREE_FLOOR_HZ) {
+            // Scattered pilots alone (the values' estimate is the data's M-th power): the
+            // track is the one that may alias; the values' estimate stands.
+            if !(o.pilots && !self.pilots.is_empty()) {
+                return Some((o, None));
+            }
+            // The fixed pilots and the track: one of the two is wrong (a drifting offset
+            // the fixed pilots' line fit misreads, a faded or band-edge pilot, a misled
+            // track): both are kept, each covering the other.
             let w = d.abs() + f.uncertainty_hz.min(o.uncertainty_hz);
             o.uncertainty_hz = o.uncertainty_hz.max(w);
             f.uncertainty_hz = f.uncertainty_hz.max(w);
-            let alt = (o.pilots && !self.pilots.is_empty()).then_some(f);
-            return Some((o, alt));
+            return Some((o, Some(f)));
         }
         // Agreeing: the more precise of the two (the track under a drifting offset, the
         // values' line fit under a steady one); the track's uncertainty is widened to cover

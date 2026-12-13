@@ -1707,9 +1707,6 @@ pub fn ofdm_adp(
         ));
         if use_track { t } else { o }
     });
-    if let Some(w) = fine_disagree {
-        warnings.push(w);
-    }
     let mut fine = fine_raw
         // A rotation per symbol also comes from where the modem's channels were placed:
         // channels m bins off the modem's own grid rotate by 2π·m·K per symbol (an arbitrary
@@ -1726,6 +1723,10 @@ pub fn ofdm_adp(
             let (k_, s_k, m_max) = lattice_k?;
             resolve_lattice(f, k_, s_k, m_max, &cp_hyps, offset_coarse_hz, shift, br_)
         });
+    // The disagreement matters only when the fine value is used (else the CP value stands).
+    if let (Some(w), Some(_)) = (fine_disagree, fine.as_ref()) {
+        warnings.push(w);
+    }
     // An assumed K the data cannot tell from others: every competitor fraction (a Magic K or
     // LU/LS with a denominator ≤ 2·LS) whose implied LU lies within ±4σ of the measured one is
     // resolved too; when their answers (offset or rotation) differ, the uncertainty covers the
