@@ -18,8 +18,8 @@
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
 //! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
-//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones (if resolved) Br/2 apart within 0.15 Br, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), and the carrier is not on an AOF tone of a grid ≥ Br apart that shares the blocks (an MFSK) |
+//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %) that shares the blocks (an MFSK) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
 //! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %) |
@@ -240,21 +240,23 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     // X^N found a PSK carrier line (any confidence): AOF tones then need a spacing tied to Br
     // to be confirmed (the hump and shoulders of a near-constant-envelope PSK look like tones).
     let xn_line = xn_psk.is_some();
-    // AOF resolves two tones well and their shift is clearly not Br/2 of the X^N line pair
-    // (h outside 0.35–0.65): an FSK-2 whose X^N pair is no MSK evidence (an FSK-2 with h 0.74
-    // has an X⁴ pair at its Br as well).
+    // AOF resolves two tones (good blocks ≥ 50 %) more than 0.65 × the X^N line pair's Br
+    // apart: an FSK-2 whose X^N pair is no MSK evidence (an FSK-2 with h 0.74 has an X⁴ pair
+    // at its Br as well). Only the upper side: at a low SNR AOF under-measures an MSK's h
+    // (0.33 at −3 dB), and an FSK-2 with h < 0.35 has no X² pair at its Br (the X⁴ pair of
+    // h = ¼ gives shift / pair Br = ½).
     let aof_h_off_half = aof
         .filter(|a| aof_tones == 2 && a.good_fraction >= 0.5)
         .zip(msk_pair_br)
         .is_some_and(|(a, pb)| {
             let shift = (a.tones[1] - a.tones[0]).abs();
-            pb > 0.0 && (shift / pb - 0.5).abs() > 0.15
+            pb > 0.0 && shift / pb > 0.65
         });
     // An MFSK with h ≥ 1 whose X^N "carrier" sits on one of its tones: continuous phase leaves
     // a discrete line on a tone (the middle one of MFSK-3), X^N reads it as a PSK carrier and
     // ADP's clock agrees. A PSK's tone at the carrier dominates the AOF blocks (≥ 2× every
     // other tone, its dwell) and its shoulders are less than Br apart; MFSK tones share the
-    // blocks and lie ≥ Br apart. Such a grid confirms no PSK and is no PSK hump.
+    // blocks and lie ≥ 0.9 Br apart (h ≥ 1, less AOF's error). Such a grid confirms no PSK and is no PSK hump.
     let fsk_grid_on_carrier = aof
         .filter(|a| aof_tones >= 3 && a.good_fraction >= 0.5)
         .is_some_and(|a| {
@@ -529,7 +531,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             );
         }
         if aof_h_off_half {
-            ev_msk.push("AOF's two tones are not Br/2 apart: an FSK-2, not MSK".into());
+            ev_msk.push(
+                "AOF's two tones are more than 0.65 × the pair Br apart: an FSK-2, not MSK".into(),
+            );
         }
         c.push(Cand {
             class: SignalClass::Msk,
@@ -596,7 +600,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             ev.push(env_ev.clone());
             if fsk_grid_on_carrier {
                 ev.push(
-                    "AOF: tones ≥ Br apart sharing the blocks, the carrier on one of them: an \
+                    "AOF: tones ≥ 0.9 Br apart sharing the blocks, the carrier on one of them: an \
                      MFSK's line, not a PSK carrier"
                         .into(),
                 );

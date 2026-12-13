@@ -1313,7 +1313,7 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least Br apart
+agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least 0.9 Br apart
 whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
@@ -1322,7 +1322,7 @@ the AOF blocks, where a rect-pulse PSK dwells between its phase steps, is never
 confirmed (FSK tones share the blocks); two tones must explain the
 −3 dB width, else AOF missed the outer tones of an MFSK); for MSK, a confident ADP clock at
 X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope, no dominant AOF tone at the carrier and, when AOF resolves two
-tones, a shift near Br/2 (or the shift is
+tones, not more than 0.65 Br apart (or the shift is
 Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an
 Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
 MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at

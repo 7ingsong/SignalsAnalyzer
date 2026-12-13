@@ -801,3 +801,31 @@ fn am_needs_half_a_second() {
         assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     }
 }
+
+/// Review: at a low SNR AOF under-measures an MSK's h (0.33 for MSK 300 Bd at −3 dB). With
+/// the X² pair at 300 Bd and a confident ADP clock there the answer stays a confirmed MSK:
+/// only a shift of more than 0.65 × the pair Br rules MSK out.
+#[test]
+fn msk_with_under_measured_aof_h_stays_confirmed() {
+    let t = Tools {
+        adp: Some(AdpSummary {
+            detector: Some(Detector::Square),
+            ..adp(Some(300.0), 1.0)
+        }),
+        aof: Some(AofSummary {
+            counts: vec![820, 790],
+            good_fraction: 0.6,
+            ..aof(&[1450.5, 1549.5])
+        }),
+        harmonics: Some(XnSummary {
+            carrier: Some(1500.0),
+            msk_like: Some((1500.0, 300.0, 1425.0, 1575.0)),
+            br: Some(300.0),
+            ..xn(None, true)
+        }),
+        ..Tools::default()
+    };
+    let r = top(&feats(), &t);
+    assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
