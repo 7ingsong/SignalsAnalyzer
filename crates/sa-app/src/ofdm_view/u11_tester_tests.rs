@@ -446,7 +446,9 @@ fn many_channels_with_pilots() {
 }
 
 /// Two `sa gen` OFDM signals with the same timing summed: channel blocks 5…12 and 21…28 with
-/// a gap of 8 bins. ←/→ jump the gap; a click in the gap picks the nearest channel; End from a
+/// a gap of 8 bins. ←/→ jump the gap; a click in the gap selects that bin (O-38), one on the
+/// channel strip under it the nearest channel, ←/→ from the gap bin the channel below / above
+/// it; End from a
 /// zoomed view of the low block scrolls to the high block.
 #[test]
 fn gapped_channel_set() {
@@ -470,16 +472,33 @@ fn gapped_channel_set() {
     for w in d.windows(2) {
         assert!(w[0].1.right() <= w[1].1.left(), "{w:?}");
     }
-    // A click in the middle of the gap (bin 15, nearer to 12 than to 21).
+    // A click in the middle of the gap (bin 15, nearer to 12 than to 21): the spectrum
+    // selects the bin itself (O-38), the channel strip the nearest channel.
     let x_of = |q: &ChProbe, b: f64| {
         let (v0, v1) = q.view.unwrap_or(q.full);
         q.plot.left() + ((b - v0) / (v1 - v0)) as f32 * q.plot.width()
     };
     let q = h.p();
     h.click(Pos2::new(x_of(&q, 15.0), q.plot.center().y));
-    assert_eq!(h.p().sel_bin, Some(12), "nearest channel to bin 15");
+    assert_eq!(h.p().sel_bin, Some(15), "the spectrum: bin 15 itself");
+    h.key(over, Key::ArrowRight);
+    assert_eq!(h.p().sel_bin, Some(21), "→ from the gap: the channel above");
     h.click(Pos2::new(x_of(&q, 18.0), q.plot.center().y));
-    assert_eq!(h.p().sel_bin, Some(21), "nearest channel to bin 18");
+    assert_eq!(h.p().sel_bin, Some(18), "the spectrum: bin 18 itself");
+    h.key(over, Key::ArrowLeft);
+    assert_eq!(h.p().sel_bin, Some(12), "← from the gap: the channel below");
+    h.click(Pos2::new(x_of(&q, 15.0), q.scale.center().y));
+    assert_eq!(
+        h.p().sel_bin,
+        Some(12),
+        "the strip: nearest channel to bin 15"
+    );
+    h.click(Pos2::new(x_of(&q, 18.0), q.scale.center().y));
+    assert_eq!(
+        h.p().sel_bin,
+        Some(21),
+        "the strip: nearest channel to bin 18"
+    );
     // Zoom on the low block (pointer over bin 7), then End and ← across the gap.
     h.key(over, Key::Home);
     let q = h.p();
@@ -587,6 +606,11 @@ fn empty_and_single_channel_sets() {
     h.key(over, Key::End);
     assert!(in_view(&h.p()), "{:?}", h.p().view);
     h.double_click(over);
+    // The click selected the bin under the pointer (O-38), the first line went on it.
+    let first = h.w.ch_range.unwrap().first;
+    assert_eq!(h.p().sel_bin, Some(first));
+    assert!(in_view(&h.p()));
+    h.key(over, Key::Home);
     assert_eq!(h.p().sel_bin, Some(12));
     assert!(in_view(&h.p()));
 }

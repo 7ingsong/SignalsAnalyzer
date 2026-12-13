@@ -1007,3 +1007,185 @@ fn tiny_signal_does_not_panic() {
         }
     }
 }
+
+// ------------------------------------------------------------------ O-38 exact bin pick
+
+/// The bins of test2 (channels 5…34): a stored bin that is not a channel and a margin bin of
+/// the spectrum (drawn, not analysed).
+fn non_channel_bins(a: &ChannelAnalysis) -> (i64, i64) {
+    assert_eq!(
+        a.channel_bins,
+        (5..=34).collect::<Vec<i64>>(),
+        "ground truth"
+    );
+    let stored = (a.bin_lo..a.bin_lo + a.nbins as i64)
+        .find(|b| !a.channel_bins.contains(b))
+        .expect("a stored bin outside the channels");
+    let (lo, _) = spectrum_bins(a);
+    assert!(lo < a.bin_lo, "margin bins below the stored ones");
+    (stored, lo)
+}
+
+/// O-38: a click in the spectrum selects exactly the bin under it, also when it is not a
+/// channel (as SA does); the label says so, the second line of a range goes on it too.
+#[test]
+fn click_on_a_non_channel_bin_selects_that_bin() {
+    let mut h = test2_window(3.0, Some(20.0));
+    let a = h.w.ch.clone().unwrap();
+    let (stored, margin) = non_channel_bins(&a);
+    h.click(h.bin_pos(stored));
+    assert_eq!(
+        h.w.sel_bin,
+        Some(stored),
+        "the exact bin, not the nearest channel"
+    );
+    assert!(
+        sel_bin_text(&a, stored).ends_with("(not a channel)"),
+        "{}",
+        sel_bin_text(&a, stored)
+    );
+    assert!(
+        h.label_containing(&format!("Bin {stored} (not a channel)"))
+            .is_some(),
+        "the constellation title"
+    );
+    // A channel still reads as one.
+    h.click(h.bin_pos(20));
+    assert_eq!(h.w.sel_bin, Some(20));
+    assert!(sel_bin_text(&a, 20).starts_with("channel bin 20 ("));
+    assert!(h.label_containing("Channel 20").is_some());
+    // The range: double-click on a channel, click on the non-channel bin.
+    h.double_click(h.bin_pos(10));
+    h.click(h.bin_pos(stored));
+    assert_eq!(h.w.sel_bin, Some(stored));
+    assert_eq!(h.w.ch_range.unwrap().second, Some(stored));
+    assert_eq!(h.w.last_click_bin, Some(stored));
+    // A margin bin: selected, labelled "not analysed", no constellation and no panic, even
+    // when played.
+    h.click(h.bin_pos(margin));
+    assert_eq!(h.w.sel_bin, Some(margin));
+    assert!(
+        sel_bin_text(&a, margin).ends_with("(not a channel, not analysed)"),
+        "{}",
+        sel_bin_text(&a, margin)
+    );
+    assert!(h.label_containing("outside the analysed bins").is_some());
+    assert!(h.w.acc_pts.abs.is_empty() && h.w.acc_pts.rel.is_empty());
+    let p = h.button("Show");
+    h.click(p);
+    h.frames(5);
+    h.w.press_break();
+    h.frames(2);
+    assert!(h.w.acc_pts.abs.is_empty(), "no stale points of another bin");
+}
+
+/// O-38: a click on the channel strip under the spectrum still snaps to the nearest channel.
+#[test]
+fn click_on_the_scale_snaps_to_the_nearest_channel() {
+    let mut h = test2_window(3.0, None);
+    let a = h.w.ch.clone().unwrap();
+    let (stored, margin) = non_channel_bins(&a);
+    let scale = h.w.ch_probe().unwrap().scale;
+    let (_, top) = spectrum_bins(&a);
+    for (b, want) in [
+        (stored, nearest_channel(&a.channel_bins, stored)),
+        (margin, 5),
+        (top, 34),
+    ] {
+        let x = h.bin_pos(b).x;
+        h.click(Pos2::new(x, scale.center().y));
+        assert_eq!(h.w.sel_bin, Some(want), "scale click on bin {b}");
+        assert!(a.channel_bins.contains(&want));
+        assert_eq!(h.w.ch_range, None, "the scale sets no range line");
+    }
+    assert_eq!(nearest_channel(&[3, 7], 5), 3, "a tie: the lower channel");
+    assert_eq!(nearest_channel(&[], 5), 5, "no channels: the bin itself");
+}
+
+/// O-38 / U-11: from a non-channel bin ←/→ go to the nearest channel below / above it (clamped
+/// at the ends), Home/End to the lowest / highest channel.
+#[test]
+fn arrows_from_a_non_channel_bin_go_to_the_nearest_channel() {
+    let mut h = test2_window(3.0, None);
+    let a = h.w.ch.clone().unwrap();
+    let (lo, hi) = spectrum_bins(&a);
+    let c = h.w.ch_probe().unwrap().plot.center();
+    // (start bin, key, expected): below, above and beyond the channel block 5…34.
+    for (start, key, want) in [
+        (3, Key::ArrowRight, 5),
+        (3, Key::ArrowLeft, 5),
+        (36, Key::ArrowLeft, 34),
+        (36, Key::ArrowRight, 34),
+        (lo, Key::ArrowRight, 5),
+        (hi, Key::ArrowLeft, 34),
+        (hi, Key::Home, 5),
+        (lo, Key::End, 34),
+    ] {
+        h.click(h.bin_pos(start));
+        assert_eq!(h.w.sel_bin, Some(start), "the click selected bin {start}");
+        h.key(c, key);
+        assert_eq!(h.w.sel_bin, Some(want), "{key:?} from bin {start}");
+        assert!(a.channel_bins.contains(&want));
+    }
+    // From a gap inside a block (test2 has none: the pure stepping).
+    let bins = [5, 6, 7, 12, 13];
+    assert_eq!(step_channel(&bins, Some(9), ChanStep::Prev), Some(7));
+    assert_eq!(step_channel(&bins, Some(9), ChanStep::Next), Some(12));
+}
+
+/// O-38 / O-31: the constellation of a non-channel bin is computed for that bin (the
+/// analysis' values of it, not those of a channel), also over a playback; a new analysis
+/// over the same LU and the session key keep the selection.
+#[test]
+fn constellation_of_a_non_channel_bin_is_that_bin() {
+    let mut h = test2_window(3.0, Some(20.0));
+    let a = h.w.ch.clone().unwrap();
+    let (stored, _) = non_channel_bins(&a);
+    let n = a.nsym;
+    h.w.set_const_range(0, n - 1, true, n);
+    h.click(h.bin_pos(stored));
+    assert_eq!(h.w.sel_bin, Some(stored));
+    h.frames(2);
+    let check = |h: &H, k: usize| {
+        let want_abs = a.constellation(stored, false, 1, 0, Some((0, k + 1)));
+        let want_rel = a.constellation(stored, true, 1, 0, Some((0, k + 1)));
+        assert!(!want_abs.is_empty());
+        assert_eq!(h.w.acc_pts.abs.len(), want_abs.len(), "up to {k}");
+        assert_eq!(h.w.acc_pts.rel.len(), want_rel.len(), "up to {k}");
+        for (g, w) in h.w.acc_pts.abs.iter().zip(&want_abs) {
+            assert!((g - w).norm() < 1e-4);
+        }
+        for (g, w) in h.w.acc_pts.rel.iter().zip(&want_rel) {
+            assert!((g - w).norm() < 1e-4);
+        }
+    };
+    check(&h, n - 1);
+    assert_eq!(h.w.acc_pts.key.map(|k| k.1), Some(stored));
+    // Not a channel's points: the nearest channel's differ.
+    let other = a.constellation(5, false, 1, 0, None);
+    assert!(
+        h.w.acc_pts
+            .abs
+            .iter()
+            .zip(&other)
+            .any(|(g, w)| (g - w).norm() > 1e-3)
+    );
+    // Playback of the bin.
+    h.w.play_speed = 200.0;
+    h.w.press_show();
+    for _ in 0..10 {
+        h.frame(Vec::new());
+        check(&h, h.w.shown.unwrap().1);
+    }
+    h.w.press_break();
+    // A new analysis over the same LU (as Sync to pilot runs one) keeps the bin.
+    h.w.set_channels((*a).clone());
+    h.frames(2);
+    assert_eq!(h.w.sel_bin, Some(stored), "kept over a new result");
+    assert_eq!(h.w.acc_pts.key.map(|k| k.1), Some(stored));
+    // The session / screenshot key on a non-channel bin.
+    h.w.sel_bin = Some(20);
+    h.w.apply_kv("bin", &stored.to_string());
+    h.frames(1);
+    assert_eq!(h.w.sel_bin, Some(stored));
+}
