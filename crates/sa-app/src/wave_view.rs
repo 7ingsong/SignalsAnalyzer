@@ -977,6 +977,13 @@ impl WaveView {
         self.vmw.as_mut()
     }
 
+    /// Switch between the VMW and the WaveForm mode as `- VMW -` / `WaveForm` do, keeping the
+    /// panel (tests).
+    #[cfg(test)]
+    pub fn set_vmw_mode(&mut self, on: bool) {
+        self.vmw_mode = on && self.vmw.is_some();
+    }
+
     /// `true` while the window shows the VMW mode (also: context help, X-1).
     pub fn in_vmw(&self) -> bool {
         self.vmw_mode
@@ -1071,6 +1078,66 @@ impl WaveView {
                 }
             }
             _ => {}
+        }
+        // V-16: nothing was shown — the VMW row markers hidden with them (or alone) come back
+        // too (one hidden set per window, also when shown in the WaveForm mode).
+        if !before && let Some(v) = self.vmw.as_mut() {
+            v.show_markers();
+        }
+    }
+
+    /// U-2 / U-13 / V-16: hidden markers brought back by Undo (not by a double-click) take
+    /// their lock back — the selection is again the hidden one and the locked sample is one
+    /// of its markers. Without this the lock was lost for good: the next hide stashed "no
+    /// lock".
+    fn restore_lock_after_undo(&mut self, sel: &Selection) {
+        if self.locked.is_some() || sel.time.is_none() {
+            return;
+        }
+        let Some((l, frac)) = self.lock_stash.0 else {
+            return;
+        };
+        if self.h_stash.is_some_and(|s| s.time == sel.time)
+            && sel.time.is_some_and(|(s, e)| s == l || e == l)
+        {
+            self.locked = Some(l);
+            self.locked_frac = frac;
+            self.lock_stash.0 = None;
+        }
+    }
+
+    /// New markers (a drag in the WaveForm mode): a double-click no longer brings back the
+    /// hidden ones — the V / H markers nor the VMW row markers hidden with them (V-16).
+    fn drop_hidden(&mut self) {
+        self.h_stash = None;
+        self.lock_stash = (None, None);
+        if let Some(v) = self.vmw.as_mut() {
+            v.drop_hidden();
+        }
+    }
+
+    /// Double-click in the VMW raster (V-16): this window's markers off — the V markers, the
+    /// window's H pair (not drawn in VMW, it is the same window) and the VMW row markers
+    /// (V-12) — again: back on, as [`Self::toggle_markers`] (a locked V marker comes back
+    /// locked). Only what was shown is hidden, so a later double-click brings back exactly
+    /// that; one frame's change, so one Undo step.
+    fn toggle_vmw_markers(&mut self, sel: &mut Selection) {
+        let rows = self.vmw.as_ref().and_then(VmwPanel::row_markers).is_some();
+        let wf = sel.time.is_some() || self.hist.pair().is_some();
+        if wf || rows {
+            // Rows only: markers the WF mode hid stay hidden (the next double-click brings
+            // them back with the rows).
+            if wf {
+                self.toggle_markers(sel);
+            }
+            if let Some(v) = self.vmw.as_mut() {
+                v.hide_markers();
+            }
+        } else {
+            self.toggle_markers(sel);
+            if let Some(v) = self.vmw.as_mut() {
+                v.show_markers();
+            }
         }
     }
 
@@ -1182,7 +1249,7 @@ impl WaveView {
         if let Some(d) = started {
             self.h_drag = Some(d);
             // New markers: a double-click no longer brings back the old ones.
-            self.h_stash = None;
+            self.drop_hidden();
         }
         let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
             return false;
@@ -1376,6 +1443,7 @@ impl WaveView {
         self.poll();
         self.check_curve(signal);
         self.prune_refined(sel);
+        self.restore_lock_after_undo(sel);
         let mut actions = Vec::new();
         let dt = self.marker_dt(sel);
         // `As time`: the refined Δt of a peak snap (U-23); the V markers are drawn and moved
@@ -1389,11 +1457,20 @@ impl WaveView {
             && let Some(v) = self.vmw.as_mut()
         {
             v.set_hz_units(self.hz_scale);
+            // V-16: As time stays on while the V markers are hidden (not once dropped).
+            v.set_v_hidden(self.h_stash.is_some_and(|s| s.time.is_some()));
             let out = v.ui(ui, dt, marks, self.info);
             if let Some(i) = out.info {
                 self.info = i;
             }
             self.apply_vmw_markers(sel, &out);
+            if out.new_markers {
+                // New markers: a double-click no longer brings back the old ones.
+                self.drop_hidden();
+            }
+            if out.toggle_markers {
+                self.toggle_vmw_markers(sel);
+            }
             if out.back {
                 self.vmw_mode = false;
             }
@@ -2518,7 +2595,7 @@ impl WaveView {
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
-                self.h_stash = None;
+                self.drop_hidden();
                 let one = |fixed| Drag { fixed, both: None };
                 // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
@@ -2557,7 +2634,7 @@ impl WaveView {
                 }
                 self.h_drag = match self.drag {
                     Some(Drag { fixed, both: None }) if rect_drag => {
-                        self.h_stash = None;
+                        self.drop_hidden();
                         Some(MDrag::Rect {
                             s0: fixed,
                             f0: self.hist.fixed_value().unwrap_or(Self::h_value(ym, pp.y)),

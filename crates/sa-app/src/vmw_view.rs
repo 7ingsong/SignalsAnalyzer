@@ -55,6 +55,14 @@
 //!   are saved in sessions and are Undo steps (as the V markers).
 //! * **Cursor read-out** (V-13): row, row time, offset within the line and the value under
 //!   the pointer (as on the colour strip), in a box at the bottom of the raster.
+//! * **Markers off / on and full reset** (V-16, GitHub issue #24, the rule of every plot): a
+//!   double-click in the raster hides the window's markers — the V markers, the WF window's
+//!   H pair and the row markers — and the next one shows them ([`VmwOut::toggle_markers`],
+//!   the WF window does the V / H part; one Undo step; a hidden marker is none in a session);
+//!   `As time` stays on while the WF holds the V markers hidden ([`VmwPanel::set_v_hidden`]);
+//!   once they are dropped it goes off unless a new V pair gives a dT. A double-click on a scale still resets only
+//!   that axis. `Zoom: full reset` (the red ✕ at the left of the bottom row, as in WF's lower
+//!   toolbar) resets both: X = 0…TS, Y = the `Y scale` preset.
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, Stroke, TextureHandle};
 use sa_analysis::fsk::vmw::{self, Combine, RasterView};
@@ -132,6 +140,13 @@ pub struct VmwOut {
     /// The `Info` check box was switched (U-28): the window's one Info flag, shared with the
     /// WaveForm mode.
     pub info: Option<bool>,
+    /// A double-click in the raster (V-16, U-2): the window's markers off, the next one: back
+    /// on. The WF window toggles its V and H markers and calls
+    /// [`VmwPanel::hide_markers`] / [`VmwPanel::show_markers`] for the row markers.
+    pub toggle_markers: bool,
+    /// A marker drag started in the raster (V or row markers): markers hidden by a
+    /// double-click no longer come back (V-16, as in WF).
+    pub new_markers: bool,
 }
 
 /// The document's V markers as the WF window passes them to the raster (V-7).
@@ -386,6 +401,13 @@ pub struct VmwPanel {
     /// Row markers (V-12): absolute times (s) of their rows' starts.
     rmarks: Option<(f64, f64)>,
     rdrag: Option<RowDrag>,
+    /// Row markers hidden by a double-click (V-16): the next double-click brings them back.
+    rstash: Option<(f64, f64)>,
+    /// The WF window holds the V markers hidden by a double-click (V-16), set by the WF
+    /// window every frame ([`VmwPanel::set_v_hidden`]): `As time` stays on without the V
+    /// markers' dT and works again when they come back; once the hidden markers are dropped
+    /// (a new marker drag) it goes off as without markers.
+    v_hidden: bool,
     /// Values in Hz (a phase-detector output): the read-out's unit (V-13).
     hz: bool,
     /// Cursor read-out of the last frame (V-13).
@@ -632,6 +654,8 @@ impl VmwPanel {
             pan_acc: 0.0,
             rmarks: None,
             rdrag: None,
+            rstash: None,
+            v_hidden: false,
             hz: false,
             readout: None,
             view_key: None,
@@ -1345,8 +1369,7 @@ impl VmwPanel {
             )
             .clicked()
         {
-            self.xv = (0.0, 1.0);
-            self.yzoom = f64::from(self.row_px);
+            self.full_reset();
             ui.close();
         }
         if ui
@@ -1390,7 +1413,8 @@ impl VmwPanel {
         self.poll();
         let mut out = VmwOut::default();
         let dur = self.len as f64 / self.sr;
-        if dt.is_none() {
+        // V-16: V markers hidden by a double-click keep As time (it works again with them).
+        if dt.is_none() && !self.v_hidden {
             self.as_time = false;
         }
         self.pair_start = marks.span.map(|(a, b)| a.min(b) / self.sr);
@@ -1464,10 +1488,10 @@ impl VmwPanel {
         };
         // V-11: a double-click on a scale resets that axis.
         if xresp.as_ref().is_some_and(|r| r.double_clicked()) {
-            self.xv = (0.0, 1.0);
+            self.reset_x();
         }
         if yresp.as_ref().is_some_and(|r| r.double_clicked()) {
-            self.yzoom = f64::from(self.row_px);
+            self.reset_y();
         }
         // V-11: wheel / trackpad over the raster or its scales.
         let over = resp.hovered()
@@ -1515,6 +1539,11 @@ impl VmwPanel {
             self.start_s = start;
         }
         self.raster_view(ui, rect, &resp, rows, dur, marks, &mut out);
+        // V-16: a double-click in the raster hides / shows the window's markers (U-2, as in
+        // every plot; a double-click on a scale resets that axis instead).
+        if resp.double_clicked() {
+            out.toggle_markers = true;
+        }
         if scales {
             let ticks = [self.x_scale_ticks(rect), self.y_scale_ticks(rect)];
             crate::scales::paint_x(ui, rect, xaxis, &ticks[0]);
@@ -1537,8 +1566,14 @@ impl VmwPanel {
             let p = ui.painter_at(rect);
             crate::info_overlay::paint_lines(&p, rect, &self.info_lines(dt));
         }
-        // Bottom row: TS field (SA's S:mmm.uuu.nnn) + the non-linear regulator.
+        // Bottom row: Zoom: full reset (V-16, as in WF's lower toolbar), the TS field (SA's
+        // S:mmm.uuu.nnn) + the non-linear regulator.
         ui.horizontal(|ui| {
+            if crate::plot_util::zoom_reset_button(ui, true) {
+                self.full_reset();
+            }
+            // The button is the row's first widget: its rect is the row's so far.
+            crate::tour::anchor(ui, "vmw:zoom_reset", ui.min_rect());
             ui.label(RichText::new("TS").strong());
             let mut t = self.period();
             let (ch, r) = ui_kit::num_field_with(
@@ -1603,6 +1638,24 @@ impl VmwPanel {
             }
         });
         out
+    }
+
+    /// X back to one line, 0…TS (V-11: a double-click on the X scale; V-16: full reset).
+    fn reset_x(&mut self) {
+        self.xv = (0.0, 1.0);
+    }
+
+    /// Y back to the `Y scale - N` preset (V-11: a double-click on the Y scale; V-16).
+    fn reset_y(&mut self) {
+        self.yzoom = f64::from(self.row_px);
+    }
+
+    /// `Zoom: full reset` (V-16): X = 0…TS and Y = the `Y scale` preset, the two per-axis
+    /// resets of the scales at once. The row pan (the bottom scroll bar), TS, the strobe step
+    /// and the markers stay.
+    pub fn full_reset(&mut self) {
+        self.reset_x();
+        self.reset_y();
     }
 
     /// `N × dT` when TS is that multiple (bound, or exactly one), else `≈ 7.3 × dT` (V-15).
@@ -2322,6 +2375,11 @@ impl VmwPanel {
                 width: rect.width(),
                 xspan: self.xv.1,
             });
+            // New markers: a double-click no longer brings back the hidden ones (V-16).
+            if self.mdrag.is_some() || self.rdrag.is_some() {
+                self.rstash = None;
+                out.new_markers = true;
+            }
         }
         // The release frame too (V-15: the snap of the last position stays).
         if let Some(d) = self.mdrag
@@ -2536,6 +2594,35 @@ impl VmwPanel {
     /// The row markers (V-12): absolute times (s) of their rows' starts (Undo, sessions).
     pub fn row_markers(&self) -> Option<(f64, f64)> {
         self.rmarks
+    }
+
+    /// A double-click hid the window's markers (V-16): the row markers go to the stash (none
+    /// shown: the stash is emptied, so an older pair does not come back) and a drag in
+    /// progress ends.
+    pub fn hide_markers(&mut self) {
+        self.rstash = self.rmarks.take();
+        self.rdrag = None;
+        self.mdrag = None;
+    }
+
+    /// New markers were set in the WaveForm mode (V-16): the hidden row markers do not come
+    /// back.
+    pub fn drop_hidden(&mut self) {
+        self.rstash = None;
+    }
+
+    /// Whether the WF window holds hidden V markers (V-16, every frame before
+    /// [`VmwPanel::ui`]): `As time` stays on while they are hidden.
+    pub fn set_v_hidden(&mut self, hidden: bool) {
+        self.v_hidden = hidden;
+    }
+
+    /// The next double-click (V-16, in VMW or in the WaveForm mode): the hidden row markers
+    /// come back.
+    pub fn show_markers(&mut self) {
+        if let Some(m) = self.rstash.take() {
+            self.rmarks = Some(m);
+        }
     }
 
     /// Set the row markers (Undo / Redo, V-12).
@@ -3103,3 +3190,6 @@ mod v15_tests;
 
 #[cfg(test)]
 mod v15_tester_tests;
+
+#[cfg(test)]
+mod v16_tests;

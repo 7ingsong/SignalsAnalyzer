@@ -1194,8 +1194,9 @@ rows and samples it covers, or with **More ▾ › Zoomed out: Peak** their mini
 (whichever is farther from the median), so a short isolated pulse keeps its full height. A
 vertical scroll moves the rows in whole rows (the phase of row 0 stays) over the whole record;
 a horizontal scroll (Shift + wheel) pans X. A double-click on the X scale goes back to 0…TS,
-on the Y scale to the `Y scale - N` preset; **More ▾ › Zoom: X 0…TS, Y scale preset** does
-both. `Y scale - N` and the strobe step stay quick presets; the combo shows `Y scale - 1/N`
+on the Y scale to the `Y scale - N` preset; the **Zoom: full reset** button (red ✕ at the
+left of the bottom row, as in WaveForm) and **More ▾ › Zoom: X 0…TS, Y scale preset** do
+both (the rows' position in the file, TS and the strobe step stay). `Y scale - N` and the strobe step stay quick presets; the combo shows `Y scale - 1/N`
 when N rows share a pixel. The bottom scroll bar still moves row 0 anywhere in the file, the
 right one still shifts the colour levels.
 
@@ -1206,6 +1207,18 @@ times `H1`, `H2` and `dH` in rows and seconds. With the V markers they form a cr
 time of a dropout or any detail is the row's time plus the V marker's offset. They keep their
 times when TS changes, are saved in sessions and are Undo / Redo steps like the V markers;
 **More ▾ › Clear row markers** removes them. (Not in SA.)
+
+**Markers off / on.** As in the other plots, a double-click in the raster hides this
+window's markers — the V markers, the window's H markers (those of the WaveForm mode) and the
+row markers — and the next double-click shows them again (a fixed marker comes back fixed).
+Hiding is one Undo step; a session saved while they are hidden loads without them. As time
+stays ticked while the markers are hidden and works again when they come back. A new marker
+drag while they are hidden (in VMW or in the WaveForm mode) replaces them: the hidden ones
+are dropped and the next double-click hides the new ones. As time then follows a new V pair
+(TS = N × the new dT); with no V pair left (a new H or row-marker pair) it turns off as
+without markers. A double-click in the WaveForm mode with nothing shown there brings back
+the row markers hidden in VMW too. Undo of a hide brings a fixed marker back fixed. A
+double-click on a scale resets that axis instead.
 
 **Read-out.** Over the raster a box at the bottom shows the row, the row's start time, the
 offset within the line (ms) and the value under the pointer, as on the colour strip (Hz after
