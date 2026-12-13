@@ -4167,6 +4167,10 @@ mod o8_tester_tests;
 /// Survey (O-8), symbol stepping (O-37) and Centre on click (O-9) tests.
 #[cfg(test)]
 mod o8_tests;
+/// Tester's channel range (O-38) / two boxes, First / Last, Show / Break (O-31, O-32, O-39)
+/// tests.
+#[cfg(test)]
+mod o39_tester_tests;
 /// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;
