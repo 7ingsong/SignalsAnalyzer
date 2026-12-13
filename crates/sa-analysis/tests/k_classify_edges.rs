@@ -179,6 +179,10 @@ fn long_explicit_selection_is_capped() {
     );
     assert!(a as f64 >= 19.0 * sr, "{:?}", r.selection.range);
     assert!(
+        r.selection.segment_auto,
+        "a cut selection is marked as automatic"
+    );
+    assert!(
         r.selection.notes.iter().any(|n| n.contains("longer than")),
         "{:?}",
         r.selection.notes

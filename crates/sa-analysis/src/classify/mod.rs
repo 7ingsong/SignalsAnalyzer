@@ -196,7 +196,8 @@ pub struct Chosen {
     pub band: (f64, f64),
     /// The band was chosen automatically.
     pub band_auto: bool,
-    /// The segment was chosen automatically.
+    /// The segment was chosen automatically (also when a too-long explicit selection was cut
+    /// to its most active stretch).
     pub segment_auto: bool,
     /// How (one line each).
     pub notes: Vec<String>,
@@ -209,8 +210,9 @@ pub struct AdpSummary {
     pub br: Option<f64>,
     /// Its confidence (0…1).
     pub confidence: f64,
-    /// Detector of the best clock.
-    pub detector: Option<&'static str>,
+    /// Detector of the best clock (serialised by its UI name).
+    #[serde(serialize_with = "ser_detector")]
+    pub detector: Option<measure::Detector>,
     /// Both detectors saw it.
     pub both: bool,
     /// Strongest periodicity without a credible clock: rate and kind.
@@ -492,6 +494,17 @@ fn head_sel(frag: &Signal, band: (f64, f64), secs: f64) -> (Selection, f64) {
     )
 }
 
+/// Serialises an ADP detector by its UI name ("Envelope", "MFSK clock", "X² line pair").
+fn ser_detector<S: serde::Serializer>(
+    d: &Option<measure::Detector>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => s.serialize_some(d.name()),
+        None => s.serialize_none(),
+    }
+}
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
@@ -587,7 +600,7 @@ pub fn classify(
                 s.range.0 as f64 / sr,
                 s.range.1 as f64 / sr
             ));
-            (s.range, false)
+            (s.range, true)
         }
         (Some(r), _) => (r, false),
         (None, Some(p)) => {
@@ -721,7 +734,7 @@ pub fn classify(
         AdpSummary {
             br: r.best.map(|b| b.br),
             confidence: r.confidence,
-            detector: r.best.map(|b| b.detector.name()),
+            detector: r.best.map(|b| b.detector),
             both: r.best.is_some_and(|b| b.both),
             periodicity: r.periodicity.map(|p| (p.br, p.kind.name())),
             pulse_prf: strongest(LineKind::PulseTrain),

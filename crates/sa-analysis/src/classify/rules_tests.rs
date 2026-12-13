@@ -38,7 +38,7 @@ fn adp(br: Option<f64>, confidence: f64) -> AdpSummary {
     AdpSummary {
         br,
         confidence,
-        detector: br.map(|_| "MFSK clock"),
+        detector: br.map(|_| Detector::MfskClock),
         both: false,
         periodicity: None,
         pulse_prf: None,
@@ -247,7 +247,7 @@ fn nan_kurtosis_is_not_a_constant_envelope() {
 fn msk_from_shift_needs_h_close_to_half() {
     let f = feats();
     let mut a = adp(Some(225.0), 0.8);
-    a.detector = Some("Envelope");
+    a.detector = Some(Detector::Envelope);
     let t = Tools {
         adp: Some(a),
         aof: Some(aof(&[1300.4, 1433.7])),
@@ -302,4 +302,19 @@ fn comb_needs_a_confident_adp_clock() {
     let (ranked, _) = decide(&f, &comb(adp(Some(41.0), 0.9)));
     assert_eq!(ranked[0].class, SignalClass::Multitone, "{ranked:?}");
     assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+}
+
+/// The ADP detector is an enum in the summary but keeps its UI name in the JSON.
+#[test]
+fn adp_detector_serialises_by_name() {
+    let mut a = adp(Some(1200.0), 0.9);
+    let v = serde_json::to_value(&a).unwrap();
+    assert_eq!(v["detector"], "MFSK clock");
+    a.detector = Some(Detector::Square);
+    assert_eq!(
+        serde_json::to_value(&a).unwrap()["detector"],
+        "X² line pair"
+    );
+    a.detector = None;
+    assert!(serde_json::to_value(&a).unwrap()["detector"].is_null());
 }

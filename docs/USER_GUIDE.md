@@ -1313,7 +1313,7 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
 agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock; for MSK, ADP's
-Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with ADP's MFSK clock, 0.05 with its Envelope clock); for CP-OFDM, ADP for OFDM rates the
+Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an Envelope clock); for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier; for
