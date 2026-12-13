@@ -17,7 +17,8 @@
 //!   the Shift/Br/K calculator, Resample to Fd = LS·Br (new document, Find CT + ADP repeated
 //!   there, Br before/after compared) (O-20…O-23).
 //! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
-//!   double-click: lowest channel), constellation of the channel (absolute / relative, Each /
+//!   Home: lowest channel; double-click / click: the manual channel range CH_Up / CH_Down,
+//!   O-38), constellation of the channel (absolute / relative, Each /
 //!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
 //!   channel and model
 //!   A/B/C, channels × symbols matrix (O-30…O-36); symbol-by-symbol stepping (◀ ▶, PgUp/PgDn,
@@ -54,6 +55,7 @@ const GREEN: Color32 = Color32::from_rgb(90, 220, 110);
 const RED: Color32 = Color32::from_rgb(240, 80, 70);
 const AMBER: Color32 = Color32::from_rgb(255, 170, 40);
 const CYAN: Color32 = Color32::from_rgb(110, 210, 255);
+const MAGENTA: Color32 = Color32::from_rgb(240, 70, 240);
 /// Samples of the review monitor (O-6).
 pub const REVIEW_LEN: usize = 1024;
 /// Most matrix columns drawn (symbols are decimated beyond).
@@ -158,6 +160,54 @@ pub struct OfdmState {
     /// Start of the Find CT search that produced the candidate (its apex is relative to it).
     #[serde(default)]
     ct_start: usize,
+    /// Manual channel range (O-38).
+    #[serde(default)]
+    ch_range: Option<ChRange>,
+}
+
+/// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
+/// line (a double-click; magenta while alone, red with the second) and the second line (a
+/// click; yellow), in signed bins of the analysis with FFT size `lu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChRange {
+    /// LU of the analysis the bins belong to (another LU clears the range).
+    pub lu: usize,
+    /// First line (double-click).
+    pub first: i64,
+    /// Second line (click), if set.
+    pub second: Option<i64>,
+}
+
+impl ChRange {
+    /// `(CH_Down, CH_Up)`: the lower and the higher line (both the first line while alone).
+    pub fn down_up(&self) -> (i64, i64) {
+        let b = self.second.unwrap_or(self.first);
+        (self.first.min(b), self.first.max(b))
+    }
+}
+
+/// SA's read-out lines of a manual channel range (O-38) with bin spacing `shift` and the
+/// virtual shift `offset` (the channel frequencies of the spectrum): `CH_Up = n, Freq = f`,
+/// `CH_Down = n, Freq = f`, `CH_Sel = Up − Down + 1, dFreqs = (Up − Down)·shift`. Without a
+/// range: zeros, CH_Sel = 1.
+fn ch_range_text(r: Option<&ChRange>, shift: f64, offset: f64) -> [String; 3] {
+    let f = |b: i64| fmt_freq(b as f64 * shift + offset, HZ_DEC);
+    match r.map(ChRange::down_up) {
+        Some((down, up)) => [
+            format!("CH_Up = {up}, Freq = {}", f(up)),
+            format!("CH_Down = {down}, Freq = {}", f(down)),
+            format!(
+                "CH_Sel = {}, dFreqs = {}",
+                up - down + 1,
+                fmt_freq((up - down) as f64 * shift, HZ_DEC)
+            ),
+        ],
+        None => [
+            "CH_Up = 0, Freq = 0".into(),
+            "CH_Down = 0, Freq = 0".into(),
+            "CH_Sel = 1, dFreqs = 0".into(),
+        ],
+    }
 }
 
 /// An OFDM window.
@@ -277,6 +327,8 @@ pub struct OfdmWin {
     restore_cand: Option<CtCandidate>,
     /// Session restore: the LU marker to put back once that candidate is selected (E-5).
     restore_marker: Option<f64>,
+    /// Manual channel range of the symbol spectrum (O-38).
+    pub ch_range: Option<ChRange>,
     // Survey (O-8).
     /// Survey mode: the Find CT tab shows the spectrum of the Find CT window at the slider
     /// (the start of the search, `ct.start`) instead of the triangle; on at open, Find CT
@@ -480,6 +532,7 @@ impl OfdmWin {
             ch_rects: ChRects::default(),
             restore_cand: None,
             restore_marker: None,
+            ch_range: None,
             survey: true,
             survey_fft: DEFAULT_SURVEY_FFT,
             survey_cache: None,
@@ -538,6 +591,7 @@ impl OfdmWin {
             survey_fft: self.survey_fft,
             tri_follow: self.tri_follow,
             ct_start: self.ct_start,
+            ch_range: self.ch_range,
         }
     }
 
@@ -588,6 +642,7 @@ impl OfdmWin {
         };
         self.tri_follow = st.tri_follow;
         self.ct_start = st.ct_start;
+        self.ch_range = st.ch_range;
         if sel_changed {
             self.prep = None;
             self.cand = None;
@@ -883,6 +938,10 @@ impl OfdmWin {
         // slider, O-8), not in a preamble before it.
         self.tri_start = self.ct_start;
         if let Some(c) = r.candidates.first() {
+            // A manual channel range of another LU no longer applies (O-38).
+            if self.ch_range.is_some_and(|g| g.lu != c.lu) {
+                self.ch_range = None;
+            }
             self.select(*c);
         } else {
             self.cand = None;
@@ -950,6 +1009,9 @@ impl OfdmWin {
             .is_some_and(|o| spectrum_full(o) == spectrum_full(&a));
         if !same_axis {
             self.ch_view = None;
+        }
+        if self.ch_range.is_some_and(|g| g.lu != a.params.lu) {
+            self.ch_range = None;
         }
         if let (Some(b), Some(v)) = (self.sel_bin, self.ch_view) {
             let full = spectrum_full(&a);
@@ -2850,8 +2912,17 @@ impl OfdmWin {
         if scale.double_clicked() {
             // A double-click on the channel scale: all channels (U-10, U-11).
             self.ch_view = None;
-        } else if resp.double_clicked() {
-            self.select_bin(a, a.channel_bins.first().copied());
+        } else if resp.double_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // SA's manual channel range (O-38): a double-click on a bin sets the first line
+            // (the second goes). It no longer selects the lowest channel (that is Home): the
+            // zoomed view would jump away from the bins being marked.
+            self.ch_range = Some(ChRange {
+                lu,
+                first: pick(p),
+                second: None,
+            });
         } else if let Some(p) = [&resp, &scale]
             .into_iter()
             .find(|r| r.clicked())
@@ -2866,6 +2937,13 @@ impl OfdmWin {
                 .min_by_key(|c| c.abs_diff(b))
                 .or(Some(b));
             self.select_bin(a, near);
+            // A click in the spectrum also sets the second (yellow) line of the range on the
+            // bin under it once the first exists (O-38).
+            if resp.clicked()
+                && let Some(g) = self.ch_range.as_mut().filter(|g| g.lu == lu)
+            {
+                g.second = Some(b);
+            }
         }
         if let Some(b) = self.sel_bin {
             painter.text(
@@ -2879,6 +2957,34 @@ impl OfdmWin {
                 RED,
             );
         }
+        // Manual channel range (O-38): the lines (SA's colours) and the read-outs.
+        let range = self.ch_range.filter(|g| g.lu == lu);
+        if let Some(g) = range {
+            let line = |b: i64, c: Color32| {
+                let x = x_of(b);
+                if (plot.left()..=plot.right()).contains(&x) {
+                    painter.line_segment(
+                        [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                        Stroke::new(2.0, c),
+                    );
+                }
+            };
+            match g.second {
+                None => line(g.first, MAGENTA),
+                Some(s2) => {
+                    line(g.first, RED);
+                    line(s2, YELLOW);
+                }
+            }
+        }
+        let text = ch_range_text(range.as_ref(), a.shift, a.params.offset_hz);
+        painter.text(
+            plot.left_top() + Vec2::new(4.0, 18.0),
+            egui::Align2::LEFT_TOP,
+            text.join("\n"),
+            egui::FontId::monospace(11.0),
+            Color32::from_gray(225),
+        );
         // Wheel / trackpad (U-10): over the plot, the channel scale or the bar.
         let over = [plot, scale_rect, bar_rect]
             .into_iter()
@@ -2892,8 +2998,10 @@ impl OfdmWin {
         self.ch_rects.scale = scale_rect;
         self.ch_rects.bar = bar_rect;
         resp.on_hover_text(
-            "Click: select a channel; double-click: the lowest channel. ←/→: previous / next \
-             channel, Home/End: lowest / highest. Scroll: pan; pinch or ⌘/Ctrl + wheel: zoom",
+            "Click: select a channel (and set the second, yellow line of the channel range); \
+             double-click: the first line of the range (CH_Up / CH_Down / CH_Sel / dFreqs). \
+             ←/→: previous / next channel, Home/End: lowest / highest. Scroll: pan; pinch or \
+             ⌘/Ctrl + wheel: zoom",
         );
         scale.on_hover_text("Click: select a channel; double-click: all channels");
     }

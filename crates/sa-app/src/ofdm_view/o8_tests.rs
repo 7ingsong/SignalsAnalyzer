@@ -1,6 +1,6 @@
-//! Tests of the OFDM Survey (O-8), the symbol stepping (O-37) and the centring click on the
-//! triangle map (O-9), on one OFDM window drawn as the whole screen of a headless egui
-//! context, on `sa gen` signals.
+//! Tests of the OFDM Survey (O-8), the symbol stepping (O-37), the manual channel range
+//! (O-38) and the centring click on the triangle map (O-9), on one OFDM window drawn as the
+//! whole screen of a headless egui context, on `sa gen` signals.
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton};
@@ -602,4 +602,193 @@ fn session_keeps_survey_state_and_old_sessions_load() {
     let mut w4 = OfdmWin::new(4, DocId(1), "t2", s, Selection::default());
     w4.restore_session(&old);
     assert!(!w4.survey, "a candidate stored: the triangle");
+}
+
+// ---------------------------------------------------------------- O-38 channel range
+
+impl H {
+    fn double_click(&mut self, p: Pos2) {
+        self.time += 1.0;
+        self.frame(vec![Event::PointerMoved(p)]);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+        self.frames(2);
+    }
+
+    /// Screen point of bin `b` in the spectrum (its current zoom / pan).
+    fn bin_pos(&self, b: i64) -> Pos2 {
+        let a = self.w.ch.clone().unwrap();
+        let (v0, v1) = self.w.chan_view(&a);
+        let plot = self.w.ch_probe().unwrap().plot;
+        let x = plot.left() + ((b as f64 - v0) / (v1 - v0)) as f32 * plot.width();
+        Pos2::new(x, plot.center().y)
+    }
+
+    fn range_text(&self) -> [String; 3] {
+        let a = self.w.ch.clone().unwrap();
+        ch_range_text(
+            self.w.ch_range.filter(|g| g.lu == a.params.lu).as_ref(),
+            a.shift,
+            a.params.offset_hz,
+        )
+    }
+}
+
+/// O-38: double-click sets the first line (CH_Up = CH_Down, CH_Sel 1), a click the second;
+/// the read-outs follow the lower / higher line in either order; a new double-click starts
+/// again; the click still selects the nearest channel; symbol stepping keeps the range.
+#[test]
+fn channel_range_double_click_then_click() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let df = a.shift;
+    let off = a.params.offset_hz;
+    let fq = |b: i64| fmt_freq(b as f64 * df + off, HZ_DEC);
+    assert_eq!(
+        h.range_text(),
+        [
+            "CH_Up = 0, Freq = 0",
+            "CH_Down = 0, Freq = 0",
+            "CH_Sel = 1, dFreqs = 0"
+        ]
+    );
+    // Double-click on bin 10: the first line alone.
+    h.double_click(h.bin_pos(10));
+    assert_eq!(
+        h.w.ch_range,
+        Some(ChRange {
+            lu: 80,
+            first: 10,
+            second: None
+        })
+    );
+    assert_eq!(h.range_text()[0], format!("CH_Up = 10, Freq = {}", fq(10)));
+    assert_eq!(
+        h.range_text()[1],
+        format!("CH_Down = 10, Freq = {}", fq(10))
+    );
+    assert_eq!(h.range_text()[2], "CH_Sel = 1, dFreqs = 0.00");
+    // Click on bin 30: the second line; 21 channels, 20 bins apart.
+    h.click(h.bin_pos(30));
+    assert_eq!(h.w.ch_range.unwrap().second, Some(30));
+    assert_eq!(h.w.sel_bin, Some(30), "the click still selects the channel");
+    assert_eq!(h.range_text()[0], format!("CH_Up = 30, Freq = {}", fq(30)));
+    assert_eq!(
+        h.range_text()[1],
+        format!("CH_Down = 10, Freq = {}", fq(10))
+    );
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 21, dFreqs = {}", fmt_freq(20.0 * df, HZ_DEC))
+    );
+    // Reversed: the second line below the first.
+    h.click(h.bin_pos(6));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!((g.first, g.second), (10, Some(6)));
+    assert_eq!(g.down_up(), (6, 10));
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 5, dFreqs = {}", fmt_freq(4.0 * df, HZ_DEC))
+    );
+    // Re-selection: a new double-click starts again, then a click.
+    h.double_click(h.bin_pos(5));
+    assert_eq!(h.w.ch_range.unwrap().second, None);
+    assert_eq!(h.w.ch_range.unwrap().first, 5);
+    h.click(h.bin_pos(34));
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 30, dFreqs = {}", fmt_freq(29.0 * df, HZ_DEC)),
+        "test2's 30 channels"
+    );
+    // Symbol stepping keeps it.
+    let k = h.w.cur_symbol;
+    h.keys(h.w.ch_probe().unwrap().plot.center(), Key::PageDown, 3);
+    assert_eq!(h.w.cur_symbol, k + 3);
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+    // A double-click on the channel scale still shows all channels and keeps the range.
+    h.w.ch_view = Some((10.0, 20.0));
+    h.frames(1);
+    let sc = h.w.ch_probe().unwrap().scale;
+    h.double_click(sc.center());
+    assert!(h.w.ch_view.is_none(), "zoom reset");
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+}
+
+/// O-38 when zoomed in: the lines go on the bins under the pointer of the zoomed view.
+#[test]
+fn channel_range_in_a_zoomed_view() {
+    let mut h = channels_window();
+    h.w.ch_view = Some((14.5, 24.5));
+    h.frames(2);
+    assert_eq!(h.w.ch_view, Some((14.5, 24.5)));
+    h.double_click(h.bin_pos(16));
+    h.click(h.bin_pos(23));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!((g.first, g.second), (16, Some(23)));
+    assert_eq!(h.w.ch_view, Some((14.5, 24.5)), "the view stays");
+    // Panned: the same bins are elsewhere on screen, the range does not move.
+    h.w.ch_view = Some((18.5, 28.5));
+    h.frames(2);
+    assert_eq!(h.w.ch_range.unwrap(), g);
+    h.click(h.bin_pos(27));
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (16, 27));
+}
+
+/// O-38: another LU clears the range; sessions keep it and older sessions load without it.
+#[test]
+fn channel_range_session_and_lu_change() {
+    let mut h = channels_window();
+    h.double_click(h.bin_pos(8));
+    h.click(h.bin_pos(12));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!(g.down_up(), (8, 12));
+    let st = h.w.session_state();
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(2.0)),
+        SR,
+        "t2",
+    );
+    let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
+    w2.restore_session(&st);
+    assert_eq!(w2.ch_range, Some(g));
+    let mut v = serde_json::to_value(&st).unwrap();
+    v.as_object_mut().unwrap().remove("ch_range");
+    let old: OfdmState = serde_json::from_value(v).expect("old session loads");
+    let mut w3 = OfdmWin::new(3, DocId(1), "t2", s, Selection::default());
+    w3.restore_session(&old);
+    assert_eq!(w3.ch_range, None);
+    // A channel result of the same LU keeps it, another LU clears it.
+    let mut a = (*h.w.ch.clone().unwrap()).clone();
+    h.w.set_channels(a.clone());
+    assert_eq!(h.w.ch_range, Some(g));
+    a.params.lu = 160;
+    h.w.set_channels(a);
+    assert_eq!(h.w.ch_range, None);
+}
+
+#[test]
+fn channel_range_text_without_offset() {
+    // SA's example: bins 9…81 at 37.5 Hz.
+    let g = ChRange {
+        lu: 256,
+        first: 81,
+        second: Some(9),
+    };
+    assert_eq!(
+        ch_range_text(Some(&g), 37.5, 0.0),
+        [
+            "CH_Up = 81, Freq = 3037.50",
+            "CH_Down = 9, Freq = 337.50",
+            "CH_Sel = 73, dFreqs = 2700.00"
+        ]
+    );
 }

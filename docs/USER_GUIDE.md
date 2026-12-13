@@ -1248,10 +1248,18 @@ tabs:
 * **Calculator K**: the List of K with the Magic K matches highlighted, the reference table,
   the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
   CT and ADP are repeated and Br before / after is compared).
-* **Channels**: the FFT spectrum of the current symbol with the channel strip (click: channel,
-  double-click: lowest channel); the constellation of the channel (absolute or relative, Each /
-  Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
-  modulation per channel and model A / B / C; the channels × symbols matrix.
+* **Channels**: the FFT spectrum of the current symbol with the channel strip (click:
+  channel; double-click: the first line of the channel range; Home: the lowest channel); the constellation of the channel (absolute or
+  relative, Each / Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol
+  detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Channel range** (SA's CH_Up / CH_Down), to count the channels by hand: double-click a
+    bin of the spectrum for the first line (magenta), then click another bin for the second
+    (yellow; the first turns red). The read-outs at the top left give `CH_Up` and `CH_Down`
+    (the higher and the lower line, with their frequencies), `CH_Sel` (the number of
+    channels from one to the other, both included) and `dFreqs` (the distance in Hz). A new
+    double-click starts again. The click still selects the channel for the constellation;
+    the lowest channel is Home (the double-click no longer selects it). The range follows zoom and scrolling, stays while stepping
+    symbols, is saved in sessions and is cleared by an analysis with another LU.
   * **Symbol by symbol**: ◀ ▶ next to the Symbol slider, PgUp / PgDn, the wheel over these
     controls or ⌘/Ctrl + wheel over the constellation move exactly one symbol (clamped at the
     first and last); ←/→ do the same while the slider has the keyboard focus. The read-out

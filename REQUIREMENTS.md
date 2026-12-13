@@ -298,7 +298,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 ### 10.4 Channel analysis
 | ID | Requirement | Pri |
 |---|---|---|
-| O-30 | **FFT spectrum of the current symbol** ("FFT Size" field = LU): number and distribution of channels, pilots. A 10 px strip under the spectrum shows the channel line. Click selects a channel, double-click selects the lowest channel. | P0 |
+| O-30 | **FFT spectrum of the current symbol** ("FFT Size" field = LU): number and distribution of channels, pilots. A 10 px strip under the spectrum shows the channel line. Click selects a channel; Home selects the lowest channel (SA's double-click sets the first line of the channel range, O-38, and no longer selects the lowest channel, which would scroll a zoomed view away). | P0 |
 | O-31 | **Constellations in channels** (absolute and relative), stepping symbol by symbol. | P0 |
 | O-32 | **Dynamic display**: "Each" = N (every N-th symbol) and "Start +" = offset 0…N‑1, to search for service or pilot symbols. The start point can be moved during display. | P0 |
 | O-33 | Manual and **virtual** frequency shift (unlimited, the signal is not physically moved) to stop the constellation from rotating. Synchronization to a pilot tone. | P0 |
@@ -306,6 +306,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | O-35 | Pseudo‑OFDM (MT‑63, OFDM without CP): classic analysis via the spectrum, ACF, envelope and the formula BW = (N‑1)·dF + 2·Br. | P1 |
 | O-36 | Automatic frequency and phase tracking by pilots, a "channels × symbols" matrix (heatmap of phases/amplitudes). | NEW |
 | O-37 | **Symbol-by-symbol stepping** on the Channels tab: ◀ ▶ next to the Symbol slider, PgUp/PgDn (also while the slider has the focus), ←/→ on the focused slider, the wheel over the stepping controls and ⌘/Ctrl + wheel over the constellation each move by exactly one symbol (LS), clamped at the first and last symbol; a read-out "symbol k / N" with the time of the symbol's useful part in the document. The symbol's spectrum, the constellation around it and the matrix cursor follow. The channel keys (←/→, Home/End without focus) and the triangle stepping by counts and symbols (O-5) are unchanged. | P0 |
+| O-38 | **Manual channel range** on the spectrum of the current symbol, as in SA: a double-click on a bin sets the first line (magenta while alone, red once the second exists), a click sets the second, yellow line (the click still selects the channel for the constellation). Read-outs as SA's: `CH_Up = n, Freq = f` (the higher line), `CH_Down = n, Freq = f` (the lower), `CH_Sel = Up − Down + 1, dFreqs = (Up − Down)·Δf`; before a selection 0 / 0 / 1 / 0. Frequencies as the channel frequencies (bin·Δf + virtual shift). The lines follow zoom and pan, survive symbol stepping, are saved in sessions and are cleared by a result of another LU. A manual check of the automatic channel count. | P1 |
 
 ---
 

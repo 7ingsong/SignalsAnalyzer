@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **OFDM: manual channel range** (O-38), as in SA's SA-OFDM window. On the Channels tab a double-click on a bin of the symbol spectrum sets the first line (magenta), a click sets the second (yellow, the first turns red), and the read-outs `CH_Up = n, Freq = f`, `CH_Down = n, Freq = f`, `CH_Sel = n, dFreqs = f` give the higher and lower channel, the number of channels between them (both included) and their distance in Hz, to check the automatic channel count by hand. The click still selects the channel for the constellation; the double-click on the spectrum no longer selects the lowest channel (use Home), so that a zoomed view does not jump away from the bins being marked. The range follows zoom and scrolling, survives symbol stepping, is saved in sessions (older sessions load without it) and is cleared by an analysis with another LU.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
