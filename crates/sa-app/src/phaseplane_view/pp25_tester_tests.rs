@@ -176,12 +176,9 @@ fn drawn_xn_click_moves_the_line_under_the_centre() {
     }
 }
 
-/// P-38 drawn: a click at the left edge of the AM graph (next to 0 Hz) never takes a line
-/// below AM_MIN_BINS (DC leakage); one on the Br line sets BR within a bin.
-///
-/// Note: at the default zoom the ±5 px snap spans ~±33 Hz (~34 bins), so such a click may
-/// still set BR to the strongest noise bin a few tens of Hz up (reported as an observation:
-/// the 3-bin guard only holds for the line itself, P-38 wording).
+/// P-38 drawn: a click at the left edge of the AM graph (next to 0 Hz) sets nothing: at the
+/// default zoom the ±5 px snap spans ~±33 Hz (~34 bins), and the strongest noise bin there
+/// is no line (prominence under 6 dB); one on the Br line sets BR within a bin.
 #[test]
 fn drawn_am_click_near_dc_is_not_a_br() {
     let s = shaped(sa_gen::Constellation::Bpsk, 1800.0, 40_000, false, 4);
@@ -198,12 +195,7 @@ fn drawn_am_click_near_dc_is_not_a_br() {
         Vec::new(),
         Some(Pos2::new(r.left() + 1.0, r.center().y)),
     );
-    assert!(
-        w.params.br == 777.0 || w.params.br >= sa_analysis::isd_view::AM_MIN_BINS * df,
-        "a DC-leakage bin gave BR {}",
-        w.params.br
-    );
-    eprintln!("AM click at the left edge: BR {} (df {df})", w.params.br);
+    assert_eq!(w.params.br, 777.0, "a noise bin near DC gave BR (df {df})");
     let v = w.preview.clone().unwrap();
     let full = v.spec.df * v.spec.db.len() as f64;
     let x = r.left() + (1200.0 / full) as f32 * r.width();

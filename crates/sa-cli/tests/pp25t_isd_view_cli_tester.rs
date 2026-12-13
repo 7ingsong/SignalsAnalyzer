@@ -328,10 +328,18 @@ fn edge_inputs_are_clamped() {
         );
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert!(v["df"].as_f64().unwrap() > 0.0);
-        eprintln!(
-            "all-zero {mode}: line {} value {}",
-            v["line"],
-            v[if mode == "am" { "br" } else { "carrier" }]
+        // A flat spectrum has no line.
+        let what = if mode == "am" { "br" } else { "carrier" };
+        assert!(
+            v["line"].is_null() && v[what].is_null(),
+            "all-zero {mode}: {v}"
+        );
+        let o = sa(&["isd-view", z, "--mode", mode]);
+        assert!(o.status.success());
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("no line"),
+            "{}",
+            String::from_utf8_lossy(&o.stdout)
         );
     }
     let _ = std::fs::remove_dir_all(&d);

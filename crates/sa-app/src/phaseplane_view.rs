@@ -3647,6 +3647,33 @@ mod tests {
         assert!(previews(&acts).is_empty(), "{acts:?}");
     }
 
+    /// A flat (all-zero) record has no line: a click sets neither BR nor Carrier.
+    #[test]
+    fn click_on_a_flat_record_sets_nothing() {
+        let z = sa_core::Signal::new(
+            sa_core::Samples::Real(vec![0.0f32; 20_000].into()),
+            8000.0,
+            "t",
+        );
+        for am in [true, false] {
+            let mut w = live_win(1800.0, 1200.0);
+            (w.isd.params.am, w.isd.params.xn) = (am, !am);
+            let _ = frame_actions(&mut w, &z);
+            assert!(w.preview.is_some());
+            for f in [
+                10.0,
+                600.0,
+                1200.0,
+                3990.0,
+                4.0 * 1800.0,
+                4.0 * 1800.0 + 900.0,
+            ] {
+                assert!(!w.click_live(f, 40.0), "am {am}: click {f}");
+            }
+            assert_eq!((w.params.carrier, w.params.br), (1800.0, 1200.0));
+        }
+    }
+
     /// A failed re-computation keeps the old graph, marked "Not updated" with the reason; the
     /// next good one clears the mark.
     #[test]

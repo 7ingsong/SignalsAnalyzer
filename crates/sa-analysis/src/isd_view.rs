@@ -95,18 +95,43 @@ impl IsdViewSpectrum {
         }
     }
 
+    /// Least prominence of a line of this graph ([`AM_LINE_MIN_PROMINENCE_DB`] in AM,
+    /// [`LINE_MIN_PROMINENCE_DB`] in X^N).
+    pub fn min_prominence_db(&self) -> f64 {
+        match self.params.mode {
+            ViewMode::Am => AM_LINE_MIN_PROMINENCE_DB,
+            ViewMode::Xn(_) => LINE_MIN_PROMINENCE_DB,
+        }
+    }
+
+    /// The strongest line of the graph, in display Hz (AM: from [`AM_MIN_BINS`] bins up), as
+    /// [`strongest_line`]; `None` on a spectrum without a line (noise, a flat record).
+    pub fn strongest(&self) -> Option<f64> {
+        let lo = match self.params.mode {
+            ViewMode::Am => AM_MIN_BINS as usize,
+            ViewMode::Xn(_) => 0,
+        };
+        strongest_line(&self.spec, lo, self.min_prominence_db()).map(|f| f + self.axis_offset())
+    }
+
     /// Snap a click at display frequency `f` to the strongest line within `tol_hz`
-    /// ([`snap_peak`]) and return [`Self::value_at_peak`] of it. In AM a line below
+    /// ([`line_near`]: a bin that is no line, e.g. noise or a flat record, gives nothing).
+    /// Returns the line (display Hz) and [`Self::value_at_peak`] of it. In AM a line below
     /// [`AM_MIN_BINS`] bins (DC leakage) gives nothing.
-    pub fn pick(&self, f: f64, tol_hz: f64) -> Option<f64> {
+    pub fn pick_line(&self, f: f64, tol_hz: f64) -> Option<(f64, f64)> {
         let off = self.axis_offset();
-        let peak = snap_peak(&self.spec, f - off, tol_hz)?;
-        let v = self.value_at_peak(peak + off);
+        let line = line_near(&self.spec, f - off, tol_hz, self.min_prominence_db())? + off;
+        let v = self.value_at_peak(line);
         let ok = match self.params.mode {
             ViewMode::Am => v >= AM_MIN_BINS * self.spec.df,
             ViewMode::Xn(_) => true,
         };
-        (v.is_finite() && ok).then_some(v)
+        (v.is_finite() && ok).then_some((line, v))
+    }
+
+    /// The value of [`Self::pick_line`]: BR (AM) or Carrier (X^N).
+    pub fn pick(&self, f: f64, tol_hz: f64) -> Option<f64> {
+        self.pick_line(f, tol_hz).map(|(_, v)| v)
     }
 }
 
@@ -124,9 +149,44 @@ pub fn range_of(sel: &Selection, len: usize) -> (usize, usize) {
     sel.time_clamped(len).unwrap_or((0, len))
 }
 
+/// A bin is an X^N line when it stands at least this much above the median level of its
+/// neighbourhood ([`PowerSpectrum::prominence`], the rule of the spectrum peak lists).
+pub const LINE_MIN_PROMINENCE_DB: f64 = sa_dsp::spectrum::DEFAULT_MIN_PROMINENCE_DB;
+
+/// Least prominence of an AM (clock) line. The envelope's clock line is weak next to its
+/// continuous spectrum when a Welch segment holds few symbols (RRC 0.35, 48 kHz, 2400 Bd,
+/// 30 blocks: 4.8…5.2 dB), while the strongest noise bin within ±5 px of a click reads at most
+/// about 4 dB (8 / 11 / 48 kHz, 600…16000 Bd, SNR 12 / 25 dB, 10…50 blocks; near DC at the
+/// default zoom −7…4 dB).
+pub const AM_LINE_MIN_PROMINENCE_DB: f64 = 4.5;
+
+/// [`snap_peak`], but only when the strongest bin near `f` is a line (prominence at least
+/// `min_db`): a click on noise or on a flat record gives `None`.
+pub fn line_near(spec: &PowerSpectrum, f: f64, tol_hz: f64, min_db: f64) -> Option<f64> {
+    let (k, f) = snap_bin(spec, f, tol_hz)?;
+    (spec.prominence(k) >= min_db).then_some(f)
+}
+
+/// The strongest line of `spec` from bin `lo` up: the highest bin among those with a
+/// prominence of at least `min_db`, refined as in [`snap_peak`] (spectrum Hz); `None` when no
+/// bin is a line.
+pub fn strongest_line(spec: &PowerSpectrum, lo: usize, min_db: f64) -> Option<f64> {
+    let k = (lo..spec.db.len())
+        .filter(|&k| spec.db[k].is_finite())
+        .filter(|&k| spec.prominence(k) >= min_db)
+        .max_by(|&a, &b| spec.db[a].total_cmp(&spec.db[b]))?;
+    snap_bin(spec, spec.freq(k), spec.df).map(|(_, f)| f)
+}
+
 /// The strongest bin of `spec` within `tol_hz` of `f` (spectrum frequency), refined by a
-/// parabola through it and its neighbours (dB); `None` without a finite bin there.
+/// parabola through it and its neighbours (dB); `None` without a finite bin there. No line
+/// test: see [`line_near`].
 pub fn snap_peak(spec: &PowerSpectrum, f: f64, tol_hz: f64) -> Option<f64> {
+    snap_bin(spec, f, tol_hz).map(|(_, f)| f)
+}
+
+/// [`snap_peak`] with the bin index.
+fn snap_bin(spec: &PowerSpectrum, f: f64, tol_hz: f64) -> Option<(usize, f64)> {
     let n = spec.db.len();
     if n == 0 || !f.is_finite() || !spec.df.is_finite() || spec.df <= 0.0 {
         return None;
@@ -157,7 +217,7 @@ pub fn snap_peak(spec: &PowerSpectrum, f: f64, tol_hz: f64) -> Option<f64> {
             d = (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5);
         }
     }
-    Some(spec.freq(k) + d * spec.df)
+    Some((k, spec.freq(k) + d * spec.df))
 }
 
 /// Compute the graph for `p` on `signal` (V range and H band of `sel`). Cancellable through
