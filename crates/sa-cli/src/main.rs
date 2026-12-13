@@ -1225,10 +1225,18 @@ fn run_isd_view(a: &IsdViewArgs, out: &mut impl Write) -> Result<()> {
         .map_err(|e| op_error("PhasePlane graph", e))?;
     let off = v.axis_offset();
     let line = match a.click {
-        Some(f) => isd_view::snap_peak(&v.spec, f - off, a.tol).map(|f| f + off),
+        // The same rule as the window's click (no BR from DC leakage in AM).
+        Some(f) => v
+            .pick(f, a.tol)
+            .and_then(|_| isd_view::snap_peak(&v.spec, f - off, a.tol))
+            .map(|f| f + off),
         None => {
             // The strongest line, AM above 0 Hz (the DC bins are not a clock line).
-            let lo = if mode == ViewMode::Am { 3 } else { 0 };
+            let lo = if mode == ViewMode::Am {
+                isd_view::AM_MIN_BINS as usize
+            } else {
+                0
+            };
             (lo..v.spec.db.len())
                 .filter(|&k| v.spec.db[k].is_finite())
                 .max_by(|&x, &y| v.spec.db[x].total_cmp(&v.spec.db[y]))

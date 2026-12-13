@@ -393,6 +393,23 @@ const YELLOW: Color32 = Color32::from_rgb(240, 240, 40);
 const GREEN: Color32 = Color32::from_rgb(60, 220, 90);
 const BLUE: Color32 = Color32::from_rgb(70, 130, 255);
 
+/// The spectrum the upper graph draws, shared with its source (no per-frame copy).
+enum GraphSpec {
+    Live(Arc<IsdViewSpectrum>),
+    Signal(Arc<PowerSpectrum>),
+    Corrector(Arc<(PowerSpectrum, [f64; 3])>),
+}
+
+impl GraphSpec {
+    fn get(&self) -> &PowerSpectrum {
+        match self {
+            GraphSpec::Live(v) => &v.spec,
+            GraphSpec::Signal(s) => s,
+            GraphSpec::Corrector(c) => &c.0,
+        }
+    }
+}
+
 /// What the upper graph shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Upper {
@@ -882,6 +899,14 @@ impl PhasePlaneWin {
         }
     }
 
+    /// The live graph shown is not the one the controls ask for, because its re-computation
+    /// failed: the note for its label line (`None`: up to date, or still computing).
+    pub fn stale_note(&self) -> Option<String> {
+        let e = self.pv_error.as_ref()?;
+        self.preview.as_ref()?;
+        Some(format!("Not updated: {e}"))
+    }
+
     /// The first sample of the live graph's window (`None`: the start of the selection).
     pub fn view_start(&self) -> Option<usize> {
         self.pv_start
@@ -927,7 +952,12 @@ impl PhasePlaneWin {
 
     /// The time bar under the graph: moves the live window through the V range (P-37).
     fn time_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
-        let Some(v) = self.preview.clone() else {
+        // The spectrum of the signal is of the whole selection: the bar does nothing there.
+        let v = self
+            .preview
+            .clone()
+            .filter(|_| self.upper() != Upper::Signal);
+        let Some(v) = v else {
             let mut dummy = 0.0;
             ui_kit::scroll_bar_at(ui, ("pp_sp_nav", self.id), bar, true, &mut dummy, 1.0, 1.0);
             return;
@@ -996,16 +1026,17 @@ impl PhasePlaneWin {
         let upper = self.upper();
         let (fc, br) = self.shown_carrier_br();
         // The spectrum, the frequency of its 0 Hz on the display axis, the lines and the label.
-        let (spec, off, lines, label): (Option<PowerSpectrum>, f64, Vec<(f64, Color32)>, String) =
+        let (spec, off, lines, label): (Option<GraphSpec>, f64, Vec<(f64, Color32)>, String) =
             match upper {
                 Upper::Corrector => {
-                    let (s, l) = self.isd.view.spectrum.clone().expect("checked in upper()");
+                    let c = self.isd.view.spectrum.clone().expect("checked in upper()");
+                    let l = c.1;
                     let am = self.isd.session.as_ref().is_some_and(|s| {
                         let q = s.params();
                         q.am && !q.xn
                     });
                     (
-                        Some(s),
+                        Some(GraphSpec::Corrector(c)),
                         0.0,
                         vec![(l[0], RED), (l[1], CYAN), (l[2], CYAN)],
                         if am {
@@ -1022,7 +1053,7 @@ impl PhasePlaneWin {
                         vec![(fc, RED), (fc + br / 2.0, CYAN), (fc - br / 2.0, CYAN)]
                     };
                     (
-                        self.spectrum.as_deref().cloned(),
+                        self.spectrum.clone().map(GraphSpec::Signal),
                         0.0,
                         l,
                         "Spectrum of the signal: click on the peak of the carrier".into(),
@@ -1051,11 +1082,12 @@ impl PhasePlaneWin {
                                 )
                             }
                         };
-                        (Some(v.spec.clone()), v.axis_offset(), lines, label)
+                        let off = v.axis_offset();
+                        (Some(GraphSpec::Live(v)), off, lines, label)
                     }
                 },
             };
-        let Some(s) = spec else {
+        let Some(holder) = spec else {
             let msg = match upper {
                 Upper::Live if self.pv_computing => "computing…".to_string(),
                 Upper::Live => self.pv_error.clone().unwrap_or_default(),
@@ -1071,6 +1103,7 @@ impl PhasePlaneWin {
             );
             return;
         };
+        let s = holder.get();
         let n = s.db.len();
         let (s0, s1) = (off + s.f0, off + s.f0 + s.df * n as f64);
         // The frequency view: the live X^N view is kept relative to its fixed centre N·Carrier,
@@ -1137,13 +1170,24 @@ impl PhasePlaneWin {
         if line.len() > 1 {
             p.add(egui::Shape::line(line, Stroke::new(1.0, YELLOW)));
         }
-        p.text(
+        let label_rect = p.text(
             rect.left_top() + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
             label,
             egui::FontId::proportional(11.0),
             Color32::from_gray(150),
         );
+        if upper == Upper::Live
+            && let Some(note) = self.stale_note()
+        {
+            p.text(
+                label_rect.left_bottom() + Vec2::new(0.0, 2.0),
+                egui::Align2::LEFT_TOP,
+                note,
+                egui::FontId::proportional(11.0),
+                RED,
+            );
+        }
         // Zoomed: the full-view button (U-3).
         if self.fviews[slot].is_some_and(|v| v != default) {
             let r = Rect::from_min_size(
@@ -1197,7 +1241,7 @@ impl PhasePlaneWin {
                 }
                 Upper::Signal => {
                     // A click on a peak sets the carrier (signal spectrum).
-                    if let Some(f) = sa_analysis::isd_view::snap_peak(&s, f_of(c.x), tol) {
+                    if let Some(f) = sa_analysis::isd_view::snap_peak(s, f_of(c.x), tol) {
                         self.params.carrier = f;
                         self.isd_cb = None;
                     }
@@ -3340,7 +3384,10 @@ mod tests {
         w.params.carrier += 5.0;
         assert!(previews(&frame_actions(&mut w, &s)).is_empty());
         // A corrector result is shown until a control changes.
-        w.isd.view.spectrum = Some((w.preview.as_ref().unwrap().spec.clone(), [0.0; 3]));
+        w.isd.view.spectrum = Some(Arc::new((
+            w.preview.as_ref().unwrap().spec.clone(),
+            [0.0; 3],
+        )));
         w.show_corr = true;
         let _ = frame_actions(&mut w, &s);
         assert!(w.show_corr && w.wanted_preview().is_none());
@@ -3590,5 +3637,38 @@ mod tests {
             w.fviews
         );
         assert_eq!(w.view_start(), Some(1536));
+        // "Spectrum of the signal" is of the whole selection: the time bar does nothing.
+        w.mode = PpMode::Spectrum;
+        let acts = step(&mut h, &mut w, None, Some(arrow));
+        assert_eq!(w.view_start(), Some(1536));
+        assert!(previews(&acts).is_empty(), "{acts:?}");
+    }
+
+    /// A failed re-computation keeps the old graph, marked "Not updated" with the reason; the
+    /// next good one clears the mark.
+    #[test]
+    fn failed_recompute_marks_the_graph_stale() {
+        let s = shaped(sa_gen::Constellation::Bpsk, 1800.0, 40_000, false, 3);
+        let mut w = live_win(1800.0, 1200.0);
+        let _ = frame_actions(&mut w, &s);
+        assert!(w.preview.is_some() && w.stale_note().is_none());
+        let tiny =
+            sa_core::Signal::new(sa_core::Samples::Real(vec![0.1f32; 20].into()), 8000.0, "t");
+        w.isd.params.blocks = 10;
+        let _ = frame_actions(&mut w, &tiny);
+        let note = w.stale_note().expect("stale");
+        assert!(
+            note.starts_with("Not updated:") && note.contains("too short"),
+            "{note}"
+        );
+        assert_eq!(
+            w.preview.as_ref().unwrap().params.blocks,
+            30,
+            "the old graph stays"
+        );
+        w.isd.params.blocks = 20;
+        let _ = frame_actions(&mut w, &s);
+        assert!(w.stale_note().is_none());
+        assert_eq!(w.preview.as_ref().unwrap().params.blocks, 20);
     }
 }

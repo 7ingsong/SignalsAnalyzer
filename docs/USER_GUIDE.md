@@ -1000,14 +1000,16 @@ in More ▾) and is re-drawn as soon as **Mode**, **N** or **Blocks** change, wi
 * **X^N**: the spectrum of x^N of the record mixed down by the carrier, drawn around a fixed
   red centre cursor at N·Carrier, with blue cursors at ±BR. A click near a line sets
   **Carrier = F / N**; the graph is re-computed and the line moves under the centre cursor.
-  N = 1 shows the spectrum of the signal around the carrier. A line farther than
-  Fs / (2N) from N·Carrier wraps around, so start from a rough carrier.
+  N = 1 shows the spectrum of the signal around the carrier. A line farther than Fs / 2
+  from N·Carrier (a carrier more than Fs / (2N) off) wraps around, so start from a rough
+  carrier.
 
 The **scroll bar under the graph moves the window through the record** (time, within the V
 markers), so you can look for a place with a clean line. Zoom and pan the frequency axis with
 the usual gestures (pinch or ⌘ + wheel, wheel or trackpad scroll; ✕ in the corner returns to
 the full view). The window's time span is printed in the graph. During a Start run the
-clicks do nothing (Break first, as for the fields). After **Auto** the graph shows the
+clicks do nothing (Break first, as for the fields). If a new graph cannot be computed, the
+old one stays with a red "not updated" note in its label line. After **Auto** the graph shows the
 corrector's spectrum of the corrected signal until Mode, N, Blocks or the time bar change; its
 right-click menu switches between the live graph, the corrector's output and the spectrum of
 the signal (a click on a peak there sets the carrier). Sessions keep the time position.

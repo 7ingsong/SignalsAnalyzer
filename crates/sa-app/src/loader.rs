@@ -1011,7 +1011,7 @@ pub struct IsdView {
     /// Corrected constellation.
     pub after: Vec<sa_core::Complex32>,
     /// Spectrum of y^N of the corrected signal and its expected lines (Hz).
-    pub spectrum: Option<(PowerSpectrum, [f64; 3])>,
+    pub spectrum: Option<std::sync::Arc<(PowerSpectrum, [f64; 3])>>,
 }
 
 /// Demodulate for a PhasePlane window, writing the running carrier / BR estimates to `live`
@@ -1259,7 +1259,7 @@ pub fn run_isd(
     // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum.
     let view = IsdView {
         after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
-        spectrum: ses.mode_spectrum().ok(),
+        spectrum: ses.mode_spectrum().ok().map(std::sync::Arc::new),
     };
     Ok(Ok(JobResult::Isd {
         win,

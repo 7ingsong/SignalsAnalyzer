@@ -9,7 +9,8 @@
 //!   ([`sa_dsp::involution::Normalize::Magnitude`]). It is shown on the axis
 //!   `N·Carrier + f`, so the line of a PSK-M signal (`M | N`) sits at `N·Fc`; a click on it
 //!   sets `Carrier = f_peak / N`, and the re-computed graph then has the line at its centre
-//!   (SA's fixed centre cursor). Lines farther than `Fs/(2N)` from `N·Carrier` alias.
+//!   (SA's fixed centre cursor). A line farther than `Fs/2` from `N·Carrier` (a carrier
+//!   more than `Fs/(2N)` off) wraps around.
 //!
 //! `z` is the analytic signal of the window (real input) or the samples (I/Q input), limited to
 //! the H band of the selection when there is one (FFT mask over the window). Non-finite samples
@@ -37,6 +38,9 @@ pub const BLOCK_LEN: usize = 512;
 pub const MAX_BLOCKS: usize = 200;
 /// Fewest samples of a window the graph is computed for.
 pub const MIN_WINDOW: usize = 64;
+/// Lowest AM line taken as a BR, in bins of the spectrum (below: DC leakage; `sa isd-view`
+/// skips the same bins).
+pub const AM_MIN_BINS: f64 = 3.0;
 
 /// What the graph shows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -92,12 +96,17 @@ impl IsdViewSpectrum {
     }
 
     /// Snap a click at display frequency `f` to the strongest line within `tol_hz`
-    /// ([`snap_peak`]) and return [`Self::value_at_peak`] of it.
+    /// ([`snap_peak`]) and return [`Self::value_at_peak`] of it. In AM a line below
+    /// [`AM_MIN_BINS`] bins (DC leakage) gives nothing.
     pub fn pick(&self, f: f64, tol_hz: f64) -> Option<f64> {
         let off = self.axis_offset();
         let peak = snap_peak(&self.spec, f - off, tol_hz)?;
         let v = self.value_at_peak(peak + off);
-        (v.is_finite() && (self.params.mode != ViewMode::Am || v > 0.0)).then_some(v)
+        let ok = match self.params.mode {
+            ViewMode::Am => v >= AM_MIN_BINS * self.spec.df,
+            ViewMode::Xn(_) => true,
+        };
+        (v.is_finite() && ok).then_some(v)
     }
 }
 
@@ -352,6 +361,9 @@ mod tests {
         // The clock line is the strongest one between 600 and 3000 Hz.
         let line = strongest(&v, 600.0, 3000.0);
         assert!((line - 1200.0).abs() <= v.spec.df, "line at {line}");
+        // Near 0 Hz: DC leakage is no BR.
+        assert_eq!(v.pick(0.5 * v.spec.df, 2.0 * v.spec.df), None);
+        assert_eq!(v.pick(0.0, 1.0), None);
         // A click 15 Hz off snaps to it.
         let br = v.pick(1215.0, 40.0).unwrap();
         assert!(
