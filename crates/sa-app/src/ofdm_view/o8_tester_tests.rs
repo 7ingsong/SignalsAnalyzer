@@ -326,7 +326,7 @@ fn workflow_survey_to_session_and_back() {
     eprintln!("workflow ADP Br {} rel {rel:.2e}", a.br);
     assert!(rel < 1e-5, "Br {} ({rel:e})", a.br);
     assert!(a.timing >= LEAD as f64);
-    // Channels (where its symbols start: `bug_channels_after_the_survey_start_*`).
+    // Channels (where its symbols start: `channels_after_the_survey_start_*`).
     analyze_channels(&mut h);
     let ch = h.w.ch.clone().expect("channels");
     assert!(ch.nsym > 50, "{}", ch.nsym);
@@ -381,7 +381,7 @@ fn workflow_survey_to_session_and_back() {
     assert_eq!(h2.w.ct.start, LEAD);
     assert_eq!((h2.w.ct_start, h2.w.tri_start), (LEAD, LEAD));
     assert_eq!(h2.w.cand, h.w.cand);
-    // The LU marker: `bug_session_reopen_loses_the_lu_marker`.
+    // The LU marker: `session_reopen_keeps_the_lu_marker`.
     assert_eq!(h2.w.cur_symbol, 6);
     assert_eq!(h2.w.sel_bin, h.w.sel_bin);
     assert_eq!(h2.w.chp, back.chp);
@@ -736,14 +736,12 @@ fn stepping_with_two_one_or_no_symbol() {
     assert_eq!(h.w.cur_symbol, 0);
 }
 
-/// BUG (O-8 workflow): after Survey → Find CT → ADP from a start past a lead-in, the Channels
-/// analysis (ChannelParams::from_adp → analyze_channels) folds the ADP timing back to the
-/// first symbol of the **fragment**: its symbols start in the lead-in (≈ 47 samples), and the
-/// first 200 symbols that the channel occupancy is measured on are all FSK. Expected: the
-/// Channels symbols start at the search start (as the triangle map and ADP do), or at least
-/// the channels found are those of the OFDM.
+/// Regression (O-8 workflow): after Survey → Find CT → ADP from a start past a lead-in, the
+/// Channels analysis used to fold the ADP timing back to the first symbol of the **fragment**
+/// (symbols in the FSK lead-in, the FSK taken as channels). The Channels symbols now start at
+/// the search start, as the triangle map and ADP do, and the channels are the OFDM's.
 #[test]
-fn bug_channels_after_the_survey_start_analyse_the_lead_in() {
+fn channels_after_the_survey_start_skip_the_lead_in() {
     let h = stepped_window(2000);
     let ch = h.w.ch.clone().unwrap();
     eprintln!(
@@ -963,14 +961,12 @@ fn screenshot_keys() {
     assert_eq!(h.w.cand.map(|c| (c.lu, c.lg)), Some((80, 16)));
 }
 
-/// BUG (E-5, pre-existing since M7.3, met in the O-8 workflow): a session reopened in a new
-/// window loses the LU marker. `restore_session` sets the marker only when a candidate is
-/// already selected, which it never is in a window whose signal is still being prepared (the
-/// session loader opens the window and restores at once); `apply_prefill` then selects the
-/// stored candidate and puts the marker at `apex − LG/4` (12.0 here instead of the stored
-/// 11.5625 that ADP set).
+/// Regression (E-5, met in the O-8 workflow): a session reopened in a new window used to lose
+/// the LU marker (restored only when a candidate was already selected, never the case while
+/// the signal is prepared; the stored candidate then put it at `apex − LG/4`). The stored
+/// marker is now kept until the candidate is selected.
 #[test]
-fn bug_session_reopen_loses_the_lu_marker() {
+fn session_reopen_keeps_the_lu_marker() {
     let s = fsk_then_test2();
     let mut h = open(s.clone(), Selection::default());
     h.w.ct.start = LEAD;

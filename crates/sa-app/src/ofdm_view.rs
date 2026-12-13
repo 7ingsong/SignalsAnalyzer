@@ -275,6 +275,8 @@ pub struct OfdmWin {
     ch_rects: ChRects,
     /// Session restore: the candidate to select once the signal is prepared.
     restore_cand: Option<CtCandidate>,
+    /// Session restore: the LU marker to put back once that candidate is selected (E-5).
+    restore_marker: Option<f64>,
     // Survey (O-8).
     /// Survey mode: the Find CT tab shows the spectrum of the Find CT window at the slider
     /// (the start of the search, `ct.start`) instead of the triangle; on at open, Find CT
@@ -317,6 +319,29 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
         t.push_str(&format!(" — {w}"));
     }
     t
+}
+
+/// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
+/// `z[from..]` and its symbol starts and timing are moved back to `z` coordinates, so the
+/// result (and [`symbol_spectrum`] on the whole `z`) reads as an analysis of `z`. The
+/// virtual-shift phase reference moves to `from` (a constant phase of every value).
+fn channels_from(
+    z: &[Complex32],
+    sr: f64,
+    real: bool,
+    p: &ChannelParams,
+    from: usize,
+    progress: sa_dsp::progress::Progress<'_>,
+) -> Result<ChannelAnalysis, OpError> {
+    let from = from.min(z.len());
+    let mut q = *p;
+    q.timing -= from as f64;
+    let mut a = ofdm::analyze_channels(&z[from..], sr, real, &q, progress)?;
+    for u in &mut a.symbol_starts {
+        *u += from as f64;
+    }
+    a.params.timing += from as f64;
+    Ok(a)
 }
 
 /// Map an analysis result to the job value (cancellation → job cancelled).
@@ -454,6 +479,7 @@ impl OfdmWin {
             ch_view: None,
             ch_rects: ChRects::default(),
             restore_cand: None,
+            restore_marker: None,
             survey: true,
             survey_fft: DEFAULT_SURVEY_FFT,
             survey_cache: None,
@@ -568,9 +594,11 @@ impl OfdmWin {
             self.start_prepare();
         }
         self.restore_cand = st.cand;
+        // Kept until the candidate is selected (the signal may still be preparing).
+        self.restore_marker = st.cand.and(st.marker);
         self.apply_prefill();
         if self.cand.is_some()
-            && let Some(m) = st.marker
+            && let Some(m) = self.restore_marker.take()
         {
             self.marker = Some(m);
         }
@@ -729,9 +757,12 @@ impl OfdmWin {
         if let Some(j) = &self.ch_job {
             j.cancel();
         }
+        // The symbols from the start of the search (the Survey slider, O-8), as the triangle
+        // map and ADP: not a lead-in before it.
+        let from = self.ct_start.min(pr.z.len());
         self.ch_job = Some(sa_jobs::spawn("OFDM channels", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            job_value(ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &p, &prog).map(Arc::new))
+            job_value(channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog).map(Arc::new))
         }));
     }
 
@@ -808,7 +839,7 @@ impl OfdmWin {
         if self.prep.is_some()
             && let Some(c) = self.restore_cand.take()
         {
-            let marker = self.marker;
+            let marker = self.restore_marker.take().or(self.marker);
             self.select(c);
             if marker.is_some() {
                 self.marker = marker;

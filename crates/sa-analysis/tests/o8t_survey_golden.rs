@@ -203,7 +203,7 @@ fn test2_complex() -> sa_gen::OfdmParams {
 }
 
 /// test2 (real) after 15 s of each lead-in kind, clean: LU 80 / LG 16, Br 66.667 Bd to 1e-5.
-/// (A single CW tone lead-in is `bug_single_tone_lead_in_*` below.)
+/// (A single CW tone lead-in is `single_tone_lead_in_*` below.)
 #[test]
 fn golden_test2_real_after_each_lead_in() {
     for (lead, name) in [
@@ -616,15 +616,13 @@ fn find_ct_at_the_last_position_and_past_the_end() {
     }
 }
 
-/// BUG (O-8): a single CW tone as the lead-in before the Survey start. Find CT removes
-/// "stationary carriers" found over the **whole** prepared fragment, also before `start`: the
-/// lead-in's tone is subtracted from the OFDM after the start too (where it is absent, so a
-/// tone of the same amplitude is added there). The triangle collapses (Am 0.94 → 0.23) and on
-/// I/Q the wrong structure wins (LU/LG 81/15). Find CT on the fragment cut at the start finds
-/// test2 with Am 0.94. Expected: the result from `start` does not depend on what lies before
-/// it (carriers detected on `z[start..]`).
+/// Regression (O-8): a single CW tone as the lead-in before the Survey start. Find CT used to
+/// remove "stationary carriers" found over the **whole** prepared fragment, so the lead-in's
+/// tone was subtracted from the OFDM after the start too (Am 0.94 → 0.23; on I/Q LU/LG 81/15).
+/// The carriers are now detected on `z[start..]`: the result from `start` does not depend on
+/// what lies before it.
 #[test]
-fn bug_single_tone_lead_in_before_the_survey_start() {
+fn single_tone_lead_in_before_the_survey_start() {
     let sr = 6400.0;
     let n_lead = 15 * 6400;
     for complex in [false, true] {

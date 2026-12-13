@@ -421,8 +421,11 @@ pub fn find_ct(
     // a copy before the search so that they do not mask the CP (once for all windows).
     // Only a single strong line is taken for a CW tone: several strong lines are the tones of
     // an integer-index FSK / MFSK, whose removal would leave an artificial structure.
+    // Detected from the search start: a lead-in tone before it is not subtracted from the
+    // OFDM (the search never reads before the start).
     let mut zc = z.to_vec();
-    let carriers = sa_dsp::detect::remove_carriers(&mut zc, sr, (-sr / 2.0, sr / 2.0), 2);
+    let from = p.start.min(zc.len());
+    let carriers = sa_dsp::detect::remove_carriers(&mut zc[from..], sr, (-sr / 2.0, sr / 2.0), 2);
     let (z, carriers): (&[Complex32], Vec<f64>) = if carriers.len() == 1 {
         (&zc, carriers)
     } else {
