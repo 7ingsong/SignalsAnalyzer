@@ -999,8 +999,9 @@ fn runtime_20s_at_48k() {
             // The whole suggestion (the orders dominate: ≈ 4.5 s alone, debug and release
             // alike; up to 30 s while the other tests of this file load every core) and the
             // evidence passes added by the QAM-hint fix (≈ 0.1–0.25 s). The total bound only
-            // catches a hang; the evidence bound is the one of the fix.
-            assert!(total < 90.0, "{} took {total:.1} s", s.name());
+            // catches a hang (a loaded CI runner took 94 s for a 7 s local run); the evidence
+            // bound is the one of the fix.
+            assert!(total < 300.0, "{} took {total:.1} s", s.name());
             assert!(
                 total - oe < 2.0,
                 "{}: evidence took {:.1} s",
