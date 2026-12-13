@@ -1068,13 +1068,33 @@ impl WaveView {
                 if h.is_some() {
                     self.hist.set_fixed_value(h);
                 }
-                // V-16: the VMW row markers hidden with them come back too (one hidden set
-                // per window, also when shown in the WaveForm mode).
-                if let Some(v) = self.vmw.as_mut() {
-                    v.show_markers();
-                }
             }
             _ => {}
+        }
+        // V-16: nothing was shown — the VMW row markers hidden with them (or alone) come back
+        // too (one hidden set per window, also when shown in the WaveForm mode).
+        if !before && let Some(v) = self.vmw.as_mut() {
+            v.show_markers();
+        }
+    }
+
+    /// U-2 / U-13 / V-16: hidden markers brought back by Undo (not by a double-click) take
+    /// their lock back — the selection is again the hidden one and the locked sample is one
+    /// of its markers. Without this the lock was lost for good: the next hide stashed "no
+    /// lock".
+    fn restore_lock_after_undo(&mut self, sel: &Selection) {
+        if self.locked.is_some() || sel.time.is_none() {
+            return;
+        }
+        let Some((l, frac)) = self.lock_stash.0 else {
+            return;
+        };
+        if self.h_stash.is_some_and(|s| s.time == sel.time)
+            && sel.time.is_some_and(|(s, e)| s == l || e == l)
+        {
+            self.locked = Some(l);
+            self.locked_frac = frac;
+            self.lock_stash.0 = None;
         }
     }
 
@@ -1082,6 +1102,7 @@ impl WaveView {
     /// hidden ones — the V / H markers nor the VMW row markers hidden with them (V-16).
     fn drop_hidden(&mut self) {
         self.h_stash = None;
+        self.lock_stash = (None, None);
         if let Some(v) = self.vmw.as_mut() {
             v.drop_hidden();
         }
@@ -1414,6 +1435,7 @@ impl WaveView {
         self.poll();
         self.check_curve(signal);
         self.prune_refined(sel);
+        self.restore_lock_after_undo(sel);
         let mut actions = Vec::new();
         let dt = self.marker_dt(sel);
         // `As time`: the refined Δt of a peak snap (U-23); the V markers are drawn and moved
@@ -1436,7 +1458,7 @@ impl WaveView {
             self.apply_vmw_markers(sel, &out);
             if out.new_markers {
                 // New markers: a double-click no longer brings back the old ones.
-                self.h_stash = None;
+                self.drop_hidden();
             }
             if out.toggle_markers {
                 self.toggle_vmw_markers(sel);

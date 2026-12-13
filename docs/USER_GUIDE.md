@@ -1209,9 +1209,10 @@ row markers — and the next double-click shows them again (a fixed marker comes
 Hiding is one Undo step; a session saved while they are hidden loads without them. As time
 stays ticked while the markers are hidden and works again when they come back. A new marker
 drag while they are hidden (in VMW or in the WaveForm mode) replaces them: the hidden ones
-are dropped, As time turns off as without markers, and the next double-click hides the new
-ones. Markers hidden in VMW and shown again in the WaveForm mode bring the row markers back
-too. A
+are dropped and the next double-click hides the new ones. As time then follows a new V pair
+(TS = N × the new dT); with no V pair left (a new H or row-marker pair) it turns off as
+without markers. A double-click in the WaveForm mode with nothing shown there brings back
+the row markers hidden in VMW too. Undo of a hide brings a fixed marker back fixed. A
 double-click on a scale resets that axis instead.
 
 **Read-out.** Over the raster a box at the bottom shows the row, the row's start time, the

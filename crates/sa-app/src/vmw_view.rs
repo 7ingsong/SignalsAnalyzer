@@ -59,8 +59,8 @@
 //!   double-click in the raster hides the window's markers — the V markers, the WF window's
 //!   H pair and the row markers — and the next one shows them ([`VmwOut::toggle_markers`],
 //!   the WF window does the V / H part; one Undo step; a hidden marker is none in a session);
-//!   `As time` stays on while the WF holds the V markers hidden ([`VmwPanel::set_v_hidden`]),
-//!   not once they are dropped. A double-click on a scale still resets only
+//!   `As time` stays on while the WF holds the V markers hidden ([`VmwPanel::set_v_hidden`]);
+//!   once they are dropped it goes off unless a new V pair gives a dT. A double-click on a scale still resets only
 //!   that axis. `Zoom: full reset` (the red ✕ at the left of the bottom row, as in WF's lower
 //!   toolbar) resets both: X = 0…TS, Y = the `Y scale` preset.
 

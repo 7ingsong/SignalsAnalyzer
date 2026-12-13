@@ -502,7 +502,6 @@ fn v16t_undo_redo_chain() {
 /// Locked V marker hidden, Undo of the hide: the markers come back; the following hide /
 /// show still returns the lock (V-16: "a locked V marker comes back locked").
 #[test]
-#[ignore = "PRE-EXISTING (U-25, not V-16): Undo of a hide brings the V markers back without their lock; the lock is lost for good"]
 fn v16t_undo_of_a_locked_hide_keeps_the_lock() {
     let d = tmp("undo-lock");
     let (mut r, id) = real(&d, 16_000, (800, 1000));
@@ -925,13 +924,10 @@ fn v16t_rows_only_hidden_shown_from_wf() {
     let n = r.depth();
     r.double_click(pc);
     let wf_show = r.marks(id);
+    // Back in VMW the rows are shown: a double-click there hides them again.
     r.switch_vmw(id);
     r.double_click(c);
-    assert_eq!(
-        r.marks(id),
-        (None, [None, None], Some((0.2, 0.3))),
-        "VMW show"
-    );
+    assert_eq!(r.marks(id), HIDDEN, "VMW hide of the shown rows");
     assert_eq!(
         (wf_show, r.depth() - n),
         ((None, [None, None], Some((0.2, 0.3))), 2),
@@ -1028,7 +1024,6 @@ fn v16t_u25_wf_double_click_unchanged() {
 /// the hide, then a hide / show: is the lock still there? (Tells whether the VMW case is
 /// V-16's or older.)
 #[test]
-#[ignore = "PRE-EXISTING (U-25, not V-16): Undo of a hide brings the V markers back without their lock; the lock is lost for good"]
 fn v16t_u25_undo_of_a_locked_hide_keeps_the_lock() {
     let d = tmp("u25-undo-lock");
     let path = d.join("sq.wav");
