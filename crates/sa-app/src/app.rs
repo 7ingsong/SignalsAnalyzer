@@ -40,6 +40,8 @@ mod hz_save_tests;
 mod info_default_tests;
 #[cfg(test)]
 mod lock_tester_tests;
+#[cfg(test)]
+mod pp25_tester_tests;
 mod session;
 mod tours;
 #[cfg(test)]

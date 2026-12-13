@@ -2649,6 +2649,9 @@ fn mer_text(mer_db: f64, mer_floor: bool) -> String {
 }
 
 #[cfg(test)]
+mod pp25_tester_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn mer_text_at_the_floor() {
