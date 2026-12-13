@@ -8,26 +8,39 @@
 //! (rect PSK ≈ 1, RRC 0.35 QPSK ≈ 1.4–1.6, QAM-16 a bit more); the sum of many independent
 //! carriers (OFDM, parallel tones) and noise 2; on/off gating `1/duty`; speech > 2.
 //!
-//! # Supports (0…1) and caps
-//! | class | defining evidence | cap |
-//! |---|---|---|
-//! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 |
-//! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %; X^N "only a tone") | 0.9 |
-//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 |
-//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty); ADP clock; constant envelope; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 |
-//! | MSK/GMSK | X^N line pair without a centre line (or 2 AOF tones with h ≈ ½) and a constant envelope | 0.9 |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4), Br confirmed; MSK/OQPSK-like pair with a varying envelope | 0.9 |
-//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 |
-//! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 |
-//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 |
-//! | pulsed | ADP pulse-train PRF (+ a low duty or kurtosis ≥ 3); short bursts with a low duty (0.4 alone: speech pitch pulses look alike); LFM chirps of the centroid | 0.9 |
-//! | noise-like | Gaussian envelope, flat top, no lines, no CP, no clock (one below bandwidth/20 counts half); a residual class | 0.45 |
-//! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 |
+//! # Supports (0…1), caps and confirmations (K-4)
+//! A class without its *specific confirmation* (last column) is a guess: its support is capped
+//! at [`GUESS_CAP`] (0.45), so a wrong unconfirmed answer stays at or below 0.45.
+//!
+//! | class | defining evidence | cap | specific confirmation (above 0.45) |
+//! |---|---|---|---|
+//! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB |
+//! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
+//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5 |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5 |
+//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP's Br agrees with the pair (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with the MFSK clock, within 0.05 with an Envelope clock) |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %) |
+//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 | as PSK |
+//! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
+//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %) |
+//! | pulsed | ADP pulse-train PRF (0.75 with a low duty or kurtosis ≥ 3, else 0.45); short bursts with a low duty (0.4); LFM chirps of the centroid | 0.9 | ADP PRF with our own gating evidence, or linear sweeps in ≥ 25 % of the frames |
+//! | noise-like | Gaussian envelope, flat top, no lines, no CP, no clock (one below bandwidth/20 counts half); a residual class | 0.45 | never |
+//! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 | a carrier with mirror-symmetric sidebands (AM) |
+//!
+//! # Confidence
+//! `conf = s·(1 − κ·min(1, s_rival/s))` with the rival that costs the most (κ = ½ for an
+//! unrelated class, ¼ for a related one). "Unknown" leads when the best confidence is below
+//! [`UNKNOWN_BELOW`]; otherwise it is listed after the best class with `0.5·(1 − s_best)`.
 
-use super::{Features, OfdmParams, Parameters, Ranked, SignalClass, Tools};
+use super::{Features, OfdmParams, OfdmReliability, Parameters, Ranked, SignalClass, Tools};
 
 /// Below this best confidence the answer is "unknown".
 pub const UNKNOWN_BELOW: f64 = 0.3;
+/// K-4: highest support of a class without a specific confirmation (a guess).
+pub const GUESS_CAP: f64 = 0.45;
+/// K-4: an MSK from two AOF tones against ADP's envelope clock is confirmed only with h =
+/// shift/Br within this of ½ (a frequency-transition clock confirms the whole ±0.1).
+const MSK_H_CONFIRM: f64 = 0.05;
 /// Rivalry factor against an unrelated class.
 pub const RIVAL_UNRELATED: f64 = 0.5;
 /// ADP name of the pulse-train periodicity kind.
@@ -77,6 +90,9 @@ struct Cand {
     label: String,
     support: f64,
     evidence: Vec<String>,
+    /// Rests on a specific confirmation (K-4); otherwise the support is capped at
+    /// [`GUESS_CAP`].
+    confirmed: bool,
 }
 
 fn psk_label(n: u32) -> String {
@@ -121,7 +137,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         .filter(|a| a.good_fraction >= 0.25)
         .map_or(0, |a| a.tones.len());
     let ct = t.find_ct.as_ref();
-    let ct_rel = ct.and_then(|c| c.reliability.as_deref());
+    let ct_rel = ct.and_then(|c| c.reliability);
     let pseudo = t.pseudo.as_ref();
     let env_ev = format!(
         "envelope kurtosis {:.2} (raw {:.2}; 1 = constant, 2 = Gaussian)",
@@ -150,6 +166,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: SignalClass::Noise.name().into(),
             support: s.min(0.8),
             evidence: ev,
+            // Confirmed: no power above the floor at all, and no tool found structure.
+            confirmed: !structure && f.snr_db < 1.0,
         });
     }
 
@@ -168,7 +186,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 100.0 * share
             ));
         }
-        if xn.is_some_and(|x| x.tone_only) {
+        let tone_only = xn.is_some_and(|x| x.tone_only);
+        if tone_only {
             s = s.max(0.85);
             ev.push("X^N: only a tone (nothing left after removing it)".into());
         }
@@ -181,6 +200,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: SignalClass::Cw.name().into(),
             support: s.min(0.9),
             evidence: ev,
+            confirmed: tone_only || (share >= 0.9 && f.residual_snr_db < 3.0),
         });
     }
 
@@ -286,7 +306,11 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "FSK-2".into(),
                 support: s.min(0.95),
                 evidence: ev.clone(),
+                confirmed: adp_conf >= 0.5,
             });
+            // A shift of 0.4 to 0.6 Br is a candidate (filtering moves the AOF tones). The envelope
+            // of a constant-envelope FSK has only weak transients, and ADP may lock on 3·Br of a
+            // slow FSK (h ≈ 0.6): an Envelope clock confirms only h within MSK_H_CONFIRM of ½.
             if let Some(b) = msk_br {
                 let s = (0.5 + 0.3 * adp_conf) * (0.6 + 0.4 * const_env) * damp;
                 let mut ev2 = ev.clone();
@@ -299,6 +323,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     label: "MSK/GMSK".into(),
                     support: s.min(0.9),
                     evidence: ev2,
+                    confirmed: (shift / b - 0.5).abs() <= MSK_H_CONFIRM
+                        || adp.and_then(|a| a.detector) != Some("Envelope"),
                 });
             }
         } else {
@@ -316,6 +342,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: format!("MFSK-{n}"),
                 support: s.min(0.9),
                 evidence: ev,
+                confirmed: adp_conf >= 0.5,
             });
         }
     } else if let Some((f1, f2)) = xn.and_then(|x| x.fsk_like) {
@@ -328,6 +355,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: "FSK-2".into(),
             support: ((0.4 + 0.3 * adp_conf) * env_fsk).min(0.8),
             evidence: ev,
+            confirmed: adp_conf >= 0.5,
         });
     }
 
@@ -353,6 +381,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: "MSK/GMSK".into(),
             support: (base * (0.6 + 0.4 * const_env)).min(0.9),
             evidence: ev.clone(),
+            confirmed: agree,
         });
         let mut ev2 = ev;
         ev2.push("the envelope is not constant: OQPSK cannot be excluded".into());
@@ -361,12 +390,23 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: "MSK/OQPSK-like".into(),
             support: (base * 0.8 * (1.0 - const_env)).min(0.7),
             evidence: ev2,
+            confirmed: agree,
         });
     }
 
     // PSK / QAM from X^N.
     if let Some(x) = xn {
         let br_ok = x.br.is_some() || adp_conf >= 0.5;
+        // K-4 confirmation: ADP's clock (confidence ≥ 0.5) agrees with the X^N Br (or its
+        // double / half: OQPSK, MSK-like line spacing) within 1 %.
+        let br_confirmed = adp_conf >= 0.5
+            && adp_br.is_some_and(|b| {
+                x.br.is_none_or(|xb| {
+                    [xb, 2.0 * xb, 0.5 * xb]
+                        .iter()
+                        .any(|&r| r > 0.0 && ((b - r) / r).abs() <= 0.01)
+                })
+            });
         let fsk_seen = aof_tones >= 2
             && aof.is_some_and(|a| a.good_fraction >= 0.5)
             && const_env >= 0.75
@@ -401,6 +441,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: psk_label(n),
                 support: s.min(0.9),
                 evidence: ev,
+                confirmed: br_confirmed,
             });
         }
         if x.qam_hint {
@@ -413,6 +454,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "QAM".into(),
                 support: s.min(0.7),
                 evidence: ev,
+                confirmed: br_confirmed,
             });
         }
     }
@@ -430,14 +472,15 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: "PSK/QAM (order unknown)".into(),
             support: 0.3 * adp_conf,
             evidence: ev,
+            confirmed: false,
         });
     }
 
     // CP-OFDM.
     if let Some(o) = ct {
         let s: f64 = match ct_rel {
-            Some("Reliable") => 0.85,
-            Some("Weak") => 0.4,
+            Some(OfdmReliability::Reliable) => 0.85,
+            Some(OfdmReliability::Weak) => 0.4,
             // No symbol clock: only a strong triangle counts (a weak guess).
             Some(_) if o.am >= 0.6 => 0.5,
             Some(_) => 0.0,
@@ -450,7 +493,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         )];
         if let Some(r) = &o.reliability {
             ev.push(format!(
-                "ADP for OFDM: {r}{}{}",
+                "ADP for OFDM: {r:?}{}{}",
                 o.br_exact
                     .map(|b| format!(", Br {b:.4} Bd"))
                     .unwrap_or_default(),
@@ -465,6 +508,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: "CP-OFDM".into(),
             support: s.min(0.9),
             evidence: ev,
+            confirmed: matches!(
+                ct_rel,
+                Some(OfdmReliability::Reliable | OfdmReliability::Weak)
+            ),
         });
     }
 
@@ -535,6 +582,16 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "Parallel multitone".into(),
                 support: s.min(0.8),
                 evidence: ev,
+                // Confirmed: a plausible comb whose keying ADP clocks on the envelope (the
+                // classifier's ADP with confidence ≥ 0.5 at pseudo-OFDM's Br within 1 %:
+                // pseudo-OFDM reports ADP's best candidate at any confidence).
+                confirmed: pseudo.is_some_and(|p| {
+                    p.plausible
+                        && adp_conf >= 0.5
+                        && p.br
+                            .zip(adp_br)
+                            .is_some_and(|(pb, b)| pb > 0.0 && ((b - pb) / pb).abs() <= 0.01)
+                }),
             });
         }
     }
@@ -552,6 +609,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             label: format!("MFSK-{}", p.tones),
             support: ((0.4 + 0.2 * adp_conf) * one_tone).min(0.6),
             evidence: ev,
+            confirmed: adp_conf >= 0.5,
         });
     }
 
@@ -560,6 +618,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         let mut s: f64 = 0.0;
         let mut ev = Vec::new();
         let mut chirp = false;
+        let mut confirmed = false;
         let prf = adp.and_then(|a| {
             a.pulse_prf.or(a
                 .periodicity
@@ -572,6 +631,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             let gated = f.duty < 0.35 || f.kurtosis >= 3.0;
             // A PRF alone is a guess (a keyed or noise-modulated carrier has one too).
             s = s.max(if gated { 0.75 } else { 0.45 });
+            confirmed |= gated;
             ev.push(format!("ADP: pulse train, PRF {prf:.3} Hz"));
             if gated {
                 ev.push(env_ev.clone());
@@ -597,6 +657,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 sc
             };
             chirp = true;
+            confirmed = true;
             ev.push(format!(
                 "frequency centroid sweeps linearly in {:.0} % of the frames{}",
                 100.0 * f.chirp_share,
@@ -615,14 +676,17 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 },
                 support: s.min(0.9),
                 evidence: ev,
+                confirmed,
             });
         }
     }
 
     // Noise-like / spread.
     {
-        let ct_struct =
-            matches!(ct_rel, Some("Reliable") | Some("Weak")) || ct.is_some_and(|c| c.am >= 0.6);
+        let ct_struct = matches!(
+            ct_rel,
+            Some(OfdmReliability::Reliable | OfdmReliability::Weak)
+        ) || ct.is_some_and(|c| c.am >= 0.6);
         let comb = pseudo.is_some_and(|p| p.plausible);
         // A clock far below the band (Br < bandwidth / 20) is an implausible symbol rate for
         // a signal this wide: it counts at half its confidence.
@@ -657,6 +721,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 // A residual class (no structure found): never more than a guess.
                 support: s.min(0.45),
                 evidence: ev,
+                confirmed: false,
             });
         }
     }
@@ -666,7 +731,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         let none_digital = adp_conf < 0.5
             && xn.is_none_or(|x| x.n_ary.is_none() && x.msk_like.is_none())
             && aof_tones < 2
-            && !matches!(ct_rel, Some("Reliable"));
+            && !matches!(ct_rel, Some(OfdmReliability::Reliable));
         let mut s: f64 = 0.0;
         let mut label = "Analog (SSB/voice-like)";
         let mut ev = Vec::new();
@@ -702,10 +767,22 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: label.into(),
                 support: s.min(0.6),
                 evidence: ev,
+                // Confirmed: a carrier with mirror-symmetric sidebands (AM); speech-like level
+                // changes alone are a guess.
+                confirmed: label == "Analog (AM)",
             });
         }
     }
 
+    // K-4: without a specific confirmation a class is a guess.
+    for x in &mut c {
+        if !x.confirmed && x.support > GUESS_CAP {
+            x.support = GUESS_CAP;
+            x.evidence.push(format!(
+                "no specific confirmation: a guess, at most {GUESS_CAP}"
+            ));
+        }
+    }
     // Keep the best candidate per class.
     c.sort_by(|a, b| b.support.total_cmp(&a.support));
     let mut seen = Vec::new();
@@ -732,7 +809,11 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     };
                     (o.support, k)
                 })
-                .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
+                // The rival that costs the most: κ·min(1, s_rival/s).
+                .max_by(|a, b| {
+                    let pen = |(s, k): (f64, f64)| k * (s / x.support.max(1e-12)).min(1.0);
+                    pen(*a).total_cmp(&pen(*b))
+                })
                 .unwrap_or((0.0, 0.0));
             let r = if x.support > 0.0 {
                 (rival / x.support).min(1.0)
@@ -772,10 +853,12 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     if top_conf < UNKNOWN_BELOW {
         ranked.insert(0, unknown);
     } else {
+        // Never above a class that reached UNKNOWN_BELOW: "unknown" leads only below it.
         let at = ranked
             .iter()
+            .skip(1)
             .position(|r| r.confidence < unknown.confidence)
-            .unwrap_or(ranked.len());
+            .map_or(ranked.len(), |i| i + 1);
         ranked.insert(at, unknown);
     }
     for r in &mut ranked {
@@ -914,3 +997,7 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
     }
     p
 }
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;

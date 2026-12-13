@@ -1275,7 +1275,8 @@ sa classify rec.wav --json                  # everything, with the feature vecto
 (the occupied band in the averaged spectrum; a narrow signal inside the noise of a receiver's
 passband is found by a second look inside it) and the most active stretch of at most 30 s
 (`--max-segment`), skipping silence and a steady-tone lead-in. It prints what it chose. Your
-markers always win; with two signals in the band, give the band of the one you want.
+markers always win (a `--t` longer than `--max-segment` is cut to its most active stretch,
+with a note); with two signals in the band, give the band of the one you want.
 
 **Report.** The top line is the most probable class and its confidence, e.g.
 `Class: PSK-8 (0.82)`. Then the parameters: occupied bandwidth (−3 dB, −10 dB, 99 %), the band
@@ -1309,9 +1310,15 @@ lines; pseudo-OFDM for a comb. Each class gets a support from its defining evide
 that rest on the absence of structure (noise-like, analog) never get much. A strong rival
 lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
-**Confidence.** As for ADP, a wrong answer should stay at or below about 0.45; more needs a
-specific confirmation (a clear X^N line with ADP's Br, two AOF tones with a clock, a reliable
-CP triangle, a pulse train). Below 0.3 the answer is "unknown". Treat 0.3–0.5 as a hint to
+**Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
+specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
+agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock; for MSK, ADP's
+Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with ADP's MFSK clock, 0.05 with its Envelope clock); for CP-OFDM, ADP for OFDM rates the
+triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
+an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
+line with nearly all the power; for analog, AM sidebands mirrored about the carrier; for
+noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
+is "unknown". Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak
 fragments are the usual reasons for a low confidence.
 

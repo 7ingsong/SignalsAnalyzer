@@ -454,8 +454,8 @@ sa classify p8.wav --json                # the full result with the feature vect
 ```
 
 Options: `--t A:B`, `--f LO:HI` (default: automatic, the choice is printed), `--max-segment S`
-(longest automatic segment, default 30 s), `--json`, and the usual input options (`--iq`,
-`--raw`, `--type`, `--start` / `--duration`…). Exit code 1 only on failure (unreadable file,
+(longest segment analysed, default 30 s; a longer `--t` is cut to its most active stretch),
+`--json`, and the usual input options (`--iq`, `--raw`, `--type`, `--start` / `--duration`…). Exit code 1 only on failure (unreadable file,
 fewer than 256 samples, all samples non-finite); "Unknown" is a result.
 
 ## CSV and JSON output

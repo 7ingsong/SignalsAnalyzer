@@ -4,6 +4,9 @@
 //! # Time–frequency profile
 //! One STFT of the record (Hann, columns of ≈ 50 ms, hop = the column length, at most
 //! [`MAX_COLUMNS`] columns: longer records are sampled with a longer hop), in linear power.
+//! Its size is bounded by [`MAX_CELLS`] columns × bins whatever the sample rate and length
+//! ([`profile_dims`]: a wide-band I/Q record gets a smaller FFT, a long one a longer hop); it
+//! is computed in chunks, with progress and cancellation between them.
 //!
 //! # Band ([`choose_band`])
 //! The mean spectrum over the columns of the time range (the V fragment, or the whole record),
@@ -11,8 +14,9 @@
 //! 1. `floor` = 10th percentile of the bins; regions = runs of bins above `floor + 6 dB`.
 //!    None → no signal: the whole band is kept.
 //! 2. Adjacent regions merge when the gap is at most 5 % of the searched span, or at most 4
-//!    times the wider region with peaks within 12 dB of each other (the tones of one MFSK, the
-//!    channels of a multitone modem; two unrelated signals usually differ in level or lie
+//!    times the wider region — but at least twice its width: narrow tones, not two wide signals
+//!    side by side — with peaks within 12 dB of each other (the tones of one MFSK, the channels
+//!    of a multitone modem; two unrelated signals usually differ in level, are wide, or lie
 //!    further apart).
 //! 3. The region with the most power above the floor wins.
 //! 4. Refinement (up to 3 levels): inside the region the floor is taken again (20th
@@ -45,6 +49,15 @@ use crate::ops::OpError;
 
 /// Most STFT columns of the profile.
 pub const MAX_COLUMNS: usize = 20_000;
+/// Most columns × bins of the profile (one `f32` each: 32 MB).
+pub const MAX_CELLS: usize = 8 << 20;
+/// The profile's FFT shrinks (not below [`MIN_PROFILE_FFT`]) to keep at least this many
+/// columns within [`MAX_CELLS`].
+pub const MIN_PROFILE_COLUMNS: usize = 1000;
+/// Smallest FFT of the profile.
+pub const MIN_PROFILE_FFT: usize = 256;
+/// Columns computed per chunk (progress and cancellation between chunks).
+const PROFILE_CHUNK: usize = 256;
 /// Target column length of the profile, s.
 pub const COLUMN_S: f64 = 0.05;
 /// A bin belongs to a region this far above the floor, dB.
@@ -113,14 +126,25 @@ impl Profile {
     }
 }
 
-/// STFT power profile of the whole record (non-finite samples count as 0).
-pub fn profile(sig: &Signal, progress: Progress<'_>) -> Result<Profile, OpError> {
-    let sr = sig.info.sample_rate;
-    let len = sig.info.len;
-    let fft = ((sr * COLUMN_S).max(64.0).log2().round().exp2() as usize).clamp(64, 65536);
+/// Dimensions `(fft, hop, columns)` of the profile of a record of `len` samples: columns of
+/// ≈ [`COLUMN_S`], at most [`MAX_COLUMNS`] columns and at most [`MAX_CELLS`] columns × bins
+/// (the FFT shrinks first down to [`MIN_PROFILE_FFT`] while there would be fewer than
+/// [`MIN_PROFILE_COLUMNS`] columns, then a longer hop samples the record).
+pub fn profile_dims(sr: f64, len: usize, kind: SignalKind) -> (usize, usize, usize) {
+    let bins = |n: usize| match kind {
+        SignalKind::Real => n / 2 + 1,
+        SignalKind::Complex => n,
+    };
+    let mut fft = ((sr * COLUMN_S).max(64.0).log2().round().exp2() as usize).clamp(64, 65536);
+    while fft > MIN_PROFILE_FFT
+        && bins(fft) * len.div_ceil(fft).clamp(1, MIN_PROFILE_COLUMNS) > MAX_CELLS
+    {
+        fft /= 2;
+    }
+    let max_cols = (MAX_CELLS / bins(fft)).clamp(1, MAX_COLUMNS);
     let need = len.div_ceil(fft).max(1);
-    let hop = if need > MAX_COLUMNS {
-        len.div_ceil(MAX_COLUMNS)
+    let hop = if need > max_cols {
+        len.div_ceil(max_cols)
     } else {
         fft
     };
@@ -129,51 +153,78 @@ pub fn profile(sig: &Signal, progress: Progress<'_>) -> Result<Profile, OpError>
         hop,
         window: WindowKind::Hann,
     };
+    (fft, hop, params.n_columns(len))
+}
+
+/// STFT power profile of the whole record (non-finite samples count as 0), computed in
+/// chunks of columns (cancellable, with progress) into one bounded buffer.
+pub fn profile(sig: &Signal, progress: Progress<'_>) -> Result<Profile, OpError> {
+    let sr = sig.info.sample_rate;
+    let len = sig.info.len;
+    let (fft, hop, _) = profile_dims(sr, len, sig.samples.kind());
+    let params = StftParams {
+        fft_size: fft,
+        hop,
+        window: WindowKind::Hann,
+    };
     let kind = sig.samples.kind();
     let stft = Stft::new(params, kind).map_err(|e| OpError::Invalid(e.to_string()))?;
-    let clean: Samples = match &sig.samples {
-        Samples::Real(v) if v.iter().any(|x| !x.is_finite()) => v
-            .iter()
-            .map(|x| if x.is_finite() { *x } else { 0.0 })
-            .collect::<Vec<f32>>()
-            .into(),
-        Samples::Complex(v) if v.iter().any(|x| !(x.re.is_finite() && x.im.is_finite())) => v
-            .iter()
-            .map(|x| {
-                if x.re.is_finite() && x.im.is_finite() {
-                    *x
-                } else {
-                    sa_core::Complex32::new(0.0, 0.0)
-                }
-            })
-            .collect::<Vec<sa_core::Complex32>>()
-            .into(),
-        s => s.clone(),
+    // A copy only when there are non-finite samples to zero.
+    let cleaned: Option<Samples> = match &sig.samples {
+        Samples::Real(v) if v.iter().any(|x| !x.is_finite()) => Some(
+            v.iter()
+                .map(|x| if x.is_finite() { *x } else { 0.0 })
+                .collect::<Vec<f32>>()
+                .into(),
+        ),
+        Samples::Complex(v) if v.iter().any(|x| !(x.re.is_finite() && x.im.is_finite())) => Some(
+            v.iter()
+                .map(|x| {
+                    if x.re.is_finite() && x.im.is_finite() {
+                        *x
+                    } else {
+                        sa_core::Complex32::new(0.0, 0.0)
+                    }
+                })
+                .collect::<Vec<sa_core::Complex32>>()
+                .into(),
+        ),
+        _ => None,
     };
-    if progress(0.1).is_break() {
-        return Err(OpError::Cancelled);
+    let src = cleaned.as_ref().unwrap_or(&sig.samples);
+    let bins = stft.n_bins();
+    let cols = stft.n_columns(len);
+    // One buffer of at most MAX_CELLS values: each chunk is computed in dB and turned into
+    // linear power in place.
+    let mut lin = vec![0.0f32; cols * bins];
+    let mut peaks = vec![0.0f32; PROFILE_CHUNK];
+    let mut c0 = 0;
+    while c0 < cols {
+        if progress(c0 as f32 / cols.max(1) as f32).is_break() {
+            return Err(OpError::Cancelled);
+        }
+        let n = PROFILE_CHUNK.min(cols - c0);
+        let out = &mut lin[c0 * bins..(c0 + n) * bins];
+        stft.compute_pooled(src, c0, 1, out, &mut peaks[..n], &|| false)
+            .map_err(|_| OpError::Cancelled)?;
+        for d in out.iter_mut() {
+            *d = if *d <= -299.0 {
+                0.0
+            } else {
+                10f32.powf(*d / 10.0)
+            };
+        }
+        c0 += n;
     }
-    let sp = stft.compute_all(&clean, 1);
     if progress(1.0).is_break() {
         return Err(OpError::Cancelled);
     }
-    let lin = sp
-        .data
-        .iter()
-        .map(|&d| {
-            if d <= -299.0 {
-                0.0
-            } else {
-                10f32.powf(d / 10.0)
-            }
-        })
-        .collect();
     Ok(Profile {
         sr,
         fft,
         hop,
-        bins: sp.bins,
-        cols: sp.cols,
+        bins,
+        cols,
         lin,
         kind,
         len,
@@ -234,7 +285,7 @@ fn regions(d: &[f64], lin: &[f64], k0: usize, thr: f64, floor_lin: f64) -> Vec<R
             let gap = (r2.a - r1.b) as f64;
             let w = ((r1.b - r1.a + 1).max(r2.b - r2.a + 1)) as f64;
             if gap <= (0.05 * span).max(2.0)
-                || (gap <= 4.0 * w && (r1.peak_db - r2.peak_db).abs() <= 12.0)
+                || (gap <= 4.0 * w && 2.0 * w <= gap && (r1.peak_db - r2.peak_db).abs() <= 12.0)
             {
                 let (a, b) = (r1.a, r2.b);
                 let excess = lin[a - k0..=b - k0]
@@ -408,6 +459,19 @@ pub struct Segment {
 
 /// K-2 most active stretch of at most `max_s` seconds in the band (module docs).
 pub fn choose_segment(p: &Profile, band: Option<(f64, f64)>, max_s: f64) -> Segment {
+    choose_segment_in(p, band, max_s, (0, p.len))
+}
+
+/// [`choose_segment`] within the samples `[a, b)` of the record (an explicit V selection
+/// longer than `max_s`).
+pub fn choose_segment_in(
+    p: &Profile,
+    band: Option<(f64, f64)>,
+    max_s: f64,
+    (a, b): (usize, usize),
+) -> Segment {
+    let ca = p.col_of(a).min(p.cols);
+    let cb = (p.col_of(b.saturating_sub(1).max(a)) + 1).clamp(ca + 1, p.cols.max(ca + 1));
     let (k0, k1) = match band {
         Some((lo, hi)) => (p.bin_of(lo), p.bin_of(hi).max(p.bin_of(lo))),
         None => search_bins(p),
@@ -435,7 +499,7 @@ pub fn choose_segment(p: &Profile, band: Option<(f64, f64)>, max_s: f64) -> Segm
         })
         .collect();
     let d: Vec<f64> = power.iter().map(|&x| db(x)).collect();
-    let (lo, hi) = (percentile(&d, 0.1), percentile(&d, 0.9));
+    let (lo, hi) = (percentile(&d[ca..cb], 0.1), percentile(&d[ca..cb], 0.9));
     let thr = if hi - lo >= 6.0 {
         0.5 * (lo + hi)
     } else {
@@ -449,12 +513,13 @@ pub fn choose_segment(p: &Profile, band: Option<(f64, f64)>, max_s: f64) -> Segm
         })
         .collect();
     let col_s = p.hop as f64 / p.sr;
-    let wc = ((max_s / col_s).floor() as usize).clamp(1, p.cols.max(1));
-    let (mut c0, mut c1) = (0usize, p.cols);
-    if p.cols > wc {
-        let mut sum: f64 = w[..wc].iter().sum();
-        let (mut best, mut at) = (sum, 0usize);
-        for s in 1..=p.cols - wc {
+    let n = cb - ca;
+    let wc = ((max_s / col_s).floor() as usize).clamp(1, n.max(1));
+    let (mut c0, mut c1) = (ca, cb);
+    if n > wc {
+        let mut sum: f64 = w[ca..ca + wc].iter().sum();
+        let (mut best, mut at) = (sum, ca);
+        for s in ca + 1..=cb - wc {
             sum += w[s + wc - 1] - w[s - 1];
             if sum > best + 1e-9 {
                 best = sum;
@@ -484,12 +549,13 @@ pub fn choose_segment(p: &Profile, band: Option<(f64, f64)>, max_s: f64) -> Segm
             c1 -= 1;
         }
     }
-    let start = p.col_start(c0).min(p.len);
+    let start = p.col_start(c0).max(a).min(p.len);
     let end = if c1 >= p.cols {
         p.len
     } else {
         (p.col_start(c1 - 1) + p.fft).min(p.len)
-    };
+    }
+    .min(b.max(start));
     let active = w[c0..c1].iter().filter(|&&x| x > 0.0).count();
     Segment {
         range: (start, end.max(start)),

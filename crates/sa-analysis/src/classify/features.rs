@@ -75,7 +75,8 @@ pub struct Features {
     /// sidebands ≈ 1).
     pub am_symmetry: f64,
     /// Envelope kurtosis `E|z|⁴ / (E|z|²)²` over the active blocks (constant envelope 1,
-    /// Gaussian noise / OFDM 2).
+    /// Gaussian noise / OFDM 2). NaN (JSON `null`) when the band holds no power at all
+    /// (digital silence): the envelope gates then do not fire.
     pub kurtosis: f64,
     /// The envelope shape without the slow level changes: the kurtosis of local blocks (at
     /// least 20 ms and 40 / active bandwidth, so Gaussian noise still reads ≈ 2) with the
@@ -125,7 +126,8 @@ fn bins_of(ps: &PowerSpectrum, (lo, hi): (f64, f64)) -> (usize, usize) {
     (k0.min(k1), k1)
 }
 
-/// Segment length of the averaged spectrum: ≈ 1000 bins over the band, at least 8 segments.
+/// Segment length of the averaged spectrum: ≈ 1000 bins over the band, at most a quarter of
+/// the fragment (a power of two: at least 7 segments with 50 % overlap).
 fn welch_len(len: usize, sr: f64, bw: f64) -> usize {
     let want = (sr / (bw / 1000.0).max(sr / 65536.0)).log2().ceil().exp2() as usize;
     let most = (len / 4).max(64);
@@ -146,7 +148,8 @@ pub(crate) struct SpectrumPart {
     pub line_share: f64,
     pub residual_snr_db: f64,
     pub am_symmetry: f64,
-    /// Power of the floor in the band, |z|² units.
+    /// Power of the floor through the band filter of [`analytic`] (skirts included), |z|²
+    /// units: the noise in the analytic signal.
     pub noise_power: f64,
 }
 
@@ -194,14 +197,22 @@ pub(crate) fn spectrum_part(
     );
     let (w0, w1) = bins_of(&ps, wide);
     let near: Vec<f64> = ps.db[w0..=w1].iter().map(|&d| f64::from(d)).collect();
-    let floor_db = percentile(&near, 0.1).max(top - 120.0);
+    // The 10th percentile of averaged bins lies below their mean: undo that bias (χ² with
+    // 2·K degrees of freedom, K ≈ the averaged segments).
+    let floor_db = (percentile(&near, 0.1) - p10_bias_db(ps.segments)).max(top - 120.0);
     let floor = 10f64.powf(floor_db / 10.0);
     let unit = ps.df / ps.enbw_hz;
     let total: f64 = lin[k0..=k1].iter().sum::<f64>() * unit;
-    let noise_power = floor * (k1 - k0 + 1) as f64 * unit;
+    // Noise in the analytic signal of `envelope_part`: the floor through the band filter
+    // `|H(f)|²` of [`analytic`], skirts included (not just the bins inside the band).
+    let w = analytic_transition_eff(sr, band);
+    let gain = band_filter_gain(frag.info.kind, sr, band, w);
+    let enb_bins: f64 = (0..ps.db.len()).map(|k| gain(ps.freq(k)).powi(2)).sum();
+    let noise_power = floor * enb_bins.max((k1 - k0 + 1) as f64) * unit;
+    let noise_inband = floor * (k1 - k0 + 1) as f64 * unit;
     let ex: Vec<f64> = lin[k0..=k1].iter().map(|&x| (x - floor).max(0.0)).collect();
     let excess: f64 = ex.iter().sum::<f64>() * unit;
-    let snr_db = 10.0 * (excess.max(1e-300) / noise_power.max(1e-300)).log10();
+    let snr_db = 10.0 * (excess.max(1e-300) / noise_inband.max(1e-300)).log10();
     let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
         peak_hz: o.peak_hz,
         x3_db: o.x3_db,
@@ -306,7 +317,7 @@ pub(crate) fn spectrum_part(
     // What is left without the lines, over the floor's power in the band.
     let line_power: f64 = lines.iter().map(|l| l.share).sum::<f64>() * ref_power;
     let residual = (excess - line_power).max(0.0);
-    let residual_snr_db = 10.0 * (residual.max(1e-300) / noise_power.max(1e-300)).log10();
+    let residual_snr_db = 10.0 * (residual.max(1e-300) / noise_inband.max(1e-300)).log10();
     Ok(SpectrumPart {
         ps,
         floor_db,
@@ -432,7 +443,8 @@ pub(crate) fn envelope_part(
     } else {
         (0.0, 0.0)
     };
-    let kurtosis = if m2 > 0.0 { m4 / (m2 * m2) } else { 0.0 };
+    // No power at all (digital silence): the envelope shape is undefined (NaN), not constant.
+    let kurtosis = if m2 > 0.0 { m4 / (m2 * m2) } else { f64::NAN };
     let kurtosis_corrected = local_kurtosis(z, sr, bw, noise_power, snr_db).unwrap_or(kurtosis);
     // Level variation: 20 ms blocks while on.
     let lb = ((0.02 * sr).round() as usize)
@@ -502,12 +514,9 @@ fn local_kurtosis(z: &[Complex32], sr: f64, bw: f64, noise_power: f64, snr_db: f
     let lb = ((0.02 * sr).max(40.0 * sr / bw).round() as usize)
         .max(16)
         .min(z.len().max(1));
-    // Below 3 dB in-band SNR the noise estimate dominates: no correction.
-    let nn = if snr_db >= 3.0 {
-        noise_power.max(0.0)
-    } else {
-        0.0
-    };
+    // Near 0 dB in-band SNR the noise estimate dominates: the correction fades in between 0
+    // and 3 dB (no switch).
+    let nn = noise_power.max(0.0) * clamp01(snr_db / NOISE_CORRECTION_FULL_DB);
     let mut ks: Vec<(f64, f64)> = z
         .chunks_exact(lb)
         .filter_map(|c| {
@@ -612,17 +621,75 @@ fn chirp_search(
     (share, (!rates.is_empty()).then(|| median(&rates)))
 }
 
-/// The analytic signal of the band of `frag` (whole fragment).
+/// The noise correction of the kurtosis is complete from this in-band SNR on, dB (faded in
+/// linearly from 0 dB).
+pub const NOISE_CORRECTION_FULL_DB: f64 = 3.0;
+
+fn clamp01(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+/// Bias of the 10th percentile of noise bins averaged over `segments` Welch segments against
+/// their mean, dB (negative): the χ² quantile with `2K` degrees of freedom (Wilson–Hilferty).
+/// `K` is taken as 0.9 × the segments (50 % overlap of the Blackman–Harris window).
+pub(crate) fn p10_bias_db(segments: usize) -> f64 {
+    // Standard normal 10 % quantile.
+    let z = -1.281_551_565_5;
+    let nu = 2.0 * (0.9 * segments.max(1) as f64).max(1.0);
+    let a = 2.0 / (9.0 * nu);
+    let q = (1.0 - a + z * a.sqrt()).max(0.05).powi(3);
+    10.0 * q.log10()
+}
+
+/// Transition width asked of the band filter of [`analytic`]: the detectors' default
+/// `sr/256`, at most an eighth of the band, so a narrow band does not take in several times
+/// its own width of noise through the skirts.
+pub(crate) fn analytic_transition(sr: f64, band: (f64, f64)) -> f64 {
+    (sr * sa_dsp::detect::DEFAULT_TRANSITION_FRACTION).min((band.1 - band.0).abs() / 8.0)
+}
+
+/// The transition width the filter really gets (widened if the taps would not fit).
+fn analytic_transition_eff(sr: f64, band: (f64, f64)) -> f64 {
+    sa_dsp::spectral::BandSpec {
+        transition_hz: Some(analytic_transition(sr, band)),
+        atten_db: sa_dsp::detect::DETECTOR_ATTEN_DB,
+    }
+    .transition(sr)
+}
+
+/// Amplitude gain of the band filter of [`analytic`] at `f` (in-band 1), as designed by
+/// `sa_dsp::detect::analytic` (a real record: the band kept clear of 0 Hz and sr/2, positive
+/// frequencies only).
+fn band_filter_gain(kind: SignalKind, sr: f64, band: (f64, f64), w: f64) -> impl Fn(f64) -> f64 {
+    let (lo, hi) = (band.0.min(band.1), band.0.max(band.1));
+    let half = sr / 2.0;
+    move |f: f64| match kind {
+        SignalKind::Real => {
+            let lo = lo.max(0.75 * w).min(half);
+            let hi = hi.min(half - 0.75 * w).max(lo);
+            if f > 0.0 {
+                sa_dsp::spectral::band_gain(f, lo, hi, w)
+            } else {
+                0.0
+            }
+        }
+        SignalKind::Complex => sa_dsp::spectral::band_gain_circular(f, lo, hi, w, sr),
+    }
+}
+
+/// The analytic signal of the band of `frag` (whole fragment), with the band filter of
+/// [`analytic_transition`].
 pub(crate) fn analytic(
     frag: &Signal,
     band: (f64, f64),
     progress: Progress<'_>,
 ) -> Result<Vec<Complex32>, OpError> {
+    let sr = frag.info.sample_rate;
     Ok(sa_dsp::detect::analytic(
         &frag.samples,
-        frag.info.sample_rate,
+        sr,
         Some(band),
-        None,
+        Some(analytic_transition(sr, band)),
         &stage(progress, 0.0, 1.0),
     )?)
 }

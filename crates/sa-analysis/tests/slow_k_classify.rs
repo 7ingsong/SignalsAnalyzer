@@ -1,12 +1,12 @@
 //! K-1 / K-4 sweep of the auto-classifier over generated signals of every class (several
 //! rates, shifts, pulse shapes and SNRs) with the automatic selection. Prints the confusion
 //! matrix and checks the K-4 targets: top-1 accuracy, and wrong answers never confident
-//! (> 0.5). Slow (100+ signals): run with `scripts/test.sh slow`.
+//! (above the K-4 guess cap, 0.45). Slow (100+ signals): run with `scripts/test.sh slow`.
 
 mod k_common;
 
 use k_common::*;
-use sa_analysis::classify::SignalClass;
+use sa_analysis::classify::{GUESS_CAP, SignalClass};
 use sa_core::Signal;
 
 struct Case {
@@ -222,10 +222,10 @@ fn classifier_sweep_confusion_matrix() {
     let right = res.iter().filter(|r| r.1 == r.2).count();
     let wrong_conf: Vec<_> = res
         .iter()
-        .filter(|r| r.1 != r.2 && r.2 != SignalClass::Unknown && r.3 > 0.5)
+        .filter(|r| r.1 != r.2 && r.2 != SignalClass::Unknown && r.3 > GUESS_CAP)
         .collect();
     println!(
-        "top-1 {right}/{} ({:.0} %), wrong with confidence > 0.5: {}",
+        "top-1 {right}/{} ({:.0} %), wrong with confidence > {GUESS_CAP}: {}",
         res.len(),
         100.0 * right as f64 / res.len() as f64,
         wrong_conf.len()

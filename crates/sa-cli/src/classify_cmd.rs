@@ -28,7 +28,7 @@ pub struct ClassifyArgs {
     /// signal (averaged spectrum).
     #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
     freq: Option<(f64, f64)>,
-    /// Longest automatic segment, s.
+    /// Longest segment analysed, s (a longer --t is cut to its most active stretch).
     #[arg(long = "max-segment", value_name = "SECONDS", default_value_t = 30.0)]
     max_segment: f64,
     /// Print the full result as JSON (with the feature vector and the tools' summaries).

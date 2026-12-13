@@ -9,7 +9,8 @@
 //!
 //! 1. **Selection** (K-2, [`select`]): explicit V / H markers win; without them the band of
 //!    the strongest signal and the most active stretch of at most
-//!    [`ClassifyParams::max_segment_s`] are chosen and reported. Non-finite samples count as 0.
+//!    [`ClassifyParams::max_segment_s`] are chosen and reported (a longer explicit V selection
+//!    is cut to its most active stretch of that length). Non-finite samples count as 0.
 //! 2. **Cheap features** ([`features`]): the averaged spectrum of the segment (noise floor,
 //!    in-band SNR, SP-1 occupied bandwidth, the active band holding 99 % of the power above the
 //!    floor, flatness, discrete lines and their share of the power, mirror symmetry about the
@@ -37,9 +38,11 @@
 //!    (`conf = s·(1 − κ·min(1, s_rival/s))`, `κ` ½ against an unrelated rival, ¼ against a
 //!    related one: FSK-2 / MSK, PSK / QAM, CP-OFDM / multitone, noise / noise-like). When the
 //!    best confidence is below [`UNKNOWN_BELOW`] the answer is **unknown**. A wrong class is
-//!    meant to stay at or below 0.45 (the B-2 rule): only the specific confirmations (a High
-//!    X^N line with ADP's Br, two AOF tones with a clock, a reliable CP triangle, a pulse
-//!    train PRF) give more.
+//!    meant to stay at or below 0.45 (the B-2 rule): a class without its specific
+//!    confirmation is capped at [`rules::GUESS_CAP`]; the confirmations are listed per class
+//!    in [`rules`] (ADP's clock agreeing with the X^N Br, two AOF tones with an ADP clock, a
+//!    reliable CP triangle, a PRF with gating or linear sweeps, a lone carrier, AM sidebands,
+//!    an in-band SNR below 1 dB for noise, a comb clocked on its envelope).
 
 pub mod features;
 pub mod rules;
@@ -52,9 +55,10 @@ use sa_dsp::progress::{Progress, stage};
 use serde::Serialize;
 
 pub use features::{Features, Occupied, SpecLine};
-pub use rules::UNKNOWN_BELOW;
+pub use rules::{GUESS_CAP, UNKNOWN_BELOW};
 
 use crate::measure::{self, AdpParams, LineKind};
+use crate::ofdm::OfdmReliability;
 use crate::ops::OpError;
 
 /// Longest fragment of ADP, s.
@@ -168,7 +172,8 @@ impl SignalClass {
 /// Parameters of [`classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ClassifyParams {
-    /// Longest automatic segment, s (K-2).
+    /// Longest segment analysed, s (K-2): the automatic one, and the most active stretch of
+    /// an explicit V selection that is longer.
     pub max_segment_s: f64,
 }
 
@@ -290,7 +295,7 @@ pub struct CtSummary {
     /// K = LG/LU.
     pub k: f64,
     /// ADP for OFDM: reliability (`Reliable` / `Weak` / `None`).
-    pub reliability: Option<String>,
+    pub reliability: Option<OfdmReliability>,
     /// ADP for OFDM: exact Br, Bd.
     pub br_exact: Option<f64>,
     /// ADP for OFDM: subcarrier spacing, Hz.
@@ -533,7 +538,11 @@ pub fn classify(
         )));
     }
     // 1. Selection (K-2).
-    let need_auto = explicit_band.is_none() || explicit_time.is_none();
+    // An explicit V selection longer than the longest segment is analysed on its most active
+    // `max_segment_s` (the features and tools hold the fragment in memory).
+    let max_len = (params.max_segment_s.max(1.0) * sr).ceil() as usize;
+    let too_long = explicit_time.is_some_and(|(a, b)| b - a > max_len);
+    let need_auto = explicit_band.is_none() || explicit_time.is_none() || too_long;
     let prof = if need_auto {
         Some(select::profile(sig, &stage(progress, 0.0, 0.05))?)
     } else {
@@ -567,6 +576,19 @@ pub fn classify(
         (None, None) => (full, false),
     };
     let (range, segment_auto) = match (explicit_time, &prof) {
+        (Some(r), Some(p)) if too_long => {
+            let s = select::choose_segment_in(p, Some(band), params.max_segment_s, r);
+            notes.push(format!(
+                "the selection {:.3}–{:.3} s is longer than {:.0} s: its most active stretch \
+                 {:.3}–{:.3} s is analysed",
+                r.0 as f64 / sr,
+                r.1 as f64 / sr,
+                params.max_segment_s,
+                s.range.0 as f64 / sr,
+                s.range.1 as f64 / sr
+            ));
+            (s.range, false)
+        }
         (Some(r), _) => (r, false),
         (None, Some(p)) => {
             let s = select::choose_segment(p, Some(band), params.max_segment_s);
@@ -628,6 +650,11 @@ pub fn classify(
     let abw = (sp.active_band.1 - sp.active_band.0).max(sp.ps.df);
     let env = features::envelope_part(&z, sr, abw, sp.noise_power, sp.snr_db);
     drop(z);
+    if env.kurtosis.is_nan() {
+        warnings.push(
+            "no power in the band (digital silence): the envelope features are undefined".into(),
+        );
+    }
     let feats = Features {
         duration_s: dur,
         sample_rate: sr,
@@ -801,6 +828,7 @@ pub fn classify(
     if run_ct {
         let t = Instant::now();
         let (csel, csecs) = head_sel(&frag, band, CT_MAX_S);
+        let mut adp_err: Option<String> = None;
         let ct = crate::ofdm::prepare(&frag, &csel, &stage(progress, 0.7, 0.72)).and_then(|pr| {
             let r = crate::ofdm::find_ct(
                 &pr.z,
@@ -819,7 +847,10 @@ pub fn classify(
                 {
                     Ok(a) => Some(a),
                     Err(OpError::Cancelled) => return Err(OpError::Cancelled),
-                    Err(_) => None,
+                    Err(OpError::Invalid(m)) => {
+                        adp_err = Some(m);
+                        None
+                    }
                 }
             } else {
                 None
@@ -827,6 +858,9 @@ pub fn classify(
             Ok(Some((c, adp)))
         });
         let ct = tool(&mut tools.skipped, "Find CT", ct)?.flatten();
+        if let Some(m) = adp_err {
+            tools.skipped.push(format!("ADP for OFDM: {m}"));
+        }
         timings.push(Timing {
             stage: "find_ct",
             ms: ms(t),
@@ -839,7 +873,7 @@ pub fn classify(
             br: c.br,
             shift: c.shift,
             k: c.k,
-            reliability: a.as_ref().map(|a| format!("{:?}", a.reliability)),
+            reliability: a.as_ref().map(|a| a.reliability),
             br_exact: a.as_ref().map(|a| a.br),
             shift_exact: a.as_ref().map(|a| a.shift),
             channels: a.as_ref().map(|a| a.channels),
@@ -865,7 +899,7 @@ pub fn classify(
     let ct_weak = tools
         .find_ct
         .as_ref()
-        .is_none_or(|c| c.reliability.as_deref() != Some("Reliable"));
+        .is_none_or(|c| c.reliability != Some(OfdmReliability::Reliable));
     let run_pseudo = !pulsed && abw >= CT_MIN_BW_HZ && (comb || (kc >= CT_MIN_KURTOSIS && ct_weak));
     if run_pseudo {
         let t = Instant::now();
