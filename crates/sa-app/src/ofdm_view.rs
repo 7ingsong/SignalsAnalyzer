@@ -3623,6 +3623,9 @@ fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
+/// Tester's Survey (O-8) / symbol stepping (O-37) tests: lead-ins, sessions, keys, edges.
+#[cfg(test)]
+mod o8_tester_tests;
 /// Survey (O-8), symbol stepping (O-37) and Centre on click (O-9) tests.
 #[cfg(test)]
 mod o8_tests;
