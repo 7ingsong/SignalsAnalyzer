@@ -1106,9 +1106,19 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     if let Some(t) = pilot_track_report(&ch, cp.offset_hz) {
         writeln!(
             out,
-            "Offset by the pilots: {:+.4} Hz (mean); over the record {:+.3}…{:+.3} Hz (blocks of \
+            "Offset by the pilots: {:+.4} Hz (mean{}); over the record {:+.3}…{:+.3} Hz (blocks of \
              {} symbols), first block {:+.3} Hz, last {:+.3} Hz",
-            t.mean_hz, t.min_hz, t.max_hz, t.block, t.first_hz, t.last_hz
+            t.mean_hz,
+            if t.rotation_known {
+                ""
+            } else {
+                ", set to the ADP offset: the grid rotation is not known"
+            },
+            t.min_hz,
+            t.max_hz,
+            t.block,
+            t.first_hz,
+            t.last_hz
         )?;
     }
     if let Some((n, s)) = ch.service {
@@ -1170,31 +1180,46 @@ fn pilots_text(ch: &ofdm::ChannelAnalysis) -> String {
 
 /// The dominant modulation; a 4-point constellation that stands still against the pilots is
 /// coherent QPSK.
+/// The dominant modulation; "(coherent, against the pilots)" when most of its channels were
+/// judged on the values with the pilot phase tracking removed (O-36).
 fn modulation_text(ch: &ofdm::ChannelAnalysis) -> String {
     match ch.dominant_modulation() {
-        Some(ofdm::channels::ChannelMod::Qpsk)
-            if !ch.pilots.is_empty() || ch.scattered.is_some() =>
-        {
-            "QPSK (coherent, against the pilots)".to_string()
+        Some(m) => {
+            use ofdm::channels::ChannelMod::{Bpsk, Psk8, Qam, Qpsk};
+            let of_m: Vec<_> = ch.modulation.iter().filter(|c| c.modulation == m).collect();
+            let tracked = of_m.iter().filter(|c| c.tracked).count();
+            let coherent = matches!(m, Bpsk | Qpsk | Psk8 | Qam);
+            if coherent && !of_m.is_empty() && 2 * tracked > of_m.len() {
+                let name = if m == Qpsk { "QPSK" } else { m.label() };
+                format!("{name} (coherent, against the pilots)")
+            } else {
+                m.label().to_string()
+            }
         }
-        Some(m) => m.label().to_string(),
         None => "?".to_string(),
     }
 }
 
-/// The pilot frequency track with the virtual shift `offset` added (absolute offsets).
+/// The pilot frequency track with the virtual shift `offset` added (absolute offsets). With
+/// the grid rotation unknown (the values then hold an unknown m·K·Br) the track is anchored
+/// at `offset`: its mean is `offset`, the blocks keep their differences from the mean.
 fn pilot_track_report(
     ch: &ofdm::ChannelAnalysis,
     offset: f64,
 ) -> Option<ofdm::channels::PilotFrequencyTrack> {
     let mut t = ch.pilot_frequency_track()?;
-    t.mean_hz += offset;
-    t.min_hz += offset;
-    t.max_hz += offset;
-    t.first_hz += offset;
-    t.last_hz += offset;
+    let add = if t.rotation_known {
+        offset
+    } else {
+        offset - t.mean_hz
+    };
+    t.mean_hz += add;
+    t.min_hz += add;
+    t.max_hz += add;
+    t.first_hz += add;
+    t.last_hz += add;
     for b in &mut t.blocks {
-        b.1 += offset;
+        b.1 += add;
     }
     Some(t)
 }

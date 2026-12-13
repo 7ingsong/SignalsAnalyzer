@@ -225,3 +225,85 @@ fn hfdvl_like_edge_cases() {
     assert!(ch.pilots.is_empty(), "{:?}", ch.pilots);
     assert!(ch.scattered.is_none(), "{:?}", ch.scattered);
 }
+
+/// `x` wrapped into `[−p/2, p/2)`.
+fn wrap(x: f64, p: f64) -> f64 {
+    (x + p / 2.0).rem_euclid(p) - p / 2.0
+}
+
+/// O-34: short selections of pilot-free modems (≈ 70 symbols) give no scattered pilots by
+/// chance (the coherence threshold grows with the number of tests and few pilot symbols;
+/// a structure of several carriers on a regular grid is required).
+#[test]
+fn short_pilot_free_fragments_have_no_scattered_pilots() {
+    for (name, p0, secs) in [
+        ("MIL-39", OfdmParams::mil39(8000.0), 1.7),
+        ("test2", OfdmParams::test2(), 1.1),
+        ("DRM-like", OfdmParams::drm(12000.0), 2.0),
+    ] {
+        for seed in 0..4u64 {
+            let mut p = p0.clone().with_duration(secs);
+            p.offset_hz = 1.3;
+            p.seed = 40 + seed;
+            let r = run(&prep(&p, 20.0, 50 + seed));
+            assert!(
+                r.ch.scattered.is_none(),
+                "{name} seed {seed}: {:?}",
+                r.ch.scattered
+            );
+        }
+    }
+}
+
+/// O-11/O-36 with the channels whole bins off the modem's grid (m ≠ 0, a rotation 2π·m·K
+/// per symbol): a DRM-like QPSK with continuous pilots, a wandering offset and an echo, moved
+/// by 47 Hz (m = 1, K = 1/9). The pilot track leaves the grid rotation out (its mean is
+/// the ADP offset) and the tracked values do not lose it twice: QPSK, not π/4-DQPSK.
+#[test]
+fn pilot_track_and_modulation_off_the_grid() {
+    let mut p = OfdmParams::drm(12000.0).with_duration(15.0);
+    p.modulation = OfdmModulation::Qpsk;
+    p.sync_every = 0;
+    p.wander = (0.3, 10.0);
+    p.echoes = vec![(1.0e-3, 0.3, 0.2)];
+    p.offset_hz = 47.0;
+    let r = run(&prep(&p, 20.0, 61));
+    let e = wrap(r.adp.offset_hz - 47.0, p.shift());
+    assert!(e.abs() < 0.05, "offset {} ({e})", r.adp.offset_hz);
+    assert_eq!(
+        r.ch.dominant_modulation(),
+        Some(ChannelMod::Qpsk),
+        "{:?}",
+        r.ch.modulation
+            .iter()
+            .map(|m| (m.bin, m.modulation, m.tracked))
+            .collect::<Vec<_>>()
+    );
+    let t = r.ch.pilot_frequency_track().expect("pilot track");
+    assert!(t.rotation_known, "{t:?}");
+    assert!(
+        (t.mean_hz + r.ch.params.offset_hz - r.adp.offset_hz).abs() < 0.05,
+        "track {t:?} vs ADP {}",
+        r.adp.offset_hz
+    );
+}
+
+/// O-11 with scattered pilots only and the channels whole bins off the grid (K = 1/4, m = −2,
+/// −1, +1: a rotation of π, ∓π/2 per symbol, beyond what the increments over a cycle of 3
+/// symbols resolve): the offset stays right and its uncertainty covers the error.
+#[test]
+fn scattered_only_offset_off_the_grid() {
+    for (off, seed) in [(76.0, 71u64), (38.5, 72), (-20.0, 73)] {
+        let mut p = burst(9600.0, 20.0, off, seed);
+        p.pilots.clear();
+        let r = run(&prep(&p, 15.0, seed + 10));
+        let e = wrap(r.adp.offset_hz - off, p.shift());
+        assert!(
+            e.abs() < 0.05 && e.abs() <= r.adp.offset_unc_hz.max(0.01),
+            "offset {off}: {} ± {} ({}), err {e}",
+            r.adp.offset_hz,
+            r.adp.offset_unc_hz,
+            r.adp.offset_method
+        );
+    }
+}

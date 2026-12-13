@@ -52,7 +52,8 @@ fn hfdvl_like_burst_cli() {
     assert!(o.contains("pilots: fixed on bin 81; scattered on"), "{o}");
     assert!(o.contains("cycle 3 symbols"), "{o}");
     assert!(o.contains("Scattered pilots: cycle 3"), "{o}");
-    assert!(o.contains("dominant modulation QPSK (coherent"), "{o}");
+    // QPSK; "(coherent, against the pilots)" only when the tracked values decided.
+    assert!(o.contains("dominant modulation QPSK"), "{o}");
     let pil: f64 = o
         .split("Offset by the pilots: ")
         .nth(1)

@@ -157,10 +157,16 @@ pub const PILOT_COHERENCE: f64 = 0.8;
 const MAX_SERVICE_PERIOD: usize = 16;
 /// Largest cycle of scattered pilots searched.
 pub const MAX_SCATTER_CYCLE: usize = 8;
-/// Coherence (lag = cycle) of a scattered pilot carrier's pilot symbols.
+/// Coherence (lag = cycle) of a scattered pilot carrier's pilot symbols (at least; raised
+/// with few pilot symbols and many tests, see `detect_scattered`).
 pub const SCATTER_COHERENCE: f64 = 0.7;
+/// Fewest pilot symbols per carrier for the scattered-pilot search.
+pub const SCATTER_MIN_SYMBOLS: usize = 24;
 /// Half width (symbols) of the window of the pilot phase tracking fits.
 const TRACK_HALF: usize = 4;
+/// Mean coherence of the tracked pilot values of a block of the pilot frequency track below
+/// which the block is left out.
+pub const TRACK_BLOCK_COHERENCE: f64 = 0.7;
 
 /// Signed bin of FFT index `i` of size `n` (`[−n/2, n/2)`, the upper half negative).
 #[inline]
@@ -652,12 +658,12 @@ pub(crate) fn occupancy_from(
                     occupied[a..=b].iter_mut().for_each(|o| *o = false);
                 }
             }
-            // The block's outer bins: one OCC_CLEAN_EDGE_STEP_DB under its inner neighbour and
-            // OCC_CLEAN_RUN_BELOW_DB + 1 under the median is the leakage / inter-symbol
-            // interference skirt of the block (a misaligned stretch of a long record), not a
-            // channel; a channel rolled off by a filter comes back through the edge extension
-            // below when its CP noise test passes. A bin next to the H band's edge (its outer
-            // neighbour out of the band) keeps its place: the band filter cut it.
+            // The block's outer bins: one OCC_CLEAN_EDGE_STEP_DB under its inner neighbour,
+            // OCC_CLEAN_RUN_BELOW_DB + 1 under the median and failing the CP noise test is the
+            // leakage / inter-symbol interference skirt of the block (a misaligned stretch of a
+            // long record), not a channel (an edge channel in a multipath notch still passes
+            // the noise test). A bin next to the H band's edge (its outer neighbour out of the
+            // band) keeps its place: the band filter cut it.
             if len >= 8 {
                 let nb = occupied.len();
                 let free = |o: Option<usize>| {
@@ -666,6 +672,7 @@ pub(crate) fn occupancy_from(
                 let skirt = |i: usize, j: usize| {
                     power_db[j] - power_db[i] >= OCC_CLEAN_EDGE_STEP_DB
                         && power_db[i] < med - OCC_CLEAN_RUN_BELOW_DB - 1.0
+                        && snr_ok.is_none_or(|v| !v[i].is_finite() || v[i] < OCC_SNR_MIN_DB)
                 };
                 if occupied[main.0 + 1] && free(main.0.checked_sub(1)) && skirt(main.0, main.0 + 1)
                 {
@@ -878,10 +885,14 @@ pub struct PilotTrack {
     pub b_ref: f64,
     /// Per-carrier residual phase `(bin, per symbol)`, rad; empty without dense pilots.
     pub residual: Vec<(i64, Vec<f64>)>,
+    /// Known grid rotation per symbol removed before the tracking
+    /// ([`ChannelParams::symbol_rotation`], 0 when unknown), rad: not in `alpha`, but in
+    /// [`Self::phase`].
+    pub rotation: f64,
 }
 
 impl PilotTrack {
-    /// Phase correction of bin `b` at symbol `k`, rad.
+    /// Phase correction of bin `b` at symbol `k` (the known grid rotation included), rad.
     pub fn phase(&self, k: usize, b: i64) -> f64 {
         let (Some(a), Some(s)) = (self.alpha.get(k), self.beta.get(k)) else {
             return 0.0;
@@ -892,12 +903,12 @@ impl PilotTrack {
             .find(|(rb, _)| *rb == b)
             .and_then(|(_, v)| v.get(k).copied())
             .unwrap_or(0.0);
-        a + s * (b as f64 - self.b_ref) + r
+        a + s * (b as f64 - self.b_ref) + r + self.rotation * k as f64
     }
 
     /// Mean residual frequency offset over symbols `a..b` at the symbol rate `br`, Hz: the
     /// least-squares slope of the phase of bin 0 (a timing drift turns bin b in proportion to
-    /// b, a frequency offset all bins alike).
+    /// b, a frequency offset all bins alike), the known grid rotation left out.
     pub fn frequency(&self, a: usize, b: usize, br: f64) -> Option<f64> {
         let b = b.min(self.alpha.len()).min(self.beta.len());
         if b < a + 2 {
@@ -917,6 +928,9 @@ impl PilotTrack {
 pub struct PilotFrequencyTrack {
     /// Mean over all symbols, Hz.
     pub mean_hz: f64,
+    /// The grid rotation 2π·m·K per symbol was known and is left out; otherwise all values
+    /// hold an unknown constant m·K·Br.
+    pub rotation_known: bool,
     /// Symbols per block.
     pub block: usize,
     /// `(first symbol, mean offset of the block, Hz)`.
@@ -1035,6 +1049,9 @@ pub struct ChannelId {
     pub kurtosis_se: f64,
     /// Values (symbols) the statistics are based on.
     pub values: usize,
+    /// The phase statistics are those of the values with the pilot phase tracking removed
+    /// ([`ChannelAnalysis::tracked_value`], O-36), not of the raw values.
+    pub tracked: bool,
 }
 
 /// SA's formation model of an OFDM signal (O-34; SA help item174/item241/item284): how the
@@ -1380,6 +1397,34 @@ pub(crate) fn lag_coherence(w: &[C64], lag: usize) -> (f64, f64) {
     (s.norm() / (w.len() - lag) as f64, s.arg() / lag as f64)
 }
 
+/// Scattered pilot carriers `(bin, phase, coherence)` of cycle `p` form a pilot structure:
+/// the phases that hold carriers hold similar numbers (max ≤ 2·min) and the carriers sit on
+/// a regular grid (≥ 70 % of the gaps between neighbouring carriers equal the commonest gap).
+fn scatter_structure(found: &[(i64, usize, f64)], p: usize) -> bool {
+    let mut sets = vec![0usize; p];
+    for f in found {
+        sets[f.1 % p] += 1;
+    }
+    let used: Vec<usize> = sets.into_iter().filter(|&n| n > 0).collect();
+    let lo = used.iter().copied().min().unwrap_or(0);
+    let hi = used.iter().copied().max().unwrap_or(0);
+    if lo == 0 || hi > 2 * lo {
+        return false;
+    }
+    let mut bins: Vec<i64> = found.iter().map(|f| f.0).collect();
+    bins.sort_unstable();
+    let gaps: Vec<i64> = bins.windows(2).map(|w| w[1] - w[0]).collect();
+    if gaps.is_empty() {
+        return false;
+    }
+    let common = gaps
+        .iter()
+        .map(|&g| gaps.iter().filter(|&&x| x == g).count())
+        .max()
+        .unwrap_or(0);
+    common * 10 >= gaps.len() * 7
+}
+
 fn unit_pow(v: C64, m: i32) -> C64 {
     let a = v.norm();
     if a > 0.0 {
@@ -1585,10 +1630,16 @@ impl ChannelAnalysis {
 
     /// Scattered pilots (O-34): for a cycle p = 2…[`MAX_SCATTER_CYCLE`] (the smallest that
     /// fits), the carriers whose symbols `k ≡ s (mod p)` for one phase s are coherent from one
-    /// pilot symbol to the next (lag p, insensitive to a drifting offset: ≥
-    /// [`SCATTER_COHERENCE`]) while the other phases are not (< 0.5: data). At least 2
-    /// carriers. Not searched when service symbols were found (all channels coherent in the
-    /// same symbols) or with fewer than 8 pilot symbols per carrier.
+    /// pilot symbol to the next (lag p, insensitive to a drifting offset) while the other
+    /// phases are not (< 0.5: data). The coherence threshold is the larger of
+    /// [`SCATTER_COHERENCE`] and the level that the n − 1 lag products of random phases exceed
+    /// by chance in fewer than 1 of 20 searches over all carriers and phases
+    /// (`√(ln(20·T)/(n − 1))`, T tests). The carriers found must form a structure: at least
+    /// max(3, 10 % of the channels), every phase of the cycle that holds carriers within a
+    /// factor 2 of the others' counts, and a regular bin spacing (≥ 70 % of the gaps equal to
+    /// the commonest gap). Not searched when service symbols were found (all channels
+    /// coherent in the same symbols) or with fewer than [`SCATTER_MIN_SYMBOLS`] pilot symbols
+    /// per carrier (short selections give chance hits).
     fn detect_scattered(&mut self) {
         if self.service.is_some() {
             return;
@@ -1609,13 +1660,17 @@ impl ChannelAnalysis {
                 )
             })
             .collect();
-        if cand.len() < 2 {
+        let need = 3usize.max(self.channel_bins.len().div_ceil(10));
+        if cand.len() < need {
             return;
         }
         for p in 2..=MAX_SCATTER_CYCLE {
-            if self.nsym / p < 9 {
+            let n = self.nsym / p;
+            if n < SCATTER_MIN_SYMBOLS {
                 break;
             }
+            let tests = (cand.len() * p) as f64;
+            let thr = SCATTER_COHERENCE.max(((20.0 * tests).ln() / (n - 1) as f64).sqrt());
             let mut found: Vec<(i64, usize, f64)> = Vec::new();
             for (b, w) in &cand {
                 let mut cs: Vec<(f64, usize)> = (0..p)
@@ -1625,20 +1680,21 @@ impl ChannelAnalysis {
                     })
                     .collect();
                 cs.sort_by(|x, y| y.0.total_cmp(&x.0));
-                if cs[0].0 >= SCATTER_COHERENCE && cs[1].0 < 0.5 {
+                if cs[0].0 >= thr && cs[1].0 < 0.5 {
                     found.push((*b, cs[0].1, cs[0].0));
                 }
             }
-            if found.len() >= 2 {
-                let mut c: Vec<f64> = found.iter().map(|f| f.2).collect();
-                c.sort_by(f64::total_cmp);
-                self.scattered = Some(ScatteredPilots {
-                    cycle: p,
-                    carriers: found.iter().map(|f| (f.0, f.1)).collect(),
-                    coherence: c[c.len() / 2],
-                });
-                return;
+            if found.len() < need || !scatter_structure(&found, p) {
+                continue;
             }
+            let mut c: Vec<f64> = found.iter().map(|f| f.2).collect();
+            c.sort_by(f64::total_cmp);
+            self.scattered = Some(ScatteredPilots {
+                cycle: p,
+                carriers: found.iter().map(|f| (f.0, f.1)).collect(),
+                coherence: c[c.len() / 2],
+            });
+            return;
         }
     }
 
@@ -1676,6 +1732,36 @@ impl ChannelAnalysis {
         }
         let bins: Vec<i64> = ps.iter().map(|p| p.0).collect();
         let b_ref = bins.iter().sum::<i64>() as f64 / bins.len() as f64;
+        // The known grid rotation (channels m bins off the modem's grid: 2π·m·K per symbol)
+        // and the continuous pilots' mean rotation are removed first, so that the increments
+        // of the scattered pilots over their cycle (and of the pilots at a rotation near π)
+        // stay unambiguous; the continuous pilots' rotation is added back to α at the end.
+        let rotation = self.params.symbol_rotation.unwrap_or(0.0);
+        let w_cont = {
+            let s: C64 = self
+                .pilots
+                .iter()
+                .flat_map(|p| {
+                    (1..nk).filter_map(move |k| {
+                        let (Some(a), Some(b)) = (self.value(k, p.bin), self.value(k - 1, p.bin))
+                        else {
+                            return None;
+                        };
+                        Some(c64(a) * c64(b).conj())
+                    })
+                })
+                .sum();
+            if s.norm() > 0.0 {
+                super::wrap(s.arg() - rotation, TAU)
+            } else {
+                0.0
+            }
+        };
+        let w0 = rotation + w_cont;
+        let value = |k: usize, b: i64| {
+            self.value(k, b)
+                .map(|v| c64(v) * C64::from_polar(1.0, -w0 * k as f64))
+        };
         let spread = bins.iter().any(|&b| b != bins[0]);
         // Weighted fit of y = a + c·(b − b_ref) over rows (b, y, w); c = 0 without spread.
         let fit = |rows: &[(f64, f64, f64)]| -> Option<(f64, f64)> {
@@ -1702,10 +1788,10 @@ impl ChannelAnalysis {
             let x = *b as f64 - b_ref;
             for w in ks.windows(2) {
                 let (k1, k2) = (w[0], w[1]);
-                let (Some(v1), Some(v2)) = (self.value(k1, *b), self.value(k2, *b)) else {
+                let (Some(v1), Some(v2)) = (value(k1, *b), value(k2, *b)) else {
                     continue;
                 };
-                let d = c64(v2) * c64(v1).conj();
+                let d = v2 * v1.conj();
                 if d.norm() <= 0.0 {
                     continue;
                 }
@@ -1738,12 +1824,8 @@ impl ChannelAnalysis {
                 let vals: Vec<(usize, C64)> = ks
                     .iter()
                     .filter_map(|&k| {
-                        self.value(k, *b).map(|v| {
-                            (
-                                k,
-                                c64(v) * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b)),
-                            )
-                        })
+                        value(k, *b)
+                            .map(|v| (k, v * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b))))
                     })
                     .collect();
                 let m: C64 = vals.iter().map(|v| v.1).sum();
@@ -1781,8 +1863,8 @@ impl ChannelAnalysis {
             let vals: Vec<C64> = ks
                 .iter()
                 .map(|&k| {
-                    self.value(k, *b).map_or(C64::new(0.0, 0.0), |v| {
-                        c64(v) * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b))
+                    value(k, *b).map_or(C64::new(0.0, 0.0), |v| {
+                        v * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b))
                     })
                 })
                 .collect();
@@ -1837,27 +1919,72 @@ impl ChannelAnalysis {
                 residual.push((b, v));
             }
         }
+        for (k, a) in alpha.iter_mut().enumerate() {
+            *a += w_cont * k as f64;
+        }
         Some(PilotTrack {
             alpha,
             beta,
             b_ref,
             residual,
+            rotation,
         })
     }
 
     /// O-36 frequency track of the pilots: the residual offset (bin 0's rotation, so a timing
     /// drift does not count) over the whole record and in blocks of about one second (Br
     /// symbols, at least 8) — a drifting offset (ionospheric Doppler) shows as a spread of
-    /// the blocks. `None` without pilot tracking.
+    /// the blocks. A block whose pilots are missing or not coherent after the tracking (a
+    /// preamble, a deep fade: fewer than 80 % of its pilot values at half their carrier's
+    /// median magnitude or more, or a mean coherence of the pilot carriers below
+    /// [`TRACK_BLOCK_COHERENCE`]) is left out. `None` without pilot tracking. Without the
+    /// grid rotation ([`ChannelParams::symbol_rotation`], from ADP) the values hold an
+    /// unknown constant m·K·Br (`rotation_known` false): only the changes over the record are
+    /// meaningful, and only with fixed pilots (`None` with scattered pilots alone: their
+    /// increments over a cycle alias when that rotation nears π/cycle).
     pub fn pilot_frequency_track(&self) -> Option<PilotFrequencyTrack> {
+        if self.params.symbol_rotation.is_none() && self.pilots.is_empty() {
+            return None;
+        }
         let t = self.track.as_ref()?;
         let br = self.sr / self.params.ls;
         let n = t.alpha.len();
         let mean_hz = t.frequency(0, n, br)?;
         let block = (br.round() as usize).max(8);
+        let ps = self.pilot_symbols();
+        // Median magnitude of every pilot carrier over the record.
+        let med: Vec<f64> = ps
+            .iter()
+            .map(|(b, ks)| {
+                let mut m: Vec<f64> = ks
+                    .iter()
+                    .filter_map(|&k| self.value(k, *b).map(|v| f64::from(v.norm())))
+                    .collect();
+                m.sort_by(f64::total_cmp);
+                m.get(m.len() / 2).copied().unwrap_or(0.0)
+            })
+            .collect();
+        let coherent = |a: usize, e: usize| {
+            let (mut sum, mut cnt, mut present, mut all) = (0.0f64, 0usize, 0usize, 0usize);
+            for ((b, ks), &md) in ps.iter().zip(&med) {
+                let v: Vec<C64> = ks
+                    .iter()
+                    .filter(|&&k| k >= a && k < e)
+                    .filter_map(|&k| self.tracked_value(k, *b).map(c64))
+                    .collect();
+                all += v.len();
+                present += v.iter().filter(|x| x.norm() >= 0.5 * md).count();
+                let mag: f64 = v.iter().map(|x| x.norm()).sum();
+                if v.len() >= 2 && mag > 0.0 {
+                    sum += v.iter().sum::<C64>().norm() / mag;
+                    cnt += 1;
+                }
+            }
+            cnt > 0 && sum / cnt as f64 >= TRACK_BLOCK_COHERENCE && present * 10 >= all * 8
+        };
         let blocks: Vec<(usize, f64)> = (0..n)
             .step_by(block)
-            .filter(|&a| a + block / 2 <= n)
+            .filter(|&a| a + block / 2 <= n && coherent(a, (a + block).min(n)))
             .filter_map(|a| t.frequency(a, (a + block).min(n), br).map(|f| (a, f)))
             .collect();
         let (min_hz, max_hz) = blocks
@@ -1869,6 +1996,7 @@ impl ChannelAnalysis {
         let last_hz = blocks.last().map_or(mean_hz, |b| b.1);
         Some(PilotFrequencyTrack {
             mean_hz,
+            rotation_known: self.params.symbol_rotation.is_some(),
             block,
             min_hz: if min_hz.is_finite() { min_hz } else { mean_hz },
             max_hz: if max_hz.is_finite() { max_hz } else { mean_hz },
@@ -2037,6 +2165,7 @@ impl ChannelAnalysis {
                 (abs_coh, abs_omega, rel_coh, rel4_phase)
             };
             let (mut abs_coh, mut abs_omega, mut rel_coh, mut rel4_phase) = phase_stats(&all);
+            let mut tracked = false;
             // With pilots, the values with the pilot phase tracking removed (O-36): a
             // drifting offset, a timing drift and fading turn the constellation of a coherent
             // modulation over a long record; the steadier of the two views is judged (the
@@ -2049,6 +2178,7 @@ impl ChannelAnalysis {
                 let best = |c: &[f64; 4]| c[1].max(c[2]).max(c[3]);
                 if best(&t.0) > best(&abs_coh) {
                     (abs_coh, abs_omega, rel_coh, rel4_phase) = t;
+                    tracked = true;
                 }
             }
             // Noise-aware statistics of the gain-normalised powers x_k = |v_k|²/G_k with the
@@ -2076,8 +2206,8 @@ impl ChannelAnalysis {
                 (f64::NAN, f64::NAN, f64::NAN)
             };
             // Known rotation per symbol (carrier off the grid): remove it from the M-th power
-            // rotations.
-            if let Some(r) = self.params.symbol_rotation {
+            // rotations (the tracked values are already without it).
+            if let Some(r) = self.params.symbol_rotation.filter(|_| !tracked) {
                 for (w, m) in abs_omega.iter_mut().zip([1.0, 2.0, 4.0, 8.0]) {
                     *w = super::wrap(*w - m * r, TAU);
                 }
@@ -2119,6 +2249,7 @@ impl ChannelAnalysis {
                 kurtosis,
                 kurtosis_se,
                 values: keep.len(),
+                tracked,
             });
         }
         self.modulation = out;
@@ -2642,9 +2773,14 @@ impl ChannelAnalysis {
     /// mean phases of 8 blocks of symbols. Unambiguous for `|Δ| < Br/(4M)` (the CP estimate is well
     /// inside). `None` if no M is coherent (≥ 0.15).
     ///
-    /// With a pilot track (O-36) its offset is used first; its uncertainty is widened to
-    /// cover the fixed pilots' own estimate when the two disagree (a track biased by a
-    /// timing drift it misreads must not give a confident wrong value).
+    /// With a pilot track (O-36) its offset is checked against this estimate from the
+    /// values (the fixed pilots, or the data channels' M-th power): when the two agree within
+    /// their combined uncertainty modulo the values' ambiguity Br/(2M), the more precise one
+    /// is used (the track with its uncertainty at least their difference, and with that M:
+    /// scattered pilots alone resolve the rotation only modulo 2π/cycle);
+    /// otherwise, or without a values' estimate and without fixed pilots, the values'
+    /// estimate is used (a track misled by aliased scattered increments or a misread timing
+    /// drift must not give a confident wrong value).
     pub fn fine_offset(&self) -> Option<FineOffset> {
         if self.nsym < 8 {
             return None;
@@ -2653,11 +2789,25 @@ impl ChannelAnalysis {
         let Some(mut f) = self.pilot_track_offset() else {
             return own;
         };
-        if let Some(o) = own.filter(|o| o.pilots) {
-            let br = self.sr / self.params.ls;
-            let d = (f.residual_hz - o.residual_hz + br / 2.0).rem_euclid(br) - br / 2.0;
-            f.uncertainty_hz = f.uncertainty_hz.max(d.abs() + o.uncertainty_hz / 2.0);
+        let Some(o) = own else {
+            return (!self.pilots.is_empty()).then_some(f);
+        };
+        let br = self.sr / self.params.ls;
+        let step = br / (2.0 * f64::from(o.m.max(1)));
+        let d = super::wrap(f.residual_hz - o.residual_hz, step);
+        let u = f.uncertainty_hz.hypot(o.uncertainty_hz);
+        if !d.is_finite() || d.abs() > u {
+            return Some(o);
         }
+        // Agreeing: the more precise of the two (the track under a drifting offset, the
+        // values' line fit under a steady one); the track's uncertainty is widened to cover
+        // the values' estimate.
+        if o.uncertainty_hz <= f.uncertainty_hz {
+            return Some(o);
+        }
+        f.uncertainty_hz = f.uncertainty_hz.max(d.abs());
+        f.m = o.m;
+        f.pilots = o.pilots || !self.pilots.is_empty();
         Some(f)
     }
 
@@ -2803,9 +2953,32 @@ impl ChannelAnalysis {
         let s_phi = 3.0 * (d2.iter().map(|d| d * d).sum::<f64>() / d2.len() as f64 / 6.0).sqrt();
         let km = (n - 1) as f64 / 2.0;
         let sxx: f64 = (0..n).map(|k| (k as f64 - km).powi(2)).sum();
-        let unc = (2.0 * s_phi / sxx.sqrt() * br / TAU).max(1e-4);
+        // The correlated part of the jitter (fading, the smoothing): as the values' estimate,
+        // the line through the mean phases of 8 blocks of symbols (95 %, Student t, 6 degrees
+        // of freedom).
+        let g = 8usize;
+        let per = n / g;
+        let blocks: Vec<(f64, f64, f64)> = (0..g)
+            .map(|i| {
+                let r = i * per..(i + 1) * per;
+                let m = per.max(1) as f64;
+                (
+                    r.clone().map(|k| k as f64).sum::<f64>() / m,
+                    r.map(|k| ph[k]).sum::<f64>() / m,
+                    1.0,
+                )
+            })
+            .collect();
+        let s_block = if per >= 2 {
+            super::adp::line_fit_pub(&blocks).map_or(0.0, |b| 2.45 * b.2)
+        } else {
+            0.0
+        };
+        let unc = (2.0 * s_phi / sxx.sqrt()).max(s_block).max(1e-4 * TAU / br) * br / TAU;
         Some(FineOffset {
-            residual_hz: slope * br / TAU,
+            // As the values' own estimate: the whole rotation per symbol, a known grid
+            // rotation included.
+            residual_hz: (slope + t.rotation) * br / TAU,
             uncertainty_hz: unc,
             m: 1,
             pilots: true,
@@ -3276,6 +3449,50 @@ mod tests {
         s2[66] = 5.0;
         let o = occupancy_from(p, 0, true, &inband, Some(&s2), false);
         assert_eq!(o.last_bin, 65);
+    }
+
+    /// O-30, a clean level split under multipath: the block of channels counts although the
+    /// CP noise test fails (ISI in the CP); a weak shelf apart from the block does not; an
+    /// outer skirt bin (4 dB under its neighbour, failing the noise test) does not, but an
+    /// edge channel in a multipath notch that passes the noise test does.
+    #[test]
+    fn clean_split_block_shelf_and_skirt() {
+        let n = 120;
+        let mut p = vec![-60.0f32; n];
+        let mut snr = vec![0.5f32; n];
+        for b in 9..=81 {
+            p[b] = -41.0 + 0.3 * ((b % 5) as f32 - 2.0);
+            snr[b] = 2.5; // ISI: most channels fail the CP test
+        }
+        // A shelf of a filter or a preamble beyond a gap.
+        p[89..=94].fill(-46.0);
+        // The skirt below the block.
+        p[8] = -45.8;
+        snr[8] = 1.5;
+        let inband = vec![true; n];
+        let o = occupancy_from(p.clone(), 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 81, 73), "{o:?}");
+        assert!(o.floor_db < -55.0, "{o:?}");
+        // The outer bin passes the noise test: an edge channel in a notch, kept.
+        snr[8] = 5.6;
+        let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (8, 81, 74), "{o:?}");
+    }
+
+    /// O-34: scattered pilot carriers form a structure (similar sets, a regular grid); a few
+    /// chance hits on random bins and phases do not.
+    #[test]
+    fn scatter_structure_needs_sets_and_a_grid() {
+        let grid: Vec<(i64, usize, f64)> =
+            (0..36).map(|i| (9 + 2 * i, i as usize % 3, 0.9)).collect();
+        assert!(scatter_structure(&grid, 3));
+        let chance = [(12, 7, 0.8), (31, 2, 0.8), (40, 7, 0.8), (77, 5, 0.8)];
+        assert!(!scatter_structure(&chance, 8));
+        // One phase holding most carriers.
+        let lopsided: Vec<(i64, usize, f64)> = (0..12)
+            .map(|i| (9 + 2 * i, usize::from(i == 0), 0.9))
+            .collect();
+        assert!(!scatter_structure(&lopsided, 3));
     }
 
     /// A whole-bin shift turns every channel by 2π·m·K per symbol. With the grid rotation

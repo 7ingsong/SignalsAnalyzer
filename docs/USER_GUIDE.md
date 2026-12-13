@@ -1275,11 +1275,17 @@ fixed on bin 81; scattered on 36 carriers, cycle 3 symbols` and a `Scattered pil
 with the sets; JSON `pilots`, `scattered`). With pilots, the phase of every symbol is tracked
 from them (common phase, a phase slope over the bins for a timing drift, and with dense pilots
 the phase of each carrier from its neighbouring pilot carriers), and the modulation is judged
-on the tracked values as well: a 4-point constellation that stands still against the pilots is
+on the tracked values as well: when most channels of the dominant class were judged on the
+tracked values (a 4-point constellation that stands still only against the pilots), it is
 reported as `QPSK (coherent, against the pilots)`. The pilots also give the offset over time:
 `Offset by the pilots: mean; over the record min…max (blocks of about 1 s)` (JSON
 `pilot_track`), which shows a drifting offset — a preamble tone measures the offset at the
-start of the burst only.
+start of the burst only. Blocks without coherent pilots (the preamble, a deep fade) are left
+out. When ADP could not tell how many whole bins the channels sit off the grid (the rotation
+per symbol is then unknown), the mean is set to the ADP offset (`set to the ADP offset`) and
+only the spread over the record is measured; with scattered pilots alone the line is then
+omitted. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
+few seconds may not show them).
 
 Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`; it prints
 a quality figure (the comb contrast) and says `WEAK / IMPLAUSIBLE`, with the reasons, when
