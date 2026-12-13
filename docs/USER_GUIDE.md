@@ -1287,13 +1287,13 @@ out. When ADP could not tell how many whole bins the channels sit off the grid (
 per symbol is then unknown), the mean is set to the ADP offset (`set to the ADP offset`) and
 only the spread over the record is measured; with scattered pilots alone the line is then
 omitted. When the fixed pilot and the pilot track give different offsets (a drifting offset, a
-faded or band-edge pilot) by more than twice their combined uncertainty, ADP warns (`the fixed
+faded or band-edge pilot) by more than their combined uncertainty (k = 2), ADP warns (`the fixed
 pilot and the pilot track differ by …`), keeps the one the CP value supports (else the fixed
-pilot) and widens the uncertainty to cover both. The fixed pilot's offset is corrected for the
+pilot) and widens the uncertainty to cover both (also when they agree). The fixed pilot's offset is corrected for the
 small timing drift left by the Br estimate (a phase slope over the bins growing from symbol to
 symbol), and that correction's own error is part of its uncertainty. With scattered pilots
 alone and the channels off the grid, the rotation per symbol is recovered from the pilots and
-the data (an odd cycle p), so the pilot tracking and a coherent QPSK still work. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
+the data (an odd cycle p; QPSK-like or π/4-DQPSK data; left unknown when ambiguous), so the pilot tracking and a coherent QPSK still work. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
 few seconds may not show them).
 
 Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`; it prints

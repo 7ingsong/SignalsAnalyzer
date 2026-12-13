@@ -98,7 +98,7 @@
 //! * **Matrix** (O-36): channels × symbols of amplitude (dB re. the median channel RMS),
 //!   absolute or relative phase.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use rustfft::{Fft, FftPlanner};
@@ -1512,6 +1512,30 @@ fn scatter_structure(found: &[(i64, usize, f64)], p: usize) -> bool {
     common * 10 >= gaps.len() * 7
 }
 
+/// O-36: the rotation per symbol, rad in (−π, π], from the scattered pilots' value `w_s`
+/// (known modulo 2π/p, p odd) and the data's 4th-power value `w_4` (`arg(Σ x_k⁴·x̄_{k−1}⁴)/4`,
+/// known modulo π/2) by the Chinese remainder theorem. Two hypotheses on the data: QPSK, BPSK,
+/// DQPSK (the rotation ≡ `w_4`) and π/4-DQPSK (its 4th power turns by π every symbol: ≡
+/// `w_4 − π/4`). Modulo π/2 the p candidates `w_s + 2πj/p` lie π/(2p) apart and the two
+/// hypotheses π/4 apart, so the (candidate, hypothesis) pairs are π/(4p) apart: the nearest
+/// pair is taken when it is within a third of that (5° for p = 3) and the runner-up at least
+/// twice as far; else `None` (an ambiguous or noisy combination: the rotation stays unknown).
+fn crt_rotation(w_s: f64, p: usize, w_4: f64) -> Option<f64> {
+    if p == 0 || p.is_multiple_of(2) {
+        return None;
+    }
+    let mut d: Vec<(f64, f64)> = Vec::with_capacity(2 * p);
+    for j in 0..p {
+        let c = super::wrap(w_s + TAU * j as f64 / p as f64, TAU);
+        for h in [w_4, w_4 - PI / 4.0] {
+            d.push((super::wrap(c - h, PI / 2.0).abs(), c));
+        }
+    }
+    d.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tol = PI / (4.0 * p as f64) / 3.0;
+    (d[0].0 <= tol && d[1].0 >= 2.0 * d[0].0).then_some(d[0].1)
+}
+
 fn unit_pow(v: C64, m: i32) -> C64 {
     let a = v.norm();
     if a > 0.0 {
@@ -1787,10 +1811,10 @@ impl ChannelAnalysis {
 
     /// Rotation per symbol of the channel values with scattered pilots alone and the grid
     /// rotation unknown (O-36), rad in (−π, π]: the scattered pilots' increments over their
-    /// cycle p give it modulo 2π/p, the data's 4th power from symbol to symbol modulo π/2;
-    /// for p prime to 4 (e.g. 3) the two fix it modulo 2π (the candidate of the p that is
-    /// nearest to the 4th-power value). `None` without scattered pilots, with p sharing a
-    /// factor with 4, or when the data's 4th power is not coherent (< 0.3).
+    /// cycle p give it modulo 2π/p, the data's 4th power from symbol to symbol modulo π/2
+    /// (QPSK-like) or π/2 off by π/4 (π/4-DQPSK); [`crt_rotation`] combines them. `None`
+    /// without scattered pilots, with an even p, when the data's 4th power is not coherent
+    /// (< 0.3) or the combination is ambiguous.
     fn scattered_rotation(&self) -> Option<f64> {
         let s = self.scattered.as_ref()?;
         let p = s.cycle.max(1);
@@ -1828,13 +1852,7 @@ impl ChannelAnalysis {
         if n4 == 0 || s4.norm() / (n4 as f64) < 0.3 {
             return None;
         }
-        let w_4 = s4.arg() / 4.0;
-        (0..p)
-            .map(|j| super::wrap(w_s + TAU * j as f64 / p as f64, TAU))
-            .min_by(|a, b| {
-                let d = |x: f64| super::wrap(x - w_4, TAU / 4.0).abs();
-                d(*a).total_cmp(&d(*b))
-            })
+        crt_rotation(w_s, p, s4.arg() / 4.0)
     }
 
     /// Pilot symbols of every pilot carrier: `(bin, symbols)` — the continuous pilots in every
@@ -2948,9 +2966,9 @@ impl ChannelAnalysis {
         if !d.is_finite() {
             return Some((o, None));
         }
-        // A disagreement: beyond twice the combined uncertainty (k = 2) — within it the
-        // two agree up to their noise — and beyond DISAGREE_FLOOR_HZ.
-        if d.abs() > (2.0 * u).max(DISAGREE_FLOOR_HZ) {
+        // A disagreement: beyond the combined uncertainty (both are k = 2 values, so is
+        // their root sum of squares) and beyond DISAGREE_FLOOR_HZ.
+        if d.abs() > u.max(DISAGREE_FLOOR_HZ) {
             // Scattered pilots alone (the values' estimate is the data's M-th power): the
             // track is the one that may alias; the values' estimate stands.
             if !(o.pilots && !self.pilots.is_empty()) {
@@ -2966,14 +2984,16 @@ impl ChannelAnalysis {
         }
         // Agreeing: the more precise of the two (the track under a drifting offset, the
         // values' line fit under a steady one); a pilot estimate's uncertainty is widened to
-        // cover the other (an M-th power estimate stands: the track may alias then).
+        // cover the other as in a disagreement (|d| + the smaller uncertainty: no jump at
+        // the threshold; an M-th power estimate stands: the track may alias then).
+        let w = d.abs() + f.uncertainty_hz.min(o.uncertainty_hz);
         if o.uncertainty_hz <= f.uncertainty_hz {
             if o.pilots && !self.pilots.is_empty() {
-                o.uncertainty_hz = o.uncertainty_hz.max(d.abs());
+                o.uncertainty_hz = o.uncertainty_hz.max(w);
             }
             return Some((o, None));
         }
-        f.uncertainty_hz = f.uncertainty_hz.max(d.abs());
+        f.uncertainty_hz = f.uncertainty_hz.max(w);
         f.m = o.m;
         f.pilots = o.pilots || !self.pilots.is_empty();
         Some((f, None))
@@ -3107,33 +3127,31 @@ impl ChannelAnalysis {
 }
 
 impl ChannelAnalysis {
-    /// Fine offset from the pilot phase tracking (O-11, O-36), with fixed or scattered pilots:
-    /// the least-squares slope of the phase of bin 0 (`α_k − β_k·b̄`) over all symbols — the
-    /// mean offset over the record, a timing drift (rotation ∝ bin) left out, unaffected by a
-    /// drifting offset (the pilots are followed symbol by symbol). Uncertainty (k = 2): the
-    /// slope's standard error for the white part of the phase jitter (from second differences,
-    /// × 3 for the ±[`TRACK_HALF`]-symbol smoothing of the track), at least 1e-4 Hz.
     /// Timing drift of the channel values `(rate, σ)`, rad per bin and symbol (LS off by ε
-    /// turns bin b by 2π·b·ε/LU per symbol): every pilot carrier's own rotation per symbol
-    /// after the track's common phase α_k (what is left is the drift's part, ∝ the bin; no
-    /// aliasing; the scattered pilots alone when there are at least 3), over its pilot symbols where the pilot is present (≥ half its median
-    /// magnitude: not the preamble), fitted over the bins (weighted least squares, σ of the
-    /// slope from the residuals). `None` without a track over several pilot bins or beyond
-    /// [`MAX_LS_STEP`] (not a timing drift).
-    fn timing_drift(&self) -> Option<(f64, f64)> {
+    /// turns bin b by 2π·b·ε/LU per symbol; the LS correction it implies is
+    /// `rate·LU/2π` samples per symbol): every pilot carrier's own rotation per symbol after
+    /// the track's common phase α_k (what is left is the drift's part, ∝ the bin; no
+    /// aliasing; the scattered pilots alone when there are at least 4), over its pilot
+    /// symbols where the pilot is present (≥ half its median magnitude: not the preamble),
+    /// fitted over the bins (weighted least squares). σ of the slope: from the residuals of
+    /// the fit, at least what the carriers' own phase noise (from their coherence) gives,
+    /// so that a fit through a few carriers is not taken as exact. `None` without a track,
+    /// with fewer than 4 pilot carriers of ≥ 8 products, or beyond [`MAX_LS_STEP`] (not a
+    /// timing drift).
+    pub fn timing_drift(&self) -> Option<(f64, f64)> {
         let t = self.track.as_ref()?;
         // The scattered pilots when there are any (the fixed pilots' estimate is then
         // corrected by carriers independent of it), else all pilots.
         let mut ps = self.pilot_symbols();
         let fixed: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
-        if ps.iter().filter(|p| !fixed.contains(&p.0)).count() >= 3 {
+        if ps.iter().filter(|p| !fixed.contains(&p.0)).count() >= 4 {
             ps.retain(|p| !fixed.contains(&p.0));
         }
         let first = ps.first()?.0;
         if t.alpha.len() < 16 || ps.iter().all(|p| p.0 == first) {
             return None;
         }
-        let rows: Vec<(f64, f64, f64)> = ps
+        let rows: Vec<(f64, f64, f64, f64)> = ps
             .iter()
             .filter_map(|(b, ks)| {
                 let u = |k: usize| {
@@ -3144,21 +3162,27 @@ impl ChannelAnalysis {
                     ks.iter().filter_map(|&k| u(k).map(|x| x.norm())).collect();
                 mags.sort_by(f64::total_cmp);
                 let med = mags.get(mags.len() / 2).copied().unwrap_or(0.0);
-                let (mut s, mut lag, mut cnt) = (C64::new(0.0, 0.0), 0.0f64, 0.0f64);
+                let (mut s, mut lag, mut cnt, mut mag) =
+                    (C64::new(0.0, 0.0), 0.0f64, 0.0f64, 0.0f64);
                 for w in ks.windows(2) {
                     if let (Some(a), Some(c)) = (u(w[1]), u(w[0]))
                         && a.norm() >= 0.5 * med
                         && c.norm() >= 0.5 * med
                     {
                         s += a * c.conj();
+                        mag += a.norm() * c.norm();
                         lag += (w[1] - w[0]) as f64;
                         cnt += 1.0;
                     }
                 }
-                (cnt >= 8.0 && s.norm() > 0.0).then(|| (*b as f64, s.arg() / (lag / cnt), cnt))
+                // The rate's own variance: the products' phase spread (from their mean
+                // coherence ρ, σ² ≈ −2·ln ρ) over the count, per symbol of lag.
+                let rho = (s.norm() / mag.max(1e-300)).clamp(1e-6, 1.0);
+                let var = (-2.0 * rho.ln()).max(1e-6) / cnt / (lag / cnt).powi(2);
+                (cnt >= 8.0 && s.norm() > 0.0).then(|| (*b as f64, s.arg() / (lag / cnt), cnt, var))
             })
             .collect();
-        if rows.len() < 3 {
+        if rows.len() < 4 {
             return None;
         }
         let sw: f64 = rows.iter().map(|r| r.2).sum();
@@ -3181,9 +3205,24 @@ impl ChannelAnalysis {
             / (rows.len() - 2).max(1) as f64
             / (sxx / sw * rows.len() as f64))
             .sqrt();
+        // The slope's standard error from the rows' own noise alone.
+        let iw: f64 = rows.iter().map(|r| 1.0 / r.3).sum();
+        let mxv = rows.iter().map(|r| r.0 / r.3).sum::<f64>() / iw;
+        let sxv: f64 = rows.iter().map(|r| (r.0 - mxv).powi(2) / r.3).sum();
+        let sigma = if sxv > 0.0 {
+            sigma.max(sxv.recip().sqrt())
+        } else {
+            sigma
+        };
         ((s * self.params.lu as f64 / TAU).abs() <= MAX_LS_STEP).then_some((s, sigma))
     }
 
+    /// Fine offset from the pilot phase tracking (O-11, O-36), with fixed or scattered pilots:
+    /// the least-squares slope of the phase of bin 0 (`α_k − β_k·b̄`) over all symbols — the
+    /// mean offset over the record, a timing drift (rotation ∝ bin) left out, unaffected by a
+    /// drifting offset (the pilots are followed symbol by symbol). Uncertainty (k = 2): the
+    /// slope's standard error for the white part of the phase jitter (from second differences,
+    /// × 3 for the ±[`TRACK_HALF`]-symbol smoothing of the track), at least 1e-4 Hz.
     fn pilot_track_offset(&self) -> Option<FineOffset> {
         if self.pilots.is_empty() && self.scattered.is_none() {
             return None;
@@ -3739,6 +3778,66 @@ mod tests {
         snr[8] = 5.6;
         let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
         assert_eq!((o.first_bin, o.last_bin, o.channels), (8, 81, 74), "{o:?}");
+    }
+
+    /// O-36: the rotation from the scattered pilots (mod 2π/3) and the data's 4th power
+    /// (mod π/2) under both data hypotheses; an ambiguous or noisy pair gives `None`.
+    #[test]
+    fn crt_rotation_hypotheses() {
+        let p = 3;
+        let near =
+            |a: Option<f64>, r: f64| a.is_some_and(|a| crate::ofdm::wrap(a - r, TAU).abs() < 1e-9);
+        for k in -12..=12 {
+            let r = crate::ofdm::wrap(0.27 * k as f64, TAU);
+            let w_s = crate::ofdm::wrap(r, TAU / 3.0);
+            // QPSK-like data: x⁴ turns by 4r.
+            let qpsk = crate::ofdm::wrap(4.0 * r, TAU) / 4.0;
+            assert!(near(crt_rotation(w_s, p, qpsk), r), "r {r}: QPSK");
+            // π/4-DQPSK: x⁴ turns by 4r + π.
+            let dq = crate::ofdm::wrap(4.0 * r + PI, TAU) / 4.0;
+            assert!(near(crt_rotation(w_s, p, dq), r), "r {r}: π/4-DQPSK");
+            // A small error (3°) in either still resolves it.
+            let e = 3f64.to_radians();
+            let got = crt_rotation(w_s + e / 3.0, p, dq - e);
+            assert!(
+                got.is_some_and(|a| crate::ofdm::wrap(a - r, TAU).abs() < 0.1),
+                "r {r}: {got:?}"
+            );
+        }
+        // Halfway between two pairs (7.5° off for p = 3): ambiguous.
+        assert_eq!(crt_rotation(0.0, 3, 7.5f64.to_radians()), None);
+        // Even cycles do not combine with the 4th power.
+        assert_eq!(crt_rotation(0.0, 4, 0.0), None);
+    }
+
+    /// O-11/O-36: the timing drift of a symbol length off by ε samples is measured from the
+    /// scattered pilots (2π·ε/LU rad per bin and symbol) with a σ that covers the error; with
+    /// fewer than 4 pilot carriers there is none.
+    #[test]
+    fn timing_drift_and_its_sigma() {
+        let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(15.0);
+        p.burst = None;
+        p.echoes = vec![(1.5e-3, 0.3, 0.3)];
+        let x = add_awgn(&ofdm(&p), 20.0, 5);
+        let z = analytic(&x, p.sample_rate);
+        for eps in [0.0, 0.004, -0.006] {
+            let c = ChannelParams::new(p.lu, p.lg, p.ls() as f64 + eps, p.lg as f64);
+            let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+            let (s, sigma) = a.timing_drift().expect("drift");
+            let want = TAU * eps / p.lu as f64;
+            assert!(sigma > 0.0 && sigma < 2e-5, "ε {eps}: σ {sigma}");
+            assert!(
+                (s.abs() - want.abs()).abs() <= 2.0 * sigma.max(1e-6),
+                "ε {eps}: rate {s:e}, want ±{want:e}, σ {sigma:e}"
+            );
+        }
+        // One fixed pilot only: no drift.
+        p.scattered.clear();
+        let x = add_awgn(&ofdm(&p), 20.0, 5);
+        let z = analytic(&x, p.sample_rate);
+        let c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        let a = analyze_channels(&z, p.sample_rate, true, &c, &sa_dsp::no_progress).unwrap();
+        assert_eq!(a.timing_drift(), None);
     }
 
     /// O-30: a weak bin two empty bins below the block (a noise peak or a preamble sidelobe
