@@ -787,17 +787,22 @@ spectrum agree when their carriers differ by at most 3 bins / N of each order. A
 orders whose greatest common divisor g has a line itself suggest PSK-g (X^8/X^16: PSK-8;
 X²/X⁴/X⁸: BPSK; g = 2 or an odd g needs three orders — an FSK tone gave X²/X⁴, X²/X⁶ and
 X³/X⁶); g = 4 is QPSK or QAM. Otherwise two or more agreeing multiples of 4 including X⁴ or
-X^12, without an X³ line, are the pattern of QAM (lines at N = 4, 8, 12, 16 only): n-Ary 4,
-"X^8/X^12 lines agree: probably QAM-16/32/64" when the equalized constellation agrees (as for
-the weak-line note), else "…: QAM-16/32/64 or QPSK". The carrier is the agreeing lines'
+X^12, without an X³ line, are the pattern of QAM (lines at N = 4, 8, 12, 16 only). The
+agreement is reported only when the equalized constellation at its carrier is QAM (as for
+the weak-line note): n-Ary 4, "X^8/X^12 lines agree: probably QAM-16/32/64". Lines of several
+orders also agree on the tones of an M-FSK (with h = 1 every tone is a line of every power),
+but its equalized constellation is a constant modulus; a PSK's is too, so the PSK-g patterns
+only keep a weak PSK-8 or BPSK from reading as QAM and are not reported themselves. A
+QAM-32 whose only agreeing lines are X^8/X^16 (the PSK-8 pattern) is reported as QAM when the
+equalized constellation is QAM. The carrier is the agreeing lines'
 carriers weighted by their precision; the confidence is always low, a clear line of any
 order wins, and lines a rule rejected or at both X² and X³ (a tone or a residual carrier)
 never count. The band must centre on the common carrier: at the Br of the reference order
 (its clock feature within 0.35·Br, else the spectral centroid within 0.15·Br), or a measured
 clock feature centred on it, or — without any Br — the centroid within 2 % of the power
 band, closer than an M-FSK's inner tones. Lines that agree on a sideline or on an FSK tone
-suggest nothing (noise, OFDM, FSK, MFSK, MSK and tone combs gave no agreement in a sweep of
-800 records). The reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
+suggest nothing (noise, OFDM, FSK, MFSK, MSK and tone combs gave no agreement in sweeps of
+about 1900 records, 1008 of them M-FSK with h = 0.5…2). The reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
 centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
 spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
 a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK

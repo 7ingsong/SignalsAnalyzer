@@ -156,10 +156,13 @@ fn agree(ns: &[u32]) -> Option<(u32, bool, Vec<u32>)> {
         .map(|a| (a.n_ary, a.qam, a.fitting))
 }
 
+/// A row of [`rule6_pattern_table`]: (orders, expected (n_ary, qam) or None).
+type PatternRow<'a> = (&'a [u32], Option<(u32, bool)>);
+
 #[test]
 fn rule6_pattern_table() {
     // (orders, expected (n_ary, qam) or None)
-    let table: &[(&[u32], Option<(u32, bool)>)] = &[
+    let table: &[PatternRow<'_>] = &[
         // g = 2 needs three orders.
         (&[2, 4], None),
         (&[2, 6], None),
@@ -374,6 +377,7 @@ fn bug_fsk16_50bd_short_iq_agreement_on_a_tone() {
 
 /// Outcome of one PSK / QAM run: `Some(err)` with the carrier error of an agreement, or a
 /// failure description.
+#[derive(Debug)]
 pub struct Outcome {
     pub agreed: bool,
     pub err_hz: f64,

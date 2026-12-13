@@ -1523,15 +1523,11 @@ pub struct AutoHarmonics {
 impl AutoHarmonics {
     /// The note after the suggested n-Ary: `" (first line at X^12: probably QAM)"`,
     /// `" (weak line: probably QAM)"`, for coincident lines `" (X^8/X^12 lines agree:
-    /// probably QAM-16/32/64)"` (without the equalizer's QAM evidence `"…: QAM-16/32/64 or
-    /// QPSK"`, for PSK `" (X^6/X^12 lines agree)"`), or empty.
+    /// probably QAM-16/32/64)"` (an agreement is reported only with the equalizer's QAM
+    /// evidence), or empty.
     pub fn qam_note(&self) -> String {
         if let Some(a) = &self.agreement {
-            return match (a.qam, self.qam_hint) {
-                (true, true) => format!(" ({} lines agree: probably QAM-16/32/64)", a.label()),
-                (true, false) => format!(" ({} lines agree: QAM-16/32/64 or QPSK)", a.label()),
-                (false, _) => format!(" ({} lines agree)", a.label()),
-            };
+            return format!(" ({} lines agree: probably QAM-16/32/64)", a.label());
         }
         match (self.qam_hint, self.order) {
             (true, Some(12)) => " (first line at X^12: probably QAM)",
@@ -2107,6 +2103,63 @@ fn auto_with_finite(
     } else {
         None
     };
+    // The equalized constellation at the carrier and the Br candidates ([`evidence_brs`]):
+    // the most compact result (lowest `E|y|⁴`), and whether no candidate fitted the carrier.
+    let evidence_at =
+        |fc: f64, r: &HarmonicsResult| -> Result<(Option<QamEvidence>, bool), OpError> {
+            let brs = evidence_brs(&plain, rules.known, rules.br(r), fc);
+            let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed))
+                .clamp(ORDERS_PROGRESS_END, 0.99);
+            let k = brs.len().max(1) as f32;
+            let mut best: Option<QamEvidence> = None;
+            for (i, &b) in brs.iter().enumerate() {
+                let a = from + (1.0 - from) * i as f32 / k;
+                let z = from + (1.0 - from) * (i + 1) as f32 / k;
+                match qam_evidence(sig, sel, fc, b, &stage(progress, a, z)) {
+                    Ok(e) => {
+                        if best.is_none_or(|x| e.k4 < x.k4) {
+                            best = Some(e);
+                        }
+                    }
+                    Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                    // Too short for the equalizer: no evidence.
+                    Err(_) => {}
+                }
+            }
+            Ok((best, brs.is_empty()))
+        };
+    // An agreement is reported only when the equalized constellation is QAM ([`QamEvidence::
+    // is_qam`]): lines of several orders also agree on the tones of an M-FSK (h = 1: each tone
+    // is a line of every power; h = 0.5…2 too), whose equalized constellation is a constant
+    // modulus (`E|y|⁴` 1.00…1.03 against 1.30…1.35 for QAM-16/32). The PSK-g patterns only
+    // keep a weak PSK-8 / BPSK from reading as QAM; their constant modulus is the FSK's, so
+    // they are never reported. X^8/X^16 alone (QAM-32 without its X⁴ / X^12 lines, else
+    // PSK-8) is checked too: QAM evidence makes it the QAM pattern.
+    let mut agreement_evidence = None;
+    let agreement = match agreement {
+        Some(a) if a.qam || a.n_ary == 8 => {
+            let r = cache
+                .borrow()
+                .iter()
+                .find(|(n, _)| *n == a.reference)
+                .map(|(_, r)| std::rc::Rc::clone(r));
+            match r {
+                Some(r) => match evidence_at(a.carrier, &r)? {
+                    (Some(e), false) if e.is_qam() => {
+                        agreement_evidence = Some(e);
+                        Some(Agreement {
+                            n_ary: 4,
+                            qam: true,
+                            ..a
+                        })
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        }
+        _ => None,
+    };
     if let Some(a) = &agreement {
         chosen = cache
             .borrow()
@@ -2133,28 +2186,12 @@ fn auto_with_finite(
     // constellation decides.
     let mut qam_off_centre = false;
     let qam_evidence = match (qam_line, fc, chosen.as_ref()) {
+        // The agreement was checked at its carrier already.
+        _ if agreement.is_some() => agreement_evidence,
         (true, Some(fc), Some(r)) => {
-            let brs = evidence_brs(&plain, rules.known, rules.br(r), fc);
-            qam_off_centre = brs.is_empty();
-            let from = f32::from_bits(reached.load(std::sync::atomic::Ordering::Relaxed))
-                .clamp(ORDERS_PROGRESS_END, 0.99);
-            let k = brs.len().max(1) as f32;
-            let mut best: Option<QamEvidence> = None;
-            for (i, &b) in brs.iter().enumerate() {
-                let a = from + (1.0 - from) * i as f32 / k;
-                let z = from + (1.0 - from) * (i + 1) as f32 / k;
-                match qam_evidence(sig, sel, fc, b, &stage(progress, a, z)) {
-                    Ok(e) => {
-                        if best.is_none_or(|x| e.k4 < x.k4) {
-                            best = Some(e);
-                        }
-                    }
-                    Err(OpError::Cancelled) => return Err(OpError::Cancelled),
-                    // Too short for the equalizer: no evidence.
-                    Err(_) => {}
-                }
-            }
-            best
+            let (e, off) = evidence_at(fc, r)?;
+            qam_off_centre = off;
+            e
         }
         _ => None,
     };
@@ -2227,7 +2264,9 @@ pub struct Agreement {
     pub fitting: Vec<u32>,
     /// Carrier (Hz): the agreeing lines' carriers weighted by their precision (`1/tol²`).
     pub carrier: f64,
-    /// Suggested n-Ary (4 for the QAM pattern, else the orders' greatest common divisor).
+    /// Suggested n-Ary: 4 for the QAM pattern, else the orders' greatest common divisor
+    /// ([`coincident_lines`]). [`auto`] reports only the QAM pattern with the equalizer's QAM
+    /// evidence (n-Ary 4; an X^8/X^16 PSK-8 pattern with QAM evidence too).
     pub n_ary: u32,
     /// The QAM pattern: n-Ary 4 from at least two multiples of 4 (QAM-16/32/64 have lines at
     /// N = 4, 8, 12, 16 only, cross QAM-32 a very weak one at 4), with X⁴ or X^12 among
