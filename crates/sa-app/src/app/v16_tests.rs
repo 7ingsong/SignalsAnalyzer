@@ -325,6 +325,33 @@ fn v16_double_click_hide_show_undo_session() {
     assert_eq!(r.marks(id), hidden);
     r.double_click(c);
     assert_eq!(r.marks(id), shown_wf);
+    // Hidden in VMW (V, H and rows), a new V pair dragged in the WaveForm mode drops them
+    // all: the next double-clicks hide and show only the new pair.
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(800, 1000);
+    r.commit();
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    r.wave(id).set_vmw_mode(false);
+    r.frames(3);
+    let pr = r.wave(id).plot_rect();
+    let y = pr.top() + 0.5 * pr.height();
+    r.drag(
+        Pos2::new(pr.left() + 0.3 * pr.width(), y),
+        Pos2::new(pr.left() + 0.6 * pr.width(), y),
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    let new_pair = r.marks(id);
+    assert!(new_pair.0.is_some(), "a new V pair: {new_pair:?}");
+    assert_eq!(new_pair.2, None, "the rows stay hidden");
+    r.double_click(pc);
+    assert_eq!(r.marks(id), hidden, "the new pair hidden");
+    r.double_click(pc);
+    assert_eq!(
+        r.marks(id),
+        new_pair,
+        "only the new pair comes back, not the old rows"
+    );
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
     assert!(q.a.errors.is_empty(), "{:?}", q.a.errors);
     let _ = std::fs::remove_dir_all(&d);

@@ -2605,6 +2605,12 @@ impl VmwPanel {
         self.mdrag = None;
     }
 
+    /// New markers were set in the WaveForm mode (V-16): the hidden row markers do not come
+    /// back.
+    pub fn drop_hidden(&mut self) {
+        self.rstash = None;
+    }
+
     /// Whether the WF window holds hidden V markers (V-16, every frame before
     /// [`VmwPanel::ui`]): `As time` stays on while they are hidden.
     pub fn set_v_hidden(&mut self, hidden: bool) {

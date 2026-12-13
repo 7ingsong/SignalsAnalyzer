@@ -1078,6 +1078,15 @@ impl WaveView {
         }
     }
 
+    /// New markers (a drag in the WaveForm mode): a double-click no longer brings back the
+    /// hidden ones — the V / H markers nor the VMW row markers hidden with them (V-16).
+    fn drop_hidden(&mut self) {
+        self.h_stash = None;
+        if let Some(v) = self.vmw.as_mut() {
+            v.drop_hidden();
+        }
+    }
+
     /// Double-click in the VMW raster (V-16): this window's markers off — the V markers, the
     /// window's H pair (not drawn in VMW, it is the same window) and the VMW row markers
     /// (V-12) — again: back on, as [`Self::toggle_markers`] (a locked V marker comes back
@@ -1211,7 +1220,7 @@ impl WaveView {
         if let Some(d) = started {
             self.h_drag = Some(d);
             // New markers: a double-click no longer brings back the old ones.
-            self.h_stash = None;
+            self.drop_hidden();
         }
         let Some(d @ (MDrag::H(_) | MDrag::MoveH { .. } | MDrag::Pan)) = self.h_drag else {
             return false;
@@ -2540,7 +2549,7 @@ impl WaveView {
             {
                 let at = s_of(pp.x);
                 // New markers: a double-click no longer brings back the old ones.
-                self.h_stash = None;
+                self.drop_hidden();
                 let one = |fixed| Drag { fixed, both: None };
                 // As in SA a marker is grabbed only by its ▼ triangle (U-13): the top band of
                 // the triangles is a time scale (U-5) — on a triangle that marker moves,
@@ -2579,7 +2588,7 @@ impl WaveView {
                 }
                 self.h_drag = match self.drag {
                     Some(Drag { fixed, both: None }) if rect_drag => {
-                        self.h_stash = None;
+                        self.drop_hidden();
                         Some(MDrag::Rect {
                             s0: fixed,
                             f0: self.hist.fixed_value().unwrap_or(Self::h_value(ym, pp.y)),
