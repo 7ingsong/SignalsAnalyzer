@@ -19,13 +19,26 @@
 //!   bin up to 3 bins away (coherence ≥ 0.5) is leakage, not a channel. Without a noise
 //!   estimate (CP < 3 samples) or when it finds nothing (a badly wrong virtual shift), the two
 //!   clusters (Otsu) of the in-band levels are split when their means differ by ≥ 4.5 dB and
-//!   the high cluster holds ≥ 10 % of the bins of an H band.
+//!   the high cluster holds ≥ 10 % of the bins of an H band. When that split is clean (means
+//!   ≥ [`OCC_CLEAN_GAP_DB`] apart, the channel cluster compact) its channels
+//!   ([`OCC_CLEAN_SPREAD_DB`]) count even with a noise estimate (multipath echoes fill the CP difference with the
+//!   previous symbol, which fails most channels of a clean HF record); the noise test then
+//!   only adds bins. A short weak run apart from the block (a filter or preamble shelf) and
+//!   a weak outer skirt bin of the block are dropped. The floor is the measured noise of the
+//!   empty bins.
 //! * **Constellations** (O-31, O-32): absolute values, or relative `vₖ·v*ₖ₋₁/|vₖ₋₁|`
 //!   (differential, consecutive symbols), for every `Each`-th symbol starting at `Start+`;
 //!   normalized by the channel RMS.
 //! * **Pilots**: a channel whose (unit-magnitude) values are coherent up to a constant
 //!   rotation per symbol: `max_ω |Σ e^{j(arg vₖ − ωk)}|/n ≥ 0.8` (ω by a zero-padded FFT, so a
-//!   residual frequency offset does not hide pilots). **Service symbols**: the smallest N ≤ 16
+//!   residual frequency offset does not hide pilots), or from symbol to symbol
+//!   `|Σ uₖ·u*ₖ₋₁|/n ≥ 0.8` (a drifting offset). **Scattered pilots**
+//!   ([`ScatteredPilots`]): the smallest cycle p ≤ 8 for which ≥ 2 carriers are coherent at
+//!   one phase s (`k ≡ s mod p`, lag p ≥ 0.7, other phases < 0.5). **Phase tracking**
+//!   ([`PilotTrack`], O-36): with pilots, the common phase and the slope over the bins per
+//!   symbol, and with dense pilots each carrier's phase from its neighbours; the modulation
+//!   statistics are taken on the raw and the tracked values (the steadier view counts).
+//!   **Service symbols**: the smallest N ≤ 16
 //!   and offset s for which the symbols `k ≡ s (mod N)` are coherent on most data channels
 //!   (Each = N, Start+ = s shows them as single points).
 //! * **Sync to pilot** (O-33): the rotation ω of a pilot, less the grid rotation `2π·m·K`
@@ -107,6 +120,21 @@ pub const OCC_MIN_GAP_DB: f32 = 4.5;
 /// band-limited noise of a real record is ≈ 1.3 dB low; up to 2.5 dB next to SR/2) with a
 /// scatter of ≈ 0.45 dB; a channel at 1.5 dB SNR reads ≈ 5 dB.
 pub const OCC_SNR_MIN_DB: f32 = 4.0;
+/// A level split is clean (its channel cluster counts even where the CP-based noise test
+/// fails, see [`occupancy`]) when the cluster means differ by at least this much (dB)…
+pub const OCC_CLEAN_GAP_DB: f32 = 9.0;
+/// …and the channel cluster's robust spread is at most this much (dB); its channels are then
+/// the bins within max([`OCC_CLEAN_BELOW_DB`], 4 × the spread) of its median.
+pub const OCC_CLEAN_SPREAD_DB: f32 = 3.0;
+/// See [`OCC_CLEAN_SPREAD_DB`].
+pub const OCC_CLEAN_BELOW_DB: f32 = 6.0;
+/// Bins between two runs of a clean split's block that still join them.
+const OCC_CLEAN_RUN_GAP: usize = 3;
+/// A short run apart from a clean split's block, every bin this far under the block's
+/// median, is not channels (see [`occupancy_from`]).
+const OCC_CLEAN_RUN_BELOW_DB: f32 = 3.0;
+/// Step under its inner neighbour of a clean block's outer bin that marks the block's skirt.
+const OCC_CLEAN_EDGE_STEP_DB: f32 = 3.0;
 
 /// Edge extension of the occupied run (see [`occupancy`]): SNR over the measured noise (dB),
 /// largest drop from the occupied neighbour (dB), largest depth below the level (dB).
@@ -127,6 +155,12 @@ const DC_SPAN_MIN: i64 = 32;
 pub const PILOT_COHERENCE: f64 = 0.8;
 /// Largest period of service symbols searched.
 const MAX_SERVICE_PERIOD: usize = 16;
+/// Largest cycle of scattered pilots searched.
+pub const MAX_SCATTER_CYCLE: usize = 8;
+/// Coherence (lag = cycle) of a scattered pilot carrier's pilot symbols.
+pub const SCATTER_COHERENCE: f64 = 0.7;
+/// Half width (symbols) of the window of the pilot phase tracking fits.
+const TRACK_HALF: usize = 4;
 
 /// Signed bin of FFT index `i` of size `n` (`[−n/2, n/2)`, the upper half negative).
 #[inline]
@@ -536,6 +570,27 @@ pub(crate) fn occupancy_from(
     // the bins in the high cluster separates boosted pilots from the data channels, not
     // channels from noise.
     let pilots_only = banded && hi_count * 10 < sorted.len();
+    // A clean level split: the clusters' means ≥ OCC_CLEAN_GAP_DB apart and the channel
+    // cluster compact (robust spread σ = 1.48·MAD ≤ OCC_CLEAN_SPREAD_DB). The block of
+    // channels it finds — the bins within max(OCC_CLEAN_BELOW_DB, 4σ) of the cluster's median
+    // (not the bins of a roll-off or a noise shelf next to the band, which the Otsu split may
+    // put on either side) — is then counted whatever the CP-based noise test says: multipath
+    // (echoes longer than the part of the CP the noise windows leave free) fills the CP
+    // difference with inter-symbol interference, which fails most channels of a clean
+    // multipath record (the synthetic HF-modem burst of the m6_hfdvl_like tests).
+    let clean: Option<(f32, f32)> = match (split, means) {
+        (Some(t), Some((m0, m1))) if m1 - m0 >= OCC_CLEAN_GAP_DB && !pilots_only => {
+            let hi: Vec<f32> = sorted.iter().copied().filter(|&v| v > t).collect();
+            let med = hi[hi.len() / 2];
+            let mut dev: Vec<f32> = hi.iter().map(|v| (v - med).abs()).collect();
+            dev.sort_by(f32::total_cmp);
+            let sigma = 1.48 * dev[dev.len() / 2];
+            (sigma <= OCC_CLEAN_SPREAD_DB)
+                .then(|| (med - (4.0 * sigma).max(OCC_CLEAN_BELOW_DB), med))
+        }
+        _ => None,
+    };
+    let clean_thr = clean.map(|c| c.0);
     let (floor_db, thr) = match (split, means) {
         (Some(t), Some((m0, m1))) if m1 - m0 >= OCC_MIN_GAP_DB && !pilots_only => {
             let margin = ((m1 - m0) / 3.0).min(3.0);
@@ -564,11 +619,63 @@ pub(crate) fn occupancy_from(
         let edge = real && (b == 0 || b == power_db.len() as i64 / 2);
         let above = match snr_ok {
             // Against the measured noise floor (not two signal levels): boosted pilots in a
-            // tight H band do not hide the data channels.
-            Some(v) => v[i] >= OCC_SNR_MIN_DB && power_db[i] > level_db - OCC_BELOW_LEVEL_DB,
+            // tight H band do not hide the data channels. A clean level split still counts
+            // every bin of its channel cluster (the noise test can only add bins then).
+            Some(v) => {
+                (v[i] >= OCC_SNR_MIN_DB && power_db[i] > level_db - OCC_BELOW_LEVEL_DB)
+                    || clean_thr.is_some_and(|c| power_db[i] > c.max(thr))
+            }
             None => power_db[i] > thr,
         };
         occupied[i] = above && (!edge || power_db[i] > level_db - 6.0);
+    }
+    // A clean split's block is one run of channels: a short run apart from it (≥
+    // OCC_CLEAN_RUN_GAP empty bins away, shorter than a quarter of the main run) whose bins all
+    // stay OCC_CLEAN_RUN_BELOW_DB under the block's median is a shelf of the receiver's filter
+    // or of a preamble, not channels (a sync or Doppler tone beside the block sits at the
+    // channels' level or above and is kept).
+    if let Some((_, med)) = clean {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in (0..occupied.len()).filter(|&i| occupied[i]) {
+            match runs.last_mut() {
+                Some(r) if i - r.1 <= OCC_CLEAN_RUN_GAP => r.1 = i,
+                _ => runs.push((i, i)),
+            }
+        }
+        if let Some(&main) = runs.iter().max_by_key(|r| r.1 - r.0) {
+            let len = main.1 - main.0 + 1;
+            for &(a, b) in &runs {
+                let weak = (a..=b)
+                    .filter(|&i| occupied[i])
+                    .all(|i| power_db[i] < med - OCC_CLEAN_RUN_BELOW_DB);
+                if (a, b) != main && (b - a + 1) * 4 < len && weak {
+                    occupied[a..=b].iter_mut().for_each(|o| *o = false);
+                }
+            }
+            // The block's outer bins: one OCC_CLEAN_EDGE_STEP_DB under its inner neighbour and
+            // OCC_CLEAN_RUN_BELOW_DB + 1 under the median is the leakage / inter-symbol
+            // interference skirt of the block (a misaligned stretch of a long record), not a
+            // channel; a channel rolled off by a filter comes back through the edge extension
+            // below when its CP noise test passes. A bin next to the H band's edge (its outer
+            // neighbour out of the band) keeps its place: the band filter cut it.
+            if len >= 8 {
+                let nb = occupied.len();
+                let free = |o: Option<usize>| {
+                    o.is_some_and(|o| o < nb && inband.get(o).copied().unwrap_or(true))
+                };
+                let skirt = |i: usize, j: usize| {
+                    power_db[j] - power_db[i] >= OCC_CLEAN_EDGE_STEP_DB
+                        && power_db[i] < med - OCC_CLEAN_RUN_BELOW_DB - 1.0
+                };
+                if occupied[main.0 + 1] && free(main.0.checked_sub(1)) && skirt(main.0, main.0 + 1)
+                {
+                    occupied[main.0] = false;
+                }
+                if occupied[main.1 - 1] && free(Some(main.1 + 1)) && skirt(main.1, main.1 - 1) {
+                    occupied[main.1] = false;
+                }
+            }
+        }
     }
     // Roll-off at the band edges: a bin next to the occupied run that is clearly above its
     // measured noise (≥ EDGE_EXT_SNR_DB; noise-only bins read 1–1.5 ± 0.45 dB) and at most EDGE_EXT_STEP_DB below its occupied
@@ -603,15 +710,24 @@ pub(crate) fn occupancy_from(
             }
         }
     }
+    // Floor: the measured noise of the empty bins (inside the channels the CP difference also
+    // holds inter-symbol interference under multipath, which raises the floor towards the
+    // channels); with fewer than 3 empty bins, of all bins.
     let floor_db = match snr_ok {
         Some(v) => {
-            let mut f: Vec<f32> = consider
-                .iter()
-                .filter(|&&i| v[i].is_finite())
-                .map(|&i| power_db[i] - v[i])
-                .collect();
-            f.sort_by(f32::total_cmp);
-            f.get(f.len() / 2).copied().unwrap_or(floor_db)
+            let noise = |empty: bool| {
+                let mut f: Vec<f32> = consider
+                    .iter()
+                    .filter(|&&i| v[i].is_finite() && (!empty || !occupied[i]))
+                    .map(|&i| power_db[i] - v[i])
+                    .collect();
+                f.sort_by(f32::total_cmp);
+                (f.len(), f.get(f.len() / 2).copied())
+            };
+            match noise(true) {
+                (n, Some(m)) if n >= 3 => m,
+                _ => noise(false).1.unwrap_or(floor_db),
+            }
         }
         None => floor_db,
     };
@@ -712,6 +828,107 @@ pub struct Pilot {
     pub phase: f64,
     /// Level relative to the median data channel, dB.
     pub boost_db: f64,
+}
+
+/// Scattered pilots (O-34): carriers that carry a constant value in every `cycle`-th symbol
+/// only (data in the others), each with its own phase in the cycle — e.g. three interleaved
+/// sets of carriers taking turns, cycle 3.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScatteredPilots {
+    /// Cycle p of the pilot symbols, symbols.
+    pub cycle: usize,
+    /// `(bin, s)`: the carrier's pilot symbols are `k ≡ s (mod cycle)`, `k` counted from the
+    /// first analysed symbol.
+    pub carriers: Vec<(i64, usize)>,
+    /// Median coherence of the carriers' pilot symbols at lag `cycle`.
+    pub coherence: f64,
+}
+
+impl ScatteredPilots {
+    /// Number of carriers in each phase `0…cycle−1` of the cycle (the sets A, B, C…).
+    pub fn set_sizes(&self) -> Vec<usize> {
+        let mut n = vec![0; self.cycle.max(1)];
+        for &(_, s) in &self.carriers {
+            if let Some(x) = n.get_mut(s) {
+                *x += 1;
+            }
+        }
+        n
+    }
+
+    /// Symbol `k` of carrier `b` is a pilot symbol.
+    pub fn is_pilot(&self, b: i64, k: usize) -> bool {
+        self.carriers
+            .iter()
+            .any(|&(cb, s)| cb == b && k % self.cycle.max(1) == s)
+    }
+}
+
+/// Phase tracking by the pilots (O-36): per symbol, the common phase `α_k` and the phase
+/// slope over the bins `β_k` (timing drift) fitted to all pilots, and with dense pilots (a
+/// pilot carrier within 2 bins on both sides) a per-carrier residual from the neighbouring
+/// pilot carriers (frequency-selective fading). See [`ChannelAnalysis::tracked_value`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PilotTrack {
+    /// Common phase per symbol, rad (unwrapped).
+    pub alpha: Vec<f64>,
+    /// Phase slope per bin and symbol, rad/bin, about `b_ref`.
+    pub beta: Vec<f64>,
+    /// Reference bin of `beta`.
+    pub b_ref: f64,
+    /// Per-carrier residual phase `(bin, per symbol)`, rad; empty without dense pilots.
+    pub residual: Vec<(i64, Vec<f64>)>,
+}
+
+impl PilotTrack {
+    /// Phase correction of bin `b` at symbol `k`, rad.
+    pub fn phase(&self, k: usize, b: i64) -> f64 {
+        let (Some(a), Some(s)) = (self.alpha.get(k), self.beta.get(k)) else {
+            return 0.0;
+        };
+        let r = self
+            .residual
+            .iter()
+            .find(|(rb, _)| *rb == b)
+            .and_then(|(_, v)| v.get(k).copied())
+            .unwrap_or(0.0);
+        a + s * (b as f64 - self.b_ref) + r
+    }
+
+    /// Mean residual frequency offset over symbols `a..b` at the symbol rate `br`, Hz: the
+    /// least-squares slope of the phase of bin 0 (a timing drift turns bin b in proportion to
+    /// b, a frequency offset all bins alike).
+    pub fn frequency(&self, a: usize, b: usize, br: f64) -> Option<f64> {
+        let b = b.min(self.alpha.len()).min(self.beta.len());
+        if b < a + 2 {
+            return None;
+        }
+        let pts: Vec<(f64, f64, f64)> = (a..b)
+            .map(|k| (k as f64, self.alpha[k] - self.beta[k] * self.b_ref, 1.0))
+            .collect();
+        let (_, slope, _) = super::adp::line_fit_pub(&pts)?;
+        Some(slope * br / TAU)
+    }
+}
+
+/// Residual frequency offset measured by the pilot phase tracking over the record (O-36),
+/// relative to the virtual shift of the analysis (add it to get the absolute offset).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PilotFrequencyTrack {
+    /// Mean over all symbols, Hz.
+    pub mean_hz: f64,
+    /// Symbols per block.
+    pub block: usize,
+    /// `(first symbol, mean offset of the block, Hz)`.
+    pub blocks: Vec<(usize, f64)>,
+    /// Smallest / largest block value, Hz.
+    pub min_hz: f64,
+    /// See `min_hz`.
+    pub max_hz: f64,
+    /// First / last block value, Hz.
+    pub first_hz: f64,
+    /// See `first_hz`.
+    pub last_hz: f64,
 }
 
 /// Identified modulation of a channel (O-34).
@@ -923,6 +1140,12 @@ pub struct ChannelAnalysis {
     pub channel_bins: Vec<i64>,
     /// Pilot channels.
     pub pilots: Vec<Pilot>,
+    /// Scattered pilots, if found.
+    #[serde(default)]
+    pub scattered: Option<ScatteredPilots>,
+    /// Phase tracking by the pilots (O-36), when there are pilots.
+    #[serde(skip)]
+    pub track: Option<PilotTrack>,
     /// Residual DC carrier at the centre of the channels (not a pilot), if any.
     #[serde(default)]
     pub dc_carrier: Option<i64>,
@@ -1080,6 +1303,8 @@ pub fn analyze_channels(
         occupancy,
         channel_bins,
         pilots: Vec::new(),
+        scattered: None,
+        track: None,
         dc_carrier: None,
         service: None,
         modulation: Vec::new(),
@@ -1095,8 +1320,10 @@ pub fn analyze_channels(
         return Err(OpError::Cancelled);
     }
     a.detect_service();
+    a.detect_scattered();
+    a.track = a.pilot_track();
     a.identify();
-    a.model = if a.service.is_some() {
+    a.model = if a.service.is_some() || a.scattered.is_some() {
         PilotModel::C
     } else if !a.pilots.is_empty() {
         PilotModel::B
@@ -1141,6 +1368,16 @@ pub(crate) fn coherence(w: &[C64]) -> (f64, f64, f64) {
         .map(|(k, v)| v * C64::from_polar(1.0, -omega * k as f64))
         .sum();
     (s.norm() / n as f64, omega, s.arg())
+}
+
+/// Coherence of `w` (unit values) at lag `lag`: `|Σ wₖ·w*ₖ₋ₗ| / n` and the rotation per
+/// symbol `arg(Σ)/lag` (in `(−π/lag, π/lag]`).
+pub(crate) fn lag_coherence(w: &[C64], lag: usize) -> (f64, f64) {
+    if lag == 0 || w.len() <= lag {
+        return (0.0, 0.0);
+    }
+    let s: C64 = (lag..w.len()).map(|k| w[k] * w[k - lag].conj()).sum();
+    (s.norm() / (w.len() - lag) as f64, s.arg() / lag as f64)
 }
 
 fn unit_pow(v: C64, m: i32) -> C64 {
@@ -1264,7 +1501,21 @@ impl ChannelAnalysis {
                 .into_iter()
                 .map(|v| unit_pow(v, 1))
                 .collect();
-            let (c, omega, phase) = coherence(&w);
+            let (mut c, mut omega, mut phase) = coherence(&w);
+            // A pilot under a drifting frequency offset (ionospheric Doppler, a wandering
+            // receiver) is not coherent with one rotation over the whole record, but from
+            // symbol to symbol it is (lag 1; data channels give ≈ 0).
+            let (c1, w1) = lag_coherence(&w, 1);
+            if c1 > c {
+                c = c1;
+                omega = w1;
+                phase = w
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| v * C64::from_polar(1.0, -w1 * k as f64))
+                    .sum::<C64>()
+                    .arg();
+            }
             if c >= PILOT_COHERENCE && self.is_dc_carrier(b, lvl / median) {
                 self.dc_carrier = Some(b);
             } else if c >= PILOT_COHERENCE {
@@ -1330,6 +1581,314 @@ impl ChannelAnalysis {
                 }
             }
         }
+    }
+
+    /// Scattered pilots (O-34): for a cycle p = 2…[`MAX_SCATTER_CYCLE`] (the smallest that
+    /// fits), the carriers whose symbols `k ≡ s (mod p)` for one phase s are coherent from one
+    /// pilot symbol to the next (lag p, insensitive to a drifting offset: ≥
+    /// [`SCATTER_COHERENCE`]) while the other phases are not (< 0.5: data). At least 2
+    /// carriers. Not searched when service symbols were found (all channels coherent in the
+    /// same symbols) or with fewer than 8 pilot symbols per carrier.
+    fn detect_scattered(&mut self) {
+        if self.service.is_some() {
+            return;
+        }
+        let mut skip: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        skip.extend(self.dc_carrier);
+        let cand: Vec<(i64, Vec<C64>)> = self
+            .channel_bins
+            .iter()
+            .filter(|b| !skip.contains(b))
+            .map(|&b| {
+                (
+                    b,
+                    self.channel(b)
+                        .into_iter()
+                        .map(|v| unit_pow(v, 1))
+                        .collect(),
+                )
+            })
+            .collect();
+        if cand.len() < 2 {
+            return;
+        }
+        for p in 2..=MAX_SCATTER_CYCLE {
+            if self.nsym / p < 9 {
+                break;
+            }
+            let mut found: Vec<(i64, usize, f64)> = Vec::new();
+            for (b, w) in &cand {
+                let mut cs: Vec<(f64, usize)> = (0..p)
+                    .map(|s| {
+                        let sub: Vec<C64> = w.iter().skip(s).step_by(p).copied().collect();
+                        (lag_coherence(&sub, 1).0, s)
+                    })
+                    .collect();
+                cs.sort_by(|x, y| y.0.total_cmp(&x.0));
+                if cs[0].0 >= SCATTER_COHERENCE && cs[1].0 < 0.5 {
+                    found.push((*b, cs[0].1, cs[0].0));
+                }
+            }
+            if found.len() >= 2 {
+                let mut c: Vec<f64> = found.iter().map(|f| f.2).collect();
+                c.sort_by(f64::total_cmp);
+                self.scattered = Some(ScatteredPilots {
+                    cycle: p,
+                    carriers: found.iter().map(|f| (f.0, f.1)).collect(),
+                    coherence: c[c.len() / 2],
+                });
+                return;
+            }
+        }
+    }
+
+    /// Pilot symbols of every pilot carrier: `(bin, symbols)` — the continuous pilots in every
+    /// symbol, the scattered ones in their own.
+    fn pilot_symbols(&self) -> Vec<(i64, Vec<usize>)> {
+        let mut out: Vec<(i64, Vec<usize>)> = self
+            .pilots
+            .iter()
+            .map(|p| (p.bin, (0..self.nsym).collect()))
+            .collect();
+        if let Some(s) = &self.scattered {
+            let p = s.cycle.max(1);
+            for &(b, ph) in &s.carriers {
+                out.push((b, (ph..self.nsym).step_by(p).collect()));
+            }
+        }
+        out
+    }
+
+    /// O-36 phase tracking by the pilots ([`PilotTrack`]): (1) the phase increments of every
+    /// pilot carrier between its pilot symbols give per symbol a rotation `a_k + c_k·(b − b̄)`
+    /// (weighted least squares over the increments within ±[`TRACK_HALF`] symbols; `c = 0`
+    /// with the pilots on one bin), integrated to `α_k`, `β_k`; (2) twice, the residual phase
+    /// of every pilot value against its carrier's mean (anchored: no random walk) refits
+    /// `α_k`, `β_k`; (3) with dense pilots, the residual of every pilot carrier (smoothed over
+    /// ±2 pilot symbols, interpolated between them) and, for a carrier without pilots, the
+    /// mean of the pilot carriers within 2 bins on both sides. `None` without pilots or with
+    /// fewer than 8 symbols.
+    fn pilot_track(&self) -> Option<PilotTrack> {
+        let ps = self.pilot_symbols();
+        let nk = self.nsym;
+        if ps.is_empty() || nk < 8 {
+            return None;
+        }
+        let bins: Vec<i64> = ps.iter().map(|p| p.0).collect();
+        let b_ref = bins.iter().sum::<i64>() as f64 / bins.len() as f64;
+        let spread = bins.iter().any(|&b| b != bins[0]);
+        // Weighted fit of y = a + c·(b − b_ref) over rows (b, y, w); c = 0 without spread.
+        let fit = |rows: &[(f64, f64, f64)]| -> Option<(f64, f64)> {
+            let sw: f64 = rows.iter().map(|r| r.2).sum();
+            if sw <= 0.0 {
+                return None;
+            }
+            let mx = rows.iter().map(|r| r.2 * r.0).sum::<f64>() / sw;
+            let my = rows.iter().map(|r| r.2 * r.1).sum::<f64>() / sw;
+            let sxx: f64 = rows.iter().map(|r| r.2 * (r.0 - mx).powi(2)).sum();
+            let c = if spread && sxx > 1e-9 * sw {
+                rows.iter()
+                    .map(|r| r.2 * (r.0 - mx) * (r.1 - my))
+                    .sum::<f64>()
+                    / sxx
+            } else {
+                0.0
+            };
+            Some((my - c * mx, c))
+        };
+        // (1) Increments, attributed to every step they span.
+        let mut steps: Vec<Vec<(f64, f64, f64)>> = vec![Vec::new(); nk];
+        for (b, ks) in &ps {
+            let x = *b as f64 - b_ref;
+            for w in ks.windows(2) {
+                let (k1, k2) = (w[0], w[1]);
+                let (Some(v1), Some(v2)) = (self.value(k1, *b), self.value(k2, *b)) else {
+                    continue;
+                };
+                let d = c64(v2) * c64(v1).conj();
+                if d.norm() <= 0.0 {
+                    continue;
+                }
+                let r = d.arg() / (k2 - k1) as f64;
+                for s in steps.iter_mut().take(k2 + 1).skip(k1 + 1) {
+                    s.push((x, r, d.norm()));
+                }
+            }
+        }
+        let mut alpha = vec![0.0f64; nk];
+        let mut beta = vec![0.0f64; nk];
+        let (mut a_acc, mut c_acc) = (0.0, 0.0);
+        for k in 1..nk {
+            let lo = k.saturating_sub(TRACK_HALF).max(1);
+            let hi = (k + TRACK_HALF + 1).min(nk);
+            let rows: Vec<(f64, f64, f64)> = steps[lo..hi].iter().flatten().copied().collect();
+            if let Some((a, c)) = fit(&rows) {
+                a_acc += a;
+                c_acc += c;
+            }
+            alpha[k] = a_acc;
+            beta[k] = c_acc;
+        }
+        // (2) Anchored refits.
+        let corr =
+            |alpha: &[f64], beta: &[f64], k: usize, b: i64| alpha[k] + beta[k] * (b as f64 - b_ref);
+        for _ in 0..2 {
+            let mut res: Vec<Vec<(f64, f64, f64)>> = vec![Vec::new(); nk];
+            for (b, ks) in &ps {
+                let vals: Vec<(usize, C64)> = ks
+                    .iter()
+                    .filter_map(|&k| {
+                        self.value(k, *b).map(|v| {
+                            (
+                                k,
+                                c64(v) * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b)),
+                            )
+                        })
+                    })
+                    .collect();
+                let m: C64 = vals.iter().map(|v| v.1).sum();
+                if m.norm() <= 0.0 {
+                    continue;
+                }
+                for (k, v) in vals {
+                    if v.norm() > 0.0 {
+                        res[k].push((*b as f64 - b_ref, (v * m.conj()).arg(), v.norm_sqr()));
+                    }
+                }
+            }
+            let mut da = vec![0.0f64; nk];
+            let mut dc = vec![0.0f64; nk];
+            for k in 0..nk {
+                let lo = k.saturating_sub(TRACK_HALF);
+                let hi = (k + TRACK_HALF + 1).min(nk);
+                let rows: Vec<(f64, f64, f64)> = res[lo..hi].iter().flatten().copied().collect();
+                if let Some((a, c)) = fit(&rows) {
+                    da[k] = a;
+                    dc[k] = c;
+                }
+            }
+            for k in 0..nk {
+                alpha[k] += da[k];
+                beta[k] += dc[k];
+            }
+        }
+        // (3) Per-carrier residuals with dense pilots.
+        let mut own: Vec<(i64, Vec<f64>)> = Vec::new();
+        for (b, ks) in &ps {
+            if ks.len() < 8 {
+                continue;
+            }
+            let vals: Vec<C64> = ks
+                .iter()
+                .map(|&k| {
+                    self.value(k, *b).map_or(C64::new(0.0, 0.0), |v| {
+                        c64(v) * C64::from_polar(1.0, -corr(&alpha, &beta, k, *b))
+                    })
+                })
+                .collect();
+            let m: C64 = vals.iter().sum();
+            if m.norm() <= 0.0 {
+                continue;
+            }
+            let mu = m / m.norm();
+            // Smoothed over ±2 pilot symbols, unwrapped.
+            let n = vals.len();
+            let mut ph = Vec::with_capacity(n);
+            let mut prev = 0.0f64;
+            for i in 0..n {
+                let s: C64 = vals[i.saturating_sub(2)..(i + 3).min(n)]
+                    .iter()
+                    .sum::<C64>()
+                    * mu.conj();
+                let a = if s.norm() > 0.0 { s.arg() } else { prev };
+                let a = prev + super::wrap(a - prev, TAU);
+                ph.push(a);
+                prev = a;
+            }
+            // Linear interpolation between the pilot symbols.
+            let mut full = vec![0.0f64; nk];
+            for (k, f) in full.iter_mut().enumerate() {
+                let j = ks.partition_point(|&x| x <= k);
+                *f = if j == 0 {
+                    ph[0]
+                } else if j >= n {
+                    ph[n - 1]
+                } else {
+                    let (k1, k2) = (ks[j - 1] as f64, ks[j] as f64);
+                    let t = (k as f64 - k1) / (k2 - k1);
+                    ph[j - 1] + t * (ph[j] - ph[j - 1])
+                };
+            }
+            own.push((*b, full));
+        }
+        let mut residual: Vec<(i64, Vec<f64>)> = Vec::new();
+        for &b in &self.channel_bins {
+            if let Some(o) = own.iter().find(|o| o.0 == b) {
+                residual.push(o.clone());
+                continue;
+            }
+            let near = |dir: i64| (1..=2).find_map(|d| own.iter().find(|o| o.0 == b + dir * d));
+            if let (Some(l), Some(h)) = (near(-1), near(1)) {
+                let v: Vec<f64> =
+                    l.1.iter()
+                        .zip(&h.1)
+                        .map(|(x, y)| (C64::from_polar(1.0, *x) + C64::from_polar(1.0, *y)).arg())
+                        .collect();
+                residual.push((b, v));
+            }
+        }
+        Some(PilotTrack {
+            alpha,
+            beta,
+            b_ref,
+            residual,
+        })
+    }
+
+    /// O-36 frequency track of the pilots: the residual offset (bin 0's rotation, so a timing
+    /// drift does not count) over the whole record and in blocks of about one second (Br
+    /// symbols, at least 8) — a drifting offset (ionospheric Doppler) shows as a spread of
+    /// the blocks. `None` without pilot tracking.
+    pub fn pilot_frequency_track(&self) -> Option<PilotFrequencyTrack> {
+        let t = self.track.as_ref()?;
+        let br = self.sr / self.params.ls;
+        let n = t.alpha.len();
+        let mean_hz = t.frequency(0, n, br)?;
+        let block = (br.round() as usize).max(8);
+        let blocks: Vec<(usize, f64)> = (0..n)
+            .step_by(block)
+            .filter(|&a| a + block / 2 <= n)
+            .filter_map(|a| t.frequency(a, (a + block).min(n), br).map(|f| (a, f)))
+            .collect();
+        let (min_hz, max_hz) = blocks
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| {
+                (lo.min(b.1), hi.max(b.1))
+            });
+        let first_hz = blocks.first().map_or(mean_hz, |b| b.1);
+        let last_hz = blocks.last().map_or(mean_hz, |b| b.1);
+        Some(PilotFrequencyTrack {
+            mean_hz,
+            block,
+            min_hz: if min_hz.is_finite() { min_hz } else { mean_hz },
+            max_hz: if max_hz.is_finite() { max_hz } else { mean_hz },
+            first_hz,
+            last_hz,
+            blocks,
+        })
+    }
+
+    /// Value of symbol `k`, bin `b` with the pilot phase tracking removed (O-36; the raw value
+    /// without pilots).
+    pub fn tracked_value(&self, k: usize, b: i64) -> Option<Complex32> {
+        let v = self.value(k, b)?;
+        Some(match &self.track {
+            Some(t) => {
+                let x = c64(v) * C64::from_polar(1.0, -t.phase(k, b));
+                Complex32::new(x.re as f32, x.im as f32)
+            }
+            None => v,
+        })
     }
 
     /// What is known of the rotation per symbol of the channel values: `(full, fourth)` —
@@ -1440,7 +1999,11 @@ impl ChannelAnalysis {
             } else {
                 gain.clone()
             };
-            let keep: Vec<usize> = (0..all.len()).filter(|k| !self.is_service(*k)).collect();
+            // Symbols of the data: not service symbols, not the carrier's scattered pilots.
+            let pilot_sym = |k: usize| {
+                self.is_service(k) || self.scattered.as_ref().is_some_and(|s| s.is_pilot(b, k))
+            };
+            let keep: Vec<usize> = (0..all.len()).filter(|k| !pilot_sym(*k)).collect();
             let v: Vec<C64> = keep.iter().map(|&k| all[k]).collect();
             let mags: Vec<f64> = v.iter().map(|x| x.norm()).collect();
             let mean = mags.iter().sum::<f64>() / mags.len().max(1) as f64;
@@ -1448,24 +2011,44 @@ impl ChannelAnalysis {
                 mags.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / mags.len().max(1) as f64;
             let dispersion = if mean > 0.0 { var.sqrt() / mean } else { 0.0 };
             let ms = [1, 2, 4, 8];
-            let mut abs_coh = [0.0; 4];
-            let mut abs_omega = [0.0; 4];
-            let mut rel_coh = [0.0; 4];
-            let mut rel4_phase: f64 = 0.0;
-            // Relative values of consecutive symbols (both not service symbols).
-            let rel: Vec<C64> = (1..all.len())
-                .filter(|&k| !self.is_service(k) && !self.is_service(k - 1))
-                .map(|k| all[k] * all[k - 1].conj())
-                .collect();
-            for (j, &m) in ms.iter().enumerate() {
-                let w: Vec<C64> = v.iter().map(|x| unit_pow(*x, m)).collect();
-                let (c, om, _) = coherence(&w);
-                abs_coh[j] = c;
-                abs_omega[j] = om;
-                let r: C64 = rel.iter().map(|x| unit_pow(*x, m)).sum();
-                rel_coh[j] = r.norm() / rel.len().max(1) as f64;
-                if m == 4 {
-                    rel4_phase = r.arg();
+            // Phase statistics of the values `vals` (all symbols of the channel).
+            let phase_stats = |vals: &[C64]| {
+                let mut abs_coh = [0.0; 4];
+                let mut abs_omega = [0.0; 4];
+                let mut rel_coh = [0.0; 4];
+                let mut rel4_phase: f64 = 0.0;
+                let v: Vec<C64> = keep.iter().map(|&k| vals[k]).collect();
+                // Relative values of consecutive symbols (both data symbols).
+                let rel: Vec<C64> = (1..vals.len())
+                    .filter(|&k| !pilot_sym(k) && !pilot_sym(k - 1))
+                    .map(|k| vals[k] * vals[k - 1].conj())
+                    .collect();
+                for (j, &m) in ms.iter().enumerate() {
+                    let w: Vec<C64> = v.iter().map(|x| unit_pow(*x, m)).collect();
+                    let (c, om, _) = coherence(&w);
+                    abs_coh[j] = c;
+                    abs_omega[j] = om;
+                    let r: C64 = rel.iter().map(|x| unit_pow(*x, m)).sum();
+                    rel_coh[j] = r.norm() / rel.len().max(1) as f64;
+                    if m == 4 {
+                        rel4_phase = r.arg();
+                    }
+                }
+                (abs_coh, abs_omega, rel_coh, rel4_phase)
+            };
+            let (mut abs_coh, mut abs_omega, mut rel_coh, mut rel4_phase) = phase_stats(&all);
+            // With pilots, the values with the pilot phase tracking removed (O-36): a
+            // drifting offset, a timing drift and fading turn the constellation of a coherent
+            // modulation over a long record; the steadier of the two views is judged (the
+            // tracking does not suit every pilot model, e.g. continuous carriers of model B).
+            if self.track.is_some() {
+                let tv: Vec<C64> = (0..self.nsym)
+                    .filter_map(|k| self.tracked_value(k, b).map(c64))
+                    .collect();
+                let t = phase_stats(&tv);
+                let best = |c: &[f64; 4]| c[1].max(c[2]).max(c[3]);
+                if best(&t.0) > best(&abs_coh) {
+                    (abs_coh, abs_omega, rel_coh, rel4_phase) = t;
                 }
             }
             // Noise-aware statistics of the gain-normalised powers x_k = |v_k|²/G_k with the
@@ -2058,10 +2641,28 @@ impl ChannelAnalysis {
     /// over all symbols (2 passes); the uncertainty (k = 2) comes from the line through the
     /// mean phases of 8 blocks of symbols. Unambiguous for `|Δ| < Br/(4M)` (the CP estimate is well
     /// inside). `None` if no M is coherent (≥ 0.15).
+    ///
+    /// With a pilot track (O-36) its offset is used first; its uncertainty is widened to
+    /// cover the fixed pilots' own estimate when the two disagree (a track biased by a
+    /// timing drift it misreads must not give a confident wrong value).
     pub fn fine_offset(&self) -> Option<FineOffset> {
         if self.nsym < 8 {
             return None;
         }
+        let own = self.fine_offset_values();
+        let Some(mut f) = self.pilot_track_offset() else {
+            return own;
+        };
+        if let Some(o) = own.filter(|o| o.pilots) {
+            let br = self.sr / self.params.ls;
+            let d = (f.residual_hz - o.residual_hz + br / 2.0).rem_euclid(br) - br / 2.0;
+            f.uncertainty_hz = f.uncertainty_hz.max(d.abs() + o.uncertainty_hz / 2.0);
+        }
+        Some(f)
+    }
+
+    /// [`Self::fine_offset`] from the pilot (M = 1) or data channels' values.
+    fn fine_offset_values(&self) -> Option<FineOffset> {
         let pilot_bins: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
         let (bins, cands): (Vec<i64>, Vec<i32>) = if pilot_bins.is_empty() {
             (self.channel_bins.clone(), vec![2, 4, 8])
@@ -2160,6 +2761,54 @@ impl ChannelAnalysis {
             uncertainty_hz: 2.45 * sigma * k,
             m: m as u32,
             pilots: m == 1,
+        })
+    }
+}
+
+impl ChannelAnalysis {
+    /// Fine offset from the pilot phase tracking (O-11, O-36), with fixed or scattered pilots:
+    /// the least-squares slope of the phase of bin 0 (`α_k − β_k·b̄`) over all symbols — the
+    /// mean offset over the record, a timing drift (rotation ∝ bin) left out, unaffected by a
+    /// drifting offset (the pilots are followed symbol by symbol). Uncertainty (k = 2): the
+    /// slope's standard error for the white part of the phase jitter (from second differences,
+    /// × 3 for the ±[`TRACK_HALF`]-symbol smoothing of the track), at least 1e-4 Hz.
+    fn pilot_track_offset(&self) -> Option<FineOffset> {
+        if self.pilots.is_empty() && self.scattered.is_none() {
+            return None;
+        }
+        let t = self.track.as_ref()?;
+        let n = t.alpha.len().min(t.beta.len());
+        if n < 16 {
+            return None;
+        }
+        let br = self.sr / self.params.ls;
+        let ph: Vec<f64> = (0..n).map(|k| t.alpha[k] - t.beta[k] * t.b_ref).collect();
+        let pts: Vec<(f64, f64, f64)> = ph
+            .iter()
+            .enumerate()
+            .map(|(k, &p)| (k as f64, p, 1.0))
+            .collect();
+        let (_, slope, _) = super::adp::line_fit_pub(&pts)?;
+        // A slope over the bins beyond a plausible timing drift (≤ MAX_LS_STEP samples per
+        // symbol) is not a timing drift: pilots turning with their bin (model B, 2π·K·b per
+        // symbol) — left to the blind estimate and its lattice.
+        let bpts: Vec<(f64, f64, f64)> = (0..n).map(|k| (k as f64, t.beta[k], 1.0)).collect();
+        let (_, bslope, _) = super::adp::line_fit_pub(&bpts)?;
+        if (bslope * self.params.lu as f64 / TAU).abs() > MAX_LS_STEP {
+            return None;
+        }
+        let d2: Vec<f64> = (2..n)
+            .map(|k| ph[k] - 2.0 * ph[k - 1] + ph[k - 2])
+            .collect();
+        let s_phi = 3.0 * (d2.iter().map(|d| d * d).sum::<f64>() / d2.len() as f64 / 6.0).sqrt();
+        let km = (n - 1) as f64 / 2.0;
+        let sxx: f64 = (0..n).map(|k| (k as f64 - km).powi(2)).sum();
+        let unc = (2.0 * s_phi / sxx.sqrt() * br / TAU).max(1e-4);
+        Some(FineOffset {
+            residual_hz: slope * br / TAU,
+            uncertainty_hz: unc,
+            m: 1,
+            pilots: true,
         })
     }
 }
