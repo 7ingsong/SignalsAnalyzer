@@ -1,5 +1,6 @@
 //! `sa` — headless command-line interface to Signals Analyzer operations.
 
+mod classify_cmd;
 mod fsk_cmd;
 mod ofdm_cmd;
 mod session_cmd;
@@ -65,6 +66,11 @@ enum Command {
     /// GMSK / MSK / GFSK helper (D-31): modulation index h, shift and B·T from a
     /// phase-detector output and Br.
     FskParams(fsk_cmd::FskParamsArgs),
+    /// Auto-classifier (K-1…K-4): one report on a selection — occupied band, Br, carrier or
+    /// tones, n-Ary, OFDM N / Δf / symbol rate — and the most probable class with a ranked
+    /// list of the others (confidence 0…1 and the evidence). Without --t / --f the most
+    /// active stretch and the band of the strongest signal are chosen.
+    Classify(classify_cmd::ClassifyArgs),
     /// Bit stream viewer (D-30): raster with suggested row widths, sync word search.
     #[command(subcommand)]
     Bits(fsk_cmd::BitsCmd),
@@ -890,6 +896,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Aof(a) => fsk_cmd::run_aof(&a, out),
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
+        Command::Classify(a) => classify_cmd::run(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
         Command::Session(c) => session_cmd::run(&c, out),

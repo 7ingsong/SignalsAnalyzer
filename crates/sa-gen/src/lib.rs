@@ -992,16 +992,19 @@ pub fn c4fm(sample_rate: f64, carrier: f64, len: usize, amp: f64, seed: u64) -> 
         len,
         amp,
         seed,
+        false,
         &Ticker::none(),
     ))
 }
 
+/// [`c4fm`] with I/Q output when `complex` (the carrier may then be 0 or negative).
 pub(crate) fn c4fm_impl(
     sample_rate: f64,
     carrier: f64,
     len: usize,
     amp: f64,
     seed: u64,
+    complex: bool,
     t: &Ticker<'_>,
 ) -> Result<(Samples, Vec<u8>), Cancelled> {
     let baud = 4800.0;
@@ -1016,7 +1019,7 @@ pub(crate) fn c4fm_impl(
         len,
         amp,
         pulse: FreqPulse::RaisedCosine { alpha: 0.2 },
-        complex: false,
+        complex,
     };
     Ok((fm_symbols_impl(&p, &dev, t)?, dibits))
 }
@@ -1638,6 +1641,20 @@ mod tests {
             let f = 0.5 * (inst_freq(z, i, 48_000.0) + inst_freq(z, i + 1, 48_000.0));
             assert!((f - want).abs() < 20.0, "symbol {k}: {f} vs {want}");
         }
+        // `sa gen c4fm --complex` is I/Q: the same frequency path as above, both signs.
+        let (zc, _) = uncancelled(c4fm_impl(
+            48_000.0,
+            0.0,
+            48_000,
+            0.5,
+            3,
+            true,
+            &Ticker::none(),
+        ));
+        assert_eq!(zc.as_complex().unwrap(), z);
+        cp.complex = false;
+        assert_eq!(fm_symbols(&cp, &dev), c);
+        cp.complex = true;
         assert!((raised_cosine(0.0, 0.2) - 1.0).abs() < 1e-12);
         assert!(raised_cosine(1.0, 0.2).abs() < 1e-12);
         assert!((raised_cosine(2.5, 0.2) - raised_cosine(2.5 + 1e-7, 0.2)).abs() < 1e-5);

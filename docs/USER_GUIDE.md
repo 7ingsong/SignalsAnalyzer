@@ -17,13 +17,14 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
 6. [PSK/QAM analysis](#pskqam-analysis)
 7. [FSK/MFSK analysis](#fskmfsk-analysis)
 8. [OFDM analysis](#ofdm-analysis)
-9. [Signal generator](#signal-generator)
-10. [Saving, sessions and undo](#saving-sessions-and-undo)
-11. [Export](#export)
-12. [Keyboard shortcuts](#keyboard-shortcuts)
-13. [Help and tours](#help-and-tours)
-14. [Screenshot mode](#screenshot-mode)
-15. [Known limitations](#known-limitations)
+9. [Auto-classifier](#auto-classifier)
+10. [Signal generator](#signal-generator)
+11. [Saving, sessions and undo](#saving-sessions-and-undo)
+12. [Export](#export)
+13. [Keyboard shortcuts](#keyboard-shortcuts)
+14. [Help and tours](#help-and-tours)
+15. [Screenshot mode](#screenshot-mode)
+16. [Known limitations](#known-limitations)
 
 ## Basic rules
 
@@ -1387,6 +1388,87 @@ a quality figure (the comb contrast) and says `WEAK / IMPLAUSIBLE`, with the rea
 the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `sa ofdm adp`
 / `ofdm channels` without `--lu` / `--lg` (and without OFDM parameters in the file) run Find
 CT first and use its best candidate. All heavy work runs in background jobs.
+
+## Auto-classifier
+
+`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+report on a selection: what kind of signal it probably is, with the main parameters, so you
+know which module to open next. It is a first look, not a verdict: the confidence says how
+far to trust it, and every class lists the evidence behind it.
+
+```sh
+sa classify rec.wav                         # automatic segment and band
+sa classify rec.wav --t 10:40 --f 1500:2300 # your V and H markers
+sa classify rec.wav --json                  # everything, with the feature vector
+```
+
+**Selection.** Without `--t` / `--f` the classifier picks the band of the strongest signal
+(the occupied band in the averaged spectrum; a narrow signal inside the noise of a receiver's
+passband is found by a second look inside it) and the most active stretch of at most 30 s
+(`--max-segment`), skipping silence and a steady-tone lead-in. It prints what it chose. Your
+markers always win (a `--t` longer than `--max-segment` is cut to its most active stretch,
+with a note, and shown as `(auto)`; a `--t` that is empty or lies past the end of the file is
+an error); with two signals in the band, give the band of the one you want.
+
+**Report.** The top line is the most probable class and its confidence, e.g.
+`Class: PSK-8 (0.82)`. Then the parameters: occupied bandwidth (−3 dB, −10 dB, 99 %), the band
+edges, Br (with ADP's confidence), the carrier or the tones (count, spacing, shift, h), n-Ary,
+the OFDM numerology (N, Δf, symbol rate, LU / LG), the PRF or the chirp rate. Then every class
+with some support, best first, with the evidence (which tool said what), the tools that were
+not run and why, and the time each stage took.
+
+| Class | What it rests on |
+|---|---|
+| Noise / no signal | nothing above the noise floor and no tool found any structure |
+| CW / carrier | one line holds most of the power |
+| Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
+| FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
+| MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope |
+| QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
+| CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
+| Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
+| Pulsed / radar | ADP's pulse-train PRF, short pulses with a low duty, or linear frequency sweeps (chirps) |
+| Noise-like / spread | a flat band with a Gaussian envelope, no lines, no clock, no CP |
+| Unknown | the best class has a confidence below 0.3: weak or contradictory evidence |
+
+**How it decides.** It is a set of written rules, not a trained model. Cheap features come
+first: the averaged spectrum (noise floor, in-band SNR, active band, flatness, lines) and the
+analytic signal of the band (envelope kurtosis of short blocks, so fading does not count: 1 for a constant envelope, 2 for noise or
+OFDM; on/off duty; level spread; sweeps of the frequency centroid). The heavy tools run only
+where they are relevant: ADP always; X^N `--auto` for a single-carrier hump; AOF for a
+near-constant envelope; Find CT and ADP for OFDM for a wide, Gaussian-like band without
+lines; pseudo-OFDM for a comb. Each class gets a support from its defining evidence; classes
+that rest on the absence of structure (noise-like, analog) never get much. A strong rival
+lowers the confidence (less when the two are related, as FSK-2 and MSK).
+
+**Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
+specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
+agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least 0.9 Br apart
+whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
+clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
+of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
+the AOF blocks, where a rect-pulse PSK dwells between its phase steps, is never
+confirmed (FSK tones share the blocks); two tones must explain the
+−3 dB width, else AOF missed the outer tones of an MFSK); for MSK, a confident ADP clock at
+X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope, no dominant AOF tone at the carrier and, when AOF resolves two
+tones, not more than 0.65 Br apart (or the shift is
+Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an
+Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
+MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
+10 dB or more; for CP-OFDM, ADP for OFDM rates the
+triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
+an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
+line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
+noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
+is "unknown", listed with at least 0.3 so that no class after it shows more. Treat 0.3–0.5 as a hint to
+check with the module itself. Scrambled voice, mixed signals and very short or weak
+fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
+at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
+OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
+outer tones AOF misses stays a capped guess, and an MFSK-4 whose tones AOF cannot resolve may
+read as BPSK.
 
 ## Signal generator
 

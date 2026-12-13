@@ -24,6 +24,10 @@
 //!   pilots, sync to pilot, modulation ID, model A/B/C, matrix), pseudo-OFDM (O-1…O-36).
 //! * [`ofdm_survey`]: OFDM Survey — the spectrum of the Find CT window at a chosen point (O-8).
 //!
+//! * [`classify`]: the auto-classifier (K-1…K-4) — one report on a selection: occupied band,
+//!   Br, carrier or tones, n-Ary, OFDM numerology and the ranked signal classes with confidence
+//!   and evidence, built on ADP, X^N, AOF, Find CT and pseudo-OFDM.
+//!
 //! * [`export`]: result tables as CSV (E-4), shared by the app and `sa … --format csv`.
 //!
 //! * [`preview`]: quick whole-file preview (envelope, quick sonogram, automatic level) of the
@@ -31,6 +35,7 @@
 //!
 //! This crate must never depend on UI crates; every module is callable from `sa-cli`.
 
+pub mod classify;
 pub mod export;
 pub mod fsk;
 pub mod hres_view;
