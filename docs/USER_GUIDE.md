@@ -965,7 +965,13 @@ length), brightness and Erase.
 
 **Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
-warnings (for example a real signal whose carrier is too close to 0 Hz).
+warnings (for example a real signal whose carrier is too close to 0 Hz). For QAM the carrier
+lamp also needs resolved clusters: `clusters` is the share of the symbols within a quarter of
+the minimum point distance of their decided point; it must be at least 0.40 (clean QAM reads
+0.6–0.9, a ring smeared by frequency-selective fading or a carrier the PLL cannot follow
+about 0.2, shown as "not resolved"). The phase metric and the MER of a dense QAM pass on such
+a ring. `sa demod qam` prints the same value and the PLL speed: the window opens with PLL
+Quick (as SA), `sa demod` defaults to Medium — give `--pll fast` to get the window's result.
 
 **Bits.** 0/1, bytes, HEX with `x`, or the code map (32 symbols, 64 for QAM-64); differential
 decoding (phase steps); Swap I/Q (the other OQPSK lock state); Copy / Save.... The signal

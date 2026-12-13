@@ -169,7 +169,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | P-22 | Automatic recognition of offset modes (OQPSK). The user must see that the result may be wrong. | P1 |
 | P-23 | List of files and windows to load into PhasePlane. Name of the current file. | P0 |
 | P-24 | **Eye diagram** (in SA it was in the universal demodulator; there was no separate window). | P1 |
-| P-25 | Density (heatmap) constellation rendering, EVM/MER metrics, automatic QAM‑16/32/64 detection. | NEW |
+| P-25 | Density (heatmap) constellation rendering, EVM/MER metrics, automatic QAM‑16/32/64 detection. Lock criteria: the carrier lamp needs the clock locked, the phase metric `E[cos(S·φ)]` over its noise value > 0.4 and the decision-directed MER 3 dB over the constellation's noise baseline; for QAM also resolved clusters — at least 40 % of the symbols within a quarter of the minimum point distance of their decided point (`clusters`: clean QAM 0.6–0.9, a ring smeared by frequency-selective fading or an untracked carrier ≈ 0.2), because the phase metric and the MER of a dense QAM pass on such a ring. The app and `sa demod qam` show the value; `sa demod` prints its PLL speed (the window opens with Quick, the CLI defaults to Medium). The tracked carrier's span is no criterion (a real Doppler drift moves it too). | NEW |
 
 ### 6.3 Semi-automatic intersymbol distortion corrector (ISD corrector)
 | ID | Requirement | Pri |

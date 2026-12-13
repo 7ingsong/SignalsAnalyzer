@@ -163,7 +163,8 @@ struct DemodArgs {
     /// Matched RRC roll-off α, or "off".
     #[arg(long, default_value = "0.35")]
     rrc: String,
-    /// PLL speed: slow, medium, fast.
+    /// PLL speed: slow, medium, fast. The app's PhasePlane opens with Fast (SA's Quick):
+    /// give `--pll fast` to reproduce its result (the loops differ, e.g. the tracked carrier).
     #[arg(long, default_value = "medium")]
     pll: String,
     /// Switch the clock (symbol timing) recovery off.
@@ -1790,19 +1791,34 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  carrier {} ({:.2}), clock {} ({:.1} dB)",
+        "  carrier {} ({:.2}{}), clock {} ({:.1} dB), PLL {}",
         if st.carrier_locked {
             "locked"
         } else {
             "NOT locked"
         },
         st.carrier_lock,
+        // QAM: the cluster test of the lock (P-25), with the reason when it failed.
+        if r.constellation.kind().is_qam() && st.cluster.is_finite() {
+            let min = phaseplane::CLUSTER_LOCK_THRESHOLD;
+            if st.cluster < min {
+                format!(
+                    "; clusters {:.2} < {min:.2}: constellation not resolved",
+                    st.cluster
+                )
+            } else {
+                format!("; clusters {:.2}", st.cluster)
+            }
+        } else {
+            String::new()
+        },
         if st.clock_locked {
             "locked"
         } else {
             "NOT locked"
         },
-        st.clock_lock_db
+        st.clock_lock_db,
+        dp.pll.name()
     )?;
     writeln!(
         out,

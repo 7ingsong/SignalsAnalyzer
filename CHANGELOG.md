@@ -6,6 +6,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ### Fixed
 - **Sonogram Auto on quiet recordings** (S-8). SA's scale `20·log10(|X|/N + 1)` is linear near 0 dB, so on a recording at about −90 dBFS (noise floor ≈ 0.1 dB, signals 1–4 dB) "median + 35 dB" put Top at 35 dB and drew the bursts dark blue. With the view's median below SA's floor (3 dB) the rules are now applied to the amplitude over the "+1" (Top = 99.5th percentile + 1 dB, at least the floor + 35 dB; Bottom 6 dB under the floor; a fixed Image starts at that Bottom), blended with the old rule between 0.5 and 3 dB: such a record opens at about Top 4 dB, Image 4 dB, the noise dark and the bursts in the palette. Also with a fixed Image, and in `sa sonogram`. Views with a median of 3 dB or more keep their levels exactly.
+- **PhasePlane QAM lock lamp** (P-25). A QAM-32 burst with frequency-selective fading read "carrier locked" (phase metric 0.70, MER 15.4 dB) while its constellation was a smeared ring, not 32 clusters. QAM lock now also needs resolved clusters: at least 40 % of the symbols within a quarter of the minimum point distance of their decided point (clean QAM 0.6–0.9, a smeared ring ≈ 0.2). The side panel and `sa demod qam` show `clusters` ("not resolved" below 0.40); PSK is unchanged. `sa demod` prints its PLL speed: the app's PhasePlane opens with Quick (as SA), the CLI defaults to Medium, which is why the two ended at different carriers on the same burst (−331.9 Hz vs −427.4 Hz); `--pll fast` reproduces the window.
 
 ## [0.7.0] - 2026-12-13
 
