@@ -1088,3 +1088,84 @@ fn channel_range_cleared_by_find_ct_of_another_lu() {
     h.w.set_ct_result(other);
     assert_eq!(h.w.ch_range, None, "another LU clears it");
 }
+
+/// O-39 review: the relative box holds v(k)·v*(k−1) of the shown symbols (the same values as
+/// the analysis' relative constellation); First follows the current symbol unless First was
+/// edited, "current" restores that, editing Last keeps it; the clock pauses off the Channels
+/// tab; stopping at Last asks for a repaint.
+#[test]
+fn playback_values_follow_mode_and_clock() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    // Relative values for Each 3 / Start+ 2 over 17…60.
+    h.w.set_const_range(17, 60, true, n);
+    h.w.each = 3;
+    h.w.start_plus = 2;
+    h.frames(1);
+    let want = a.constellation(b, true, 3, 2, Some((17, 61)));
+    let got = &h.w.acc_pts.rel;
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).norm() < 1e-4, "{g} vs {w}");
+    }
+    let want_abs = a.constellation(b, false, 3, 2, Some((17, 61)));
+    assert_eq!(h.w.acc_pts.abs.len(), want_abs.len());
+    for (g, w) in h.w.acc_pts.abs.iter().zip(&want_abs) {
+        assert!((g - w).norm() < 1e-4, "{g} vs {w}");
+    }
+    h.w.each = 1;
+    h.w.start_plus = 0;
+    // Follow mode: "current" (const_first = None), then stepping moves First.
+    h.w.const_first = None;
+    h.w.const_last = None;
+    h.w.cur_symbol = 30;
+    h.frames(1);
+    assert_eq!(h.w.const_range(n).0, 30);
+    // Editing only Last keeps following.
+    h.w.set_const_range(30, 90, false, n);
+    assert_eq!(h.w.const_first, None);
+    h.w.cur_symbol = 35;
+    assert_eq!(h.w.const_range(n), (35, 90));
+    // Last below the current symbol pushes First, which then stays.
+    h.w.set_const_range(35, 20, false, n);
+    assert_eq!(h.w.const_range(n), (20, 20));
+    assert_eq!(h.w.const_first, Some(20));
+    // Editing First fixes it.
+    h.w.set_const_range(10, 90, true, n);
+    h.w.cur_symbol = 50;
+    assert_eq!(h.w.const_range(n).0, 10, "a fixed First");
+    // Off the Channels tab the clock pauses: no jump on return.
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(3);
+    let k = h.w.cur_symbol;
+    h.w.tab = Tab::FindCt;
+    for _ in 0..30 {
+        h.time += 0.5;
+        h.frame(Vec::new());
+    }
+    assert_eq!(h.w.cur_symbol, k, "no playback off the tab");
+    assert!(h.w.playing.as_ref().unwrap().t.is_none(), "clock paused");
+    h.w.tab = Tab::Channels;
+    h.frames(2);
+    let k2 = h.w.cur_symbol;
+    assert!(k2 >= k && k2 <= k + 4, "resumed without a jump: {k} → {k2}");
+    // Reaching Last in a frame stops and asks for a repaint.
+    h.w.set_const_range(10, k2 + 2, false, n);
+    h.w.press_show();
+    h.w.play_speed = 500.0;
+    for _ in 0..40 {
+        if h.w.playing.is_none() {
+            break;
+        }
+        h.frame(Vec::new());
+    }
+    assert!(h.w.playing.is_none(), "stopped at Last");
+    assert_eq!(h.w.cur_symbol, k2 + 2);
+    assert!(
+        h.ctx.has_requested_repaint(),
+        "a repaint for the final state"
+    );
+}

@@ -1302,6 +1302,12 @@ impl OfdmWin {
             ui.label(RichText::new(e).color(RED));
         }
         ui.separator();
+        // Playback advances only on the Channels tab: elsewhere its clock pauses (O-39).
+        if self.tab != Tab::Channels
+            && let Some(p) = &mut self.playing
+        {
+            p.t = None;
+        }
         match self.tab {
             Tab::FindCt => self.find_ct_tab(ui),
             Tab::Adp => self.adp_tab(ui, &mut actions),
@@ -2645,6 +2651,7 @@ impl OfdmWin {
         if over_tab && ui.memory(|m| m.focused().is_none()) {
             self.channel_keys(ui, &a);
         }
+        self.tick_play(ui, &a);
         // PgUp / PgDn step one symbol (O-37), also while the Symbol slider has the focus.
         let focus = ui.memory(|m| m.focused());
         if over_tab && (focus.is_none() || focus == self.ch_rects.slider) {
@@ -3205,6 +3212,47 @@ impl OfdmWin {
         self.cur_symbol = p.pos;
     }
 
+    /// The `play_to` screenshot key and the playback clock (O-39), at the top of the Channels
+    /// tab so that the spectrum, the matrix cursor and "symbol k / N" of this frame show the
+    /// symbol reached. Repaints while playing (when the next symbol is due, at most 60 Hz) and
+    /// once more when the symbol moved or the playback stopped.
+    fn tick_play(&mut self, ui: &egui::Ui, a: &ChannelAnalysis) {
+        let Some(b) = self.sel_bin else {
+            return;
+        };
+        let key = self.play_key(a, b);
+        if let Some(k) = self.play_to.take() {
+            // Screenshot key: the state after playing up to symbol k.
+            let k = k.clamp(key.0.4, key.1);
+            self.playing = None;
+            self.shown = Some((key, k));
+            self.cur_symbol = k;
+        }
+        if self.playing.is_none() {
+            return;
+        }
+        let before = self.cur_symbol;
+        let now = ui.input(|i| i.time);
+        let dt = self
+            .playing
+            .and_then(|p| p.t)
+            .map_or(0.0, |t| (now - t).max(0.0));
+        self.advance_play(a, b, dt);
+        match &mut self.playing {
+            Some(p) => {
+                p.t = Some(now);
+                let due = ((1.0 - p.acc).max(0.0) / self.play_speed).max(1.0 / 60.0);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(due));
+            }
+            // Stopped at Last this frame: draw the final state.
+            None => ui.ctx().request_repaint(),
+        }
+        if self.cur_symbol != before {
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// The points of the two boxes for First..=`upto` of `key` in `acc_pts`, appended to the
     /// accumulated ones when only `upto` grew (O-39).
     fn points_upto(&mut self, a: &ChannelAnalysis, key: AccKey, upto: usize) {
@@ -3270,6 +3318,7 @@ impl OfdmWin {
         // First / Last (O-39).
         let (f0, l0) = self.const_range(nsym);
         let (mut f, mut l) = (f0, l0);
+        let mut follow = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("First");
             if ui.small_button("◀").clicked() {
@@ -3282,10 +3331,10 @@ impl OfdmWin {
             }
             if ui
                 .small_button("current")
-                .on_hover_text("First = the current symbol")
+                .on_hover_text("First follows the current symbol again")
                 .clicked()
             {
-                f = self.cur_symbol.min(last_i);
+                follow = true;
             }
             ui.separator();
             ui.label("Last");
@@ -3307,6 +3356,10 @@ impl OfdmWin {
         });
         if f != f0 || l != l0 {
             self.set_const_range(f, l, f != f0, nsym);
+        }
+        if follow {
+            self.const_first = None;
+            self.const_last = self.const_last.map(|l| l.max(self.cur_symbol.min(last_i)));
         }
         // Show / Break (O-39).
         ui.horizontal_wrapped(|ui| {
@@ -3336,29 +3389,6 @@ impl OfdmWin {
             ui.checkbox(&mut self.play_loop, "Loop")
                 .on_hover_text("Start again at First after Last");
         });
-        let key = self.play_key(a, b);
-        if let Some(k) = self.play_to.take() {
-            // Screenshot key: the state after playing up to symbol k.
-            let k = k.clamp(key.0.4, key.1);
-            self.playing = None;
-            self.shown = Some((key, k));
-            self.cur_symbol = k;
-        }
-        if self.playing.is_some() {
-            let now = ui.input(|i| i.time);
-            let dt = self
-                .playing
-                .and_then(|p| p.t)
-                .map_or(0.0, |t| (now - t).max(0.0));
-            self.advance_play(a, b, dt);
-            if let Some(p) = &mut self.playing {
-                p.t = Some(now);
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(
-                        (1.0 / self.play_speed).min(1.0 / 60.0),
-                    ));
-            }
-        }
         // A stopped playback of other settings: the whole range again.
         let key = self.play_key(a, b);
         if self.playing.is_none() && self.shown.is_some_and(|(k, _)| k != key) {
@@ -3476,17 +3506,22 @@ impl OfdmWin {
     }
 
     /// Set First / Last (O-39), clamped to the analysed symbols; the edited handle
-    /// (`first_edited`) pushes the other one so that First ≤ Last. Last = the last symbol is
-    /// stored as "the end" (it follows a longer analysis).
+    /// (`first_edited`) pushes the other one so that First ≤ Last. Editing First fixes it;
+    /// editing only Last leaves a following First (the current symbol) alone unless Last
+    /// pushes it. Last = the last symbol is stored as "the end" (it follows a longer
+    /// analysis).
     fn set_const_range(&mut self, f: usize, l: usize, first_edited: bool, nsym: usize) {
         let last_i = nsym.saturating_sub(1);
         let (mut f, mut l) = (f.min(last_i), l.min(last_i));
         if first_edited {
             l = l.max(f);
-        } else {
-            f = f.min(l);
+            self.const_first = Some(f);
+        } else if l < f {
+            // Last below First pushes First (which then stays there).
+            f = l;
+            self.const_first = Some(f);
         }
-        self.const_first = Some(f);
+        // Editing only Last keeps First following the current symbol.
         self.const_last = (l != last_i).then_some(l);
     }
 

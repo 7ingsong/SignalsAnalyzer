@@ -1254,9 +1254,12 @@ tabs:
   Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
   detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
   * **Constellations and playback**: the absolute box (left) and the relative one,
-    v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from the current
-    symbol to the last), every Each-th from Start+. ◀ ▶ step First and Last, "current" sets
-    First to the current symbol, "end" sets Last to the last symbol; First never passes Last.
+    v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
+    the current symbol to the last), every Each-th from Start+. First follows the current
+    symbol (symbol stepping moves the constellations) until you edit First or press Show;
+    "current" makes it follow again. ◀ ▶ step First and Last, "end" sets Last to the last
+    symbol; editing Last keeps First following; First never passes Last. Playback runs only
+    while the Channels tab is shown (its clock pauses on the other tabs).
     **Show** plays the channel from First to Last at the given speed (symbols per second,
     default 30): the points pile up in both boxes, one per shown symbol, and the spectrum,
     the matrix cursor and "symbol k / N" follow. The button becomes **Break**, which stops and
@@ -1277,7 +1280,8 @@ tabs:
     controls or ⌘/Ctrl + wheel over the constellation move exactly one symbol (clamped at the
     first and last); ←/→ do the same while the slider has the keyboard focus. The read-out
     shows `symbol k / N` (numbered from 0) and the time of the symbol's useful part in the
-    document; the spectrum, the constellation and the matrix cursor follow.
+    document; the spectrum, the matrix cursor and (while First follows the current symbol)
+    the constellations follow.
   * **Keys** (the pointer over the tab): ←/→ select the previous / next channel (the red
     cursor), Home/End the lowest / highest one. While a control has the keyboard focus (a
     text field, or the Symbol slider focused with Tab) the keys go to that control instead;

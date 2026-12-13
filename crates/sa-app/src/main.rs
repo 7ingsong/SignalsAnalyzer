@@ -153,8 +153,9 @@ struct Args {
     /// window) period (ms), detune, step, rows, start, align=1, palette, yzoom (px per row),
     /// xview=A,W (left edge and span in lines), combine=mean|peak; bits width, pattern,
     /// errors; ofdm tab=findct|adp|calck|channels, auto=findct|adp|channels, min_br, max_br,
-    /// symbols, klist=1, autocorrect=1, bin, relative=1, each, start_plus, symbol,
-    /// matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples of the fragment),
+    /// symbols, klist=1, autocorrect=1, bin, relative (ignored: both boxes are shown), each,
+    /// start_plus, symbol, matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples
+    /// of the fragment),
     /// first, last (constellation symbols), play_to (state after playing to a symbol), speed;
     /// harmonics n (N), fc (carrier field), br (the session's Br).
     /// Repeatable.
