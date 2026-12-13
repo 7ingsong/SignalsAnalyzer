@@ -590,6 +590,8 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
             "negative"
         }
     )?;
+    // Sign: the offset is where the channels are (signal − nominal grid); the shift that puts
+    // them on the grid (SA's "Shift Frequency") is its negative.
     writeln!(
         out,
         "Offset {:+.4} Hz {} (k = 2, {}); coarse (CP, unconditional) {:+.4} Hz {}",
@@ -598,6 +600,12 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
         r.offset_method,
         r.offset_coarse_hz,
         pm(r.offset_coarse_unc_hz, 4)
+    )?;
+    writeln!(
+        out,
+        "Sign: the channels sit {:+.4} Hz from the nominal grid; the correcting shift (SA's \
+         Shift Frequency) is {:+.4} Hz",
+        r.offset_hz, -r.offset_hz
     )?;
     if let Some((n, d)) = r.assumed_k {
         writeln!(
@@ -612,6 +620,14 @@ fn print_adp(out: &mut impl Write, r: &ofdm::OfdmAdpResult) -> Result<()> {
     }
     if let Some(msg) = &r.assumed_no_gain {
         writeln!(out, "Assumed K not used: {msg}")?;
+    }
+    if r.recheck_start > 0 {
+        writeln!(
+            out,
+            "CT recheck on the symbols from {:.3} s into the selection (the first ones hold a \
+             weaker triangle or none: a preamble, silence or a fading stretch)",
+            r.recheck_start as f64 / r.sr
+        )?;
     }
     let its: Vec<String> = r.iterations.iter().map(|b| format!("{b:.6}")).collect();
     writeln!(
@@ -1010,6 +1026,7 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             });
         }
         v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
+        v["pilot_track"] = serde_json::to_value(pilot_track_report(&ch, cp.offset_hz))?;
         if a.auto {
             v["auto"] = auto_report;
         }
@@ -1039,10 +1056,15 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
+        "Level {:.1} dB, floor {:.1} dB",
+        ch.occupancy.level_db, ch.occupancy.floor_db
+    )?;
+    writeln!(
+        out,
         "Model {}; pilots: {}; dominant modulation {}",
         ch.formation.describe(),
-        ch.model.describe(),
-        ch.dominant_modulation().map_or("?", |m| m.label())
+        pilots_text(&ch),
+        modulation_text(&ch)
     )?;
     if let Some(h) = ch.dominant_modulation().and_then(|m| m.hint()) {
         writeln!(out, "hint: {h}")?;
@@ -1063,6 +1085,30 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             "DC carrier bin {} ({:.2} Hz): residual carrier at the centre, not a pilot",
             b,
             b as f64 * ch.shift + cp.offset_hz
+        )?;
+    }
+    if let Some(s) = &ch.scattered {
+        let bins: Vec<i64> = s.carriers.iter().map(|c| c.0).collect();
+        let sets: Vec<String> = s.set_sizes().iter().map(|n| n.to_string()).collect();
+        writeln!(
+            out,
+            "Scattered pilots: cycle {} symbols, {} carriers (bins {}…{}), sets per phase {} \
+             (Each = {}, Start+ = phase shows a set as single points), coherence {:.2}",
+            s.cycle,
+            bins.len(),
+            bins.iter().min().copied().unwrap_or(0),
+            bins.iter().max().copied().unwrap_or(0),
+            sets.join("/"),
+            s.cycle,
+            s.coherence
+        )?;
+    }
+    if let Some(t) = pilot_track_report(&ch, cp.offset_hz) {
+        writeln!(
+            out,
+            "Offset by the pilots: {:+.4} Hz (mean); over the record {:+.3}…{:+.3} Hz (blocks of \
+             {} symbols), first block {:+.3} Hz, last {:+.3} Hz",
+            t.mean_hz, t.min_hz, t.max_hz, t.block, t.first_hz, t.last_hz
         )?;
     }
     if let Some((n, s)) = ch.service {
@@ -1096,6 +1142,61 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The pilot structure in words: continuous (fixed) pilots, scattered pilots, service symbols.
+fn pilots_text(ch: &ofdm::ChannelAnalysis) -> String {
+    let mut parts = Vec::new();
+    if !ch.pilots.is_empty() {
+        let b: Vec<String> = ch.pilots.iter().map(|p| p.bin.to_string()).collect();
+        parts.push(format!("fixed on bin {}", b.join(", ")));
+    }
+    if let Some(s) = &ch.scattered {
+        parts.push(format!(
+            "scattered on {} carriers, cycle {} symbols",
+            s.carriers.len(),
+            s.cycle
+        ));
+    }
+    if let Some((n, s)) = ch.service {
+        parts.push(format!("service symbols (Each {n}, Start+ {s})"));
+    }
+    if parts.is_empty() {
+        ch.model.describe().to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The dominant modulation; a 4-point constellation that stands still against the pilots is
+/// coherent QPSK.
+fn modulation_text(ch: &ofdm::ChannelAnalysis) -> String {
+    match ch.dominant_modulation() {
+        Some(ofdm::channels::ChannelMod::Qpsk)
+            if !ch.pilots.is_empty() || ch.scattered.is_some() =>
+        {
+            "QPSK (coherent, against the pilots)".to_string()
+        }
+        Some(m) => m.label().to_string(),
+        None => "?".to_string(),
+    }
+}
+
+/// The pilot frequency track with the virtual shift `offset` added (absolute offsets).
+fn pilot_track_report(
+    ch: &ofdm::ChannelAnalysis,
+    offset: f64,
+) -> Option<ofdm::channels::PilotFrequencyTrack> {
+    let mut t = ch.pilot_frequency_track()?;
+    t.mean_hz += offset;
+    t.min_hz += offset;
+    t.max_hz += offset;
+    t.first_hz += offset;
+    t.last_hz += offset;
+    for b in &mut t.blocks {
+        b.1 += offset;
+    }
+    Some(t)
 }
 
 fn pseudo(a: &PseudoArgs, out: &mut impl Write) -> Result<()> {
