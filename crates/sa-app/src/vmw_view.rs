@@ -59,7 +59,8 @@
 //!   double-click in the raster hides the window's markers — the V markers, the WF window's
 //!   H pair and the row markers — and the next one shows them ([`VmwOut::toggle_markers`],
 //!   the WF window does the V / H part; one Undo step; a hidden marker is none in a session);
-//!   `As time` stays on while they are hidden. A double-click on a scale still resets only
+//!   `As time` stays on while the WF holds the V markers hidden ([`VmwPanel::set_v_hidden`]),
+//!   not once they are dropped. A double-click on a scale still resets only
 //!   that axis. `Zoom: full reset` (the red ✕ at the left of the bottom row, as in WF's lower
 //!   toolbar) resets both: X = 0…TS, Y = the `Y scale` preset.
 
@@ -402,10 +403,11 @@ pub struct VmwPanel {
     rdrag: Option<RowDrag>,
     /// Row markers hidden by a double-click (V-16): the next double-click brings them back.
     rstash: Option<(f64, f64)>,
-    /// The window's markers are hidden by a double-click (V-16): `As time` stays on without
-    /// the V markers' dT (it is switched off only when the markers are gone otherwise) and
-    /// works again when they come back. Cleared once the V markers are back.
-    hidden: bool,
+    /// The WF window holds the V markers hidden by a double-click (V-16), set by the WF
+    /// window every frame ([`VmwPanel::set_v_hidden`]): `As time` stays on without the V
+    /// markers' dT and works again when they come back; once the hidden markers are dropped
+    /// (a new marker drag) it goes off as without markers.
+    v_hidden: bool,
     /// Values in Hz (a phase-detector output): the read-out's unit (V-13).
     hz: bool,
     /// Cursor read-out of the last frame (V-13).
@@ -653,7 +655,7 @@ impl VmwPanel {
             rmarks: None,
             rdrag: None,
             rstash: None,
-            hidden: false,
+            v_hidden: false,
             hz: false,
             readout: None,
             view_key: None,
@@ -1411,10 +1413,8 @@ impl VmwPanel {
         self.poll();
         let mut out = VmwOut::default();
         let dur = self.len as f64 / self.sr;
-        // V-16: markers hidden by a double-click keep As time (it works again with them).
-        if dt.is_some() {
-            self.hidden = false;
-        } else if !self.hidden {
+        // V-16: V markers hidden by a double-click keep As time (it works again with them).
+        if dt.is_none() && !self.v_hidden {
             self.as_time = false;
         }
         self.pair_start = marks.span.map(|(a, b)| a.min(b) / self.sr);
@@ -2597,16 +2597,22 @@ impl VmwPanel {
     }
 
     /// A double-click hid the window's markers (V-16): the row markers go to the stash (none
-    /// shown: the stash is emptied, so an older pair does not come back), a drag in progress
-    /// ends, and `As time` stays on without the V markers.
+    /// shown: the stash is emptied, so an older pair does not come back) and a drag in
+    /// progress ends.
     pub fn hide_markers(&mut self) {
         self.rstash = self.rmarks.take();
         self.rdrag = None;
         self.mdrag = None;
-        self.hidden = true;
     }
 
-    /// The next double-click (V-16): the hidden row markers come back.
+    /// Whether the WF window holds hidden V markers (V-16, every frame before
+    /// [`VmwPanel::ui`]): `As time` stays on while they are hidden.
+    pub fn set_v_hidden(&mut self, hidden: bool) {
+        self.v_hidden = hidden;
+    }
+
+    /// The next double-click (V-16, in VMW or in the WaveForm mode): the hidden row markers
+    /// come back.
     pub fn show_markers(&mut self) {
         if let Some(m) = self.rstash.take() {
             self.rmarks = Some(m);

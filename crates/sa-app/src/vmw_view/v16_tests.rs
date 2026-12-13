@@ -230,8 +230,9 @@ fn v16_zoom_reset_button_restores_x_and_the_y_preset() {
 }
 
 /// The panel's part of the toggle: the row markers go to the stash and come back; As time
-/// stays on while the V markers are hidden and works again with them (TS unchanged), while
-/// markers gone otherwise still switch it off; a new marker drag empties the stash.
+/// stays on while the WF holds the V markers hidden and works again with them (TS
+/// unchanged), while markers gone otherwise (or hidden ones dropped) still switch it off; a
+/// new marker drag empties the stash.
 #[test]
 fn v16_row_marker_stash_and_as_time() {
     let mut r = Rig::new(VmwPanel::new(1, &keyed(80_000), 0, Some(0.025), 0.0));
@@ -248,8 +249,9 @@ fn v16_row_marker_stash_and_as_time() {
     r.frame(Vec::new());
     assert_eq!(r.p.as_time(), (true, 2), "TS = 2 × dT, bound");
     let ts = r.p.period();
-    // Hide (the WF clears the V markers in the same frame).
+    // Hide (the WF clears the V markers in the same frame and holds them hidden).
     r.p.hide_markers();
+    r.p.set_v_hidden(true);
     r.dt = None;
     r.marks = VmwMarkers::default();
     r.settle();
@@ -257,6 +259,7 @@ fn v16_row_marker_stash_and_as_time() {
     assert!(r.p.as_time().0, "As time kept while hidden");
     // Show.
     r.p.show_markers();
+    r.p.set_v_hidden(false);
     r.dt = Some(0.0125);
     r.marks = VmwMarkers {
         span: Some((0.0, 100.0)),
@@ -267,6 +270,24 @@ fn v16_row_marker_stash_and_as_time() {
     assert_eq!(r.p.row_markers(), Some(rows), "row markers back");
     assert_eq!(r.p.as_time(), (true, 2), "As time works again");
     assert_eq!(r.p.period(), ts, "TS unchanged");
+    // Hidden again, then the hidden markers are dropped (a new drag): As time off.
+    r.p.set_v_hidden(true);
+    r.dt = None;
+    r.marks = VmwMarkers::default();
+    r.frame(Vec::new());
+    assert!(r.p.as_time().0, "hidden: kept");
+    r.p.set_v_hidden(false);
+    r.frame(Vec::new());
+    assert!(!r.p.as_time().0, "dropped: As time off");
+    r.p.set_as_time(true, Some(0.0125));
+    r.dt = Some(0.0125);
+    r.marks = VmwMarkers {
+        span: Some((0.0, 100.0)),
+        samples: Some((0, 100)),
+        locked: None,
+    };
+    r.frame(Vec::new());
+    assert!(r.p.as_time().0);
     // A second show brings nothing (the stash is empty).
     r.p.set_row_markers(None);
     r.p.show_markers();

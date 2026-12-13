@@ -969,6 +969,13 @@ impl WaveView {
         self.vmw.as_mut()
     }
 
+    /// Switch between the VMW and the WaveForm mode as `- VMW -` / `WaveForm` do, keeping the
+    /// panel (tests).
+    #[cfg(test)]
+    pub fn set_vmw_mode(&mut self, on: bool) {
+        self.vmw_mode = on && self.vmw.is_some();
+    }
+
     /// `true` while the window shows the VMW mode (also: context help, X-1).
     pub fn in_vmw(&self) -> bool {
         self.vmw_mode
@@ -1061,6 +1068,11 @@ impl WaveView {
                 if h.is_some() {
                     self.hist.set_fixed_value(h);
                 }
+                // V-16: the VMW row markers hidden with them come back too (one hidden set
+                // per window, also when shown in the WaveForm mode).
+                if let Some(v) = self.vmw.as_mut() {
+                    v.show_markers();
+                }
             }
             _ => {}
         }
@@ -1075,10 +1087,10 @@ impl WaveView {
         let rows = self.vmw.as_ref().and_then(VmwPanel::row_markers).is_some();
         let wf = sel.time.is_some() || self.hist.pair().is_some();
         if wf || rows {
+            // Rows only: markers the WF mode hid stay hidden (the next double-click brings
+            // them back with the rows).
             if wf {
                 self.toggle_markers(sel);
-            } else {
-                self.h_stash = None;
             }
             if let Some(v) = self.vmw.as_mut() {
                 v.hide_markers();
@@ -1406,6 +1418,8 @@ impl WaveView {
             && let Some(v) = self.vmw.as_mut()
         {
             v.set_hz_units(self.hz_scale);
+            // V-16: As time stays on while the V markers are hidden (not once dropped).
+            v.set_v_hidden(self.h_stash.is_some_and(|s| s.time.is_some()));
             let out = v.ui(ui, dt, marks, self.info);
             if let Some(i) = out.info {
                 self.info = i;

@@ -2,7 +2,9 @@
 //! raster hides the window's markers (V markers, the WF window's H pair, the VMW row
 //! markers) in one Undo step and the next one shows them; Undo / Redo of the hide; hidden,
 //! then Save / Open Session: the window loads without markers (as U-25's WF) and a
-//! double-click there brings nothing back.
+//! double-click there brings nothing back; As time stays on while the markers are hidden and
+//! goes off once the hidden markers are dropped (a new row-marker drag, a WF H drag); hidden
+//! row markers come back with a show in the WaveForm mode.
 
 use super::*;
 use crate::loader::LoadSource;
@@ -115,6 +117,28 @@ impl Run {
         self.commit();
     }
 
+    fn drag(&mut self, p0: Pos2, p1: Pos2, button: PointerButton, mods: Modifiers) {
+        let btn = |pos, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: mods,
+        };
+        // The modifiers with every frame (as held keys).
+        let m = Event::ModifiersChanged(mods);
+        self.frame(vec![m.clone()]);
+        self.frame(vec![m.clone(), Event::PointerMoved(p0)]);
+        self.frame(vec![m.clone(), btn(p0, true)]);
+        for k in 1..=6 {
+            let p = p0 + (p1 - p0) * (k as f32 / 6.0);
+            self.frame(vec![m.clone(), Event::PointerMoved(p)]);
+        }
+        self.frame(vec![m, btn(p1, false)]);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.frames(2);
+        self.commit();
+    }
+
     fn command(&mut self, c: Command) {
         self.commit();
         let ctx = self.a.ctx.clone();
@@ -198,6 +222,11 @@ fn v16_double_click_hide_show_undo_session() {
     assert_eq!(r.marks(id), shown, "Undo of the hide");
     r.command(Command::Redo);
     assert_eq!(r.marks(id), hidden, "Redo of the hide");
+    assert_eq!(
+        r.vmw(id).as_time(),
+        (true, 1),
+        "Redo: As time kept while hidden"
+    );
     // Save / Open Session while hidden: the window loads in VMW without markers.
     let snap = r.a.session_snapshot();
     let json = serde_json::to_string(&snap).unwrap();
@@ -224,6 +253,78 @@ fn v16_double_click_hide_show_undo_session() {
     q.double_click(c2);
     assert_eq!(q.marks(id2), hidden);
     assert_eq!(q.a.history.depth().0, 0);
+    // Back in the first app (hidden, As time on): a new row-marker pair drops the hidden
+    // markers, As time goes off.
+    // (Undo / Redo raised the document's sonogram window: the WF window in front again.)
+    r.a.raise.push(wave_window_id(id));
+    r.frames(3);
+    let rect = r.vmw(id).raster_rect();
+    r.drag(
+        rect.center() - egui::vec2(0.0, 60.0),
+        rect.center() + egui::vec2(0.0, 60.0),
+        PointerButton::Primary,
+        Modifiers::SHIFT,
+    );
+    assert!(r.vmw(id).row_markers().is_some(), "new row markers");
+    assert!(
+        !r.vmw(id).as_time().0,
+        "hidden markers dropped: As time off"
+    );
+    let new_rows = r.vmw(id).row_markers();
+    // Nothing old comes back: a double-click hides the new rows, the next shows only them.
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    r.double_click(c);
+    assert_eq!(
+        r.marks(id),
+        (None, [None, None], new_rows),
+        "only the new rows"
+    );
+    // Markers again, As time on, hide; a WF H drag drops the hidden V markers.
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(800, 1000);
+    r.commit();
+    r.vmw(id).set_as_time(true, dt);
+    r.frames(2);
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    assert!(r.vmw(id).as_time().0, "hidden: As time kept");
+    r.wave(id).set_vmw_mode(false);
+    r.frames(3);
+    let pr = r.wave(id).plot_rect();
+    let (p0, p1) = (
+        Pos2::new(pr.left() + 0.5 * pr.width(), pr.top() + 0.2 * pr.height()),
+        Pos2::new(pr.left() + 0.5 * pr.width(), pr.top() + 0.6 * pr.height()),
+    );
+    r.drag(p0, p1, PointerButton::Secondary, Modifiers::NONE);
+    assert!(
+        r.wave(id).h_markers().iter().all(Option::is_some),
+        "new H pair"
+    );
+    r.wave(id).set_vmw_mode(true);
+    r.frames(3);
+    assert!(
+        !r.vmw(id).as_time().0,
+        "WF H drag dropped them: As time off"
+    );
+    // Hide in VMW (H and the rows), show in the WaveForm mode: the rows come back too.
+    r.vmw(id).set_row_markers(Some((0.2, 0.3)));
+    r.commit();
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    r.wave(id).set_vmw_mode(false);
+    r.frames(3);
+    let pc = r.wave(id).plot_rect().center();
+    r.double_click(pc);
+    let shown_wf = r.marks(id);
+    assert!(shown_wf.1.iter().all(Option::is_some), "H back");
+    assert_eq!(shown_wf.2, Some((0.2, 0.3)), "rows back with the WF show");
+    // Hidden again from VMW: the rows go with them and come back with them.
+    r.wave(id).set_vmw_mode(true);
+    r.frames(3);
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    r.double_click(c);
+    assert_eq!(r.marks(id), shown_wf);
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
     assert!(q.a.errors.is_empty(), "{:?}", q.a.errors);
     let _ = std::fs::remove_dir_all(&d);
