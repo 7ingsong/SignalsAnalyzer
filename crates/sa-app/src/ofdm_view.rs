@@ -17,7 +17,9 @@
 //!   the Shift/Br/K calculator, Resample to Fd = LS·Br (new document, Find CT + ADP repeated
 //!   there, Br before/after compared) (O-20…O-23).
 //! * **Channels** — FFT spectrum of the current symbol (click: the exact bin under the pointer,
-//!   a channel or not, e.g. a preamble tone or a pilot outside the channels) with the channel
+//!   a channel or not, e.g. a preamble tone or a pilot outside the channels; the bars in dB
+//!   relative to the strongest bin of the symbol, a level scale at the left, Alt + wheel /
+//!   Alt + pinch zoom the levels, U-10; the red label gives the selected bin's level) with the channel
 //!   strip (click: the nearest channel; ←/→, Home/End step the channels; double-click / click:
 //!   the manual channel range CH_Up / CH_Down, O-38), absolute and relative constellations side by side (First / Last, Show / Break
 //!   playback, O-39; Each /
@@ -395,6 +397,10 @@ pub struct OfdmWin {
     /// Visible channel range of the spectrum and the matrix in bin coordinates (bin `b` spans
     /// `b ± 0.5`); `None` = all channels (U-11).
     ch_view: Option<(f64, f64)>,
+    /// Visible level range (Y) of the spectrum in dB relative to the strongest bin of the
+    /// shown symbol, inside [`spec_y_full`]; `None` = the whole 60 dB (U-10). Kept across
+    /// symbol stepping and playback, reset with the channel view.
+    ch_yview: Option<(f64, f64)>,
     /// Screen rectangles of the last Channels tab frame (pointer tests, U-11).
     ch_rects: ChRects,
     /// Session restore: the candidate to select once the signal is prepared.
@@ -613,6 +619,7 @@ impl OfdmWin {
             pts_tex: None,
             matrix_tex: None,
             ch_view: None,
+            ch_yview: None,
             ch_rects: ChRects::default(),
             restore_cand: None,
             restore_marker: None,
@@ -1140,6 +1147,7 @@ impl OfdmWin {
             .is_some_and(|o| spectrum_full(o) == spectrum_full(&a));
         if !same_axis {
             self.ch_view = None;
+            self.ch_yview = None;
         }
         if self.ch_range.is_some_and(|g| g.lu != a.params.lu) {
             self.ch_range = None;
@@ -1162,6 +1170,7 @@ impl OfdmWin {
             self.dropped_ch = Some((o.params.lu, o.channel_bins.clone()));
         }
         self.ch_view = None;
+        self.ch_yview = None;
         self.ch_gen += 1;
         self.spec_cache = None;
         self.playing = None;
@@ -2908,6 +2917,13 @@ impl OfdmWin {
             .map_or(full, |v| clamp_range(v, full, min_chan_span(full)))
     }
 
+    /// The visible level range (Y) of the spectrum, dB re the strongest bin (U-10).
+    fn spec_y_view(&self) -> (f64, f64) {
+        let full = spec_y_full();
+        self.ch_yview
+            .map_or(full, |v| clamp_range(v, full, MIN_Y_SPAN_DB))
+    }
+
     /// Apply a wheel / pinch gesture to the channel view; `anchor` = the pointer's fraction
     /// of the current view, `px` = points per view width.
     fn chan_wheel(&mut self, a: &ChannelAnalysis, w: &Wheel, anchor: f64, px: f32) {
@@ -2948,6 +2964,7 @@ impl OfdmWin {
         });
         if reset {
             self.ch_view = None;
+            self.ch_yview = None;
         }
         let (v0, v1) = self.chan_view(a);
         let span = (v1 - v0).max(1e-9);
@@ -2956,20 +2973,76 @@ impl OfdmWin {
         let bar = crate::ui_kit::BAR;
         let width = ui.available_width();
         let plot_h = (h - strip - label_h - bar - 4.0).max(40.0);
-        let (resp, painter) = ui.allocate_painter(Vec2::new(width, plot_h), Sense::click());
-        let plot = resp.rect;
-        let (scale_rect, scale) =
-            ui.allocate_exact_size(Vec2::new(width, strip + label_h), Sense::click());
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, bar), Sense::hover());
+        // The level scale (Y) takes the left edge; the plot, the channel strip and the scroll
+        // bar share the channel axis to its right.
+        let right_of_axis =
+            |r: Rect| Rect::from_min_max(Pos2::new(r.left() + Y_AXIS_W, r.top()), r.max);
+        let (_, whole) = ui.allocate_space(Vec2::new(width, plot_h));
+        let plot = right_of_axis(whole);
+        let yaxis = Rect::from_min_max(whole.min, Pos2::new(plot.left(), whole.bottom()));
+        let resp = ui.interact(
+            plot,
+            egui::Id::unique(("ofdm_spec", self.id)),
+            Sense::click(),
+        );
+        let yresp = ui.interact(
+            yaxis,
+            egui::Id::unique(("ofdm_spec_y", self.id)),
+            Sense::click(),
+        );
+        let painter = ui.painter_at(whole);
+        let (_, scale_whole) = ui.allocate_space(Vec2::new(width, strip + label_h));
+        let scale_rect = right_of_axis(scale_whole);
+        let scale = ui.interact(
+            scale_rect,
+            egui::Id::unique(("ofdm_spec_scale", self.id)),
+            Sense::click(),
+        );
+        let (_, bar_whole) = ui.allocate_space(Vec2::new(width, bar));
+        let bar_rect = right_of_axis(bar_whole);
         let scale_p = ui.painter_at(scale_rect);
         painter.rect_filled(plot, 2.0, Color32::from_rgb(12, 14, 30));
+        painter.rect_filled(yaxis, 0.0, Color32::from_rgb(20, 22, 40));
         scale_p.rect_filled(scale_rect, 0.0, Color32::from_rgb(12, 14, 30));
         let Some((_, db)) = &self.spec_cache else {
             return;
         };
         let vals: Vec<f32> = (lo..=hi).map(|b| db[(b - bin0) as usize]).collect();
+        // Levels are drawn in dB relative to the strongest bin of the symbol (0 dB at the
+        // top of the full view), so a Y zoom keeps its meaning while stepping the symbols.
         let top = vals.iter().copied().fold(f32::MIN, f32::max);
-        let bottom = top - 60.0;
+        let (y0, y1) = self.spec_y_view();
+        let y_of = |rel: f64| {
+            plot.bottom() - ((rel - y0) / (y1 - y0)).clamp(0.0, 1.0) as f32 * plot.height()
+        };
+        // The level scale: ticks and labels in dB re the strongest bin.
+        let font = egui::FontId::monospace(10.0);
+        let (step, ticks) = y_ticks((y0, y1), plot.height());
+        let dec = tick_decimals(step);
+        for t in ticks {
+            let y = y_of(t);
+            painter.line_segment(
+                [
+                    Pos2::new(yaxis.right() - 4.0, y),
+                    Pos2::new(yaxis.right(), y),
+                ],
+                Stroke::new(1.0, Color32::from_gray(170)),
+            );
+            painter.line_segment(
+                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                Stroke::new(1.0, Color32::from_gray(255).gamma_multiply(0.06)),
+            );
+            painter.text(
+                Pos2::new(
+                    yaxis.right() - 6.0,
+                    y.clamp(whole.top() + 6.0, whole.bottom() - 6.0),
+                ),
+                egui::Align2::RIGHT_CENTER,
+                fmt_db(t, dec),
+                font.clone(),
+                Color32::from_gray(190),
+            );
+        }
         let x_of = |b: i64| plot.left() + ((b as f64 - v0) / span) as f32 * plot.width();
         let bw = ((f64::from(plot.width()) / span) as f32 * 0.7).max(1.0);
         // Visible bins only (a zoomed view of a long spectrum draws a few lines).
@@ -2986,8 +3059,7 @@ impl OfdmWin {
             }
         };
         for b in b_first..=b_last {
-            let v = vals[(b - lo) as usize];
-            let y = plot.bottom() - ((v - bottom) / (top - bottom)).clamp(0.0, 1.0) * plot.height();
+            let y = y_of(f64::from(vals[(b - lo) as usize] - top));
             painter.line_segment(
                 [Pos2::new(x_of(b), plot.bottom()), Pos2::new(x_of(b), y)],
                 Stroke::new(bw, color(b, Color32::from_rgb(70, 150, 255))),
@@ -3056,6 +3128,10 @@ impl OfdmWin {
         // selects the bin under it.)
         let hover = resp.hover_pos().or(scale.hover_pos());
         crate::plot_cursor::apply(ui.ctx(), hover.map(|_| PlotHit::Clickable), None);
+        if yresp.double_clicked() {
+            // A double-click on the level scale: the whole level range (U-10).
+            self.ch_yview = None;
+        }
         if scale.double_clicked() {
             // A double-click on the channel scale: all channels (U-10, U-11).
             self.ch_view = None;
@@ -3094,10 +3170,14 @@ impl OfdmWin {
             }
         }
         if let Some(b) = self.sel_bin {
+            // The level of the selected bin (a tone, a pilot) in the scale's units.
+            let level = (lo..=hi)
+                .contains(&b)
+                .then(|| vals[(b - lo) as usize] - top);
             painter.text(
                 plot.left_top() + Vec2::new(4.0, 2.0),
                 egui::Align2::LEFT_TOP,
-                sel_bin_text(a, b),
+                sel_bin_label(a, b, level),
                 egui::FontId::proportional(12.0),
                 RED,
             );
@@ -3137,15 +3217,23 @@ impl OfdmWin {
             Color32::from_black_alpha(160),
         );
         painter.galley(at, galley, Color32::from_gray(225));
-        // Wheel / trackpad (U-10): over the plot, the channel scale or the bar.
-        let over = [plot, scale_rect, bar_rect]
+        // Wheel / trackpad (U-10): over the plot, its scales or the bar. Plain scroll / pinch:
+        // the channels (X); with Alt: the levels (Y), around the pointer's level.
+        let over = [plot, yaxis, scale_rect, bar_rect]
             .into_iter()
             .any(|r| ui.rect_contains_pointer(r));
         let w = crate::plot_util::read_wheel(ui, over);
-        let anchor = ui.ctx().pointer_hover_pos().map_or(0.5, |p| {
+        let hover = ui.ctx().pointer_hover_pos();
+        let anchor = hover.map_or(0.5, |p| {
             f64::from((p.x - plot.left()) / plot.width().max(1.0))
         });
         self.chan_wheel(a, &w, anchor, plot.width());
+        let y_anchor = hover.map_or(0.5, |p| {
+            f64::from((plot.bottom() - p.y) / plot.height().max(1.0))
+        });
+        let yv = spec_y_nav(self.spec_y_view(), w.zoom_y, y_anchor);
+        self.ch_yview = (yv != spec_y_full()).then_some(yv);
+        self.ch_rects.yaxis = yaxis;
         self.ch_rects.plot = plot;
         self.ch_rects.scale = scale_rect;
         self.ch_rects.bar = bar_rect;
@@ -3154,9 +3242,15 @@ impl OfdmWin {
              pilot outside the channels), and set the second, yellow line of the channel range; \
              double-click: the first line of the range (CH_Up / CH_Down / CH_Sel / dFreqs). \
              ←/→: previous / next channel, Home/End: lowest / highest. Scroll: pan; pinch or \
-             ⌘/Ctrl + wheel: zoom",
+             ⌘/Ctrl + wheel: zoom the channels; Alt + wheel or Alt + pinch: zoom the levels \
+             around the pointer. Levels are in dB relative to the strongest bin of the symbol; \
+             the red label gives the selected bin's level",
         );
         scale.on_hover_text("Click: select the nearest channel; double-click: all channels");
+        yresp.on_hover_text(
+            "Level, dB relative to the strongest bin of the symbol. Alt + wheel or Alt + pinch: \
+             zoom the levels; double-click: the whole range",
+        );
     }
 
     /// First..=Last of the constellations (O-39), clamped to the analysed symbols, First ≤
@@ -3969,6 +4063,9 @@ pub(crate) struct ChProbe {
     pub bar: Rect,
     pub matrix: Rect,
     pub reset: Rect,
+    /// The level scale (Y) and the visible level range, dB re the strongest bin.
+    pub yaxis: Rect,
+    pub yview: Option<(f64, f64)>,
     pub labels: bool,
     pub cur_symbol: usize,
     pub slider: Option<egui::Id>,
@@ -3995,6 +4092,8 @@ impl OfdmWin {
             bar: r.bar,
             matrix: r.matrix,
             reset: r.reset,
+            yaxis: r.yaxis,
+            yview: self.ch_yview,
             labels: r.labels,
             cur_symbol: self.cur_symbol,
             slider: r.slider,
@@ -4024,6 +4123,14 @@ fn tri_pan_for_zoom(v0: f64, spp: f32, new: f32, x: f64, apex: f64, width: f32, 
 const MIN_CHAN_SPAN: f64 = 4.0;
 /// Space between two bin labels of the channel scale, points.
 const LABEL_GAP: f32 = 4.0;
+/// Level range of the Channels spectrum at full view, dB below the strongest bin.
+const SPEC_DB_RANGE: f64 = 60.0;
+/// Smallest level span of the Y zoom, dB (enough to tell 0.1 dB apart).
+const MIN_Y_SPAN_DB: f64 = 0.5;
+/// Width of the level scale left of the Channels spectrum, points.
+const Y_AXIS_W: f32 = 34.0;
+/// Fewest points between two ticks of the level scale.
+const Y_TICK_PX: f32 = 22.0;
 /// Fewer points per visible channel than this: the labels are not even laid out.
 const MIN_LABEL_PX: f32 = 6.0;
 
@@ -4036,6 +4143,8 @@ struct ChRects {
     bar: Rect,
     matrix: Rect,
     reset: Rect,
+    /// The level scale (Y) left of the spectrum.
+    yaxis: Rect,
     labels: bool,
     /// The Symbol slider.
     slider: Option<egui::Id>,
@@ -4055,6 +4164,7 @@ impl Default for ChRects {
             bar: Rect::NOTHING,
             matrix: Rect::NOTHING,
             reset: Rect::NOTHING,
+            yaxis: Rect::NOTHING,
             labels: false,
             slider: None,
             symbols: Rect::NOTHING,
@@ -4136,6 +4246,67 @@ fn spectrum_bins(a: &ChannelAnalysis) -> (i64, i64) {
 fn spectrum_full(a: &ChannelAnalysis) -> (f64, f64) {
     let (lo, hi) = spectrum_bins(a);
     (lo as f64 - 0.5, hi as f64 + 0.5)
+}
+
+/// Level range of the Channels spectrum at full view: dB relative to the strongest bin of the
+/// shown symbol (as the bars were always scaled: the top 60 dB).
+fn spec_y_full() -> (f64, f64) {
+    (-SPEC_DB_RANGE, 0.0)
+}
+
+/// Alt + wheel / Alt + pinch on the Channels spectrum (U-10): zoom the level range `view` by
+/// `zoom` (> 1 zooms in) around the level at `anchor` (the pointer's fraction of the plot
+/// height from the bottom, clamped to it), inside [`spec_y_full`] with at least
+/// [`MIN_Y_SPAN_DB`].
+fn spec_y_nav(view: (f64, f64), zoom: f64, anchor: f64) -> (f64, f64) {
+    let w = Wheel {
+        zoom_x: zoom,
+        ..Wheel::default()
+    };
+    nav_range(view, spec_y_full(), MIN_Y_SPAN_DB, &w, anchor, 1.0)
+}
+
+/// Ticks of the level scale over `(lo, hi)` dB on `px` points: a 1-2-5 step with at least
+/// [`Y_TICK_PX`] points between ticks, and the multiples of it inside the range.
+fn y_ticks((lo, hi): (f64, f64), px: f32) -> (f64, Vec<f64>) {
+    let span = (hi - lo).max(1e-9);
+    let want = span * f64::from(Y_TICK_PX) / f64::from(px.max(1.0));
+    let mut step = 0.1;
+    'find: for e in [0.1, 1.0, 10.0, 100.0] {
+        for m in [1.0, 2.0, 5.0] {
+            step = m * e;
+            if step >= want {
+                break 'find;
+            }
+        }
+    }
+    let first = (lo / step - 1e-9).ceil() as i64;
+    let last = (hi / step + 1e-9).floor() as i64;
+    (step, (first..=last).map(|i| i as f64 * step).collect())
+}
+
+/// Decimals of the tick labels of a 1-2-5 `step`.
+fn tick_decimals(step: f64) -> usize {
+    if step >= 1.0 { 0 } else { 1 }
+}
+
+/// A level in dB with `dec` decimals, without a negative zero.
+fn fmt_db(v: f64, dec: usize) -> String {
+    let s = format!("{v:.dec$}");
+    match s.strip_prefix('-') {
+        Some(m) if m.chars().all(|c| c == '0' || c == '.') => m.to_string(),
+        _ => s,
+    }
+}
+
+/// The red label of the selected bin with its `level` (dB re the strongest bin of the shown
+/// symbol), when the bin is on the spectrum.
+fn sel_bin_label(a: &ChannelAnalysis, b: i64, level: Option<f32>) -> String {
+    let t = sel_bin_text(a, b);
+    match level {
+        Some(l) => format!("{t}, {} dB", fmt_db(f64::from(l), 1)),
+        None => t,
+    }
 }
 
 /// Smallest span of the channel view: [`MIN_CHAN_SPAN`] bins, at most the whole axis.
@@ -4275,6 +4446,10 @@ mod o8_tests;
 /// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;
+
+/// Level (Y) zoom of the Channels spectrum (O-30, U-10).
+#[cfg(test)]
+mod yzoom_tests;
 
 #[cfg(test)]
 mod tests {

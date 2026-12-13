@@ -379,7 +379,7 @@ OFDM triangle and review):
 
 * scroll (wheel or two fingers, vertical or horizontal) pans along X; pinch or ⌘/Ctrl + wheel
   zooms X around the pointer; ⌥/Alt + wheel zooms Y where the plot has a Y zoom (sonogram:
-  frequency, WF: vertical scale, AOF: frequency);
+  frequency, WF: vertical scale, AOF: frequency, OFDM channel spectrum: level);
 * panning stays inside the signal. Only the sonogram can show a little black area past the
   ends of the record, as in SA;
 * a double-click on a scale gives the full view, a double-click in the plot hides that
@@ -1264,7 +1264,16 @@ tabs:
     it. A new analysis over the same LU (Sync to pilot, virtual shift) keeps such a
     selection while the spectrum shows it; a session restored before any analysis keeps
     its bin the same way. Another LU, or a selected channel that is gone, selects a
-    channel. Sync to pilot is disabled on a margin bin.
+    channel. Sync to pilot is disabled on a margin bin. The label ends with the bin's
+    level, e.g. `channel bin 12 (1500.0000 Hz), -1.1 dB`.
+  * **Levels (Y zoom)**: the bars are in dB relative to the strongest bin of the shown
+    symbol (0 dB at the top, 60 dB down at the bottom); the scale at the left edge gives the
+    levels. ⌥/Alt + wheel or ⌥/Alt + pinch over the spectrum zooms the levels around the
+    pointer's level (down to 0.5 dB over the whole height), so that a tone or a pilot 1–3 dB
+    above the data channels stands out: point near the top and zoom in. A double-click on the
+    level scale, or Zoom: full reset, shows the whole 60 dB again. The level zoom stays while
+    stepping or playing the symbols, and is reset by an analysis over other bins (another
+    LU), as the channel zoom is.
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current
