@@ -783,16 +783,21 @@ below). The sidelines N·Fc ± Br give Br.
 can still agree on one carrier: a short HF QAM-32 burst had no X⁴ line, but X⁶, X⁸ and X^12
 all peaked at Fc ≈ −433.8 Hz with an SNR of 12–15 dB. Lines that are measured (status Ok),
 at least 9 dB over their bin's noise, inside the occupied band and not at a tone of the plain
-spectrum agree when their carriers differ by at most 3 bins / N of each order. Two or more
-agreeing multiples of 4 are the pattern of QAM (lines at N = 4, 8, 12, 16 only): n-Ary 4,
+spectrum agree when their carriers differ by at most 3 bins / N of each order. Agreeing
+orders whose greatest common divisor g has a line itself suggest PSK-g (X^8/X^16: PSK-8;
+X²/X⁴/X⁸: BPSK; g = 2 or an odd g needs three orders — an FSK tone gave X²/X⁴, X²/X⁶ and
+X³/X⁶); g = 4 is QPSK or QAM. Otherwise two or more agreeing multiples of 4 including X⁴ or
+X^12, without an X³ line, are the pattern of QAM (lines at N = 4, 8, 12, 16 only): n-Ary 4,
 "X^8/X^12 lines agree: probably QAM-16/32/64" when the equalized constellation agrees (as for
-the weak-line note), else "…: QAM-16/32/64 or QPSK"; otherwise two or more agreeing orders
-whose greatest common divisor g has a line itself suggest PSK-g. The carrier is the agreeing
-lines' carriers weighted by their precision; the confidence is always low, a clear line of
-any order wins, lines a rule rejected and lines at both X² and X³ (a tone or a residual
-carrier) never count, and the occupied band must centre on the common carrier (lines that
-agree on a sideline suggest nothing). The
-reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
+the weak-line note), else "…: QAM-16/32/64 or QPSK". The carrier is the agreeing lines'
+carriers weighted by their precision; the confidence is always low, a clear line of any
+order wins, and lines a rule rejected or at both X² and X³ (a tone or a residual carrier)
+never count. The band must centre on the common carrier: at the Br of the reference order
+(its clock feature within 0.35·Br, else the spectral centroid within 0.15·Br), or a measured
+clock feature centred on it, or — without any Br — the centroid within 2 % of the power
+band, closer than an M-FSK's inner tones. Lines that agree on a sideline or on an FSK tone
+suggest nothing (noise, OFDM, FSK, MFSK, MSK and tone combs gave no agreement in a sweep of
+800 records). The reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
 centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
 spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
 a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK
@@ -985,10 +990,12 @@ baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final 
 warnings (for example a real signal whose carrier is too close to 0 Hz). For QAM the carrier
 lamp also needs resolved clusters: `clusters` is the share of the symbols within a quarter of
 the minimum point distance of their decided point; it must be at least 0.40 (0.30 for QAM-64,
-whose clusters at its operating point with the Quick PLL read about 0.38; clean QAM reads
-0.6–0.9, a ring smeared by frequency-selective fading or a carrier the PLL cannot follow
-about 0.2, shown as "not resolved"). The phase metric and the MER of a dense QAM pass on such
-a ring. `sa demod qam` prints the same value and the PLL speed: the window opens with PLL
+whose clusters at Es/N0 21 dB with the Quick PLL read about 0.38; clean QAM reads 0.6–0.9,
+a constellation smeared by frequency-selective fading or a carrier the PLL cannot follow
+about 0.2, shown as "not resolved"). On noise-like clusters this is in effect a MER floor
+(about 13 dB for QAM-16, 16 dB for QAM-32, 18 dB for QAM-64); a smeared constellation fails
+it because its spread is that of a low MER, while the phase metric and the decision-directed
+MER, folded into the decision cells, still pass. `sa demod qam` prints the same value and the PLL speed: the window opens with PLL
 Quick (as SA), `sa demod` defaults to Medium — give `--pll fast` to get the window's result.
 
 **Bits.** 0/1, bytes, HEX with `x`, or the code map (32 symbols, 64 for QAM-64); differential

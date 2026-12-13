@@ -782,7 +782,9 @@ fn nan_samples_do_not_panic_or_fake_the_note() {
         assert!(a.qam_hint, "{what}");
         let e = a.qam_evidence.unwrap();
         assert!(e.k4.is_finite() && e.llr.is_finite(), "{what}");
-        assert!(dt < 120.0, "NaN {name}: {dt} s");
+        // A hang bound, not a speed test: alone 0.5 s per case (debug); a loaded machine running
+        // the whole binary in parallel took 139–195 s.
+        assert!(dt < 300.0, "NaN {name}: {dt} s");
     }
 }
 

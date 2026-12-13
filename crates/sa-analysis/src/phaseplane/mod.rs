@@ -816,16 +816,20 @@ pub const LOCK_MER_MARGIN_DB: f64 = 3.0;
 /// `Es/MER` around each point gives `P(|n| < r) = 1 − exp(−r²·MER/Es)` with `r = d_min/4`:
 /// 0.4 is reached at a MER of ≈ 13.1 dB (QAM-16, `r²/Es = 1/40`) and 16.1 dB (QAM-32,
 /// `1/80`), about 4 dB under their BER 1e-2 operating points (QAM-16 17 dB, where it reads
-/// ≈ 0.71), while points spread evenly over the square decision cells read π/16 ≈ 0.2 (an HF
-/// QAM-32 burst with frequency-selective fading, MER 15.4 dB "locked" by the other tests:
-/// 0.22…0.24; its locked short burst: 0.64…0.67). QAM-64 uses
-/// [`CLUSTER_LOCK_THRESHOLD_QAM64`] ([`cluster_lock_threshold`]). PSK keeps its angle
-/// metric (`cos(S·φ)` already is a cluster test in angle).
+/// ≈ 0.71). On Gaussian clusters the test therefore is an effective MER floor (QAM-16
+/// 13.1 dB, QAM-32 16.1 dB), not a detector of a ring's shape; it rejects a smeared
+/// constellation because its spread inside the decision cells (evenly spread points read
+/// π/16 ≈ 0.2) is that of a low MER, while the decision-directed MER, folded into the cells,
+/// reads higher. An HF QAM-32 burst with frequency-selective fading: MER 15.4 dB, "locked"
+/// by the other tests, clusters 0.22…0.24 (Gaussian clusters of that MER: 0.35); its locked
+/// short burst: 0.64…0.67. QAM-64 uses [`CLUSTER_LOCK_THRESHOLD_QAM64`]
+/// ([`cluster_lock_threshold`]). PSK keeps its angle metric (`cos(S·φ)` already is a
+/// cluster test in angle).
 pub const CLUSTER_LOCK_THRESHOLD: f64 = 0.4;
 /// [`CLUSTER_LOCK_THRESHOLD`] of QAM-64 (`r²/Es = 1/168`): 0.4 would need a MER of 19.3 dB,
 /// only 3.7 dB under its operating point (23 dB, ≈ 0.70), and the Fast PLL loses ≈ 2 dB
 /// there (Es/N0 21 dB: MER 18.7 dB, 0.375 measured). 0.3 needs 17.8 dB (≈ 5 dB under the
-/// operating point) and still lies 0.1 over the even spread of a smeared ring (≈ 0.2).
+/// operating point): the MER floor of QAM-64, 0.1 above evenly spread points (≈ 0.2).
 pub const CLUSTER_LOCK_THRESHOLD_QAM64: f64 = 0.3;
 
 /// The cluster share a QAM of `kind` needs for a carrier lock ([`DemodStats::cluster`]);

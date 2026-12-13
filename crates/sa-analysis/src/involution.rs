@@ -2278,11 +2278,12 @@ fn gcd(a: u32, b: u32) -> u32 {
 /// `tone_tol`). The largest group of lines that agree with one of them (within
 /// [`AGREE_BINS`]·bin/N each) counts when it has:
 /// * at least two orders whose greatest common divisor g ≥ 2 has a line itself, three for
-///   an odd g (PSK-g; g = 4 is QPSK or QAM, [`Agreement::qam`]): a weak PSK-8 with X^8/X^16
+///   g = 2 or an odd g (PSK-g; g = 4 is QPSK or QAM, [`Agreement::qam`]): a weak PSK-8 with X^8/X^16
 ///   or a BPSK with X²/X⁴/X⁸ is no QAM;
 /// * or else at least two multiples of 4 including 4 or 12 — the QAM pattern (n-Ary 4): QAM
 ///   has lines at N = 4·k only, cross QAM-32 hardly at 4, PSK-8 none at 4 or 12 (a stray
-///   line of another order, e.g. X^6 of an HF burst, is reported but does not count).
+///   line of another order, e.g. X^6 of an HF burst, is reported but does not count), and no
+///   X³ line among the group (an 8-FSK tone).
 ///
 /// Lines at both X² and X³ are a tone or a residual carrier (every power has its line), not a
 /// suppressed carrier: no agreement.
@@ -2330,19 +2331,22 @@ pub fn coincident_lines(
         return None;
     }
     // PSK-g first: the orders' greatest common divisor with a line of its own (a weak PSK-8
-    // with X^8/X^16 only, a BPSK with X²/X⁴/X⁸ — not QAM); an odd g needs three orders
-    // (X³/X⁶ alone also agreed on an FSK tone). g = 4 is QPSK or QAM: the QAM check decides.
+    // with X^8/X^16 only, a BPSK with X²/X⁴/X⁸ — not QAM). g = 2 or an odd g needs three
+    // orders: an FSK's tone (h = 1: the tones are lines of every power) gave X²/X⁴, X²/X⁶ and
+    // X³/X⁶. g = 4 is QPSK or QAM: the QAM check decides.
     let g = orders.iter().copied().fold(0, gcd);
     let qam4: Vec<u32> = orders.iter().copied().filter(|n| n % 4 == 0).collect();
-    let (n_ary, fitting, qam) =
-        if g >= 2 && orders.contains(&g) && (g % 2 == 0 || orders.len() >= 3) {
-            (g, orders.clone(), g == 4)
-        } else if qam4.len() >= 2 && qam4.iter().any(|n| *n == 4 || *n == 12) {
-            // The QAM pattern needs X⁴ or X^12: PSK-8 has lines at 8 and 16 only.
-            (4, qam4, true)
-        } else {
-            return None;
-        };
+    let few = (g == 2 || g % 2 == 1) && orders.len() < 3;
+    let (n_ary, fitting, qam) = if g >= 2 && orders.contains(&g) && !few {
+        (g, orders.clone(), g == 4)
+    } else if qam4.len() >= 2 && qam4.iter().any(|n| *n == 4 || *n == 12) && !orders.contains(&3) {
+        // The QAM pattern needs X⁴ or X^12 (PSK-8 has lines at 8 and 16 only) and no X³ line
+        // (QAM has none; an 8-FSK's inner tone had X³/X⁴/X⁶/X⁸). An X⁶ line may agree: an HF
+        // QAM-32 burst had one.
+        (4, qam4, true)
+    } else {
+        return None;
+    };
     // Every agreeing line measures the carrier (a stray order too); the reference is the
     // most precise line of the suggested symmetry.
     let (mut sw, mut sf) = (0.0, 0.0);
@@ -2630,9 +2634,10 @@ fn agreement_centred(plain: &Plain, b: Option<f64>, fc: f64, sr: f64) -> bool {
 
 /// [`agreement_centred`] without any Br: the carrier within this share of the power band's
 /// width (the middle 80 % of the power, ≈ 0.8·Br for RRC 0.35) of the spectral centroid, i.e.
-/// ≈ 0.08·Br — tighter than [`EVIDENCE_CENTROID_TOL`]. The 8-FSK tone of [`agreement_centred`]
-/// was 726 Hz off the centroid of a band of ≈ 2800 Hz (8 tones 400 Hz apart).
-const AGREE_CENTRE_BAND_TOL: f64 = 0.1;
+/// ≈ 0.016·Br. An M-FSK's inner tones lie ±shift/2 from its centre, ≈ 1/(1.6·M) of its power
+/// band (8-FSK: 0.08; 16-FSK: 0.04): 0.1 accepted them (8-FSK at 31.25 Bd, 31.25 Hz shift, an
+/// inner tone 15.6 Hz off the centre of a ≈ 250 Hz band).
+const AGREE_CENTRE_BAND_TOL: f64 = 0.02;
 
 /// Carriers of two orders within this (Hz) are the same carrier.
 const SAME_CARRIER_HZ: f64 = 1.0;
@@ -5520,6 +5525,13 @@ mod tests {
         assert!(coincident_lines(&at(&[6, 8, 16]), None, &[], 1.0).is_none());
         // An odd g needs three orders: X³/X⁶ alone (an FSK tone) is none, X³/X⁶/X^12 PSK-3.
         assert!(coincident_lines(&at(&[3, 6]), None, &[], 1.0).is_none());
+        // g = 2 needs three orders too (an h = 1 FSK tone gave X²/X⁴ and X²/X⁶), and the QAM
+        // pattern no X³ line (an 8-FSK inner tone: X³/X⁴/X⁶/X⁸); X⁶ beside it is allowed.
+        assert!(coincident_lines(&at(&[2, 4]), None, &[], 1.0).is_none());
+        assert!(coincident_lines(&at(&[2, 6]), None, &[], 1.0).is_none());
+        assert!(coincident_lines(&at(&[3, 4, 6, 8]), None, &[], 1.0).is_none());
+        let a = coincident_lines(&at(&[4, 6, 8]), None, &[], 1.0).unwrap();
+        assert!(a.qam && a.fitting == vec![4, 8], "{a:?}");
         let a = coincident_lines(&at(&[3, 6, 12]), None, &[], 1.0).unwrap();
         assert!(!a.qam && a.n_ary == 3, "{a:?}");
         // Lines below AGREE_MIN_SNR_DB or not measured (status not Ok) do not count.
@@ -5608,7 +5620,14 @@ mod tests {
         // 8-FSK at 8 dB: the case whose X³/X⁶ lines agreed on a tone 200 Hz off the centre
         // (75 Bd, 400 Hz shift, carrier 1297 Hz, seed 29 / noise 49) and a seed sweep.
         use rayon::prelude::*;
-        let mut cases = vec![(1297.0, 400.0, 75.0, 29u64, 49u64)];
+        // Also narrow 8-FSK (h = 1) whose tones agreed: 31.25 Bd / 31.25 Hz in 4000 samples
+        // (X³/X⁴/X⁶/X⁸ on an inner tone), 125 Bd / 125 Hz (X²/X⁶), both at 12 dB.
+        // (fc, shift, Br, seed, noise seed, len, SNR)
+        let mut cases = vec![
+            (1297.0, 400.0, 75.0, 29u64, 49u64, 26_667usize, 8.0),
+            (1300.0, 31.25, 31.25, 1000, 2000, 4000, 12.0),
+            (1577.2, 125.0, 125.0, 1084, 2084, 26_667, 12.0),
+        ];
         for seed in 0..12u64 {
             let shift = [400.0, 250.0, 170.0][seed as usize % 3];
             let baud = [75.0, 50.0][(seed / 3) as usize % 2];
@@ -5618,23 +5637,25 @@ mod tests {
                 baud,
                 300 + seed,
                 400 + seed,
+                26_667,
+                8.0,
             ));
         }
         let bad: Vec<String> = cases
             .par_iter()
-            .filter_map(|&(fc, shift, baud, seed, nseed)| {
+            .filter_map(|&(fc, shift, baud, seed, nseed, len, snr)| {
                 let x = sa_gen::fsk(&sa_gen::FskParams {
                     sample_rate: sr,
                     carrier: fc,
                     shift,
                     levels: 8,
                     baud,
-                    len: 26_667,
+                    len,
                     amp: 0.3,
                     complex: true,
                     seed,
                 });
-                let s = Signal::new(sa_gen::add_awgn(&x, 8.0, nseed), sr, "fsk8");
+                let s = Signal::new(sa_gen::add_awgn(&x, snr, nseed), sr, "fsk8");
                 let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
                 a.agreement.as_ref().map(|g| {
                     format!(
