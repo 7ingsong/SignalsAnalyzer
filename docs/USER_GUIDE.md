@@ -1010,7 +1010,9 @@ markers), so you can look for a place with a clean line. Zoom and pan the freque
 the usual gestures (pinch or ⌘ + wheel, wheel or trackpad scroll; ✕ in the corner returns to
 the full view). The window's time span is printed in the graph. During a Start run the
 clicks do nothing (Break first, as for the fields). If a new graph cannot be computed, the
-old one stays with a red "not updated" note in its label line. After **Auto** the graph shows the
+old one stays with a red "not updated" note in its label line. A click takes only a real
+line (a peak 4.5 dB in AM, 6 dB in X^N, above its surroundings): a click on noise or on an
+empty record changes nothing. After **Auto** the graph shows the
 corrector's spectrum of the corrected signal until Mode, N, Blocks or the time bar change; its
 right-click menu switches between the live graph, the corrector's output and the spectrum of
 the signal (a click on a peak there sets the carrier). Sessions keep the time position.

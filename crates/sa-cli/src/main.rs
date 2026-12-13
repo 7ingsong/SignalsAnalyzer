@@ -1231,25 +1231,11 @@ fn run_isd_view(a: &IsdViewArgs, out: &mut impl Write) -> Result<()> {
     let v = isd_view::compute(&sig, &sel, &p, &sa_dsp::no_progress)
         .map_err(|e| op_error("PhasePlane graph", e))?;
     let off = v.axis_offset();
+    // The window's rules: a click snaps to a line (no BR from DC leakage in AM); without
+    // --click the strongest line. A bin that is no line (noise, a flat record) gives none.
     let line = match a.click {
-        // The same rule as the window's click (no BR from DC leakage in AM).
-        Some(f) => v
-            .pick(f, a.tol)
-            .and_then(|_| isd_view::snap_peak(&v.spec, f - off, a.tol))
-            .map(|f| f + off),
-        None => {
-            // The strongest line, AM above 0 Hz (the DC bins are not a clock line).
-            let lo = if mode == ViewMode::Am {
-                isd_view::AM_MIN_BINS as usize
-            } else {
-                0
-            };
-            (lo..v.spec.db.len())
-                .filter(|&k| v.spec.db[k].is_finite())
-                .max_by(|&x, &y| v.spec.db[x].total_cmp(&v.spec.db[y]))
-                .and_then(|k| isd_view::snap_peak(&v.spec, v.spec.freq(k), v.spec.df))
-                .map(|f| f + off)
-        }
+        Some(f) => v.pick_line(f, a.tol).map(|(line, _)| line),
+        None => v.strongest(),
     };
     let value = line.map(|f| v.value_at_peak(f));
     let what = if mode == ViewMode::Am {

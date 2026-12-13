@@ -174,6 +174,12 @@ fn p38_am_rejects_dc_leakage() {
             "click {f}: {got:?}"
         );
     }
+    // The GitHub #25 repro: 1 px from the left edge at the default zoom (600 px over
+    // 0…4000 Hz, ±5 px snap ≈ ±33 Hz): the strongest bin there is noise, no line.
+    let px = 4000.0 / 600.0;
+    for f in [px, 2.0 * px, 5.0 * px] {
+        assert_eq!(v.pick(f, 5.0 * px), None, "click {f}");
+    }
     assert_eq!(v.pick(0.0, 0.0), None);
     assert_eq!(v.pick(-100.0, 5.0), None, "a click left of the axis");
     assert!(v.pick(f64::INFINITY, 5.0).is_none());
@@ -568,8 +574,8 @@ fn p36_tiny_v_range() {
     assert_eq!(v.range, (0, 20_000));
 }
 
-/// An all-zero record: finite spectrum in both modes (no NaN from 0/0 in x^N normalization),
-/// and a click gives a finite value or nothing (no panic).
+/// An all-zero record: finite spectrum in both modes (no NaN from 0/0 in x^N normalization);
+/// a flat spectrum has no line: a click gives nothing, and there is no strongest line.
 #[test]
 fn p36_all_zero_record() {
     for complex in [false, true] {
@@ -590,10 +596,9 @@ fn p36_all_zero_record() {
             );
             for f in [0.0, 500.0, 1200.0, 4000.0, -3000.0] {
                 let off = v.axis_offset();
-                if let Some(x) = v.pick(f + off, 20.0) {
-                    assert!(x.is_finite());
-                }
+                assert_eq!(v.pick(f + off, 20.0), None, "{p:?} iq {complex} click {f}");
             }
+            assert_eq!(v.strongest(), None, "{p:?} iq {complex}");
         }
     }
 }
