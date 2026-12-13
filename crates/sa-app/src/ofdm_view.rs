@@ -7,6 +7,9 @@
 //!   side — click / drag to move it, ←/→ keys step it); stepping by counts and by symbols,
 //!   the Symbols slider and the stability readout (O-5); the review monitor (1024 samples
 //!   with a start slider, the CP of every symbol shaded, O-6).
+//!   **Survey** (O-8, on at open): the spectrum of the Find CT window at a slider in LS of MinBr
+//!   (Total LS / Current LS); the slider is the start of Find CT, which switches Survey off.
+//!   "Centre on click" on the triangle map (O-9).
 //! * **ADP** — block size, iterations; Br, channels, offset, LU/LG/LS, Shift, K (O-10, O-11);
 //!   Set Params (Br, Shift, LU/LG into the document), Shift to the optimal position (new
 //!   document), Use virtual shift.
@@ -17,7 +20,8 @@
 //!   double-click: lowest channel), constellation of the channel (absolute / relative, Each /
 //!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
 //!   channel and model
-//!   A/B/C, channels × symbols matrix (O-30…O-36).
+//!   A/B/C, channels × symbols matrix (O-30…O-36); symbol-by-symbol stepping (◀ ▶, PgUp/PgDn,
+//!   wheel, O-37).
 //!
 //! All heavy work runs in background jobs; the triangle map / stability / spectra /
 //! constellations are cached by the generation of the result they come from.
@@ -35,7 +39,11 @@ use sa_analysis::ofdm::{
     self, ChannelAnalysis, ChannelParams, CtCandidate, CtParams, CtResult, KList, KListParams,
     OfdmAdpParams, OfdmAdpResult, Prepared, TriangleMap, kcalc,
 };
+use sa_analysis::ofdm_survey::{
+    DEFAULT_SURVEY_FFT, SURVEY_FFT_SIZES, SurveyLayout, survey_spectrum,
+};
 use sa_core::{Complex32, DocId, Selection, Signal};
+use sa_dsp::spectrum::PowerSpectrum;
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::plot_cursor::{PlotDrag, PlotHit};
@@ -138,6 +146,18 @@ pub struct OfdmState {
     start_plus: usize,
     /// 0 amplitude, 1 phase, 2 relative phase.
     matrix: u8,
+    /// Survey mode (O-8); `None` in sessions saved before it: on without a candidate.
+    #[serde(default)]
+    survey: Option<bool>,
+    /// FFT size of the survey spectrum (0 in older sessions: the default).
+    #[serde(default)]
+    survey_fft: usize,
+    /// A click on the triangle map centres the clicked point (O-9).
+    #[serde(default)]
+    tri_follow: bool,
+    /// Start of the Find CT search that produced the candidate (its apex is relative to it).
+    #[serde(default)]
+    ct_start: usize,
 }
 
 /// An OFDM window.
@@ -255,7 +275,33 @@ pub struct OfdmWin {
     ch_rects: ChRects,
     /// Session restore: the candidate to select once the signal is prepared.
     restore_cand: Option<CtCandidate>,
+    /// Session restore: the LU marker to put back once that candidate is selected (E-5).
+    restore_marker: Option<f64>,
+    // Survey (O-8).
+    /// Survey mode: the Find CT tab shows the spectrum of the Find CT window at the slider
+    /// (the start of the search, `ct.start`) instead of the triangle; on at open, Find CT
+    /// switches it off.
+    pub survey: bool,
+    /// FFT size (SizeFFT) of the survey spectrum.
+    survey_fft: usize,
+    /// Survey spectrum of `(prep generation, document range, FFT size)`.
+    survey_cache: Option<(SurveyKey, Result<PowerSpectrum, String>)>,
+    /// Unused part of trackpad scrolling of the survey slider (steps, O-8).
+    survey_wheel: f32,
+    /// Screen rectangle of the survey slider row (wheel, tests).
+    survey_row: Rect,
+    /// Unused part of trackpad scrolling of the symbol stepping (steps, O-37).
+    sym_wheel: f32,
+    /// A click on the triangle map centres the clicked point (O-9; off by default).
+    tri_follow: bool,
+    /// Rotation of the whole (circular) triangle map, samples (O-9 in the full view).
+    tri_rot: f64,
+    /// Screen rectangle of the triangle map (tests).
+    tri_rect: Rect,
 }
+
+/// Key of the survey spectrum cache: preparation generation, document range, FFT size.
+type SurveyKey = (u64, (usize, usize), usize);
 
 impl std::fmt::Debug for OfdmWin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -273,6 +319,29 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
         t.push_str(&format!(" — {w}"));
     }
     t
+}
+
+/// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
+/// `z[from..]` and its symbol starts and timing are moved back to `z` coordinates, so the
+/// result (and [`symbol_spectrum`] on the whole `z`) reads as an analysis of `z`. The
+/// virtual-shift phase reference moves to `from` (a constant phase of every value).
+fn channels_from(
+    z: &[Complex32],
+    sr: f64,
+    real: bool,
+    p: &ChannelParams,
+    from: usize,
+    progress: sa_dsp::progress::Progress<'_>,
+) -> Result<ChannelAnalysis, OpError> {
+    let from = from.min(z.len());
+    let mut q = *p;
+    q.timing -= from as f64;
+    let mut a = ofdm::analyze_channels(&z[from..], sr, real, &q, progress)?;
+    for u in &mut a.symbol_starts {
+        *u += from as f64;
+    }
+    a.params.timing += from as f64;
+    Ok(a)
 }
 
 /// Map an analysis result to the job value (cancellation → job cancelled).
@@ -410,6 +479,16 @@ impl OfdmWin {
             ch_view: None,
             ch_rects: ChRects::default(),
             restore_cand: None,
+            restore_marker: None,
+            survey: true,
+            survey_fft: DEFAULT_SURVEY_FFT,
+            survey_cache: None,
+            survey_wheel: 0.0,
+            survey_row: Rect::NOTHING,
+            sym_wheel: 0.0,
+            tri_follow: false,
+            tri_rot: 0.0,
+            tri_rect: Rect::NOTHING,
         };
         w.start_prepare();
         w
@@ -455,6 +534,10 @@ impl OfdmWin {
                 MatrixKind::Phase => 1,
                 MatrixKind::RelPhase => 2,
             },
+            survey: Some(self.survey),
+            survey_fft: self.survey_fft,
+            tri_follow: self.tri_follow,
+            ct_start: self.ct_start,
         }
     }
 
@@ -497,15 +580,25 @@ impl OfdmWin {
             2 => MatrixKind::RelPhase,
             _ => MatrixKind::Amplitude,
         };
+        self.survey = st.survey.unwrap_or(st.cand.is_none());
+        self.survey_fft = if SURVEY_FFT_SIZES.contains(&st.survey_fft) {
+            st.survey_fft
+        } else {
+            DEFAULT_SURVEY_FFT
+        };
+        self.tri_follow = st.tri_follow;
+        self.ct_start = st.ct_start;
         if sel_changed {
             self.prep = None;
             self.cand = None;
             self.start_prepare();
         }
         self.restore_cand = st.cand;
+        // Kept until the candidate is selected (the signal may still be preparing).
+        self.restore_marker = st.cand.and(st.marker);
         self.apply_prefill();
         if self.cand.is_some()
-            && let Some(m) = st.marker
+            && let Some(m) = self.restore_marker.take()
         {
             self.marker = Some(m);
         }
@@ -580,6 +673,11 @@ impl OfdmWin {
                 }
             }
             "autocorrect" => self.auto_correct_once = v != "0",
+            "survey" => self.survey = v != "0",
+            "ct_start" => {
+                self.ct.start = num.map_or(0, |n| n.max(0.0) as usize);
+                self.clamp_ct_start();
+            }
             "from_triangle" => self.ch_from_tri = v != "0",
             "klist" => {
                 if v != "0" {
@@ -587,6 +685,16 @@ impl OfdmWin {
                 }
             }
             _ => eprintln!("unknown OFDM key '{k}'"),
+        }
+    }
+
+    /// Keep the Find CT start inside the Survey range: the whole window (Symbols × LS of
+    /// MinBr) after it in the fragment (O-8). Nothing before the signal is prepared.
+    fn clamp_ct_start(&mut self) {
+        if let Some(pr) = &self.prep
+            && let Ok(lay) = SurveyLayout::new(&self.ct, pr.sr, pr.z.len())
+        {
+            self.ct.start = self.ct.start.min(lay.max_pos);
         }
     }
 
@@ -605,8 +713,11 @@ impl OfdmWin {
         if let Some(j) = &self.ct_job {
             j.cancel();
         }
+        self.clamp_ct_start();
         let p = self.ct;
         self.error = None;
+        // O-8: Find CT leaves Survey (tick it again to return).
+        self.survey = false;
         self.ct_start = p.start;
         self.ct_started = Some(std::time::Instant::now());
         self.ct_job = Some(sa_jobs::spawn("Find CT", move |ctx| {
@@ -646,9 +757,12 @@ impl OfdmWin {
         if let Some(j) = &self.ch_job {
             j.cancel();
         }
+        // The symbols from the start of the search (the Survey slider, O-8), as the triangle
+        // map and ADP: not a lead-in before it.
+        let from = self.ct_start.min(pr.z.len());
         self.ch_job = Some(sa_jobs::spawn("OFDM channels", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            job_value(ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &p, &prog).map(Arc::new))
+            job_value(channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog).map(Arc::new))
         }));
     }
 
@@ -725,7 +839,7 @@ impl OfdmWin {
         if self.prep.is_some()
             && let Some(c) = self.restore_cand.take()
         {
-            let marker = self.marker;
+            let marker = self.restore_marker.take().or(self.marker);
             self.select(c);
             if marker.is_some() {
                 self.marker = marker;
@@ -758,11 +872,16 @@ impl OfdmWin {
             ls_frac: ls as f64,
         });
         self.marker_from_tri = true;
+        // The structure is known: show its triangle, not the survey.
+        self.survey = false;
         self.status = Some(format!("LU {lu} / LG {lg} from the document's parameters"));
     }
 
     fn set_ct_result(&mut self, r: CtResult) {
         self.ct_elapsed = self.ct_started.map(|t| t.elapsed().as_secs_f64());
+        // The triangle map, its stepping and ADP start where the search did (the Survey
+        // slider, O-8), not in a preamble before it.
+        self.tri_start = self.ct_start;
         if let Some(c) = r.candidates.first() {
             self.select(*c);
         } else {
@@ -930,6 +1049,7 @@ impl OfdmWin {
                 if self.tri_shape != Some(shape) {
                     self.tri_shape = Some(shape);
                     self.tri_pan = 0.0;
+                    self.tri_rot = 0.0;
                 }
                 self.tri_cache = Some(v);
                 if self.ch_from_tri && self.tri_cache.as_ref().map(|c| c.0) == self.tri_key() {
@@ -1048,6 +1168,15 @@ impl OfdmWin {
                 ui.add(egui::DragValue::new(&mut b).range(6..=ofdm::MAX_LS))
                     .on_hover_text(format!("LS up to {} samples (O-2)", ofdm::MAX_LS));
                 self.ct.ls_range = Some((a, b));
+                // SA's Min Br-LS / Max Br-LS pairs: the Br of each end.
+                ui.label(
+                    RichText::new(format!(
+                        "Br {}…{} Bd",
+                        fmt_freq(sr / a.max(b).max(1) as f64, HZ_DEC),
+                        fmt_freq(sr / a.min(b).max(1) as f64, HZ_DEC)
+                    ))
+                    .weak(),
+                );
             } else {
                 self.ct.ls_range = None;
                 ui.label("MinBr");
@@ -1065,6 +1194,13 @@ impl OfdmWin {
                         .speed(1.0),
                 );
                 ui.label("Bd");
+                // SA's Min Br-LS / Max Br-LS pairs: the LS of each end.
+                if let Some(pr) = &self.prep
+                    && let Ok((lo, hi)) = self.ct.ls_bounds(pr.sr)
+                {
+                    ui.label(RichText::new(format!("LS {hi}…{lo}")).weak())
+                        .on_hover_text("LS of MinBr … LS of MaxBr, samples");
+                }
             }
             ui.separator();
             let few = self.ct.few_symbols();
@@ -1076,6 +1212,15 @@ impl OfdmWin {
             ui.add(egui::DragValue::new(&mut self.ct.symbols).range(2..=2000))
                 .on_hover_text("Symbols summed (40 recommended; fewer is shown in red, O-2)");
             ui.separator();
+            ui.checkbox(&mut self.survey, "Survey").on_hover_text(
+                "The spectrum of the Find CT window at the slider; the slider sets where Find CT \
+                 starts (O-8). Find CT switches Survey off; tick it to return",
+            );
+            if let Some(pr) = &self.prep {
+                let at = (pr.start + self.ct.start) as f64 / pr.sr;
+                ui.label(RichText::new(format!("from {at:.3} s")).weak())
+                    .on_hover_text("Start of the Find CT search (the Survey slider)");
+            }
             if let Some(j) = &self.ct_job {
                 if ui.button("Stop").clicked() {
                     j.cancel();
@@ -1124,9 +1269,149 @@ impl OfdmWin {
             });
             ui.separator();
             ui.vertical(|ui| {
-                self.triangle_panel(ui, h);
+                if self.survey {
+                    self.survey_panel(ui, h);
+                } else {
+                    self.triangle_panel(ui, h);
+                }
             });
         });
+    }
+
+    /// Survey (O-8): Total LS / Current LS, the slider (in units of LS_max) that sets the start
+    /// of Find CT, and the spectrum of the Find CT window (Symbols × LS_max samples) there.
+    fn survey_panel(&mut self, ui: &mut egui::Ui, h: f32) {
+        let Some(pr) = self.prep.clone() else {
+            ui.label(RichText::new("preparing the signal…").weak());
+            return;
+        };
+        let n = pr.z.len();
+        let lay = match SurveyLayout::new(&self.ct, pr.sr, n) {
+            Ok(l) => l,
+            Err(e) => {
+                ui.label(RichText::new(e).color(RED));
+                return;
+            }
+        };
+        // A larger window (more Symbols, lower MinBr) moves the start back inside.
+        self.ct.start = self.ct.start.min(lay.max_pos);
+        let last = lay.current(lay.max_pos);
+        let mut cur = lay.current(self.ct.start).min(last);
+        let row = ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Total LS {}", lay.total))
+                .on_hover_text(format!(
+                    "Length of the fragment in LS of MinBr ({} samples)",
+                    lay.unit
+                ));
+            ui.separator();
+            ui.label("Current LS");
+            if ui
+                .add_enabled(cur > 0, egui::Button::new("◀"))
+                .on_hover_text("Back by one LS")
+                .clicked()
+            {
+                cur -= 1;
+            }
+            ui.add(egui::Slider::new(&mut cur, 0..=last).step_by(1.0))
+                .on_hover_text(
+                    "Start of the Find CT window, in LS of MinBr; the wheel steps it (O-8)",
+                );
+            if ui
+                .add_enabled(cur < last, egui::Button::new("▶"))
+                .on_hover_text("Forward by one LS")
+                .clicked()
+            {
+                cur += 1;
+            }
+        });
+        self.survey_row = row.response.rect;
+        let over = ui.rect_contains_pointer(row.response.rect);
+        let d = wheel_steps(ui, over, false, &mut self.survey_wheel);
+        cur = step_index(cur, d, last + 1);
+        if cur != lay.current(self.ct.start).min(last) {
+            self.ct.start = lay.pos_of(cur);
+        }
+        let (a, b) = lay.range(self.ct.start, n);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Window {:.3}…{:.3} s: {} symbols × LS {} = {} samples{}",
+                    (pr.start + a) as f64 / pr.sr,
+                    (pr.start + b) as f64 / pr.sr,
+                    self.ct.symbols,
+                    lay.unit,
+                    b - a,
+                    if b - a < self.ct.symbols * lay.unit {
+                        " (shortened)"
+                    } else {
+                        ""
+                    }
+                ))
+                .weak(),
+            );
+            ui.separator();
+            ui.label("SizeFFT");
+            egui::ComboBox::from_id_salt(("ofdm_survey_fft", self.id))
+                .selected_text(self.survey_fft.to_string())
+                .show_ui(ui, |ui| {
+                    for f in SURVEY_FFT_SIZES {
+                        ui.selectable_value(&mut self.survey_fft, f, f.to_string());
+                    }
+                });
+        });
+        let key: SurveyKey = (self.prep_gen, (pr.start + a, pr.start + b), self.survey_fft);
+        if self.survey_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            // At most MAX_SURVEY_SAMPLES samples: a few milliseconds, drawn at once.
+            let sp = survey_spectrum(
+                &self.signal,
+                key.1,
+                self.survey_fft,
+                &sa_dsp::progress::no_progress,
+            )
+            .map_err(|e| e.to_string());
+            self.survey_cache = Some((key, sp));
+        }
+        let Some((_, sp)) = &self.survey_cache else {
+            return;
+        };
+        let sp = match sp {
+            Ok(sp) => sp,
+            Err(e) => {
+                ui.label(RichText::new(e).color(RED));
+                return;
+            }
+        };
+        let green = crate::ui_kit::plot_ink(ui.visuals(), GREEN);
+        let amber = crate::ui_kit::plot_ink(ui.visuals(), AMBER);
+        let pts: PlotPoints<'_> = sp
+            .db
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| [sp.freq(k), f64::from(v)])
+            .collect();
+        let floor = sp.db.iter().copied().fold(f32::MAX, f32::min);
+        let band = pr.band;
+        Plot::new(("ofdm_survey", self.id))
+            .height((h * 0.8).max(160.0).min(ui.available_height().max(160.0)))
+            .x_axis_label("Hz")
+            .y_axis_label("dB")
+            .show(ui, |pu| {
+                pu.line(
+                    Line::new("spectrum", pts)
+                        .color(green)
+                        .fill(f32::max(floor, -200.0)),
+                );
+                if let Some((lo, hi)) = band {
+                    pu.vline(VLine::new("H band", lo).color(amber));
+                    pu.vline(VLine::new("H band", hi).color(amber));
+                }
+            })
+            .response
+            .on_hover_text(
+                "Spectrum of the Find CT window: a preamble tone is one line, the OFDM band a \
+                 flat block of channels. Move the slider to where the OFDM begins, then press \
+                 Find CT",
+            );
     }
 
     fn results_table(&mut self, ui: &mut egui::Ui, h: f32) {
@@ -1406,6 +1691,18 @@ impl OfdmWin {
             if crate::plot_util::zoom_reset_button(ui, true) {
                 self.tri_spp = None;
                 self.tri_pan = 0.0;
+                self.tri_rot = 0.0;
+            }
+            if ui
+                .checkbox(&mut self.tri_follow, "Centre on click")
+                .on_hover_text(
+                    "A click on the map also scrolls it so that the clicked point is in the \
+                     centre (O-9)",
+                )
+                .changed()
+                && !self.tri_follow
+            {
+                self.tri_rot = 0.0;
             }
         });
         let spp = self
@@ -1413,14 +1710,17 @@ impl OfdmWin {
             .unwrap_or(if fit <= 30.0 { fit } else { 25.0 })
             .clamp(0.02, fit.max(0.02));
         let span = (width * spp) as f64;
-        let v0 = if span >= nv as f64 - 1e-9 {
-            0.0
+        let full_view = span >= nv as f64 - 1e-9;
+        let v0 = if full_view {
+            // The whole circular map, rotated by a centring click (O-9).
+            if self.tri_follow { self.tri_rot } else { 0.0 }
         } else {
             t.apex - span / 2.0 + self.tri_pan
         };
         let size = Vec2::new(width, (h * 0.42).max(140.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
+        self.tri_rect = rect;
         painter.rect_filled(rect, 2.0, Color32::from_rgb(12, 14, 30));
         let ymax = t.values.iter().copied().fold(0.0f32, f32::max).max(1e-6) * 1.08;
         let rel = |i: f64| (i - v0).rem_euclid(nv as f64);
@@ -1453,6 +1753,12 @@ impl OfdmWin {
         {
             let i = (v0 + f64::from((p.x - rect.left()) * spp) - 0.5).round();
             self.marker = Some(i.rem_euclid(t.ls));
+            // O-9: the map comes to the pointer (a click, not every frame of a drag).
+            if self.tri_follow && resp.clicked() {
+                let (rot, pan) = centre_on(i, t.apex, nv, full_view);
+                self.tri_rot = rot;
+                self.tri_pan = pan.unwrap_or(self.tri_pan);
+            }
         }
         // Cursor (U-14): a click / drag puts the LU marker anywhere (crosshair); resize on the
         // marker line and while dragging it.
@@ -2178,13 +2484,57 @@ impl OfdmWin {
         if over_tab && ui.memory(|m| m.focused().is_none()) {
             self.channel_keys(ui, &a);
         }
+        // PgUp / PgDn step one symbol (O-37), also while the Symbol slider has the focus.
+        let focus = ui.memory(|m| m.focused());
+        if over_tab && (focus.is_none() || focus == self.ch_rects.slider) {
+            self.symbol_keys(ui, &a);
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Symbol");
-            let r = ui.add(egui::Slider::new(
-                &mut self.cur_symbol,
-                0..=a.nsym.saturating_sub(1),
-            ));
-            self.ch_rects.slider = Some(r.id);
+            // Symbol stepping (O-37): ◀ ▶ by exactly one symbol, the slider (←/→ when it has
+            // the focus), the wheel over this group.
+            let group = ui.horizontal(|ui| {
+                ui.label("Symbol");
+                let last = a.nsym.saturating_sub(1);
+                if ui
+                    .add_enabled(self.cur_symbol > 0, egui::Button::new("◀"))
+                    .on_hover_text("Previous symbol (PgUp)")
+                    .clicked()
+                {
+                    self.step_symbol(&a, -1);
+                }
+                let r = ui
+                    .add(egui::Slider::new(&mut self.cur_symbol, 0..=last).step_by(1.0))
+                    .on_hover_text(
+                        "Current symbol: ←/→ step it while the slider has the focus; the \
+                         wheel here or ⌘/Ctrl + wheel over the constellation step one symbol",
+                    );
+                self.ch_rects.slider = Some(r.id);
+                if ui
+                    .add_enabled(self.cur_symbol < last, egui::Button::new("▶"))
+                    .on_hover_text("Next symbol (PgDn)")
+                    .clicked()
+                {
+                    self.step_symbol(&a, 1);
+                }
+                let t = a.symbol_starts.get(self.cur_symbol).map_or(f64::NAN, |&u| {
+                    (self.prep.as_ref().map_or(0, |p| p.start) as f64 + u) / a.sr
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "symbol {} / {}  t = {t:.4} s",
+                        self.cur_symbol, a.nsym
+                    ))
+                    .monospace(),
+                )
+                .on_hover_text(
+                    "Current symbol (numbered from 0) of the analysed symbols, and the start of \
+                     its useful part in the document",
+                );
+            });
+            self.ch_rects.symbols = group.response.rect;
+            let over = ui.rect_contains_pointer(group.response.rect);
+            let d = wheel_steps(ui, over, false, &mut self.sym_wheel);
+            self.step_symbol(&a, d);
             ui.separator();
             let sel = self.sel_bin;
             if ui
@@ -2293,6 +2643,44 @@ impl OfdmWin {
         if moved {
             self.select_bin(a, sel);
         }
+    }
+
+    /// Move the current symbol by `d` symbols, clamped to the analysed ones (O-37); the
+    /// spectrum, the constellation and the matrix cursor follow it.
+    fn step_symbol(&mut self, a: &ChannelAnalysis, d: i64) {
+        if d != 0 {
+            self.cur_symbol = step_index(self.cur_symbol, d, a.nsym);
+        }
+    }
+
+    /// PgUp / PgDn: previous / next symbol (O-37); every press (key repeat too) is one step.
+    /// The keys are consumed.
+    fn symbol_keys(&mut self, ui: &egui::Ui, a: &ChannelAnalysis) {
+        let mut d = 0i64;
+        ui.input_mut(|i| {
+            i.events.retain(|e| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = e
+                else {
+                    return true;
+                };
+                let s = match key {
+                    egui::Key::PageUp => -1,
+                    egui::Key::PageDown => 1,
+                    _ => return true,
+                };
+                if !modifiers.is_none() {
+                    return true;
+                }
+                d += s;
+                false
+            });
+        });
+        self.step_symbol(a, d);
     }
 
     /// Select channel `bin` (every selection path: keys, spectrum, matrix, table); a zoomed
@@ -2566,6 +2954,15 @@ impl OfdmWin {
             .unwrap_or_default();
         let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
         let rect = resp.rect;
+        self.ch_rects.constellation = rect;
+        // ⌘/Ctrl + wheel over the constellation steps one symbol per notch (O-37); it is drawn
+        // from the next frame.
+        let d = wheel_steps(ui, resp.hovered(), true, &mut self.sym_wheel);
+        self.step_symbol(a, d);
+        resp.on_hover_text(
+            "⌘/Ctrl + wheel: previous / next symbol (the points around the current symbol \
+             follow it)",
+        );
         painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
         let grid = Stroke::new(1.0, Color32::from_gray(60));
         painter.line_segment(
@@ -3000,6 +3397,10 @@ pub(crate) struct ChProbe {
     pub slider: Option<egui::Id>,
     /// The bin coordinates of the matrix rows (bin `b` spans `b ± 0.5`).
     pub rows: (f64, f64),
+    /// The symbol stepping group and the constellation (O-37).
+    pub symbols: Rect,
+    pub constellation: Rect,
+    pub nsym: usize,
 }
 
 #[cfg(test)]
@@ -3020,6 +3421,9 @@ impl OfdmWin {
             labels: r.labels,
             cur_symbol: self.cur_symbol,
             slider: r.slider,
+            symbols: r.symbols,
+            constellation: r.constellation,
+            nsym: a.nsym,
             rows: (
                 a.bin_lo as f64 - 0.5,
                 a.bin_lo as f64 + a.nbins as f64 - 0.5,
@@ -3058,6 +3462,10 @@ struct ChRects {
     labels: bool,
     /// The Symbol slider.
     slider: Option<egui::Id>,
+    /// The symbol stepping group (◀, slider, ▶, read-out).
+    symbols: Rect,
+    /// The constellation.
+    constellation: Rect,
 }
 
 impl Default for ChRects {
@@ -3070,6 +3478,8 @@ impl Default for ChRects {
             reset: Rect::NOTHING,
             labels: false,
             slider: None,
+            symbols: Rect::NOTHING,
+            constellation: Rect::NOTHING,
         }
     }
 }
@@ -3173,6 +3583,69 @@ fn matrix_nav(
     (!all && v != full).then_some(v)
 }
 
+/// Centre the triangle map on sample `i` (O-9): `(rotation of the full view, pan of the zoomed
+/// view)`; the full view (`full`) keeps the pan, the zoomed one the rotation 0.
+fn centre_on(i: f64, apex: f64, nv: usize, full: bool) -> (f64, Option<f64>) {
+    let nv = nv.max(1) as f64;
+    if full {
+        ((i - nv / 2.0).rem_euclid(nv), None)
+    } else {
+        // v0 = apex − span/2 + pan = i − span/2.
+        (0.0, Some((i - apex).rem_euclid(nv)))
+    }
+}
+
+/// Trackpad scrolling per step of a stepping control (symbols, survey LS), points.
+const WHEEL_STEP_PT: f32 = 40.0;
+
+/// `cur` moved by `d` steps, clamped to `0..n` (no wrap); `n = 0` gives 0 (O-37).
+fn step_index(cur: usize, d: i64, n: usize) -> usize {
+    let last = n.saturating_sub(1) as i64;
+    (cur as i64).saturating_add(d).clamp(0, last.max(0)) as usize
+}
+
+/// Steps of the wheel events of this frame over a stepping control (O-8, O-37): a mouse-wheel
+/// notch (one line) is one step, trackpad scrolling one step per [`WHEEL_STEP_PT`] points
+/// (the rest is kept in `acc`); wheel down or a swipe to the left = forward. `need_cmd`: only
+/// with ⌘ / Ctrl held. Nothing when the pointer is not `over` the control.
+fn wheel_steps(ui: &egui::Ui, over: bool, need_cmd: bool, acc: &mut f32) -> i64 {
+    if !over {
+        return 0;
+    }
+    let mut steps = 0i64;
+    ui.input(|i| {
+        for e in &i.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = e
+            else {
+                continue;
+            };
+            if need_cmd && !(modifiers.command || modifiers.ctrl) {
+                continue;
+            }
+            // The content moves with the delta: down / left reveals what follows.
+            let v = if delta.x.abs() > delta.y.abs() {
+                -delta.x
+            } else {
+                -delta.y
+            };
+            let lines = match unit {
+                egui::MouseWheelUnit::Point => v / WHEEL_STEP_PT,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => v.signum(),
+            };
+            *acc += lines;
+            let whole = acc.trunc();
+            *acc -= whole;
+            steps += whole as i64;
+        }
+    });
+    steps
+}
+
 /// `true` when labels of widths `ws` centred at the ascending `xs` do not overlap, with `gap`
 /// points between neighbours (U-11: all bin numbers or none).
 fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
@@ -3181,6 +3654,12 @@ fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
+/// Tester's Survey (O-8) / symbol stepping (O-37) tests: lead-ins, sessions, keys, edges.
+#[cfg(test)]
+mod o8_tester_tests;
+/// Survey (O-8), symbol stepping (O-37) and Centre on click (O-9) tests.
+#[cfg(test)]
+mod o8_tests;
 /// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;

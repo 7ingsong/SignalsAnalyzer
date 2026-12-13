@@ -421,8 +421,11 @@ pub fn find_ct(
     // a copy before the search so that they do not mask the CP (once for all windows).
     // Only a single strong line is taken for a CW tone: several strong lines are the tones of
     // an integer-index FSK / MFSK, whose removal would leave an artificial structure.
+    // Detected from the search start: a lead-in tone before it is not subtracted from the
+    // OFDM (the search never reads before the start).
     let mut zc = z.to_vec();
-    let carriers = sa_dsp::detect::remove_carriers(&mut zc, sr, (-sr / 2.0, sr / 2.0), 2);
+    let from = p.start.min(zc.len());
+    let carriers = sa_dsp::detect::remove_carriers(&mut zc[from..], sr, (-sr / 2.0, sr / 2.0), 2);
     let (z, carriers): (&[Complex32], Vec<f64>) = if carriers.len() == 1 {
         (&zc, carriers)
     } else {
@@ -436,7 +439,15 @@ pub fn find_ct(
     let windows = (avail / win.max(1)).clamp(1, MAX_WINDOWS);
     // The first window reports on [0, 0.75] when more may follow (they share the rest).
     let first_share = if windows > 1 { 0.75 } else { 1.0 };
-    let mut r = find_ct_at(z, &carriers, sr, p, 0, &stage(progress, 0.0, first_share))?;
+    // The ACF of the first window from the search start (a preamble before it stays out).
+    let mut r = find_ct_at(
+        z,
+        &carriers,
+        sr,
+        p,
+        start,
+        &stage(progress, 0.0, first_share),
+    )?;
     let best = r.candidates.first().map_or(0.0, |c| c.am);
     if windows < 2 || best >= super::adp::RELIABLE_AM {
         if progress(1.0).is_break() {
@@ -599,7 +610,11 @@ fn find_ct_at(
     // fragment and keep the true LU out.
     if acf_len >= 8 * (lu_hi + 1) {
         let half = sa_dsp::correlate::acf(
-            &Samples::Complex(z[acf_len / 2..acf_len].to_vec().into()),
+            &Samples::Complex(
+                z[acf_from + acf_len / 2..acf_from + acf_len]
+                    .to_vec()
+                    .into(),
+            ),
             lu_hi + 1,
             false,
             &sa_dsp::no_progress,
