@@ -1802,7 +1802,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         st.carrier_lock,
         // QAM: the cluster test of the lock (P-25), with the reason when it failed.
         if r.constellation.kind().is_qam() && st.cluster.is_finite() {
-            let min = phaseplane::CLUSTER_LOCK_THRESHOLD;
+            let min = phaseplane::cluster_lock_threshold(r.constellation.kind());
             if st.cluster < min {
                 format!(
                     "; clusters {:.2} < {min:.2}: constellation not resolved",

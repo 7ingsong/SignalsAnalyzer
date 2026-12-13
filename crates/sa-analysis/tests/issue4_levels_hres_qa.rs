@@ -586,7 +586,7 @@ fn preview_levels_on_sa_scale() {
     };
     let pv50 = preview_compute(&ch, n as u64, true, SR, &p50, &|| false).unwrap();
     assert_eq!(pv50.range_db, 50.0);
-    assert_eq!(pv50.top_db, levels::auto_top_db(&st, 50.0));
+    assert_eq!(pv50.top_db, levels::auto_top_sa(&st, 50.0));
 
     // Silence: floor 0 dB, finite levels.
     let z = Samples::Real(vec![0.0f32; 16 * 4096].into());

@@ -2093,16 +2093,15 @@ fn auto_with_finite(
             })
             .collect();
         let tones: Vec<f64> = plain.tones.iter().map(|t| t.freq).collect();
-        // The band must centre on the common carrier, as for the QAM evidence
-        // ([`evidence_brs`]): lines that agree on a sideline are no carrier (QAM-16 through a
-        // one-symbol echo, 11025 Hz, 1800 Bd, 8 dB, 0.4 s: X^4/X^12 agreed 435 Hz under Fc).
+        // The band must centre on the common carrier ([`agreement_centred`]): lines that
+        // agree on a sideline or on an FSK tone are no carrier.
         coincident_lines(&lines, plain.power_band, &tones, plain.bin).filter(|a| {
             cache
                 .borrow()
                 .iter()
                 .find(|(n, _)| *n == a.reference)
                 .is_some_and(|(_, r)| {
-                    !evidence_brs(&plain, rules.known, rules.br(r), a.carrier).is_empty()
+                    agreement_centred(&plain, rules.br(r), a.carrier, sig.info.sample_rate)
                 })
         })
     } else {
@@ -2230,8 +2229,9 @@ pub struct Agreement {
     pub carrier: f64,
     /// Suggested n-Ary (4 for the QAM pattern, else the orders' greatest common divisor).
     pub n_ary: u32,
-    /// The QAM pattern: at least two multiples of 4 agree (QAM-16/32/64 have lines at
-    /// N = 4, 8, 12, 16 only, cross QAM-32 a very weak one at 4).
+    /// The QAM pattern: n-Ary 4 from at least two multiples of 4 (QAM-16/32/64 have lines at
+    /// N = 4, 8, 12, 16 only, cross QAM-32 a very weak one at 4), with X⁴ or X^12 among
+    /// them; QPSK or QAM, the equalized constellation decides the note.
     pub qam: bool,
     /// The order whose line is the most precise (its result is the one reported).
     pub reference: u32,
@@ -2255,8 +2255,12 @@ pub const AGREE_MIN_SNR_DB: f64 = 9.0;
 /// Tolerance of [`coincident_lines`] per order, in bins of its spectrum divided by N: two
 /// orders agree when their carriers differ by at most the sum of their tolerances. The
 /// lines of a short HF burst with multipath (0.46 s, bin 2.2 Hz) were 1.0 Hz apart at X^8 and
-/// X^12 (3.7 bins of X^8); clean signals agree within 0.02 Hz. On noise, two strongest lines
-/// fall that close by chance with a probability ≈ 2·tol/band per pair (≈ 1e-4).
+/// X^12 (3.7 bins of X^8); clean signals agree within 0.02 Hz. On noise, the strongest lines
+/// of two orders fall that close by chance with a probability ≈ 2·(tol₁ + tol₂)/region per
+/// pair: X^8/X^12 at a 2.17 Hz bin (tolerances 0.81 + 0.54 Hz) over an ≈ 840 Hz occupied
+/// band ≈ 3e-3, a few 1e-2 over the pairs of the seven orders. The other conditions (SNR,
+/// band, tones, a pattern with a line of its own, the centring) remove most of these:
+/// measured 0 agreements on 300 noise and 60 OFDM records (8000 Hz, 3.3 s).
 pub const AGREE_BINS: f64 = 3.0;
 
 /// An order's strongest line for [`coincident_lines`]: `(N, line, bin of z^N in Hz)`.
@@ -2273,11 +2277,12 @@ fn gcd(a: u32, b: u32) -> u32 {
 /// known) and not at one of `tones` (the plain spectrum's discrete lines, within
 /// `tone_tol`). The largest group of lines that agree with one of them (within
 /// [`AGREE_BINS`]·bin/N each) counts when it has:
-/// * at least two multiples of 4 — the QAM pattern (n-Ary 4): QAM has lines at N = 4·k only,
-///   cross QAM-32 hardly at 4 (a stray line of another order, e.g. X^6 of an HF burst, is
-///   reported but does not count);
-/// * or else at least two orders whose greatest common divisor g ≥ 2 has a line itself
-///   (PSK-g).
+/// * at least two orders whose greatest common divisor g ≥ 2 has a line itself, three for
+///   an odd g (PSK-g; g = 4 is QPSK or QAM, [`Agreement::qam`]): a weak PSK-8 with X^8/X^16
+///   or a BPSK with X²/X⁴/X⁸ is no QAM;
+/// * or else at least two multiples of 4 including 4 or 12 — the QAM pattern (n-Ary 4): QAM
+///   has lines at N = 4·k only, cross QAM-32 hardly at 4, PSK-8 none at 4 or 12 (a stray
+///   line of another order, e.g. X^6 of an HF burst, is reported but does not count).
 ///
 /// Lines at both X² and X³ are a tone or a residual carrier (every power has its line), not a
 /// suppressed carrier: no agreement.
@@ -2324,16 +2329,20 @@ pub fn coincident_lines(
     if orders.contains(&2) && orders.contains(&3) {
         return None;
     }
+    // PSK-g first: the orders' greatest common divisor with a line of its own (a weak PSK-8
+    // with X^8/X^16 only, a BPSK with X²/X⁴/X⁸ — not QAM); an odd g needs three orders
+    // (X³/X⁶ alone also agreed on an FSK tone). g = 4 is QPSK or QAM: the QAM check decides.
+    let g = orders.iter().copied().fold(0, gcd);
     let qam4: Vec<u32> = orders.iter().copied().filter(|n| n % 4 == 0).collect();
-    let (n_ary, fitting, qam) = if qam4.len() >= 2 {
-        (4, qam4, true)
-    } else {
-        let g = orders.iter().copied().fold(0, gcd);
-        if g < 2 || !orders.contains(&g) {
+    let (n_ary, fitting, qam) =
+        if g >= 2 && orders.contains(&g) && (g % 2 == 0 || orders.len() >= 3) {
+            (g, orders.clone(), g == 4)
+        } else if qam4.len() >= 2 && qam4.iter().any(|n| *n == 4 || *n == 12) {
+            // The QAM pattern needs X⁴ or X^12: PSK-8 has lines at 8 and 16 only.
+            (4, qam4, true)
+        } else {
             return None;
-        }
-        (g, orders.clone(), false)
-    };
+        };
     // Every agreeing line measures the carrier (a stray order too); the reference is the
     // most precise line of the suggested symmetry.
     let (mut sw, mut sf) = (0.0, 0.0);
@@ -2580,6 +2589,50 @@ fn br_fits(plain: &Plain, b: f64, fc: f64, known: Option<f64>) -> bool {
         None => false,
     }
 }
+
+/// The band centres on the carrier `fc` of [`coincident_lines`] (H-4 rule 6), at the Br `b`
+/// of the agreement's own reference result (the rules' Br): the clock feature at `b`
+/// within [`EVIDENCE_CLOCK_CENTRE_TOL`]·b of `fc`, else the spectral centroid within
+/// [`EVIDENCE_CENTROID_TOL`]·b; or else a measured clock feature of the selection (at the
+/// given Br or an envelope clock line) centred within [`EVIDENCE_CLOCK_CENTRE_TOL`]·Br of
+/// `fc` (a short QAM-32 whose X⁴/X^16 results had no Br of their own). Without either
+/// there is no scale to judge the centring by: no agreement. Unlike [`evidence_brs`] an
+/// envelope line without a clock feature is never a Br for the centroid test: an 8-FSK at
+/// 75 Bd, 400 Hz shift, 8 dB had its X³/X⁶ lines agree on a tone 726 Hz off the centroid and
+/// passed there at an envelope "Br" of 8647 Hz (above the sample rate; centroid tolerance
+/// 1297 Hz). Sidelines agreeing 435 Hz under Fc (QAM-16 through a one-symbol echo,
+/// 11025 Hz, 1800 Bd, 8 dB, 0.4 s) are off the centre too.
+fn agreement_centred(plain: &Plain, b: Option<f64>, fc: f64, sr: f64) -> bool {
+    let by_br = b
+        .filter(|b| b.is_finite() && *b >= MIN_BR && *b < sr)
+        .is_some_and(|b| match plain.clock_centre(b) {
+            Some(c) => (fc - c).abs() <= EVIDENCE_CLOCK_CENTRE_TOL * b,
+            None => plain
+                .centre
+                .is_some_and(|c| (fc - c).abs() <= EVIDENCE_CENTROID_TOL * b),
+        });
+    let by_clock = plain.clock.iter().any(|&(b, c)| {
+        b.is_finite()
+            && b >= MIN_BR
+            && b < sr
+            && c.is_some_and(|c| (fc - c).abs() <= EVIDENCE_CLOCK_CENTRE_TOL * b)
+    });
+    // No Br at all (a short record: no sidelines, too short for a clock feature): the
+    // centroid within AGREE_CENTRE_BAND_TOL of the power band's width.
+    let by_band = b.is_none()
+        && plain.power_band.is_some_and(|(lo, hi)| {
+            plain
+                .centre
+                .is_some_and(|c| (fc - c).abs() <= AGREE_CENTRE_BAND_TOL * (hi - lo))
+        });
+    by_br || by_clock || by_band
+}
+
+/// [`agreement_centred`] without any Br: the carrier within this share of the power band's
+/// width (the middle 80 % of the power, ≈ 0.8·Br for RRC 0.35) of the spectral centroid, i.e.
+/// ≈ 0.08·Br — tighter than [`EVIDENCE_CENTROID_TOL`]. The 8-FSK tone of [`agreement_centred`]
+/// was 726 Hz off the centroid of a band of ≈ 2800 Hz (8 tones 400 Hz apart).
+const AGREE_CENTRE_BAND_TOL: f64 = 0.1;
 
 /// Carriers of two orders within this (Hz) are the same carrier.
 const SAME_CARRIER_HZ: f64 = 1.0;
@@ -5442,6 +5495,33 @@ mod tests {
             (6, line_at(6, 500.05, 12.0), bin),
         ];
         assert!(coincident_lines(&odd, None, &[], 1.0).is_none());
+        // PSK-g wins over the QAM pattern when g has its own line: a weak PSK-8 (X^8/X^16)
+        // and a BPSK (X²/X⁴/X⁸) are no QAM; QAM needs X⁴ or X^12 (X^8/X^16 alone: PSK-8).
+        let at = |orders: &[u32]| -> Vec<OrderLine> {
+            orders
+                .iter()
+                .map(|&n| (n, line_at(n, 500.0 + 0.01 * f64::from(n), 12.0), bin))
+                .collect()
+        };
+        let a = coincident_lines(&at(&[8, 16]), None, &[], 1.0).unwrap();
+        assert!(!a.qam && a.n_ary == 8, "{a:?}");
+        let a = coincident_lines(&at(&[2, 4, 8]), None, &[], 1.0).unwrap();
+        assert!(!a.qam && a.n_ary == 2, "{a:?}");
+        let a = coincident_lines(&at(&[4, 8, 16]), None, &[], 1.0).unwrap();
+        assert!(
+            a.qam && a.n_ary == 4 && a.fitting == vec![4, 8, 16],
+            "{a:?}"
+        );
+        let a = coincident_lines(&at(&[8, 12, 16]), None, &[], 1.0).unwrap();
+        assert!(
+            a.qam && a.n_ary == 4 && a.fitting == vec![8, 12, 16],
+            "{a:?}"
+        );
+        assert!(coincident_lines(&at(&[6, 8, 16]), None, &[], 1.0).is_none());
+        // An odd g needs three orders: X³/X⁶ alone (an FSK tone) is none, X³/X⁶/X^12 PSK-3.
+        assert!(coincident_lines(&at(&[3, 6]), None, &[], 1.0).is_none());
+        let a = coincident_lines(&at(&[3, 6, 12]), None, &[], 1.0).unwrap();
+        assert!(!a.qam && a.n_ary == 3, "{a:?}");
         // Lines below AGREE_MIN_SNR_DB or not measured (status not Ok) do not count.
         let weak = [
             (8, line_at(8, 500.0, 8.0), bin),
@@ -5525,5 +5605,45 @@ mod tests {
             let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
             assert!(a.agreement.is_none(), "FSK-{levels}: {:?}", a.agreement);
         }
+        // 8-FSK at 8 dB: the case whose X³/X⁶ lines agreed on a tone 200 Hz off the centre
+        // (75 Bd, 400 Hz shift, carrier 1297 Hz, seed 29 / noise 49) and a seed sweep.
+        use rayon::prelude::*;
+        let mut cases = vec![(1297.0, 400.0, 75.0, 29u64, 49u64)];
+        for seed in 0..12u64 {
+            let shift = [400.0, 250.0, 170.0][seed as usize % 3];
+            let baud = [75.0, 50.0][(seed / 3) as usize % 2];
+            cases.push((
+                1500.0 - 7.0 * seed as f64,
+                shift,
+                baud,
+                300 + seed,
+                400 + seed,
+            ));
+        }
+        let bad: Vec<String> = cases
+            .par_iter()
+            .filter_map(|&(fc, shift, baud, seed, nseed)| {
+                let x = sa_gen::fsk(&sa_gen::FskParams {
+                    sample_rate: sr,
+                    carrier: fc,
+                    shift,
+                    levels: 8,
+                    baud,
+                    len: 26_667,
+                    amp: 0.3,
+                    complex: true,
+                    seed,
+                });
+                let s = Signal::new(sa_gen::add_awgn(&x, 8.0, nseed), sr, "fsk8");
+                let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
+                a.agreement.as_ref().map(|g| {
+                    format!(
+                        "FSK-8 {fc} Hz {shift} Hz {baud} Bd seed {seed}: {g:?} | {}",
+                        a.verdict()
+                    )
+                })
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

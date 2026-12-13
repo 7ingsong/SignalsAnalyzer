@@ -255,10 +255,12 @@ recording at about −90 dBFS has its noise floor at about 0.1 dB and its signal
 amplitude over SA's "+1": Top = the 99.5th percentile + 1 dB (at least the floor + 35 dB) and
 Bottom 6 dB below the floor, both in amplitude (the palette is then linear in amplitude, so
 1 dB of headroom puts the 99.5th percentile at about 89 % of it, as 5 dB do on a 50 dB log
-palette). With a fixed Image the palette starts at that Bottom. Such a recording then opens at about Top 4 dB,
-Image 4 dB: the noise is dark and the bursts fill the palette. Between 0.5 and 3 dB the two
-rules are blended, so the level does not jump while scrolling; above 3 dB nothing changed.
-The same applies with a fixed Image and in `sa sonogram`.
+palette). With a fixed Image the palette starts at that Bottom. Such a recording then opens
+at about Top 4 dB, Image 4 dB: the noise is dark and the bursts fill the palette. Between
+0.5 and 3 dB the two rules are blended, so the level does not jump while scrolling; above
+3 dB nothing changed. The same applies with a fixed Image, to the file preview and in
+`sa sonogram`. The colour strip and the Range box go down to 1 dB, and the hysteresis that
+keeps Top while panning is at most a tenth of the range (0.4 dB on a 4 dB palette).
 
 **Time scale.** As in SA every FFT column is one pixel (one point): on open and after each
 Shear / SizeFFT change the window shows `width × Shear` samples from its left edge. A larger
@@ -982,7 +984,8 @@ length), brightness and Erase.
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
 warnings (for example a real signal whose carrier is too close to 0 Hz). For QAM the carrier
 lamp also needs resolved clusters: `clusters` is the share of the symbols within a quarter of
-the minimum point distance of their decided point; it must be at least 0.40 (clean QAM reads
+the minimum point distance of their decided point; it must be at least 0.40 (0.30 for QAM-64,
+whose clusters at its operating point with the Quick PLL read about 0.38; clean QAM reads
 0.6–0.9, a ring smeared by frequency-selective fading or a carrier the PLL cannot follow
 about 0.2, shown as "not resolved"). The phase metric and the MER of a dense QAM pass on such
 a ring. `sa demod qam` prints the same value and the PLL speed: the window opens with PLL

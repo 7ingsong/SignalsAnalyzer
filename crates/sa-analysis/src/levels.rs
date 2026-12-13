@@ -358,8 +358,31 @@ pub fn with_hysteresis(current: Option<f32>, new: f32) -> f32 {
     }
 }
 
-/// SA levels below this (dB) are SA's floor (less than ≈ 1.4 16-bit steps per bin): an empty
-/// band (step 5).
+/// Share of the palette's range below which a change of Top is ignored
+/// ([`hysteresis_db`]).
+pub const HYSTERESIS_SHARE: f32 = 0.1;
+
+/// Hysteresis for a palette of `range_db`: [`HYSTERESIS_DB`], at most [`HYSTERESIS_SHARE`] of
+/// the range. A quiet recording's Auto range is ≈ 4 dB (step 6): 1.5 dB of a stale Top while
+/// panning would be 40 % of the palette and saturate the bursts.
+pub fn hysteresis_db(range_db: f32) -> f32 {
+    if range_db.is_finite() && range_db > 0.0 {
+        HYSTERESIS_DB.min(HYSTERESIS_SHARE * range_db)
+    } else {
+        HYSTERESIS_DB
+    }
+}
+
+/// [`with_hysteresis`] for a palette of `range_db` ([`hysteresis_db`]).
+pub fn with_hysteresis_in(current: Option<f32>, new: f32, range_db: f32) -> f32 {
+    match current {
+        Some(c) if (c - new).abs() < hysteresis_db(range_db) => c,
+        _ => new,
+    }
+}
+
+/// SA levels below this (dB) are SA's floor (an amplitude under ≈ 0.41 16-bit steps per bin,
+/// `10^(3/20) − 1`): an empty band (step 5).
 pub const EMPTY_FLOOR_DB: f32 = 3.0;
 /// Signals this far above an empty band's floor make it "empty" rather than a quiet view.
 pub const EMPTY_SIGNAL_DB: f32 = 30.0;
@@ -817,6 +840,13 @@ mod tests {
         assert_eq!(with_hysteresis(None, -40.0), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -40.9), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -42.0), -42.0);
+        // Scaled with the palette: 1.5 dB from a 15 dB range up, 10 % of a narrower one.
+        assert_eq!(hysteresis_db(50.0), HYSTERESIS_DB);
+        assert!((hysteresis_db(4.0) - 0.4).abs() < 1e-6);
+        assert_eq!(hysteresis_db(f32::NAN), HYSTERESIS_DB);
+        assert_eq!(with_hysteresis_in(Some(-40.0), -40.9, 50.0), -40.0);
+        assert_eq!(with_hysteresis_in(Some(4.2), 4.0, 4.0), 4.2);
+        assert_eq!(with_hysteresis_in(Some(4.2), 3.7, 4.0), 3.7);
     }
 
     /// SA levels: silence is dropped, the strong values map 1:1 in dB, the automatic levels

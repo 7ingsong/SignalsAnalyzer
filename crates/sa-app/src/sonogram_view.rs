@@ -1159,11 +1159,14 @@ impl SonogramView {
             )
         };
         let cur = self.level_done.then_some(self.map.top_db);
-        let new_top = levels::with_hysteresis(cur, top);
+        // The hysteresis scales with the narrower palette (a quiet recording's ≈ 4 dB range:
+        // 0.4 dB, not 1.5 dB, S-8).
+        let scale = range.min(self.map.range_db);
+        let new_top = levels::with_hysteresis_in(cur, top, scale);
         if !self.level_done || new_top != self.map.top_db {
             self.map.range_db = range;
         } else {
-            self.map.range_db = levels::with_hysteresis(Some(self.map.range_db), range);
+            self.map.range_db = levels::with_hysteresis_in(Some(self.map.range_db), range, scale);
         }
         self.map.top_db = new_top;
         self.level_done = true;

@@ -2096,7 +2096,7 @@ impl PhasePlaneWin {
                 // QAM: the cluster test of the lock (P-25).
                 if r.constellation.kind().is_qam() && st.cluster.is_finite() {
                     t.push_str(&format!("\nclusters {:.2}", st.cluster));
-                    if st.cluster < phaseplane::CLUSTER_LOCK_THRESHOLD {
+                    if st.cluster < phaseplane::cluster_lock_threshold(r.constellation.kind()) {
                         t.push_str(" (not resolved)");
                     }
                 }
