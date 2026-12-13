@@ -533,8 +533,10 @@ fn empty_and_single_channel_sets() {
     sane(&h.p());
     h.scroll(m, Vec2::new(0.0, 500.0));
     sane(&h.p());
+    // A double-click sets the first line of the channel range (O-38) on the bin under it.
     h.double_click(over);
-    assert_eq!(h.p().sel_bin, None, "double-click: no lowest channel");
+    assert!(h.w.ch_range.is_some_and(|g| g.second.is_none()));
+    sane(&h.p());
     let s = h.p().scale;
     h.double_click(Pos2::new(s.center().x, s.bottom() - 3.0));
     assert_eq!(h.p().view, None);
@@ -590,7 +592,7 @@ fn empty_and_single_channel_sets() {
 }
 
 /// U-11: zoomed in, the selected channel is always visible after every kind of selection:
-/// keys, a click on the spectrum and on the channel scale, a double-click in the plot, a
+/// keys (Home included), a click on the spectrum and on the channel scale, a
 /// matrix click, a pick in the modulation table and a new result that drops the selected
 /// channel.
 #[test]
@@ -611,8 +613,9 @@ fn every_selection_path_keeps_the_channel_visible() {
         h.key(over, k);
         assert!(in_view(&h.p()), "{k:?}: {:?}", h.p().view);
     }
-    // Double-click in the plot: the lowest channel, the view follows.
-    h.double_click(over);
+    // Home: the lowest channel, the view follows (the plot's double-click is the channel
+    // range, O-38).
+    h.key(over, Key::Home);
     let q = h.p();
     assert_eq!(q.sel_bin, Some(5));
     assert!(in_view(&q), "{:?}", q.view);

@@ -1,6 +1,6 @@
-//! Tests of the OFDM Survey (O-8), the symbol stepping (O-37) and the centring click on the
-//! triangle map (O-9), on one OFDM window drawn as the whole screen of a headless egui
-//! context, on `sa gen` signals.
+//! Tests of the OFDM Survey (O-8), the symbol stepping (O-37), the manual channel range
+//! (O-38) and the centring click on the triangle map (O-9), on one OFDM window drawn as the
+//! whole screen of a headless egui context, on `sa gen` signals.
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton};
@@ -491,8 +491,8 @@ fn symbol_stepping_moves_one_symbol() {
     // The spectrum and the constellation are those of the current symbol.
     h.frames(1);
     assert_eq!(h.w.spec_cache.as_ref().unwrap().0, (h.w.ch_gen, 8));
-    let range = h.w.pts_cache.as_ref().unwrap().0.5;
-    assert!(range.0 <= 8 && 8 < range.1, "{range:?}");
+    // The constellations start at the current symbol until First is set (O-39).
+    assert_eq!(h.w.acc_pts.key.unwrap().4, 8);
     // Clamped at both ends (no wrap).
     h.keys(tab, Key::PageUp, 50);
     assert_eq!(h.w.cur_symbol, 0);
@@ -602,4 +602,595 @@ fn session_keeps_survey_state_and_old_sessions_load() {
     let mut w4 = OfdmWin::new(4, DocId(1), "t2", s, Selection::default());
     w4.restore_session(&old);
     assert!(!w4.survey, "a candidate stored: the triangle");
+}
+
+// ---------------------------------------------------------------- O-38 channel range
+
+impl H {
+    fn double_click(&mut self, p: Pos2) {
+        self.time += 1.0;
+        self.frame(vec![Event::PointerMoved(p)]);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+        self.frames(2);
+    }
+
+    /// Screen point of bin `b` in the spectrum (its current zoom / pan).
+    fn bin_pos(&self, b: i64) -> Pos2 {
+        let a = self.w.ch.clone().unwrap();
+        let (v0, v1) = self.w.chan_view(&a);
+        let plot = self.w.ch_probe().unwrap().plot;
+        let x = plot.left() + ((b as f64 - v0) / (v1 - v0)) as f32 * plot.width();
+        Pos2::new(x, plot.center().y)
+    }
+
+    fn range_text(&self) -> [String; 3] {
+        let a = self.w.ch.clone().unwrap();
+        ch_range_text(
+            self.w.ch_range.filter(|g| g.lu == a.params.lu).as_ref(),
+            a.shift,
+            a.params.offset_hz,
+        )
+    }
+}
+
+/// O-38: double-click sets the first line (CH_Up = CH_Down, CH_Sel 1), a click the second;
+/// the read-outs follow the lower / higher line in either order; a new double-click starts
+/// again; the click still selects the nearest channel; symbol stepping keeps the range.
+#[test]
+fn channel_range_double_click_then_click() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let df = a.shift;
+    let off = a.params.offset_hz;
+    let fq = |b: i64| fmt_freq(b as f64 * df + off, HZ_DEC);
+    assert_eq!(
+        h.range_text(),
+        [
+            "CH_Up = 0, Freq = 0",
+            "CH_Down = 0, Freq = 0",
+            "CH_Sel = 1, dFreqs = 0"
+        ]
+    );
+    // Double-click on bin 10: the first line alone.
+    h.double_click(h.bin_pos(10));
+    assert_eq!(
+        h.w.ch_range,
+        Some(ChRange {
+            lu: 80,
+            first: 10,
+            second: None
+        })
+    );
+    assert_eq!(h.range_text()[0], format!("CH_Up = 10, Freq = {}", fq(10)));
+    assert_eq!(
+        h.range_text()[1],
+        format!("CH_Down = 10, Freq = {}", fq(10))
+    );
+    assert_eq!(h.range_text()[2], "CH_Sel = 1, dFreqs = 0.00");
+    // Click on bin 30: the second line; 21 channels, 20 bins apart.
+    h.click(h.bin_pos(30));
+    assert_eq!(h.w.ch_range.unwrap().second, Some(30));
+    assert_eq!(h.w.sel_bin, Some(30), "the click still selects the channel");
+    assert_eq!(h.range_text()[0], format!("CH_Up = 30, Freq = {}", fq(30)));
+    assert_eq!(
+        h.range_text()[1],
+        format!("CH_Down = 10, Freq = {}", fq(10))
+    );
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 21, dFreqs = {}", fmt_freq(20.0 * df, HZ_DEC))
+    );
+    // Reversed: the second line below the first.
+    h.click(h.bin_pos(6));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!((g.first, g.second), (10, Some(6)));
+    assert_eq!(g.down_up(), (6, 10));
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 5, dFreqs = {}", fmt_freq(4.0 * df, HZ_DEC))
+    );
+    // Re-selection: a new double-click starts again, then a click.
+    h.double_click(h.bin_pos(5));
+    assert_eq!(h.w.ch_range.unwrap().second, None);
+    assert_eq!(h.w.ch_range.unwrap().first, 5);
+    h.click(h.bin_pos(34));
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+    assert_eq!(
+        h.range_text()[2],
+        format!("CH_Sel = 30, dFreqs = {}", fmt_freq(29.0 * df, HZ_DEC)),
+        "test2's 30 channels"
+    );
+    // Symbol stepping keeps it.
+    let k = h.w.cur_symbol;
+    h.keys(h.w.ch_probe().unwrap().plot.center(), Key::PageDown, 3);
+    assert_eq!(h.w.cur_symbol, k + 3);
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+    // A double-click on the channel scale still shows all channels and keeps the range.
+    h.w.ch_view = Some((10.0, 20.0));
+    h.frames(1);
+    let sc = h.w.ch_probe().unwrap().scale;
+    h.double_click(sc.center());
+    assert!(h.w.ch_view.is_none(), "zoom reset");
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (5, 34));
+}
+
+/// O-38 when zoomed in: the lines go on the bins under the pointer of the zoomed view.
+#[test]
+fn channel_range_in_a_zoomed_view() {
+    let mut h = channels_window();
+    h.w.ch_view = Some((14.5, 24.5));
+    h.frames(2);
+    assert_eq!(h.w.ch_view, Some((14.5, 24.5)));
+    h.double_click(h.bin_pos(16));
+    h.click(h.bin_pos(23));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!((g.first, g.second), (16, Some(23)));
+    assert_eq!(h.w.ch_view, Some((14.5, 24.5)), "the view stays");
+    // Panned: the same bins are elsewhere on screen, the range does not move.
+    h.w.ch_view = Some((18.5, 28.5));
+    h.frames(2);
+    assert_eq!(h.w.ch_range.unwrap(), g);
+    h.click(h.bin_pos(27));
+    assert_eq!(h.w.ch_range.unwrap().down_up(), (16, 27));
+}
+
+/// O-38: another LU clears the range; sessions keep it and older sessions load without it.
+#[test]
+fn channel_range_session_and_lu_change() {
+    let mut h = channels_window();
+    h.double_click(h.bin_pos(8));
+    h.click(h.bin_pos(12));
+    let g = h.w.ch_range.unwrap();
+    assert_eq!(g.down_up(), (8, 12));
+    let st = h.w.session_state();
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(2.0)),
+        SR,
+        "t2",
+    );
+    let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
+    w2.restore_session(&st);
+    assert_eq!(w2.ch_range, Some(g));
+    let mut v = serde_json::to_value(&st).unwrap();
+    v.as_object_mut().unwrap().remove("ch_range");
+    let old: OfdmState = serde_json::from_value(v).expect("old session loads");
+    let mut w3 = OfdmWin::new(3, DocId(1), "t2", s, Selection::default());
+    w3.restore_session(&old);
+    assert_eq!(w3.ch_range, None);
+    // A channel result of the same LU keeps it, another LU clears it.
+    let mut a = (*h.w.ch.clone().unwrap()).clone();
+    h.w.set_channels(a.clone());
+    assert_eq!(h.w.ch_range, Some(g));
+    a.params.lu = 160;
+    h.w.set_channels(a);
+    assert_eq!(h.w.ch_range, None);
+}
+
+#[test]
+fn channel_range_text_without_offset() {
+    // SA's example: bins 9…81 at 37.5 Hz.
+    let g = ChRange {
+        lu: 256,
+        first: 81,
+        second: Some(9),
+    };
+    assert_eq!(
+        ch_range_text(Some(&g), 37.5, 0.0),
+        [
+            "CH_Up = 81, Freq = 3037.50",
+            "CH_Down = 9, Freq = 337.50",
+            "CH_Sel = 73, dFreqs = 2700.00"
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- O-39 playback
+
+/// Visited symbols of First..=Last with Each / Start+ (the brute-force reference).
+fn visited(f: usize, l: usize, each: usize, sp: usize) -> Vec<usize> {
+    (f..=l).filter(|k| k % each == sp % each).collect()
+}
+
+/// O-31 / O-39: both boxes are drawn side by side with the same size; First / Last clamp and
+/// keep their order; the static points are those of First..=Last with Each / Start+.
+#[test]
+fn two_boxes_and_the_symbol_range() {
+    let mut h = channels_window();
+    let p = h.w.ch_probe().unwrap();
+    let n = p.nsym;
+    let (ab, rl) = (h.w.ch_rects.constellation, h.w.ch_rects.constellation_rel);
+    assert!(ab.is_positive() && rl.is_positive(), "{ab:?} {rl:?}");
+    assert_eq!(ab.size(), rl.size());
+    assert!(ab.right() <= rl.left(), "absolute left of relative");
+    // Defaults: First = the current symbol, Last = the last one.
+    h.w.cur_symbol = 12;
+    h.frames(1);
+    assert_eq!(h.w.const_range(n), (12, n - 1));
+    // Clamp and order.
+    h.w.set_const_range(5000, 3, true, n);
+    assert_eq!(h.w.const_range(n), (n - 1, n - 1), "First past the end");
+    h.w.set_const_range(40, 20, true, n);
+    assert_eq!(h.w.const_range(n), (40, 40), "First pushes Last");
+    h.w.set_const_range(40, 20, false, n);
+    assert_eq!(h.w.const_range(n), (20, 20), "Last pushes First");
+    h.w.set_const_range(10, 40, true, n);
+    assert_eq!(h.w.const_range(n), (10, 40));
+    // The screenshot keys.
+    h.w.apply_kv("first", "7");
+    h.w.apply_kv("last", "100000");
+    assert_eq!(h.w.const_range(n), (7, n - 1));
+    h.w.set_const_range(10, 40, true, n);
+    // Static points: First..=Last with Each / Start+, in both boxes (the relative one needs
+    // the symbol before, present from symbol 1).
+    for (each, sp) in [(1, 0), (3, 1), (4, 3), (7, 0)] {
+        h.w.each = each;
+        h.w.start_plus = sp;
+        h.frames(1);
+        let want = visited(10, 40, each, sp).len();
+        assert_eq!(
+            want,
+            (41 - 10 - (sp + each - 10 % each) % each).div_ceil(each)
+        );
+        assert_eq!(h.w.acc_pts.abs.len(), want, "Each {each} Start+ {sp}");
+        assert_eq!(
+            h.w.acc_pts.rel.len(),
+            want,
+            "relative, Each {each} Start+ {sp}"
+        );
+    }
+    // The old "All symbols" key: from the first symbol.
+    h.w.apply_kv("all_symbols", "1");
+    assert_eq!(h.w.const_range(n), (0, n - 1));
+    h.w.each = 1;
+    h.w.start_plus = 0;
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), n);
+    assert_eq!(
+        h.w.acc_pts.rel.len(),
+        n - 1,
+        "no relative point at symbol 0"
+    );
+}
+
+/// O-39: Show plays one shown symbol per step at the speed (an injected time step), the
+/// points accumulate, the current symbol follows; it stops at Last; Break keeps the points;
+/// Show starts again at First; `play_to` gives the state without real time.
+#[test]
+fn playback_advances_stops_and_breaks() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    h.w.set_const_range(20, 50, true, n);
+    h.w.play_speed = 30.0;
+    h.w.press_show();
+    assert!(h.w.playing.is_some());
+    assert_eq!(h.w.cur_symbol, 20);
+    // 0.1 s at 30 sym/s: 3 symbols.
+    h.w.advance_play(&a, b, 0.1);
+    assert_eq!(h.w.cur_symbol, 23);
+    h.w.advance_play(&a, b, 0.05);
+    h.w.advance_play(&a, b, 0.05);
+    assert_eq!(h.w.cur_symbol, 26, "fractions add up");
+    // The points of 20…26 in both boxes (appended).
+    let up = h.w.shown.unwrap().1;
+    h.w.points_upto(&a, h.w.play_key(&a, b).0, up);
+    assert_eq!(h.w.acc_pts.abs.len(), 7);
+    assert_eq!(h.w.acc_pts.rel.len(), 7);
+    // Break: the points stay over frames.
+    h.w.press_break();
+    h.frames(3);
+    assert!(h.w.playing.is_none());
+    assert_eq!(h.w.acc_pts.abs.len(), 7, "Break keeps the points");
+    assert_eq!(h.w.cur_symbol, 26);
+    // Show again: from First.
+    h.w.press_show();
+    assert_eq!(h.w.cur_symbol, 20);
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), 1, "one point at the start");
+    // A long step stops at Last; at most MAX_PLAY_STEP symbols per step.
+    h.w.play_speed = 500.0;
+    h.w.advance_play(&a, b, 1.0);
+    assert!(h.w.playing.is_none(), "stopped at Last");
+    assert_eq!(h.w.cur_symbol, 50);
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.press_show();
+    h.w.advance_play(&a, b, 1.0);
+    assert_eq!(h.w.cur_symbol, MAX_PLAY_STEP.min(n - 1), "capped per step");
+    // Loop: after Last, First again.
+    h.w.set_const_range(20, 25, true, n);
+    h.w.play_loop = true;
+    h.w.play_speed = 30.0;
+    h.w.press_show();
+    h.w.advance_play(&a, b, 0.2);
+    assert_eq!(h.w.cur_symbol, 20, "20 → 25, then 20 again");
+    assert!(h.w.playing.is_some());
+    h.w.play_loop = false;
+    h.w.press_break();
+    // Frames: real (harness) time advances the playback; the app is asked to repaint.
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(11);
+    let k = h.w.cur_symbol;
+    assert!((25..=35).contains(&k), "10 × 0.03 s at 100 sym/s: {k}");
+    assert!(h.ctx.has_requested_repaint(), "repaints while playing");
+    h.w.press_break();
+    // play_to: the state after playing up to symbol 60 (deterministic).
+    h.w.set_const_range(30, 90, true, n);
+    h.w.apply_kv("play_to", "60");
+    h.w.apply_kv("speed", "45");
+    h.frames(1);
+    assert_eq!(h.w.cur_symbol, 60);
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+    assert_eq!(h.w.play_speed, 45.0);
+    assert!(h.w.playing.is_none());
+}
+
+/// O-32 / O-39: Each 3 / Start+ 1 plays only symbols 1, 4, 7…; a channel change (or Each)
+/// during playback starts the accumulation again at First.
+#[test]
+fn playback_each_start_plus_and_restart() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    h.w.set_const_range(0, 30, true, n);
+    h.w.each = 3;
+    h.w.start_plus = 1;
+    h.w.play_speed = 10.0;
+    h.w.press_show();
+    let mut seen = vec![h.w.cur_symbol];
+    while h.w.playing.is_some() {
+        h.w.advance_play(&a, b, 0.1);
+        if seen.last() != Some(&h.w.cur_symbol) {
+            seen.push(h.w.cur_symbol);
+        }
+    }
+    assert_eq!(seen, visited(0, 30, 3, 1));
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), visited(0, 30, 3, 1).len());
+    // A channel change during playback: from First again, without a crash.
+    h.w.press_show();
+    h.w.advance_play(&a, b, 0.5);
+    assert_eq!(h.w.cur_symbol, 16);
+    let other = *a.channel_bins.iter().find(|&&c| c != b).unwrap();
+    h.w.sel_bin = Some(other);
+    h.frames(1);
+    assert!(h.w.playing.is_some());
+    assert_eq!(h.w.shown.unwrap().0.0.1, other);
+    assert!(h.w.cur_symbol <= 4, "restarted: {}", h.w.cur_symbol);
+    assert!(h.w.acc_pts.abs.len() <= 2);
+    // Each during playback: restarts too.
+    h.w.each = 2;
+    h.w.start_plus = 0;
+    h.frames(1);
+    assert!(h.w.cur_symbol <= 2, "{}", h.w.cur_symbol);
+    h.w.press_break();
+    // Stopped, then another Each: the whole range again.
+    h.w.each = 1;
+    h.frames(1);
+    assert!(h.w.shown.is_none());
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+}
+
+/// O-39 sessions: First / Last / speed / Loop round-trip; older sessions (with "All symbols"
+/// and without the new fields) load.
+#[test]
+fn playback_session_round_trip() {
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(2.0)),
+        SR,
+        "t2",
+    );
+    let mut w = OfdmWin::new(1, DocId(1), "t2", s.clone(), Selection::default());
+    w.const_first = Some(11);
+    w.const_last = Some(77);
+    w.play_speed = 120.0;
+    w.play_loop = true;
+    let st = w.session_state();
+    let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
+    w2.restore_session(&st);
+    assert_eq!((w2.const_first, w2.const_last), (Some(11), Some(77)));
+    assert_eq!(w2.play_speed, 120.0);
+    assert!(w2.play_loop);
+    // An older session: All symbols on, no new keys.
+    let mut v = serde_json::to_value(&st).unwrap();
+    let o = v.as_object_mut().unwrap();
+    for k in ["const_first", "const_last", "play_speed", "play_loop"] {
+        o.remove(k);
+    }
+    o.insert("const_all".into(), serde_json::Value::Bool(true));
+    o.insert("const_span".into(), serde_json::json!(200));
+    o.insert("relative".into(), serde_json::Value::Bool(true));
+    let old: OfdmState = serde_json::from_value(v).expect("old session loads");
+    let mut w3 = OfdmWin::new(3, DocId(1), "t2", s, Selection::default());
+    w3.restore_session(&old);
+    assert_eq!((w3.const_first, w3.const_last), (Some(0), None));
+    assert_eq!(w3.play_speed, DEFAULT_PLAY_SPEED);
+    assert!(!w3.play_loop);
+}
+
+#[test]
+fn next_visited_symbol() {
+    assert_eq!(next_visited(0, 1, 0), 0);
+    assert_eq!(next_visited(5, 1, 0), 5);
+    assert_eq!(next_visited(0, 3, 1), 1);
+    assert_eq!(next_visited(2, 3, 1), 4);
+    assert_eq!(next_visited(4, 3, 1), 4);
+    assert_eq!(next_visited(5, 3, 1), 7);
+    assert_eq!(next_visited(10, 4, 3), 11);
+    assert_eq!(next_visited(7, 0, 0), 7, "Each 0 acts as 1");
+}
+
+/// O-38 review: in a zoomed view without channels, the first click of a double-click selects
+/// the nearest channel and scrolls the view to it; the first line still goes on the
+/// double-clicked bin (not on the bin now under the same screen x).
+#[test]
+fn channel_range_double_click_in_a_channel_free_zoom() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let hi = *a.channel_bins.last().unwrap();
+    let full = spectrum_full(&a);
+    assert!(
+        full.1 > hi as f64 + 3.0,
+        "margin bins above the channels: {full:?}"
+    );
+    // A view of margin bins only (above the highest channel).
+    let v = (full.1 - 4.0, full.1);
+    h.w.ch_view = Some(v);
+    h.frames(2);
+    let target = (v.0 + 2.5).round() as i64;
+    assert!(target > hi);
+    h.double_click(h.bin_pos(target));
+    assert_eq!(
+        h.w.sel_bin,
+        Some(hi),
+        "the click selected the nearest channel"
+    );
+    assert_ne!(h.w.ch_view, Some(v), "and scrolled to it");
+    assert_eq!(
+        h.w.ch_range.unwrap().first,
+        target,
+        "the line on the clicked bin"
+    );
+}
+
+/// O-38 review: a new Find CT result whose first candidate has another LU clears the range;
+/// the same LU keeps it.
+#[test]
+fn channel_range_cleared_by_find_ct_of_another_lu() {
+    let mut h = channels_window();
+    let g = ChRange {
+        lu: 80,
+        first: 8,
+        second: Some(20),
+    };
+    h.w.ch_range = Some(g);
+    let r = h.w.ct_result.clone().expect("Find CT result");
+    assert_eq!(r.candidates[0].lu, 80);
+    h.w.set_ct_result(r.clone());
+    assert_eq!(h.w.ch_range, Some(g), "the same LU keeps the range");
+    let mut other = r;
+    other.candidates[0].lu = 64;
+    other.candidates[0].lg = 32;
+    h.w.set_ct_result(other);
+    assert_eq!(h.w.ch_range, None, "another LU clears it");
+}
+
+/// O-39 review: the relative box holds v(k)·v*(k−1) of the shown symbols (the same values as
+/// the analysis' relative constellation); First follows the current symbol unless First was
+/// edited, "current" restores that, editing Last keeps it; the clock pauses off the Channels
+/// tab; stopping at Last asks for a repaint.
+#[test]
+fn playback_values_follow_mode_and_clock() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    // Relative values for Each 3 / Start+ 2 over 17…60.
+    h.w.set_const_range(17, 60, true, n);
+    h.w.each = 3;
+    h.w.start_plus = 2;
+    h.frames(1);
+    let want = a.constellation(b, true, 3, 2, Some((17, 61)));
+    let got = &h.w.acc_pts.rel;
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).norm() < 1e-4, "{g} vs {w}");
+    }
+    let want_abs = a.constellation(b, false, 3, 2, Some((17, 61)));
+    assert_eq!(h.w.acc_pts.abs.len(), want_abs.len());
+    for (g, w) in h.w.acc_pts.abs.iter().zip(&want_abs) {
+        assert!((g - w).norm() < 1e-4, "{g} vs {w}");
+    }
+    h.w.each = 1;
+    h.w.start_plus = 0;
+    // Follow mode: "current" (const_first = None), then stepping moves First.
+    h.w.const_first = None;
+    h.w.const_last = None;
+    h.w.cur_symbol = 30;
+    h.frames(1);
+    assert_eq!(h.w.const_range(n).0, 30);
+    // Editing only Last keeps following.
+    h.w.set_const_range(30, 90, false, n);
+    assert_eq!(h.w.const_first, None);
+    h.w.cur_symbol = 35;
+    assert_eq!(h.w.const_range(n), (35, 90));
+    // Last below the current symbol pushes First, which then stays.
+    h.w.set_const_range(35, 20, false, n);
+    assert_eq!(h.w.const_range(n), (20, 20));
+    assert_eq!(h.w.const_first, Some(20));
+    // Editing First fixes it.
+    h.w.set_const_range(10, 90, true, n);
+    h.w.cur_symbol = 50;
+    assert_eq!(h.w.const_range(n).0, 10, "a fixed First");
+    // Off the Channels tab the clock pauses: no jump on return.
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(3);
+    let k = h.w.cur_symbol;
+    h.w.tab = Tab::FindCt;
+    for _ in 0..30 {
+        h.time += 0.5;
+        h.frame(Vec::new());
+    }
+    assert_eq!(h.w.cur_symbol, k, "no playback off the tab");
+    assert!(h.w.playing.as_ref().unwrap().t.is_none(), "clock paused");
+    h.w.tab = Tab::Channels;
+    h.frames(2);
+    let k2 = h.w.cur_symbol;
+    assert!(k2 >= k && k2 <= k + 4, "resumed without a jump: {k} → {k2}");
+    // Reaching Last in a frame stops and asks for a repaint.
+    h.w.set_const_range(10, k2 + 2, false, n);
+    h.w.press_show();
+    h.w.play_speed = 500.0;
+    for _ in 0..40 {
+        if h.w.playing.is_none() {
+            break;
+        }
+        h.frame(Vec::new());
+    }
+    assert!(h.w.playing.is_none(), "stopped at Last");
+    assert_eq!(h.w.cur_symbol, k2 + 2);
+    assert!(
+        h.ctx.has_requested_repaint(),
+        "a repaint for the final state"
+    );
+}
+
+/// O-39: while the window is not drawn at all, the playback clock pauses (no jump when it is
+/// drawn again).
+#[test]
+fn playback_pauses_while_the_window_is_not_drawn() {
+    let mut h = channels_window();
+    let n = h.w.ch.as_ref().unwrap().nsym;
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(3);
+    let k = h.w.cur_symbol;
+    for _ in 0..20 {
+        h.time += 0.5;
+        let input = egui::RawInput {
+            time: Some(h.time),
+            ..Default::default()
+        };
+        h.ctx.run_ui(input, |_| {}).drop_without_applying_deltas();
+    }
+    h.frames(2);
+    let k2 = h.w.cur_symbol;
+    assert!(h.w.playing.is_some());
+    assert!(k2 >= k && k2 <= k + 4, "resumed without a jump: {k} → {k2}");
 }

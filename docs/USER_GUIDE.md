@@ -1248,15 +1248,40 @@ tabs:
 * **Calculator K**: the List of K with the Magic K matches highlighted, the reference table,
   the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
   CT and ADP are repeated and Br before / after is compared).
-* **Channels**: the FFT spectrum of the current symbol with the channel strip (click: channel,
-  double-click: lowest channel); the constellation of the channel (absolute or relative, Each /
-  Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
-  modulation per channel and model A / B / C; the channels × symbols matrix.
+* **Channels**: the FFT spectrum of the current symbol with the channel strip (click:
+  channel; double-click: the first line of the channel range; Home: the lowest channel); the
+  constellations of the channel (absolute and relative side by side, Each / Start+, First /
+  Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
+  detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Constellations and playback**: the absolute box (left) and the relative one,
+    v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
+    the current symbol to the last), every Each-th from Start+. First follows the current
+    symbol (symbol stepping moves the constellations) until you edit First or press Show;
+    "current" makes it follow again. ◀ ▶ step First and Last, "end" sets Last to the last
+    symbol; editing Last keeps First following; First never passes Last. Playback runs only
+    while the Channels tab is shown (its clock pauses on the other tabs).
+    **Show** plays the channel from First to Last at the given speed (symbols per second,
+    default 30): the points pile up in both boxes, one per shown symbol, and the spectrum,
+    the matrix cursor and "symbol k / N" follow. The button becomes **Break**, which stops and
+    keeps the points; Show starts again at First. It stops at Last, or starts again with
+    **Loop**. Another channel, Each or Start+ during playback starts it again from First.
+    With Each 3 and Start+ 0, 1, 2 a scattered pilot that repeats every 3 symbols shows as a
+    fixed point in one of the three.
+  * **Channel range** (SA's CH_Up / CH_Down), to count the channels by hand: double-click a
+    bin of the spectrum for the first line (magenta), then click another bin for the second
+    (yellow; the first turns red). The read-outs at the top right give `CH_Up` and `CH_Down`
+    (the higher and the lower line, with their frequencies), `CH_Sel` (the number of
+    channels from one to the other, both included) and `dFreqs` (the distance in Hz). A new
+    double-click starts again. The click still selects the channel for the constellation;
+    the lowest channel is Home (the double-click no longer selects it). The range follows
+    zoom and scrolling, stays while stepping symbols, is saved in sessions and is cleared by
+    an analysis with another LU.
   * **Symbol by symbol**: ◀ ▶ next to the Symbol slider, PgUp / PgDn, the wheel over these
     controls or ⌘/Ctrl + wheel over the constellation move exactly one symbol (clamped at the
     first and last); ←/→ do the same while the slider has the keyboard focus. The read-out
     shows `symbol k / N` (numbered from 0) and the time of the symbol's useful part in the
-    document; the spectrum, the constellation and the matrix cursor follow.
+    document; the spectrum, the matrix cursor and (while First follows the current symbol)
+    the constellations follow.
   * **Keys** (the pointer over the tab): ←/→ select the previous / next channel (the red
     cursor), Home/End the lowest / highest one. While a control has the keyboard focus (a
     text field, or the Symbol slider focused with Tab) the keys go to that control instead;
