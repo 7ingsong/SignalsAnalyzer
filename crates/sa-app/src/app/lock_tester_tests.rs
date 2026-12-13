@@ -587,9 +587,9 @@ fn pd_undo_redo_chain_with_hide_show() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Observed behaviour of the V lock through an Undo of a hide: DocState holds no V lock, so
-/// the V markers brought back by Undo come back unlocked (the H fix does come back). Pinned
-/// and reported.
+/// The V lock through an Undo of a hide: DocState holds no V lock, but the hide stashed it
+/// and the WaveForm gives it back once Undo restores the hidden pair (V-16 / U-25), so the
+/// V markers come back locked, like the H fix.
 #[test]
 fn pd_undo_of_a_hide_and_the_v_lock() {
     let d = tmp("vlock");
@@ -608,11 +608,7 @@ fn pd_undo_of_a_hide_and_the_v_lock() {
     assert_eq!(r.sel(pd).time, Some((1000, 5000)));
     assert_eq!(r.wave(pd).h_fixed(), Some(1300.0), "H fix back by Undo");
     let v_lock_after_undo = r.wave(pd).locked_marker();
-    // Pin: the V lock does not come back by Undo.
-    assert_eq!(
-        v_lock_after_undo, None,
-        "observed: V lock not restored by Undo"
-    );
+    assert_eq!(v_lock_after_undo, Some(5000), "V lock back by Undo");
     let _ = std::fs::remove_dir_all(&d);
 }
 
