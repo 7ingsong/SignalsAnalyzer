@@ -1316,18 +1316,25 @@ specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP
 agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
-of a near-constant-envelope PSK such as π/4-DQPSK look like tones); for MSK, ADP's
-Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with an ADP clock other
-than Envelope (MFSK or Square), 0.05 with an Envelope clock; half of ADP's Br counts only with
-an X^N line pair there); MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying
-envelope at 10 dB or more; for CP-OFDM, ADP for OFDM rates the
+of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
+the AOF blocks, where a rect-pulse PSK dwells between its phase steps, is never
+confirmed (FSK tones share the blocks); two tones must explain the
+−3 dB width, else AOF missed the outer tones of an MFSK); for MSK, a confident ADP clock at
+X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope and no AOF tone at the carrier (or the shift is
+Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an
+Envelope clock); MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
+10 dB or more; for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
 is "unknown", listed with at least 0.3 so that no class after it shows more. Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak
-fragments are the usual reasons for a low confidence.
+fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
+at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
+OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
+outer tones AOF misses stays a capped guess, and an MFSK-4 whose tones AOF cannot resolve may
+read as BPSK.
 
 ## Signal generator
 

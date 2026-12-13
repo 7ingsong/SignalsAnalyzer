@@ -151,10 +151,11 @@ fn msk_h_needs_a_confident_adp_clock() {
 }
 
 /// ADP locked on 2·Br of an MSK (its envelope / frequency transitions): half the ADP rate is
-/// used only with its own evidence, an X^N MSK line pair at that Br (lead's decision on the
-/// K-4 bug "FSK-2 h ¼ reported as MSK": without it half the rate turns every h = ¼ into ½).
-/// Without the pair the answer is FSK-2 and no MSK is above the cap; with it, MSK is
-/// confirmed.
+/// not tried (lead's decision on the K-4 bug "FSK-2 h ¼ reported as MSK": it turns every
+/// h = ¼ into ½; the review showed that X^N, given a confident Br, never reports a pair at
+/// half of it, so a "pair at Br/2" route was unreachable). The answer is FSK-2 with no MSK
+/// above the cap, with or without an X^N pair at Br (ADP at 2·Br does not agree with the
+/// pair): a documented recall loss. The h tolerances at ADP's own Br are checked above.
 #[test]
 fn msk_h_against_half_the_adp_rate() {
     let f = feats();
@@ -191,9 +192,12 @@ fn msk_h_against_half_the_adp_rate() {
         }
         t.harmonics = Some(pair.clone());
         let (r, _) = decide(&f, &t);
-        let m = msk(&r).unwrap_or_else(|| panic!("{det:?} h {h}: {r:?}"));
-        assert_eq!(r[0].class, SignalClass::Msk, "{det:?} h {h}: {r:?}");
-        assert!(m.confidence > GUESS_CAP, "{det:?} h {h}: {m:?}");
+        if let Some(m) = msk(&r) {
+            assert!(
+                m.confidence <= GUESS_CAP + EPS,
+                "{det:?} h {h} + pair: {m:?}"
+            );
+        }
     }
 }
 

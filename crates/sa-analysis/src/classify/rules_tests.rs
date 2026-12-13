@@ -241,9 +241,10 @@ fn nan_kurtosis_is_not_a_constant_envelope() {
 }
 
 /// K-4: an ADP lock on 3·Br of a slow FSK-2 (75 Bd, shift 133 Hz, ADP 225 Bd: h = 0.59) is
-/// at most a guess of MSK; a shift of exactly Br/2 is a confirmed MSK. h = 0.56 against half
-/// of ADP's MFSK clock (2·Br of a filtered MSK, 1200 Bd) is MSK only with an X^N line pair
-/// at that half; alone, half of ADP's Br would make every h = ¼ an MSK.
+/// at most a guess of MSK; a shift of exactly Br/2 is a confirmed MSK. Half of ADP's Br is
+/// never tried (it would make every h = ¼ an MSK): with ADP at 2·Br of a filtered MSK the
+/// answer is FSK-2, and an X^N pair at Br does not "agree" with ADP at 2·Br either (K-4: a
+/// documented recall loss).
 #[test]
 fn msk_from_shift_needs_h_close_to_half() {
     let f = feats();
@@ -281,10 +282,260 @@ fn msk_from_shift_needs_h_close_to_half() {
     for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
         assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     }
-    // With the X^N line pair at 1200 Bd it is a confirmed MSK.
+    // With the X^N line pair at 1200 Bd: still no MSK above the cap.
     t.harmonics = Some(xn(None, true));
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+}
+
+fn occupied(lo: f64, hi: f64) -> Option<crate::classify::Occupied> {
+    Some(crate::classify::Occupied {
+        peak_hz: 0.5 * (lo + hi),
+        x3_db: (lo, hi),
+        x10_db: (lo, hi),
+        p99: (lo, hi),
+    })
+}
+
+/// Review blocker: X⁴ of an FSK-2 with h = ¼ (600 Bd, shift 150 Hz) has a line pair at Br/2
+/// (300 Bd); a weak ADP Br at 600 Bd (confidence 0.24, i.e. 2× the pair's Br) must not
+/// confirm an MSK.
+#[test]
+fn pair_at_half_br_with_weak_adp_is_no_msk() {
+    let f = feats();
+    let mut a = adp(Some(600.0), 0.24);
+    a.detector = Some(Detector::Envelope);
+    let t = Tools {
+        adp: Some(a),
+        aof: Some(aof(&[1725.0, 1875.0])),
+        harmonics: Some(XnSummary {
+            msk_like: Some((1800.0, 300.0, 1725.0, 1875.0)),
+            br: Some(300.0),
+            ..xn(None, true)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // A confident ADP at 2·Br of the pair does not agree either.
+    let t = Tools {
+        adp: Some(adp(Some(600.0), 0.9)),
+        ..t
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+}
+
+/// Review: rect-pulse PSKs whose AOF tones include the carrier are no confirmed FSK — BPSK
+/// 300 Bd (tones 1799.8 / 2402.8, h 2.01, X^N carrier 1800) and OQPSK 2400 Bd (MFSK-3 with
+/// the middle tone at the span centre, X^N n-Ary 6 at a wrong carrier): the carrier tone
+/// holds most of the AOF blocks. An FSK-2 whose tone sits on a spurious X^N carrier but
+/// shares the blocks stays confirmed.
+#[test]
+fn rect_psk_carrier_tone_is_no_fsk() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.03;
+    let t = Tools {
+        adp: Some(adp(Some(300.0), 1.0)),
+        aof: Some(AofSummary {
+            counts: vec![9500, 500],
+            ..aof(&[1799.8, 2402.8])
+        }),
+        harmonics: Some(XnSummary {
+            confidence: Some("medium"),
+            carrier: Some(1800.0),
+            br: Some(600.0),
+            ..xn(Some(2), false)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked
+        .iter()
+        .filter(|r| matches!(r.class, SignalClass::Fsk2 | SignalClass::Msk))
+    {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // The same pair sharing the blocks (an FSK-2 with X^N's spurious carrier on one tone).
+    let fair = Tools {
+        aof: Some(AofSummary {
+            counts: vec![5100, 4900],
+            ..aof(&[1799.8, 2402.8])
+        }),
+        ..t
+    };
+    let (ranked, _) = decide(&f, &fair);
+    let fsk2 = ranked.iter().find(|r| r.class == SignalClass::Fsk2);
+    assert!(fsk2.is_some_and(|r| r.confidence > GUESS_CAP), "{ranked:?}");
+    f.kurtosis_corrected = 0.98;
+    let t = Tools {
+        adp: Some(adp(Some(4800.0), 0.5)),
+        aof: Some(AofSummary {
+            spacing: Some(2271.6),
+            good_fraction: 0.977,
+            counts: vec![6815, 59609, 4653],
+            ..aof(&[6788.8, 8999.0, 11355.3])
+        }),
+        harmonics: Some(XnSummary {
+            confidence: Some("medium"),
+            carrier: Some(10200.0),
+            br: Some(4800.0),
+            ..xn(Some(6), false)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Mfsk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // Rect OQPSK 1200 Bd at 15 dB: five tones, the one on X^N's carrier holds 45 % of the
+    // blocks (2.6× the next) but is off the span centre.
+    f.kurtosis_corrected = 0.97;
+    let t = Tools {
+        adp: Some(AdpSummary {
+            detector: Some(Detector::Envelope),
+            ..adp(Some(800.0), 0.9)
+        }),
+        aof: Some(AofSummary {
+            spacing: Some(195.9),
+            counts: vec![1281, 792, 3326, 1209, 763],
+            good_fraction: 0.94,
+            ..aof(&[1397.7, 1600.0, 1800.8, 2191.8, 2372.2])
+        }),
+        harmonics: Some(XnSummary {
+            confidence: Some("medium"),
+            carrier: Some(1800.0),
+            br: Some(1200.0),
+            ..xn(Some(4), false)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Mfsk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // Rect OQPSK 300 Bd without any X^N line: the centre tone holds 91 % of the AOF blocks.
+    f.kurtosis_corrected = 1.0;
+    let oq = Tools {
+        adp: Some(adp(Some(600.0), 1.0)),
+        aof: Some(AofSummary {
+            spacing: Some(483.0),
+            counts: vec![871, 17248, 828],
+            good_fraction: 0.99,
+            ..aof(&[1299.5, 1800.0, 2268.7])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &oq);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Mfsk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // C4FM at 9 dB, three tones sharing the blocks (centre 38 %): a confirmed MFSK.
+    let c4 = Tools {
+        adp: Some(adp(Some(4800.0), 0.92)),
+        aof: Some(AofSummary {
+            spacing: Some(1029.7),
+            counts: vec![12094, 12464, 8180],
+            good_fraction: 1.0,
+            ..aof(&[8484.4, 9489.7, 10547.9])
+        }),
+        ..Tools::default()
+    };
+    let r = top(&f, &c4);
+    assert_eq!(r.class, SignalClass::Mfsk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// Review: a rect OQPSK (X^N pair, ADP at Br, constant envelope) with an AOF tone at the
+/// carrier is no confirmed MSK; inside the OQPSK kurtosis ramp MSK is a guess too; a clean
+/// MSK (tones at ±Br/4, k 1.0) is confirmed.
+#[test]
+fn msk_pair_needs_no_carrier_dwell_and_a_constant_envelope() {
+    let pair = XnSummary {
+        carrier: Some(9000.0),
+        msk_like: Some((9000.0, 4800.0, 7800.0, 10200.0)),
+        br: Some(4800.0),
+        ..xn(None, true)
+    };
+    let mut a = adp(Some(4800.0), 1.0);
+    a.detector = Some(Detector::Envelope);
+    let mut f = feats();
+    f.kurtosis_corrected = 1.03;
+    let t = Tools {
+        adp: Some(a),
+        aof: Some(aof(&[7676.8, 9044.6, 10505.3])),
+        harmonics: Some(pair.clone()),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // A clean MSK: tones at ±Br/4.
+    let t = Tools {
+        aof: Some(aof(&[7800.0, 10200.0])),
+        ..t
+    };
     let r = top(&f, &t);
     assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // In the ramp (k 1.12): a guess.
+    f.kurtosis_corrected = 1.12;
+    let t = Tools { aof: None, ..t };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+}
+
+/// Review: an MFSK-4 / C4FM at a low SNR where AOF resolves only the inner pair (C4FM at
+/// 9 kHz, 6 dB: tones 8509 / 9495, −3 dB width ≈ 3 × the shift) is no confirmed FSK-2 or MSK;
+/// a true FSK-2 (width ≤ 1.5 × the shift) is.
+#[test]
+fn inner_pair_of_a_wider_signal_is_no_fsk2() {
+    let mut f = feats();
+    f.occupied = occupied(7500.0, 10510.0);
+    let t = Tools {
+        adp: Some(adp(Some(4800.0), 1.0)),
+        aof: Some(aof(&[8509.0, 9495.0])),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked
+        .iter()
+        .filter(|r| matches!(r.class, SignalClass::Fsk2 | SignalClass::Msk))
+    {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // MFSK-4 300 Bd, shift 90 seen as two tones 133 Hz apart with h 0.44: no MSK either.
+    f.occupied = occupied(1680.0, 1910.0);
+    let t = Tools {
+        adp: Some(adp(Some(300.0), 1.0)),
+        aof: Some(aof(&[1742.0, 1875.0])),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked
+        .iter()
+        .filter(|r| matches!(r.class, SignalClass::Fsk2 | SignalClass::Msk))
+    {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // A true FSK-2, 75 Bd / 170 Hz: −3 dB width 1.3 × the shift.
+    f.occupied = occupied(1690.0, 1911.0);
+    let t = Tools {
+        adp: Some(adp(Some(75.0), 1.0)),
+        aof: Some(aof(&[1715.0, 1885.0])),
+        ..Tools::default()
+    };
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
     assert!(r.confidence > GUESS_CAP, "{r:?}");
 }
 

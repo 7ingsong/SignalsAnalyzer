@@ -244,3 +244,56 @@ fn classifier_sweep_confusion_matrix() {
         wrong_conf.iter().map(|r| &r.0).collect::<Vec<_>>()
     );
 }
+
+/// K-4 review: rect-pulse BPSK / QPSK / OQPSK at 10–20 dB (several rates, two seeds) are
+/// never a confident FSK-2 / MFSK — their carrier dwell gives AOF a dominant tone at the
+/// carrier. Any answer other than PSK (or MSK/GMSK for OQPSK, whose constant-envelope rect
+/// form is close to MSK) stays at or below the guess cap.
+#[test]
+fn rect_psk_is_never_a_confident_fsk() {
+    use rayon::prelude::*;
+    let rates = [
+        (11025, 1800, 300),
+        (11025, 1800, 600),
+        (8000, 1800, 1200),
+        (48000, 9000, 2400),
+        (48000, 9000, 4800),
+    ];
+    let kinds = [
+        ("bpsk", "bpsk"),
+        ("qpsk", "qpsk"),
+        ("oqpsk", "qpsk --oqpsk"),
+    ];
+    let mut v = Vec::new();
+    for ((sr, fc, baud), snr, seed, (kind, cmd)) in rates.iter().flat_map(|&r| {
+        [10, 15, 20].into_iter().flat_map(move |snr| {
+            [1, 2]
+                .into_iter()
+                .flat_map(move |seed| kinds.map(|k| (r, snr, seed, k)))
+        })
+    }) {
+        let gen_args = format!("{cmd} --sr {sr} --dur 4 --freq {fc} --baud {baud}");
+        v.push((
+            format!("{kind} {sr}/{baud} {snr}dB s{seed}"),
+            kind == "oqpsk",
+            format!("{gen_args} --snr {snr} --seed {seed}"),
+        ));
+    }
+    let bad: Vec<String> = v
+        .par_iter()
+        .filter_map(|(name, oq, spec)| {
+            let a: Vec<&str> = spec.split_whitespace().collect();
+            let r = auto(&make(&a));
+            println!("{name:28} → {:?} {:.2}", r.class, r.confidence);
+            let fine = matches!(r.class, SignalClass::Psk | SignalClass::Unknown)
+                || (*oq && r.class == SignalClass::Msk)
+                || r.confidence <= GUESS_CAP + 1e-9;
+            (!fine).then(|| format!("{name}: {}", summary(&r)))
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "confident non-PSK answers for rect PSK:\n{}",
+        bad.join("\n")
+    );
+}
