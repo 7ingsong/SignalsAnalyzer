@@ -18,7 +18,7 @@
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
 //! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
-//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, no AOF tone at the carrier (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
+//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
 //! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
@@ -450,10 +450,20 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             && adp_br.is_some_and(|b| [br, 0.5 * br].iter().any(|&r| rel_err(b, r) < 0.02));
         // Rect OQPSK dwells at the carrier between its ±90° steps: AOF has a tone there (with
         // two shoulders: at most 3 tones); MSK's tones are at ±Br/4. A GMSK / GFSK smears its
-        // frequency over many AOF tones, one of which may fall near the carrier.
+        // frequency over many AOF tones, one of which may fall near the carrier. As for FSK the
+        // carrier tone must dominate (≥ 2× the blocks of every other tone): a GMSK with a low
+        // BT (0.25) gives AOF three balanced tones with the middle one at the carrier, a rect
+        // OQPSK a carrier tone with 3× or more the blocks of its shoulders.
         let carrier_dwell = aof
             .filter(|a| aof_tones >= 2 && a.tones.len() <= 3)
-            .is_some_and(|a| a.tones.iter().any(|&t| (t - fc).abs() <= 0.04 * br));
+            .is_some_and(|a| {
+                let count = |i: usize| a.counts.get(i).copied().unwrap_or(0);
+                (0..a.tones.len()).any(|i| {
+                    (a.tones[i] - fc).abs() <= 0.04 * br
+                        && count(i) > 0
+                        && (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i))
+                })
+            });
         let base = if agree {
             0.6 + 0.25 * adp_conf.max(0.5)
         } else if adp.is_some() && adp_br.is_none() {

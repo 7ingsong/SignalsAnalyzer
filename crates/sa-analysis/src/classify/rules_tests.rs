@@ -453,8 +453,9 @@ fn rect_psk_carrier_tone_is_no_fsk() {
 }
 
 /// Review: a rect OQPSK (X^N pair, ADP at Br, constant envelope) with an AOF tone at the
-/// carrier is no confirmed MSK; inside the OQPSK kurtosis ramp MSK is a guess too; a clean
-/// MSK (tones at ±Br/4, k 1.0) is confirmed.
+/// carrier holding 3.3× the blocks of its shoulders is no confirmed MSK; inside the OQPSK
+/// kurtosis ramp MSK is a guess too; a clean MSK (tones at ±Br/4, k 1.0) is confirmed, and so
+/// is a GMSK BT 0.25 whose three balanced AOF tones put the middle one at the carrier.
 #[test]
 fn msk_pair_needs_no_carrier_dwell_and_a_constant_envelope() {
     let pair = XnSummary {
@@ -469,7 +470,10 @@ fn msk_pair_needs_no_carrier_dwell_and_a_constant_envelope() {
     f.kurtosis_corrected = 1.03;
     let t = Tools {
         adp: Some(a),
-        aof: Some(aof(&[7676.8, 9044.6, 10505.3])),
+        aof: Some(AofSummary {
+            counts: vec![12530, 41963, 7680],
+            ..aof(&[7676.8, 9044.6, 10505.3])
+        }),
         harmonics: Some(pair.clone()),
         ..Tools::default()
     };
@@ -477,6 +481,30 @@ fn msk_pair_needs_no_carrier_dwell_and_a_constant_envelope() {
     for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
         assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     }
+    // GMSK BT 0.25, 2400 Bd at 15 dB: three balanced tones (middle 1.3× the next).
+    let gmsk = Tools {
+        adp: Some(AdpSummary {
+            detector: Some(Detector::Square),
+            ..adp(Some(2400.0), 1.0)
+        }),
+        aof: Some(AofSummary {
+            counts: vec![1991, 2633, 1803],
+            spacing: None,
+            ..aof(&[3454.8, 4050.3, 4562.3])
+        }),
+        harmonics: Some(XnSummary {
+            carrier: Some(4000.0),
+            msk_like: Some((4000.0, 2400.0, 3400.0, 4600.0)),
+            br: Some(2400.0),
+            ..xn(None, true)
+        }),
+        ..Tools::default()
+    };
+    let mut g = feats();
+    g.kurtosis_corrected = 1.0;
+    let r = top(&g, &gmsk);
+    assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
     // A clean MSK: tones at ±Br/4.
     let t = Tools {
         aof: Some(aof(&[7800.0, 10200.0])),

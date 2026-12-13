@@ -1320,9 +1320,10 @@ of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at th
 the AOF blocks, where a rect-pulse PSK dwells between its phase steps, is never
 confirmed (FSK tones share the blocks); two tones must explain the
 −3 dB width, else AOF missed the outer tones of an MFSK); for MSK, a confident ADP clock at
-X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope and no AOF tone at the carrier (or the shift is
+X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope and no dominant AOF tone at the carrier (or the shift is
 Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an
-Envelope clock); MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
+Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
+MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
