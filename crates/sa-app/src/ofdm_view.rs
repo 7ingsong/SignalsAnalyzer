@@ -116,8 +116,12 @@ type PlayKey = (AccKey, usize);
 type ChanPts = ((u64, i64), Arc<[Complex32]>);
 /// Largest Each of the constellation field (O-32).
 const MAX_EACH: usize = 64;
-/// Default playback speed, symbols shown per second (about SA's pace).
-pub const DEFAULT_PLAY_SPEED: f64 = 30.0;
+/// Default playback speed, symbols shown per second: SA's pace (its Show runs at about
+/// 270…320 symbols/s, read off the Current LS counter in a recording of SA).
+pub const DEFAULT_PLAY_SPEED: f64 = 300.0;
+/// Highest playback speed, symbols per second (at 60 frames/s [`MAX_PLAY_STEP`] allows
+/// 18 000).
+pub const MAX_PLAY_SPEED: f64 = 5000.0;
 /// Most symbols added in one frame (a slow frame does not stall the UI).
 const MAX_PLAY_STEP: usize = 300;
 
@@ -707,7 +711,7 @@ impl OfdmWin {
         self.const_first = st.const_first.or(st.const_all.then_some(0));
         self.const_last = st.const_last;
         self.play_speed = if st.play_speed.is_finite() && st.play_speed > 0.0 {
-            st.play_speed.clamp(1.0, 500.0)
+            st.play_speed.clamp(1.0, MAX_PLAY_SPEED)
         } else {
             DEFAULT_PLAY_SPEED
         };
@@ -833,7 +837,7 @@ impl OfdmWin {
             "speed" => {
                 self.play_speed = num
                     .filter(|n| n.is_finite())
-                    .map_or(DEFAULT_PLAY_SPEED, |n| n.clamp(1.0, 500.0));
+                    .map_or(DEFAULT_PLAY_SPEED, |n| n.clamp(1.0, MAX_PLAY_SPEED));
             }
             "tri_start" => {
                 if let Some(n) = num {
@@ -3534,14 +3538,16 @@ impl OfdmWin {
             {
                 self.press_show();
             }
+            // Drag speed proportional to the value: 1…5000 stays usable by dragging.
+            let drag = (self.play_speed * 0.02).max(0.05);
             ui.add(
                 egui::DragValue::new(&mut self.play_speed)
-                    .range(1.0..=500.0)
-                    .speed(1.0)
+                    .range(1.0..=MAX_PLAY_SPEED)
+                    .speed(drag)
                     .max_decimals(0)
                     .suffix(" sym/s"),
             )
-            .on_hover_text("Playback speed, symbols shown per second");
+            .on_hover_text("Playback speed, symbols shown per second (1…5000; SA plays about 300)");
             ui.checkbox(&mut self.play_loop, "Loop")
                 .on_hover_text("Start again at First after Last");
         });
@@ -3554,16 +3560,31 @@ impl OfdmWin {
         self.points_upto(a, key.0, upto);
         let tex_key = (key.0, upto);
         if self.pts_tex.as_ref().is_none_or(|(k, _)| *k != tex_key) {
+            // Every box is one 256 × 256 density texture (one draw call whatever the number of
+            // points; building it is linear in the points). During playback the textures are
+            // updated in place, not reallocated, every frame.
             let img = |p: &[Complex32]| crate::phaseplane_view::density_image(p, 1.8, 256, 4.0);
-            let ctx = ui.ctx().clone();
-            let t = |name: String, im| ctx.load_texture(name, im, egui::TextureOptions::LINEAR);
-            self.pts_tex = Some((
-                tex_key,
-                [
-                    t(format!("ofdm_pts_abs{}", self.id), img(&self.acc_pts.abs)),
-                    t(format!("ofdm_pts_rel{}", self.id), img(&self.acc_pts.rel)),
-                ],
-            ));
+            let ims = [img(&self.acc_pts.abs), img(&self.acc_pts.rel)];
+            let opt = egui::TextureOptions::LINEAR;
+            match &mut self.pts_tex {
+                Some((k, tex)) => {
+                    *k = tex_key;
+                    for (t, im) in tex.iter_mut().zip(ims) {
+                        t.set(im, opt);
+                    }
+                }
+                None => {
+                    let ctx = ui.ctx().clone();
+                    let [abs, rel] = ims;
+                    self.pts_tex = Some((
+                        tex_key,
+                        [
+                            ctx.load_texture(format!("ofdm_pts_abs{}", self.id), abs, opt),
+                            ctx.load_texture(format!("ofdm_pts_rel{}", self.id), rel, opt),
+                        ],
+                    ));
+                }
+            }
         }
         // The two boxes side by side, shrunk to fit (O-31).
         let size = size

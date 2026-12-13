@@ -1282,8 +1282,9 @@ tabs:
     symbol; editing Last keeps First following; First never passes Last. Playback runs only
     while the Channels tab is shown (its clock pauses on the other tabs).
     **Show** plays the channel from First to Last at the given speed (symbols per second,
-    default 30): the points pile up in both boxes, one per shown symbol, and the spectrum,
-    the matrix cursor and "symbol k / N" follow. The button becomes **Break**, which stops and
+    default 300, about as fast as SA; up to 5000; a session keeps its own speed): the
+    points pile up in both boxes, one per shown symbol, and the spectrum, the matrix cursor
+    and "symbol k / N" follow. The button becomes **Break**, which stops and
     keeps the points; Show starts again at First. It stops at Last, or starts again with
     **Loop**. Another channel, Each or Start+ during playback starts it again from First.
     With Each 3 and Start+ 0, 1, 2 a scattered pilot that repeats every 3 symbols shows as a

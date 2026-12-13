@@ -574,7 +574,8 @@ fn playback_is_frame_rate_independent() {
     assert!(mx - mn <= 4, "{ends:?}");
 }
 
-/// O-39 speed extremes: 1 sym/s and 500 sym/s; the screenshot key clamps.
+/// O-39 speed extremes: 1 sym/s, 500 sym/s and the maximum 5000 sym/s; the screenshot key
+/// clamps to 1…5000.
 #[test]
 fn playback_speed_extremes() {
     let mut h = test2_window(4.0, None);
@@ -597,10 +598,18 @@ fn playback_speed_extremes() {
     h.w.advance_play(&a, b, 0.1);
     assert_eq!(h.w.cur_symbol, 51);
     h.w.press_break();
+    // The maximum: 0.01 s at 5000 sym/s is 50 symbols (a 60 fps frame takes ~83, below
+    // MAX_PLAY_STEP).
+    h.w.play_speed = MAX_PLAY_SPEED;
+    h.w.press_show();
+    h.w.advance_play(&a, b, 0.01);
+    assert_eq!(h.w.cur_symbol, 50.min(n - 1), "10 ms at 5000 sym/s");
+    h.w.press_break();
     for (v, want) in [
         ("0", 1.0),
         ("-5", 1.0),
-        ("1e9", 500.0),
+        ("1e9", MAX_PLAY_SPEED),
+        ("5000", 5000.0),
         ("abc", DEFAULT_PLAY_SPEED),
         ("250", 250.0),
     ] {
@@ -609,7 +618,28 @@ fn playback_speed_extremes() {
     }
 }
 
-/// O-39 key `speed=nan` (also "inf"): the speed stays a valid number in 1…500.
+/// O-39 speed default: a new window plays at SA's pace (300 sym/s); a session that stored
+/// another speed (30, the old default) keeps it.
+#[test]
+fn playback_speed_default_and_session() {
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(1.0)),
+        6400.0,
+        "t2",
+    );
+    let mut w = OfdmWin::new(1, DocId(1), "t2", s.clone(), Selection::default());
+    assert_eq!(DEFAULT_PLAY_SPEED, 300.0);
+    assert_eq!(w.play_speed, DEFAULT_PLAY_SPEED, "a new window");
+    for v in [30.0, 4000.0] {
+        w.play_speed = v;
+        let st = w.session_state();
+        let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
+        w2.restore_session(&st);
+        assert_eq!(w2.play_speed, v, "a stored speed is kept");
+    }
+}
+
+/// O-39 key `speed=nan` (also "inf"): the speed stays a valid number in 1…5000.
 #[test]
 fn playback_speed_key_not_a_number() {
     let s = Signal::new(
@@ -621,7 +651,7 @@ fn playback_speed_key_not_a_number() {
     for v in ["NaN", "nan", "inf", "-inf"] {
         w.apply_kv("speed", v);
         assert!(
-            (1.0..=500.0).contains(&w.play_speed),
+            (1.0..=MAX_PLAY_SPEED).contains(&w.play_speed),
             "speed={v} gives {}",
             w.play_speed
         );
