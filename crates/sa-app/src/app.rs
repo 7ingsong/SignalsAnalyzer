@@ -27,9 +27,10 @@ use crate::sonogram_view::{SonogramView, StartupView, ViewAction};
 use crate::spectrum_view::{SpectrumAction, SpectrumWin};
 use crate::wave_view::{CcfOverlay, WaveMode, WaveView};
 
-#[cfg(test)]
+// The F-12 tests share the U-7 app harness, which is Unix-only.
+#[cfg(all(test, unix))]
 mod f12_tester_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod f12_tests;
 #[cfg(test)]
 mod g10_tests;
