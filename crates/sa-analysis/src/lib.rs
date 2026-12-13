@@ -22,6 +22,7 @@
 //!   stepping / stability), ADP for OFDM (exact Br, offset, channels), Calculator K (List of
 //!   K, Magic K, Shift/Br/K calculator, Fd), channel analysis (spectrum, constellations,
 //!   pilots, sync to pilot, modulation ID, model A/B/C, matrix), pseudo-OFDM (O-1…O-36).
+//! * [`ofdm_survey`]: OFDM Survey — the spectrum of the Find CT window at a chosen point (O-8).
 //!
 //! * [`export`]: result tables as CSV (E-4), shared by the app and `sa … --format csv`.
 //!
@@ -38,6 +39,7 @@ pub mod isd;
 pub mod levels;
 pub mod measure;
 pub mod ofdm;
+pub mod ofdm_survey;
 pub mod ops;
 pub mod phaseplane;
 pub mod preview;

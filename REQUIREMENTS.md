@@ -278,6 +278,8 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | O-5 | Moving the triangle by samples (arrows) and **by symbols** (click between the slider and the arrows). "Symbols" slider. Correctness is checked like this: the triangle does not move when stepping by symbols or when changing the number of symbols. | P0 |
 | O-6 | **review/browse** mode (default): a 1024-sample monitoring window with a slider for choosing the start point. | P0 |
 | O-7 | The green marker can be moved from the keyboard (in dynamic mode). | P1 |
+| O-8 | **Survey** (on when the window opens): a slider runs through the fragment in units of the longest LS of the search range (LS of MinBr); above it, the spectrum of the Find CT window at the slider (Symbols × LS of MinBr samples; SizeFFT selectable), so that the user sees where a preamble tone ends and the OFDM band begins. Read-outs as in SA: Min Br‑LS / Max Br‑LS (the LS of each end of the Br range), **Total LS** (fragment length in LS of MinBr) and **Current LS** (window start in the same unit). The slider (◀ ▶, the wheel) sets the start of the Find CT search; the triangle map, its stepping and ADP then start there. Find CT switches Survey off; ticking it again returns to it. A window opened with the document's LU/LG starts without Survey. | P0 |
+| O-9 | Option "Centre on click" (off by default): a click on the triangle map also scrolls the map so that the clicked point is in the centre ("move the triangle to the cursor"). | P2 |
 
 ### 10.2 ADP / Get Br for OFDM
 | ID | Requirement | Pri |
@@ -303,6 +305,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | O-34 | Identification of channel modulation (PSK/QAM/DQPSK/DPSK) and of models A/B/C (how the pilots are formed). | P1 |
 | O-35 | Pseudo‑OFDM (MT‑63, OFDM without CP): classic analysis via the spectrum, ACF, envelope and the formula BW = (N‑1)·dF + 2·Br. | P1 |
 | O-36 | Automatic frequency and phase tracking by pilots, a "channels × symbols" matrix (heatmap of phases/amplitudes). | NEW |
+| O-37 | **Symbol-by-symbol stepping** on the Channels tab: ◀ ▶ next to the Symbol slider, PgUp/PgDn (also while the slider has the focus), ←/→ on the focused slider, the wheel over the stepping controls and ⌘/Ctrl + wheel over the constellation each move by exactly one symbol (LS), clamped at the first and last symbol; a read-out "symbol k / N" with the time of the symbol's useful part in the document. The symbol's spectrum, the constellation around it and the matrix cursor follow. The channel keys (←/→, Home/End without focus) and the triangle stepping by counts and symbols (O-5) are unchanged. | P0 |
 
 ---
 

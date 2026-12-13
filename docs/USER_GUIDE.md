@@ -1222,12 +1222,25 @@ Opened from PhasePlane, the demodulators, or **Tools ▸ Open bit stream...**:
 The **OFDM** toolbar button (⇧⌘O) opens the OFDM window on the V × H selection. It has four
 tabs:
 
-* **Find CT**: MinBr / MaxBr (or LS in samples), Symbols (red below 40), Find CT / Stop. The
-  2-D LS/LU search of the correlation triangle fills a results table (sortable by Am or K;
-  double-click opens the channel analysis) and a triangle map (auto-scaled, positive part only,
-  a yellow LU marker on the rising side: click or drag to move it, ←/→ step it). Stepping by
-  counts and by symbols, the Symbols slider and a stability readout; a review monitor (1024
-  samples with a start slider, the cyclic prefix of every symbol shaded).
+* **Find CT**: MinBr / MaxBr (or LS in samples), Symbols (red below 40), Survey, Find CT /
+  Stop. Next to MinBr / MaxBr the LS of each end is shown (SA's Min Br-LS / Max Br-LS); with
+  LS in samples, the Br of each end. The 2-D LS/LU search of the correlation triangle fills a
+  results table (sortable by Am or K; double-click opens the channel analysis) and a triangle
+  map (auto-scaled, positive part only, a yellow LU marker on the rising side: click or drag
+  to move it, ←/→ step it; with **Centre on click** a click also scrolls the map so that the
+  clicked point is in the centre). Stepping by counts and by symbols, the Symbols slider and a
+  stability readout; a review monitor (1024 samples with a start slider, the cyclic prefix of
+  every symbol shaded).
+  * **Survey** (on when the window opens): instead of the triangle, the tab shows the
+    spectrum of the Find CT window (Symbols × the LS of MinBr samples; SizeFFT selects the
+    FFT size) at the slider below the read-outs **Total LS** (the fragment's length in LS of
+    MinBr) and **Current LS** (the window's start in the same unit). Move the slider (◀ ▶ or
+    the wheel over it) through the fragment: a preamble tone is a single line, the OFDM part
+    a flat block of channels. The triangle cannot be found on a preamble, so put the slider
+    where the OFDM band begins and press Find CT: the search starts there (the "from … s"
+    read-out next to Find CT), and so do the triangle map, its stepping and ADP. Find CT
+    switches Survey off; tick Survey to return to it. A window opened on a document that
+    already has LU / LG starts without Survey.
 * **ADP**: block size and iterations; the exact Br, the number of channels, the frequency
   offset, LU / LG / LS (fractional LU), Shift and K. **Set Params** writes Br, Shift and LU/LG
   into the document; **Shift to the optimal position** makes a new document; **Use virtual
@@ -1239,6 +1252,11 @@ tabs:
   double-click: lowest channel); the constellation of the channel (absolute or relative, Each /
   Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol detection); the
   modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Symbol by symbol**: ◀ ▶ next to the Symbol slider, PgUp / PgDn, the wheel over these
+    controls or ⌘/Ctrl + wheel over the constellation move exactly one symbol (clamped at the
+    first and last); ←/→ do the same while the slider has the keyboard focus. The read-out
+    shows `symbol k / N` (numbered from 0) and the time of the symbol's useful part in the
+    document; the spectrum, the constellation and the matrix cursor follow.
   * **Keys** (the pointer over the tab): ←/→ select the previous / next channel (the red
     cursor), Home/End the lowest / highest one. While a control has the keyboard focus (a
     text field, or the Symbol slider focused with Tab) the keys go to that control instead;
@@ -1350,7 +1368,8 @@ has focus or a modal dialog is open.
 | | | ⇧⌘D | Remove DC offset |
 
 SA's own keys stay inside their windows: Enter sets Br, Space stops a demonstration, ←/→
-move the OFDM marker, and on the OFDM Channels tab ←/→ and Home/End select channels.
+move the OFDM marker, and on the OFDM Channels tab ←/→ and Home/End select channels and
+PgUp/PgDn step one symbol.
 
 ## Help and tours
 
