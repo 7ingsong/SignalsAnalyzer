@@ -415,6 +415,14 @@ fn zoom_view(v: HView, factor: f64, at: f64, w: f64, len: usize) -> HView {
     )
 }
 
+/// The `◀▶` / `▶◀` buttons (W-2): zoom by `factor` keeping the left edge of the view (`x0`),
+/// as SA does — an ACF's lag 0 and first peaks stay in sight. Only when a shrink would run
+/// past the end of the record does `x0` move back (the `zoom_view` clamp). Pinch and
+/// ⌘ + wheel zoom at the pointer instead (U-10).
+fn zoom_from_left(v: HView, factor: f64, w: f64, len: usize) -> HView {
+    zoom_view(v, factor, 0.0, w, len)
+}
+
 /// Keep the view inside the signal.
 fn clamp_view(v: HView, w: f64, len: usize) -> HView {
     let page = v.spp * w;
@@ -1688,11 +1696,27 @@ impl WaveView {
                 x0: 0.0,
                 spp: (len.max(1) as f64 / w).max(1.0 / 64.0),
             });
-            if ui_kit::tool(ui, true, "◀▶", "Horizontal scale: stretch").clicked() {
-                self.view = Some(zoom_view(v, 0.5, w / 2.0, w, len.max(1)));
+            // As in SA the buttons keep the left edge of the view (an ACF's lag 0 and first
+            // peaks stay in sight); pinch / ⌘ + wheel zoom at the pointer (U-10).
+            if ui_kit::tool(
+                ui,
+                true,
+                "◀▶",
+                "Horizontal scale: stretch (from the left edge)",
+            )
+            .clicked()
+            {
+                self.view = Some(zoom_from_left(v, 0.5, w, len.max(1)));
             }
-            if ui_kit::tool(ui, true, "▶◀", "Horizontal scale: shrink").clicked() {
-                self.view = Some(zoom_view(v, 2.0, w / 2.0, w, len.max(1)));
+            if ui_kit::tool(
+                ui,
+                true,
+                "▶◀",
+                "Horizontal scale: shrink (from the left edge)",
+            )
+            .clicked()
+            {
+                self.view = Some(zoom_from_left(v, 2.0, w, len.max(1)));
             }
             // With a CCF overlay the vertical scale is the CCF's (U-29, issue #21).
             let ccf = self.ccf.is_some();
@@ -3154,15 +3178,18 @@ mod tests {
         assert_eq!(lag_text_ns(12.5), "12.5 s");
     }
 
+    /// `zoom_view` itself (the anchor-pixel rule): the sample under the anchor pixel stays
+    /// there and the result stays inside the signal. (This was the zoom buttons' test while
+    /// they zoomed at the centre; the buttons are tested below with `zoom_from_left`.)
     #[test]
-    fn zoom_buttons_keep_the_centre_and_stay_inside() {
+    fn zoom_view_keeps_the_anchor_and_stays_inside() {
         let v = HView {
             x0: 1000.0,
             spp: 10.0,
         };
         let z = zoom_view(v, 0.5, 50.0, 100.0, 100_000);
         assert_eq!(z.spp, 5.0);
-        // Centre sample 1500 stays under pixel 50.
+        // Sample 1500 stays under the anchor pixel 50.
         assert!((z.x0 + 50.0 * z.spp - 1500.0).abs() < 1e-9);
         // Shrinking beyond the whole signal fits it.
         let z = zoom_view(v, 1e6, 50.0, 100.0, 100_000);
@@ -3171,6 +3198,108 @@ mod tests {
         // Scrolling past the end is clamped.
         let c = clamp_view(HView { x0: 1e9, spp: 10.0 }, 100.0, 100_000);
         assert_eq!(c.x0, 99_000.0);
+    }
+
+    /// W-2, as SA: ◀▶ from the full view keeps x0 = 0 (an ACF's lag 0 stays at the left
+    /// edge) and halves the samples per pixel; ▶◀ goes back to the full view.
+    #[test]
+    fn stretch_from_full_view_keeps_the_left_edge() {
+        let (w, len) = (100.0, 100_000);
+        let full = HView {
+            x0: 0.0,
+            spp: 1000.0,
+        };
+        let z = zoom_from_left(full, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (0.0, 500.0));
+        let z2 = zoom_from_left(z, 0.5, w, len);
+        assert_eq!((z2.x0, z2.spp), (0.0, 250.0));
+        let back = zoom_from_left(z2, 2.0, w, len);
+        assert_eq!((back.x0, back.spp), (0.0, 500.0));
+        let back = zoom_from_left(back, 2.0, w, len);
+        assert_eq!((back.x0, back.spp), (0.0, 1000.0));
+    }
+
+    /// W-2: from a scrolled view (x0 > 0) ◀▶ and ▶◀ keep x0 while there is room: the view
+    /// stays in that region (not around the old centre).
+    #[test]
+    fn stretch_and_shrink_from_a_scrolled_view_keep_x0() {
+        let (w, len) = (100.0, 100_000);
+        let v = HView {
+            x0: 40_000.0,
+            spp: 100.0,
+        };
+        let z = zoom_from_left(v, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 50.0));
+        let z = zoom_from_left(z, 2.0, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 100.0));
+        // 40 000 + 100 px × 200 = 60 000 ≤ len: room, x0 kept.
+        let z = zoom_from_left(z, 2.0, w, len);
+        assert_eq!((z.x0, z.spp), (40_000.0, 200.0));
+        // At the finest zoom (1/64 sample per pixel) ◀▶ changes nothing.
+        let fine = HView {
+            x0: 123.0,
+            spp: 1.0 / 64.0,
+        };
+        let z = zoom_from_left(fine, 0.5, w, len);
+        assert_eq!((z.x0, z.spp), (fine.x0, fine.spp));
+    }
+
+    /// W-2: ▶◀ near the end of the record moves x0 back only as far as needed to keep the
+    /// view inside the record; beyond the whole record x0 is 0.
+    #[test]
+    fn shrink_at_the_end_stays_inside_the_record() {
+        let (w, len) = (100.0, 100_000);
+        let v = HView {
+            x0: 90_000.0,
+            spp: 50.0,
+        };
+        let z = zoom_from_left(v, 2.0, w, len);
+        // 90 000 + 100 px × 100 = 100 000: still fits, x0 kept.
+        assert_eq!((z.x0, z.spp), (90_000.0, 100.0));
+        let z = zoom_from_left(z, 2.0, w, len);
+        // The page is 20 000 samples: the view ends at the record's end.
+        assert_eq!((z.x0, z.spp), (80_000.0, 200.0));
+        assert_eq!(z.x0 + z.spp * w, len as f64);
+        // Shrinking beyond the whole record shows all of it.
+        let z = zoom_from_left(z, 1e6, w, len);
+        assert_eq!((z.x0, z.spp), (0.0, 1000.0));
+    }
+
+    /// U-10 is unchanged by the W-2 buttons: a pinch zoom in the WF window keeps the sample
+    /// under the pointer at the pointer, so x0 moves.
+    #[test]
+    fn pinch_zoom_still_anchored_at_the_pointer() {
+        let (mut w, s, mut sel, mut h) = u13_window();
+        let r = w.last_canvas;
+        let v = w.view.unwrap();
+        let px = 0.3 * f64::from(r.width());
+        let p = Pos2::new(r.left() + px as f32, r.center().y);
+        let at = v.x0 + px * v.spp;
+        let mut f = |ui: &mut egui::Ui| {
+            let _ = w.ui(ui, &mut sel, &s);
+        };
+        h.frame(vec![egui::Event::PointerMoved(p)], &mut f);
+        h.frame(vec![egui::Event::Zoom(2.0)], &mut f);
+        h.frame(Vec::new(), &mut f);
+        drop(f);
+        let z = w.view.unwrap();
+        assert!(
+            (z.spp - v.spp / 2.0).abs() < 1e-9 * v.spp,
+            "zoomed ×2: {} vs {}",
+            z.spp,
+            v.spp
+        );
+        assert!(
+            (z.x0 + px * z.spp - at).abs() < 1e-3 * v.spp,
+            "sample under the pointer kept: {} vs {at}",
+            z.x0 + px * z.spp
+        );
+        assert!(
+            z.x0 > v.x0,
+            "x0 moved toward the pointer: {} vs {}",
+            z.x0,
+            v.x0
+        );
     }
 
     #[test]

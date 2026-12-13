@@ -200,7 +200,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | ID | Requirement | Pri |
 |---|---|---|
 | W-1 | Waveform view for quality checks (overload, 8-bit "graininess", half-wave asymmetry, DC component, traces of AGC/compression). | P0 |
-| W-2 | Vertical and horizontal scale, offset relative to zero, navigation, full-screen mode. **Quick zoom to the V‑fragment**. | P0 |
+| W-2 | Vertical and horizontal scale, offset relative to zero, navigation, full-screen mode. **Quick zoom to the V‑fragment**. The horizontal `◀▶` / `▶◀` buttons (stretch / shrink ×2, also in the ACF / CCF window) keep the left edge of the view fixed, as in SA (GitHub issue #25: an ACF's lag 0 and first peaks stay in sight); only a shrink that would run past the end of the record moves the view back so that it ends there; the V markers keep their samples. Pinch / ⌘ + wheel zoom at the pointer (U-10). | P0 |
 | W-3 | **LPF** with a manual or list-selected cutoff 1 Hz…Fd/2, repeated passes ("cycles" of soft filtering). If Br is known, the LPF after the phase detector is applied automatically. | P0 |
 | W-4 | HPF / DC‑block with a given cutoff (e.g. 8/30 Hz), to model the distortions of a hardware discriminator. DC is kept by default. | P1 |
 | W-5 | Quick frequency measurement over the V‑fragment, Δt and 1/Δt, V‑marker positions. | P0 |
