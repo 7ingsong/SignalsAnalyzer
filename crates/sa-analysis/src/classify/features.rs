@@ -1,0 +1,628 @@
+//! K-1 cheap features of the classifier: the averaged spectrum of the selection (floor, SNR,
+//! occupied band, discrete lines, flatness, AM symmetry) and the analytic signal of the band
+//! (envelope kurtosis, on/off activity, level variation, frequency centroid track and chirps).
+//! See the module docs of [`super`] for how they are used.
+
+use rustfft::num_complex::Complex;
+use sa_core::{Complex32, Signal, SignalKind};
+use sa_dsp::WindowKind;
+use sa_dsp::progress::{Progress, stage};
+use sa_dsp::spectrum::{Averaging, PeakRanking, PowerSpectrum, WelchParams};
+use serde::Serialize;
+
+use crate::ops::OpError;
+
+/// A discrete line of the averaged spectrum.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SpecLine {
+    /// Frequency, Hz.
+    pub freq: f64,
+    /// Level, dB (SP-1 calibration: a tone reads its amplitude).
+    pub level_db: f64,
+    /// Prominence over the local floor, dB.
+    pub prominence_db: f64,
+    /// Share of the band's power above the floor (0…1).
+    pub share: f64,
+}
+
+/// Occupied bandwidth (SP-1) of the band: `(lo, hi)` edges, Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Occupied {
+    /// Frequency of the strongest bin, Hz.
+    pub peak_hz: f64,
+    /// −3 dB edges.
+    pub x3_db: (f64, f64),
+    /// −10 dB edges.
+    pub x10_db: (f64, f64),
+    /// 99 % power edges.
+    pub p99: (f64, f64),
+}
+
+/// The cheap feature vector (K-1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Features {
+    /// Length of the analysed segment, s.
+    pub duration_s: f64,
+    /// Sample rate, Hz.
+    pub sample_rate: f64,
+    /// I/Q record.
+    pub iq: bool,
+    /// Non-finite samples in the segment (counted as 0).
+    pub nonfinite: usize,
+    /// Analysed H band, Hz.
+    pub band: (f64, f64),
+    /// Noise floor: 10th percentile of the bins of the band widened by its width on each
+    /// side, dB (spectrum level).
+    pub floor_db: f64,
+    /// In-band SNR: power above the floor over the floor's power in the band, dB.
+    pub snr_db: f64,
+    /// Occupied bandwidth of the band (SP-1).
+    pub occupied: Option<Occupied>,
+    /// 0.5 % / 99.5 % edges of the power above the floor, Hz.
+    pub active_band: (f64, f64),
+    /// Spectral flatness (geometric / arithmetic mean) of the middle 80 % of the active
+    /// band: 1 for a flat top, low for a hump or lines.
+    pub flatness: f64,
+    /// Discrete lines (prominence ≥ 10 dB), strongest share first.
+    pub lines: Vec<SpecLine>,
+    /// Share of the power above the floor in the strongest line.
+    pub strongest_line_share: f64,
+    /// Share of the power above the floor in all the lines.
+    pub line_share: f64,
+    /// SNR of what is left without the lines (the modulation around a carrier), dB.
+    pub residual_snr_db: f64,
+    /// Mirror symmetry of the spectrum above the floor about the strongest line (−1…1; AM
+    /// sidebands ≈ 1).
+    pub am_symmetry: f64,
+    /// Envelope kurtosis `E|z|⁴ / (E|z|²)²` over the active blocks (constant envelope 1,
+    /// Gaussian noise / OFDM 2).
+    pub kurtosis: f64,
+    /// The envelope shape without the slow level changes: the kurtosis of local blocks (at
+    /// least 20 ms and 40 / active bandwidth, so Gaussian noise still reads ≈ 2) with the
+    /// floor's noise removed (`E|s+n|⁴ = E|s|⁴ + 4SN + 2N²`, for blocks at least 3 dB above
+    /// it), the power-weighted median over the active blocks. Fading, keying on/off and level
+    /// steps do not raise it (an FSK on a fading HF path still reads ≈ 1); equal to
+    /// `kurtosis` when no block qualifies.
+    pub kurtosis_corrected: f64,
+    /// Share of the time the signal is on (1 for a continuous signal).
+    pub duty: f64,
+    /// On-runs (bursts or pulses) when on/off.
+    pub bursts: usize,
+    /// Median length of the on-runs, s (when on/off).
+    pub median_burst_s: Option<f64>,
+    /// On over off level (99th over 10th percentile of the block power), dB.
+    pub on_off_db: f64,
+    /// Standard deviation of the 20 ms block levels while on, dB (speech and fading high,
+    /// digital modems low).
+    pub level_std_db: f64,
+    /// Spread of the frequency centroid of short frames over the active band (0…≈0.5).
+    pub centroid_spread: f64,
+    /// Share of the frame windows whose centroid sweeps linearly (LFM chirps).
+    pub chirp_share: f64,
+    /// Median sweep rate of those windows, Hz/s.
+    pub chirp_rate_hz_s: Option<f64>,
+}
+
+fn percentile(v: &[f64], p: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let mut c = v.to_vec();
+    c.sort_by(f64::total_cmp);
+    let i = ((p * (c.len() - 1) as f64).round() as usize).min(c.len() - 1);
+    c[i]
+}
+
+fn median(v: &[f64]) -> f64 {
+    percentile(v, 0.5)
+}
+
+/// Bins `[k0, k1]` of `ps` inside `(lo, hi)`.
+fn bins_of(ps: &PowerSpectrum, (lo, hi): (f64, f64)) -> (usize, usize) {
+    let n = ps.db.len();
+    let k0 = ps.bin_of(lo).ceil().max(0.0) as usize;
+    let k1 = (ps.bin_of(hi).floor().max(0.0) as usize).min(n.saturating_sub(1));
+    (k0.min(k1), k1)
+}
+
+/// Segment length of the averaged spectrum: ≈ 1000 bins over the band, at least 8 segments.
+fn welch_len(len: usize, sr: f64, bw: f64) -> usize {
+    let want = (sr / (bw / 1000.0).max(sr / 65536.0)).log2().ceil().exp2() as usize;
+    let most = (len / 4).max(64);
+    let most = 1usize << (usize::BITS - 1 - most.leading_zeros());
+    want.clamp(256, 65536).min(most).max(16)
+}
+
+/// The spectrum part of the features and the spectrum itself.
+pub(crate) struct SpectrumPart {
+    pub ps: PowerSpectrum,
+    pub floor_db: f64,
+    pub snr_db: f64,
+    pub occupied: Option<Occupied>,
+    pub active_band: (f64, f64),
+    pub flatness: f64,
+    pub lines: Vec<SpecLine>,
+    pub strongest_line_share: f64,
+    pub line_share: f64,
+    pub residual_snr_db: f64,
+    pub am_symmetry: f64,
+    /// Power of the floor in the band, |z|² units.
+    pub noise_power: f64,
+}
+
+pub(crate) fn spectrum_part(
+    frag: &Signal,
+    band: (f64, f64),
+    progress: Progress<'_>,
+) -> Result<SpectrumPart, OpError> {
+    let sr = frag.info.sample_rate;
+    let len = frag.info.len;
+    let bw = (band.1 - band.0).max(sr / 65536.0);
+    let p = WelchParams {
+        fft_size: welch_len(len, sr, bw),
+        zero_pad: 1,
+        window: WindowKind::BlackmanHarris,
+        overlap: 0.5,
+        averaging: Averaging::Mean,
+    };
+    let ps = sa_dsp::spectrum::welch(&frag.samples, (0, len), sr, &p, progress).map_err(
+        |e| match e {
+            sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
+            sa_dsp::spectrum::SpectrumError::Invalid(m) => OpError::Invalid(m),
+        },
+    )?;
+    let (k0, k1) = bins_of(&ps, band);
+    let lin: Vec<f64> = ps
+        .db
+        .iter()
+        .map(|&d| 10f64.powf(f64::from(d) / 10.0))
+        .collect();
+    let top = ps.db[k0..=k1]
+        .iter()
+        .map(|&d| f64::from(d))
+        .fold(f64::NEG_INFINITY, f64::max);
+    // Floor near the band: the band widened by its width on each side (receiver noise around
+    // a narrow signal), without the guard zones of a real record.
+    let guard = ps.edge_guard_hz();
+    let (fmin, fmax) = match frag.info.kind {
+        SignalKind::Real => (guard, sr / 2.0 - guard),
+        SignalKind::Complex => (-sr / 2.0, sr / 2.0),
+    };
+    let wide = (
+        (band.0 - bw).max(fmin).min(band.0),
+        (band.1 + bw).min(fmax).max(band.1),
+    );
+    let (w0, w1) = bins_of(&ps, wide);
+    let near: Vec<f64> = ps.db[w0..=w1].iter().map(|&d| f64::from(d)).collect();
+    let floor_db = percentile(&near, 0.1).max(top - 120.0);
+    let floor = 10f64.powf(floor_db / 10.0);
+    let unit = ps.df / ps.enbw_hz;
+    let total: f64 = lin[k0..=k1].iter().sum::<f64>() * unit;
+    let noise_power = floor * (k1 - k0 + 1) as f64 * unit;
+    let ex: Vec<f64> = lin[k0..=k1].iter().map(|&x| (x - floor).max(0.0)).collect();
+    let excess: f64 = ex.iter().sum::<f64>() * unit;
+    let snr_db = 10.0 * (excess.max(1e-300) / noise_power.max(1e-300)).log10();
+    let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
+        peak_hz: o.peak_hz,
+        x3_db: o.x3_db,
+        x10_db: o.x10_db,
+        p99: o.p99,
+    });
+    // Active band: 0.5 % / 99.5 % of the power above the floor.
+    let ex_total: f64 = ex.iter().sum();
+    let active_band = if ex_total > 0.0 {
+        let (mut a, mut b) = (0, ex.len() - 1);
+        let mut cum = 0.0;
+        let mut found = false;
+        for (i, v) in ex.iter().enumerate() {
+            cum += v;
+            if !found && cum >= 0.005 * ex_total {
+                a = i;
+                found = true;
+            }
+            if cum >= 0.995 * ex_total {
+                b = i;
+                break;
+            }
+        }
+        (
+            ps.freq(k0 + a),
+            ps.freq(k0 + b).max(ps.freq(k0 + a) + ps.df),
+        )
+    } else {
+        band
+    };
+    // Flatness of the middle 80 % of the active band.
+    let (a0, a1) = bins_of(
+        &ps,
+        (
+            active_band.0 + 0.1 * (active_band.1 - active_band.0),
+            active_band.1 - 0.1 * (active_band.1 - active_band.0),
+        ),
+    );
+    let mid = &lin[a0..=a1.max(a0)];
+    let am = mid.iter().sum::<f64>() / mid.len() as f64;
+    let gm = (mid.iter().map(|x| x.max(1e-300).ln()).sum::<f64>() / mid.len() as f64).exp();
+    let flatness = if am > 0.0 {
+        (gm / am).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Lines.
+    let peaks = ps.clean_peaks(24, Some(band), PeakRanking::Prominence);
+    let ref_power = excess.max(1e-300);
+    let mut lines: Vec<SpecLine> = peaks
+        .iter()
+        .filter(|p| p.prominence_db >= LINE_PROMINENCE_DB)
+        .map(|p| {
+            let pw = 10f64.powf(p.level_db / 10.0) - floor;
+            SpecLine {
+                freq: p.freq,
+                level_db: p.level_db,
+                prominence_db: p.prominence_db,
+                share: (pw.max(0.0) / ref_power).min(1.0),
+            }
+        })
+        .collect();
+    lines.sort_by(|a, b| b.share.total_cmp(&a.share));
+    lines.truncate(MAX_LINES);
+    let strongest_line_share = lines.first().map_or(0.0, |l| l.share);
+    let line_share = lines.iter().map(|l| l.share).sum::<f64>().min(1.0);
+    // AM symmetry about the strongest line.
+    let am_symmetry = lines.first().map_or(0.0, |l| {
+        let c = ps.bin_of(l.freq).round() as isize;
+        let lobe = 4 * (ps.fft_len / ps.seg_len.max(1)).max(1) as isize;
+        let reach = ((active_band.1 - active_band.0) / ps.df).ceil() as isize;
+        let mut pairs: Vec<(f64, f64)> = Vec::new();
+        for d in lobe + 1..=reach.max(lobe + 1) {
+            let (u, v) = (c + d, c - d);
+            if u < k0 as isize || v < k0 as isize || u > k1 as isize || v > k1 as isize {
+                continue;
+            }
+            pairs.push((f64::from(ps.db[u as usize]), f64::from(ps.db[v as usize])));
+        }
+        // Pearson correlation of the two sides (dB).
+        let n = pairs.len() as f64;
+        if n < 8.0 {
+            return 0.0;
+        }
+        let (mx, my) = (
+            pairs.iter().map(|p| p.0).sum::<f64>() / n,
+            pairs.iter().map(|p| p.1).sum::<f64>() / n,
+        );
+        let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+        for (x, y) in &pairs {
+            sxy += (x - mx) * (y - my);
+            sxx += (x - mx) * (x - mx);
+            syy += (y - my) * (y - my);
+        }
+        if sxx > 0.0 && syy > 0.0 {
+            sxy / (sxx * syy).sqrt()
+        } else {
+            0.0
+        }
+    });
+    let _ = total;
+    // What is left without the lines, over the floor's power in the band.
+    let line_power: f64 = lines.iter().map(|l| l.share).sum::<f64>() * ref_power;
+    let residual = (excess - line_power).max(0.0);
+    let residual_snr_db = 10.0 * (residual.max(1e-300) / noise_power.max(1e-300)).log10();
+    Ok(SpectrumPart {
+        ps,
+        floor_db,
+        snr_db,
+        occupied,
+        active_band,
+        flatness,
+        lines,
+        strongest_line_share,
+        line_share,
+        residual_snr_db: residual_snr_db.max(-99.0),
+        am_symmetry,
+        noise_power,
+    })
+}
+
+/// Lines of the features: prominence at least this, dB.
+pub const LINE_PROMINENCE_DB: f64 = 10.0;
+/// Most lines kept.
+pub const MAX_LINES: usize = 12;
+/// On/off contrast (99th over 10th percentile of the block power) for an on/off signal, dB.
+pub const ON_OFF_DB: f64 = 10.0;
+/// Frames per chirp window.
+pub const CHIRP_FRAMES: usize = 12;
+/// A chirp window's linear fit explains this share of the centroid variance.
+pub const CHIRP_R2: f64 = 0.9;
+/// … and sweeps at least this share of the active band.
+pub const CHIRP_SPAN: f64 = 0.2;
+/// Frame lengths of the chirp search, in units of `sr / active_bw` (several scales: a fast
+/// sweep needs short frames, a slow one long frames).
+pub const CHIRP_SCALES: [f64; 3] = [4.0, 16.0, 64.0];
+
+/// Envelope and frequency-track part of the features.
+pub(crate) struct EnvelopePart {
+    pub kurtosis: f64,
+    pub kurtosis_corrected: f64,
+    pub duty: f64,
+    pub bursts: usize,
+    pub median_burst_s: Option<f64>,
+    pub on_off_db: f64,
+    pub level_std_db: f64,
+    pub centroid_spread: f64,
+    pub chirp_share: f64,
+    pub chirp_rate_hz_s: Option<f64>,
+}
+
+/// Block powers of `z` (blocks of `b` samples).
+fn block_power(z: &[Complex32], b: usize) -> Vec<f64> {
+    z.chunks_exact(b.max(1))
+        .map(|c| c.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / c.len() as f64)
+        .collect()
+}
+
+/// On/off mask of block powers: above the dB midpoint of the 10th and 99th percentiles when
+/// they are [`ON_OFF_DB`] apart, else all on. Returns the mask and the contrast.
+fn on_mask(p: &[f64]) -> (Vec<bool>, f64) {
+    let d: Vec<f64> = p.iter().map(|&x| 10.0 * x.max(1e-300).log10()).collect();
+    let (lo, hi) = (percentile(&d, 0.1), percentile(&d, 0.99));
+    let contrast = hi - lo;
+    if contrast >= ON_OFF_DB {
+        let thr = 0.5 * (lo + hi);
+        (d.iter().map(|&x| x > thr).collect(), contrast)
+    } else {
+        (vec![true; p.len()], contrast)
+    }
+}
+
+pub(crate) fn envelope_part(
+    z: &[Complex32],
+    sr: f64,
+    active_bw: f64,
+    noise_power: f64,
+    snr_db: f64,
+) -> EnvelopePart {
+    let bw = active_bw.max(sr / 65536.0);
+    // Activity blocks: 1 ms, at least 8 degrees of freedom of the active band.
+    let b = ((1e-3 * sr).round() as usize)
+        .max((8.0 * sr / bw).round() as usize)
+        .max(4)
+        .min((z.len() / 16).max(1));
+    let bp = block_power(z, b);
+    let (on, contrast) = on_mask(&bp);
+    let on_count = on.iter().filter(|&&x| x).count();
+    let duty = if bp.is_empty() {
+        1.0
+    } else {
+        on_count as f64 / bp.len() as f64
+    };
+    let mut runs: Vec<usize> = Vec::new();
+    let mut cur = 0usize;
+    for &o in &on {
+        if o {
+            cur += 1;
+        } else if cur > 0 {
+            runs.push(cur);
+            cur = 0;
+        }
+    }
+    if cur > 0 {
+        runs.push(cur);
+    }
+    let onoff = contrast >= ON_OFF_DB && duty < 0.97;
+    let bursts = if onoff { runs.len() } else { 0 };
+    let median_burst_s = onoff.then(|| {
+        let r: Vec<f64> = runs.iter().map(|&n| (n * b) as f64 / sr).collect();
+        median(&r)
+    });
+    // Kurtosis over the on blocks.
+    let (mut m2, mut m4, mut n) = (0.0f64, 0.0f64, 0usize);
+    for (i, blk) in z.chunks_exact(b.max(1)).enumerate() {
+        if !on.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        for v in blk {
+            let p = f64::from(v.norm_sqr());
+            m2 += p;
+            m4 += p * p;
+            n += 1;
+        }
+    }
+    let (m2, m4) = if n > 0 {
+        (m2 / n as f64, m4 / n as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    let kurtosis = if m2 > 0.0 { m4 / (m2 * m2) } else { 0.0 };
+    let kurtosis_corrected = local_kurtosis(z, sr, bw, noise_power, snr_db).unwrap_or(kurtosis);
+    // Level variation: 20 ms blocks while on.
+    let lb = ((0.02 * sr).round() as usize)
+        .max(b)
+        .min((z.len() / 4).max(1));
+    let lp = block_power(z, lb);
+    let (lon, _) = on_mask(&lp);
+    let ld: Vec<f64> = lp
+        .iter()
+        .zip(&lon)
+        .filter(|(_, o)| **o)
+        .map(|(&x, _)| 10.0 * x.max(1e-300).log10())
+        .collect();
+    let level_std_db = if ld.len() >= 2 {
+        let m = ld.iter().sum::<f64>() / ld.len() as f64;
+        (ld.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (ld.len() - 1) as f64).sqrt()
+    } else {
+        0.0
+    };
+    // Frequency centroid of short frames; its spread at the finest scale.
+    let w = ((CHIRP_SCALES[0] * sr / bw).round() as usize).clamp(4, ((0.05 * sr) as usize).max(4));
+    let (frames, fon) = centroid_frames(z, sr, w);
+    let act: Vec<f64> = frames
+        .iter()
+        .zip(&fon)
+        .filter(|(_, o)| **o)
+        .map(|(f, _)| f.0)
+        .collect();
+    let centroid_spread = if act.len() >= 4 {
+        let m = act.iter().sum::<f64>() / act.len() as f64;
+        (act.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / act.len() as f64).sqrt() / bw
+    } else {
+        0.0
+    };
+    // Chirps: the best share over the frame scales.
+    let (mut chirp_share, mut chirp_rate) = (0.0f64, None);
+    for (i, scale) in CHIRP_SCALES.iter().enumerate() {
+        let wi = ((scale * sr / bw).round() as usize).clamp(4, ((0.2 * sr) as usize).max(4));
+        let (fr, on) = if i == 0 {
+            (frames.clone(), fon.clone())
+        } else {
+            centroid_frames(z, sr, wi)
+        };
+        let (share, rate) = chirp_search(&fr, &on, sr, wi, bw);
+        if share > chirp_share {
+            chirp_share = share;
+            chirp_rate = rate;
+        }
+    }
+    EnvelopePart {
+        kurtosis,
+        kurtosis_corrected,
+        duty,
+        bursts,
+        median_burst_s,
+        on_off_db: contrast,
+        level_std_db,
+        centroid_spread,
+        chirp_share,
+        chirp_rate_hz_s: chirp_rate,
+    }
+}
+
+/// Noise-corrected kurtosis of local blocks, power-weighted median (see
+/// [`Features::kurtosis_corrected`]); `None` when no block is 3 dB above the noise.
+fn local_kurtosis(z: &[Complex32], sr: f64, bw: f64, noise_power: f64, snr_db: f64) -> Option<f64> {
+    let lb = ((0.02 * sr).max(40.0 * sr / bw).round() as usize)
+        .max(16)
+        .min(z.len().max(1));
+    // Below 3 dB in-band SNR the noise estimate dominates: no correction.
+    let nn = if snr_db >= 3.0 {
+        noise_power.max(0.0)
+    } else {
+        0.0
+    };
+    let mut ks: Vec<(f64, f64)> = z
+        .chunks_exact(lb)
+        .filter_map(|c| {
+            let (mut m2, mut m4) = (0.0f64, 0.0f64);
+            for v in c {
+                let p = f64::from(v.norm_sqr());
+                m2 += p;
+                m4 += p * p;
+            }
+            let n = c.len() as f64;
+            let (m2, m4) = (m2 / n, m4 / n);
+            let s = m2 - nn;
+            // Blocks at least 3 dB above the noise.
+            (m2 > 0.0 && s >= nn).then(|| {
+                let k = (m4 - 4.0 * s * nn - 2.0 * nn * nn) / (s * s);
+                (k.clamp(0.5, (m4 / (m2 * m2)).max(0.5)), s)
+            })
+        })
+        .collect();
+    if ks.is_empty() {
+        return None;
+    }
+    ks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = ks.iter().map(|x| x.1).sum();
+    let mut acc = 0.0;
+    for (k, w) in &ks {
+        acc += w;
+        if acc >= 0.5 * total {
+            return Some(*k);
+        }
+    }
+    ks.last().map(|x| x.0)
+}
+
+/// Frequency centroids `(Hz, power)` of frames of `w` samples (arg Σ z[n]·z*[n−1]) and their
+/// on mask.
+fn centroid_frames(z: &[Complex32], sr: f64, w: usize) -> (Vec<(f64, f64)>, Vec<bool>) {
+    let frames: Vec<(f64, f64)> = z
+        .chunks_exact(w.max(2))
+        .map(|c| {
+            let mut acc = Complex::new(0.0f64, 0.0f64);
+            let mut p = 0.0f64;
+            for k in 1..c.len() {
+                let a = Complex::new(f64::from(c[k].re), f64::from(c[k].im));
+                let b = Complex::new(f64::from(c[k - 1].re), f64::from(c[k - 1].im));
+                acc += a * b.conj();
+                p += a.norm_sqr();
+            }
+            (acc.arg() * sr / std::f64::consts::TAU, p)
+        })
+        .collect();
+    let fp: Vec<f64> = frames.iter().map(|f| f.1).collect();
+    let (on, _) = on_mask(&fp);
+    (frames, on)
+}
+
+/// Share of the windows of [`CHIRP_FRAMES`] consecutive on frames whose centroid follows a
+/// line (R² ≥ [`CHIRP_R2`]) across at least [`CHIRP_SPAN`] of the band, and the median sweep
+/// rate of those windows, Hz/s.
+fn chirp_search(
+    frames: &[(f64, f64)],
+    on: &[bool],
+    sr: f64,
+    w: usize,
+    bw: f64,
+) -> (f64, Option<f64>) {
+    let k = CHIRP_FRAMES;
+    let (mut windows, mut chirps) = (0usize, 0usize);
+    let mut rates: Vec<f64> = Vec::new();
+    let xm = (k as f64 - 1.0) / 2.0;
+    let sxx: f64 = (0..k).map(|i| (i as f64 - xm).powi(2)).sum();
+    if frames.len() >= k {
+        for s in 0..=frames.len() - k {
+            if !on[s..s + k].iter().all(|&o| o) {
+                continue;
+            }
+            windows += 1;
+            let ys: Vec<f64> = frames[s..s + k].iter().map(|f| f.0).collect();
+            let ym = ys.iter().sum::<f64>() / k as f64;
+            let sxy: f64 = ys
+                .iter()
+                .enumerate()
+                .map(|(i, y)| (i as f64 - xm) * (y - ym))
+                .sum();
+            let syy: f64 = ys.iter().map(|y| (y - ym).powi(2)).sum();
+            if syy <= 0.0 {
+                continue;
+            }
+            let slope = sxy / sxx;
+            let r2 = sxy * sxy / (sxx * syy);
+            if r2 >= CHIRP_R2 && slope.abs() * (k - 1) as f64 >= CHIRP_SPAN * bw {
+                chirps += 1;
+                rates.push(slope.abs() * sr / w as f64);
+            }
+        }
+    }
+    let share = if windows >= k {
+        chirps as f64 / windows as f64
+    } else {
+        0.0
+    };
+    (share, (!rates.is_empty()).then(|| median(&rates)))
+}
+
+/// The analytic signal of the band of `frag` (whole fragment).
+pub(crate) fn analytic(
+    frag: &Signal,
+    band: (f64, f64),
+    progress: Progress<'_>,
+) -> Result<Vec<Complex32>, OpError> {
+    Ok(sa_dsp::detect::analytic(
+        &frag.samples,
+        frag.info.sample_rate,
+        Some(band),
+        None,
+        &stage(progress, 0.0, 1.0),
+    )?)
+}

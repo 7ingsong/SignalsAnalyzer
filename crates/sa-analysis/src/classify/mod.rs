@@ -1,0 +1,933 @@
+//! Auto-classifier (K-1…K-4): one quick report on a selection — occupied band, Br, carrier
+//! or tones, n-Ary, OFDM numerology — and the most probable signal class with a ranked list
+//! of the others, each with a confidence and the evidence behind it.
+//!
+//! # Procedure
+//! The classifier is a documented rule set over a feature vector, not a trained model (there
+//! are far too few labelled recordings). Every rule rests on a physical property that the
+//! synthetic tests (`tests/k_classify.rs`, `tests/slow_k_classify.rs`) check.
+//!
+//! 1. **Selection** (K-2, [`select`]): explicit V / H markers win; without them the band of
+//!    the strongest signal and the most active stretch of at most
+//!    [`ClassifyParams::max_segment_s`] are chosen and reported. Non-finite samples count as 0.
+//! 2. **Cheap features** ([`features`]): the averaged spectrum of the segment (noise floor,
+//!    in-band SNR, SP-1 occupied bandwidth, the active band holding 99 % of the power above the
+//!    floor, flatness, discrete lines and their share of the power, mirror symmetry about the
+//!    strongest line) and the analytic signal of the band (envelope kurtosis over the on
+//!    blocks, noise-corrected; on/off duty, bursts; 20 ms level spread; spread of the
+//!    frequency centroid of short frames; linear sweeps of that centroid = chirps).
+//! 3. **Tools**, only where the cheap features make them relevant (each one's cost is
+//!    reported in [`ClassifyResult::timings`]):
+//!    * ADP ([`crate::measure::adp`], B-2) on the first [`ADP_MAX_S`] s — always (Br, its
+//!      confidence, and the kind of the strongest periodicity: pulse train, burst/frame, hum,
+//!      tone beat);
+//!    * X^N `--auto` ([`crate::involution::auto_with`], H-4) on [`XN_MAX_S`] s with ADP's Br
+//!      — for a single-carrier hump: not a lone tone, not noise-like (envelope kurtosis below
+//!      [`XN_MAX_KURTOSIS`] or a clock found), not pulsed;
+//!    * AOF ([`crate::fsk::aof`], A-1…A-3) on [`AOF_MAX_S`] s — for a near-constant envelope
+//!      (kurtosis below [`AOF_MAX_KURTOSIS`]), or when X^N saw an FSK-like pair of tones;
+//!    * Find CT and ADP for OFDM ([`crate::ofdm`], O-1…O-11) on [`CT_MAX_S`] s — for a wide
+//!      ([`CT_MIN_BW_HZ`]), Gaussian-like (kurtosis ≥ [`CT_MIN_KURTOSIS`]), line-less band;
+//!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
+//!      the band, or a Gaussian-like band without a CP structure.
+//! 4. **Rules** ([`rules`]): every class gets a *support* 0…1 from its defining evidence,
+//!    capped by how specific that evidence is (a class that rests on the absence of things —
+//!    noise-like, analog — never gets a high support).
+//! 5. **Confidence** (K-4): the support of a class times `1 − ½·s₂/s₁`-type rivalry
+//!    (`conf = s·(1 − κ·min(1, s_rival/s))`, `κ` ½ against an unrelated rival, ¼ against a
+//!    related one: FSK-2 / MSK, PSK / QAM, CP-OFDM / multitone, noise / noise-like). When the
+//!    best confidence is below [`UNKNOWN_BELOW`] the answer is **unknown**. A wrong class is
+//!    meant to stay at or below 0.45 (the B-2 rule): only the specific confirmations (a High
+//!    X^N line with ADP's Br, two AOF tones with a clock, a reliable CP triangle, a pulse
+//!    train PRF) give more.
+
+pub mod features;
+pub mod rules;
+pub mod select;
+
+use std::time::Instant;
+
+use sa_core::{Samples, Selection, Signal, SignalKind};
+use sa_dsp::progress::{Progress, stage};
+use serde::Serialize;
+
+pub use features::{Features, Occupied, SpecLine};
+pub use rules::UNKNOWN_BELOW;
+
+use crate::measure::{self, AdpParams, LineKind};
+use crate::ops::OpError;
+
+/// Longest fragment of ADP, s.
+pub const ADP_MAX_S: f64 = 30.0;
+/// Longest fragment of X^N, s.
+pub const XN_MAX_S: f64 = 8.0;
+/// Longest fragment of AOF, s.
+pub const AOF_MAX_S: f64 = 10.0;
+/// Longest fragment of Find CT and pseudo-OFDM, s.
+pub const CT_MAX_S: f64 = 20.0;
+/// X^N runs below this envelope kurtosis (or with an ADP clock).
+pub const XN_MAX_KURTOSIS: f64 = 1.85;
+/// AOF runs below this envelope kurtosis.
+pub const AOF_MAX_KURTOSIS: f64 = 1.6;
+/// Find CT runs from this envelope kurtosis on.
+pub const CT_MIN_KURTOSIS: f64 = 1.6;
+/// Find CT needs an active band at least this wide, Hz.
+pub const CT_MIN_BW_HZ: f64 = 300.0;
+/// Shortest segment analysed, samples.
+pub const MIN_SAMPLES: usize = 256;
+
+/// Signal classes (K-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalClass {
+    /// Noise only, no signal.
+    Noise,
+    /// CW / an unmodulated carrier.
+    Cw,
+    /// Analog: AM, or SSB / voice-like.
+    Analog,
+    /// FSK with two tones.
+    Fsk2,
+    /// MFSK (N tones).
+    Mfsk,
+    /// MSK / GMSK.
+    Msk,
+    /// PSK (BPSK, QPSK, 8-PSK…, OQPSK as "MSK/OQPSK-like").
+    Psk,
+    /// QAM.
+    Qam,
+    /// OFDM with a cyclic prefix.
+    Ofdm,
+    /// Parallel multitone (VFT, pseudo-OFDM comb).
+    Multitone,
+    /// Pulsed / radar (pulse trains, chirps).
+    Pulsed,
+    /// Noise-like / spread: wideband, no lines, no structure found.
+    NoiseLike,
+    /// The evidence is weak or contradictory.
+    Unknown,
+}
+
+impl SignalClass {
+    /// Every class, in report order.
+    pub const ALL: [SignalClass; 13] = [
+        SignalClass::Noise,
+        SignalClass::Cw,
+        SignalClass::Analog,
+        SignalClass::Fsk2,
+        SignalClass::Mfsk,
+        SignalClass::Msk,
+        SignalClass::Psk,
+        SignalClass::Qam,
+        SignalClass::Ofdm,
+        SignalClass::Multitone,
+        SignalClass::Pulsed,
+        SignalClass::NoiseLike,
+        SignalClass::Unknown,
+    ];
+
+    /// Generic English name.
+    pub fn name(self) -> &'static str {
+        match self {
+            SignalClass::Noise => "Noise / no signal",
+            SignalClass::Cw => "CW / carrier",
+            SignalClass::Analog => "Analog (AM / SSB voice-like)",
+            SignalClass::Fsk2 => "FSK-2",
+            SignalClass::Mfsk => "MFSK",
+            SignalClass::Msk => "MSK/GMSK",
+            SignalClass::Psk => "PSK",
+            SignalClass::Qam => "QAM",
+            SignalClass::Ofdm => "CP-OFDM",
+            SignalClass::Multitone => "Parallel multitone",
+            SignalClass::Pulsed => "Pulsed / radar",
+            SignalClass::NoiseLike => "Noise-like / spread",
+            SignalClass::Unknown => "Unknown",
+        }
+    }
+
+    /// Short machine name (`snake_case`, as in JSON).
+    pub fn key(self) -> &'static str {
+        match self {
+            SignalClass::Noise => "noise",
+            SignalClass::Cw => "cw",
+            SignalClass::Analog => "analog",
+            SignalClass::Fsk2 => "fsk2",
+            SignalClass::Mfsk => "mfsk",
+            SignalClass::Msk => "msk",
+            SignalClass::Psk => "psk",
+            SignalClass::Qam => "qam",
+            SignalClass::Ofdm => "ofdm",
+            SignalClass::Multitone => "multitone",
+            SignalClass::Pulsed => "pulsed",
+            SignalClass::NoiseLike => "noise_like",
+            SignalClass::Unknown => "unknown",
+        }
+    }
+}
+
+/// Parameters of [`classify`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ClassifyParams {
+    /// Longest automatic segment, s (K-2).
+    pub max_segment_s: f64,
+}
+
+impl Default for ClassifyParams {
+    fn default() -> Self {
+        ClassifyParams {
+            max_segment_s: 30.0,
+        }
+    }
+}
+
+/// What was analysed and how it was chosen (K-2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Chosen {
+    /// Samples `[start, end)` of the record.
+    pub range: (usize, usize),
+    /// The same in seconds.
+    pub time_s: (f64, f64),
+    /// H band, Hz.
+    pub band: (f64, f64),
+    /// The band was chosen automatically.
+    pub band_auto: bool,
+    /// The segment was chosen automatically.
+    pub segment_auto: bool,
+    /// How (one line each).
+    pub notes: Vec<String>,
+}
+
+/// ADP summary (B-2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AdpSummary {
+    /// Br of the best clock, Bd.
+    pub br: Option<f64>,
+    /// Its confidence (0…1).
+    pub confidence: f64,
+    /// Detector of the best clock.
+    pub detector: Option<&'static str>,
+    /// Both detectors saw it.
+    pub both: bool,
+    /// Strongest periodicity without a credible clock: rate and kind.
+    pub periodicity: Option<(f64, &'static str)>,
+    /// A pulse-train PRF among the lines (the strongest such), Hz.
+    pub pulse_prf: Option<f64>,
+    /// A burst / frame rate among the lines (the strongest such), Hz.
+    pub burst_rate: Option<f64>,
+    /// ADP found the fragment bursty.
+    pub bursty: bool,
+    /// Duty of the bursts (when bursty).
+    pub duty: Option<f64>,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
+/// X^N `--auto` summary (H-4).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct XnSummary {
+    /// Suggested n-Ary.
+    pub n_ary: Option<u32>,
+    /// Order N of the chosen line.
+    pub order: Option<u32>,
+    /// Carrier, Hz.
+    pub carrier: Option<f64>,
+    /// Confidence label of the n-Ary (`high` / `medium` / `low`).
+    pub confidence: Option<&'static str>,
+    /// Probably QAM.
+    pub qam_hint: bool,
+    /// MSK / GMSK / OQPSK-like line pair: `(carrier, Br, tone 1, tone 2)`.
+    pub msk_like: Option<(f64, f64, f64, f64)>,
+    /// FSK-like tones of the plain spectrum.
+    pub fsk_like: Option<(f64, f64)>,
+    /// Only a tone.
+    pub tone_only: bool,
+    /// Br of the result, Bd.
+    pub br: Option<f64>,
+    /// The tool's one-line verdict.
+    pub verdict: String,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
+/// AOF summary (A-1…A-3).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AofSummary {
+    /// Tones, Hz.
+    pub tones: Vec<f64>,
+    /// Points per tone.
+    pub counts: Vec<usize>,
+    /// Grid step, Hz.
+    pub spacing: Option<f64>,
+    /// Grid size N.
+    pub grid_n: Option<usize>,
+    /// Quality threshold used.
+    pub quality: f64,
+    /// Share of the blocks with that quality.
+    pub good_fraction: f64,
+    /// Minimum element, s.
+    pub min_element_s: Option<f64>,
+    /// Block length, samples.
+    pub block: usize,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
+/// Find CT / ADP for OFDM summary (O-1…O-11).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CtSummary {
+    /// Best Am.
+    pub am: f64,
+    /// LU, LG, LS (samples).
+    pub lu: usize,
+    /// See `lu`.
+    pub lg: usize,
+    /// See `lu`.
+    pub ls: usize,
+    /// Br = SR/LS of Find CT, Bd.
+    pub br: f64,
+    /// Shift = SR/LU, Hz.
+    pub shift: f64,
+    /// K = LG/LU.
+    pub k: f64,
+    /// ADP for OFDM: reliability (`Reliable` / `Weak` / `None`).
+    pub reliability: Option<String>,
+    /// ADP for OFDM: exact Br, Bd.
+    pub br_exact: Option<f64>,
+    /// ADP for OFDM: subcarrier spacing, Hz.
+    pub shift_exact: Option<f64>,
+    /// ADP for OFDM: channels.
+    pub channels: Option<usize>,
+    /// ADP for OFDM: stable triangle.
+    pub stable: Option<bool>,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
+/// Pseudo-OFDM summary (O-35).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PseudoSummary {
+    /// Tone spacing, Hz.
+    pub spacing_hz: f64,
+    /// Br from the envelope, Bd.
+    pub br: Option<f64>,
+    /// Tones counted.
+    pub tones: usize,
+    /// Lowest / highest tone, Hz.
+    pub tones_hz: (f64, f64),
+    /// Comb contrast, dB.
+    pub contrast_db: f64,
+    /// All plausibility checks passed.
+    pub plausible: bool,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
+/// What the tools said.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Tools {
+    /// ADP (B-2).
+    pub adp: Option<AdpSummary>,
+    /// X^N `--auto` (H-4).
+    pub harmonics: Option<XnSummary>,
+    /// AOF (A-1…A-3).
+    pub aof: Option<AofSummary>,
+    /// Find CT and ADP for OFDM.
+    pub find_ct: Option<CtSummary>,
+    /// Pseudo-OFDM.
+    pub pseudo: Option<PseudoSummary>,
+    /// Tools not run, or failed: `tool: reason`.
+    pub skipped: Vec<String>,
+}
+
+/// OFDM numerology of the report.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OfdmParams {
+    /// Number of subcarriers.
+    pub channels: Option<usize>,
+    /// Subcarrier spacing Δf, Hz.
+    pub spacing_hz: f64,
+    /// OFDM symbol rate, Bd.
+    pub symbol_rate: f64,
+    /// LU / LG in samples.
+    pub lu: usize,
+    /// See `lu`.
+    pub lg: usize,
+    /// Guard ratio K = LG/LU.
+    pub k: f64,
+}
+
+/// The measured parameters of the report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Parameters {
+    /// Br, Bd.
+    pub br: Option<f64>,
+    /// Confidence of Br (ADP's, or the tool's).
+    pub br_confidence: Option<f64>,
+    /// Where Br comes from.
+    pub br_source: Option<String>,
+    /// Carrier, Hz.
+    pub carrier: Option<f64>,
+    /// Tones, Hz.
+    pub tones: Vec<f64>,
+    /// Number of tones (or grid size).
+    pub tone_count: Option<usize>,
+    /// Tone spacing, Hz.
+    pub spacing_hz: Option<f64>,
+    /// FSK shift (extreme tones), Hz.
+    pub shift_hz: Option<f64>,
+    /// Modulation index h = shift / Br (FSK-2).
+    pub h: Option<f64>,
+    /// n-Ary.
+    pub n_ary: Option<u32>,
+    /// OFDM numerology.
+    pub ofdm: Option<OfdmParams>,
+    /// Pulse repetition frequency, Hz.
+    pub prf_hz: Option<f64>,
+    /// Chirp sweep rate, Hz/s.
+    pub chirp_rate_hz_s: Option<f64>,
+}
+
+/// One class of the ranked list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Ranked {
+    /// Class.
+    pub class: SignalClass,
+    /// Label (e.g. `PSK-8`, `MFSK-8`, `MSK/OQPSK-like`).
+    pub label: String,
+    /// Confidence 0…1 (K-4).
+    pub confidence: f64,
+    /// Support before the rivalry, 0…1.
+    pub support: f64,
+    /// Evidence: which tool said what.
+    pub evidence: Vec<String>,
+}
+
+/// Time of one stage, ms.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Timing {
+    /// Stage.
+    pub stage: &'static str,
+    /// Wall time, ms.
+    pub ms: f64,
+}
+
+/// Result of [`classify`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClassifyResult {
+    /// Most probable class.
+    pub class: SignalClass,
+    /// Its label.
+    pub label: String,
+    /// Its confidence.
+    pub confidence: f64,
+    /// Measured parameters.
+    pub params: Parameters,
+    /// Every class with some support, best first (the first is `class`).
+    pub ranked: Vec<Ranked>,
+    /// What was analysed.
+    pub selection: Chosen,
+    /// The feature vector.
+    pub features: Features,
+    /// What the tools said.
+    pub tools: Tools,
+    /// Stage timings.
+    pub timings: Vec<Timing>,
+    /// Warnings (short fragment, non-finite samples…).
+    pub warnings: Vec<String>,
+}
+
+/// Copy of `[a, b)` with non-finite samples set to 0, and their count.
+fn finite_copy(sig: &Signal, (a, b): (usize, usize)) -> (Signal, usize) {
+    let (samples, bad): (Samples, usize) = match &sig.samples {
+        Samples::Real(v) => {
+            let bad = v[a..b].iter().filter(|x| !x.is_finite()).count();
+            (
+                v[a..b]
+                    .iter()
+                    .map(|x| if x.is_finite() { *x } else { 0.0 })
+                    .collect::<Vec<f32>>()
+                    .into(),
+                bad,
+            )
+        }
+        Samples::Complex(v) => {
+            let ok = |x: &sa_core::Complex32| x.re.is_finite() && x.im.is_finite();
+            let bad = v[a..b].iter().filter(|x| !ok(x)).count();
+            (
+                v[a..b]
+                    .iter()
+                    .map(|x| {
+                        if ok(x) {
+                            *x
+                        } else {
+                            sa_core::Complex32::new(0.0, 0.0)
+                        }
+                    })
+                    .collect::<Vec<sa_core::Complex32>>()
+                    .into(),
+                bad,
+            )
+        }
+    };
+    (
+        Signal::new(samples, sig.info.sample_rate, sig.info.source.clone()),
+        bad,
+    )
+}
+
+/// Selection of the first `secs` seconds of the fragment in `band`.
+fn head_sel(frag: &Signal, band: (f64, f64), secs: f64) -> (Selection, f64) {
+    let sr = frag.info.sample_rate;
+    let n = ((secs * sr) as usize).min(frag.info.len);
+    (
+        Selection::default()
+            .with_time(0, n)
+            .with_freq(band.0, band.1),
+        n as f64 / sr,
+    )
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+/// Run a tool: a cancellation stops everything, an error is reported as skipped.
+fn tool<T>(
+    skipped: &mut Vec<String>,
+    name: &str,
+    r: Result<T, OpError>,
+) -> Result<Option<T>, OpError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(OpError::Cancelled) => Err(OpError::Cancelled),
+        Err(OpError::Invalid(m)) => {
+            skipped.push(format!("{name}: {m}"));
+            Ok(None)
+        }
+    }
+}
+
+/// K-1 classify the V × H selection of `sig` (module docs). Without V / H markers the
+/// segment / band are chosen automatically (K-2). Cancellable through `progress`.
+pub fn classify(
+    sig: &Signal,
+    sel: &Selection,
+    params: &ClassifyParams,
+    progress: Progress<'_>,
+) -> Result<ClassifyResult, OpError> {
+    let sr = sig.info.sample_rate;
+    if !(sr.is_finite() && sr > 0.0) {
+        return Err(OpError::Invalid(
+            "the signal has no valid sample rate".into(),
+        ));
+    }
+    let mut timings = Vec::new();
+    let mut warnings = Vec::new();
+    let mut notes = Vec::new();
+    let t0 = Instant::now();
+    let explicit_band = measure::selection_band(sig, sel).map_err(OpError::Invalid)?;
+    let explicit_time = sel.time_clamped(sig.info.len);
+    if sig.info.len < MIN_SAMPLES || explicit_time.is_some_and(|(a, b)| b - a < MIN_SAMPLES) {
+        return Err(OpError::Invalid(format!(
+            "the fragment is too short to classify (at least {MIN_SAMPLES} samples)"
+        )));
+    }
+    // 1. Selection (K-2).
+    let need_auto = explicit_band.is_none() || explicit_time.is_none();
+    let prof = if need_auto {
+        Some(select::profile(sig, &stage(progress, 0.0, 0.05))?)
+    } else {
+        None
+    };
+    let full = measure::full_band(sig);
+    let (band, band_auto) = match (explicit_band, &prof) {
+        (Some(b), _) => (b, false),
+        (None, Some(p)) => {
+            let (c0, c1) = explicit_time.map_or((0, p.cols), |(a, b)| {
+                (p.col_of(a), (p.col_of(b.saturating_sub(1)) + 1).min(p.cols))
+            });
+            match select::choose_band(p, c0, c1) {
+                Some(b) => {
+                    notes.push(format!(
+                        "band {:.1}–{:.1} Hz: the occupied band of the strongest signal \
+                         (averaged spectrum)",
+                        b.0, b.1
+                    ));
+                    (b, true)
+                }
+                None => {
+                    notes.push(
+                        "band: nothing stands out of the noise floor, the whole band is used"
+                            .into(),
+                    );
+                    (full, true)
+                }
+            }
+        }
+        (None, None) => (full, false),
+    };
+    let (range, segment_auto) = match (explicit_time, &prof) {
+        (Some(r), _) => (r, false),
+        (None, Some(p)) => {
+            let s = select::choose_segment(p, Some(band), params.max_segment_s);
+            let mut note = format!(
+                "segment {:.3}–{:.3} s: the most active stretch (≤ {:.0} s, {:.0} % active)",
+                s.range.0 as f64 / sr,
+                s.range.1 as f64 / sr,
+                params.max_segment_s,
+                100.0 * s.active_share
+            );
+            if s.skipped_lead_s > 0.0 {
+                note.push_str(&format!(
+                    "; {:.2} s of silence or steady tone skipped at its start",
+                    s.skipped_lead_s
+                ));
+            }
+            notes.push(note);
+            (s.range, true)
+        }
+        (None, None) => ((0, sig.info.len), false),
+    };
+    let range = if range.1 - range.0 < MIN_SAMPLES {
+        (
+            range.0.min(sig.info.len.saturating_sub(MIN_SAMPLES)),
+            (range.0 + MIN_SAMPLES).min(sig.info.len).max(range.1),
+        )
+    } else {
+        range
+    };
+    if prof.is_some() {
+        timings.push(Timing {
+            stage: "selection",
+            ms: ms(t0),
+        });
+    }
+    let (frag, nonfinite) = finite_copy(sig, range);
+    if nonfinite > 0 {
+        warnings.push(format!(
+            "{nonfinite} non-finite samples (NaN / ±inf) in the segment count as 0"
+        ));
+    }
+    if nonfinite == frag.info.len {
+        return Err(OpError::Invalid(
+            "every sample of the segment is non-finite".into(),
+        ));
+    }
+    let dur = frag.info.len as f64 / sr;
+    if dur < 0.2 {
+        warnings.push(format!(
+            "short segment ({:.3} s): Br, tones and OFDM need a longer fragment; confidences \
+             are low",
+            dur
+        ));
+    }
+    // 2. Cheap features.
+    let t = Instant::now();
+    let sp = features::spectrum_part(&frag, band, &stage(progress, 0.05, 0.1))?;
+    let z = features::analytic(&frag, band, &stage(progress, 0.1, 0.15))?;
+    let abw = (sp.active_band.1 - sp.active_band.0).max(sp.ps.df);
+    let env = features::envelope_part(&z, sr, abw, sp.noise_power, sp.snr_db);
+    drop(z);
+    let feats = Features {
+        duration_s: dur,
+        sample_rate: sr,
+        iq: sig.info.kind == SignalKind::Complex,
+        nonfinite,
+        band,
+        floor_db: sp.floor_db,
+        snr_db: sp.snr_db,
+        occupied: sp.occupied,
+        active_band: sp.active_band,
+        flatness: sp.flatness,
+        lines: sp.lines.clone(),
+        strongest_line_share: sp.strongest_line_share,
+        line_share: sp.line_share,
+        residual_snr_db: sp.residual_snr_db,
+        am_symmetry: sp.am_symmetry,
+        kurtosis: env.kurtosis,
+        kurtosis_corrected: env.kurtosis_corrected,
+        duty: env.duty,
+        bursts: env.bursts,
+        median_burst_s: env.median_burst_s,
+        on_off_db: env.on_off_db,
+        level_std_db: env.level_std_db,
+        centroid_spread: env.centroid_spread,
+        chirp_share: env.chirp_share,
+        chirp_rate_hz_s: env.chirp_rate_hz_s,
+    };
+    timings.push(Timing {
+        stage: "features",
+        ms: ms(t),
+    });
+    if progress(0.15).is_break() {
+        return Err(OpError::Cancelled);
+    }
+    // 3. Tools.
+    let mut tools = Tools::default();
+    let kc = feats.kurtosis_corrected;
+    let lone_tone = feats.strongest_line_share >= 0.9;
+    // ADP.
+    let t = Instant::now();
+    let (asel, asecs) = head_sel(&frag, band, ADP_MAX_S);
+    let adp = tool(
+        &mut tools.skipped,
+        "ADP",
+        measure::adp(
+            &frag,
+            &asel,
+            &AdpParams::default(),
+            &stage(progress, 0.15, 0.35),
+        ),
+    )?;
+    timings.push(Timing {
+        stage: "adp",
+        ms: ms(t),
+    });
+    tools.adp = adp.as_ref().map(|r| {
+        let strongest = |k: LineKind| {
+            r.candidates
+                .iter()
+                .filter(|c| c.kind == k)
+                .max_by(|a, b| a.score_db.total_cmp(&b.score_db))
+                .map(|c| c.br)
+        };
+        AdpSummary {
+            br: r.best.map(|b| b.br),
+            confidence: r.confidence,
+            detector: r.best.map(|b| b.detector.name()),
+            both: r.best.is_some_and(|b| b.both),
+            periodicity: r.periodicity.map(|p| (p.br, p.kind.name())),
+            pulse_prf: strongest(LineKind::PulseTrain),
+            burst_rate: strongest(LineKind::BurstFrame),
+            bursty: r.activity.is_some(),
+            duty: r.activity.as_ref().map(|a| a.duty),
+            seconds: asecs,
+        }
+    });
+    let adp_br = tools
+        .adp
+        .as_ref()
+        .filter(|a| a.confidence >= 0.5)
+        .and_then(|a| a.br);
+    let clock = tools.adp.as_ref().is_some_and(|a| a.br.is_some());
+    let pulsed = feats.duty < 0.35 && feats.median_burst_s.is_some_and(|m| m < 0.02);
+    // X^N.
+    let run_xn = !lone_tone && !pulsed && (kc < XN_MAX_KURTOSIS || clock);
+    if run_xn {
+        let t = Instant::now();
+        let (xsel, xsecs) = head_sel(&frag, band, XN_MAX_S);
+        let x = tool(
+            &mut tools.skipped,
+            "X^N",
+            crate::involution::auto_with(&frag, &xsel, adp_br, &stage(progress, 0.35, 0.6)),
+        )?;
+        timings.push(Timing {
+            stage: "harmonics",
+            ms: ms(t),
+        });
+        tools.harmonics = x.map(|a| {
+            let n = a.result.as_ref().map_or(2, |r| r.n).max(1);
+            XnSummary {
+                n_ary: a.n_ary,
+                order: a.order,
+                carrier: a.carrier,
+                confidence: a.confidence.map(|c| c.label()),
+                qam_hint: a.qam_hint,
+                msk_like: a.msk_like.map(|p| {
+                    (
+                        p.carrier,
+                        p.br,
+                        p.lines.0 / f64::from(n),
+                        p.lines.1 / f64::from(n),
+                    )
+                }),
+                fsk_like: a.fsk_like,
+                tone_only: a.tone_only,
+                br: a.br.map(|b| b.br),
+                verdict: a.verdict(),
+                seconds: xsecs,
+            }
+        });
+    } else {
+        tools.skipped.push(format!(
+            "X^N: not run ({})",
+            if lone_tone {
+                "a lone tone"
+            } else if pulsed {
+                "pulsed"
+            } else {
+                "noise-like envelope and no clock"
+            }
+        ));
+    }
+    // AOF.
+    let fsk_hint = tools
+        .harmonics
+        .as_ref()
+        .is_some_and(|x| x.fsk_like.is_some() || x.msk_like.is_some());
+    let run_aof = !lone_tone && !pulsed && (kc < AOF_MAX_KURTOSIS || fsk_hint);
+    if run_aof {
+        let t = Instant::now();
+        let (osel, osecs) = head_sel(&frag, band, AOF_MAX_S);
+        let p = crate::fsk::aof::default_params(sr, adp_br);
+        let r = tool(
+            &mut tools.skipped,
+            "AOF",
+            crate::fsk::aof(&frag, &osel, &p, &stage(progress, 0.6, 0.7)),
+        )?;
+        timings.push(Timing {
+            stage: "aof",
+            ms: ms(t),
+        });
+        tools.aof = r.map(|r| AofSummary {
+            tones: r.tones.tones.clone(),
+            counts: r.tones.counts.clone(),
+            spacing: r.tones.spacing,
+            grid_n: r.tones.grid.as_ref().map(|g| g.n),
+            quality: r.quality.used,
+            good_fraction: r.quality.good_fraction,
+            min_element_s: r.min_element_s,
+            block: r.params.block,
+            seconds: osecs,
+        });
+    } else {
+        tools
+            .skipped
+            .push("AOF: not run (envelope not constant)".into());
+    }
+    // Find CT and ADP for OFDM.
+    let line_less = feats.line_share < 0.3;
+    let run_ct = !pulsed && kc >= CT_MIN_KURTOSIS && abw >= CT_MIN_BW_HZ && line_less;
+    if run_ct {
+        let t = Instant::now();
+        let (csel, csecs) = head_sel(&frag, band, CT_MAX_S);
+        let ct = crate::ofdm::prepare(&frag, &csel, &stage(progress, 0.7, 0.72)).and_then(|pr| {
+            let r = crate::ofdm::find_ct(
+                &pr.z,
+                pr.sr,
+                &crate::ofdm::CtParams::default(),
+                &stage(progress, 0.72, 0.85),
+            )?;
+            let Some(c) = r.candidates.first().copied() else {
+                return Ok(None);
+            };
+            let adp = if c.am >= crate::ofdm::adp::WEAK_AM {
+                let mut p = crate::ofdm::OfdmAdpParams::new(c.lu, c.lg);
+                p.ls = Some(c.ls_frac.max(c.ls as f64));
+                p.band = pr.band;
+                match crate::ofdm::ofdm_adp(&pr.z, pr.sr, pr.real, &p, &stage(progress, 0.85, 0.9))
+                {
+                    Ok(a) => Some(a),
+                    Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            Ok(Some((c, adp)))
+        });
+        let ct = tool(&mut tools.skipped, "Find CT", ct)?.flatten();
+        timings.push(Timing {
+            stage: "find_ct",
+            ms: ms(t),
+        });
+        tools.find_ct = ct.map(|(c, a)| CtSummary {
+            am: c.am,
+            lu: c.lu,
+            lg: c.lg,
+            ls: c.ls,
+            br: c.br,
+            shift: c.shift,
+            k: c.k,
+            reliability: a.as_ref().map(|a| format!("{:?}", a.reliability)),
+            br_exact: a.as_ref().map(|a| a.br),
+            shift_exact: a.as_ref().map(|a| a.shift),
+            channels: a.as_ref().map(|a| a.channels),
+            stable: a.as_ref().and_then(|a| a.stable),
+            seconds: csecs,
+        });
+    } else {
+        tools.skipped.push(format!(
+            "Find CT: not run ({})",
+            if pulsed {
+                "pulsed"
+            } else if kc < CT_MIN_KURTOSIS {
+                "envelope not Gaussian-like"
+            } else if abw < CT_MIN_BW_HZ {
+                "narrow band"
+            } else {
+                "lines in the band"
+            }
+        ));
+    }
+    // Pseudo-OFDM.
+    let comb = feats.lines.len() >= 3;
+    let ct_weak = tools
+        .find_ct
+        .as_ref()
+        .is_none_or(|c| c.reliability.as_deref() != Some("Reliable"));
+    let run_pseudo = !pulsed && abw >= CT_MIN_BW_HZ && (comb || (kc >= CT_MIN_KURTOSIS && ct_weak));
+    if run_pseudo {
+        let t = Instant::now();
+        let (psel, psecs) = head_sel(&frag, band, CT_MAX_S);
+        let r = tool(
+            &mut tools.skipped,
+            "pseudo-OFDM",
+            crate::ofdm::pseudo_ofdm(
+                &frag,
+                &psel,
+                &crate::ofdm::pseudo::PseudoParams::default(),
+                &stage(progress, 0.9, 0.98),
+            ),
+        )?;
+        timings.push(Timing {
+            stage: "pseudo_ofdm",
+            ms: ms(t),
+        });
+        tools.pseudo = r.map(|r| PseudoSummary {
+            spacing_hz: r.spacing_hz,
+            br: r.br,
+            tones: r.channels_counted,
+            tones_hz: r.tones_hz,
+            contrast_db: r.contrast_db,
+            plausible: r.plausible,
+            seconds: psecs,
+        });
+    } else {
+        tools
+            .skipped
+            .push("pseudo-OFDM: not run (no comb, no noise-like band)".into());
+    }
+    // 4–5. Rules and confidence.
+    let t = Instant::now();
+    let (ranked, params_out) = rules::decide(&feats, &tools);
+    timings.push(Timing {
+        stage: "rules",
+        ms: ms(t),
+    });
+    timings.push(Timing {
+        stage: "total",
+        ms: ms(t0),
+    });
+    let _ = progress(1.0);
+    let top = ranked[0].clone();
+    Ok(ClassifyResult {
+        class: top.class,
+        label: top.label.clone(),
+        confidence: top.confidence,
+        params: params_out,
+        ranked,
+        selection: Chosen {
+            range,
+            time_s: (range.0 as f64 / sr, range.1 as f64 / sr),
+            band,
+            band_auto,
+            segment_auto,
+            notes,
+        },
+        features: feats,
+        tools,
+        timings,
+        warnings,
+    })
+}

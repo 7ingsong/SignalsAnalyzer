@@ -1,0 +1,916 @@
+//! K-1 / K-4 decision rules: the support of every class from the features and the tools, the
+//! confidence model and the parameters of the report. The thresholds are physical (see the
+//! comments) and were checked on synthetic signals and on labelled off-air recordings; none
+//! is tied to a particular recording.
+//!
+//! # Envelope kurtosis `k = E|z|⁴/(E|z|²)²` (noise-corrected)
+//! A constant envelope (FSK, MSK, CW) gives 1; linear modulations with pulse shaping 1.2–1.8
+//! (rect PSK ≈ 1, RRC 0.35 QPSK ≈ 1.4–1.6, QAM-16 a bit more); the sum of many independent
+//! carriers (OFDM, parallel tones) and noise 2; on/off gating `1/duty`; speech > 2.
+//!
+//! # Supports (0…1) and caps
+//! | class | defining evidence | cap |
+//! |---|---|---|
+//! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 |
+//! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %; X^N "only a tone") | 0.9 |
+//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty); ADP clock; constant envelope; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 |
+//! | MSK/GMSK | X^N line pair without a centre line (or 2 AOF tones with h ≈ ½) and a constant envelope | 0.9 |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4), Br confirmed; MSK/OQPSK-like pair with a varying envelope | 0.9 |
+//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 |
+//! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 |
+//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 |
+//! | pulsed | ADP pulse-train PRF (+ a low duty or kurtosis ≥ 3); short bursts with a low duty (0.4 alone: speech pitch pulses look alike); LFM chirps of the centroid | 0.9 |
+//! | noise-like | Gaussian envelope, flat top, no lines, no CP, no clock (one below bandwidth/20 counts half); a residual class | 0.45 |
+//! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 |
+
+use super::{Features, OfdmParams, Parameters, Ranked, SignalClass, Tools};
+
+/// Below this best confidence the answer is "unknown".
+pub const UNKNOWN_BELOW: f64 = 0.3;
+/// Rivalry factor against an unrelated class.
+pub const RIVAL_UNRELATED: f64 = 0.5;
+/// ADP name of the pulse-train periodicity kind.
+const PULSE_KIND: &str = "pulse train PRF";
+
+/// Median spacing of the spectral lines (at least 4 lines), Hz.
+fn line_spacing(lines: &[super::features::SpecLine]) -> Option<f64> {
+    if lines.len() < 4 {
+        return None;
+    }
+    let mut f: Vec<f64> = lines.iter().map(|l| l.freq).collect();
+    f.sort_by(f64::total_cmp);
+    let mut d: Vec<f64> = f.windows(2).map(|w| w[1] - w[0]).collect();
+    d.sort_by(f64::total_cmp);
+    Some(d[d.len() / 2]).filter(|&x| x > 0.0)
+}
+
+/// Rivalry factor against a related class.
+pub const RIVAL_RELATED: f64 = 0.25;
+
+fn clamp01(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+/// Classes whose evidence overlaps (one is a special case or a near neighbour of the other).
+fn related(a: SignalClass, b: SignalClass) -> bool {
+    use SignalClass::*;
+    matches!(
+        (a, b),
+        (Fsk2, Msk)
+            | (Msk, Fsk2)
+            | (Psk, Qam)
+            | (Qam, Psk)
+            | (Msk, Psk)
+            | (Psk, Msk)
+            | (Ofdm, Multitone)
+            | (Multitone, Ofdm)
+            | (Noise, NoiseLike)
+            | (NoiseLike, Noise)
+            | (Fsk2, Mfsk)
+            | (Mfsk, Fsk2)
+    )
+}
+
+struct Cand {
+    class: SignalClass,
+    label: String,
+    support: f64,
+    evidence: Vec<String>,
+}
+
+fn psk_label(n: u32) -> String {
+    match n {
+        2 => "BPSK".into(),
+        4 => "QPSK".into(),
+        n => format!("PSK-{n}"),
+    }
+}
+
+/// Supports of the classes, the ranked list with confidences and the parameters.
+pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
+    let kc = f.kurtosis_corrected;
+    // 1 for a constant envelope (k ≤ 1.1), 0 from 1.3 on (RRC PSK, QAM, OFDM).
+    let const_env = clamp01((1.3 - kc) / 0.2);
+    // Softer: one tone at a time (MFSK) rather than tones in parallel (k → 2).
+    let one_tone = clamp01((1.7 - kc) / 0.5);
+    // 1 for a Gaussian-like envelope (1.9 ≤ k ≤ 2.3).
+    let gauss_env = clamp01((kc - 1.6) / 0.3) * clamp01((2.8 - kc) / 0.5);
+    let adp = t.adp.as_ref();
+    let adp_br = adp.and_then(|a| a.br);
+    let adp_conf = adp.filter(|a| a.br.is_some()).map_or(0.0, |a| a.confidence);
+    let adp_ev = |out: &mut Vec<String>| {
+        if let Some(a) = adp {
+            match a.br {
+                Some(br) => out.push(format!(
+                    "ADP: Br {br:.3} Bd, confidence {:.2} ({}{})",
+                    a.confidence,
+                    a.detector.unwrap_or("?"),
+                    if a.both { ", both detectors" } else { "" }
+                )),
+                None => out.push(match a.periodicity {
+                    Some((p, k)) => format!("ADP: no clock (strongest periodicity {p:.3} Hz, {k})"),
+                    None => "ADP: no clock".into(),
+                }),
+            }
+        }
+    };
+    let xn = t.harmonics.as_ref();
+    let aof = t.aof.as_ref();
+    let aof_tones = aof
+        .filter(|a| a.good_fraction >= 0.25)
+        .map_or(0, |a| a.tones.len());
+    let ct = t.find_ct.as_ref();
+    let ct_rel = ct.and_then(|c| c.reliability.as_deref());
+    let pseudo = t.pseudo.as_ref();
+    let env_ev = format!(
+        "envelope kurtosis {:.2} (raw {:.2}; 1 = constant, 2 = Gaussian)",
+        kc, f.kurtosis
+    );
+    let mut c: Vec<Cand> = Vec::new();
+
+    // Noise: nothing above the floor and no tool found structure.
+    let structure = adp_conf >= 0.3
+        || xn.is_some_and(|x| x.n_ary.is_some() || x.msk_like.is_some())
+        || aof_tones >= 2
+        || ct.is_some_and(|c| c.am >= 0.35)
+        || !f.lines.is_empty();
+    {
+        let s = clamp01((4.0 - f.snr_db) / 4.0) * if structure { 0.3 } else { 1.0 };
+        let ev = vec![
+            format!("in-band SNR {:.1} dB above the floor", f.snr_db),
+            if structure {
+                "but a tool found some structure".to_string()
+            } else {
+                "no clock, no lines, no tones, no CP".to_string()
+            },
+        ];
+        c.push(Cand {
+            class: SignalClass::Noise,
+            label: SignalClass::Noise.name().into(),
+            support: s.min(0.8),
+            evidence: ev,
+        });
+    }
+
+    // CW.
+    {
+        let share = f.strongest_line_share;
+        // Unmodulated: what is left without the lines is not above the floor's power.
+        let mut s = clamp01((share - 0.5) / 0.4)
+            * clamp01((f.snr_db - 3.0) / 6.0)
+            * clamp01((6.0 - f.residual_snr_db) / 6.0);
+        let mut ev = Vec::new();
+        if let Some(l) = f.lines.first() {
+            ev.push(format!(
+                "line at {:.3} Hz holds {:.0} % of the power above the floor",
+                l.freq,
+                100.0 * share
+            ));
+        }
+        if xn.is_some_and(|x| x.tone_only) {
+            s = s.max(0.85);
+            ev.push("X^N: only a tone (nothing left after removing it)".into());
+        }
+        if adp_conf >= 0.5 {
+            s *= 0.5;
+            adp_ev(&mut ev);
+        }
+        c.push(Cand {
+            class: SignalClass::Cw,
+            label: SignalClass::Cw.name().into(),
+            support: s.min(0.9),
+            evidence: ev,
+        });
+    }
+
+    // FSK-2, MSK and MFSK from AOF.
+    // FSK has a constant envelope: tones AOF finds in a varying envelope are a weak hint.
+    let env_fsk = 0.3 + 0.7 * const_env;
+    // An X^N MSK line pair (Br) explains narrow AOF tone sets (the two MSK tones, GMSK's
+    // smeared frequency) unless they span much more than Br.
+    let msk_pair_br = xn.and_then(|x| x.msk_like).map(|m| m.1);
+    let xn_psk = xn.and_then(|x| x.n_ary.map(|n| (n, x.confidence.unwrap_or("low"))));
+    let psk_strong = xn_psk.is_some_and(|(_, c)| c == "high");
+    if let Some(a) = aof.filter(|_| aof_tones >= 2) {
+        let lo = a.tones.first().copied().unwrap_or(0.0);
+        let hi = a.tones.last().copied().unwrap_or(0.0);
+        let shift = hi - lo;
+        let mut ev = vec![format!(
+            "AOF: {} tones {} (good blocks {:.0} %)",
+            a.tones.len(),
+            a.tones
+                .iter()
+                .map(|t| format!("{t:.1}"))
+                .collect::<Vec<_>>()
+                .join(" / "),
+            100.0 * a.good_fraction
+        )];
+        adp_ev(&mut ev);
+        ev.push(env_ev.clone());
+        let fsk_like = xn.is_some_and(|x| x.fsk_like.is_some());
+        if fsk_like {
+            ev.push("X^N: FSK-like pair of tones in the plain spectrum".into());
+        }
+        let quality = if a.good_fraction >= 0.5 { 0.15 } else { 0.0 };
+        let mut damp = if psk_strong { 0.5 } else { 1.0 };
+        // A sweeping carrier visits every frequency: AOF sees its extremes as tones.
+        if f.chirp_share >= 0.25 {
+            damp *= 0.5;
+            ev.push(format!(
+                "the frequency sweeps linearly in {:.0} % of the frames",
+                100.0 * f.chirp_share
+            ));
+        }
+        if let Some(pb) = msk_pair_br.filter(|&pb| shift <= 1.5 * pb) {
+            damp *= 0.5;
+            ev.push(format!(
+                "tone span within 1.5 × the X^N MSK pair Br ({pb:.2} Bd)"
+            ));
+        }
+        // Tones closer than a fifth of Br are not separate FSK tones (the spectrum of a
+        // linear modulation seen by AOF).
+        let gap = if aof_tones == 2 {
+            shift
+        } else {
+            a.spacing.unwrap_or(shift / (a.tones.len() - 1) as f64)
+        };
+        if let Some(b) = adp_br.filter(|&b| gap < 0.2 * b) {
+            damp *= 0.3;
+            ev.push(format!(
+                "tone spacing {gap:.1} Hz below Br/5 ({:.1} Hz)",
+                b / 5.0
+            ));
+        }
+        // Three tones around the X^N carrier of a PSK: the hump and its shoulders.
+        let xn_fc = xn.filter(|x| x.n_ary.is_some()).and_then(|x| x.carrier);
+        if a.tones.len() == 3 {
+            let tol = adp_br.map_or(20.0, |b| (0.05 * b).max(20.0));
+            let (d1, d2) = (a.tones[1] - a.tones[0], a.tones[2] - a.tones[1]);
+            // … or a symmetric triple narrower than Br (the shoulders of a PSK hump; FSK
+            // tones are at least ~Br/2 apart and rarely three).
+            let symmetric = (d1 - d2).abs() <= 0.15 * d1.max(d2)
+                && adp_br.is_some_and(|b| d1.max(d2) < 0.4 * b)
+                && xn.is_some_and(|x| x.n_ary.is_some());
+            let centred = xn_fc.is_some_and(|fc| (a.tones[1] - fc).abs() <= tol);
+            if centred || symmetric {
+                damp *= 0.4;
+                ev.push(
+                    "3 tones: a centre and two shoulders narrower than Br (the spectrum of a PSK)"
+                        .into(),
+                );
+            }
+        }
+        if aof_tones == 2 {
+            let h = adp_br.map(|b| shift / b);
+            // MSK is the FSK-2 with h = ½: shift = Br/2 for a credible Br (ADP with confidence
+            // ≥ 0.7, or half of it: ADP may lock on 2·Br of an MSK). The X^N Br of an n-Ary
+            // line is not used: on an FSK it is a spurious line.
+            let brs: Vec<f64> = adp_br
+                .filter(|_| adp_conf >= 0.7)
+                .map(|b| vec![b, b / 2.0])
+                .unwrap_or_default();
+            let msk_br = brs
+                .into_iter()
+                .find(|&b| b > 0.0 && (shift / b - 0.5).abs() <= 0.1);
+            let msk_h = msk_br.is_some() || xn.is_some_and(|x| x.msk_like.is_some());
+            let s = (0.45 + quality + 0.3 * adp_conf + if fsk_like { 0.15 } else { 0.0 })
+                * env_fsk
+                * damp
+                * if msk_h { 0.6 } else { 1.0 };
+            if let Some(h) = h {
+                ev.push(format!("shift {shift:.1} Hz, h = shift/Br = {h:.2}"));
+            }
+            c.push(Cand {
+                class: SignalClass::Fsk2,
+                label: "FSK-2".into(),
+                support: s.min(0.95),
+                evidence: ev.clone(),
+            });
+            if let Some(b) = msk_br {
+                let s = (0.5 + 0.3 * adp_conf) * (0.6 + 0.4 * const_env) * damp;
+                let mut ev2 = ev.clone();
+                ev2.push(format!(
+                    "shift = {:.2} × Br {b:.2} Bd ≈ ½: minimum shift keying",
+                    shift / b
+                ));
+                c.push(Cand {
+                    class: SignalClass::Msk,
+                    label: "MSK/GMSK".into(),
+                    support: s.min(0.9),
+                    evidence: ev2,
+                });
+            }
+        } else {
+            let n = a.grid_n.unwrap_or(a.tones.len()).max(a.tones.len());
+            let s = (0.45 + if a.tones.len() >= 4 { 0.1 } else { 0.0 } + quality + 0.25 * adp_conf)
+                * env_fsk
+                * damp
+                // Most grid positions empty: the tones are not one MFSK alphabet.
+                * if 2 * a.tones.len() < n { 0.5 } else { 1.0 };
+            if let Some(sp) = a.spacing {
+                ev.push(format!("grid: {n} positions, spacing {sp:.2} Hz"));
+            }
+            c.push(Cand {
+                class: SignalClass::Mfsk,
+                label: format!("MFSK-{n}"),
+                support: s.min(0.9),
+                evidence: ev,
+            });
+        }
+    } else if let Some((f1, f2)) = xn.and_then(|x| x.fsk_like) {
+        let mut ev = vec![format!(
+            "X^N: FSK-like tones {f1:.1} / {f2:.1} Hz in the plain spectrum"
+        )];
+        adp_ev(&mut ev);
+        c.push(Cand {
+            class: SignalClass::Fsk2,
+            label: "FSK-2".into(),
+            support: ((0.4 + 0.3 * adp_conf) * env_fsk).min(0.8),
+            evidence: ev,
+        });
+    }
+
+    // MSK / OQPSK-like X^N pair.
+    if let Some((fc, br, t1, t2)) = xn.and_then(|x| x.msk_like) {
+        let agree = adp_br
+            .is_some_and(|b| ((b - br) / br).abs() < 0.02 || ((2.0 * b - br) / br).abs() < 0.02);
+        let base = if agree {
+            0.6 + 0.25 * adp_conf.max(0.5)
+        } else if adp.is_some() && adp_br.is_none() {
+            // ADP saw no clock at all: the pair alone.
+            0.5
+        } else {
+            0.6
+        };
+        let mut ev = vec![format!(
+            "X^N: line pair {t1:.1} / {t2:.1} Hz without a centre line, carrier {fc:.1} Hz, Br {br:.2} Bd"
+        )];
+        adp_ev(&mut ev);
+        ev.push(env_ev.clone());
+        c.push(Cand {
+            class: SignalClass::Msk,
+            label: "MSK/GMSK".into(),
+            support: (base * (0.6 + 0.4 * const_env)).min(0.9),
+            evidence: ev.clone(),
+        });
+        let mut ev2 = ev;
+        ev2.push("the envelope is not constant: OQPSK cannot be excluded".into());
+        c.push(Cand {
+            class: SignalClass::Psk,
+            label: "MSK/OQPSK-like".into(),
+            support: (base * 0.8 * (1.0 - const_env)).min(0.7),
+            evidence: ev2,
+        });
+    }
+
+    // PSK / QAM from X^N.
+    if let Some(x) = xn {
+        let br_ok = x.br.is_some() || adp_conf >= 0.5;
+        let fsk_seen = aof_tones >= 2
+            && aof.is_some_and(|a| a.good_fraction >= 0.5)
+            && const_env >= 0.75
+            && !psk_strong;
+        if let (Some(n), false) = (x.n_ary, x.qam_hint) {
+            let base = match x.confidence {
+                Some("high") => 0.85,
+                Some("medium") => 0.65,
+                _ => 0.4,
+            };
+            // A Gaussian-like envelope (k → 2) is not a single carrier; ADP without any
+            // clock weakens the X^N Br.
+            let gauss = 1.0 - 0.5 * clamp01((kc - 1.6) / 0.3);
+            let no_clock = if adp.is_some() && adp_br.is_none() {
+                0.75
+            } else {
+                1.0
+            };
+            let s: f64 = base
+                * if br_ok { 1.0 } else { 0.85 }
+                * if fsk_seen { 0.6 } else { 1.0 }
+                * gauss
+                * no_clock;
+            let mut ev = vec![format!("X^N: {}", x.verdict)];
+            if let Some(b) = x.br {
+                ev.push(format!("X^N: Br {b:.3} Bd"));
+            }
+            adp_ev(&mut ev);
+            ev.push(env_ev.clone());
+            c.push(Cand {
+                class: SignalClass::Psk,
+                label: psk_label(n),
+                support: s.min(0.9),
+                evidence: ev,
+            });
+        }
+        if x.qam_hint {
+            let s: f64 = 0.6 * if br_ok { 1.0 } else { 0.85 };
+            let mut ev = vec![format!("X^N: {}", x.verdict)];
+            adp_ev(&mut ev);
+            ev.push(env_ev.clone());
+            c.push(Cand {
+                class: SignalClass::Qam,
+                label: "QAM".into(),
+                support: s.min(0.7),
+                evidence: ev,
+            });
+        }
+    }
+    // A clock and a hump without an X^N line: a linear modulation of unknown order (a guess).
+    if adp_conf >= 0.5
+        && xn.is_some_and(|x| x.n_ary.is_none() && x.msk_like.is_none() && !x.qam_hint)
+        && aof_tones < 2
+        && (1.15..1.9).contains(&kc)
+    {
+        let mut ev = vec!["X^N: no carrier line".to_string()];
+        adp_ev(&mut ev);
+        ev.push(env_ev.clone());
+        c.push(Cand {
+            class: SignalClass::Psk,
+            label: "PSK/QAM (order unknown)".into(),
+            support: 0.3 * adp_conf,
+            evidence: ev,
+        });
+    }
+
+    // CP-OFDM.
+    if let Some(o) = ct {
+        let s: f64 = match ct_rel {
+            Some("Reliable") => 0.85,
+            Some("Weak") => 0.4,
+            // No symbol clock: only a strong triangle counts (a weak guess).
+            Some(_) if o.am >= 0.6 => 0.5,
+            Some(_) => 0.0,
+            None if o.am >= 0.5 => 0.45,
+            None => 0.0,
+        } * if o.stable == Some(false) { 0.7 } else { 1.0 };
+        let mut ev = vec![format!(
+            "Find CT: Am {:.2}, LU {} LG {} (Δf {:.3} Hz, {:.3} Bd, K {:.3})",
+            o.am, o.lu, o.lg, o.shift, o.br, o.k
+        )];
+        if let Some(r) = &o.reliability {
+            ev.push(format!(
+                "ADP for OFDM: {r}{}{}",
+                o.br_exact
+                    .map(|b| format!(", Br {b:.4} Bd"))
+                    .unwrap_or_default(),
+                o.channels
+                    .map(|n| format!(", {n} channels"))
+                    .unwrap_or_default()
+            ));
+        }
+        ev.push(env_ev.clone());
+        c.push(Cand {
+            class: SignalClass::Ofdm,
+            label: "CP-OFDM".into(),
+            support: s.min(0.9),
+            evidence: ev,
+        });
+    }
+
+    // Repetition rates of a periodic gating (pulse train PRF, burst / frame rate).
+    let rep_rates: Vec<f64> = adp
+        .map(|a| {
+            let mut v: Vec<f64> = [a.pulse_prf, a.burst_rate].into_iter().flatten().collect();
+            if let Some((r, _)) = a.periodicity.filter(|(_, k)| *k == PULSE_KIND) {
+                v.push(r);
+            }
+            v
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&r| r > 0.0)
+        .collect();
+
+    // Parallel multitone.
+    {
+        let mut s: f64 = 0.0;
+        let mut ev = Vec::new();
+        if let Some(p) = pseudo.filter(|p| p.plausible) {
+            s = (0.55
+                + 0.2 * clamp01((p.contrast_db - 3.0) / 6.0)
+                + if p.br.is_some() { 0.05 } else { 0.0 })
+                // Three tones are a weak comb (an FSK, two signals, a pulse spectrum).
+                * if p.tones < 4 { 0.6 } else { 1.0 };
+            ev.push(format!(
+                "pseudo-OFDM: {} tones {:.1}–{:.1} Hz, spacing {:.3} Hz, contrast {:.1} dB{}",
+                p.tones,
+                p.tones_hz.0,
+                p.tones_hz.1,
+                p.spacing_hz,
+                p.contrast_db,
+                p.br.map(|b| format!(", Br {b:.3} Bd")).unwrap_or_default()
+            ));
+        }
+        let steady = f.lines.iter().filter(|l| l.prominence_db >= 15.0).count();
+        if steady >= 4 && kc >= 1.4 && aof_tones < 3 {
+            s = s.max(0.4);
+            ev.push(format!(
+                "{steady} steady lines in the band with a varying envelope (tones in parallel)"
+            ));
+        }
+        // A comb at the pulse / burst repetition rate is the line spectrum of a periodic
+        // gating, not parallel tones.
+        let comb = pseudo
+            .filter(|p| p.plausible)
+            .map(|p| p.spacing_hz)
+            .or_else(|| line_spacing(&f.lines));
+        if let Some(sp) = comb.filter(|&sp| rep_rates.iter().any(|&r| ((sp - r) / r).abs() <= 0.01))
+        {
+            s *= 0.4;
+            ev.push(format!(
+                "comb spacing {sp:.3} Hz = the pulse / burst repetition rate"
+            ));
+        }
+        // Tones in parallel add up to a varying envelope; a constant one means one tone at a
+        // time (an FSK alphabet).
+        if s > 0.0 && one_tone > 0.0 {
+            s *= 1.0 - 0.8 * one_tone;
+            ev.push("but the envelope is nearly constant: one tone at a time".into());
+        }
+        if s > 0.0 {
+            ev.push(env_ev.clone());
+            c.push(Cand {
+                class: SignalClass::Multitone,
+                label: "Parallel multitone".into(),
+                support: s.min(0.8),
+                evidence: ev,
+            });
+        }
+    }
+    // A comb of tones with a constant envelope: an MFSK alphabet seen by pseudo-OFDM (when AOF
+    // did not resolve it).
+    if let Some(p) = pseudo.filter(|p| p.plausible && p.tones >= 3 && one_tone >= 0.5) {
+        let mut ev = vec![format!(
+            "pseudo-OFDM: comb of {} tones {:.1}–{:.1} Hz, spacing {:.3} Hz, with a nearly constant envelope",
+            p.tones, p.tones_hz.0, p.tones_hz.1, p.spacing_hz
+        )];
+        adp_ev(&mut ev);
+        ev.push(env_ev.clone());
+        c.push(Cand {
+            class: SignalClass::Mfsk,
+            label: format!("MFSK-{}", p.tones),
+            support: ((0.4 + 0.2 * adp_conf) * one_tone).min(0.6),
+            evidence: ev,
+        });
+    }
+
+    // Pulsed / radar.
+    {
+        let mut s: f64 = 0.0;
+        let mut ev = Vec::new();
+        let mut chirp = false;
+        let prf = adp.and_then(|a| {
+            a.pulse_prf.or(a
+                .periodicity
+                .filter(|(_, k)| *k == PULSE_KIND)
+                .map(|(r, _)| r))
+        });
+        if let Some(prf) = prf {
+            // Gating evidence of our own: a low duty, or the peaky envelope of short pulses
+            // (kurtosis ≈ 1/duty).
+            let gated = f.duty < 0.35 || f.kurtosis >= 3.0;
+            // A PRF alone is a guess (a keyed or noise-modulated carrier has one too).
+            s = s.max(if gated { 0.75 } else { 0.45 });
+            ev.push(format!("ADP: pulse train, PRF {prf:.3} Hz"));
+            if gated {
+                ev.push(env_ev.clone());
+            }
+        }
+        let short = f.median_burst_s.is_some_and(|m| m < 0.02);
+        if f.duty < 0.35 && short && f.bursts >= 5 {
+            // Without a steady PRF short bursts are a guess (speech pitch pulses look alike).
+            s = s.max(0.4);
+            ev.push(format!(
+                "{} pulses of {:.2} ms, duty {:.0} % ({:.0} dB on/off)",
+                f.bursts,
+                1e3 * f.median_burst_s.unwrap_or(0.0),
+                100.0 * f.duty,
+                f.on_off_db
+            ));
+        }
+        if f.chirp_share >= 0.25 {
+            let sc = 0.45 + 0.4 * clamp01((f.chirp_share - 0.25) / 0.5);
+            s = if s > 0.0 {
+                (s.max(sc) + 0.1).min(0.9)
+            } else {
+                sc
+            };
+            chirp = true;
+            ev.push(format!(
+                "frequency centroid sweeps linearly in {:.0} % of the frames{}",
+                100.0 * f.chirp_share,
+                f.chirp_rate_hz_s
+                    .map(|r| format!(" ({:.0} Hz/s)", r))
+                    .unwrap_or_default()
+            ));
+        }
+        if s > 0.0 {
+            c.push(Cand {
+                class: SignalClass::Pulsed,
+                label: if chirp {
+                    "Chirp (LFM) / radar".into()
+                } else {
+                    "Pulse train / radar".into()
+                },
+                support: s.min(0.9),
+                evidence: ev,
+            });
+        }
+    }
+
+    // Noise-like / spread.
+    {
+        let ct_struct =
+            matches!(ct_rel, Some("Reliable") | Some("Weak")) || ct.is_some_and(|c| c.am >= 0.6);
+        let comb = pseudo.is_some_and(|p| p.plausible);
+        // A clock far below the band (Br < bandwidth / 20) is an implausible symbol rate for
+        // a signal this wide: it counts at half its confidence.
+        let abw = f.active_band.1 - f.active_band.0;
+        let clock = if adp_br.is_some_and(|b| b < abw / 20.0) {
+            0.5 * adp_conf
+        } else {
+            adp_conf
+        };
+        let s = 0.55
+            * gauss_env
+            * clamp01((f.flatness - 0.4) / 0.3)
+            * clamp01((0.25 - f.line_share) / 0.15)
+            * clamp01((f.snr_db - 2.0) / 4.0)
+            * (1.0 - clock)
+            * if ct_struct || comb { 0.3 } else { 1.0 };
+        if s > 0.0 {
+            let mut ev = vec![
+                env_ev.clone(),
+                format!(
+                    "flat band (flatness {:.2}) {:.0}–{:.0} Hz, {:.0} % of the power in lines",
+                    f.flatness,
+                    f.active_band.0,
+                    f.active_band.1,
+                    100.0 * f.line_share
+                ),
+            ];
+            adp_ev(&mut ev);
+            c.push(Cand {
+                class: SignalClass::NoiseLike,
+                label: SignalClass::NoiseLike.name().into(),
+                // A residual class (no structure found): never more than a guess.
+                support: s.min(0.45),
+                evidence: ev,
+            });
+        }
+    }
+
+    // Analog.
+    {
+        let none_digital = adp_conf < 0.5
+            && xn.is_none_or(|x| x.n_ary.is_none() && x.msk_like.is_none())
+            && aof_tones < 2
+            && !matches!(ct_rel, Some("Reliable"));
+        let mut s: f64 = 0.0;
+        let mut label = "Analog (SSB/voice-like)";
+        let mut ev = Vec::new();
+        if none_digital && f.snr_db >= 3.0 {
+            if f.level_std_db >= 4.0 && f.flatness < 0.7 {
+                // Speech also has a peaky envelope (k ≥ 2.5).
+                s = 0.3
+                    + if f.kurtosis >= 2.5 { 0.15 } else { 0.0 }
+                    + 0.15 * clamp01((f.level_std_db - 4.0) / 6.0);
+                ev.push(format!(
+                    "level varies by {:.1} dB (std of 20 ms blocks) like speech",
+                    f.level_std_db
+                ));
+            }
+            let sh = f.strongest_line_share;
+            if sh >= 0.1 && f.residual_snr_db >= 3.0 && f.am_symmetry >= 0.6 {
+                s = s.max(0.5);
+                label = "Analog (AM)";
+                ev.push(format!(
+                    "carrier with {:.0} % of the power and mirror-symmetric sidebands ({:.2})",
+                    100.0 * sh,
+                    f.am_symmetry
+                ));
+            }
+            if s > 0.0 {
+                ev.push(env_ev.clone());
+                adp_ev(&mut ev);
+            }
+        }
+        if s > 0.0 {
+            c.push(Cand {
+                class: SignalClass::Analog,
+                label: label.into(),
+                support: s.min(0.6),
+                evidence: ev,
+            });
+        }
+    }
+
+    // Keep the best candidate per class.
+    c.sort_by(|a, b| b.support.total_cmp(&a.support));
+    let mut seen = Vec::new();
+    c.retain(|x| {
+        if seen.contains(&x.class) || x.support <= 0.02 {
+            false
+        } else {
+            seen.push(x.class);
+            true
+        }
+    });
+    // Confidence: support reduced by the strongest rival.
+    let mut ranked: Vec<Ranked> = c
+        .iter()
+        .map(|x| {
+            let (rival, kappa) = c
+                .iter()
+                .filter(|o| o.class != x.class)
+                .map(|o| {
+                    let k = if related(x.class, o.class) {
+                        RIVAL_RELATED
+                    } else {
+                        RIVAL_UNRELATED
+                    };
+                    (o.support, k)
+                })
+                .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
+                .unwrap_or((0.0, 0.0));
+            let r = if x.support > 0.0 {
+                (rival / x.support).min(1.0)
+            } else {
+                1.0
+            };
+            Ranked {
+                class: x.class,
+                label: x.label.clone(),
+                confidence: x.support * (1.0 - kappa * r),
+                support: x.support,
+                evidence: x.evidence.clone(),
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    let top_conf = ranked.first().map_or(0.0, |r| r.confidence);
+    let top_support = ranked.first().map_or(0.0, |r| r.support);
+    let unknown = Ranked {
+        class: SignalClass::Unknown,
+        label: SignalClass::Unknown.name().into(),
+        confidence: (0.5 * (1.0 - top_support)).max(if top_conf < UNKNOWN_BELOW {
+            0.5 - top_conf
+        } else {
+            0.0
+        }),
+        support: 0.0,
+        evidence: vec![if top_conf < UNKNOWN_BELOW {
+            format!(
+                "the best class has confidence {top_conf:.2} (< {UNKNOWN_BELOW}): the evidence \
+                 is weak or contradictory"
+            )
+        } else {
+            "the evidence may not cover this signal".to_string()
+        }],
+    };
+    if top_conf < UNKNOWN_BELOW {
+        ranked.insert(0, unknown);
+    } else {
+        let at = ranked
+            .iter()
+            .position(|r| r.confidence < unknown.confidence)
+            .unwrap_or(ranked.len());
+        ranked.insert(at, unknown);
+    }
+    for r in &mut ranked {
+        r.confidence = (r.confidence * 1000.0).round() / 1000.0;
+        r.support = (r.support * 1000.0).round() / 1000.0;
+    }
+    let params = parameters(ranked[0].class, f, t);
+    (ranked, params)
+}
+
+/// The parameters of the report for the top class.
+fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
+    let mut p = Parameters::default();
+    if let Some(a) = t.adp.as_ref().filter(|a| a.br.is_some()) {
+        p.br = a.br;
+        p.br_confidence = Some(a.confidence);
+        p.br_source = Some("ADP".into());
+    }
+    let xn = t.harmonics.as_ref();
+    let aof = t.aof.as_ref();
+    match class {
+        SignalClass::Cw => {
+            p.carrier = f.lines.first().map(|l| l.freq);
+            p.br = None;
+            p.br_confidence = None;
+            p.br_source = None;
+        }
+        SignalClass::Psk | SignalClass::Qam => {
+            if let Some(x) = xn {
+                p.carrier = x.carrier;
+                p.n_ary = x.n_ary;
+                if let Some((fc, br, _, _)) = x.msk_like {
+                    p.carrier = Some(fc);
+                    if p.br.is_none() {
+                        p.br = Some(br);
+                        p.br_source = Some("X^N line pair".into());
+                    }
+                }
+                if let (Some(b), None) = (x.br, p.br) {
+                    p.br = Some(b);
+                    p.br_source = Some("X^N".into());
+                }
+            }
+        }
+        SignalClass::Msk => {
+            if let Some((fc, br, t1, t2)) = xn.and_then(|x| x.msk_like) {
+                p.carrier = Some(fc);
+                p.tones = vec![t1, t2];
+                p.shift_hz = Some(t2 - t1);
+                if p.br.is_none() {
+                    p.br = Some(br);
+                    p.br_source = Some("X^N line pair".into());
+                }
+            } else if let Some(a) = aof {
+                p.tones = a.tones.clone();
+                p.shift_hz = a.tones.last().zip(a.tones.first()).map(|(h, l)| h - l);
+                p.carrier = p
+                    .tones
+                    .first()
+                    .zip(p.tones.last())
+                    .map(|(l, h)| 0.5 * (l + h));
+            }
+            p.n_ary = Some(2);
+            p.tone_count = Some(2);
+            p.h = p.br.zip(p.shift_hz).map(|(b, s)| s / b);
+        }
+        SignalClass::Fsk2 | SignalClass::Mfsk => {
+            if let Some(a) = aof {
+                p.tones = a.tones.clone();
+                p.spacing_hz = a.spacing;
+                p.shift_hz = a.tones.last().zip(a.tones.first()).map(|(h, l)| h - l);
+                p.tone_count = Some(if class == SignalClass::Fsk2 {
+                    2
+                } else {
+                    a.grid_n.unwrap_or(a.tones.len()).max(a.tones.len())
+                });
+                p.n_ary = p.tone_count.map(|n| n as u32);
+                if class == SignalClass::Fsk2 {
+                    p.h = p.br.zip(p.shift_hz).map(|(b, s)| s / b);
+                }
+            } else if let Some((f1, f2)) = xn.and_then(|x| x.fsk_like) {
+                p.tones = vec![f1, f2];
+                p.shift_hz = Some(f2 - f1);
+                p.tone_count = Some(2);
+                p.n_ary = Some(2);
+                p.h = p.br.map(|b| (f2 - f1) / b);
+            }
+        }
+        SignalClass::Ofdm => {
+            if let Some(o) = &t.find_ct {
+                p.ofdm = Some(OfdmParams {
+                    channels: o.channels,
+                    spacing_hz: o.shift_exact.unwrap_or(o.shift),
+                    symbol_rate: o.br_exact.unwrap_or(o.br),
+                    lu: o.lu,
+                    lg: o.lg,
+                    k: o.k,
+                });
+                p.br = Some(o.br_exact.unwrap_or(o.br));
+                p.br_confidence = None;
+                p.br_source = Some("ADP for OFDM".into());
+                p.spacing_hz = Some(o.shift_exact.unwrap_or(o.shift));
+                p.tone_count = o.channels;
+            }
+        }
+        SignalClass::Multitone => {
+            if let Some(ps) = &t.pseudo {
+                p.spacing_hz = Some(ps.spacing_hz);
+                p.tone_count = Some(ps.tones);
+                if let Some(b) = ps.br {
+                    p.br = Some(b);
+                    p.br_source = Some("pseudo-OFDM envelope".into());
+                }
+            } else {
+                p.tones = f.lines.iter().map(|l| l.freq).collect();
+                p.tones.sort_by(f64::total_cmp);
+                p.tone_count = Some(p.tones.len());
+            }
+        }
+        SignalClass::Pulsed => {
+            p.prf_hz = t.adp.as_ref().and_then(|a| a.pulse_prf.or(a.burst_rate));
+            p.chirp_rate_hz_s = f.chirp_rate_hz_s.filter(|_| f.chirp_share >= 0.25);
+            p.br = None;
+            p.br_confidence = None;
+            p.br_source = None;
+        }
+        SignalClass::Analog => {
+            if f.strongest_line_share >= 0.1 {
+                p.carrier = f.lines.first().map(|l| l.freq);
+            }
+            p.br = None;
+            p.br_confidence = None;
+            p.br_source = None;
+        }
+        SignalClass::Noise | SignalClass::NoiseLike | SignalClass::Unknown => {}
+    }
+    p
+}
