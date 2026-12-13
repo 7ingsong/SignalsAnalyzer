@@ -27,6 +27,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 * [FSK/MFSK](#fskmfsk)
 * [Bit streams](#bit-streams)
 * [OFDM](#ofdm)
+* [Auto-classifier](#auto-classifier)
 * [CSV and JSON output](#csv-and-json-output)
 * [Sessions](#sessions)
 
@@ -438,6 +439,24 @@ fewer than 3 tones, N < 1, Br > 2·dF, no Br from the envelope (only a warning f
 ≥ 6 dB deep, ≥ 50 Hz spacing, ≤ 32 tones — independently keyed tones have no common clock line,
 while a repeated sequence gives many lines close together), N and the counted tones
 disagree. JSON: `channels_n`, `contrast_db`, `plausible`, `warnings`.
+
+## Auto-classifier
+
+`sa classify FILE` (K-1…K-4): the most probable signal class with a confidence, a ranked list
+of the others with their evidence, and the parameters (occupied bandwidth, Br, carrier or
+tones, n-Ary, OFDM N / Δf / symbol rate, PRF). See the user guide, section Auto-classifier.
+
+```sh
+sa gen psk --order 8 --sr 11025 --freq 1800 --baud 2400 --pulse rrc --dur 10 --snr 25 -o p8.wav
+sa classify p8.wav                       # Class: PSK-8 (…), automatic segment and band
+sa classify p8.wav --t 1:9 --f 300:3300  # explicit V / H markers
+sa classify p8.wav --json                # the full result with the feature vector
+```
+
+Options: `--t A:B`, `--f LO:HI` (default: automatic, the choice is printed), `--max-segment S`
+(longest automatic segment, default 30 s), `--json`, and the usual input options (`--iq`,
+`--raw`, `--type`, `--start` / `--duration`…). Exit code 1 only on failure (unreadable file,
+fewer than 256 samples, all samples non-finite); "Unknown" is a result.
 
 ## CSV and JSON output
 

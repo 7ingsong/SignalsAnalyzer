@@ -17,13 +17,14 @@ Shortcuts are written for macOS. On Linux and Windows, ⌘ is Ctrl and ⌥ is Al
 6. [PSK/QAM analysis](#pskqam-analysis)
 7. [FSK/MFSK analysis](#fskmfsk-analysis)
 8. [OFDM analysis](#ofdm-analysis)
-9. [Signal generator](#signal-generator)
-10. [Saving, sessions and undo](#saving-sessions-and-undo)
-11. [Export](#export)
-12. [Keyboard shortcuts](#keyboard-shortcuts)
-13. [Help and tours](#help-and-tours)
-14. [Screenshot mode](#screenshot-mode)
-15. [Known limitations](#known-limitations)
+9. [Auto-classifier](#auto-classifier)
+10. [Signal generator](#signal-generator)
+11. [Saving, sessions and undo](#saving-sessions-and-undo)
+12. [Export](#export)
+13. [Keyboard shortcuts](#keyboard-shortcuts)
+14. [Help and tours](#help-and-tours)
+15. [Screenshot mode](#screenshot-mode)
+16. [Known limitations](#known-limitations)
 
 ## Basic rules
 
@@ -1256,6 +1257,63 @@ a quality figure (the comb contrast) and says `WEAK / IMPLAUSIBLE`, with the rea
 the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `sa ofdm adp`
 / `ofdm channels` without `--lu` / `--lg` (and without OFDM parameters in the file) run Find
 CT first and use its best candidate. All heavy work runs in background jobs.
+
+## Auto-classifier
+
+`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+report on a selection: what kind of signal it probably is, with the main parameters, so you
+know which module to open next. It is a first look, not a verdict: the confidence says how
+far to trust it, and every class lists the evidence behind it.
+
+```sh
+sa classify rec.wav                         # automatic segment and band
+sa classify rec.wav --t 10:40 --f 1500:2300 # your V and H markers
+sa classify rec.wav --json                  # everything, with the feature vector
+```
+
+**Selection.** Without `--t` / `--f` the classifier picks the band of the strongest signal
+(the occupied band in the averaged spectrum; a narrow signal inside the noise of a receiver's
+passband is found by a second look inside it) and the most active stretch of at most 30 s
+(`--max-segment`), skipping silence and a steady-tone lead-in. It prints what it chose. Your
+markers always win; with two signals in the band, give the band of the one you want.
+
+**Report.** The top line is the most probable class and its confidence, e.g.
+`Class: PSK-8 (0.82)`. Then the parameters: occupied bandwidth (−3 dB, −10 dB, 99 %), the band
+edges, Br (with ADP's confidence), the carrier or the tones (count, spacing, shift, h), n-Ary,
+the OFDM numerology (N, Δf, symbol rate, LU / LG), the PRF or the chirp rate. Then every class
+with some support, best first, with the evidence (which tool said what), the tools that were
+not run and why, and the time each stage took.
+
+| Class | What it rests on |
+|---|---|
+| Noise / no signal | nothing above the noise floor and no tool found any structure |
+| CW / carrier | one line holds most of the power |
+| Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
+| FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
+| MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope |
+| QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
+| CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
+| Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
+| Pulsed / radar | ADP's pulse-train PRF, short pulses with a low duty, or linear frequency sweeps (chirps) |
+| Noise-like / spread | a flat band with a Gaussian envelope, no lines, no clock, no CP |
+| Unknown | the best class has a confidence below 0.3: weak or contradictory evidence |
+
+**How it decides.** It is a set of written rules, not a trained model. Cheap features come
+first: the averaged spectrum (noise floor, in-band SNR, active band, flatness, lines) and the
+analytic signal of the band (envelope kurtosis of short blocks, so fading does not count: 1 for a constant envelope, 2 for noise or
+OFDM; on/off duty; level spread; sweeps of the frequency centroid). The heavy tools run only
+where they are relevant: ADP always; X^N `--auto` for a single-carrier hump; AOF for a
+near-constant envelope; Find CT and ADP for OFDM for a wide, Gaussian-like band without
+lines; pseudo-OFDM for a comb. Each class gets a support from its defining evidence; classes
+that rest on the absence of structure (noise-like, analog) never get much. A strong rival
+lowers the confidence (less when the two are related, as FSK-2 and MSK).
+
+**Confidence.** As for ADP, a wrong answer should stay at or below about 0.45; more needs a
+specific confirmation (a clear X^N line with ADP's Br, two AOF tones with a clock, a reliable
+CP triangle, a pulse train). Below 0.3 the answer is "unknown". Treat 0.3–0.5 as a hint to
+check with the module itself. Scrambled voice, mixed signals and very short or weak
+fragments are the usual reasons for a low confidence.
 
 ## Signal generator
 
