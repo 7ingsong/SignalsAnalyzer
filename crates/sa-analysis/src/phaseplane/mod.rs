@@ -811,6 +811,36 @@ pub const CARRIER_LOCK_THRESHOLD: f64 = 0.4;
 pub const CLOCK_LOCK_THRESHOLD_DB: f64 = 2.0;
 /// The decision-directed MER must exceed the noise baseline by this much for a lock (dB).
 pub const LOCK_MER_MARGIN_DB: f64 = 3.0;
+/// QAM lock needs resolved clusters: at least this share of the symbols within `d_min/4` of
+/// their decided point ([`DemodStats::cluster`]). Circular Gaussian noise of total variance
+/// `Es/MER` around each point gives `P(|n| < r) = 1 − exp(−r²·MER/Es)` with `r = d_min/4`:
+/// 0.4 is reached at a MER of ≈ 13.1 dB (QAM-16, `r²/Es = 1/40`) and 16.1 dB (QAM-32,
+/// `1/80`), about 4 dB under their BER 1e-2 operating points (QAM-16 17 dB, where it reads
+/// ≈ 0.71). On Gaussian clusters the test therefore is an effective MER floor (QAM-16
+/// 13.1 dB, QAM-32 16.1 dB), not a detector of a ring's shape; it rejects a smeared
+/// constellation because its spread inside the decision cells (evenly spread points read
+/// π/16 ≈ 0.2) is that of a low MER, while the decision-directed MER, folded into the cells,
+/// reads higher. An HF QAM-32 burst with frequency-selective fading: MER 15.4 dB, "locked"
+/// by the other tests, clusters 0.22…0.24 (Gaussian clusters of that MER: 0.35); its locked
+/// short burst: 0.64…0.67. QAM-64 uses [`CLUSTER_LOCK_THRESHOLD_QAM64`]
+/// ([`cluster_lock_threshold`]). PSK keeps its angle metric (`cos(S·φ)` already is a
+/// cluster test in angle).
+pub const CLUSTER_LOCK_THRESHOLD: f64 = 0.4;
+/// [`CLUSTER_LOCK_THRESHOLD`] of QAM-64 (`r²/Es = 1/168`): 0.4 would need a MER of 19.3 dB,
+/// only 3.7 dB under its operating point (23 dB, ≈ 0.70), and the Fast PLL loses ≈ 2 dB
+/// there (Es/N0 21 dB: MER 18.7 dB, 0.375 measured). 0.3 needs 17.8 dB (≈ 5 dB under the
+/// operating point): the MER floor of QAM-64, 0.1 above evenly spread points (≈ 0.2).
+pub const CLUSTER_LOCK_THRESHOLD_QAM64: f64 = 0.3;
+
+/// The cluster share a QAM of `kind` needs for a carrier lock ([`DemodStats::cluster`]);
+/// 0 for PSK (no cluster test).
+pub fn cluster_lock_threshold(kind: ConstellationKind) -> f64 {
+    match kind {
+        ConstellationKind::Qam64 => CLUSTER_LOCK_THRESHOLD_QAM64,
+        k if k.is_qam() => CLUSTER_LOCK_THRESHOLD,
+        _ => 0.0,
+    }
+}
 
 /// 2nd-order loop gains `(proportional, integral)` for `B_n·T` and damping 0.707 with a
 /// detector gain of 1 (Gardner / Lindsey).
@@ -933,6 +963,11 @@ pub struct SymbolSync {
     pub track: Vec<TrackPoint>,
     /// Running sums for the final statistics: (err², ref², n) after `stats_from`.
     sums: (f64, f64, usize),
+    /// Symbols (after `stats_from`) within a quarter of the minimum point distance of their
+    /// decision ([`DemodStats::cluster`]).
+    near: usize,
+    /// Squared radius of the cluster test, `(d_min/4)²`.
+    near_r2: f32,
     stats_from: usize,
     period_sum: (f64, usize),
     rot: f32,
@@ -947,6 +982,7 @@ impl SymbolSync {
     pub fn new(p: &DemodParams, out_rate: f64, carrier0: f64) -> SymbolSync {
         let sps = out_rate / p.br;
         let c = p.constellation();
+        let near_r2 = (c.min_distance() / 4.0).powi(2);
         let mut s = SymbolSync {
             p: *p,
             c,
@@ -988,6 +1024,8 @@ impl SymbolSync {
             pass_starts: Vec::new(),
             track: Vec::new(),
             sums: (0.0, 0.0, 0),
+            near: 0,
+            near_r2,
             stats_from: 0,
             period_sum: (0.0, 0),
             rot: (p.phase_offset_deg.to_radians()) as f32,
@@ -1477,6 +1515,9 @@ impl SymbolSync {
                 self.sums.0 += f64::from(es);
                 self.sums.1 += f64::from(a.norm_sqr());
                 self.sums.2 += 1;
+                if es < self.near_r2 {
+                    self.near += 1;
+                }
             }
         }
         // Carrier loop.
@@ -1655,10 +1696,21 @@ impl SymbolSync {
         // The carrier lamp also needs the clock: with the timing lost the decision-directed
         // metric can stay above its threshold while few symbols are right (QAM-64, strong
         // Doppler with a large carrier error).
+        let cluster = if n > 0 {
+            self.near as f64 / n as f64
+        } else {
+            f64::NAN
+        };
+        // QAM also needs resolved clusters: the S-fold phase metric of a dense constellation
+        // stays high (≈ 0.7) and the decision-directed MER above the noise baseline on a ring
+        // that a rotating carrier or frequency-selective fading has smeared over the decision
+        // cells (P-25, an HF QAM-32 burst with multipath read "locked" at MER 15.4 dB).
+        let resolved = !self.c.kind().is_qam() || cluster >= cluster_lock_threshold(self.c.kind());
         let carrier_locked = self.pll_on()
             && clock_locked
             && lock > CARRIER_LOCK_THRESHOLD
-            && mer >= base_mer + LOCK_MER_MARGIN_DB;
+            && mer >= base_mer + LOCK_MER_MARGIN_DB
+            && resolved;
         // Without lock the decision-directed MER is biased up by the geometry (QAM-64 on noise
         // reads ≈ 11.6 dB): report the smaller of it and the decision-free M2M4 estimate.
         // Without lock and without a significant decision-free signal power (or at its floor)
@@ -1697,6 +1749,7 @@ impl SymbolSync {
             final_carrier_hz: self.carrier0 + self.omega * final_br / TAU,
             final_br,
             afc_offset_hz: self.afc_offset,
+            cluster,
         }
     }
 
@@ -1730,7 +1783,8 @@ pub struct DemodStats {
     /// (1 = locked, ≈ 0 = noise or rotating).
     pub carrier_lock: f64,
     /// Carrier locked: `carrier_lock > 0.4`, the MER at least 3 dB above its noise baseline
-    /// ([`noise_baseline`]) and the clock locked.
+    /// ([`noise_baseline`]), the clock locked and, for QAM, resolved clusters
+    /// (`cluster ≥` [`cluster_lock_threshold`]: 0.4, QAM-64 0.3).
     pub carrier_locked: bool,
     /// Clock lock metric: error of the half-symbol-shifted samples over the error at the
     /// strobes, dB.
@@ -1743,6 +1797,12 @@ pub struct DemodStats {
     pub final_br: f64,
     /// Carrier offset found by the AFC, Hz.
     pub afc_offset_hz: Option<f64>,
+    /// Cluster test (P-25): share of the symbols (after the first quarter) within a quarter
+    /// of the minimum point distance of their decided point. Resolved clusters read ≈ 0.6…0.9
+    /// at the lock operating points; points spread evenly over the decision cells (a ring
+    /// smeared by a rotating carrier or by frequency-selective fading) read ≈ π/16 ≈ 0.2.
+    /// NaN without symbols.
+    pub cluster: f64,
 }
 
 /// Result of the OQPSK detection (P-22).
@@ -2495,5 +2555,176 @@ mod tests {
         // The symbols' frequency estimate is the tracked carrier.
         let last = r.symbols.last().unwrap();
         assert!((f64::from(last.freq_hz) - 1800.0).abs() < 1.0);
+    }
+
+    /// Complex QAM-32 at 24 kHz, 9600 Bd, carrier −433.6 Hz, RRC 0.35, 0.5 s; `imp(i, z)`
+    /// impairs sample `i` (`z` the clean signal), then AWGN at `snr` dB over the band.
+    fn qam32_burst(snr: f64, imp: impl Fn(usize, &[Complex32]) -> Complex32) -> Signal {
+        qam_burst(sa_gen::Constellation::Qam32, snr, imp)
+    }
+
+    /// [`qam32_burst`] of another constellation. `snr` is over the full 24 kHz: Es/N0 is
+    /// 10·log10(24000/9600) ≈ 4.0 dB higher.
+    fn qam_burst(
+        constellation: sa_gen::Constellation,
+        snr: f64,
+        imp: impl Fn(usize, &[Complex32]) -> Complex32,
+    ) -> Signal {
+        let sr = 24_000.0;
+        let n = 12_000;
+        let x = sa_gen::shaped(&sa_gen::ShapedParams {
+            constellation,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: -433.6,
+            baud: 9600.0,
+            len: n,
+            amp: 0.3,
+            complex: true,
+            seed: 5,
+        });
+        let Samples::Complex(z) = &x else {
+            panic!("complex")
+        };
+        let y: Vec<Complex32> = (0..n).map(|i| imp(i, z)).collect();
+        Signal::new(
+            sa_gen::add_awgn(&Samples::Complex(y.into()), snr, 6),
+            sr,
+            "q32",
+        )
+    }
+
+    fn qam32_params(pll: PllSpeed) -> DemodParams {
+        DemodParams {
+            carrier: -433.6,
+            br: 9600.0,
+            kind: ConstellationKind::Qam32,
+            pll,
+            ..DemodParams::default()
+        }
+    }
+
+    /// The lock decision without the cluster test (the rule before P-25's fix).
+    fn old_lock(st: &DemodStats, c: &Constellation) -> bool {
+        st.clock_locked
+            && st.carrier_lock > CARRIER_LOCK_THRESHOLD
+            && st.mer_dd_db >= noise_baseline(c).1 + LOCK_MER_MARGIN_DB
+    }
+
+    /// P-25: a clean QAM-32 at 20 dB is locked with resolved clusters (the PLL speeds of the
+    /// CLI and the app).
+    #[test]
+    fn clean_qam32_is_locked_with_resolved_clusters() {
+        let s = qam32_burst(20.0, |i, z| z[i]);
+        for pll in [PllSpeed::Medium, PllSpeed::Fast] {
+            let dp = qam32_params(pll);
+            let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+            let st = r.stats;
+            println!("clean {pll:?}: {st:?}");
+            assert!(st.carrier_locked && st.clock_locked, "{pll:?}: {st:?}");
+            assert!(st.cluster > 0.6, "{pll:?}: {st:?}");
+            assert!((st.final_carrier_hz + 433.6).abs() < 2.0, "{st:?}");
+        }
+    }
+
+    /// P-25: QAM-64 at Es/N0 ≈ 21 dB (and QAM-16 at ≈ 15 dB) still locks with the cluster
+    /// test at both PLL speeds (Gaussian clusters at that MER: 0.53 / 0.54; the Fast PLL
+    /// loses ≈ 2 dB on QAM-64: 0.375, under 0.4, hence [`CLUSTER_LOCK_THRESHOLD_QAM64`]).
+    #[test]
+    fn qam64_near_its_operating_point_is_locked() {
+        for (c, kind, esn0) in [
+            (sa_gen::Constellation::Qam64, ConstellationKind::Qam64, 21.0),
+            (sa_gen::Constellation::Qam16, ConstellationKind::Qam16, 15.0),
+        ] {
+            let s = qam_burst(c, esn0 - 4.0, |i, z| z[i]);
+            for pll in [PllSpeed::Medium, PllSpeed::Fast] {
+                let dp = DemodParams {
+                    kind,
+                    ..qam32_params(pll)
+                };
+                let r = demodulate(&s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+                let st = r.stats;
+                println!(
+                    "{kind:?} Es/N0 {esn0} {pll:?}: cluster {:.3} {st:?}",
+                    st.cluster
+                );
+                assert!(
+                    st.carrier_locked && st.clock_locked,
+                    "{kind:?} {pll:?}: {st:?}"
+                );
+            }
+        }
+        // Its lower threshold still rejects a QAM-64 smeared by the carrier walk of
+        // `smeared_qam32_is_not_locked`.
+        let wander = qam_burst(sa_gen::Constellation::Qam64, 25.0, |i, z| {
+            let t = i as f64 / 24_000.0;
+            let ph = 0.9 * ((TAU * 20.0 * t).sin() + (TAU * 54.0 * t + 1.0).sin());
+            z[i] * Complex32::from_polar(1.0, ph as f32)
+        });
+        for pll in [PllSpeed::Medium, PllSpeed::Fast] {
+            let dp = DemodParams {
+                kind: ConstellationKind::Qam64,
+                ..qam32_params(pll)
+            };
+            let st = demodulate(&wander, &Selection::default(), &dp, &sa_dsp::no_progress)
+                .unwrap()
+                .stats;
+            println!("QAM-64 wander {pll:?}: cluster {:.3} {st:?}", st.cluster);
+            assert!(!st.carrier_locked, "{pll:?}: {st:?}");
+            assert!(st.cluster < CLUSTER_LOCK_THRESHOLD_QAM64, "{pll:?}: {st:?}");
+        }
+    }
+
+    /// P-25: strong frequency-selective two-path fading (an echo of 0.9 two symbols late
+    /// whose phase turns at 3 Hz: a notch sweeping the band) or a carrier walk the loops
+    /// cannot follow (up to ±1.8 rad of phase at 20 and 54 Hz) smears QAM-32 over the
+    /// decision cells. On the walk the phase metric, the decision-directed MER and the clock
+    /// pass (the old rule said "locked" at both PLL speeds, clusters 0.28 / 0.36); the cluster
+    /// test does not. (The echo loses the clock as well.)
+    #[test]
+    fn smeared_qam32_is_not_locked() {
+        let echo = qam32_burst(25.0, |i, z| {
+            let d = 5; // two symbols at 2.5 samples per symbol
+            let g = Complex32::from_polar(0.9, (TAU * 3.0 * i as f64 / 24_000.0) as f32);
+            if i >= d { z[i] + z[i - d] * g } else { z[i] }
+        });
+        let wander = qam32_burst(25.0, |i, z| {
+            let t = i as f64 / 24_000.0;
+            let ph = 0.9 * ((TAU * 20.0 * t).sin() + (TAU * 54.0 * t + 1.0).sin());
+            z[i] * Complex32::from_polar(1.0, ph as f32)
+        });
+        let c = Constellation::new(ConstellationKind::Qam32, 4);
+        let mut old_said_locked = 0;
+        for (name, s) in [("echo", &echo), ("wander", &wander)] {
+            for pll in [PllSpeed::Medium, PllSpeed::Fast] {
+                let dp = qam32_params(pll);
+                let r = demodulate(s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
+                let st = r.stats;
+                println!("{name} {pll:?}: old lock {}, {st:?}", old_lock(&st, &c));
+                old_said_locked += usize::from(old_lock(&st, &c));
+                assert!(!st.carrier_locked, "{name} {pll:?}: {st:?}");
+                assert!(
+                    st.cluster < CLUSTER_LOCK_THRESHOLD,
+                    "{name} {pll:?}: {st:?}"
+                );
+            }
+        }
+        assert!(
+            old_said_locked >= 2,
+            "the walk must exercise the old false lock"
+        );
+    }
+
+    /// The cluster radius is a quarter of the minimum point distance (unit-power
+    /// constellations): QAM-16 2/√10, cross QAM-32 2/√20, QAM-64 2/√42, PSK-n 2·sin(π/n).
+    #[test]
+    fn min_distance_of_the_constellations() {
+        let d = |k, n| Constellation::new(k, n).min_distance();
+        assert!((d(ConstellationKind::Qam16, 4) - 2.0 / 10f32.sqrt()).abs() < 1e-5);
+        assert!((d(ConstellationKind::Qam32, 4) - 2.0 / 20f32.sqrt()).abs() < 1e-5);
+        assert!((d(ConstellationKind::Qam64, 4) - 2.0 / 42f32.sqrt()).abs() < 1e-5);
+        let p8 = 2.0 * (std::f32::consts::PI / 8.0).sin();
+        assert!((d(ConstellationKind::Psk, 8) - p8).abs() < 1e-5);
+        assert_eq!(d(ConstellationKind::Psk, 1), 2.0);
     }
 }

@@ -2093,6 +2093,13 @@ impl PhasePlaneWin {
                     st.clock_lock_db,
                     st.symbols
                 );
+                // QAM: the cluster test of the lock (P-25).
+                if r.constellation.kind().is_qam() && st.cluster.is_finite() {
+                    t.push_str(&format!("\nclusters {:.2}", st.cluster));
+                    if st.cluster < phaseplane::cluster_lock_threshold(r.constellation.kind()) {
+                        t.push_str(" (not resolved)");
+                    }
+                }
                 if let Some(f) = st.afc_offset_hz {
                     t.push_str(&format!("\nAFC {} Hz", fmt_freq_signed(f, HZ_DEC_FINE)));
                 }

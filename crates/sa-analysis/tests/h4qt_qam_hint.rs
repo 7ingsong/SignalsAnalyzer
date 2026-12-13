@@ -206,9 +206,16 @@ fn check_consistency(a: &AutoHarmonics, what: &str) {
             "evidence without a QAM line: {what}"
         );
     }
-    // The line suggests QAM only at N = 4 or N = 12.
+    // The line suggests QAM only at N = 4 or N = 12, or (H-4 rule 6) coincident weak lines
+    // of two or more multiples of 4, reported at the most precise of them.
     if a.qam_line {
-        assert!(matches!(a.order, Some(4 | 12)), "{what}");
+        match &a.agreement {
+            Some(g) => {
+                assert!(g.qam && g.fitting.len() >= 2, "{what}");
+                assert!(a.order.is_some_and(|n| n % 4 == 0), "{what}");
+            }
+            None => assert!(matches!(a.order, Some(4 | 12)), "{what}"),
+        }
         assert_eq!(a.n_ary, Some(4), "{what}");
     }
     if let Some(e) = a.qam_evidence {
@@ -232,10 +239,22 @@ fn check_consistency(a: &AutoHarmonics, what: &str) {
             );
         }
     }
-    // The note follows the hint; the X^12 note only at order 12.
-    match (a.qam_hint, a.order) {
-        (true, Some(12)) => assert_eq!(a.qam_note(), " (first line at X^12: probably QAM)"),
-        (true, _) => assert_eq!(a.qam_note(), " (weak line: probably QAM)"),
+    // The note follows the hint; the X^12 note only at order 12; coincident lines name their
+    // orders.
+    match (&a.agreement, a.qam_hint, a.order) {
+        (Some(g), true, _) => assert_eq!(
+            a.qam_note(),
+            format!(" ({} lines agree: probably QAM-16/32/64)", g.label())
+        ),
+        (Some(g), false, _) => assert!(
+            a.qam_note()
+                .starts_with(&format!(" ({} lines agree", g.label())),
+            "{what}"
+        ),
+        (None, true, Some(12)) => {
+            assert_eq!(a.qam_note(), " (first line at X^12: probably QAM)")
+        }
+        (None, true, _) => assert_eq!(a.qam_note(), " (weak line: probably QAM)"),
         _ => assert_eq!(a.qam_note(), "", "{what}"),
     }
     // X^12 without QAM evidence is at most Low.
@@ -763,7 +782,9 @@ fn nan_samples_do_not_panic_or_fake_the_note() {
         assert!(a.qam_hint, "{what}");
         let e = a.qam_evidence.unwrap();
         assert!(e.k4.is_finite() && e.llr.is_finite(), "{what}");
-        assert!(dt < 120.0, "NaN {name}: {dt} s");
+        // A hang bound, not a speed test: alone 0.5 s per case (debug); a loaded machine running
+        // the whole binary in parallel took 139–195 s.
+        assert!(dt < 300.0, "NaN {name}: {dt} s");
     }
 }
 

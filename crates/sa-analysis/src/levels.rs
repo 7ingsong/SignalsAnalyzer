@@ -34,6 +34,19 @@
 //!    the occupied values. [`histogram`] gives the distribution of the visible levels for the
 //!    colour control. HRes (`sa_dsp::hres`) is a display post-process: the levels are taken
 //!    from the plain tiles, so toggling it keeps Top and the range.
+//! 6. **Quiet recordings** (S-8): near SA's 0 dB the scale is not logarithmic —
+//!    `20·log10(x + 1) ≈ 8.7·x` for an amplitude `x` (in 16-bit steps) well below 1 — so a
+//!    recording at −90 dBFS has its noise floor at ≈ 0.1 dB and its signals at 2–4 dB, and
+//!    "median + 35 dB" put Top at ≈ 35 dB with everything in the darkest tenth of the palette
+//!    (bursts invisible). With the median below [`LINEAR_FLOOR_DB`]`.1` the rules are applied
+//!    to the amplitude over SA's "+1" instead ([`amp_db`]: `20·log10(10^(L/20) − 1)`, a true
+//!    log scale) and mapped back ([`sa_of_amp_db`]): Top = the high percentile +
+//!    [`QUIET_HEADROOM_DB`], at least the floor + 35 dB, and Bottom 6 dB below the floor (in
+//!    amplitude), so the floor is dark and the signals fill the palette (with a fixed Image
+//!    the palette starts at that Bottom, [`auto_top_sa`]). Below [`LINEAR_FLOOR_DB`]`.0` only that rule
+//!    counts, above [`LINEAR_FLOOR_DB`]`.1` only the plain one (normal recordings keep their
+//!    levels exactly), in between they are blended (smoothstep), so Top never jumps. An
+//!    all-silent view (median 0 dB) keeps the plain rule.
 //!
 //! The UI recomputes it only when the view (range / parameters) changed and the tiles of the
 //! new view are complete, with a hysteresis of [`HYSTERESIS_DB`], so the picture does not
@@ -345,8 +358,31 @@ pub fn with_hysteresis(current: Option<f32>, new: f32) -> f32 {
     }
 }
 
-/// SA levels below this (dB) are SA's floor (less than ≈ 1.4 16-bit steps per bin): an empty
-/// band (step 5).
+/// Share of the palette's range below which a change of Top is ignored
+/// ([`hysteresis_db`]).
+pub const HYSTERESIS_SHARE: f32 = 0.1;
+
+/// Hysteresis for a palette of `range_db`: [`HYSTERESIS_DB`], at most [`HYSTERESIS_SHARE`] of
+/// the range. A quiet recording's Auto range is ≈ 4 dB (step 6): 1.5 dB of a stale Top while
+/// panning would be 40 % of the palette and saturate the bursts.
+pub fn hysteresis_db(range_db: f32) -> f32 {
+    if range_db.is_finite() && range_db > 0.0 {
+        HYSTERESIS_DB.min(HYSTERESIS_SHARE * range_db)
+    } else {
+        HYSTERESIS_DB
+    }
+}
+
+/// [`with_hysteresis`] for a palette of `range_db` ([`hysteresis_db`]).
+pub fn with_hysteresis_in(current: Option<f32>, new: f32, range_db: f32) -> f32 {
+    match current {
+        Some(c) if (c - new).abs() < hysteresis_db(range_db) => c,
+        _ => new,
+    }
+}
+
+/// SA levels below this (dB) are SA's floor (an amplitude under ≈ 0.41 16-bit steps per bin,
+/// `10^(3/20) − 1`): an empty band (step 5).
 pub const EMPTY_FLOOR_DB: f32 = 3.0;
 /// Signals this far above an empty band's floor make it "empty" rather than a quiet view.
 pub const EMPTY_SIGNAL_DB: f32 = 30.0;
@@ -395,7 +431,88 @@ pub fn auto_levels(s: &LevelStats) -> (f32, f32) {
         .max(s.median_db + MIN_ABOVE_FLOOR_DB)
         .min(s.median_db + rmax - FLOOR_MARGIN_DB);
     let range = (top - s.median_db + FLOOR_MARGIN_DB).clamp(rmin, rmax);
-    (top, range)
+    let Some(w) = quiet_weight(s) else {
+        return (top, range);
+    };
+    // Quiet recording (step 6): the same rules on the amplitude scale.
+    let (qt, qb) = quiet_levels(s, None);
+    (lerp(qt, top, w), lerp(qt - qb, range, w))
+}
+
+/// [`auto_top_db`] on SA's scale (the colour control's Auto with a fixed range `image_db`):
+/// the same rule, with step 6 for quiet recordings (the palette from 6 dB below the floor in
+/// amplitude, Top = that Bottom + `image_db`).
+pub fn auto_top_sa(s: &LevelStats, image_db: f32) -> f32 {
+    let top = auto_top_rule(s, image_db);
+    match quiet_weight(s) {
+        Some(w) => lerp(quiet_levels(s, Some(image_db)).0, top, w),
+        None => top,
+    }
+}
+
+/// SA levels (dB) of a view's median below this are quiet (step 6): `.0` — only the
+/// amplitude rule, `.1` — only the plain rule; blended in between. 0.5 dB is a noise
+/// amplitude of ≈ 0.06 16-bit steps per bin (a recording at −90 dBFS reads ≈ 0.1 dB);
+/// [`EMPTY_FLOOR_DB`] (3 dB, ≈ 0.4 steps) is SA's floor, above which nothing changes (a
+/// 16-bit recording with −60 dBFS of noise reads ≈ 3.5 dB at SizeFFT 1024).
+pub const LINEAR_FLOOR_DB: (f32, f32) = (0.5, EMPTY_FLOOR_DB);
+
+/// Headroom above the high percentile in the amplitude rule (dB of amplitude, step 6). Near
+/// SA's 0 dB the palette is linear in amplitude: 1 dB puts the 99.5th percentile at ≈ 89 %
+/// of it, as [`HEADROOM_DB`] does on a 50 dB log palette (5 dB of amplitude would leave the
+/// top 44 % of the palette empty).
+pub const QUIET_HEADROOM_DB: f32 = 1.0;
+
+/// Amplitude (dB re one 16-bit step) of SA level `l`: `20·log10(10^(l/20) − 1)` (the
+/// inverse of SA's "+1"); −∞ for `l ≤ 0`.
+pub fn amp_db(l: f32) -> f64 {
+    let a = 10f64.powf(f64::from(l) / 20.0) - 1.0;
+    if a > 0.0 {
+        20.0 * a.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// SA level of amplitude `x` dB (re one 16-bit step): `20·log10(10^(x/20) + 1)`.
+pub fn sa_of_amp_db(x: f64) -> f32 {
+    (20.0 * (10f64.powf(x / 20.0) + 1.0).log10()) as f32
+}
+
+fn lerp(a: f32, b: f32, w: f32) -> f32 {
+    a + (b - a) * w
+}
+
+/// Weight of the plain rule (0 = only the amplitude rule) for a quiet view, `None` for a
+/// normal one (median at or above [`LINEAR_FLOOR_DB`]`.1`) or an all-silent one (median 0).
+fn quiet_weight(s: &LevelStats) -> Option<f32> {
+    let (a, b) = LINEAR_FLOOR_DB;
+    let m = s.median_db;
+    if !(m > 0.0 && m < b && s.high_db.is_finite()) {
+        return None;
+    }
+    let t = ((m - a) / (b - a)).clamp(0.0, 1.0);
+    Some(t * t * (3.0 - 2.0 * t))
+}
+
+/// `(top, bottom)` of the amplitude rule (step 6). With a fixed range `image` the palette
+/// starts at that Bottom: Top = Bottom + range. (A Top under it would lift the noise into
+/// the palette — with Image 4 and Top 2 the floor sat at half of it —, one above it would
+/// push the floor below the bottom, the plain rule's upper bound.)
+fn quiet_levels(s: &LevelStats, image: Option<f32>) -> (f32, f32) {
+    let (_, rmax) = AUTO_RANGE_DB;
+    let m = s.median_db;
+    let xm = amp_db(m);
+    let xh = amp_db(s.high_db.max(m));
+    let bottom = sa_of_amp_db(xm - f64::from(FLOOR_MARGIN_DB));
+    if let Some(r) = image {
+        return (bottom + r.max(1.0), bottom);
+    }
+    let lo = sa_of_amp_db(xm + f64::from(MIN_ABOVE_FLOOR_DB));
+    let top = sa_of_amp_db(xh + f64::from(QUIET_HEADROOM_DB))
+        .max(lo)
+        .min(m + rmax - FLOOR_MARGIN_DB);
+    (top, bottom.max(top - rmax))
 }
 
 /// Histogram of levels (dB) for the colour control.
@@ -453,6 +570,7 @@ pub fn histogram(vals: &[f32], bin_db: f32) -> Option<Histogram> {
 mod tests {
     use super::*;
     use crate::sonogram::TileKey;
+    use sa_core::Samples;
 
     fn tile(cols: usize, bins: usize, f: impl Fn(usize, usize) -> f32) -> Arc<Tile> {
         let mut data = Vec::with_capacity(cols * bins);
@@ -722,6 +840,13 @@ mod tests {
         assert_eq!(with_hysteresis(None, -40.0), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -40.9), -40.0);
         assert_eq!(with_hysteresis(Some(-40.0), -42.0), -42.0);
+        // Scaled with the palette: 1.5 dB from a 15 dB range up, 10 % of a narrower one.
+        assert_eq!(hysteresis_db(50.0), HYSTERESIS_DB);
+        assert!((hysteresis_db(4.0) - 0.4).abs() < 1e-6);
+        assert_eq!(hysteresis_db(f32::NAN), HYSTERESIS_DB);
+        assert_eq!(with_hysteresis_in(Some(-40.0), -40.9, 50.0), -40.0);
+        assert_eq!(with_hysteresis_in(Some(4.2), 4.0, 4.0), 4.2);
+        assert_eq!(with_hysteresis_in(Some(4.2), 3.7, 4.0), 3.7);
     }
 
     /// SA levels: silence is dropped, the strong values map 1:1 in dB, the automatic levels
@@ -756,12 +881,179 @@ mod tests {
         let st = stats_sa(vec![30.0; 100]).unwrap();
         assert_eq!(auto_levels(&st), (65.0, 41.0));
         // A huge carrier: range capped at 120 dB, Top comes down so the floor stays visible.
-        let mut v = vec![0.5f32; 990];
+        // (The floor was 0.5 dB here before S-8's quiet rule; a floor below SA's 3 dB is a
+        // quiet view now, whose Bottom stays at ≥ 0 dB, below.)
+        let mut v = vec![3.0f32; 990];
         v.extend(std::iter::repeat_n(300.0f32, 10));
         let st = stats_of(v).unwrap();
         let (top, range) = auto_levels(&st);
         assert_eq!(range, 120.0);
-        assert!((top - (0.5 + 114.0)).abs() < 1e-3);
+        assert!((top - (3.0 + 114.0)).abs() < 1e-3);
+        // The same on a quiet floor (0.5 dB): Top still capped, Bottom not below SA's 0 dB
+        // (nothing reads less), the floor just above it.
+        let mut v = vec![0.5f32; 990];
+        v.extend(std::iter::repeat_n(300.0f32, 10));
+        let st = stats_of(v).unwrap();
+        let (top, range) = auto_levels(&st);
+        assert!((top - (0.5 + 114.0)).abs() < 1e-3, "{top}");
+        assert!(top - range >= 0.0 && top - range < 0.5, "{top} {range}");
+    }
+
+    /// A quiet I/Q recording (S-8): noise at −105 dBFS, QAM-32 bursts at −82 dBFS (≈ 25 dB
+    /// over the noise in their band; total RMS ≈ −90 dBFS). On SA's scale the floor reads
+    /// ≈ 0.03 dB and the bursts ≈ 0.5–2 dB; the plain rule (median + 35 dB) put Top at
+    /// ≈ 35 dB and the bursts in the darkest tenth of the palette. Auto must put the bursts well inside the palette and
+    /// keep the noise dark, in both the automatic range and a fixed Image.
+    #[test]
+    fn quiet_recording_shows_bursts() {
+        let (sr, br, fc) = (24_000.0, 9600.0, -433.6);
+        let n = 10 * 24_000;
+        let noise = sa_gen::white_noise(n, 10f64.powf(-105.0 / 20.0), true, 7);
+        let burst = sa_gen::shaped(&sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam32,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: fc,
+            baud: br,
+            len: n,
+            amp: 1.0,
+            complex: true,
+            seed: 3,
+        });
+        let (Samples::Complex(nz), Samples::Complex(b)) = (&noise, &burst) else {
+            panic!("complex");
+        };
+        let b_rms = (b.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / n as f64).sqrt();
+        let g = (10f64.powf(-82.0 / 20.0) / b_rms) as f32;
+        let on = |i: usize| {
+            (4 * 24_000..(4 * 24_000 + 12_000)).contains(&i)
+                || (7 * 24_000..8 * 24_000).contains(&i)
+        };
+        let x: Vec<sa_core::Complex32> = (0..n)
+            .map(|i| if on(i) { nz[i] + b[i] * g } else { nz[i] })
+            .collect();
+        let x = Samples::Complex(x.into());
+        let p = sa_dsp::StftParams {
+            fft_size: 1024,
+            hop: 512,
+            window: sa_dsp::WindowKind::Kaiser { beta: 8.0 },
+        };
+        let kind = sa_core::SignalKind::Complex;
+        let stft = sa_dsp::Stft::new(p, kind).unwrap();
+        let spec = stft.compute_all(&x, 1);
+        let k = sa_dsp::level::sa_level_k(&p, kind) as f32;
+        let sa: Vec<f32> = spec
+            .data
+            .iter()
+            .map(|&d| sa_dsp::level::sa_level(d, k))
+            .collect();
+        let st = stats_sa(sa_values(spec.data.clone(), k)).unwrap();
+        // Burst pixels (in time and band) and noise pixels (outside the bursts).
+        let (mut on_px, mut off_px) = (Vec::new(), Vec::new());
+        for c in 0..spec.cols {
+            let t = (c * p.hop + p.fft_size / 2) as f64 / sr;
+            let burst_t = (4.05..4.45).contains(&t) || (7.05..7.95).contains(&t);
+            let quiet_t = !(3.9..4.6).contains(&t) && !(6.9..8.1).contains(&t);
+            for kb in 0..spec.bins {
+                let f = p.bin_freq(kind, sr, kb);
+                let v = sa[c * spec.bins + kb];
+                if burst_t && (f - fc).abs() < 0.4 * br {
+                    on_px.push(v);
+                } else if quiet_t {
+                    off_px.push(v);
+                }
+            }
+        }
+        let med = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let (b_med, n_med) = (med(&mut on_px), med(&mut off_px));
+        assert!(st.median_db < 0.5 && b_med < 5.0, "{st:?} bursts {b_med}");
+        let pos = |v: f32, top: f32, range: f32| (v - (top - range)) / range;
+        // The old rule: the bursts in the darkest tenth (the bug).
+        let old_top = (st.high_db + HEADROOM_DB).max(st.median_db + MIN_ABOVE_FLOOR_DB);
+        let old_range = (old_top - st.median_db + FLOOR_MARGIN_DB).clamp(30.0, 120.0);
+        assert!(pos(b_med, old_top, old_range) < 0.2);
+        let (top, range) = auto_levels(&st);
+        println!(
+            "quiet: median {:.3} p99.5 {:.3}; bursts {b_med:.3}, noise {n_med:.3} -> Top \
+             {top:.2} range {range:.2} (old {old_top:.1}/{old_range:.1})",
+            st.median_db, st.high_db
+        );
+        let (pb, pn) = (pos(b_med, top, range), pos(n_med, top, range));
+        // The bursts' median pixel well inside the palette (≈ 1/3: a noise-like signal's
+        // median is ≈ 8 dB of amplitude under its 99.5th percentile), the noise at the bottom.
+        assert!((0.25..=0.9).contains(&pb), "bursts at {pb} of the palette");
+        assert!((0.0..0.05).contains(&pn), "noise at {pn} of the palette");
+        // A fixed Image (the Image box): the palette starts at the floor (noise dark), the
+        // bursts above it, higher than with the plain rule.
+        for image in [2.0f32, 4.0, 10.0] {
+            let top = auto_top_sa(&st, image);
+            let (pb, pn) = (pos(b_med, top, image), pos(n_med, top, image));
+            let old = pos(b_med, auto_top_db(&st, image), image);
+            println!("Image {image}: Top {top:.2}, bursts {pb:.3} (old {old:.3}), noise {pn:.3}");
+            assert!(pn < 0.02 && pb > pn + 0.04, "Image {image}: {pb} / {pn}");
+            assert!(pb > 0.1 * 4.0 / image, "Image {image}: bursts at {pb}");
+        }
+    }
+
+    /// The quiet rule is continuous in the median (no jump of Top while scrolling), equals the
+    /// plain rule from [`LINEAR_FLOOR_DB`]`.1` and keeps an all-silent view as before.
+    #[test]
+    fn quiet_rule_is_continuous_and_limited_to_quiet_views() {
+        let st = |m: f32, h: f32| LevelStats {
+            median_db: m,
+            high_db: h,
+            max_db: h,
+            samples: 1,
+        };
+        let plain = |s: &LevelStats| {
+            let top = (s.high_db + HEADROOM_DB)
+                .max(s.median_db + MIN_ABOVE_FLOOR_DB)
+                .min(s.median_db + 114.0);
+            (
+                top,
+                (top - s.median_db + FLOOR_MARGIN_DB).clamp(30.0, 120.0),
+            )
+        };
+        for (m, h) in [
+            (3.0, 5.0),
+            (3.5, 80.0),
+            (20.0, 22.0),
+            (60.0, 61.0),
+            (0.0, 0.0),
+        ] {
+            assert_eq!(auto_levels(&st(m, h)), plain(&st(m, h)), "{m} {h}");
+            assert_eq!(auto_top_sa(&st(m, h), 50.0), auto_top_db(&st(m, h), 50.0));
+        }
+        for lead in [0.5f32, 3.0, 30.0] {
+            let mut prev = auto_levels(&st(0.01, 0.01 + lead));
+            let mut prev_t = auto_top_sa(&st(0.01, 0.01 + lead), 40.0);
+            // Steps of 0.2 % of the median from 0.01 to 4 dB: Top and the range move by at
+            // most 1 % (plus 0.02 dB) per step.
+            let mut m = 0.01f32;
+            while m < 4.0 {
+                m *= 1.002;
+                let cur = auto_levels(&st(m, m + lead));
+                let t = auto_top_sa(&st(m, m + lead), 40.0);
+                let close = |a: f32, b: f32| (a - b).abs() < 0.02 + 0.01 * a.abs().max(b.abs());
+                assert!(
+                    close(cur.0, prev.0) && close(cur.1, prev.1),
+                    "m {m}: {prev:?} -> {cur:?}"
+                );
+                assert!(close(t, prev_t), "m {m}: {prev_t} -> {t}");
+                assert!(cur.0 > m && cur.0 - cur.1 < m, "m {m}: {cur:?}");
+                prev = cur;
+                prev_t = t;
+            }
+        }
+        // Amplitude <-> SA level round trip.
+        for l in [0.01f32, 0.5, 3.0, 20.0, 90.0] {
+            assert!((sa_of_amp_db(amp_db(l)) - l).abs() < 1e-3 * l.max(1.0));
+        }
+        assert_eq!(amp_db(0.0), f64::NEG_INFINITY);
+        assert_eq!(sa_of_amp_db(f64::NEG_INFINITY), 0.0);
     }
 
     #[test]

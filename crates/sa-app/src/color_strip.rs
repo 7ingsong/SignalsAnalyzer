@@ -38,8 +38,9 @@ pub const STRIP_GAP: f32 = 4.0;
 const AUTO_H: f32 = 18.0;
 /// Pick distance of a line (points).
 const PICK: f32 = 5.0;
-/// Range limits (dB).
-pub const RANGE_DB: (f32, f32) = (5.0, 200.0);
+/// Range limits (dB). Down to 1 dB: the Auto range of a quiet recording on SA's scale is
+/// ≈ 4 dB (S-8, as SA's Image 4), and dragging a line must not clamp it.
+pub const RANGE_DB: (f32, f32) = (1.0, 200.0);
 /// Level limits (dB).
 pub const LEVEL_DB: (f32, f32) = (-300.0, 100.0);
 
@@ -66,7 +67,7 @@ impl StripScale {
     pub const DB: StripScale = StripScale {
         range: RANGE_DB,
         level: LEVEL_DB,
-        span: (5.0, 1000.0),
+        span: (2.0, 1000.0),
         values: false,
         unit: 1.0,
         origin: 0.0,
@@ -153,7 +154,7 @@ impl StripAxis {
         (self.hi - self.lo) / height.max(1.0)
     }
 
-    /// Zoom by `factor` (> 1 zooms in) around `db`; the span stays within 5 … 1000 dB.
+    /// Zoom by `factor` (> 1 zooms in) around `db`; the span stays within 2 … 1000 dB.
     #[cfg(test)]
     pub fn zoom(&mut self, factor: f32, db: f32) {
         self.zoom_in(factor, db, StripScale::DB.span);
@@ -628,9 +629,9 @@ mod tests {
         // Top up 10: Bottom stays.
         let r = drag_to(&m, Grab::Top, 10.0);
         assert_eq!((r.top_db, r.bottom()), (90.0, 20.0));
-        // Top down to the minimum range (5 dB): stops at Bottom + 5.
+        // Top down to the minimum range (1 dB): stops at Bottom + 1.
         let r = drag_to(&m, Grab::Top, -100.0);
-        assert_eq!((r.top_db, r.range_db), (25.0, 5.0));
+        assert_eq!((r.top_db, r.range_db), (21.0, 1.0));
         // Bottom down 30: Top stays.
         let r = drag_to(&m, Grab::Bottom, -30.0);
         assert_eq!((r.top_db, r.range_db), (80.0, 90.0));

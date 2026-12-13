@@ -248,6 +248,20 @@ noise floor sits 6 dB above Bottom (30–120 dB); after choosing an Image value 
 automatic (kept below median + Image − 6 dB). It is recomputed when the view, SizeFFT, Shear,
 WinF or Image change (not on every frame). The bottom of the palette is Top − Image.
 
+**Quiet recordings.** SA's scale `20·log10(|X|/N + 1)` is not logarithmic near 0 dB: a
+recording at about −90 dBFS has its noise floor at about 0.1 dB and its signals at 1–4 dB, and
+"median + 35 dB" put Top at 35 dB with everything drawn dark blue. When the median is below
+3 dB (less than about half a 16-bit step of noise per bin) the same rules are applied to the
+amplitude over SA's "+1": Top = the 99.5th percentile + 1 dB (at least the floor + 35 dB) and
+Bottom 6 dB below the floor, both in amplitude (the palette is then linear in amplitude, so
+1 dB of headroom puts the 99.5th percentile at about 89 % of it, as 5 dB do on a 50 dB log
+palette). With a fixed Image the palette starts at that Bottom. Such a recording then opens
+at about Top 4 dB, Image 4 dB: the noise is dark and the bursts fill the palette. Between
+0.5 and 3 dB the two rules are blended, so the level does not jump while scrolling; above
+3 dB nothing changed. The same applies with a fixed Image, to the file preview and in
+`sa sonogram`. The colour strip and the Range box go down to 1 dB, and the hysteresis that
+keeps Top while panning is at most a tenth of the range (0.4 dB on a 4 dB palette).
+
 **Time scale.** As in SA every FFT column is one pixel (one point): on open and after each
 Shear / SizeFFT change the window shows `width × Shear` samples from its left edge. A larger
 Shear fits more signal into the window; a smaller one makes the signal wider than the window
@@ -768,7 +782,32 @@ gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
 The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
 line at N = 4 hints at QAM when the equalized constellation agrees, see the known limits
-below). The sidelines N·Fc ± Br give Br. A pair of lines without a
+below). The sidelines N·Fc ± Br give Br.
+
+**Coincident lines.** When no order has a clear line, the strongest lines of several orders
+can still agree on one carrier: a short HF QAM-32 burst had no X⁴ line, but X⁶, X⁸ and X^12
+all peaked at Fc ≈ −433.8 Hz with an SNR of 12–15 dB. Lines that are measured (status Ok),
+at least 9 dB over their bin's noise, inside the occupied band and not at a tone of the plain
+spectrum agree when their carriers differ by at most 3 bins / N of each order. Agreeing
+orders whose greatest common divisor g has a line itself suggest PSK-g (X^8/X^16: PSK-8;
+X²/X⁴/X⁸: BPSK; g = 2 or an odd g needs three orders — an FSK tone gave X²/X⁴, X²/X⁶ and
+X³/X⁶); g = 4 is QPSK or QAM. Otherwise two or more agreeing multiples of 4 including X⁴ or
+X^12, without an X³ line, are the pattern of QAM (lines at N = 4, 8, 12, 16 only). The
+agreement is reported only when the equalized constellation at its carrier is QAM (as for
+the weak-line note): n-Ary 4, "X^8/X^12 lines agree: probably QAM-16/32/64". Lines of several
+orders also agree on the tones of an M-FSK (with h = 1 every tone is a line of every power),
+but its equalized constellation is a constant modulus; a PSK's is too, so the PSK-g patterns
+only keep a weak PSK-8 or BPSK from reading as QAM and are not reported themselves. A
+QAM-32 whose only agreeing lines are X^8/X^16 (the PSK-8 pattern) is reported as QAM when the
+equalized constellation is QAM. The carrier is the agreeing lines'
+carriers weighted by their precision; the confidence is always low, a clear line of any
+order wins, and lines a rule rejected or at both X² and X³ (a tone or a residual carrier)
+never count. The band must centre on the common carrier: at the Br of the reference order
+(its clock feature within 0.35·Br, else the spectral centroid within 0.15·Br), or a measured
+clock feature centred on it, or — without any Br — the centroid within 2 % of the power
+band, closer than an M-FSK's inner tones. Lines that agree on a sideline or on an FSK tone
+suggest nothing (noise, OFDM, FSK, MFSK, MSK and tone combs gave no agreement in sweeps of
+about 1900 records, 1008 of them M-FSK with h = 0.5…2). The reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
 centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
 spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
 a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK
@@ -958,7 +997,16 @@ length), brightness and Erase.
 
 **Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
-warnings (for example a real signal whose carrier is too close to 0 Hz).
+warnings (for example a real signal whose carrier is too close to 0 Hz). For QAM the carrier
+lamp also needs resolved clusters: `clusters` is the share of the symbols within a quarter of
+the minimum point distance of their decided point; it must be at least 0.40 (0.30 for QAM-64,
+whose clusters at Es/N0 21 dB with the Quick PLL read about 0.38; clean QAM reads 0.6–0.9,
+a constellation smeared by frequency-selective fading or a carrier the PLL cannot follow
+about 0.2, shown as "not resolved"). On noise-like clusters this is in effect a MER floor
+(about 13 dB for QAM-16, 16 dB for QAM-32, 18 dB for QAM-64); a smeared constellation fails
+it because its spread is that of a low MER, while the phase metric and the decision-directed
+MER, folded into the decision cells, still pass. `sa demod qam` prints the same value and the PLL speed: the window opens with PLL
+Quick (as SA), `sa demod` defaults to Medium — give `--pll fast` to get the window's result.
 
 **Bits.** 0/1, bytes, HEX with `x`, or the code map (32 symbols, 64 for QAM-64); differential
 decoding (phase steps); Swap I/Q (the other OQPSK lock state); Copy / Save.... The signal

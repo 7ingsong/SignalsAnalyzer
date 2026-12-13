@@ -193,7 +193,7 @@ pub fn compute(
     }
     if let Some(st) = stats(&pv.sono, level_k) {
         (pv.top_db, pv.range_db) = match p.image_db {
-            Some(r) => (levels::auto_top_db(&st, r), r),
+            Some(r) => (levels::auto_top_sa(&st, r), r),
             None => levels::auto_levels(&st),
         };
         pv.floor_db = st.median_db;
@@ -303,6 +303,50 @@ mod tests {
         assert!((f + 6000.0).abs() <= sr / 512.0, "line at {f}");
         assert!((pv.env_max[3] - 0.3).abs() < 1e-3);
         assert!((pv.env_min[3] + 0.3).abs() < 1e-3);
+    }
+
+    /// S-8: a quiet recording (noise ≈ −105 dBFS, a tone ≈ −82 dBFS) with a fixed Image gets
+    /// the quiet rule of the sonogram (`levels::auto_top_sa`): the palette starts at the
+    /// floor's Bottom, so the noise is dark and the tone bright. (The plain rule clamps Top to
+    /// median + 1 dB with Image 4: the noise sat at ≈ 75 % of the palette.)
+    #[test]
+    fn quiet_recording_with_a_fixed_image_uses_the_quiet_rule() {
+        let sr = 8000.0;
+        let n = 80_000;
+        let (Samples::Real(t), Samples::Real(w)) = (
+            sa_gen::tone(sr, n, 1000.0, 1.1e-4, 0.0),
+            sa_gen::white_noise(n, 8e-6, false, 3),
+        ) else {
+            panic!("real")
+        };
+        let s = Samples::Real(t.iter().zip(w.iter()).map(|(a, b)| a + b).collect());
+        let ch = chunks_of(&s, 100);
+        let p = PreviewParams {
+            image_db: Some(4.0),
+            ..PreviewParams::default()
+        };
+        let pv = compute(&ch, n as u64, true, sr, &p, &|| false).unwrap();
+        let st = stats(&pv.sono, pv.level_k).unwrap();
+        assert!(st.median_db < 0.5, "not quiet: {st:?}");
+        assert_eq!(pv.top_db, levels::auto_top_sa(&st, 4.0));
+        assert_eq!(pv.range_db, 4.0);
+        let at = |top: f32, v: f32| (v - (top - 4.0)) / 4.0;
+        let (_, tone) = pv.strongest().unwrap();
+        let (noise, old) = (
+            at(pv.top_db, st.median_db),
+            at(levels::auto_top_db(&st, 4.0), st.median_db),
+        );
+        println!(
+            "top {} noise {noise:.2} (old {old:.2}) tone {:.2}",
+            pv.top_db,
+            at(pv.top_db, tone)
+        );
+        assert!(
+            (0.0..0.1).contains(&noise),
+            "noise at {noise} of the palette"
+        );
+        assert!(old > 0.5, "old rule: noise at {old}");
+        assert!(at(pv.top_db, tone) > 0.9, "tone {tone} not bright");
     }
 
     #[test]

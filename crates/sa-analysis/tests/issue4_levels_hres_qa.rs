@@ -91,12 +91,14 @@ fn constants_are_the_spec_values() {
 }
 
 /// `auto_levels` over random statistics equals the spec's rule; the floor sits 6 dB above
-/// Bottom unless the range is at a limit; Top is never below median + 35 dB.
+/// Bottom unless the range is at a limit; Top is never below median + 35 dB. (Medians from
+/// SA's floor, 3 dB, up: below it the quiet-recording rule of S-8 applies, `levels` step 6 —
+/// "median + 35 dB" there left weak bursts black.)
 #[test]
 fn auto_levels_follow_the_spec_rule() {
     let mut rng = Rng(42);
     for _ in 0..20000 {
-        let median = (100.0 * rng.uni()) as f32;
+        let median = (3.0 + 97.0 * rng.uni()) as f32;
         let high = median + (200.0 * rng.uni()) as f32;
         let st = LevelStats {
             median_db: median,
@@ -126,7 +128,7 @@ fn auto_levels_follow_the_spec_rule() {
     };
     assert_eq!(auto_levels(&st(20.0, 22.0)), (55.0, 41.0));
     assert_eq!(auto_levels(&st(20.0, 70.0)), (75.0, 61.0));
-    assert_eq!(auto_levels(&st(2.0, 200.0)), (116.0, 120.0));
+    assert_eq!(auto_levels(&st(3.0, 200.0)), (117.0, 120.0));
 }
 
 /// Median and 99.5th percentile of `stats_sa` on known data.
@@ -584,7 +586,7 @@ fn preview_levels_on_sa_scale() {
     };
     let pv50 = preview_compute(&ch, n as u64, true, SR, &p50, &|| false).unwrap();
     assert_eq!(pv50.range_db, 50.0);
-    assert_eq!(pv50.top_db, levels::auto_top_db(&st, 50.0));
+    assert_eq!(pv50.top_db, levels::auto_top_sa(&st, 50.0));
 
     // Silence: floor 0 dB, finite levels.
     let z = Samples::Real(vec![0.0f32; 16 * 4096].into());

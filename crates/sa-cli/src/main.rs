@@ -89,7 +89,8 @@ struct HarmonicsArgs {
     /// Power N.
     #[arg(long, default_value_t = 4)]
     n: u32,
-    /// Try N = 2, 3, 4, 6, 8, 12, 16 and suggest n-Ary (smallest N with a clear line).
+    /// Try N = 2, 3, 4, 6, 8, 12, 16 and suggest n-Ary (smallest N with a clear line; without
+    /// one, the symmetry of the orders whose strongest lines agree on one carrier, H-4).
     #[arg(long)]
     auto: bool,
     /// Known Br (Bd, e.g. from `sa measure adp`): spacing of the sidelines N·Fc ± Br listed
@@ -163,7 +164,8 @@ struct DemodArgs {
     /// Matched RRC roll-off α, or "off".
     #[arg(long, default_value = "0.35")]
     rrc: String,
-    /// PLL speed: slow, medium, fast.
+    /// PLL speed: slow, medium, fast. The app's PhasePlane opens with Fast (SA's Quick):
+    /// give `--pll fast` to reproduce its result (the loops differ, e.g. the tracked carrier).
     #[arg(long, default_value = "medium")]
     pll: String,
     /// Switch the clock (symbol timing) recovery off.
@@ -435,7 +437,9 @@ struct SonogramArgs {
     #[arg(long)]
     image: Option<f32>,
     /// Level at the top of the palette, in dB of `--scale`. Default: the automatic level of
-    /// the app's sonogram (Top = 99.5th percentile + 5 dB, at least median + 35 dB), so weak
+    /// the app's sonogram (Top = 99.5th percentile + 5 dB, at least median + 35 dB; on a quiet
+    /// recording, median under SA's 3 dB, on the amplitude over SA's "+1": 99.5th percentile plus
+    /// 1 dB, at least the floor + 35 dB, Bottom 6 dB under the floor), so weak
     /// recordings are not drawn black. Give a value to fix it. For a Filter result (Signals
     /// Analyzer metadata) the level comes from the kept band, as in the app.
     #[arg(long, allow_negative_numbers = true)]
@@ -1239,6 +1243,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 "qam_line": r.qam_line,
                 "qam_evidence": r.qam_evidence,
                 "qam_off_centre": r.qam_off_centre,
+                "agreement": r.agreement,
                 "msk_like": r.msk_like,
                 "orders": r.orders,
                 "br": r.result.as_ref().and_then(|x| x.br),
@@ -1788,19 +1793,34 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  carrier {} ({:.2}), clock {} ({:.1} dB)",
+        "  carrier {} ({:.2}{}), clock {} ({:.1} dB), PLL {}",
         if st.carrier_locked {
             "locked"
         } else {
             "NOT locked"
         },
         st.carrier_lock,
+        // QAM: the cluster test of the lock (P-25), with the reason when it failed.
+        if r.constellation.kind().is_qam() && st.cluster.is_finite() {
+            let min = phaseplane::cluster_lock_threshold(r.constellation.kind());
+            if st.cluster < min {
+                format!(
+                    "; clusters {:.2} < {min:.2}: constellation not resolved",
+                    st.cluster
+                )
+            } else {
+                format!("; clusters {:.2}", st.cluster)
+            }
+        } else {
+            String::new()
+        },
         if st.clock_locked {
             "locked"
         } else {
             "NOT locked"
         },
-        st.clock_lock_db
+        st.clock_lock_db,
+        dp.pll.name()
     )?;
     writeln!(
         out,
@@ -2446,7 +2466,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                         let (top, range) = sa_analysis::levels::auto_levels(&st);
                         match a.image {
                             // A given range keeps the floor rule of the Image box.
-                            Some(r) => (sa_analysis::levels::auto_top_db(&st, r), r, true),
+                            Some(r) => (sa_analysis::levels::auto_top_sa(&st, r), r, true),
                             None => (top, range, true),
                         }
                     }
