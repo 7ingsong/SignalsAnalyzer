@@ -1262,7 +1262,9 @@ tabs:
     constellation. A click on the channel strip under the spectrum selects the nearest
     channel. From a bin that is not a channel, ←/→ go to the nearest channel below / above
     it. A new analysis over the same LU (Sync to pilot, virtual shift) keeps such a
-    selection while the spectrum shows it.
+    selection while the spectrum shows it; a session restored before any analysis keeps
+    its bin the same way. Another LU, or a selected channel that is gone, selects a
+    channel. Sync to pilot is disabled on a margin bin.
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current
