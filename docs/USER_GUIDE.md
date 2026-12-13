@@ -775,7 +775,22 @@ gives the real carrier. Any N (odd too) can be set with ◀ / ▶.
 
 The automatic search (Tools ▸ X^N: suggest n-Ary) tries N = 2, 3, 4, 6, 8, 12, 16 and suggests the smallest N with a clear line (a weak
 line at N = 4 hints at QAM when the equalized constellation agrees, see the known limits
-below). The sidelines N·Fc ± Br give Br. A pair of lines without a
+below). The sidelines N·Fc ± Br give Br.
+
+**Coincident lines.** When no order has a clear line, the strongest lines of several orders
+can still agree on one carrier: a short HF QAM-32 burst had no X⁴ line, but X⁶, X⁸ and X^12
+all peaked at Fc ≈ −433.8 Hz with an SNR of 12–15 dB. Lines that are measured (status Ok),
+at least 9 dB over their bin's noise, inside the occupied band and not at a tone of the plain
+spectrum agree when their carriers differ by at most 3 bins / N of each order. Two or more
+agreeing multiples of 4 are the pattern of QAM (lines at N = 4, 8, 12, 16 only): n-Ary 4,
+"X^8/X^12 lines agree: probably QAM-16/32/64" when the equalized constellation agrees (as for
+the weak-line note), else "…: QAM-16/32/64 or QPSK"; otherwise two or more agreeing orders
+whose greatest common divisor g has a line itself suggest PSK-g. The carrier is the agreeing
+lines' carriers weighted by their precision; the confidence is always low, a clear line of
+any order wins, lines a rule rejected and lines at both X² and X³ (a tone or a residual
+carrier) never count, and the occupied band must centre on the common carrier (lines that
+agree on a sideline suggest nothing). The
+reasons list the orders and the ones that do not fit (X⁶ of that burst). A pair of lines without a
 centre line at X² is reported as MSK/GMSK/OQPSK-like (carrier = the centre, Br = the
 spacing, the tones Fc ± Br/4 = the lines / 2), also on HF where fading spreads each line over
 a few peaks and when the selection spans a gap between bursts. Br is the bit rate: OQPSK

@@ -89,7 +89,8 @@ struct HarmonicsArgs {
     /// Power N.
     #[arg(long, default_value_t = 4)]
     n: u32,
-    /// Try N = 2, 3, 4, 6, 8, 12, 16 and suggest n-Ary (smallest N with a clear line).
+    /// Try N = 2, 3, 4, 6, 8, 12, 16 and suggest n-Ary (smallest N with a clear line; without
+    /// one, the symmetry of the orders whose strongest lines agree on one carrier, H-4).
     #[arg(long)]
     auto: bool,
     /// Known Br (Bd, e.g. from `sa measure adp`): spacing of the sidelines N·Fc ± Br listed
@@ -1242,6 +1243,7 @@ fn run_harmonics(a: &HarmonicsArgs, out: &mut impl Write) -> Result<()> {
                 "qam_line": r.qam_line,
                 "qam_evidence": r.qam_evidence,
                 "qam_off_centre": r.qam_off_centre,
+                "agreement": r.agreement,
                 "msk_like": r.msk_like,
                 "orders": r.orders,
                 "br": r.result.as_ref().and_then(|x| x.br),
