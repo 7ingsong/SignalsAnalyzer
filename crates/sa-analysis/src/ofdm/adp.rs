@@ -359,8 +359,53 @@ pub struct OfdmAdpResult {
     pub recheck: CtCandidate,
     /// The recheck found a better (LU, LS) than requested.
     pub recheck_moved: bool,
+    /// First sample (into the prepared signal) of the symbols of the CT recheck, Am and the
+    /// stability test: the start, or a later window when the first symbols hold no triangle
+    /// or a clearly weaker one (a preamble of a whole burst, a fading stretch, see
+    /// [`recheck_start`]).
+    #[serde(default)]
+    pub recheck_start: usize,
     /// Warnings.
     pub warnings: Vec<String>,
+}
+
+/// Windows tried by [`recheck_start`].
+const RECHECK_WINDOWS: usize = 8;
+/// Am by which a later recheck window must beat the first one.
+const RECHECK_MARGIN: f64 = 0.15;
+
+/// Start of the `symbols` symbols of the CT recheck (O-10): the best of [`RECHECK_WINDOWS`]
+/// windows spread over the fragment (plain Am of the candidate `(lu, lg, ls)`) when it is
+/// reliable (≥ [`RELIABLE_AM`]) and beats the window at `start` by [`RECHECK_MARGIN`] (as
+/// Find CT's later windows); otherwise `start`. A whole burst starts with a preamble (a
+/// tone, single-carrier or partial symbols) or silence, whose CP correlation says nothing
+/// about the OFDM part, and a fading stretch at the start of a selection gives a weak, barely
+/// reliable triangle that a later stretch of the same signal beats.
+fn recheck_start(
+    z: &[Complex32],
+    lu: usize,
+    lg: usize,
+    ls: f64,
+    start: usize,
+    symbols: usize,
+) -> usize {
+    let am = |s: usize| triangle_map(z, lu, lg, ls, s, symbols).map_or(0.0, |t| t.am);
+    let first = am(start);
+    let span = (symbols as f64 * ls).ceil() as usize + lu;
+    let avail = z.len().saturating_sub(start);
+    if avail < 2 * span {
+        return start;
+    }
+    let step = (avail - span) / (RECHECK_WINDOWS - 1);
+    let (best, a) = (1..RECHECK_WINDOWS)
+        .map(|j| start + j * step)
+        .map(|s| (s, am(s)))
+        .fold((start, first), |b, x| if x.1 > b.1 { x } else { b });
+    if a >= RELIABLE_AM && a >= first + RECHECK_MARGIN {
+        best
+    } else {
+        start
+    }
 }
 
 /// Apex of one block: fold `k` symbols of period `ls` starting at `from` (fractional),
@@ -1107,7 +1152,10 @@ pub fn ofdm_adp(
     let mut warnings = Vec::new();
     let ls0 = p.ls.unwrap_or((p.lu + p.lg) as f64);
     let start = p.start.min(z.len());
-    // 1. Recheck CT (neighbours of the candidate).
+    // 1. Recheck CT (neighbours of the candidate) on the symbols from `rs`: `start`, unless
+    // they hold no reliable triangle of the candidate (a preamble of tones / single-carrier
+    // symbols, or silence, at the start of a whole burst) and a later window does.
+    let rs = recheck_start(z, p.lu, p.lg, ls0, start, p.symbols);
     let mut best: Option<(usize, f64, ct::TriangleMap)> = None;
     for dlu in [0isize, -1, 1] {
         for dls in [0isize, -1, 1, -2, 2] {
@@ -1118,18 +1166,20 @@ pub fn ofdm_adp(
             }
             let lu = lu as usize;
             let lg = (ls - lu as f64).round() as usize;
-            if let Some(t) = triangle_map(z, lu, lg, ls, start, p.symbols)
+            if let Some(t) = triangle_map(z, lu, lg, ls, rs, p.symbols)
                 && best.as_ref().is_none_or(|b| t.am > b.2.am * 1.02)
             {
                 best = Some((lu, ls, t));
             }
         }
     }
-    let Some((lu, ls_r, tri)) = best else {
+    let Some((lu, ls_r, mut tri)) = best else {
         return Err(OpError::Invalid(
             "the fragment is too short for this LS".into(),
         ));
     };
+    // Apex referred to `start`.
+    tri.apex = ((rs - start) as f64 + tri.apex).rem_euclid(ls_r.max(1.0));
     let recheck_moved = lu != p.lu || (ls_r - ls0).abs() > 1e-9;
     if recheck_moved {
         warnings.push(format!(
@@ -1157,7 +1207,7 @@ pub fn ofdm_adp(
     let am_triangle = tri.am;
     {
         let mut rc = recheck;
-        ct::refine_candidate(z, start, &mut rc);
+        ct::refine_candidate(z, rs, &mut rc);
         recheck.am = rc.am;
     }
     if progress(0.1).is_break() {
@@ -1804,7 +1854,7 @@ pub fn ofdm_adp(
     };
     // Reliability of the OFDM structure: Am (as Find CT) and the stability of the triangle at
     // the exact LS.
-    let stable = ct::stability(z, lu, lg, ls, start, p.symbols).map(|s| s.stable);
+    let stable = ct::stability(z, lu, lg, ls, rs, p.symbols).map(|s| s.stable);
     let reliability = OfdmReliability::from_am(recheck.am, stable);
     let reliable = reliability == OfdmReliability::Reliable;
     if let Some(msg) = reliability.message(recheck.am) {
@@ -1855,6 +1905,7 @@ pub fn ofdm_adp(
         symbols: nsym,
         recheck,
         recheck_moved,
+        recheck_start: rs,
         warnings,
     })
 }
