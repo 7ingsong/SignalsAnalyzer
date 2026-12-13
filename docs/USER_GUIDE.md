@@ -634,6 +634,11 @@ and |z| for I/Q signals) with:
   right-click again to free it (off screen: right-click its red mark at the edge);
 * Zoom to V, Full, Auto Y or Scale / Offset, Full screen; the red ✕ shows the whole signal
   (vertical scale 1);
+* **◀▶** / **▶◀** (*Horizontal scale: stretch / shrink*) zoom time ×2 from the **left edge**
+  of the view, as in SA: the time at the left edge stays put, so in an ACF lag 0 and the first
+  peaks stay in sight after each press. Only when a shrink would run past the end of the record
+  does the view move back to end there. The V markers keep their times (in SA they stay at
+  their screen places);
 * the wheel as in every plot: scroll pans, pinch or ⌘ + wheel zooms at the pointer,
   ⌥ + wheel changes the vertical scale; a double-click hides this window's V and H markers (again: shows them);
 * the filter of the top toolbar, `LPF [value] <== RRC [α] [slider]` as in SA 6.2.1.4: the
