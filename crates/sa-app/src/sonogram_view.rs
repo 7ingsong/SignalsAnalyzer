@@ -1154,7 +1154,7 @@ impl SonogramView {
             levels::auto_levels(&st)
         } else {
             (
-                levels::auto_top_db(&st, self.map.range_db),
+                levels::auto_top_sa(&st, self.map.range_db),
                 self.map.range_db,
             )
         };

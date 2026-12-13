@@ -248,6 +248,18 @@ noise floor sits 6 dB above Bottom (30–120 dB); after choosing an Image value 
 automatic (kept below median + Image − 6 dB). It is recomputed when the view, SizeFFT, Shear,
 WinF or Image change (not on every frame). The bottom of the palette is Top − Image.
 
+**Quiet recordings.** SA's scale `20·log10(|X|/N + 1)` is not logarithmic near 0 dB: a
+recording at about −90 dBFS has its noise floor at about 0.1 dB and its signals at 1–4 dB, and
+"median + 35 dB" put Top at 35 dB with everything drawn dark blue. When the median is below
+3 dB (less than about half a 16-bit step of noise per bin) the same rules are applied to the
+amplitude over SA's "+1": Top = the 99.5th percentile + 1 dB (at least the floor + 35 dB) and
+Bottom 6 dB below the floor, both in amplitude (the palette is then linear in amplitude, so
+1 dB of headroom puts the 99.5th percentile at about 89 % of it, as 5 dB do on a 50 dB log
+palette). With a fixed Image the palette starts at that Bottom. Such a recording then opens at about Top 4 dB,
+Image 4 dB: the noise is dark and the bursts fill the palette. Between 0.5 and 3 dB the two
+rules are blended, so the level does not jump while scrolling; above 3 dB nothing changed.
+The same applies with a fixed Image and in `sa sonogram`.
+
 **Time scale.** As in SA every FFT column is one pixel (one point): on open and after each
 Shear / SizeFFT change the window shows `width × Shear` samples from its left edge. A larger
 Shear fits more signal into the window; a smaller one makes the signal wider than the window

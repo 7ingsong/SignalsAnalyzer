@@ -435,7 +435,9 @@ struct SonogramArgs {
     #[arg(long)]
     image: Option<f32>,
     /// Level at the top of the palette, in dB of `--scale`. Default: the automatic level of
-    /// the app's sonogram (Top = 99.5th percentile + 5 dB, at least median + 35 dB), so weak
+    /// the app's sonogram (Top = 99.5th percentile + 5 dB, at least median + 35 dB; on a quiet
+    /// recording, median under SA's 3 dB, on the amplitude over SA's "+1": 99.5th percentile plus
+    /// 1 dB, at least the floor + 35 dB, Bottom 6 dB under the floor), so weak
     /// recordings are not drawn black. Give a value to fix it. For a Filter result (Signals
     /// Analyzer metadata) the level comes from the kept band, as in the app.
     #[arg(long, allow_negative_numbers = true)]
@@ -2446,7 +2448,7 @@ fn sonogram(a: &SonogramArgs, out: &mut impl Write) -> Result<()> {
                         let (top, range) = sa_analysis::levels::auto_levels(&st);
                         match a.image {
                             // A given range keeps the floor rule of the Image box.
-                            Some(r) => (sa_analysis::levels::auto_top_db(&st, r), r, true),
+                            Some(r) => (sa_analysis::levels::auto_top_sa(&st, r), r, true),
                             None => (top, range, true),
                         }
                     }

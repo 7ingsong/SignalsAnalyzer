@@ -66,7 +66,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | S-5 | **Fmin/Fmax**: visible frequency range. Changed fields are highlighted. | P0 |
 | S-6 | **ALC**: normalization of each FFT block to its strongest component; affects only the image. | P0 |
 | S-7 | Navigation slider / scrolling in time. Zero data is drawn as a dark blue background so the start and end of the file are visible. | P0 |
-| S-8 | Palettes, brightness/contrast, linear or log scale. Smooth trackpad zoom (pinch) on both axes. | NEW |
+| S-8 | Palettes, brightness/contrast, linear or log scale. Smooth trackpad zoom (pinch) on both axes. Automatic levels on SA's scale `20·log10(|X|/N + 1)` also show quiet recordings: with the view's median below SA's floor (3 dB, under half a 16-bit step of noise per bin) Top (99.5th percentile + 1 dB, at least the floor + 35 dB) and Bottom (6 dB under the floor) are set on the amplitude over the "+1" (a fixed Image starts at that Bottom), blended with the plain rule between 0.5 and 3 dB (no jump), unchanged above 3 dB; the same with a fixed Image and in `sa sonogram` (a −90 dBFS I/Q record: Top ≈ 4 dB, Image ≈ 4 dB instead of 35 / 41 dB, bursts inside the palette, noise dark). | NEW |
 
 ### 3.2 Markers and info fields
 | ID | Requirement | Pri |

@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Fixed
+- **Sonogram Auto on quiet recordings** (S-8). SA's scale `20·log10(|X|/N + 1)` is linear near 0 dB, so on a recording at about −90 dBFS (noise floor ≈ 0.1 dB, signals 1–4 dB) "median + 35 dB" put Top at 35 dB and drew the bursts dark blue. With the view's median below SA's floor (3 dB) the rules are now applied to the amplitude over the "+1" (Top = 99.5th percentile + 1 dB, at least the floor + 35 dB; Bottom 6 dB under the floor; a fixed Image starts at that Bottom), blended with the old rule between 0.5 and 3 dB: such a record opens at about Top 4 dB, Image 4 dB, the noise dark and the bursts in the palette. Also with a fixed Image, and in `sa sonogram`. Views with a median of 3 dB or more keep their levels exactly.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
