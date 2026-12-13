@@ -2620,7 +2620,10 @@ impl VmwPanel {
     /// The next double-click (V-16, in VMW or in the WaveForm mode): the hidden row markers
     /// come back.
     pub fn show_markers(&mut self) {
-        if let Some(m) = self.rstash.take() {
+        // Row markers shown now (Undo of the hide, a new pair) win over a stale stash.
+        if let Some(m) = self.rstash.take()
+            && self.rmarks.is_none()
+        {
             self.rmarks = Some(m);
         }
     }

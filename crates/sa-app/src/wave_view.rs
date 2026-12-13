@@ -2491,6 +2491,16 @@ impl WaveView {
         if let Some(l) = self.locked
             && !sel.time.is_some_and(|(s, e)| s == l || e == l)
         {
+            // Hidden again by Redo (V-16, U-2): the lock goes with the hidden markers, so the
+            // next double-click brings them back locked.
+            if sel.time.is_none()
+                && self
+                    .h_stash
+                    .and_then(|s| s.time)
+                    .is_some_and(|(s, e)| s == l || e == l)
+            {
+                self.lock_stash.0 = Some((l, self.locked_frac));
+            }
             self.locked = None;
         }
         // V markers: lines with ▼ triangles at the top (red when locked).
