@@ -158,6 +158,12 @@ pub enum JobResult {
     },
     /// High-resolution spectrum of a PhasePlane window (P-1).
     PpSpectrum { win: u64, spec: PowerSpectrum },
+    /// The live upper graph of PhasePlane window `win` on document `doc` (P-36).
+    PpPreview {
+        win: u64,
+        doc: DocId,
+        view: Box<sa_analysis::isd_view::IsdViewSpectrum>,
+    },
     /// The (q) signal of the Harmonics window `win` (request `request`).
     Involution {
         win: u64,
@@ -1005,7 +1011,7 @@ pub struct IsdView {
     /// Corrected constellation.
     pub after: Vec<sa_core::Complex32>,
     /// Spectrum of y^N of the corrected signal and its expected lines (Hz).
-    pub spectrum: Option<(PowerSpectrum, [f64; 3])>,
+    pub spectrum: Option<std::sync::Arc<(PowerSpectrum, [f64; 3])>>,
 }
 
 /// Demodulate for a PhasePlane window, writing the running carrier / BR estimates to `live`
@@ -1063,6 +1069,27 @@ pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContex
     match measure::spectrum(&signal, &sel, &p, &progress) {
         Ok(spec) => Ok(Ok(JobResult::PpSpectrum { win, spec })),
         Err(e) => op_err("Spectrum", e),
+    }
+}
+
+/// The live upper graph of a PhasePlane window (P-36…P-39): AM / X^N spectrum of one
+/// `Blocks × 512` window of document `doc` ([`sa_analysis::isd_view::compute`]).
+pub fn run_pp_preview(
+    win: u64,
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::isd_view::IsdViewParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::isd_view::compute(&signal, &sel, &params, &progress) {
+        Ok(v) => Ok(Ok(JobResult::PpPreview {
+            win,
+            doc,
+            view: Box::new(v),
+        })),
+        Err(e) => op_err("PhasePlane graph", e),
     }
 }
 
@@ -1232,7 +1259,7 @@ pub fn run_isd(
     // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum.
     let view = IsdView {
         after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
-        spectrum: ses.mode_spectrum().ok(),
+        spectrum: ses.mode_spectrum().ok().map(std::sync::Arc::new),
     };
     Ok(Ok(JobResult::Isd {
         win,

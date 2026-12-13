@@ -40,6 +40,8 @@ mod hz_save_tests;
 mod info_default_tests;
 #[cfg(test)]
 mod lock_tester_tests;
+#[cfg(test)]
+mod pp25_tester_tests;
 mod session;
 mod tours;
 #[cfg(test)]
@@ -264,6 +266,7 @@ struct PendingJob {
 enum WinJob {
     Demod,
     PpSpectrum,
+    PpPreview,
     Isd,
     Harmonics,
     HarmLine,
@@ -1772,6 +1775,15 @@ impl SaApp {
                         w.set_result(*result);
                     }
                 }
+                JobOutcome::Done(Ok(JobResult::PpPreview { win, doc, view })) => {
+                    if let Some(w) = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win && w.doc == doc)
+                    {
+                        w.set_preview(*view);
+                    }
+                }
                 JobOutcome::Done(Ok(JobResult::PpSpectrum { win, spec })) => {
                     if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
                         w.sp_computing = false;
@@ -1785,6 +1797,9 @@ impl SaApp {
                         w.isd.error = None;
                         w.isd.session = Some(*session);
                         w.isd.view = *view;
+                        // The upper graph shows the corrector's output (until Mode, N,
+                        // Blocks or the time bar change, P-36).
+                        w.show_corr = true;
                         w.isd.generation += 1;
                         w.tex_dirty();
                         // Screenshot mode: further single steps, then Start.
@@ -2110,7 +2125,9 @@ impl SaApp {
     fn window_job_failed(&mut self, w: u64, kind: WinJob, msg: Option<String>) {
         // A superseded run (Break, then a parameter edit started a new one) ending late must
         // not touch the window: its state (Start / Break, error, result) follows the live run.
-        if matches!(kind, WinJob::Demod | WinJob::Harmonics) && live_win_job(&self.jobs, w, kind) {
+        if matches!(kind, WinJob::Demod | WinJob::Harmonics | WinJob::PpPreview)
+            && live_win_job(&self.jobs, w, kind)
+        {
             return;
         }
         if let Some(p) = self.phaseplanes.iter_mut().find(|p| p.id == w) {
@@ -2123,6 +2140,7 @@ impl SaApp {
                     }
                 }
                 WinJob::PpSpectrum => p.sp_computing = false,
+                WinJob::PpPreview => p.preview_failed(msg.clone()),
                 WinJob::Isd => {
                     p.isd.busy = false;
                     p.isd.error = msg.clone();
@@ -2151,7 +2169,10 @@ impl SaApp {
 
     fn push_win_job(&mut self, label: String, handle: JobHandle<JobValue>, win: u64, kind: WinJob) {
         // A newer request of the same kind supersedes the running one.
-        if matches!(kind, WinJob::Demod | WinJob::Harmonics | WinJob::PpSpectrum) {
+        if matches!(
+            kind,
+            WinJob::Demod | WinJob::Harmonics | WinJob::PpSpectrum | WinJob::PpPreview
+        ) {
             for j in self.jobs.iter().filter(|j| j.win == Some((win, kind))) {
                 j.handle.cancel();
             }
@@ -2404,6 +2425,21 @@ impl SaApp {
                     loader::run_pp_spectrum(win, signal, sel, ctx)
                 });
                 self.push_win_job(label, h, win, WinJob::PpSpectrum);
+            }
+            PpAction::Preview(params) => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let doc = w.doc;
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let (signal, sel) = (node.signal.clone(), w.sel);
+                let label = format!("PhasePlane graph ({})", short_title(&node.title));
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_pp_preview(win, doc, signal, sel, params, ctx)
+                });
+                self.push_win_job(label, h, win, WinJob::PpPreview);
             }
             PpAction::Isd(t) => self.start_isd(win, t),
             PpAction::CancelDemod => {
