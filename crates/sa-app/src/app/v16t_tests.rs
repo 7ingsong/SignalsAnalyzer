@@ -1062,3 +1062,73 @@ fn v16t_u25_undo_of_a_locked_hide_keeps_the_lock() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// WaveForm mode: lock V → hide → Undo (locked again) → Redo (hidden again: the canvas sees no
+/// markers) → double-click: the markers come back locked.
+#[test]
+fn v16t_redo_of_a_locked_hide_keeps_the_lock() {
+    let d = tmp("redo-lock");
+    let (mut r, id) = real(&d, 16_000, (800, 1000));
+    r.switch_wf(id);
+    r.wave(id).set_locked(Some(1000));
+    r.commit();
+    let pc = r.wf_centre(id);
+    r.double_click(pc);
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, None);
+    r.command(Command::Undo);
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, Some((800, 1000)));
+    assert_eq!(r.wave(id).locked_marker(), Some(1000), "Undo: locked");
+    r.command(Command::Redo);
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, None);
+    assert_eq!(r.wave(id).locked_marker(), None, "hidden: no lock shown");
+    r.a.raise.push(wave_window_id(id));
+    r.frames(3);
+    r.double_click(pc);
+    assert_eq!(r.a.graph.get(id).unwrap().selection.time, Some((800, 1000)));
+    assert_eq!(
+        r.wave(id).locked_marker(),
+        Some(1000),
+        "shown after Redo of the hide: locked"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A show never replaces row markers shown now with stale hidden ones: rows A hidden, Undo
+/// (A back, the stash still A), new rows B, a WaveForm double-click with nothing shown: B
+/// stays.
+#[test]
+fn v16t_show_keeps_visible_rows() {
+    let d = tmp("stale-rows");
+    let (mut r, id) = real(&d, 16_000, (800, 1000));
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default();
+    r.vmw(id).set_row_markers(Some((0.2, 0.3)));
+    r.commit();
+    let c = r.centre(id);
+    r.double_click(c);
+    assert_eq!(r.marks(id), HIDDEN);
+    r.command(Command::Undo);
+    assert_eq!(r.marks(id), (None, [None, None], Some((0.2, 0.3))));
+    r.vmw(id).set_row_markers(Some((0.5, 0.7)));
+    r.commit();
+    r.switch_wf(id);
+    r.a.raise.push(wave_window_id(id));
+    r.frames(3);
+    let pc = r.wf_centre(id);
+    r.double_click(pc);
+    assert_eq!(
+        r.marks(id),
+        (None, [None, None], Some((0.5, 0.7))),
+        "the visible rows stay"
+    );
+    // The panel alone: a stash under visible rows is dropped, not restored later.
+    let v = r.vmw(id);
+    v.set_row_markers(Some((1.0, 1.1)));
+    v.hide_markers();
+    v.set_row_markers(Some((1.2, 1.3)));
+    v.show_markers();
+    assert_eq!(v.row_markers(), Some((1.2, 1.3)));
+    v.set_row_markers(None);
+    v.show_markers();
+    assert_eq!(v.row_markers(), None, "the stale stash is gone");
+    let _ = std::fs::remove_dir_all(&d);
+}
