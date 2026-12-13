@@ -1266,7 +1266,9 @@ fragment.
 **Channels and pilots.** The channel count follows the level of the bins: when the channels
 stand clear of the empty bins (≥ 9 dB between the two groups, the channels within a few dB of each other), every bin of
 that block is a channel even where the CP-based noise test fails (multipath fills the CP with
-the previous symbol); the floor is the noise of the empty bins. Pilots are found even when the
+the previous symbol); the floor is the noise of the empty bins. A short run of bins apart from the block and 10 dB
+or more under the channels' median level (a noise peak or a spur in the empty band) is not a
+channel. Pilots are found even when the
 offset drifts during the record (ionospheric Doppler): a **fixed pilot** is a carrier whose
 value is the same from symbol to symbol; **scattered pilots** are carriers that carry a constant
 value only every p-th symbol (p = 2…8, each carrier at its own phase of the cycle, e.g. three
@@ -1285,9 +1287,13 @@ out. When ADP could not tell how many whole bins the channels sit off the grid (
 per symbol is then unknown), the mean is set to the ADP offset (`set to the ADP offset`) and
 only the spread over the record is measured; with scattered pilots alone the line is then
 omitted. When the fixed pilot and the pilot track give different offsets (a drifting offset, a
-faded or band-edge pilot), ADP warns (`the fixed pilot and the pilot track differ by …`), keeps
-the one the CP value supports (else the fixed pilot) and widens the uncertainty to cover
-both. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
+faded or band-edge pilot) by more than twice their combined uncertainty, ADP warns (`the fixed
+pilot and the pilot track differ by …`), keeps the one the CP value supports (else the fixed
+pilot) and widens the uncertainty to cover both. The fixed pilot's offset is corrected for the
+small timing drift left by the Br estimate (a phase slope over the bins growing from symbol to
+symbol), and that correction's own error is part of its uncertainty. With scattered pilots
+alone and the channels off the grid, the rotation per symbol is recovered from the pilots and
+the data (an odd cycle p), so the pilot tracking and a coherent QPSK still work. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
 few seconds may not show them).
 
 Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`; it prints

@@ -133,6 +133,9 @@ const OCC_CLEAN_RUN_GAP: usize = 3;
 /// A short run apart from a clean split's block, every bin this far under the block's
 /// median, is not channels (see [`occupancy_from`]).
 const OCC_CLEAN_RUN_BELOW_DB: f32 = 3.0;
+/// A short run apart from the main run of channels, every bin this far under the median of
+/// the occupied bins, is not channels (any level split; see [`occupancy_from`]).
+const OCC_ISOLATED_BELOW_DB: f32 = 10.0;
 /// Step under its inner neighbour of a clean block's outer bin that marks the block's skirt.
 const OCC_CLEAN_EDGE_STEP_DB: f32 = 3.0;
 
@@ -683,6 +686,87 @@ pub(crate) fn occupancy_from(
                 }
                 if occupied[main.1 - 1] && free(Some(main.1 + 1)) && skirt(main.1, main.1 - 1) {
                     occupied[main.1] = false;
+                }
+            }
+        }
+    }
+    // Any split: a short run apart from the main run (≥ OCC_CLEAN_RUN_GAP empty bins away,
+    // shorter than a quarter of it) whose bins all stay OCC_ISOLATED_BELOW_DB under the
+    // median of the occupied bins is noise that passed the noise test by chance or a spur,
+    // not channels (a sync or Doppler tone beside the block is at the channels' level).
+    {
+        let mut lv: Vec<f32> = (0..occupied.len())
+            .filter(|&i| occupied[i])
+            .map(|i| power_db[i])
+            .collect();
+        lv.sort_by(f32::total_cmp);
+        if let Some(&med) = lv.get(lv.len() / 2) {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for i in (0..occupied.len()).filter(|&i| occupied[i]) {
+                match runs.last_mut() {
+                    Some(r) if i - r.1 <= OCC_CLEAN_RUN_GAP => r.1 = i,
+                    _ => runs.push((i, i)),
+                }
+            }
+            if let Some(&main) = runs.iter().max_by_key(|r| r.1 - r.0) {
+                let len = main.1 - main.0 + 1;
+                for &(a, b) in &runs {
+                    let weak = (a..=b)
+                        .filter(|&i| occupied[i])
+                        .all(|i| power_db[i] < med - OCC_ISOLATED_BELOW_DB);
+                    if (a, b) != main && (b - a + 1) * 4 < len && weak {
+                        occupied[a..=b].iter_mut().for_each(|o| *o = false);
+                    }
+                }
+            }
+            // The same outside the strong block (bins within OCC_ISOLATED_BELOW_DB of the
+            // median) when the run is only a few bins away and so merged into the main run
+            // above: a weak run of touching bins with ≥ 2 empty bins between it and the next
+            // occupied bin towards the block (a filtered edge channel touches the block),
+            // peeled from the block outwards.
+            let strong: Vec<usize> = (0..occupied.len())
+                .filter(|&i| occupied[i] && power_db[i] >= med - OCC_ISOLATED_BELOW_DB)
+                .collect();
+            if let (Some(&lo), Some(&hi)) = (strong.first(), strong.last()) {
+                let span = hi - lo + 1;
+                let weak = |i: usize| power_db[i] < med - OCC_ISOLATED_BELOW_DB;
+                // Below the block: `inner` is the nearest occupied bin towards it.
+                let mut inner = lo;
+                let mut i = lo;
+                while i > 0 {
+                    i -= 1;
+                    if !occupied[i] {
+                        continue;
+                    }
+                    let mut a = i;
+                    while a > 0 && occupied[a - 1] {
+                        a -= 1;
+                    }
+                    if inner - i >= 3 && (i - a + 1) * 4 < span && (a..=i).all(weak) {
+                        occupied[a..=i].iter_mut().for_each(|o| *o = false);
+                    } else {
+                        inner = a;
+                    }
+                    i = a;
+                }
+                // Above the block.
+                let mut inner = hi;
+                let mut i = hi + 1;
+                while i < occupied.len() {
+                    if !occupied[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let mut b = i;
+                    while b + 1 < occupied.len() && occupied[b + 1] {
+                        b += 1;
+                    }
+                    if i - inner >= 3 && (b - i + 1) * 4 < span && (i..=b).all(weak) {
+                        occupied[i..=b].iter_mut().for_each(|o| *o = false);
+                    } else {
+                        inner = b;
+                    }
+                    i = b + 1;
                 }
             }
         }
@@ -1701,6 +1785,58 @@ impl ChannelAnalysis {
         }
     }
 
+    /// Rotation per symbol of the channel values with scattered pilots alone and the grid
+    /// rotation unknown (O-36), rad in (−π, π]: the scattered pilots' increments over their
+    /// cycle p give it modulo 2π/p, the data's 4th power from symbol to symbol modulo π/2;
+    /// for p prime to 4 (e.g. 3) the two fix it modulo 2π (the candidate of the p that is
+    /// nearest to the 4th-power value). `None` without scattered pilots, with p sharing a
+    /// factor with 4, or when the data's 4th power is not coherent (< 0.3).
+    fn scattered_rotation(&self) -> Option<f64> {
+        let s = self.scattered.as_ref()?;
+        let p = s.cycle.max(1);
+        if p % 2 == 0 {
+            return None;
+        }
+        let nk = self.nsym;
+        let mut sp = C64::new(0.0, 0.0);
+        for &(b, ph) in &s.carriers {
+            let ks: Vec<usize> = (ph..nk).step_by(p).collect();
+            for w in ks.windows(2) {
+                if let (Some(a), Some(c)) = (self.value(w[1], b), self.value(w[0], b)) {
+                    sp += c64(a) * c64(c).conj();
+                }
+            }
+        }
+        if sp.norm() <= 0.0 {
+            return None;
+        }
+        let w_s = sp.arg() / p as f64;
+        // The data's 4th power from symbol to symbol (both symbols data).
+        let mut s4 = C64::new(0.0, 0.0);
+        let mut n4 = 0usize;
+        for &b in &self.channel_bins {
+            for k in 1..nk {
+                if s.is_pilot(b, k) || s.is_pilot(b, k - 1) {
+                    continue;
+                }
+                if let (Some(a), Some(c)) = (self.value(k, b), self.value(k - 1, b)) {
+                    s4 += unit_pow(c64(a), 4) * unit_pow(c64(c), 4).conj();
+                    n4 += 1;
+                }
+            }
+        }
+        if n4 == 0 || s4.norm() / (n4 as f64) < 0.3 {
+            return None;
+        }
+        let w_4 = s4.arg() / 4.0;
+        (0..p)
+            .map(|j| super::wrap(w_s + TAU * j as f64 / p as f64, TAU))
+            .min_by(|a, b| {
+                let d = |x: f64| super::wrap(x - w_4, TAU / 4.0).abs();
+                d(*a).total_cmp(&d(*b))
+            })
+    }
+
     /// Pilot symbols of every pilot carrier: `(bin, symbols)` — the continuous pilots in every
     /// symbol, the scattered ones in their own.
     fn pilot_symbols(&self) -> Vec<(i64, Vec<usize>)> {
@@ -1756,6 +1892,8 @@ impl ChannelAnalysis {
                 .sum();
             if s.norm() > 0.0 {
                 super::wrap(s.arg() - rotation, TAU)
+            } else if self.params.symbol_rotation.is_none() {
+                self.scattered_rotation().unwrap_or(0.0)
             } else {
                 0.0
             }
@@ -2810,7 +2948,9 @@ impl ChannelAnalysis {
         if !d.is_finite() {
             return Some((o, None));
         }
-        if d.abs() > u.max(DISAGREE_FLOOR_HZ) {
+        // A disagreement: beyond twice the combined uncertainty (k = 2) — within it the
+        // two agree up to their noise — and beyond DISAGREE_FLOOR_HZ.
+        if d.abs() > (2.0 * u).max(DISAGREE_FLOOR_HZ) {
             // Scattered pilots alone (the values' estimate is the data's M-th power): the
             // track is the one that may alias; the values' estimate stands.
             if !(o.pilots && !self.pilots.is_empty()) {
@@ -2825,9 +2965,12 @@ impl ChannelAnalysis {
             return Some((o, Some(f)));
         }
         // Agreeing: the more precise of the two (the track under a drifting offset, the
-        // values' line fit under a steady one); the track's uncertainty is widened to cover
-        // the values' estimate.
+        // values' line fit under a steady one); a pilot estimate's uncertainty is widened to
+        // cover the other (an M-th power estimate stands: the track may alias then).
         if o.uncertainty_hz <= f.uncertainty_hz {
+            if o.pilots && !self.pilots.is_empty() {
+                o.uncertainty_hz = o.uncertainty_hz.max(d.abs());
+            }
             return Some((o, None));
         }
         f.uncertainty_hz = f.uncertainty_hz.max(d.abs());
@@ -2847,7 +2990,28 @@ impl ChannelAnalysis {
         if bins.is_empty() {
             return None;
         }
-        let rows: Vec<Vec<C64>> = bins.iter().map(|&b| self.channel(b)).collect();
+        // The fixed pilots turn with a timing drift (an error of ADP's LS) in proportion to
+        // their bin: that part, measured by the pilot track's slope over the bins, is removed
+        // so that their estimate is the rotation of bin 0, as the track's.
+        let (drift, drift_sigma) = if cands == [1] {
+            self.timing_drift().unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        // The pilots' mean bin (the correction's lever arm).
+        let b_pilot = bins.iter().map(|&b| b as f64).sum::<f64>() / bins.len().max(1) as f64;
+        let rows: Vec<Vec<C64>> = bins
+            .iter()
+            .map(|&b| {
+                let mut r = self.channel(b);
+                if drift != 0.0 {
+                    for (k, v) in r.iter_mut().enumerate() {
+                        *v *= C64::from_polar(1.0, -drift * b as f64 * k as f64);
+                    }
+                }
+                r
+            })
+            .collect();
         let nk = self.nsym;
         let pow = |m: i32| -> Vec<Vec<C64>> {
             rows.iter()
@@ -2930,10 +3094,12 @@ impl ChannelAnalysis {
             }
         }
         let k = self.sr / (std::f64::consts::TAU * self.params.ls) / mf;
+        // The drift correction's own uncertainty (k = 2) at the pilots' bin.
+        let u_drift = 2.0 * drift_sigma * b_pilot.abs() * k;
         Some(FineOffset {
             residual_hz: w_m * k,
             // 95 % (Student t, 6 degrees of freedom of the 8-block fit).
-            uncertainty_hz: 2.45 * sigma * k,
+            uncertainty_hz: (2.45 * sigma * k).hypot(u_drift),
             m: m as u32,
             pilots: m == 1,
         })
@@ -2947,6 +3113,77 @@ impl ChannelAnalysis {
     /// drifting offset (the pilots are followed symbol by symbol). Uncertainty (k = 2): the
     /// slope's standard error for the white part of the phase jitter (from second differences,
     /// × 3 for the ±[`TRACK_HALF`]-symbol smoothing of the track), at least 1e-4 Hz.
+    /// Timing drift of the channel values `(rate, σ)`, rad per bin and symbol (LS off by ε
+    /// turns bin b by 2π·b·ε/LU per symbol): every pilot carrier's own rotation per symbol
+    /// after the track's common phase α_k (what is left is the drift's part, ∝ the bin; no
+    /// aliasing; the scattered pilots alone when there are at least 3), over its pilot symbols where the pilot is present (≥ half its median
+    /// magnitude: not the preamble), fitted over the bins (weighted least squares, σ of the
+    /// slope from the residuals). `None` without a track over several pilot bins or beyond
+    /// [`MAX_LS_STEP`] (not a timing drift).
+    fn timing_drift(&self) -> Option<(f64, f64)> {
+        let t = self.track.as_ref()?;
+        // The scattered pilots when there are any (the fixed pilots' estimate is then
+        // corrected by carriers independent of it), else all pilots.
+        let mut ps = self.pilot_symbols();
+        let fixed: Vec<i64> = self.pilots.iter().map(|p| p.bin).collect();
+        if ps.iter().filter(|p| !fixed.contains(&p.0)).count() >= 3 {
+            ps.retain(|p| !fixed.contains(&p.0));
+        }
+        let first = ps.first()?.0;
+        if t.alpha.len() < 16 || ps.iter().all(|p| p.0 == first) {
+            return None;
+        }
+        let rows: Vec<(f64, f64, f64)> = ps
+            .iter()
+            .filter_map(|(b, ks)| {
+                let u = |k: usize| {
+                    let a = t.alpha.get(k).copied().unwrap_or(0.0);
+                    self.value(k, *b).map(|v| c64(v) * C64::from_polar(1.0, -a))
+                };
+                let mut mags: Vec<f64> =
+                    ks.iter().filter_map(|&k| u(k).map(|x| x.norm())).collect();
+                mags.sort_by(f64::total_cmp);
+                let med = mags.get(mags.len() / 2).copied().unwrap_or(0.0);
+                let (mut s, mut lag, mut cnt) = (C64::new(0.0, 0.0), 0.0f64, 0.0f64);
+                for w in ks.windows(2) {
+                    if let (Some(a), Some(c)) = (u(w[1]), u(w[0]))
+                        && a.norm() >= 0.5 * med
+                        && c.norm() >= 0.5 * med
+                    {
+                        s += a * c.conj();
+                        lag += (w[1] - w[0]) as f64;
+                        cnt += 1.0;
+                    }
+                }
+                (cnt >= 8.0 && s.norm() > 0.0).then(|| (*b as f64, s.arg() / (lag / cnt), cnt))
+            })
+            .collect();
+        if rows.len() < 3 {
+            return None;
+        }
+        let sw: f64 = rows.iter().map(|r| r.2).sum();
+        let mx = rows.iter().map(|r| r.2 * r.0).sum::<f64>() / sw;
+        let my = rows.iter().map(|r| r.2 * r.1).sum::<f64>() / sw;
+        let sxx: f64 = rows.iter().map(|r| r.2 * (r.0 - mx).powi(2)).sum();
+        if sxx <= 0.0 {
+            return None;
+        }
+        let s = rows
+            .iter()
+            .map(|r| r.2 * (r.0 - mx) * (r.1 - my))
+            .sum::<f64>()
+            / sxx;
+        let rss: f64 = rows
+            .iter()
+            .map(|r| r.2 * (r.1 - my - s * (r.0 - mx)).powi(2))
+            .sum();
+        let sigma = (rss / sw * rows.len() as f64
+            / (rows.len() - 2).max(1) as f64
+            / (sxx / sw * rows.len() as f64))
+            .sqrt();
+        ((s * self.params.lu as f64 / TAU).abs() <= MAX_LS_STEP).then_some((s, sigma))
+    }
+
     fn pilot_track_offset(&self) -> Option<FineOffset> {
         if self.pilots.is_empty() && self.scattered.is_none() {
             return None;
@@ -3500,6 +3737,32 @@ mod tests {
         assert!(o.floor_db < -55.0, "{o:?}");
         // The outer bin passes the noise test: an edge channel in a notch, kept.
         snr[8] = 5.6;
+        let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (8, 81, 74), "{o:?}");
+    }
+
+    /// O-30: a weak bin two empty bins below the block (a noise peak or a preamble sidelobe
+    /// that passed the noise test, 15 dB under the channels) is not a channel; a weak edge
+    /// channel touching the block (a filter tilt) is.
+    #[test]
+    fn weak_bin_beside_the_block_is_not_a_channel() {
+        let n = 120;
+        let mut p = vec![-60.0f32; n];
+        let mut snr = vec![0.5f32; n];
+        for b in 9..=81 {
+            p[b] = -30.0 + 0.3 * ((b % 5) as f32 - 2.0);
+            snr[b] = 20.0;
+        }
+        p[6] = -45.0;
+        snr[6] = 8.0;
+        let inband = vec![true; n];
+        let o = occupancy_from(p.clone(), 0, true, &inband, Some(&snr), false);
+        assert_eq!((o.first_bin, o.last_bin, o.channels), (9, 81, 73), "{o:?}");
+        // Touching the block: kept.
+        p[6] = -60.0;
+        snr[6] = 0.5;
+        p[8] = -45.0;
+        snr[8] = 8.0;
         let o = occupancy_from(p, 0, true, &inband, Some(&snr), false);
         assert_eq!((o.first_bin, o.last_bin, o.channels), (8, 81, 74), "{o:?}");
     }
