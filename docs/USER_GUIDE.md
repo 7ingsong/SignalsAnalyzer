@@ -1313,21 +1313,23 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least Br apart
+whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
 of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
 the AOF blocks, where a rect-pulse PSK dwells between its phase steps, is never
 confirmed (FSK tones share the blocks); two tones must explain the
 −3 dB width, else AOF missed the outer tones of an MFSK); for MSK, a confident ADP clock at
-X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope and no dominant AOF tone at the carrier (or the shift is
+X^N's line pair Br (or Br/2, not 2·Br) with a constant envelope, no dominant AOF tone at the carrier and, when AOF resolves two
+tones, a shift near Br/2 (or the shift is
 Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an
 Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
 MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
-line with nearly all the power; for analog, AM sidebands mirrored about the carrier; for
+line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
 is "unknown", listed with at least 0.3 so that no class after it shows more. Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak

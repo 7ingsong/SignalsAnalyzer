@@ -699,3 +699,105 @@ fn adp_detector_serialises_by_name() {
     a.detector = None;
     assert!(serde_json::to_value(&a).unwrap()["detector"].is_null());
 }
+
+/// Tester (kt2): an FSK-2 with h 0.74 (50 Bd, AOF tones 1481.5 / 1518.2 Hz) whose X⁴ shows
+/// an MSK line pair at its Br is no confirmed MSK, and FSK-2 is not damped by the pair; a
+/// pair with AOF's two tones Br/2 apart stays a confirmed MSK.
+#[test]
+fn msk_pair_needs_aof_h_near_half() {
+    let pair = XnSummary {
+        carrier: Some(1499.5),
+        msk_like: Some((1499.5, 50.0, 1487.0, 1512.0)),
+        br: Some(50.0),
+        ..xn(None, true)
+    };
+    let t = Tools {
+        adp: Some(adp(Some(50.0), 1.0)),
+        aof: Some(AofSummary {
+            counts: vec![1509, 1675],
+            good_fraction: 1.0,
+            ..aof(&[1481.5, 1518.2])
+        }),
+        harmonics: Some(pair.clone()),
+        ..Tools::default()
+    };
+    let f = feats();
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(ranked[0].class, SignalClass::Fsk2, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    // An MSK: AOF's tones at ±Br/4.
+    let t = Tools {
+        aof: Some(AofSummary {
+            counts: vec![1600, 1580],
+            good_fraction: 1.0,
+            ..aof(&[1487.0, 1512.0])
+        }),
+        ..t
+    };
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// Tester (kt2): an MFSK-3 with h = 2 (50 Bd, tones 1699.7 / 1800 / 1899.9 Hz sharing the
+/// blocks) whose middle tone X³ reads as a "high" PSK-3 carrier, with ADP agreeing, is no
+/// confirmed PSK and stays a confirmed MFSK-3; with the carrier tone dominating the blocks
+/// (a rect PSK's dwell) the PSK is kept.
+#[test]
+fn mfsk_grid_on_the_xn_carrier_is_no_psk() {
+    let line = XnSummary {
+        carrier: Some(1800.0),
+        br: None,
+        ..xn(Some(3), false)
+    };
+    let grid = |counts: Vec<usize>| AofSummary {
+        counts,
+        spacing: Some(100.07),
+        good_fraction: 0.977,
+        ..aof(&[1699.7, 1800.0, 1899.9])
+    };
+    let t = Tools {
+        adp: Some(adp(Some(50.0), 0.91)),
+        aof: Some(grid(vec![881, 989, 1085])),
+        harmonics: Some(line.clone()),
+        ..Tools::default()
+    };
+    let f = feats();
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    // The carrier tone dominates: the dwell of a PSK, which stays confirmed.
+    let t = Tools {
+        aof: Some(grid(vec![300, 5000, 280])),
+        ..t
+    };
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Psk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// Tester (kt2): a carrier with mirror-symmetric sidebands confirms AM only on a fragment of
+/// at least AM_MIN_S (0.5 s); on 0.1 s it is a guess (the main lobe of a digital signal).
+#[test]
+fn am_needs_half_a_second() {
+    let mut f = feats();
+    f.snr_db = 10.0;
+    f.residual_snr_db = 10.0;
+    f.strongest_line_share = 0.39;
+    f.am_symmetry = 0.8;
+    let t = Tools::default();
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Analog, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    f.duration_s = 0.1;
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Analog) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+}
