@@ -15,6 +15,8 @@ struct H {
     time: f64,
     /// Accessibility nodes of the last frame (role, label, rect).
     nodes: Vec<(egui::Role, Option<String>, Rect)>,
+    /// Labels of the disabled accessibility nodes of the last frame.
+    disabled: Vec<String>,
 }
 
 impl H {
@@ -24,6 +26,7 @@ impl H {
             w,
             time: 0.0,
             nodes: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -53,6 +56,18 @@ impl H {
         let out = self.ctx.run_ui(input, |ui| {
             let _ = w.ui(ui);
         });
+        self.disabled = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|u| {
+                u.nodes
+                    .iter()
+                    .filter(|(_, n)| n.is_disabled())
+                    .filter_map(|(_, n)| n.label().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.nodes = out
             .platform_output
             .accesskit_update
@@ -1188,4 +1203,115 @@ fn constellation_of_a_non_channel_bin_is_that_bin() {
     h.w.apply_kv("bin", &stored.to_string());
     h.frames(1);
     assert_eq!(h.w.sel_bin, Some(stored));
+}
+
+/// O-38 review: the negative branches of keeping a non-channel bin over a new result — another
+/// LU, a selected channel that is gone, an old result without channels, another LU across a
+/// failed run (`clear_channels`) — all select a channel; the same LU across a failed run and a
+/// bin set before any result keep it.
+#[test]
+fn non_channel_bin_is_dropped_by_another_result() {
+    let mut h = test2_window(3.0, None);
+    let a = (*h.w.ch.clone().unwrap()).clone();
+    let (stored, _) = non_channel_bins(&a);
+    let other_lu = |a: &ChannelAnalysis| {
+        let mut b = a.clone();
+        b.params.lu = 2 * a.params.lu;
+        b
+    };
+    let is_channel = |h: &H| {
+        let s = h.w.sel_bin.unwrap();
+        assert!(a.channel_bins.contains(&s), "a channel, not {s}");
+    };
+    // Another LU.
+    h.click(h.bin_pos(stored));
+    assert_eq!(h.w.sel_bin, Some(stored));
+    h.w.set_channels(other_lu(&a));
+    h.frames(1);
+    assert_ne!(h.w.sel_bin, Some(stored), "another LU");
+    is_channel(&h);
+    // Back on the test2 LU; a selected channel that is gone.
+    h.w.set_channels(a.clone());
+    h.frames(2);
+    h.click(h.bin_pos(20));
+    assert_eq!(h.w.sel_bin, Some(20));
+    let mut gone = a.clone();
+    gone.channel_bins.retain(|&b| b != 20);
+    gone.modulation.retain(|m| m.bin != 20);
+    h.w.set_channels(gone);
+    h.frames(1);
+    assert_ne!(h.w.sel_bin, Some(20), "the channel is gone");
+    is_channel(&h);
+    // An old result without channels.
+    let mut empty = a.clone();
+    empty.channel_bins.clear();
+    empty.modulation.clear();
+    empty.pilots.clear();
+    h.w.set_channels(empty);
+    h.frames(2);
+    h.click(h.bin_pos(stored));
+    assert_eq!(h.w.sel_bin, Some(stored));
+    h.w.set_channels(a.clone());
+    h.frames(1);
+    assert_ne!(
+        h.w.sel_bin,
+        Some(stored),
+        "picked while there were no channels"
+    );
+    is_channel(&h);
+    // A failed run in between, then another LU: the LU of the dropped result counts.
+    h.frames(1);
+    h.click(h.bin_pos(stored));
+    assert_eq!(h.w.sel_bin, Some(stored));
+    h.w.clear_channels();
+    h.frames(1);
+    h.w.set_channels(other_lu(&a));
+    h.frames(1);
+    assert_ne!(h.w.sel_bin, Some(stored), "another LU after a failed run");
+    is_channel(&h);
+    // A failed run in between, then the same LU: kept.
+    h.w.set_channels(a.clone());
+    h.frames(2);
+    h.click(h.bin_pos(stored));
+    h.w.clear_channels();
+    h.w.clear_channels();
+    h.frames(1);
+    h.w.set_channels(a.clone());
+    h.frames(1);
+    assert_eq!(h.w.sel_bin, Some(stored), "the same LU after a failed run");
+    // Before any result (a restored session or a `bin` key): kept.
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(3.0)),
+        6400.0,
+        "t2",
+    );
+    let mut w = OfdmWin::new(2, DocId(1), "t", s, Selection::default());
+    w.apply_kv("bin", &stored.to_string());
+    w.set_channels(a.clone());
+    assert_eq!(w.sel_bin, Some(stored), "set before any result");
+}
+
+/// O-38 review: Sync to pilot is disabled on a margin bin of the spectrum (no analysed
+/// values), enabled on a stored non-channel bin and on a channel.
+#[test]
+fn sync_to_pilot_is_disabled_on_a_margin_bin() {
+    let mut h = test2_window(3.0, None);
+    let a = h.w.ch.clone().unwrap();
+    let (stored, margin) = non_channel_bins(&a);
+    let disabled = |h: &H| h.disabled.iter().any(|l| l == "Sync to pilot");
+    assert!(h.has_button("Sync to pilot"));
+    for (b, off) in [(20, false), (stored, false), (margin, true)] {
+        h.click(h.bin_pos(b));
+        assert_eq!(h.w.sel_bin, Some(b));
+        assert_eq!(disabled(&h), off, "bin {b}");
+    }
+    let generation = h.w.ch_gen;
+    let p = h.button("Sync to pilot");
+    h.click(p);
+    h.wait("no run");
+    assert_eq!(
+        h.w.ch_gen, generation,
+        "a disabled Sync to pilot starts nothing"
+    );
+    assert_eq!(h.w.sel_bin, Some(margin));
 }

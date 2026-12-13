@@ -378,6 +378,9 @@ pub struct OfdmWin {
     pub chp: Option<ChannelParams>,
     ch_job: Job<Arc<ChannelAnalysis>>,
     ch: Option<Arc<ChannelAnalysis>>,
+    /// LU and channels of the last result dropped by a failed run ([`OfdmWin::clear_channels`]):
+    /// the next result keeps a non-channel bin only against them (O-38).
+    dropped_ch: Option<(usize, Vec<i64>)>,
     ch_gen: u64,
     cur_symbol: usize,
     sel_bin: Option<i64>,
@@ -598,6 +601,7 @@ impl OfdmWin {
             chp: None,
             ch_job: None,
             ch: None,
+            dropped_ch: None,
             ch_gen: 0,
             cur_symbol: 0,
             sel_bin: None,
@@ -1090,13 +1094,17 @@ impl OfdmWin {
         self.ch_gen += 1;
         // A bin picked outside the channels (a click on a tone, O-38) survives a new result
         // over the same LU (sync to pilot, virtual shift) while the spectrum still shows it,
-        // and so does one restored from a session or a key before any result. A channel that
-        // is gone, or a bin picked while there were no channels, gives a channel (U-11).
+        // and so does one restored from a session or a key before any result existed. A
+        // channel that is gone, a bin picked while there were no channels, or another LU
+        // (also across a failed run in between) gives a channel (U-11).
+        let prev = self
+            .ch
+            .as_ref()
+            .map(|o| (o.params.lu, o.channel_bins.as_slice()))
+            .or(self.dropped_ch.as_ref().map(|(lu, c)| (*lu, c.as_slice())));
         let deliberate = |b: i64| {
-            self.ch.as_ref().is_none_or(|o| {
-                o.params.lu == a.params.lu
-                    && !o.channel_bins.is_empty()
-                    && !o.channel_bins.contains(&b)
+            prev.is_none_or(|(lu, bins)| {
+                lu == a.params.lu && !bins.is_empty() && !bins.contains(&b)
             })
         };
         let (lo, hi) = spectrum_bins(&a);
@@ -1141,6 +1149,7 @@ impl OfdmWin {
             self.ch_view = Some(keep_visible(clamp_range(v, full, 0.0), full, b));
         }
         self.ch = Some(Arc::new(a));
+        self.dropped_ch = None;
         self.spec_cache = None;
         if fix.is_some() {
             self.start_channels();
@@ -1149,7 +1158,9 @@ impl OfdmWin {
 
     /// No channel result (failed run): the caches go too.
     fn clear_channels(&mut self) {
-        self.ch = None;
+        if let Some(o) = self.ch.take() {
+            self.dropped_ch = Some((o.params.lu, o.channel_bins.clone()));
+        }
         self.ch_view = None;
         self.ch_gen += 1;
         self.spec_cache = None;
@@ -2728,11 +2739,17 @@ impl OfdmWin {
             self.step_symbol(&a, d);
             ui.separator();
             let sel = self.sel_bin;
+            // A margin bin of the spectrum has no analysed values to sync to (O-38).
+            let stored = sel.is_some_and(|b| bin_is_stored(&a, b));
             if ui
-                .add_enabled(sel.is_some(), egui::Button::new("Sync to pilot"))
+                .add_enabled(stored, egui::Button::new("Sync to pilot"))
                 .on_hover_text(
                     "Stop the rotation of the selected (pilot) channel: its rotation becomes a \
                      virtual frequency correction (O-33)",
+                )
+                .on_disabled_hover_text(
+                    "The selected bin is not analysed (a margin bin of the spectrum): select a \
+                     channel or a bin inside the analysed bins",
                 )
                 .clicked()
                 && let Some(s) = sel.and_then(|b| a.sync_to_pilot(b))
