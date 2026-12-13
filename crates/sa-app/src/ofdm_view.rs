@@ -2994,7 +2994,10 @@ impl OfdmWin {
             egui::Id::unique(("ofdm_spec_y", self.id)),
             Sense::click(),
         );
-        let painter = ui.painter_at(whole);
+        // The level scale draws on `axis_p`; the bars and everything else on `painter`, clipped
+        // to the plot (a partly visible bar of a zoomed view must not cover the scale).
+        let axis_p = ui.painter_at(whole);
+        let painter = axis_p.with_clip_rect(plot);
         let (_, scale_whole) = ui.allocate_space(Vec2::new(width, strip + label_h));
         let scale_rect = right_of_axis(scale_whole);
         let scale = ui.interact(
@@ -3006,7 +3009,7 @@ impl OfdmWin {
         let bar_rect = right_of_axis(bar_whole);
         let scale_p = ui.painter_at(scale_rect);
         painter.rect_filled(plot, 2.0, Color32::from_rgb(12, 14, 30));
-        painter.rect_filled(yaxis, 0.0, Color32::from_rgb(20, 22, 40));
+        axis_p.rect_filled(yaxis, 0.0, Color32::from_rgb(20, 22, 40));
         scale_p.rect_filled(scale_rect, 0.0, Color32::from_rgb(12, 14, 30));
         let Some((_, db)) = &self.spec_cache else {
             return;
@@ -3025,7 +3028,7 @@ impl OfdmWin {
         let dec = tick_decimals(step);
         for t in ticks {
             let y = y_of(t);
-            painter.line_segment(
+            axis_p.line_segment(
                 [
                     Pos2::new(yaxis.right() - 4.0, y),
                     Pos2::new(yaxis.right(), y),
@@ -3036,9 +3039,9 @@ impl OfdmWin {
                 [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
                 Stroke::new(1.0, Color32::from_gray(255).gamma_multiply(0.06)),
             );
-            painter.text(
+            axis_p.text(
                 Pos2::new(
-                    yaxis.right() - 6.0,
+                    yaxis.right() - 5.0,
                     y.clamp(whole.top() + 6.0, whole.bottom() - 6.0),
                 ),
                 egui::Align2::RIGHT_CENTER,
@@ -4149,7 +4152,7 @@ const SPEC_DB_RANGE: f64 = 60.0;
 /// Smallest level span of the Y zoom, dB (enough to tell 0.1 dB apart).
 const MIN_Y_SPAN_DB: f64 = 0.5;
 /// Width of the level scale left of the Channels spectrum, points.
-const Y_AXIS_W: f32 = 34.0;
+const Y_AXIS_W: f32 = 40.0;
 /// Fewest points between two ticks of the level scale.
 const Y_TICK_PX: f32 = 22.0;
 /// Fewer points per visible channel than this: the labels are not even laid out.

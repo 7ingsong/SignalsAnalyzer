@@ -14,6 +14,8 @@ struct H {
     time: f64,
     /// Texts painted in the last frame.
     texts: Vec<String>,
+    /// Shapes painted in the last frame.
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl H {
@@ -30,6 +32,7 @@ impl H {
             w,
             time: 0.0,
             texts: Vec::new(),
+            shapes: Vec::new(),
         };
         let t0 = Instant::now();
         while !h.w.is_settled() {
@@ -54,7 +57,7 @@ impl H {
             ..Default::default()
         };
         let w = &mut self.w;
-        let out = self.ctx.run_ui(input, |ui| {
+        let mut out = self.ctx.run_ui(input, |ui| {
             let _ = w.ui(ui);
         });
         fn walk(s: &egui::Shape, out: &mut Vec<String>) {
@@ -68,6 +71,7 @@ impl H {
         for c in &out.shapes {
             walk(&c.shape, &mut self.texts);
         }
+        self.shapes = std::mem::take(&mut out.shapes);
         out.drop_without_applying_deltas();
     }
 
@@ -291,4 +295,41 @@ fn level_helpers() {
     assert_eq!(fmt_db(-0.04, 1), "0.0");
     assert_eq!(fmt_db(-1.06, 1), "-1.1");
     assert_eq!(fmt_db(-20.0, 0), "-20");
+}
+
+/// A zoomed and panned channel view: a partly visible bar at the left edge must not cover the
+/// level scale (its visible part, the bar clipped by its clip rectangle, stays inside the plot).
+#[test]
+fn bars_stay_inside_the_plot_when_zoomed() {
+    let mut h = H::new();
+    let q = h.p();
+    let (f0, _) = q.full;
+    // About 4 bins with a fractional start: the first bar is half outside the view.
+    h.w.ch_view = Some((f0 + 3.4, f0 + 7.4));
+    h.frames(2);
+    let q = h.p();
+    assert_eq!(q.view, Some((f0 + 3.4, f0 + 7.4)));
+    let mut bars = 0;
+    for c in &h.shapes {
+        let egui::Shape::LineSegment { points, stroke } = &c.shape else {
+            continue;
+        };
+        // The bars: vertical segments from the plot's bottom, wider than any tick or line.
+        let vertical = (points[0].x - points[1].x).abs() < 0.01;
+        let from_bottom = (points[0].y - q.plot.bottom()).abs() < 0.5;
+        if !(vertical && from_bottom && stroke.width > 6.0) {
+            continue;
+        }
+        bars += 1;
+        let r =
+            Rect::from_two_pos(points[0], points[1]).expand2(Vec2::new(stroke.width / 2.0, 0.0));
+        let vis = r.intersect(c.clip_rect);
+        assert!(
+            !vis.is_positive() || vis.left() >= q.plot.left() - 0.01,
+            "a bar is drawn over the level scale: {r:?} clipped by {:?}, plot {:?}",
+            c.clip_rect,
+            q.plot
+        );
+    }
+    assert!(bars >= 4, "the bars were found: {bars}");
 }
