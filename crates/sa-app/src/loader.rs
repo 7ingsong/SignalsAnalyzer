@@ -158,6 +158,12 @@ pub enum JobResult {
     },
     /// High-resolution spectrum of a PhasePlane window (P-1).
     PpSpectrum { win: u64, spec: PowerSpectrum },
+    /// The live upper graph of PhasePlane window `win` on document `doc` (P-36).
+    PpPreview {
+        win: u64,
+        doc: DocId,
+        view: Box<sa_analysis::isd_view::IsdViewSpectrum>,
+    },
     /// The (q) signal of the Harmonics window `win` (request `request`).
     Involution {
         win: u64,
@@ -1063,6 +1069,27 @@ pub fn run_pp_spectrum(win: u64, signal: Signal, sel: Selection, ctx: &JobContex
     match measure::spectrum(&signal, &sel, &p, &progress) {
         Ok(spec) => Ok(Ok(JobResult::PpSpectrum { win, spec })),
         Err(e) => op_err("Spectrum", e),
+    }
+}
+
+/// The live upper graph of a PhasePlane window (P-36…P-39): AM / X^N spectrum of one
+/// `Blocks × 512` window of document `doc` ([`sa_analysis::isd_view::compute`]).
+pub fn run_pp_preview(
+    win: u64,
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::isd_view::IsdViewParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::isd_view::compute(&signal, &sel, &params, &progress) {
+        Ok(v) => Ok(Ok(JobResult::PpPreview {
+            win,
+            doc,
+            view: Box::new(v),
+        })),
+        Err(e) => op_err("PhasePlane graph", e),
     }
 }
 

@@ -13,6 +13,7 @@
 //! * [`phaseplane`]: PSK/QAM demodulator (PLL, Gardner clock recovery, RRC, AFC, OQPSK),
 //!   constellation data and the bit stream (P-10…P-25, E-3).
 //! * [`isd`]: ISD corrector — blind fractionally spaced equalizer (P-30…P-35).
+//! * [`isd_view`]: the live AM / X^N graph of PhasePlane over a Blocks × 512 window (P-36…P-39).
 //!
 //! * [`fsk`]: FSK/MFSK analysis (M5) — AOF, level histograms and Count freqs, FSK-2 / MFSK
 //!   demodulators, GMSK/GFSK shape (h, B·T), VMW raster, bit stream viewer; the phase
@@ -36,6 +37,7 @@ pub mod fsk;
 pub mod hres_view;
 pub mod involution;
 pub mod isd;
+pub mod isd_view;
 pub mod levels;
 pub mod measure;
 pub mod ofdm;

@@ -56,6 +56,11 @@ enum Command {
     /// RRC; FSK-2 (D-1…D-4) and universal MFSK (D-10…D-14) on a discriminator output (phase
     /// detector) with auto phase sync. Writes the bit stream (E-3).
     Demod(DemodArgs),
+    /// The live upper graph of PhasePlane (P-36…P-39): AM (spectrum of the envelope, line at
+    /// Br) or X^N (spectrum of x^N mixed down by --carrier, line at N·Fc) over one window of
+    /// Blocks × 512 samples from --start. Prints the strongest line (or the line snapped near
+    /// --click) and the BR (AM) or carrier F / N (X^N) a click on it gives.
+    IsdView(IsdViewArgs),
     /// AOF — approximation by one frequency (A-1…A-4): points, histogram tones and spacing,
     /// recommended block length.
     Aof(fsk_cmd::AofArgs),
@@ -118,6 +123,47 @@ struct HarmonicsArgs {
     /// With --q-carrier: write the (q) signal (complex) as a stereo float WAV.
     #[arg(long, value_name = "WAV")]
     q_out: Option<PathBuf>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct IsdViewArgs {
+    /// Input file (WAV, or any file with --raw).
+    file: PathBuf,
+    #[command(flatten)]
+    raw: RawArgs,
+    /// WAV channel to load (0 = L); ignored with --iq.
+    #[arg(long, default_value_t = 0)]
+    channel: u16,
+    /// Mode: am or xn.
+    #[arg(long, default_value = "xn")]
+    mode: String,
+    /// N of the X^N mode.
+    #[arg(long, default_value_t = 4)]
+    n: u32,
+    /// Blocks of 512 samples (1…200).
+    #[arg(long, default_value_t = 30)]
+    blocks: usize,
+    /// Start of the window (s); clamped into the V range.
+    #[arg(long, default_value_t = 0.0)]
+    start: f64,
+    /// Carrier (Hz) the record is mixed down by (X^N).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    carrier: f64,
+    /// Snap to the line near this display frequency (Hz) instead of the strongest one.
+    #[arg(long, allow_negative_numbers = true)]
+    click: Option<f64>,
+    /// Snap tolerance of --click (Hz).
+    #[arg(long, default_value_t = 20.0)]
+    tol: f64,
+    /// V markers: time interval A:B in seconds.
+    #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
+    time: Option<(f64, f64)>,
+    /// H markers: frequency band LO:HI in Hz.
+    #[arg(long = "f", value_name = "LO:HI", value_parser = parse_pair, allow_hyphen_values = true)]
+    freq: Option<(f64, f64)>,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -887,6 +933,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Measure(a) => run_measure(&a, out),
         Command::Harmonics(a) => run_harmonics(&a, out),
         Command::Demod(a) => run_demod(&a, out),
+        Command::IsdView(a) => run_isd_view(&a, out),
         Command::Aof(a) => fsk_cmd::run_aof(&a, out),
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
@@ -1153,6 +1200,85 @@ fn run_measure(a: &MeasureArgs, out: &mut impl Write) -> Result<()> {
                 }
                 w.flush()?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn run_isd_view(a: &IsdViewArgs, out: &mut impl Write) -> Result<()> {
+    use sa_analysis::isd_view::{self, IsdViewParams, ViewMode};
+    let sig = load_signal(&a.file, &a.raw, a.channel)?;
+    let sr = sig.info.sample_rate;
+    let sel = cli_selection(sr, a.time, a.freq);
+    let mode = match a.mode.as_str() {
+        "am" => ViewMode::Am,
+        "xn" => ViewMode::Xn(a.n),
+        m => bail!("bad --mode '{m}' (am, xn)"),
+    };
+    let p = IsdViewParams {
+        mode,
+        blocks: a.blocks,
+        start: (a.start.max(0.0) * sr).round() as usize,
+        carrier: a.carrier,
+    };
+    let v = isd_view::compute(&sig, &sel, &p, &sa_dsp::no_progress)
+        .map_err(|e| op_error("PhasePlane graph", e))?;
+    let off = v.axis_offset();
+    let line = match a.click {
+        Some(f) => isd_view::snap_peak(&v.spec, f - off, a.tol).map(|f| f + off),
+        None => {
+            // The strongest line, AM above 0 Hz (the DC bins are not a clock line).
+            let lo = if mode == ViewMode::Am { 3 } else { 0 };
+            (lo..v.spec.db.len())
+                .filter(|&k| v.spec.db[k].is_finite())
+                .max_by(|&x, &y| v.spec.db[x].total_cmp(&v.spec.db[y]))
+                .and_then(|k| isd_view::snap_peak(&v.spec, v.spec.freq(k), v.spec.df))
+                .map(|f| f + off)
+        }
+    };
+    let value = line.map(|f| v.value_at_peak(f));
+    let what = if mode == ViewMode::Am {
+        "br"
+    } else {
+        "carrier"
+    };
+    if a.json {
+        let j = serde_json::json!({
+            "mode": match mode { ViewMode::Am => "am".to_string(), ViewMode::Xn(n) => format!("x^{n}") },
+            "window": [v.window.0, v.window.1],
+            "window_s": [v.window.0 as f64 / sr, v.window.1 as f64 / sr],
+            "range": [v.range.0, v.range.1],
+            "df": v.spec.df,
+            "centre": off,
+            "line": line,
+            what: value,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&j)?)?;
+    } else {
+        writeln!(
+            out,
+            "PhasePlane graph {}: window {}…{} ({:.3}…{:.3} s), bin {:.3} Hz",
+            match mode {
+                ViewMode::Am => "AM".to_string(),
+                ViewMode::Xn(n) => format!("X^{n}, centre {off:.3} Hz"),
+            },
+            v.window.0,
+            v.window.1,
+            v.window.0 as f64 / sr,
+            v.window.1 as f64 / sr,
+            v.spec.df
+        )?;
+        match (line, value) {
+            (Some(f), Some(x)) => writeln!(
+                out,
+                "  line at {f:.3} Hz → {} {x:.3}",
+                if mode == ViewMode::Am {
+                    "BR"
+                } else {
+                    "Carrier"
+                }
+            )?,
+            _ => writeln!(out, "  no line")?,
         }
     }
     Ok(())
