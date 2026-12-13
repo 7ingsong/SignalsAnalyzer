@@ -1,0 +1,230 @@
+//! V-16 (GitHub issue #24), application workflow through `SaApp`: a double-click in the VMW
+//! raster hides the window's markers (V markers, the WF window's H pair, the VMW row
+//! markers) in one Undo step and the next one shows them; Undo / Redo of the hide; hidden,
+//! then Save / Open Session: the window loads without markers (as U-25's WF) and a
+//! double-click there brings nothing back.
+
+use super::*;
+use crate::loader::LoadSource;
+use egui::{Event, Modifiers, PointerButton, Pos2};
+use std::time::{Duration, Instant};
+
+const SR: f64 = 8000.0;
+
+struct Run {
+    a: SaApp,
+    time: f64,
+}
+
+/// The window's markers: V (document), the WF's H pair, the VMW row markers.
+type Marks = (Option<(usize, usize)>, [Option<f64>; 2], Option<(f64, f64)>);
+
+impl Run {
+    fn new() -> Run {
+        Run {
+            a: SaApp::with_context(egui::Context::default(), None, Default::default()),
+            time: 0.0,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.03;
+        let ctx = self.a.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut f = eframe::Frame::_new_kittest();
+        let out = ctx.run_ui(input, |ui| eframe::App::ui(&mut self.a, ui, &mut f));
+        out.drop_without_applying_deltas();
+    }
+
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.frame(Vec::new());
+        }
+    }
+
+    fn pump(&mut self, what: &str, done: impl Fn(&SaApp) -> bool) {
+        let t0 = Instant::now();
+        loop {
+            self.a.poll_jobs();
+            self.frames(1);
+            if done(&self.a) && self.a.jobs.is_empty() {
+                return;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "{what}: timed out; errors {:?}",
+                self.a.errors
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wave(&mut self, id: DocId) -> &mut WaveView {
+        self.a.views.get_mut(&id).unwrap().wave.as_mut().unwrap()
+    }
+
+    fn vmw(&mut self, id: DocId) -> &mut crate::vmw_view::VmwPanel {
+        self.wave(id).vmw_mut().expect("a VMW panel")
+    }
+
+    fn settle_vmw(&mut self, id: DocId) {
+        let t0 = Instant::now();
+        loop {
+            self.frames(1);
+            if self
+                .a
+                .views
+                .get_mut(&id)
+                .and_then(|v| v.wave.as_mut())
+                .is_some_and(|w| w.is_settled())
+            {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "VMW raster");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.frames(3);
+    }
+
+    /// Time passes beyond the coalescing window: the next change is its own Undo step.
+    fn commit(&mut self) {
+        self.time += 2.0 * crate::history::COALESCE_SECS;
+        self.frames(3);
+    }
+
+    fn double_click(&mut self, p: Pos2) {
+        self.time += 1.0;
+        self.frame(vec![Event::PointerMoved(p)]);
+        for pressed in [true, false, true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.frames(2);
+        self.commit();
+    }
+
+    fn command(&mut self, c: Command) {
+        self.commit();
+        let ctx = self.a.ctx.clone();
+        self.a.run_command(&ctx, c);
+        self.frames(3);
+    }
+
+    fn marks(&mut self, id: DocId) -> Marks {
+        let t = self.a.graph.get(id).unwrap().selection.time;
+        let h = self.wave(id).h_markers();
+        let rows = self.vmw(id).row_markers();
+        (t, h, rows)
+    }
+
+    fn centre(&mut self, id: DocId) -> Pos2 {
+        self.vmw(id).raster_rect().center()
+    }
+}
+
+#[test]
+fn v16_double_click_hide_show_undo_session() {
+    let d = std::env::temp_dir().join(format!("sa-v16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let x: Vec<f32> = (0..16_000)
+        .map(|k| if (k / 160) % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let path = d.join("sq.wav");
+    sa_io::write_wav_file_meta(
+        &path,
+        &sa_core::Samples::from(x),
+        SR,
+        sa_io::WavSampleFormat::Float32,
+        None,
+    )
+    .unwrap();
+    let mut r = Run::new();
+    r.a.start_load(path.clone(), LoadSource::Wav(ChannelSelection::LEFT));
+    r.pump("open", |a| a.graph.len() == 1);
+    let id = r.a.graph.ids()[0];
+    r.frames(2);
+    r.a.graph.get_mut(id).unwrap().selection = Selection::default().with_time(800, 1000);
+    r.commit();
+    r.a.handle_action(id, ViewAction::Vmw);
+    r.settle_vmw(id);
+    assert!(r.wave(id).in_vmw());
+    // The WF's H pair and the VMW row markers.
+    r.wave(id).set_h_markers([Some(-0.2), Some(0.3)]);
+    r.vmw(id).set_row_markers(Some((0.2, 0.3)));
+    r.commit();
+    // As time on: TS = 1 × dT (25 ms).
+    let dt = Some(200.0 / SR);
+    r.vmw(id).set_as_time(true, dt);
+    r.frames(2);
+    assert_eq!(r.vmw(id).as_time(), (true, 1));
+    let ts = r.vmw(id).period();
+    let shown = r.marks(id);
+    assert_eq!(
+        shown,
+        (Some((800, 1000)), [Some(-0.2), Some(0.3)], Some((0.2, 0.3)))
+    );
+    let depth = r.a.history.depth().0;
+    // Hide: everything off in one Undo step; As time stays on.
+    let c = r.centre(id);
+    r.double_click(c);
+    let hidden: Marks = (None, [None, None], None);
+    assert_eq!(r.marks(id), hidden, "hidden");
+    assert_eq!(r.a.history.depth().0, depth + 1, "one Undo step");
+    assert!(r.wave(id).in_vmw(), "still VMW");
+    assert!(r.vmw(id).as_time().0, "As time kept while hidden");
+    // Show: everything back, As time works on the same dT, TS unchanged.
+    r.double_click(c);
+    assert_eq!(r.marks(id), shown, "shown again");
+    assert_eq!(r.a.history.depth().0, depth + 2);
+    assert_eq!(r.vmw(id).as_time(), (true, 1));
+    assert_eq!(r.vmw(id).period(), ts);
+    // Hide, Undo brings the markers back, Redo hides them again.
+    r.double_click(c);
+    assert_eq!(r.marks(id), hidden);
+    r.command(Command::Undo);
+    assert_eq!(r.marks(id), shown, "Undo of the hide");
+    r.command(Command::Redo);
+    assert_eq!(r.marks(id), hidden, "Redo of the hide");
+    // Save / Open Session while hidden: the window loads in VMW without markers.
+    let snap = r.a.session_snapshot();
+    let json = serde_json::to_string(&snap).unwrap();
+    let s: sa_session::Session = serde_json::from_str(&json).expect("session parses");
+    let choices: Vec<_> = snap
+        .sources
+        .iter()
+        .map(|s| sa_session::SourceChoice::Use(s.path.clone()))
+        .collect();
+    let mut q = Run::new();
+    q.a.restore_session(s, choices);
+    q.pump("restore", |a| {
+        a.graph.len() == 1 && a.views.values().all(|v| v.wave.is_some())
+    });
+    let id2 = q.a.graph.ids()[0];
+    q.settle_vmw(id2);
+    q.commit();
+    assert!(q.wave(id2).in_vmw(), "restored in VMW");
+    assert_eq!(q.marks(id2), hidden, "loaded hidden = none");
+    assert_eq!(q.vmw(id2).period(), ts, "TS kept");
+    assert_eq!(q.a.history.depth().0, 0, "the load made no Undo step");
+    // A double-click in the loaded window: nothing to bring back, no Undo step.
+    let c2 = q.centre(id2);
+    q.double_click(c2);
+    assert_eq!(q.marks(id2), hidden);
+    assert_eq!(q.a.history.depth().0, 0);
+    assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+    assert!(q.a.errors.is_empty(), "{:?}", q.a.errors);
+    let _ = std::fs::remove_dir_all(&d);
+}

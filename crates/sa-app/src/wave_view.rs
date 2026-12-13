@@ -1066,6 +1066,31 @@ impl WaveView {
         }
     }
 
+    /// Double-click in the VMW raster (V-16): this window's markers off — the V markers, the
+    /// window's H pair (not drawn in VMW, it is the same window) and the VMW row markers
+    /// (V-12) — again: back on, as [`Self::toggle_markers`] (a locked V marker comes back
+    /// locked). Only what was shown is hidden, so a later double-click brings back exactly
+    /// that; one frame's change, so one Undo step.
+    fn toggle_vmw_markers(&mut self, sel: &mut Selection) {
+        let rows = self.vmw.as_ref().and_then(VmwPanel::row_markers).is_some();
+        let wf = sel.time.is_some() || self.hist.pair().is_some();
+        if wf || rows {
+            if wf {
+                self.toggle_markers(sel);
+            } else {
+                self.h_stash = None;
+            }
+            if let Some(v) = self.vmw.as_mut() {
+                v.hide_markers();
+            }
+        } else {
+            self.toggle_markers(sel);
+            if let Some(v) = self.vmw.as_mut() {
+                v.show_markers();
+            }
+        }
+    }
+
     /// Screen positions of the V and H markers for the edge bands (U-5, U-25) and the x of
     /// the locked V marker (its red edge mark off screen).
     fn line_pos(
@@ -1386,6 +1411,13 @@ impl WaveView {
                 self.info = i;
             }
             self.apply_vmw_markers(sel, &out);
+            if out.new_markers {
+                // New markers: a double-click no longer brings back the old ones.
+                self.h_stash = None;
+            }
+            if out.toggle_markers {
+                self.toggle_vmw_markers(sel);
+            }
             if out.back {
                 self.vmw_mode = false;
             }
