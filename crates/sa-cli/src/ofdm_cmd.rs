@@ -1178,8 +1178,6 @@ fn pilots_text(ch: &ofdm::ChannelAnalysis) -> String {
     }
 }
 
-/// The dominant modulation; a 4-point constellation that stands still against the pilots is
-/// coherent QPSK.
 /// The dominant modulation; "(coherent, against the pilots)" when most of its channels were
 /// judged on the values with the pilot phase tracking removed (O-36).
 fn modulation_text(ch: &ofdm::ChannelAnalysis) -> String {

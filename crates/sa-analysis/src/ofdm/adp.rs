@@ -1620,15 +1620,96 @@ pub fn ofdm_adp(
     cpar.lu_frac = Some(assumed.map_or(lu_frac, |a| a.2));
     cpar.band = p.band;
     cpar.max_symbols = nsym.min(3000);
-    let fine_raw = super::channels::analyze_channels(z, sr, real, &cpar, &sa_dsp::no_progress)
+    // The rotation is known modulo Br/(2M): take the representative nearest to 0.
+    let near0 = |mut f: super::channels::FineOffset| {
+        let step = sr / ls / (2.0 * f64::from(f.m));
+        f.residual_hz = wrap(f.residual_hz, step);
+        f
+    };
+    let fine_pair = super::channels::analyze_channels(z, sr, real, &cpar, &sa_dsp::no_progress)
         .ok()
-        .and_then(|a| a.fine_offset())
-        .map(|mut f| {
-            // The rotation is known modulo Br/(2M): take the representative nearest to 0.
-            let step = sr / ls / (2.0 * f64::from(f.m));
-            f.residual_hz = wrap(f.residual_hz, step);
-            f
-        });
+        .and_then(|a| a.fine_offset_with_alt())
+        .map(|(f, alt)| (near0(f), alt.map(near0)));
+    // K of the lattice (below): exact only when snapped (the snaps require an unambiguous
+    // fraction); else the measured K, whose error spreads the candidate of m by 2|m|·Br·σ_K
+    // (k = 2). No Magic K or simple fraction is assumed without a snap.
+    let lattice_k: Option<(f64, f64, i64)> = {
+        let k_meas = (ls - lu_measured) / lu_measured;
+        let s_k_meas = sig_all / lu_measured * (1.0 + k_meas);
+        match (assumed, k_frac) {
+            // Assumed K: exact under the assumption.
+            (Some(((_, d), ka, _)), _) => {
+                Some((ka, 0.0, (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1))))
+            }
+            // Unproven snap: the snapped K, spread by its distance to the measured K.
+            (None, Some((n, d))) if !k_proven => {
+                let k_s = n as f64 / d as f64;
+                Some((
+                    k_s,
+                    s_k_meas.max((k_s - k_meas).abs()),
+                    (lu as i64 / 2).max(1),
+                ))
+            }
+            (None, Some((n, d))) => Some((
+                n as f64 / d as f64,
+                0.0,
+                // m and m ± d give the same candidate (m·K·Br then differs by n·Br, a
+                // multiple of the step): |m| ≤ d/2 covers all.
+                (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)),
+            )),
+            (None, None) if sigma.is_finite() => Some((
+                k_meas,
+                s_k_meas,
+                // The modem's own DC may be anywhere: m modulo LU (m and m ± LU give the
+                // same candidate, LU·K·Br = LG·Br being a multiple of the step).
+                (lu as i64 / 2).max(1),
+            )),
+            (None, None) => None,
+        }
+    };
+    // The fixed pilots and the pilot track disagree (one of them is wrong): the one with a
+    // lattice candidate inside the CP value's window (k = 2) when exactly one has, else the
+    // fixed pilots; both cover each other's value already (see
+    // `ChannelAnalysis::fine_offset_with_alt`).
+    let mut fine_disagree: Option<String> = None;
+    let fine_raw = fine_pair.map(|(o, alt)| {
+        let Some(t) = alt else {
+            return o;
+        };
+        let br_ = sr / ls;
+        let near_cp = |f: &super::channels::FineOffset| {
+            let Some((k_, s_k, m_max)) = lattice_k else {
+                return false;
+            };
+            let step = br_ / (2.0 * f64::from(f.m));
+            let Some(&(c0, u0)) = cp_hyps.first() else {
+                return false;
+            };
+            let d = wrap(c0 - offset_coarse_hz, shift);
+            (-m_max..=m_max).any(|m| {
+                let c = wrap(f.residual_hz - m as f64 * k_ * br_, step);
+                let spread = 2.0 * (m as f64).abs() * br_ * s_k;
+                [c - step, c, c + step]
+                    .iter()
+                    .any(|c| (c - d).abs() <= u0 + spread)
+            })
+        };
+        let use_track = near_cp(&t) && !near_cp(&o);
+        let diff = wrap(t.residual_hz - o.residual_hz, br_ / 2.0).abs();
+        fine_disagree = Some(format!(
+            "the fixed pilot and the pilot track differ by {diff:.3} Hz (drifting offset or a \
+             faded pilot); the {} is used, its uncertainty covers both",
+            if use_track {
+                "pilot track (it agrees with the CP value)"
+            } else {
+                "fixed pilot"
+            }
+        ));
+        if use_track { t } else { o }
+    });
+    if let Some(w) = fine_disagree {
+        warnings.push(w);
+    }
     let mut fine = fine_raw
         // A rotation per symbol also comes from where the modem's channels were placed:
         // channels m bins off the modem's own grid rotate by 2π·m·K per symbol (an arbitrary
@@ -1642,43 +1723,7 @@ pub fn ofdm_adp(
                 return None;
             }
             let br_ = sr / ls;
-            // K: exact only when snapped (the snaps require an unambiguous fraction); else the
-            // measured K, whose error spreads the candidate of m by 2|m|·Br·σ_K (k = 2). No
-            // Magic K or simple fraction is assumed without a snap.
-            let k_meas = (ls - lu_measured) / lu_measured;
-            let s_k_meas = sig_all / lu_measured * (1.0 + k_meas);
-            let (k_, s_k, m_max) = match (assumed, k_frac) {
-                // Assumed K: exact under the assumption.
-                (Some(((_, d), ka, _)), _) => {
-                    (ka, 0.0, (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)))
-                }
-                (None, k_frac) => match k_frac {
-                    // Unproven snap: the snapped K, spread by its distance to the measured K.
-                    Some((n, d)) if !k_proven => {
-                        let k_s = n as f64 / d as f64;
-                        (
-                            k_s,
-                            s_k_meas.max((k_s - k_meas).abs()),
-                            (lu as i64 / 2).max(1),
-                        )
-                    }
-                    Some((n, d)) => (
-                        n as f64 / d as f64,
-                        0.0,
-                        // m and m ± d give the same candidate (m·K·Br then differs by n·Br, a
-                        // multiple of the step): |m| ≤ d/2 covers all.
-                        (d as i64 / 2).clamp(1, (lu as i64 / 2).max(1)),
-                    ),
-                    None if sigma.is_finite() => (
-                        k_meas,
-                        s_k_meas,
-                        // The modem's own DC may be anywhere: m modulo LU (m and m ± LU give the
-                        // same candidate, LU·K·Br = LG·Br being a multiple of the step).
-                        (lu as i64 / 2).max(1),
-                    ),
-                    None => return None,
-                },
-            };
+            let (k_, s_k, m_max) = lattice_k?;
             resolve_lattice(f, k_, s_k, m_max, &cp_hyps, offset_coarse_hz, shift, br_)
         });
     // An assumed K the data cannot tell from others: every competitor fraction (a Magic K or

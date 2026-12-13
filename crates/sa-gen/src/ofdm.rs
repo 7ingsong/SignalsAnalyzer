@@ -152,6 +152,9 @@ pub struct OfdmParams {
     pub pilots: Vec<usize>,
     /// Amplitude of the pilots relative to the data channels.
     pub pilot_boost: f64,
+    /// Rotation per symbol of the fixed pilots' own value, rad (0: constant; a pilot with a
+    /// phase drift of its own, for tests of a disagreeing pilot).
+    pub pilot_rotation: f64,
     /// Every N-th symbol is a known service symbol on the data channels (0 = none).
     pub sync_every: usize,
     /// Frequency offset of the whole signal, Hz.
@@ -299,6 +302,7 @@ impl OfdmParams {
             modulation: OfdmModulation::Qpsk,
             pilots: Vec::new(),
             pilot_boost: 1.0,
+            pilot_rotation: 0.0,
             sync_every: 0,
             offset_hz: 0.0,
             sample_rate: fd,
@@ -456,7 +460,7 @@ pub fn ofdm_data(p: &OfdmParams) -> Vec<Vec<Complex64>> {
                         _ => {}
                     }
                     if p.pilots.contains(&c) {
-                        return Complex64::new(p.pilot_boost, 0.0);
+                        return Complex64::from_polar(p.pilot_boost, p.pilot_rotation * k as f64);
                     }
                     if kind == SymbolKind::Data
                         && let Some(i) = p.scattered.iter().position(|&s| s == c)

@@ -2778,37 +2778,55 @@ impl ChannelAnalysis {
     /// their combined uncertainty modulo the values' ambiguity Br/(2M), the more precise one
     /// is used (the track with its uncertainty at least their difference, and with that M:
     /// scattered pilots alone resolve the rotation only modulo 2π/cycle);
-    /// otherwise, or without a values' estimate and without fixed pilots, the values'
-    /// estimate is used (a track misled by aliased scattered increments or a misread timing
+    /// otherwise (see [`Self::fine_offset_with_alt`] for the disagreement), or without a
+    /// values' estimate and without fixed pilots, the values' estimate is used (a track misled by aliased scattered increments or a misread timing
     /// drift must not give a confident wrong value).
     pub fn fine_offset(&self) -> Option<FineOffset> {
+        self.fine_offset_with_alt().map(|f| f.0)
+    }
+
+    /// [`Self::fine_offset`] and, when the fixed pilots' estimate and the pilot track
+    /// disagree, the track as the alternative (ADP keeps the one the CP value supports). Both
+    /// then carry an uncertainty of at least their difference plus the smaller of their own
+    /// uncertainties.
+    pub fn fine_offset_with_alt(&self) -> Option<(FineOffset, Option<FineOffset>)> {
         if self.nsym < 8 {
             return None;
         }
         let own = self.fine_offset_values();
         let Some(mut f) = self.pilot_track_offset() else {
-            return own;
+            return own.map(|o| (o, None));
         };
-        let Some(o) = own else {
-            return (!self.pilots.is_empty()).then_some(f);
+        let Some(mut o) = own else {
+            return (!self.pilots.is_empty()).then_some((f, None));
         };
         let br = self.sr / self.params.ls;
         let step = br / (2.0 * f64::from(o.m.max(1)));
         let d = super::wrap(f.residual_hz - o.residual_hz, step);
         let u = f.uncertainty_hz.hypot(o.uncertainty_hz);
-        if !d.is_finite() || d.abs() > u {
-            return Some(o);
+        if !d.is_finite() {
+            return Some((o, None));
+        }
+        if d.abs() > u {
+            // One of the two is wrong (a drifting offset the fixed pilots' line fit
+            // misreads, a faded or band-edge pilot, a misled track): both are kept, each
+            // covering the other.
+            let w = d.abs() + f.uncertainty_hz.min(o.uncertainty_hz);
+            o.uncertainty_hz = o.uncertainty_hz.max(w);
+            f.uncertainty_hz = f.uncertainty_hz.max(w);
+            let alt = (o.pilots && !self.pilots.is_empty()).then_some(f);
+            return Some((o, alt));
         }
         // Agreeing: the more precise of the two (the track under a drifting offset, the
         // values' line fit under a steady one); the track's uncertainty is widened to cover
         // the values' estimate.
         if o.uncertainty_hz <= f.uncertainty_hz {
-            return Some(o);
+            return Some((o, None));
         }
         f.uncertainty_hz = f.uncertainty_hz.max(d.abs());
         f.m = o.m;
         f.pilots = o.pilots || !self.pilots.is_empty();
-        Some(f)
+        Some((f, None))
     }
 
     /// [`Self::fine_offset`] from the pilot (M = 1) or data channels' values.

@@ -226,6 +226,36 @@ fn hfdvl_like_edge_cases() {
     assert!(ch.scattered.is_none(), "{:?}", ch.scattered);
 }
 
+/// O-11: the fixed pilot disagrees with the pilot track (here a pilot whose own value turns
+/// by 0.3 Hz; on air, a faded band-edge pilot or a drifting offset): ADP keeps the estimate
+/// the CP value supports (the track of the 37 pilot carriers), warns, and its uncertainty
+/// covers both values.
+#[test]
+fn disagreeing_fixed_pilot_is_covered() {
+    let mut p = burst(9600.0, 24.0, 1.0, 31);
+    let br = p.fd / 320.0;
+    p.pilot_rotation = std::f64::consts::TAU * 0.3 / br;
+    let r = run(&prep(&p, 15.0, 32));
+    let a = &r.adp;
+    assert!(
+        a.warnings
+            .iter()
+            .any(|w| w.contains("the fixed pilot and the pilot track differ by")),
+        "{:?}",
+        a.warnings
+    );
+    for want in [1.0, 1.3] {
+        assert!(
+            (a.offset_hz - want).abs() <= a.offset_unc_hz,
+            "{} ± {} does not cover {want} ({})",
+            a.offset_hz,
+            a.offset_unc_hz,
+            a.offset_method
+        );
+    }
+    assert!((a.offset_hz - 1.0).abs() < 0.05, "{a:?}");
+}
+
 /// `x` wrapped into `[−p/2, p/2)`.
 fn wrap(x: f64, p: f64) -> f64 {
     (x + p / 2.0).rem_euclid(p) - p / 2.0
