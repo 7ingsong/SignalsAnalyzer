@@ -1033,3 +1033,58 @@ fn next_visited_symbol() {
     assert_eq!(next_visited(10, 4, 3), 11);
     assert_eq!(next_visited(7, 0, 0), 7, "Each 0 acts as 1");
 }
+
+/// O-38 review: in a zoomed view without channels, the first click of a double-click selects
+/// the nearest channel and scrolls the view to it; the first line still goes on the
+/// double-clicked bin (not on the bin now under the same screen x).
+#[test]
+fn channel_range_double_click_in_a_channel_free_zoom() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let hi = *a.channel_bins.last().unwrap();
+    let full = spectrum_full(&a);
+    assert!(
+        full.1 > hi as f64 + 3.0,
+        "margin bins above the channels: {full:?}"
+    );
+    // A view of margin bins only (above the highest channel).
+    let v = (full.1 - 4.0, full.1);
+    h.w.ch_view = Some(v);
+    h.frames(2);
+    let target = (v.0 + 2.5).round() as i64;
+    assert!(target > hi);
+    h.double_click(h.bin_pos(target));
+    assert_eq!(
+        h.w.sel_bin,
+        Some(hi),
+        "the click selected the nearest channel"
+    );
+    assert_ne!(h.w.ch_view, Some(v), "and scrolled to it");
+    assert_eq!(
+        h.w.ch_range.unwrap().first,
+        target,
+        "the line on the clicked bin"
+    );
+}
+
+/// O-38 review: a new Find CT result whose first candidate has another LU clears the range;
+/// the same LU keeps it.
+#[test]
+fn channel_range_cleared_by_find_ct_of_another_lu() {
+    let mut h = channels_window();
+    let g = ChRange {
+        lu: 80,
+        first: 8,
+        second: Some(20),
+    };
+    h.w.ch_range = Some(g);
+    let r = h.w.ct_result.clone().expect("Find CT result");
+    assert_eq!(r.candidates[0].lu, 80);
+    h.w.set_ct_result(r.clone());
+    assert_eq!(h.w.ch_range, Some(g), "the same LU keeps the range");
+    let mut other = r;
+    other.candidates[0].lu = 64;
+    other.candidates[0].lg = 32;
+    h.w.set_ct_result(other);
+    assert_eq!(h.w.ch_range, None, "another LU clears it");
+}

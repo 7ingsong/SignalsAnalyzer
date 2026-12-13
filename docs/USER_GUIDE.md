@@ -1253,8 +1253,8 @@ tabs:
   constellations of the channel (absolute and relative side by side, Each / Start+, First /
   Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
   detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
-  * **Constellations and playback**: the absolute box (left) and the relative one, v(k)·v*(k−1)
-    (right), show the selected channel's symbols First…Last (by default from the current
+  * **Constellations and playback**: the absolute box (left) and the relative one,
+    v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from the current
     symbol to the last), every Each-th from Start+. ◀ ▶ step First and Last, "current" sets
     First to the current symbol, "end" sets Last to the last symbol; First never passes Last.
     **Show** plays the channel from First to Last at the given speed (symbols per second,
@@ -1270,8 +1270,9 @@ tabs:
     (the higher and the lower line, with their frequencies), `CH_Sel` (the number of
     channels from one to the other, both included) and `dFreqs` (the distance in Hz). A new
     double-click starts again. The click still selects the channel for the constellation;
-    the lowest channel is Home (the double-click no longer selects it). The range follows zoom and scrolling, stays while stepping
-    symbols, is saved in sessions and is cleared by an analysis with another LU.
+    the lowest channel is Home (the double-click no longer selects it). The range follows
+    zoom and scrolling, stays while stepping symbols, is saved in sessions and is cleared by
+    an analysis with another LU.
   * **Symbol by symbol**: ◀ ▶ next to the Symbol slider, PgUp / PgDn, the wheel over these
     controls or ⌘/Ctrl + wheel over the constellation move exactly one symbol (clamped at the
     first and last); ←/→ do the same while the slider has the keyboard focus. The read-out

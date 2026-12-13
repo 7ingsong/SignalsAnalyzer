@@ -395,6 +395,9 @@ pub struct OfdmWin {
     restore_marker: Option<f64>,
     /// Manual channel range of the symbol spectrum (O-38).
     pub ch_range: Option<ChRange>,
+    /// Bin under the last click in the spectrum: a double-click's first line goes there (its
+    /// first click may have scrolled a zoomed view to the selected channel).
+    last_click_bin: Option<i64>,
     // Survey (O-8).
     /// Survey mode: the Find CT tab shows the spectrum of the Find CT window at the slider
     /// (the start of the search, `ct.start`) instead of the triangle; on at open, Find CT
@@ -605,6 +608,7 @@ impl OfdmWin {
             restore_cand: None,
             restore_marker: None,
             ch_range: None,
+            last_click_bin: None,
             survey: true,
             survey_fft: DEFAULT_SURVEY_FFT,
             survey_cache: None,
@@ -3015,7 +3019,7 @@ impl OfdmWin {
             // zoomed view would jump away from the bins being marked.
             self.ch_range = Some(ChRange {
                 lu,
-                first: pick(p),
+                first: self.last_click_bin.take().unwrap_or_else(|| pick(p)),
                 second: None,
             });
         } else if let Some(p) = [&resp, &scale]
@@ -3031,6 +3035,9 @@ impl OfdmWin {
                 .copied()
                 .min_by_key(|c| c.abs_diff(b))
                 .or(Some(b));
+            if resp.clicked() {
+                self.last_click_bin = Some(b);
+            }
             self.select_bin(a, near);
             // A click in the spectrum also sets the second (yellow) line of the range on the
             // bin under it once the first exists (O-38).
@@ -3073,13 +3080,19 @@ impl OfdmWin {
             }
         }
         let text = ch_range_text(range.as_ref(), a.shift, a.params.offset_hz);
-        painter.text(
-            plot.left_top() + Vec2::new(4.0, 18.0),
-            egui::Align2::LEFT_TOP,
+        // On a translucent backing: it is drawn over the bars.
+        let galley = painter.layout_no_wrap(
             text.join("\n"),
             egui::FontId::monospace(11.0),
             Color32::from_gray(225),
         );
+        let at = plot.left_top() + Vec2::new(4.0, 18.0);
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand(2.0),
+            2.0,
+            Color32::from_black_alpha(160),
+        );
+        painter.galley(at, galley, Color32::from_gray(225));
         // Wheel / trackpad (U-10): over the plot, the channel scale or the bar.
         let over = [plot, scale_rect, bar_rect]
             .into_iter()
