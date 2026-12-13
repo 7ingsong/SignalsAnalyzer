@@ -491,8 +491,8 @@ fn symbol_stepping_moves_one_symbol() {
     // The spectrum and the constellation are those of the current symbol.
     h.frames(1);
     assert_eq!(h.w.spec_cache.as_ref().unwrap().0, (h.w.ch_gen, 8));
-    let range = h.w.pts_cache.as_ref().unwrap().0.5;
-    assert!(range.0 <= 8 && 8 < range.1, "{range:?}");
+    // The constellations start at the current symbol until First is set (O-39).
+    assert_eq!(h.w.acc_pts.key.unwrap().4, 8);
     // Clamped at both ends (no wrap).
     h.keys(tab, Key::PageUp, 50);
     assert_eq!(h.w.cur_symbol, 0);
@@ -791,4 +791,245 @@ fn channel_range_text_without_offset() {
             "CH_Sel = 73, dFreqs = 2700.00"
         ]
     );
+}
+
+// ---------------------------------------------------------------- O-39 playback
+
+/// Visited symbols of First..=Last with Each / Start+ (the brute-force reference).
+fn visited(f: usize, l: usize, each: usize, sp: usize) -> Vec<usize> {
+    (f..=l).filter(|k| k % each == sp % each).collect()
+}
+
+/// O-31 / O-39: both boxes are drawn side by side with the same size; First / Last clamp and
+/// keep their order; the static points are those of First..=Last with Each / Start+.
+#[test]
+fn two_boxes_and_the_symbol_range() {
+    let mut h = channels_window();
+    let p = h.w.ch_probe().unwrap();
+    let n = p.nsym;
+    let (ab, rl) = (h.w.ch_rects.constellation, h.w.ch_rects.constellation_rel);
+    assert!(ab.is_positive() && rl.is_positive(), "{ab:?} {rl:?}");
+    assert_eq!(ab.size(), rl.size());
+    assert!(ab.right() <= rl.left(), "absolute left of relative");
+    // Defaults: First = the current symbol, Last = the last one.
+    h.w.cur_symbol = 12;
+    h.frames(1);
+    assert_eq!(h.w.const_range(n), (12, n - 1));
+    // Clamp and order.
+    h.w.set_const_range(5000, 3, true, n);
+    assert_eq!(h.w.const_range(n), (n - 1, n - 1), "First past the end");
+    h.w.set_const_range(40, 20, true, n);
+    assert_eq!(h.w.const_range(n), (40, 40), "First pushes Last");
+    h.w.set_const_range(40, 20, false, n);
+    assert_eq!(h.w.const_range(n), (20, 20), "Last pushes First");
+    h.w.set_const_range(10, 40, true, n);
+    assert_eq!(h.w.const_range(n), (10, 40));
+    // The screenshot keys.
+    h.w.apply_kv("first", "7");
+    h.w.apply_kv("last", "100000");
+    assert_eq!(h.w.const_range(n), (7, n - 1));
+    h.w.set_const_range(10, 40, true, n);
+    // Static points: First..=Last with Each / Start+, in both boxes (the relative one needs
+    // the symbol before, present from symbol 1).
+    for (each, sp) in [(1, 0), (3, 1), (4, 3), (7, 0)] {
+        h.w.each = each;
+        h.w.start_plus = sp;
+        h.frames(1);
+        let want = visited(10, 40, each, sp).len();
+        assert_eq!(
+            want,
+            (41 - 10 - (sp + each - 10 % each) % each).div_ceil(each)
+        );
+        assert_eq!(h.w.acc_pts.abs.len(), want, "Each {each} Start+ {sp}");
+        assert_eq!(
+            h.w.acc_pts.rel.len(),
+            want,
+            "relative, Each {each} Start+ {sp}"
+        );
+    }
+    // The old "All symbols" key: from the first symbol.
+    h.w.apply_kv("all_symbols", "1");
+    assert_eq!(h.w.const_range(n), (0, n - 1));
+    h.w.each = 1;
+    h.w.start_plus = 0;
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), n);
+    assert_eq!(
+        h.w.acc_pts.rel.len(),
+        n - 1,
+        "no relative point at symbol 0"
+    );
+}
+
+/// O-39: Show plays one shown symbol per step at the speed (an injected time step), the
+/// points accumulate, the current symbol follows; it stops at Last; Break keeps the points;
+/// Show starts again at First; `play_to` gives the state without real time.
+#[test]
+fn playback_advances_stops_and_breaks() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    h.w.set_const_range(20, 50, true, n);
+    h.w.play_speed = 30.0;
+    h.w.press_show();
+    assert!(h.w.playing.is_some());
+    assert_eq!(h.w.cur_symbol, 20);
+    // 0.1 s at 30 sym/s: 3 symbols.
+    h.w.advance_play(&a, b, 0.1);
+    assert_eq!(h.w.cur_symbol, 23);
+    h.w.advance_play(&a, b, 0.05);
+    h.w.advance_play(&a, b, 0.05);
+    assert_eq!(h.w.cur_symbol, 26, "fractions add up");
+    // The points of 20…26 in both boxes (appended).
+    let up = h.w.shown.unwrap().1;
+    h.w.points_upto(&a, h.w.play_key(&a, b).0, up);
+    assert_eq!(h.w.acc_pts.abs.len(), 7);
+    assert_eq!(h.w.acc_pts.rel.len(), 7);
+    // Break: the points stay over frames.
+    h.w.press_break();
+    h.frames(3);
+    assert!(h.w.playing.is_none());
+    assert_eq!(h.w.acc_pts.abs.len(), 7, "Break keeps the points");
+    assert_eq!(h.w.cur_symbol, 26);
+    // Show again: from First.
+    h.w.press_show();
+    assert_eq!(h.w.cur_symbol, 20);
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), 1, "one point at the start");
+    // A long step stops at Last; at most MAX_PLAY_STEP symbols per step.
+    h.w.play_speed = 500.0;
+    h.w.advance_play(&a, b, 1.0);
+    assert!(h.w.playing.is_none(), "stopped at Last");
+    assert_eq!(h.w.cur_symbol, 50);
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.press_show();
+    h.w.advance_play(&a, b, 1.0);
+    assert_eq!(h.w.cur_symbol, MAX_PLAY_STEP.min(n - 1), "capped per step");
+    // Loop: after Last, First again.
+    h.w.set_const_range(20, 25, true, n);
+    h.w.play_loop = true;
+    h.w.play_speed = 30.0;
+    h.w.press_show();
+    h.w.advance_play(&a, b, 0.2);
+    assert_eq!(h.w.cur_symbol, 20, "20 → 25, then 20 again");
+    assert!(h.w.playing.is_some());
+    h.w.play_loop = false;
+    h.w.press_break();
+    // Frames: real (harness) time advances the playback; the app is asked to repaint.
+    h.w.set_const_range(0, n - 1, true, n);
+    h.w.play_speed = 100.0;
+    h.w.press_show();
+    h.frames(11);
+    let k = h.w.cur_symbol;
+    assert!((25..=35).contains(&k), "10 × 0.03 s at 100 sym/s: {k}");
+    assert!(h.ctx.has_requested_repaint(), "repaints while playing");
+    h.w.press_break();
+    // play_to: the state after playing up to symbol 60 (deterministic).
+    h.w.set_const_range(30, 90, true, n);
+    h.w.apply_kv("play_to", "60");
+    h.w.apply_kv("speed", "45");
+    h.frames(1);
+    assert_eq!(h.w.cur_symbol, 60);
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+    assert_eq!(h.w.play_speed, 45.0);
+    assert!(h.w.playing.is_none());
+}
+
+/// O-32 / O-39: Each 3 / Start+ 1 plays only symbols 1, 4, 7…; a channel change (or Each)
+/// during playback starts the accumulation again at First.
+#[test]
+fn playback_each_start_plus_and_restart() {
+    let mut h = channels_window();
+    let a = h.w.ch.clone().unwrap();
+    let b = h.w.sel_bin.unwrap();
+    let n = a.nsym;
+    h.w.set_const_range(0, 30, true, n);
+    h.w.each = 3;
+    h.w.start_plus = 1;
+    h.w.play_speed = 10.0;
+    h.w.press_show();
+    let mut seen = vec![h.w.cur_symbol];
+    while h.w.playing.is_some() {
+        h.w.advance_play(&a, b, 0.1);
+        if seen.last() != Some(&h.w.cur_symbol) {
+            seen.push(h.w.cur_symbol);
+        }
+    }
+    assert_eq!(seen, visited(0, 30, 3, 1));
+    h.frames(1);
+    assert_eq!(h.w.acc_pts.abs.len(), visited(0, 30, 3, 1).len());
+    // A channel change during playback: from First again, without a crash.
+    h.w.press_show();
+    h.w.advance_play(&a, b, 0.5);
+    assert_eq!(h.w.cur_symbol, 16);
+    let other = *a.channel_bins.iter().find(|&&c| c != b).unwrap();
+    h.w.sel_bin = Some(other);
+    h.frames(1);
+    assert!(h.w.playing.is_some());
+    assert_eq!(h.w.shown.unwrap().0.0.1, other);
+    assert!(h.w.cur_symbol <= 4, "restarted: {}", h.w.cur_symbol);
+    assert!(h.w.acc_pts.abs.len() <= 2);
+    // Each during playback: restarts too.
+    h.w.each = 2;
+    h.w.start_plus = 0;
+    h.frames(1);
+    assert!(h.w.cur_symbol <= 2, "{}", h.w.cur_symbol);
+    h.w.press_break();
+    // Stopped, then another Each: the whole range again.
+    h.w.each = 1;
+    h.frames(1);
+    assert!(h.w.shown.is_none());
+    assert_eq!(h.w.acc_pts.abs.len(), 31);
+}
+
+/// O-39 sessions: First / Last / speed / Loop round-trip; older sessions (with "All symbols"
+/// and without the new fields) load.
+#[test]
+fn playback_session_round_trip() {
+    let s = Signal::new(
+        sa_gen::ofdm(&sa_gen::OfdmParams::test2().with_duration(2.0)),
+        SR,
+        "t2",
+    );
+    let mut w = OfdmWin::new(1, DocId(1), "t2", s.clone(), Selection::default());
+    w.const_first = Some(11);
+    w.const_last = Some(77);
+    w.play_speed = 120.0;
+    w.play_loop = true;
+    let st = w.session_state();
+    let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
+    w2.restore_session(&st);
+    assert_eq!((w2.const_first, w2.const_last), (Some(11), Some(77)));
+    assert_eq!(w2.play_speed, 120.0);
+    assert!(w2.play_loop);
+    // An older session: All symbols on, no new keys.
+    let mut v = serde_json::to_value(&st).unwrap();
+    let o = v.as_object_mut().unwrap();
+    for k in ["const_first", "const_last", "play_speed", "play_loop"] {
+        o.remove(k);
+    }
+    o.insert("const_all".into(), serde_json::Value::Bool(true));
+    o.insert("const_span".into(), serde_json::json!(200));
+    o.insert("relative".into(), serde_json::Value::Bool(true));
+    let old: OfdmState = serde_json::from_value(v).expect("old session loads");
+    let mut w3 = OfdmWin::new(3, DocId(1), "t2", s, Selection::default());
+    w3.restore_session(&old);
+    assert_eq!((w3.const_first, w3.const_last), (Some(0), None));
+    assert_eq!(w3.play_speed, DEFAULT_PLAY_SPEED);
+    assert!(!w3.play_loop);
+}
+
+#[test]
+fn next_visited_symbol() {
+    assert_eq!(next_visited(0, 1, 0), 0);
+    assert_eq!(next_visited(5, 1, 0), 5);
+    assert_eq!(next_visited(0, 3, 1), 1);
+    assert_eq!(next_visited(2, 3, 1), 4);
+    assert_eq!(next_visited(4, 3, 1), 4);
+    assert_eq!(next_visited(5, 3, 1), 7);
+    assert_eq!(next_visited(10, 4, 3), 11);
+    assert_eq!(next_visited(7, 0, 0), 7, "Each 0 acts as 1");
 }

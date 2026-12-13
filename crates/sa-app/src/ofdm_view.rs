@@ -18,7 +18,8 @@
 //!   there, Br before/after compared) (O-20…O-23).
 //! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
 //!   Home: lowest channel; double-click / click: the manual channel range CH_Up / CH_Down,
-//!   O-38), constellation of the channel (absolute / relative, Each /
+//!   O-38), absolute and relative constellations side by side (First / Last, Show / Break
+//!   playback, O-39; Each /
 //!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
 //!   channel and model
 //!   A/B/C, channels × symbols matrix (O-30…O-36); symbol-by-symbol stepping (◀ ▶, PgUp/PgDn,
@@ -103,9 +104,45 @@ pub enum Auto {
 
 type Job<T> = Option<JobHandle<Result<T, String>>>;
 
-/// Key of the constellation cache: channel generation, bin, relative, Each, Start+, symbol
-/// range.
-type PtsKey = (u64, i64, bool, usize, usize, (usize, usize));
+/// Key of the accumulated constellation points (O-39): channel generation, bin, Each, Start+,
+/// First.
+type AccKey = (u64, i64, usize, usize, usize);
+/// Key of a playback / shown-up-to state: [`AccKey`] and Last (another key restarts it).
+type PlayKey = (AccKey, usize);
+/// Absolute points of every symbol of a channel, keyed by (channel generation, bin).
+type ChanPts = ((u64, i64), Arc<[Complex32]>);
+/// Default playback speed, symbols shown per second (about SA's pace).
+pub const DEFAULT_PLAY_SPEED: f64 = 30.0;
+/// Most symbols added in one frame (a slow frame does not stall the UI).
+const MAX_PLAY_STEP: usize = 300;
+
+/// Points of the two constellation boxes (O-39) over the symbols of `key` up to `upto`,
+/// appended incrementally while `upto` grows.
+#[derive(Debug, Clone, Default)]
+struct AccPoints {
+    key: Option<AccKey>,
+    /// Last symbol included.
+    upto: usize,
+    abs: Vec<Complex32>,
+    rel: Vec<Complex32>,
+}
+
+/// A running playback (O-39).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Play {
+    /// Last symbol shown.
+    pos: usize,
+    /// Fraction of a symbol not yet shown.
+    acc: f64,
+    /// Input time of the last advance, s.
+    t: Option<f64>,
+}
+
+/// First symbol `j ≥ k` with `j ≡ start_plus (mod each)` (O-32).
+fn next_visited(k: usize, each: usize, start_plus: usize) -> usize {
+    let e = each.max(1);
+    k + (start_plus % e + e - k % e) % e
+}
 
 /// Key of the triangle map cache.
 type TriKey = (u64, usize, usize, u64, usize, usize);
@@ -124,7 +161,10 @@ pub struct OfdmState {
     tri_symbols: usize,
     step: usize,
     marker: Option<f64>,
+    /// Older sessions (before O-39): all symbols; ignored when `const_first` is stored.
+    #[serde(default)]
     const_all: bool,
+    #[serde(default)]
     const_span: usize,
     review_start: usize,
     adp_block: usize,
@@ -163,6 +203,16 @@ pub struct OfdmState {
     /// Manual channel range (O-38).
     #[serde(default)]
     ch_range: Option<ChRange>,
+    /// First / Last symbol of the constellations (O-39; `None`: the current / last symbol).
+    #[serde(default)]
+    const_first: Option<usize>,
+    #[serde(default)]
+    const_last: Option<usize>,
+    /// Playback speed, symbols per second (0 in older sessions: the default).
+    #[serde(default)]
+    play_speed: f64,
+    #[serde(default)]
+    play_loop: bool,
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -269,9 +319,25 @@ pub struct OfdmWin {
     review_full: bool,
     /// Buffers of the review plot's sinc reconstruction (U-9).
     review_sinc: crate::plot_util::SincScratch,
-    /// Constellation of all symbols (otherwise `const_span` symbols around the current one).
-    const_all: bool,
-    const_span: usize,
+    /// First symbol of the constellations (O-39); `None`: the current symbol.
+    const_first: Option<usize>,
+    /// Last symbol of the constellations; `None`: the last analysed symbol.
+    const_last: Option<usize>,
+    /// Playback speed, symbols shown per second.
+    play_speed: f64,
+    /// Playback starts again at First after Last.
+    play_loop: bool,
+    /// The running playback.
+    playing: Option<Play>,
+    /// The constellations show First..=k (playing, stopped by Break, `play_to`) for this
+    /// key; `None`: First..=Last.
+    shown: Option<(PlayKey, usize)>,
+    /// `play_to` screenshot key: show the state after playing up to this symbol.
+    play_to: Option<usize>,
+    /// Absolute points of every symbol of the selected channel (generation, bin).
+    chan_pts: Option<ChanPts>,
+    /// Points of the two boxes accumulated so far.
+    acc_pts: AccPoints,
     review_start: usize,
     // ADP.
     adp_block: usize,
@@ -315,8 +381,8 @@ pub struct OfdmWin {
     start_plus: usize,
     matrix_kind: MatrixKind,
     spec_cache: Option<((u64, usize), Vec<f32>)>,
-    pts_cache: Option<(PtsKey, Arc<[Complex32]>)>,
-    pts_tex: Option<(PtsKey, TextureHandle)>,
+    /// Textures of the two boxes (absolute, relative) of `(key, upto)`.
+    pts_tex: Option<((AccKey, usize), [TextureHandle; 2])>,
     matrix_tex: Option<((u64, u8), TextureHandle)>,
     /// Visible channel range of the spectrum and the matrix in bin coordinates (bin `b` spans
     /// `b ± 0.5`); `None` = all channels (U-11).
@@ -490,8 +556,15 @@ impl OfdmWin {
             tri_shape: None,
             review_full: false,
             review_sinc: crate::plot_util::SincScratch::default(),
-            const_all: false,
-            const_span: 200,
+            const_first: None,
+            const_last: None,
+            play_speed: DEFAULT_PLAY_SPEED,
+            play_loop: false,
+            playing: None,
+            shown: None,
+            play_to: None,
+            chan_pts: None,
+            acc_pts: AccPoints::default(),
             review_start: 0,
             adp_block: 25,
             adp_iterations: 3,
@@ -525,7 +598,6 @@ impl OfdmWin {
             start_plus: 0,
             matrix_kind: MatrixKind::Amplitude,
             spec_cache: None,
-            pts_cache: None,
             pts_tex: None,
             matrix_tex: None,
             ch_view: None,
@@ -560,8 +632,8 @@ impl OfdmWin {
             tri_symbols: self.tri_symbols,
             step: self.step,
             marker: self.marker,
-            const_all: self.const_all,
-            const_span: self.const_span,
+            const_all: false,
+            const_span: 0,
             review_start: self.review_start,
             adp_block: self.adp_block,
             adp_iterations: self.adp_iterations,
@@ -592,6 +664,10 @@ impl OfdmWin {
             tri_follow: self.tri_follow,
             ct_start: self.ct_start,
             ch_range: self.ch_range,
+            const_first: self.const_first,
+            const_last: self.const_last,
+            play_speed: self.play_speed,
+            play_loop: self.play_loop,
         }
     }
 
@@ -607,8 +683,17 @@ impl OfdmWin {
         self.tri_start = st.tri_start;
         self.tri_symbols = st.tri_symbols.max(1);
         self.step = st.step.max(1);
-        self.const_all = st.const_all;
-        self.const_span = st.const_span.max(1);
+        // An older session's "All symbols": from the first symbol.
+        self.const_first = st.const_first.or(st.const_all.then_some(0));
+        self.const_last = st.const_last;
+        self.play_speed = if st.play_speed > 0.0 {
+            st.play_speed.clamp(1.0, 500.0)
+        } else {
+            DEFAULT_PLAY_SPEED
+        };
+        self.play_loop = st.play_loop;
+        self.playing = None;
+        self.shown = None;
         self.review_start = st.review_start;
         self.adp_block = st.adp_block.max(1);
         self.adp_iterations = st.adp_iterations.max(1);
@@ -714,7 +799,18 @@ impl OfdmWin {
             "each" => self.each = num.map_or(1, |n| (n as usize).max(1)),
             "start_plus" => self.start_plus = num.map_or(0, |n| n as usize),
             "symbol" => self.cur_symbol = num.map_or(0, |n| n as usize),
-            "all_symbols" => self.const_all = v != "0",
+            "all_symbols" => {
+                if v != "0" {
+                    self.const_first = Some(0);
+                    self.const_last = None;
+                }
+            }
+            "first" => self.const_first = num.map(|n| n.max(0.0) as usize),
+            "last" => self.const_last = num.map(|n| n.max(0.0) as usize),
+            "play_to" => self.play_to = num.map(|n| n.max(0.0) as usize),
+            "speed" => {
+                self.play_speed = num.map_or(DEFAULT_PLAY_SPEED, |n| n.clamp(1.0, 500.0));
+            }
             "tri_start" => {
                 if let Some(n) = num {
                     self.set_tri_start(n.max(0.0) as usize);
@@ -1019,7 +1115,6 @@ impl OfdmWin {
         }
         self.ch = Some(Arc::new(a));
         self.spec_cache = None;
-        self.pts_cache = None;
         if fix.is_some() {
             self.start_channels();
         }
@@ -1031,7 +1126,7 @@ impl OfdmWin {
         self.ch_view = None;
         self.ch_gen += 1;
         self.spec_cache = None;
-        self.pts_cache = None;
+        self.playing = None;
     }
 
     fn poll(&mut self) {
@@ -3006,127 +3101,380 @@ impl OfdmWin {
         scale.on_hover_text("Click: select a channel; double-click: all channels");
     }
 
+    /// First..=Last of the constellations (O-39), clamped to the analysed symbols, First ≤
+    /// Last; the defaults are the current and the last symbol.
+    fn const_range(&self, nsym: usize) -> (usize, usize) {
+        let last = nsym.saturating_sub(1);
+        let f = self.const_first.unwrap_or(self.cur_symbol).min(last);
+        let l = self.const_last.unwrap_or(last).min(last).max(f);
+        (f, l)
+    }
+
+    /// The playback key of the current settings.
+    fn play_key(&self, a: &ChannelAnalysis, b: i64) -> PlayKey {
+        let (f, l) = self.const_range(a.nsym);
+        ((self.ch_gen, b, self.each.max(1), self.start_plus, f), l)
+    }
+
+    /// Show (O-39): play the selected channel from First, one shown symbol per step. First is
+    /// frozen (it no longer follows the current symbol).
+    pub fn press_show(&mut self) {
+        let Some(a) = self.ch.clone() else {
+            return;
+        };
+        let Some(b) = self.sel_bin else {
+            return;
+        };
+        let (f, _) = self.const_range(a.nsym);
+        self.const_first = Some(f);
+        let key = self.play_key(&a, b);
+        let pos = next_visited(f, self.each, self.start_plus);
+        if pos > key.1 {
+            // Nothing of Each / Start+ in First..Last.
+            self.playing = None;
+            self.shown = None;
+            return;
+        }
+        self.playing = Some(Play {
+            pos,
+            acc: 0.0,
+            t: None,
+        });
+        self.shown = Some((key, pos));
+        self.cur_symbol = pos;
+    }
+
+    /// Break (O-39): stop; the points shown so far stay.
+    pub fn press_break(&mut self) {
+        self.playing = None;
+    }
+
+    /// Advance the playback by `dt` seconds at the playback speed (at most
+    /// [`MAX_PLAY_STEP`] symbols); the current symbol follows. Stops at Last (or starts again
+    /// at First with Loop). Another channel, Each, Start+ or range starts it again at First.
+    fn advance_play(&mut self, a: &ChannelAnalysis, b: i64, dt: f64) {
+        let key = self.play_key(a, b);
+        let Some(mut p) = self.playing else {
+            return;
+        };
+        let ((_, _, each, sp, f), l) = key;
+        if self.shown.is_none_or(|(k, _)| k != key) {
+            p = Play {
+                pos: next_visited(f, each, sp),
+                acc: 0.0,
+                t: p.t,
+            };
+            if p.pos > l {
+                self.playing = None;
+                self.shown = None;
+                return;
+            }
+        } else {
+            p.acc += dt.clamp(0.0, 1.0) * self.play_speed;
+            let n = (p.acc.floor() as usize).min(MAX_PLAY_STEP);
+            p.acc = (p.acc - n as f64).min(MAX_PLAY_STEP as f64);
+            for _ in 0..n {
+                let next = next_visited(p.pos + 1, each, sp);
+                if next <= l {
+                    p.pos = next;
+                } else if self.play_loop {
+                    p.pos = next_visited(f, each, sp);
+                } else {
+                    self.playing = None;
+                    self.shown = Some((key, p.pos));
+                    self.cur_symbol = p.pos;
+                    return;
+                }
+            }
+        }
+        self.playing = Some(p);
+        self.shown = Some((key, p.pos));
+        self.cur_symbol = p.pos;
+    }
+
+    /// The points of the two boxes for First..=`upto` of `key` in `acc_pts`, appended to the
+    /// accumulated ones when only `upto` grew (O-39).
+    fn points_upto(&mut self, a: &ChannelAnalysis, key: AccKey, upto: usize) {
+        let (generation, b, each, sp, first) = key;
+        if self
+            .chan_pts
+            .as_ref()
+            .is_none_or(|(k, _)| *k != (generation, b))
+        {
+            let v: Arc<[Complex32]> = a.constellation(b, false, 1, 0, None).into();
+            self.chan_pts = Some(((generation, b), v));
+        }
+        let Some((_, v)) = &self.chan_pts else {
+            return;
+        };
+        let acc = &mut self.acc_pts;
+        let same = acc.key == Some(key);
+        if same && acc.upto == upto {
+            return;
+        }
+        let from = if same && acc.upto < upto {
+            acc.upto + 1
+        } else {
+            acc.key = Some(key);
+            acc.abs.clear();
+            acc.rel.clear();
+            first
+        };
+        let each = each.max(1);
+        let mut k = next_visited(from, each, sp);
+        while k <= upto && k < v.len() {
+            acc.abs.push(v[k]);
+            if k > 0 {
+                // v(k)·v*(k−1)/|v(k−1)| (the RMS normalisation cancels).
+                let pv = v[k - 1];
+                let pn = pv.norm();
+                if pn > 0.0 {
+                    acc.rel.push(v[k] * pv.conj() / pn);
+                }
+            }
+            k += each;
+        }
+        acc.upto = upto;
+    }
+
     fn constellation(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis, size: f32) {
         let Some(b) = self.sel_bin else {
             return;
         };
+        let nsym = a.nsym;
+        let last_i = nsym.saturating_sub(1);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Channel {b}")).strong());
-            ui.selectable_value(&mut self.relative, false, "Absolute");
-            ui.selectable_value(&mut self.relative, true, "Relative")
-                .on_hover_text("v(k)·v*(k−1): differential modulation (O-31)");
             ui.label("Each");
             ui.add(egui::DragValue::new(&mut self.each).range(1..=64))
                 .on_hover_text("Show every N-th symbol (O-32)");
             ui.label("Start+");
             let m = self.each.max(1) - 1;
-            ui.add(egui::DragValue::new(&mut self.start_plus).range(0..=m));
+            ui.add(egui::DragValue::new(&mut self.start_plus).range(0..=m))
+                .on_hover_text("Offset of the shown symbols, 0…Each−1 (O-32)");
+        });
+        self.start_plus = self.start_plus.min(self.each.max(1) - 1);
+        // First / Last (O-39).
+        let (f0, l0) = self.const_range(nsym);
+        let (mut f, mut l) = (f0, l0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("First");
+            if ui.small_button("◀").clicked() {
+                f = f.saturating_sub(1);
+            }
+            ui.add(egui::DragValue::new(&mut f).range(0..=last_i))
+                .on_hover_text("First symbol shown and played (O-39)");
+            if ui.small_button("▶").clicked() {
+                f = (f + 1).min(last_i);
+            }
+            if ui
+                .small_button("current")
+                .on_hover_text("First = the current symbol")
+                .clicked()
+            {
+                f = self.cur_symbol.min(last_i);
+            }
             ui.separator();
-            ui.checkbox(&mut self.const_all, "All symbols")
-                .on_hover_text("Otherwise the symbols around the current one (Symbol slider)");
-            if !self.const_all {
-                ui.add(
-                    egui::DragValue::new(&mut self.const_span)
-                        .range(2..=100_000)
-                        .suffix(" symbols"),
+            ui.label("Last");
+            if ui.small_button("◀").clicked() {
+                l = l.saturating_sub(1);
+            }
+            ui.add(egui::DragValue::new(&mut l).range(0..=last_i))
+                .on_hover_text("Last symbol shown and played (O-39)");
+            if ui.small_button("▶").clicked() {
+                l = (l + 1).min(last_i);
+            }
+            if ui
+                .small_button("end")
+                .on_hover_text("Last = the last symbol")
+                .clicked()
+            {
+                l = last_i;
+            }
+        });
+        if f != f0 || l != l0 {
+            self.set_const_range(f, l, f != f0, nsym);
+        }
+        // Show / Break (O-39).
+        ui.horizontal_wrapped(|ui| {
+            if self.playing.is_some() {
+                if ui
+                    .button(RichText::new("Break").strong())
+                    .on_hover_text("Stop; the points shown stay")
+                    .clicked()
+                {
+                    self.press_break();
+                }
+            } else if ui
+                .button(RichText::new("Show").strong())
+                .on_hover_text("Play the channel symbol by symbol from First to Last (O-39)")
+                .clicked()
+            {
+                self.press_show();
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.play_speed)
+                    .range(1.0..=500.0)
+                    .speed(1.0)
+                    .max_decimals(0)
+                    .suffix(" sym/s"),
+            )
+            .on_hover_text("Playback speed, symbols shown per second");
+            ui.checkbox(&mut self.play_loop, "Loop")
+                .on_hover_text("Start again at First after Last");
+        });
+        let key = self.play_key(a, b);
+        if let Some(k) = self.play_to.take() {
+            // Screenshot key: the state after playing up to symbol k.
+            let k = k.clamp(key.0.4, key.1);
+            self.playing = None;
+            self.shown = Some((key, k));
+            self.cur_symbol = k;
+        }
+        if self.playing.is_some() {
+            let now = ui.input(|i| i.time);
+            let dt = self
+                .playing
+                .and_then(|p| p.t)
+                .map_or(0.0, |t| (now - t).max(0.0));
+            self.advance_play(a, b, dt);
+            if let Some(p) = &mut self.playing {
+                p.t = Some(now);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                        (1.0 / self.play_speed).min(1.0 / 60.0),
+                    ));
+            }
+        }
+        // A stopped playback of other settings: the whole range again.
+        let key = self.play_key(a, b);
+        if self.playing.is_none() && self.shown.is_some_and(|(k, _)| k != key) {
+            self.shown = None;
+        }
+        let upto = self.shown.map_or(key.1, |(_, u)| u);
+        self.points_upto(a, key.0, upto);
+        let tex_key = (key.0, upto);
+        if self.pts_tex.as_ref().is_none_or(|(k, _)| *k != tex_key) {
+            let img = |p: &[Complex32]| crate::phaseplane_view::density_image(p, 1.8, 256, 4.0);
+            let ctx = ui.ctx().clone();
+            let t = |name: String, im| ctx.load_texture(name, im, egui::TextureOptions::LINEAR);
+            self.pts_tex = Some((
+                tex_key,
+                [
+                    t(format!("ofdm_pts_abs{}", self.id), img(&self.acc_pts.abs)),
+                    t(format!("ofdm_pts_rel{}", self.id), img(&self.acc_pts.rel)),
+                ],
+            ));
+        }
+        // The two boxes side by side, shrunk to fit (O-31).
+        let size = size
+            .min((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
+            .max(60.0);
+        let modulation = a
+            .modulation
+            .iter()
+            .find(|m| m.bin == b)
+            .map(|m| format!(" — {}", m.modulation.label()))
+            .unwrap_or_default();
+        let mut rects = [Rect::NOTHING; 2];
+        let mut over = false;
+        ui.horizontal(|ui| {
+            for (i, title) in ["Absolute", "Relative v(k)·v*(k−1)"]
+                .into_iter()
+                .enumerate()
+            {
+                let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
+                let rect = resp.rect;
+                rects[i] = rect;
+                over |= resp.hovered();
+                resp.on_hover_text(
+                    "⌘/Ctrl + wheel: previous / next symbol. Show plays the channel symbol by \
+                     symbol",
+                );
+                painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
+                let grid = Stroke::new(1.0, Color32::from_gray(60));
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left(), rect.center().y),
+                        Pos2::new(rect.right(), rect.center().y),
+                    ],
+                    grid,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.center().x, rect.top()),
+                        Pos2::new(rect.center().x, rect.bottom()),
+                    ],
+                    grid,
+                );
+                painter.circle_stroke(rect.center(), rect.width() / 2.0 / 1.8, grid);
+                if let Some((_, t)) = &self.pts_tex {
+                    painter.image(
+                        t[i].id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let pts = if i == 0 {
+                    &self.acc_pts.abs
+                } else {
+                    &self.acc_pts.rel
+                };
+                let clusters = ofdm::channels::angle_clusters(pts);
+                painter.text(
+                    rect.left_top() + Vec2::new(4.0, 2.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "{title}\n{} points, {}{}",
+                        pts.len(),
+                        if clusters > 0 {
+                            format!("{clusters} clusters")
+                        } else {
+                            "no clusters".into()
+                        },
+                        if i == 0 { modulation.as_str() } else { "" }
+                    ),
+                    egui::FontId::proportional(11.0),
+                    Color32::from_gray(210),
                 );
             }
         });
-        self.start_plus = self.start_plus.min(self.each.max(1) - 1);
-        // O-31: the constellation follows the symbol stepping.
-        let range = if self.const_all {
-            (0, a.nsym)
-        } else {
-            let half = self.const_span / 2;
-            let lo = self.cur_symbol.saturating_sub(half);
-            (lo, (lo + self.const_span).min(a.nsym))
-        };
-        let key = (
-            self.ch_gen,
-            b,
-            self.relative,
-            self.each,
-            self.start_plus,
-            range,
-        );
-        if self.pts_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            let pts: Arc<[Complex32]> = a
-                .constellation(b, self.relative, self.each, self.start_plus, Some(range))
-                .into();
-            self.pts_cache = Some((key, pts));
-        }
-        let pts = self
-            .pts_cache
-            .as_ref()
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default();
-        let (resp, painter) = ui.allocate_painter(Vec2::splat(size), Sense::hover());
-        let rect = resp.rect;
-        self.ch_rects.constellation = rect;
-        // ⌘/Ctrl + wheel over the constellation steps one symbol per notch (O-37); it is drawn
-        // from the next frame.
-        let d = wheel_steps(ui, resp.hovered(), true, &mut self.sym_wheel);
-        self.step_symbol(a, d);
-        resp.on_hover_text(
-            "⌘/Ctrl + wheel: previous / next symbol (the points around the current symbol \
-             follow it)",
-        );
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(10, 12, 30));
-        let grid = Stroke::new(1.0, Color32::from_gray(60));
-        painter.line_segment(
-            [
-                Pos2::new(rect.left(), rect.center().y),
-                Pos2::new(rect.right(), rect.center().y),
-            ],
-            grid,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(rect.center().x, rect.top()),
-                Pos2::new(rect.center().x, rect.bottom()),
-            ],
-            grid,
-        );
-        let range = 1.8f32;
-        painter.circle_stroke(rect.center(), rect.width() / 2.0 / range, grid);
-        if self.pts_tex.as_ref().is_none_or(|(k, _)| *k != key) {
-            let img = crate::phaseplane_view::density_image(&pts, range, 256, 4.0);
-            self.pts_tex = Some((
-                key,
-                ui.ctx().load_texture(
-                    format!("ofdm_pts{}", self.id),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                ),
-            ));
-        }
-        if let Some((_, t)) = &self.pts_tex {
-            painter.image(
-                t.id(),
-                rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        let clusters = ofdm::channels::angle_clusters(&pts);
-        let id = a.modulation.iter().find(|m| m.bin == b);
-        painter.text(
-            rect.left_top() + Vec2::new(4.0, 2.0),
-            egui::Align2::LEFT_TOP,
-            format!(
-                "{} points, {}{}",
-                pts.len(),
-                if clusters > 0 {
-                    format!("{clusters} clusters")
+        self.ch_rects.constellation = rects[0];
+        self.ch_rects.constellation_rel = rects[1];
+        ui.label(
+            RichText::new(format!(
+                "symbols {}…{} of 0…{last_i}{}",
+                key.0.4,
+                upto.min(key.1),
+                if self.playing.is_some() {
+                    format!(", playing to {}", key.1)
+                } else if self.shown.is_some() {
+                    format!(" (stopped; Last {})", key.1)
                 } else {
-                    "no clusters".into()
-                },
-                id.map(|m| format!(" — {}", m.modulation.label()))
-                    .unwrap_or_default()
-            ),
-            egui::FontId::proportional(12.0),
-            Color32::from_gray(210),
+                    String::new()
+                }
+            ))
+            .weak(),
         );
+        // ⌘/Ctrl + wheel over the boxes steps one symbol per notch (O-37).
+        let d = wheel_steps(ui, over, true, &mut self.sym_wheel);
+        self.step_symbol(a, d);
+    }
+
+    /// Set First / Last (O-39), clamped to the analysed symbols; the edited handle
+    /// (`first_edited`) pushes the other one so that First ≤ Last. Last = the last symbol is
+    /// stored as "the end" (it follows a longer analysis).
+    fn set_const_range(&mut self, f: usize, l: usize, first_edited: bool, nsym: usize) {
+        let last_i = nsym.saturating_sub(1);
+        let (mut f, mut l) = (f.min(last_i), l.min(last_i));
+        if first_edited {
+            l = l.max(f);
+        } else {
+            f = f.min(l);
+        }
+        self.const_first = Some(f);
+        self.const_last = (l != last_i).then_some(l);
     }
 
     fn mod_table(&mut self, ui: &mut egui::Ui, a: &ChannelAnalysis) {
@@ -3572,8 +3920,10 @@ struct ChRects {
     slider: Option<egui::Id>,
     /// The symbol stepping group (◀, slider, ▶, read-out).
     symbols: Rect,
-    /// The constellation.
+    /// The constellation (absolute box).
     constellation: Rect,
+    /// The relative constellation box (O-31).
+    constellation_rel: Rect,
 }
 
 impl Default for ChRects {
@@ -3588,6 +3938,7 @@ impl Default for ChRects {
             slider: None,
             symbols: Rect::NOTHING,
             constellation: Rect::NOTHING,
+            constellation_rel: Rect::NOTHING,
         }
     }
 }

@@ -1249,9 +1249,21 @@ tabs:
   the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
   CT and ADP are repeated and Br before / after is compared).
 * **Channels**: the FFT spectrum of the current symbol with the channel strip (click:
-  channel; double-click: the first line of the channel range; Home: the lowest channel); the constellation of the channel (absolute or
-  relative, Each / Start+); virtual shift; Sync to pilot; Auto (pilot and service-symbol
+  channel; double-click: the first line of the channel range; Home: the lowest channel); the
+  constellations of the channel (absolute and relative side by side, Each / Start+, First /
+  Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
   detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Constellations and playback**: the absolute box (left) and the relative one, v(k)·v*(k−1)
+    (right), show the selected channel's symbols First…Last (by default from the current
+    symbol to the last), every Each-th from Start+. ◀ ▶ step First and Last, "current" sets
+    First to the current symbol, "end" sets Last to the last symbol; First never passes Last.
+    **Show** plays the channel from First to Last at the given speed (symbols per second,
+    default 30): the points pile up in both boxes, one per shown symbol, and the spectrum,
+    the matrix cursor and "symbol k / N" follow. The button becomes **Break**, which stops and
+    keeps the points; Show starts again at First. It stops at Last, or starts again with
+    **Loop**. Another channel, Each or Start+ during playback starts it again from First.
+    With Each 3 and Start+ 0, 1, 2 a scattered pilot that repeats every 3 symbols shows as a
+    fixed point in one of the three.
   * **Channel range** (SA's CH_Up / CH_Down), to count the channels by hand: double-click a
     bin of the spectrum for the first line (magenta), then click another bin for the second
     (yellow; the first turns red). The read-outs at the top left give `CH_Up` and `CH_Down`
