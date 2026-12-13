@@ -436,7 +436,15 @@ pub fn find_ct(
     let windows = (avail / win.max(1)).clamp(1, MAX_WINDOWS);
     // The first window reports on [0, 0.75] when more may follow (they share the rest).
     let first_share = if windows > 1 { 0.75 } else { 1.0 };
-    let mut r = find_ct_at(z, &carriers, sr, p, 0, &stage(progress, 0.0, first_share))?;
+    // The ACF of the first window from the search start (a preamble before it stays out).
+    let mut r = find_ct_at(
+        z,
+        &carriers,
+        sr,
+        p,
+        start,
+        &stage(progress, 0.0, first_share),
+    )?;
     let best = r.candidates.first().map_or(0.0, |c| c.am);
     if windows < 2 || best >= super::adp::RELIABLE_AM {
         if progress(1.0).is_break() {
@@ -599,7 +607,11 @@ fn find_ct_at(
     // fragment and keep the true LU out.
     if acf_len >= 8 * (lu_hi + 1) {
         let half = sa_dsp::correlate::acf(
-            &Samples::Complex(z[acf_len / 2..acf_len].to_vec().into()),
+            &Samples::Complex(
+                z[acf_from + acf_len / 2..acf_from + acf_len]
+                    .to_vec()
+                    .into(),
+            ),
             lu_hi + 1,
             false,
             &sa_dsp::no_progress,

@@ -155,6 +155,9 @@ pub struct OfdmState {
     /// A click on the triangle map centres the clicked point (O-9).
     #[serde(default)]
     tri_follow: bool,
+    /// Start of the Find CT search that produced the candidate (its apex is relative to it).
+    #[serde(default)]
+    ct_start: usize,
 }
 
 /// An OFDM window.
@@ -291,6 +294,8 @@ pub struct OfdmWin {
     tri_follow: bool,
     /// Rotation of the whole (circular) triangle map, samples (O-9 in the full view).
     tri_rot: f64,
+    /// Screen rectangle of the triangle map (tests).
+    tri_rect: Rect,
 }
 
 /// Key of the survey spectrum cache: preparation generation, document range, FFT size.
@@ -457,6 +462,7 @@ impl OfdmWin {
             sym_wheel: 0.0,
             tri_follow: false,
             tri_rot: 0.0,
+            tri_rect: Rect::NOTHING,
         };
         w.start_prepare();
         w
@@ -505,6 +511,7 @@ impl OfdmWin {
             survey: Some(self.survey),
             survey_fft: self.survey_fft,
             tri_follow: self.tri_follow,
+            ct_start: self.ct_start,
         }
     }
 
@@ -554,6 +561,7 @@ impl OfdmWin {
             DEFAULT_SURVEY_FFT
         };
         self.tri_follow = st.tri_follow;
+        self.ct_start = st.ct_start;
         if sel_changed {
             self.prep = None;
             self.cand = None;
@@ -638,7 +646,10 @@ impl OfdmWin {
             }
             "autocorrect" => self.auto_correct_once = v != "0",
             "survey" => self.survey = v != "0",
-            "ct_start" => self.ct.start = num.map_or(0, |n| n.max(0.0) as usize),
+            "ct_start" => {
+                self.ct.start = num.map_or(0, |n| n.max(0.0) as usize);
+                self.clamp_ct_start();
+            }
             "from_triangle" => self.ch_from_tri = v != "0",
             "klist" => {
                 if v != "0" {
@@ -646,6 +657,16 @@ impl OfdmWin {
                 }
             }
             _ => eprintln!("unknown OFDM key '{k}'"),
+        }
+    }
+
+    /// Keep the Find CT start inside the Survey range: the whole window (Symbols × LS of
+    /// MinBr) after it in the fragment (O-8). Nothing before the signal is prepared.
+    fn clamp_ct_start(&mut self) {
+        if let Some(pr) = &self.prep
+            && let Ok(lay) = SurveyLayout::new(&self.ct, pr.sr, pr.z.len())
+        {
+            self.ct.start = self.ct.start.min(lay.max_pos);
         }
     }
 
@@ -664,6 +685,7 @@ impl OfdmWin {
         if let Some(j) = &self.ct_job {
             j.cancel();
         }
+        self.clamp_ct_start();
         let p = self.ct;
         self.error = None;
         // O-8: Find CT leaves Survey (tick it again to return).
@@ -1240,6 +1262,8 @@ impl OfdmWin {
                 return;
             }
         };
+        // A larger window (more Symbols, lower MinBr) moves the start back inside.
+        self.ct.start = self.ct.start.min(lay.max_pos);
         let last = lay.current(lay.max_pos);
         let mut cur = lay.current(self.ct.start).min(last);
         let row = ui.horizontal_wrapped(|ui| {
@@ -1665,6 +1689,7 @@ impl OfdmWin {
         let size = Vec2::new(width, (h * 0.42).max(140.0));
         let (resp, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let rect = resp.rect;
+        self.tri_rect = rect;
         painter.rect_filled(rect, 2.0, Color32::from_rgb(12, 14, 30));
         let ymax = t.values.iter().copied().fold(0.0f32, f32::max).max(1e-6) * 1.08;
         let rel = |i: f64| (i - v0).rem_euclid(nv as f64);
@@ -3527,8 +3552,6 @@ fn matrix_nav(
     (!all && v != full).then_some(v)
 }
 
-/// `true` when labels of widths `ws` centred at the ascending `xs` do not overlap, with `gap`
-/// points between neighbours (U-11: all bin numbers or none).
 /// Centre the triangle map on sample `i` (O-9): `(rotation of the full view, pan of the zoomed
 /// view)`; the full view (`full`) keeps the pan, the zoomed one the rotation 0.
 fn centre_on(i: f64, apex: f64, nv: usize, full: bool) -> (f64, Option<f64>) {
@@ -3592,15 +3615,18 @@ fn wheel_steps(ui: &egui::Ui, over: bool, need_cmd: bool, acc: &mut f32) -> i64 
     steps
 }
 
+/// `true` when labels of widths `ws` centred at the ascending `xs` do not overlap, with `gap`
+/// points between neighbours (U-11: all bin numbers or none).
 fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
     xs.windows(2)
         .zip(ws.windows(2))
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
-/// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
+/// Survey (O-8), symbol stepping (O-37) and Centre on click (O-9) tests.
 #[cfg(test)]
 mod o8_tests;
+/// Tester's U-11 tests (keys, zoom, bin numbers on `sa gen` OFDM signals).
 #[cfg(test)]
 mod u11_tester_tests;
 

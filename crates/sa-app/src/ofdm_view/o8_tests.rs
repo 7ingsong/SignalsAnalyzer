@@ -277,6 +277,12 @@ fn survey_sets_the_find_ct_start() {
     assert_eq!(h.w.tri_start, 80 * 160, "the triangle starts at the slider");
     let c = h.w.cand.expect("candidate");
     assert_eq!((c.lu, c.lg), (80, 16));
+    // ADP from the same start: the timing in the OFDM after it, the Br of test2.
+    h.w.start_adp();
+    h.wait("ADP");
+    let a = h.w.adp.clone().expect("ADP result");
+    assert!(a.timing >= (80 * 160) as f64, "timing {}", a.timing);
+    assert!((a.br - SR / 96.0).abs() < 1e-3 * SR / 96.0, "Br {}", a.br);
     h.frames(3);
     assert!(h.w.survey_row.is_positive());
     // Ticking Survey again returns to it, at the same start.
@@ -285,6 +291,99 @@ fn survey_sets_the_find_ct_start() {
     h.frames(2);
     assert!(h.w.survey_row.is_positive(), "survey panel drawn again");
     assert_eq!(h.w.ct.start, 80 * 160);
+    // A longer window (more Symbols) moves the start back into the range; so does Find CT and
+    // the ct_start key.
+    h.w.ct.symbols = 150; // 150 × 160 = 24 000 samples: the last start is n − 24 000.
+    h.frames(2);
+    let lay = SurveyLayout::new(&h.w.ct, SR, n).unwrap();
+    assert_eq!(h.w.ct.start, lay.max_pos.min(80 * 160));
+    h.w.ct.symbols = 190;
+    h.w.ct.start = n;
+    h.w.start_find_ct();
+    let lay = SurveyLayout::new(&h.w.ct, SR, n).unwrap();
+    assert_eq!(h.w.ct.start, lay.max_pos, "Find CT clamps the start");
+    h.wait("Find CT");
+    h.w.apply_kv("ct_start", "1e9");
+    assert_eq!(h.w.ct.start, lay.max_pos, "the ct_start key is clamped");
+}
+
+/// O-9 in the window: with Centre on click a click puts the clicked sample in the middle of
+/// the full and of the zoomed triangle map; a drag moves the LU marker without re-centring.
+#[test]
+fn centre_on_click_in_the_window() {
+    let p = sa_gen::OfdmParams::test2().with_duration(4.0);
+    let s = Signal::new(sa_gen::ofdm(&p), SR, "t2");
+    let mut w = OfdmWin::new(1, DocId(1), "t2", s, Selection::default());
+    w.set_auto(Auto::FindCt);
+    let mut h = H::new(w);
+    h.wait("Find CT");
+    assert!(!h.w.survey);
+    // Until the triangle map of the current key is drawn.
+    let t0 = Instant::now();
+    while !(h.w.tri_rect.is_positive()
+        && h.w.tri_cache.as_ref().map(|c| c.0) == h.w.tri_key()
+        && h.w.tri_cache.as_ref().is_some_and(|c| c.1.is_some()))
+    {
+        assert!(t0.elapsed() < Duration::from_secs(60), "no triangle map");
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.frames(2);
+    let tri = h.w.tri_cache.as_ref().unwrap().1.clone().unwrap();
+    let nv = tri.values.len() as f64;
+    let r = h.w.tri_rect;
+    // Off: a click only moves the marker.
+    h.click(Pos2::new(r.left() + r.width() * 0.2, r.center().y));
+    assert_eq!(h.w.tri_rot, 0.0);
+    // Full view: the clicked sample comes to the middle.
+    h.w.tri_follow = true;
+    h.click(Pos2::new(r.left() + r.width() * 0.2, r.center().y));
+    let m = h.w.marker.unwrap();
+    let rel = (m - h.w.tri_rot).rem_euclid(nv);
+    assert!((rel - nv / 2.0).abs() <= 1.0, "full view: {rel} of {nv}");
+    // Zoomed (0.05 samples/px): the clicked sample is at the centre of the span.
+    h.w.tri_spp = Some(0.05);
+    h.frames(2);
+    let span = f64::from(r.width() * 0.05);
+    h.click(Pos2::new(r.left() + r.width() * 0.8, r.center().y));
+    let m = h.w.marker.unwrap();
+    let v0 = tri.apex - span / 2.0 + h.w.tri_pan;
+    let rel = (m - v0).rem_euclid(nv);
+    assert!((rel - span / 2.0).abs() <= 0.6, "zoomed: {rel} of {span}");
+    // A drag moves the marker but does not re-centre.
+    let (pan, rot) = (h.w.tri_pan, h.w.tri_rot);
+    let (a, b) = (
+        Pos2::new(r.left() + r.width() * 0.3, r.center().y),
+        Pos2::new(r.left() + r.width() * 0.6, r.center().y),
+    );
+    h.time += 1.0;
+    h.frame(vec![Event::PointerMoved(a)]);
+    h.frame(vec![Event::PointerButton {
+        pos: a,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    for k in 1..=6 {
+        h.frame(vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))]);
+    }
+    h.frame(vec![Event::PointerButton {
+        pos: b,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(2);
+    assert_eq!(
+        (h.w.tri_pan, h.w.tri_rot),
+        (pan, rot),
+        "a drag does not re-centre"
+    );
+    let m2 = h.w.marker.unwrap();
+    assert!(
+        (m2 - m).abs() > 1.0,
+        "the drag moved the marker: {m} → {m2}"
+    );
 }
 
 /// O-8: a window opened with the document's LU / LG (structure known) shows the triangle;
@@ -458,6 +557,7 @@ fn session_keeps_survey_state_and_old_sessions_load() {
     w.survey_fft = 4096;
     w.tri_follow = true;
     w.ct.start = 1234;
+    w.ct_start = 1234;
     let st = w.session_state();
     let mut w2 = OfdmWin::new(2, DocId(1), "t2", s.clone(), Selection::default());
     w2.restore_session(&st);
@@ -465,9 +565,13 @@ fn session_keeps_survey_state_and_old_sessions_load() {
     assert_eq!(w2.survey_fft, 4096);
     assert!(w2.tri_follow);
     assert_eq!(w2.ct.start, 1234);
+    assert_eq!(
+        w2.ct_start, 1234,
+        "the start of the search the candidate came from"
+    );
     // An older session: no survey keys.
     let mut v = serde_json::to_value(&st).unwrap();
-    for k in ["survey", "survey_fft", "tri_follow"] {
+    for k in ["survey", "survey_fft", "tri_follow", "ct_start"] {
         v.as_object_mut().unwrap().remove(k);
     }
     let old: OfdmState = serde_json::from_value(v.clone()).expect("old session loads");
@@ -476,6 +580,7 @@ fn session_keeps_survey_state_and_old_sessions_load() {
     assert!(w3.survey, "no candidate stored: Survey");
     assert_eq!(w3.survey_fft, DEFAULT_SURVEY_FFT);
     assert!(!w3.tri_follow);
+    assert_eq!(w3.ct_start, 0);
     // With a candidate stored: the triangle.
     v["cand"] = serde_json::to_value(CtCandidate {
         am: 0.9,
