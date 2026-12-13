@@ -16,9 +16,9 @@
 //! |---|---|---|---|
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB |
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
-//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5 |
-//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5 |
-//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP's Br agrees with the pair (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock) |
+//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05 |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05 |
+//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP's Br agrees with the pair (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock; ADP Br/2 only with an X^N pair at Br/2); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
 //! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
@@ -30,7 +30,8 @@
 //! # Confidence
 //! `conf = s·(1 − κ·min(1, s_rival/s))` with the rival that costs the most (κ = ½ for an
 //! unrelated class, ¼ for a related one). "Unknown" leads when the best confidence is below
-//! [`UNKNOWN_BELOW`]; otherwise it is listed after the best class with `0.5·(1 − s_best)`.
+//! [`UNKNOWN_BELOW`], with at least that confidence so no class
+//! listed after it shows more; otherwise it is listed after the best class with `0.5·(1 − s_best)`.
 
 use super::{Features, OfdmParams, OfdmReliability, Parameters, Ranked, SignalClass, Tools};
 use crate::measure::Detector;
@@ -64,6 +65,23 @@ pub const RIVAL_RELATED: f64 = 0.25;
 
 fn clamp01(x: f64) -> f64 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+fn rel_err(v: f64, want: f64) -> f64 {
+    if want == 0.0 {
+        f64::INFINITY
+    } else {
+        ((v - want) / want).abs()
+    }
+}
+
+/// A tone spacing tied to Br: a multiple of Br/2 (h = ½, 1, 1½…) within 0.05 of h.
+fn tied(spacing: f64, br: f64) -> bool {
+    if !(br > 0.0 && spacing > 0.0) {
+        return false;
+    }
+    let h2 = 2.0 * spacing / br;
+    h2.round() >= 1.0 && (h2 - h2.round()).abs() <= 0.1
 }
 
 /// Classes whose evidence overlaps (one is a special case or a near neighbour of the other).
@@ -213,10 +231,18 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let msk_pair_br = xn.and_then(|x| x.msk_like).map(|m| m.1);
     let xn_psk = xn.and_then(|x| x.n_ary.map(|n| (n, x.confidence.unwrap_or("low"))));
     let psk_strong = xn_psk.is_some_and(|(_, c)| c == "high");
+    // X^N found a PSK carrier line (any confidence): AOF tones then need a spacing tied to Br
+    // to be confirmed (the hump and shoulders of a near-constant-envelope PSK look like tones).
+    let xn_line = xn_psk.is_some();
     if let Some(a) = aof.filter(|_| aof_tones >= 2) {
         let lo = a.tones.first().copied().unwrap_or(0.0);
         let hi = a.tones.last().copied().unwrap_or(0.0);
         let shift = hi - lo;
+        // With an X^N PSK line, tones not spaced a multiple of Br/2 are confirmed only by a clean
+        // FSK: AOF good in nearly every block and a constant envelope (C4FM, h ¼). The hump and
+        // shoulders of a PSK (π/4-DQPSK, OQPSK) have bad blocks at the phase steps and dips.
+        let fsk_clean = a.good_fraction >= 0.9 && kc <= 1.05;
+        let spacing_ok = |sp: f64| !xn_line || fsk_clean || adp_br.is_some_and(|b| tied(sp, b));
         let mut ev = vec![format!(
             "AOF: {} tones {} (good blocks {:.0} %)",
             a.tones.len(),
@@ -285,11 +311,16 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         if aof_tones == 2 {
             let h = adp_br.map(|b| shift / b);
             // MSK is the FSK-2 with h = ½: shift = Br/2 for a credible Br (ADP with confidence
-            // ≥ 0.7, or half of it: ADP may lock on 2·Br of an MSK). The X^N Br of an n-Ary
-            // line is not used: on an FSK it is a spurious line.
+            // ≥ 0.7). Half of ADP's Br (ADP may lock on 2·Br of an MSK) needs its own evidence,
+            // an X^N MSK line pair at that Br: otherwise it turns every h = ¼ (an FSK-2, or the
+            // shoulders of a PSK hump) into h = ½. The X^N Br of an n-Ary line is not used: on
+            // an FSK it is a spurious line.
             let brs: Vec<f64> = adp_br
                 .filter(|_| adp_conf >= 0.7)
-                .map(|b| vec![b, b / 2.0])
+                .map(|b| {
+                    let half_seen = msk_pair_br.is_some_and(|pb| rel_err(b / 2.0, pb) <= 0.02);
+                    if half_seen { vec![b, b / 2.0] } else { vec![b] }
+                })
                 .unwrap_or_default();
             let msk_br = brs
                 .into_iter()
@@ -307,7 +338,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "FSK-2".into(),
                 support: s.min(0.95),
                 evidence: ev.clone(),
-                confirmed: adp_conf >= 0.5,
+                confirmed: adp_conf >= 0.5 && spacing_ok(shift),
             });
             // A shift of 0.4 to 0.6 Br is a candidate (filtering moves the AOF tones). The envelope
             // of a constant-envelope FSK has only weak transients, and ADP may lock on 3·Br of a
@@ -343,7 +374,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: format!("MFSK-{n}"),
                 support: s.min(0.9),
                 evidence: ev,
-                confirmed: adp_conf >= 0.5,
+                // Confirmed: an ADP clock and a regular grid (no PSK hump with its shoulders)
+                // whose spacing passes `spacing_ok`.
+                confirmed: adp_conf >= 0.5 && a.spacing.is_some_and(spacing_ok),
             });
         }
     } else if let Some((f1, f2)) = xn.and_then(|x| x.fsk_like) {
@@ -362,8 +395,12 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
 
     // MSK / OQPSK-like X^N pair.
     if let Some((fc, br, t1, t2)) = xn.and_then(|x| x.msk_like) {
-        let agree = adp_br
-            .is_some_and(|b| ((b - br) / br).abs() < 0.02 || ((2.0 * b - br) / br).abs() < 0.02);
+        // ADP at the pair's Br, or at 2·Br (its lock on an MSK) or Br/2 (OQPSK symbol rate).
+        let agree = adp_br.is_some_and(|b| {
+            [br, 2.0 * br, 0.5 * br]
+                .iter()
+                .any(|&r| rel_err(b, r) < 0.02)
+        });
         let base = if agree {
             0.6 + 0.25 * adp_conf.max(0.5)
         } else if adp.is_some() && adp_br.is_none() {
@@ -377,10 +414,14 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         )];
         adp_ev(&mut ev);
         ev.push(env_ev.clone());
+        // MSK and GMSK keep a constant envelope (k ≈ 1.0–1.05 after the noise correction);
+        // band-limited OQPSK dips at every half-symbol (k ≈ 1.15–1.2). From k = 1.08 on the
+        // pair is more and more "OQPSK-like", fully from 1.16.
+        let oq = clamp01((kc - 1.08) / 0.08);
         c.push(Cand {
             class: SignalClass::Msk,
             label: "MSK/GMSK".into(),
-            support: (base * (0.6 + 0.4 * const_env)).min(0.9),
+            support: (base * (0.6 + 0.4 * const_env) * (1.0 - 0.6 * oq)).min(0.9),
             evidence: ev.clone(),
             confirmed: agree,
         });
@@ -389,9 +430,10 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         c.push(Cand {
             class: SignalClass::Psk,
             label: "MSK/OQPSK-like".into(),
-            support: (base * 0.8 * (1.0 - const_env)).min(0.7),
+            support: (base * 0.8 * (1.0 - const_env).max(oq)).min(0.7),
             evidence: ev2,
-            confirmed: agree,
+            // The envelope tells OQPSK from MSK only at a good SNR.
+            confirmed: agree && oq >= 1.0 && f.snr_db >= 10.0,
         });
     }
 
@@ -833,16 +875,19 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     ranked.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let top_conf = ranked.first().map_or(0.0, |r| r.confidence);
     let top_support = ranked.first().map_or(0.0, |r| r.support);
+    // A leading "unknown" is at least UNKNOWN_BELOW, so it is never below a class listed after
+    // it (all of them are below UNKNOWN_BELOW).
+    let unknown_leads = top_conf < UNKNOWN_BELOW;
     let unknown = Ranked {
         class: SignalClass::Unknown,
         label: SignalClass::Unknown.name().into(),
-        confidence: (0.5 * (1.0 - top_support)).max(if top_conf < UNKNOWN_BELOW {
-            0.5 - top_conf
+        confidence: (0.5 * (1.0 - top_support)).max(if unknown_leads {
+            (0.5 - top_conf).max(UNKNOWN_BELOW)
         } else {
             0.0
         }),
         support: 0.0,
-        evidence: vec![if top_conf < UNKNOWN_BELOW {
+        evidence: vec![if unknown_leads {
             format!(
                 "the best class has confidence {top_conf:.2} (< {UNKNOWN_BELOW}): the evidence \
                  is weak or contradictory"
@@ -851,7 +896,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             "the evidence may not cover this signal".to_string()
         }],
     };
-    if top_conf < UNKNOWN_BELOW {
+    if unknown_leads {
         ranked.insert(0, unknown);
     } else {
         // Never above a class that reached UNKNOWN_BELOW: "unknown" leads only below it.

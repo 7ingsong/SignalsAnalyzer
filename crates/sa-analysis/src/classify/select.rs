@@ -550,12 +550,15 @@ pub fn choose_segment_in(
         }
     }
     let start = p.col_start(c0).max(a).min(p.len);
+    // The span of the columns adds one FFT length: never longer than max_s.
+    let max_n = (max_s * p.sr).ceil().max(1.0) as usize;
     let end = if c1 >= p.cols {
         p.len
     } else {
         (p.col_start(c1 - 1) + p.fft).min(p.len)
     }
-    .min(b.max(start));
+    .min(b.max(start))
+    .min(start.saturating_add(max_n));
     let active = w[c0..c1].iter().filter(|&&x| x > 0.0).count();
     Segment {
         range: (start, end.max(start)),

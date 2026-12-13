@@ -150,38 +150,50 @@ fn msk_h_needs_a_confident_adp_clock() {
     }
 }
 
-/// ADP locked on 2·Br of an MSK (its envelope / frequency transitions): the shift is Br/2 of
-/// half the ADP rate, and the same h tolerances apply to that Br.
+/// ADP locked on 2·Br of an MSK (its envelope / frequency transitions): half the ADP rate is
+/// used only with its own evidence, an X^N MSK line pair at that Br (lead's decision on the
+/// K-4 bug "FSK-2 h ¼ reported as MSK": without it half the rate turns every h = ¼ into ½).
+/// Without the pair the answer is FSK-2 and no MSK is above the cap; with it, MSK is
+/// confirmed.
 #[test]
 fn msk_h_against_half_the_adp_rate() {
     let f = feats();
     let br = 1200.0;
+    let pair = XnSummary {
+        n_ary: None,
+        order: None,
+        carrier: Some(1800.0),
+        confidence: None,
+        qam_hint: false,
+        msk_like: Some((1800.0, br, 1800.0 + br / 2.0, 1800.0 + br)),
+        fsk_like: None,
+        tone_only: false,
+        br: Some(br),
+        verdict: String::new(),
+        seconds: 8.0,
+    };
     // ADP at 2·Br; shift = h·Br.
-    for (det, h, confirmed) in [
-        (Detector::MfskClock, 0.5, true),
-        (Detector::MfskClock, 0.58, true),
-        (Detector::Envelope, 0.53, true),
-        (Detector::Envelope, 0.57, false),
+    for (det, h) in [
+        (Detector::MfskClock, 0.5),
+        (Detector::MfskClock, 0.58),
+        (Detector::Envelope, 0.53),
+        (Detector::Envelope, 0.57),
     ] {
-        let t = Tools {
+        let mut t = Tools {
             adp: Some(adp(2.0 * br, 0.8, det)),
             aof: Some(aof(&[1800.0 - h * br / 2.0, 1800.0 + h * br / 2.0])),
             ..Tools::default()
         };
         let (r, _) = decide(&f, &t);
-        let m = msk(&r).unwrap_or_else(|| panic!("{det:?} h {h}: {r:?}"));
-        assert!(
-            m.evidence
-                .iter()
-                .any(|e| e.contains("minimum shift keying")),
-            "{m:?}"
-        );
-        if confirmed {
-            assert_eq!(r[0].class, SignalClass::Msk, "{det:?} h {h}: {r:?}");
-            assert!(m.confidence > GUESS_CAP, "{det:?} h {h}: {m:?}");
-        } else {
+        assert_eq!(r[0].class, SignalClass::Fsk2, "{det:?} h {h}: {r:?}");
+        if let Some(m) = msk(&r) {
             assert!(m.confidence <= GUESS_CAP + EPS, "{det:?} h {h}: {m:?}");
         }
+        t.harmonics = Some(pair.clone());
+        let (r, _) = decide(&f, &t);
+        let m = msk(&r).unwrap_or_else(|| panic!("{det:?} h {h}: {r:?}"));
+        assert_eq!(r[0].class, SignalClass::Msk, "{det:?} h {h}: {r:?}");
+        assert!(m.confidence > GUESS_CAP, "{det:?} h {h}: {m:?}");
     }
 }
 

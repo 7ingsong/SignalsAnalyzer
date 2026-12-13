@@ -241,8 +241,9 @@ fn nan_kurtosis_is_not_a_constant_envelope() {
 }
 
 /// K-4: an ADP lock on 3·Br of a slow FSK-2 (75 Bd, shift 133 Hz, ADP 225 Bd: h = 0.59) is
-/// at most a guess of MSK; a shift of exactly Br/2 is a confirmed MSK, and so is h = 0.56
-/// against ADP's frequency-transition (MFSK) clock at 2·Br (filtered MSK, 1200 Bd).
+/// at most a guess of MSK; a shift of exactly Br/2 is a confirmed MSK. h = 0.56 against half
+/// of ADP's MFSK clock (2·Br of a filtered MSK, 1200 Bd) is MSK only with an X^N line pair
+/// at that half; alone, half of ADP's Br would make every h = ¼ an MSK.
 #[test]
 fn msk_from_shift_needs_h_close_to_half() {
     let f = feats();
@@ -261,16 +262,117 @@ fn msk_from_shift_needs_h_close_to_half() {
     for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
         assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     }
-    for (br, tones) in [(266.6, [1300.4, 1433.7]), (2400.2, [1476.6, 2147.7])] {
-        let t = Tools {
-            adp: Some(adp(Some(br), 0.8)),
-            aof: Some(aof(&tones)),
-            ..Tools::default()
-        };
-        let r = top(&f, &t);
-        assert_eq!(r.class, SignalClass::Msk, "{br}: {r:?}");
-        assert!(r.confidence > GUESS_CAP, "{br}: {r:?}");
+    let t = Tools {
+        adp: Some(adp(Some(266.6), 0.8)),
+        aof: Some(aof(&[1300.4, 1433.7])),
+        ..Tools::default()
+    };
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // Half of ADP's Br without an X^N pair: no MSK above the cap (h = 0.28 is an FSK-2).
+    let mut t = Tools {
+        adp: Some(adp(Some(2400.2), 0.8)),
+        aof: Some(aof(&[1476.6, 2147.7])),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].class, SignalClass::Fsk2, "{ranked:?}");
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Msk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
     }
+    // With the X^N line pair at 1200 Bd it is a confirmed MSK.
+    t.harmonics = Some(xn(None, true));
+    let r = top(&f, &t);
+    assert_eq!(r.class, SignalClass::Msk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// K-4: AOF tones on a regular grid next to an X^N PSK line (π/4-DQPSK: spacing 0.29·Br,
+/// 68 % good blocks, kurtosis 1.09) are a guess; a clean FSK (C4FM: 100 % good blocks,
+/// kurtosis 1.0) or a spacing of a multiple of Br/2 is confirmed.
+#[test]
+fn psk_shoulders_do_not_confirm_mfsk() {
+    let grid = |tones: &[f64], good: f64, sp: f64| AofSummary {
+        spacing: Some(sp),
+        good_fraction: good,
+        ..aof(tones)
+    };
+    let psk_line = Some(XnSummary {
+        confidence: Some("low"),
+        ..xn(Some(4), false)
+    });
+    let mut f = feats();
+    f.kurtosis_corrected = 1.09;
+    let t = Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        aof: Some(grid(&[1271.6, 1621.5, 1973.2, 2316.7], 0.68, 349.4)),
+        harmonics: psk_line.clone(),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Mfsk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    // C4FM-like: clean.
+    let mut g = feats();
+    g.kurtosis_corrected = 1.0;
+    let t = Tools {
+        adp: Some(adp(Some(4800.0), 1.0)),
+        aof: Some(grid(&[4360.9, 5492.9, 6551.4, 7667.8], 1.0, 1102.3)),
+        harmonics: psk_line.clone(),
+        ..Tools::default()
+    };
+    let r = top(&g, &t);
+    assert_eq!(r.class, SignalClass::Mfsk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // Spacing = Br (h = 1) next to a PSK line: tied to Br, confirmed.
+    let t = Tools {
+        adp: Some(adp(Some(100.0), 1.0)),
+        aof: Some(grid(&[1300.0, 1400.0, 1500.0, 1600.0], 0.7, 100.0)),
+        harmonics: psk_line,
+        ..Tools::default()
+    };
+    let r = top(&g, &t);
+    assert_eq!(r.class, SignalClass::Mfsk, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// The ranked list: "unknown" leads exactly when the best class is below UNKNOWN_BELOW, and
+/// then with at least UNKNOWN_BELOW, so no class listed after it shows more (an X^N pair
+/// without ADP over a range of envelopes and SNRs: weak answers around 0.3).
+#[test]
+fn leading_unknown_is_never_below_a_listed_class() {
+    let mut led = 0;
+    for snr in [3.0, 8.0, 15.0, 30.0] {
+        for i in 0..=20 {
+            let kc = 1.0 + 0.02 * f64::from(i);
+            let mut f = feats();
+            f.snr_db = snr;
+            f.kurtosis = kc;
+            f.kurtosis_corrected = kc;
+            let t = Tools {
+                adp: Some(adp(None, 0.0)),
+                harmonics: Some(xn(None, true)),
+                ..Tools::default()
+            };
+            let (ranked, _) = decide(&f, &t);
+            let best = ranked
+                .iter()
+                .filter(|r| r.class != SignalClass::Unknown)
+                .map(|r| r.confidence)
+                .fold(0.0, f64::max);
+            if ranked[0].class == SignalClass::Unknown {
+                led += 1;
+                assert!(ranked[0].confidence >= UNKNOWN_BELOW, "{ranked:?}");
+                assert!(best < UNKNOWN_BELOW, "{ranked:?}");
+                assert!(best <= ranked[0].confidence, "{ranked:?}");
+            } else {
+                assert!(ranked[0].confidence >= UNKNOWN_BELOW, "{ranked:?}");
+            }
+        }
+    }
+    assert!(led > 0, "no case led to 'unknown'");
 }
 
 /// K-4: pseudo-OFDM's Br (ADP's best candidate at any confidence) does not confirm a comb on

@@ -1231,7 +1231,7 @@ pub fn generate(spec: &GenSpec, progress: Progress<'_>) -> Result<Generated, Gen
             },
             &t,
         )?,
-        GenKind::C4fm => crate::c4fm_impl(a.sr, a.freq, n, a.amp, a.seed, &t)?.0,
+        GenKind::C4fm => crate::c4fm_impl(a.sr, a.freq, n, a.amp, a.seed, a.complex, &t)?.0,
         GenKind::Gfsk => {
             let mut rng = Rng::new(a.seed);
             let nsym = (n as f64 * a.baud / a.sr).ceil() as usize + 8;

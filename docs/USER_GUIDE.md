@@ -1276,7 +1276,8 @@ sa classify rec.wav --json                  # everything, with the feature vecto
 passband is found by a second look inside it) and the most active stretch of at most 30 s
 (`--max-segment`), skipping silence and a steady-tone lead-in. It prints what it chose. Your
 markers always win (a `--t` longer than `--max-segment` is cut to its most active stretch,
-with a note); with two signals in the band, give the band of the one you want.
+with a note, and shown as `(auto)`; a `--t` that is empty or lies past the end of the file is
+an error); with two signals in the band, give the band of the one you want.
 
 **Report.** The top line is the most probable class and its confidence, e.g.
 `Class: PSK-8 (0.82)`. Then the parameters: occupied bandwidth (−3 dB, −10 dB, 99 %), the band
@@ -1312,13 +1313,19 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock; for MSK, ADP's
-Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square), 0.05 with an Envelope clock); for CP-OFDM, ADP for OFDM rates the
+agrees with the X^N Br; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
+clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
+of a near-constant-envelope PSK such as π/4-DQPSK look like tones); for MSK, ADP's
+Br agrees with X^N's line pair (or the shift is Br/2: h within 0.1 of ½ with an ADP clock other
+than Envelope (MFSK or Square), 0.05 with an Envelope clock; half of ADP's Br counts only with
+an X^N line pair there); MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying
+envelope at 10 dB or more; for CP-OFDM, ADP for OFDM rates the
 triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
-is "unknown". Treat 0.3–0.5 as a hint to
+is "unknown", listed with at least 0.3 so that no class after it shows more. Treat 0.3–0.5 as a hint to
 check with the module itself. Scrambled voice, mixed signals and very short or weak
 fragments are the usual reasons for a low confidence.
 

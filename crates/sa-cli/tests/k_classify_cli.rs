@@ -134,6 +134,28 @@ fn failures_exit_1() {
     assert_eq!(o.status.code(), Some(1));
 }
 
+/// An explicit --t that is empty or lies entirely past the end of the file is an error
+/// (exit 1 with the reason), not a request for the automatic segment.
+#[test]
+fn empty_or_past_end_t_exits_1() {
+    let d = Dir::new("tpast");
+    let f = d.file("t.wav");
+    ok(&[
+        "gen", "tone", "--sr", "8000", "--dur", "3", "--freq", "1000", "--format", "f32", "-o", &f,
+    ]);
+    for t in ["5:9", "3:4", "1:1", "2.5:2.5"] {
+        let o = sa(&["classify", &f, "--t", t]);
+        assert_eq!(o.status.code(), Some(1), "--t {t}");
+        let e = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            e.contains("empty or lies past the end of the signal"),
+            "--t {t}: {e}"
+        );
+    }
+    // Partly past the end is clamped and analysed.
+    ok(&["classify", &f, "--t", "2:9"]);
+}
+
 #[test]
 fn listed_in_help() {
     let out = ok(&["--help"]);

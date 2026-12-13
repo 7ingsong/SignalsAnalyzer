@@ -505,6 +505,17 @@ fn ser_detector<S: serde::Serializer>(
     }
 }
 
+/// Seconds for a note: up to 3 decimals, trailing zeros dropped (30, 0.5, 1.25).
+fn secs(x: f64) -> String {
+    let s = format!("{x:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".into()
+    } else {
+        s.into()
+    }
+}
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
@@ -545,6 +556,16 @@ pub fn classify(
     let t0 = Instant::now();
     let explicit_band = measure::selection_band(sig, sel).map_err(OpError::Invalid)?;
     let explicit_time = sel.time_clamped(sig.info.len);
+    // An explicit V selection that is empty or lies past the end is an error, not a request
+    // for the automatic segment.
+    if let (Some((a, b)), None) = (sel.time, explicit_time) {
+        return Err(OpError::Invalid(format!(
+            "the time selection {}–{} s is empty or lies past the end of the signal ({} s)",
+            secs(a as f64 / sr),
+            secs(b as f64 / sr),
+            secs(sig.info.len as f64 / sr)
+        )));
+    }
     if sig.info.len < MIN_SAMPLES || explicit_time.is_some_and(|(a, b)| b - a < MIN_SAMPLES) {
         return Err(OpError::Invalid(format!(
             "the fragment is too short to classify (at least {MIN_SAMPLES} samples)"
@@ -553,7 +574,9 @@ pub fn classify(
     // 1. Selection (K-2).
     // An explicit V selection longer than the longest segment is analysed on its most active
     // `max_segment_s` (the features and tools hold the fragment in memory).
-    let max_len = (params.max_segment_s.max(1.0) * sr).ceil() as usize;
+    // One limit for the cut and the automatic segment: never below MIN_SAMPLES.
+    let max_s = params.max_segment_s.max(MIN_SAMPLES as f64 / sr);
+    let max_len = (max_s * sr).ceil() as usize;
     let too_long = explicit_time.is_some_and(|(a, b)| b - a > max_len);
     let need_auto = explicit_band.is_none() || explicit_time.is_none() || too_long;
     let prof = if need_auto {
@@ -590,13 +613,13 @@ pub fn classify(
     };
     let (range, segment_auto) = match (explicit_time, &prof) {
         (Some(r), Some(p)) if too_long => {
-            let s = select::choose_segment_in(p, Some(band), params.max_segment_s, r);
+            let s = select::choose_segment_in(p, Some(band), max_s, r);
             notes.push(format!(
-                "the selection {:.3}–{:.3} s is longer than {:.0} s: its most active stretch \
+                "the selection {:.3}–{:.3} s is longer than {} s: its most active stretch \
                  {:.3}–{:.3} s is analysed",
                 r.0 as f64 / sr,
                 r.1 as f64 / sr,
-                params.max_segment_s,
+                secs(max_s),
                 s.range.0 as f64 / sr,
                 s.range.1 as f64 / sr
             ));
@@ -604,12 +627,12 @@ pub fn classify(
         }
         (Some(r), _) => (r, false),
         (None, Some(p)) => {
-            let s = select::choose_segment(p, Some(band), params.max_segment_s);
+            let s = select::choose_segment(p, Some(band), max_s);
             let mut note = format!(
-                "segment {:.3}–{:.3} s: the most active stretch (≤ {:.0} s, {:.0} % active)",
+                "segment {:.3}–{:.3} s: the most active stretch (≤ {} s, {:.0} % active)",
                 s.range.0 as f64 / sr,
                 s.range.1 as f64 / sr,
-                params.max_segment_s,
+                secs(max_s),
                 100.0 * s.active_share
             );
             if s.skipped_lead_s > 0.0 {
