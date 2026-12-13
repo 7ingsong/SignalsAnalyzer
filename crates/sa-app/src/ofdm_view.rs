@@ -16,9 +16,10 @@
 //! * **Calculator K** — List of K with the Magic K matches highlighted, the reference table,
 //!   the Shift/Br/K calculator, Resample to Fd = LS·Br (new document, Find CT + ADP repeated
 //!   there, Br before/after compared) (O-20…O-23).
-//! * **Channels** — FFT spectrum of the current symbol with the channel strip (click: channel,
-//!   Home: lowest channel; double-click / click: the manual channel range CH_Up / CH_Down,
-//!   O-38), absolute and relative constellations side by side (First / Last, Show / Break
+//! * **Channels** — FFT spectrum of the current symbol (click: the exact bin under the pointer,
+//!   a channel or not, e.g. a preamble tone or a pilot outside the channels) with the channel
+//!   strip (click: the nearest channel; ←/→, Home/End step the channels; double-click / click:
+//!   the manual channel range CH_Up / CH_Down, O-38), absolute and relative constellations side by side (First / Last, Show / Break
 //!   playback, O-39; Each /
 //!   Start+), virtual shift, Sync to pilot, Auto (pilots or service symbols), modulation per
 //!   channel and model
@@ -1087,7 +1088,21 @@ impl OfdmWin {
 
     fn set_channels(&mut self, a: ChannelAnalysis) {
         self.ch_gen += 1;
-        if self.sel_bin.is_none_or(|b| !a.channel_bins.contains(&b)) {
+        // A bin picked outside the channels (a click on a tone, O-38) survives a new result
+        // over the same LU (sync to pilot, virtual shift) while the spectrum still shows it,
+        // and so does one restored from a session or a key before any result. A channel that
+        // is gone, or a bin picked while there were no channels, gives a channel (U-11).
+        let deliberate = |b: i64| {
+            self.ch.as_ref().is_none_or(|o| {
+                o.params.lu == a.params.lu
+                    && !o.channel_bins.is_empty()
+                    && !o.channel_bins.contains(&b)
+            })
+        };
+        let (lo, hi) = spectrum_bins(&a);
+        let keep =
+            |b: i64| a.channel_bins.contains(&b) || ((lo..=hi).contains(&b) && deliberate(b));
+        if self.sel_bin.is_none_or(|b| !keep(b)) {
             self.sel_bin = a
                 .channel_bins
                 .get(a.channel_bins.len() / 3)
@@ -3018,9 +3033,10 @@ impl OfdmWin {
             let c = v0 + f64::from((p.x - plot.left()) / plot.width().max(1.0)) * span;
             (c.round() as i64).clamp(lo, hi)
         };
-        // Cursor (U-14): a click in the spectrum or on the channel strip selects the nearest
-        // channel.
-        // (Without channels a click still selects the bin under it.)
+        // Cursor (U-14): a click in the spectrum selects the exact bin under it, as SA does (a
+        // channel or not: a preamble tone, a pilot outside the channel block); a click on the
+        // channel strip selects the nearest channel (O-38). (Without channels the strip too
+        // selects the bin under it.)
         let hover = resp.hover_pos().or(scale.hover_pos());
         crate::plot_cursor::apply(ui.ctx(), hover.map(|_| PlotHit::Clickable), None);
         if scale.double_clicked() {
@@ -3042,18 +3058,16 @@ impl OfdmWin {
             .find(|r| r.clicked())
             .and_then(|r| r.interact_pointer_pos())
         {
-            // Nearest channel.
             let b = pick(p);
-            let near = a
-                .channel_bins
-                .iter()
-                .copied()
-                .min_by_key(|c| c.abs_diff(b))
-                .or(Some(b));
-            if resp.clicked() {
+            let sel = if resp.clicked() {
+                // The spectrum: the bin under the pointer.
                 self.last_click_bin = Some(b);
-            }
-            self.select_bin(a, near);
+                b
+            } else {
+                // The channel strip: the nearest channel.
+                nearest_channel(&a.channel_bins, b)
+            };
+            self.select_bin(a, Some(sel));
             // A click in the spectrum also sets the second (yellow) line of the range on the
             // bin under it once the first exists (O-38).
             if resp.clicked()
@@ -3066,10 +3080,7 @@ impl OfdmWin {
             painter.text(
                 plot.left_top() + Vec2::new(4.0, 2.0),
                 egui::Align2::LEFT_TOP,
-                format!(
-                    "channel bin {b} ({})",
-                    fmt_hz(b as f64 * a.shift + a.params.offset_hz, HZ_DEC)
-                ),
+                sel_bin_text(a, b),
                 egui::FontId::proportional(12.0),
                 RED,
             );
@@ -3122,12 +3133,13 @@ impl OfdmWin {
         self.ch_rects.scale = scale_rect;
         self.ch_rects.bar = bar_rect;
         resp.on_hover_text(
-            "Click: select a channel (and set the second, yellow line of the channel range); \
+            "Click: select the bin under the pointer, a channel or not (a preamble tone, a \
+             pilot outside the channels), and set the second, yellow line of the channel range; \
              double-click: the first line of the range (CH_Up / CH_Down / CH_Sel / dFreqs). \
              ←/→: previous / next channel, Home/End: lowest / highest. Scroll: pan; pinch or \
              ⌘/Ctrl + wheel: zoom",
         );
-        scale.on_hover_text("Click: select a channel; double-click: all channels");
+        scale.on_hover_text("Click: select the nearest channel; double-click: all channels");
     }
 
     /// First..=Last of the constellations (O-39), clamped to the analysed symbols, First ≤
@@ -3333,7 +3345,12 @@ impl OfdmWin {
         let nsym = a.nsym;
         let last_i = nsym.saturating_sub(1);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Channel {b}")).strong());
+            let title = if a.channel_bins.binary_search(&b).is_ok() {
+                format!("Channel {b}")
+            } else {
+                format!("Bin {b} (not a channel)")
+            };
+            ui.label(RichText::new(title).strong());
             ui.label("Each");
             ui.add(egui::DragValue::new(&mut self.each).range(1..=MAX_EACH))
                 .on_hover_text("Show every N-th symbol (O-32)");
@@ -3513,6 +3530,17 @@ impl OfdmWin {
         });
         self.ch_rects.constellation = rects[0];
         self.ch_rects.constellation_rel = rects[1];
+        if !bin_is_stored(a, b) {
+            // A margin bin of the spectrum (O-38): drawn, but not analysed.
+            ui.label(
+                RichText::new(format!(
+                    "Bin {b} is outside the analysed bins {}…{}: no constellation",
+                    a.bin_lo,
+                    a.bin_lo + a.nbins as i64 - 1
+                ))
+                .color(AMBER),
+            );
+        }
         ui.label(
             RichText::new(format!(
                 "symbols {}…{} of 0…{last_i}{}",
@@ -4049,6 +4077,34 @@ fn step_channel(bins: &[i64], cur: Option<i64>, step: ChanStep) -> Option<i64> {
         ChanStep::Prev => bins.iter().rev().copied().find(|&b| b < c).unwrap_or(first),
         ChanStep::Next => bins.iter().copied().find(|&b| b > c).unwrap_or(last),
     })
+}
+
+/// The detected channel nearest to bin `b` (the lower one on a tie), or `b` itself without
+/// channels: a click on the channel strip (O-38).
+fn nearest_channel(bins: &[i64], b: i64) -> i64 {
+    bins.iter()
+        .copied()
+        .min_by_key(|c| c.abs_diff(b))
+        .unwrap_or(b)
+}
+
+/// The bin has analysed values (a constellation, a matrix row): inside the stored bins.
+fn bin_is_stored(a: &ChannelAnalysis, b: i64) -> bool {
+    b >= a.bin_lo && b < a.bin_lo + a.nbins as i64
+}
+
+/// The red label of the selected bin over the Channels spectrum (O-38): "channel bin N (f)"
+/// for a detected channel; a bin picked outside the channels says so, and a margin bin of the
+/// spectrum that has no analysed values (hence no constellation) says that too.
+fn sel_bin_text(a: &ChannelAnalysis, b: i64) -> String {
+    let f = fmt_hz(b as f64 * a.shift + a.params.offset_hz, HZ_DEC);
+    if a.channel_bins.binary_search(&b).is_ok() {
+        format!("channel bin {b} ({f})")
+    } else if bin_is_stored(a, b) {
+        format!("bin {b} ({f}) (not a channel)")
+    } else {
+        format!("bin {b} ({f}) (not a channel, not analysed)")
+    }
 }
 
 /// Bins `lo..=hi` of the Channels spectrum: the stored bins ± 4, inside the FFT.
@@ -4617,7 +4673,7 @@ mod tests {
         assert!(st.stable, "{st:?}");
     }
 
-    /// U-14: the FFT spectrum (a click selects the nearest channel) and the matrix (a click
+    /// U-14: the FFT spectrum (a click selects the bin under it) and the matrix (a click
     /// selects a cell) show the pointing hand; outside them the cursor is not set.
     #[test]
     fn channels_tab_cursor_is_a_pointing_hand() {

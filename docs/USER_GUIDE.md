@@ -1248,11 +1248,21 @@ tabs:
 * **Calculator K**: the List of K with the Magic K matches highlighted, the reference table,
   the Shift / Br / K calculator, and **Resample to Fd = LS·Br** (a new document in which Find
   CT and ADP are repeated and Br before / after is compared).
-* **Channels**: the FFT spectrum of the current symbol with the channel strip (click:
-  channel; double-click: the first line of the channel range; Home: the lowest channel); the
-  constellations of the channel (absolute and relative side by side, Each / Start+, First /
+* **Channels**: the FFT spectrum of the current symbol (click: the bin under the pointer;
+  double-click: the first line of the channel range) with the channel strip (click: the
+  nearest channel; Home: the lowest channel); the constellations of the selected bin (absolute and relative side by side, Each / Start+, First /
   Last, Show / Break); virtual shift; Sync to pilot; Auto (pilot and service-symbol
   detection); the modulation per channel and model A / B / C; the channels × symbols matrix.
+  * **Selecting a bin**: as in SA, a click in the spectrum selects exactly the bin under the
+    pointer, whether or not it is a detected channel, so that a preamble tone or a pilot
+    outside the channel block can be picked and its constellation seen. The red label at the
+    top left reads `channel bin N (f)` for a channel and `bin N (f) (not a channel)` for any
+    other bin; the constellation title reads `Bin N (not a channel)`. The margin bins at the
+    ends of the spectrum (beyond the analysed bins) say `not analysed` and have no
+    constellation. A click on the channel strip under the spectrum selects the nearest
+    channel. From a bin that is not a channel, ←/→ go to the nearest channel below / above
+    it. A new analysis over the same LU (Sync to pilot, virtual shift) keeps such a
+    selection while the spectrum shows it.
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current
@@ -1272,7 +1282,7 @@ tabs:
     (yellow; the first turns red). The read-outs at the top right give `CH_Up` and `CH_Down`
     (the higher and the lower line, with their frequencies), `CH_Sel` (the number of
     channels from one to the other, both included) and `dFreqs` (the distance in Hz). A new
-    double-click starts again. The click still selects the channel for the constellation;
+    double-click starts again. The click still selects the bin under it for the constellation;
     the lowest channel is Home (the double-click no longer selects it). The range follows
     zoom and scrolling, stays while stepping symbols, is saved in sessions and is cleared by
     an analysis with another LU.

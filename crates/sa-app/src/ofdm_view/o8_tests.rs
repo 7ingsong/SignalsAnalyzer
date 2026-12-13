@@ -1035,8 +1035,8 @@ fn next_visited_symbol() {
 }
 
 /// O-38 review: in a zoomed view without channels, the first click of a double-click selects
-/// the nearest channel and scrolls the view to it; the first line still goes on the
-/// double-clicked bin (not on the bin now under the same screen x).
+/// the bin under it (not the nearest channel, as SA) and the view stays; the first line goes
+/// on the double-clicked bin.
 #[test]
 fn channel_range_double_click_in_a_channel_free_zoom() {
     let mut h = channels_window();
@@ -1056,10 +1056,10 @@ fn channel_range_double_click_in_a_channel_free_zoom() {
     h.double_click(h.bin_pos(target));
     assert_eq!(
         h.w.sel_bin,
-        Some(hi),
-        "the click selected the nearest channel"
+        Some(target),
+        "the click selected the bin under it"
     );
-    assert_ne!(h.w.ch_view, Some(v), "and scrolled to it");
+    assert_eq!(h.w.ch_view, Some(v), "the view stays");
     assert_eq!(
         h.w.ch_range.unwrap().first,
         target,
