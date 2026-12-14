@@ -1094,6 +1094,15 @@ impl SaApp {
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
+            // The document comes to the front; its open result windows (Classify, measurements)
+            // stay over it, so a maximized document does not bury the window the step came
+            // from (Apply to document, Show as markers).
+            self.raise.extend(
+                self.results
+                    .iter()
+                    .filter(|r| r.open && r.doc == doc)
+                    .map(|r| Id::unique(("result", r.id))),
+            );
             return true;
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {

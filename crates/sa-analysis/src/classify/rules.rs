@@ -97,6 +97,10 @@ const COMB_KC: f64 = 1.1;
 /// 0.83–1.24; a multipath / echo QPSK, whose centre estimate can land Br/8 off with lopsided
 /// sidelines, 1.32–1.49 (also with firm hump edges Br/8 off: [`Pi4::Multipath`]).
 const PI4_LINEAR_KC: f64 = 1.3;
+/// The damping of AOF's FSK-2 / MFSK candidates under a confirmed π/4-DQPSK
+/// ([`Pi4::Linear`]): its phase steps give AOF four "tones" (support up to the cap 0.45, which
+/// held a clean RRC π/4-DQPSK at 0.42 through the rival penalty).
+const PI4_AOF_DAMP: f64 = 0.3;
 
 /// Where X^N's carrier lies against the band centre the tool measured (only when X^N has its
 /// own Br and the offset is at most [`XN_OFF_MAX_BR`]).
@@ -584,6 +588,19 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         } else {
             1.0
         };
+        // A confirmed π/4-DQPSK (the X⁴ line pair and the hump's firm steep edges Br/8 from
+        // the line, a single-path envelope): AOF's "tones" are the frequency excursions of its
+        // ±π/4 / ±3π/4 phase steps (four of them, about ±Br/8 and ±3·Br/8 around the carrier),
+        // explained as the hump and shoulders of a PSK are. Damped as those (× 0.4), and a
+        // little more: the rival would otherwise hold a clean π/4-DQPSK (0.65) at the cap.
+        if matches!(pi4, Some(Pi4::Linear(_))) {
+            damp *= PI4_AOF_DAMP;
+            ev.push(
+                "the frequency excursions of a confirmed π/4-DQPSK's phase steps (X⁴ line pair, \
+                 hump edges Br/8 from the line), not FSK tones"
+                    .into(),
+            );
+        }
         // A sweeping carrier visits every frequency: AOF sees its extremes as tones.
         if f.chirp_share >= 0.25 {
             damp *= 0.5;
@@ -1309,11 +1326,14 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let unknown = Ranked {
         class: SignalClass::Unknown,
         label: SignalClass::Unknown.name().into(),
-        confidence: (0.5 * (1.0 - top_support)).max(if unknown_leads {
-            (0.5 - top_conf).max(UNKNOWN_BELOW)
+        // Not leading, it is at most the top class's confidence (the support of a top class
+        // the rivals pulled to UNKNOWN_BELOW can leave 0.5·(1 − s) above it): the list stays
+        // ordered and the first line is the top class.
+        confidence: if unknown_leads {
+            (0.5 * (1.0 - top_support)).max((0.5 - top_conf).max(UNKNOWN_BELOW))
         } else {
-            0.0
-        }),
+            (0.5 * (1.0 - top_support)).min(top_conf)
+        },
         support: 0.0,
         evidence: vec![if unknown_leads {
             format!(
@@ -1341,6 +1361,18 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     }
     let params = parameters(ranked[0].class, f, t);
     (ranked, params)
+}
+
+/// Whether AOF's tones are the four tones of the C4FM-like comb of `o` (carrier Br/8 from
+/// the line, tones at ±Br/8 and ±3·Br/8): four tones, each within 0.1·Br of its grid
+/// position.
+fn on_c4fm_grid(tones: &[f64], o: XnOffset) -> bool {
+    let fc = o.pi4_carrier();
+    tones.len() == 4
+        && tones
+            .iter()
+            .zip([-3.0, -1.0, 1.0, 3.0])
+            .all(|(t, k)| (t - (fc + k * o.br / 8.0)).abs() <= 0.1 * o.br)
 }
 
 /// The parameters of the report for the top class.
@@ -1405,8 +1437,15 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             p.tone_count = Some(2);
             p.h = p.br.zip(p.shift_hz).map(|(b, s)| s / b);
         }
-        SignalClass::Mfsk if pi4 == Some(Pi4::Fsk) && aof.is_none_or(|a| a.tones.len() < 3) => {
-            // The C4FM-like MFSK-4 from the X⁴ comb: tones at ±Br/8 and ±3·Br/8.
+        SignalClass::Mfsk
+            if pi4 == Some(Pi4::Fsk)
+                && aof.is_none_or(|a| {
+                    a.tones.len() < 3 || xn_off.is_some_and(|o| on_c4fm_grid(&a.tones, o))
+                }) =>
+        {
+            // The C4FM-like MFSK-4 from the X⁴ comb: tones at ±Br/8 and ±3·Br/8 (the line
+            // gives them within a fraction of a Hz; AOF's tones of a 4-level CPFSK with h = ¼
+            // are 5–15 % of the spacing off, the spacing 8 % short at 48 kHz).
             if let Some(o) = xn_off {
                 let fc = o.pi4_carrier();
                 p.carrier = Some(fc);

@@ -1170,3 +1170,73 @@ fn mfsk_grid_against_xn_br_when_adp_is_at_twice_it() {
     assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
     assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
 }
+
+/// A confirmed π/4-DQPSK (firm steep hump edges Br/8 from the X⁴ line, kurtosis 1.2) explains
+/// AOF's four "tones" at its phase-step excursions (±Br/8, ±3·Br/8): the MFSK guess is damped
+/// and no longer holds the π/4-DQPSK at the cap (it read 0.42).
+#[test]
+fn confirmed_pi4_explains_the_aof_tones() {
+    use crate::classify::hump::{Hump, HumpMethod};
+    let mut f = feats();
+    f.kurtosis_corrected = 1.2;
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            hump_carrier: Some(Hump {
+                carrier: 3000.0,
+                method: HumpMethod::Edges,
+                firm: true,
+            }),
+            ..line_at(4, 3300.0, "low", (25.0, 15.0))
+        }),
+        aof: Some(AofSummary {
+            spacing: Some(600.0),
+            good_fraction: 0.85,
+            ..aof(&[2100.0, 2700.0, 3300.0, 3900.0])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "π/4-DQPSK", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.carrier, Some(3000.0));
+    let m = ranked.iter().find(|r| r.class == SignalClass::Mfsk);
+    assert!(
+        m.is_some_and(|m| m
+            .evidence
+            .iter()
+            .any(|e| e.contains("phase steps") && e.contains("not FSK tones"))),
+        "{ranked:?}"
+    );
+}
+
+/// C4FM with AOF's four tones near the comb's grid (5–15 % of the spacing off, the spacing
+/// 8 % short): the carrier and tones come from X⁴'s line; a tone off the grid keeps AOF's.
+#[test]
+fn c4fm_tones_from_the_line_when_aof_is_on_its_grid() {
+    let f = feats();
+    let t = |tones: &[f64]| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            centre: Some(3040.0),
+            ..line_at(4, 3300.0, "medium", (26.0, 27.5))
+        }),
+        aof: Some(AofSummary {
+            spacing: Some(550.0),
+            ..aof(tones)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t(&[2170.0, 2720.0, 3260.0, 3820.0]));
+    assert_eq!(ranked[0].label, "MFSK-4", "{ranked:?}");
+    assert_eq!(params.tones, vec![2100.0, 2700.0, 3300.0, 3900.0]);
+    assert_eq!(params.spacing_hz, Some(600.0));
+    assert_eq!(params.shift_hz, Some(1800.0));
+    assert_eq!(params.carrier, Some(3000.0));
+    // The lowest tone 300 Hz (0.125·Br) off its grid position: AOF's tones.
+    let tones = [2400.0, 2720.0, 3260.0, 3820.0];
+    let (ranked, params) = decide(&f, &t(&tones));
+    if ranked[0].class == SignalClass::Mfsk {
+        assert_eq!(params.tones, tones.to_vec(), "{ranked:?}");
+    }
+}

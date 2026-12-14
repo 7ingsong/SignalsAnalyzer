@@ -243,21 +243,16 @@ fn window_buttons_by_click() {
     assert_eq!(r.a.history.depth().0, depth);
     // Apply.
     let before = r.params(doc);
-    // Undo raised the (maximized) document window over the Classify window, which is now
-    // entirely behind it (no point of it can be clicked): bring it to the front as Windows ▸
-    // would.
-    let (at, _) = r.find("Apply to document").unwrap();
-    assert!(
-        r.a.ctx
-            .layer_id_at(at)
-            .is_some_and(|l| l.id == egui::Id::unique(("doc", doc.0))),
-        "the Classify window is behind the document after Undo: {:?}",
-        r.a.ctx.layer_id_at(at)
-    );
-    let wid = egui::Id::unique(("result", r.a.results[0].id));
-    r.a.raise.push(wid);
+    // Undo raises the (maximized) document window; the Classify window of that document stays
+    // over it (it was entirely behind it, no point of it could be clicked).
     r.frames(3);
-    assert_eq!(r.a.ctx.layer_id_at(at).map(|l| l.id), Some(wid));
+    let (at, _) = r.find("Apply to document").unwrap();
+    let wid = egui::Id::unique(("result", r.a.results[0].id));
+    assert_eq!(
+        r.a.ctx.layer_id_at(at).map(|l| l.id),
+        Some(wid),
+        "the Classify window is behind the document after Undo"
+    );
     r.click("Apply to document");
     let after = r.params(doc);
     assert_eq!(after.baud_rate.map(|p| p.value), c.params.br);
@@ -270,6 +265,13 @@ fn window_buttons_by_click() {
     assert_eq!(r.params(doc), before);
     r.command(Command::Redo);
     assert_eq!(r.params(doc), after);
+    r.frames(3);
+    let (at, _) = r.find("Apply to document").unwrap();
+    assert_eq!(
+        r.a.ctx.layer_id_at(at).map(|l| l.id),
+        Some(wid),
+        "the Classify window is behind the document after Redo"
+    );
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -444,22 +446,10 @@ fn session_after_apply() {
     s.settle("restore", |x| x.graph.len() == 1);
     let id = s.a.graph.ids()[0];
     let back = s.params(id);
-    // Within 1e-12 (serde_json without `float_roundtrip` may read a float 1 ULP off:
+    // Exact: serde_json's `float_roundtrip` reads every float back bit for bit (without it
     // 1199.9995292064825 came back as …823).
-    let near = |a: Option<Param>, b: Option<Param>| match (a, b) {
-        (Some(a), Some(b)) => {
-            a.source == b.source && (a.value - b.value).abs() <= 1e-12 * b.value.abs()
-        }
-        (a, b) => a == b,
-    };
-    assert!(
-        near(back.baud_rate, applied.baud_rate),
-        "{back:?} vs {applied:?}"
-    );
-    assert!(
-        near(back.carrier, applied.carrier),
-        "{back:?} vs {applied:?}"
-    );
+    assert_eq!(back.baud_rate, applied.baud_rate, "{back:?} vs {applied:?}");
+    assert_eq!(back.carrier, applied.carrier, "{back:?} vs {applied:?}");
     assert_eq!(back.n_ary, applied.n_ary);
     assert_eq!(back.shift, applied.shift);
     assert!(s.a.shared.br_set && (s.a.shared.br - c.params.br.unwrap()).abs() < 1e-9);
