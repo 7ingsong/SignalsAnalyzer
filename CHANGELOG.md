@@ -2,7 +2,7 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-14
 
 ### Added
 - **PhasePlane: run speed, Pause / Resume, good segments** (P-40…P-44, GitHub issue #25 stage 2), as in SA. A **Speed** slider (1 … 10⁶ symbols/s, logarithmic, **max** = the whole run at once) slows a Start run down (slow motion of the run; the **Delay** slider stays the sampling instant within the symbol, the clock phase); the Life speed field in More ▾ is gone. **Pause / Resume** holds a run where it is — the constellation, the tracked Carrier / BR and the position stay, Resume goes on from the same symbol. The position of a run is shown in seconds on the progress bar, on the upper graph's time bar and as a dashed line on the document's sonogram. **Mark segment** sets the document's V markers around the symbols shown (an Undo step); **Run segment** starts again on the V markers only, **Whole** returns to the selection (kept in sessions; older sessions load without one). A **quality strip** under the constellation shows, after **Quality**, the relative S/N of every block of the selection (each block demodulated on its own with the current settings after a lead-in, in the background; green locked, yellow above the noise, red near it, grey none); hover gives the time and value, a drag sets the V markers to those blocks and a double-click to one block, a single click moves the upper graph's window there (centred; the strip frames that window in light blue and follows the time bar and Blocks, P-45), **Best** to the longest good run (within 3 dB of the typical level of the best part, short dips bridged; with PLL Medium / Slow the lead-in is longer and starts at Fast speed, so the curve reads alike with every PLL speed). `sa pp-quality FILE --fc --br --n-ary …` prints the same curve as `time_s,end_s,snr_db,…` rows with the best segment (`--json`); `sa-analysis` has it as `pp_quality`. `sa demod` and `sa pp-quality` now fail on a `--t` past the end of the file instead of analysing the whole file.
@@ -251,6 +251,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 See the [GitHub releases](https://github.com/7ingsong/SignalsAnalyzer/releases).
 
+[0.9.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/7ingsong/SignalsAnalyzer/compare/v0.5.0...v0.6.0
