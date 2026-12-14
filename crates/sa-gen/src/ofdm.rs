@@ -30,7 +30,7 @@
 //!
 //! The presets reproduce the reference signals of REQUIREMENTS §14 synthetically:
 //! [`OfdmParams::windrm`], [`OfdmParams::mil39`], [`OfdmParams::cis12`], [`OfdmParams::drm`],
-//! [`OfdmParams::test2`]; [`OfdmParams::hfdvl_like`] is an HF modem with fixed and scattered
+//! [`OfdmParams::test2`]; [`OfdmParams::hf_modem_like`] is an HF modem with fixed and scattered
 //! pilots and a preamble.
 //!
 //! # Pseudo-OFDM
@@ -319,14 +319,14 @@ impl OfdmParams {
         }
     }
 
-    /// HF-modem-like (HFDVL, from its public description): Fd 9600 Hz, LU 256 / LG 64
+    /// HF-modem-like (from a public modem description): Fd 9600 Hz, LU 256 / LG 64
     /// (K = 1/4), Shift 37.5 Hz, Br 30 Bd, 73 QPSK channels on bins 9…81 (337.5…3037.5 Hz); a
     /// fixed pilot on the top channel (bin 81) and scattered pilots on the other odd bins,
     /// taken in turn from three interleaved sets (cycle 3 symbols); a preamble of 13 tone
     /// symbols on bin 40 (1500 Hz), 2 symbol slots of 2400 Bd BPSK 60 Hz below the tone, 1
     /// even-only and 3 odd-only symbols, and 3 odd-only symbols at the end. No multipath or
     /// offset (set `echoes`, `offset_hz`, `wander`).
-    pub fn hfdvl_like(sr: f64) -> OfdmParams {
+    pub fn hf_modem_like(sr: f64) -> OfdmParams {
         let mut p = OfdmParams::base(9600.0, 256, 64, 73, 9);
         p.pilots = vec![72];
         // Channel c is on bin 9 + c: odd bins are the even c.
@@ -831,8 +831,8 @@ mod tests {
 
     /// The HF-modem burst: preamble symbols, fixed and scattered pilots, odd-only tail.
     #[test]
-    fn hfdvl_like_burst_structure() {
-        let mut p = OfdmParams::hfdvl_like(9600.0);
+    fn hf_modem_like_burst_structure() {
+        let mut p = OfdmParams::hf_modem_like(9600.0);
         p.symbols = 60;
         assert_eq!((p.shift(), p.br(), p.k()), (37.5, 30.0, 0.25));
         let d = ofdm_data(&p);

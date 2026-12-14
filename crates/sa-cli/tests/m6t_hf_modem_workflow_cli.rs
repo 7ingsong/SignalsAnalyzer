@@ -1,4 +1,4 @@
-//! Tester: CLI workflow on an HF-modem-like OFDM burst (`OfdmParams::hfdvl_like`, synthetic):
+//! Tester: CLI workflow on an HF-modem-like OFDM burst (`OfdmParams::hf_modem_like`, synthetic):
 //! find-ct → adp (offset and its sign, O-10/O-11) → shift by the correcting shift (SA's
 //! Shift Frequency) → adp again (offset ≈ 0) → channels (O-30 count, O-34 pilots and QPSK,
 //! O-36 pilot track); channels whole bins off the grid (m = 1); a short selection (no
@@ -27,14 +27,14 @@ fn json(args: &[&str]) -> serde_json::Value {
 }
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sa-m6t-hfdvl-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("sa-m6t-hfmodem-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
 fn write_burst(f: &Path, off: f64, secs: f64, seed: u64, fmt: sa_io::WavSampleFormat) {
-    let mut p = sa_gen::OfdmParams::hfdvl_like(9600.0).with_duration(secs);
+    let mut p = sa_gen::OfdmParams::hf_modem_like(9600.0).with_duration(secs);
     p.echoes = vec![(1.5e-3, 0.35, 0.35)];
     p.offset_hz = off;
     p.seed = seed;
@@ -48,7 +48,7 @@ fn f64_of(v: &serde_json::Value, k: &str) -> f64 {
 }
 
 #[test]
-fn hfdvl_adp_shift_channels_workflow() {
+fn hf_modem_adp_shift_channels_workflow() {
     let d = dir("wf");
     let f = d.join("burst.wav");
     write_burst(&f, -1.3, 20.0, 3, sa_io::WavSampleFormat::Float32);
@@ -116,7 +116,7 @@ fn hfdvl_adp_shift_channels_workflow() {
 /// Channels one bin off the modem's grid (38.5 Hz = +1 Hz with m = 1) from a 16-bit PCM WAV:
 /// ADP gives +1 Hz, the channels are on bins 10…82, the fixed pilot on bin 82.
 #[test]
-fn hfdvl_off_grid_pcm16_cli() {
+fn hf_modem_off_grid_pcm16_cli() {
     let d = dir("m1");
     let f = d.join("burst16.wav");
     write_burst(&f, 38.5, 16.0, 9, sa_io::WavSampleFormat::Pcm16);

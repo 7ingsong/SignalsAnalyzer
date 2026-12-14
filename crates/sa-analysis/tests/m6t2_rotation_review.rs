@@ -1,5 +1,5 @@
 //! Tester (review fixes of O-11/O-34/O-36): the HF-modem-like OFDM burst
-//! (`sa_gen::OfdmParams::hfdvl_like`: Δf 37.5 Hz, LU 256, LG 64, K = 1/4 at 9600 Hz, 73
+//! (`sa_gen::OfdmParams::hf_modem_like`: Δf 37.5 Hz, LU 256, LG 64, K = 1/4 at 9600 Hz, 73
 //! channels on bins 9…81, a fixed pilot on bin 81, scattered pilots on the other odd bins,
 //! cycle 3) through a two-path channel.
 //!

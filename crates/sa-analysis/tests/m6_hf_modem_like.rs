@@ -1,5 +1,5 @@
-//! M6 golden tests on an HF-modem-like OFDM burst (HFDVL from its public description, see
-//! `sa_gen::OfdmParams::hfdvl_like`): 73 QPSK carriers on bins 9…81, Δf 37.5 Hz, K = 1/4, a
+//! M6 golden tests on an HF-modem-like OFDM burst (from a public modem description, see
+//! `sa_gen::OfdmParams::hf_modem_like`): 73 QPSK carriers on bins 9…81, Δf 37.5 Hz, K = 1/4, a
 //! fixed pilot on bin 81 and scattered pilots on the other odd bins (cycle 3), a preamble
 //! (tone, single-carrier BPSK, even-only and odd-only symbols) and an odd-only tail, through a
 //! 3-path channel with a frequency offset and noise.
@@ -22,7 +22,7 @@ const ECHOES: [(f64, f64, f64); 2] = [(1.2e-3, 0.3, 0.2), (4.5e-3, -0.12, 0.12)]
 
 /// The burst: `secs` seconds at SR 9600 Hz, formation rate `fd`, offset `offset` Hz.
 fn burst(fd: f64, secs: f64, offset: f64, seed: u64) -> OfdmParams {
-    let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(secs);
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(secs);
     p.fd = fd;
     p.echoes = ECHOES.to_vec();
     p.offset_hz = offset;
@@ -137,7 +137,7 @@ fn check(tag: &str, run: &Run, fd: f64, offset: f64) {
 
 /// At SR = Fd, offset +1 Hz, 15 dB.
 #[test]
-fn hfdvl_like_burst_at_fd() {
+fn hf_modem_like_burst_at_fd() {
     let p = burst(9600.0, 24.0, 1.0, 3);
     let pr = prep(&p, 15.0, 11);
     check("Fd, +1 Hz", &run(&pr), 9600.0, 1.0);
@@ -145,7 +145,7 @@ fn hfdvl_like_burst_at_fd() {
 
 /// The transmitter's clock 60 ppm fast (SR ≠ Fd), offset −1.1 Hz (the other sign), 12 dB.
 #[test]
-fn hfdvl_like_burst_clock_error_negative_offset() {
+fn hf_modem_like_burst_clock_error_negative_offset() {
     let fd = 9600.0 * (1.0 + 60e-6);
     let p = burst(fd, 24.0, -1.1, 5);
     let pr = prep(&p, 12.0, 12);
@@ -155,7 +155,7 @@ fn hfdvl_like_burst_clock_error_negative_offset() {
 /// Leading silence before the burst (the user's V fragment starts early): ADP still finds the
 /// OFDM structure and its offset.
 #[test]
-fn hfdvl_like_burst_after_silence() {
+fn hf_modem_like_burst_after_silence() {
     let p = burst(9600.0, 20.0, 0.8, 7);
     let x = sa_gen::ofdm(&p);
     let sa_core::Samples::Real(v) = x else {
@@ -175,7 +175,7 @@ fn hfdvl_like_burst_after_silence() {
 /// A drifting offset (±0.3 Hz over 16 s, like ionospheric Doppler): the pilots are still found
 /// (from symbol to symbol), the mean offset is right and the track shows the drift.
 #[test]
-fn hfdvl_like_burst_with_wandering_offset() {
+fn hf_modem_like_burst_with_wandering_offset() {
     let mut p = burst(9600.0, 32.0, 0.5, 9);
     p.wander = (0.3, 16.0);
     let pr = prep(&p, 15.0, 14);
@@ -189,7 +189,7 @@ fn hfdvl_like_burst_with_wandering_offset() {
 /// Edge cases: data channels without pilots (no pilots found, no scattered pilots), fixed
 /// pilot only, 16-QAM with the same pilots (never QPSK), noise alone (no scattered pilots).
 #[test]
-fn hfdvl_like_edge_cases() {
+fn hf_modem_like_edge_cases() {
     // No pilots at all.
     let mut p = burst(9600.0, 16.0, 0.0, 21);
     p.pilots.clear();

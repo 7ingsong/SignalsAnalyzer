@@ -1,4 +1,4 @@
-//! Tester (slow, release): HF-modem-like OFDM bursts (`OfdmParams::hfdvl_like`: Δf 37.5 Hz,
+//! Tester (slow, release): HF-modem-like OFDM bursts (`OfdmParams::hf_modem_like`: Δf 37.5 Hz,
 //! LU 256 / LG 64, K = 1/4 at 9600 Hz, 73 QPSK channels, a fixed pilot on bin 81, scattered
 //! pilots with a cycle of 3) over offsets 0, ±1, ±20, 38.5, 76 Hz (m = 0, ±1, +2) × SNR
 //! 10/15/20/30 dB through two paths. O-10, O-11, O-30, O-34, O-36: channel count ±1, pilots,
@@ -14,7 +14,7 @@ use sa_gen::{OfdmParams, add_awgn};
 const SHIFT: f64 = 37.5;
 
 fn one(off: f64, snr: f64, seed: u64) -> Result<(f64, f64, String), String> {
-    let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(20.0);
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(20.0);
     p.echoes = vec![(1.5e-3, 0.35, 0.35)];
     p.offset_hz = off;
     p.seed = seed;
@@ -91,7 +91,7 @@ fn one(off: f64, snr: f64, seed: u64) -> Result<(f64, f64, String), String> {
 }
 
 #[test]
-fn hfdvl_offset_snr_sweep() {
+fn hf_modem_offset_snr_sweep() {
     let mut fails = Vec::new();
     let mut worst: f64 = 0.0;
     let mut n = 0;

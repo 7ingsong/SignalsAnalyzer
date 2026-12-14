@@ -1,4 +1,4 @@
-//! Tester: golden HF-modem-like OFDM bursts (`sa_gen::OfdmParams::hfdvl_like`) with known
+//! Tester: golden HF-modem-like OFDM bursts (`sa_gen::OfdmParams::hf_modem_like`) with known
 //! numerology — Δf 37.5 Hz, LU 256, LG 64, K = 1/4 at Fd 9600 Hz, 73 QPSK channels on bins
 //! 9…81, a fixed pilot on the top bin, scattered pilots on the other odd bins with a cycle of
 //! 3 symbols — against O-10 (ADP on a whole burst), O-11 (offset, sign, uncertainty k = 2),
@@ -6,7 +6,7 @@
 //! pilot vs track cross-check and its warning).
 //!
 //! The offset sweep over every m (0, ±1, ±2) and SNR 10…30 dB lives in
-//! `slow_m6t_hfdvl_sweep.rs`; here one or two signals per property.
+//! `slow_m6t_hf_modem_sweep.rs`; here one or two signals per property.
 
 use sa_analysis::ofdm::channels::{ChannelMod, PilotModel};
 use sa_analysis::ofdm::{
@@ -27,7 +27,7 @@ fn two_path() -> Vec<(f64, f64, f64)> {
 }
 
 fn burst(secs: f64, offset: f64, seed: u64) -> OfdmParams {
-    let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(secs);
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(secs);
     p.echoes = two_path();
     p.offset_hz = offset;
     p.seed = seed;
@@ -478,7 +478,7 @@ fn golden_iq_and_other_sample_rates() {
     let r = run(&prep(&p, 20.0, 601));
     check("I/Q", &r, &steady(1.0));
     for (sr, seed) in [(8000.0, 72u64), (12000.0, 73)] {
-        let mut p = OfdmParams::hfdvl_like(sr).with_duration(16.0);
+        let mut p = OfdmParams::hf_modem_like(sr).with_duration(16.0);
         p.echoes = two_path();
         p.offset_hz = -1.0;
         p.seed = seed;

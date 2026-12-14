@@ -589,7 +589,7 @@ pub(crate) fn occupancy_from(
     // put on either side) — is then counted whatever the CP-based noise test says: multipath
     // (echoes longer than the part of the CP the noise windows leave free) fills the CP
     // difference with inter-symbol interference, which fails most channels of a clean
-    // multipath record (the synthetic HF-modem burst of the m6_hfdvl_like tests).
+    // multipath record (the synthetic HF-modem burst of the m6_hf_modem_like tests).
     let clean: Option<(f32, f32)> = match (split, means) {
         (Some(t), Some((m0, m1))) if m1 - m0 >= OCC_CLEAN_GAP_DB && !pilots_only => {
             let hi: Vec<f32> = sorted.iter().copied().filter(|&v| v > t).collect();
@@ -3815,7 +3815,7 @@ mod tests {
     /// fewer than 4 pilot carriers there is none.
     #[test]
     fn timing_drift_and_its_sigma() {
-        let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(15.0);
+        let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(15.0);
         p.burst = None;
         p.echoes = vec![(1.5e-3, 0.3, 0.3)];
         let x = add_awgn(&ofdm(&p), 20.0, 5);

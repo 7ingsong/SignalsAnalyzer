@@ -19,11 +19,11 @@ fn sa(args: &[&str]) -> String {
 }
 
 #[test]
-fn hfdvl_like_burst_cli() {
-    let dir = std::env::temp_dir().join(format!("sa-m6-hfdvl-{}", std::process::id()));
+fn hf_modem_like_burst_cli() {
+    let dir = std::env::temp_dir().join(format!("sa-m6-hfmodem-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut p = sa_gen::OfdmParams::hfdvl_like(9600.0).with_duration(20.0);
+    let mut p = sa_gen::OfdmParams::hf_modem_like(9600.0).with_duration(20.0);
     p.echoes = vec![(1.2e-3, 0.3, 0.2), (4.5e-3, -0.12, 0.12)];
     p.offset_hz = 1.2;
     p.amp = 0.2;

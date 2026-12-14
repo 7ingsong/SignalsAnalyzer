@@ -11,7 +11,7 @@ pub const SHIFT: f64 = 37.5;
 pub const DISAGREE: &str = "the fixed pilot and the pilot track differ by";
 
 pub fn burst(secs: f64, offset: f64, seed: u64) -> OfdmParams {
-    let mut p = OfdmParams::hfdvl_like(9600.0).with_duration(secs);
+    let mut p = OfdmParams::hf_modem_like(9600.0).with_duration(secs);
     p.echoes = vec![(1.5e-3, 0.35, 0.35)];
     p.offset_hz = offset;
     p.seed = seed;
