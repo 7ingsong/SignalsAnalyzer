@@ -449,13 +449,10 @@ fn burst_after_a_noise_lead_in_converges() {
 /// * min-phase channel, ±12 Hz: LMS within 1500 symbols of the burst start (no lead-in:
 ///   682 symbols).
 ///
-/// BUG (found by the tester, regression of a4686b7): on the restart after the lead-in
-/// ("rise ≥ 10 dB while in CMA", `mod.rs`), `self.omega = 0.0` throws the AFC's (correct)
-/// carrier offset away and the PLL has to pull the whole offset in. Clean channel, block MER
-/// per 1000 symbols from the burst on: 30 Hz `−33 7 7 7 7 7` (27cbcde: `−35 29 42 48 49 49`,
-/// equalizer off: `5 42 44 45 44 44`); ±12 Hz `−31 9 33 48` / `−33 9 48 48` (27cbcde:
-/// `−35 29 42 48`). Min-phase channel: LMS 3282 / 4410 symbols into the burst at ±12 Hz, no
-/// lock at all at 30 Hz.
+/// Found by the tester as a regression of a4686b7 (the restart dropped the AFC offset;
+/// clean 30 Hz: block MER `7 7 7`, min-phase ±12 Hz: LMS 3282 / 4410 symbols into the
+/// burst). Fixed in c45c1be; measured there: clean MER 47.5 / 47.6 / 46.9 dB (off 47.6 /
+/// 45.9 / 43.0), min-phase LMS 889 / 373 symbols into the burst.
 #[test]
 fn noise_lead_in_keeps_the_afc_carrier() {
     let mut fails = Vec::new();
@@ -522,10 +519,9 @@ fn noise_lead_in_keeps_the_afc_carrier() {
 /// it (allowed), but when the burst returns ≥ 10 dB above it should start over as after a
 /// noise lead-in and be back (LMS, ISI ≤ −17 dB) within 1000 symbols (a fresh start: ≈ 700).
 ///
-/// BUG (found by the tester; already slow in 27cbcde, slightly slower since a4686b7): the
-/// restart of a4686b7 does not fire after a long mid-record gap. Measured: the taps at the
-/// end of the gap are in CMA with ISI −10 / −13 dB and need 3136 / 3304 symbols (27cbcde:
-/// 2688 / 2280); the block MER per 100 symbols after the gap is 5…9 dB instead of ≈ 19.
+/// Found by the tester (a4686b7: back after 3304 / 3136 symbols, CMA with ISI −13 / −10 dB
+/// at the end of the gap). Fixed in c45c1be (the taps are kept over the gap and brought
+/// back on the rise): back after 40 / 64 symbols, no reset.
 #[test]
 fn burst_after_a_long_noise_gap_reconverges() {
     let mut fails = Vec::new();
@@ -550,6 +546,176 @@ fn burst_after_a_long_noise_gap_reconverges() {
                 "noise gap {gap}: back after {:?} symbols, resets {}",
                 o.5, o.6
             ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Two independent bursts (own AWGN 25 dB under the burst, own phase): 6000 symbols through
+/// `ch1`, a gap of `gap` symbols (noise `floor` dB under the burst, or exact zeros), `n2`
+/// symbols through `ch2`.
+fn two_bursts(ch1: &Channel, gap: usize, floor: Option<f64>, ch2: &Channel, n2: usize) -> Signal {
+    let a = record(G::Qpsk, Pulse::rrc(0.35), true, 6000, ch1, Some(25.0), 11);
+    let b = record(G::Qpsk, Pulse::rrc(0.35), true, n2, ch2, Some(25.0), 12);
+    let (Samples::Complex(xa), Samples::Complex(xb)) = (&a.sig.samples, &b.sig.samples) else {
+        unreachable!()
+    };
+    let p = xa.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / xa.len() as f64;
+    let mut v: Vec<Complex32> = xa.to_vec();
+    let g0 = v.len();
+    v.extend(std::iter::repeat_n(Complex32::new(0.0, 0.0), gap * SPS));
+    if let Some(db) = floor {
+        let Samples::Complex(nz) =
+            sa_gen::white_noise(gap * SPS, (p * 10f64.powf(-db / 10.0)).sqrt(), true, 99)
+        else {
+            unreachable!()
+        };
+        for (x, n) in v[g0..].iter_mut().zip(nz.iter()) {
+            *x += *n;
+        }
+    }
+    v.extend_from_slice(xb);
+    Signal::new(Samples::Complex(v.into()), SR, "two bursts")
+}
+
+/// A real channel change after a long noise gap (9000 and 12 000 symbols, 25 dB under the
+/// burst; longer than `EQ_FADE_MAX`, so the first burst's taps are kept and brought back on
+/// the rise): the second burst comes through [`other`] and must be learned, not equalized
+/// with the old taps for ever. Asserted, AFC on and off: LMS with ISI ≤ −17 dB on the new
+/// channel within 8000 symbols of the burst (no gap: 5712; a gap of digital zeros of
+/// 9000…15 000 symbols: 5376…5688) and a decision-directed MER of the last 3000 of its
+/// 12 000 symbols ≥ 15 dB (no gap: 20 dB; the channel without the equalizer: 6 dB).
+///
+/// BUG (found by the tester in c45c1be): with the AFC on, the carrier is measured again on
+/// the burst, and the AFC measures −78.2 Hz on a burst through [`other`] (true offset 0; see
+/// [`afc_measures_the_carrier_through_the_second_channel`]); the correct carrier of the first
+/// burst is replaced by it, the carrier never locks and the MER stays at 7 dB for all 12 000
+/// symbols (final carrier 1422.8 Hz). With the AFC off the new channel is learned (MER 20).
+#[test]
+fn channel_change_after_a_long_noise_gap_is_learned() {
+    let h2 = envelope(&other(), FC_IQ);
+    let mut fails = Vec::new();
+    for afc in [true, false] {
+        for gap in [9000usize, 12_000] {
+            let s = two_bursts(&minphase(), gap, Some(25.0), &other(), 12_000);
+            let mut p = params(ConstellationKind::Psk, 4, FC_IQ, Some(0.35));
+            p.afc = afc;
+            let r = demod(&s, &with_eq(p, 11, 0.02));
+            let t = 6000 + gap;
+            let e = r.eq.as_ref().unwrap();
+            let back = e
+                .snapshots
+                .iter()
+                .find(|s| {
+                    s.symbol > t && s.mode == EqMode::Lms && residual_isi_db(&h2, &s.taps) < -17.0
+                })
+                .map(|s| s.symbol - t);
+            let n = r.symbols.len();
+            let m = mer(&r, n - 3000, n);
+            println!(
+                "channel change after gap {gap}, afc {afc}: back {back:?}, MER of the last 3000 \
+                 {m:.1}, AFC {:?}, final carrier {:.2}, resets {}",
+                r.stats.afc_offset_hz, r.stats.final_carrier_hz, e.resets
+            );
+            if !back.is_some_and(|b| b <= 8000) || m < 15.0 {
+                fails.push(format!(
+                    "gap {gap}, afc {afc}: back {back:?}, MER {m:.1}, AFC {:?}",
+                    r.stats.afc_offset_hz
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The AFC on a burst through [`other`] (25 dB, entered carrier exact), equalizer off and on,
+/// with and without a 2000-symbol noise lead-in (25 dB under the burst): the measured offset
+/// within 1 Hz of 0 (through [`minphase`] without a lead-in: −0.006 Hz).
+///
+/// BUG (found by the tester in c45c1be; the AFC is not the equalizer's code, but since
+/// c45c1be its result replaces the carrier on every burst after a long noise gap): the AFC
+/// measures −78.2 Hz (lead-in, equalizer off: −75.1 Hz); the output then never locks (block
+/// MER 7 dB with the equalizer, 5 dB without it).
+#[test]
+fn afc_measures_the_carrier_through_the_second_channel() {
+    let mut fails = Vec::new();
+    for lead in [0usize, 2000] {
+        let s = two_bursts(&Vec::new(), 0, None, &other(), 12_000);
+        // Drop the first (clean) burst: a lead-in of noise, then the burst through `other`.
+        let Samples::Complex(x) = &s.samples else {
+            unreachable!()
+        };
+        let burst = &x[6000 * SPS..];
+        let p0 = burst.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / burst.len() as f64;
+        let Samples::Complex(nz) =
+            sa_gen::white_noise(lead * SPS, (p0 * 10f64.powf(-2.5)).sqrt(), true, 99)
+        else {
+            unreachable!()
+        };
+        let mut v: Vec<Complex32> = nz.to_vec();
+        v.extend_from_slice(burst);
+        let s = Signal::new(Samples::Complex(v.into()), SR, "other");
+        let p = params(ConstellationKind::Psk, 4, FC_IQ, Some(0.35));
+        for eq in [false, true] {
+            let q = if eq { with_eq(p, 11, 0.02) } else { p };
+            let r = demod(&s, &q);
+            let df = r.stats.afc_offset_hz;
+            println!("other, lead {lead}, eq {eq}: AFC {df:?}");
+            if !df.is_some_and(|d| d.abs() < 1.0) {
+                fails.push(format!("lead {lead}, eq {eq}: AFC {df:?} (true 0)"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The AFC measured again on a burst after a noise lead-in (since c45c1be, P-46: "with the
+/// AFC on, it is measured again on the burst") must not make a burst worse: QPSK through
+/// [`minphase`], clean, entered carrier exact, lead-ins of 500 / 2000 / 4000 symbols of noise
+/// 15…45 dB under the burst. Asserted: the AFC offset within 1 Hz of 0 and the MER over
+/// symbols 1000…6000 into the burst ≥ 12 dB (measured 14.6…15.8 dB in 11 of the 12 cases).
+///
+/// BUG (found by the tester in c45c1be): noise 25 dB down, lead-in 2000: the re-measured
+/// offset is 40.59 Hz (the first AFC, on the lead-in, 4.11 Hz; the other lead-ins and
+/// levels: 0.00 Hz), the carrier never locks, MER 6.7 dB.
+#[test]
+fn afc_again_after_a_lead_in_keeps_a_good_carrier() {
+    let mut fails = Vec::new();
+    for down in [15.0, 25.0, 35.0, 45.0] {
+        for lead in [500usize, 2000, 4000] {
+            let b = record(
+                G::Qpsk,
+                Pulse::rrc(0.35),
+                true,
+                10_000,
+                &minphase(),
+                None,
+                12,
+            );
+            let Samples::Complex(xb) = &b.sig.samples else {
+                unreachable!()
+            };
+            let p0 = xb.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / xb.len() as f64;
+            let mut v = vec![Complex32::new(0.0, 0.0); lead * SPS];
+            v.extend_from_slice(xb);
+            let Samples::Complex(nz) =
+                sa_gen::white_noise(v.len(), (p0 * 10f64.powf(-down / 10.0)).sqrt(), true, 99)
+            else {
+                unreachable!()
+            };
+            for (x, n) in v.iter_mut().zip(nz.iter()) {
+                *x += *n;
+            }
+            let s = Signal::new(Samples::Complex(v.into()), SR, "lead-in");
+            let r = eq_run(&s);
+            let df = r.stats.afc_offset_hz;
+            let m = mer(&r, lead + 1000, lead + 6000);
+            println!("lead {lead}, {down} dB down: AFC {df:?}, MER {m:.1}");
+            if !df.is_some_and(|d| d.abs() < 1.0) || m < 12.0 {
+                fails.push(format!(
+                    "lead {lead}, {down} dB down: AFC {df:?}, MER {m:.1}"
+                ));
+            }
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
