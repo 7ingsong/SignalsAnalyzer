@@ -189,6 +189,52 @@ fn baseband_rate_frequency_and_image() {
     }
 }
 
+/// Phase-keyed carriers framed exactly keep their power: stability ≈ 1 aligned, lower half a
+/// symbol off; noise ≈ ½.
+#[test]
+fn stability_of_phase_keyed_carriers_and_noise() {
+    let l = 64usize;
+    let mut rng = sa_gen::Rng::new(5);
+    let n_sym = 40;
+    let mut z = Vec::with_capacity(l * n_sym);
+    for _ in 0..n_sym {
+        let ph: Vec<f64> = (0..8)
+            .map(|_| TAU / 4.0 * (rng.next_u64() % 4) as f64)
+            .collect();
+        for i in 0..l {
+            let mut v = Complex32::new(0.0, 0.0);
+            for (c, p) in ph.iter().enumerate() {
+                let a = TAU * (c as f64 * 4.0 - 14.0) * i as f64 / l as f64 + p;
+                v += Complex32::new(a.cos() as f32, a.sin() as f32);
+            }
+            z.push(v);
+        }
+    }
+    let bb = Baseband {
+        z,
+        fs: 1000.0,
+        dec: 1.0,
+        fc: 0.0,
+        half_bw: 250.0,
+        start: 0,
+        truncated: false,
+    };
+    let f = Fitter::new(&bb, l as f64);
+    let js = f.symbols(32, l as f64);
+    let oc = f.jc as f64 * l as f64;
+    let r = stability(&f, l as f64, oc, 0.0, &js);
+    let r_half = stability(&f, l as f64, oc + l as f64 / 2.0, 0.0, &js);
+    assert!(r > 0.99 && r - r_half > 0.2, "{r} {r_half}");
+    let noise = sa_gen::white_noise(l * n_sym, 1.0, true, 3);
+    let bb = Baseband {
+        z: noise.as_complex().unwrap().to_vec(),
+        ..bb
+    };
+    let f = Fitter::new(&bb, l as f64);
+    let r = stability(&f, l as f64, oc, 0.0, &js);
+    assert!((r - 0.5).abs() < 0.08, "noise {r}");
+}
+
 #[test]
 fn fewer_than_min_symbols_is_no_grid() {
     let mut r = MultitoneResult::empty(Verdict::NoGrid, (0.0, 1000.0), true, (0, 1000));

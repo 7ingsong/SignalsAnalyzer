@@ -187,8 +187,9 @@ impl MultitoneWin {
         }));
     }
 
-    /// A finished export goes to the app's file dialog.
-    fn poll_export(&mut self, ctx: &egui::Context) {
+    /// A finished export goes to the app's file dialog. The app calls it every frame, also
+    /// while the window is collapsed (its `ui` is not drawn then).
+    pub fn poll_export(&mut self, ctx: &egui::Context) {
         if let Some(h) = &mut self.export
             && let Some(o) = h.take_result()
         {
@@ -199,16 +200,15 @@ impl MultitoneWin {
                 JobOutcome::Cancelled => {}
             }
         }
+        if self.export.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Draw the window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll();
         self.poll_export(ui.ctx());
-        if self.export.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
-        }
         self.toolbar(ui);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(Color32::from_rgb(255, 120, 90)));

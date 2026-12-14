@@ -1545,8 +1545,10 @@ ambiguity remains: tones only on every 2nd position with each symbol sent twice 
 T/2; the result warns when the symbols repeat in pairs.
 
 The verdict: **grid** (confident from 0.6), **one tone per symbol** (MFSK: use AOF), **all
-tones on** (phase/amplitude-keyed carriers such as CP-OFDM or MT-63: use Find CT or
-pseudo-OFDM), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
+tones on** (phase/amplitude-keyed carriers such as CP-OFDM, OFDM without a CP or MT-63: use
+Find CT or pseudo-OFDM; found from how steady the power of every grid position stays over
+exactly framed symbols, with T = the symbol length; for a CP-OFDM the carrier spacing is
+1/LU, not 1/T), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
 more than 14 dB under the symbol's strongest is off (the count of such cells is shown; many
 of them on a fading HF channel: a warning), and a position on far more rarely than
 the typical one (images near 0 Hz, sidelobes) is not counted. `sa multitone` prints the same

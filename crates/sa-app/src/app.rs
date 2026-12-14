@@ -3046,6 +3046,7 @@ impl SaApp {
             }
         }
         for (k, w) in self.multitones.iter_mut().enumerate() {
+            w.poll_export(ctx);
             let mut open = w.open;
             let resp = self.mdi.show(
                 ctx,

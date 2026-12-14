@@ -324,3 +324,33 @@ fn t_stays_in_the_range_searched() {
         r.warnings
     );
 }
+
+/// Tester round: single-carrier PSK is never a grid (RRC BPSK at 600 Bd used to be a weak
+/// grid at 0.57, close to the confident threshold).
+#[test]
+fn single_carrier_psk_is_not_a_grid() {
+    for (constellation, baud, sr) in [
+        (sa_gen::Constellation::Bpsk, 600.0, 11025.0),
+        (sa_gen::Constellation::Bpsk, 300.0, 8000.0),
+        (sa_gen::Constellation::Qpsk, 1200.0, 8000.0),
+    ] {
+        let x = sa_gen::shaped(&sa_gen::ShapedParams {
+            constellation,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: 1800.0,
+            baud,
+            len: (sr * 5.0) as usize,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        });
+        let r = analyse(sa_gen::add_awgn(&x, 20.0, 5), sr, Selection::default());
+        assert!(
+            !r.confident && r.verdict != Verdict::Grid && r.confidence < 0.3,
+            "{constellation:?} {baud} Bd: {} ({:.2})",
+            r.verdict_text(),
+            r.confidence
+        );
+    }
+}

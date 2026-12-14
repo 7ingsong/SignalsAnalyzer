@@ -12,8 +12,10 @@
 //! # Steps
 //! 1. **Band.** The H band, or the occupied band of the averaged spectrum (bins above the
 //!    midpoint in dB between the floor and the level but at most [`AUTO_BAND_DB`] under the
-//!    level, widened by 1 % and 4 bins; the whole band when the spectrum is flat within
-//!    6 dB). It is mixed to 0 Hz, low-pass filtered (Kaiser, 60 dB; for a real input also
+//!    level, widened by 1 % and 4 bins, at least 32 bins wide; the whole band when the spectrum is flat within
+//!    6 dB). The level is the 98th percentile of the spectrum, or the 90th of the bins above
+//!    the midpoint between the floor and the peak when higher, so a band of a few bins (a
+//!    6 kHz grid at 1 MHz) is not lost. It is mixed to 0 Hz, low-pass filtered (Kaiser, 60 dB; for a real input also
 //!    against the negative-frequency image) and resampled (fractional step) to 2 × its
 //!    width, so a symbol is `L ≈ 2·N` baseband samples whatever the input rate. At most [`MAX_BASEBAND`] baseband samples are analysed.
 //! 2. **Score** of a frame over the `M` FFT bins of the band (`P` = bin power): the sum of
@@ -70,13 +72,24 @@
 //!    min / median / max / mean, a constant K → "K-of-N"); the tone histogram (how often each
 //!    position is on, AOF-style, #31); contrast (median on − median off, dB); ambiguous cells
 //!    (within 3 dB of their threshold); the boundary gain `E(aligned)/E(half a symbol off)`.
-//!
+//!    A matrix of one level (the two k-means clusters within 3 dB: every position on) has
+//!    no floor; its cells within [`ON_SPAN_DB`] of the symbol's strongest are on.
+//! 8. **All tones on / steady tones.** When steps 3–7 find no grid (or steady tones),
+//!    phase-keyed carriers on every position (OFDM without a CP, CP-OFDM, MT-63-like) have
+//!    no gaps for the concentration. Their sign: framed exactly, every position keeps its
+//!    power from symbol to symbol. The *stability* `Σ(mean P)²/Σ mean(P²)` over the band
+//!    bins (1: constant, ≈ ½: noise) is maximised over T (steps of 1/64 over the range, 8
+//!    symbols, 8 starts, grid offset 0 or ½ bin; the 3 best refined on 32 symbols). At least
+//!    [`ALL_ON_STABILITY`] aligned and [`ALL_ON_GAIN`] more than half a symbol off with
+//!    ≥ [`ALL_ON_POSITIONS`] positions: all tones on (the matrix of that T); as stable half a
+//!    symbol off: steady tones (a contiguous comb of steady tones has no off cells).
 //! # Verdict
-//! [`Verdict::Silence`]; [`Verdict::NoGrid`] (noise-like: contrast < 8 dB or excess < 0.5);
-//! [`Verdict::SteadyTones`] (boundary gain < 1.3: no symbol keying); [`Verdict::SingleTone`]
+//! [`Verdict::Silence`]; [`Verdict::NoGrid`] (noise-like: fewer than [`MIN_SYMBOLS`]
+//! symbols, excess < 0.5 or contrast < 8 dB); [`Verdict::SteadyTones`] (boundary gain < 1.3:
+//! no symbol keying — checked before the contrast — or step 8); [`Verdict::SingleTone`]
 //! (≥ 90 % of the symbols carry exactly one tone: MFSK, use AOF); [`Verdict::AllTonesOn`]
-//! (every position on in ≥ 90 % of the symbols: phase/amplitude-keyed carriers such as
-//! CP-OFDM or MT-63 — Find CT / pseudo-OFDM); otherwise [`Verdict::Grid`]. Only a grid with
+//! (every position on in ≥ 90 % of the symbols, or step 8: phase/amplitude-keyed carriers
+//! such as CP-OFDM or MT-63 — Find CT / pseudo-OFDM); otherwise [`Verdict::Grid`]. Only a grid with
 //! confidence ≥ [`CONFIDENT`] is *confident*; the confidence is the smallest of the contrast,
 //! boundary, ambiguity and length factors (K-4: never confident for a guess).
 
@@ -118,6 +131,8 @@ pub const AUTO_BAND_DB: f64 = 12.0;
 /// Baseband rate over the band width: the band lies within ±¼ of the rate, where the frame
 /// interpolator is accurate.
 const BASEBAND_OVERSAMPLE: f64 = 2.0;
+/// Cells whose two level clusters are closer than this (dB) are one level (no floor seen).
+const UNIFORM_DB: f64 = 3.0;
 /// Warn when the cells switched off by [`ON_SPAN_DB`] are at least 1/this of the on cells.
 const SPAN_OFF_WARN: usize = 20;
 /// A fitted T this close to the bounds of the range searched (baseband samples) is
@@ -589,25 +604,83 @@ pub fn multitone(
     tick(progress, 0.6)?;
     // Fine search.
     let fit = fine_fit(&bb, (t0, oc0, phi0), tb, progress)?;
-    let t_sec = fit.t / fs;
-    if fit.t <= tb.0 + EDGE_SAMPLES || fit.t >= tb.1 - EDGE_SAMPLES {
+    tick(progress, 0.75)?;
+    let ctx = ResultCtx {
+        band,
+        band_auto,
+        range,
+        truncated,
+        non_finite,
+        max_symbols: p.max_symbols,
+    };
+    let mut r = grid_result(&bb, &fit, &ctx, &stage(progress, 0.75, 0.85))?;
+    let mut t_fit = fit.t;
+    // All positions on and keyed in phase (module docs, step 8): the concentration finds no
+    // gaps there; the stability of the per-position power over aligned symbols does.
+    if matches!(r.verdict, Verdict::NoGrid | Verdict::SteadyTones)
+        && let Some(a) = all_on_search(&bb, tb, &stage(progress, 0.85, 0.95))?
+    {
+        t_fit = a.fit.t;
+        r = grid_result(&bb, &a.fit, &ctx, &stage(progress, 0.95, 1.0))?;
+        r.warnings.retain(|w| !w.starts_with("weak grid"));
+        r.confidence = 0.0;
+        r.confident = false;
+        if a.steady {
+            // Stable at every start: steady tones (a contiguous comb has no off cells).
+            r.verdict = Verdict::SteadyTones;
+        } else {
+            r.verdict = Verdict::AllTonesOn;
+            r.warnings.push(format!(
+                "every grid position on, keyed in phase / amplitude: the per-position power \
+                 is stable over aligned symbols ({:.2}, half a symbol off {:.2}); the spacing \
+                 of a CP-OFDM may differ from 1/T (Find CT, pseudo-OFDM)",
+                a.r, a.r_half
+            ));
+        }
+    }
+    if t_fit <= tb.0 + EDGE_SAMPLES || t_fit >= tb.1 - EDGE_SAMPLES {
         warnings.push(format!(
             "T {:.3} ms is at the edge of the range searched ({:.3}…{:.3} ms): the symbol \
              length may lie outside it",
-            t_sec * 1e3,
+            t_fit / fs * 1e3,
             tb.0 / fs * 1e3,
             tb.1 / fs * 1e3
         ));
     }
-    tick(progress, 0.8)?;
-    // Activation matrix.
-    let m = matrix(&bb, &fit, p.max_symbols, &stage(progress, 0.8, 1.0))?;
+    r.warnings.extend(warnings);
+    tick(progress, 1.0)?;
+    Ok(r)
+}
+
+/// What [`grid_result`] needs besides the fit.
+struct ResultCtx {
+    band: (f64, f64),
+    band_auto: bool,
+    range: (usize, usize),
+    truncated: bool,
+    non_finite: usize,
+    max_symbols: usize,
+}
+
+/// The activation matrix, statistics and verdict of `fit` (module docs, steps 6–7).
+fn grid_result(
+    bb: &Baseband,
+    fit: &Fit,
+    ctx: &ResultCtx,
+    progress: Progress<'_>,
+) -> Result<MultitoneResult, OpError> {
+    let (band, band_auto, range) = (ctx.band, ctx.band_auto, ctx.range);
+    let t_sec = fit.t / bb.fs;
+    let m = matrix(bb, fit, ctx.max_symbols, progress)?;
+    let mut cap_warning = None;
     if m.capped {
-        warnings.push(format!(
+        cap_warning = Some(format!(
             "the matrix holds the first {} symbols of the selection",
             m.rows
         ));
     }
+    let truncated = ctx.truncated;
+    let non_finite = ctx.non_finite;
     let dec = bb.dec;
     let spacing = 1.0 / t_sec;
     let mut r = MultitoneResult::empty(Verdict::NoGrid, band, band_auto, range);
@@ -636,8 +709,164 @@ pub fn multitone(
         ));
     }
     verdict(&mut r);
-    r.warnings.extend(warnings);
+    r.warnings.extend(cap_warning);
     Ok(r)
+}
+
+/// An all-tones-on structure found by [`all_on_search`].
+struct AllOn {
+    fit: Fit,
+    /// Stability of the aligned symbols and half a symbol off.
+    r: f64,
+    r_half: f64,
+    /// Stable at any start too: steady tones, not keyed.
+    steady: bool,
+}
+
+/// Stability of the per-position power over the symbols `js`: `Σ_b (mean P_b)² / Σ_b
+/// mean(P_b²)` — 1 when every position keeps its power (phase-keyed carriers framed
+/// exactly), ≈ ½ for noise (complex Gaussian bins), lower for on/off keying.
+fn stability(f: &Fitter<'_>, t: f64, oc: f64, phi: f64, js: &[usize]) -> f64 {
+    let sp = f.spectra(t, oc, phi, js);
+    if sp.len() < 2 {
+        return 0.0;
+    }
+    let n = sp.len() as f64;
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for b in 0..sp[0].len() {
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for fr in &sp {
+            let p = fr[b].1;
+            s1 += p;
+            s2 += p * p;
+        }
+        let m = s1 / n;
+        num += m * m;
+        den += s2 / n;
+    }
+    let r = num / den;
+    if r.is_finite() { r } else { 0.0 }
+}
+
+/// Least stability of the aligned symbols for "all tones on".
+pub const ALL_ON_STABILITY: f64 = 0.75;
+/// Least stability gain of the aligned symbols over half a symbol off (steady tones: 0).
+pub const ALL_ON_GAIN: f64 = 0.15;
+/// Fewest positions (−10 dB of the strongest) of an all-tones-on structure (a single
+/// phase-keyed carrier is not one).
+pub const ALL_ON_POSITIONS: usize = 4;
+
+/// Search T (within `tb`), the symbol start and the grid offset maximising the
+/// [`stability`] of the per-position power (module docs, step 8).
+fn all_on_search(
+    bb: &Baseband,
+    tb: (f64, f64),
+    progress: Progress<'_>,
+) -> Result<Option<AllOn>, OpError> {
+    // T steps of 1/64: the drift over 8 symbols stays within 1/8 symbol.
+    let mut ts = Vec::new();
+    let mut t = tb.0;
+    while t <= tb.1 {
+        ts.push(t);
+        t *= 1.0 + 1.0 / 64.0;
+    }
+    let tr = Tracker::new(progress, ts.len(), 0.0, 0.8);
+    let mut coarse: Vec<(f64, f64, f64, f64)> = ts
+        .par_iter()
+        .map(|&t| {
+            let f = Fitter::new(bb, t);
+            let js = f.symbols(8, t);
+            let mut best = (0.0, t, 0.0, 0.0);
+            if js.len() >= 4 {
+                let base = f.jc as f64 * t;
+                for i in 0..8 {
+                    let oc = base + i as f64 * t / 8.0;
+                    for phi in [0.0, 0.5] {
+                        let r = stability(&f, t, oc, phi, &js);
+                        if r > best.0 {
+                            best = (r, t, oc, phi);
+                        }
+                    }
+                }
+            }
+            tr.add(1)?;
+            Ok(best)
+        })
+        .collect::<Result<_, sa_dsp::Cancelled>>()
+        .map_err(cancelled)?;
+    coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut picked: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for c in coarse {
+        if picked.len() >= 3 {
+            break;
+        }
+        if c.0 > 0.5 && picked.iter().all(|p| (p.1 / c.1 - 1.0).abs() > 0.03) {
+            picked.push(c);
+        }
+    }
+    tick(progress, 0.85)?;
+    let refined: Vec<(f64, f64, f64, f64, f64, usize)> = picked
+        .par_iter()
+        .map(|&(_, t0, oc0, phi0)| {
+            let f = Fitter::new(bb, t0);
+            let js = f.symbols(32, t0);
+            let mut oc = maximize(
+                &|o| stability(&f, t0, o, phi0, &js),
+                oc0 - t0 / 16.0,
+                oc0 + t0 / 16.0,
+                9,
+            )
+            .0;
+            let (a, b) = t_window(t0, t0 / 64.0, tb);
+            let t = maximize(&|x| stability(&f, x, oc, phi0, &js), a, b, 9).0;
+            let phi = maximize(&|x| stability(&f, t, oc, x, &js), phi0 - 0.5, phi0 + 0.5, 9).0;
+            oc = maximize(
+                &|o| stability(&f, t, o, phi, &js),
+                oc - t / 32.0,
+                oc + t / 32.0,
+                9,
+            )
+            .0;
+            let r = stability(&f, t, oc, phi, &js);
+            let r_half = stability(&f, t, oc + t / 2.0, phi, &js);
+            // Positions: mean power within 10 dB of the strongest.
+            let sp = f.spectra(t, oc, phi, &js);
+            let mean: Vec<f64> = (0..sp.first().map_or(0, Vec::len))
+                .map(|b| sp.iter().map(|fr| fr[b].1).sum::<f64>())
+                .collect();
+            let mx = mean.iter().copied().fold(0.0, f64::max);
+            let pos = mean.iter().filter(|&&v| v >= 0.1 * mx && mx > 0.0).count();
+            (r, r_half, t, oc, phi, pos)
+        })
+        .collect();
+    let Some(&(r, r_half, t, oc, phi, pos)) = refined.iter().max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return Ok(None);
+    };
+    let keyed = r - r_half >= ALL_ON_GAIN && pos >= ALL_ON_POSITIONS;
+    let steady = r_half >= ALL_ON_STABILITY && pos >= 1;
+    if r < ALL_ON_STABILITY || !(keyed || steady) {
+        return Ok(None);
+    }
+    let f = Fitter::new(bb, t);
+    let js = f.symbols(usize::MAX, t);
+    let al = f.objective(t, oc, phi, &js) - 1.0;
+    let o = oc - (oc / t).floor() * t;
+    let count = ((bb.z.len() as f64 - 2.0 - o) / t).floor().max(0.0) as usize;
+    Ok(Some(AllOn {
+        fit: Fit {
+            t,
+            o,
+            phi,
+            l: f.l,
+            count,
+            e_aligned: al,
+            gain: r / r_half.max(1e-9),
+        },
+        r,
+        r_half,
+        steady: !keyed,
+    }))
 }
 
 /// Whether both parts of a sample are finite.
@@ -721,7 +950,21 @@ fn auto_band(
     let mut sorted = sm.clone();
     sorted.sort_by(f32::total_cmp);
     let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f).round() as usize];
-    let (floor, level) = (q(0.03), q(0.98));
+    // The level: the 98th percentile of the spectrum, or the 90th of the bins above the
+    // midpoint between the floor and the peak when higher — a band narrower than a few % of
+    // the rate (a 6 kHz grid at 1 MHz) leaves only its skirts at the 98th percentile.
+    let floor = q(0.03);
+    let peak = sorted[sorted.len() - 1];
+    let upper: Vec<f32> = sorted
+        .iter()
+        .copied()
+        .filter(|&v| v > (floor + peak) / 2.0)
+        .collect();
+    let level = if upper.is_empty() {
+        peak
+    } else {
+        upper[((upper.len() - 1) as f64 * 0.9).round() as usize].max(q(0.98))
+    };
     if level - floor < 6.0 {
         return Ok(full);
     }
@@ -731,9 +974,16 @@ fn auto_band(
     let first = sm.iter().position(|&v| v > thr).unwrap_or(0);
     let last = sm.iter().rposition(|&v| v > thr).unwrap_or(sm.len() - 1);
     let (lo, hi) = (spec.freq(first), spec.freq(last));
-    let m = (0.01 * (hi - lo)).max(4.0 * spec.df);
+    // Widened by 1 % and 4 bins, to at least AUTO_BAND_MIN_BINS bins (a lone line at DC
+    // would leave too few baseband samples for any symbol length).
+    let m = (0.01 * (hi - lo))
+        .max(4.0 * spec.df)
+        .max((AUTO_BAND_MIN_BINS * spec.df - (hi - lo)) / 2.0);
     Ok(((lo - m).max(full.0), (hi + m).min(full.1)))
 }
+
+/// Narrowest automatic band, Welch bins.
+const AUTO_BAND_MIN_BINS: f64 = 32.0;
 
 /// The band mixed to 0 Hz and resampled to ≈ [`BASEBAND_OVERSAMPLE`] × its width.
 struct Baseband {
@@ -1302,23 +1552,34 @@ impl<'a> Fitter<'a> {
         let t0 = t0.clamp(tb.0, tb.1);
         let js = self.symbols(4, t0);
         let guess = self.jc as f64 * t0;
-        let mut best = (t0, guess, f64::NEG_INFINITY);
-        for i in 0..=12 {
-            let t = (t0 - 1.5 + 0.25 * i as f64).clamp(tb.0, tb.1);
-            let (o, v) = best_start(t, &js, guess - t / 2.0, guess + t / 2.0, 33, 8);
-            if v > best.2 {
-                best = (t, o, v);
-            }
+        let mut scan: Vec<(f64, f64, f64)> = (0..=12)
+            .map(|i| {
+                let t = (t0 - 1.5 + 0.25 * i as f64).clamp(tb.0, tb.1);
+                let (o, v) = best_start(t, &js, guess - t / 2.0, guess + t / 2.0, 33, 8);
+                (t, o, v)
+            })
+            .collect();
+        // 4 symbols hardly separate T from T ± 1: the best of the scan and the best at
+        // least ¾ sample away are both refined on 16 symbols.
+        scan.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut starts = vec![scan[0]];
+        if let Some(&c) = scan.iter().find(|c| (c.0 - scan[0].0).abs() >= 0.75) {
+            starts.push(c);
         }
-        let (mut t, mut oc, _) = best;
-        let js = self.symbols(16, t);
-        let (a, b) = t_window(t, 0.3, tb);
-        t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 13).0;
-        oc = best_start(t, &js, oc - t / 16.0, oc + t / 16.0, 9, 24).0;
-        let (a, b) = t_window(t, 0.1, tb);
-        t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 9).0;
-        let (o1, v) = best_start(t, &js, oc - t / 32.0, oc + t / 32.0, 9, 24);
-        (t, o1, v)
+        starts
+            .into_iter()
+            .map(|(t, oc, _)| {
+                let js = self.symbols(16, t);
+                let (a, b) = t_window(t, 0.3, tb);
+                let t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 13).0;
+                let oc = best_start(t, &js, oc - t / 16.0, oc + t / 16.0, 9, 24).0;
+                let (a, b) = t_window(t, 0.1, tb);
+                let t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 9).0;
+                let (o1, v) = best_start(t, &js, oc - t / 32.0, oc + t / 32.0, 9, 24);
+                (t, o1, v)
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap_or((t0, guess, 0.0))
     }
 }
 
@@ -1500,7 +1761,12 @@ fn decide(r: &mut MultitoneResult, m: &Matrix, col_freq: impl Fn(i64) -> f64) {
     if m.rows == 0 || nc == 0 {
         return;
     }
-    let (floor, high) = two_means(&m.db);
+    let (mut floor, high) = two_means(&m.db);
+    // One level only (every position on in every symbol, e.g. phase-keyed carriers): no
+    // floor is seen; the cells within ON_SPAN_DB of their symbol's strongest are on.
+    if high - floor < UNIFORM_DB {
+        floor = high - 2.0 * ON_SPAN_DB;
+    }
     let mut on = vec![false; m.db.len()];
     let mut ambiguous = 0usize;
     let mut span_off = 0usize;
@@ -1649,14 +1915,13 @@ fn verdict(r: &mut MultitoneResult) {
             r.symbol_len_s * 1e3
         ));
     }
-    r.verdict = if r.symbols < MIN_SYMBOLS
-        || r.positions == 0
-        || r.contrast_db < 8.0
-        || r.concentration < 0.5
-    {
+    // Steady tones before the contrast: a contiguous comb of steady tones has no off cells.
+    r.verdict = if r.symbols < MIN_SYMBOLS || r.positions == 0 || r.concentration < 0.5 {
         Verdict::NoGrid
     } else if r.boundary_gain < 1.3 {
         Verdict::SteadyTones
+    } else if r.contrast_db < 8.0 {
+        Verdict::NoGrid
     } else if ones >= 0.9 * rows {
         Verdict::SingleTone
     } else if all_on {

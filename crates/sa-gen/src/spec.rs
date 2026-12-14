@@ -521,8 +521,13 @@ impl GenSpec {
     /// Change the kind, keeping the other settings; an order the new kind does not accept
     /// becomes its default (the dialog's modulation selector).
     pub fn set_kind(&mut self, kind: GenKind) {
+        let old = self.kind;
         self.kind = kind;
-        // Several tones at once: a lower RMS keeps a 16-bit file from clipping.
+        // Several tones at once: a lower RMS keeps a 16-bit file from clipping; back from
+        // it, an amplitude left at that default returns to the new kind's.
+        if self.amp == old.default_amp() && old.default_amp() < kind.default_amp() {
+            self.amp = kind.default_amp();
+        }
         self.amp = self.amp.min(kind.default_amp());
         let o = self.order();
         let valid = match kind {
@@ -1726,9 +1731,15 @@ mod tests {
         let mut s = GenSpec::dialog_default();
         s.set_kind(GenKind::Multitone);
         assert_eq!(s.amp, MULTITONE_AMP);
+        // Back to PSK: the multitone default is not kept (one way only before).
+        s.set_kind(GenKind::Psk);
+        assert_eq!(s.amp, GenKind::Psk.default_amp());
+        s.set_kind(GenKind::Multitone);
         s.amp = 0.05;
         s.set_kind(GenKind::Multitone);
         assert_eq!(s.amp, 0.05);
+        s.set_kind(GenKind::Fsk);
+        assert_eq!(s.amp, 0.05, "a value set by hand stays");
         let mut s = GenSpec::new(GenKind::Multitone);
         s.dur = 2.0;
         s.ofdm.tones = 66;
