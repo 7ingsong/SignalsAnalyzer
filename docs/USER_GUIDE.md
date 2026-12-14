@@ -1551,7 +1551,13 @@ exactly framed symbols, with T = the symbol length; for a CP-OFDM the carrier sp
 1/LU, not 1/T), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
 more than 14 dB under the symbol's strongest is off (the count of such cells is shown; many
 of them on a fading HF channel: a warning), and a position on far more rarely than
-the typical one (images near 0 Hz, sidelobes) is not counted. `sa multitone` prints the same
+the typical one (images near 0 Hz, sidelobes) is not counted. Look-alikes: a DBPSK
+pseudo-OFDM whose carrier spacing equals its symbol rate (half-sine symbol window) *is*, to
+this tool, on/off-keyed tones on the grid half a spacing off its carriers — it gives a
+confident grid with offset ≈ 0.5 of the spacing and a very high boundary gain, and the
+result then warns "may be a pseudo-OFDM with spacing = Br" (open pseudo-OFDM for the
+carriers). Steady tones on at most 3 positions get the hint "single carrier: use X^N /
+PhasePlane". `sa multitone` prints the same
 (see the CLI reference); the generator's **Parallel multitone (on/off grid)** kind makes test
 signals.
 

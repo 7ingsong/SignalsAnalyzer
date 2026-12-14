@@ -648,8 +648,32 @@ pub fn multitone(
         ));
     }
     r.warnings.extend(warnings);
+    hints(&mut r);
     tick(progress, 1.0)?;
     Ok(r)
+}
+
+/// A boundary gain above this with the grid half a bin off: maybe a pseudo-OFDM.
+pub const PSEUDO_OFDM_GAIN: f64 = 50.0;
+
+/// Remarks on look-alikes (labels only; the verdict and confidence are kept).
+fn hints(r: &mut MultitoneResult) {
+    // A DBPSK pseudo-OFDM with carrier spacing = Br and a half-sine window is on/off-keyed
+    // tones on the grid half a spacing off its carriers: a grid indeed, but read it so.
+    if r.verdict == Verdict::Grid
+        && (r.grid_offset_frac - 0.5).abs() < 0.05
+        && r.boundary_gain >= PSEUDO_OFDM_GAIN
+    {
+        r.warnings.push(format!(
+            "grid offset ½ spacing with a boundary gain of {:.0}: may be a pseudo-OFDM with \
+             spacing = Br (DBPSK carriers on the bins between these tones; pseudo-OFDM)",
+            r.boundary_gain
+        ));
+    }
+    if r.verdict == Verdict::SteadyTones && (1..=3).contains(&r.positions) {
+        r.warnings
+            .push("single carrier: use X^N / PhasePlane (PSK) or Measurement of Freq".into());
+    }
 }
 
 /// What [`grid_result`] needs besides the fit.

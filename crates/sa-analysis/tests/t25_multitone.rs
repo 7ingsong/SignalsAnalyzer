@@ -354,3 +354,55 @@ fn single_carrier_psk_is_not_a_grid() {
         );
     }
 }
+
+/// Reviewer note: a DBPSK pseudo-OFDM with spacing = Br and a half-sine window is on/off
+/// tones on the half-offset grid — a confident grid, flagged as a possible pseudo-OFDM;
+/// a single steady carrier gets the X^N / PhasePlane hint.
+#[test]
+fn look_alike_hints() {
+    let p = sa_gen::PseudoOfdmParams {
+        sample_rate: 8000.0,
+        tones: 32,
+        spacing: 31.25,
+        first_freq: 500.0,
+        baud: 31.25,
+        len: 8000,
+        amp: 0.25,
+        complex: false,
+        seed: 1,
+    };
+    let r = analyse(
+        sa_gen::add_awgn(&sa_gen::pseudo_ofdm(&p), 30.0, 3),
+        8000.0,
+        Selection::default(),
+    );
+    assert_eq!(r.verdict, Verdict::Grid, "{r:?}");
+    assert!((r.grid_offset_frac - 0.5).abs() < 0.05);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("pseudo-OFDM with spacing = Br")),
+        "{:?}",
+        r.warnings
+    );
+    // A genuine grid half a bin off (boundary gain ≈ 10): no such remark.
+    let g = grid(8000.0, 16, 1025.0, 50.0, (4, 4), 4.0);
+    let r = analyse(samples(&g, Some(30.0)), 8000.0, Selection::default());
+    assert!(r.confident && (r.grid_offset_frac - 0.5).abs() < 0.05);
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("pseudo-OFDM")),
+        "{:?}",
+        r.warnings
+    );
+    // One steady carrier.
+    let x = sa_gen::tone(8000.0, 32000, 1234.0, 0.5, 0.0);
+    let r = analyse(sa_gen::add_awgn(&x, 30.0, 2), 8000.0, Selection::default());
+    assert_eq!(r.verdict, Verdict::SteadyTones, "{}", r.verdict_text());
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("single carrier: use X^N / PhasePlane")),
+        "{:?}",
+        r.warnings
+    );
+}
