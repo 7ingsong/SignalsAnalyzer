@@ -1,0 +1,68 @@
+//! GitHub #27 tester: a demodulation must not report "locked" on a false-lock point (an
+//! offset of k·Br/M from the true carrier, where a decision-directed loop sees valid symbols).
+//! Both tests FAIL on head 3961416 and document bugs (see the tester's report):
+//!
+//! * `afc_comb_sideline_beyond_the_search_range` — pre-existing (main 6c30574 gives the same
+//!   numbers): with the true carrier beyond the AFC's ±0.1·Br search, the AFC takes the X^M
+//!   comb sideline `M·Δf − Br` that falls inside it, i.e. the false point Δf − Br/M, and the
+//!   loop reports a lock there (QPSK 1200 Bd +405 Hz → 2505 Hz; 8-PSK 2400 Bd +405 Hz →
+//!   4905 Hz, MER 16 dB).
+//! * `hard_qam16_beyond_the_afc_search` — new with Hard: QAM-16 at 300 Bd, the carrier
+//!   0.1125·Br (+33.75 Hz) off, inside the auto range (67.5 Hz) but beyond the AFC's search
+//!   (30 Hz); the AFC abstains, Hard's wide loop jumps to −41.3 Hz (truth − Br/4) and reports
+//!   a lock with MER 20.5 dB and the final carrier 75 Hz off.
+
+mod pp27t_common;
+
+use pp27t_common::*;
+use sa_analysis::phaseplane::PllSpeed;
+use sa_core::Selection;
+
+/// `(name, modulation, Br, true offset, seed, SNR)`.
+type Case = (&'static str, Mod, f64, f64, u64, f64);
+
+fn check(cases: &[Case], speeds: &[PllSpeed]) -> Vec<String> {
+    let mut fails = Vec::new();
+    for &(name, m, br, df, seed, snr) in cases {
+        let fc = fc_for(br);
+        let s = record(m, br, 6000, fc + df, Some(snr), 0.0, seed);
+        for &pll in speeds {
+            let r = demod(&s, &Selection::default(), &params(m, br, fc, pll, 0.0));
+            let st = &r.stats;
+            println!("{name} {pll:?}: {}", line(&r));
+            if st.carrier_locked && (st.final_carrier_hz - (fc + df)).abs() > 1.0 + 0.002 * br {
+                fails.push(format!(
+                    "{name} {pll:?}: locked {:+.2} Hz from the true carrier: {}",
+                    st.final_carrier_hz - (fc + df),
+                    line(&r)
+                ));
+            }
+        }
+    }
+    fails
+}
+
+#[test]
+fn afc_comb_sideline_beyond_the_search_range() {
+    let cases: [Case; 3] = [
+        ("QPSK 1200 Bd +405 Hz", Mod::Qpsk, 1200.0, 405.0, 51, 20.0),
+        ("QPSK 1200 Bd -405 Hz", Mod::Qpsk, 1200.0, -405.0, 51, 20.0),
+        ("8-PSK 2400 Bd +405 Hz", Mod::Psk8, 2400.0, 405.0, 29, 15.0),
+    ];
+    let fails = check(&cases, &PllSpeed::ALL);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+#[test]
+fn hard_qam16_beyond_the_afc_search() {
+    let cases: [Case; 1] = [(
+        "QAM-16 300 Bd +33.75 Hz",
+        Mod::Qam16,
+        300.0,
+        33.75,
+        27,
+        15.0,
+    )];
+    let fails = check(&cases, &PllSpeed::ALL);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
