@@ -259,6 +259,9 @@ impl PhasePlaneWin {
         let mut d = self.params;
         d.passes = 1;
         d.non_stop = false;
+        // The curve rates the record without the equalizer (P-46, `pp_quality` docs): its
+        // settings do not make the curve stale.
+        d.eq = sa_analysis::phaseplane::EqParams::default();
         QualityParams {
             demod: d,
             block_symbols: 0,

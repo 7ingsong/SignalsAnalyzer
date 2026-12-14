@@ -25,11 +25,13 @@
 //! `Carrier` / `BR` (copied from the global Sc / Br when the window opens, spec §3.3; Enter
 //! commits; while a `Start` run goes they follow the demodulator's carrier PLL and clock loop,
 //! see below) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
-//! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
+//! `NonStop` / `RRC filter` + α / `Equalizer` with `Taps` and `μ` (P-46, [`eq_ui`]) │ `PLL`
+//! Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
 //! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode); then S/N with `Offset mode
 //! detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the sliders `Trimming` /
 //! `Delay` (clock phase) / `Points...` / `Contrast` / `Speed` (P-40), progress with the position of
-//! the run (P-41); buttons `Start` (`Break` while running), `Pause` / `Resume` (P-41),
+//! the run (P-41) and, for an equalized result, the equalizer's mode, MER before → after and
+//! its tap plot (P-47); buttons `Start` (`Break` while running), `Pause` / `Resume` (P-41),
 //! `Clear`, `Mark segment` (P-42), `Run segment` (P-43), `LoadFile`. Under it the quality
 //! strip (P-44) with `Quality`, `Best` and `Whole` ([`run_ctl`]). Status bar: `F = …`, Br,
 //! MER / EVM / lock lamps (P-20), file name.
@@ -370,6 +372,8 @@ pub struct PhasePlaneWin {
     q_drag: Option<(usize, usize)>,
     /// Screen rectangle of the quality strip (last frame).
     q_rect: Rect,
+    /// Screen rectangle of the `Equalizer` box (last frame).
+    eq_rect: Rect,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -507,6 +511,13 @@ impl PhasePlaneWin {
     pub fn restore_session(&mut self, st: &PpState) {
         self.sel = st.sel;
         self.params = st.params;
+        // A hand-edited or damaged session: odd taps in range, μ in (0, 1].
+        let eq = &mut self.params.eq;
+        eq.taps = phaseplane::EqParams::odd_taps(eq.taps);
+        if !(eq.mu.is_finite() && eq.mu > 0.0) {
+            eq.mu = phaseplane::equalizer::EQ_MU_DEFAULT;
+        }
+        eq.mu = eq.mu.min(phaseplane::equalizer::EQ_MU_MAX);
         self.mode = st.mode;
         self.display = st.display;
         self.relative = st.relative;
@@ -652,6 +663,7 @@ impl PhasePlaneWin {
             q_error: None,
             q_drag: None,
             q_rect: Rect::NOTHING,
+            eq_rect: Rect::NOTHING,
         }
     }
 
@@ -1655,6 +1667,10 @@ impl PhasePlaneWin {
             for w in &r.warnings {
                 text.push_str(&format!("! {w}\n"));
             }
+            if let Some(l) = eq_ui::eq_output_line(r) {
+                text.push_str(&l);
+                text.push('\n');
+            }
         }
         if let Some(line) = self.isd.session.as_ref().and_then(|s| s.status_line()) {
             text.push_str(&line);
@@ -2156,6 +2172,7 @@ impl PhasePlaneWin {
                             ui.label(RichText::new(format!("{a:.2}")).weak());
                         });
                         self.params.rrc = rrc.then_some(a);
+                        self.eq_controls(ui);
                     });
                     ui.vertical(|ui| {
                         group(ui, "PLL", |ui| {
@@ -2443,6 +2460,7 @@ impl PhasePlaneWin {
             }
             ui.add(bar)
                 .on_hover_text("Position of the run in the record (P-41)");
+            self.eq_panel(ui);
         });
     }
 
@@ -2541,6 +2559,10 @@ impl PhasePlaneWin {
                 }
                 if r.truncated {
                     t.push_str("\nonly the first symbols are stored");
+                }
+                if let Some(e) = &r.eq {
+                    t.push('\n');
+                    t.push_str(&eq_ui::eq_summary(e));
                 }
                 t
             }
@@ -2740,6 +2762,7 @@ fn mer_text(mer_db: f64, mer_floor: bool) -> String {
     }
 }
 
+mod eq_ui;
 mod run_ctl;
 use run_ctl::run_step;
 
@@ -2749,6 +2772,10 @@ mod pp25_tester_tests;
 mod pp40_tester_tests;
 #[cfg(test)]
 mod pp40_tests;
+#[cfg(test)]
+mod pp46_tests;
+#[cfg(test)]
+mod pp46t_tester_tests;
 
 #[cfg(test)]
 mod tests {
