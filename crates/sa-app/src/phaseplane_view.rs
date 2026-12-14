@@ -26,11 +26,13 @@
 //! commits; while a `Start` run goes they follow the demodulator's carrier PLL and clock loop,
 //! see below) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
 //! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
-//! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode, playback speed); then S/N
-//! with `Offset mode detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the
-//! sliders `Trimming` / `Delay` / `Points...` / `Contrast`, progress; buttons `Start`
-//! (`Break` while running), `Clear`, `LoadFile`. Status bar: `F = …`, Br, MER / EVM / lock
-//! lamps (P-20), file name.
+//! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode); then S/N with `Offset mode
+//! detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the sliders `Trimming` /
+//! `Delay` (clock phase) / `Points...` / `Contrast` / `Speed` (P-40), progress with the position of
+//! the run (P-41); buttons `Start` (`Break` while running), `Pause` / `Resume` (P-41),
+//! `Clear`, `Mark segment` (P-42), `Run segment` (P-43), `LoadFile`. Under it the quality
+//! strip (P-44) with `Quality`, `Best` and `Whole` ([`run_ctl`]). Status bar: `F = …`, Br,
+//! MER / EVM / lock lamps (P-20), file name.
 //!
 //! Our flow opens the window on the V × H selection directly in the phase-plane mode (SA
 //! opens it as a spectrum viewer and switches on `LoadFile`): the signal spectrum lives in the
@@ -62,6 +64,7 @@ use sa_analysis::phaseplane::{
     self, BitFormat, ConstellationKind, DemodParams, DemodResult, OffsetMode, PllSpeed, TRAJ_PTS,
     TrackPoint,
 };
+use sa_analysis::pp_quality::{QualityCurve, QualityParams};
 use sa_core::{Complex32, DocId, Selection, SignalParams};
 use sa_dsp::spectrum::PowerSpectrum;
 
@@ -100,6 +103,11 @@ pub enum PpAction {
     SaveBits,
     /// Open the bit stream in the bit viewer (D-30).
     BitViewer(Vec<u8>, String),
+    /// Set the document's V markers to these samples `[start, end)` (P-42, P-44; an Undo
+    /// step like any marker change).
+    SetMarkers(usize, usize),
+    /// Compute the quality curve (P-44).
+    Quality(QualityParams),
 }
 
 /// What the upper graph shows (P-1).
@@ -202,6 +210,10 @@ pub struct PpState {
     /// the selection. Absent in sessions before GitHub #25.
     #[serde(default)]
     pub view_start: Option<usize>,
+    /// The segment `Run segment` restricted the demodulation to (P-43); `None`: the
+    /// selection. Absent in sessions before GitHub #25 stage 2.
+    #[serde(default)]
+    pub segment: Option<(usize, usize)>,
 }
 
 /// State of one PhasePlane window.
@@ -333,6 +345,31 @@ pub struct PhasePlaneWin {
     pub clock_known: bool,
     /// The session's last measured Br (SA's global Br), set by the app every frame.
     pub session_br: Option<f64>,
+    /// The playback of a run is paused (P-41): the position and the tracked values stay.
+    pub paused: bool,
+    /// `Run segment` (P-43): the demodulation runs on these samples `[start, end)` instead of
+    /// the selection's V range (`None`).
+    pub segment: Option<(usize, usize)>,
+    /// The segment of the running demodulation job.
+    pub demod_seg: Option<(usize, usize)>,
+    /// The segment [`Self::result`] was demodulated on.
+    result_seg: Option<(usize, usize)>,
+    /// Sample rate of the document, set by the app every frame (0: unknown).
+    pub sample_rate: f64,
+    /// The document's V markers, set by the app every frame (`Run segment` uses them).
+    pub doc_v: Option<(usize, usize)>,
+    /// The quality curve (P-44).
+    pub quality: Option<Arc<QualityCurve>>,
+    /// Its job is running.
+    pub q_computing: bool,
+    /// Parameters and selection of the last requested curve.
+    q_req: Option<(QualityParams, Selection)>,
+    /// Why the last curve failed.
+    pub q_error: Option<String>,
+    /// Blocks `(first, current)` of a drag on the curve.
+    q_drag: Option<(usize, usize)>,
+    /// Screen rectangle of the quality strip (last frame).
+    q_rect: Rect,
 }
 
 impl std::fmt::Debug for PhasePlaneWin {
@@ -370,8 +407,10 @@ const MAX_SEGMENTS: usize = 4000;
 const MAX_EYE: usize = 300;
 /// Heatmap resolution.
 const TEX: usize = 320;
+/// Width of the buttons of the right-hand column (Start … LoadFile).
+const BUTTON_W: f32 = 98.0;
 /// Size of the window's content (SA's module is fixed-size).
-pub const CONTENT: Vec2 = Vec2::new(1060.0, 610.0);
+pub const CONTENT: Vec2 = Vec2::new(1060.0, 664.0);
 /// The document's Br (Measurement of Freq / ADP / the session's Br) is known and agrees with
 /// the BR field within 1 % (the clock line is known, for the ISD hint).
 pub fn clock_known(p: &SignalParams, br: f64) -> bool {
@@ -460,6 +499,7 @@ impl PhasePlaneWin {
             isd_params: self.isd.params,
             isd_show_after: self.isd.show_after,
             view_start: self.pv_start,
+            segment: self.segment,
         }
     }
 
@@ -492,6 +532,7 @@ impl PhasePlaneWin {
         self.isd.params = st.isd_params;
         self.isd.show_after = st.isd_show_after;
         self.pv_start = st.view_start;
+        self.segment = st.segment.filter(|(a, b)| b > a);
         self.pv_req = None;
         self.dirty = true;
         self.sp_dirty = true;
@@ -599,6 +640,18 @@ impl PhasePlaneWin {
             start_after_isd: false,
             clock_known: false,
             session_br: None,
+            paused: false,
+            segment: None,
+            demod_seg: None,
+            result_seg: None,
+            sample_rate: 0.0,
+            doc_v: None,
+            quality: None,
+            q_computing: false,
+            q_req: None,
+            q_error: None,
+            q_drag: None,
+            q_rect: Rect::NOTHING,
         }
     }
 
@@ -632,6 +685,7 @@ impl PhasePlaneWin {
             && !self.sp_computing
             && !self.sp_dirty
             && !self.pv_computing
+            && !self.q_computing
             && !self.track_run
             && self.stopped_at.is_none()
     }
@@ -675,6 +729,7 @@ impl PhasePlaneWin {
         }
         self.track_run = true;
         self.stopped_at = None;
+        self.paused = false;
         if self.life {
             self.playing = true;
             self.pos = 0.0;
@@ -700,7 +755,7 @@ impl PhasePlaneWin {
         if self.params.offset == OffsetMode::Auto {
             q.offset = OffsetMode::Auto;
         }
-        q == self.params && self.result_isd == self.corr_on()
+        q == self.params && self.result_isd == self.corr_on() && self.result_seg == self.segment
     }
 
     /// The shown result is the demodulation of the current parameters and signal (tours,
@@ -716,6 +771,7 @@ impl PhasePlaneWin {
         self.track_run = false;
         self.restart_on_result = false;
         self.playing = false;
+        self.paused = false;
         if self.computing {
             self.computing = false;
             actions.push(PpAction::CancelDemod);
@@ -763,6 +819,7 @@ impl PhasePlaneWin {
         }
         self.result = Some(Arc::new(r));
         self.result_isd = self.demod_isd;
+        self.result_seg = self.demod_seg;
         // Everything derived from the previous result is stale (also what was cached while
         // the new job ran, when `request` had already been bumped).
         self.result_gen += 1;
@@ -819,6 +876,7 @@ impl PhasePlaneWin {
                 self.right_area(ui);
                 self.buttons(ui, docs, &mut actions);
             });
+            self.quality_row(ui, &mut actions);
             self.status_bar(ui);
         });
         if self.params != before {
@@ -838,7 +896,8 @@ impl PhasePlaneWin {
         }
         self.finish_run();
         self.request_preview(&mut actions);
-        if self.playing || self.track_run {
+        // A paused run only waits for its job (the live snapshot), if any.
+        if (self.playing || self.track_run) && (!self.paused || self.computing) {
             ui.ctx().request_repaint();
         }
         actions
@@ -982,6 +1041,17 @@ impl PhasePlaneWin {
         ) && pos.is_finite()
         {
             self.set_view_start(Some(a + pos.max(0.0).round() as usize));
+        }
+        // The position of the run (P-41).
+        if let Some(p) = self.play_position()
+            && b > a
+            && (a..=b).contains(&p)
+        {
+            let x = bar.left() + (p - a) as f32 / (b - a) as f32 * bar.width();
+            ui.painter().line_segment(
+                [Pos2::new(x, bar.top()), Pos2::new(x, bar.bottom())],
+                Stroke::new(2.0, YELLOW),
+            );
         }
     }
 
@@ -1683,9 +1753,19 @@ impl PhasePlaneWin {
     /// `wrap` (the start of the last pass when the loops carry over, so the tracked values
     /// do not jump back to the entered ones; 0 with `AutoReset`).
     fn visible(&mut self, n: usize, dt: f64, wrap: usize) -> (usize, usize) {
-        // Waiting for the run `Start` asked for: hold the playback at its beginning.
-        if self.playing && !(self.computing && self.restart_on_result) {
-            self.pos += self.speed * dt;
+        // Waiting for the run `Start` asked for: hold the playback at its beginning; paused
+        // (P-41): hold it where it is.
+        if self.playing && !self.paused && !(self.computing && self.restart_on_result) {
+            if run_ctl::is_max_speed(self.speed) {
+                // Speed max (P-40): the end of the run at once; NonStop keeps playing there
+                // (the last pass's tail shown, no wrap every frame).
+                self.pos = n as f64;
+                if !self.continuous {
+                    self.playing = false;
+                }
+                return self.shown_range(n);
+            }
+            self.pos += run_step(self.speed, dt, n);
             if self.pos >= n as f64 {
                 if self.continuous {
                     self.pos = if wrap < n { wrap as f64 } else { 0.0 };
@@ -2180,15 +2260,6 @@ impl PhasePlaneWin {
                                     ui.selectable_value(&mut self.params.offset, m, l);
                                 }
                             });
-                            ui.horizontal(|ui| {
-                                ui.label("Life speed");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.speed)
-                                        .range(10.0..=1.0e6)
-                                        .speed(10.0)
-                                        .suffix(" sym/s"),
-                                );
-                            });
                         });
                     });
                 });
@@ -2324,7 +2395,10 @@ impl PhasePlaneWin {
                 ui.add(
                     egui::Slider::new(&mut self.params.timing_offset, -1.0..=1.0).show_value(false),
                 )
-                .on_hover_text("Real delay: clock phase, symbols");
+                .on_hover_text(
+                    "Delay: the sampling instant within the symbol (clock phase), in symbols \
+                     (the only timing without Synch BR)",
+                );
                 ui.label(format!("Delay {:.3}", self.params.timing_offset));
             });
             ui.horizontal(|ui| {
@@ -2345,19 +2419,30 @@ impl PhasePlaneWin {
                 .on_hover_text("Brightness of the points");
                 ui.label(format!("Contrast {:.0}", self.brightness * 15.0));
             });
+            self.speed_slider(ui);
             let n = self.result.as_ref().map_or(0, |r| r.symbols.len()).max(1);
             let frac = if self.computing {
                 0.0
             } else {
                 (self.pos / n as f64).clamp(0.0, 1.0) as f32
             };
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width(240.0)
-                    .corner_radius(0.0)
-                    .desired_height(10.0)
-                    .animate(self.computing),
-            );
+            let mut bar = egui::ProgressBar::new(frac)
+                .desired_width(240.0)
+                .corner_radius(0.0)
+                .desired_height(12.0)
+                .animate(self.computing);
+            // The position of the run in the record (P-41).
+            if let Some(t) = self.position_secs() {
+                bar = bar.text(
+                    RichText::new(format!(
+                        "{t:.3} s{}",
+                        if self.paused { "  (paused)" } else { "" }
+                    ))
+                    .size(10.0),
+                );
+            }
+            ui.add(bar)
+                .on_hover_text("Position of the run in the record (P-41)");
         });
     }
 
@@ -2368,10 +2453,11 @@ impl PhasePlaneWin {
         actions: &mut Vec<PpAction>,
     ) {
         ui.vertical(|ui| {
-            ui.set_width(90.0);
+            ui.set_width(BUTTON_W + 4.0);
             ui.add_space(20.0);
             let running = self.playing || self.computing;
-            let bsize = Vec2::new(80.0, 22.0);
+            // One width for the whole column; labels on one line.
+            let bsize = Vec2::new(BUTTON_W, 22.0);
             let start = ui
                 .add(egui::Button::new(if running { "Break" } else { "Start" }).min_size(bsize))
                 .on_hover_text(
@@ -2386,6 +2472,7 @@ impl PhasePlaneWin {
                     self.press_start();
                 }
             }
+            self.pause_button(ui, bsize);
             if ui
                 .add(egui::Button::new("Clear").min_size(bsize))
                 .on_hover_text("Erase the display")
@@ -2394,8 +2481,13 @@ impl PhasePlaneWin {
                 self.erase_from = self.pos as usize;
                 self.tex_key = None;
             }
-            ui.add_space(64.0);
-            ui.menu_button("LoadFile", |ui| {
+            ui.add_space(6.0);
+            self.segment_buttons(ui, bsize, actions);
+            ui.add_space(6.0);
+            egui::containers::menu::MenuButton::from_button(
+                egui::Button::new("LoadFile").min_size(bsize),
+            )
+            .ui(ui, |ui| {
                 ui.label(RichText::new("SA - select file for PhasePlane").strong());
                 ui.separator();
                 for (id, t) in docs {
@@ -2410,7 +2502,7 @@ impl PhasePlaneWin {
                     }
                 }
             })
-            .response
+            .0
             .on_hover_text("Load another open signal into this window (P-23)");
         });
     }
@@ -2648,8 +2740,15 @@ fn mer_text(mer_db: f64, mer_floor: bool) -> String {
     }
 }
 
+mod run_ctl;
+use run_ctl::run_step;
+
 #[cfg(test)]
 mod pp25_tester_tests;
+#[cfg(test)]
+mod pp40_tester_tests;
+#[cfg(test)]
+mod pp40_tests;
 
 #[cfg(test)]
 mod tests {

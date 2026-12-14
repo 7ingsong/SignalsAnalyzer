@@ -42,6 +42,10 @@ mod info_default_tests;
 mod lock_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
+#[cfg(test)]
+mod pp40_tester_tests;
+#[cfg(test)]
+mod pp40_tests;
 mod session;
 mod tours;
 #[cfg(test)]
@@ -267,6 +271,7 @@ enum WinJob {
     Demod,
     PpSpectrum,
     PpPreview,
+    PpQuality,
     Isd,
     Harmonics,
     HarmLine,
@@ -1784,6 +1789,15 @@ impl SaApp {
                         w.set_preview(*view);
                     }
                 }
+                JobOutcome::Done(Ok(JobResult::PpQuality { win, doc, curve })) => {
+                    if let Some(w) = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win && w.doc == doc)
+                    {
+                        w.set_quality(*curve);
+                    }
+                }
                 JobOutcome::Done(Ok(JobResult::PpSpectrum { win, spec })) => {
                     if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
                         w.sp_computing = false;
@@ -2125,8 +2139,10 @@ impl SaApp {
     fn window_job_failed(&mut self, w: u64, kind: WinJob, msg: Option<String>) {
         // A superseded run (Break, then a parameter edit started a new one) ending late must
         // not touch the window: its state (Start / Break, error, result) follows the live run.
-        if matches!(kind, WinJob::Demod | WinJob::Harmonics | WinJob::PpPreview)
-            && live_win_job(&self.jobs, w, kind)
+        if matches!(
+            kind,
+            WinJob::Demod | WinJob::Harmonics | WinJob::PpPreview | WinJob::PpQuality
+        ) && live_win_job(&self.jobs, w, kind)
         {
             return;
         }
@@ -2141,6 +2157,7 @@ impl SaApp {
                 }
                 WinJob::PpSpectrum => p.sp_computing = false,
                 WinJob::PpPreview => p.preview_failed(msg.clone()),
+                WinJob::PpQuality => p.quality_failed(msg.clone()),
                 WinJob::Isd => {
                     p.isd.busy = false;
                     p.isd.error = msg.clone();
@@ -2171,7 +2188,11 @@ impl SaApp {
         // A newer request of the same kind supersedes the running one.
         if matches!(
             kind,
-            WinJob::Demod | WinJob::Harmonics | WinJob::PpSpectrum | WinJob::PpPreview
+            WinJob::Demod
+                | WinJob::Harmonics
+                | WinJob::PpSpectrum
+                | WinJob::PpPreview
+                | WinJob::PpQuality
         ) {
             for j in self.jobs.iter().filter(|j| j.win == Some((win, kind))) {
                 j.handle.cancel();
@@ -2354,7 +2375,9 @@ impl SaApp {
         // A fresh snapshot slot per job: a cancelled job cannot write into the next one's.
         w.live = crate::phaseplane_view::LiveTrack::default();
         let live = w.live.clone();
-        let (req, sel, params, doc) = (w.request, w.sel, w.params, w.doc);
+        // Run segment (P-43): the demodulation runs on that part only.
+        let (req, sel, params, doc) = (w.request, w.demod_sel(), w.params, w.doc);
+        w.demod_seg = w.segment;
         // Corr-ON: demodulate the corrected signal (the session is cheap to clone: shared
         // samples and the training span).
         w.demod_isd = w.corr_on();
@@ -2440,6 +2463,34 @@ impl SaApp {
                     loader::run_pp_preview(win, doc, signal, sel, params, ctx)
                 });
                 self.push_win_job(label, h, win, WinJob::PpPreview);
+            }
+            PpAction::Quality(params) => {
+                let Some(w) = self.phaseplanes.iter().find(|w| w.id == win) else {
+                    return;
+                };
+                let doc = w.doc;
+                let Some(node) = self.graph.get(doc) else {
+                    return;
+                };
+                let (signal, sel) = (node.signal.clone(), w.sel);
+                let label = format!("PhasePlane quality ({})", short_title(&node.title));
+                let h = sa_jobs::spawn(label.clone(), move |ctx| {
+                    loader::run_pp_quality(win, doc, signal, sel, params, ctx)
+                });
+                self.push_win_job(label, h, win, WinJob::PpQuality);
+            }
+            PpAction::SetMarkers(s, e) => {
+                // P-42 / P-44: the document's V markers (an Undo step: `track_edits`).
+                let Some(doc) = self.phaseplanes.iter().find(|w| w.id == win).map(|w| w.doc) else {
+                    return;
+                };
+                if let Some(node) = self.graph.get_mut(doc) {
+                    let len = node.signal.info.len;
+                    let (s, e) = (s.min(len), e.min(len));
+                    if e > s {
+                        node.selection.time = Some((s, e));
+                    }
+                }
             }
             PpAction::Isd(t) => self.start_isd(win, t),
             PpAction::CancelDemod => {
@@ -2636,6 +2687,8 @@ impl SaApp {
                         .auto_shrink([true, true])
                         .show(ui, |ui| {
                             w.session_br = shared_br;
+                            w.sample_rate = node.signal.info.sample_rate;
+                            w.doc_v = node.selection.time_clamped(node.signal.info.len);
                             for a in w.ui(ui, &node.params, &docs) {
                                 pp_actions.push((w.id, a));
                             }
@@ -4198,6 +4251,12 @@ impl SaApp {
         let area = self.doc_area;
         let render_ok = self.render_state.is_some();
         let playing = self.play_req.map(|(d, _)| d);
+        // The position of a PhasePlane run on its document's sonogram (P-41).
+        let pp_cursors: Vec<(DocId, f64)> = self
+            .phaseplanes
+            .iter()
+            .filter_map(|w| w.position_secs().map(|t| (w.doc, t)))
+            .collect();
         let shared = self.shared;
         let mut hovered = None;
         // Only the window whose layer is under the pointer counts (overlapping windows).
@@ -4219,6 +4278,7 @@ impl SaApp {
             // windows ▸ Maximized this is the rectangle Restore returns to.
             let rect = crate::mdi::cascade_rect(view.order, area);
             view.sono.playing = playing == Some(id);
+            view.sono.pp_cursor = pp_cursors.iter().find(|(d, _)| *d == id).map(|(_, t)| *t);
             // The sonogram and its WF window share the markers: a pan in one keeps the
             // other's fixed marker in place (U-13).
             view.sono.other_fixed = view

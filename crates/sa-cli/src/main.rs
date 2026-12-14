@@ -3,6 +3,7 @@
 mod classify_cmd;
 mod fsk_cmd;
 mod ofdm_cmd;
+mod pp_quality_cmd;
 mod session_cmd;
 
 use std::io::Write;
@@ -62,6 +63,12 @@ enum Command {
     /// Blocks × 512 samples from --start. Prints the strongest line (or the line snapped near
     /// --click) and the BR (AM) or carrier F / N (X^N) a click on it gives.
     IsdView(IsdViewArgs),
+    /// PhasePlane quality curve (P-44): every block of the selection (default about 300
+    /// blocks of at least 256 symbols) demodulated on its own with --fc / --br / --n-ary …
+    /// (the window's settings; PLL fast by default, as the window), printed as
+    /// time,S/N rows (the P-20 relative S/N, MER in dB), with the longest good segment.
+    #[command(name = "pp-quality")]
+    PpQuality(pp_quality_cmd::PpQualityArgs),
     /// AOF — approximation by one frequency (A-1…A-4): points, histogram tones and spacing,
     /// recommended block length.
     Aof(fsk_cmd::AofArgs),
@@ -940,6 +947,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Harmonics(a) => run_harmonics(&a, out),
         Command::Demod(a) => run_demod(&a, out),
         Command::IsdView(a) => run_isd_view(&a, out),
+        Command::PpQuality(a) => pp_quality_cmd::run(&a, out),
         Command::Aof(a) => fsk_cmd::run_aof(&a, out),
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
@@ -965,6 +973,27 @@ fn cli_selection(
         sel = sel.with_freq(lo, hi);
     }
     sel
+}
+
+/// [`cli_selection`] for the operations that take the whole record without a time range
+/// (`sa demod`, `sa pp-quality`): a `--t` interval that holds no sample of the record
+/// (past its end, or empty) is an error instead of silently analysing the whole record.
+fn cli_selection_in(
+    sig: &sa_core::Signal,
+    time: Option<(f64, f64)>,
+    freq: Option<(f64, f64)>,
+) -> Result<sa_core::Selection> {
+    let sr = sig.info.sample_rate;
+    let sel = cli_selection(sr, time, freq);
+    if let Some((t0, t1)) = time
+        && sel.time_clamped(sig.samples.len()).is_none()
+    {
+        anyhow::bail!(
+            "--t {t0}:{t1} holds no sample of the record (0 … {:.3} s)",
+            sig.samples.len() as f64 / sr
+        );
+    }
+    Ok(sel)
 }
 
 fn op_error(what: &str, e: sa_analysis::OpError) -> anyhow::Error {
@@ -1742,7 +1771,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     let fc = a.fc.context("enter --fc (carrier)")?;
     let br = a.br.context("enter --br (symbol rate)")?;
     let mut sig = load_signal(&a.file, &a.raw, a.channel)?;
-    let mut sel = cli_selection(sig.info.sample_rate, a.time, None);
+    let mut sel = cli_selection_in(&sig, a.time, None)?;
     // --f: Filter the band first (T-3, on the --t fragment only); the demodulator then runs
     // on the filtered fragment.
     if let Some(band) = a.freq {
