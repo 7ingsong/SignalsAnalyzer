@@ -11,6 +11,7 @@
 //! spectrum or the nulls of a rect one.
 
 use sa_dsp::spectrum::PowerSpectrum;
+use serde::Serialize;
 
 /// Edge test: the edges at a quarter of the hump's dynamic range above the floor must fall by
 /// at least this many dynamic ranges per Br (RRC π/4-DQPSK 0–35 dB: 2.7–4.1; the sloping
@@ -20,6 +21,42 @@ pub const EDGE_STEEP: f64 = 2.5;
 pub const NULL_DEPTH_DB: f64 = 5.0;
 /// The hump must stand at least this far (dB) above the floor.
 const MIN_DYN_DB: f64 = 5.0;
+/// [`Hump::firm`]: the edge midpoints at a quarter and at half of the height agree within
+/// this (× Br). An echo about a symbol long puts ripple and notches ~Br/2 apart on a rect
+/// hump, which moves the edges at one level by 0.09–0.13·Br but not at both alike.
+pub const FIRM_BR: f64 = 0.01;
+
+/// How [`Hump::carrier`] was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HumpMethod {
+    /// The steep edges of a band-limited (RRC-like) spectrum.
+    Edges,
+    /// The sinc nulls of a rect pulse (an echo's notches can fake them).
+    Nulls,
+}
+
+impl HumpMethod {
+    /// `steep edges` / `sinc nulls`.
+    pub fn name(self) -> &'static str {
+        match self {
+            HumpMethod::Edges => "steep edges",
+            HumpMethod::Nulls => "sinc nulls",
+        }
+    }
+}
+
+/// The hump's carrier from features a channel does not move ([`hump_carrier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Hump {
+    /// Carrier, Hz.
+    pub carrier: f64,
+    /// How it was found.
+    pub method: HumpMethod,
+    /// Edges, and the midpoints at a quarter and at half of the height agree within
+    /// [`FIRM_BR`]: no echo ripple moved them.
+    pub firm: bool,
+}
 
 /// A level `db` (dB per bin) at `f0 + k·df`, `None` outside.
 struct Spec<'a> {
@@ -47,8 +84,8 @@ impl Spec<'_> {
     }
 }
 
-/// The carrier (Hz) of the hump around X^N's line `line` (Br `br`) from its steep edges or
-/// its sinc nulls; `None` if neither is clear (the hump's centre is then unknown). `db` is the
+/// The carrier of the hump around X^N's line `line` (Br `br`) from its steep edges or its
+/// sinc nulls; `None` if neither is clear (the hump's centre is then unknown). `db` is the
 /// averaged spectrum (dB per bin at `f0 + k·df`), `floor_db` its noise floor, `lo..hi` the
 /// usable frequencies (away from 0 Hz and sr/2 for a real signal).
 pub fn hump_carrier(
@@ -59,7 +96,7 @@ pub fn hump_carrier(
     (lo, hi): (f64, f64),
     line: f64,
     br: f64,
-) -> Option<f64> {
+) -> Option<Hump> {
     if db.len() < 8 || !(df > 0.0 && br > 0.0 && line.is_finite() && floor_db.is_finite()) {
         return None;
     }
@@ -92,10 +129,24 @@ pub fn hump_carrier(
     if dynr.is_nan() || dynr < MIN_DYN_DB {
         return None;
     }
-    edges(&s, (lo, hi), line, br, floor_db, dynr).or_else(|| nulls(&s, (lo, hi), line, br))
+    if let Some(c) = edges(&s, (lo, hi), line, br, floor_db, dynr, 0.25, true) {
+        let half = edges(&s, (lo, hi), line, br, floor_db, dynr, 0.5, false);
+        return Some(Hump {
+            carrier: c,
+            method: HumpMethod::Edges,
+            firm: half.is_some_and(|h| (h - c).abs() <= FIRM_BR * br),
+        });
+    }
+    nulls(&s, (lo, hi), line, br).map(|c| Hump {
+        carrier: c,
+        method: HumpMethod::Nulls,
+        firm: false,
+    })
 }
 
-/// Midpoint of the edges at a quarter of the dynamic range, if both fall steeply.
+/// Midpoint of the edges at `frac` of the dynamic range above the floor; with `steep`, only
+/// if both fall by at least [`EDGE_STEEP`] dynamic ranges per Br.
+#[allow(clippy::too_many_arguments)]
 fn edges(
     s: &Spec<'_>,
     (lo, hi): (f64, f64),
@@ -103,8 +154,10 @@ fn edges(
     br: f64,
     floor: f64,
     dynr: f64,
+    frac: f64,
+    steep: bool,
 ) -> Option<f64> {
-    let lev = floor + 0.25 * dynr;
+    let lev = floor + frac * dynr;
     let mut e = [0.0; 2];
     for (j, side) in [-1.0, 1.0].into_iter().enumerate() {
         let n = 333;
@@ -124,10 +177,12 @@ fn edges(
             prev = (f, v);
         }
         let c = cross?;
-        let a = s.at(c - side * 0.1 * br)?;
-        let b = s.at(c + side * 0.1 * br)?;
-        if (a - b) / 0.2 / dynr < EDGE_STEEP {
-            return None;
+        if steep {
+            let a = s.at(c - side * 0.1 * br)?;
+            let b = s.at(c + side * 0.1 * br)?;
+            if (a - b) / 0.2 / dynr < EDGE_STEEP {
+                return None;
+            }
         }
         e[j] = c;
     }
@@ -165,7 +220,7 @@ fn nulls(s: &Spec<'_>, (lo, hi): (f64, f64), line: f64, br: f64) -> Option<f64> 
 }
 
 /// [`hump_carrier`] on the classifier's averaged spectrum.
-pub(crate) fn of_spectrum(ps: &PowerSpectrum, floor_db: f64, line: f64, br: f64) -> Option<f64> {
+pub(crate) fn of_spectrum(ps: &PowerSpectrum, floor_db: f64, line: f64, br: f64) -> Option<Hump> {
     let db: Vec<f64> = ps.db.iter().map(|&d| f64::from(d)).collect();
     let guard = ps.edge_guard_hz();
     let last = ps.f0 + (db.len().saturating_sub(1)) as f64 * ps.df;
@@ -228,12 +283,18 @@ mod tests {
     fn steep_edges_give_the_carrier_through_a_tilt() {
         for (tilt, line) in [(0.0, 3000.0), (8.0, 3150.0), (-8.0, 2850.0), (12.0, 3150.0)] {
             let db = rc(3000.0, 1200.0, 0.35, 25.0, tilt);
-            let c = hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), line, 1200.0);
+            let h = hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), line, 1200.0);
             let tol = (0.005 + 0.0025 * f64::abs(tilt)) * 1200.0;
             assert!(
-                c.is_some_and(|c| (c - 3000.0).abs() <= tol),
-                "tilt {tilt} line {line}: {c:?}"
+                h.is_some_and(
+                    |h| (h.carrier - 3000.0).abs() <= tol && h.method == HumpMethod::Edges
+                ),
+                "tilt {tilt} line {line}: {h:?}"
             );
+            // Untilted: the two levels agree.
+            if tilt == 0.0 {
+                assert!(h.is_some_and(|h| h.firm), "{h:?}");
+            }
         }
     }
 
@@ -242,10 +303,10 @@ mod tests {
     fn sinc_nulls_give_the_carrier() {
         for tilt in [0.0, 6.0, -6.0] {
             let db = sinc2(3000.0, 1200.0, 30.0, tilt);
-            let c = hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), 3150.0, 1200.0);
+            let h = hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), 3150.0, 1200.0);
             assert!(
-                c.is_some_and(|c| (c - 3000.0).abs() <= 0.01 * 1200.0),
-                "tilt {tilt}: {c:?}"
+                h.is_some_and(|h| (h.carrier - 3000.0).abs() <= 0.01 * 1200.0),
+                "tilt {tilt}: {h:?}"
             );
         }
     }

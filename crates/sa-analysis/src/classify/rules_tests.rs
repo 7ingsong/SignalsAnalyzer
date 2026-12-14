@@ -924,7 +924,11 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
                 harmonics: Some(XnSummary {
                     qam_hint,
                     centre: Some(centre),
-                    hump_carrier: hump,
+                    hump_carrier: hump.map(|c| crate::classify::hump::Hump {
+                        carrier: c,
+                        method: crate::classify::hump::HumpMethod::Edges,
+                        firm: true,
+                    }),
                     ..line_at(4, fc, "low", sides)
                 }),
                 ..Tools::default()
@@ -980,6 +984,54 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
         (SignalClass::Psk, "QPSK"),
         "{r:?}"
     );
+}
+
+/// The hump at π/4-DQPSK's carrier from sinc nulls, from edges whose two levels disagree, or
+/// with a multipath-like envelope: an echo on a rect QPSK can fake each of them, so it is a
+/// π/4-DQPSK guess (carrier Br/8 from the line, ≤ the cap, no QAM) naming both readings.
+#[test]
+fn pi4_from_an_unfirm_hump_is_a_guess() {
+    use crate::classify::hump::{Hump, HumpMethod};
+    let t = |method, firm| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            qam_hint: true,
+            hump_carrier: Some(Hump {
+                carrier: 3005.0,
+                method,
+                firm,
+            }),
+            ..line_at(4, 3300.0, "medium", (25.0, 15.0))
+        }),
+        ..Tools::default()
+    };
+    let mut single = feats();
+    single.kurtosis_corrected = 1.2;
+    let mut multi = feats();
+    multi.kurtosis_corrected = 1.43;
+    for (f, method, firm, what) in [
+        (&single, HumpMethod::Nulls, false, "nulls"),
+        (&single, HumpMethod::Edges, false, "levels disagree"),
+        (&multi, HumpMethod::Edges, true, "multipath envelope"),
+    ] {
+        let (ranked, params) = decide(f, &t(method, firm));
+        let w = format!("{what}: {ranked:?}");
+        assert_eq!(ranked[0].label, "π/4-DQPSK", "{w}");
+        assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{w}");
+        assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{w}");
+        assert_eq!(params.carrier, Some(3000.0), "{w}");
+        assert!(
+            ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("or a QPSK through an echo")),
+            "{w}"
+        );
+    }
+    // Firm edges and a single-path envelope: confirmed.
+    let (ranked, _) = decide(&single, &t(HumpMethod::Edges, true));
+    assert_eq!(ranked[0].label, "π/4-DQPSK", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
 }
 
 /// A comb of X⁴ lines Br apart (both sidelines as strong as the line) Br/8 off the centre with

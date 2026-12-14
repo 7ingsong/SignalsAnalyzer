@@ -169,19 +169,19 @@ fn pi4_dqpsk_carrier_from_the_line() {
     );
 }
 
-/// `y[n] = x[n] + g·x[n−1] + g2·x[n−d2]`: an echo one sample late tilts the band.
-fn echo(s: &Signal, g: f64, g2: f64, d2: usize) -> Signal {
+/// `y[n] = x[n] + Σ g·x[n−d]` over the taps `(d, g)`: an echo one sample late tilts the
+/// band, an echo about a symbol long ripples it.
+fn fir(s: &Signal, taps: &[(usize, f64)]) -> Signal {
     let Samples::Real(x) = &s.samples else {
         panic!("real samples expected")
     };
     let y: Vec<f32> = (0..x.len())
         .map(|n| {
             let mut v = f64::from(x[n]);
-            if n >= 1 {
-                v += g * f64::from(x[n - 1]);
-            }
-            if n >= d2 {
-                v += g2 * f64::from(x[n - d2]);
+            for &(d, g) in taps {
+                if n >= d {
+                    v += g * f64::from(x[n - d]);
+                }
             }
             v as f32
         })
@@ -194,22 +194,40 @@ fn echo(s: &Signal, g: f64, g2: f64, d2: usize) -> Signal {
 /// as a confident π/4-DQPSK (0.56–0.57) with the carrier Br/8 off (review of K-5). The
 /// symbol-rate statistics cannot tell the two apart (a π/4-DQPSK at Fc is a QPSK at
 /// Fc + Br/8 at its symbol instants); the hump's edges / nulls, which the channel does not
-/// move, are not clear on these rect pulses: no π/4 label, the carrier stays on the line, and
-/// nothing is confident.
+/// move, are not clear on these rect pulses: at most a π/4 guess (or no π/4 label with the
+/// carrier on the line), and nothing is confident.
+///
+/// Third review: a tilt plus an echo about a symbol long (taps 1/2/26 at 24 kHz, 1800 Bd;
+/// 1/11 at 22050 Hz, 2400 Bd) ripples a rect QPSK's hump so that its quarter-height edges or
+/// false "sinc nulls" sit Br/8 from the line: it read as a confident π/4-DQPSK 0.65 with the
+/// carrier Br/8 off. Only steep edges agreeing at two levels with a single-path envelope
+/// confirm π/4-DQPSK now; these are guesses at most.
 #[test]
 fn tilted_qpsk_is_no_confident_pi4_dqpsk() {
     let mut fails = Vec::new();
-    for (sr, fc, baud, seed, g, g2, d2, snr) in [
-        (22050, 5847.0, 4800, 89, 0.5, 0.3, 9, 8.0),
-        (22050, 5545.0, 4800, 5, 0.5, 0.2, 9, 5.0),
-        (8000, 2029.0, 1200, 66, 0.6, 0.2, 13, 15.0),
-        (8000, 1744.0, 1200, 2, 0.5, 0.3, 13, 5.0),
-    ] {
+    /// (sample rate, carrier, baud, seed, FIR taps (delay, gain) after the direct path, SNR dB)
+    type Case = (u32, f64, u32, u64, &'static [(usize, f64)], f64);
+    let cases: [Case; 6] = [
+        (22050, 5847.0, 4800, 89, &[(1, 0.5), (9, 0.3)], 8.0),
+        (22050, 5545.0, 4800, 5, &[(1, 0.5), (9, 0.2)], 5.0),
+        (8000, 2029.0, 1200, 66, &[(1, 0.6), (13, 0.2)], 15.0),
+        (8000, 1744.0, 1200, 2, &[(1, 0.5), (13, 0.3)], 5.0),
+        (
+            24000,
+            3303.0,
+            1800,
+            129,
+            &[(1, -0.5), (2, -0.3), (26, 0.4)],
+            3.0,
+        ),
+        (22050, 5470.0, 2400, 314, &[(1, 0.6), (11, 0.5)], 6.0),
+    ];
+    for (sr, fc, baud, seed, taps, snr) in cases {
         let spec = format!("qpsk --sr {sr} --freq {fc} --baud {baud} --dur 5 --seed {seed}");
         let a: Vec<&str> = spec.split_whitespace().collect();
-        let sig = noisy(&echo(&make(&a), g, g2, d2), snr, seed);
+        let sig = noisy(&fir(&make(&a), taps), snr, seed);
         let r = auto(&sig);
-        let what = format!("{spec} echo {g}/{g2}@{d2} {snr} dB");
+        let what = format!("{spec} taps {taps:?} {snr} dB");
         println!("{what}: {}", summary(&r));
         use SignalClass::*;
         no_confident(&r, &[Qam, Msk, Fsk2, Mfsk, Cw, Ofdm, Multitone], &what);

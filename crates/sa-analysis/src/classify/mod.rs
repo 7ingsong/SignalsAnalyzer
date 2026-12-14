@@ -262,9 +262,9 @@ pub struct XnSummary {
     /// Prominence (dB) of `z^N` at the chosen line's sidelines `N·Fc − Br` and `N·Fc + Br`.
     pub sides_db: Option<(f64, f64)>,
     /// n-Ary 4 with X^N's Br: the carrier of the hump from its steep edges or sinc nulls,
-    /// which a channel tilt does not move ([`hump::hump_carrier`]); `None` if neither is
-    /// clear.
-    pub hump_carrier: Option<f64>,
+    /// which a channel tilt does not move ([`hump::hump_carrier`]), with the method and
+    /// whether two edge levels agree; `None` if neither is clear.
+    pub hump_carrier: Option<hump::Hump>,
     /// The tool's one-line verdict.
     pub verdict: String,
     /// Seconds analysed.
