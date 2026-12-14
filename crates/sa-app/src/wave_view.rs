@@ -3325,6 +3325,9 @@ mod lock_tester_tests;
 mod u28_u30_tester_tests;
 
 #[cfg(test)]
+mod u32t_tester_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

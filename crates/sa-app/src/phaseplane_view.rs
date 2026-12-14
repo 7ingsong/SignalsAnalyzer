@@ -2969,6 +2969,8 @@ mod run_ctl;
 use run_ctl::run_step;
 
 #[cfg(test)]
+mod p49t_tester_tests;
+#[cfg(test)]
 mod pp25_tester_tests;
 #[cfg(test)]
 mod pp40_tester_tests;

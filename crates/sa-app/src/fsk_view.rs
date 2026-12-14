@@ -3969,3 +3969,5 @@ mod u26_tests;
 
 #[cfg(test)]
 mod u26t_tests;
+#[cfg(test)]
+mod u32t_tester_tests;
