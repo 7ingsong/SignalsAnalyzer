@@ -159,3 +159,54 @@ fn remembered_rows_come_from_the_settings_at_start() {
     assert_eq!(a.settings.fsk_filter, Some(fsk2));
     assert_eq!(a.settings.wf_filter, Some(wf));
 }
+
+/// One frame of the app with `events` (pointer presses).
+fn frame_with(a: &mut SaApp, events: Vec<egui::Event>) {
+    let ctx = a.ctx.clone();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1400.0, 900.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let mut f = eframe::Frame::_new_kittest();
+    let out = ctx.run_ui(input, |ui| eframe::App::ui(a, ui, &mut f));
+    out.drop_without_applying_deltas();
+}
+
+/// A slider drag changes the remembered row every frame: the settings take it only when the
+/// pointer is released (one write, not one per frame).
+#[test]
+fn settings_take_the_filter_row_after_the_pointer_is_released() {
+    let mut a = app();
+    frames(&mut a, 1);
+    let p = egui::pos2(700.0, 450.0);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame_with(&mut a, vec![egui::Event::PointerMoved(p), button(true)]);
+    let mut m = WfFilterMemory {
+        filter: WfFilter::Rrc,
+        lpf_fc: 100.0,
+        lpf_cycles: 2,
+        rrc_br: 50.0,
+        rrc_alpha: 0.35,
+    };
+    for br in [60.0, 70.0, 80.0] {
+        m.rrc_br = br;
+        remember_wf_filter(&a.ctx, Some(m));
+        frame_with(&mut a, Vec::new());
+        assert_eq!(
+            a.settings.wf_filter, None,
+            "pointer down: not yet written ({br})"
+        );
+    }
+    frame_with(&mut a, vec![button(false)]);
+    frame_with(&mut a, Vec::new());
+    assert_eq!(a.settings.wf_filter, Some(m), "written after the release");
+}

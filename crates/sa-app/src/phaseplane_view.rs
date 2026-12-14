@@ -848,7 +848,9 @@ impl PhasePlaneWin {
     /// position (a run on a `Run segment` part from the beginning: the corrected signal
     /// covers the selection), else a new run starts. Speed, NonStop and Life keep their
     /// settings; a paused run resumes.
-    pub fn isd_done(&mut self, session: IsdSession, view: IsdView) -> bool {
+    /// `cancelled`: the job was stopped (the corrector's Break, Stop in the status bar) and
+    /// returned the taps it had: they are kept, but no step and no run follows.
+    pub fn isd_done(&mut self, session: IsdSession, view: IsdView, cancelled: bool) -> bool {
         self.isd.busy = false;
         self.isd.error = None;
         self.isd.session = Some(session);
@@ -858,6 +860,12 @@ impl PhasePlaneWin {
         self.show_corr = true;
         self.isd.generation += 1;
         self.tex_dirty();
+        if cancelled {
+            self.run_after_auto = false;
+            self.start_after_isd = false;
+            self.isd_more_steps = 0;
+            return false;
+        }
         // Screenshot mode: further single steps, then Start.
         if self.isd_more_steps > 0 {
             self.isd_more_steps -= 1;
@@ -1044,7 +1052,13 @@ impl PhasePlaneWin {
             if self.playing {
                 // After `Auto` the run goes on where it was (GitHub #26).
                 let n = self.result.as_ref().map_or(0, |r| r.symbols.len());
-                self.pos = self.resume_pos.take().map_or(0.0, |p| p.min(n as f64));
+                // A shorter corrected result than the position: from the start (else the run
+                // would end at once and take the end values over).
+                self.pos = self
+                    .resume_pos
+                    .take()
+                    .filter(|&p| p < n as f64)
+                    .unwrap_or(0.0);
                 self.erase_from = 0;
             }
         }
@@ -1171,7 +1185,12 @@ impl PhasePlaneWin {
         if msg.is_some() {
             self.pv_error = msg;
         } else {
-            // Cancelled: ask again for what the controls want (not taken as done).
+            // Cancelled. A superseding request of this window never gets here (the app skips
+            // a cancelled job while a newer one of the kind runs), so this is a Stop: of all
+            // jobs (StopJobs, e.g. to end an ISD step), or of this one in the status bar.
+            // The graph would else stay at the old window while the time bar shows the new
+            // one, with nothing asking for it again (P-50): it is asked for again. The job
+            // is short (Blocks × 512 samples), so a deliberate Stop costs one re-run.
             self.pv_req = None;
         }
     }
@@ -1753,6 +1772,8 @@ impl PhasePlaneWin {
                         )
                         .clicked()
                     {
+                        // A stopped corrector starts no run (P-49).
+                        self.run_after_auto = false;
                         actions.push(PpAction::IsdStop);
                     }
                     if ui

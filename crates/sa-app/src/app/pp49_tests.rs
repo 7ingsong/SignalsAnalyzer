@@ -316,16 +316,37 @@ fn break_drops_the_run_after_auto() {
     assert!(w.corr_on().is_some(), "the step itself is done");
     assert!(!w.playing && !w.track_run, "no run after Break");
 
-    // Break of the corrector (IsdStop): the job ends without a result, nothing starts.
+    // Break of the corrector (IsdStop) on Run to convergence with no run going: the job
+    // returns the taps it had (Ok), nothing starts.
     r.auto(40);
     r.a.handle_pp(win, PpAction::IsdStop);
     r.settle("IsdStop", |a| !a.phaseplanes[0].isd.busy);
     r.frames(3);
     let w = r.pp();
     assert!(!w.run_after_auto);
-    // The job may have finished before the stop reached it; then the run goes on as after
-    // Auto. Otherwise nothing starts.
-    if w.isd.error.is_some() || !w.track_run {
-        assert!(!w.playing);
+    assert!(
+        !w.playing && !w.track_run,
+        "no run after the corrector's Break"
+    );
+
+    // Stop of the "ISD corrector" job in the status bar: the same.
+    r.auto(40);
+    let mut stopped = 0;
+    for j in
+        r.a.jobs
+            .iter()
+            .filter(|j| j.win == Some((win, WinJob::Isd)))
+    {
+        j.handle.cancel();
+        stopped += 1;
     }
+    assert_eq!(stopped, 1);
+    r.settle("status bar Stop", |a| !a.phaseplanes[0].isd.busy);
+    r.frames(3);
+    let w = r.pp();
+    assert!(!w.run_after_auto);
+    assert!(
+        !w.playing && !w.track_run,
+        "no run after Stop in the status bar"
+    );
 }

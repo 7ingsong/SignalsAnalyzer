@@ -245,7 +245,7 @@ fn auto_after_a_carrier_change_starts_a_new_corrector() {
         sa_analysis::isd::IsdSession::new(&s, &Selection::default(), p, &sa_dsp::no_progress)
             .unwrap();
     ses.step();
-    let _ = w.isd_done(ses.clone(), IsdView::default());
+    let _ = w.isd_done(ses.clone(), IsdView::default(), false);
     assert!(!w.isd_needs_reset());
     // The click on the X^N line moves the carrier.
     w.params.carrier = 1803.0;
@@ -463,4 +463,26 @@ fn time_bar_survives_a_cancelled_and_a_late_live_graph_job() {
     }
     assert_eq!(w.preview.as_ref().unwrap().window.0, 40_000);
     assert_eq!(w.upper_window().unwrap().0, 40_000);
+}
+
+/// After `Auto` the run goes on where it was; a corrected result shorter than that position
+/// starts from the beginning instead of ending at once (P-49).
+#[test]
+fn resume_past_a_shorter_corrected_result_starts_from_the_beginning() {
+    let s = bpsk(40_000);
+    let mut w = win();
+    w.life = true;
+    let r = demod(&w, &s);
+    let n = r.symbols.len() as f64;
+    for (resume, want) in [(n / 2.0, n / 2.0), (n, 0.0), (n + 500.0, 0.0)] {
+        w.dirty = false;
+        w.computing = false;
+        w.playing = true;
+        w.restart_on_result = true;
+        w.resume_pos = Some(resume);
+        w.set_result(r.clone());
+        assert!(w.playing, "{resume}");
+        assert_eq!(w.pos, want, "resume at {resume} of {n}");
+        assert_eq!(w.resume_pos, None);
+    }
 }

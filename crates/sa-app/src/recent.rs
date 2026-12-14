@@ -29,22 +29,51 @@ pub enum RecentAction {
     Clear,
 }
 
-/// The form of `p` entries are compared by: canonical when the file exists, else absolute.
+/// The form a newly opened `p` is stored in: canonical when the file exists, else absolute.
+/// Only the new path is resolved (stored entries are in this form already), so a dead
+/// network mount in the list does not block the UI.
 fn key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p)
+        .map(plain)
         .or_else(|_| std::path::absolute(p))
         .unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Windows' `canonicalize` gives verbatim paths (`\\?\C:\…`, `\\?\UNC\srv\…`): the usual
+/// form is kept instead, for the menu, the document's source path and sessions.
+fn plain(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str().and_then(strip_verbatim) {
+        return PathBuf::from(s);
+    }
+    p
+}
+
+/// `\\?\C:\dir` → `C:\dir`, `\\?\UNC\srv\share` → `\\srv\share`; `None` for other
+/// paths (also verbatim forms without a drive letter, which have no plain spelling).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn strip_verbatim(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    let b = rest.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| rest.to_string())
+}
+
 impl RecentFiles {
-    /// A list of `paths` (most recent first), deduplicated and capped as [`Self::add`] does.
+    /// A list of stored `paths` (most recent first): empty paths and repeated entries are
+    /// dropped, at most [`MAX_RECENT`] are kept. The paths are taken as they are (no file
+    /// system access: a missing entry is dealt with when it is opened).
     pub fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> RecentFiles {
-        let mut r = RecentFiles::default();
-        let v: Vec<PathBuf> = paths.into_iter().collect();
-        for p in v.iter().rev() {
-            r.add(p);
+        let mut v: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if !p.as_os_str().is_empty() && !v.contains(&p) {
+                v.push(p);
+            }
         }
-        r
+        v.truncate(MAX_RECENT);
+        RecentFiles(v)
     }
 
     /// The entries, most recent first.
@@ -64,17 +93,17 @@ impl RecentFiles {
     pub fn add(&mut self, path: &Path) -> bool {
         let k = key(path);
         let before = self.0.clone();
-        self.0.retain(|p| key(p) != k);
+        self.0.retain(|p| *p != k);
         self.0.insert(0, k);
         self.0.truncate(MAX_RECENT);
         self.0 != before
     }
 
-    /// Drop the entry of `path` (a missing file). Returns whether it was there.
+    /// Drop the entry `path` (a missing file, as stored in the list). Returns whether it
+    /// was there.
     pub fn remove(&mut self, path: &Path) -> bool {
-        let k = key(path);
         let n = self.0.len();
-        self.0.retain(|p| p != path && key(p) != k);
+        self.0.retain(|p| p != path);
         self.0.len() != n
     }
 
@@ -84,9 +113,9 @@ impl RecentFiles {
     }
 
     /// A list read from a settings file: duplicates, empty paths and entries over the cap are
-    /// dropped (the file may have been edited by hand).
+    /// dropped (the file may have been edited by hand); nothing is looked up on disk.
     pub fn sanitized(&self) -> RecentFiles {
-        RecentFiles::from_paths(self.0.iter().filter(|p| !p.as_os_str().is_empty()).cloned())
+        RecentFiles::from_paths(self.0.iter().cloned())
     }
 
     /// Short display names of the entries, in order: the file name; entries with the same
@@ -250,6 +279,38 @@ mod tests {
         assert!(is_session(Path::new("/s/w.sasession")));
         assert!(is_session(Path::new("/s/w.SASESSION")));
         assert!(!is_session(Path::new("/s/w.wav")));
+    }
+
+    #[test]
+    fn verbatim_windows_paths_get_their_usual_form() {
+        assert_eq!(
+            strip_verbatim(r"\\?\C:\rec\a.wav").as_deref(),
+            Some(r"C:\rec\a.wav")
+        );
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\srv\share\a.wav").as_deref(),
+            Some(r"\\srv\share\a.wav")
+        );
+        assert_eq!(strip_verbatim(r"\\?\Volume{x}\a.wav"), None);
+        assert_eq!(strip_verbatim(r"C:\rec\a.wav"), None);
+        assert_eq!(strip_verbatim("/home/a.wav"), None);
+        // Elsewhere `plain` leaves paths alone.
+        #[cfg(not(windows))]
+        assert_eq!(
+            plain(PathBuf::from(r"\\?\C:\a.wav")),
+            PathBuf::from(r"\\?\C:\a.wav")
+        );
+    }
+
+    /// Loading a list does not touch the disk: entries that do not exist (a dead mount)
+    /// stay as stored, in order.
+    #[test]
+    fn loading_keeps_entries_as_stored() {
+        let v = vec![
+            PathBuf::from("/nowhere/mount/b.wav"),
+            PathBuf::from("relative/a.wav"),
+        ];
+        assert_eq!(RecentFiles(v.clone()).sanitized().paths(), &v[..]);
     }
 
     #[test]

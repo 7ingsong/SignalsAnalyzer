@@ -1732,13 +1732,21 @@ impl SaApp {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), j.spectrum, j.win, j.follow.take(), outcome));
+                let cancelled = j.handle.is_cancel_requested();
+                finished.push((
+                    j.label.clone(),
+                    j.spectrum,
+                    j.win,
+                    j.follow.take(),
+                    outcome,
+                    cancelled,
+                ));
                 false
             } else {
                 true
             }
         });
-        for (label, spectrum, win, follow, outcome) in finished {
+        for (label, spectrum, win, follow, outcome, cancelled) in finished {
             // The FSK dem's phase detector ended without a document: its button is free again.
             if let Some(Follow::Fsk { replace, .. }) = &follow
                 && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
@@ -1843,7 +1851,7 @@ impl SaApp {
                         .phaseplanes
                         .iter_mut()
                         .find(|w| w.id == win)
-                        .is_some_and(|w| w.isd_done(*session, *view));
+                        .is_some_and(|w| w.isd_done(*session, *view, cancelled));
                     if more {
                         self.start_isd(win, crate::loader::IsdTask::Step);
                     }
@@ -5796,7 +5804,10 @@ impl eframe::App for SaApp {
                 crate::explorer::ExplorerAction::Recent(a) => self.recent_action(a),
             }
         }
-        self.explorer.recent = self.settings.recent.clone();
+        // The explorer's Recent ▾ shows the same list (copied only when it changed).
+        if self.explorer.recent != self.settings.recent {
+            self.explorer.recent = self.settings.recent.clone();
+        }
         self.recent_missing_modal(&ctx);
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
