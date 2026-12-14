@@ -1,0 +1,158 @@
+//! GitHub #27 on a synthetic STANAG-4285-like signal: 8-PSK, 2400 Bd (3.33 samples per
+//! symbol), carrier 1800 Hz, 8 kHz real, frames of 256 symbols with a fixed 80-symbol preamble
+//! and three fixed 16-symbol probes (the repeated known symbols put lines spaced Br/256 into
+//! X^8, the comb that made the AFC take +184 Hz on a real recording), through an HF two-path
+//! channel (echo 1 ms, slowly fading and rotating) at 25 dB. The PLL must stay near the
+//! entered carrier with every speed, with and without the adaptive equalizer.
+//!
+//! Before #27 the AFC took a frame line (+5.9 Hz) and Fast ran 102 Hz away (47.6 Hz with the
+//! equalizer); now the AFC abstains and Fast stays within 14 Hz.
+
+use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
+use sa_core::{Complex32, Samples, Selection, Signal};
+use sa_gen::{Constellation as G, Pulse};
+
+const SR: f64 = 8000.0;
+const BR: f64 = 2400.0;
+const FC: f64 = 1800.0;
+const SECONDS: f64 = 6.0;
+
+/// xorshift (deterministic).
+fn rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    }
+}
+
+/// Frame-structured 8-PSK points: per 256 symbols a fixed 80-symbol preamble, then four
+/// blocks of 32 random data symbols separated by three fixed 16-symbol probes.
+fn frame_symbols(n: usize) -> Vec<(f64, f64)> {
+    let mut known = rng(4285);
+    let pre: Vec<u32> = (0..80).map(|_| (known() % 8) as u32).collect();
+    let probe: Vec<u32> = (0..16).map(|_| (known() % 8) as u32).collect();
+    let mut data = rng(77);
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        out.extend(pre.iter().map(|&i| G::Psk8.point(i)));
+        for b in 0..4 {
+            out.extend((0..32).map(|_| G::Psk8.point((data() % 8) as u32)));
+            if b < 3 {
+                out.extend(probe.iter().map(|&i| G::Psk8.point(i)));
+            }
+        }
+    }
+    out.truncate(n);
+    out
+}
+
+/// The record: direct path plus a 1 ms echo whose gain fades (0.25…0.55) and rotates (0.2 Hz
+/// Doppler), then the real part (a real 8 kHz recording), 25 dB.
+fn stanag_like() -> Signal {
+    let len = (SECONDS * SR) as usize;
+    let p = sa_gen::ShapedParams {
+        constellation: G::Psk8,
+        pulse: Pulse::rrc(0.35),
+        sample_rate: SR,
+        carrier: FC,
+        baud: BR,
+        len,
+        amp: 0.3,
+        complex: true,
+        seed: 1,
+    };
+    let symbols = Some(frame_symbols(sa_gen::shaped_symbol_count(&p)));
+    let path = |d: f64| {
+        let e = sa_gen::ShapedExtra {
+            symbols: symbols.clone(),
+            channel: vec![(d, (1.0, 0.0))],
+            ..Default::default()
+        };
+        let Samples::Complex(x) = sa_gen::shaped_with(&p, &e) else {
+            unreachable!()
+        };
+        x
+    };
+    let (direct, echo) = (path(0.0), path(0.001 * BR));
+    let tau = std::f64::consts::TAU;
+    let y: Vec<f32> = direct
+        .iter()
+        .zip(echo.iter())
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let t = i as f64 / SR;
+            let g = (0.4 + 0.15 * (tau * 0.07 * t).sin()) as f32;
+            let g = Complex32::from_polar(g, (tau * 0.2 * t + 1.0) as f32);
+            (a + g * b).re
+        })
+        .collect();
+    let y = sa_gen::add_awgn(&Samples::Real(y.into()), 25.0, 9);
+    Signal::new(y, SR, "stanag-like")
+}
+
+fn demod(s: &Signal, pll: PllSpeed, eq: bool) -> DemodResult {
+    let mut p = DemodParams {
+        carrier: FC,
+        br: BR,
+        n_ary: 8,
+        kind: ConstellationKind::Psk,
+        rrc: Some(0.35),
+        pll,
+        ..DemodParams::default()
+    };
+    p.eq.enabled = eq;
+    phaseplane::demodulate(s, &Selection::default(), &p, &sa_dsp::no_progress).expect("demod")
+}
+
+fn max_dev(r: &DemodResult, skip: usize) -> f64 {
+    r.track
+        .iter()
+        .filter(|t| t.symbol >= skip)
+        .map(|t| (t.carrier_hz - FC).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Allowed largest carrier deviation after 2000 symbols: the loop's frequency jitter grows
+/// with its bandwidth (at 2400 Bd Fast is a 96 Hz loop); Hard is only held inside the carrier
+/// range (±Br/4).
+fn allowed_dev(pll: PllSpeed) -> f64 {
+    match pll {
+        PllSpeed::Slow | PllSpeed::Medium => 5.0,
+        PllSpeed::Fast => 25.0,
+        PllSpeed::Hard => 0.25 * BR,
+    }
+}
+
+/// Every speed, with and without the equalizer: the AFC measures the carrier within 3 Hz or
+/// abstains, the tracked carrier stays within [`allowed_dev`], and with the equalizer Slow,
+/// Medium and Fast give clean clusters (MER ≥ 10 dB).
+#[test]
+fn stanag_like_carrier_stays_near_the_entered_one() {
+    let s = stanag_like();
+    let mut fails = Vec::new();
+    for pll in PllSpeed::ALL {
+        for eq in [false, true] {
+            let r = demod(&s, pll, eq);
+            let st = &r.stats;
+            let dev = max_dev(&r, 2000);
+            let tag = format!("{} eq {eq}", pll.name());
+            println!(
+                "{tag}: AFC {:?}, final {:.2}, max dev {dev:.2} Hz, MER {:.2} dB, locked {}",
+                st.afc_offset_hz, st.final_carrier_hz, st.mer_db, st.carrier_locked
+            );
+            if st.afc_offset_hz.is_some_and(|a| a.abs() > 3.0) {
+                fails.push(format!("{tag}: AFC {:?}", st.afc_offset_hz));
+            }
+            if dev > allowed_dev(pll) {
+                fails.push(format!("{tag}: carrier dev {dev:.2} Hz"));
+            }
+            if eq && pll != PllSpeed::Hard && st.mer_db < 10.0 {
+                fails.push(format!("{tag}: MER {:.2} dB", st.mer_db));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

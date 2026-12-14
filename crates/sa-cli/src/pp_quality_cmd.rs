@@ -38,7 +38,7 @@ pub struct PpQualityArgs {
     /// Matched RRC roll-off α, or "off".
     #[arg(long, default_value = "0.35")]
     rrc: String,
-    /// PLL speed: slow, medium, fast (the PhasePlane window opens with fast, SA's Quick).
+    /// PLL speed: slow, medium, fast, hard (the PhasePlane window opens with fast, SA's Quick).
     #[arg(long, default_value = "fast")]
     pll: String,
     /// Switch the clock (symbol timing) recovery off.
@@ -89,7 +89,7 @@ pub fn run(a: &PpQualityArgs, out: &mut impl Write) -> Result<()> {
         ),
     };
     let pll = PllSpeed::parse(&a.pll)
-        .with_context(|| format!("bad --pll '{}' (slow, medium, fast)", a.pll))?;
+        .with_context(|| format!("bad --pll '{}' (slow, medium, fast, hard)", a.pll))?;
     let offset = match a.offset.to_ascii_lowercase().as_str() {
         "off" => OffsetMode::Off,
         "on" | "oqpsk" => OffsetMode::On,

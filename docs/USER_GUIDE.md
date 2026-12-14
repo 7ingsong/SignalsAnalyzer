@@ -989,8 +989,27 @@ Toolbar 14 (⌘P), needs V × H; several PhasePlane windows can be open.
 **Settings.** Mode *Spectrum* or *Phase plane*. Br, Carrier and n-Ary are bound to the Params
 bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-DQPSK, or
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
-PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
+PLL Slow / Medium / Quick / Hard; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+
+**PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
+carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
+0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
+frequency drift (a ramp of 80 Hz/s at 300 Bd, where Quick slips) but passes the most noise
+into the phase: on a steady signal its clusters are wider than Medium's. The bandwidths
+scale with Br (SA's are per sample, at a fixed sample rate).
+
+**Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
+the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed
+HF modem the X^N spectrum can show several lines of comparable strength: when no line clearly
+dominates, the AFC keeps the entered carrier rather than guess; after a noise lead-in it
+measures the burst, not the noise ahead of it. Neither the AFC nor the carrier loop moves the
+carrier more than the **carrier range** from the entered value: Br/4 by default (wider than
+the AFC's search range of 0.1·Br, with room for a Doppler drift), `sa demod --carrier-range
+HZ`, screenshot `--demod carrier_range=HZ`, kept in sessions; set it to a few Hz when the
+carrier is known well. While a PSK carrier has been clearly unlocked for about a thousand
+symbols (a fade, a gap, heavy multipath) the loop's frequency drifts back towards the AFC's
+carrier instead of wandering; a locked loop and an acquisition are not touched.
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1776,8 +1795,9 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 ## Known limitations
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
-* **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
-  Quick.
+* **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: at 2400 Bd Quick
+  (`B_n·T` 0.04, a 96 Hz loop) is wider than SA's Quick, and its tracked carrier swings by
+  about ±12 Hz even when locked (Medium about ±1.5 Hz). Use Medium for carrier readings.
 * **Double-click** in a plot hides that window's markers (a second one brings them back)
   instead of SA's "combine markers".
 * The WF window has no time scale, so dragging on a scale (both markers at once) is only in the

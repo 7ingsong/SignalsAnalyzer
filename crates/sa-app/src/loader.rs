@@ -1334,13 +1334,7 @@ pub fn run_isd_output(
     };
     let p = session.params();
     let last = session.history().last().copied();
-    let label = format!(
-        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
-        p.mode_label(),
-        p.taps,
-        session.mer_before(),
-        last.map_or(f64::NAN, |l| l.mer_db)
-    );
+    let label = session.output_label(p.taps);
     let mut signal = Signal::new(y, sr, label.clone());
     signal.info.source_path = source_path;
     let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);

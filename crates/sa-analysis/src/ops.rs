@@ -1417,16 +1417,7 @@ impl Operation {
                 // Br (the re-timing clock) and the residual carrier are intrinsic to the
                 // output: the session's Br / Sc never replace them.
                 isd_br = Some(Param::new(br, sa_core::ParamSource::Derived));
-                (
-                    y,
-                    format!(
-                        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
-                        ip.mode_label(),
-                        ip.taps | 1,
-                        ses.mer_before(),
-                        last.map_or(f64::NAN, |l| l.mer_db)
-                    ),
-                )
+                (y, ses.output_label(ip.taps | 1))
             }
             OpKind::PhaseDetector => {
                 let band = self.band(sig, sel).map_err(OpError::Invalid)?;

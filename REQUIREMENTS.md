@@ -156,7 +156,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 |---|---|---|
 | P-10 | Modulation order **n‑Ary 1…32**. With n=1 the carrier PLL is off; the symbol timing PLL stays on. | P0 |
 | P-11 | **BR** (symbol rate) and **Carrier** fields, filled in from measurements. | P0 |
-| P-12 | **PLL: Slow / Medium / Fast(Quick)**. Fast is for quick acquisition, Medium for measurements, Slow for precise ones. | P0 |
+| P-12 | **PLL: Slow / Medium / Fast(Quick) / Hard**. Fast is for quick acquisition, Medium for measurements, Slow for precise ones; Hard (SA 6.2.6.x, the widest loop, 4× Quick as in SA's gain A 0.1 / 1 / 5 / 20) tracks a fast frequency drift but passes more noise into the phase. Neither the AFC nor the PLL moves the carrier more than a carrier range (default Br/4) from the entered value, and a PSK loop unlocked for a long stretch drifts back towards it (GitHub #27). | P0 |
 | P-13 | Symbol timing synchronization on/off. Fine phase adjustment. | P0 |
 | P-14 | **RRC filter** on/off with an α parameter. | P0 |
 | P-15 | Display: **points**, **transitions** between points, movement **trajectory**. | P0 |

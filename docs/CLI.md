@@ -248,8 +248,9 @@ sa demod qam mp.wav --fc 1800 --br 1200 --qam 16 --isd mode=am
 window "(q)" signal).
 
 `sa demod psk|qam` options: `--fc`, `--br`, `--n-ary` (1 = carrier PLL off), `--qam
-16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast`, `--no-clock`, `--clock-phase`,
-`--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`, `--pi4-dqpsk`,
+16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast|hard`, `--no-clock`, `--clock-phase`,
+`--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`,
+`--carrier-range HZ` (the AFC and the PLL stay within ±HZ of `--fc`; 0 = auto, Br/4), `--pi4-dqpsk`,
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
 `--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
 filter` followed by `sa demod`:

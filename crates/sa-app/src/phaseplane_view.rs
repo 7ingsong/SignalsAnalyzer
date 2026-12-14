@@ -2176,10 +2176,8 @@ impl PhasePlaneWin {
                     });
                     ui.vertical(|ui| {
                         group(ui, "PLL", |ui| {
-                            // SA 6.2.6.3 also shows a fourth button, `Hard`; the help never
-                            // describes it (fix6: help items 11/25/29/40/276/279/289 and the
-                            // 6.2.6.x update notes), so it is not offered rather than shown
-                            // as a dead control.
+                            // SA 6.2.6.3's fourth button, `Hard` (undocumented in SA's help;
+                            // described by a user, GitHub #27): the widest loop.
                             for (s, l, tip) in [
                                 (
                                     PllSpeed::Slow,
@@ -2199,6 +2197,13 @@ impl PhasePlaneWin {
                                     "Quick",
                                     "Wide loops (carrier B_n·T 0.04, clock 0.01): fast \
                                      acquisition, follows Doppler; noisier estimates",
+                                ),
+                                (
+                                    PllSpeed::Hard,
+                                    "Hard",
+                                    "Widest loops (carrier B_n·T 0.16, 4× Quick as in SA; \
+                                     clock 0.02): follows a fast frequency drift but passes \
+                                     the most noise into the phase",
                                 ),
                             ] {
                                 ui.radio_value(&mut self.params.pll, s, l)
