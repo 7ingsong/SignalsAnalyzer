@@ -173,8 +173,10 @@ fn good_stretch_with_the_isd_corrector_keeps_the_carrier() {
 /// record never locks (MER ≈ 6 dB, ISI). Fast keeps its full pull-in width for the
 /// acquisition window (16 384 symbols, 6.8 s) and wanders up to about 90 Hz meanwhile; then
 /// it goes back to the entered carrier, narrows to 50 Hz and the leak holds it (within 10 Hz).
-/// Hard (100 Hz from the start at 2400 Bd) stays within 45 Hz, Medium within 8 Hz. Before
-/// #27 Fast ended at 2035 Hz and Medium at 1985 Hz.
+/// Hard (100 Hz from the start at 2400 Bd) stays within 45 Hz, Medium within 8 Hz. With an
+/// entered carrier range (20 or 60 Hz: the carrier is known) Fast skips the wide acquisition
+/// and stays within 9 Hz over the whole record. Before #27 Fast ended at 2035 Hz and Medium
+/// at 1985 Hz.
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
 fn ten_minutes_stay_near_the_carrier() {
@@ -183,17 +185,22 @@ fn ten_minutes_stay_near_the_carrier() {
     };
     let mut fails = Vec::new();
     let acq = PLL_ACQ_WINDOW + PLL_CAP_BLEND;
-    // (speed, equalizer, largest deviation after the acquisition, over all, final)
-    for (pll, eq, after, all, fin_max) in [
-        (PllSpeed::Medium, false, 8.0, 8.0, 5.0),
-        (PllSpeed::Fast, false, 15.0, 100.0, 10.0),
-        (PllSpeed::Hard, false, 60.0, 60.0, 20.0),
-        (PllSpeed::Hard, true, 60.0, 60.0, 20.0),
+    // (speed, equalizer, carrier range (0 = auto), largest deviation after the acquisition,
+    // over all, final)
+    for (pll, eq, range, after, all, fin_max) in [
+        (PllSpeed::Medium, false, 0.0, 8.0, 8.0, 5.0),
+        (PllSpeed::Fast, false, 0.0, 15.0, 100.0, 10.0),
+        (PllSpeed::Hard, false, 0.0, 60.0, 60.0, 20.0),
+        (PllSpeed::Hard, true, 0.0, 60.0, 60.0, 20.0),
+        (PllSpeed::Fast, false, 20.0, 12.0, 12.0, 10.0),
+        (PllSpeed::Fast, false, 60.0, 15.0, 15.0, 10.0),
+        (PllSpeed::Hard, false, 60.0, 50.0, 50.0, 20.0),
     ] {
         let mut p = params(pll);
         p.eq.enabled = eq;
+        p.carrier_range = range;
         let r = demod(&s, &p);
-        let tag = format!("0-600 s {} eq {eq}", pll.name());
+        let tag = format!("0-600 s {} eq {eq} range {range}", pll.name());
         report(&tag, &r);
         let st = &r.stats;
         if st.afc_offset_hz.is_some_and(|d| d.abs() > 3.0) {

@@ -254,6 +254,8 @@ window "(q)" signal).
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
 At high Br the carrier loop of `--pll fast` narrows to at most 50 Hz once it has locked (or
 after 16384 symbols without a lock, back at the start carrier); `--pll hard` is at most 100 Hz.
+With `--carrier-range HZ` > 0 (the carrier is known) the wide acquisition is skipped: the
+capped loop runs from the first symbol and, unlocked, drifts back towards `--fc` (AFC on, PSK).
 `--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
 filter` followed by `sa demod`:
 

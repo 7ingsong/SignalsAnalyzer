@@ -9,7 +9,8 @@
 //! equalizer). Now the AFC abstains; during Fast's acquisition window (full pull-in width,
 //! 16 384 symbols) its carrier wanders up to 165 Hz without the equalizer (within the carrier
 //! range), then it is held within 6 Hz; Hard (100 Hz) within 9 Hz after the acquisition, 80 Hz
-//! before (it reached 546 Hz before its loop was capped).
+//! before (it reached 546 Hz before its loop was capped). With an entered carrier range
+//! (60 Hz) Fast stays within 7.4 Hz and Hard within 28.3 Hz from the first symbol.
 
 use sa_analysis::phaseplane::{
     self, ConstellationKind, DemodParams, DemodResult, PLL_ACQ_WINDOW, PLL_CAP_BLEND, PllSpeed,
@@ -99,6 +100,11 @@ fn stanag_like() -> Signal {
 }
 
 fn demod(s: &Signal, pll: PllSpeed, eq: bool) -> DemodResult {
+    demod_in(s, pll, eq, 0.0)
+}
+
+/// [`demod`] with a carrier range (`range` Hz; 0 = auto).
+fn demod_in(s: &Signal, pll: PllSpeed, eq: bool, range: f64) -> DemodResult {
     let mut p = DemodParams {
         carrier: FC,
         br: BR,
@@ -106,6 +112,7 @@ fn demod(s: &Signal, pll: PllSpeed, eq: bool) -> DemodResult {
         kind: ConstellationKind::Psk,
         rrc: Some(0.35),
         pll,
+        carrier_range: range,
         ..DemodParams::default()
     };
     p.eq.enabled = eq;
@@ -160,6 +167,39 @@ fn stanag_like_carrier_stays_near_the_entered_one() {
             }
             if dev > allowed_dev(pll) {
                 fails.push(format!("{tag}: carrier dev {dev:.2} Hz"));
+            }
+            if eq && st.mer_db < 10.0 {
+                fails.push(format!("{tag}: MER {:.2} dB", st.mer_db));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// An entered carrier range (the carrier is known): Fast and Hard skip the wide acquisition,
+/// run their capped loops from the first symbol and (AFC on, unlocked) leak back towards the
+/// entered carrier without waiting for a lock, so the carrier stays tight over the whole
+/// record, not only after the acquisition window. The range (60 Hz) is twice the bounds or
+/// more: the loop holds the carrier, not the clamp. Measured: Fast 7.4 / 3.2 Hz, Hard 28.3 /
+/// 20.5 Hz without / with the equalizer (auto range: Fast 165 / 10.5 Hz, Hard 80 / 20.5 Hz).
+#[test]
+fn stanag_like_with_an_entered_range_is_tight_from_the_start() {
+    const RANGE: f64 = 60.0;
+    let s = stanag_like();
+    let mut fails = Vec::new();
+    for pll in [PllSpeed::Fast, PllSpeed::Hard] {
+        for eq in [false, true] {
+            let r = demod_in(&s, pll, eq, RANGE);
+            let st = &r.stats;
+            let dev_all = max_dev(&r, 0);
+            let tag = format!("{} eq {eq} range {RANGE}", pll.name());
+            println!(
+                "{tag}: AFC {:?}, final {:.2}, max dev {dev_all:.2} Hz, MER {:.2} dB, locked {}",
+                st.afc_offset_hz, st.final_carrier_hz, st.mer_db, st.carrier_locked
+            );
+            let bound = if pll == PllSpeed::Fast { 10.0 } else { 30.0 };
+            if dev_all > bound {
+                fails.push(format!("{tag}: carrier dev {dev_all:.2} Hz"));
             }
             if eq && st.mer_db < 10.0 {
                 fails.push(format!("{tag}: MER {:.2} dB", st.mer_db));

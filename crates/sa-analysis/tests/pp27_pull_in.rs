@@ -5,7 +5,7 @@
 //! PLL pulls in and locks as before the leak existed.
 
 use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
-use sa_core::{Selection, Signal};
+use sa_core::{Samples, Selection, Signal};
 use sa_gen::{GenKind, GenSpec, PulseKind};
 
 fn record(kind: GenKind, freq: f64, snr: f64, multipath: bool) -> Signal {
@@ -188,6 +188,73 @@ fn hz_cap_keeps_the_pull_in_range_at_2400_bd() {
         if !st.carrier_locked || (st.final_carrier_hz - fc).abs() > 2.0 || st.mer_db < mer {
             fails.push(format!(
                 "{name}: final {:.2}, MER {:.2}, locked {}",
+                st.final_carrier_hz, st.mer_db, st.carrier_locked
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// 8 s of noise (19 200 symbols, longer than the acquisition window) before 10 s of QPSK at
+/// 2400 Bd, 15 dB, 150 Hz off the entered 4000 Hz: `sa gen psk --order 4` clean, behind a
+/// silent lead-in, white noise over the whole record.
+fn noise_then_burst() -> Signal {
+    let mut s = GenSpec::new(GenKind::Psk);
+    s.sr = 19_200.0;
+    s.baud = 2400.0;
+    s.dur = 10.0;
+    s.pulse = PulseKind::Rrc;
+    s.alpha = 0.35;
+    s.seed = 7;
+    s.order = Some(4);
+    s.freq = 4150.0;
+    let g = sa_gen::generate(&s, &sa_gen::no_progress).expect("gen");
+    let Samples::Real(x) = g.samples else {
+        panic!("real record expected");
+    };
+    let p = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64;
+    let mut v = vec![0.0f32; 8 * 19_200];
+    v.extend_from_slice(&x);
+    let rms = (p / 10f64.powf(1.5)).sqrt();
+    let Samples::Real(n) = sa_gen::white_noise(v.len(), rms, false, 11) else {
+        panic!("real noise expected");
+    };
+    for (a, b) in v.iter_mut().zip(n.iter()) {
+        *a += b;
+    }
+    Signal::new(Samples::Real(v.into()), 19_200.0, "noise then burst")
+}
+
+/// #27 round 3: a noise lead-in longer than [`phaseplane::PLL_ACQ_WINDOW`] ends Fast's
+/// acquisition on the noise (back to the start carrier, Hz cap). The burst after it is a new
+/// acquisition, with the equalizer (its restart) and without it (the same rise detection):
+/// both lock on the burst as before the cap (main: 4149.1 Hz, MER 8.8 dB without the
+/// equalizer; with the cap and no new acquisition 3999.7 Hz, not locked, −6.5 dB).
+#[test]
+fn burst_after_a_long_noise_lead_in_is_acquired() {
+    let s = noise_then_burst();
+    let mut fails = Vec::new();
+    for eq in [false, true] {
+        let mut p = DemodParams {
+            carrier: 4000.0,
+            br: 2400.0,
+            n_ary: 4,
+            kind: ConstellationKind::Psk,
+            rrc: Some(0.35),
+            pll: PllSpeed::Fast,
+            ..DemodParams::default()
+        };
+        p.eq.enabled = eq;
+        let r = phaseplane::demodulate(&s, &Selection::default(), &p, &sa_dsp::no_progress)
+            .expect("demod");
+        let st = &r.stats;
+        println!(
+            "eq {eq}: AFC {:?}, final {:.2}, MER {:.2} dB, locked {}",
+            st.afc_offset_hz, st.final_carrier_hz, st.mer_db, st.carrier_locked
+        );
+        if !st.carrier_locked || (st.final_carrier_hz - 4150.0).abs() > 2.0 || st.mer_db < 8.0 {
+            fails.push(format!(
+                "eq {eq}: final {:.2}, MER {:.2}, locked {}",
                 st.final_carrier_hz, st.mer_db, st.carrier_locked
             ));
         }

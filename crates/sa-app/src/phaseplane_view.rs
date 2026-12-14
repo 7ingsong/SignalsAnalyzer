@@ -2550,8 +2550,9 @@ impl PhasePlaneWin {
             .on_hover_text(format!(
                 "Carrier range: neither the AFC nor the carrier PLL moves the carrier more \
                  than this from the entered value; a PSK loop that locked and then stays \
-                 unlocked drifts back towards the AFC's carrier. 0 = auto: inside the first \
-                 false-lock point Br/M (here ±{auto:.1} Hz)"
+                 unlocked drifts back towards the AFC's carrier. An entered range (the \
+                 carrier is known) keeps Quick / Hard narrow from the start instead of a wide \
+                 search. 0 = auto: inside the first false-lock point Br/M (here ±{auto:.1} Hz)"
             ));
         });
     }
