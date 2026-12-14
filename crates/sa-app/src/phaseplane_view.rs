@@ -2747,6 +2747,8 @@ use run_ctl::run_step;
 mod pp25_tester_tests;
 #[cfg(test)]
 mod pp40_tests;
+#[cfg(test)]
+mod pp40_tester_tests;
 
 #[cfg(test)]
 mod tests {
