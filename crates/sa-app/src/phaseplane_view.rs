@@ -511,6 +511,13 @@ impl PhasePlaneWin {
     pub fn restore_session(&mut self, st: &PpState) {
         self.sel = st.sel;
         self.params = st.params;
+        // A hand-edited or damaged session: odd taps in range, μ in (0, 1].
+        let eq = &mut self.params.eq;
+        eq.taps = phaseplane::EqParams::odd_taps(eq.taps);
+        if !(eq.mu.is_finite() && eq.mu > 0.0) {
+            eq.mu = phaseplane::equalizer::EQ_MU_DEFAULT;
+        }
+        eq.mu = eq.mu.min(phaseplane::equalizer::EQ_MU_MAX);
         self.mode = st.mode;
         self.display = st.display;
         self.relative = st.relative;

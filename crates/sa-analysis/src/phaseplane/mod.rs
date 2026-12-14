@@ -1092,7 +1092,13 @@ impl SymbolSync {
     pub fn tracked(&self) -> TrackPoint {
         let br = self.p.br / (1.0 + self.integ);
         TrackPoint {
-            symbol: self.count,
+            // With the equalizer the stored symbols lag the strobes by its delay: tag the
+            // point with the output symbol it belongs to.
+            symbol: if self.eq.is_some() {
+                self.eq_out
+            } else {
+                self.count
+            },
             carrier_hz: self.carrier0 + self.omega * br / TAU,
             br,
         }
@@ -2294,7 +2300,11 @@ pub fn demodulate_tracked(
     }
     r.offset_detection = detection;
     r.warnings = params.warnings(sig);
+    // Auto resolved to OQPSK: the equalizer was dropped by the detection (not already for
+    // another reason, which `warnings` reports).
     if params.offset == OffsetMode::Auto
+        && p.offset == OffsetMode::On
+        && params.eq_unavailable().is_none()
         && let Some(why) = p.eq_unavailable()
     {
         r.warnings
@@ -2491,6 +2501,8 @@ pub(crate) fn run_sync_with(
             }
             j = j1;
             if opts.stop_after.is_some_and(|n| sync.count >= n) {
+                // The symbols still in the equalizer's delay line come out too.
+                sync.eq_flush();
                 break 'passes;
             }
         }

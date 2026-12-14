@@ -303,6 +303,90 @@ fn unavailable_modes_warn() {
     assert!(!r.warnings.iter().any(|w| w.starts_with("Equalizer off")));
 }
 
+/// Offset Auto: one honest warning. With n-Ary 1 only the n-Ary reason (no false "OQPSK
+/// detected"); on an OQPSK record the detection's reason.
+#[test]
+fn auto_offset_warns_once_and_truthfully() {
+    let s = signal(sa_gen::Constellation::Qpsk, false, 25.0, 2000);
+    let mut p = params(ConstellationKind::Psk, 1, true);
+    p.offset = OffsetMode::Auto;
+    let r = demod(&s, &p);
+    let w: Vec<&String> = r
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("Equalizer off"))
+        .collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(!w[0].contains("OQPSK"), "{w:?}");
+    let x = sa_gen::shaped_with(
+        &sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: SR,
+            carrier: FC,
+            baud: BR,
+            len: 64_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        },
+        &sa_gen::ShapedExtra {
+            q_offset: true,
+            ..sa_gen::ShapedExtra::default()
+        },
+    );
+    let s = Signal::new(sa_gen::add_awgn(&x, 25.0, 6), SR, "oqpsk");
+    let mut p = params(ConstellationKind::Psk, 4, true);
+    p.offset = OffsetMode::Auto;
+    let r = demod(&s, &p);
+    assert_eq!(r.params.offset, OffsetMode::On);
+    assert!(r.eq.is_none());
+    let w: Vec<&String> = r
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("Equalizer off"))
+        .collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("OQPSK detected"), "{w:?}");
+}
+
+/// An early stop (`stop_after`) still shifts the symbols out of the delay line: one stored
+/// symbol per strobe.
+#[test]
+fn early_stop_flushes_the_delay_line() {
+    let s = signal(sa_gen::Constellation::Qpsk, false, 25.0, 4000);
+    let p = params(ConstellationKind::Psk, 4, true);
+    let (sync, _) = run_sync_with(
+        &s,
+        (0, s.samples.len()),
+        &p,
+        &sa_dsp::no_progress,
+        &mut SyncOptions {
+            stop_after: Some(100),
+            ..SyncOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sync.count >= 100 && sync.count < 4000);
+    assert_eq!(sync.symbols.len(), sync.count);
+}
+
+/// The tracked values are tagged with the stored symbol they belong to: with the equalizer
+/// `D` symbols earlier than the strobe count.
+#[test]
+fn track_points_follow_the_stored_symbols() {
+    let s = signal(sa_gen::Constellation::Qpsk, false, 25.0, 4000);
+    let off = demod(&s, &params(ConstellationKind::Psk, 4, false));
+    let on = demod(&s, &params(ConstellationKind::Psk, 4, true));
+    let d = (EqParams::default().taps / 2) as usize;
+    assert_eq!(on.track.len(), off.track.len());
+    let n = off.track.len() - 1;
+    for (a, b) in off.track[..n].iter().zip(&on.track[..n]) {
+        assert_eq!(b.symbol + d, a.symbol);
+    }
+    assert!(on.track.windows(2).all(|w| w[0].symbol <= w[1].symbol));
+}
+
 /// The tap snapshots follow the run: from the centre spike in CMA at symbol 0 to the final
 /// taps at the end, in symbol order; `at` picks the last one at or before a symbol; NonStop
 /// (AutoReset) starts the second pass from the centre spike again.

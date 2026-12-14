@@ -278,3 +278,36 @@ fn sessions_keep_the_equalizer() {
     w3.restore_session(&old);
     assert!(!w3.params.eq.enabled);
 }
+
+/// A damaged session (even taps, μ = 0 or out of range) is sanitized on restore.
+#[test]
+fn damaged_session_eq_is_sanitized() {
+    let mut w = win();
+    for (taps, mu, want_taps, want_mu) in [
+        (
+            12,
+            0.0,
+            13,
+            sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT,
+        ),
+        (
+            2,
+            f64::NAN,
+            3,
+            sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT,
+        ),
+        (100, 5.0, 63, 1.0),
+    ] {
+        w.params.eq = EqParams {
+            enabled: true,
+            taps,
+            mu,
+        };
+        let st = w.session_state();
+        let mut w2 = win();
+        w2.restore_session(&st);
+        assert_eq!(w2.params.eq.taps, want_taps);
+        assert_eq!(w2.params.eq.mu, want_mu);
+        assert!(w2.params.eq.check().is_ok());
+    }
+}
