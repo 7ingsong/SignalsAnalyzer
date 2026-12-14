@@ -51,16 +51,13 @@ fn demod(s: &Signal, p: &DemodParams) -> DemodResult {
 }
 
 /// Allowed largest distance of the tracked carrier from 1817.38 Hz for a speed. The carrier
-/// loop's frequency jitters with its bandwidth: at 2400 Bd Fast (B_n·T 0.04) is a 96 Hz
-/// loop, Hard (0.16) a 384 Hz one; locked through the equalizer on 205…215 s the tracked
-/// carrier of Fast still swings 12 Hz (Medium 1.4 Hz, Slow 0.3 Hz). Hard is only held
-/// inside the carrier range (±Br/4 = 600 Hz; the loop is clamped in units of the tracked
-/// symbol rate, which the clock loop moves by up to 0.2 % between two clamps).
+/// loop's frequency jitters with its bandwidth: at 2400 Bd Fast is capped at a 50 Hz loop
+/// and Hard at 100 Hz (they were 96 and 384 Hz, and Hard ran to the carrier range).
 fn allowed_dev(pll: PllSpeed) -> f64 {
     match pll {
         PllSpeed::Slow | PllSpeed::Medium => 5.0,
         PllSpeed::Fast => 25.0,
-        PllSpeed::Hard => 0.25 * BR * 1.002,
+        PllSpeed::Hard => 100.0,
     }
 }
 
@@ -170,10 +167,13 @@ fn good_stretch_with_the_isd_corrector_keeps_the_carrier() {
 }
 
 /// 10 minutes (0…600 s, fades and weak stretches): the AFC keeps the entered carrier (or
-/// measures it within a few Hz) and the carrier PLL stays near it with every speed. Through
-/// the fades Fast (a 96 Hz loop at 2400 Bd) wanders up to about 40 Hz before the leak of an
-/// unlocked loop (after about 1000 unlocked symbols) pulls it back; it ends within 25 Hz.
-/// Before #27 Fast ended at 2035 Hz and Medium at 1985 Hz.
+/// measures it within a few Hz) and the carrier PLL stays near it. Without the equalizer the
+/// record never locks (MER ≈ 6 dB, ISI), so no leak acts (it starts only after a first lock,
+/// not to fight an acquisition): Medium stays within 8 Hz, Fast (a 50 Hz loop) within 45 Hz
+/// and ends within 25 Hz; Hard (100 Hz) wanders up to the carrier range (±0.1125·Br =
+/// 270 Hz for 8-PSK, inside the false lock at Br/8). With the equalizer, Hard locks in the
+/// good stretches and the leak holds it within 100 Hz. Before #27 Fast ended at 2035 Hz and
+/// Medium at 1985 Hz.
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
 fn ten_minutes_stay_near_the_carrier() {
@@ -181,9 +181,17 @@ fn ten_minutes_stay_near_the_carrier() {
         return;
     };
     let mut fails = Vec::new();
-    for pll in [PllSpeed::Medium, PllSpeed::Fast, PllSpeed::Hard] {
-        let r = demod(&s, &params(pll));
-        let tag = format!("0-600 s {}", pll.name());
+    let range = params(PllSpeed::Hard).carrier_range_hz();
+    for (pll, eq, allowed, fin_max) in [
+        (PllSpeed::Medium, false, 8.0, 5.0),
+        (PllSpeed::Fast, false, 45.0, 25.0),
+        (PllSpeed::Hard, false, range * 1.002, range),
+        (PllSpeed::Hard, true, 100.0, 100.0),
+    ] {
+        let mut p = params(pll);
+        p.eq.enabled = eq;
+        let r = demod(&s, &p);
+        let tag = format!("0-600 s {} eq {eq}", pll.name());
         report(&tag, &r);
         let st = &r.stats;
         if st.afc_offset_hz.is_some_and(|d| d.abs() > 3.0) {
@@ -191,12 +199,7 @@ fn ten_minutes_stay_near_the_carrier() {
         }
         let dev = max_dev(&r, 0);
         let fin = (st.final_carrier_hz - FC).abs();
-        let allowed = if pll == PllSpeed::Fast {
-            45.0
-        } else {
-            allowed_dev(pll)
-        };
-        if dev > allowed || (pll != PllSpeed::Hard && fin > allowed_dev(pll)) {
+        if dev > allowed || fin > fin_max {
             fails.push(format!(
                 "{tag}: carrier dev {dev:.2}, final {:.2}",
                 st.final_carrier_hz

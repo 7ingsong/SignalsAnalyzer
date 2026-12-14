@@ -116,7 +116,7 @@ fn max_dev(r: &DemodResult, fc: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// The carrier range: with the default (0 = auto, Br/4 = 250 Hz at 1000 Bd) an 80 Hz error
+/// The carrier range: with the default (0 = auto, 0.9·Br/4 = 225 Hz for QPSK at 1000 Bd) an 80 Hz error
 /// is measured by the AFC and tracked; with a range of 30 Hz the AFC's 80 Hz is not taken
 /// and the PLL never leaves ±30 Hz of the entered carrier.
 #[test]
@@ -124,7 +124,7 @@ fn carrier_range_bounds_the_afc_and_the_pll() {
     let s = qpsk_offset(80.0, 6000);
     let mut p = params(ConstellationKind::Psk, 4, FC_IQ, Some(0.35));
     p.pll = PllSpeed::Fast;
-    assert_eq!(p.carrier_range_hz(), 0.25 * BR);
+    assert!((p.carrier_range_hz() - 0.225 * BR).abs() < 1e-9);
     let r = demod(&s, &p);
     let a = r.stats.afc_offset_hz.expect("measured");
     assert!((a - 80.0).abs() < 1.0, "{a}");
@@ -141,30 +141,40 @@ fn carrier_range_bounds_the_afc_and_the_pll() {
     assert!(p.check(&s).is_err());
 }
 
-/// An unlocked loop does not random-walk away from the entered carrier: on pure noise (no
-/// signal, AFC on, 20 000 symbols) the tracked carrier of Fast and Hard stays within the
-/// carrier range, and Fast ends within 20 Hz of the entered carrier (the leak towards the
-/// AFC's carrier while unlocked).
+/// An unlocked loop does not random-walk away from the entered carrier. On pure noise (no
+/// signal, AFC on, 20 000 symbols) the tracked carrier stays within the carrier range (the
+/// loop never locked, so it is not pulled back: that would fight an acquisition). After a
+/// QPSK burst it locked on (4000 symbols, 20 dB), a long stretch of noise (16 000 symbols)
+/// leaks it back towards the AFC's carrier: Medium and Fast end within 20 Hz.
 #[test]
 fn unlocked_loop_stays_near_the_entered_carrier() {
     let Samples::Complex(nz) = sa_gen::white_noise(20_000 * SPS, 0.1, true, 5) else {
         unreachable!()
     };
-    let s = Signal::new(Samples::Complex(nz), SR, "noise");
+    let noise = Signal::new(Samples::Complex(nz.clone()), SR, "noise");
+    let b = qpsk_offset(0.0, 4000);
+    let Samples::Complex(xb) = &b.samples else {
+        unreachable!()
+    };
+    let mut v: Vec<Complex32> = xb.to_vec();
+    v.extend_from_slice(&nz[..16_000 * SPS]);
+    let gap = Signal::new(Samples::Complex(v.into()), SR, "burst then noise");
     for pll in [PllSpeed::Medium, PllSpeed::Fast, PllSpeed::Hard] {
         let mut p = params(ConstellationKind::Psk, 4, FC_IQ, Some(0.35));
         p.pll = pll;
-        let r = demod(&s, &p);
-        let dev = max_dev(&r, FC_IQ);
-        let fin = (r.stats.final_carrier_hz - FC_IQ).abs();
-        println!(
-            "{}: AFC {:?}, max dev {dev:.1} Hz, final {fin:.1} Hz",
-            pll.name(),
-            r.stats.afc_offset_hz
-        );
-        assert!(dev <= p.carrier_range_hz() + 1e-6, "{}: {dev}", pll.name());
-        if pll != PllSpeed::Hard {
-            assert!(fin < 20.0, "{}: {fin}", pll.name());
+        for (what, s) in [("noise", &noise), ("burst + noise", &gap)] {
+            let r = demod(s, &p);
+            let dev = max_dev(&r, FC_IQ);
+            let fin = (r.stats.final_carrier_hz - FC_IQ).abs();
+            println!(
+                "{} {what}: AFC {:?}, max dev {dev:.1} Hz, final {fin:.1} Hz",
+                pll.name(),
+                r.stats.afc_offset_hz
+            );
+            assert!(dev <= p.carrier_range_hz() + 1e-6, "{}: {dev}", pll.name());
+            if what != "noise" && pll != PllSpeed::Hard {
+                assert!(fin < 20.0, "{} {what}: {fin}", pll.name());
+            }
         }
     }
 }
@@ -284,5 +294,8 @@ fn hard_and_the_carrier_range_round_trip() {
     old.as_object_mut().unwrap().remove("carrier_range");
     let back: DemodParams = serde_json::from_value(old).unwrap();
     assert_eq!(back.carrier_range, 0.0);
-    assert_eq!(back.carrier_range_hz(), 0.25 * back.br);
+    assert_eq!(
+        back.carrier_range_hz(),
+        sa_analysis::phaseplane::auto_carrier_range(back.kind, back.n_ary) * back.br
+    );
 }

@@ -65,8 +65,7 @@ fn psk4_offsets_lock_in_every_pll_mode_with_noise_before_the_burst() {
     let (sr, br, entered) = (96_000.0, 12_000.0, 24_000.0);
     for (i, off) in [100.0, 300.0, 550.0, 800.0, -450.0].into_iter().enumerate() {
         let s = burst(sr, br, entered + off, 0.015, 0.6, 15.0, 40 + i as u64);
-        // Hard (#27, 4× Fast) is wider than these tolerances (final-carrier noise).
-        for pll in [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast] {
+        for pll in PllSpeed::ALL {
             let r = demod(&s, entered, br, pll);
             let st = r.stats;
             let fin = r.tracked_final().carrier_hz;
@@ -95,8 +94,7 @@ fn psk4_offsets_out_of_range_report_not_locked_without_wandering() {
     for (i, off) in [100.0, 300.0, 550.0, 800.0].into_iter().enumerate() {
         let truth = entered + off;
         let s = burst(sr, br, truth, 0.05, 3.0, 15.0, 60 + i as u64);
-        // Hard (#27, 4× Fast) is wider than these tolerances (final-carrier noise).
-        for pll in [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast] {
+        for pll in PllSpeed::ALL {
             let r = demod(&s, entered, br, pll);
             let st = r.stats;
             let fin = r.tracked_final().carrier_hz;

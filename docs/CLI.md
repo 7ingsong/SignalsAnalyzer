@@ -250,7 +250,7 @@ window "(q)" signal).
 `sa demod psk|qam` options: `--fc`, `--br`, `--n-ary` (1 = carrier PLL off), `--qam
 16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast|hard`, `--no-clock`, `--clock-phase`,
 `--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`,
-`--carrier-range HZ` (the AFC and the PLL stay within ±HZ of `--fc`; 0 = auto, Br/4), `--pi4-dqpsk`,
+`--carrier-range HZ` (the AFC and the PLL stay within ±HZ of `--fc`; 0 = auto: 0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4), `--pi4-dqpsk`,
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
 `--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
 filter` followed by `sa demod`:

@@ -1001,21 +1001,28 @@ n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps 
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
 0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
-frequency drift (a ramp of 80 Hz/s at 300 Bd, where Quick slips) but passes the most noise
-into the phase: on a steady signal its clusters are wider than Medium's. The bandwidths
-scale with Br (SA's are per sample, at a fixed sample rate).
+frequency change (a swing of ±40 Hz at 3 Hz on QPSK at 1000 Bd, where Quick slips) but
+passes the most noise into the phase: on a steady signal its clusters are wider than
+Medium's. The bandwidths scale with Br; SA's are per sample, a fixed width in Hz (its Hard
+is about 85 Hz wide), so Quick's carrier loop is capped at 50 Hz and Hard's at 100 Hz (from
+1250 / 625 Bd up), but never under twice the next narrower speed's.
 
 **Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
 the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed
 HF modem the X^N spectrum can show several lines of comparable strength: when no line clearly
 dominates, the AFC keeps the entered carrier rather than guess; after a noise lead-in it
 measures the burst, not the noise ahead of it. Neither the AFC nor the carrier loop moves the
-carrier more than the **carrier range** from the entered value: Br/4 by default (wider than
-the AFC's search range of 0.1·Br, with room for a Doppler drift), `sa demod --carrier-range
-HZ`, screenshot `--demod carrier_range=HZ`, kept in sessions; set it to a few Hz when the
-carrier is known well. While a PSK carrier has been clearly unlocked for about a thousand
-symbols (a fade, a gap, heavy multipath) the loop's frequency drifts back towards the AFC's
-carrier instead of wandering; a locked loop and an acquisition are not touched.
+carrier more than the **carrier range** from the entered value: **Range, Hz** in the PLL
+group (0 = auto), `sa demod --carrier-range HZ`, screenshot `--demod carrier_range=HZ`, kept
+in sessions; set it to a few Hz when the carrier is known well. Auto keeps the carrier
+inside the first point where a decision-directed loop can lock falsely, Br/M (the
+constellation then turns by a whole symbol step per symbol): 0.9·Br/M, at most Br/4 (BPSK)
+and at least the AFC's search range of 0.1·Br (PSK-16 and up); QAM, symmetric under a
+quarter turn, as QPSK (0.225·Br). For 8-PSK at 2400 Bd that is ±270 Hz. With the AFC on,
+a PSK loop that has locked and then stays clearly unlocked for about a thousand symbols (a
+fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of wandering;
+a locked loop and an acquisition (until the first lock after Start or an equalizer
+restart: a pull-in from a carrier error) are not touched.
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1807,9 +1814,10 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 ## Known limitations
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
-* **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: at 2400 Bd Quick
-  (`B_n·T` 0.04, a 96 Hz loop) is wider than SA's Quick, and its tracked carrier swings by
-  about ±12 Hz even when locked (Medium about ±1.5 Hz). Use Medium for carrier readings.
+* **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are
+  capped at 50 and 100 Hz, but at 2400 Bd Quick is still wider than SA's Quick and its
+  tracked carrier swings by several Hz even when locked (Medium about ±1.5 Hz). Use Medium
+  for carrier readings.
 * **Double-click** in a plot hides that window's markers (a second one brings them back)
   instead of SA's "combine markers".
 * The WF window has no time scale, so dragging on a scale (both markers at once) is only in the

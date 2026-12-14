@@ -243,7 +243,7 @@ struct DemodArgs {
     #[arg(long)]
     no_afc: bool,
     /// Carrier range, Hz (GitHub #27): neither the AFC nor the carrier PLL moves the carrier
-    /// more than this from --fc. 0 = auto (Br/4).
+    /// more than this from --fc. 0 = auto (0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4).
     #[arg(long, value_name = "HZ", default_value_t = 0.0)]
     carrier_range: f64,
     /// V markers: time interval A:B in seconds.

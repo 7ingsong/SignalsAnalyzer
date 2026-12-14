@@ -6,7 +6,8 @@
 //! entered carrier with every speed, with and without the adaptive equalizer.
 //!
 //! Before #27 the AFC took a frame line (+5.9 Hz) and Fast ran 102 Hz away (47.6 Hz with the
-//! equalizer); now the AFC abstains and Fast stays within 14 Hz.
+//! equalizer); now the AFC abstains, Fast stays within 21 Hz and Hard within 57 Hz (Hard
+//! reached 546 Hz with the equalizer before its loop was capped at 100 Hz).
 
 use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
 use sa_core::{Complex32, Samples, Selection, Signal};
@@ -116,19 +117,19 @@ fn max_dev(r: &DemodResult, skip: usize) -> f64 {
 }
 
 /// Allowed largest carrier deviation after 2000 symbols: the loop's frequency jitter grows
-/// with its bandwidth (at 2400 Bd Fast is a 96 Hz loop); Hard is only held inside the carrier
-/// range (±Br/4).
+/// with its bandwidth (at 2400 Bd Fast is a 50 Hz loop, Hard 100 Hz). Hard's bound is far
+/// inside the first 8-PSK false-lock point Br/8 = 300 Hz.
 fn allowed_dev(pll: PllSpeed) -> f64 {
     match pll {
         PllSpeed::Slow | PllSpeed::Medium => 5.0,
-        PllSpeed::Fast => 25.0,
-        PllSpeed::Hard => 0.25 * BR,
+        PllSpeed::Fast => 30.0,
+        PllSpeed::Hard => 80.0,
     }
 }
 
 /// Every speed, with and without the equalizer: the AFC measures the carrier within 3 Hz or
-/// abstains, the tracked carrier stays within [`allowed_dev`], and with the equalizer Slow,
-/// Medium and Fast give clean clusters (MER ≥ 10 dB).
+/// abstains, the tracked carrier stays within [`allowed_dev`], and with the equalizer every
+/// speed gives clean clusters (MER ≥ 10 dB; Hard 10.9 dB).
 #[test]
 fn stanag_like_carrier_stays_near_the_entered_one() {
     let s = stanag_like();
@@ -149,7 +150,7 @@ fn stanag_like_carrier_stays_near_the_entered_one() {
             if dev > allowed_dev(pll) {
                 fails.push(format!("{tag}: carrier dev {dev:.2} Hz"));
             }
-            if eq && pll != PllSpeed::Hard && st.mer_db < 10.0 {
+            if eq && st.mer_db < 10.0 {
                 fails.push(format!("{tag}: MER {:.2} dB", st.mer_db));
             }
         }
