@@ -537,6 +537,9 @@ fn histograms(ui: &mut egui::Ui, id: u64, r: &MultitoneResult, h: f32) {
 }
 
 #[cfg(test)]
+mod t25t_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

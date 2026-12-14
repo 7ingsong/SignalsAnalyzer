@@ -59,6 +59,8 @@ mod session;
 mod status_bar_tests;
 #[cfg(test)]
 mod t25_tests;
+#[cfg(test)]
+mod t25t_tests;
 mod tours;
 #[cfg(test)]
 mod u10_tester_tests;
