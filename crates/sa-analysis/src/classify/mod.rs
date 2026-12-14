@@ -315,6 +315,14 @@ pub struct AofSummary {
     /// runs or more are one symbol long, so about 1/Br; much longer runs mean the Br a tool
     /// gave is a harmonic of the keying rate (an ITA-2 at 50 Bd on which ADP locks at 300).
     pub run_p25_s: Option<f64>,
+    /// The 90th percentile of the runs of each tone (as `tones`), s: consecutive good blocks on
+    /// that tone, a single block counting as one block long ([`tone_run_p90s`]); `None` for
+    /// a tone without runs. A symbol dwells about 1/Br on its tone; the pass of a keying
+    /// between two tones through an echo or a filter is much shorter. Not the median: the
+    /// passes of the keying between the outer tones of an MFSK cross its inner tones far more
+    /// often than its rare inner symbols are sent (usage 0.15: median one block, the long
+    /// runs a symbol).
+    pub tone_run_p90_s: Vec<Option<f64>>,
     /// Block length, samples.
     pub block: usize,
     /// Seconds analysed.
@@ -586,6 +594,57 @@ pub fn tone_run_quartile(r: &crate::fsk::aof::AofResult) -> Option<f64> {
     }
     runs.sort_by(f64::total_cmp);
     Some(runs[runs.len() / 4])
+}
+
+/// The 90th percentile of the runs (s) of each of AOF's tones
+/// ([`AofSummary::tone_run_p90_s`]): points are assigned as in [`tone_run_quartile`]; a run's
+/// length is `(points − 1)·step + block`, a single point one block.
+pub fn tone_run_p90s(r: &crate::fsk::aof::AofResult) -> Vec<Option<f64>> {
+    let tones = &r.tones.tones;
+    let mut per: Vec<Vec<f64>> = vec![Vec::new(); tones.len()];
+    if tones.len() < 2 || r.sr <= 0.0 {
+        return vec![None; tones.len()];
+    }
+    let d = tones
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
+    let assign = |f: f64, q: f32| -> Option<usize> {
+        if f64::from(q) < r.quality.used {
+            return None;
+        }
+        let (k, e) = tones
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| (k, (f - t).abs()))
+            .min_by(|x, y| x.1.total_cmp(&y.1))?;
+        (e <= 0.3 * d).then_some(k)
+    };
+    let (step, block) = (r.params.step, r.params.block);
+    let len = |n: usize| ((n - 1) * step + block) as f64 / r.sr;
+    let mut cur: Option<(usize, usize)> = None;
+    for p in &r.points {
+        match (assign(p.f, p.q), cur) {
+            (Some(k), Some((ck, n))) if k == ck => cur = Some((ck, n + 1)),
+            (a, c) => {
+                if let Some((ck, n)) = c {
+                    per[ck].push(len(n));
+                }
+                cur = a.map(|k| (k, 1));
+            }
+        }
+    }
+    if let Some((ck, n)) = cur {
+        per[ck].push(len(n));
+    }
+    per.into_iter()
+        .map(|mut v| {
+            (!v.is_empty()).then(|| {
+                v.sort_by(f64::total_cmp);
+                v[(v.len() * 9 / 10).min(v.len() - 1)]
+            })
+        })
+        .collect()
 }
 
 /// Serialises an ADP detector by its UI name ("Envelope", "MFSK clock", "X² line pair").
@@ -971,6 +1030,7 @@ pub fn classify(
             good_fraction: r.quality.good_fraction,
             min_element_s: r.min_element_s,
             run_p25_s: tone_run_quartile(&r),
+            tone_run_p90_s: tone_run_p90s(&r),
             block: r.params.block,
             seconds: osecs,
         });

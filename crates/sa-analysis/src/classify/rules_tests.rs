@@ -61,6 +61,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         good_fraction: 0.95,
         min_element_s: None,
         run_p25_s: None,
+        tone_run_p90_s: Vec::new(),
         block: 64,
         seconds: 10.0,
     }
@@ -1548,9 +1549,13 @@ fn noise_needs_the_record_floor() {
 /// FSK tone pair on AOF's extreme tones drops the inner ones that hold fewer blocks.
 #[test]
 fn effective_aof_drops_transition_tones() {
-    let with = |counts: Vec<usize>, fsk_like: Option<(f64, f64)>| Tools {
+    // ADP at 100 Bd: the outer tones dwell 11 ms (a symbol), the inner ones 2 ms (passes).
+    let runs = |inner: f64| vec![Some(0.011), Some(inner), Some(inner), Some(0.011)];
+    let with_runs = |counts: Vec<usize>, fsk_like: Option<(f64, f64)>, inner: f64| Tools {
+        adp: Some(adp(Some(100.0), 1.0)),
         aof: Some(AofSummary {
             counts,
+            tone_run_p90_s: runs(inner),
             ..aof(&[1000.0, 1150.0, 1300.0, 1450.0])
         }),
         harmonics: Some(XnSummary {
@@ -1559,10 +1564,33 @@ fn effective_aof_drops_transition_tones() {
         }),
         ..Tools::default()
     };
+    let with =
+        |counts: Vec<usize>, fsk_like: Option<(f64, f64)>| with_runs(counts, fsk_like, 0.002);
     let (a, note) = effective_aof(&with(vec![100, 10, 12, 90], None)).unwrap();
     assert_eq!(a.tones, vec![1000.0, 1450.0]);
     assert_eq!((a.spacing, a.grid_n), (Some(450.0), Some(2)));
     assert!(note.unwrap().contains("1150.0 / 1300.0"));
+    // The same shares with inner runs a symbol long: rare MFSK symbols, kept (an MFSK-4 with
+    // usage 0.4 / 0.1 / 0.1 / 0.4).
+    let (a, note) = effective_aof(&with_runs(vec![100, 10, 12, 90], None, 0.011)).unwrap();
+    assert_eq!((a.tones.len(), note), (4, None));
+    // Without the runs nothing is dropped.
+    let mut bare = with(vec![100, 10, 12, 90], None);
+    bare.aof.as_mut().unwrap().tone_run_p90_s.clear();
+    assert_eq!(effective_aof(&bare).unwrap().0.tones.len(), 4);
+    // A two-tone reading that rests on the reduced set is never confirmed.
+    let mut f2 = feats();
+    f2.kurtosis_corrected = 1.0;
+    let (ranked, _) = decide(&f2, &with(vec![100, 10, 12, 90], None));
+    let fsk = ranked
+        .iter()
+        .find(|r| r.class == SignalClass::Fsk2)
+        .unwrap();
+    assert!(fsk.confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        fsk.evidence.iter().any(|e| e.contains("reduced tone set")),
+        "{fsk:?}"
+    );
     // A random MFSK-4 alphabet: every tone comparable.
     let (a, note) = effective_aof(&with(vec![100, 60, 70, 90], None)).unwrap();
     assert_eq!(a.tones.len(), 4);
@@ -1828,8 +1856,17 @@ fn tester_round_keying_lattice_transitions_and_weak_clock() {
 
     // (2) 85 % mark at 300 Bd, shift 600: the in-between "tones" hold 7 % of the space tone's.
     let biased = Tools {
+        adp: Some(adp(Some(300.0), 1.0)),
         aof: Some(AofSummary {
             counts: vec![3472, 253, 270, 247, 277, 24455],
+            tone_run_p90_s: vec![
+                Some(0.004),
+                Some(0.0011),
+                Some(0.0011),
+                Some(0.0011),
+                Some(0.0011),
+                Some(0.009),
+            ],
             ..aof(&[1198.0, 1317.0, 1400.0, 1498.0, 1599.0, 1800.0])
         }),
         ..Tools::default()

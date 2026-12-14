@@ -2,6 +2,7 @@
 //! are no FSK pair (a residual carrier with a spur, the frame comb of periodic data) neither
 //! withhold a PSK's confirmation nor halve its support.
 
+mod k4t_common;
 mod k_common;
 
 use k_common::*;
@@ -137,4 +138,69 @@ fn rrc_psk_at_2400_bd_and_9600_hz_is_never_confidently_wrong() {
             assert_eq!(r.params.n_ary, Some(n), "{kind}: {}", summary(&r));
         }
     }
+}
+
+/// Continuous-phase MFSK whose symbols are drawn with the probabilities `p` (tone k at
+/// `fc + (k − (m − 1)/2)·sp`).
+fn mfsk_usage(sr: f64, fc: f64, sp: f64, br: f64, p: &[f64], secs: f64, seed: u64) -> Vec<f32> {
+    let mut r = sa_gen::Rng::new(seed);
+    let m = p.len();
+    let n = (secs * sr) as usize;
+    let spsym = sr / br;
+    let mut out = Vec::with_capacity(n);
+    let (mut ph, mut sym, mut next) = (0.0f64, 0usize, 0.0f64);
+    for i in 0..n {
+        if i as f64 >= next {
+            let u = r.uniform();
+            let mut acc = 0.0;
+            sym = m - 1;
+            for (k, &q) in p.iter().enumerate() {
+                acc += q;
+                if u < acc {
+                    sym = k;
+                    break;
+                }
+            }
+            next += spsym;
+        }
+        let f = fc + (sym as f64 - (m as f64 - 1.0) / 2.0) * sp;
+        out.push((0.5 * ph.cos()) as f32);
+        ph = (ph + std::f64::consts::TAU * f / sr) % std::f64::consts::TAU;
+    }
+    out
+}
+
+/// Reviewer round 4: an MFSK-4 whose symbols are used unequally (outer or inner tones 2.3 or
+/// 4 times as often as the others, h = 1 and h = 2) is no confident FSK-2: a rare symbol
+/// dwells a whole symbol on its tone, a transition does not.
+#[test]
+fn mfsk4_with_unequal_usage_is_no_confident_fsk2() {
+    let mut cases = Vec::new();
+    let mut seed = 900u64;
+    for (br, sr) in [(100.0, 8000.0), (300.0, 48000.0)] {
+        for h in [1.0, 2.0] {
+            for p in [
+                [0.35, 0.15, 0.15, 0.35],
+                [0.15, 0.35, 0.35, 0.15],
+                [0.4, 0.1, 0.1, 0.4],
+                [0.1, 0.4, 0.4, 0.1],
+            ] {
+                seed += 1;
+                let sp = h * br;
+                let v = mfsk_usage(sr, 1800.0, sp, br, &p, 6.0, seed);
+                cases.push((
+                    format!("MFSK-4 {p:?} {br} Bd h {h} sr {sr}"),
+                    k4t_common::Truth::fsk(4, br, sp),
+                    noisy(&real(v, sr), 25.0, seed),
+                ));
+            }
+        }
+    }
+    let fails = k4t_common::sweep(cases);
+    assert!(
+        fails.is_empty(),
+        "{} failures:\n{}",
+        fails.len(),
+        fails.join("\n")
+    );
 }

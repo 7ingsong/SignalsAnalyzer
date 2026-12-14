@@ -182,6 +182,9 @@ const CLOCK_FEW_SPS: f64 = 6.0;
 /// are passes between two tones ([`effective_aof`] (3)); an MFSK's inner symbols hold about as
 /// many blocks as its outer ones.
 const TRANSITION_TONE_SHARE: f64 = 0.25;
+/// K-4: a tone whose long runs (90th percentile) last under this share of a symbol is a
+/// transition, not a symbol ([`effective_aof`]); a symbol's run reads about 1.1–1.2 symbols.
+const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
 /// Tolerance (× Br) of two plain-spectrum lines spaced a multiple of Br/2 (FSK tones).
 const TONE_LINES_TOL_BR: f64 = 0.03;
 
@@ -194,6 +197,13 @@ const TONE_LINES_TOL_BR: f64 = 0.03;
 /// tone holds less than [`TRANSITION_TONE_SHARE`] of the blocks of the weaker of them (the
 /// passes between the tones of a biased FSK-2, 85 % mark: the space tone holds 14 % of the
 /// mark's blocks, each in-between "tone" 7 % of the space tone's).
+///
+/// A tone's share of the blocks cannot tell a rare symbol from a transition (an MFSK-4 whose
+/// inner symbols are sent a quarter as often as its outer ones), its dwell can: every dropped
+/// tone must also be short-lived — its long runs ([`super::AofSummary::tone_run_p90_s`])
+/// under [`TRANSITION_RUN_SYMBOLS`] of a symbol (ADP's Br with confidence ≥ 0.5, else of the
+/// shorter of the two kept tones' long runs), the kept tones not. Without the runs nothing is
+/// dropped.
 pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<String>)> {
     let a = t.aof.as_ref()?;
     let n = a.tones.len();
@@ -255,6 +265,35 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
     } else {
         return Some((a.clone(), None));
     };
+    // Dwell: a dropped tone's runs are short, a kept tone's are not.
+    let med = |i: usize| a.tone_run_p90_s.get(i).copied().flatten();
+    let symbol = t
+        .adp
+        .as_ref()
+        .filter(|d| d.confidence >= 0.5)
+        .and_then(|d| d.br)
+        .filter(|b| *b > 0.0)
+        .map(|b| 1.0 / b)
+        .or_else(|| {
+            keep.iter()
+                .map(|&i| med(i))
+                .collect::<Option<Vec<f64>>>()
+                .and_then(|v| v.into_iter().reduce(f64::min))
+        });
+    let Some(symbol) = symbol else {
+        return Some((a.clone(), None));
+    };
+    let short = |i: usize| med(i).is_some_and(|m| m < TRANSITION_RUN_SYMBOLS * symbol);
+    let dwell_ok = (0..n).all(|i| {
+        if keep.contains(&i) {
+            med(i).is_some() && !short(i)
+        } else {
+            short(i)
+        }
+    });
+    if !dwell_ok {
+        return Some((a.clone(), None));
+    }
     let dropped: Vec<String> = (0..n)
         .filter(|i| !keep.contains(i))
         .map(|i| format!("{:.1}", a.tones[i]))
@@ -262,14 +301,16 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
     let mut r = a.clone();
     r.tones = keep.iter().map(|&i| a.tones[i]).collect();
     r.counts = keep.iter().map(|&i| a.counts[i]).collect();
+    r.tone_run_p90_s = keep.iter().map(|&i| med(i)).collect();
     r.spacing = Some(r.tones[1] - r.tones[0]);
     r.grid_n = Some(2);
     Some((
         r,
         Some(format!(
-            "AOF: the tones {} Hz {why}: transitions of a two-tone keying through the channel, \
-             not symbols",
-            dropped.join(" / ")
+            "AOF: the tones {} Hz {why} and dwell under {:.0} % of a symbol: transitions of a \
+             two-tone keying through the channel, not symbols",
+            dropped.join(" / "),
+            100.0 * TRANSITION_RUN_SYMBOLS
         )),
     ))
 }
@@ -774,7 +815,16 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         )];
         if let Some(n) = &aof_note {
             ev.push(n.clone());
+            if aof_tones == 2 {
+                ev.push(
+                    "the two tones rest on AOF's reduced tone set: a two-tone reading only, not \
+                     confirmed"
+                        .into(),
+                );
+            }
         }
+        // Two tones only because transitions were dropped: never confirmed.
+        let reduced = aof_note.is_some();
         adp_ev(&mut ev);
         ev.push(env_ev.clone());
         // ADP's clock at a harmonic of the keying rate confirms no FSK (its Br is wrong).
@@ -930,7 +980,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     && spacing_ok(shift)
                     && narrow
                     && harmonic.is_none()
-                    && !weak_clock,
+                    && !weak_clock
+                    && !reduced,
             });
             // A shift of 0.4 to 0.6 Br is a candidate (filtering moves the AOF tones). The envelope
             // of a constant-envelope FSK has only weak transients, and ADP may lock on 3·Br of a
@@ -951,6 +1002,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                         && !carrier_tone
                         && harmonic.is_none()
                         && !weak_clock
+                        && !reduced
                         && ((shift / b - 0.5).abs() <= MSK_H_CONFIRM
                             || adp.and_then(|a| a.detector) != Some(Detector::Envelope)),
                 });
