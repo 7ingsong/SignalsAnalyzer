@@ -1,0 +1,161 @@
+use super::*;
+use sa_gen::MultitoneGridParams;
+
+fn spectrum(p: &[f32]) -> Vec<Complex32> {
+    p.iter().map(|&v| Complex32::new(v.sqrt(), 0.0)).collect()
+}
+
+#[test]
+fn score_is_about_one_on_noise_and_high_on_sparse_and_dense_grids() {
+    let mut rng = sa_gen::Rng::new(3);
+    let bins: Vec<usize> = (0..64).collect();
+    // Exponential powers (white noise): mean score ≈ 1.
+    let mut acc = 0.0;
+    for _ in 0..200 {
+        let p: Vec<f32> = (0..64)
+            .map(|_| (-(1.0 - rng.uniform()).ln()) as f32)
+            .collect();
+        acc += score(&powers(&spectrum(&p), &bins));
+    }
+    let mean = acc / 200.0;
+    assert!((mean - 1.0).abs() < 0.15, "noise score {mean}");
+    // 8 equal tones on bins, nulls 40 dB down.
+    let mut p = vec![1e-4f32; 64];
+    for k in 0..8 {
+        p[k * 8] = 1.0;
+    }
+    assert!(score(&powers(&spectrum(&p), &bins)) > 5.0);
+    // Dense: 60 of 64 on — the 4 deep nulls (the null-depth term) lift the score well
+    // above the same spectrum with the nulls filled (a straddling frame).
+    let flat = score(&powers(&spectrum(&[1.0; 64]), &bins));
+    let mut p = vec![1.0f32; 64];
+    for k in [3, 17, 40, 55] {
+        p[k] = 1e-5;
+    }
+    assert!(score(&powers(&spectrum(&p), &bins)) > flat + 1.0);
+    // Silence.
+    assert_eq!(score(&powers(&spectrum(&[0.0; 64]), &bins)), 0.0);
+}
+
+#[test]
+fn residue_fraction_finds_a_subgrid() {
+    // Tones on every 3rd bin (offset 1): one residue class mod 3 holds everything.
+    let f: Vec<(i64, f64)> = (-30..30)
+        .map(|b: i64| (b, if b.rem_euclid(3) == 1 { 1.0 } else { 0.01 }))
+        .collect();
+    assert!(residue_fraction(std::slice::from_ref(&f), 3).0 > 0.95);
+    assert!(residue_fraction(std::slice::from_ref(&f), 2).0 < 0.6);
+    // Tones on every bin: ≈ 1/k.
+    let g: Vec<(i64, f64)> = (-30..30).map(|b| (b, 1.0)).collect();
+    assert!((residue_fraction(&[g], 4).0 - 0.25).abs() < 0.02);
+    assert_eq!(residue_fraction(&[], 2), (0.0, 0));
+}
+
+#[test]
+fn maximize_finds_a_cusp() {
+    let f = |x: f64| 1.0 - (x - 0.3137).abs();
+    let (x, v) = maximize(&f, -2.0, 2.0, 21);
+    assert!(
+        (x - 0.3137).abs() < 2e-4 && (v - 1.0).abs() < 2e-4,
+        "{x} {v}"
+    );
+}
+
+#[test]
+fn two_means_splits_two_levels() {
+    let mut v = vec![-40.0f32; 900];
+    v.extend(vec![0.0f32; 100]);
+    let (lo, hi) = two_means(&v);
+    assert!((lo + 40.0).abs() < 1e-6 && hi.abs() < 1e-6);
+}
+
+#[test]
+fn band_bins_are_symmetric_around_zero() {
+    let b = band_bins(16, 1600.0, 300.0);
+    // Bins of 100 Hz: −3…3.
+    assert_eq!(b, vec![0, 1, 2, 3, 13, 14, 15]);
+}
+
+#[test]
+fn finds_the_example_grid() {
+    let p = MultitoneGridParams::example(5.0);
+    let x = sa_gen::add_awgn(&sa_gen::multitone_grid(&p), 25.0, 5);
+    let r = multitone(
+        &Signal::new(x, p.sample_rate, "t"),
+        &Selection::default(),
+        &MultitoneParams::default(),
+        &sa_dsp::no_progress,
+    )
+    .unwrap();
+    assert_eq!(r.verdict, Verdict::Grid, "{r:?}");
+    assert!(r.confident);
+    assert!((r.br / p.baud - 1.0).abs() < 1e-4, "{}", r.br);
+    assert_eq!(r.positions, 66);
+    assert!((6..=9).contains(&r.k_median));
+    assert_eq!(r.tone_counts.len(), r.tone_freqs.len());
+    assert_eq!(r.levels_db.len(), r.symbols * r.columns());
+    assert!(r.verdict_text().contains("confident"));
+    let t = matrix_table(&r, p.sample_rate, false);
+    assert_eq!(t.rows.len(), r.symbols);
+    let h = tone_histogram_table(&r);
+    assert_eq!(h.rows.len(), r.columns());
+}
+
+#[test]
+fn cancel_stops_the_analysis() {
+    let p = MultitoneGridParams::example(2.0);
+    let x = sa_gen::multitone_grid(&p);
+    let r = multitone(
+        &Signal::new(x, p.sample_rate, "t"),
+        &Selection::default(),
+        &MultitoneParams::default(),
+        &|f| {
+            if f > 0.2 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    );
+    assert_eq!(r.unwrap_err(), OpError::Cancelled);
+}
+
+#[test]
+fn bad_parameters_are_errors() {
+    let p = MultitoneGridParams::example(1.0);
+    let s = Signal::new(sa_gen::multitone_grid(&p), p.sample_rate, "t");
+    let bad = MultitoneParams {
+        t_min_s: 0.1,
+        t_max_s: 0.05,
+        ..MultitoneParams::default()
+    };
+    assert!(multitone(&s, &Selection::default(), &bad, &sa_dsp::no_progress).is_err());
+    let br = MultitoneParams::default().with_br(20.0, 100.0);
+    assert!((br.t_min_s - 0.01).abs() < 1e-12 && (br.t_max_s - 0.05).abs() < 1e-12);
+}
+
+/// The baseband: a real tone lands at `f − fc` at the fractional rate 2 × the band and its
+/// negative-frequency image is filtered out.
+#[test]
+fn baseband_rate_frequency_and_image() {
+    let sr = 48_000.0;
+    let n = 48_000;
+    let f = 1300.0;
+    let x: Vec<f32> = (0..n)
+        .map(|i| (TAU * f * i as f64 / sr).cos() as f32)
+        .collect();
+    let sig = Signal::new(Samples::Real(x.into()), sr, "t");
+    let bb = baseband(&sig, (0, n), (1000.0, 1700.0), &sa_dsp::no_progress).unwrap();
+    assert!((bb.fs - 1400.0).abs() < 1e-9 && (bb.dec - sr / 1400.0).abs() < 1e-9);
+    assert!((bb.fc - 1350.0).abs() < 1e-9);
+    assert_eq!(bb.z.len(), (n as f64 / bb.dec).floor() as usize);
+    // Frequency of the baseband tone (phase increments, away from the edges): −50 Hz.
+    let z = &bb.z[100..bb.z.len() - 100];
+    let w: Complex32 = z.windows(2).map(|p| p[1] * p[0].conj()).sum();
+    let fb = f64::from(w.arg()) / TAU * bb.fs;
+    assert!((fb + 50.0).abs() < 0.01, "{fb}");
+    // Constant amplitude ½: the image at −2650 Hz is gone.
+    for v in z {
+        assert!((v.norm() - 0.5).abs() < 0.01, "{}", v.norm());
+    }
+}

@@ -83,6 +83,7 @@ const SPECTRUM: &str = "spectrum";
 const PHASEPLANE: &str = "phaseplane";
 const HARMONICS: &str = "harmonics";
 const AOF: &str = "aof";
+const MULTITONE: &str = "multitone";
 const FSK: &str = "fsk";
 const BITS: &str = "bits";
 const OFDM: &str = "ofdm";
@@ -202,6 +203,9 @@ impl SaApp {
         }
         for w in self.aofs.iter().filter(|w| on(w.doc)) {
             rec(AOF, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.multitones.iter().filter(|w| on(w.doc)) {
+            rec(MULTITONE, w.doc, w.id, to_value(&w.session_state()));
         }
         // FSK windows before the bit viewers: a viewer reopens on the FSK window before it.
         for w in self.fsks.iter().filter(|w| on(w.doc)) {
@@ -749,6 +753,19 @@ impl SaApp {
                     }
                     x.id
                 })
+            }
+            MULTITONE => {
+                self.handle_action(doc, crate::sonogram_view::ViewAction::Multitone);
+                let s = from_value(st);
+                self.multitones
+                    .last_mut()
+                    .filter(|x| x.doc == doc)
+                    .map(|x| {
+                        if let Some(s) = s {
+                            x.restore_session(&s);
+                        }
+                        x.id
+                    })
             }
             FSK => {
                 self.handle_action(

@@ -2,6 +2,11 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Multitone grid** (T-25, K-6, GitHub issues #28 and #31; not in SA). A new tool for parallel on/off-keyed tones on an orthogonal grid (spacing 1/T, several tones on per symbol — OFDM without a cyclic prefix), which neither AOF (one tone per symbol), pseudo-OFDM nor Find CT handle. On the V × H selection (without H markers the occupied band), real or I/Q: the symbol length T (default 2…200 ms, or a Br range) from the concentration of whole-symbol spectra, fitted below one sample (Br within about 1e-4); multiples of T are rejected and the shortest T that explains the data is reported (tones on every 2nd position with symbols repeated in pairs is flagged); the grid spacing and offset, N (positions ever on) and the active band; the activation matrix (on/off per symbol and position, adaptive per symbol); tones per symbol (histogram, min / median / max, a constant `K-of-N`); the **tone histogram** (how often each grid frequency is on, AOF-style, #31); the on/off contrast, boundary gain and ambiguous cells, and a verdict: grid (confident or weak), one tone per symbol (MFSK: use AOF), all tones on (CP-OFDM / MT-63-like), steady tones, no grid, silence. **Tools ▸ Multitone grid** opens the window (T range, Start / Stop with progress, the result, the matrix with hover and a symbol / tone cursor, both histograms, Export CSV; sessions keep its settings). `sa multitone FILE [--t] [--f] [--br-min/--br-max | --t-min/--t-max] [--json] [--matrix FILE.csv [--levels]]` prints the same with the histograms as rows. The generator has a **parallel multitone** kind (`sa gen multitone --tones N --active K|A:B --keying rect|smooth --offset Hz`, also in the dialog). The classifier runs the grid on a comb-like band: a confident grid confirms "parallel multitone" with N, Br and the spacing.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

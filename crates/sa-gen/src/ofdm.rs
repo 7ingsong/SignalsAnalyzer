@@ -36,6 +36,12 @@
 //! # Pseudo-OFDM
 //! [`pseudo_ofdm`]: `N` tones with spacing `dF`, each DBPSK keyed at `Br` with a half-sine
 //! envelope per symbol (all tones keyed synchronously, no cyclic prefix), like MT-63.
+//!
+//! # Parallel multitone (T-25)
+//! [`multitone_grid`]: the on/off-keyed relative of pseudo-OFDM — `N` continuous-phase tones
+//! on the orthogonal grid `f0 + c/T` (spacing exactly `Br = 1/T`), `K` of them on in every
+//! symbol (a fixed `K`, or random in a range), rectangular or smoothed keying and a frequency
+//! offset; [`multitone_grid_pattern`] is the activation truth for tests.
 
 use std::f64::consts::{PI, TAU};
 
@@ -702,14 +708,204 @@ pub(crate) fn pseudo_ofdm_impl(p: &PseudoOfdmParams, t: &Ticker<'_>) -> Result<S
             Ok(s * env * scale)
         })
         .collect::<Result<_, Cancelled>>()?;
-    Ok(if p.complex {
+    Ok(to_samples(&out, p.complex))
+}
+
+/// Keying of the tones of [`multitone_grid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToneKeying {
+    /// Rectangular on/off keying: a tone switches at the symbol boundary.
+    #[default]
+    Rect,
+    /// Smoothed keying: a raised-cosine ramp of [`SMOOTH_RAMP`] symbols centred on the
+    /// boundary.
+    Smooth,
+}
+
+impl ToneKeying {
+    /// Both keyings.
+    pub const ALL: [ToneKeying; 2] = [ToneKeying::Rect, ToneKeying::Smooth];
+
+    /// CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            ToneKeying::Rect => "rect",
+            ToneKeying::Smooth => "smooth",
+        }
+    }
+
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToneKeying::Rect => "Rectangular",
+            ToneKeying::Smooth => "Smoothed",
+        }
+    }
+
+    /// Parse a CLI name.
+    pub fn parse(s: &str) -> Option<ToneKeying> {
+        let s = s.trim().to_ascii_lowercase();
+        ToneKeying::ALL.into_iter().find(|k| k.name() == s)
+    }
+}
+
+/// Width of the [`ToneKeying::Smooth`] ramp, symbols.
+pub const SMOOTH_RAMP: f64 = 0.25;
+
+/// Parameters of [`multitone_grid`]: a parallel multitone, i.e. on/off-keyed tones on an
+/// orthogonal grid (OFDM without a cyclic prefix).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultitoneGridParams {
+    /// Sample rate, Hz.
+    pub sample_rate: f64,
+    /// Number of grid positions N.
+    pub tones: usize,
+    /// Frequency of grid position 0, Hz (before `offset_hz`).
+    pub first_freq: f64,
+    /// Symbol rate Br, Bd; the symbol length is T = 1/Br and the grid spacing is 1/T = Br.
+    pub baud: f64,
+    /// Tones on per symbol: a random count in `active.0 ..= active.1` (equal: a fixed K;
+    /// clamped to N).
+    pub active: (usize, usize),
+    /// Keying of the tones.
+    pub keying: ToneKeying,
+    /// Frequency offset of the whole signal, Hz (a receiver LO error).
+    pub offset_hz: f64,
+    /// Length in samples.
+    pub len: usize,
+    /// RMS of the output (for the mean K).
+    pub amp: f64,
+    /// Complex output.
+    pub complex: bool,
+    /// Data seed (the activation pattern and the tones' initial phases).
+    pub seed: u64,
+}
+
+impl MultitoneGridParams {
+    /// A 66-tone grid at 11025/234 ≈ 47.12 Bd from 420 Hz, 6…9 tones per symbol, at 11025 Hz.
+    pub fn example(secs: f64) -> MultitoneGridParams {
+        MultitoneGridParams {
+            sample_rate: 11025.0,
+            tones: 66,
+            first_freq: 420.0,
+            baud: 11025.0 / 234.0,
+            active: (6, 9),
+            keying: ToneKeying::Rect,
+            offset_hz: 0.0,
+            len: (secs * 11025.0) as usize,
+            amp: 0.25,
+            complex: false,
+            seed: 1,
+        }
+    }
+
+    /// Number of symbols that cover `len` samples (symbol 0 starts at sample 0).
+    pub fn symbols(&self) -> usize {
+        (self.len as f64 * self.baud / self.sample_rate).ceil() as usize + 1
+    }
+
+    /// Frequency of grid position `c`, Hz (offset included).
+    pub fn tone_freq(&self, c: usize) -> f64 {
+        self.first_freq + self.offset_hz + c as f64 * self.baud
+    }
+
+    /// The K range clamped to `0..=N`, ordered.
+    pub fn active_range(&self) -> (usize, usize) {
+        let hi = self.active.0.max(self.active.1).min(self.tones);
+        (self.active.0.min(self.active.1).min(hi), hi)
+    }
+}
+
+/// The activation pattern of [`multitone_grid`]: `[symbol][position]`, `true` = tone on.
+/// Symbol `k` covers `[k·T, (k+1)·T)` from sample 0.
+pub fn multitone_grid_pattern(p: &MultitoneGridParams) -> Vec<Vec<bool>> {
+    let (lo, hi) = p.active_range();
+    let mut rng = Rng::new(p.seed);
+    let mut idx: Vec<usize> = (0..p.tones).collect();
+    (0..p.symbols())
+        .map(|_| {
+            let k = lo + (rng.next_u64() % (hi - lo + 1) as u64) as usize;
+            // Partial Fisher–Yates: the first k of a random permutation.
+            for i in 0..k {
+                let j = i + (rng.next_u64() % (p.tones - i) as u64) as usize;
+                idx.swap(i, j);
+            }
+            let mut row = vec![false; p.tones];
+            for &c in &idx[..k] {
+                row[c] = true;
+            }
+            row
+        })
+        .collect()
+}
+
+/// Parallel multitone on an orthogonal grid (see [`MultitoneGridParams`]): N continuous-phase
+/// tones `first_freq + offset + c·Br` (random initial phases), of which K are on in every
+/// symbol of length T = 1/Br; rectangular or smoothed on/off keying. The power is scaled for
+/// the mean K, so the output RMS is ≈ `amp`.
+pub fn multitone_grid(p: &MultitoneGridParams) -> Samples {
+    uncancelled(multitone_grid_impl(p, &Ticker::none()))
+}
+
+pub(crate) fn multitone_grid_impl(
+    p: &MultitoneGridParams,
+    t: &Ticker<'_>,
+) -> Result<Samples, Cancelled> {
+    let pattern = multitone_grid_pattern(p);
+    let mut rng = Rng::new(p.seed ^ 0x5eed_7013);
+    let phase0: Vec<f64> = (0..p.tones).map(|_| TAU * rng.uniform()).collect();
+    let (lo, hi) = p.active_range();
+    let k_mean = ((lo + hi) as f64 / 2.0).max(1.0);
+    let pw = k_mean * if p.complex { 1.0 } else { 0.5 };
+    let scale = p.amp / pw.sqrt();
+    let w = SMOOTH_RAMP;
+    let on = |k: usize, c: usize| f64::from(u8::from(pattern[k][c]));
+    // Ramp r(x) = ½(1 + sin(πx/w)) for x ∈ [−w/2, w/2] around a boundary.
+    let ramp = |x: f64| 0.5 * (1.0 + (PI * x / w).sin());
+    // Amplitude of position c at the fraction u of symbol k.
+    let amp_of = |k: usize, c: usize, u: f64| -> f64 {
+        match p.keying {
+            ToneKeying::Rect => on(k, c),
+            ToneKeying::Smooth if u < w / 2.0 && k > 0 => {
+                on(k - 1, c) + (on(k, c) - on(k - 1, c)) * ramp(u)
+            }
+            ToneKeying::Smooth if u > 1.0 - w / 2.0 && k + 1 < pattern.len() => {
+                on(k, c) + (on(k + 1, c) - on(k, c)) * ramp(u - 1.0)
+            }
+            ToneKeying::Smooth => on(k, c),
+        }
+    };
+    let out: Vec<Complex64> = (0..p.len)
+        .map(|i| {
+            t.tick(i)?;
+            let tb = i as f64 * p.baud / p.sample_rate;
+            let k = (tb.floor() as usize).min(pattern.len() - 1);
+            let u = tb - k as f64;
+            let mut s = Complex64::new(0.0, 0.0);
+            for (c, &ph) in phase0.iter().enumerate() {
+                let a = amp_of(k, c, u);
+                if a != 0.0 {
+                    let f = p.tone_freq(c);
+                    s +=
+                        Complex64::from_polar(a, TAU * (i as f64 * f / p.sample_rate).fract() + ph);
+                }
+            }
+            Ok(s * scale)
+        })
+        .collect::<Result<_, Cancelled>>()?;
+    Ok(to_samples(&out, p.complex))
+}
+
+fn to_samples(out: &[Complex64], complex: bool) -> Samples {
+    if complex {
         out.iter()
             .map(|v| Complex32::new(v.re as f32, v.im as f32))
             .collect::<Vec<_>>()
             .into()
     } else {
         out.iter().map(|v| v.re as f32).collect::<Vec<f32>>().into()
-    })
+    }
 }
 
 #[cfg(test)]
@@ -911,5 +1107,101 @@ mod tests {
         assert!(v[800].abs() < 1e-6 && v[1600].abs() < 1e-6);
         assert!(OfdmModulation::parse("pi/4-dqpsk").is_some());
         assert_eq!(OfdmModulation::parse("QAM-16"), Some(OfdmModulation::Qam16));
+    }
+
+    /// T-25: the pattern has K on per symbol (fixed or within A…B, every value used), is
+    /// reproducible from the seed and clamps K to N.
+    #[test]
+    fn multitone_pattern_counts() {
+        let mut p = MultitoneGridParams::example(2.0);
+        let pat = multitone_grid_pattern(&p);
+        assert_eq!(pat.len(), p.symbols());
+        assert!(pat.iter().all(|s| s.len() == 66));
+        let ks: Vec<usize> = pat
+            .iter()
+            .map(|s| s.iter().filter(|&&b| b).count())
+            .collect();
+        assert!(ks.iter().all(|k| (6..=9).contains(k)));
+        for k in 6..=9 {
+            assert!(ks.contains(&k), "K {k} never used");
+        }
+        assert_eq!(pat, multitone_grid_pattern(&p));
+        p.seed += 1;
+        assert_ne!(pat, multitone_grid_pattern(&p));
+        p.active = (4, 4);
+        assert!(
+            multitone_grid_pattern(&p)
+                .iter()
+                .all(|s| s.iter().filter(|&&b| b).count() == 4)
+        );
+        p.tones = 3;
+        p.active = (5, 7);
+        assert_eq!(p.active_range(), (3, 3));
+        assert!(
+            multitone_grid_pattern(&p)
+                .iter()
+                .all(|s| s.iter().all(|&b| b))
+        );
+    }
+
+    /// T-25: the tones of a symbol sit on the 1/T grid — the FFT of exactly one symbol has
+    /// its power on the bins of the pattern (rect keying, no noise).
+    #[test]
+    fn multitone_symbols_are_orthogonal() {
+        let p = MultitoneGridParams {
+            sample_rate: 8000.0,
+            tones: 16,
+            first_freq: 1000.0,
+            baud: 125.0,
+            active: (3, 5),
+            keying: ToneKeying::Rect,
+            offset_hz: 0.0,
+            len: 64 * 40,
+            amp: 0.25,
+            complex: true,
+            seed: 5,
+        };
+        let pat = multitone_grid_pattern(&p);
+        let Samples::Complex(z) = multitone_grid(&p) else {
+            panic!("I/Q expected")
+        };
+        // Power spectrum of 64 samples (plain DFT).
+        let dft = |x: &[Complex32]| -> Vec<f32> {
+            (0..64)
+                .map(|b| {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for (n, v) in x.iter().enumerate() {
+                        let ph = -TAU * (b * n) as f64 / 64.0;
+                        acc += Complex64::new(f64::from(v.re), f64::from(v.im))
+                            * Complex64::new(ph.cos(), ph.sin());
+                    }
+                    acc.norm_sqr() as f32
+                })
+                .collect()
+        };
+        for (k, row) in pat.iter().enumerate().take(40) {
+            let pw = dft(&z[k * 64..(k + 1) * 64]);
+            let total: f32 = pw.iter().sum();
+            // Bin of tone c: (1000 + 125·c) / 125 = 8 + c.
+            let on: f32 = (0..16).filter(|&c| row[c]).map(|c| pw[8 + c]).sum();
+            assert!(on > 0.999 * total, "symbol {k}: {on} of {total}");
+            for c in (0..16).filter(|&c| row[c]) {
+                assert!(pw[8 + c] > 0.1 * total / 5.0, "symbol {k} tone {c}");
+            }
+        }
+        // Smoothed keying: still mostly on the grid, but ramps leak a little.
+        let q = MultitoneGridParams {
+            keying: ToneKeying::Smooth,
+            ..p
+        };
+        let Samples::Complex(z) = multitone_grid(&q) else {
+            panic!()
+        };
+        let pw = dft(&z[640..704]);
+        let on: f32 = (0..16).filter(|&c| pat[10][c]).map(|c| pw[8 + c]).sum();
+        assert!(on > 0.8 * pw.iter().sum::<f32>());
+        assert_eq!(ToneKeying::parse("smooth"), Some(ToneKeying::Smooth));
+        assert_eq!(ToneKeying::parse("RECT"), Some(ToneKeying::Rect));
+        assert_eq!(ToneKeying::parse("x"), None);
     }
 }

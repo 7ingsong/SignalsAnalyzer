@@ -12,7 +12,8 @@
 //!
 //! * [`ofdm`]: OFDM with a cyclic prefix (N channels, LU/LG at Fd, per-channel modulation,
 //!   pilots, service symbols, frequency offset, any output SR) with presets for the §14
-//!   reference signals; [`pseudo_ofdm`]: MT-63-like tones without CP.
+//!   reference signals; [`pseudo_ofdm`]: MT-63-like tones without CP; [`multitone_grid`]:
+//!   on/off-keyed tones on an orthogonal grid (parallel multitone, T-25).
 //!
 //! All generators are deterministic: random content (noise, symbols) comes from a seeded
 //! [`Rng`] so tests are reproducible across platforms and crate versions.
@@ -27,7 +28,10 @@ use std::f64::consts::{PI, TAU};
 
 use sa_core::{Complex32, Samples};
 
-pub use ofdm::{OfdmModulation, OfdmParams, PseudoOfdmParams, ofdm, ofdm_data, pseudo_ofdm};
+pub use ofdm::{
+    MultitoneGridParams, OfdmModulation, OfdmParams, PseudoOfdmParams, SMOOTH_RAMP, ToneKeying,
+    multitone_grid, multitone_grid_pattern, ofdm, ofdm_data, pseudo_ofdm,
+};
 pub use progress::{Cancelled, Progress, no_progress};
 pub use rng::Rng;
 pub use spec::{GenError, GenKind, GenSpec, Generated, OfdmPreset, OfdmSpec, PulseKind, generate};

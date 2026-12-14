@@ -1318,9 +1318,31 @@ pub struct OfdmGenArgs {
     /// Frequency offset of the whole signal, Hz.
     #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
     offset: f64,
-    /// Pseudo-OFDM: number of tones.
+    /// Pseudo-OFDM: number of tones; multitone: number of grid positions N.
     #[arg(long, default_value_t = 64)]
     tones: usize,
+    /// Multitone: tones on per symbol, K (fixed) or A:B (random in A…B).
+    #[arg(long, default_value = "6:9")]
+    active: String,
+    /// Multitone: on/off keying, rect or smooth.
+    #[arg(long, default_value = "rect")]
+    keying: String,
+}
+
+/// `--active K` or `--active A:B`.
+fn parse_active(s: &str) -> Result<(usize, usize)> {
+    let n = |v: &str| {
+        v.trim()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("--active: expected K or A:B, got '{s}'"))
+    };
+    Ok(match s.split_once(':') {
+        Some((a, b)) => (n(a)?, n(b)?),
+        None => {
+            let k = n(s)?;
+            (k, k)
+        }
+    })
 }
 
 impl OfdmGenArgs {
@@ -1357,6 +1379,10 @@ impl OfdmGenArgs {
             sync_every: self.sync_every,
             offset: self.offset,
             tones: self.tones,
+            active: parse_active(&self.active)?,
+            keying: sa_gen::ToneKeying::parse(&self.keying).ok_or_else(|| {
+                anyhow::anyhow!("--keying: unknown '{}' (rect, smooth)", self.keying)
+            })?,
         })
     }
 }

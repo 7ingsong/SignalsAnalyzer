@@ -30,7 +30,9 @@
 //!    * Find CT and ADP for OFDM ([`crate::ofdm`], O-1…O-11) on [`CT_MAX_S`] s — for a wide
 //!      ([`CT_MIN_BW_HZ`]), Gaussian-like (kurtosis ≥ [`CT_MIN_KURTOSIS`]), line-less band;
 //!    * pseudo-OFDM ([`crate::ofdm::pseudo_ofdm`], O-35) — for a comb of at least 3 lines in
-//!      the band, or a Gaussian-like band without a CP structure.
+//!      the band, or a Gaussian-like band without a CP structure;
+//!    * Multitone grid ([`crate::multitone`], T-25, K-6) on the same fragment and under the
+//!      same condition — on/off-keyed tones on an orthogonal grid (OFDM without a CP).
 //! 4. **Rules** ([`rules`]): every class gets a *support* 0…1 from its defining evidence,
 //!    capped by how specific that evidence is (a class that rests on the absence of things —
 //!    noise-like, analog — never gets a high support).
@@ -329,6 +331,33 @@ pub struct PseudoSummary {
     pub seconds: f64,
 }
 
+/// Multitone grid summary (T-25, K-6).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MultitoneSummary {
+    /// What the tool sees.
+    pub verdict: crate::multitone::Verdict,
+    /// A confident grid.
+    pub confident: bool,
+    /// Its confidence, 0…1.
+    pub confidence: f64,
+    /// Br = 1/T, Bd.
+    pub br: f64,
+    /// Grid spacing 1/T, Hz.
+    pub spacing_hz: f64,
+    /// Grid positions in use (N).
+    pub positions: usize,
+    /// Lowest / highest active tone, Hz.
+    pub tones_hz: Option<(f64, f64)>,
+    /// Median tones on per symbol.
+    pub k_median: usize,
+    /// A constant K (K-of-N).
+    pub k_constant: Option<usize>,
+    /// On/off contrast, dB.
+    pub contrast_db: f64,
+    /// Seconds analysed.
+    pub seconds: f64,
+}
+
 /// What the tools said.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Tools {
@@ -342,6 +371,8 @@ pub struct Tools {
     pub find_ct: Option<CtSummary>,
     /// Pseudo-OFDM.
     pub pseudo: Option<PseudoSummary>,
+    /// Multitone grid (T-25).
+    pub multitone: Option<MultitoneSummary>,
     /// Tools not run, or failed: `tool: reason`.
     pub skipped: Vec<String>,
 }
@@ -947,12 +978,41 @@ pub fn classify(
                 &frag,
                 &psel,
                 &crate::ofdm::pseudo::PseudoParams::default(),
-                &stage(progress, 0.9, 0.98),
+                &stage(progress, 0.9, 0.94),
             ),
         )?;
         timings.push(Timing {
             stage: "pseudo_ofdm",
             ms: ms(t),
+        });
+        // K-6: the multitone grid on the same fragment.
+        let t = Instant::now();
+        let m = tool(
+            &mut tools.skipped,
+            "Multitone grid",
+            crate::multitone::multitone(
+                &frag,
+                &psel,
+                &crate::multitone::MultitoneParams::default(),
+                &stage(progress, 0.94, 0.98),
+            ),
+        )?;
+        timings.push(Timing {
+            stage: "multitone",
+            ms: ms(t),
+        });
+        tools.multitone = m.map(|m| MultitoneSummary {
+            verdict: m.verdict,
+            confident: m.confident,
+            confidence: m.confidence,
+            br: m.br,
+            spacing_hz: m.spacing_hz,
+            positions: m.positions,
+            tones_hz: m.active_band,
+            k_median: m.k_median,
+            k_constant: m.k_constant,
+            contrast_db: m.contrast_db,
+            seconds: psecs,
         });
         tools.pseudo = r.map(|r| PseudoSummary {
             spacing_hz: r.spacing_hz,
@@ -966,7 +1026,7 @@ pub fn classify(
     } else {
         tools
             .skipped
-            .push("pseudo-OFDM: not run (no comb, no noise-like band)".into());
+            .push("pseudo-OFDM, Multitone grid: not run (no comb, no noise-like band)".into());
     }
     // 4–5. Rules and confidence.
     let t = Instant::now();

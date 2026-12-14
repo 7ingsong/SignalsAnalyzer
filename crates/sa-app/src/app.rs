@@ -373,6 +373,8 @@ pub struct SaApp {
     startup_bits: bool,
     /// AOF windows (A-1…A-4).
     aofs: Vec<crate::aof_view::AofWin>,
+    /// Multitone grid windows (T-25).
+    multitones: Vec<crate::multitone_view::MultitoneWin>,
     /// FSK-2 / MFSK demodulator windows (D-1…D-14).
     fsks: Vec<crate::fsk_view::FskWin>,
     /// Bit viewers (D-30).
@@ -594,6 +596,7 @@ impl SaApp {
             startup_demod: opts.demod,
             startup_bits: false,
             aofs: Vec::new(),
+            multitones: Vec::new(),
             fsks: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
@@ -1450,6 +1453,19 @@ impl SaApp {
                         node.selection,
                         br,
                     ));
+                }
+            }
+            ViewAction::Multitone => {
+                if let Some(node) = self.graph.get(id) {
+                    self.next_win += 1;
+                    self.multitones
+                        .push(crate::multitone_view::MultitoneWin::new(
+                            self.next_win,
+                            id,
+                            short_title(&node.title),
+                            node.signal.clone(),
+                            node.selection,
+                        ));
                 }
             }
             ViewAction::FskDemod { levels, markers } => {
@@ -2978,6 +2994,29 @@ impl SaApp {
                 }
             }
         }
+        for (k, w) in self.multitones.iter_mut().enumerate() {
+            let mut open = w.open;
+            let resp = self.mdi.show(
+                ctx,
+                Id::unique(("multitone", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k, 0.9, 0.9),
+                [640.0, 420.0],
+                area,
+                false,
+                |ui| w.ui(ui),
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
+            );
+            w.open = open;
+        }
+        self.multitones
+            .retain(|w| w.open && self.graph.get(w.doc).is_some());
         let mut fsk_actions = Vec::new();
         for (k, w) in self.fsks.iter_mut().enumerate() {
             let mut open = w.open;
@@ -3379,6 +3418,7 @@ impl SaApp {
         self.phaseplanes.clear();
         self.harmonics.clear();
         self.aofs.clear();
+        self.multitones.clear();
         self.fsks.clear();
         self.bitwins.clear();
         self.ofdms.clear();
@@ -4136,6 +4176,15 @@ impl SaApp {
                     .map(|x| (x.id, x.doc.0))
                     .collect::<Vec<_>>(),
             );
+            w(
+                &mut h,
+                8,
+                &self
+                    .multitones
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
             h.finish()
         };
         if self.tint_sig == Some(sig) {
@@ -4185,6 +4234,11 @@ impl SaApp {
                     .map(|x| (Id::unique(("aof", x.id)), own(x.doc))),
             )
             .chain(
+                self.multitones
+                    .iter()
+                    .map(|x| (Id::unique(("multitone", x.id)), own(x.doc))),
+            )
+            .chain(
                 self.fsks
                     .iter()
                     .map(|x| (Id::unique(("fsk", x.id)), own(x.doc))),
@@ -4217,6 +4271,9 @@ impl SaApp {
         }
         for w in &self.aofs {
             tints.push((win("aof", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.multitones {
+            tints.push((win("multitone", w.id), self.doc_color(w.doc)));
         }
         for w in &self.fsks {
             tints.push((win("fsk", w.id), self.doc_color(w.doc)));
@@ -4470,6 +4527,7 @@ impl SaApp {
         self.phaseplanes.retain(|w| w.doc != id);
         self.harmonics.retain(|h| h.doc != id);
         self.aofs.retain(|w| w.doc != id);
+        self.multitones.retain(|w| w.doc != id);
         self.fsks.retain(|w| w.doc != id);
         self.ofdms.retain(|w| w.doc != id);
         self.results.retain(|r| r.doc != id);
@@ -5593,6 +5651,7 @@ impl eframe::App for SaApp {
                 .iter()
                 .any(|h| !h.is_settled() || h.is_computing())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
+            || self.multitones.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
             || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
@@ -5616,6 +5675,7 @@ impl eframe::App for SaApp {
                 && self.phaseplanes.iter().all(|w| w.is_settled())
                 && self.harmonics.iter().all(|h| h.is_settled())
                 && self.aofs.iter_mut().all(|w| w.is_settled())
+                && self.multitones.iter_mut().all(|w| w.is_settled())
                 && self.fsks.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())
