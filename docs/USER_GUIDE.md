@@ -1082,6 +1082,11 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 * **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
   PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
 
+* **After Auto the run goes on** (GitHub #26): when the step ends the window demodulates the
+  corrected signal (Corr-ON). A playing run continues from the symbol it was at, a paused one
+  resumes, NonStop keeps looping; without a run a new one starts. Press Auto again to keep
+  improving while it runs (Run to convergence works the same way). Break starts nothing.
+
 The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
 to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
 

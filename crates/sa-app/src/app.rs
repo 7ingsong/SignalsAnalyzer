@@ -52,6 +52,8 @@ mod pp40_tester_tests;
 mod pp40_tests;
 #[cfg(test)]
 mod pp46t_tester_tests;
+#[cfg(test)]
+mod pp49_tests;
 mod session;
 mod tours;
 #[cfg(test)]
@@ -1820,26 +1822,11 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Isd { win, session, view })) => {
-                    let mut more = false;
-                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
-                        w.isd.busy = false;
-                        w.isd.error = None;
-                        w.isd.session = Some(*session);
-                        w.isd.view = *view;
-                        // The upper graph shows the corrector's output (until Mode, N,
-                        // Blocks or the time bar change, P-36).
-                        w.show_corr = true;
-                        w.isd.generation += 1;
-                        w.tex_dirty();
-                        // Screenshot mode: further single steps, then Start.
-                        if w.isd_more_steps > 0 {
-                            w.isd_more_steps -= 1;
-                            more = true;
-                        } else if w.start_after_isd {
-                            w.start_after_isd = false;
-                            w.press_start();
-                        }
-                    }
+                    let more = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win)
+                        .is_some_and(|w| w.isd_done(*session, *view));
                     if more {
                         self.start_isd(win, crate::loader::IsdTask::Step);
                     }
@@ -2177,10 +2164,7 @@ impl SaApp {
                 WinJob::PpSpectrum => p.sp_computing = false,
                 WinJob::PpPreview => p.preview_failed(msg.clone()),
                 WinJob::PpQuality => p.quality_failed(msg.clone()),
-                WinJob::Isd => {
-                    p.isd.busy = false;
-                    p.isd.error = msg.clone();
-                }
+                WinJob::Isd => p.isd_failed(msg.clone()),
                 _ => {}
             }
         }

@@ -342,6 +342,12 @@ pub struct PhasePlaneWin {
     pub isd_more_steps: usize,
     /// Screenshot mode: press `Start` once the ISD job sequence ends.
     pub start_after_isd: bool,
+    /// `Auto` / `Run to convergence` was pressed (GitHub #26, P-49): the run goes on with
+    /// the corrected signal when the corrector's job ends ([`Self::isd_done`]).
+    pub run_after_auto: bool,
+    /// Playback position the run asked for by [`Self::isd_done`] resumes at when its
+    /// result arrives (`None`: from the beginning).
+    resume_pos: Option<f64>,
     /// The document's Br (ADP / measured) or the session's last measured Br agrees with the
     /// BR field (for [`Self::isd_hint`]).
     pub clock_known: bool,
@@ -649,6 +655,8 @@ impl PhasePlaneWin {
             result_isd: None,
             isd_more_steps: 0,
             start_after_isd: false,
+            run_after_auto: false,
+            resume_pos: None,
             clock_known: false,
             session_br: None,
             paused: false,
@@ -742,11 +750,106 @@ impl PhasePlaneWin {
         self.track_run = true;
         self.stopped_at = None;
         self.paused = false;
+        self.resume_pos = None;
         if self.life {
             self.playing = true;
             self.pos = 0.0;
             self.erase_from = 0;
         }
+    }
+
+    /// `Auto` (`steps` = 1) or `More ▾ ▸ Run to convergence` (`steps` > 1): corrector steps
+    /// from the current taps (a new session with the window's parameters when there is
+    /// none). When the job ends the run goes on with the corrected signal
+    /// ([`Self::isd_done`], GitHub #26, P-49). A running playback keeps going on the signal
+    /// shown until then.
+    pub fn press_auto(&mut self, steps: usize, actions: &mut Vec<PpAction>) {
+        let (params, changed) = self.isd_session_params();
+        let has = self.isd.session.is_some();
+        if let Some(s) = self.isd.session.as_mut() {
+            if changed {
+                s.set_mode(params.am, params.xn, params.degree, params.improved);
+            }
+            s.set_taps(params.taps);
+            s.set_blocks(params.blocks);
+        }
+        // No run to go on: the plane shows the training symbols while the step runs (as
+        // before GitHub #26); a running playback stays on the plane.
+        if !(self.playing || self.track_run) {
+            self.isd.show = true;
+        }
+        self.run_after_auto = true;
+        actions.push(PpAction::Isd(match (has, steps) {
+            (true, 0 | 1) => IsdTask::Step,
+            (false, 0 | 1) => IsdTask::NewStep(params),
+            (true, n) => IsdTask::Auto(n),
+            (false, n) => IsdTask::NewAuto(params, n),
+        }));
+    }
+
+    /// Parameters of a new corrector session (Carrier / BR of the corrector, the window's
+    /// n-Ary, RRC, constellation and the panel's settings) and whether the panel's mode
+    /// differs from the session's.
+    fn isd_session_params(&self) -> (IsdParams, bool) {
+        let mut params = self.isd.params;
+        (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
+        params.kind = self.params.kind;
+        params.n_ary = self.params.n_ary;
+        params.rrc = self.params.rrc;
+        if !params.am && !params.xn {
+            params.am = true;
+        }
+        let changed = self.isd.session.as_ref().is_some_and(|s| {
+            let q = s.params();
+            q.am != params.am
+                || q.xn != params.xn
+                || q.degree != params.degree
+                || q.improved != params.improved
+        });
+        (params, changed)
+    }
+
+    /// A corrector job ended with `session` and its display data. Returns `true` when the
+    /// screenshot mode wants one more step. After `Auto` (GitHub #26, P-49) the run goes on
+    /// with the corrected signal (Corr-ON): a `Start` run that was playing continues from its
+    /// position (a run on a `Run segment` part from the beginning: the corrected signal
+    /// covers the selection), else a new run starts. Speed, NonStop and Life keep their
+    /// settings; a paused run resumes.
+    pub fn isd_done(&mut self, session: IsdSession, view: IsdView) -> bool {
+        self.isd.busy = false;
+        self.isd.error = None;
+        self.isd.session = Some(session);
+        self.isd.view = view;
+        // The upper graph shows the corrector's output (until Mode, N, Blocks or the time
+        // bar change, P-36).
+        self.show_corr = true;
+        self.isd.generation += 1;
+        self.tex_dirty();
+        // Screenshot mode: further single steps, then Start.
+        if self.isd_more_steps > 0 {
+            self.isd_more_steps -= 1;
+            return true;
+        }
+        if self.start_after_isd {
+            self.start_after_isd = false;
+            self.press_start();
+        } else if std::mem::take(&mut self.run_after_auto) {
+            let keep = (self.life && self.playing && self.result_seg.is_none()).then_some(self.pos);
+            self.press_start();
+            if let Some(p) = keep {
+                // The old constellation stays at the position until the new result comes.
+                self.pos = p;
+                self.resume_pos = Some(p);
+            }
+        }
+        false
+    }
+
+    /// A corrector job failed or was stopped: no run follows it.
+    pub fn isd_failed(&mut self, msg: Option<String>) {
+        self.isd.busy = false;
+        self.isd.error = msg;
+        self.run_after_auto = false;
     }
 
     /// The "try the ISD corrector" hint for the shown result
@@ -770,6 +873,12 @@ impl PhasePlaneWin {
         q == self.params && self.result_isd == self.corr_on() && self.result_seg == self.segment
     }
 
+    /// The shown result is the demodulation of the corrected signal of the corrector's last
+    /// step (Corr-ON).
+    pub fn shows_corrected(&self) -> bool {
+        self.result_isd.is_some() && self.result_isd == self.corr_on()
+    }
+
     /// The shown result is the demodulation of the current parameters and signal (tours,
     /// X-1).
     pub fn result_is_current(&self) -> bool {
@@ -784,6 +893,9 @@ impl PhasePlaneWin {
         self.restart_on_result = false;
         self.playing = false;
         self.paused = false;
+        self.resume_pos = None;
+        // Break also drops the run a pending `Auto` would start (GitHub #26).
+        self.run_after_auto = false;
         if self.computing {
             self.computing = false;
             actions.push(PpAction::CancelDemod);
@@ -847,7 +959,9 @@ impl PhasePlaneWin {
         if self.restart_on_result && !self.dirty && current {
             self.restart_on_result = false;
             if self.playing {
-                self.pos = 0.0;
+                // After `Auto` the run goes on where it was (GitHub #26).
+                let n = self.result.as_ref().map_or(0, |r| r.symbols.len());
+                self.pos = self.resume_pos.take().map_or(0.0, |p| p.min(n as f64));
                 self.erase_from = 0;
             }
         }
@@ -1456,21 +1570,7 @@ impl PhasePlaneWin {
     fn isd_block(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
         let busy = self.isd.busy;
         let has = self.isd.session.is_some();
-        let mut params = self.isd.params;
-        (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
-        params.kind = self.params.kind;
-        params.n_ary = self.params.n_ary;
-        params.rrc = self.params.rrc;
-        if !params.am && !params.xn {
-            params.am = true;
-        }
-        let changed = self.isd.session.as_ref().is_some_and(|s| {
-            let q = s.params();
-            q.am != params.am
-                || q.xn != params.xn
-                || q.degree != params.degree
-                || q.improved != params.improved
-        });
+        let (params, _) = self.isd_session_params();
         // Carrier, Br, RRC, training or the constellation need a new session (Reset).
         let stale = self
             .isd
@@ -1532,13 +1632,6 @@ impl PhasePlaneWin {
                         }
                     })
                     .on_hover_text("More blocks: more accurate (and slower)");
-                    let apply = |s: &mut IsdSession| {
-                        if changed {
-                            s.set_mode(params.am, params.xn, params.degree, params.improved);
-                        }
-                        s.set_taps(params.taps);
-                        s.set_blocks(params.blocks);
-                    };
                     let auto = ui
                         .add_enabled(
                             run_ok,
@@ -1546,23 +1639,18 @@ impl PhasePlaneWin {
                         )
                         .on_hover_text(
                             "One correction step from the current taps; repeat to keep \
-                             improving. A step that lowers the MER is rolled back. Then Start \
-                             demodulates the corrected signal (Corr-ON).",
+                             improving. A step that lowers the MER is rolled back. After the \
+                             step the run goes on with the corrected signal (Corr-ON): a \
+                             playing Start run continues from where it is (a paused one \
+                             resumes), otherwise a new run starts, so the constellation shows \
+                             whether it got better. Break stops it.",
                         )
                         .on_disabled_hover_text(
                             "Press Reset to apply the changed carrier / Br / RRC / constellation",
                         );
                     crate::tour::anchor(ui, "pp:isd", auto.rect);
                     if auto.clicked() {
-                        if let Some(s) = self.isd.session.as_mut() {
-                            apply(s);
-                        }
-                        self.isd.show = true;
-                        actions.push(PpAction::Isd(if has {
-                            IsdTask::Step
-                        } else {
-                            IsdTask::NewStep(params)
-                        }));
+                        self.press_auto(1, actions);
                     }
                     if ui
                         .add_enabled(
@@ -1616,17 +1704,13 @@ impl PhasePlaneWin {
                         );
                         if ui
                             .add_enabled(run_ok, egui::Button::new("Run to convergence"))
+                            .on_hover_text(
+                                "Up to 40 steps; then the run goes on with the corrected \
+                                 signal, as after Auto",
+                            )
                             .clicked()
                         {
-                            if let Some(s) = self.isd.session.as_mut() {
-                                apply(s);
-                            }
-                            self.isd.show = true;
-                            actions.push(PpAction::Isd(if has {
-                                IsdTask::Auto(40)
-                            } else {
-                                IsdTask::NewAuto(params, 40)
-                            }));
+                            self.press_auto(40, actions);
                             ui.close();
                         }
                         ui.checkbox(&mut self.isd.show, "Plane shows the training symbols");
@@ -1677,13 +1761,11 @@ impl PhasePlaneWin {
             text.push('\n');
         }
         if self.corr_on().is_some() {
-            text.push_str(
-                if self.result_isd.is_some() && self.result_isd == self.corr_on() {
-                    "Constellation: the corrected signal\n"
-                } else {
-                    "Corr-ON: Start demodulates the corrected signal\n"
-                },
-            );
+            text.push_str(if self.shows_corrected() {
+                "Constellation: the corrected signal\n"
+            } else {
+                "Corr-ON: Start demodulates the corrected signal\n"
+            });
         }
         if !self.angle_marks.is_empty() {
             text.push_str("No.  angle   diff\n");
