@@ -100,6 +100,7 @@
 
 pub mod bits;
 pub mod constellation;
+pub mod equalizer;
 
 use std::f64::consts::TAU;
 
@@ -112,6 +113,7 @@ use serde::{Deserialize, Serialize};
 
 pub use bits::BitFormat;
 pub use constellation::{Constellation, ConstellationKind, MAX_N_ARY};
+pub use equalizer::{EqMode, EqParams, EqReport, EqSnapshot, Equalizer};
 
 use crate::measure::selection_range;
 use crate::ops::OpError;
@@ -227,6 +229,8 @@ pub struct DemodParams {
     pub max_symbols: usize,
     /// Symbols with a stored trajectory (8 points each).
     pub trajectory_symbols: usize,
+    /// Adaptive equalizer (P-35 stage 1, P-46; [`equalizer`]); off in older sessions.
+    pub eq: EqParams,
 }
 
 impl Default for DemodParams {
@@ -247,6 +251,7 @@ impl Default for DemodParams {
             non_stop: false,
             max_symbols: DEFAULT_MAX_SYMBOLS,
             trajectory_symbols: DEFAULT_TRAJECTORY_SYMBOLS,
+            eq: EqParams::default(),
         }
     }
 }
@@ -272,7 +277,23 @@ impl DemodParams {
                 (1.0 + a) * self.br / 2.0
             ));
         }
+        if let Some(why) = self.eq_unavailable() {
+            w.push(format!("Equalizer off: {why}"));
+        }
         w
+    }
+
+    /// Why the equalizer cannot run with these parameters (`None`: it runs when enabled).
+    pub fn eq_unavailable(&self) -> Option<&'static str> {
+        if !self.eq.enabled {
+            None
+        } else if self.constellation().is_unmodulated() {
+            Some("n-Ary 1 makes no decisions")
+        } else if self.offset == OffsetMode::On {
+            Some("not available in the OQPSK offset mode")
+        } else {
+            None
+        }
     }
 
     /// Check the parameters against a signal.
@@ -302,6 +323,7 @@ impl DemodParams {
         {
             return Err("RRC α must be in (0, 1]".into());
         }
+        self.eq.check()?;
         Ok(())
     }
 }
@@ -985,6 +1007,18 @@ pub struct SymbolSync {
     /// Symbols that were not digital silence (the lock metrics and statistics use only
     /// those).
     active: usize,
+    /// The adaptive equalizer ([`equalizer`]), when enabled and available.
+    eq: Option<Equalizer>,
+    /// Equalizer outputs so far (all passes; its symbol number for the statistics).
+    eq_out: usize,
+    /// Before / after MER fit of the equalizer.
+    eq_fit: equalizer::EqFit,
+    /// Tap snapshots and their current interval.
+    eq_snaps: Vec<EqSnapshot>,
+    eq_every: usize,
+    /// Stored symbol of the first switch to LMS and of the last divergence reset.
+    eq_lms_from: Option<usize>,
+    eq_last_reset: Option<usize>,
 }
 
 impl SymbolSync {
@@ -994,6 +1028,8 @@ impl SymbolSync {
         let sps = out_rate / p.br;
         let c = p.constellation();
         let near_r2 = (c.min_distance() / 4.0).powi(2);
+        let eq = (p.eq.enabled && p.eq_unavailable().is_none())
+            .then(|| Equalizer::new(p.eq.taps, p.eq.mu, &c));
         let mut s = SymbolSync {
             p: *p,
             c,
@@ -1040,6 +1076,13 @@ impl SymbolSync {
             period_sum: (0.0, 0),
             rot: (p.phase_offset_deg.to_radians()) as f32,
             active: 0,
+            eq,
+            eq_out: 0,
+            eq_fit: equalizer::EqFit::default(),
+            eq_snaps: Vec::new(),
+            eq_every: equalizer::EQ_SNAPSHOT_EVERY,
+            eq_lms_from: None,
+            eq_last_reset: None,
         };
         s.reset_loops();
         s
@@ -1079,6 +1122,9 @@ impl SymbolSync {
         self.err_w = Ema::new(256.0);
         self.ac_mean = (Ema::new(256.0), Ema::new(256.0));
         self.ac_s = Ema::new(256.0);
+        if let Some(e) = &mut self.eq {
+            e.reset();
+        }
     }
 
     /// Start a new pass over the fragment (buffer cleared; loops reset if NonStop).
@@ -1090,6 +1136,10 @@ impl SymbolSync {
         self.t_next = self.sps * (1.0 + ph);
         self.t_prev = None;
         self.prev_ok = false;
+        // The equalizer's delay line starts empty (the record starts again).
+        if let Some(e) = &mut self.eq {
+            e.clear();
+        }
         if self.p.non_stop && self.count > 0 && self.count <= self.p.max_symbols {
             // AutoReset: the tracked values step back to the entered ones (the value before
             // the reset at the same symbol, so the record shows a step, not a ramp).
@@ -1153,6 +1203,7 @@ impl SymbolSync {
             self.run_afc();
         }
         self.run();
+        self.eq_flush();
     }
 
     fn run_afc(&mut self) {
@@ -1458,9 +1509,18 @@ impl SymbolSync {
             if !reach.is_finite() || reach >= (self.base + self.buf.len()) as f64 {
                 break;
             }
-            self.step();
+            if self.eq.is_some() {
+                self.step_eq();
+            } else {
+                self.step();
+            }
             // Drop samples that are no longer needed.
-            let keep_from = (self.t_prev.unwrap_or(self.t_next) - 3.0).max(0.0) as usize;
+            // The equalizer's trajectory reaches `Taps` symbols back.
+            let span = self
+                .eq
+                .as_ref()
+                .map_or(0.0, |e| (e.len() + 2) as f64 * self.sps);
+            let keep_from = (self.t_prev.unwrap_or(self.t_next) - 3.0 - span).max(0.0) as usize;
             if keep_from > self.base + 8192 {
                 let k = keep_from - self.base;
                 self.buf.drain(..k);
@@ -1472,6 +1532,84 @@ impl SymbolSync {
     fn step(&mut self) {
         let sps = self.sps;
         let t = self.t_next;
+        let (s, m, silent) = self.strobe(t);
+        let rot = self.rotor(self.theta);
+        let mut z = s * rot;
+        let mq = if self.offset() {
+            let mq = self.at(t + sps / 2.0);
+            let rq = self.rotor(self.theta + self.omega / 2.0);
+            z = Complex32::new(z.re, (mq * rq).im);
+            mq
+        } else {
+            Complex32::new(0.0, 0.0)
+        };
+        let pll = self.pll_on();
+        let idx = self.c.decide(z);
+        let a = self.c.point(idx);
+        let e_c = if pll {
+            let v = z * a.conj();
+            v.im.atan2(v.re)
+        } else {
+            0.0
+        };
+        // Lock metrics: the "wrong" sample (half a symbol off) for the clock indicator.
+        let zw = if self.offset() {
+            let rq = self.rotor(self.theta - self.omega / 2.0);
+            Complex32::new((m * rq).re, z.im)
+        } else {
+            m * self.rotor(self.theta - self.omega / 2.0)
+        };
+        self.lock_metrics(z, zw, a, e_c, silent, self.count);
+        self.carrier_update(e_c);
+        // AGC: constant modulus for PSK; decision-directed for QAM (the per-symbol power of
+        // QAM varies with the data and would jitter the gain: ≈ −31 dB of MER at Medium).
+        let e_g = if self.c.kind().is_qam() && pll {
+            // Decision-directed plus a slow decision-free power anchor: the decision-directed
+            // term alone has a false equilibrium at half amplitude (QAM-16's outer points fall
+            // into the inner decision regions: e = 0.2 − 0.4k = 0 at k = ½), where a level
+            // step or a loud preamble would leave it as a "QPSK".
+            f64::from(a.norm_sqr() - (z * a.conj()).re)
+                + QAM_AGC_ANCHOR * (1.0 - f64::from(z.norm_sqr()))
+        } else {
+            1.0 - f64::from(z.norm_sqr())
+        };
+        self.agc_update(e_g, f64::from(z.norm_sqr()), silent);
+        let (e_t, v) = self.clock_update((s, m, mq), rot, silent);
+        if self.count >= self.stats_from {
+            self.period_sum.0 += v;
+            self.period_sum.1 += 1;
+        }
+        // Trajectory between the previous strobe and this one.
+        if self.symbols.len() < self.p.trajectory_symbols && self.symbols.len() < self.p.max_symbols
+        {
+            let tp = self.t_prev.unwrap_or(t - sps);
+            for j in 0..TRAJ_PTS {
+                let tt = tp + (t - tp) * j as f64 / TRAJ_PTS as f64;
+                self.trajectory.push(self.at(tt) * rot * self.tune());
+            }
+        }
+        if let Some(h) = &mut self.halves
+            && self.count < self.halves_limit
+        {
+            h.push(m);
+            h.push(s);
+        }
+        if self.symbols.len() < self.p.max_symbols {
+            self.symbols.push(Symbol {
+                z: z * self.tune(),
+                index: idx as u8,
+                phase_err: e_c,
+                timing_err: e_t as f32,
+                freq_hz: self.tracked().carrier_hz as f32,
+            });
+        }
+        self.advance(t, s, mq, v);
+    }
+
+    /// The strobe and the half-symbol sample before it at `t` (non-finite values as 0),
+    /// whether they are digital silence; counts the active symbols and sets the initial AGC.
+    fn strobe(&mut self, t: f64) -> (Complex32, Complex32, bool) {
+        let sps = self.sps;
         let finite = |v: Complex32| {
             if v.is_finite() {
                 v
@@ -1503,32 +1641,21 @@ impl SymbolSync {
             self.gain = if p > 0.0 { 1.0 / p.sqrt() } else { 1.0 };
             self.gain_init = true;
         }
-        let rot = self.rotor(self.theta);
-        let mut z = s * rot;
-        let mq = if self.offset() {
-            let mq = self.at(t + sps / 2.0);
-            let rq = self.rotor(self.theta + self.omega / 2.0);
-            z = Complex32::new(z.re, (mq * rq).im);
-            mq
-        } else {
-            Complex32::new(0.0, 0.0)
-        };
+        (s, m, silent)
+    }
+
+    /// Lock metrics and statistics of output symbol `n` (`z` derotated, `zw` the "wrong"
+    /// sample half a symbol off, `a` the decision, `e_c` the carrier phase error).
+    fn lock_metrics(
+        &mut self,
+        z: Complex32,
+        zw: Complex32,
+        a: Complex32,
+        e_c: f32,
+        silent: bool,
+        n: usize,
+    ) {
         let pll = self.pll_on();
-        let idx = self.c.decide(z);
-        let a = self.c.point(idx);
-        let e_c = if pll {
-            let v = z * a.conj();
-            v.im.atan2(v.re)
-        } else {
-            0.0
-        };
-        // Lock metrics: the "wrong" sample (half a symbol off) for the clock indicator.
-        let zw = if self.offset() {
-            let rq = self.rotor(self.theta - self.omega / 2.0);
-            Complex32::new((m * rq).re, z.im)
-        } else {
-            m * self.rotor(self.theta - self.omega / 2.0)
-        };
         let ew = (zw - self.c.point(self.c.decide(zw))).norm_sqr();
         let es = (z - a).norm_sqr();
         if !silent {
@@ -1542,13 +1669,13 @@ impl SymbolSync {
                 let sym = f64::from(self.c.symmetry());
                 self.lock_c.add((sym * f64::from(e_c)).cos());
             }
-            if self.count >= self.stats_from {
+            if n >= self.stats_from {
                 let r2 = f64::from(z.norm_sqr());
                 self.moments.0 += r2;
                 self.moments.1 += r2 * r2;
                 self.moments.2 += 1;
             }
-            if self.count >= self.stats_from && pll {
+            if n >= self.stats_from && pll {
                 self.sums.0 += f64::from(es);
                 self.sums.1 += f64::from(a.norm_sqr());
                 self.sums.2 += 1;
@@ -1557,8 +1684,11 @@ impl SymbolSync {
                 }
             }
         }
-        // Carrier loop.
-        if pll {
+    }
+
+    /// Carrier loop.
+    fn carrier_update(&mut self, e_c: f32) {
+        if self.pll_on() {
             let e = f64::from(e_c);
             self.theta += self.omega + self.kc.0 * e;
             self.omega += self.kc.1 * e;
@@ -1566,25 +1696,17 @@ impl SymbolSync {
                 self.theta = self.theta.rem_euclid(TAU);
             }
         }
-        // AGC: constant modulus for PSK; decision-directed for QAM (the per-symbol power of
-        // QAM varies with the data and would jitter the gain: ≈ −31 dB of MER at Medium).
-        let e_g = if self.c.kind().is_qam() && pll {
-            // Decision-directed plus a slow decision-free power anchor: the decision-directed
-            // term alone has a false equilibrium at half amplitude (QAM-16's outer points fall
-            // into the inner decision regions: e = 0.2 − 0.4k = 0 at k = ½), where a level
-            // step or a loud preamble would leave it as a "QPSK".
-            f64::from(a.norm_sqr() - (z * a.conj()).re)
-                + QAM_AGC_ANCHOR * (1.0 - f64::from(z.norm_sqr()))
-        } else {
-            1.0 - f64::from(z.norm_sqr())
-        };
+    }
+
+    /// AGC step with error `e_g`; `power` is the symbol power the watchdog watches.
+    fn agc_update(&mut self, e_g: f64, power: f64, silent: bool) {
         if !silent {
             let g = 1.0 + self.agc_step * e_g;
             self.gain *= g.clamp(0.5, 2.0);
             // Power watchdog: a level step (or a loud preamble that set the initial gain)
             // leaves the mean power far from 1; re-normalize the gain from power at once
             // instead of waiting for the slow loop.
-            self.power.add(f64::from(z.norm_sqr()));
+            self.power.add(power);
             self.power_n += 1;
             if self.power_n >= POWER_WATCH_SYMBOLS
                 && !(POWER_WATCH_LOW..=POWER_WATCH_HIGH).contains(&self.power.v)
@@ -1598,7 +1720,16 @@ impl SymbolSync {
             }
             self.gain = self.gain.clamp(1.0 / MAX_GAIN, MAX_GAIN);
         }
-        // Clock loop.
+    }
+
+    /// Clock loop on the strobe `s`, the half-symbol sample `m` before it and (OQPSK) `mq`
+    /// after it; `rot` the rotor of the strobe. Returns `(timing error, period correction)`.
+    fn clock_update(
+        &mut self,
+        (s, m, mq): (Complex32, Complex32, Complex32),
+        rot: Complex32,
+        silent: bool,
+    ) -> (f64, f64) {
         let mut e_t = 0.0f64;
         let mut v = 0.0;
         if self.p.clock_recovery && self.prev_ok {
@@ -1630,34 +1761,13 @@ impl SymbolSync {
             self.integ = self.integ.clamp(-0.05, 0.05);
             v = (self.kt.0 * e_t + self.integ).clamp(-0.25, 0.25);
         }
-        if self.count >= self.stats_from {
-            self.period_sum.0 += v;
-            self.period_sum.1 += 1;
-        }
-        // Trajectory between the previous strobe and this one.
-        if self.symbols.len() < self.p.trajectory_symbols && self.symbols.len() < self.p.max_symbols
-        {
-            let tp = self.t_prev.unwrap_or(t - sps);
-            for j in 0..TRAJ_PTS {
-                let tt = tp + (t - tp) * j as f64 / TRAJ_PTS as f64;
-                self.trajectory.push(self.at(tt) * rot * self.tune());
-            }
-        }
-        if let Some(h) = &mut self.halves
-            && self.count < self.halves_limit
-        {
-            h.push(m);
-            h.push(s);
-        }
-        if self.symbols.len() < self.p.max_symbols {
-            self.symbols.push(Symbol {
-                z: z * self.tune(),
-                index: idx as u8,
-                phase_err: e_c,
-                timing_err: e_t as f32,
-                freq_hz: self.tracked().carrier_hz as f32,
-            });
-        }
+        (e_t, v)
+    }
+
+    /// After a strobe: count it, shift the loop gears, record the tracked values and move
+    /// to the next strobe (period correction `v`).
+    fn advance(&mut self, t: f64, s: Complex32, mq: Complex32, v: f64) {
+        let sps = self.sps;
         self.count += 1;
         if self.count <= self.fast_until && self.count >= self.fast_until / 2 {
             self.gear();
@@ -1676,6 +1786,212 @@ impl SymbolSync {
         } else {
             t + sps
         };
+    }
+
+    /// One strobe with the equalizer on ([`equalizer`]): the gain-normalized strobe enters
+    /// the delay line, the symbol `D` strobes back leaves it equalized ([`Self::eq_emit`]);
+    /// the AGC normalizes the input power, the clock loop runs on the raw strobes as without
+    /// the equalizer.
+    fn step_eq(&mut self) {
+        let t = self.t_next;
+        let (s, m, silent) = self.strobe(t);
+        let g = self.gain;
+        let c64 = |v: Complex32| C64::new(f64::from(v.re) * g, f64::from(v.im) * g);
+        let (x, xm) = (c64(s), c64(m));
+        let Some(eq) = self.eq.as_mut() else {
+            // Not reached (dispatched only with the equalizer on): move on.
+            return self.advance(t, s, Complex32::new(0.0, 0.0), 0.0);
+        };
+        eq.push(equalizer::EqTap {
+            x,
+            xm,
+            silent,
+            t,
+            e_t: 0.0,
+            real: true,
+        });
+        let d = eq.delay();
+        if eq.entry(d).is_some_and(|e| e.real) {
+            self.eq_emit(true);
+        }
+        // Input power AGC, slowed down: the per-symbol power of QAM (and of ISI) varies with
+        // the data and would jitter the gain; the equalizer owns the output gain.
+        let p = x.norm_sqr();
+        self.agc_update(equalizer::EQ_AGC_SLOW * (1.0 - p), p, silent);
+        let rot = self.rotor(self.theta);
+        let mq = Complex32::new(0.0, 0.0);
+        let (e_t, v) = self.clock_update((s, m, mq), rot, silent);
+        if let Some(e) = self.eq.as_mut().and_then(|e| e.newest_mut()) {
+            e.e_t = e_t as f32;
+        }
+        if self.count >= self.stats_from {
+            self.period_sum.0 += v;
+            self.period_sum.1 += 1;
+        }
+        if let Some(h) = &mut self.halves
+            && self.count < self.halves_limit
+        {
+            h.push(m);
+            h.push(s);
+        }
+        self.advance(t, s, mq, v);
+    }
+
+    /// Output the symbol at the equalizer's centre tap: derotate, decide, run the carrier
+    /// loop and the lock metrics, adapt the taps (`adapt`; not for the end-of-pass padding),
+    /// store the symbol, its equalized trajectory and the tap snapshots.
+    fn eq_emit(&mut self, adapt: bool) {
+        let Some(eq) = self.eq.as_ref() else {
+            return;
+        };
+        let sps = self.sps;
+        let d = eq.delay();
+        let Some(c) = eq.entry(d).copied() else {
+            return;
+        };
+        let t_prev = eq.entry(d + 1).filter(|e| e.real).map(|e| e.t);
+        let (y, yw) = eq.output();
+        // The input at the main tap (the before fit): the centre, unless the CMA settled on
+        // another delay.
+        let u = eq.entry(eq.main_tap()).map_or(c.x, |e| e.x);
+        let to32 = |v: C64| Complex32::new(v.re as f32, v.im as f32);
+        let rot = C64::from_polar(1.0, -self.theta);
+        let z = to32(y * rot);
+        let zw = to32(yw * C64::from_polar(1.0, -(self.theta - self.omega / 2.0)));
+        let idx = self.c.decide(z);
+        let a = self.c.point(idx);
+        let e_c = {
+            let v = z * a.conj();
+            v.im.atan2(v.re)
+        };
+        let n = self.eq_out;
+        self.lock_metrics(z, zw, a, e_c, c.silent, n);
+        self.carrier_update(e_c);
+        if n >= self.stats_from && !c.silent {
+            self.eq_fit.add(a, u * rot, z);
+        }
+        let stored = self.symbols.len();
+        // The snapshot holds the taps that made this symbol.
+        if stored < self.p.max_symbols && stored.is_multiple_of(self.eq_every) {
+            self.eq_snapshot(stored);
+        }
+        if let Some(eq) = self.eq.as_mut()
+            && adapt
+            && !c.silent
+        {
+            let was = eq.mode();
+            if eq.adapt(y, rot, a) {
+                self.eq_last_reset = Some(stored);
+            } else if was == EqMode::Cma && eq.mode() == EqMode::Lms && self.eq_lms_from.is_none() {
+                self.eq_lms_from = Some(stored);
+            }
+        }
+        if stored < self.p.trajectory_symbols && stored < self.p.max_symbols {
+            // The equalized matched-filter output between the previous strobe and this one:
+            // y(τ) = Σ_i w_i·g·x(τ + (D − i)·T).
+            let tp = t_prev.unwrap_or(c.t - sps);
+            let g = self.gain;
+            let w: Vec<(usize, C64)> = {
+                let eq = self.eq.as_ref().map_or(&[][..], |e| e.taps64());
+                let wmax = eq.iter().map(|w| w.norm_sqr()).fold(0.0, f64::max);
+                eq.iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, w)| w.norm_sqr() >= 1e-4 * wmax)
+                    .collect()
+            };
+            let tune = self.tune();
+            for j in 0..TRAJ_PTS {
+                let tt = tp + (c.t - tp) * j as f64 / TRAJ_PTS as f64;
+                let mut v = C64::new(0.0, 0.0);
+                for &(i, wi) in &w {
+                    let x = self.at(tt + (d as f64 - i as f64) * sps);
+                    v += wi * C64::new(f64::from(x.re), f64::from(x.im));
+                }
+                self.trajectory.push(to32(v * rot * g) * tune);
+            }
+        }
+        if stored < self.p.max_symbols {
+            self.symbols.push(Symbol {
+                z: z * self.tune(),
+                index: idx as u8,
+                phase_err: e_c,
+                timing_err: c.e_t,
+                freq_hz: self.tracked().carrier_hz as f32,
+            });
+        }
+        self.eq_out += 1;
+    }
+
+    /// Record the taps at stored symbol `n`; beyond [`equalizer::EQ_MAX_SNAPSHOTS`] every
+    /// other snapshot is dropped and the interval doubles.
+    fn eq_snapshot(&mut self, n: usize) {
+        let Some(eq) = self.eq.as_ref() else {
+            return;
+        };
+        self.eq_snaps.push(EqSnapshot {
+            symbol: n,
+            mode: eq.mode(),
+            taps: eq.taps(),
+            mer_db: eq.mer_db(),
+        });
+        if self.eq_snaps.len() > equalizer::EQ_MAX_SNAPSHOTS {
+            self.eq_every *= 2;
+            let every = self.eq_every;
+            self.eq_snaps.retain(|s| s.symbol.is_multiple_of(every));
+        }
+    }
+
+    /// End of a pass: the last `D` symbols are still in the equalizer's delay line; shift
+    /// them out with zeros (no adaptation, no clock loop).
+    fn eq_flush(&mut self) {
+        let Some(eq) = self.eq.as_ref() else {
+            return;
+        };
+        let d = eq.delay();
+        let t0 = eq.entry(0).filter(|e| e.real).map_or(self.t_next, |e| e.t);
+        for k in 1..=d {
+            let Some(eq) = self.eq.as_mut() else {
+                return;
+            };
+            eq.push(equalizer::EqTap {
+                t: t0 + k as f64 * self.sps,
+                ..equalizer::EqTap::default()
+            });
+            if eq.entry(d).is_some_and(|e| e.real) {
+                self.eq_emit(false);
+            }
+        }
+        if let Some(eq) = self.eq.as_mut() {
+            eq.clear();
+        }
+    }
+
+    /// What the equalizer did (`None` when it was off).
+    pub fn eq_report(&self) -> Option<EqReport> {
+        let eq = self.eq.as_ref()?;
+        let (mer_before_db, mer_after_db) = self.eq_fit.mer_db();
+        let mut snapshots = self.eq_snaps.clone();
+        let n = self.symbols.len();
+        if snapshots.last().is_none_or(|s| s.symbol < n) {
+            snapshots.push(EqSnapshot {
+                symbol: n,
+                mode: eq.mode(),
+                taps: eq.taps(),
+                mer_db: eq.mer_db(),
+            });
+        }
+        Some(EqReport {
+            params: self.p.eq,
+            taps: eq.taps(),
+            mode: eq.mode(),
+            lms_from: self.eq_lms_from,
+            resets: eq.resets(),
+            last_reset: self.eq_last_reset,
+            mer_before_db,
+            mer_after_db,
+            snapshots,
+        })
     }
 
     /// Share of the strobes' power in the modulation component, if the signal is
@@ -1886,6 +2202,8 @@ pub struct DemodResult {
     /// Tracked carrier / BR every [`TRACK_EVERY`] symbols of the stored symbols, ending with
     /// the final estimates ([`DemodStats::final_carrier_hz`], [`DemodStats::final_br`]).
     pub track: Vec<TrackPoint>,
+    /// What the adaptive equalizer did (P-46…P-48); `None` when it was off or not available.
+    pub eq: Option<EqReport>,
 }
 
 /// Text of the PhasePlane hint of [`isd_hint`].
@@ -1976,6 +2294,12 @@ pub fn demodulate_tracked(
     }
     r.offset_detection = detection;
     r.warnings = params.warnings(sig);
+    if params.offset == OffsetMode::Auto
+        && let Some(why) = p.eq_unavailable()
+    {
+        r.warnings
+            .push(format!("Equalizer off: {why} (OQPSK detected)"));
+    }
     Ok(r)
 }
 
@@ -2000,6 +2324,7 @@ fn run<'a>(
     )?;
     let truncated = sync.count > sync.symbols.len();
     let stats = sync.stats();
+    let eq = sync.eq_report();
     let sps = sync.sps();
     let pass_starts = sync.pass_starts.clone();
     let mut track = sync.track;
@@ -2023,6 +2348,7 @@ fn run<'a>(
         range,
         sps,
         track,
+        eq,
     })
 }
 
@@ -2194,6 +2520,8 @@ pub fn detect_offset(
     q.trajectory_symbols = 0;
     q.max_symbols = 0;
     q.pll = PllSpeed::Medium;
+    // Both ways alike: the equalizer is not available with OQPSK.
+    q.eq.enabled = false;
     q.offset = OffsetMode::Off;
     let a = run(sig, sub, &q, &stage(progress, 0.0, 0.5), None)?;
     q.offset = OffsetMode::On;
@@ -2964,3 +3292,6 @@ mod tests {
         assert!(demod_stats_from(&bad, (0, 60), &p, 0, &sa_dsp::no_progress).is_err());
     }
 }
+
+#[cfg(test)]
+mod eq_tests;

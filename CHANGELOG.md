@@ -2,6 +2,11 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **PhasePlane: adaptive equalizer, stage 1** (P-35, P-46…P-48; not in SA). An **Equalizer** box with **Taps** (odd, 3…63, default 11) and **μ** (step size, default 0.02) under RRC filter undoes the intersymbol distortion of multipath while the window demodulates: a symbol-spaced FIR on the symbols of the clock recovery that starts blind (CMA, from the centre tap) and switches to decision-directed LMS with the current n-Ary / PSK / QAM setting once the MER shows the decisions are reliable. It sits between the clock recovery (untouched) and the carrier PLL (which works on its output), so the loops do not fight; the symbols keep their place in the record (Mark segment / Run segment work as before) and the trajectory and eye diagram show the equalized signal. An impulse or a fade holds the taps; if they diverge (μ too large) they are reset to the centre tap and the resets are shown. Under the progress bar, the mode (CMA / LMS), the MER before → after the equalizer and a small plot of the tap magnitudes and phases follow a Start run (Speed, Pause / Resume). A QPSK or QAM-16 through a channel with a 0.4 echo, which does not lock without it (MER ≈ 7 dB), locks with it at about 23 dB; a clean signal loses nothing. The quality strip still rates the record without it. Not with n-Ary 1 or OQPSK. Sessions keep the settings (older sessions load with it off). `sa demod … --eq [--eq-taps N] [--eq-mu X]` prints the MER gain and the converged taps (`--json`: `equalizer`); screenshot mode: `--demod eq=1 eq_taps=N eq_mu=X`. Training on a known probe (stage 2) is still to come.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

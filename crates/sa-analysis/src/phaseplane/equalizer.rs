@@ -1,0 +1,708 @@
+//! Adaptive equalizer of the PhasePlane demodulator (P-35 stage 1, P-46…P-48). Not in the
+//! original SA: a modern alternative to the ISD corrector that works *during* the
+//! demodulation, symbol by symbol.
+//!
+//! # Structure
+//! A **symbol-spaced linear FIR** (`Taps` odd, 3…63; the centre tap is the reference
+//! delay `D = (Taps − 1)/2`) on the strobes of the symbol synchronizer:
+//!
+//! ```text
+//! matched filter → Gardner strobes x_k (AGC: E|x|² = 1) → y_k = Σ_i w_i·x_{k−i}
+//!                → carrier PLL derotation z_k = y_k·e^{−jθ_k} → decision â_k
+//! ```
+//!
+//! Symbol-spaced rather than fractionally spaced because the clock loop already samples the
+//! matched-filter output at the symbol instants, the taps then *are* the (scaled, rotated,
+//! delayed) inverse of the symbol-rate channel, and the read-out stays meaningful. The order
+//! keeps the three adaptive loops out of each other's way:
+//! * **Clock recovery** (Gardner) runs on the matched-filter output *before* the equalizer,
+//!   so the equalizer never drags the timing (it follows the strobes the loop chose).
+//! * **AGC** normalizes the equalizer's *input* power to 1 (the equalizer owns the output
+//!   gain: CMA scales it to the dispersion constant, LMS to the constellation).
+//! * **Carrier PLL** derotates the equalizer's *output*; the taps are therefore free to
+//!   carry any constant phase (CMA is phase-blind) and the decision-directed LMS error is
+//!   rotated back into the equalizer's domain, `e = (z − â)·e^{jθ}`. A residual carrier
+//!   offset rotates the input slowly; for a time-invariant FIR that is the same as a fixed
+//!   rotation per tap, which the PLL's frequency term tracks.
+//!
+//! The decisions use the window's n-Ary / PSK / QAM / π/4-DQPSK setting. Not available with
+//! n-Ary 1 (no decisions) or OQPSK (I and Q on different instants): the demodulator then
+//! runs without it and says so in its warnings.
+//!
+//! # Adaptation
+//! Normalized step `w_i ← w_i − μ·e·x*_{k−i} / (‖x‖² + ε)` (NLMS; time constant about
+//! `Taps/μ` symbols, stable for μ < 2; `μ` is limited to (0, 1]):
+//! 1. **CMA** (blind, from the centre tap): `e = y·(|y|² − R₂)`, `R₂ = E|a|⁴/E|a|²`.
+//! 2. **DD-LMS** once converged: the decision-directed MER of the last ≈ 256 symbols
+//!    ([`EQ_MER_WINDOW`]) reaches [`Equalizer::switch_db`], the larger of
+//!    `20·log10(3/d_min)` (an RMS error of a third of the minimum point distance, ≈ 4 % of
+//!    wrong decisions with Gaussian errors, which DD-LMS tolerates) and the decision-directed
+//!    MER of noise + [`EQ_NOISE_MARGIN_DB`] ([`super::noise_baseline`]): BPSK 3.6, QPSK
+//!    6.9, PSK-8 11.9, QAM-16 13.5, QAM-32 16.5, QAM-64 19.75 dB; after at least
+//!    [`EQ_MIN_MODE_SYMBOLS`] in CMA. It falls back to CMA when that MER drops
+//!    [`EQ_FALLBACK_DB`] below the threshold.
+//! 3. **Outlier guard**: no adaptation while a strobe in the delay line is 20 dB above the
+//!    running input power, or the line 20 dB below it ([`EQ_OUTLIER`]): an impulse in the
+//!    record, or the AGC catching up after it, would otherwise throw the taps away.
+//! 4. **Divergence guard**: a non-finite output or tap, or a tap energy above
+//!    [`EQ_MAX_TAP_ENERGY`] (μ too large), resets the taps to the centre spike and the mode
+//!    to CMA; the resets are counted and reported.
+//!
+//! **Accuracy target** (unit tests, sa-gen RRC 0.35 at 25 dB S/N through the multipath
+//! channel `h = [1, 0.4·e^{jπ/3}, 0.2]`, 12 000 symbols, 11 taps, μ 0.02): QPSK and QAM-16,
+//! which do not lock without the equalizer (MER ≈ 7 dB), lock with it and gain more than
+//! 10 dB of MER (measured ≈ 15.5 dB, to ≈ 23 dB), end in LMS (QPSK after ≈ 255 symbols,
+//! QAM-16 ≈ 1800), the combined response `h ⊛ w` has its inter-symbol energy ≤ −20 dB
+//! (measured −26 dB) and the taps match the channel's truncated zero-forcing inverse
+//! (|cos| ≥ 0.95); on a clean signal the loss is below 0.5 dB (measured < 0.05 dB). With
+//! more taps the settling time grows (Taps/μ): 63 taps need ≈ 30 000 symbols at μ 0.02.
+
+use std::collections::VecDeque;
+
+use sa_core::Complex32;
+use sa_dsp::fir::C64;
+use serde::{Deserialize, Serialize};
+
+use super::Constellation;
+
+/// Fewest taps.
+pub const EQ_TAPS_MIN: u32 = 3;
+/// Most taps.
+pub const EQ_TAPS_MAX: u32 = 63;
+/// Default number of taps.
+pub const EQ_TAPS_DEFAULT: u32 = 11;
+/// Default step size μ.
+pub const EQ_MU_DEFAULT: f64 = 0.02;
+/// Largest step size μ.
+pub const EQ_MU_MAX: f64 = 1.0;
+/// Symbols of the running MER that decides CMA ↔ LMS.
+pub const EQ_MER_WINDOW: f64 = 256.0;
+/// Symbols at least in a mode before it changes.
+pub const EQ_MIN_MODE_SYMBOLS: usize = 256;
+/// LMS falls back to CMA this far below the switch threshold, dB.
+pub const EQ_FALLBACK_DB: f64 = 3.0;
+/// Strobes at the start (and after NonStop AutoReset) without adaptation, while the input
+/// AGC settles.
+pub const EQ_WARMUP: usize = 64;
+/// Outlier guard: no adaptation while a strobe in the delay line has more than this times
+/// the running mean input power (20 dB), or the line's mean power is this much below it.
+pub const EQ_OUTLIER: f64 = 100.0;
+/// The CMA → LMS threshold is at least this far above the decision-directed MER of noise
+/// ([`super::noise_baseline`]), dB.
+pub const EQ_NOISE_MARGIN_DB: f64 = 3.0;
+/// Divergence: tap energy `Σ|w|²` above this (30 dB of gain on unit-power input).
+pub const EQ_MAX_TAP_ENERGY: f64 = 1.0e3;
+/// Most tap snapshots kept in a result (the interval doubles when they would be more).
+pub const EQ_MAX_SNAPSHOTS: usize = 1024;
+/// First interval between tap snapshots, symbols.
+pub const EQ_SNAPSHOT_EVERY: usize = 64;
+/// The input AGC runs at this fraction of the PLL speed's AGC step with the equalizer on.
+pub const EQ_AGC_SLOW: f64 = 0.1;
+/// Symbols of one block of the before / after MER fit ([`EqReport::mer_before_db`]).
+pub const EQ_FIT_BLOCK: usize = 256;
+
+/// Equalizer settings (part of [`super::DemodParams`]; sessions before P-46 load it off).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqParams {
+    /// `Equalizer` checkbox.
+    pub enabled: bool,
+    /// Number of taps (odd, [`EQ_TAPS_MIN`]…[`EQ_TAPS_MAX`]).
+    pub taps: u32,
+    /// Step size μ (normalized, (0, [`EQ_MU_MAX`]]).
+    pub mu: f64,
+}
+
+impl Default for EqParams {
+    fn default() -> Self {
+        EqParams {
+            enabled: false,
+            taps: EQ_TAPS_DEFAULT,
+            mu: EQ_MU_DEFAULT,
+        }
+    }
+}
+
+impl EqParams {
+    /// Check the settings (only when enabled).
+    pub fn check(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(EQ_TAPS_MIN..=EQ_TAPS_MAX).contains(&self.taps) || self.taps.is_multiple_of(2) {
+            return Err(format!(
+                "Equalizer Taps must be odd, {EQ_TAPS_MIN}…{EQ_TAPS_MAX} (got {})",
+                self.taps
+            ));
+        }
+        if !(self.mu.is_finite() && self.mu > 0.0 && self.mu <= EQ_MU_MAX) {
+            return Err(format!(
+                "Equalizer μ must be in (0, {EQ_MU_MAX}] (got {})",
+                self.mu
+            ));
+        }
+        Ok(())
+    }
+
+    /// Nearest valid tap count (odd, clamped).
+    pub fn odd_taps(n: u32) -> u32 {
+        let n = n.clamp(EQ_TAPS_MIN, EQ_TAPS_MAX);
+        if n.is_multiple_of(2) { n + 1 } else { n }
+    }
+}
+
+/// Adaptation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EqMode {
+    /// Blind constant-modulus algorithm.
+    Cma,
+    /// Decision-directed LMS.
+    Lms,
+}
+
+impl EqMode {
+    /// UI / CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            EqMode::Cma => "CMA",
+            EqMode::Lms => "LMS",
+        }
+    }
+}
+
+/// The taps at one moment of the run.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EqSnapshot {
+    /// Stored symbol index the snapshot was taken at.
+    pub symbol: usize,
+    /// Mode at that symbol.
+    pub mode: EqMode,
+    /// Taps (`w_0` applies to the newest strobe; the centre tap is the reference).
+    pub taps: Vec<Complex32>,
+    /// Running decision-directed MER, dB.
+    pub mer_db: f64,
+}
+
+/// What the equalizer did during a demodulation ([`super::DemodResult::eq`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EqReport {
+    /// Taps and μ used.
+    pub params: EqParams,
+    /// Final taps.
+    pub taps: Vec<Complex32>,
+    /// Final mode.
+    pub mode: EqMode,
+    /// Stored symbol at which it first switched to LMS.
+    pub lms_from: Option<usize>,
+    /// Divergence resets (taps back to the centre spike).
+    pub resets: usize,
+    /// Stored symbol of the last reset.
+    pub last_reset: Option<usize>,
+    /// MER of the strobes before the equalizer, dB: per block of [`EQ_FIT_BLOCK`] symbols
+    /// the best complex gain fit of the derotated centre-tap input onto the decisions
+    /// (`Σ|a|² / Σ|c·u − a|²`), over the statistics region of the run.
+    pub mer_before_db: f64,
+    /// MER of the equalizer's output by the same fit, dB.
+    pub mer_after_db: f64,
+    /// Taps over the run, every few symbols ([`EqReport::at`]).
+    pub snapshots: Vec<EqSnapshot>,
+}
+
+impl EqReport {
+    /// MER gain of the equalizer, dB.
+    pub fn gain_db(&self) -> f64 {
+        self.mer_after_db - self.mer_before_db
+    }
+
+    /// The snapshot shown at stored symbol `n` (playback): the last one at or before `n`,
+    /// else the first.
+    pub fn at(&self, n: usize) -> Option<&EqSnapshot> {
+        let k = self.snapshots.partition_point(|s| s.symbol <= n);
+        self.snapshots.get(k.saturating_sub(1))
+    }
+}
+
+/// One strobe in the delay line.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EqTap {
+    /// Gain-normalized strobe.
+    pub x: C64,
+    /// Gain-normalized half-symbol sample before it (clock lock indicator).
+    pub xm: C64,
+    /// Digital silence.
+    pub silent: bool,
+    /// Strobe time (synchronizer samples).
+    pub t: f64,
+    /// Timing error of the clock loop at this strobe.
+    pub e_t: f32,
+    /// A strobe of the record (not the zeros of an empty line or of the end-of-pass
+    /// padding).
+    pub real: bool,
+}
+
+/// Streaming equalizer state (see the module docs).
+#[derive(Debug, Clone)]
+pub struct Equalizer {
+    w: Vec<C64>,
+    line: VecDeque<EqTap>,
+    mu: f64,
+    r2: f64,
+    mode: EqMode,
+    in_mode: usize,
+    err: f64,
+    refp: f64,
+    mer_init: bool,
+    switch_db: f64,
+    resets: usize,
+    /// Running mean input power (outlier guard), `None` before the first strobe.
+    pin: Option<f64>,
+    /// Active strobes seen (the warm-up, [`EQ_WARMUP`]) and their power sum.
+    warm: usize,
+    psum: f64,
+}
+
+impl Equalizer {
+    /// New equalizer with `taps` taps (made odd and clamped) and step `mu` for decisions on
+    /// `c`, starting at the centre spike in CMA.
+    pub fn new(taps: u32, mu: f64, c: &Constellation) -> Equalizer {
+        let n = EqParams::odd_taps(taps) as usize;
+        let d = f64::from(c.min_distance()) / 3.0;
+        let (_, base_mer) = super::noise_baseline(c);
+        let mut e = Equalizer {
+            w: vec![C64::new(0.0, 0.0); n],
+            line: VecDeque::with_capacity(n + 1),
+            mu: if mu.is_finite() && mu > 0.0 {
+                mu.min(EQ_MU_MAX)
+            } else {
+                EQ_MU_DEFAULT
+            },
+            r2: c.cma_radius(),
+            mode: EqMode::Cma,
+            in_mode: 0,
+            err: 0.0,
+            refp: 0.0,
+            mer_init: false,
+            switch_db: (10.0 * (1.0 / (d * d).max(1e-12)).log10())
+                .max(base_mer + EQ_NOISE_MARGIN_DB),
+            resets: 0,
+            pin: None,
+            warm: 0,
+            psum: 0.0,
+        };
+        e.reset_taps();
+        e.clear();
+        e
+    }
+
+    /// Number of taps.
+    pub fn len(&self) -> usize {
+        self.w.len()
+    }
+
+    /// Always `false` (at least [`EQ_TAPS_MIN`] taps).
+    pub fn is_empty(&self) -> bool {
+        self.w.is_empty()
+    }
+
+    /// The reference delay (centre tap index).
+    pub fn delay(&self) -> usize {
+        self.w.len() / 2
+    }
+
+    /// Current mode.
+    pub fn mode(&self) -> EqMode {
+        self.mode
+    }
+
+    /// MER threshold of the CMA → LMS switch, dB.
+    pub fn switch_db(&self) -> f64 {
+        self.switch_db
+    }
+
+    /// Divergence resets so far.
+    pub fn resets(&self) -> usize {
+        self.resets
+    }
+
+    /// Running decision-directed MER, dB (NaN before the first symbol).
+    pub fn mer_db(&self) -> f64 {
+        if !self.mer_init {
+            f64::NAN
+        } else if self.err > 0.0 {
+            10.0 * (self.refp / self.err).log10()
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Taps as `f32`.
+    pub fn taps(&self) -> Vec<Complex32> {
+        self.w
+            .iter()
+            .map(|w| Complex32::new(w.re as f32, w.im as f32))
+            .collect()
+    }
+
+    /// Taps (`f64`).
+    pub fn taps64(&self) -> &[C64] {
+        &self.w
+    }
+
+    /// Taps back to the centre spike.
+    fn reset_taps(&mut self) {
+        self.w.iter_mut().for_each(|w| *w = C64::new(0.0, 0.0));
+        let d = self.delay();
+        self.w[d] = C64::new(1.0, 0.0);
+    }
+
+    /// After a divergence: centre spike, CMA, running MER cleared.
+    fn restart(&mut self) {
+        self.reset_taps();
+        self.mode = EqMode::Cma;
+        self.in_mode = 0;
+        self.mer_init = false;
+        self.err = 0.0;
+        self.refp = 0.0;
+    }
+
+    /// Full reset (NonStop AutoReset, with the AGC): [`Self::restart`] and a new warm-up.
+    pub fn reset(&mut self) {
+        self.restart();
+        self.pin = None;
+        self.warm = 0;
+        self.psum = 0.0;
+    }
+
+    /// Index of the largest tap (the equalizer's actual reference delay; the centre unless
+    /// the CMA settled on another one).
+    pub fn main_tap(&self) -> usize {
+        let mut best = (self.delay(), 0.0);
+        for (i, w) in self.w.iter().enumerate() {
+            if w.norm_sqr() > best.1 {
+                best = (i, w.norm_sqr());
+            }
+        }
+        best.0
+    }
+
+    /// Empty the delay line (zeros: a new pass of the record).
+    pub fn clear(&mut self) {
+        self.line.clear();
+        for _ in 0..self.w.len() {
+            self.line.push_back(EqTap::default());
+        }
+    }
+
+    /// Shift a new strobe in (index 0 is the newest).
+    pub(crate) fn push(&mut self, tap: EqTap) {
+        let p = tap.x.norm_sqr();
+        if tap.real && !tap.silent && p.is_finite() && p > 0.0 {
+            self.warm += 1;
+            if self.warm <= EQ_WARMUP {
+                // The mean over the warm-up, then a running mean without the outliers.
+                self.psum += p;
+                self.pin = Some(self.psum / self.warm as f64);
+            } else if let Some(m) = self.pin
+                && p <= EQ_OUTLIER * m
+            {
+                self.pin = Some(m + (p - m) / EQ_MER_WINDOW);
+            }
+        }
+        self.line.push_front(tap);
+        self.line.truncate(self.w.len());
+    }
+
+    /// The delay line entry `i` strobes back (0 = newest).
+    pub(crate) fn entry(&self, i: usize) -> Option<&EqTap> {
+        self.line.get(i)
+    }
+
+    /// Mutable newest entry (to record its timing error after the clock loop).
+    pub(crate) fn newest_mut(&mut self) -> Option<&mut EqTap> {
+        self.line.front_mut()
+    }
+
+    /// Outputs `(y, y_w)`: the filtered strobes and the filtered half-symbol samples.
+    pub fn output(&self) -> (C64, C64) {
+        let mut y = C64::new(0.0, 0.0);
+        let mut yw = C64::new(0.0, 0.0);
+        for (w, e) in self.w.iter().zip(&self.line) {
+            y += w * e.x;
+            yw += w * e.xm;
+        }
+        (y, yw)
+    }
+
+    /// Adapt the taps after output `y`, derotated by the unit `rot = e^{−jθ}` onto decision
+    /// `a`; updates the running MER and the mode. Returns `true` on divergence (the taps
+    /// were reset to the centre spike and the mode to CMA).
+    pub fn adapt(&mut self, y: C64, rot: C64, a: Complex32) -> bool {
+        // Outlier guard: an impulse in the delay line would throw the taps away, and a deep
+        // fade (the AGC catching up after one) would blow the CMA gain up; hold the taps
+        // while either passes (the MER and the mode stay too).
+        // Warm-up: the input AGC (and its power watchdog) settles first; CMA's error grows
+        // with the cube of the level, so a level far from 1 would throw the taps away.
+        if self.warm < EQ_WARMUP {
+            return false;
+        }
+        let p: f64 = self.line.iter().map(|t| t.x.norm_sqr()).sum();
+        if let Some(m) = self.pin
+            && (self.line.iter().any(|t| t.x.norm_sqr() > EQ_OUTLIER * m)
+                || p < m * self.w.len() as f64 / EQ_OUTLIER)
+        {
+            return false;
+        }
+        let a = C64::new(f64::from(a.re), f64::from(a.im));
+        let z = y * rot;
+        let ed = z - a;
+        // Running MER (EMA over EQ_MER_WINDOW symbols).
+        let (e2, r2) = (ed.norm_sqr(), a.norm_sqr());
+        if self.mer_init {
+            let k = 1.0 / EQ_MER_WINDOW;
+            self.err += k * (e2 - self.err);
+            self.refp += k * (r2 - self.refp);
+        } else if e2.is_finite() {
+            self.err = e2;
+            self.refp = r2;
+            self.mer_init = true;
+        }
+        let e = match self.mode {
+            EqMode::Cma => y * (y.norm_sqr() - self.r2),
+            // Decision error rotated back into the equalizer's domain.
+            EqMode::Lms => ed * rot.conj(),
+        };
+        let step = self.mu / (p + 1e-9);
+        let mut energy = 0.0;
+        for (w, t) in self.w.iter_mut().zip(&self.line) {
+            *w -= e * t.x.conj() * step;
+            energy += w.norm_sqr();
+        }
+        if !(y.re.is_finite() && y.im.is_finite())
+            || !energy.is_finite()
+            || energy > EQ_MAX_TAP_ENERGY
+        {
+            self.resets += 1;
+            self.restart();
+            return true;
+        }
+        self.in_mode += 1;
+        let mer = self.mer_db();
+        match self.mode {
+            EqMode::Cma if self.in_mode >= EQ_MIN_MODE_SYMBOLS && mer >= self.switch_db => {
+                self.mode = EqMode::Lms;
+                self.in_mode = 0;
+            }
+            EqMode::Lms
+                if self.in_mode >= EQ_MIN_MODE_SYMBOLS && mer < self.switch_db - EQ_FALLBACK_DB =>
+            {
+                self.mode = EqMode::Cma;
+                self.in_mode = 0;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Before / after MER accumulator of the equalizer ([`EqReport::mer_before_db`]): per block
+/// of [`EQ_FIT_BLOCK`] symbols the residual of the best complex gain fit `c·u ≈ a`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EqFit {
+    aa: f64,
+    au: [C64; 2],
+    uu: [f64; 2],
+    n: usize,
+    /// Totals of the closed blocks: reference power, residual before, residual after.
+    tot: (f64, f64, f64),
+}
+
+impl EqFit {
+    /// Add one symbol: decision `a`, derotated input `u` (before) and output `z` (after).
+    pub fn add(&mut self, a: Complex32, u: C64, z: Complex32) {
+        let a = C64::new(f64::from(a.re), f64::from(a.im));
+        let z = C64::new(f64::from(z.re), f64::from(z.im));
+        if !(u.re.is_finite() && u.im.is_finite() && z.re.is_finite() && z.im.is_finite()) {
+            return;
+        }
+        self.aa += a.norm_sqr();
+        for (k, v) in [u, z].into_iter().enumerate() {
+            self.au[k] += a * v.conj();
+            self.uu[k] += v.norm_sqr();
+        }
+        self.n += 1;
+        if self.n >= EQ_FIT_BLOCK {
+            self.tot = self.totals();
+            *self = EqFit {
+                tot: self.tot,
+                ..EqFit::default()
+            };
+        }
+    }
+
+    /// Totals including the open block.
+    fn totals(&self) -> (f64, f64, f64) {
+        let res = |k: usize| {
+            if self.uu[k] > 0.0 {
+                (self.aa - self.au[k].norm_sqr() / self.uu[k]).max(0.0)
+            } else {
+                self.aa
+            }
+        };
+        (
+            self.tot.0 + self.aa,
+            self.tot.1 + res(0),
+            self.tot.2 + res(1),
+        )
+    }
+
+    /// `(before, after)` MER in dB (NaN without symbols).
+    pub fn mer_db(&self) -> (f64, f64) {
+        let (r, b, a) = self.totals();
+        let db = |e: f64| {
+            if r <= 0.0 {
+                f64::NAN
+            } else if e > 0.0 {
+                10.0 * (r / e).log10()
+            } else {
+                f64::INFINITY
+            }
+        };
+        (db(b), db(a))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phaseplane::ConstellationKind;
+
+    #[test]
+    fn params_check_and_odd_taps() {
+        let mut p = EqParams::default();
+        assert!(p.check().is_ok());
+        p.enabled = true;
+        assert!(p.check().is_ok());
+        for bad in [1, 2, 12, 65] {
+            p.taps = bad;
+            assert!(p.check().is_err(), "taps {bad}");
+        }
+        p.taps = 63;
+        assert!(p.check().is_ok());
+        for bad in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+            p.mu = bad;
+            assert!(p.check().is_err(), "mu {bad}");
+        }
+        assert_eq!(EqParams::odd_taps(0), 3);
+        assert_eq!(EqParams::odd_taps(12), 13);
+        assert_eq!(EqParams::odd_taps(64), 63);
+        // A disabled equalizer is never checked.
+        p.enabled = false;
+        assert!(p.check().is_ok());
+    }
+
+    #[test]
+    fn switch_thresholds_follow_the_constellation() {
+        let thr = |k, n| Equalizer::new(11, 0.02, &Constellation::new(k, n)).switch_db();
+        // d_min/3 (BPSK 3.5, QPSK 6.5, QAM-16 13.5, QAM-64 19.75 dB), at least 3 dB above
+        // the noise baseline (BPSK 0.6, QPSK 3.9 dB).
+        assert!((thr(ConstellationKind::Psk, 2) - 3.61).abs() < 0.05);
+        assert!((thr(ConstellationKind::Psk, 4) - 6.93).abs() < 0.05);
+        assert!((thr(ConstellationKind::Psk, 8) - 11.87).abs() < 0.05);
+        assert!((thr(ConstellationKind::Qam16, 4) - 13.52).abs() < 0.05);
+        assert!((thr(ConstellationKind::Qam64, 4) - 19.75).abs() < 0.05);
+    }
+
+    /// The centre spike passes the strobes through, delayed by `D`.
+    #[test]
+    fn centre_spike_is_a_delay() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let mut e = Equalizer::new(7, 0.02, &c);
+        assert_eq!(e.delay(), 3);
+        for k in 0..10 {
+            e.push(EqTap {
+                x: C64::new(k as f64, 0.0),
+                ..EqTap::default()
+            });
+            let (y, _) = e.output();
+            assert_eq!(y.re, (k as f64 - 3.0).max(0.0), "k {k}");
+        }
+    }
+
+    /// Divergence guard: μ = 1 with a strong input explodes the CMA taps; they come back to
+    /// the centre spike, the mode to CMA, and the reset is counted. A NaN strobe too.
+    #[test]
+    fn divergence_resets_to_the_centre_tap() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let mut e = Equalizer::new(11, 1.0, &c);
+        let mut diverged = false;
+        for k in 0..EQ_WARMUP + 50 {
+            let x = C64::from_polar(30.0, 0.7 * k as f64);
+            e.push(EqTap {
+                x,
+                real: true,
+                ..EqTap::default()
+            });
+            // No adaptation during the warm-up.
+            if k < EQ_WARMUP - 1 {
+                let (y, _) = e.output();
+                assert!(!e.adapt(y, C64::new(1.0, 0.0), Complex32::new(1.0, 0.0)));
+                assert_eq!(e.taps()[e.delay()], Complex32::new(1.0, 0.0));
+                continue;
+            }
+            let (y, _) = e.output();
+            if e.adapt(
+                y,
+                C64::new(1.0, 0.0),
+                c.point(c.decide(Complex32::new(1.0, 1.0))),
+            ) {
+                diverged = true;
+                break;
+            }
+        }
+        assert!(diverged);
+        assert_eq!(e.resets(), 1);
+        assert_eq!(e.mode(), EqMode::Cma);
+        let w = e.taps();
+        assert_eq!(w[e.delay()], Complex32::new(1.0, 0.0));
+        assert!(
+            w.iter()
+                .enumerate()
+                .all(|(i, t)| i == e.delay() || t.norm() == 0.0)
+        );
+        // A non-finite strobe in the line.
+        e.clear();
+        e.push(EqTap {
+            x: C64::new(f64::NAN, 0.0),
+            ..EqTap::default()
+        });
+        let (y, _) = e.output();
+        assert!(e.adapt(y, C64::new(1.0, 0.0), Complex32::new(1.0, 0.0)));
+        assert_eq!(e.resets(), 2);
+        assert!(
+            e.taps()
+                .iter()
+                .all(|t| t.re.is_finite() && t.im.is_finite())
+        );
+    }
+
+    /// The fit is gain- and phase-blind: a scaled, rotated copy of the decisions is perfect;
+    /// added noise gives the expected MER.
+    #[test]
+    fn fit_is_gain_and_phase_blind() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let mut f = EqFit::default();
+        let mut rng = 1u64;
+        for k in 0..1000u32 {
+            let a = c.point(k % 4);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n = ((rng >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.2;
+            let u = C64::new(f64::from(a.re), f64::from(a.im)) * C64::from_polar(0.5, 1.0);
+            f.add(a, u, a + Complex32::new(n as f32, 0.0));
+        }
+        let (b, a) = f.mer_db();
+        assert!(b > 100.0 || b.is_infinite(), "{b}");
+        // Uniform ±0.1 on I: variance 0.01/3 → MER = 10·log10(1 / 0.00333) ≈ 24.8 dB.
+        assert!((a - 24.8).abs() < 1.0, "{a}");
+    }
+}

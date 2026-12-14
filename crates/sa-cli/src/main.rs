@@ -272,6 +272,17 @@ struct DemodArgs {
     /// degrees 4, 8 and 12 with `steps` steps each and keep the best MER.
     #[arg(long = "isd", value_name = "KEY=VALUE")]
     isd: Vec<String>,
+    /// PSK/QAM: adaptive equalizer (P-46, not in SA): a symbol-spaced FIR after the clock
+    /// recovery, blind CMA then decision-directed LMS; prints the converged taps and the MER
+    /// before / after it. Not with n-Ary 1 or OQPSK.
+    #[arg(long)]
+    eq: bool,
+    /// Equalizer taps (odd, 3…63).
+    #[arg(long = "eq-taps", value_name = "N", requires = "eq", default_value_t = sa_analysis::phaseplane::equalizer::EQ_TAPS_DEFAULT)]
+    eq_taps: u32,
+    /// Equalizer step size μ (normalized LMS, (0, 1]; time constant ≈ taps/μ symbols).
+    #[arg(long = "eq-mu", value_name = "X", requires = "eq", default_value_t = sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT)]
+    eq_mu: f64,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -1825,6 +1836,11 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         offset,
         afc: !a.no_afc,
         trajectory_symbols: 0,
+        eq: phaseplane::EqParams {
+            enabled: a.eq,
+            taps: a.eq_taps,
+            mu: a.eq_mu,
+        },
         ..DemodParams::default()
     };
     for w in dp.warnings(&sig) {
@@ -1908,6 +1924,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "warnings": dp.warnings(&sig),
             "hint": if a.isd.is_empty() { phaseplane::isd_hint(&r, true) } else { None },
             // SA's tracked Carrier / BR fields: entered → final values of the loops.
+            "equalizer": r.eq.as_ref().map(eq_json),
             "tracked": {
                 "entered_carrier_hz": dp.carrier,
                 "entered_br": dp.br,
@@ -2003,6 +2020,9 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     {
         writeln!(out, "  {h}; e.g. --isd mode=xn --isd auto")?;
     }
+    if let Some(e) = &r.eq {
+        write_eq(e, out)?;
+    }
     if let Some(d) = r.offset_detection {
         writeln!(
             out,
@@ -2020,6 +2040,69 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             bits.len(),
             fmt.name(),
             path.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// The equalizer's figures (`sa demod --eq --json`): mode, MER before / after, the taps.
+fn eq_json(e: &sa_analysis::phaseplane::EqReport) -> serde_json::Value {
+    let d = e.taps.len() / 2;
+    serde_json::json!({
+        "taps_count": e.taps.len(),
+        "mu": e.params.mu,
+        "mode": e.mode.name(),
+        "lms_from_symbol": e.lms_from,
+        "resets": e.resets,
+        "last_reset_symbol": e.last_reset,
+        "mer_before_db": e.mer_before_db,
+        "mer_after_db": e.mer_after_db,
+        "mer_gain_db": e.gain_db(),
+        "taps": e.taps.iter().enumerate().map(|(i, w)| serde_json::json!({
+            "k": i as i64 - d as i64,
+            "re": w.re,
+            "im": w.im,
+            "mag": w.norm(),
+            "deg": w.im.atan2(w.re).to_degrees(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The equalizer's figures and its converged taps (`sa demod --eq`).
+fn write_eq(e: &sa_analysis::phaseplane::EqReport, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        "  Equalizer {} taps, μ {}: {}{}, MER {:.2} -> {:.2} dB ({:+.2} dB){}",
+        e.taps.len(),
+        e.params.mu,
+        e.mode.name(),
+        e.lms_from
+            .map(|n| format!(" (LMS from symbol {n})"))
+            .unwrap_or_default(),
+        e.mer_before_db,
+        e.mer_after_db,
+        e.gain_db(),
+        if e.resets > 0 {
+            format!(
+                ", diverged and reset {} times (last at symbol {}): lower --eq-mu",
+                e.resets,
+                e.last_reset.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        }
+    )?;
+    let d = e.taps.len() / 2;
+    writeln!(out, "  taps (k: re im |w| deg):")?;
+    for (i, w) in e.taps.iter().enumerate() {
+        writeln!(
+            out,
+            "    {:+3}: {:+.4} {:+.4} {:.4} {:+7.1}",
+            i as i64 - d as i64,
+            w.re,
+            w.im,
+            w.norm(),
+            w.im.atan2(w.re).to_degrees()
         )?;
     }
     Ok(())
