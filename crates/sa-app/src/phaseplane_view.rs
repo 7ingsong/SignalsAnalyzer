@@ -2774,6 +2774,8 @@ mod pp40_tester_tests;
 mod pp40_tests;
 #[cfg(test)]
 mod pp46_tests;
+#[cfg(test)]
+mod pp46t_tester_tests;
 
 #[cfg(test)]
 mod tests {
