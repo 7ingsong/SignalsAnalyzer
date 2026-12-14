@@ -440,3 +440,117 @@ fn burst_after_a_noise_lead_in_converges() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// A V selection that starts 2000 symbols of noise (45 dB down) before a burst, the entered
+/// carrier off by ±12 or 30 Hz, AFC on (it measures the offset correctly: −30.09 / ∓12.09 Hz
+/// without the equalizer). Asserted:
+/// * clean channel: the equalized MER over symbols 1000…3000 into the burst within 3 dB of
+///   the run without the equalizer;
+/// * min-phase channel, ±12 Hz: LMS within 1500 symbols of the burst start (no lead-in:
+///   682 symbols).
+///
+/// BUG (found by the tester, regression of a4686b7): on the restart after the lead-in
+/// ("rise ≥ 10 dB while in CMA", `mod.rs`), `self.omega = 0.0` throws the AFC's (correct)
+/// carrier offset away and the PLL has to pull the whole offset in. Clean channel, block MER
+/// per 1000 symbols from the burst on: 30 Hz `−33 7 7 7 7 7` (27cbcde: `−35 29 42 48 49 49`,
+/// equalizer off: `5 42 44 45 44 44`); ±12 Hz `−31 9 33 48` / `−33 9 48 48` (27cbcde:
+/// `−35 29 42 48`). Min-phase channel: LMS 3282 / 4410 symbols into the burst at ±12 Hz, no
+/// lock at all at 30 Hz.
+#[test]
+fn noise_lead_in_keeps_the_afc_carrier() {
+    let mut fails = Vec::new();
+    for df in [12.0, -12.0, 30.0] {
+        let lead = 2000;
+        let a = record(
+            G::Qpsk,
+            Pulse::rrc(0.35),
+            true,
+            lead + 12_000,
+            &Vec::new(),
+            None,
+            31,
+        );
+        let Samples::Complex(xa) = &a.sig.samples else {
+            unreachable!()
+        };
+        let pw = xa.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / xa.len() as f64;
+        let Samples::Complex(nz) =
+            sa_gen::white_noise(xa.len(), (pw * 10f64.powf(-4.5)).sqrt(), true, 5)
+        else {
+            unreachable!()
+        };
+        let v: Vec<Complex32> = (0..xa.len())
+            .map(|i| if i < lead * SPS { nz[i] } else { xa[i] + nz[i] })
+            .collect();
+        let s = Signal::new(Samples::Complex(v.into()), SR, "lead-in");
+        let p = params(ConstellationKind::Psk, 4, FC_IQ + df, Some(0.35));
+        let off = demod(&s, &p);
+        let on = demod(&s, &with_eq(p, 11, 0.02));
+        let (m_on, m_off) = (
+            mer(&on, lead + 1000, lead + 3000),
+            mer(&off, lead + 1000, lead + 3000),
+        );
+        println!("clean, Δf {df}: MER 1000…3000 into the burst {m_on:.1} (off {m_off:.1})");
+        if m_on < m_off - 3.0 {
+            fails.push(format!(
+                "clean Δf {df}: MER {m_on:.1} vs {m_off:.1} without the equalizer"
+            ));
+        }
+        if df.abs() < 20.0 {
+            let s = build(
+                lead + 12_000,
+                &[(0usize, -80.0), (lead, -80.0), (lead, 0.0)],
+                45.0,
+                None,
+            );
+            let r = demod(&s, &with_eq(p, 11, 0.02));
+            let lms = r.eq.as_ref().unwrap().lms_from;
+            println!("min-phase, Δf {df}: LMS from {lms:?} (burst at {lead})");
+            if !lms.is_some_and(|n| n <= lead + 1500) || !r.stats.carrier_locked {
+                fails.push(format!(
+                    "min-phase Δf {df}: LMS from {lms:?}, locked {}",
+                    r.stats.carrier_locked
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// A noise gap longer than `EQ_FADE_MAX` (9000 and 10 000 symbols, the record-wide floor
+/// 25 dB down) between two bursts: after the re-anchor on the noise the equalizer adapts on
+/// it (allowed), but when the burst returns ≥ 10 dB above it should start over as after a
+/// noise lead-in and be back (LMS, ISI ≤ −17 dB) within 1000 symbols (a fresh start: ≈ 700).
+///
+/// BUG (found by the tester; already slow in 27cbcde, slightly slower since a4686b7): the
+/// restart of a4686b7 does not fire after a long mid-record gap. Measured: the taps at the
+/// end of the gap are in CMA with ISI −10 / −13 dB and need 3136 / 3304 symbols (27cbcde:
+/// 2688 / 2280); the block MER per 100 symbols after the gap is 5…9 dB instead of ≈ 19.
+#[test]
+fn burst_after_a_long_noise_gap_reconverges() {
+    let mut fails = Vec::new();
+    for gap in [9000usize, 10_000] {
+        let s = build(
+            12_000 + gap,
+            &[
+                (0, 0.0),
+                (6000, 0.0),
+                (6000, -80.0),
+                (6000 + gap, -80.0),
+                (6000 + gap, 0.0),
+            ],
+            25.0,
+            None,
+        );
+        let r = eq_run(&s);
+        let o = over(&r, 5950, 6000 + gap);
+        println!("noise gap {gap}: {o:?}");
+        if !o.5.is_some_and(|n| n <= 1000) || o.6 != 0 {
+            fails.push(format!(
+                "noise gap {gap}: back after {:?} symbols, resets {}",
+                o.5, o.6
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
