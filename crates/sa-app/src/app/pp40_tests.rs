@@ -132,6 +132,7 @@ fn quality_best_marks_undo_and_run_segment() {
     {
         let w = r.pp_mut();
         (w.params.carrier, w.params.br, w.params.n_ary) = (1802.0, 1000.0, 2);
+        w.single_run_defaults();
         w.life = true;
         w.speed = 50.0;
         w.dirty = true;

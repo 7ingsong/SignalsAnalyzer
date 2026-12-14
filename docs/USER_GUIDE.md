@@ -85,6 +85,10 @@ title ends with "(DC removed)", and the Info overlay and Signal info show the re
 NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
 modified; Reopen and sessions read it the same way.
 
+### Open Recent
+
+**File ▸ Open Recent** lists the last 10 files and sessions opened, most recent first (short names; the parent folder is added when two have the same name; the full path is the tooltip), and **Clear list**. The same list drops down from **Recent ▾** in the Open file explorer. Every open of a file (Open file..., a drop, the command line, Open Recent) or of a session (Open Session...) moves it to the top; the same file reached through another path is one entry. A file opens again by its header, raw extension or sidecar, as a dropped file does (a file that needed Use options goes to the explorer to ask for them); a session opens as with Open Session... (asking first when windows are open). An entry whose file is gone says **File not found** and offers **Remove from list** or **Keep**. The list is kept between runs (settings.json).
+
 ### WAV files
 
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
@@ -660,7 +664,7 @@ and |z| for I/Q signals) with:
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
   `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
   caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off; its list is SA's `Fr 5`, `Fr 10`, `Fr 20`, `Fr 35`, `Fr 50`, `Fr 75`, `Fr 100`, `Fr 200`, `Fr 300`, `Fr 600`, `Fr 800`, `Fr 1200`, `Fr 2400`, `Fr 4800`, `Fr 9600` (values below Fd/2), the current Br and the number of cycles. **RRC**: the value is the
-  symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
+  symbol rate Br (both copied from the global Br when the window opens, until a value is used: then a new WaveForm — also after the next phase detector — starts with the filter type, values, α and cycles last set or run in any WaveForm, kept between runs of the program, U-32) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
   matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not
@@ -991,6 +995,8 @@ bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-D
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
 PLL Slow / Medium / Quick / Hard; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
+n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
 
 **PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
 carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
@@ -1101,8 +1107,14 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 * **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
   PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
 
+* **After Auto the run goes on** (GitHub #26): when the step ends the window demodulates the
+  corrected signal (Corr-ON). A playing run continues from the symbol it was at, a paused one
+  resumes, NonStop keeps looping; without a run a new one starts. Press Auto again to keep
+  improving while it runs (Run to convergence works the same way). Break starts nothing.
+
 The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
-to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
+to the next Step. After a changed carrier, Br or RRC (for example a click on a line of the
+upper graph) the button reads **Auto (new)**: one press resets the corrector and steps.
 
 ## FSK/MFSK analysis
 

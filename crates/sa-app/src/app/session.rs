@@ -389,6 +389,7 @@ impl SaApp {
             .iter()
             .map(|s| SourceChoice::Use(s.path.clone()))
             .collect();
+        self.note_recent(&path);
         self.session_path = Some(path);
         self.restore_session(session, choices);
     }
@@ -1292,6 +1293,7 @@ impl SaApp {
         if cancel {
             self.session_prompt = None;
         } else if restore && let Some(p) = self.session_prompt.take() {
+            self.note_recent(&p.path);
             self.session_path = Some(p.path.clone());
             let (session, choices) = p.resolve();
             self.restore_session(session, choices);

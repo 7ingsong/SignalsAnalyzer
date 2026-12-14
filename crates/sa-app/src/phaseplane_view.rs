@@ -342,6 +342,12 @@ pub struct PhasePlaneWin {
     pub isd_more_steps: usize,
     /// Screenshot mode: press `Start` once the ISD job sequence ends.
     pub start_after_isd: bool,
+    /// `Auto` / `Run to convergence` was pressed (GitHub #26, P-49): the run goes on with
+    /// the corrected signal when the corrector's job ends ([`Self::isd_done`]).
+    pub run_after_auto: bool,
+    /// Playback position the run asked for by [`Self::isd_done`] resumes at when its
+    /// result arrives (`None`: from the beginning).
+    resume_pos: Option<f64>,
     /// The document's Br (ADP / measured) or the session's last measured Br agrees with the
     /// BR field (for [`Self::isd_hint`]).
     pub clock_known: bool,
@@ -411,6 +417,18 @@ const MAX_SEGMENTS: usize = 4000;
 const MAX_EYE: usize = 300;
 /// Heatmap resolution.
 const TEX: usize = 320;
+/// n-Ary of a new window when the document has none (SA's default).
+pub const DEFAULT_N_ARY: u32 = 2;
+/// `Points...` of a new window (SA's default).
+pub const DEFAULT_POINTS: usize = 2000;
+/// RRC α taken when the `RRC filter` box is switched on (SA's default; the filter is off in
+/// a new window).
+pub const DEFAULT_RRC_ALPHA: f64 = 0.5;
+/// `Contrast` read-out per unit of brightness: the default brightness 1 reads 80, SA's
+/// default value. SA's scale is not documented; brightness 1 with [`density_image`] gives
+/// a look like SA's at its default (bright single points live, distinct clusters when
+/// accumulated).
+pub const CONTRAST_SCALE: f32 = 80.0;
 /// Width of the buttons of the right-hand column (Start … LoadFile).
 const BUTTON_W: f32 = 98.0;
 /// Size of the window's content (SA's module is fixed-size).
@@ -565,13 +583,17 @@ impl PhasePlaneWin {
         let mut params = DemodParams {
             carrier: shared.sc_at_open(p).unwrap_or(carrier_guess),
             br: br.unwrap_or(DEFAULT_BR),
-            n_ary: p.n_ary.unwrap_or(4),
+            // SA's defaults (GitHub #26 comparison with SA 6.2.6.7): n-Ary 2, RRC filter off
+            // (α 0.5 when it is switched on), NonStop on (two passes).
+            n_ary: p.n_ary.unwrap_or(DEFAULT_N_ARY),
+            rrc: None,
+            passes: 2,
             // SA 6.2.6.3 opens with PLL Quick (shot item275_3).
             pll: PllSpeed::Fast,
             ..DemodParams::default()
         };
         if params.n_ary > phaseplane::MAX_N_ARY {
-            params.n_ary = 4;
+            params.n_ary = DEFAULT_N_ARY;
         }
         PhasePlaneWin {
             id,
@@ -595,10 +617,10 @@ impl PhasePlaneWin {
             playing: false,
             pos: 0.0,
             speed: 2000.0,
-            tail: 1000,
+            tail: DEFAULT_POINTS,
             brightness: 1.0,
             erase_from: 0,
-            continuous: false,
+            continuous: true,
             life: true,
             show_bits: false,
             bit_format: BitFormat::Hex,
@@ -649,6 +671,8 @@ impl PhasePlaneWin {
             result_isd: None,
             isd_more_steps: 0,
             start_after_isd: false,
+            run_after_auto: false,
+            resume_pos: None,
             clock_known: false,
             session_br: None,
             paused: false,
@@ -742,11 +766,131 @@ impl PhasePlaneWin {
         self.track_run = true;
         self.stopped_at = None;
         self.paused = false;
+        self.resume_pos = None;
         if self.life {
             self.playing = true;
             self.pos = 0.0;
             self.erase_from = 0;
         }
+    }
+
+    /// `Auto` (`steps` = 1) or `More ▾ ▸ Run to convergence` (`steps` > 1): corrector steps
+    /// from the current taps (a new session with the window's parameters when there is
+    /// none). When the job ends the run goes on with the corrected signal
+    /// ([`Self::isd_done`], GitHub #26, P-49). A running playback keeps going on the signal
+    /// shown until then.
+    pub fn press_auto(&mut self, steps: usize, actions: &mut Vec<PpAction>) {
+        // Carrier / Br / RRC / constellation changed since the session was made (a click on
+        // the upper graph, an edit): Auto is Reset + step in one press (GitHub #26).
+        if self.isd_needs_reset() {
+            self.isd.session = None;
+            self.isd.view = IsdView::default();
+            self.isd_cb = None;
+        }
+        let (params, changed) = self.isd_session_params();
+        let has = self.isd.session.is_some();
+        if let Some(s) = self.isd.session.as_mut() {
+            if changed {
+                s.set_mode(params.am, params.xn, params.degree, params.improved);
+            }
+            s.set_taps(params.taps);
+            s.set_blocks(params.blocks);
+        }
+        // No run to go on: the plane shows the training symbols while the step runs (as
+        // before GitHub #26); a running playback stays on the plane.
+        if !(self.playing || self.track_run) {
+            self.isd.show = true;
+        }
+        self.run_after_auto = true;
+        actions.push(PpAction::Isd(match (has, steps) {
+            (true, 0 | 1) => IsdTask::Step,
+            (false, 0 | 1) => IsdTask::NewStep(params),
+            (true, n) => IsdTask::Auto(n),
+            (false, n) => IsdTask::NewAuto(params, n),
+        }));
+    }
+
+    /// The corrector's session was made with another carrier, Br, RRC, training or
+    /// constellation than the window has now: a step needs a new session (Reset).
+    pub fn isd_needs_reset(&self) -> bool {
+        let (params, _) = self.isd_session_params();
+        self.isd
+            .session
+            .as_ref()
+            .is_some_and(|s| s.needs_reset(&params))
+    }
+
+    /// Parameters of a new corrector session (Carrier / BR of the corrector, the window's
+    /// n-Ary, RRC, constellation and the panel's settings) and whether the panel's mode
+    /// differs from the session's.
+    fn isd_session_params(&self) -> (IsdParams, bool) {
+        let mut params = self.isd.params;
+        (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
+        params.kind = self.params.kind;
+        params.n_ary = self.params.n_ary;
+        params.rrc = self.params.rrc;
+        if !params.am && !params.xn {
+            params.am = true;
+        }
+        let changed = self.isd.session.as_ref().is_some_and(|s| {
+            let q = s.params();
+            q.am != params.am
+                || q.xn != params.xn
+                || q.degree != params.degree
+                || q.improved != params.improved
+        });
+        (params, changed)
+    }
+
+    /// A corrector job ended with `session` and its display data. Returns `true` when the
+    /// screenshot mode wants one more step. After `Auto` (GitHub #26, P-49) the run goes on
+    /// with the corrected signal (Corr-ON): a `Start` run that was playing continues from its
+    /// position (a run on a `Run segment` part from the beginning: the corrected signal
+    /// covers the selection), else a new run starts. Speed, NonStop and Life keep their
+    /// settings; a paused run resumes.
+    /// `cancelled`: the job was stopped (the corrector's Break, Stop in the status bar) and
+    /// returned the taps it had: they are kept, but no step and no run follows.
+    pub fn isd_done(&mut self, session: IsdSession, view: IsdView, cancelled: bool) -> bool {
+        self.isd.busy = false;
+        self.isd.error = None;
+        self.isd.session = Some(session);
+        self.isd.view = view;
+        // The upper graph shows the corrector's output (until Mode, N, Blocks or the time
+        // bar change, P-36).
+        self.show_corr = true;
+        self.isd.generation += 1;
+        self.tex_dirty();
+        if cancelled {
+            self.run_after_auto = false;
+            self.start_after_isd = false;
+            self.isd_more_steps = 0;
+            return false;
+        }
+        // Screenshot mode: further single steps, then Start.
+        if self.isd_more_steps > 0 {
+            self.isd_more_steps -= 1;
+            return true;
+        }
+        if self.start_after_isd {
+            self.start_after_isd = false;
+            self.press_start();
+        } else if std::mem::take(&mut self.run_after_auto) {
+            let keep = (self.life && self.playing && self.result_seg.is_none()).then_some(self.pos);
+            self.press_start();
+            if let Some(p) = keep {
+                // The old constellation stays at the position until the new result comes.
+                self.pos = p;
+                self.resume_pos = Some(p);
+            }
+        }
+        false
+    }
+
+    /// A corrector job failed or was stopped: no run follows it.
+    pub fn isd_failed(&mut self, msg: Option<String>) {
+        self.isd.busy = false;
+        self.isd.error = msg;
+        self.run_after_auto = false;
     }
 
     /// The "try the ISD corrector" hint for the shown result
@@ -756,7 +900,48 @@ impl PhasePlaneWin {
             return None;
         }
         let r = self.result.as_ref()?;
+        // Not for a result of another constellation (n-Ary / kind changed, the new
+        // demodulation pending): its lock metrics are of the old decisions (GitHub #26).
+        if !self.same_constellation(r) {
+            return None;
+        }
         phaseplane::isd_hint(r, self.clock_known)
+    }
+
+    /// The hint's text with the lock metrics it is based on.
+    pub fn isd_hint_text(&self) -> Option<String> {
+        let h = self.isd_hint()?;
+        let r = self.result.as_ref()?;
+        let (_, base) = phaseplane::noise_baseline(&r.constellation);
+        Some(format!(
+            "{h} — carrier not locked, MER {:.1} dB ({:+.1} dB over the noise cloud)",
+            r.stats.mer_db,
+            r.stats.mer_db - base
+        ))
+    }
+
+    /// The constellation's label in the plane's corner: of the result, or — n-Ary / kind
+    /// changed and its demodulation pending — the new one at once (GitHub #26).
+    pub fn plane_label(&self, r: &DemodResult) -> String {
+        format!(
+            "{}{}{}",
+            if self.same_constellation(r) {
+                r.constellation.describe()
+            } else {
+                format!("{} (demodulating…)", self.params.constellation().describe())
+            },
+            if r.params.offset == OffsetMode::On {
+                " (offset)"
+            } else {
+                ""
+            },
+            if self.relative { " relative" } else { "" }
+        )
+    }
+
+    /// `r` was demodulated with the window's constellation (n-Ary and kind).
+    fn same_constellation(&self, r: &DemodResult) -> bool {
+        r.params.kind == self.params.kind && r.params.n_ary == self.params.n_ary
     }
 
     /// `r` was demodulated with the current parameters (the offset mode `Auto` is resolved
@@ -768,6 +953,21 @@ impl PhasePlaneWin {
             q.offset = OffsetMode::Auto;
         }
         q == self.params && self.result_isd == self.corr_on() && self.result_seg == self.segment
+    }
+
+    /// The defaults before the SA comparison (n-Ary as set, RRC α 0.35, NonStop off): for
+    /// tests written against a single run.
+    #[cfg(test)]
+    pub(crate) fn single_run_defaults(&mut self) {
+        self.params.rrc = Some(0.35);
+        self.params.passes = 1;
+        self.continuous = false;
+    }
+
+    /// The shown result is the demodulation of the corrected signal of the corrector's last
+    /// step (Corr-ON).
+    pub fn shows_corrected(&self) -> bool {
+        self.result_isd.is_some() && self.result_isd == self.corr_on()
     }
 
     /// The shown result is the demodulation of the current parameters and signal (tours,
@@ -784,6 +984,9 @@ impl PhasePlaneWin {
         self.restart_on_result = false;
         self.playing = false;
         self.paused = false;
+        self.resume_pos = None;
+        // Break also drops the run a pending `Auto` would start (GitHub #26).
+        self.run_after_auto = false;
         if self.computing {
             self.computing = false;
             actions.push(PpAction::CancelDemod);
@@ -847,7 +1050,15 @@ impl PhasePlaneWin {
         if self.restart_on_result && !self.dirty && current {
             self.restart_on_result = false;
             if self.playing {
-                self.pos = 0.0;
+                // After `Auto` the run goes on where it was (GitHub #26).
+                let n = self.result.as_ref().map_or(0, |r| r.symbols.len());
+                // A shorter corrected result than the position: from the start (else the run
+                // would end at once and take the end values over).
+                self.pos = self
+                    .resume_pos
+                    .take()
+                    .filter(|&p| p < n as f64)
+                    .unwrap_or(0.0);
                 self.erase_from = 0;
             }
         }
@@ -955,8 +1166,14 @@ impl PhasePlaneWin {
         }
     }
 
-    /// A live graph finished.
+    /// A live graph finished. A late result of a superseded request (a cancelled job that
+    /// finished anyway, after the newer one) is dropped: shown, it would put the graph back
+    /// to the old time window while the bar shows the new one, and the newer request would
+    /// not be asked again (GitHub #26: the time bar "snapped back").
     pub fn set_preview(&mut self, v: IsdViewSpectrum) {
+        if self.pv_req.is_some_and(|q| q != v.params) {
+            return;
+        }
         self.pv_computing = false;
         self.pv_error = None;
         self.preview = Some(Arc::new(v));
@@ -967,6 +1184,14 @@ impl PhasePlaneWin {
         self.pv_computing = false;
         if msg.is_some() {
             self.pv_error = msg;
+        } else {
+            // Cancelled. A superseding request of this window never gets here (the app skips
+            // a cancelled job while a newer one of the kind runs), so this is a Stop: of all
+            // jobs (StopJobs, e.g. to end an ISD step), or of this one in the status bar.
+            // The graph would else stay at the old window while the time bar shows the new
+            // one, with nothing asking for it again (P-50): it is asked for again. The job
+            // is short (Blocks × 512 samples), so a deliberate Stop costs one re-run.
+            self.pv_req = None;
         }
     }
 
@@ -1456,28 +1681,11 @@ impl PhasePlaneWin {
     fn isd_block(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PpAction>) {
         let busy = self.isd.busy;
         let has = self.isd.session.is_some();
-        let mut params = self.isd.params;
-        (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
-        params.kind = self.params.kind;
-        params.n_ary = self.params.n_ary;
-        params.rrc = self.params.rrc;
-        if !params.am && !params.xn {
-            params.am = true;
-        }
-        let changed = self.isd.session.as_ref().is_some_and(|s| {
-            let q = s.params();
-            q.am != params.am
-                || q.xn != params.xn
-                || q.degree != params.degree
-                || q.improved != params.improved
-        });
-        // Carrier, Br, RRC, training or the constellation need a new session (Reset).
-        let stale = self
-            .isd
-            .session
-            .as_ref()
-            .is_some_and(|s| s.needs_reset(&params));
-        let run_ok = !busy && !stale;
+        let (params, _) = self.isd_session_params();
+        // Carrier, Br, RRC, training or the constellation need a new session: Auto starts
+        // one (Reset + step in one press).
+        let stale = self.isd_needs_reset();
+        let run_ok = !busy;
         ui.vertical(|ui| {
             ui.set_width(200.0);
             ui.horizontal_top(|ui| {
@@ -1532,37 +1740,30 @@ impl PhasePlaneWin {
                         }
                     })
                     .on_hover_text("More blocks: more accurate (and slower)");
-                    let apply = |s: &mut IsdSession| {
-                        if changed {
-                            s.set_mode(params.am, params.xn, params.degree, params.improved);
-                        }
-                        s.set_taps(params.taps);
-                        s.set_blocks(params.blocks);
+                    let tip = if stale {
+                        "Carrier / Br / RRC / constellation changed since the corrector \
+                         started: Auto starts a new corrector with the new values (the old \
+                         taps are dropped, as Reset does) and makes its first step. Then the \
+                         run goes on with the corrected signal (Corr-ON)."
+                    } else {
+                        "One correction step from the current taps; repeat to keep \
+                         improving. A step that lowers the MER is rolled back. After the \
+                         step the run goes on with the corrected signal (Corr-ON): a \
+                         playing Start run continues from where it is (a paused one \
+                         resumes), otherwise a new run starts, so the constellation shows \
+                         whether it got better. Break stops it."
                     };
                     let auto = ui
                         .add_enabled(
                             run_ok,
-                            egui::Button::new("Auto").min_size(Vec2::new(64.0, 0.0)),
+                            egui::Button::new(if stale { "Auto (new)" } else { "Auto" })
+                                .min_size(Vec2::new(64.0, 0.0)),
                         )
-                        .on_hover_text(
-                            "One correction step from the current taps; repeat to keep \
-                             improving. A step that lowers the MER is rolled back. Then Start \
-                             demodulates the corrected signal (Corr-ON).",
-                        )
-                        .on_disabled_hover_text(
-                            "Press Reset to apply the changed carrier / Br / RRC / constellation",
-                        );
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text("The corrector is running (Break stops it)");
                     crate::tour::anchor(ui, "pp:isd", auto.rect);
                     if auto.clicked() {
-                        if let Some(s) = self.isd.session.as_mut() {
-                            apply(s);
-                        }
-                        self.isd.show = true;
-                        actions.push(PpAction::Isd(if has {
-                            IsdTask::Step
-                        } else {
-                            IsdTask::NewStep(params)
-                        }));
+                        self.press_auto(1, actions);
                     }
                     if ui
                         .add_enabled(
@@ -1571,6 +1772,8 @@ impl PhasePlaneWin {
                         )
                         .clicked()
                     {
+                        // A stopped corrector starts no run (P-49).
+                        self.run_after_auto = false;
                         actions.push(PpAction::IsdStop);
                     }
                     if ui
@@ -1616,17 +1819,13 @@ impl PhasePlaneWin {
                         );
                         if ui
                             .add_enabled(run_ok, egui::Button::new("Run to convergence"))
+                            .on_hover_text(
+                                "Up to 40 steps; then the run goes on with the corrected \
+                                 signal, as after Auto",
+                            )
                             .clicked()
                         {
-                            if let Some(s) = self.isd.session.as_mut() {
-                                apply(s);
-                            }
-                            self.isd.show = true;
-                            actions.push(PpAction::Isd(if has {
-                                IsdTask::Auto(40)
-                            } else {
-                                IsdTask::NewAuto(params, 40)
-                            }));
+                            self.press_auto(40, actions);
                             ui.close();
                         }
                         ui.checkbox(&mut self.isd.show, "Plane shows the training symbols");
@@ -1642,9 +1841,13 @@ impl PhasePlaneWin {
             });
             if stale {
                 ui.label(
-                    RichText::new("Carrier / Br / RRC changed: Reset")
+                    RichText::new("Carrier / Br / RRC changed: Auto starts afresh")
                         .size(11.0)
                         .color(Color32::from_rgb(230, 160, 40)),
+                )
+                .on_hover_text(
+                    "The corrector was set up with other values. Auto (new) or Reset starts a \
+                     new corrector with the current carrier, Br, RRC and n-Ary",
                 );
             }
             if let Some(e) = &self.isd.error {
@@ -1677,13 +1880,11 @@ impl PhasePlaneWin {
             text.push('\n');
         }
         if self.corr_on().is_some() {
-            text.push_str(
-                if self.result_isd.is_some() && self.result_isd == self.corr_on() {
-                    "Constellation: the corrected signal\n"
-                } else {
-                    "Corr-ON: Start demodulates the corrected signal\n"
-                },
-            );
+            text.push_str(if self.shows_corrected() {
+                "Constellation: the corrected signal\n"
+            } else {
+                "Corr-ON: Start demodulates the corrected signal\n"
+            });
         }
         if !self.angle_marks.is_empty() {
             text.push_str("No.  angle   diff\n");
@@ -2034,16 +2235,7 @@ impl PhasePlaneWin {
         painter.text(
             rect.left_top() + Vec2::new(4.0, 3.0),
             egui::Align2::LEFT_TOP,
-            format!(
-                "{}{}{}",
-                r.constellation.describe(),
-                if r.params.offset == OffsetMode::On {
-                    " (offset)"
-                } else {
-                    ""
-                },
-                if self.relative { " relative" } else { "" }
-            ),
+            self.plane_label(r),
             egui::FontId::proportional(11.0),
             Color32::from_gray(150),
         );
@@ -2160,7 +2352,7 @@ impl PhasePlaneWin {
                             self.params.passes = if self.continuous { 2 } else { 1 };
                         }
                         let mut rrc = self.params.rrc.is_some();
-                        let mut a = self.params.rrc.unwrap_or(0.35);
+                        let mut a = self.params.rrc.unwrap_or(DEFAULT_RRC_ALPHA);
                         ui.checkbox(&mut rrc, "RRC filter");
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = 110.0;
@@ -2358,7 +2550,7 @@ impl PhasePlaneWin {
                     );
                 }
             });
-            if let Some(h) = self.isd_hint() {
+            if let Some(h) = self.isd_hint_text() {
                 ui.label(
                     RichText::new(h)
                         .small()
@@ -2439,7 +2631,7 @@ impl PhasePlaneWin {
                         .show_value(false),
                 )
                 .on_hover_text("Brightness of the points");
-                ui.label(format!("Contrast {:.0}", self.brightness * 15.0));
+                ui.label(format!("Contrast {:.0}", self.brightness * CONTRAST_SCALE));
             });
             self.speed_slider(ui);
             let n = self.result.as_ref().map_or(0, |r| r.symbols.len()).max(1);
@@ -2733,16 +2925,26 @@ pub fn density_image(
             counts[y as usize * size + x as usize] += 1;
         }
     }
-    let max = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let norm = (1.0 + max).ln();
+    // The reference count: the 99th percentile of the occupied pixels, so that a few hot
+    // pixels do not darken the rest and a long accumulation does not paint every pixel the
+    // noise ever touched as bright as the clusters (GitHub #26: a solid disc instead of the
+    // 8 clusters of PSK-8). Square-root scale: a sparse live view (one point per pixel) is
+    // bright, the clusters of an accumulated run stand out of their dim fringes.
+    let mut occ: Vec<u32> = counts.iter().copied().filter(|&c| c > 0).collect();
+    let reference = if occ.is_empty() {
+        1.0
+    } else {
+        let k = ((occ.len() - 1) as f64 * 0.99).round() as usize;
+        *occ.select_nth_unstable(k).1 as f32
+    };
+    let gain = brightness.max(1e-3) / reference.max(1.0);
     let pixels = counts
         .iter()
         .map(|&c| {
             if c == 0 {
                 Color32::from_rgba_unmultiplied(0, 0, 0, 0)
             } else {
-                let t = ((1.0 + c as f32 * brightness).ln() / (norm + brightness.ln().max(0.0)))
-                    .clamp(0.12, 1.0);
+                let t = (c as f32 * gain).sqrt().clamp(0.06, 1.0);
                 if t < 0.6 {
                     let u = t / 0.6;
                     Color32::from_rgb((u * 120.0) as u8, (90.0 + u * 165.0) as u8, 0)
@@ -2772,6 +2974,8 @@ mod run_ctl;
 use run_ctl::run_step;
 
 #[cfg(test)]
+mod p49t_tester_tests;
+#[cfg(test)]
 mod pp25_tester_tests;
 #[cfg(test)]
 mod pp40_tester_tests;
@@ -2781,6 +2985,8 @@ mod pp40_tests;
 mod pp46_tests;
 #[cfg(test)]
 mod pp46t_tester_tests;
+#[cfg(test)]
+mod pp50_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2978,6 +3184,7 @@ mod tests {
         w.params.br = 1336.0;
         w.params.kind = ConstellationKind::Qam16;
         w.params.n_ary = 16;
+        w.single_run_defaults();
         let demod = |w: &PhasePlaneWin, s: &sa_core::Signal| {
             phaseplane::demodulate(s, &Selection::default(), &w.params, &sa_dsp::no_progress)
                 .unwrap()
@@ -3106,6 +3313,8 @@ mod tests {
             0.0,
         );
         w.params.pll = PllSpeed::Fast;
+        w.params.n_ary = 4;
+        w.single_run_defaults();
         let entered = (w.params.carrier, w.params.br);
         // Opening demodulates at once, but the fields keep the entered values (no Start yet).
         assert!(frame(&mut w, &s));
