@@ -152,11 +152,36 @@ pub const ENVELOPE_CLOCK_MIN: f64 = 0.7;
 /// keying rate (an ITA-2 at 50 Bd with 1.5 stop bits read at 300 Bd: 5.8). FSK / MFSK / MSK
 /// in the K-4 sweep with ADP's Br right: 0.25–1.7; with ADP at 3 × or 11 × the Br: 2.7–3.4.
 pub const KEYING_HARMONIC_MIN: f64 = 2.5;
+/// K-4: [`KEYING_HARMONIC_MIN`] with AOF blocks of at most [`FINE_BLOCK_SYMBOLS`] of ADP's
+/// symbol, where the runs are measured finely: one-symbol runs of random FSK / MSK data read
+/// 1.14–1.16 symbols (50–300 Bd), the half-bit lattice of an ITA-2 with 1.5 stop bits read at
+/// 2 × its rate 2.07–2.14.
+pub const KEYING_HARMONIC_FINE: f64 = 1.75;
+/// AOF block length (× ADP's symbol) up to which [`KEYING_HARMONIC_FINE`] applies (ITA-2 at
+/// 45–100 Bd with ADP at 2 ×: 0.32–0.34; random 600 Bd at 8000 Hz: 0.6, 1200 Bd at 9600 Hz:
+/// 1.0, whose one-symbol runs read up to 1.75 symbols).
+const FINE_BLOCK_SYMBOLS: f64 = 0.4;
+/// K-4: an ADP clock below this confidence, from one detector and not backed by X^N's MSK
+/// line pair, confirms no FSK-2 / MSK whose shift is [`MSK_COMB_H`] × it but more than
+/// [`MSK_COMB_H_TOL`] off ½ ([`weak_tone_clock`]): MSKs with ITA-2-like framed keying locked
+/// on character-comb lines at 0.50–0.69 (h 0.47–0.54); random FSK / MSK data at 20 dB
+/// 0.97–1.0. Random FSK / MFSK at a low SNR or through a channel also reads 0.57–0.69, with h
+/// or the tone spacing / Br at 1, 1.5 or 2, so the guard needs the MSK-like shift.
+pub const TONE_CLOCK_MIN: f64 = 0.7;
+/// Range of shift / ADP's Br of [`TONE_CLOCK_MIN`]'s guard.
+const MSK_COMB_H: (f64, f64) = (0.4, 0.6);
+/// Distance of shift / ADP's Br from ½ beyond which a weak clock next to an MSK's Br is
+/// suspect ([`TONE_CLOCK_MIN`]).
+const MSK_COMB_H_TOL: f64 = 0.02;
 /// Tolerance (× Br) of a line of another X^N order at the comb position of the chosen line.
 const ORDER_LINE_TOL_BR: f64 = 0.02;
 /// Samples per symbol up to which a rect pulse puts unfolded clock lines `k·Br` into `z^N`
 /// ([`at_clock_line`]).
 const CLOCK_FEW_SPS: f64 = 6.0;
+/// K-4: inner AOF tones holding less than this share of the blocks of the weaker extreme tone
+/// are passes between two tones ([`effective_aof`] (3)); an MFSK's inner symbols hold about as
+/// many blocks as its outer ones.
+const TRANSITION_TONE_SHARE: f64 = 0.25;
 /// Tolerance (× Br) of two plain-spectrum lines spaced a multiple of Br/2 (FSK tones).
 const TONE_LINES_TOL_BR: f64 = 0.03;
 
@@ -165,7 +190,10 @@ const TONE_LINES_TOL_BR: f64 = 0.03;
 /// (1) all but two tones hold less than [`WEAK_TONE_SHARE`] of the blocks of the strongest,
 /// or (2) X^N found two plain-spectrum tones of an integer-index FSK ([`super::XnSummary::fsk_like`])
 /// on AOF's extreme tones and every inner tone holds less than [`INNER_TONE_SHARE`] of the
-/// blocks of either of them.
+/// blocks of either of them, or (3) AOF's extreme tones are its two strongest and every inner
+/// tone holds less than [`TRANSITION_TONE_SHARE`] of the blocks of the weaker of them (the
+/// passes between the tones of a biased FSK-2, 85 % mark: the space tone holds 14 % of the
+/// mark's blocks, each in-between "tone" 7 % of the space tone's).
 pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<String>)> {
     let a = t.aof.as_ref()?;
     let n = a.tones.len();
@@ -196,6 +224,9 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
         let (a, b) = (a.counts[i] as f64, a.counts[j] as f64);
         a.max(b) <= 2.0 * a.min(b)
     };
+    let ends_min = a.counts[0].min(a.counts[n - 1]) as f64;
+    let transitions_only =
+        (1..n - 1).all(|i| (a.counts[i] as f64) < TRANSITION_TONE_SHARE * ends_min);
     let (keep, why) = if strong.len() == 2 && balanced(strong[0], strong[1]) {
         (
             strong,
@@ -210,6 +241,15 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
             format!(
                 "lie between the two plain-spectrum tones {f1:.1} / {f2:.1} Hz of X^N and hold \
                  less than half their blocks"
+            ),
+        )
+    } else if transitions_only {
+        (
+            vec![0, n - 1],
+            format!(
+                "lie between AOF's two strongest tones and hold less than {:.0} % of the blocks of \
+                 the weaker one",
+                100.0 * TRANSITION_TONE_SHARE
             ),
         )
     } else {
@@ -738,13 +778,31 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         adp_ev(&mut ev);
         ev.push(env_ev.clone());
         // ADP's clock at a harmonic of the keying rate confirms no FSK (its Br is wrong).
-        let harmonic = keying_harmonic(t);
+        let harmonic = keying_harmonic(t, f.sample_rate);
         if let Some((r, k, b)) = harmonic {
             ev.push(format!(
                 "AOF: a quarter of the tone runs last {:.1} ms or longer, {r:.1} symbols of \
                  ADP's Br: ADP's clock is about {k} × the rate of a keying at about {b:.1} Bd, \
                  not the Br (no Br reported)",
                 1000.0 * r / adp_br.unwrap_or(1.0)
+            ));
+        }
+        // A weak clock of one detector that no X^N line pair backs, a few % off twice the
+        // shift of two tones about Br/2 apart: periodic keying (ITA-2-like characters) puts
+        // lines at every multiple of the character rate, and ADP can lock on one of them next
+        // to an MSK's Br (an MSK at 600 Bd with 7.5-bit characters read at 560 Bd = 7 × 80 Hz).
+        let comb_h = adp_br.map(|b| shift / b).filter(|&h| {
+            aof_tones == 2
+                && (MSK_COMB_H.0..=MSK_COMB_H.1).contains(&h)
+                && (h - 0.5).abs() > MSK_COMB_H_TOL
+        });
+        let weak_clock = comb_h.is_some() && weak_tone_clock(t);
+        if let (true, Some(h)) = (weak_clock, comb_h) {
+            ev.push(format!(
+                "ADP: the clock is a weak line of one detector (confidence {adp_conf:.2} < \
+                 {TONE_CLOCK_MIN}) that no X^N line pair backs, and the shift is {h:.3} × it — \
+                 near, not at, the ½ of an MSK, whose Br is twice its shift: a comb line of \
+                 periodic keying can give it, so it does not confirm the Br"
             ));
         }
         let fsk_like = xn.is_some_and(|x| x.fsk_like.is_some());
@@ -868,7 +926,11 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "FSK-2".into(),
                 support: s.min(0.95),
                 evidence: ev.clone(),
-                confirmed: adp_conf >= 0.5 && spacing_ok(shift) && narrow && harmonic.is_none(),
+                confirmed: adp_conf >= 0.5
+                    && spacing_ok(shift)
+                    && narrow
+                    && harmonic.is_none()
+                    && !weak_clock,
             });
             // A shift of 0.4 to 0.6 Br is a candidate (filtering moves the AOF tones). The envelope
             // of a constant-envelope FSK has only weak transients, and ADP may lock on 3·Br of a
@@ -888,6 +950,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     confirmed: narrow
                         && !carrier_tone
                         && harmonic.is_none()
+                        && !weak_clock
                         && ((shift / b - 0.5).abs() <= MSK_H_CONFIRM
                             || adp.and_then(|a| a.detector) != Some(Detector::Envelope)),
                 });
@@ -1767,14 +1830,64 @@ fn periodic_data(x: &super::XnSummary, t: &Tools) -> bool {
         >= ORDER_COMB_LINES
 }
 
+/// ADP's clock for an FSK / MFSK / MSK is weak: below [`TONE_CLOCK_MIN`], one detector only,
+/// and the Br of X^N's MSK line pair does not agree within 1 % (X^N's other Br is often
+/// ADP's own) — a line of a
+/// character comb of periodic keying can give it.
+fn weak_tone_clock(t: &Tools) -> bool {
+    let Some(a) = t.adp.as_ref() else {
+        return false;
+    };
+    let Some(b) = a.br.filter(|b| *b > 0.0) else {
+        return false;
+    };
+    let backed = t
+        .harmonics
+        .as_ref()
+        .and_then(|x| x.msk_like)
+        .is_some_and(|m| m.1 > 0.0 && rel_err(m.1, b) <= 0.01);
+    !a.both && a.confidence < TONE_CLOCK_MIN && !backed
+}
+
 /// ADP's Br as a harmonic of the keying rate: `(runs, k, Br/k)` when the lower quartile of
 /// AOF's tone runs lasts `runs` ≥ [`KEYING_HARMONIC_MIN`] symbols of ADP's Br (`k` = the
 /// nearest integer; an estimate only, as the runs of a channel-smeared keying can be split).
-fn keying_harmonic(t: &Tools) -> Option<(f64, u32, f64)> {
+///
+/// With AOF's blocks short against ADP's symbol (block ≤ [`FINE_BLOCK_SYMBOLS`] of a symbol at
+/// the sample rate `sr`, so a one-symbol run measures ≈ 1.1–1.2 symbols) the bound is
+/// [`KEYING_HARMONIC_FINE`]: twice the keying rate, the half-bit lattice of an ITA-2 with 1.5
+/// stop bits (runs of 2, 3, 4… half bits, never one).
+///
+/// Not when X^N's own Br is that keying rate (within 1 %): the rate is then measured
+/// ([`xn_keying_br`]; an MFSK-3 at 600 Bd with h = 1 on which ADP locked at 1200 Bd).
+fn keying_harmonic(t: &Tools, sr: f64) -> Option<(f64, u32, f64)> {
+    run_harmonic(t, sr).filter(|_| xn_keying_br(t, sr).is_none())
+}
+
+/// X^N's Br when it is the keying rate that AOF's tone runs put ADP's Br a harmonic of
+/// ([`run_harmonic`]).
+fn xn_keying_br(t: &Tools, sr: f64) -> Option<f64> {
+    let (_, k, _) = run_harmonic(t, sr)?;
+    let b = t.adp.as_ref().and_then(|a| a.br)?;
+    t.harmonics
+        .as_ref()
+        .and_then(|x| x.br)
+        .filter(|&xb| xb > 0.0 && rel_err(xb, b / f64::from(k)) <= 0.01)
+}
+
+/// AOF's tone runs put ADP's Br at a harmonic of the keying rate ([`keying_harmonic`]).
+fn run_harmonic(t: &Tools, sr: f64) -> Option<(f64, u32, f64)> {
     let b = t.adp.as_ref().and_then(|a| a.br).filter(|b| *b > 0.0)?;
-    let p = t.aof.as_ref().and_then(|a| a.run_p25_s)?;
+    let a = t.aof.as_ref()?;
+    let p = a.run_p25_s?;
     let r = p * b;
-    (r >= KEYING_HARMONIC_MIN).then(|| {
+    let fine = sr > 0.0 && a.block as f64 / sr * b <= FINE_BLOCK_SYMBOLS;
+    let min = if fine {
+        KEYING_HARMONIC_FINE
+    } else {
+        KEYING_HARMONIC_MIN
+    };
+    (r >= min).then(|| {
         let k = r.round().max(2.0);
         (r, k as u32, b / k)
     })
@@ -2070,7 +2183,7 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
     if matches!(
         class,
         SignalClass::Fsk2 | SignalClass::Mfsk | SignalClass::Msk
-    ) && keying_harmonic(t).is_some()
+    ) && keying_harmonic(t, f.sample_rate).is_some()
     {
         p.br = None;
         p.br_confidence = None;
@@ -2086,6 +2199,20 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             p.br_source = Some("X^N line pair".into());
             p.h = p.shift_hz.map(|s| s / br);
         }
+    }
+    // ADP at a harmonic of a keying rate X^N measured: X^N's Br.
+    if matches!(
+        class,
+        SignalClass::Fsk2 | SignalClass::Mfsk | SignalClass::Msk
+    ) && let Some(b) = xn_keying_br(t, f.sample_rate)
+    {
+        p.br = Some(b);
+        p.br_confidence = None;
+        p.br_source = Some("X^N".into());
+        p.h = p
+            .shift_hz
+            .filter(|_| p.tone_count == Some(2))
+            .map(|s| s / b);
     }
     p
 }

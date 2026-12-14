@@ -237,7 +237,13 @@ pub(crate) fn spectrum_part(
     // top ends in steep filter skirts. So does a wider band-limited signal's flat top: named,
     // never taken for the record's floor.
     let flat_passband = floor_rise_db >= PASSBAND_MIN_RISE_DB
-        && noise_passband(&ps.db, (u0, u1), (w0, w1), floor_wide_db);
+        && noise_passband(
+            &ps.db,
+            (u0, u1),
+            (w0, w1),
+            floor_wide_db,
+            passband_smoothing(ps.df),
+        );
     let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
         peak_hz: o.peak_hz,
         x3_db: o.x3_db,
@@ -660,8 +666,22 @@ fn clamp01(x: f64) -> f64 {
 /// floor near its band by a few dB only (1.5–4 dB in the K-4 sweep).
 const PASSBAND_MIN_RISE_DB: f64 = 6.0;
 
+/// Half-width (bins) of the smoothing of [`noise_passband`]: ±[`PASSBAND_SMOOTH_HZ`], at least
+/// 2 bins, so the noise of a fine FFT (≈ 1 Hz bins at 11025 Hz on a long record) does not stop
+/// the −3 dB expansion at a dip.
+fn passband_smoothing(df: f64) -> usize {
+    if df > 0.0 && df.is_finite() {
+        ((PASSBAND_SMOOTH_HZ / df).round() as usize).max(2)
+    } else {
+        2
+    }
+}
+
+/// Smoothing half-width of [`noise_passband`], Hz.
+const PASSBAND_SMOOTH_HZ: f64 = 25.0;
+
 /// The bins `near` (around the band) lie on the flat top of a receiver's noise passband: the
-/// 5-bin smoothed spectrum stays within 3 dB of the median of `near` out to two edges, and
+/// spectrum smoothed over ±`half` bins stays within 3 dB of the median of `near` out to two edges, and
 /// beyond each edge that is not the end of the usable bins `usable` it falls to within 3 dB
 /// of the record floor `floor_db` within a quarter of the passband width (at least 3 bins) —
 /// filter skirts (an 8th-order Butterworth SSB passband 300–2700 Hz at 8 kHz falls 27 dB in
@@ -673,12 +693,13 @@ fn noise_passband(
     (u0, u1): (usize, usize),
     (w0, w1): (usize, usize),
     floor_db: f64,
+    half: usize,
 ) -> bool {
     if u1 <= u0 + 8 || w1 < w0 {
         return false;
     }
     let sm = |k: usize| {
-        let (a, b) = (k.saturating_sub(2).max(u0), (k + 2).min(u1));
+        let (a, b) = (k.saturating_sub(half).max(u0), (k + half).min(u1));
         let p: f64 = db[a..=b]
             .iter()
             .map(|&d| 10f64.powf(f64::from(d) / 10.0))
@@ -779,7 +800,7 @@ mod tests {
         let flat: Vec<f32> = (0..n)
             .map(|k| if (30..170).contains(&k) { -40.0 } else { -70.0 })
             .collect();
-        assert!(noise_passband(&flat, (0, n - 1), (90, 110), -70.0));
+        assert!(noise_passband(&flat, (0, n - 1), (90, 110), -70.0, 2));
         // Filter skirts falling 30 dB over 20 bins (14 % of the passband's width).
         let skirts: Vec<f32> = (0..n)
             .map(|k| {
@@ -787,12 +808,16 @@ mod tests {
                 (-40.0 - 1.5 * out).max(-70.0)
             })
             .collect();
-        assert!(noise_passband(&skirts, (0, n - 1), (90, 110), -70.0));
+        assert!(noise_passband(&skirts, (0, n - 1), (90, 110), -70.0, 2));
         let hump: Vec<f32> = (0..n)
             .map(|k| (-40.0 - 0.3 * (k as f32 - 100.0).abs()).max(-70.0))
             .collect();
-        assert!(!noise_passband(&hump, (0, n - 1), (90, 110), -70.0));
+        assert!(!noise_passband(&hump, (0, n - 1), (90, 110), -70.0, 2));
+        // Smoothing over ±25 Hz: wide in bins on a fine FFT, at least 2 bins.
+        assert_eq!(passband_smoothing(0.5), 50);
+        assert_eq!(passband_smoothing(15.6), 2);
+        assert_eq!(passband_smoothing(0.0), 2);
         let all = vec![-40.0f32; n];
-        assert!(!noise_passband(&all, (0, n - 1), (90, 110), -70.0));
+        assert!(!noise_passband(&all, (0, n - 1), (90, 110), -70.0, 2));
     }
 }

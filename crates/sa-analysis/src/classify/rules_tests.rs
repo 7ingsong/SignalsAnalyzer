@@ -1675,9 +1675,9 @@ fn tone_runs_longer_than_adp_symbols_confirm_no_fsk() {
     assert_eq!(params.tones.len(), 2);
     let (_, params) = decide(&f, &t(0.0036));
     assert_eq!(params.br, Some(299.8));
-    let (ratio, k, b) = keying_harmonic(&t(0.0193)).unwrap();
+    let (ratio, k, b) = keying_harmonic(&t(0.0193), 8000.0).unwrap();
     assert!((ratio - 5.786).abs() < 0.01 && k == 6 && (b - 49.97).abs() < 0.01);
-    assert!(keying_harmonic(&t(0.008)).is_none());
+    assert!(keying_harmonic(&t(0.008), 8000.0).is_none());
     // An MSK keeps the Br X^N measured from its line pair (not ADP's harmonic).
     let mut msk = t(0.0193);
     msk.harmonics = Some(XnSummary {
@@ -1782,4 +1782,109 @@ fn offset_and_pi4_readings_need_their_signature() {
     flat.kurtosis_corrected = 1.2;
     let r = top(&flat, &t(4, 3010.0, (26.0, 20.0)));
     assert!(r.confidence <= GUESS_CAP + 1e-9, "flat envelope: {r:?}");
+}
+
+/// K-4 tester round: (1) the half-bit lattice of an ITA-2 with 1.5 stop bits (runs of 2+
+/// symbols of ADP's Br, measured with short AOF blocks) is a keying harmonic; (2) the passes
+/// between the tones of a biased FSK-2 are no MFSK tones; (3) a weak one-detector clock that
+/// no X^N line pair backs confirms no FSK.
+#[test]
+fn tester_round_keying_lattice_transitions_and_weak_clock() {
+    // (1) ADP 100 Bd, a quarter of the runs ≥ 21.4 ms (2.14 symbols).
+    let lattice = |block: usize| Tools {
+        adp: Some(adp(Some(100.0), 0.82)),
+        aof: Some(AofSummary {
+            run_p25_s: Some(0.0214),
+            block,
+            ..aof(&[1615.0, 1785.0])
+        }),
+        ..Tools::default()
+    };
+    let (r, k, b) = keying_harmonic(&lattice(27), 8000.0).unwrap();
+    assert!((r - 2.14).abs() < 0.01 && k == 2 && (b - 50.0).abs() < 0.01);
+    // X^N's own Br at the keying rate: measured, no harmonic, and the Br reported is X^N's.
+    let measured = Tools {
+        harmonics: Some(XnSummary {
+            br: Some(50.2),
+            ..xn(None, false)
+        }),
+        ..lattice(27)
+    };
+    assert!(keying_harmonic(&measured, 8000.0).is_none());
+    assert_eq!(xn_keying_br(&measured, 8000.0), Some(50.2));
+    assert_eq!(xn_keying_br(&lattice(27), 8000.0), None);
+    // Coarse blocks (0.8 symbol): one-symbol runs read long, the bound stays 2.5.
+    assert!(keying_harmonic(&lattice(64), 8000.0).is_none());
+    // Random data: one-symbol runs read 1.16 symbols.
+    let random = Tools {
+        aof: Some(AofSummary {
+            run_p25_s: Some(0.0116),
+            block: 27,
+            ..aof(&[1615.0, 1785.0])
+        }),
+        ..lattice(27)
+    };
+    assert!(keying_harmonic(&random, 8000.0).is_none());
+
+    // (2) 85 % mark at 300 Bd, shift 600: the in-between "tones" hold 7 % of the space tone's.
+    let biased = Tools {
+        aof: Some(AofSummary {
+            counts: vec![3472, 253, 270, 247, 277, 24455],
+            ..aof(&[1198.0, 1317.0, 1400.0, 1498.0, 1599.0, 1800.0])
+        }),
+        ..Tools::default()
+    };
+    let (e, note) = effective_aof(&biased).unwrap();
+    assert_eq!(e.tones, vec![1198.0, 1800.0]);
+    assert!(note.unwrap().contains("two strongest tones"));
+    // Inner tones with a quarter or more of the weaker extreme's blocks are kept.
+    let mfsk = Tools {
+        aof: Some(AofSummary {
+            counts: vec![1000, 300, 280, 900],
+            ..aof(&[1200.0, 1400.0, 1600.0, 1800.0])
+        }),
+        ..Tools::default()
+    };
+    assert_eq!(effective_aof(&mfsk).unwrap().0.tones.len(), 4);
+
+    // (3) A weak MFSK-clock line (0.6, one detector) with a shift 0.533 × it (near, not at, an
+    // MSK's ½) confirms no FSK-2; X^N's line pair at the same Br backs it; a strong clock or
+    // both detectors confirm; a shift of 2 × the Br (an FSK-2 with h = 2) is no MSK comb.
+    let mut f = feats();
+    f.kurtosis_corrected = 1.0;
+    let fsk = |conf: f64, both: bool, pair: Option<f64>| Tools {
+        adp: Some(AdpSummary {
+            both,
+            ..adp(Some(300.0), conf)
+        }),
+        aof: Some(aof(&[1720.0, 1880.0])),
+        harmonics: pair.map(|b| XnSummary {
+            msk_like: Some((1800.0, b, 1720.0, 1880.0)),
+            ..xn(None, false)
+        }),
+        ..Tools::default()
+    };
+    assert!(weak_tone_clock(&fsk(0.6, false, None)));
+    assert!(!weak_tone_clock(&fsk(0.6, false, Some(300.0))));
+    assert!(weak_tone_clock(&fsk(0.6, false, Some(320.0))));
+    assert!(!weak_tone_clock(&fsk(0.6, true, None)));
+    assert!(!weak_tone_clock(&fsk(0.8, false, None)));
+    let r = top(&f, &fsk(0.6, false, None));
+    assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence
+            .iter()
+            .any(|e| e.contains("comb line of periodic")),
+        "{r:?}"
+    );
+    let r = top(&f, &fsk(0.8, false, None));
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    let wide = Tools {
+        aof: Some(aof(&[1500.0, 2100.0])),
+        ..fsk(0.6, false, None)
+    };
+    let r = top(&f, &wide);
+    assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
 }
