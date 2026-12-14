@@ -1018,8 +1018,9 @@ from the first symbol, and an unlocked loop (AFC on, PSK) more than half the ran
 drifts back towards the entered carrier without waiting for a first lock: the carrier stays
 within about half the range from the start (a synthetic 8-PSK HF modem at 2400 Bd without
 the equalizer, never locked: Quick within 11 / 22 Hz with Range 20 / 60 Hz, instead of
-165 Hz in its first seconds), and a pull-in within half the range is free. Enter the range
-as tight as the carrier is known.
+165 Hz in its first seconds). Only a pull-in within half the range is free: enter about
+twice the uncertainty of the carrier (8-PSK through multipath at 2400 Bd, Quick with the
+equalizer, carrier +40 Hz: Range 60 Hz does not lock, Range 100 Hz locks).
 
 **Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
 the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed
@@ -1028,8 +1029,8 @@ dominates, the AFC keeps the entered carrier rather than guess; after a noise le
 measures the burst, not the noise ahead of it. Neither the AFC nor the carrier loop moves the
 carrier more than the **carrier range** from the entered value: **Range, Hz** in the PLL
 group (0 = auto), `sa demod --carrier-range HZ`, screenshot `--demod carrier_range=HZ`, kept
-in sessions; set it to a few Hz when the carrier is known well (an entered range also
-skips Quick's wide acquisition, see above). Auto keeps the carrier
+in sessions; when the carrier is known, enter about twice the uncertainty of the carrier (a pull-in within half the range is free);
+an entered range also skips Quick's wide acquisition, see above. Auto keeps the carrier
 inside the first point where a decision-directed loop can lock falsely, Br/M (the
 constellation then turns by a whole symbol step per symbol): 0.9·Br/M, at most Br/4 (BPSK)
 and at least the AFC's search range of 0.1·Br (PSK-16 and up); QAM, symmetric under a
@@ -1832,8 +1833,9 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 * **PLL Quick / Hard at high Br with an unknown carrier** search widely during the
   acquisition window (16 384 symbols, 6.8 s at 2400 Bd): on a record that cannot lock (heavy
   ISI without the equalizer) the carrier wanders up to the carrier range, then it goes back to
-  the start carrier and is held near it. Enter **Range, Hz** when the carrier is known: the
-  loop is then tight from the first symbol.
+  the start carrier and is held near it. When the carrier is known, enter **Range, Hz**
+  (about twice the uncertainty of the carrier; a pull-in within half the range is free): the
+  loop is then held near the carrier from the first symbol.
 * **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are
   capped at 50 and 100 Hz once locked, but at 2400 Bd Quick is still wider than SA's Quick and its
   tracked carrier swings by several Hz even when locked (Medium about ±1.5 Hz). Use Medium

@@ -182,10 +182,11 @@ fn stanag_like_carrier_stays_near_the_entered_one() {
 /// so the carrier stays within the range over the whole record, not only after the
 /// acquisition window. Bounds (whole record): `(speed, equalizer, range, bound)`. Measured:
 /// with the equalizer Fast 3.2 Hz, Hard 20.5 Hz (auto range: 10.5 / 20.5 Hz); without it
-/// (never locked) the walk is free within half the range: Fast 11.0 / 22.3 Hz, Hard 20.0 (the
-/// range) / 31.1 Hz at 20 / 60 Hz (auto range: 165 / 80 Hz; with the leak from the first
-/// symbol at any distance 7.4 / 28.3 Hz at 60 Hz, but that stopped a pull-in inside the
-/// range, see `pp27_pull_in.rs`).
+/// (never locked) the walk is free within half the range: Fast 11.0 / 22.3 Hz at 20 / 60 Hz,
+/// Hard 31.1 Hz at 60 Hz (auto range: 165 / 80 Hz; with the leak from the first symbol at any
+/// distance 7.4 / 28.3 Hz at 60 Hz, but that stopped a pull-in inside the range, see
+/// `pp27_pull_in.rs`). Known limit: Hard (100 Hz loop) without the equalizer at range 20 Hz
+/// walks onto the range edge (20.0 Hz, held by the clamp only), so it has no row here.
 #[test]
 fn stanag_like_with_an_entered_range_is_tight_from_the_start() {
     let s = stanag_like();
@@ -194,7 +195,6 @@ fn stanag_like_with_an_entered_range_is_tight_from_the_start() {
         (PllSpeed::Fast, false, 20.0, 12.0),
         (PllSpeed::Fast, false, 60.0, 25.0),
         (PllSpeed::Fast, true, 60.0, 10.0),
-        (PllSpeed::Hard, false, 20.0, 20.1),
         (PllSpeed::Hard, false, 60.0, 35.0),
         (PllSpeed::Hard, true, 60.0, 30.0),
     ] {
