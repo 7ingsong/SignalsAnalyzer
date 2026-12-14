@@ -342,6 +342,9 @@ pub const RRC_SPAN: usize = 16;
 pub const AFC_SYMBOLS: usize = 512;
 /// Symbols used by the AFC's decision-free coarse estimate (comb disambiguation).
 pub const AFC_COARSE_SYMBOLS: usize = 2048;
+/// A carrier measured again on a burst after noise (equalizer restart) replaces the one in
+/// use only when its X^M line is this much stronger.
+pub const AFC_AGAIN_MARGIN: f64 = 1.2;
 /// Drift rates (Hz/s of the carrier) tried by the AFC to de-chirp QAM's X^4 block when its
 /// line is smeared (Doppler).
 pub const AFC_CHIRP_RATES: [f64; 7] = [0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
@@ -484,6 +487,14 @@ impl FrontEnd {
     /// Number of output samples for the input range `[a, b)`.
     pub fn out_len(&self, (a, b): (usize, usize)) -> usize {
         (b.saturating_sub(a)).div_ceil(self.decim)
+    }
+}
+
+/// `z` with its magnitude limited to `lim` (the phase kept); unchanged without a limit.
+fn limit(z: Complex32, lim: Option<f32>) -> Complex32 {
+    match lim {
+        Some(l) if z.norm() > l => z * (l / z.norm()),
+        _ => z,
     }
 }
 
@@ -1028,6 +1039,9 @@ pub struct SymbolSync {
     eq_last_reset: Option<usize>,
     /// Fade guard of the equalizer's input.
     eq_fade: equalizer::FadeGuard,
+    /// Outputs still settling after an equalizer restart / restore (limited like those of
+    /// held strobes, [`equalizer::EQ_OUT_CLAMP`]).
+    eq_settle: usize,
 }
 
 impl SymbolSync {
@@ -1095,6 +1109,7 @@ impl SymbolSync {
             eq_lms_from: None,
             eq_last_reset: None,
             eq_fade: equalizer::FadeGuard::default(),
+            eq_settle: 0,
         };
         s.reset_loops();
         s
@@ -1145,6 +1160,7 @@ impl SymbolSync {
             e.reset();
         }
         self.eq_fade = equalizer::FadeGuard::default();
+        self.eq_settle = 0;
     }
 
     /// Start a new pass over the fragment (buffer cleared; loops reset if NonStop).
@@ -1449,9 +1465,59 @@ impl SymbolSync {
         self.buf = full[o..].to_vec();
         let t = self.t_next;
         self.t_next = t - (self.base + o) as f64;
+        let prev = self.afc_offset;
         self.run_afc();
+        self.validate_afc(prev);
         self.t_next = t;
         self.buf = full;
+    }
+
+    /// After [`Self::rerun_afc`]: the re-measured offset is taken only when its X^M line on
+    /// the burst is clearly stronger ([`AFC_AGAIN_MARGIN`]) than at the offset in use before
+    /// (the previous AFC) and at the entered carrier; otherwise the stronger of those two
+    /// stays. Decision-free and phase-blind (the equalizer is not converged yet): on a burst
+    /// through multipath the AFC can pick a wrong line.
+    fn validate_afc(&mut self, prev: Option<f64>) {
+        let Some(new) = self.afc_offset else {
+            return;
+        };
+        let br = self.p.br;
+        let m = if self.c.kind().is_qam() {
+            4
+        } else {
+            self.c.order()
+        };
+        let mf = f64::from(m);
+        let n = self
+            .buf
+            .len()
+            .min((AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        if n < 64 {
+            return;
+        }
+        let w = involution::power(&self.buf[..n], m, Normalize::Magnitude);
+        let score = |df: f64| dtft(&w, self.out_rate, mf * df).norm();
+        let mut keep = (0.0, score(0.0));
+        if let Some(p) = prev
+            && (p - new).abs() > 1e-9
+        {
+            let sp = score(p);
+            if sp > keep.1 {
+                keep = (p, sp);
+            }
+        }
+        // Within the line's resolution the new (finer) value is the same carrier.
+        let res = self.out_rate / (n as f64 * mf);
+        if score(new) > AFC_AGAIN_MARGIN * keep.1 || (keep.0 - new).abs() <= res {
+            return;
+        }
+        let (df, _) = keep;
+        let acc = dtft(&w, self.out_rate, mf * df);
+        let mom = self.c.moment(m);
+        let ref_arg = f64::from(mom.im).atan2(f64::from(mom.re));
+        self.omega = TAU * df / br;
+        self.theta = (acc.arg() - ref_arg) / mf + self.omega * self.t_next / self.sps;
+        self.afc_offset = Some(df);
     }
 
     /// Symbol-rate X^M carrier estimate on the first `n` buffered samples: for 8 timing
@@ -1900,10 +1966,14 @@ impl SymbolSync {
             && lvl > 0.0
         {
             // The input AGC brings the strobe power to 1.
+            let old = self.gain;
             self.gain = (1.0 / lvl.sqrt()).clamp(1.0 / MAX_GAIN, MAX_GAIN);
             let Some(eq) = self.eq.as_mut() else {
                 return;
             };
+            if old > 0.0 && old.is_finite() {
+                eq.scale_line(self.gain / old);
+            }
             if noise {
                 // A long fade of noise taken as the level: keep the last burst's taps.
                 eq.save();
@@ -1918,6 +1988,7 @@ impl SymbolSync {
                     if !restored {
                         eq.reset();
                     }
+                    self.eq_settle = equalizer::EQ_WARMUP + eq.len();
                     self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
                     self.integ = 0.0;
                     // With the AFC on: measure the carrier again on the burst (the first AFC
@@ -1944,6 +2015,13 @@ impl SymbolSync {
         };
         let t_prev = eq.entry(d + 1).filter(|e| e.real).map(|e| e.t);
         let (y, yw) = eq.output();
+        // Stored / drawn outputs while a held strobe is in the line, or settling after a
+        // restart: limited.
+        let settling = self.eq_settle > 0;
+        self.eq_settle = self.eq_settle.saturating_sub(1);
+        let held_limit = (eq.held() || settling).then(|| {
+            equalizer::EQ_OUT_CLAMP * self.c.points().iter().map(|p| p.norm()).fold(0.0, f32::max)
+        });
         // The input at the main tap (the before fit): the centre, unless the CMA settled on
         // another delay.
         let u = eq.entry(eq.main_tap()).map_or(c.x, |e| e.x);
@@ -2001,6 +2079,7 @@ impl SymbolSync {
                     .collect()
             };
             let tune = self.tune();
+            let lim = held_limit;
             for j in 0..TRAJ_PTS {
                 let tt = tp + (c.t - tp) * j as f64 / TRAJ_PTS as f64;
                 let mut v = C64::new(0.0, 0.0);
@@ -2008,12 +2087,12 @@ impl SymbolSync {
                     let x = self.at(tt + (d as f64 - i as f64) * sps);
                     v += wi * C64::new(f64::from(x.re), f64::from(x.im));
                 }
-                self.trajectory.push(to32(v * rot * g) * tune);
+                self.trajectory.push(limit(to32(v * rot * g), lim) * tune);
             }
         }
         if stored < self.p.max_symbols {
             self.symbols.push(Symbol {
-                z: z * self.tune(),
+                z: limit(z, held_limit) * self.tune(),
                 index: idx as u8,
                 phase_err: e_c,
                 timing_err: c.e_t,

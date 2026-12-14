@@ -80,7 +80,12 @@
 //! one while still in CMA without them (a burst after a noise lead-in) restarts the
 //! equalizer. Either way the carrier loop goes back to the AFC's offset and the clock
 //! integrator to the entered rate, and with the AFC on the carrier is measured again on the
-//! burst (tested at ±12 and 30 Hz behind a 2000-symbol lead-in).
+//! burst (tested at ±12 and 30 Hz behind a 2000-symbol lead-in, and a 15 Hz jump across a
+//! 10 000-symbol gap). The new carrier is taken only when its X^M line on the burst is
+//! clearly stronger than at the carrier in use and at the entered one (the AFC can pick a
+//! wrong line through multipath). Outputs made while a held strobe is in the line, or in
+//! the warm-up after a restart, are limited to [`EQ_OUT_CLAMP`] times the constellation for
+//! storage and display.
 
 use std::collections::VecDeque;
 
@@ -159,6 +164,11 @@ pub const EQ_LMS_GEAR: usize = 4096;
 pub const EQ_LMS_BOOST_DB: f64 = 10.0;
 /// Divergence: tap energy `Σ|w|²` above this (30 dB of gain on unit-power input).
 pub const EQ_MAX_TAP_ENERGY: f64 = 1.0e3;
+/// Stored and drawn outputs made while a held strobe (fade, impulse) is in the delay line are
+/// limited to this many times the constellation's largest radius (the decisions and loops use
+/// the unlimited output): the burst's first strobes after noise, still at the noise's gain,
+/// would otherwise spike the display's autoscale.
+pub const EQ_OUT_CLAMP: f32 = 4.0;
 /// Most tap snapshots kept in a result (the interval doubles when they would be more).
 pub const EQ_MAX_SNAPSHOTS: usize = 1024;
 /// First interval between tap snapshots, symbols.
@@ -524,6 +534,21 @@ impl Equalizer {
             }
         }
         best.0
+    }
+
+    /// Scale the strobes in the delay line by `k` (the input gain changed at once on a new
+    /// level: the line stays consistent with the strobes that follow).
+    pub(crate) fn scale_line(&mut self, k: f64) {
+        for t in &mut self.line {
+            t.x *= k;
+            t.xm *= k;
+        }
+    }
+
+    /// A strobe held as a fade or an impulse is in the delay line (the output is not the
+    /// signal's).
+    pub(crate) fn held(&self) -> bool {
+        self.line.iter().any(|t| t.faded)
     }
 
     /// Empty the delay line (zeros: a new pass of the record).

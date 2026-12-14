@@ -441,6 +441,74 @@ fn snapshots_are_bounded() {
 
 /// Sessions before P-46 have no `eq` in the demodulator parameters: they load with the
 /// equalizer off and the default Taps / μ.
+/// P-46: after a long gap of noise (longer than EQ_FADE_MAX) the second burst comes 15 Hz
+/// off through the multipath channel: the AFC measured again on it is taken (its X^M line is
+/// far stronger than at the first burst's carrier), the carrier locks and the output is
+/// equalized; the outputs do not spike when the burst comes back (before: |z| ≈ 100).
+#[test]
+fn carrier_jump_after_a_long_gap_is_measured_again() {
+    let burst = |carrier: f64, seed: u64, symbols: usize| -> Vec<f32> {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: SR,
+            carrier,
+            baud: BR,
+            len: (symbols as f64 * SR / BR) as usize,
+            amp: 0.3,
+            complex: false,
+            seed,
+        };
+        let x = sa_gen::shaped_with(
+            &p,
+            &sa_gen::ShapedExtra {
+                channel: channel(),
+                ..sa_gen::ShapedExtra::default()
+            },
+        );
+        let sa_core::Samples::Real(v) = x else {
+            unreachable!()
+        };
+        v.to_vec()
+    };
+    let gap = 10_000;
+    let mut v = burst(FC, 41, 6000);
+    v.extend(std::iter::repeat_n(0.0f32, gap * 8));
+    v.extend(burst(FC + 15.0, 43, 8000));
+    let s = Signal::new(
+        sa_gen::add_awgn(&sa_core::Samples::Real(v.into()), 30.0, 44),
+        SR,
+        "jump",
+    );
+    let r = demod(&s, &params(ConstellationKind::Psk, 4, true));
+    let df = r.stats.afc_offset_hz.expect("measured");
+    assert!((df - 15.0).abs() < 1.0, "{df}");
+    let n = r.symbols.len();
+    let (mut e, mut p) = (0.0f64, 0.0f64);
+    for s in &r.symbols[n - 2000..] {
+        let d = r.constellation.point(r.constellation.decide(s.z));
+        e += f64::from((s.z - d).norm_sqr());
+        p += f64::from(d.norm_sqr());
+    }
+    let mer = 10.0 * (p / e).log10();
+    assert!(mer > 15.0, "{mer}");
+    assert!((r.stats.final_carrier_hz - (FC + 15.0)).abs() < 1.0);
+    // No output spike when the burst comes back (the first strobes still at the noise's
+    // gain): the stored outputs stay within EQ_OUT_CLAMP of the constellation.
+    let rmax = r
+        .constellation
+        .points()
+        .iter()
+        .map(|p| p.norm())
+        .fold(0.0f32, f32::max);
+    let t = 6000 + gap;
+    let peak = r.symbols[t - 100..t + 400]
+        .iter()
+        .map(|s| s.z.norm())
+        .fold(0.0f32, f32::max);
+    assert!(peak <= equalizer::EQ_OUT_CLAMP * rmax * 1.001, "{peak}");
+}
+
 #[test]
 fn old_params_load_with_the_equalizer_off() {
     let mut v = serde_json::to_value(DemodParams::default()).unwrap();
