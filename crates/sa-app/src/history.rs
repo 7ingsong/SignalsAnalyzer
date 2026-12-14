@@ -14,7 +14,10 @@
 //!   [`COALESCE_SECS`] merge into that step (typing, scrolling a combo) — never across an Undo
 //!   or Redo. The document's parameters (Br, carrier, n-Ary…) are not edits: they are
 //!   measurement results written by the program (and shared with the session's Br / Sc), so
-//!   Undo never rewinds them.
+//!   Undo never rewinds them — except when the user writes several of them at once:
+//! * **Params**: Classify's "Apply to document" (K-5) wrote Br / carrier / n-Ary / shift; Undo
+//!   puts the parameters back as they were, Redo writes them again (the session's Br / Sc
+//!   stay: they are the last measurement).
 //!
 //! Reopening is a background job: the step waits in [`History::pending`] and moves to the
 //! other stack only when the documents are back ([`History::finish`]); if none came back it
@@ -26,7 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use sa_core::{DocId, Selection, Signal};
+use sa_core::{DocId, Selection, Signal, SignalParams};
 use sa_session::{NodeRecord, Recipe, SourceRecord, WindowRecord};
 
 use crate::sonogram_view::SonoSettings;
@@ -113,6 +116,13 @@ pub enum UndoEntry {
         /// Time of the last change merged into this step (s).
         at: f64,
     },
+    /// The document's parameters were written at the user's request (K-5).
+    Params {
+        doc: DocId,
+        before: Box<SignalParams>,
+        after: Box<SignalParams>,
+        label: String,
+    },
 }
 
 /// What a pending step does once its documents are back.
@@ -141,7 +151,7 @@ impl UndoEntry {
     pub fn docs(&self) -> &[DocId] {
         match self {
             UndoEntry::Created { docs, .. } | UndoEntry::Closed { docs, .. } => docs,
-            UndoEntry::Edit { .. } => &[],
+            UndoEntry::Edit { .. } | UndoEntry::Params { .. } => &[],
         }
     }
 
@@ -158,7 +168,8 @@ impl UndoEntry {
         match self {
             UndoEntry::Created { label, .. }
             | UndoEntry::Closed { label, .. }
-            | UndoEntry::Edit { label, .. } => label,
+            | UndoEntry::Edit { label, .. }
+            | UndoEntry::Params { label, .. } => label,
         }
     }
 }

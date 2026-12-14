@@ -45,6 +45,7 @@
 //!    an in-band SNR below 1 dB for noise, a comb clocked on its envelope).
 
 pub mod features;
+mod report;
 pub mod rules;
 pub mod select;
 

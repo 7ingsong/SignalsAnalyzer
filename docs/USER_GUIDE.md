@@ -1494,10 +1494,22 @@ CT first and use its best candidate. All heavy work runs in background jobs.
 
 ## Auto-classifier
 
-`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+**Tools ▸ Classify** in the app, or `sa classify FILE` (K-1…K-5), gives one quick
 report on a selection: what kind of signal it probably is, with the main parameters, so you
 know which module to open next. It is a first look, not a verdict: the confidence says how
 far to trust it, and every class lists the evidence behind it.
+
+**In the app.** Tools ▸ Classify runs on the active window's V × H selection (without
+markers, the automatic choice below) in the background; the job shows its progress and can be
+stopped like the others. The **Classify** window shows the class and its confidence, the
+parameters, the segment and band analysed ("chosen automatically" when they were), the
+evidence, the alternatives (click one to see its evidence), and the tools not run and the
+timings (collapsed). **Apply to document** writes the measured Br, carrier, n-Ary and shift
+(tone spacing, or the OFDM subcarrier spacing) into the document's parameters, which
+PhasePlane, the demodulators and OFDM then use; it is one Undo step, values that were not
+measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing.
+**Show as markers** sets the V / H markers to what was analysed; **Copy** copies the same text
+report as `sa classify`.
 
 ```sh
 sa classify rec.wav                         # automatic segment and band

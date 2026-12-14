@@ -933,6 +933,13 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, before, .. } => {
+                let ok = self.set_doc_params(*doc, before);
+                if ok {
+                    self.history.push_redo(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
             format!("Undo {label}")
@@ -989,6 +996,13 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, after, .. } => {
+                let ok = self.set_doc_params(*doc, after);
+                if ok {
+                    self.history.push_undone(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
             format!("Redo {label}")
@@ -996,6 +1010,18 @@ impl SaApp {
             format!("Redo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
         done
+    }
+
+    /// Undo / Redo of a [`UndoEntry::Params`] step: the document's parameters become `p`
+    /// (`false` if the document is gone).
+    fn set_doc_params(&mut self, doc: DocId, p: &sa_core::SignalParams) -> bool {
+        match self.graph.get_mut(doc) {
+            Some(n) => {
+                n.params = *p;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Reopen `ids` for the undo step `entry` (parked until the job reports). `false` if no

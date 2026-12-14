@@ -1,10 +1,11 @@
-//! Floating result windows: Measurement of Freq (C-3) and ADP (B-2), with "Set as Br" /
-//! "Set as Carrier" (G-5, B-4) and "Copy".
+//! Floating result windows: Measurement of Freq (C-3), ADP (B-2) and Classify (K-5), with
+//! "Set as Br" / "Set as Carrier" / "Apply to document" (G-5, B-4) and "Copy".
 
 use eframe::egui::{self, Color32, RichText};
+use sa_analysis::classify::{ClassifyResult, GUESS_CAP, SignalClass};
 use sa_analysis::measure::{AdpResult, FreqMeasurement, LineKind};
 use sa_core::format::format_mmss;
-use sa_core::{DocId, ParamSource};
+use sa_core::{DocId, ParamSource, SignalParams};
 
 use crate::plot_util::{HZ_DEC, fmt_freq};
 
@@ -15,6 +16,89 @@ pub enum ResultAction {
     SetBr(DocId, f64, ParamSource),
     /// Set the document's carrier.
     SetCarrier(DocId, f64, ParamSource),
+    /// Classify's "Apply to document" (K-5): write these parameters (one Undo step).
+    ApplyParams(DocId, ParamsToApply),
+    /// Classify's "Show as markers": the document's V markers to these samples and its H
+    /// markers to this band (an Undo step).
+    SetMarkers(DocId, (usize, usize), (f64, f64)),
+}
+
+/// The measured parameters a Classify result writes into the document (K-5, G-5): Br, carrier,
+/// n-Ary and the tone / subcarrier spacing ("Shift"). Absent values are not written (the
+/// document keeps its own).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ParamsToApply {
+    /// Br, Bd, with its source (ADP, or measured by a tool).
+    pub br: Option<(f64, ParamSource)>,
+    /// Carrier, Hz.
+    pub carrier: Option<f64>,
+    /// n-Ary.
+    pub n_ary: Option<u32>,
+    /// Spacing of adjacent tones (FSK / MFSK, MSK) or subcarriers (OFDM), Hz.
+    pub shift: Option<f64>,
+}
+
+impl ParamsToApply {
+    /// What `r` measured for its top class.
+    pub fn from_result(r: &ClassifyResult) -> ParamsToApply {
+        let p = &r.params;
+        let fin = |v: Option<f64>| v.filter(|x| x.is_finite());
+        let src = if p.br_source.as_deref().is_some_and(|s| s.starts_with("ADP")) {
+            ParamSource::Adp
+        } else {
+            ParamSource::Measured
+        };
+        ParamsToApply {
+            br: fin(p.br).filter(|b| *b > 0.0).map(|b| (b, src)),
+            carrier: fin(p.carrier),
+            n_ary: p.n_ary.filter(|n| *n >= 2),
+            // Two tones: their spacing is the shift.
+            shift: fin(p.spacing_hz)
+                .or_else(|| fin(p.shift_hz).filter(|_| p.tone_count == Some(2)))
+                .filter(|s| *s > 0.0),
+        }
+    }
+
+    /// Nothing to write.
+    pub fn is_empty(&self) -> bool {
+        *self == ParamsToApply::default()
+    }
+
+    /// `params` with these values written (the others kept).
+    pub fn applied(&self, params: &SignalParams) -> SignalParams {
+        let mut p = *params;
+        if let Some((b, src)) = self.br {
+            p.set_baud_rate(Some(b), src);
+        }
+        if let Some(c) = self.carrier {
+            p.set_carrier(Some(c), ParamSource::Measured);
+        }
+        if let Some(n) = self.n_ary {
+            p.n_ary = Some(n);
+        }
+        if let Some(s) = self.shift {
+            p.set_shift(Some(s), ParamSource::Measured);
+        }
+        p
+    }
+
+    /// `Br 1200 Bd, carrier 1800 Hz, n-Ary 4, shift 170 Hz` (the values present).
+    pub fn describe(&self) -> String {
+        let mut v = Vec::new();
+        if let Some((b, _)) = self.br {
+            v.push(format!("Br {b:.3} Bd"));
+        }
+        if let Some(c) = self.carrier {
+            v.push(format!("carrier {c:.3} Hz"));
+        }
+        if let Some(n) = self.n_ary {
+            v.push(format!("n-Ary {n}"));
+        }
+        if let Some(s) = self.shift {
+            v.push(format!("shift {s:.3} Hz"));
+        }
+        v.join(", ")
+    }
 }
 
 /// Content of a result window.
@@ -24,6 +108,8 @@ pub enum ResultKind {
     Freq(FreqMeasurement),
     /// ADP.
     Adp(AdpResult),
+    /// Classify (K-5).
+    Classify(Box<ClassifyResult>),
 }
 
 /// A floating result window.
@@ -70,6 +156,7 @@ impl ResultWin {
         match self.kind {
             ResultKind::Freq(_) => "Measurement of Freq",
             ResultKind::Adp(_) => "ADP — Br",
+            ResultKind::Classify(_) => "Classify",
         }
     }
 
@@ -112,6 +199,7 @@ impl ResultWin {
                     None => "ADP: no clock found".into(),
                 },
             },
+            ResultKind::Classify(r) => r.report(),
         }
     }
 
@@ -137,6 +225,21 @@ impl ResultWin {
                         "Low confidence ({:.0} %): the line may be noise, a harmonic, or the \
                      fragment too short",
                         100.0 * r.confidence
+                    )
+                })
+            }
+            // K-4: at or below the guess cap the class has no specific confirmation.
+            ResultKind::Classify(r) => {
+                (r.class == SignalClass::Unknown || r.confidence <= GUESS_CAP).then(|| {
+                    format!(
+                        "{} ({:.2}): the parameters may be wrong; check them with the module \
+                         (ADP, X^N, AOF, OFDM) before using them",
+                        if r.class == SignalClass::Unknown {
+                            "Unknown signal"
+                        } else {
+                            "A guess"
+                        },
+                        r.confidence
                     )
                 })
             }
@@ -362,6 +465,7 @@ impl ResultWin {
                     crate::export::csv_button(ui, "adp", || sa_analysis::export::adp_table(&r));
                 });
             }
+            ResultKind::Classify(r) => self.classify_ui(ui, &r, &mut out),
         }
         if let Some(a) = self.pending {
             ui.separator();
@@ -382,6 +486,249 @@ impl ResultWin {
         }
         out
     }
+}
+
+impl ResultWin {
+    /// K-5 body of the Classify window: the top class and its confidence, the parameters,
+    /// what was analysed (and how it was chosen), the ranked alternatives with their evidence,
+    /// the tools not run and the timings (collapsed), "Apply to document", "Show as markers"
+    /// and "Copy".
+    fn classify_ui(&mut self, ui: &mut egui::Ui, r: &ClassifyResult, out: &mut Vec<ResultAction>) {
+        ui.label(RichText::new(&r.label).size(22.0).monospace().strong());
+        ui.horizontal(|ui| {
+            ui.label("Confidence");
+            ui.add(
+                egui::ProgressBar::new(r.confidence.clamp(0.0, 1.0) as f32)
+                    .desired_width(140.0)
+                    .text(format!("{:.2}", r.confidence)),
+            );
+            if r.class.name() != r.label {
+                ui.label(RichText::new(r.class.name()).weak());
+            }
+        });
+        for w in &r.warnings {
+            ui.label(
+                RichText::new(format!("⚠ {w}")).color(crate::ui_kit::error_text(ui.visuals())),
+            );
+        }
+        // What was analysed, and how it was chosen (K-2).
+        let s = &r.selection;
+        ui.label(format!(
+            "Segment {:.3}–{:.3} s{}, band {:.2}–{:.2} Hz{}",
+            s.time_s.0,
+            s.time_s.1,
+            if s.segment_auto {
+                " (chosen automatically)"
+            } else {
+                ""
+            },
+            s.band.0,
+            s.band.1,
+            if s.band_auto {
+                " (chosen automatically)"
+            } else {
+                ""
+            }
+        ));
+        for n in &s.notes {
+            ui.label(RichText::new(n).weak());
+        }
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt(("cls_scroll", self.id))
+            .max_height(460.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::CollapsingHeader::new("Parameters")
+                    .id_salt(("cls_params", self.id))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("cls_grid", self.id))
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (k, v) in classify_rows(r) {
+                                    ui.label(k);
+                                    ui.label(RichText::new(v).monospace());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if let Some(t) = r.ranked.first() {
+                    egui::CollapsingHeader::new(format!("Evidence for {}", t.label))
+                        .id_salt(("cls_top", self.id))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for e in &t.evidence {
+                                ui.label(format!("• {e}"));
+                            }
+                        });
+                }
+                egui::CollapsingHeader::new(format!(
+                    "Alternatives ({})",
+                    r.ranked.len().saturating_sub(1)
+                ))
+                .id_salt(("cls_alt", self.id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    for (i, c) in r.ranked.iter().enumerate().skip(1) {
+                        egui::CollapsingHeader::new(format!(
+                            "{}. {} ({:.2})",
+                            i + 1,
+                            c.label,
+                            c.confidence
+                        ))
+                        .id_salt(("cls_alt_i", self.id, i))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for e in &c.evidence {
+                                ui.label(format!("• {e}"));
+                            }
+                        });
+                    }
+                });
+                if !r.tools.skipped.is_empty() {
+                    egui::CollapsingHeader::new("Tools not run")
+                        .id_salt(("cls_skip", self.id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for t in &r.tools.skipped {
+                                ui.label(t);
+                            }
+                        });
+                }
+                egui::CollapsingHeader::new("Timings")
+                    .id_salt(("cls_time", self.id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for t in &r.timings {
+                            ui.label(
+                                RichText::new(format!("{:<12} {:>8.0} ms", t.stage, t.ms))
+                                    .monospace(),
+                            );
+                        }
+                    });
+            });
+        ui.separator();
+        let apply = ParamsToApply::from_result(r);
+        ui.horizontal(|ui| {
+            let tip = format!(
+                "Write {} into the document's parameters (PhasePlane, the demodulators and \
+                 OFDM use them); one Undo step",
+                apply.describe()
+            );
+            if ui
+                .add_enabled(!apply.is_empty(), egui::Button::new("Apply to document"))
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Nothing was measured to write into the document")
+                .clicked()
+            {
+                self.request(
+                    ResultAction::ApplyParams(self.doc, apply),
+                    out,
+                    format!("Applied: {}", apply.describe()),
+                );
+            }
+            if ui
+                .button("Show as markers")
+                .on_hover_text(
+                    "Set the document's V markers to the segment analysed and its H markers to \
+                     the band (one Undo step)",
+                )
+                .clicked()
+            {
+                out.push(ResultAction::SetMarkers(
+                    self.doc,
+                    r.selection.range,
+                    r.selection.band,
+                ));
+                self.note = Some("Markers set to the segment and band analysed".into());
+            }
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(r.report());
+                self.note = Some("Copied".into());
+            }
+        });
+    }
+}
+
+/// The parameter rows of a Classify result `(label, value)`; only the values present.
+pub fn classify_rows(r: &ClassifyResult) -> Vec<(&'static str, String)> {
+    let mut v = Vec::new();
+    let f = &r.features;
+    if let Some(o) = f.occupied {
+        let bw = |e: (f64, f64)| format!("{:.2} Hz ({:.2} – {:.2})", e.1 - e.0, e.0, e.1);
+        v.push(("Bandwidth −3 dB", bw(o.x3_db)));
+        v.push(("Bandwidth −10 dB", bw(o.x10_db)));
+        v.push(("Bandwidth 99 %", bw(o.p99)));
+    }
+    v.push((
+        "Band edges",
+        format!("{:.2} – {:.2} Hz", f.active_band.0, f.active_band.1),
+    ));
+    v.push(("In-band SNR", format!("{:.1} dB", f.snr_db)));
+    let p = &r.params;
+    if let Some(b) = p.br {
+        v.push((
+            "Br",
+            format!(
+                "{b:.3} Bd{}{}",
+                p.br_confidence
+                    .map(|c| format!(", confidence {c:.2}"))
+                    .unwrap_or_default(),
+                p.br_source
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default()
+            ),
+        ));
+    }
+    if let Some(c) = p.carrier {
+        v.push(("Carrier", format!("{c:.2} Hz")));
+    }
+    if let Some(n) = p.tone_count {
+        v.push(("Tones", n.to_string()));
+    }
+    if !p.tones.is_empty() {
+        v.push((
+            "Tone frequencies",
+            p.tones
+                .iter()
+                .map(|t| format!("{t:.2}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if let Some(sp) = p.spacing_hz {
+        v.push(("Spacing", format!("{sp:.2} Hz")));
+    }
+    if let Some(sh) = p.shift_hz {
+        v.push(("Shift (extreme tones)", format!("{sh:.2} Hz")));
+    }
+    if let Some(h) = p.h {
+        v.push(("Index h", format!("{h:.3}")));
+    }
+    if let Some(n) = p.n_ary {
+        v.push(("n-Ary", n.to_string()));
+    }
+    if let Some(o) = p.ofdm {
+        if let Some(n) = o.channels {
+            v.push(("OFDM channels N", n.to_string()));
+        }
+        v.push(("OFDM Δf", format!("{:.4} Hz", o.spacing_hz)));
+        v.push(("OFDM symbol rate", format!("{:.4} Bd", o.symbol_rate)));
+        v.push((
+            "OFDM LU / LG",
+            format!("{} / {} (K {:.4})", o.lu, o.lg, o.k),
+        ));
+    }
+    if let Some(prf) = p.prf_hz {
+        v.push(("PRF", format!("{prf:.3} Hz (period {:.3} ms)", 1e3 / prf)));
+    }
+    if let Some(cr) = p.chirp_rate_hz_s {
+        v.push(("Chirp rate", format!("{cr:.0} Hz/s")));
+    }
+    v
 }
 
 #[cfg(test)]
