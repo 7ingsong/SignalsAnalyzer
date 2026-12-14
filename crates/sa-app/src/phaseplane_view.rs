@@ -2387,9 +2387,9 @@ impl PhasePlaneWin {
                                 (
                                     PllSpeed::Fast,
                                     "Quick",
-                                    "Wide loops (carrier B_n·T 0.04, at most 50 Hz; clock \
-                                     0.01): fast acquisition, follows Doppler; noisier \
-                                     estimates",
+                                    "Wide loops (carrier B_n·T 0.04, at most 50 Hz once \
+                                     locked; clock 0.01): fast acquisition, follows \
+                                     Doppler; noisier estimates",
                                 ),
                                 (
                                     PllSpeed::Hard,

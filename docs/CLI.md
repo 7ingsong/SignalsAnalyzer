@@ -252,6 +252,8 @@ window "(q)" signal).
 `--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`,
 `--carrier-range HZ` (the AFC and the PLL stay within ±HZ of `--fc`; 0 = auto: 0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4), `--pi4-dqpsk`,
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
+At high Br the carrier loop of `--pll fast` narrows to at most 50 Hz once it has locked (or
+after 16384 symbols without a lock, back at the start carrier); `--pll hard` is at most 100 Hz.
 `--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
 filter` followed by `sa demod`:
 

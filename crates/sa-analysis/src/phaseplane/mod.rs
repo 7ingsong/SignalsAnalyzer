@@ -74,7 +74,10 @@
 //! Medium / Quick / Hard); Hard keeps SA's Hard : Quick ratio. Slow and Fast keep their
 //! earlier values (SA's ratio would put Slow at ≈ 0.001 and Quick at 0.05). SA's gains are
 //! per sample, so its loops have a fixed width in Hz (Hard ≈ 85 Hz); ours scale with Br, so
-//! the carrier loops of Fast and Hard are capped at 50 and 100 Hz
+//! the carrier loops of Fast and Hard are capped at 50 and 100 Hz. Fast's cap blends in over
+//! [`PLL_CAP_BLEND`] symbols once the carrier has locked: its acquisition keeps the uncapped
+//! pull-in range, for at most [`PLL_ACQ_WINDOW`] symbols (then back to the start carrier).
+//! Hard acquires at its cap or Fast's uncapped width ([`PllSpeed::acquisition_bn_at`])
 //! ([`PllSpeed::carrier_max_hz`]; no change up to 1250 / 625 Bd).
 //!
 //! **Carrier range** (GitHub #27, [`DemodParams::carrier_range`]): neither the AFC nor the
@@ -203,6 +206,15 @@ impl PllSpeed {
             PllSpeed::Slow | PllSpeed::Medium => 0.0,
         };
         capped.max(floor)
+    }
+
+    /// Carrier loop `B_n·T` during an acquisition at the symbol rate `br` (#27): uncapped
+    /// for Slow, Medium and Fast (Fast keeps its full pull-in range), Hard no wider than its
+    /// cap or Fast's uncapped loop, whichever is wider (an uncapped Hard, 384 Hz at 2400 Bd,
+    /// jumps hundreds of Hz in the first symbols).
+    pub fn acquisition_bn_at(self, br: f64) -> f64 {
+        let u = self.carrier_bn();
+        u.min(self.carrier_bn_at(br).max(PllSpeed::Fast.carrier_bn()))
     }
 
     /// Largest carrier loop noise bandwidth `B_n` in Hz (None: no cap). SA's loop gains are
@@ -466,6 +478,16 @@ pub fn auto_carrier_range(kind: ConstellationKind, n_ary: u32) -> f64 {
 /// off or without a confident line) and QAM (whose lock metric stays low while an equalizer
 /// converges) are not touched.
 pub const PLL_UNLOCKED_LEAK: f64 = 1.0;
+/// Acquisition window (symbols after a reset or an equalizer restart) of Fast and Hard where
+/// their Hz cap binds (#27): without a lock by then the loop goes back to the carrier it
+/// started from, narrows to the cap and the unlocked leak may act. QPSK +200 Hz at 2400 Bd,
+/// 10 dB, AFC off locks after 10 000…12 000 symbols with the uncapped Fast loop (16 384 =
+/// 6.8 s at 2400 Bd); a wide loop that cannot lock (heavy ISI without the equalizer) wanders
+/// up to the carrier range meanwhile.
+pub const PLL_ACQ_WINDOW: usize = 64 * LOCK_WINDOW;
+/// Symbols over which the Hz cap of Fast / Hard ([`PllSpeed::carrier_bn_at`]) blends in
+/// after the first lock (#27; the acquisition keeps the uncapped loop's pull-in range).
+pub const PLL_CAP_BLEND: usize = 4 * LOCK_WINDOW;
 /// Symbols in a row of a clearly unlocked PSK carrier before [`PLL_UNLOCKED_LEAK`] acts.
 pub const PLL_UNLOCKED_HOLD: usize = 4 * LOCK_WINDOW;
 /// Normalized lock metric (see [`DemodStats::carrier_lock`]) under which the loop counts as
@@ -1178,6 +1200,13 @@ pub struct SymbolSync {
     /// The carrier has been locked since the last reset / equalizer restart (#27: the
     /// unlocked leak never acts during an acquisition).
     locked_once: bool,
+    /// Symbol of the first lock since the last reset / equalizer restart: from it the Hz cap
+    /// of Fast and Hard ([`PllSpeed::carrier_bn_at`]) blends in over [`PLL_CAP_BLEND`]
+    /// symbols (#27); an acquisition keeps the uncapped loop and its pull-in range.
+    cap_from: Option<usize>,
+    /// Symbol of the last reset / equalizer restart: the start of the acquisition window
+    /// [`PLL_ACQ_WINDOW`] (#27).
+    acq_from: usize,
     err_s: Ema,
     err_w: Ema,
     /// Carrier-dominated signals (low-index PSK, DCF77 ±15°): mean of the strobes (re, im)
@@ -1266,7 +1295,7 @@ impl SymbolSync {
             afc_again: None,
             flushing: false,
             afc_offset: None,
-            kc: loop_gains(p.pll.carrier_bn_at(p.br)),
+            kc: loop_gains(p.pll.acquisition_bn_at(p.br)),
             kt: clock_gains(p.pll),
             agc_step: p.pll.agc_step(),
             fast_until: 0,
@@ -1274,6 +1303,8 @@ impl SymbolSync {
             lock_base,
             unlocked_run: 0,
             locked_once: false,
+            cap_from: None,
+            acq_from: 0,
             power: Ema::new(POWER_WATCH_SYMBOLS as f64),
             power_n: 0,
             err_s: Ema::new(256.0),
@@ -1346,6 +1377,8 @@ impl SymbolSync {
         self.lock_c = Window::default();
         self.unlocked_run = 0;
         self.locked_once = false;
+        self.acq_from = self.count;
+        self.uncap();
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
         self.err_s = Ema::new(256.0);
@@ -1409,11 +1442,56 @@ impl SymbolSync {
         let f = (self.count.saturating_sub(h) as f64 / (n - h) as f64).clamp(0.0, 1.0);
         let (fast, to) = (PllSpeed::Fast, self.p.pll);
         let mix = |a: f64, b: f64| a * (b / a).powf(f);
-        let br = self.p.br;
-        self.kc = loop_gains(mix(fast.carrier_bn_at(br), to.carrier_bn_at(br)));
+        self.kc = loop_gains(mix(self.carrier_bn_now(fast), self.carrier_bn_now(to)));
         let (a, b) = loop_gains(mix(fast.clock_bn(), to.clock_bn()));
         self.kt = (a / GARDNER_GAIN, b / GARDNER_GAIN);
         self.agc_step = mix(fast.agc_step(), to.agc_step());
+    }
+
+    /// Carrier `B_n·T` of `s` at the current symbol (#27): the acquisition width
+    /// ([`PllSpeed::acquisition_bn_at`]) until the first lock (or the end of the acquisition
+    /// window), then blending geometrically to the Hz cap ([`PllSpeed::carrier_bn_at`]) over
+    /// [`PLL_CAP_BLEND`] symbols.
+    fn carrier_bn_now(&self, s: PllSpeed) -> f64 {
+        let (u, c) = (s.acquisition_bn_at(self.p.br), s.carrier_bn_at(self.p.br));
+        match self.cap_from {
+            Some(k0) if c < u => {
+                let f = (self.count.saturating_sub(k0) as f64 / PLL_CAP_BLEND as f64).min(1.0);
+                u * (c / u).powf(f)
+            }
+            _ => u,
+        }
+    }
+
+    /// Whether the Hz cap binds for a speed in use (the entered one, or Fast during a gear
+    /// shift): only then do the carrier gains change with the lock state.
+    fn cap_binds(&self) -> bool {
+        let br = self.p.br;
+        let binds = |s: PllSpeed| s.carrier_bn_at(br) < s.acquisition_bn_at(br);
+        binds(self.p.pll) || (self.fast_until >= 2 && binds(PllSpeed::Fast))
+    }
+
+    /// The carrier gains for the current symbol and lock state (gear shift included).
+    fn carrier_gains(&mut self) {
+        if self.fast_until >= 2 && self.count < self.fast_until {
+            let (n, h) = (self.fast_until, self.fast_until / 2);
+            let f = (self.count.saturating_sub(h) as f64 / (n - h) as f64).clamp(0.0, 1.0);
+            let (a, b) = (
+                self.carrier_bn_now(PllSpeed::Fast),
+                self.carrier_bn_now(self.p.pll),
+            );
+            self.kc = loop_gains(a * (b / a).powf(f));
+        } else {
+            self.kc = loop_gains(self.carrier_bn_now(self.p.pll));
+        }
+    }
+
+    /// Back to the uncapped carrier loop (a reset or an equalizer restart: a new
+    /// acquisition).
+    fn uncap(&mut self) {
+        if self.cap_from.take().is_some() && self.cap_binds() {
+            self.carrier_gains();
+        }
     }
 
     /// Append baseband samples and process every complete symbol.
@@ -2094,21 +2172,29 @@ impl SymbolSync {
             self.omega += self.kc.1 * e;
             let br = self.p.br;
             let w0 = self.afc_offset.map_or(0.0, |df| TAU * df / br);
-            // #27: a PSK loop that was locked and then stays clearly unlocked for a long
-            // stretch leaks back towards the AFC's carrier (with the AFC on; never during an
-            // acquisition, which it would fight).
-            if self.p.afc && self.lock_c.v.len() >= LOCK_WINDOW && !self.c.kind().is_qam() {
+            if self.lock_c.v.len() >= LOCK_WINDOW {
                 let base = self.lock_base;
                 let lock = (self.lock_c.mean() - base) / (1.0 - base).max(1e-6);
                 if lock > CARRIER_LOCK_THRESHOLD {
                     self.locked_once = true;
+                    // #27: from the first lock the Hz cap of Fast / Hard blends in.
+                    if self.cap_from.is_none() {
+                        self.cap_from = Some(self.count);
+                    }
                 }
                 if lock < PLL_UNLOCKED_BELOW {
                     self.unlocked_run += 1;
                 } else {
                     self.unlocked_run = 0;
                 }
-                if self.locked_once && self.unlocked_run >= PLL_UNLOCKED_HOLD {
+                // #27: a PSK loop that was locked and then stays clearly unlocked for a long
+                // stretch leaks back towards the AFC's carrier (with the AFC on; never during
+                // an acquisition, which it would fight).
+                if self.p.afc
+                    && !self.c.kind().is_qam()
+                    && self.locked_once
+                    && self.unlocked_run >= PLL_UNLOCKED_HOLD
+                {
                     self.omega -= PLL_UNLOCKED_LEAK * self.kc.1 * (self.omega - w0);
                 }
             }
@@ -2196,6 +2282,26 @@ impl SymbolSync {
         self.count += 1;
         if self.count <= self.fast_until && self.count >= self.fast_until / 2 {
             self.gear();
+        }
+        // #27: an acquisition with the uncapped loop that has not locked within the window
+        // is given up: back to the carrier it started from (the AFC's or the entered one),
+        // the Hz cap and, from now on, the leak (the wide loop on wrong decisions would
+        // otherwise walk to the edge of the carrier range and stay there).
+        if self.cap_from.is_none()
+            && self.count == self.acq_from + PLL_ACQ_WINDOW
+            && self.pll_on()
+            && self.p.pll.carrier_bn_at(self.p.br) < self.p.pll.carrier_bn()
+        {
+            self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
+            self.locked_once = true;
+            self.cap_from = Some(self.count);
+        }
+        // #27: the Hz cap blending in after the first lock.
+        if let Some(k0) = self.cap_from
+            && self.count <= k0 + PLL_CAP_BLEND + 1
+            && self.cap_binds()
+        {
+            self.carrier_gains();
         }
         if self.count.is_multiple_of(TRACK_EVERY) && self.count <= self.p.max_symbols {
             self.track.push(self.tracked());
@@ -2306,9 +2412,12 @@ impl SymbolSync {
                     self.eq_settle = equalizer::EQ_WARMUP + eq.len();
                     self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
                     self.integ = 0.0;
-                    // A new acquisition: no leak until the carrier locks again.
+                    // A new acquisition: no leak and the uncapped loop until the carrier
+                    // locks again.
                     self.unlocked_run = 0;
                     self.locked_once = false;
+                    self.acq_from = self.count;
+                    self.uncap();
                     // With the AFC on: measure the carrier again on the burst (the first AFC
                     // may have measured the noise ahead of it).
                     if self.p.afc && self.pll_on() {
@@ -3440,6 +3549,17 @@ mod tests {
                 bn.windows(2).all(|w| w[1] >= 2.0 * w[0] - 1e-12),
                 "{br}: {bn:?}"
             );
+        }
+        // Acquisition: Fast uncapped (its pull-in range), Hard at its cap or Fast's
+        // uncapped width, Slow / Medium as always.
+        for br in [300.0, 1200.0, 2400.0, 9600.0] {
+            assert_eq!(PllSpeed::Fast.acquisition_bn_at(br), 0.04);
+            let h = PllSpeed::Hard.acquisition_bn_at(br);
+            let want = PllSpeed::Hard.carrier_bn_at(br).clamp(0.04, 0.16);
+            assert!((h - want).abs() < 1e-15, "{br}: {h}");
+            for s in [PllSpeed::Slow, PllSpeed::Medium] {
+                assert_eq!(s.acquisition_bn_at(br), s.carrier_bn());
+            }
         }
         // At 12 000 Bd the floors hold: Fast 2× Medium (240 Hz), Hard 2× Fast (480 Hz).
         assert!((PllSpeed::Fast.carrier_bn_at(12_000.0) - 0.02).abs() < 1e-12);

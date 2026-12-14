@@ -1004,7 +1004,9 @@ carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.0
 frequency change (a swing of ±40 Hz at 3 Hz on QPSK at 1000 Bd, where Quick slips) but
 passes the most noise into the phase: on a steady signal its clusters are wider than
 Medium's. The bandwidths scale with Br; SA's are per sample, a fixed width in Hz (its Hard
-is about 85 Hz wide), so Quick's carrier loop is capped at 50 Hz and Hard's at 100 Hz (from
+is about 85 Hz wide), so Hard's carrier loop is at most 100 Hz wide and Quick's narrows to
+at most 50 Hz once the carrier has locked (Quick's acquisition keeps the full width and
+pull-in range for up to 16 384 symbols, then goes back to its start carrier; from
 1250 / 625 Bd up), but never under twice the next narrower speed's.
 
 **Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
@@ -1814,8 +1816,11 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 ## Known limitations
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
+* **PLL Quick** on a record that cannot lock (heavy ISI without the equalizer) wanders with
+  its full-width loop during the acquisition window (16 384 symbols, 6.8 s at 2400 Bd), up to
+  the carrier range; then it goes back to the start carrier and is held near it.
 * **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are
-  capped at 50 and 100 Hz, but at 2400 Bd Quick is still wider than SA's Quick and its
+  capped at 50 and 100 Hz once locked, but at 2400 Bd Quick is still wider than SA's Quick and its
   tracked carrier swings by several Hz even when locked (Medium about ±1.5 Hz). Use Medium
   for carrier readings.
 * **Double-click** in a plot hides that window's markers (a second one brings them back)

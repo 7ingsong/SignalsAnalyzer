@@ -6,17 +6,21 @@
 //! entered carrier with every speed, with and without the adaptive equalizer.
 //!
 //! Before #27 the AFC took a frame line (+5.9 Hz) and Fast ran 102 Hz away (47.6 Hz with the
-//! equalizer); now the AFC abstains, Fast stays within 21 Hz and Hard within 57 Hz (Hard
-//! reached 546 Hz with the equalizer before its loop was capped at 100 Hz).
+//! equalizer). Now the AFC abstains; during Fast's acquisition window (full pull-in width,
+//! 16 384 symbols) its carrier wanders up to 165 Hz without the equalizer (within the carrier
+//! range), then it is held within 6 Hz; Hard (100 Hz) within 9 Hz after the acquisition, 80 Hz
+//! before (it reached 546 Hz before its loop was capped).
 
-use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
+use sa_analysis::phaseplane::{
+    self, ConstellationKind, DemodParams, DemodResult, PLL_ACQ_WINDOW, PLL_CAP_BLEND, PllSpeed,
+};
 use sa_core::{Complex32, Samples, Selection, Signal};
 use sa_gen::{Constellation as G, Pulse};
 
 const SR: f64 = 8000.0;
 const BR: f64 = 2400.0;
 const FC: f64 = 1800.0;
-const SECONDS: f64 = 6.0;
+const SECONDS: f64 = 12.0;
 
 /// xorshift (deterministic).
 fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -116,14 +120,14 @@ fn max_dev(r: &DemodResult, skip: usize) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Allowed largest carrier deviation after 2000 symbols: the loop's frequency jitter grows
+/// Allowed largest carrier deviation after the acquisition: the loop's frequency jitter grows
 /// with its bandwidth (at 2400 Bd Fast is a 50 Hz loop, Hard 100 Hz). Hard's bound is far
 /// inside the first 8-PSK false-lock point Br/8 = 300 Hz.
 fn allowed_dev(pll: PllSpeed) -> f64 {
     match pll {
         PllSpeed::Slow | PllSpeed::Medium => 5.0,
-        PllSpeed::Fast => 30.0,
-        PllSpeed::Hard => 80.0,
+        PllSpeed::Fast => 15.0,
+        PllSpeed::Hard => 25.0,
     }
 }
 
@@ -138,12 +142,19 @@ fn stanag_like_carrier_stays_near_the_entered_one() {
         for eq in [false, true] {
             let r = demod(&s, pll, eq);
             let st = &r.stats;
-            let dev = max_dev(&r, 2000);
+            // After the acquisition window of Fast / Hard (and its blend to the Hz cap);
+            // during it the carrier only stays within the carrier range.
+            let dev = max_dev(&r, PLL_ACQ_WINDOW + PLL_CAP_BLEND);
+            let dev_all = max_dev(&r, 0);
             let tag = format!("{} eq {eq}", pll.name());
             println!(
-                "{tag}: AFC {:?}, final {:.2}, max dev {dev:.2} Hz, MER {:.2} dB, locked {}",
+                "{tag}: AFC {:?}, final {:.2}, max dev {dev:.2} Hz (all {dev_all:.2}), MER {:.2} \
+                 dB, locked {}",
                 st.afc_offset_hz, st.final_carrier_hz, st.mer_db, st.carrier_locked
             );
+            if dev_all > 0.1125 * BR * 1.002 {
+                fails.push(format!("{tag}: beyond the carrier range ({dev_all:.2} Hz)"));
+            }
             if st.afc_offset_hz.is_some_and(|a| a.abs() > 3.0) {
                 fails.push(format!("{tag}: AFC {:?}", st.afc_offset_hz));
             }

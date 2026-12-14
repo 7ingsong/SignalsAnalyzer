@@ -9,7 +9,9 @@
 //! run them.
 
 use sa_analysis::isd::{IsdParams, IsdSession};
-use sa_analysis::phaseplane::{self, ConstellationKind, DemodParams, DemodResult, PllSpeed};
+use sa_analysis::phaseplane::{
+    self, ConstellationKind, DemodParams, DemodResult, PLL_ACQ_WINDOW, PLL_CAP_BLEND, PllSpeed,
+};
 use sa_core::{Selection, Signal};
 use sa_io::wav::{ChannelSelection, WavFile};
 
@@ -168,12 +170,11 @@ fn good_stretch_with_the_isd_corrector_keeps_the_carrier() {
 
 /// 10 minutes (0…600 s, fades and weak stretches): the AFC keeps the entered carrier (or
 /// measures it within a few Hz) and the carrier PLL stays near it. Without the equalizer the
-/// record never locks (MER ≈ 6 dB, ISI), so no leak acts (it starts only after a first lock,
-/// not to fight an acquisition): Medium stays within 8 Hz, Fast (a 50 Hz loop) within 45 Hz
-/// and ends within 25 Hz; Hard (100 Hz) wanders up to the carrier range (±0.1125·Br =
-/// 270 Hz for 8-PSK, inside the false lock at Br/8). With the equalizer, Hard locks in the
-/// good stretches and the leak holds it within 100 Hz. Before #27 Fast ended at 2035 Hz and
-/// Medium at 1985 Hz.
+/// record never locks (MER ≈ 6 dB, ISI). Fast keeps its full pull-in width for the
+/// acquisition window (16 384 symbols, 6.8 s) and wanders up to about 90 Hz meanwhile; then
+/// it goes back to the entered carrier, narrows to 50 Hz and the leak holds it (within 10 Hz).
+/// Hard (100 Hz from the start at 2400 Bd) stays within 45 Hz, Medium within 8 Hz. Before
+/// #27 Fast ended at 2035 Hz and Medium at 1985 Hz.
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
 fn ten_minutes_stay_near_the_carrier() {
@@ -181,12 +182,13 @@ fn ten_minutes_stay_near_the_carrier() {
         return;
     };
     let mut fails = Vec::new();
-    let range = params(PllSpeed::Hard).carrier_range_hz();
-    for (pll, eq, allowed, fin_max) in [
-        (PllSpeed::Medium, false, 8.0, 5.0),
-        (PllSpeed::Fast, false, 45.0, 25.0),
-        (PllSpeed::Hard, false, range * 1.002, range),
-        (PllSpeed::Hard, true, 100.0, 100.0),
+    let acq = PLL_ACQ_WINDOW + PLL_CAP_BLEND;
+    // (speed, equalizer, largest deviation after the acquisition, over all, final)
+    for (pll, eq, after, all, fin_max) in [
+        (PllSpeed::Medium, false, 8.0, 8.0, 5.0),
+        (PllSpeed::Fast, false, 15.0, 100.0, 10.0),
+        (PllSpeed::Hard, false, 60.0, 60.0, 20.0),
+        (PllSpeed::Hard, true, 60.0, 60.0, 20.0),
     ] {
         let mut p = params(pll);
         p.eq.enabled = eq;
@@ -197,11 +199,12 @@ fn ten_minutes_stay_near_the_carrier() {
         if st.afc_offset_hz.is_some_and(|d| d.abs() > 3.0) {
             fails.push(format!("{tag}: AFC {:?}", st.afc_offset_hz));
         }
-        let dev = max_dev(&r, 0);
+        let (d_all, d_after) = (max_dev(&r, 0), max_dev(&r, acq));
         let fin = (st.final_carrier_hz - FC).abs();
-        if dev > allowed || fin > fin_max {
+        println!("{tag}: dev after the acquisition {d_after:.2} Hz, over all {d_all:.2} Hz");
+        if d_after > after || d_all > all || fin > fin_max {
             fails.push(format!(
-                "{tag}: carrier dev {dev:.2}, final {:.2}",
+                "{tag}: carrier dev {d_after:.2} / {d_all:.2}, final {:.2}",
                 st.final_carrier_hz
             ));
         }
