@@ -230,3 +230,97 @@ fn silence_and_short_selections() {
     let r = analyse(samples(&p, Some(30.0)), 8000.0, Selection::default());
     assert!(!r.confident || r.symbols >= 8, "{r:?}");
 }
+
+/// Review of #28: one NaN made every score NaN (Br at the bottom of the range, the whole
+/// band). Non-finite samples count as 0 and are reported.
+#[test]
+fn non_finite_samples_count_as_zero() {
+    let p = grid(11025.0, 66, 420.0, 47.115, (6, 9), 6.0);
+    let Samples::Real(x) = samples(&p, Some(20.0)) else {
+        unreachable!()
+    };
+    let mut x = x.to_vec();
+    x[30_000] = f32::NAN;
+    x[40_000] = f32::INFINITY;
+    x[50_000] = f32::NEG_INFINITY;
+    let r = analyse(Samples::from(x), p.sample_rate, Selection::default());
+    assert_eq!(r.verdict, Verdict::Grid, "{r:?}");
+    assert!(r.confident, "{r:?}");
+    assert!(
+        r.band_auto && r.band.0 > 300.0 && r.band.1 < 3650.0,
+        "band {:?}",
+        r.band
+    );
+    check_grid(&p, &r, 1e-4);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("3 non-finite samples")),
+        "{:?}",
+        r.warnings
+    );
+    // I/Q with a NaN in one part only, and an all-NaN record (silence).
+    let mut q = grid(16000.0, 24, -1500.0, 62.5, (3, 5), 4.0);
+    q.complex = true;
+    let Samples::Complex(z) = samples(&q, Some(20.0)) else {
+        unreachable!()
+    };
+    let mut z = z.to_vec();
+    z[12_345].im = f32::NAN;
+    z[23_456].re = f32::INFINITY;
+    let r = analyse(Samples::from(z), q.sample_rate, Selection::default());
+    assert!(r.confident, "{r:?}");
+    check_grid(&q, &r, 1e-4);
+    let r = analyse(
+        Samples::from(vec![f32::NAN; 20000]),
+        8000.0,
+        Selection::default(),
+    );
+    assert_eq!(r.verdict, Verdict::Silence);
+    assert!(r.warnings.iter().any(|w| w.contains("non-finite")));
+}
+
+/// Review of #28: the fitted T stays within the range searched, and a fit at its edge is
+/// reported with that range.
+#[test]
+fn t_stays_in_the_range_searched() {
+    let in_range = |r: &sa_analysis::multitone::MultitoneResult, q: &MultitoneParams| {
+        let t = r.symbol_len_s;
+        assert!(
+            t >= q.t_min_s * (1.0 - 1e-9) && t <= q.t_max_s * (1.0 + 1e-9),
+            "T {t} outside {}…{}\n{r:?}",
+            q.t_min_s,
+            q.t_max_s
+        );
+    };
+    // A 50 ms steady tone with T 3.2…4.8 ms.
+    let x = sa_gen::tone(8000.0, 400, 1000.0, 0.5, 0.0);
+    let q = MultitoneParams {
+        t_min_s: 0.0032,
+        t_max_s: 0.0048,
+        ..MultitoneParams::default()
+    };
+    let r = analyse_with(x, 8000.0, Selection::default(), &q);
+    in_range(&r, &q);
+    // A 47.115 Bd grid searched at 48…60 Bd (it used to report Br 47.70): inside the range,
+    // and no confident grid at a wrong T.
+    let p = grid(11025.0, 66, 420.0, 47.115, (6, 9), 6.0);
+    let x = samples(&p, Some(20.0));
+    let q = MultitoneParams::default().with_br(48.0, 60.0);
+    let r = analyse_with(x.clone(), p.sample_rate, Selection::default(), &q);
+    in_range(&r, &q);
+    assert!(!r.confident, "Br {} {:?}", r.br, r.verdict);
+    // A narrow range just above the true Br: the warning names the range, not one length.
+    let q = MultitoneParams::default().with_br(47.2, 47.6);
+    let r = analyse_with(x, p.sample_rate, Selection::default(), &q);
+    in_range(&r, &q);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("edge") && w.contains("21.008…21.186 ms")),
+        "Br {} {:?} {:?}",
+        r.br,
+        r.verdict,
+        r.warnings
+    );
+}

@@ -38,6 +38,26 @@ fn score_is_about_one_on_noise_and_high_on_sparse_and_dense_grids() {
 }
 
 #[test]
+fn score_of_non_finite_powers_is_zero() {
+    let mut p = vec![1.0f32; 64];
+    p[5] = f32::NAN;
+    assert_eq!(score(&p), 0.0);
+    p[5] = f32::INFINITY;
+    assert_eq!(score(&p), 0.0);
+    assert_eq!(
+        count_non_finite(
+            &Samples::from(vec![1.0, f32::NAN, f32::NEG_INFINITY]),
+            (0, 3)
+        ),
+        2
+    );
+    assert_eq!(
+        count_non_finite(&Samples::from(vec![1.0, f32::NAN]), (0, 1)),
+        0
+    );
+}
+
+#[test]
 fn residue_fraction_finds_a_subgrid() {
     // Tones on every 3rd bin (offset 1): one residue class mod 3 holds everything.
     let f: Vec<(i64, f64)> = (-30..30)
@@ -59,6 +79,15 @@ fn maximize_finds_a_cusp() {
         (x - 0.3137).abs() < 2e-4 && (v - 1.0).abs() < 2e-4,
         "{x} {v}"
     );
+}
+
+#[test]
+fn maximize_stays_within_its_bounds() {
+    // Increasing: the maximum is the upper bound, never beyond.
+    let (x, _) = maximize(&|x| x, 1.0, 2.0, 9);
+    assert!(x <= 2.0 && x > 2.0 - 1e-3, "{x}");
+    let (x, _) = maximize(&|x| -x, 1.0, 2.0, 9);
+    assert!((1.0..1.0 + 1e-3).contains(&x), "{x}");
 }
 
 #[test]
@@ -158,4 +187,42 @@ fn baseband_rate_frequency_and_image() {
     for v in z {
         assert!((v.norm() - 0.5).abs() < 0.01, "{}", v.norm());
     }
+}
+
+#[test]
+fn fewer_than_min_symbols_is_no_grid() {
+    let mut r = MultitoneResult::empty(Verdict::NoGrid, (0.0, 1000.0), true, (0, 1000));
+    r.positions = 10;
+    r.contrast_db = 30.0;
+    r.concentration = 5.0;
+    r.boundary_gain = 5.0;
+    r.symbols = MIN_SYMBOLS - 1;
+    r.histogram = vec![0, 0, 0, MIN_SYMBOLS - 1];
+    r.tone_counts = vec![3; 10];
+    verdict(&mut r);
+    assert_eq!(r.verdict, Verdict::NoGrid);
+    assert!(!r.confident);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("at least 8 needed")),
+        "{:?}",
+        r.warnings
+    );
+    r.symbols = 64;
+    r.histogram = vec![0, 0, 0, 64];
+    r.warnings.clear();
+    verdict(&mut r);
+    assert_eq!(r.verdict, Verdict::Grid);
+}
+
+#[test]
+fn t_window_stays_in_bounds() {
+    let near = |a: (f64, f64), b: (f64, f64)| {
+        assert!(
+            (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9,
+            "{a:?} vs {b:?}"
+        )
+    };
+    near(t_window(100.0, 0.3, (90.0, 110.0)), (99.7, 100.3));
+    near(t_window(100.0, 0.3, (100.1, 110.0)), (100.1, 100.4));
+    near(t_window(120.0, 0.3, (90.0, 110.0)), (109.7, 110.0));
 }

@@ -1511,9 +1511,13 @@ grid: in every symbol of length T some of the grid positions f₀ + m/T carry a 
 others are silent — OFDM without a cyclic prefix, several tones on at once (AOF assumes one
 tone per symbol, pseudo-OFDM gaps between the tones, Find CT a cyclic prefix). It works on
 the V × H selection of the active document (without H markers the occupied band is found),
-real or I/Q, in a background job (■ Stop cancels).
+real or I/Q, in a background job (■ Stop cancels). It is available from any signal window
+(sonogram, WaveForm, ACF) and from the VMW window's **More ▾ › Multitone grid…**.
+Non-finite samples (NaN, ±Inf) are analysed as 0 and counted in a warning.
 
 * **T min / T max**: the symbol lengths searched (default 2…200 ms). ▶ Start runs again.
+  The fitted T never leaves this range; a T at its edge is reported with the range (the
+  true T may lie outside: widen it). Fewer than 8 symbols of T give no grid.
 * The result lines: the verdict; T (ms and samples), Br, the grid spacing (= 1/T) and the grid
   offset; N (positions ever on), the active band and the number of symbols; tones per symbol
   (min / median / max, `constant K-of-N` when 95 % of the symbols have the same count);
@@ -1525,13 +1529,15 @@ real or I/Q, in a background job (■ Stop cancels).
   pinch or ⌘ + wheel zooms the symbols, ✕ shows all.
 * At the right: the **tones-per-symbol** histogram and the **tone histogram** (how often each
   grid frequency is on, as AOF's histogram for one tone per symbol).
-* **Export CSV...**: the matrix (on/off or levels) or the tone histogram.
+* **Export CSV...**: the matrix (on/off or levels) or the tone histogram (formatted in a
+  background job, then the file dialog; grid frequencies in the header to 0.001 Hz).
 
 How T is found: the frame of exactly one symbol has all its energy on the FFT bins of
 length T, so the per-symbol spectrum is as concentrated (few strong bins, deep nulls) as it
 can be. Every window length from T min to T max is scored on the band mixed down and
 decimated; the best lengths get a fit with whole symbols, then T, the symbol start and the
-grid offset are refined below one sample (Br within about 1e-4 on 200 clean symbols).
+grid offset are refined below one sample (Br within about 1e-4 on 200 clean symbols; the
+grid offset within 0.5 % of the spacing).
 A window of 2T, 3T … also shows a grid (finer, with the tones on every 2nd, 3rd … bin);
 the program checks the submultiples and reports **the shortest T that explains the data**
 (frames of exactly one symbol are two-level: tones and floor, nothing in between). One
@@ -1541,7 +1547,8 @@ T/2; the result warns when the symbols repeat in pairs.
 The verdict: **grid** (confident from 0.6), **one tone per symbol** (MFSK: use AOF), **all
 tones on** (phase/amplitude-keyed carriers such as CP-OFDM or MT-63: use Find CT or
 pseudo-OFDM), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
-more than 14 dB under the symbol's strongest is off, and a position on far more rarely than
+more than 14 dB under the symbol's strongest is off (the count of such cells is shown; many
+of them on a fading HF channel: a warning), and a position on far more rarely than
 the typical one (images near 0 Hz, sidelobes) is not counted. `sa multitone` prints the same
 (see the CLI reference); the generator's **Parallel multitone (on/off grid)** kind makes test
 signals.

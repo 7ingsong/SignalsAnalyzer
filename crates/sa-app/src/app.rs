@@ -57,6 +57,8 @@ mod pp49_tests;
 mod session;
 #[cfg(test)]
 mod status_bar_tests;
+#[cfg(test)]
+mod t25_tests;
 mod tours;
 #[cfg(test)]
 mod u10_tester_tests;
@@ -3368,6 +3370,12 @@ impl SaApp {
                     .find(|t| t.command() == cmd)
                 {
                     self.start_tour(t);
+                }
+            }
+            // T-25: any signal window (sonogram, WaveForm, VMW); no H markers needed.
+            Command::MultitoneGrid => {
+                if let Some(id) = self.active {
+                    self.handle_action(id, ViewAction::Multitone);
                 }
             }
             // View and Functions: the active sonogram window.

@@ -469,7 +469,7 @@ contrast, boundary gain, ambiguous cells) and the **tone histogram**: one row pe
 frequency with how many symbols it is on in.
 
 ```sh
-sa gen multitone --sr 11025 --freq 420 --baud 47.115 --tones 66 --active 6:9 --dur 10 --snr 25 -o mt.wav
+sa gen multitone --sr 11025 --freq 420 --baud 47.115 --tones 66 --active 6:9 --dur 10 --snr 25 --amp 0.1 -o mt.wav
 sa multitone mt.wav                          # auto band, T 2…200 ms
 sa multitone mt.wav --f 380:3560 --br-min 30 --br-max 80
 sa multitone mt.wav --json                   # with tone_freqs / tone_counts / histogram
@@ -481,7 +481,13 @@ Options: `--t A:B`, `--f LO:HI` (without: the occupied band), `--t-min` / `--t-m
 (rows `symbol,time_s,<one column per grid frequency>`), `--levels` (dB relative to the median
 on-level instead of 1/0), `--json`, and the usual input options. The generator's
 `multitone` kind takes `--tones N`, `--active K` or `A:B` (random per symbol), `--keying
-rect|smooth`, `--offset`, `--freq` (first tone) and `--baud` (= the spacing).
+rect|smooth`, `--offset`, `--freq` (first tone) and `--baud` (= the spacing); its `--amp`
+(RMS) defaults to 0.1 so that the peaks of several tones at once do not clip a 16-bit file.
+
+Accuracy (synthetic grids, ≥ 200 symbols at 20 dB): Br within 1e-4 relative; the grid offset
+within 0.5 % of the spacing (it is the absolute tone frequency modulo the spacing, so
+the spacing error times the number of spacings from 0 Hz adds to it). T never leaves the
+range searched; a T at its edge is reported with the range.
 
 ## Auto-classifier
 

@@ -52,8 +52,13 @@
 //!    bins sit exactly at `m/T`; the mean score over symbols is maximised over the start of
 //!    the centre symbol and `T` (grid + golden section) from the result of steps 3–4 on 16
 //!    (`T` ± 0.3 samples), 64, 256 and then all (≤ [`MAX_FINE_SYMBOLS`], evenly spread)
-//!    symbols, each stage narrowing the `T` window to `±T/(2n)`. The fractional grid offset `φ` (tones at bins `m + φ`) is fitted the same
-//!    way. Target: Br within 1e-4 relative on ≥ 200 clean symbols.
+//!    symbols, each stage narrowing the `T` window to `±T/(2n)` (at most ±0.3 samples) and
+//!    keeping `T` within the range searched. The fractional grid offset `φ` (tones at bins
+//!    `m + φ`) is fitted the same way. Targets: Br within 1e-4 relative on ≥ 200 clean
+//!    symbols; the grid offset (`f_g` modulo the spacing) within 0.5 % of the spacing
+//!    (≤ 0.44 % over the golden sweep at 20…40 dB) — the error of the spacing times the
+//!    number of spacings from 0 Hz adds to it (the offset is the absolute tone frequency
+//!    modulo the spacing).
 //! 6. **Activation matrix.** Level of every grid position of the band in every symbol
 //!    (≤ the `max_symbols` and [`MAX_CELLS`] caps). On/off per symbol: half-way in dB between
 //!    the noise floor (the low cluster of a two-level k-means over all cells) and the
@@ -113,6 +118,11 @@ pub const AUTO_BAND_DB: f64 = 12.0;
 /// Baseband rate over the band width: the band lies within ±¼ of the rate, where the frame
 /// interpolator is accurate.
 const BASEBAND_OVERSAMPLE: f64 = 2.0;
+/// Warn when the cells switched off by [`ON_SPAN_DB`] are at least 1/this of the on cells.
+const SPAN_OFF_WARN: usize = 20;
+/// A fitted T this close to the bounds of the range searched (baseband samples) is
+/// reported as at the edge.
+const EDGE_SAMPLES: f64 = 0.5;
 /// Fewest symbols analysed.
 pub const MIN_SYMBOLS: usize = 8;
 /// Most symbols of one fine-search evaluation.
@@ -291,6 +301,11 @@ pub struct MultitoneResult {
     pub contrast_db: f64,
     /// Fraction of cells within 3 dB of their symbol's threshold.
     pub ambiguous_fraction: f64,
+    /// Cells above their symbol's midpoint but more than [`ON_SPAN_DB`] under its strongest
+    /// tone, counted as off (many on a fading HF channel: check the matrix).
+    pub span_off_cells: usize,
+    /// Non-finite samples (NaN, ±Inf) of the selection, analysed as 0.
+    pub non_finite: usize,
     /// Excess concentration `E` at the fitted grid (noise ≈ 0).
     pub concentration: f64,
     /// `E` aligned over `E` half a symbol off (no keying ≈ 1).
@@ -363,6 +378,8 @@ impl MultitoneResult {
             k_constant: None,
             contrast_db: 0.0,
             ambiguous_fraction: 0.0,
+            span_off_cells: 0,
+            non_finite: 0,
             concentration: 0.0,
             boundary_gain: 1.0,
             decimation: 1.0,
@@ -415,26 +432,42 @@ pub fn multitone(
             p.t_min_s * 1e3
         )));
     }
+    // Non-finite samples (NaN, ±Inf) count as 0 everywhere: one NaN would otherwise make
+    // every score NaN.
+    let non_finite = count_non_finite(&sig.samples, range);
     let silent = match &sig.samples {
-        Samples::Real(v) => v[range.0..range.1].iter().all(|&x| x == 0.0),
+        Samples::Real(v) => v[range.0..range.1]
+            .iter()
+            .all(|&x| x == 0.0 || !x.is_finite()),
         Samples::Complex(v) => v[range.0..range.1]
             .iter()
-            .all(|z| z.re == 0.0 && z.im == 0.0),
+            .all(|z| !finite(*z) || (z.re == 0.0 && z.im == 0.0)),
     };
     let band_auto = h_band.is_none();
-    if silent {
-        return Ok(MultitoneResult::empty(
-            Verdict::Silence,
-            h_band.unwrap_or(full),
-            band_auto,
-            range,
+    let mut warnings = Vec::new();
+    if non_finite > 0 {
+        warnings.push(format!(
+            "{non_finite} non-finite sample{} (NaN/Inf) treated as 0",
+            if non_finite == 1 { "" } else { "s" }
         ));
+    }
+    if silent {
+        let mut r =
+            MultitoneResult::empty(Verdict::Silence, h_band.unwrap_or(full), band_auto, range);
+        r.non_finite = non_finite;
+        r.warnings = warnings;
+        return Ok(r);
     }
     let band = match h_band {
         Some(b) => b,
-        None => auto_band(sig, range, full, &stage(progress, 0.0, 0.05))?,
+        None => auto_band(
+            sig,
+            range,
+            full,
+            non_finite > 0,
+            &stage(progress, 0.0, 0.05),
+        )?,
     };
-    let mut warnings = Vec::new();
     let bb = baseband(sig, range, band, &stage(progress, 0.05, 0.15))?;
     let truncated = bb.truncated;
     if truncated {
@@ -446,8 +479,8 @@ pub fn multitone(
     let fs = bb.fs;
     // Window range in baseband samples.
     let l_pos = (MAX_POSITIONS as f64 * fs / (2.0 * bb.half_bw)).floor() as usize;
-    let l_lo = ((p.t_min_s * fs).ceil() as usize).max(4);
-    let l_hi = ((p.t_max_s * fs).floor() as usize)
+    let l_lo = ((p.t_min_s * fs).floor() as usize).max(4);
+    let l_hi = ((p.t_max_s * fs).ceil() as usize)
         .min(bb.z.len() / (MIN_SYMBOLS + 1))
         .min(l_pos.max(4));
     if l_hi < l_lo {
@@ -455,12 +488,15 @@ pub fn multitone(
             "the selection is too short for the symbol length range".into(),
         ));
     }
-    if ((p.t_max_s * fs).floor() as usize) > l_hi && l_hi == l_pos {
+    if ((p.t_max_s * fs).ceil() as usize) > l_hi && l_hi == l_pos {
         warnings.push(format!(
             "longest symbol searched {:.1} ms (at most {MAX_POSITIONS} grid positions in the band)",
             l_hi as f64 / fs * 1e3
         ));
     }
+    // Every fitted T stays within the user's range (and the longest window searched).
+    let tb0 = (p.t_min_s * fs).max(4.0);
+    let tb = (tb0, (p.t_max_s * fs).min(l_hi as f64 + 0.5).max(tb0));
     // Coarse search.
     let tr = Tracker::new(progress, l_hi - l_lo + 1, 0.15, 0.5);
     let coarse: Vec<(f64, bool)> = (l_lo..=l_hi)
@@ -496,7 +532,7 @@ pub fn multitone(
         .par_iter()
         .map(|&l| {
             let phi = if coarse[l - l_lo].1 { 0.5 } else { 0.0 };
-            let (t, oc, v) = Fitter::new(&bb, l as f64).rough(l as f64, phi);
+            let (t, oc, v) = Fitter::new(&bb, l as f64).rough(l as f64, phi, tb);
             (t, oc, phi, v)
         })
         .collect::<Vec<_>>();
@@ -514,7 +550,7 @@ pub fn multitone(
     let mut cands = vec![(l1, phi1)];
     for k in 2..=MAX_SUBMULTIPLE {
         let c = l1 / k as f64;
-        if c < l_lo as f64 - 0.5 {
+        if c < tb.0 {
             break;
         }
         let share = 1.0 / k as f64;
@@ -550,17 +586,17 @@ pub fn multitone(
         }
         best_bad = best_bad.min(bad);
     }
-    let l_best = (t0.round() as usize).clamp(l_lo, l_hi);
     tick(progress, 0.6)?;
     // Fine search.
-    let fit = fine_fit(&bb, (t0, oc0, phi0), progress)?;
+    let fit = fine_fit(&bb, (t0, oc0, phi0), tb, progress)?;
     let t_sec = fit.t / fs;
-    if l_best <= l_lo + 1 || l_best + 1 >= l_hi {
+    if fit.t <= tb.0 + EDGE_SAMPLES || fit.t >= tb.1 - EDGE_SAMPLES {
         warnings.push(format!(
-            "T {:.3} ms is at the edge of the range searched ({:.3}…{:.3} ms)",
+            "T {:.3} ms is at the edge of the range searched ({:.3}…{:.3} ms): the symbol \
+             length may lie outside it",
             t_sec * 1e3,
-            l_lo as f64 / fs * 1e3,
-            l_hi as f64 / fs * 1e3
+            tb.0 / fs * 1e3,
+            tb.1 / fs * 1e3
         ));
     }
     tick(progress, 0.8)?;
@@ -590,19 +626,74 @@ pub fn multitone(
     r.grid_offset_hz = g0;
     r.grid_offset_frac = g0 / spacing;
     decide(&mut r, &m, col_freq);
+    r.non_finite = non_finite;
+    let on_cells = r.on.iter().filter(|&&b| b).count();
+    if r.span_off_cells > 0 && r.span_off_cells * SPAN_OFF_WARN >= on_cells {
+        r.warnings.push(format!(
+            "{} cells more than {ON_SPAN_DB} dB under their symbol's strongest tone counted \
+             as off (fading?)",
+            r.span_off_cells
+        ));
+    }
     verdict(&mut r);
     r.warnings.extend(warnings);
     Ok(r)
 }
 
-/// Occupied band of the averaged spectrum (module docs, step 1).
+/// Whether both parts of a sample are finite.
+fn finite(z: Complex32) -> bool {
+    z.re.is_finite() && z.im.is_finite()
+}
+
+/// Non-finite samples (NaN, ±Inf) in `range`.
+fn count_non_finite(s: &Samples, range: (usize, usize)) -> usize {
+    match s {
+        Samples::Real(v) => v[range.0..range.1]
+            .iter()
+            .filter(|x| !x.is_finite())
+            .count(),
+        Samples::Complex(v) => v[range.0..range.1].iter().filter(|&&z| !finite(z)).count(),
+    }
+}
+
+/// Occupied band of the averaged spectrum (module docs, step 1). With `sanitise` the
+/// non-finite samples of the range are set to 0 first (on a copy of the range).
 fn auto_band(
     sig: &Signal,
     range: (usize, usize),
     full: (f64, f64),
+    sanitise: bool,
     progress: Progress<'_>,
 ) -> Result<(f64, f64), OpError> {
     let n = range.1 - range.0;
+    let clean;
+    let (samples, range) = if sanitise {
+        clean = match &sig.samples {
+            Samples::Real(v) => Samples::Real(
+                v[range.0..range.1]
+                    .iter()
+                    .map(|&x| if x.is_finite() { x } else { 0.0 })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Samples::Complex(v) => Samples::Complex(
+                v[range.0..range.1]
+                    .iter()
+                    .map(|&z| {
+                        if finite(z) {
+                            z
+                        } else {
+                            Complex32::new(0.0, 0.0)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        };
+        (&clean, (0, n))
+    } else {
+        (&sig.samples, range)
+    };
     let seg = (n.next_power_of_two() / 4).clamp(64, 4096);
     let wp = WelchParams {
         fft_size: seg,
@@ -611,11 +702,10 @@ fn auto_band(
         overlap: 0.5,
         averaging: Averaging::Mean,
     };
-    let spec =
-        welch(&sig.samples, range, sig.info.sample_rate, &wp, progress).map_err(|e| match e {
-            sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
-            other => OpError::Invalid(other.to_string()),
-        })?;
+    let spec = welch(samples, range, sig.info.sample_rate, &wp, progress).map_err(|e| match e {
+        sa_dsp::spectrum::SpectrumError::Cancelled => OpError::Cancelled,
+        other => OpError::Invalid(other.to_string()),
+    })?;
     let db = &spec.db;
     if db.len() < 8 {
         return Ok(full);
@@ -732,6 +822,9 @@ fn baseband(
             Samples::Real(v) => Complex32::new(v[n as usize], 0.0),
             Samples::Complex(v) => v[n as usize],
         };
+        if !finite(x) {
+            return Complex32::new(0.0, 0.0);
+        }
         let ph = -TAU * (n as f64 * fc / sr).fract();
         x * Complex32::new(ph.cos() as f32, ph.sin() as f32)
     };
@@ -808,7 +901,7 @@ fn score(p: &[f32]) -> f64 {
         s1 += v;
         s2 += v * v;
     }
-    if s1 <= 0.0 || p.is_empty() {
+    if !(s1.is_finite() && s2.is_finite()) || s1 <= 0.0 || p.is_empty() {
         return 0.0;
     }
     let m = p.len() as f64;
@@ -817,7 +910,8 @@ fn score(p: &[f32]) -> f64 {
     let floor = mean * FLATNESS_FLOOR;
     let sl: f64 = p.iter().map(|&v| (f64::from(v) + floor).ln()).sum();
     let flat = (mean.ln() - sl / m) / EULER_GAMMA;
-    conc + flat - 1.0
+    let s = conc + flat - 1.0;
+    if s.is_finite() { s } else { 0.0 }
 }
 
 /// Band-bin powers of a spectrum.
@@ -1068,7 +1162,8 @@ fn maximize_it(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64, n: usize, it: usize) ->
             best = (x, v);
         }
     }
-    let (mut a, mut b) = (best.0 - step, best.0 + step);
+    // The bracket of the best grid point, never outside [lo, hi].
+    let (mut a, mut b) = ((best.0 - step).max(lo), (best.0 + step).min(hi));
     let g = (5f64.sqrt() - 1.0) / 2.0;
     let mut c1 = b - g * (b - a);
     let mut c2 = a + g * (b - a);
@@ -1200,15 +1295,16 @@ impl<'a> Fitter<'a> {
     /// T (±1.5 samples around `t0`), the start and the objective on a few symbols: for each
     /// T of a grid the best start on 4 symbols (a wrong T drifts little), then T and the start
     /// refined on 16. Returns (T, centre start, objective).
-    fn rough(&self, t0: f64, phi: f64) -> (f64, f64, f64) {
+    fn rough(&self, t0: f64, phi: f64, tb: (f64, f64)) -> (f64, f64, f64) {
         let best_start = |t: f64, js: &[usize], lo: f64, hi: f64, n: usize, it: usize| {
             maximize_it(&|o| self.objective(t, o, phi, js), lo, hi, n, it)
         };
+        let t0 = t0.clamp(tb.0, tb.1);
         let js = self.symbols(4, t0);
         let guess = self.jc as f64 * t0;
         let mut best = (t0, guess, f64::NEG_INFINITY);
         for i in 0..=12 {
-            let t = t0 - 1.5 + 0.25 * i as f64;
+            let t = (t0 - 1.5 + 0.25 * i as f64).clamp(tb.0, tb.1);
             let (o, v) = best_start(t, &js, guess - t / 2.0, guess + t / 2.0, 33, 8);
             if v > best.2 {
                 best = (t, o, v);
@@ -1216,21 +1312,31 @@ impl<'a> Fitter<'a> {
         }
         let (mut t, mut oc, _) = best;
         let js = self.symbols(16, t);
-        t = maximize(&|x| self.objective(x, oc, phi, &js), t - 0.3, t + 0.3, 13).0;
+        let (a, b) = t_window(t, 0.3, tb);
+        t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 13).0;
         oc = best_start(t, &js, oc - t / 16.0, oc + t / 16.0, 9, 24).0;
-        t = maximize(&|x| self.objective(x, oc, phi, &js), t - 0.1, t + 0.1, 9).0;
+        let (a, b) = t_window(t, 0.1, tb);
+        t = maximize(&|x| self.objective(x, oc, phi, &js), a, b, 9).0;
         let (o1, v) = best_start(t, &js, oc - t / 32.0, oc + t / 32.0, 9, 24);
         (t, o1, v)
     }
 }
 
+/// `t ± w` within the bounds `tb` (baseband samples).
+fn t_window(t: f64, w: f64, tb: (f64, f64)) -> (f64, f64) {
+    let t = t.clamp(tb.0, tb.1);
+    ((t - w).max(tb.0), (t + w).min(tb.1))
+}
+
 /// The fine fit from `(T, centre-symbol start, grid offset)` of the rough fit (module docs,
-/// step 5).
+/// step 5), `T` within `tb` (baseband samples).
 fn fine_fit(
     bb: &Baseband,
     (t0, oc0, phi0): (f64, f64, f64),
+    tb: (f64, f64),
     progress: Progress<'_>,
 ) -> Result<Fit, OpError> {
+    let t0 = t0.clamp(tb.0, tb.1);
     let f = Fitter::new(bb, t0);
     let (mut t, mut oc, mut phi) = (t0, oc0, phi0);
     let js = f.symbols(16, t);
@@ -1241,7 +1347,8 @@ fn fine_fit(
         17,
     )
     .0;
-    t = maximize(&|x| f.objective(x, oc, phi, &js), t - 0.3, t + 0.3, 13).0;
+    let (a, b) = t_window(t, 0.3, tb);
+    t = maximize(&|x| f.objective(x, oc, phi, &js), a, b, 13).0;
     oc = maximize(
         &|o| f.objective(t, o, phi, &js),
         oc - t / 32.0,
@@ -1257,8 +1364,11 @@ fn fine_fit(
     for (n, fp) in [(64usize, 0.7f32), (256, 0.74), (usize::MAX, 0.78)] {
         let js = f.symbols(n, t);
         let nn = js.last().map_or(1, |&b| b - js[0] + 1).max(2);
-        let w = (t / (2.0 * nn as f64)).max(1e-6);
-        t = maximize(&|x| f.objective(x, oc, phi, &js), t - w, t + w, 11).0;
+        // ±T/(2n): a T off by more drifts the last symbol by half a symbol; never wider
+        // than the window of the first stage.
+        let w = (t / (2.0 * nn as f64)).clamp(1e-6, 0.3);
+        let (a, b) = t_window(t, w, tb);
+        t = maximize(&|x| f.objective(x, oc, phi, &js), a, b, 11).0;
         oc = maximize(
             &|o| f.objective(t, o, phi, &js),
             oc - t / 32.0,
@@ -1269,7 +1379,7 @@ fn fine_fit(
         tick(progress, fp)?;
     }
     let js = f.symbols(usize::MAX, t);
-    phi = maximize(&|x| f.objective(t, oc, x, &js), phi - 0.1, phi + 0.1, 9).0;
+    phi = maximize(&|x| f.objective(t, oc, x, &js), phi - 0.1, phi + 0.1, 21).0;
     let al = f.objective(t, oc, phi, &js) - 1.0;
     let mis = f.objective(t, oc + t / 2.0, phi, &js) - 1.0;
     let gain = if mis > 0.05 {
@@ -1393,21 +1503,27 @@ fn decide(r: &mut MultitoneResult, m: &Matrix, col_freq: impl Fn(i64) -> f64) {
     let (floor, high) = two_means(&m.db);
     let mut on = vec![false; m.db.len()];
     let mut ambiguous = 0usize;
+    let mut span_off = 0usize;
     for k in 0..m.rows {
         let row = &m.db[k * nc..(k + 1) * nc];
         let mx = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
         if mx < floor + MIN_ON_DB || mx < (floor + high) / 2.0 {
             continue;
         }
-        let thr = ((mx + floor) / 2.0).max(mx - ON_SPAN_DB);
+        let mid = (mx + floor) / 2.0;
+        let thr = mid.max(mx - ON_SPAN_DB);
         for (c, &v) in row.iter().enumerate() {
             let v = f64::from(v);
             on[k * nc + c] = v >= thr;
+            if v >= mid && v < thr {
+                span_off += 1;
+            }
             if (v - thr).abs() < 3.0 {
                 ambiguous += 1;
             }
         }
     }
+    r.span_off_cells = span_off;
     let mut counts: Vec<usize> = (0..nc)
         .map(|c| (0..m.rows).filter(|&k| on[k * nc + c]).count())
         .collect();
@@ -1526,7 +1642,18 @@ fn verdict(r: &mut MultitoneResult) {
         && r.tone_counts
             .iter()
             .all(|&c| c == 0 || c as f64 >= 0.9 * rows);
-    r.verdict = if r.positions == 0 || r.contrast_db < 8.0 || r.concentration < 0.5 {
+    if r.symbols < MIN_SYMBOLS {
+        r.warnings.push(format!(
+            "only {} symbols of T {:.3} ms in the selection (at least {MIN_SYMBOLS} needed)",
+            r.symbols,
+            r.symbol_len_s * 1e3
+        ));
+    }
+    r.verdict = if r.symbols < MIN_SYMBOLS
+        || r.positions == 0
+        || r.contrast_db < 8.0
+        || r.concentration < 0.5
+    {
         Verdict::NoGrid
     } else if r.boundary_gain < 1.3 {
         Verdict::SteadyTones
@@ -1573,11 +1700,12 @@ fn verdict(r: &mut MultitoneResult) {
 }
 
 /// The matrix as a table: `symbol,time_s,` then one column per grid position (header: its
-/// frequency, Hz) holding the level (dB re the median on level) or on/off (1/0).
+/// frequency, Hz, rounded to 0.001 Hz) holding the level (dB re the median on level) or
+/// on/off (1/0).
 pub fn matrix_table(r: &MultitoneResult, sample_rate: f64, levels: bool) -> crate::export::Table {
     use crate::export::num;
     let mut header = vec!["symbol".to_string(), "time_s".to_string()];
-    header.extend(r.tone_freqs.iter().map(|&f| num(f)));
+    header.extend(r.tone_freqs.iter().map(|&f| format!("{f:.3}")));
     let names: Vec<&str> = header.iter().map(String::as_str).collect();
     let mut t = crate::export::Table::new(&names);
     let nc = r.columns();

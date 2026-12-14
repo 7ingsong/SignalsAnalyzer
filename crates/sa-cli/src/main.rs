@@ -878,9 +878,9 @@ struct GenArgs {
     /// band; may be negative).
     #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
-    /// Amplitude (RMS for noise).
-    #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
-    amp: f64,
+    /// Amplitude (RMS for noise, OFDM and multitone). Default 0.5; multitone 0.1.
+    #[arg(long, allow_negative_numbers = true)]
+    amp: Option<f64>,
     /// Generate complex I/Q (written as stereo L = I, R = Q, or interleaved I/Q RAW).
     #[arg(long)]
     complex: bool,
@@ -3249,7 +3249,9 @@ impl GenArgs {
         s.dur = self.dur;
         s.freq = self.freq;
         s.baud = self.baud;
-        s.amp = self.amp;
+        if let Some(a) = self.amp {
+            s.amp = a;
+        }
         s.complex = self.complex;
         s.snr = self.snr;
         s.seed = self.seed;

@@ -10,6 +10,8 @@
 //! symbol / tone cursor) and at the right the tones-per-symbol histogram and the tone
 //! histogram (how often each grid frequency is on, AOF-style, #31).
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Bar, BarChart, Plot};
 use sa_analysis::multitone::{self, MultitoneParams, MultitoneResult};
@@ -21,6 +23,14 @@ use crate::plot_util::{HZ_DEC, fmt_freq};
 /// Most matrix columns of the texture (longer results are sampled).
 const MATRIX_COLS: usize = 8192;
 
+/// What `Export CSV...` saves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Export {
+    OnOff,
+    Levels,
+    Tones,
+}
+
 /// A Multitone grid window.
 pub struct MultitoneWin {
     pub id: u64,
@@ -31,7 +41,9 @@ pub struct MultitoneWin {
     sel: Selection,
     params: MultitoneParams,
     job: Option<JobHandle<Result<MultitoneResult, String>>>,
-    result: Option<MultitoneResult>,
+    result: Option<Arc<MultitoneResult>>,
+    /// A CSV export being formatted: (file name, CSV text).
+    export: Option<JobHandle<(String, String)>>,
     error: Option<String>,
     /// Level colours instead of on / off.
     levels: bool,
@@ -72,6 +84,7 @@ impl MultitoneWin {
             params: MultitoneParams::default(),
             job: None,
             result: None,
+            export: None,
             error: None,
             levels: false,
             view: None,
@@ -108,7 +121,7 @@ impl MultitoneWin {
     /// The last result.
     #[cfg(test)]
     pub fn result(&self) -> Option<&MultitoneResult> {
-        self.result.as_ref()
+        self.result.as_deref()
     }
 
     /// The last error.
@@ -148,7 +161,7 @@ impl MultitoneWin {
                     self.view = None;
                     self.cursor = None;
                     self.tex = None;
-                    self.result = Some(r);
+                    self.result = Some(Arc::new(r));
                 }
                 JobOutcome::Done(Err(e)) => self.error = Some(e),
                 JobOutcome::Panicked(m) => self.error = Some(format!("internal error: {m}")),
@@ -157,9 +170,45 @@ impl MultitoneWin {
         }
     }
 
+    /// Format a CSV export of the result in a background job (the matrix may hold
+    /// [`multitone::MAX_CELLS`] cells); the file dialog opens when it is done.
+    fn start_export(&mut self, what: Export) {
+        let Some(r) = self.result.clone() else {
+            return;
+        };
+        let sr = self.signal.info.sample_rate;
+        self.export = Some(sa_jobs::spawn("Export CSV", move |_| {
+            let (name, t) = match what {
+                Export::OnOff => ("multitone_matrix", multitone::matrix_table(&r, sr, false)),
+                Export::Levels => ("multitone_levels", multitone::matrix_table(&r, sr, true)),
+                Export::Tones => ("multitone_tones", multitone::tone_histogram_table(&r)),
+            };
+            Ok((name.to_string(), t.to_csv()))
+        }));
+    }
+
+    /// A finished export goes to the app's file dialog.
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        if let Some(h) = &mut self.export
+            && let Some(o) = h.take_result()
+        {
+            self.export = None;
+            match o {
+                JobOutcome::Done((name, csv)) => crate::export::request_csv_text(ctx, &name, csv),
+                JobOutcome::Panicked(m) => self.error = Some(format!("export failed: {m}")),
+                JobOutcome::Cancelled => {}
+            }
+        }
+    }
+
     /// Draw the window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll();
+        self.poll_export(ui.ctx());
+        if self.export.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         self.toolbar(ui);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(Color32::from_rgb(255, 120, 90)));
@@ -239,29 +288,28 @@ impl MultitoneWin {
             {
                 self.tex = None;
             }
-            if let Some(r) = &self.result
-                && r.columns() > 0
-            {
-                let sr = self.signal.info.sample_rate;
+            if self.export.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("formatting CSV…").weak());
+            } else if self.result.as_ref().is_some_and(|r| r.columns() > 0) {
+                let mut what = None;
                 ui.menu_button("Export CSV...", |ui| {
-                    if ui.button("Matrix (on/off)").clicked() {
-                        let t = multitone::matrix_table(r, sr, false);
-                        crate::export::request_csv(ui.ctx(), "multitone_matrix", &t);
-                        ui.close();
-                    }
-                    if ui.button("Matrix (levels, dB)").clicked() {
-                        let t = multitone::matrix_table(r, sr, true);
-                        crate::export::request_csv(ui.ctx(), "multitone_levels", &t);
-                        ui.close();
-                    }
-                    if ui.button("Tone histogram").clicked() {
-                        let t = multitone::tone_histogram_table(r);
-                        crate::export::request_csv(ui.ctx(), "multitone_tones", &t);
-                        ui.close();
+                    for (label, w) in [
+                        ("Matrix (on/off)", Export::OnOff),
+                        ("Matrix (levels, dB)", Export::Levels),
+                        ("Tone histogram", Export::Tones),
+                    ] {
+                        if ui.button(label).clicked() {
+                            what = Some(w);
+                            ui.close();
+                        }
                     }
                 })
                 .response
                 .on_hover_text("Save the activation matrix or the tone histogram as CSV");
+                if let Some(w) = what {
+                    self.start_export(w);
+                }
             }
             let (a, b) = self
                 .sel
@@ -436,13 +484,15 @@ fn summary(r: &MultitoneResult, sr: f64) -> Vec<RichText> {
         };
         v.push(RichText::new(format!(
             "Tones per symbol min {} / median {} / max {}  ({k})  contrast {:.1} dB  \
-             boundary gain {:.2}  ambiguous {:.1} %",
+             boundary gain {:.2}  ambiguous {:.1} %  off by the {} dB span {}",
             r.k_min,
             r.k_median,
             r.k_max,
             r.contrast_db,
             r.boundary_gain,
-            100.0 * r.ambiguous_fraction
+            100.0 * r.ambiguous_fraction,
+            multitone::ON_SPAN_DB,
+            r.span_off_cells
         )));
     }
     v
@@ -512,6 +562,38 @@ mod tests {
         assert!(r.confident, "{}", r.verdict_text());
         assert!((r.br / (11025.0 / 234.0) - 1.0).abs() < 1e-3, "Br {}", r.br);
         assert_eq!(summary(r, 11025.0).len(), 4);
+    }
+
+    /// Export CSV is formatted in a background job (never on the UI thread); the finished
+    /// text goes to the app's CSV queue; header frequencies are rounded to 0.001 Hz.
+    #[test]
+    fn export_csv_runs_as_a_job() {
+        let mut w = MultitoneWin::new(5, DocId(1), "mt", grid_signal(), Selection::default());
+        wait(&mut w);
+        let ctx = egui::Context::default();
+        for (what, name) in [
+            (Export::OnOff, "multitone_matrix"),
+            (Export::Tones, "multitone_tones"),
+        ] {
+            w.start_export(what);
+            assert!(w.export.is_some());
+            let t0 = std::time::Instant::now();
+            while w.export.is_some() {
+                w.poll_export(&ctx);
+                assert!(t0.elapsed().as_secs() < 60, "export job");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let q = crate::export::take_csv_requests(&ctx);
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].name, name);
+            let header = q[0].csv.lines().next().unwrap().to_string();
+            if what == Export::OnOff {
+                let r = w.result().unwrap();
+                assert_eq!(q[0].csv.lines().count(), r.symbols + 1);
+                let f = header.split(',').nth(2).unwrap();
+                assert_eq!(f, format!("{:.3}", r.tone_freqs[0]), "{header}");
+            }
+        }
     }
 
     /// Stop cancels the job: no result, no error.

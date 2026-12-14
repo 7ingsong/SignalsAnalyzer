@@ -28,9 +28,14 @@ fn csv_queue_id() -> Id {
 
 /// Ask the app to save `table` as CSV (file dialog with `name`.csv).
 pub fn request_csv(ctx: &egui::Context, name: &str, table: &Table) {
+    request_csv_text(ctx, name, table.to_csv());
+}
+
+/// [`request_csv`] with the CSV text made already (e.g. by a background job).
+pub fn request_csv_text(ctx: &egui::Context, name: &str, csv: String) {
     let req = CsvRequest {
         name: sanitize(name),
-        csv: table.to_csv(),
+        csv,
     };
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Vec<CsvRequest>>(csv_queue_id())

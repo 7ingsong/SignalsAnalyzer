@@ -425,7 +425,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         menu: Menu::Tools,
         sep: true,
         keys: &[],
-        needs: Needs::Tool,
+        // Any signal window: sonogram, WaveForm or VMW (#31).
+        needs: Needs::Document,
         tip: "Parallel on/off tones on an orthogonal grid: T, Br, the grid, the activation matrix and the tone histograms of the V × H selection (no H: the occupied band)",
     },
     CommandInfo {

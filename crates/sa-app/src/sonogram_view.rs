@@ -2600,8 +2600,6 @@ impl SonogramView {
             Command::PhasePlane => vh().map(|()| Some(ViewAction::PhasePlane)),
             Command::Harmonics => vh().map(|()| Some(ViewAction::Harmonics)),
             Command::Ofdm => vh().map(|()| Some(ViewAction::Ofdm)),
-            // T-25: no H markers needed (the occupied band is found).
-            Command::MultitoneGrid => Ok(Some(ViewAction::Multitone)),
             _ => return None,
         })
     }

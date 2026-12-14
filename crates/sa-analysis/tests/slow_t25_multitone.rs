@@ -44,15 +44,20 @@ fn golden_sweep() {
                 let x = samples(&p, Some(snr));
                 let t0 = std::time::Instant::now();
                 let r = analyse(x, sr, Selection::default());
+                // Grid offset error, fraction of the spacing (module docs: ≤ 0.5 %).
+                let g = (p.tone_freq(0) / p.baud).rem_euclid(1.0);
+                let d_off = (r.grid_offset_frac - g + 0.5).rem_euclid(1.0) - 0.5;
                 eprintln!(
-                    "case {case}: {:.2} s, Br {:.4}",
+                    "case {case}: {:.2} s, Br {:.4}, offset error {:.4} %",
                     t0.elapsed().as_secs_f64(),
-                    r.br
+                    r.br,
+                    100.0 * d_off
                 );
                 let tag = format!("sr {sr} N {n} K {k:?} Br {br} SNR {snr}");
                 let res = std::panic::catch_unwind(|| {
                     check_grid(&p, &r, 1e-4);
                     check_k(&p, &r);
+                    assert!(d_off.abs() < 0.006, "grid offset error {d_off}");
                     let acc = matrix_accuracy(&p, &r);
                     assert!(acc >= 0.99, "matrix accuracy {acc}");
                     if k.1 == 1 {

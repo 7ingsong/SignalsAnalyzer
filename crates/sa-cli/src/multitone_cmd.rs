@@ -169,11 +169,14 @@ fn print_text(out: &mut impl Write, r: &MultitoneResult, sr: f64) -> Result<()> 
     )?;
     writeln!(
         out,
-        "Quality: contrast {:.1} dB, boundary gain {:.2}, concentration {:.2}, ambiguous cells {:.2} %",
+        "Quality: contrast {:.1} dB, boundary gain {:.2}, concentration {:.2}, ambiguous cells {:.2} %, \
+         cells off by the {} dB span {}",
         r.contrast_db,
         r.boundary_gain,
         r.concentration,
-        100.0 * r.ambiguous_fraction
+        100.0 * r.ambiguous_fraction,
+        sa_analysis::multitone::ON_SPAN_DB,
+        r.span_off_cells
     )?;
     writeln!(out, "Tones per symbol (histogram):")?;
     let top = r.histogram.iter().copied().max().unwrap_or(0).max(1);

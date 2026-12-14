@@ -33,6 +33,8 @@ use crate::{
 /// 2 GiB complex).
 pub const MAX_SAMPLES: usize = 1 << 28;
 
+/// Default RMS of a multitone grid (`sa gen multitone`, the dialog).
+pub const MULTITONE_AMP: f64 = 0.1;
 /// Largest sample rate / Fd accepted, Hz.
 pub const MAX_RATE: f64 = 1e12;
 /// Largest FSK `--levels`.
@@ -125,6 +127,15 @@ impl GenKind {
         GenKind::Tone,
         GenKind::Noise,
     ];
+
+    /// Default `--amp` (RMS): 0.5, a multitone grid 0.1 (several tones at once: the peaks
+    /// of 9 tones at RMS 0.1 stay below full scale).
+    pub fn default_amp(self) -> f64 {
+        match self {
+            GenKind::Multitone => MULTITONE_AMP,
+            _ => 0.5,
+        }
+    }
 
     /// CLI name (`sa gen <name>`).
     pub fn name(self) -> &'static str {
@@ -472,7 +483,7 @@ impl GenSpec {
             dur: 1.0,
             freq: 1000.0,
             baud: 300.0,
-            amp: 0.5,
+            amp: kind.default_amp(),
             complex: false,
             snr: None,
             seed: 1,
@@ -511,6 +522,8 @@ impl GenSpec {
     /// becomes its default (the dialog's modulation selector).
     pub fn set_kind(&mut self, kind: GenKind) {
         self.kind = kind;
+        // Several tones at once: a lower RMS keeps a 16-bit file from clipping.
+        self.amp = self.amp.min(kind.default_amp());
         let o = self.order();
         let valid = match kind {
             GenKind::Psk => (2..=256).contains(&o),
@@ -1702,6 +1715,36 @@ mod tests {
         assert_eq!(s.order(), 4);
         s.set_kind(GenKind::Fsk);
         assert!(s.validate().is_ok());
+    }
+
+    /// Several tones at once: `sa gen multitone` and the dialog default to RMS 0.1 (a
+    /// 9-of-66 grid at 0.5 would clip a 16-bit file); an explicit `--amp` wins.
+    #[test]
+    fn multitone_default_amp_does_not_clip() {
+        assert_eq!(GenSpec::new(GenKind::Multitone).amp, MULTITONE_AMP);
+        assert_eq!(GenSpec::new(GenKind::Psk).amp, 0.5);
+        let mut s = GenSpec::dialog_default();
+        s.set_kind(GenKind::Multitone);
+        assert_eq!(s.amp, MULTITONE_AMP);
+        s.amp = 0.05;
+        s.set_kind(GenKind::Multitone);
+        assert_eq!(s.amp, 0.05);
+        let mut s = GenSpec::new(GenKind::Multitone);
+        s.dur = 2.0;
+        s.ofdm.tones = 66;
+        s.ofdm.active = (6, 9);
+        s.sr = 11025.0;
+        s.freq = 420.0;
+        s.baud = 47.115;
+        let x = generate(&s, &no_progress).unwrap().samples;
+        let peak = x
+            .as_real()
+            .unwrap()
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0, "peak {peak}");
+        let back = GenSpec::parse_args(&["multitone".to_string()]).unwrap();
+        assert_eq!(back.amp, MULTITONE_AMP);
     }
 
     #[test]
