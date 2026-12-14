@@ -1811,12 +1811,12 @@ impl SymbolSync {
         let c64 = |v: Complex32| C64::new(f64::from(v.re) * g, f64::from(v.im) * g);
         let (x, xm) = (c64(s), c64(m));
         // Fade guard on the raw strobe power: the AGC watchdog is restarted at both edges of
-        // a fade, so the strobes of the fade's edges do not set the gain.
+        // a fade, so the strobes of the fade's edges do not set the gain. A fade or an
+        // impulse freezes the AGC and holds the taps.
         if !silent && self.eq_fade.update(f64::from(s.norm_sqr())) {
-            self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
-            self.power_n = 0;
+            self.eq_fade_edge();
         }
-        let faded = self.eq_fade.fading();
+        let faded = !silent && (self.eq_fade.fading() || self.eq_fade.spike());
         let Some(eq) = self.eq.as_mut() else {
             // Not reached (dispatched only with the equalizer on): move on.
             return self.advance(t, s, Complex32::new(0.0, 0.0), 0.0);
@@ -1858,6 +1858,20 @@ impl SymbolSync {
         self.advance(t, s, mq, v);
     }
 
+    /// An edge of the fade guard (a fade began or ended, a new level): restart the AGC
+    /// watchdog; on a new level the input gain follows it at once.
+    fn eq_fade_edge(&mut self) {
+        self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
+        self.power_n = 0;
+        if let Some(lvl) = self.eq_fade.take_rescale()
+            && lvl.is_finite()
+            && lvl > 0.0
+        {
+            // The input AGC brings the strobe power to 1.
+            self.gain = (1.0 / lvl.sqrt()).clamp(1.0 / MAX_GAIN, MAX_GAIN);
+        }
+    }
+
     /// Output the symbol at the equalizer's centre tap: derotate, decide, run the carrier
     /// loop and the lock metrics, adapt the taps (`adapt`; not for the end-of-pass padding),
     /// store the symbol, its equalized trajectory and the tap snapshots.
@@ -1886,6 +1900,13 @@ impl SymbolSync {
             v.im.atan2(v.re)
         };
         let n = self.eq_out;
+        // A fade that still carries a usable signal is a lasting level drop: follow it.
+        if c.faded && !c.silent {
+            let need = (eq.mer_db() - equalizer::EQ_FADE_FOLLOW_DB).max(eq.switch_db());
+            if self.eq_fade.observe(z, &self.c, need) {
+                self.eq_fade_edge();
+            }
+        }
         self.lock_metrics(z, zw, a, e_c, c.silent, n);
         self.carrier_update(e_c);
         if n >= self.stats_from && !c.silent {

@@ -63,7 +63,13 @@
 //! # Fades
 //! [`FadeGuard`]: during a fade (raw strobe power 20 dB under its long-term level) the input
 //! AGC is frozen and the taps are held, so the next burst is equalized at once (tested on
-//! fades of 100…3000 symbols, 25…40 dB deep, and on digital silence).
+//! fades of 100…3000 symbols, 25…40 dB deep, slow fades, and on digital silence). A fade whose
+//! strobes still carry a usable signal (gain-normalized MER within [`EQ_FADE_FOLLOW_DB`] of
+//! the MER before it) is a lasting level drop and is followed after [`EQ_FADE_CHECK`] symbols
+//! (tested on drops of 10…25 dB: the MER stays within 3 dB); a fade of noise only after
+//! [`EQ_FADE_MAX`]. An impulse (strobes 10 dB over the long-term level) does not reach the AGC
+//! and holds the taps (tested at 30…60 dB over the signal); more than [`EQ_IMPULSE_MAX`]
+//! such strobes are a lasting rise. On a new level the input gain is set from it at once.
 
 use std::collections::VecDeque;
 
@@ -101,8 +107,23 @@ pub const EQ_FADE_LEAVE: f64 = 0.1;
 pub const EQ_FADE_SHORT: f64 = 4.0;
 /// Strobes of the long-term reference power (and of its first mean).
 pub const EQ_FADE_REF: f64 = 1024.0;
-/// A fade longer than this many strobes is taken as a new level (the reference follows).
+/// A fade longer than this many strobes is taken as a new level (the reference follows),
+/// even when its strobes do not look like a usable signal (see [`EQ_FADE_CHECK`]).
 pub const EQ_FADE_MAX: usize = 8192;
+/// Faded outputs of the usable-signal check of a fade (a lasting level drop is followed
+/// after this many strobes, then checked every [`EQ_FADE_CHECK_EVERY`]).
+pub const EQ_FADE_CHECK: usize = 256;
+/// Strobes between the usable-signal checks of a fade.
+pub const EQ_FADE_CHECK_EVERY: usize = 32;
+/// A fade is a lasting level drop when the gain-normalized MER of its outputs is at most this
+/// far below the equalizer's MER before it, dB (and at least the CMA → LMS threshold).
+pub const EQ_FADE_FOLLOW_DB: f64 = 6.0;
+/// Strobes of the fade's raw power average (the level a lasting drop re-anchors on).
+pub const EQ_FADE_LEVEL: f64 = 64.0;
+/// Impulse: a raw strobe power above this times the fade guard's reference (10 dB).
+pub const EQ_IMPULSE: f64 = 10.0;
+/// More impulse strobes in a row than this are a lasting level rise.
+pub const EQ_IMPULSE_MAX: usize = 32;
 /// Outlier guard: no adaptation while a strobe in the delay line has more than this times
 /// the running mean input power (20 dB), or the line's mean power is this much below it.
 pub const EQ_OUTLIER: f64 = 100.0;
@@ -271,7 +292,7 @@ pub(crate) struct EqTap {
     /// A strobe of the record (not the zeros of an empty line or of the end-of-pass
     /// padding).
     pub real: bool,
-    /// Taken during a fade ([`FadeGuard`]): no adaptation while it is in the line.
+    /// Taken during a fade or an impulse ([`FadeGuard`]): no adaptation while it is in the line.
     pub faded: bool,
 }
 
@@ -547,18 +568,39 @@ impl Equalizer {
 /// the noise of a fade to unit power within ≈ 32 symbols; the equalizer would then adapt on
 /// noise and the returning burst would hit the raised gain. The guard compares the short-term
 /// power of the *raw* strobes (before the AGC) with a slow long-term reference that does not
-/// follow fades or impulses; during a fade the AGC is frozen (the gain stays the burst's), the
-/// taps and the outlier guard's running power are held, so the next burst is equalized at
-/// once. Hysteresis: in at −20 dB, out at −10 dB; a fade longer than [`EQ_FADE_MAX`] strobes
-/// is a new level (the reference re-anchors and the AGC follows).
+/// follow fades or impulses:
+/// * **Fade**: in at −20 dB, out at −10 dB. During a fade the AGC is frozen (the gain stays
+///   the burst's), the taps and the outlier guard's running power are held, so the next burst
+///   is equalized at once. A fade that still carries a usable signal is a lasting level drop:
+///   every 32 strobes after [`EQ_FADE_CHECK`] the gain-normalized decision-directed MER of
+///   the faded outputs ([`FadeGuard::observe`]) is checked, and once it reaches the
+///   equalizer's MER before the fade less [`EQ_FADE_FOLLOW_DB`] (at least the CMA → LMS
+///   threshold) the reference re-anchors on the new level and the AGC follows. A fade of
+///   noise only is followed after [`EQ_FADE_MAX`] strobes.
+/// * **Impulse**: a strobe more than [`EQ_IMPULSE`] (10 dB) above the reference does not
+///   reach the AGC (nor its watchdog), the short-term power or the reference, and the taps
+///   are held while it is in the line. More than [`EQ_IMPULSE_MAX`] such strobes in a row
+///   are a lasting level rise: the reference re-anchors on it.
+///
+/// The first reference is the mean of the first strobes without those more than
+/// [`EQ_IMPULSE`] above their median (an impulse at the start does not set it).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FadeGuard {
     refp: Option<f64>,
-    n: usize,
-    sum: f64,
+    first: Vec<f64>,
     short: Option<f64>,
     held: usize,
     fading: bool,
+    /// Raw power of the fade (EMA over [`EQ_FADE_LEVEL`] strobes).
+    level: f64,
+    /// Faded outputs (the last [`EQ_FADE_CHECK`]) and the strobes since the last check.
+    zs: VecDeque<Complex32>,
+    since: usize,
+    /// Impulse strobes in a row and their power sum.
+    spike: usize,
+    spike_sum: f64,
+    /// Raw power of the new level of the last re-anchor, until taken.
+    rescale: Option<f64>,
 }
 
 impl FadeGuard {
@@ -567,43 +609,134 @@ impl FadeGuard {
         self.fading
     }
 
-    /// Add the raw power of an active strobe; returns `true` when the fade state changed.
+    /// The last strobe was an impulse.
+    pub fn spike(&self) -> bool {
+        self.spike > 0
+    }
+
+    /// After a re-anchor on a new level: its raw strobe power (the input gain becomes its
+    /// inverse square root at once); taken once.
+    pub fn take_rescale(&mut self) -> Option<f64> {
+        self.rescale.take()
+    }
+
+    /// Re-anchor the reference on the level `lvl` and leave a fade.
+    fn anchor(&mut self, lvl: f64) {
+        let lvl = lvl.max(1e-300);
+        self.rescale = Some(lvl);
+        self.refp = Some(lvl);
+        self.fading = false;
+        self.zs.clear();
+    }
+
+    /// Add the raw power of an active strobe; returns `true` when the guard's state changed in
+    /// a way that should restart the AGC watchdog (a fade began or ended, a new level).
     pub fn update(&mut self, p: f64) -> bool {
         if !(p.is_finite() && p >= 0.0) {
             return false;
         }
+        let Some(r) = self.refp else {
+            self.first.push(p);
+            if self.first.len() >= EQ_FADE_REF as usize / 16 {
+                let mut v = self.first.clone();
+                v.sort_by(f64::total_cmp);
+                let med = v[v.len() / 2];
+                let kept: Vec<f64> = v.into_iter().filter(|&x| x <= EQ_IMPULSE * med).collect();
+                self.refp = Some(kept.iter().sum::<f64>() / kept.len().max(1) as f64);
+                self.short = Some(med);
+                self.first = Vec::new();
+            }
+            return false;
+        };
+        if p > EQ_IMPULSE * r {
+            self.spike += 1;
+            self.spike_sum += p;
+            if self.spike > EQ_IMPULSE_MAX {
+                // A lasting rise: a new level.
+                let lvl = self.spike_sum / self.spike as f64;
+                self.anchor(lvl);
+                self.short = Some(lvl);
+                self.spike = 0;
+                self.spike_sum = 0.0;
+                return true;
+            }
+            return false;
+        }
+        self.spike = 0;
+        self.spike_sum = 0.0;
         let short = match self.short {
             Some(v) => v + (p - v) / EQ_FADE_SHORT,
             None => p,
         };
         self.short = Some(short);
-        let Some(r) = self.refp else {
-            // The first reference: the mean of the first strobes.
-            self.n += 1;
-            self.sum += p;
-            if self.n >= EQ_FADE_REF as usize / 16 {
-                self.refp = Some(self.sum / self.n as f64);
-            }
-            return false;
-        };
         let was = self.fading;
         if self.fading {
             self.held += 1;
+            self.level += (p - self.level) / EQ_FADE_LEVEL;
             if short > EQ_FADE_LEAVE * r {
                 self.fading = false;
             } else if self.held >= EQ_FADE_MAX {
                 // A new level: follow it.
-                self.refp = Some(short.max(1e-300));
-                self.fading = false;
+                self.anchor(self.level);
             }
         } else if short < EQ_FADE_ENTER * r {
             self.fading = true;
             self.held = 0;
+            self.level = p;
+            self.zs.clear();
+            self.since = 0;
         }
-        if !self.fading && p <= EQ_OUTLIER * r && short >= EQ_FADE_LEAVE * r {
+        if !self.fading && short >= EQ_FADE_LEAVE * r {
             self.refp = Some(r + (p - r) / EQ_FADE_REF);
         }
         was != self.fading
+    }
+
+    /// Add the equalized, derotated output `z` of a faded strobe (decisions on `c`); `need_db`
+    /// is the MER that makes the faded signal usable. Returns `true` when the fade is taken as
+    /// a lasting level drop (the reference re-anchors, the fade ends).
+    pub fn observe(&mut self, z: Complex32, c: &Constellation, need_db: f64) -> bool {
+        if !self.fading || !(z.re.is_finite() && z.im.is_finite()) {
+            return false;
+        }
+        self.zs.push_back(z);
+        if self.zs.len() > EQ_FADE_CHECK {
+            self.zs.pop_front();
+        }
+        self.since += 1;
+        if self.zs.len() < EQ_FADE_CHECK || self.since < EQ_FADE_CHECK_EVERY {
+            return false;
+        }
+        self.since = 0;
+        if faded_mer_db(&self.zs, c) >= need_db {
+            self.anchor(self.level);
+            self.short = Some(self.level);
+            return true;
+        }
+        false
+    }
+}
+
+/// Decision-directed MER of `zs` scaled to the constellation's mean power, dB.
+fn faded_mer_db(zs: &VecDeque<Complex32>, c: &Constellation) -> f64 {
+    let pts = c.points();
+    let pc = pts.iter().map(|p| f64::from(p.norm_sqr())).sum::<f64>() / pts.len().max(1) as f64;
+    let pz = zs.iter().map(|z| f64::from(z.norm_sqr())).sum::<f64>() / zs.len().max(1) as f64;
+    if !(pz > 0.0 && pz.is_finite()) {
+        return f64::NEG_INFINITY;
+    }
+    let g = (pc / pz).sqrt() as f32;
+    let (mut e, mut s) = (0.0f64, 0.0f64);
+    for z in zs {
+        let v = z * g;
+        let a = c.point(c.decide(v));
+        e += f64::from((v - a).norm_sqr());
+        s += f64::from(a.norm_sqr());
+    }
+    if e > 0.0 {
+        10.0 * (s / e).log10()
+    } else {
+        f64::INFINITY
     }
 }
 
@@ -746,18 +879,20 @@ mod tests {
     }
 
     /// Fade guard: a fade is found 20 dB down and left 10 dB down; noise spikes in the fade do
-    /// not end it; impulses do not raise the reference; a lasting new level is followed.
+    /// not end it; impulses are flagged and do not raise the reference; a lasting new level
+    /// is followed (and the gain told) after EQ_FADE_MAX strobes.
     #[test]
     fn fade_guard_states() {
         let mut g = FadeGuard::default();
         for _ in 0..200 {
             assert!(!g.update(1.0));
         }
-        // An impulse: no fade, the reference stays.
+        assert_eq!(g.take_rescale(), None);
+        // An impulse: flagged, no fade, the reference stays.
         g.update(1e6);
-        for _ in 0..100 {
-            g.update(1.0);
-        }
+        assert!(g.spike());
+        g.update(1.0);
+        assert!(!g.spike());
         assert!(!g.fading());
         // A fade to −30 dB: in within a few strobes.
         let mut n = 0;
@@ -775,15 +910,100 @@ mod tests {
             g.update(1.0);
         }
         assert!(!g.fading());
+        assert_eq!(g.take_rescale(), None);
         // A new level 30 dB down for good: followed after EQ_FADE_MAX strobes.
         for _ in 0..EQ_FADE_MAX + 100 {
             g.update(1e-3);
         }
         assert!(!g.fading());
+        let k = g.take_rescale().expect("re-anchored");
+        assert!((k / 1e-3 - 1.0).abs() < 0.01, "{k}");
         for _ in 0..100 {
             g.update(1e-3);
         }
         assert!(!g.fading());
+    }
+
+    /// Impulses: up to EQ_IMPULSE_MAX strobes in a row are held as an impulse, more are a
+    /// lasting rise (re-anchored, the gain told); an impulse in the first strobes does not
+    /// set the first reference.
+    #[test]
+    fn fade_guard_impulses_and_rises() {
+        let mut g = FadeGuard::default();
+        for k in 0..200 {
+            // Three strobes of +60 dB among the first ones.
+            g.update(if k % 20 == 5 { 1e6 } else { 1.0 });
+        }
+        assert!(!g.fading());
+        // The reference is ≈ 1: −13 dB is no fade, −30 dB is.
+        for _ in 0..50 {
+            g.update(0.05);
+        }
+        assert!(!g.fading());
+        for _ in 0..20 {
+            g.update(1e-3);
+        }
+        assert!(g.fading());
+        for _ in 0..20 {
+            g.update(1.0);
+        }
+        assert!(!g.fading());
+        // +30 dB for good: an impulse for EQ_IMPULSE_MAX strobes, then a new level.
+        for _ in 0..EQ_IMPULSE_MAX {
+            assert!(!g.update(1e3));
+            assert!(g.spike());
+        }
+        assert!(g.update(1e3));
+        assert!(!g.spike());
+        let k = g.take_rescale().expect("re-anchored");
+        assert!((k / 1e3 - 1.0).abs() < 1e-6, "{k}");
+        assert!(!g.update(1e3));
+        assert!(!g.spike());
+    }
+
+    /// A fade that still carries a usable signal (gain-normalized MER above the need) is
+    /// followed after EQ_FADE_CHECK strobes; one of noise is held.
+    #[test]
+    fn fade_guard_follows_a_usable_drop() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let sa_core::Samples::Complex(nz) = sa_gen::white_noise(4096, 0.03, true, 7) else {
+            unreachable!()
+        };
+        let faded = || {
+            let mut g = FadeGuard::default();
+            for _ in 0..200 {
+                g.update(1.0);
+            }
+            for _ in 0..20 {
+                g.update(1e-3);
+            }
+            assert!(g.fading());
+            g
+        };
+        // QPSK 30 dB down with ≈ 20 dB S/N: followed, the reference re-anchors on the level.
+        let mut g = faded();
+        let mut at = None;
+        for (k, v) in nz.iter().take(1000).enumerate() {
+            g.update(1e-3);
+            let z = c.point((k % 4) as u32) * 0.03 + v * 0.1;
+            if g.observe(z, &c, 15.0) {
+                at = Some(k + 1);
+                break;
+            }
+        }
+        assert_eq!(at, Some(EQ_FADE_CHECK), "{at:?}");
+        assert!(!g.fading());
+        let k = g.take_rescale().expect("re-anchored");
+        assert!((k / 1e-3 - 1.0).abs() < 0.05, "{k}");
+        assert!(faded_mer_db(&VecDeque::from(vec![c.point(0); 4]), &c).is_infinite());
+        // Noise only: held.
+        let mut g = faded();
+        for v in nz.iter().take(2000) {
+            g.update(1e-3);
+            assert!(!g.observe(*v, &c, 6.9));
+        }
+        assert!(g.fading());
+        assert_eq!(g.take_rescale(), None);
     }
 
     #[test]
