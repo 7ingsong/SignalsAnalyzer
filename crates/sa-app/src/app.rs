@@ -55,6 +55,8 @@ mod pp46t_tester_tests;
 #[cfg(test)]
 mod pp49_tests;
 mod session;
+#[cfg(test)]
+mod status_bar_tests;
 mod tours;
 #[cfg(test)]
 mod u10_tester_tests;
@@ -4110,101 +4112,122 @@ impl SaApp {
     /// of the original file of the window under the pointer (else the active one); then
     /// messages and the running processes.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // The jobs and playback take their place at the right first; the file's figures and
+        // path get the rest and are cut short (…) instead of running under them (GitHub #26:
+        // an ISD corrector and a PhasePlane job at once overlapped the path).
         ui.horizontal(|ui| {
-            let target = self
-                .hovered
-                .or(self.top_win)
-                .or(self.active.map(StatusTarget::Doc));
-            // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
-            let q = match target {
-                Some(StatusTarget::Harmonics(w)) => self
-                    .harmonics
-                    .iter()
-                    .find(|h| h.id == w)
-                    .and_then(|h| h.q.clone()),
-                _ => None,
-            };
-            let doc = match target {
-                Some(StatusTarget::Doc(id)) => Some(id),
-                _ => None,
-            };
-            if let Some(q) = q {
-                let info = &q.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label("BitPerSample = 32 (float)");
-                ui.separator();
-                ui.label(
-                    info.source_path
-                        .as_ref()
-                        .map(|p| format!("{}(q)", p.display()))
-                        .unwrap_or_else(|| info.source.clone()),
-                );
-            } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
-                let info = &node.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
-                ui.separator();
-                let path = info
-                    .source_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| info.source.clone());
-                let r = ui.label(path);
-                let details = self.views.get(&node.id).map(|v| v.details.clone());
-                let dc = sa_analysis::ops::removed_dc(&node.op);
-                r.on_hover_ui(|ui| {
-                    info_grid(
-                        ui,
-                        node.id,
-                        info,
-                        details.as_deref().unwrap_or(&[]),
-                        dc,
-                        false,
-                    )
-                });
-            } else {
-                ui.label("SamplingRate =");
-                ui.separator();
-                ui.label("BitPerSample =");
-            }
-            if let Some(m) = &self.status_msg {
-                ui.separator();
-                ui.label(RichText::new(m).weak());
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut stop = false;
-                if let Some((_, p)) = &self.player {
-                    stop = ui.small_button("Stop").clicked();
-                    ui.add(
-                        egui::ProgressBar::new(p.progress())
-                            .desired_width(120.0)
-                            .text("Playing"),
-                    );
-                }
-                if stop {
-                    self.stop_playback();
-                }
-                for j in &self.jobs {
-                    if ui.small_button("Stop").clicked() {
-                        j.handle.cancel();
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(j.handle.progress())
-                            .desired_width(160.0)
-                            .show_percentage(),
-                    );
-                    ui.label(&j.label);
-                }
+                self.status_jobs(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.status_file(ui);
+                });
             });
         });
+    }
+
+    /// Left part of the status bar: rate, bits and path of the window under the pointer.
+    fn status_file(&mut self, ui: &mut egui::Ui) {
+        let target = self
+            .hovered
+            .or(self.top_win)
+            .or(self.active.map(StatusTarget::Doc));
+        // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
+        let q = match target {
+            Some(StatusTarget::Harmonics(w)) => self
+                .harmonics
+                .iter()
+                .find(|h| h.id == w)
+                .and_then(|h| h.q.clone()),
+            _ => None,
+        };
+        let doc = match target {
+            Some(StatusTarget::Doc(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(q) = q {
+            let info = &q.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label("BitPerSample = 32 (float)");
+            ui.separator();
+            ui.label(
+                info.source_path
+                    .as_ref()
+                    .map(|p| format!("{}(q)", p.display()))
+                    .unwrap_or_else(|| info.source.clone()),
+            );
+        } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
+            let info = &node.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
+            ui.separator();
+            let path = info
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| info.source.clone());
+            let r = ui.add(egui::Label::new(path).truncate());
+            let details = self.views.get(&node.id).map(|v| v.details.clone());
+            let dc = sa_analysis::ops::removed_dc(&node.op);
+            r.on_hover_ui(|ui| {
+                info_grid(
+                    ui,
+                    node.id,
+                    info,
+                    details.as_deref().unwrap_or(&[]),
+                    dc,
+                    false,
+                )
+            });
+        } else {
+            ui.label("SamplingRate =");
+            ui.separator();
+            ui.label("BitPerSample =");
+        }
+        if let Some(m) = &self.status_msg {
+            ui.separator();
+            ui.add(egui::Label::new(RichText::new(m).weak()).truncate());
+        }
+    }
+
+    /// Right part of the status bar: playback and every running job (Stop, progress and its
+    /// name, at most [`STATUS_JOB_W`] wide).
+    fn status_jobs(&mut self, ui: &mut egui::Ui) {
+        let mut stop = false;
+        if let Some((_, p)) = &self.player {
+            stop = ui.small_button("Stop").clicked();
+            ui.add(
+                egui::ProgressBar::new(p.progress())
+                    .desired_width(120.0)
+                    .text("Playing"),
+            );
+        }
+        if stop {
+            self.stop_playback();
+        }
+        for j in &self.jobs {
+            if ui.small_button("Stop").clicked() {
+                j.handle.cancel();
+            }
+            ui.add(
+                egui::ProgressBar::new(j.handle.progress())
+                    .desired_width(110.0)
+                    .show_percentage(),
+            );
+            ui.scope(|ui| {
+                ui.set_max_width(STATUS_JOB_W);
+                ui.add(egui::Label::new(&j.label).truncate())
+                    .on_hover_text(&j.label);
+            });
+            ui.separator();
+        }
     }
 
     /// The root document (the opened file) of `id`'s chain: up through the parents, live or
@@ -5353,6 +5376,10 @@ impl SaApp {
         }
     }
 }
+
+/// Widest name of a running job in the status bar (longer names are cut short, the whole
+/// name is the tooltip).
+const STATUS_JOB_W: f32 = 220.0;
 
 /// Results of the ISD corrector (also reopened from a file with Signals Analyzer metadata)
 /// are re-timed and matched-filtered: clock recovery and RRC off, the constellation known,
