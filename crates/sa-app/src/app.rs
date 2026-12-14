@@ -41,6 +41,8 @@ mod info_default_tests;
 #[cfg(test)]
 mod k5_tests;
 #[cfg(test)]
+mod k5t_tests;
+#[cfg(test)]
 mod lock_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
