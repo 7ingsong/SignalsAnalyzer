@@ -62,6 +62,7 @@ fn win() -> PhasePlaneWin {
         &sh,
         0.0,
     );
+    w.single_run_defaults();
     w.params.n_ary = 4;
     w.params.carrier = FC;
     w.params.br = 1000.0;

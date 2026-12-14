@@ -995,6 +995,8 @@ bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-D
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
 PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
+n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1092,7 +1094,8 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
   improving while it runs (Run to convergence works the same way). Break starts nothing.
 
 The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
-to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
+to the next Step. After a changed carrier, Br or RRC (for example a click on a line of the
+upper graph) the button reads **Auto (new)**: one press resets the corrector and steps.
 
 ## FSK/MFSK analysis
 
