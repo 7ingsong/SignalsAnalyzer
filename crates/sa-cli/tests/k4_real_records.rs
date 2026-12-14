@@ -74,6 +74,11 @@ fn ita2_at_a_harmonic_br_is_a_guess_naming_the_rate() {
             .any(|e| e.as_str().unwrap().contains("keying at about 50.0 Bd")),
         "{fsk}"
     );
+    // The harmonic is no measured Br: an FSK-2 / MFSK / MSK top reports neither Br nor h.
+    if ["fsk2", "mfsk", "msk"].contains(&j["ranked"][0]["class"].as_str().unwrap_or("")) {
+        assert!(j["params"]["br"].is_null(), "{}", j["params"]);
+        assert!(j["params"]["h"].is_null(), "{}", j["params"]);
+    }
 }
 
 /// An FM facsimile: never a confident PSK / QAM.

@@ -58,7 +58,8 @@ pub struct Features {
     pub snr_db: f64,
     /// How far `floor_db` lies above the record-wide floor (the 10th percentile of every
     /// usable bin of the segment), dB: ≈ 0 for noise; a signal that fills the band and its
-    /// surroundings at a low SNR makes the "floor" near the band its own level (K-4).
+    /// surroundings at a low SNR makes the "floor" near the band its own level (K-4). 0 when
+    /// the band lies on the flat top of a receiver's noise passband (steep skirts).
     pub floor_rise_db: f64,
     /// Occupied bandwidth of the band (SP-1).
     pub occupied: Option<Occupied>,
@@ -227,7 +228,16 @@ pub(crate) fn spectrum_part(
         .map(|&d| f64::from(d))
         .collect();
     let floor_wide_db = (percentile(&usable, 0.1) - p10_bias_db(ps.segments)).max(top - 120.0);
-    let floor_rise_db = (floor_db - floor_wide_db).max(0.0);
+    let rise = (floor_db - floor_wide_db).max(0.0);
+    // A receiver's noise passband also lifts the floor near a selection inside it: its flat
+    // top ends in steep filter skirts, a signal's hump does not.
+    let floor_rise_db = if rise >= PASSBAND_MIN_RISE_DB
+        && noise_passband(&ps.db, (u0, u1), (w0, w1), floor_wide_db)
+    {
+        0.0
+    } else {
+        rise
+    };
     let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
         peak_hz: o.peak_hz,
         x3_db: o.x3_db,
@@ -645,6 +655,52 @@ fn clamp01(x: f64) -> f64 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
 }
 
+/// [`noise_passband`] is tested from this floor rise (dB) up: a signal at a low SNR lifts the
+/// floor near its band by a few dB only (1.5–4 dB in the K-4 sweep).
+const PASSBAND_MIN_RISE_DB: f64 = 6.0;
+
+/// The bins `near` (around the band) lie on the flat top of a receiver's noise passband: the
+/// 5-bin smoothed spectrum stays within 3 dB of the median of `near` out to two edges, and
+/// beyond each edge that is not the end of the usable bins `usable` it falls to within 3 dB
+/// of the record floor `floor_db` within a quarter of the passband width (at least 3 bins) —
+/// filter skirts (an 8th-order Butterworth SSB passband 300–2700 Hz at 8 kHz falls 27 dB in
+/// ≈ 17 % of its width). A sinc² hump or a slowly falling one is not; a band-limited (RRC)
+/// signal's flat top is as steep as a receiver's passband, so a selection inside a strong
+/// wide signal's flat top reads as passband noise too: no structure is left in it.
+fn noise_passband(
+    db: &[f32],
+    (u0, u1): (usize, usize),
+    (w0, w1): (usize, usize),
+    floor_db: f64,
+) -> bool {
+    if u1 <= u0 + 8 || w1 < w0 {
+        return false;
+    }
+    let sm = |k: usize| {
+        let (a, b) = (k.saturating_sub(2).max(u0), (k + 2).min(u1));
+        let p: f64 = db[a..=b]
+            .iter()
+            .map(|&d| 10f64.powf(f64::from(d) / 10.0))
+            .sum::<f64>()
+            / (b - a + 1) as f64;
+        10.0 * p.max(1e-300).log10()
+    };
+    let near: Vec<f64> = db[w0..=w1].iter().map(|&d| f64::from(d)).collect();
+    let top = percentile(&near, 0.5);
+    let (mut a, mut b) = (w0, w1);
+    while a > u0 && sm(a - 1) >= top - 3.0 {
+        a -= 1;
+    }
+    while b < u1 && sm(b + 1) >= top - 3.0 {
+        b += 1;
+    }
+    let step = ((0.25 * (b - a) as f64).round() as usize).max(3);
+    let low = floor_db + 3.0;
+    let left = a == u0 || (a.saturating_sub(step).max(u0)..a).any(|k| sm(k) <= low);
+    let right = b == u1 || (b + 1..=(b + step).min(u1)).any(|k| sm(k) <= low);
+    (a > u0 || b < u1) && left && right
+}
+
 /// Bias of the 10th percentile of noise bins averaged over `segments` Welch segments against
 /// their mean, dB (negative): the χ² quantile with `2K` degrees of freedom (Wilson–Hilferty).
 /// `K` is taken as 0.9 × the segments (50 % overlap of the Blackman–Harris window).
@@ -708,4 +764,34 @@ pub(crate) fn analytic(
         Some(analytic_transition(sr, band)),
         &stage(progress, 0.0, 1.0),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flat passband with steep skirts is a receiver's noise passband; a hump that falls
+    /// slowly (a signal) is not, nor a spectrum that never reaches the floor.
+    #[test]
+    fn noise_passband_needs_steep_skirts() {
+        let n = 200;
+        let flat: Vec<f32> = (0..n)
+            .map(|k| if (30..170).contains(&k) { -40.0 } else { -70.0 })
+            .collect();
+        assert!(noise_passband(&flat, (0, n - 1), (90, 110), -70.0));
+        // Filter skirts falling 30 dB over 20 bins (14 % of the passband's width).
+        let skirts: Vec<f32> = (0..n)
+            .map(|k| {
+                let out = (30i32 - k as i32).max(k as i32 - 169).max(0) as f32;
+                (-40.0 - 1.5 * out).max(-70.0)
+            })
+            .collect();
+        assert!(noise_passband(&skirts, (0, n - 1), (90, 110), -70.0));
+        let hump: Vec<f32> = (0..n)
+            .map(|k| (-40.0 - 0.3 * (k as f32 - 100.0).abs()).max(-70.0))
+            .collect();
+        assert!(!noise_passband(&hump, (0, n - 1), (90, 110), -70.0));
+        let all = vec![-40.0f32; n];
+        assert!(!noise_passband(&all, (0, n - 1), (90, 110), -70.0));
+    }
 }

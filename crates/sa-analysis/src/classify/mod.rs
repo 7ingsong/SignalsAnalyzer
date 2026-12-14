@@ -248,6 +248,12 @@ pub struct XnSummary {
     pub msk_like: Option<(f64, f64, f64, f64)>,
     /// FSK-like tones of the plain spectrum.
     pub fsk_like: Option<(f64, f64)>,
+    /// X^N's FSK pair of the plain spectrum whatever order it suggested: two strong comparable
+    /// lines that switch (an FSK with an integer index), never a line comb.
+    pub plain_fsk: Option<(f64, f64)>,
+    /// The plain spectrum has a line comb in the occupied band (periodic data: the probe
+    /// frames of a serial-tone modem).
+    pub plain_comb: bool,
     /// Only a tone.
     pub tone_only: bool,
     /// Br of the result, Bd.
@@ -916,6 +922,8 @@ pub fn classify(
                     )
                 }),
                 fsk_like: a.fsk_like,
+                plain_fsk: a.plain_fsk,
+                plain_comb: a.plain_comb,
                 tone_only: a.tone_only,
                 br: a.br.map(|b| b.br),
                 verdict: a.verdict(),

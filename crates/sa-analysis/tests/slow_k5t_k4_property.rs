@@ -80,6 +80,16 @@ fn k4_never_confidently_wrong_400() {
     for (id, why) in KNOWN {
         println!("known K-4 residual {id}: {why}");
     }
+    // Keep the list current: a residual that no longer violates K-4 leaves it.
+    let fixed: Vec<&str> = KNOWN
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| !fails.iter().any(|f| f.split(' ').next() == Some(k)))
+        .collect();
+    assert!(
+        fixed.is_empty(),
+        "known K-4 residuals that no longer violate (remove them from KNOWN): {fixed:?}"
+    );
     assert!(
         unknown.is_empty(),
         "K-4 violations outside the known list ({} of {}):\n{}",
