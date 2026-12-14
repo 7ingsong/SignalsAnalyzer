@@ -80,7 +80,7 @@
 //! a burst 10 dB over a noise lead-in starts a new acquisition, with or without the
 //! equalizer. An entered carrier range ([`DemodParams::carrier_known`]) skips the wide
 //! acquisition: the capped loops run from the first symbol, and their unlocked leak
-//! (below) does not wait for a first lock.
+//! (below) does not wait for a first lock outside half the range.
 //! Hard acquires at its cap or Fast's uncapped width ([`PllSpeed::acquisition_bn_at`])
 //! ([`PllSpeed::carrier_max_hz`]; no change up to 1250 / 625 Bd).
 //!
@@ -2229,6 +2229,10 @@ impl SymbolSync {
             self.omega += self.kc.1 * e;
             let br = self.p.br;
             let w0 = self.afc_offset.map_or(0.0, |df| TAU * df / br);
+            // The carrier range in loop units (ω is the phase advance per tracked symbol
+            // 1/Br_t, as in `tracked`).
+            let br_t = br / (1.0 + self.integ);
+            let wmax = TAU * self.p.carrier_range_hz() / br_t;
             if self.lock_c.v.len() >= LOCK_WINDOW {
                 let base = self.lock_base;
                 let lock = (self.lock_c.mean() - base) / (1.0 - base).max(1e-6);
@@ -2247,19 +2251,22 @@ impl SymbolSync {
                 // #27: a PSK loop that was locked and then stays clearly unlocked for a long
                 // stretch leaks back towards the AFC's carrier (with the AFC on; never during
                 // an acquisition, which it would fight). With a known carrier (an entered
-                // range) a Hz-capped Fast / Hard has no wide acquisition: from the start.
+                // range) a Hz-capped Fast / Hard has no wide acquisition: before the first
+                // lock it leaks only outside half the range (a pull-in within it is free, a
+                // walk towards the edge is resisted).
+                let leak_ok = self.locked_once
+                    || (self.p.carrier_known()
+                        && self.hz_capped()
+                        && (self.omega - w0).abs() > 0.5 * wmax);
                 if self.p.afc
                     && !self.c.kind().is_qam()
-                    && (self.locked_once || (self.p.carrier_known() && self.hz_capped()))
+                    && leak_ok
                     && self.unlocked_run >= PLL_UNLOCKED_HOLD
                 {
                     self.omega -= PLL_UNLOCKED_LEAK * self.kc.1 * (self.omega - w0);
                 }
             }
-            // #27: never beyond the carrier range around the entered carrier (ω is the phase
-            // advance per tracked symbol 1/Br_t, as in `tracked`).
-            let br_t = br / (1.0 + self.integ);
-            let wmax = TAU * self.p.carrier_range_hz() / br_t;
+            // #27: never beyond the carrier range around the entered carrier.
             self.omega = self.omega.clamp(-wmax, wmax);
             if self.theta.abs() > 1e6 {
                 self.theta = self.theta.rem_euclid(TAU);

@@ -261,3 +261,70 @@ fn burst_after_a_long_noise_lead_in_is_acquired() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// `sa gen psk --order 8 --sr 19200 --baud 2400 --dur 10 --pulse rrc --alpha 0.35 --snr 14
+/// --multipath --freq F --seed SEED`, demodulated at 4000 Hz, Fast, equalizer on, AFC on
+/// (it abstains through the multipath), with the carrier range `range` (0 = auto).
+fn psk8_mp_fast(freq: f64, seed: u64, range: f64) -> DemodResult {
+    let mut g = GenSpec::new(GenKind::Psk);
+    g.sr = 19_200.0;
+    g.baud = 2400.0;
+    g.dur = 10.0;
+    g.pulse = PulseKind::Rrc;
+    g.alpha = 0.35;
+    g.seed = seed;
+    g.order = Some(8);
+    g.freq = freq;
+    g.snr = Some(14.0);
+    g.multipath = true;
+    let x = sa_gen::generate(&g, &sa_gen::no_progress).expect("gen");
+    let s = Signal::new(x.samples, x.sample_rate, "8-PSK multipath");
+    let mut p = DemodParams {
+        carrier: 4000.0,
+        br: 2400.0,
+        n_ary: 8,
+        kind: ConstellationKind::Psk,
+        rrc: Some(0.35),
+        pll: PllSpeed::Fast,
+        carrier_range: range,
+        ..DemodParams::default()
+    };
+    p.eq.enabled = true;
+    phaseplane::demodulate(&s, &Selection::default(), &p, &sa_dsp::no_progress).expect("demod")
+}
+
+/// #27 round 4: with an entered carrier range the leak of an unlocked Fast loop acts before
+/// the first lock, but only outside half the range: a pull-in inside it is free. 8-PSK
+/// through multipath at 2400 Bd, the AFC abstaining, carrier +30 Hz: auto range 4029.9 Hz,
+/// 17.65 dB; range 60 Hz with the leak towards the entered carrier from the start 4006 Hz,
+/// not locked, 12.2 dB. +25 Hz (seed 14): within 0.5 dB of the auto range (it was 1.5…2 dB
+/// under it).
+#[test]
+fn entered_range_does_not_stop_a_pull_in_inside_it() {
+    let mut fails = Vec::new();
+    let r = psk8_mp_fast(4030.0, 13, 60.0);
+    let st = &r.stats;
+    println!(
+        "+30 Hz range 60: AFC {:?}, final {:.2}, MER {:.2} dB, locked {}",
+        st.afc_offset_hz, st.final_carrier_hz, st.mer_db, st.carrier_locked
+    );
+    if !st.carrier_locked || (st.final_carrier_hz - 4030.0).abs() > 2.0 || st.mer_db < 17.0 {
+        fails.push(format!(
+            "+30 Hz range 60: final {:.2}, MER {:.2}, locked {}",
+            st.final_carrier_hz, st.mer_db, st.carrier_locked
+        ));
+    }
+    let auto = psk8_mp_fast(4025.0, 14, 0.0).stats;
+    let ranged = psk8_mp_fast(4025.0, 14, 60.0).stats;
+    println!(
+        "+25 Hz: auto {:.2} Hz {:.2} dB, range 60 {:.2} Hz {:.2} dB",
+        auto.final_carrier_hz, auto.mer_db, ranged.final_carrier_hz, ranged.mer_db
+    );
+    if ranged.mer_db < auto.mer_db - 0.5 || !ranged.carrier_locked {
+        fails.push(format!(
+            "+25 Hz range 60: MER {:.2} (auto {:.2}), locked {}",
+            ranged.mer_db, auto.mer_db, ranged.carrier_locked
+        ));
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

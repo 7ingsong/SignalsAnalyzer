@@ -1014,11 +1014,12 @@ under twice the next narrower speed's.
 widely during the first seconds of a record or a burst (6.8 s at 2400 Bd), so the tracked
 carrier can swing by up to the carrier range before it locks or is pulled back. When the
 carrier is known, enter **Range, Hz**: the wide acquisition is skipped, the capped loops run
-from the first symbol, an unlocked loop (AFC on, PSK) drifts back towards the entered
-carrier without waiting for a first lock, and the carrier stays tight from the start (a
-synthetic 8-PSK HF modem at 2400 Bd without the equalizer, Range 60 Hz: Quick within 7 Hz,
-Hard within 28 Hz over the whole record, instead of 165 / 80 Hz in their first seconds).
-The price: an offset inside the range that takes long to pull in is resisted by that drift.
+from the first symbol, and an unlocked loop (AFC on, PSK) more than half the range off
+drifts back towards the entered carrier without waiting for a first lock: the carrier stays
+within about half the range from the start (a synthetic 8-PSK HF modem at 2400 Bd without
+the equalizer, never locked: Quick within 11 / 22 Hz with Range 20 / 60 Hz, instead of
+165 Hz in its first seconds), and a pull-in within half the range is free. Enter the range
+as tight as the carrier is known.
 
 **Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
 the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed

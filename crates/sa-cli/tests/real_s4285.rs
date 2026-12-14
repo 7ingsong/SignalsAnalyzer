@@ -174,8 +174,9 @@ fn good_stretch_with_the_isd_corrector_keeps_the_carrier() {
 /// acquisition window (16 384 symbols, 6.8 s) and wanders up to about 90 Hz meanwhile; then
 /// it goes back to the entered carrier, narrows to 50 Hz and the leak holds it (within 10 Hz).
 /// Hard (100 Hz from the start at 2400 Bd) stays within 45 Hz, Medium within 8 Hz. With an
-/// entered carrier range (20 or 60 Hz: the carrier is known) Fast skips the wide acquisition
-/// and stays within 9 Hz over the whole record. Before #27 Fast ended at 2035 Hz and Medium
+/// entered carrier range (the carrier is known) Fast skips the wide acquisition; unlocked, it
+/// is free within half the range: within 11.7 Hz at 20 Hz, 30.3 Hz at 60 Hz over the whole
+/// record. Before #27 Fast ended at 2035 Hz and Medium
 /// at 1985 Hz.
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
@@ -192,8 +193,8 @@ fn ten_minutes_stay_near_the_carrier() {
         (PllSpeed::Fast, false, 0.0, 15.0, 100.0, 10.0),
         (PllSpeed::Hard, false, 0.0, 60.0, 60.0, 20.0),
         (PllSpeed::Hard, true, 0.0, 60.0, 60.0, 20.0),
-        (PllSpeed::Fast, false, 20.0, 12.0, 12.0, 10.0),
-        (PllSpeed::Fast, false, 60.0, 15.0, 15.0, 10.0),
+        (PllSpeed::Fast, false, 20.0, 13.0, 13.0, 10.0),
+        (PllSpeed::Fast, false, 60.0, 33.0, 33.0, 10.0),
         (PllSpeed::Hard, false, 60.0, 50.0, 50.0, 20.0),
     ] {
         let mut p = params(pll);
