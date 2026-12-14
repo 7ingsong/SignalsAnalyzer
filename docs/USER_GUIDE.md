@@ -1410,6 +1410,51 @@ tabs:
   * **Bin numbers** appear under the channel strip when they fit; zoom in when they are
     hidden.
 
+**Frequency offset sign.** The offset of ADP and of the channel analysis is where the channels
+are: `+2.50 Hz` means every channel sits 2.50 Hz above its nominal place on the grid (the
+grid is `bin × Shift`, Shift = SR / LU at the measured, fractional LU). The shift that puts the
+channels back on the grid (SA's **Shift Frequency**, the `--shift-out` document) is the
+opposite, `−2.50 Hz`. `sa ofdm adp` prints both (`Sign:` line).
+
+**A whole burst.** ADP can be run on a whole transmission, preamble included: when the first
+symbols of the V fragment hold no triangle (silence, a preamble tone, single-carrier or partial
+symbols) or a clearly weaker one than later symbols (a fading stretch: Am lower by 0.15 or more),
+the CT recheck, Am and the stability test use the best of 8 windows spread over the fragment (`CT recheck on the symbols from … s`); Br and the offset still come from the whole
+fragment.
+
+**Channels and pilots.** The channel count follows the level of the bins: when the channels
+stand clear of the empty bins (≥ 9 dB between the two groups, the channels within a few dB of each other), every bin of
+that block is a channel even where the CP-based noise test fails (multipath fills the CP with
+the previous symbol); the floor is the noise of the empty bins. A short run of bins apart from the block and 10 dB
+or more under the channels' median level (a noise peak or a spur in the empty band) is not a
+channel. Pilots are found even when the
+offset drifts during the record (ionospheric Doppler): a **fixed pilot** is a carrier whose
+value is the same from symbol to symbol; **scattered pilots** are carriers that carry a constant
+value only every p-th symbol (p = 2…8, each carrier at its own phase of the cycle, e.g. three
+interleaved sets of carriers taking turns, p = 3). `sa ofdm channels` prints both (`pilots:
+fixed on bin 81; scattered on 36 carriers, cycle 3 symbols` and a `Scattered pilots:` line
+with the sets; JSON `pilots`, `scattered`). With pilots, the phase of every symbol is tracked
+from them (common phase, a phase slope over the bins for a timing drift, and with dense pilots
+the phase of each carrier from its neighbouring pilot carriers), and the modulation is judged
+on the tracked values as well: when most channels of the dominant class were judged on the
+tracked values (a 4-point constellation that stands still only against the pilots), it is
+reported as `QPSK (coherent, against the pilots)`. The pilots also give the offset over time:
+`Offset by the pilots: mean; over the record min…max (blocks of about 1 s)` (JSON
+`pilot_track`), which shows a drifting offset — a preamble tone measures the offset at the
+start of the burst only. Blocks without coherent pilots (the preamble, a deep fade) are left
+out. When ADP could not tell how many whole bins the channels sit off the grid (the rotation
+per symbol is then unknown), the mean is set to the ADP offset (`set to the ADP offset`) and
+only the spread over the record is measured; with scattered pilots alone the line is then
+omitted. When the fixed pilot and the pilot track give different offsets (a drifting offset, a
+faded or band-edge pilot) by more than their combined uncertainty (k = 2), ADP warns (`the fixed
+pilot and the pilot track differ by …`), keeps the one the CP value supports (else the fixed
+pilot) and widens the uncertainty to cover both (also when they agree). The fixed pilot's offset is corrected for the
+small timing drift left by the Br estimate (a phase slope over the bins growing from symbol to
+symbol), and that correction's own error is part of its uncertainty. With scattered pilots
+alone and the channels off the grid, the rotation per symbol is recovered from the pilots and
+the data (an odd cycle p; QPSK-like or π/4-DQPSK data; left unknown when ambiguous), so the pilot tracking and a coherent QPSK still work. Scattered pilots need at least 24 pilot symbols per carrier (a short selection of a
+few seconds may not show them).
+
 Pseudo-OFDM (multi-tone signals such as MT63) is analysed with `sa ofdm pseudo`; it prints
 a quality figure (the comb contrast) and says `WEAK / IMPLAUSIBLE`, with the reasons, when
 the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `sa ofdm adp`

@@ -22,11 +22,16 @@
 //! at 0). Pilots are channels carrying the constant value `pilot_boost·(1 + 0j)` in every
 //! symbol; `sync_every = N` makes every N-th symbol (k ≡ 0 mod N) a known pattern on all
 //! data channels (a fixed random QPSK point per channel) — a service symbol for the
-//! Each / Start+ display (O-32).
+//! Each / Start+ display (O-32). Scattered pilots ([`OfdmParams::scattered`]) carry
+//! `scattered_boost·(1 + 0j)` on interleaved sets of channels, one set per symbol of a cycle.
+//! A burst ([`OfdmBurst`]) adds an HF-modem preamble (tone, single-carrier BPSK, even- and
+//! odd-only symbols) and an odd-only tail; `echoes` add a static multipath channel and
+//! `wander` a sinusoidal drift of the offset (both before the real part is taken).
 //!
 //! The presets reproduce the reference signals of REQUIREMENTS §14 synthetically:
 //! [`OfdmParams::windrm`], [`OfdmParams::mil39`], [`OfdmParams::cis12`], [`OfdmParams::drm`],
-//! [`OfdmParams::test2`].
+//! [`OfdmParams::test2`]; [`OfdmParams::hfdvl_like`] is an HF modem with fixed and scattered
+//! pilots and a preamble.
 //!
 //! # Pseudo-OFDM
 //! [`pseudo_ofdm`]: `N` tones with spacing `dF`, each DBPSK keyed at `Br` with a half-sine
@@ -147,6 +152,9 @@ pub struct OfdmParams {
     pub pilots: Vec<usize>,
     /// Amplitude of the pilots relative to the data channels.
     pub pilot_boost: f64,
+    /// Rotation per symbol of the fixed pilots' own value, rad (0: constant; a pilot with a
+    /// phase drift of its own, for tests of a disagreeing pilot).
+    pub pilot_rotation: f64,
     /// Every N-th symbol is a known service symbol on the data channels (0 = none).
     pub sync_every: usize,
     /// Frequency offset of the whole signal, Hz.
@@ -161,6 +169,85 @@ pub struct OfdmParams {
     pub complex: bool,
     /// Seed of the data.
     pub seed: u64,
+    /// Scattered pilots: channels (0-based) each carrying the pilot `scattered_boost·(1 + 0j)`
+    /// in every `scattered_cycle`-th symbol, entry `i` of the list in the symbols
+    /// `k ≡ i (mod scattered_cycle)` (interleaved sets, as in HF modems with a pilot cycle of
+    /// 3 symbols); data in the other symbols. Empty: none.
+    pub scattered: Vec<usize>,
+    /// Cycle of the scattered pilots, symbols (≥ 1).
+    pub scattered_cycle: usize,
+    /// Amplitude of the scattered pilots relative to the data.
+    pub scattered_boost: f64,
+    /// Burst structure (preamble and tail symbols), `None`: every symbol carries data.
+    pub burst: Option<OfdmBurst>,
+    /// Multipath: echoes `(delay s, gain re, gain im)` added to the direct path (gain 1),
+    /// applied before the frequency offset (delays rounded to the output sample).
+    pub echoes: Vec<(f64, f64, f64)>,
+    /// Sinusoidal wander of the frequency offset `(amplitude Hz, period s)`: the offset at time
+    /// `t` is `offset_hz + A·sin(2π·t/P)` (ionospheric Doppler); `(0, 0)`: none.
+    pub wander: (f64, f64),
+}
+
+/// Burst structure of [`OfdmParams::burst`] (HF modem preamble): the first symbols are
+/// `tone_symbols` of an unmodulated tone on channel `tone_channel` (all the power in it), then
+/// `bpsk_symbols` symbol slots of a non-OFDM single-carrier BPSK (rectangular chips at
+/// `bpsk_baud`, carrier `bpsk_offset_hz` from the tone, the power of an OFDM symbol), then
+/// `even_symbols` symbols with the channels on even FFT bins only and `odd_symbols` with the
+/// odd bins only (pilots of the other parity off); the last `tail_odd_symbols` symbols carry
+/// the odd bins only. The data symbols lie in between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OfdmBurst {
+    /// Tone symbols at the start.
+    pub tone_symbols: usize,
+    /// Channel (0-based) of the tone.
+    pub tone_channel: usize,
+    /// Symbol slots of the single-carrier BPSK.
+    pub bpsk_symbols: usize,
+    /// Chip rate of the BPSK, Bd.
+    pub bpsk_baud: f64,
+    /// Carrier of the BPSK relative to the tone, Hz.
+    pub bpsk_offset_hz: f64,
+    /// Even-bin-only symbols.
+    pub even_symbols: usize,
+    /// Odd-bin-only symbols.
+    pub odd_symbols: usize,
+    /// Odd-bin-only symbols at the end.
+    pub tail_odd_symbols: usize,
+}
+
+/// What symbol `k` of a burst carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolKind {
+    Tone,
+    Bpsk,
+    Even,
+    Odd,
+    Data,
+}
+
+impl OfdmBurst {
+    fn kind(&self, k: usize, symbols: usize) -> SymbolKind {
+        let t = self.tone_symbols;
+        let b = t + self.bpsk_symbols;
+        let e = b + self.even_symbols;
+        let o = e + self.odd_symbols;
+        if k < t {
+            SymbolKind::Tone
+        } else if k < b {
+            SymbolKind::Bpsk
+        } else if k < e {
+            SymbolKind::Even
+        } else if k < o || k + self.tail_odd_symbols >= symbols {
+            SymbolKind::Odd
+        } else {
+            SymbolKind::Data
+        }
+    }
+
+    /// Symbols before the first data symbol.
+    pub fn preamble_symbols(&self) -> usize {
+        self.tone_symbols + self.bpsk_symbols + self.even_symbols + self.odd_symbols
+    }
 }
 
 impl OfdmParams {
@@ -215,6 +302,7 @@ impl OfdmParams {
             modulation: OfdmModulation::Qpsk,
             pilots: Vec::new(),
             pilot_boost: 1.0,
+            pilot_rotation: 0.0,
             sync_every: 0,
             offset_hz: 0.0,
             sample_rate: fd,
@@ -222,7 +310,40 @@ impl OfdmParams {
             amp: 0.25,
             complex: false,
             seed: 1,
+            scattered: Vec::new(),
+            scattered_cycle: 1,
+            scattered_boost: 1.0,
+            burst: None,
+            echoes: Vec::new(),
+            wander: (0.0, 0.0),
         }
+    }
+
+    /// HF-modem-like (HFDVL, from its public description): Fd 9600 Hz, LU 256 / LG 64
+    /// (K = 1/4), Shift 37.5 Hz, Br 30 Bd, 73 QPSK channels on bins 9…81 (337.5…3037.5 Hz); a
+    /// fixed pilot on the top channel (bin 81) and scattered pilots on the other odd bins,
+    /// taken in turn from three interleaved sets (cycle 3 symbols); a preamble of 13 tone
+    /// symbols on bin 40 (1500 Hz), 2 symbol slots of 2400 Bd BPSK 60 Hz below the tone, 1
+    /// even-only and 3 odd-only symbols, and 3 odd-only symbols at the end. No multipath or
+    /// offset (set `echoes`, `offset_hz`, `wander`).
+    pub fn hfdvl_like(sr: f64) -> OfdmParams {
+        let mut p = OfdmParams::base(9600.0, 256, 64, 73, 9);
+        p.pilots = vec![72];
+        // Channel c is on bin 9 + c: odd bins are the even c.
+        p.scattered = (0..72).step_by(2).collect();
+        p.scattered_cycle = 3;
+        p.burst = Some(OfdmBurst {
+            tone_symbols: 13,
+            tone_channel: 31,
+            bpsk_symbols: 2,
+            bpsk_baud: 2400.0,
+            bpsk_offset_hz: -60.0,
+            even_symbols: 1,
+            odd_symbols: 3,
+            tail_odd_symbols: 3,
+        });
+        p.sample_rate = sr;
+        p
     }
 
     /// WinDRM-like: Br 37.495728 Bd, LU 172 / LG 43 (K = 1/4) at Fd = 215·Br ≈ 8061.58 Hz,
@@ -287,20 +408,65 @@ fn sync_pattern(channels: usize) -> Vec<Complex64> {
         .collect()
 }
 
+/// Relative power of all channels of a full symbol (data 1, pilots `pilot_boost²`).
+fn symbol_power(p: &OfdmParams) -> f64 {
+    (0..p.channels)
+        .map(|c| {
+            if p.pilots.contains(&c) {
+                p.pilot_boost * p.pilot_boost
+            } else {
+                1.0
+            }
+        })
+        .sum::<f64>()
+        .max(1e-30)
+}
+
+fn symbol_kind(p: &OfdmParams, k: usize) -> SymbolKind {
+    p.burst.map_or(SymbolKind::Data, |b| b.kind(k, p.symbols))
+}
+
 /// Transmitted values `X[k][c]` of every symbol and channel (pilots and service symbols
-/// included), unscaled: data have unit mean power, pilots `pilot_boost`.
+/// included), unscaled: data have unit mean power, pilots `pilot_boost`, scattered pilots
+/// `scattered_boost`. Burst symbols ([`OfdmParams::burst`]): the tone symbols carry
+/// `√(total power)` on the tone channel only, the BPSK slots zeros (they are not OFDM), the
+/// even / odd-only symbols zeros on the channels of the other bin parity.
 pub fn ofdm_data(p: &OfdmParams) -> Vec<Vec<Complex64>> {
     let mut rng = Rng::new(p.seed);
     let sync = sync_pattern(p.channels);
     let qam_scale = 1.0 / (10f64.sqrt() / (3.0 * 2f64.sqrt())); // 16-QAM → unit power
     let mut state = vec![Complex64::new(1.0, 0.0); p.channels];
+    let cycle = p.scattered_cycle.max(1);
+    let zero = Complex64::new(0.0, 0.0);
     (0..p.symbols)
         .map(|k| {
             let is_sync = p.sync_every > 0 && k % p.sync_every == 0;
+            let kind = symbol_kind(p, k);
             (0..p.channels)
                 .map(|c| {
+                    let odd_bin = (p.first_bin + c as i64).rem_euclid(2) == 1;
+                    match kind {
+                        SymbolKind::Tone => {
+                            let tone = p.burst.map_or(0, |b| b.tone_channel);
+                            return if c == tone {
+                                Complex64::new(symbol_power(p).sqrt(), 0.0)
+                            } else {
+                                zero
+                            };
+                        }
+                        SymbolKind::Bpsk => return zero,
+                        SymbolKind::Even if odd_bin => return zero,
+                        SymbolKind::Odd if !odd_bin => return zero,
+                        _ => {}
+                    }
                     if p.pilots.contains(&c) {
-                        return Complex64::new(p.pilot_boost, 0.0);
+                        return Complex64::from_polar(p.pilot_boost, p.pilot_rotation * k as f64);
+                    }
+                    if kind == SymbolKind::Data
+                        && let Some(i) = p.scattered.iter().position(|&s| s == c)
+                        && k % cycle == i % cycle
+                    {
+                        return Complex64::new(p.scattered_boost, 0.0);
                     }
                     if is_sync {
                         state[c] = sync[c];
@@ -362,16 +528,7 @@ pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cance
     let u = |i: usize| -> f64 { if exact { i as f64 } else { i as f64 * ratio } };
     let sym = |i: usize| -> usize { (u(i) / ls).floor() as usize };
     // Scale to the requested RMS.
-    let pw: f64 = (0..p.channels)
-        .map(|c| {
-            if p.pilots.contains(&c) {
-                p.pilot_boost * p.pilot_boost
-            } else {
-                1.0
-            }
-        })
-        .sum::<f64>()
-        .max(1e-30);
+    let pw = symbol_power(p);
     let scale = p.amp
         / if p.complex {
             pw.sqrt()
@@ -396,6 +553,28 @@ pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cance
         if i1 <= i0 {
             continue;
         }
+        if symbol_kind(p, k) == SymbolKind::Bpsk
+            && let Some(b) = p.burst
+        {
+            // Single-carrier BPSK (rectangular chips), the power of a whole OFDM symbol.
+            let f = (p.first_bin + b.tone_channel as i64) as f64 * p.shift() + b.bpsk_offset_hz;
+            let amp = scale * pw.sqrt();
+            for (j, o) in out[i0..i1].iter_mut().enumerate() {
+                let t = u(i0 + j) / p.fd;
+                let chip = (t * b.bpsk_baud).floor() as u64;
+                let d = if Rng::new(p.seed ^ 0xB95C ^ chip.wrapping_mul(0x9E37_79B9))
+                    .next_u64()
+                    .is_multiple_of(2)
+                {
+                    1.0
+                } else {
+                    -1.0
+                };
+                *o = Complex64::from_polar(d * amp, TAU * (t * f).fract());
+            }
+            i0 = i1;
+            continue;
+        }
         let m0 = u(i0) - k as f64 * ls - lg;
         for (c, x) in xs.iter().enumerate() {
             let b = (p.first_bin + c as i64) as f64;
@@ -414,10 +593,27 @@ pub(crate) fn ofdm_impl(p: &OfdmParams, t: &Ticker<'_>) -> Result<Samples, Cance
         }
         i0 = i1;
     }
-    if p.offset_hz != 0.0 {
+    if !p.echoes.is_empty() {
+        let direct = out.clone();
+        for &(delay, gr, gi) in &p.echoes {
+            let d = (delay * p.sample_rate).round().max(0.0) as usize;
+            let g = Complex64::new(gr, gi);
+            for (o, x) in out.iter_mut().skip(d).zip(&direct) {
+                *o += x * g;
+            }
+        }
+    }
+    let (wa, wp) = p.wander;
+    let wander = wa != 0.0 && wp > 0.0;
+    if p.offset_hz != 0.0 || wander {
         for (i, o) in out.iter_mut().enumerate() {
-            *o *=
-                Complex64::from_polar(1.0, TAU * (i as f64 * p.offset_hz / p.sample_rate).fract());
+            let t = i as f64 / p.sample_rate;
+            // Phase (cycles) of offset + A·sin(2πt/P): offset·t + A·P·(1 − cos(2πt/P))/(2π).
+            let mut cyc = (i as f64 * p.offset_hz / p.sample_rate).fract();
+            if wander {
+                cyc += wa * wp * (1.0 - (TAU * t / wp).cos()) / TAU;
+            }
+            *o *= Complex64::from_polar(1.0, TAU * cyc.fract());
         }
     }
     Ok(if p.complex {
@@ -631,6 +827,76 @@ mod tests {
             ofdm(&c).len(),
             (10.0 * 60.0 * 8000.0 / 7200.0f64).floor() as usize
         );
+    }
+
+    /// The HF-modem burst: preamble symbols, fixed and scattered pilots, odd-only tail.
+    #[test]
+    fn hfdvl_like_burst_structure() {
+        let mut p = OfdmParams::hfdvl_like(9600.0);
+        p.symbols = 60;
+        assert_eq!((p.shift(), p.br(), p.k()), (37.5, 30.0, 0.25));
+        let d = ofdm_data(&p);
+        let b = p.burst.unwrap();
+        let nz = |row: &Vec<Complex64>| -> Vec<usize> {
+            (0..row.len()).filter(|&c| row[c].norm() > 0.0).collect()
+        };
+        // Tone symbols: channel 31 (bin 40) only, all the power in it.
+        for row in &d[..13] {
+            assert_eq!(nz(row), vec![31]);
+            assert!((row[31].norm() - 73f64.sqrt()).abs() < 1e-9);
+        }
+        // BPSK slots: no OFDM values.
+        assert!(d[13..15].iter().all(|r| nz(r).is_empty()));
+        // Even-only, then odd-only (bin = 9 + c: odd bins are the even c).
+        assert!(nz(&d[15]).iter().all(|c| c % 2 == 1) && nz(&d[15]).len() == 36);
+        for row in &d[16..19] {
+            assert!(nz(row).iter().all(|c| c % 2 == 0) && nz(row).len() == 37);
+        }
+        assert_eq!(b.preamble_symbols(), 19);
+        // Data: the fixed pilot, and channel 2·i a pilot in the symbols k ≡ i (mod 3).
+        for (k, row) in d.iter().enumerate().take(57).skip(19) {
+            assert_eq!(row[72], Complex64::new(1.0, 0.0));
+            for i in 0..36 {
+                let pilot = row[2 * i] == Complex64::new(1.0, 0.0);
+                assert_eq!(pilot, k % 3 == i % 3, "symbol {k}, channel {}", 2 * i);
+            }
+            assert_eq!(nz(row).len(), 73);
+        }
+        // Tail: odd bins only.
+        for row in &d[57..] {
+            assert!(nz(row).iter().all(|c| c % 2 == 0));
+        }
+        // The BPSK slots carry a signal at 1440 Hz (60 Hz below the tone).
+        p.complex = true;
+        let x = as_c(&ofdm(&p));
+        let s = 13 * 320 + 40;
+        let f = (x[s + 1] * x[s].conj()).arg() / TAU * 9600.0;
+        assert!((f - 1440.0).abs() < 1.0, "{f}");
+        // Echoes and wander: an echo adds a delayed copy; the wander moves the offset.
+        let mut q = OfdmParams::test2();
+        q.complex = true;
+        q.channels = 1;
+        q.lg = 0;
+        q.symbols = 40;
+        q.modulation = OfdmModulation::Bpsk;
+        let base = as_c(&ofdm(&q));
+        q.echoes = vec![(10.0 / 6400.0, 0.5, 0.0)];
+        let e = as_c(&ofdm(&q));
+        // Samples are stored as f32.
+        let want = base[100] + base[90] * 0.5;
+        assert!(
+            (e[100] - want).norm() < 1e-5 * (1.0 + want.norm()),
+            "{:?} {want:?}",
+            e[100]
+        );
+        q.echoes.clear();
+        q.wander = (2.0, 0.25);
+        let w = as_c(&ofdm(&q));
+        // At t = P/4 the offset is +2 Hz.
+        let i = 400;
+        let fw =
+            ((w[i + 1] * w[i].conj()) * (base[i + 1] * base[i].conj()).conj()).arg() / TAU * 6400.0;
+        assert!((fw - 2.0).abs() < 0.05, "{fw}");
     }
 
     #[test]

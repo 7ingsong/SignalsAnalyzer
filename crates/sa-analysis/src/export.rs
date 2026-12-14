@@ -571,6 +571,7 @@ mod tests {
             kurtosis: 1.01,
             kurtosis_se: 0.01,
             values: 400,
+            tracked: false,
         };
         let p = ChannelId {
             bin: 5,
