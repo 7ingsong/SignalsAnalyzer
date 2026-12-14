@@ -986,9 +986,11 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
     );
 }
 
-/// The hump at π/4-DQPSK's carrier from sinc nulls, from edges whose two levels disagree, or
-/// with a multipath-like envelope: an echo on a rect QPSK can fake each of them, so it is a
-/// π/4-DQPSK guess (carrier Br/8 from the line, ≤ the cap, no QAM) naming both readings.
+/// The hump at π/4-DQPSK's carrier from sinc nulls or from edges whose two levels disagree:
+/// an echo on a rect QPSK can fake each of them, so it is a π/4-DQPSK guess (carrier Br/8
+/// from the line, ≤ the cap, no QAM) naming both readings. Firm edges with a multipath-like
+/// envelope (a QPSK through a channel notching a band edge) are a QPSK guess with the carrier
+/// on the line, the π/4 reading in the evidence.
 #[test]
 fn pi4_from_an_unfirm_hump_is_a_guess() {
     use crate::classify::hump::{Hump, HumpMethod};
@@ -1012,7 +1014,12 @@ fn pi4_from_an_unfirm_hump_is_a_guess() {
     for (f, method, firm, what) in [
         (&single, HumpMethod::Nulls, false, "nulls"),
         (&single, HumpMethod::Edges, false, "levels disagree"),
-        (&multi, HumpMethod::Edges, true, "multipath envelope"),
+        (
+            &multi,
+            HumpMethod::Edges,
+            false,
+            "levels disagree, multipath envelope",
+        ),
     ] {
         let (ranked, params) = decide(f, &t(method, firm));
         let w = format!("{what}: {ranked:?}");
@@ -1028,6 +1035,22 @@ fn pi4_from_an_unfirm_hump_is_a_guess() {
             "{w}"
         );
     }
+    // Firm edges with a multipath-like envelope: a QPSK guess, the carrier on the line.
+    let (ranked, params) = decide(&multi, &t(HumpMethod::Edges, true));
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        ranked.iter().all(|r| r.class != SignalClass::Qam),
+        "{ranked:?}"
+    );
+    assert_eq!(params.carrier, Some(3300.0), "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("or of a π/4-DQPSK (carrier 3000.0 Hz")),
+        "{ranked:?}"
+    );
     // Firm edges and a single-path envelope: confirmed.
     let (ranked, _) = decide(&single, &t(HumpMethod::Edges, true));
     assert_eq!(ranked[0].label, "π/4-DQPSK", "{ranked:?}");

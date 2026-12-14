@@ -19,7 +19,7 @@
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
 //! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
 //! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, else a guess; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that shares the blocks (an MFSK) |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that shares the blocks (an MFSK) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
 //! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %) |
@@ -95,7 +95,7 @@ const COMB_SIDE_DB: f64 = 4.0;
 const COMB_KC: f64 = 1.1;
 /// [`Pi4::Linear`] and [`Pi4::Ambiguous`] need a corrected kurtosis below this: π/4-DQPSK
 /// 0.83–1.24; a multipath / echo QPSK, whose centre estimate can land Br/8 off with lopsided
-/// sidelines, 1.32–1.49.
+/// sidelines, 1.32–1.49 (also with firm hump edges Br/8 off: [`Pi4::Multipath`]).
 const PI4_LINEAR_KC: f64 = 1.3;
 
 /// Where X^N's carrier lies against the band centre the tool measured (only when X^N has its
@@ -164,7 +164,7 @@ fn xn_offset(t: &Tools, kc: f64) -> Option<XnOffset> {
 }
 
 /// What a π/4 rotation's X⁴ line (n-Ary 4, carrier Br/8 off the centre) says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Pi4 {
     /// The X⁴ line pair `4·Fc ± Br/2` of a linear π/4-shifted QPSK (π/4-DQPSK): the sideline
     /// towards the centre (the pair's other line) within 4 dB of the line, and the hump's
@@ -172,13 +172,19 @@ enum Pi4 {
     /// not on it — from steep edges whose midpoints at two levels agree
     /// ([`super::hump::Hump::firm`]), with a single-path envelope (corrected kurtosis below
     /// [`PI4_LINEAR_KC`]). Confirmed as PSK, the carrier Br/8 from the line.
-    Linear,
-    /// The same, but the hump's carrier comes from sinc nulls, from edges whose levels
-    /// disagree, or with a multipath-like envelope: an echo about a symbol long puts ripple
-    /// and notches ~Br/2 apart on a rect QPSK's hump that can fake it. Labelled π/4-DQPSK with
-    /// the carrier Br/8 from the line, but a guess (not confirmed, so "Apply" asks); the
-    /// evidence names the QPSK reading (carrier on the line) too.
-    Likely,
+    Linear(super::hump::Hump),
+    /// The same, but the hump's carrier comes from sinc nulls or from edges whose levels
+    /// disagree: an echo about a symbol long puts ripple and notches ~Br/2 apart on a rect
+    /// QPSK's hump that can fake it. Labelled π/4-DQPSK with the carrier Br/8 from the line,
+    /// but a guess (not confirmed, so "Apply" asks); the evidence names the QPSK reading
+    /// (carrier on the line) too.
+    Likely(super::hump::Hump),
+    /// Firm steep edges Br/8 from the line, but a multipath-like envelope (corrected kurtosis
+    /// [`PI4_LINEAR_KC`] or more): a QPSK through a channel notching one band edge (a strong
+    /// echo a few samples late) moves the hump's edges and the centre estimate Br/8 the same
+    /// way. A QPSK guess with the carrier on the line, not confirmed, no QAM; the evidence
+    /// names the π/4-DQPSK reading and its carrier.
+    Multipath,
     /// The line pair without the hump's carrier, lopsided as a single path makes it (the
     /// outer sideline at least 6 dB under the line; RRC and rect π/4-DQPSK, 0–25 dB: 7–34
     /// dB) with a single-path envelope (corrected kurtosis below [`PI4_LINEAR_KC`]): a
@@ -218,12 +224,14 @@ fn pi4(o: Option<XnOffset>, t: &Tools) -> Option<Pi4> {
         match at_pi4 {
             // Steep edges at two levels agreeing, and a single-path envelope: nothing an echo
             // could have faked.
-            Some(h)
-                if h.method == super::hump::HumpMethod::Edges && h.firm && o.kc < PI4_LINEAR_KC =>
-            {
-                Some(Pi4::Linear)
+            Some(h) if h.method == super::hump::HumpMethod::Edges && h.firm => {
+                if o.kc < PI4_LINEAR_KC {
+                    Some(Pi4::Linear(h))
+                } else {
+                    Some(Pi4::Multipath)
+                }
             }
-            Some(_) => Some(Pi4::Likely),
+            Some(h) => Some(Pi4::Likely(h)),
             None if toward - away >= 6.0 && o.kc < PI4_LINEAR_KC => Some(Pi4::Ambiguous),
             None => None,
         }
@@ -460,29 +468,34 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let pi4 = pi4(xn_off, t);
     let off_centre = xn_off.is_some_and(|o| o.off_centre() && o.fm_comb());
     // Labelled π/4-DQPSK (confirmed or a guess); the carrier Br/8 from the line.
-    let pi4_linear = matches!(pi4, Some(Pi4::Linear | Pi4::Likely));
+    let pi4_linear = matches!(pi4, Some(Pi4::Linear(_) | Pi4::Likely(_)));
     // Not confirmed as PSK: the class (π/4-DQPSK or a QPSK through a channel) is open.
-    let pi4_ambiguous = matches!(pi4, Some(Pi4::Ambiguous | Pi4::Likely));
+    let pi4_ambiguous = matches!(pi4, Some(Pi4::Ambiguous | Pi4::Likely(_) | Pi4::Multipath));
     let off_ev = xn_off.filter(|_| off_centre || pi4.is_some()).map(|o| {
         format!(
             "X^N: the carrier is {:+.3} × Br from the band centre {:.1} Hz: {}",
             o.off,
             o.centre,
             match pi4 {
-                Some(Pi4::Linear) => format!(
+                Some(Pi4::Linear(h)) => format!(
                     "the line pair 4·Fc ± Br/2 of a π/4 rotation per symbol (π/4-DQPSK); the \
                      hump's steep edges (two levels agreeing) put the carrier at {:.1} Hz",
-                    o.hump.map_or(o.pi4_carrier(), |h| h.carrier)
+                    h.carrier
                 ),
-                Some(Pi4::Likely) => {
-                    let h = o.hump.expect("Likely has a hump");
-                    let why = match (h.method, h.firm) {
-                        (super::hump::HumpMethod::Nulls, _) => {
-                            "sinc nulls, which an echo's \
-                                                               notches can fake"
+                Some(Pi4::Multipath) => format!(
+                    "the line pair 4·Fc ± Br/2 of a QPSK through a channel notching a band \
+                     edge (multipath-like envelope; carrier on the line) — or of a π/4-DQPSK \
+                     (carrier {:.1} Hz, where the hump's steep edges put it): a guess",
+                    o.pi4_carrier()
+                ),
+                Some(Pi4::Likely(h)) => {
+                    let why = match h.method {
+                        super::hump::HumpMethod::Nulls => {
+                            "sinc nulls, which an echo's notches can fake"
                         }
-                        (_, false) => "edges whose levels disagree (echo ripple)",
-                        _ => "edges, but the envelope is multipath-like",
+                        super::hump::HumpMethod::Edges => {
+                            "edges whose levels disagree (echo ripple)"
+                        }
                     };
                     format!(
                         "the line pair 4·Fc ± Br/2 of a π/4-DQPSK (carrier {:.1} Hz from the \
@@ -1365,7 +1378,7 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
                     p.br_source = Some("X^N".into());
                 }
                 // π/4-DQPSK: the X⁴ "carrier" is Br/8 off the carrier.
-                if let (Some(Pi4::Linear | Pi4::Likely), Some(o)) = (pi4, xn_off) {
+                if let (Some(Pi4::Linear(_) | Pi4::Likely(_)), Some(o)) = (pi4, xn_off) {
                     p.carrier = Some(o.pi4_carrier());
                 }
             }

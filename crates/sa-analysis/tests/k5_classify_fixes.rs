@@ -126,35 +126,42 @@ fn pi4_dqpsk_low_snr_is_no_qam() {
 
 /// The π/4-DQPSK carrier is X⁴'s line moved Br/8 towards the hump, within 0.002·Br; the
 /// label needs the hump's channel-robust carrier (steep edges or sinc nulls) Br/8 from the
-/// line. RRC 0.2 at 48 kHz (15 dB), and through the generator's multipath (25 dB; it read
-/// QPSK 0.65 with the carrier Br/8 off). A rect π/4-DQPSK at 8000 Hz, 2400 Bd, 25 dB (seed
+/// line. RRC 0.2 at 48 kHz (15 dB). Through the generator's multipath (25 dB; it read QPSK
+/// 0.65 with the carrier Br/8 off) the edges are firm but the envelope is multipath-like, as
+/// for a QPSK through a notch at a band edge: a QPSK guess with the carrier on the line whose
+/// evidence names the π/4-DQPSK carrier. A rect π/4-DQPSK at 8000 Hz, 2400 Bd, 25 dB (seed
 /// 84), whose hump has neither, gives no confident answer (its carrier was 55 Hz off).
 #[test]
 fn pi4_dqpsk_carrier_from_the_line() {
-    for (spec, fc) in [
-        (
-            "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 48000 --freq 4406 --baud 1200 --dur 5 \
-             --snr 15 --seed 39",
-            4406.0,
-        ),
-        (
-            "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 16000 --freq 4972 --baud 1200 --dur 5 \
-             --snr 25 --seed 26 --multipath",
-            4972.0,
-        ),
-    ] {
-        let r = cls(spec);
-        println!("{spec}: {}", summary(&r));
-        assert_eq!(r.label, "π/4-DQPSK", "{spec}: {}", summary(&r));
-        let br = r.params.br.unwrap();
-        assert!(
-            r.params
-                .carrier
-                .is_some_and(|c| (c - fc).abs() <= 0.002 * br),
-            "{spec}: {}",
-            summary(&r)
-        );
-    }
+    let spec = "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 48000 --freq 4406 --baud 1200 --dur 5 \
+                --snr 15 --seed 39";
+    let r = cls(spec);
+    println!("{spec}: {}", summary(&r));
+    assert_eq!(r.label, "π/4-DQPSK", "{spec}: {}", summary(&r));
+    let br = r.params.br.unwrap();
+    assert!(
+        r.params
+            .carrier
+            .is_some_and(|c| (c - 4406.0).abs() <= 0.002 * br),
+        "{spec}: {}",
+        summary(&r)
+    );
+    let spec = "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 16000 --freq 4972 --baud 1200 --dur 5 \
+                --snr 25 --seed 26 --multipath";
+    let r = cls(spec);
+    println!("{spec}: {}", summary(&r));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{spec}: {}", summary(&r));
+    let ok = if r.label == "π/4-DQPSK" {
+        r.params
+            .carrier
+            .is_some_and(|c| (c - 4972.0).abs() <= 0.002 * 1200.0)
+    } else {
+        r.ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("π/4-DQPSK (carrier 497"))
+    };
+    assert!(ok, "{spec}: {} {:?}", summary(&r), r.ranked[0].evidence);
     let spec = "pi4-dqpsk --pulse rect --alpha 0.5 --sr 8000 --dur 5 --freq 2411 --baud 2400 \
                 --snr 25 --seed 84";
     let r = cls(spec);
@@ -228,6 +235,55 @@ fn tilted_qpsk_is_no_confident_pi4_dqpsk() {
         let sig = noisy(&fir(&make(&a), taps), snr, seed);
         let r = auto(&sig);
         let what = format!("{spec} taps {taps:?} {snr} dB");
+        println!("{what}: {}", summary(&r));
+        use SignalClass::*;
+        no_confident(&r, &[Qam, Msk, Fsk2, Mfsk, Cw, Ofdm, Multitone], &what);
+        if r.ranked
+            .iter()
+            .any(|x| x.label == "π/4-DQPSK" && x.confidence > GUESS_CAP)
+        {
+            fails.push(format!("{what}: confident π/4-DQPSK: {}", summary(&r)));
+        }
+        if r.confidence > GUESS_CAP
+            && !r
+                .params
+                .carrier
+                .is_some_and(|c| (c - fc).abs() <= 0.03 * f64::from(baud))
+        {
+            fails.push(format!(
+                "{what}: confident with a wrong carrier: {}",
+                summary(&r)
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// An RRC QPSK through a strong echo 6 samples late (a notch at one band edge) moves the
+/// hump's steep edges and the centre estimate Br/8 the same way, with a multipath-like
+/// envelope (review of the π/4 fix, notch-at-edge channels): it went from a correct QPSK
+/// 0.61–0.65 to a π/4-DQPSK guess with the carrier Br/8 off. Firm edges with a corrected
+/// kurtosis of 1.3 or more keep the carrier on the line; nothing π/4 is confident, and a
+/// confident answer has the carrier within 0.03·Br.
+#[test]
+fn edge_notch_qpsk_is_no_confident_pi4_dqpsk() {
+    let mut fails = Vec::new();
+    // (RRC α, carrier, baud, seed, echo gain at 6 samples); 22050 Hz, 10 dB.
+    let cases: [(f64, f64, u32, u64, f64); 4] = [
+        (0.6, 3267.0, 3600, 427, 0.95),
+        (0.9, 3293.0, 3400, 871, 0.85),
+        (0.5, 3172.0, 3600, 690, 0.9),
+        (0.7, 3249.0, 3600, 401, 0.9),
+    ];
+    for (alpha, fc, baud, seed, g) in cases {
+        let spec = format!(
+            "qpsk --pulse rrc --alpha {alpha} --sr 22050 --freq {fc} --baud {baud} --dur 5 \
+             --seed {seed}"
+        );
+        let a: Vec<&str> = spec.split_whitespace().collect();
+        let sig = noisy(&fir(&make(&a), &[(6, g)]), 10.0, seed);
+        let r = auto(&sig);
+        let what = format!("{spec} echo 6:{g} 10 dB");
         println!("{what}: {}", summary(&r));
         use SignalClass::*;
         no_confident(&r, &[Qam, Msk, Fsk2, Mfsk, Cw, Ofdm, Multitone], &what);
