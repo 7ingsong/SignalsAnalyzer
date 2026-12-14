@@ -156,6 +156,12 @@ impl PhasePlaneWin {
         self.pos = pos;
     }
 
+    /// The playback position of the run, in symbols (tests).
+    #[cfg(test)]
+    pub(crate) fn pos(&self) -> f64 {
+        self.pos
+    }
+
     /// [`Self::play_position`] in seconds.
     pub fn position_secs(&self) -> Option<f64> {
         self.play_position().map(|s| s as f64 / self.sample_rate)

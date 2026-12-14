@@ -38,6 +38,7 @@ fn win(sr: f64, br: f64, fc: f64, sel: Selection) -> PhasePlaneWin {
         &sh,
         0.0,
     );
+    w.single_run_defaults();
     w.params.n_ary = 2;
     w.params.carrier = fc;
     w.params.br = br;
