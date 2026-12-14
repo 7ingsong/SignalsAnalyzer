@@ -842,6 +842,12 @@ pub fn cluster_lock_threshold(kind: ConstellationKind) -> f64 {
     }
 }
 
+/// Clock loop gains of a PLL speed (per Gardner detector gain).
+fn clock_gains(s: PllSpeed) -> (f64, f64) {
+    let (a, b) = loop_gains(s.clock_bn());
+    (a / GARDNER_GAIN, b / GARDNER_GAIN)
+}
+
 /// 2nd-order loop gains `(proportional, integral)` for `B_n·T` and damping 0.707 with a
 /// detector gain of 1 (Gardner / Lindsey).
 pub fn loop_gains(bn: f64) -> (f64, f64) {
@@ -932,6 +938,11 @@ pub struct SymbolSync {
     afc_offset: Option<f64>,
     kc: (f64, f64),
     kt: (f64, f64),
+    /// AGC step per symbol (the PLL speed's).
+    agc_step: f64,
+    /// Symbol count at which the gear shift from [`PllSpeed::Fast`] reaches the entered
+    /// speed (P-44 acquisition, [`Self::set_fast_until`]); 0: the entered speed throughout.
+    fast_until: usize,
     /// Mean |z|² of the AGC watchdog and the symbols since its last reset.
     power: Ema,
     power_n: usize,
@@ -1004,10 +1015,9 @@ impl SymbolSync {
             afc_pending: false,
             afc_offset: None,
             kc: loop_gains(p.pll.carrier_bn()),
-            kt: {
-                let (a, b) = loop_gains(p.pll.clock_bn());
-                (a / GARDNER_GAIN, b / GARDNER_GAIN)
-            },
+            kt: clock_gains(p.pll),
+            agc_step: p.pll.agc_step(),
+            fast_until: 0,
             lock_c: Window::default(),
             power: Ema::new(POWER_WATCH_SYMBOLS as f64),
             power_n: 0,
@@ -1094,6 +1104,33 @@ impl SymbolSync {
     /// Statistics are accumulated from symbol `n` on.
     pub fn set_stats_from(&mut self, n: usize) {
         self.stats_from = n;
+    }
+
+    /// Gear shift (P-44): run the carrier, clock and AGC loops at [`PllSpeed::Fast`] for the
+    /// first `n / 2` symbols, then narrow their bandwidths geometrically to the entered
+    /// speed's at symbol `n`. A slow loop started near its unstable point (a clock half a
+    /// symbol off) can hang there for thousands of symbols, the fast one acquires within a
+    /// few hundred; an abrupt switch would leave the fast loop's frequency jitter to the slow
+    /// loop, which takes thousands of symbols to remove it. No effect with the entered speed
+    /// `Fast` or `n < 2`.
+    pub fn set_fast_until(&mut self, n: usize) {
+        if n < 2 || self.p.pll == PllSpeed::Fast {
+            return;
+        }
+        self.fast_until = n;
+        self.gear();
+    }
+
+    /// The loop gains of the gear shift at the current symbol.
+    fn gear(&mut self) {
+        let (n, h) = (self.fast_until, self.fast_until / 2);
+        let f = (self.count.saturating_sub(h) as f64 / (n - h) as f64).clamp(0.0, 1.0);
+        let (fast, to) = (PllSpeed::Fast, self.p.pll);
+        let mix = |a: f64, b: f64| a * (b / a).powf(f);
+        self.kc = loop_gains(mix(fast.carrier_bn(), to.carrier_bn()));
+        let (a, b) = loop_gains(mix(fast.clock_bn(), to.clock_bn()));
+        self.kt = (a / GARDNER_GAIN, b / GARDNER_GAIN);
+        self.agc_step = mix(fast.agc_step(), to.agc_step());
     }
 
     /// Append baseband samples and process every complete symbol.
@@ -1542,7 +1579,7 @@ impl SymbolSync {
             1.0 - f64::from(z.norm_sqr())
         };
         if !silent {
-            let g = 1.0 + self.p.pll.agc_step() * e_g;
+            let g = 1.0 + self.agc_step * e_g;
             self.gain *= g.clamp(0.5, 2.0);
             // Power watchdog: a level step (or a loud preamble that set the initial gain)
             // leaves the mean power far from 1; re-normalize the gain from power at once
@@ -1622,6 +1659,9 @@ impl SymbolSync {
             });
         }
         self.count += 1;
+        if self.count <= self.fast_until && self.count >= self.fast_until / 2 {
+            self.gear();
+        }
         if self.count.is_multiple_of(TRACK_EVERY) && self.count <= self.p.max_symbols {
             self.track.push(self.tracked());
         }
@@ -1998,6 +2038,19 @@ pub fn demod_stats_from(
     stats_at: usize,
     progress: Progress<'_>,
 ) -> Result<DemodStats, OpError> {
+    demod_stats_acquired(sig, range, params, None, stats_at, progress)
+}
+
+/// [`demod_stats_from`] with the loops at [`PllSpeed::Fast`] up to input sample
+/// `fast_until` (acquisition, [`SymbolSync::set_fast_until`]), then at the entered speed.
+pub fn demod_stats_acquired(
+    sig: &Signal,
+    range: (usize, usize),
+    params: &DemodParams,
+    fast_until: Option<usize>,
+    stats_at: usize,
+    progress: Progress<'_>,
+) -> Result<DemodStats, OpError> {
     params.check(sig).map_err(OpError::Invalid)?;
     let sr = sig.info.sample_rate;
     let (a, b) = (
@@ -2017,7 +2070,8 @@ pub fn demod_stats_from(
     p.non_stop = false;
     p.max_symbols = 0;
     p.trajectory_symbols = 0;
-    let from = (stats_at.saturating_sub(a) as f64 * p.br / sr).floor() as usize;
+    let sym = |s: usize| (s.saturating_sub(a) as f64 * p.br / sr).floor() as usize;
+    let from = sym(stats_at);
     let (sync, _) = run_sync_with(
         sig,
         (a, b),
@@ -2025,6 +2079,7 @@ pub fn demod_stats_from(
         progress,
         &mut SyncOptions {
             stats_from: Some(from),
+            fast_until: fast_until.map(sym),
             ..SyncOptions::default()
         },
     )?;
@@ -2049,6 +2104,8 @@ pub(crate) struct SyncOptions<'a> {
     /// Accumulate the statistics from this symbol on (default: after the first quarter of
     /// the last pass).
     pub stats_from: Option<usize>,
+    /// Run the loops at [`PllSpeed::Fast`] up to this symbol ([`SymbolSync::set_fast_until`]).
+    pub fast_until: Option<usize>,
 }
 
 impl std::fmt::Debug for SyncOptions<'_> {
@@ -2089,6 +2146,7 @@ pub(crate) fn run_sync_with(
         opts.stats_from
             .unwrap_or((passes - 1) * est_symbols + est_symbols / 4),
     );
+    sync.set_fast_until(opts.fast_until.unwrap_or(0));
     'passes: for pass in 0..passes {
         sync.start_pass();
         let mut j = 0;

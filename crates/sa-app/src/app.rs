@@ -43,9 +43,9 @@ mod lock_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
 #[cfg(test)]
-mod pp40_tests;
-#[cfg(test)]
 mod pp40_tester_tests;
+#[cfg(test)]
+mod pp40_tests;
 mod session;
 mod tours;
 #[cfg(test)]

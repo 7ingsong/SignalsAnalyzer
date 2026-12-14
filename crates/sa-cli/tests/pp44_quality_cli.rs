@@ -120,5 +120,16 @@ fn pp_quality_finds_the_clean_half() {
             .status
             .success()
     );
+    // An interval past the end of the 12 s record is an error, for `sa demod` too (it used
+    // to analyse the whole record silently).
+    for cmd in [&["pp-quality"][..], &["demod", "psk"]] {
+        let mut args = cmd.to_vec();
+        args.extend(&base[1..]);
+        args.extend(["--t", "20:30"]);
+        let o = run(&args);
+        assert!(!o.status.success(), "{cmd:?}");
+        let e = String::from_utf8_lossy(&o.stderr);
+        assert!(e.contains("holds no sample of the record"), "{cmd:?}: {e}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

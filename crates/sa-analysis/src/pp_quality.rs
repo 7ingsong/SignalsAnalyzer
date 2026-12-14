@@ -6,9 +6,10 @@
 //! about [`AUTO_BLOCKS`] blocks, at least [`MIN_BLOCK_SYMBOLS`] symbols each). Every block is
 //! demodulated **on its own** with the window's current parameters (Carrier, BR, n-Ary /
 //! QAM, RRC, PLL, Synch BR, AFC, offset mode; one pass), as `Start` on that segment would
-//! (P-43), but from a lead-in of [`LEAD_SYMBOLS`] before it (inside the range; the first
-//! block uses its own first quarter), so the AFC and the loops have acquired when the
-//! statistics of the block start. The metric of a block is the P-20 relative S/N of that demodulation
+//! (P-43), but from a lead-in of [`lead_symbols`] before it (inside the range; the first
+//! block uses its own first quarter), over which the loops shift gear from PLL Fast to the
+//! entered speed, so the AFC and the loops have acquired when the statistics of the block
+//! start. The metric of a block is the P-20 relative S/N of that demodulation
 //! ([`DemodStats::snr_db`]: the MER with carrier lock, else the smaller of the
 //! decision-directed and the decision-free M2M4 MER), clamped to
 //! [`M2M4_FLOOR_DB`]…[`MAX_DB`]; a block whose strobes look like noise
@@ -35,21 +36,47 @@ use serde::Serialize;
 use crate::isd_view::range_of;
 use crate::ops::OpError;
 use crate::phaseplane::{
-    self, ConstellationKind, DemodParams, M2M4_FLOOR_DB, OffsetMode, noise_baseline,
+    self, ConstellationKind, DemodParams, M2M4_FLOOR_DB, OffsetMode, PllSpeed, noise_baseline,
 };
 
 /// Blocks of the automatic block length over the range.
 pub const AUTO_BLOCKS: usize = 300;
 /// Fewest symbols of a block (the automatic length; an entered length is raised to it).
 pub const MIN_BLOCK_SYMBOLS: usize = 256;
-/// Symbols of the lead-in demodulated before a block (the AFC measures over 512 symbols).
+/// Symbols of the lead-in demodulated before a block with PLL Fast (the AFC measures over
+/// 512 symbols); the slower loops get longer ones ([`lead_symbols`]).
 pub const LEAD_SYMBOLS: usize = 512;
+
+/// Symbols of the lead-in before a block for a PLL speed: 512 (Fast), 1024 (Medium), 2048
+/// (Slow). Over the lead-in the loops shift gear from Fast to the entered speed (Fast for
+/// the first half, then their bandwidths narrow geometrically,
+/// [`SymbolSync::set_fast_until`]), so the slower loops acquire as fast as PLL Fast and have
+/// settled at the entered speed when the block's statistics start; the second half grows
+/// with the loops' time constant (clock `B_n·T` 0.01 / 0.004 / 0.001). A clean BPSK record
+/// at Es/N0 ≈ 30 dB reads 27…31 dB on every 256-symbol block with every speed.
+///
+/// [`SymbolSync::set_fast_until`]: crate::phaseplane::SymbolSync::set_fast_until
+pub fn lead_symbols(pll: PllSpeed) -> usize {
+    match pll {
+        PllSpeed::Fast => LEAD_SYMBOLS,
+        PllSpeed::Medium => 2 * LEAD_SYMBOLS,
+        PllSpeed::Slow => 4 * LEAD_SYMBOLS,
+    }
+}
 /// Fewest symbols of the range (one block).
 pub const MIN_SYMBOLS: usize = 32;
 /// Most blocks of a curve (longer records get longer blocks).
 pub const MAX_BLOCKS: usize = 4000;
 /// Highest metric value (a noise-free block reads an infinite MER).
 pub const MAX_DB: f64 = 60.0;
+/// Blocks of the median of [`QualityCurve::smoothed`].
+pub const SMOOTH_BLOCKS: usize = 5;
+/// The best part of a curve: smoothed values this far below the highest one
+/// ([`QualityCurve::good_level`]), dB.
+pub const CLUSTER_DB: f64 = 8.0;
+/// Most consecutive blocks below the good level a good segment bridges
+/// ([`QualityCurve::best_run`]).
+pub const MAX_DIP_BLOCKS: usize = 2;
 
 /// Parameters of [`compute`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -118,53 +145,109 @@ impl QualityCurve {
         self.blocks.iter().map(|b| b.db).reduce(f64::max)
     }
 
-    /// The metric smoothed by a median of three blocks (the floor counts as
-    /// [`M2M4_FLOOR_DB`]): one block's dip or spike does not decide a segment.
-    pub fn smoothed(&self) -> Vec<f64> {
-        let v: Vec<f64> = self
-            .blocks
+    /// The metric of every block, the floor as [`M2M4_FLOOR_DB`].
+    fn values(&self) -> Vec<f64> {
+        self.blocks
             .iter()
             .map(|b| if b.floor { M2M4_FLOOR_DB } else { b.db })
-            .collect();
-        (0..v.len())
+            .collect()
+    }
+
+    /// The metric smoothed by a median of [`SMOOTH_BLOCKS`] blocks (three on curves of three
+    /// or four blocks, none on shorter ones; the window is shifted inside the curve at its
+    /// ends, so the first and last blocks get a full median too): one or two blocks' dip or
+    /// spike do not decide a segment, and a step between two levels stays where it is.
+    pub fn smoothed(&self) -> Vec<f64> {
+        let v = self.values();
+        let n = v.len();
+        let w = if n >= SMOOTH_BLOCKS {
+            SMOOTH_BLOCKS
+        } else if n >= 3 {
+            3
+        } else {
+            1
+        };
+        (0..n)
             .map(|i| {
-                let lo = i.saturating_sub(1);
-                let hi = (i + 1).min(v.len() - 1);
-                let mut w = [v[lo], v[i], v[hi]];
-                w.sort_by(f64::total_cmp);
-                w[1]
+                let lo = i.saturating_sub(w / 2).min(n - w);
+                let mut win = v[lo..lo + w].to_vec();
+                win.sort_by(f64::total_cmp);
+                win[w / 2]
             })
             .collect()
     }
 
-    /// The longest run of consecutive blocks (inclusive indices) whose [`Self::smoothed`]
-    /// metric is within `drop_db` of its highest value and above the floor: the "good
-    /// segment" to demodulate. `None` when every block is at the floor.
-    pub fn best_run(&self, drop_db: f64) -> Option<(usize, usize)> {
+    /// The level a block of the good segment reaches ([`Self::best_run`]): `drop_db` below
+    /// the typical level of the best part of the curve, the median of the smoothed values
+    /// within [`CLUSTER_DB`] (at least 3 × `drop_db`) of the highest one. A median, not the
+    /// highest value: 256-symbol blocks of one clean stretch spread several dB at high S/N
+    /// (QAM-16, 8PSK), and the highest of those estimates is not the stretch's level.
+    /// `None` when every block is at the floor.
+    pub fn good_level(&self, drop_db: f64) -> Option<f64> {
+        let drop = drop_db.max(0.0);
         let sm = self.smoothed();
-        let best = sm
+        let hi = sm
             .iter()
             .copied()
             .filter(|&d| d > M2M4_FLOOR_DB)
             .reduce(f64::max)?;
-        let t = best - drop_db.max(0.0);
+        let span = CLUSTER_DB.max(3.0 * drop);
+        let mut top: Vec<f64> = sm
+            .into_iter()
+            .filter(|&d| d > M2M4_FLOOR_DB && d >= hi - span)
+            .collect();
+        top.sort_by(f64::total_cmp);
+        Some(top[top.len() / 2] - drop)
+    }
+
+    /// The good segment to demodulate (inclusive block indices), `None` when every block is
+    /// at the floor. With `t` = [`Self::good_level`]: a block is good when its
+    /// [`Self::smoothed`] metric reaches `t`; a run of good blocks may bridge up to
+    /// [`MAX_DIP_BLOCKS`] blocks (not at the floor) whose smoothed metric is at most another
+    /// `drop_db` below `t`; at each end it takes up to [`MAX_DIP_BLOCKS`] more blocks whose
+    /// own metric is at most `drop_db` below `t` (at a step to a bad part the median of the
+    /// last good blocks takes the lower good values and can read low). The longest such run
+    /// (in samples) wins, the earliest on a tie.
+    pub fn best_run(&self, drop_db: f64) -> Option<(usize, usize)> {
+        let t = self.good_level(drop_db)?;
+        let drop = drop_db.max(0.0);
+        let (v, sm) = (self.values(), self.smoothed());
+        let n = v.len();
         let good = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t;
+        let weak = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t - drop;
+        let raw = |i: usize| v[i] > M2M4_FLOOR_DB && v[i] >= t - drop;
         let mut out: Option<(usize, usize, usize)> = None;
         let mut i = 0;
-        while i < self.blocks.len() {
+        while i < n {
             if !good(i) {
                 i += 1;
                 continue;
             }
+            // Good blocks, across short dips.
             let mut j = i;
-            while j + 1 < self.blocks.len() && good(j + 1) {
-                j += 1;
+            let mut k = i + 1;
+            while k < n && k - j <= MAX_DIP_BLOCKS + 1 {
+                if good(k) {
+                    j = k;
+                } else if !weak(k) {
+                    break;
+                }
+                k += 1;
             }
-            let len = self.blocks[j].end - self.blocks[i].start;
+            let next = j + 1;
+            // The ends: up to MAX_DIP_BLOCKS neighbours whose own metric is close.
+            let (mut a, mut b) = (i, j);
+            while a > 0 && i - a < MAX_DIP_BLOCKS && raw(a - 1) {
+                a -= 1;
+            }
+            while b + 1 < n && b - j < MAX_DIP_BLOCKS && raw(b + 1) {
+                b += 1;
+            }
+            let len = self.blocks[b].end - self.blocks[a].start;
             if out.is_none_or(|(_, _, l)| len > l) {
-                out = Some((i, j, len));
+                out = Some((a, b, len));
             }
-            i = j + 1;
+            i = next;
         }
         out.map(|(a, b, _)| (a, b))
     }
@@ -214,7 +297,7 @@ pub fn compute(
         )));
     }
     let (bs, bounds) = block_bounds(range, sr, p.demod.br, p.block_symbols);
-    let lead = (LEAD_SYMBOLS as f64 * sr / p.demod.br).round() as usize;
+    let lead = (lead_symbols(p.demod.pll) as f64 * sr / p.demod.br).round() as usize;
     let n = bounds.len();
     let stop = AtomicBool::new(false);
     let done = AtomicUsize::new(0);
@@ -307,12 +390,14 @@ fn block_quality(
         Samples::Real(x) => x[a..e].iter().all(|v| v.is_finite()),
         Samples::Complex(x) => x[a..e].iter().all(|v| v.re.is_finite() && v.im.is_finite()),
     };
+    // The loops shift gear from Fast to the entered speed over the lead-in.
     let r = if finite {
-        phaseplane::demod_stats_from(signal, (a, e), p, stats_at, progress)
+        phaseplane::demod_stats_acquired(signal, (a, e), p, Some(stats_at), stats_at, progress)
     } else {
         // Non-finite samples count as 0 (a copy of this stretch only).
         let clean = finite_copy(signal, (a, e));
-        phaseplane::demod_stats_from(&clean, (0, e - a), p, stats_at - a, progress)
+        let at = stats_at - a;
+        phaseplane::demod_stats_acquired(&clean, (0, e - a), p, Some(at), at, progress)
     };
     let (db, floor, carrier_locked, clock_locked) = match r {
         Ok(st) => {
@@ -620,7 +705,8 @@ mod tests {
             block_symbols: 64,
             baseline_db: 0.0,
         };
-        // The dip at 3 is smoothed away.
+        // The one-block dip at 3 and the two-block dip at 8, 9 are smoothed away; the window
+        // stays inside the curve at its ends.
         let c = mk(&[
             20.0, 20.0, 19.0, 5.0, 18.5, 19.5, 18.0, 20.0, 3.0, 2.0, 15.0, 16.0,
         ]);
@@ -628,21 +714,65 @@ mod tests {
         assert_eq!(
             sm,
             [
-                20.0, 20.0, 19.0, 18.5, 18.5, 18.5, 19.5, 18.0, 3.0, 3.0, 15.0, 16.0
+                19.0, 19.0, 19.0, 19.0, 18.5, 18.5, 18.5, 18.0, 15.0, 15.0, 15.0, 15.0
             ]
         );
+        // The level: the median of the smoothed values within 8 dB of the highest.
+        assert_eq!(c.good_level(3.0), Some(15.5));
         assert_eq!(c.best_run(3.0), Some((0, 7)));
-        assert_eq!(c.best_run(0.0), Some((0, 1)));
-        assert_eq!(c.best_run(1.0), Some((0, 2)));
+        // Block 7 (smoothed 18.0 < 18.5) is taken at the end by its own metric (20).
+        assert_eq!(c.good_level(0.0), Some(18.5));
+        assert_eq!(c.best_run(0.0), Some((0, 7)));
+        assert_eq!(c.best_run(1.0), Some((0, 7)));
         // One block's spike does not decide the segment.
         assert_eq!(
             mk(&[10.0, 10.0, 30.0, 10.0, 10.0]).best_run(3.0),
             Some((0, 4))
         );
+        let rep = |v: &[f64], k: usize| v.iter().copied().cycle().take(k).collect::<Vec<_>>();
+        // A clean part whose blocks spread 9 dB (high S/N): one segment, to its last block.
+        let spread = [
+            rep(&[34.0, 28.0, 35.0, 29.0, 33.0, 27.0, 36.0, 30.0], 12),
+            vec![12.0; 12],
+        ];
+        assert_eq!(mk(&spread.concat()).best_run(3.0), Some((0, 11)));
+        // A step to a bad part: the last good block (smoothed 24 with the bad ones) is kept.
+        let step = [vec![30.0, 30.0, 30.0, 24.0, 30.0], vec![10.0; 5]].concat();
+        assert_eq!(mk(&step).smoothed()[4], 24.0);
+        assert_eq!(mk(&step).best_run(3.0), Some((0, 4)));
+        // A shallow two-block dip is bridged, a deep one is not.
+        let dip = |d: f64| [vec![30.0; 8], vec![d, d, 30.0, d], vec![30.0; 8]].concat();
+        assert_eq!(mk(&dip(25.0)).smoothed()[9..11], [25.0, 25.0]);
+        assert_eq!(mk(&dip(25.0)).best_run(3.0), Some((0, 19)));
+        assert_eq!(mk(&dip(20.0)).best_run(3.0), Some((10, 19)));
         assert_eq!(c.max_db(), Some(20.0));
         assert_eq!(mk(&[M2M4_FLOOR_DB; 4]).best_run(3.0), None);
         assert_eq!(mk(&[]).best_run(3.0), None);
         assert_eq!(mk(&[]).span(0, 0), None);
+    }
+
+    /// The gear shift over the lead-in: PLL Medium / Slow acquire from every start phase of
+    /// the symbol clock (half a symbol off: the clock loop's unstable point, where a Slow
+    /// loop hung for thousands of symbols) and read a clean block as well as PLL Fast.
+    #[test]
+    fn slower_plls_acquire_over_the_lead_in_from_any_clock_phase() {
+        let x = clean(sa_gen::Constellation::Bpsk, 60_000, false);
+        let s = Signal::new(sa_gen::add_awgn(&x, 25.0, 3), SR, "t");
+        for pll in [PllSpeed::Medium, PllSpeed::Slow] {
+            let mut p = params(2).demod;
+            p.pll = pll;
+            let lead = lead_symbols(pll) * 8;
+            for phase in 0..8 {
+                // A 256-symbol block at 40 000 + phase samples (8 samples per symbol).
+                let b = (40_000 + phase, 40_000 + phase + 2048);
+                let q = block_quality(&s, 0, b, lead, &p, &sa_dsp::no_progress).unwrap();
+                assert!(
+                    q.db >= 25.0 && q.carrier_locked && !q.floor,
+                    "{pll:?} phase {phase}: {q:?}"
+                );
+            }
+        }
+        assert_eq!(lead_symbols(PllSpeed::Fast), LEAD_SYMBOLS);
     }
 
     #[test]

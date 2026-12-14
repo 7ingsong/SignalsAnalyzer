@@ -274,10 +274,13 @@ PhasePlane's Auto ×N, then Start with Corr-ON). Keys: `mode=am|xn|both` (defaul
 default the whole file; about 300 blocks of at least 256 symbols, or `--block-symbols N`) is
 demodulated on its own with the same options as `sa demod psk|qam` (`--fc`, `--br`, `--n-ary`,
 `--qam`, `--pi4-dqpsk`, `--rrc`, `--pll` — default `fast`, as the window —, `--no-clock`,
-`--clock-phase`, `--offset`, `--no-afc`) after a lead-in of 512 symbols, and its relative S/N
+`--clock-phase`, `--offset`, `--no-afc`) after a lead-in (512 symbols with `--pll fast`, 1024
+medium, 2048 slow; the loops shift gear from fast to the given speed over it), and its relative S/N
 (the P-20 value, MER in dB; −10 dB = no constellation) is printed as `time_s,end_s,snr_db,
-carrier_locked,floor` rows, followed by the longest good segment (blocks within `--drop-db`,
-default 3 dB, of the best, median of three blocks). `--json` gives the same as JSON.
+carrier_locked,floor` rows, followed by the longest good segment (blocks whose median of five is within `--drop-db`,
+default 3 dB, of the typical level of the best part, short dips bridged). `--json` gives the
+same as JSON. A `--t` that holds no sample of the file (past its end) is an error, as for
+`sa demod`.
 
 ```sh
 sa pp-quality rec.wav --fc 1800 --br 1000 --n-ary 2              # where is the record good?

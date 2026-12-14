@@ -37,7 +37,8 @@ pub const SPEED_MIN: f64 = 1.0;
 pub const SPEED_MAX: f64 = 1.0e6;
 /// Height of the quality strip.
 pub const QSTRIP_H: f32 = 40.0;
-/// `Best`: blocks within this much of the best (smoothed) block.
+/// `Best`: blocks within this much of the typical level of the best part
+/// ([`sa_analysis::pp_quality::QualityCurve::best_run`]).
 pub const BEST_DROP_DB: f64 = 3.0;
 
 /// The speed is the slider's right end (or not finite): the whole run at once.
@@ -334,8 +335,8 @@ impl PhasePlaneWin {
                         egui::Button::new(RichText::new("Best").size(12.0)).min_size(small),
                     )
                     .on_hover_text(
-                        "Set the V markers to the longest run of blocks within 3 dB of the best \
-                         ones",
+                        "Set the V markers to the longest run of blocks within 3 dB of the \
+                         typical level of the best part (short dips bridged)",
                     )
                     .clicked()
                 {

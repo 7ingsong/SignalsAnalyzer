@@ -1042,8 +1042,8 @@ paused and restricted to a good part of the record:
   256 symbols), each demodulated on its own with the current Carrier, BR, n-Ary, PLL, RRC and
   modes. Green: carrier locked; yellow: a constellation above the noise; red: near the noise;
   grey: none found. Hover a block for its time and value; click a block or drag over several
-  to set the V markers to them; **Best** sets them to the longest run within 3 dB of the best
-  blocks. Then Run segment demodulates just that part. After changing a setting the strip says
+  to set the V markers to them; **Best** sets them to the longest run within 3 dB of the typical
+  level of the best part (short dips are bridged). Then Run segment demodulates just that part. After changing a setting the strip says
   so until Quality is pressed again. `sa pp-quality FILE --fc HZ --br BD --n-ary N` prints the
   same curve with the best segment.
 

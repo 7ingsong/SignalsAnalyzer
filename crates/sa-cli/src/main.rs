@@ -975,6 +975,27 @@ fn cli_selection(
     sel
 }
 
+/// [`cli_selection`] for the operations that take the whole record without a time range
+/// (`sa demod`, `sa pp-quality`): a `--t` interval that holds no sample of the record
+/// (past its end, or empty) is an error instead of silently analysing the whole record.
+fn cli_selection_in(
+    sig: &sa_core::Signal,
+    time: Option<(f64, f64)>,
+    freq: Option<(f64, f64)>,
+) -> Result<sa_core::Selection> {
+    let sr = sig.info.sample_rate;
+    let sel = cli_selection(sr, time, freq);
+    if let Some((t0, t1)) = time
+        && sel.time_clamped(sig.samples.len()).is_none()
+    {
+        anyhow::bail!(
+            "--t {t0}:{t1} holds no sample of the record (0 … {:.3} s)",
+            sig.samples.len() as f64 / sr
+        );
+    }
+    Ok(sel)
+}
+
 fn op_error(what: &str, e: sa_analysis::OpError) -> anyhow::Error {
     match e {
         sa_analysis::OpError::Cancelled => anyhow::anyhow!("cancelled"),
@@ -1750,7 +1771,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     let fc = a.fc.context("enter --fc (carrier)")?;
     let br = a.br.context("enter --br (symbol rate)")?;
     let mut sig = load_signal(&a.file, &a.raw, a.channel)?;
-    let mut sel = cli_selection(sig.info.sample_rate, a.time, None);
+    let mut sel = cli_selection_in(&sig, a.time, None)?;
     // --f: Filter the band first (T-3, on the --t fragment only); the demodulator then runs
     // on the filtered fragment.
     if let Some(band) = a.freq {

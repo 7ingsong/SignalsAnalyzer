@@ -731,8 +731,11 @@ fn block_bounds_invariants() {
     }
 }
 
-/// `best_run` invariants over random curves: the run's smoothed values are within the drop
-/// of the best and above the floor, it cannot be extended, and no other such run is longer.
+/// `best_run` invariants over random curves (the rules of `QualityCurve::best_run`, P-44
+/// fix: a robust level and bridged dips): the level is at most the highest smoothed value
+/// less the drop; every block of the run is above the floor and within another drop of the
+/// level (smoothed, or its own metric at the ends); the run holds a good block and is at
+/// least as long as any run of consecutive good blocks.
 #[test]
 fn best_run_invariants() {
     let mut r = Rng(42);
@@ -776,14 +779,28 @@ fn best_run_invariants() {
             .copied()
             .filter(|&d| d > M2M4_FLOOR_DB)
             .reduce(f64::max);
-        let good = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= best.unwrap() - drop;
+        let level = c.good_level(drop);
+        assert_eq!(level.is_some(), best.is_some(), "{sm:?}");
+        let t = level.unwrap_or(0.0);
+        if let Some(best) = best {
+            assert!(t <= best - drop + 1e-9, "{sm:?} {t}");
+        }
+        let good = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t;
+        let raw = |i: usize| {
+            let v = if c.blocks[i].floor {
+                M2M4_FLOOR_DB
+            } else {
+                c.blocks[i].db
+            };
+            v > M2M4_FLOOR_DB && v >= t - drop
+        };
+        let close = |i: usize| (sm[i] > M2M4_FLOOR_DB && sm[i] >= t - drop) || raw(i);
         match c.best_run(drop) {
             None => assert!(best.is_none(), "{sm:?}"),
             Some((a, b)) => {
                 assert!(a <= b && b < n);
-                assert!((a..=b).all(good), "{sm:?} {a} {b}");
-                assert!(a == 0 || !good(a - 1));
-                assert!(b + 1 == n || !good(b + 1));
+                assert!((a..=b).all(close), "{sm:?} {a} {b}");
+                assert!((a..=b).any(good), "{sm:?} {a} {b}");
                 let len = c.blocks[b].end - c.blocks[a].start;
                 // No longer good run.
                 let mut i = 0;
@@ -835,9 +852,9 @@ fn best_is_the_clean_half_over_seeds() {
 }
 
 /// The same at a higher clean SNR and for 8PSK / QAM-16: the clean half must still be found
-/// (a constellation that is plainly good everywhere in the clean half). Fails: the 256-symbol
-/// blocks of the clean half spread 5…10 dB, so the 3 dB window around the best block splits
-/// the clean half and `Best` takes a fragment (see the tester report).
+/// (a constellation that is plainly good everywhere in the clean half). The 256-symbol blocks
+/// of the clean half spread 5…10 dB; a 3 dB window around the best block split the clean
+/// half (fixed: the level is the median of the best part, short dips are bridged).
 #[test]
 fn best_is_the_clean_half_over_seeds_high_snr() {
     halves_sweep(&[
@@ -907,9 +924,9 @@ fn halves_sweep(cases: &[Case]) {
 
 /// The curve with PLL Medium / Slow (the window's PLL setting is used for every block): on a
 /// clean record (Es/N0 ≈ 30 dB) every block must read well and `Best` must cover nearly all
-/// of it, as with PLL Fast. Fails: with the fixed 512-symbol lead-in the slower loops have not
-/// settled when a block's statistics start (blocks read 5…25 dB, some unlocked; with a
-/// 1000-symbol lead-in the same blocks read 28…31 dB), see the tester report.
+/// of it, as with PLL Fast. With a fixed 512-symbol lead-in the slower loops had not settled
+/// when a block's statistics start (blocks read 5…25 dB, some unlocked; fixed: a longer
+/// lead-in for the slower speeds with a gear shift from Fast).
 #[test]
 fn clean_record_reads_well_with_every_pll_speed() {
     let len = 160_000;

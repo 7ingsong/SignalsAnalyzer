@@ -9,7 +9,7 @@ use clap::Args;
 use sa_analysis::phaseplane::{ConstellationKind, DemodParams, OffsetMode, PllSpeed};
 use sa_analysis::pp_quality::{self, QualityParams};
 
-use crate::{RawArgs, cli_selection, load_signal, op_error, parse_pair};
+use crate::{RawArgs, cli_selection_in, load_signal, op_error, parse_pair};
 
 #[derive(Debug, Args)]
 pub struct PpQualityArgs {
@@ -56,7 +56,8 @@ pub struct PpQualityArgs {
     /// Symbols per block (0: automatic, about 300 blocks of at least 256 symbols).
     #[arg(long, default_value_t = 0)]
     block_symbols: usize,
-    /// The good segment: blocks within this many dB of the best (median of three) block.
+    /// The good segment: blocks within this many dB of the typical level of the best part
+    /// (`QualityCurve::best_run`).
     #[arg(long, default_value_t = 3.0)]
     drop_db: f64,
     /// V markers: time interval A:B in seconds (the curve covers it; default the whole file).
@@ -70,7 +71,7 @@ pub struct PpQualityArgs {
 pub fn run(a: &PpQualityArgs, out: &mut impl Write) -> Result<()> {
     let sig = load_signal(&a.file, &a.raw, a.channel)?;
     let sr = sig.info.sample_rate;
-    let sel = cli_selection(sr, a.time, None);
+    let sel = cli_selection_in(&sig, a.time, None)?;
     let kind = match (a.qam, a.pi4_dqpsk) {
         (Some(_), true) => bail!("give either --qam or --pi4-dqpsk"),
         (Some(16), _) => ConstellationKind::Qam16,
@@ -166,7 +167,7 @@ pub fn run(a: &PpQualityArgs, out: &mut impl Write) -> Result<()> {
     match best {
         Some((i0, i1, (s, e))) => writeln!(
             out,
-            "# best segment: {:.4}…{:.4} s (blocks {i0}…{i1}; within {} dB of the best)",
+            "# best segment: {:.4}…{:.4} s (blocks {i0}…{i1}; within {} dB of the best part's level)",
             secs(s),
             secs(e),
             a.drop_db
