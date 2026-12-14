@@ -16,7 +16,8 @@ use std::sync::Mutex;
 use sa_analysis::OpError;
 use sa_analysis::phaseplane::{ConstellationKind, DemodParams, M2M4_FLOOR_DB, PllSpeed};
 use sa_analysis::pp_quality::{
-    self, MAX_BLOCKS, MAX_DB, MIN_BLOCK_SYMBOLS, QualityBlock, QualityCurve, QualityParams,
+    self, MAX_BLOCKS, MAX_DB, MAX_DIP_BLOCKS, MIN_BLOCK_SYMBOLS, QualityBlock, QualityCurve,
+    QualityParams,
 };
 use sa_core::{Complex32, Samples, Selection, Signal};
 
@@ -734,8 +735,10 @@ fn block_bounds_invariants() {
 /// `best_run` invariants over random curves (the rules of `QualityCurve::best_run`, P-44
 /// fix: a robust level and bridged dips): the level is at most the highest smoothed value
 /// less the drop; every block of the run is above the floor and within another drop of the
-/// level (smoothed, or its own metric at the ends); the run holds a good block and is at
-/// least as long as any run of consecutive good blocks.
+/// level (smoothed, or its own metric at the ends); the run holds a good block, cannot be
+/// extended by a good block, is one of `good_runs` (which cover every good block, disjoint
+/// and not adjacent) and the longest of them, and every bridged chain of good blocks (gaps of
+/// at most `MAX_DIP_BLOCKS` weak blocks) lies inside one run, so none is longer.
 #[test]
 fn best_run_invariants() {
     let mut r = Rng(42);
@@ -794,27 +797,63 @@ fn best_run_invariants() {
             };
             v > M2M4_FLOOR_DB && v >= t - drop
         };
-        let close = |i: usize| (sm[i] > M2M4_FLOOR_DB && sm[i] >= t - drop) || raw(i);
+        let weak = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t - drop;
+        let close = |i: usize| weak(i) || raw(i);
+        let span = |(a, b): (usize, usize)| c.blocks[b].end - c.blocks[a].start;
+        let runs = c.good_runs(drop);
+        // The runs: disjoint, not adjacent, every block close, a good block in each, the
+        // blocks next to them not good, every good block inside one.
+        for w in runs.windows(2) {
+            assert!(w[1].0 > w[0].1 + 1, "{runs:?}");
+        }
+        for &(a, b) in &runs {
+            assert!(a <= b && b < n);
+            assert!((a..=b).all(close), "{sm:?} {a} {b}");
+            assert!((a..=b).any(good), "{sm:?} {a} {b}");
+            assert!(a == 0 || !good(a - 1), "{sm:?} {a} {b}");
+            assert!(b + 1 == n || !good(b + 1), "{sm:?} {a} {b}");
+        }
+        for i in (0..n).filter(|&i| good(i)) {
+            assert!(
+                runs.iter().any(|&(a, b)| (a..=b).contains(&i)),
+                "{sm:?} {i}"
+            );
+        }
+        // Bridged chains of good blocks (gaps of at most MAX_DIP_BLOCKS weak blocks), found
+        // independently: each lies inside one run.
+        let mut i = 0;
+        while i < n {
+            if !good(i) {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            let mut k = i + 1;
+            while k < n && k - j <= MAX_DIP_BLOCKS + 1 && weak(k) {
+                if good(k) {
+                    j = k;
+                }
+                k += 1;
+            }
+            assert!(
+                runs.iter().any(|&(a, b)| a <= i && j <= b),
+                "{sm:?} chain {i}..{j} not in {runs:?}"
+            );
+            i = j + 1;
+        }
         match c.best_run(drop) {
-            None => assert!(best.is_none(), "{sm:?}"),
+            None => assert!(best.is_none() && runs.is_empty(), "{sm:?}"),
             Some((a, b)) => {
-                assert!(a <= b && b < n);
-                assert!((a..=b).all(close), "{sm:?} {a} {b}");
-                assert!((a..=b).any(good), "{sm:?} {a} {b}");
-                let len = c.blocks[b].end - c.blocks[a].start;
-                // No longer good run.
-                let mut i = 0;
-                while i < n {
-                    if !good(i) {
-                        i += 1;
-                        continue;
+                assert!(runs.contains(&(a, b)), "{runs:?} {a} {b}");
+                assert!(a == 0 || !good(a - 1));
+                assert!(b + 1 == n || !good(b + 1));
+                // No longer run (the earliest on a tie).
+                let len = span((a, b));
+                for &r in &runs {
+                    assert!(span(r) <= len, "{runs:?} {a} {b}");
+                    if span(r) == len {
+                        assert!(r.0 >= a, "{runs:?} {a} {b}");
                     }
-                    let mut j = i;
-                    while j + 1 < n && good(j + 1) {
-                        j += 1;
-                    }
-                    assert!(c.blocks[j].end - c.blocks[i].start <= len);
-                    i = j + 1;
                 }
             }
         }

@@ -6,10 +6,14 @@
 //! about [`AUTO_BLOCKS`] blocks, at least [`MIN_BLOCK_SYMBOLS`] symbols each). Every block is
 //! demodulated **on its own** with the window's current parameters (Carrier, BR, n-Ary /
 //! QAM, RRC, PLL, Synch BR, AFC, offset mode; one pass), as `Start` on that segment would
-//! (P-43), but from a lead-in of [`lead_symbols`] before it (inside the range; the first
-//! block uses its own first quarter), over which the loops shift gear from PLL Fast to the
-//! entered speed, so the AFC and the loops have acquired when the statistics of the block
-//! start. The metric of a block is the P-20 relative S/N of that demodulation
+//! (P-43), but from a lead-in of [`lead_symbols`] before it, over which the loops shift gear
+//! from PLL Fast to the entered speed, so the AFC and the loops have acquired when the
+//! statistics of the block start. The lead-in stays inside the range: a block nearer to the
+//! range's start gets a shorter one, and when that is less than a quarter of lead-in plus
+//! block (the first block, which has none), the statistics start a quarter of the way in, the
+//! whole gear shift squeezed into that quarter (64 symbols for a first 256-symbol block).
+//! Such a block can read lower with PLL Medium / Slow (a slow loop started half a symbol off
+//! may not have settled); a clean record at Es/N0 ≈ 30 dB still reads ≥ 27 dB there. The metric of a block is the P-20 relative S/N of that demodulation
 //! ([`DemodStats::snr_db`]: the MER with carrier lock, else the smaller of the
 //! decision-directed and the decision-free M2M4 MER), clamped to
 //! [`M2M4_FLOOR_DB`]…[`MAX_DB`]; a block whose strobes look like noise
@@ -200,23 +204,27 @@ impl QualityCurve {
         Some(top[top.len() / 2] - drop)
     }
 
-    /// The good segment to demodulate (inclusive block indices), `None` when every block is
-    /// at the floor. With `t` = [`Self::good_level`]: a block is good when its
-    /// [`Self::smoothed`] metric reaches `t`; a run of good blocks may bridge up to
+    /// The good runs of the curve (inclusive block indices, in time order), see
+    /// [`Self::best_run`]: with `t` = [`Self::good_level`], a block is good when its
+    /// [`Self::smoothed`] metric reaches `t`; a run of good blocks bridges up to
     /// [`MAX_DIP_BLOCKS`] blocks (not at the floor) whose smoothed metric is at most another
     /// `drop_db` below `t`; at each end it takes up to [`MAX_DIP_BLOCKS`] more blocks whose
     /// own metric is at most `drop_db` below `t` (at a step to a bad part the median of the
-    /// last good blocks takes the lower good values and can read low). The longest such run
-    /// (in samples) wins, the earliest on a tie.
-    pub fn best_run(&self, drop_db: f64) -> Option<(usize, usize)> {
-        let t = self.good_level(drop_db)?;
+    /// last good blocks takes the lower good values and can read low); runs that then
+    /// overlap or touch are one run. Every good block lies in a run, the runs are disjoint
+    /// and not adjacent, and the blocks next to a run are not good. Empty when every block
+    /// is at the floor.
+    pub fn good_runs(&self, drop_db: f64) -> Vec<(usize, usize)> {
+        let Some(t) = self.good_level(drop_db) else {
+            return Vec::new();
+        };
         let drop = drop_db.max(0.0);
         let (v, sm) = (self.values(), self.smoothed());
         let n = v.len();
         let good = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t;
         let weak = |i: usize| sm[i] > M2M4_FLOOR_DB && sm[i] >= t - drop;
         let raw = |i: usize| v[i] > M2M4_FLOOR_DB && v[i] >= t - drop;
-        let mut out: Option<(usize, usize, usize)> = None;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
         while i < n {
             if !good(i) {
@@ -234,7 +242,6 @@ impl QualityCurve {
                 }
                 k += 1;
             }
-            let next = j + 1;
             // The ends: up to MAX_DIP_BLOCKS neighbours whose own metric is close.
             let (mut a, mut b) = (i, j);
             while a > 0 && i - a < MAX_DIP_BLOCKS && raw(a - 1) {
@@ -243,11 +250,26 @@ impl QualityCurve {
             while b + 1 < n && b - j < MAX_DIP_BLOCKS && raw(b + 1) {
                 b += 1;
             }
+            // An end taken by its own metric can reach the previous run: one run.
+            match runs.last_mut() {
+                Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+                _ => runs.push((a, b)),
+            }
+            i = j + 1;
+        }
+        runs
+    }
+
+    /// The good segment to demodulate (inclusive block indices): the longest of
+    /// [`Self::good_runs`] in samples, the earliest on a tie; `None` when every block is at
+    /// the floor.
+    pub fn best_run(&self, drop_db: f64) -> Option<(usize, usize)> {
+        let mut out: Option<(usize, usize, usize)> = None;
+        for (a, b) in self.good_runs(drop_db) {
             let len = self.blocks[b].end - self.blocks[a].start;
             if out.is_none_or(|(_, _, l)| len > l) {
                 out = Some((a, b, len));
             }
-            i = next;
         }
         out.map(|(a, b, _)| (a, b))
     }
@@ -745,6 +767,17 @@ mod tests {
         assert_eq!(mk(&dip(25.0)).smoothed()[9..11], [25.0, 25.0]);
         assert_eq!(mk(&dip(25.0)).best_run(3.0), Some((0, 19)));
         assert_eq!(mk(&dip(20.0)).best_run(3.0), Some((10, 19)));
+        // Review: a run whose end is taken by its own metric reaches the next run: one run,
+        // not the shorter second one.
+        let (hh, ll) = (30.0, 10.0);
+        let join = [
+            hh, hh, hh, hh, hh, ll, hh, hh, ll, ll, hh, hh, hh, hh, hh, hh,
+        ];
+        let jc = mk(&join);
+        assert_eq!(jc.smoothed()[7], ll);
+        assert_eq!(jc.good_level(3.0), Some(27.0));
+        assert_eq!(jc.good_runs(3.0), vec![(0, 15)]);
+        assert_eq!(jc.best_run(3.0), Some((0, 15)));
         assert_eq!(c.max_db(), Some(20.0));
         assert_eq!(mk(&[M2M4_FLOOR_DB; 4]).best_run(3.0), None);
         assert_eq!(mk(&[]).best_run(3.0), None);
