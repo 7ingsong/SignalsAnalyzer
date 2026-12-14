@@ -1,8 +1,8 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default, Show scales (U-21). Unknown or missing fields take their defaults, so older and
-//! newer files both load.
+//! default, Show scales (U-21), the last used filter rows of the WF window and of the FSK dem
+//! (U-32). Unknown or missing fields take their defaults, so older and newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +43,7 @@ impl ThemeChoice {
 }
 
 /// The remembered options.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Options ▸ New windows: Maximized (`true`, the default) or Cascaded.
@@ -64,6 +64,11 @@ pub struct Settings {
     /// Options ▸ Show scales (U-21): X / Y scales in the WF and ACF / CCF windows. On by
     /// default, also for a file written before this option.
     pub show_scales: bool,
+    /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
+    /// until one is used (new windows copy Br).
+    pub wf_filter: Option<crate::wave_view::WfFilterMemory>,
+    /// The last input filter group of the FSK dem set by hand (U-32); `None` until one is set.
+    pub fsk_filter: Option<crate::fsk_view::FskFilterMemory>,
 }
 
 impl Default for Settings {
@@ -76,6 +81,8 @@ impl Default for Settings {
             markers_on_screen: true,
             info_default: false,
             show_scales: true,
+            wf_filter: None,
+            fsk_filter: None,
         }
     }
 }
@@ -156,6 +163,18 @@ mod tests {
             markers_on_screen: false,
             info_default: true,
             show_scales: false,
+            wf_filter: Some(crate::wave_view::WfFilterMemory {
+                filter: crate::wave_view::WfFilter::Rrc,
+                lpf_fc: 300.0,
+                lpf_cycles: 3,
+                rrc_br: 1200.0,
+                rrc_alpha: 0.35,
+            }),
+            fsk_filter: Some(crate::fsk_view::FskFilterMemory {
+                rrc: true,
+                value: Some(600.0),
+                alpha: 0.25,
+            }),
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);

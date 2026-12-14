@@ -660,7 +660,7 @@ and |z| for I/Q signals) with:
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
   `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
   caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off; its list is SA's `Fr 5`, `Fr 10`, `Fr 20`, `Fr 35`, `Fr 50`, `Fr 75`, `Fr 100`, `Fr 200`, `Fr 300`, `Fr 600`, `Fr 800`, `Fr 1200`, `Fr 2400`, `Fr 4800`, `Fr 9600` (values below Fd/2), the current Br and the number of cycles. **RRC**: the value is the
-  symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
+  symbol rate Br (both copied from the global Br when the window opens, until a value is used: then a new WaveForm — also after the next phase detector — starts with the filter type, values, α and cycles last set or run in any WaveForm, kept between runs of the program, U-32) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
   matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not

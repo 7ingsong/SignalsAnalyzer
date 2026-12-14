@@ -114,6 +114,8 @@ mod u27_tests;
 mod u28_u30_tester_tests;
 #[cfg(test)]
 mod u30_tests;
+#[cfg(test)]
+mod u32_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -685,6 +687,8 @@ impl SaApp {
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
+        // The last used filter rows of the WF window and the FSK dem (U-32).
+        app.apply_remembered_filters();
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
         }
@@ -3783,6 +3787,29 @@ impl SaApp {
         ui.separator();
     }
 
+    /// Give the windows the filter rows remembered in the settings (U-32, GitHub #29).
+    pub(crate) fn apply_remembered_filters(&self) {
+        crate::wave_view::remember_wf_filter(&self.ctx, self.settings.wf_filter);
+        crate::fsk_view::remember_fsk_filter(&self.ctx, self.settings.fsk_filter);
+    }
+
+    /// The last used filter rows changed in a window (U-32): remember them in the settings
+    /// (written once the pointer is released, not on every frame of a slider drag).
+    pub(crate) fn sync_remembered_filters(&mut self, ctx: &egui::Context) {
+        let wf = crate::wave_view::remembered_wf_filter(ctx);
+        let fsk = crate::fsk_view::remembered_fsk_filter(ctx);
+        if (wf, fsk) == (self.settings.wf_filter, self.settings.fsk_filter)
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        self.settings.wf_filter = wf;
+        self.settings.fsk_filter = fsk;
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
     /// Options ▸ Info by default: switch the Info overlay of every sonogram window (new
     /// Harmonics and WF windows follow it) and remember the choice in settings.json. Only
     /// this menu (and `--show info-overlay` for one run) sets it; sessions do not.
@@ -5648,6 +5675,7 @@ impl eframe::App for SaApp {
         self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
+        self.sync_remembered_filters(&ctx);
         // Exports (E-4): CSV asked for by the windows, images of a window.
         self.csv_exports(&ctx);
         if let Some(id) = self.mdi.take_export() {
