@@ -29,6 +29,7 @@ mod overview;
 mod phaseplane_view;
 mod plot_cursor;
 mod plot_util;
+mod recent;
 mod results;
 mod sa_icons;
 mod scales;

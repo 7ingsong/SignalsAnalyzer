@@ -66,6 +66,33 @@ const FILTER_ERR: Color32 = Color32::from_rgb(255, 120, 90);
 /// Steps of the BR spin columns: 2 columns, then 5 (one per decimal shown).
 const BR_STEPS: [&[f64]; 2] = [&[10.0, 1.0], &[0.1, 0.01, 0.001, 0.0001, 0.00001]];
 
+/// The input filter group's values a new FSK dem starts with (U-32, GitHub #29): the last
+/// ones set by hand in any FSK dem window, across repeated phase-detector runs, documents and
+/// (in `settings.json`) restarts. A session restores its own values.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FskFilterMemory {
+    /// The `RRC` check box (off = LPF).
+    pub rrc: bool,
+    /// The combo value (LPF cut-off / RRC Br); `None`: it follows the dem's Br.
+    pub value: Option<f64>,
+    /// RRC roll-off α.
+    pub alpha: f64,
+}
+
+fn fsk_filter_id() -> egui::Id {
+    egui::Id::unique("sa_fsk_filter_memory")
+}
+
+/// The remembered input filter group ([`FskFilterMemory`]; `None`: none set yet).
+pub fn remembered_fsk_filter(ctx: &egui::Context) -> Option<FskFilterMemory> {
+    ctx.data(|d| d.get_temp(fsk_filter_id())).flatten()
+}
+
+/// Remember the input filter group (the app sets it from `settings.json` at start).
+pub fn remember_fsk_filter(ctx: &egui::Context, m: Option<FskFilterMemory>) {
+    ctx.data_mut(|d| d.insert_temp(fsk_filter_id(), m));
+}
+
 /// Actions for the app.
 #[derive(Debug, Clone)]
 pub enum FskAction {
@@ -214,6 +241,9 @@ pub struct FskWin {
     filter_value_set: bool,
     /// The filter `signal` was made with (`None` = the initial input).
     filtered: Option<InputFilter>,
+    /// The remembered input filter group ([`FskFilterMemory`]) was applied (first frame) or a
+    /// session gave the values.
+    filter_seen: bool,
     /// The input filter job (`▶F`) and its filter.
     filt_job: Option<(InputFilter, JobHandle<Result<fsk::FilteredInput, String>>)>,
     /// Index in the record of `signal`'s first sample: 0 for the initial input, the crop's
@@ -646,6 +676,7 @@ impl FskWin {
             filter_value: br,
             filter_value_set: false,
             filtered: None,
+            filter_seen: false,
             filt_job: None,
             filter_msg: None,
             input,
@@ -702,6 +733,8 @@ impl FskWin {
             self.rrc_alpha = st.rrc_alpha.clamp(0.05, 1.0);
         }
         self.filter_rrc = st.filter_rrc;
+        // The session's values win over the remembered ones (U-32).
+        self.filter_seen = true;
         self.filter_value_set =
             st.filter_value_set && st.filter_value.is_finite() && st.filter_value > 0.0;
         self.filter_value = if self.filter_value_set {
@@ -736,6 +769,44 @@ impl FskWin {
             return v;
         }
         v.clamp(lo, hi)
+    }
+
+    /// The input filter group's values ([`FskFilterMemory`]).
+    pub fn filter_memory(&self) -> FskFilterMemory {
+        FskFilterMemory {
+            rrc: self.filter_rrc,
+            value: self.filter_value_set.then_some(self.filter_value),
+            alpha: self.rrc_alpha,
+        }
+    }
+
+    /// Take remembered input filter values, the value clamped to this input's range;
+    /// non-finite values are ignored.
+    pub fn apply_filter_memory(&mut self, m: &FskFilterMemory) {
+        self.filter_rrc = m.rrc;
+        if m.alpha.is_finite() {
+            self.rrc_alpha = m.alpha.clamp(0.05, 1.0);
+        }
+        match m.value {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                self.filter_value_set = true;
+                self.filter_value = self.clamp_filter_value(v);
+            }
+            _ => {
+                self.filter_value_set = false;
+                self.filter_value = self.clamp_filter_value(self.params.br);
+            }
+        }
+    }
+
+    /// First frame: start with the remembered input filter (U-32), unless a session gave it.
+    fn take_remembered_filter(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.filter_seen, true) {
+            return;
+        }
+        if let Some(m) = remembered_fsk_filter(ctx) {
+            self.apply_filter_memory(&m);
+        }
     }
 
     /// The filter of the input filter group's controls (U-26).
@@ -1050,6 +1121,7 @@ impl FskWin {
         doc_sel: &Selection,
     ) -> Vec<FskAction> {
         self.poll();
+        self.take_remembered_filter(ui.ctx());
         let mut actions = Vec::new();
         let before = self.params.clone();
         self.top_bar(ui, &mut actions);
@@ -1288,6 +1360,7 @@ impl FskWin {
     fn filter_group(&mut self, ui: &mut egui::Ui) {
         let sr = self.source.info.sample_rate;
         let br = self.params.br;
+        let remembered = self.filter_memory();
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 let rrc_box = ui.checkbox(&mut self.filter_rrc, "RRC").on_hover_text(
@@ -1373,6 +1446,10 @@ impl FskWin {
             .response
             .on_disabled_hover_text("RRC roll-off α: check RRC first");
         });
+        // A changed check box / value / α is the one new FSK dems start with (U-32).
+        if self.filter_memory() != remembered {
+            remember_fsk_filter(ui.ctx(), Some(self.filter_memory()));
+        }
     }
 
     /// Our extras without a place in SA's toolbars (bit mapping D-14, D-4, integrate, …).
@@ -3892,3 +3969,5 @@ mod u26_tests;
 
 #[cfg(test)]
 mod u26t_tests;
+#[cfg(test)]
+mod u32t_tester_tests;
