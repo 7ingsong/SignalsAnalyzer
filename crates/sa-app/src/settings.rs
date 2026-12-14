@@ -2,7 +2,8 @@
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
 //! default, Show scales (U-21), the last used filter rows of the WF window and of the FSK dem
-//! (U-32). Unknown or missing fields take their defaults, so older and newer files both load.
+//! (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
+//! older and newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,8 @@ pub struct Settings {
     pub wf_filter: Option<crate::wave_view::WfFilterMemory>,
     /// The last input filter group of the FSK dem set by hand (U-32); `None` until one is set.
     pub fsk_filter: Option<crate::fsk_view::FskFilterMemory>,
+    /// File ▸ Open Recent (U-31): the last files and sessions opened, most recent first.
+    pub recent: crate::recent::RecentFiles,
 }
 
 impl Default for Settings {
@@ -83,6 +86,7 @@ impl Default for Settings {
             show_scales: true,
             wf_filter: None,
             fsk_filter: None,
+            recent: crate::recent::RecentFiles::default(),
         }
     }
 }
@@ -120,7 +124,12 @@ impl Settings {
     pub fn load_from(path: &Path) -> Settings {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .map(|mut s| {
+                // The list may have been edited by hand: no duplicates, at most ten.
+                s.recent = s.recent.sanitized();
+                s
+            })
             .unwrap_or_default()
     }
 
@@ -175,6 +184,10 @@ mod tests {
                 value: Some(600.0),
                 alpha: 0.25,
             }),
+            recent: crate::recent::RecentFiles::from_paths([
+                PathBuf::from("/nowhere/b.wav"),
+                PathBuf::from("/nowhere/a.sasession"),
+            ]),
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);

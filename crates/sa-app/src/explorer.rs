@@ -439,6 +439,8 @@ pub enum ExplorerAction {
         recording: usize,
         channel: u16,
     },
+    /// An entry or `Clear list` of the `Recent ▾` list (U-31).
+    Recent(crate::recent::RecentAction),
 }
 
 /// Bits choices (SA: 8 / 16 / 24 / 32 / float; A/B is the byte order).
@@ -502,6 +504,8 @@ pub struct Explorer {
     tex: Option<(PreviewKey, egui::TextureHandle)>,
     /// Remember the directory between sessions (off in screenshot mode and tests).
     persist: bool,
+    /// The Open Recent list for the `Recent ▾` button (U-31; the app keeps it current).
+    pub recent: crate::recent::RecentFiles,
     /// Scroll the list to the selected row once.
     scroll_to_selected: bool,
     /// SigMF picker of the selected file: (recording of an archive, channel), 0-based.
@@ -559,6 +563,7 @@ impl Explorer {
             preview: PreviewCtl::default(),
             tex: None,
             persist,
+            recent: crate::recent::RecentFiles::default(),
             scroll_to_selected: false,
             sigmf_pick: (0, 0),
             segment_requested: false,
@@ -890,6 +895,15 @@ impl Explorer {
                 self.tex = None;
                 self.refresh();
             }
+            // The Open Recent list of the File menu (U-31).
+            let recent = &self.recent;
+            let r = ui.menu_button("Recent ▾", |ui| recent.menu_items(ui));
+            if let Some(Some(a)) = r.inner {
+                action = Some(ExplorerAction::Recent(a));
+            }
+            crate::tour::anchor(ui, "explorer:recent", r.response.rect);
+            r.response
+                .on_hover_text("The last files and sessions opened (File ▸ Open Recent)");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.path_text).desired_width(ui.available_width()),
             );

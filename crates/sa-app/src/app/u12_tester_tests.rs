@@ -283,6 +283,10 @@ fn settings_unknown_fields_are_ignored() {
             markers_on_screen: true,
             info_default: false,
             show_scales: true,
+            // `recent` became a known field with U-31 (Open Recent): read, not ignored.
+            recent: crate::recent::RecentFiles::from_paths(
+                ["a.wav", "b.wav"].map(std::path::PathBuf::from)
+            ),
             ..Settings::default()
         }
     );

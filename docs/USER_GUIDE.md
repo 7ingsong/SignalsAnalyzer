@@ -85,6 +85,10 @@ title ends with "(DC removed)", and the Info overlay and Signal info show the re
 NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
 modified; Reopen and sessions read it the same way.
 
+### Open Recent
+
+**File ▸ Open Recent** lists the last 10 files and sessions opened, most recent first (short names; the parent folder is added when two have the same name; the full path is the tooltip), and **Clear list**. The same list drops down from **Recent ▾** in the Open file explorer. Every open of a file (Open file..., a drop, the command line, Open Recent) or of a session (Open Session...) moves it to the top; the same file reached through another path is one entry. A file opens again by its header, raw extension or sidecar, as a dropped file does (a file that needed Use options goes to the explorer to ask for them); a session opens as with Open Session... (asking first when windows are open). An entry whose file is gone says **File not found** and offers **Remove from list** or **Keep**. The list is kept between runs (settings.json).
+
 ### WAV files
 
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and

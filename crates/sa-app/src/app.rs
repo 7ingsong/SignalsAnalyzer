@@ -115,6 +115,8 @@ mod u28_u30_tester_tests;
 #[cfg(test)]
 mod u30_tests;
 #[cfg(test)]
+mod u31_tests;
+#[cfg(test)]
 mod u32_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
@@ -444,6 +446,8 @@ pub struct SaApp {
     session_prompt: Option<session::SourcePrompt>,
     /// Open Session… asks before it replaces the current windows: the chosen file.
     confirm_open: Option<PathBuf>,
+    /// An Open Recent entry whose file is gone (U-31): the question to remove it.
+    recent_missing: Option<PathBuf>,
     /// Bit viewers of a restored session waiting for their FSK window's bits.
     pending_bits: Vec<(
         u64,
@@ -651,6 +655,7 @@ impl SaApp {
             history: Default::default(),
             session_prompt: None,
             confirm_open: None,
+            recent_missing: None,
             pending_bits: Vec::new(),
             session_path: None,
             help: Default::default(),
@@ -844,6 +849,12 @@ impl SaApp {
             source,
             reuse_id,
         } = l;
+        // A file the user opened (not a session restore, Redo or Reopen): Open Recent (U-31).
+        if reuse_id.is_none()
+            && let Some(s) = &source
+        {
+            self.note_recent(&s.path);
+        }
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         // U-1: the DC offset removed by this document's operation (or its open), for Info.
@@ -3510,6 +3521,7 @@ impl SaApp {
             egui::Popup::open_id(ui.ctx(), id.with("popup"));
         }
         let mut ids = Vec::new();
+        let mut recent_pick = None;
         egui::MenuBar::new().ui(ui, |ui| {
             let r = ui.menu_button("File", |ui| {
                 for c in commands::in_menu(Menu::File) {
@@ -3518,6 +3530,16 @@ impl SaApp {
                     }
                     if commands::menu_item(ui, c.cmd, &env) {
                         clicked = Some(c.cmd);
+                    }
+                    if c.cmd == Command::OpenFile {
+                        // File ▸ Open Recent (U-31).
+                        let recent = &self.settings.recent;
+                        if let Some(Some(a)) = ui
+                            .menu_button("Open Recent", |ui| recent.menu_items(ui))
+                            .inner
+                        {
+                            recent_pick = Some(a);
+                        }
                     }
                     if c.cmd != Command::GenerateSignal {
                         continue;
@@ -3639,6 +3661,9 @@ impl SaApp {
         self.menu_ids.extend(ids);
         if let Some(c) = clicked {
             self.run_command(&ui.ctx().clone(), c);
+        }
+        if let Some(a) = recent_pick {
+            self.recent_action(a);
         }
     }
 
@@ -3785,6 +3810,85 @@ impl SaApp {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// A file or session was opened: it goes to the top of File ▸ Open Recent (U-31).
+    pub(crate) fn note_recent(&mut self, path: &Path) {
+        if self.settings.recent.add(path) && self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// An entry or `Clear list` of an Open Recent list (File menu, the explorer's Recent ▾).
+    pub(crate) fn recent_action(&mut self, a: crate::recent::RecentAction) {
+        match a {
+            crate::recent::RecentAction::Clear => {
+                self.settings.recent.clear();
+                if self.persist_settings {
+                    self.settings.save();
+                }
+            }
+            crate::recent::RecentAction::Open(p) => self.open_recent(p),
+        }
+    }
+
+    /// Open an Open Recent entry the way it was opened before: a session as File ▸ Open
+    /// Session (asking first when windows are open), a file as a drop does (its header, a
+    /// raw extension or sidecar; a file that needs Use options goes to the explorer). A missing
+    /// file asks whether to remove it from the list.
+    pub(crate) fn open_recent(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            self.recent_missing = Some(path);
+            return;
+        }
+        self.explorer.open = false;
+        if crate::recent::is_session(&path) {
+            if self.graph.is_empty() && self.history.closed.is_empty() {
+                self.open_session(path);
+            } else {
+                self.confirm_open = Some(path);
+            }
+        } else {
+            self.open_wav(path);
+        }
+    }
+
+    /// "File not found" for an Open Recent entry: Remove from list / Keep.
+    fn recent_missing_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.recent_missing.clone() else {
+            return;
+        };
+        let (mut remove, mut keep) = (false, false);
+        egui::Modal::new(Id::unique("recent_missing")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("File not found");
+            ui.label(format!(
+                "{} does not exist any more (moved, renamed or on a drive that is not \
+                 connected). Remove it from the Open Recent list?",
+                path.display()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                remove = ui.button("Remove from list").clicked();
+                keep = ui
+                    .button("Keep")
+                    .on_hover_text("Keep the entry (the file may come back)")
+                    .clicked();
+            });
+        });
+        if remove || keep {
+            self.resolve_recent_missing(remove);
+        }
+    }
+
+    /// The answer to "File not found": remove the entry from Open Recent, or keep it.
+    pub(crate) fn resolve_recent_missing(&mut self, remove: bool) {
+        let Some(path) = self.recent_missing.take() else {
+            return;
+        };
+        if remove && self.settings.recent.remove(&path) && self.persist_settings {
+            self.settings.save();
+        }
     }
 
     /// Give the windows the filter rows remembered in the settings (U-32, GitHub #29).
@@ -5662,8 +5766,11 @@ impl eframe::App for SaApp {
                     recording,
                     channel,
                 } => self.start_load_with(path, LoadSource::Sigmf { recording, channel }, opts),
+                crate::explorer::ExplorerAction::Recent(a) => self.recent_action(a),
             }
         }
+        self.explorer.recent = self.settings.recent.clone();
+        self.recent_missing_modal(&ctx);
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
         let busy = self.jobs.iter().any(|j| j.label.starts_with(GENERATING));
