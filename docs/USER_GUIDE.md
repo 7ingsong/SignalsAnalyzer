@@ -1033,7 +1033,7 @@ in sessions; when the carrier is known, enter about twice the uncertainty of the
 an entered range also skips Quick's wide acquisition, see above. Auto keeps the carrier
 inside the first point where a decision-directed loop can lock falsely, Br/M (the
 constellation then turns by a whole symbol step per symbol): 0.9·Br/M, at most Br/4 (BPSK)
-and at least the AFC's search range of 0.1·Br (PSK-16 and up); QAM, symmetric under a
+and at least 0.1·Br (PSK-16 and up); the AFC searches the same range; QAM, symmetric under a
 quarter turn, as QPSK (0.225·Br). For 8-PSK at 2400 Bd that is ±270 Hz. With the AFC on,
 a PSK loop that has locked and then stays clearly unlocked for about a thousand symbols (a
 fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of wandering;

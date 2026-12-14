@@ -12,8 +12,10 @@
 //!    touch 0 Hz. The fragment is processed in chunks of 2²⁰ input samples, so memory does
 //!    not grow with the record.
 //! 2. **AFC** (coarse carrier, on by default): on the first 512 symbols, the strongest line
-//!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±0.1·Br·M is measured with
-//!    `sa_dsp::measure::tone`. Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost
+//!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±M·R·Br is measured with
+//!    `sa_dsp::measure::tone`, R the auto carrier range of that symmetry (0.225 for QPSK and
+//!    QAM, 0.25 for BPSK, 0.1125 for 8-PSK, 0.1 from PSK-16; GitHub #27: a carrier the loops
+//!    may reach is measured, not left to a wide loop that can land on a false-lock point). Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost
 //!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
 //!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
@@ -470,7 +472,8 @@ pub const AFC_AGAIN_MARGIN: f64 = 1.2;
 /// Drift rates (Hz/s of the carrier) tried by the AFC to de-chirp QAM's X^4 block when its
 /// line is smeared (Doppler).
 pub const AFC_CHIRP_RATES: [f64; 7] = [0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
-/// AFC search range, fraction of Br.
+/// Smallest AFC search range, fraction of Br (the search covers the auto carrier range of
+/// the X^M symmetry, [`auto_carrier_range`], at least this).
 pub const AFC_RANGE: f64 = 0.1;
 /// Largest auto carrier range ([`auto_carrier_range`]), fraction of Br: Br/4 (BPSK), beyond
 /// the AFC's search range [`AFC_RANGE`] with room for a Doppler drift the PLL follows
@@ -1670,7 +1673,11 @@ impl SymbolSync {
         // Decision-free coarse estimate: mean phase increment of the matched-filter output,
         // ×2 because the filter centred on the guess halves the apparent offset.
         let coarse = 2.0 * coarse_offset(&self.buf[..nc], self.out_rate);
-        let lim = (mf * AFC_RANGE * br).min(0.45 * self.out_rate);
+        // #27: the search covers the auto carrier range of the X^M symmetry (QPSK / QAM
+        // ±0.225·Br, BPSK ±Br/4, 8-PSK and π/4-DQPSK ±0.1125·Br; at least ±0.1·Br): a carrier
+        // the loops may reach is measured.
+        let search = AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / mf));
+        let lim = (mf * search * br).min(0.45 * self.out_rate);
         let measure_on = |n: usize| {
             let w = involution::power(&self.buf[..n], m, Normalize::Magnitude);
             let ws: Samples = w.clone().into();
@@ -1830,6 +1837,18 @@ impl SymbolSync {
         // an almost flat comb): an offset of Br/M is invisible to the decisions (one
         // constellation step per symbol). The comb member is chosen by [`comb_centre`].
         let sigma = (0.5 * br / (nc as f64 / self.sps).max(1.0).sqrt()).max(1e-3 * br);
+        // The member must lie within the search range (the prior and the coarse estimate
+        // decide among the members). With a detected drift (de-chirped line) it is
+        // bounded more tightly by the ±5 % prior (+20 %): the likelihood could otherwise pick
+        // a member Br/M away, which the decisions cannot detect.
+        let allowed = |c: f64| {
+            let lim = if dechirped {
+                1.2 * AFC_PRIOR * br
+            } else {
+                search * br
+            };
+            (c / mf).abs() <= lim
+        };
         let centre = comb_centre(
             &w,
             self.out_rate,
@@ -1839,18 +1858,7 @@ impl SymbolSync {
             coarse,
             sigma,
             Some(AFC_PRIOR * br),
-            // The member must lie within the search range (±10 % of Br; the prior and the
-            // coarse estimate decide among the members). With a detected drift (de-chirped
-            // line) it is bounded more tightly by the ±5 % prior (+20 %): the likelihood could
-            // otherwise pick a member Br/M away, which the decisions cannot detect.
-            |c| {
-                let lim = if dechirped {
-                    1.2 * AFC_PRIOR * br
-                } else {
-                    AFC_RANGE * br
-                };
-                (c / mf).abs() <= lim
-            },
+            allowed,
         );
         let f = if (centre - t.freq).abs() > 1e-9 {
             // Refine near the chosen centre.
@@ -1859,6 +1867,31 @@ impl SymbolSync {
         } else {
             t.freq
         };
+        // #27: a carrier beyond the search: its line lies outside, a sideline `M·Δf ∓ Br`
+        // inside, which is the false-lock point `Δf ∓ Br/M`. When the decision-free coarse
+        // estimate is beyond the search too and the comb pick without the search bound and the
+        // prior lands there, within the coarse estimate's σ, the AFC abstains. QPSK at
+        // 1200 Bd, +405 Hz: coarse +402.8 Hz (σ 13.3 Hz), free pick +405.0 Hz, the bounded
+        // pick +105.0 Hz (where Slow locked); 8-PSK at 2400 Bd, +405 Hz: 404.4 / 405.0 Hz
+        // (σ 26.5 Hz). Through multipath the coarse estimate is biased (QPSK at 1000 Bd through
+        // a 3-path channel: −233…−278 Hz with the carrier at 0 or +20 Hz), but it lands
+        // 1.5…2.6σ from the comb member: the AFC keeps the bounded pick.
+        if coarse.abs() > search * br {
+            let free = comb_centre(
+                &w,
+                self.out_rate,
+                t.freq,
+                br,
+                mf,
+                coarse,
+                sigma,
+                None,
+                |c| c.abs() < 0.5 * self.out_rate,
+            );
+            if !allowed(free) && (free / mf - coarse).abs() <= sigma {
+                return;
+            }
+        }
         let acc = dtft(&w, self.out_rate, f);
         let df = f / mf;
         self.omega = TAU * df / br;

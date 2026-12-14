@@ -1,6 +1,7 @@
 //! GitHub #27 tester: a demodulation must not report "locked" on a false-lock point (an
 //! offset of k·Br/M from the true carrier, where a decision-directed loop sees valid symbols).
-//! Both tests FAIL on head 3961416 and document bugs (see the tester's report):
+//! Both tests failed on head 3961416 (fixed: the AFC searches the auto range and abstains on
+//! a comb sideline of a carrier beyond its search):
 //!
 //! * `afc_comb_sideline_beyond_the_search_range` — pre-existing (main 6c30574 gives the same
 //!   numbers): with the true carrier beyond the AFC's ±0.1·Br search, the AFC takes the X^M
