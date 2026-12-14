@@ -514,3 +514,54 @@ fn bad_input_fails_cleanly() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Follow-up (P-44): a `--t` interval that holds no sample of the record — past the end, or
+/// empty — is an error for `sa pp-quality` and `sa demod psk` (not the whole file); an
+/// interval that overlaps the end is clamped to it; a reversed one is ordered.
+#[test]
+fn interval_without_samples_is_an_error() {
+    let d = dir("tpast");
+    let f = d.join("b.wav");
+    let x = shaped(
+        sa_gen::Constellation::Bpsk,
+        8000.0,
+        1000.0,
+        1800.0,
+        16_000,
+        false,
+        1,
+    );
+    write_wav(&f, &sa_gen::add_awgn(&x, 25.0, 2), 8000.0);
+    let fs = f.to_str().unwrap();
+    let q = [
+        "pp-quality",
+        fs,
+        "--fc",
+        "1800",
+        "--br",
+        "1000",
+        "--n-ary",
+        "2",
+    ];
+    let dm = [
+        "demod", "psk", fs, "--fc", "1800", "--br", "1000", "--n-ary", "2",
+    ];
+    for base in [&q[..], &dm[..]] {
+        for t in ["5:9", "2:3", "9:5", "1:1", "2.0:2.0"] {
+            let e = fails(&[base, &["--t", t]].concat());
+            assert!(e.contains("holds no sample"), "{} --t {t}: {e}", base[0]);
+        }
+    }
+    // Overlapping the end: clamped.
+    let j: serde_json::Value =
+        serde_json::from_str(&ok(&[&q[..], &["--t", "1.5:9", "--json"]].concat())).unwrap();
+    assert_eq!(j["range_s"][0].as_f64(), Some(1.5));
+    assert_eq!(j["range_s"][1].as_f64(), Some(2.0));
+    let t = ok(&[&dm[..], &["--t", "0.5:9"]].concat());
+    assert!(t.contains("symbols"), "{t}");
+    // A reversed interval inside the file works.
+    let j: serde_json::Value =
+        serde_json::from_str(&ok(&[&q[..], &["--t", "1.9:0.5", "--json"]].concat())).unwrap();
+    assert_eq!(j["range_s"][0].as_f64(), Some(0.5));
+    let _ = std::fs::remove_dir_all(&d);
+}

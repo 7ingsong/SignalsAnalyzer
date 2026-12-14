@@ -234,3 +234,62 @@ fn iq_document_mid_file_selection_quality_best_redo_run_segment() {
     r.settle("closed", |a| a.phaseplanes.is_empty());
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
 }
+
+/// P-45 through the app: a click on the strip (`show_at`, what a single click calls) moves
+/// the upper graph's window and the app runs the live-graph job there, leaving the V markers;
+/// the markers a double-click on a block gives (`select_blocks(i, i)`) are one Undo step.
+/// (The strip's screen rectangle is private, so the gestures themselves are tested on the
+/// window.)
+#[test]
+fn strip_click_and_block_markers_in_the_app() {
+    let mut r = Run::new();
+    let doc = r.open_iq(&iq_wav("p45.wav"));
+    r.a.handle_action(doc, ViewAction::PhasePlane);
+    r.frames(1);
+    {
+        let w = r.pp_mut();
+        (w.params.carrier, w.params.br, w.params.n_ary) = (-500.0, 1000.0, 4);
+        w.life = false;
+        w.isd.params.blocks = 10;
+        w.dirty = true;
+    }
+    r.settle("demodulation and live graph", |a| {
+        let w = &a.phaseplanes[0];
+        w.result.is_some() && !w.computing && w.preview.is_some() && !w.pv_computing
+    });
+    let win = r.pp().id;
+    let p = r.pp().quality_params();
+    r.a.handle_pp(win, PpAction::Quality(p));
+    r.settle("quality", |a| a.phaseplanes[0].quality.is_some());
+    let c = r.pp().quality.clone().unwrap();
+    let sel0 = r.a.graph.get(doc).unwrap().selection.time;
+
+    // A click at 60 % of the record.
+    let centre = (112_000.0 * 0.6) as usize;
+    assert!(r.pp_mut().show_at(centre));
+    r.settle("live graph after the click", |a| {
+        let w = &a.phaseplanes[0];
+        !w.pv_computing && w.preview.as_ref().is_some_and(|v| v.window.0 != 0)
+    });
+    let st = r.pp().view_start().unwrap();
+    assert_eq!(st, centre - 2560);
+    assert_eq!(r.pp().preview.as_ref().unwrap().window, (st, st + 5120));
+    assert_eq!(r.pp().quality_frame(), Some((st, st + 5120)));
+    assert_eq!(r.a.graph.get(doc).unwrap().selection.time, sel0);
+
+    // The markers of a double-click on block i: one Undo step.
+    r.time += 2.0 * crate::history::COALESCE_SECS;
+    r.frames(1);
+    let i = c.block_at((112_000.0 * 0.2) as usize).unwrap();
+    let mut acts = Vec::new();
+    let want = r.pp().select_blocks(i, i, &mut acts).unwrap();
+    assert_eq!(want, (c.blocks[i].start, c.blocks[i].end));
+    for a in acts {
+        r.a.handle_pp(win, a);
+    }
+    r.frames(2);
+    assert_eq!(r.a.graph.get(doc).unwrap().selection.time, Some(want));
+    r.command(Command::Undo);
+    assert_eq!(r.a.graph.get(doc).unwrap().selection.time, sel0);
+    assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
+}

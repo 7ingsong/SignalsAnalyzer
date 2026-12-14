@@ -419,3 +419,286 @@ fn quality_request_and_staleness_rules() {
     assert!(w.select_best(&mut acts).is_none());
     assert!(acts.is_empty(), "{acts:?}");
 }
+
+// ------------------------------------------------------------------ P-45 (follow-up)
+
+/// One frame with `events`; the live-graph job is run at once (one at a time, as the app),
+/// the rest as [`run_jobs`]. Returns the actions.
+fn live_step(
+    h: &mut Harness,
+    w: &mut PhasePlaneWin,
+    s: &sa_core::Signal,
+    events: Vec<eframe::egui::Event>,
+    run_preview: bool,
+) -> Vec<PpAction> {
+    let mut acts = Vec::new();
+    h.frame(events, &mut |ui| {
+        acts.extend(w.ui(ui, &SignalParams::default(), &[]))
+    });
+    for a in &acts {
+        if let PpAction::Preview(p) = a
+            && run_preview
+        {
+            let v = sa_analysis::isd_view::compute(s, &w.sel, p, &sa_dsp::no_progress).unwrap();
+            w.set_preview(v);
+        }
+    }
+    let rest: Vec<PpAction> = acts
+        .iter()
+        .filter(|a| !matches!(a, PpAction::Preview(_)))
+        .cloned()
+        .collect();
+    run_jobs(w, s, &rest);
+    acts
+}
+
+fn click_events(pos: Pos2) -> [Vec<eframe::egui::Event>; 3] {
+    use eframe::egui::{Event, Modifiers, PointerButton};
+    let b = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    [
+        vec![Event::PointerMoved(pos)],
+        vec![b(true)],
+        vec![b(false)],
+    ]
+}
+
+fn previews(acts: &[PpAction]) -> Vec<usize> {
+    acts.iter()
+        .filter_map(|a| match a {
+            PpAction::Preview(p) => Some(p.start),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A single click at fraction `f` of the strip (three frames); the actions.
+fn click_strip(
+    h: &mut Harness,
+    w: &mut PhasePlaneWin,
+    s: &sa_core::Signal,
+    f: f32,
+    run_preview: bool,
+) -> Vec<PpAction> {
+    let r = w.q_rect;
+    let pos = Pos2::new(r.left() + f * r.width(), r.center().y);
+    let mut acts = Vec::new();
+    for ev in click_events(pos) {
+        acts.extend(live_step(h, w, s, ev, run_preview));
+    }
+    // Past the double-click time before the next gesture.
+    for _ in 0..8 {
+        acts.extend(live_step(h, w, s, Vec::new(), run_preview));
+    }
+    acts
+}
+
+/// P-45 with the window's selection mid-file (absolute samples): the frame is the upper
+/// window within the curve; a click centres the window on the click (one live graph at the
+/// right start, no markers); a click at the very start or end clamps the window to the
+/// selection; Blocks × 512 longer than the selection frames the whole curve and a click
+/// leaves the window at the selection's start.
+#[test]
+fn strip_click_and_frame_on_a_mid_file_selection() {
+    let len = 120_000;
+    let s = bpsk(8000.0, 1000.0, 1800.0, len, 21);
+    let (a, b) = (20_000, 100_000);
+    let mut w = win(8000.0, 1000.0, 1800.0, Selection::default().with_time(a, b));
+    w.isd.params.blocks = 8; // 4096 samples
+    let mut h = Harness::new();
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert_eq!(w.preview.as_ref().unwrap().range, (a, b));
+    assert_eq!(w.quality_frame(), None, "no curve: no frame");
+    let mut acts = Vec::new();
+    w.request_quality(&mut acts);
+    run_jobs(&mut w, &s, &acts);
+    assert_eq!(w.quality.as_ref().unwrap().range, (a, b));
+    assert_eq!(w.quality_frame(), Some((a, a + 4096)));
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    let r = w.q_rect;
+    assert!(r.width() > 300.0, "{r:?}");
+
+    // Click at 40 %: centred there.
+    let acts = click_strip(&mut h, &mut w, &s, 0.4, true);
+    assert!(markers(&acts).is_empty(), "{acts:?}");
+    let centre = a + ((b - a) as f64 * 0.4) as usize;
+    let st = w.view_start().unwrap();
+    let px = (b - a) as f64 / f64::from(r.width());
+    assert!(
+        (st as f64 - (centre as f64 - 2048.0)).abs() <= 2.0 * px,
+        "{st} vs {}",
+        centre - 2048
+    );
+    assert_eq!(previews(&acts), vec![st], "{acts:?}");
+    assert_eq!(w.preview.as_ref().unwrap().window, (st, st + 4096));
+    assert_eq!(w.quality_frame(), Some((st, st + 4096)));
+
+    // Click at the very start / end: clamped to the selection.
+    let _ = click_strip(&mut h, &mut w, &s, 0.001, true);
+    assert_eq!(w.quality_frame(), Some((a, a + 4096)));
+    assert_eq!(w.preview.as_ref().unwrap().window, (a, a + 4096));
+    let _ = click_strip(&mut h, &mut w, &s, 0.999, true);
+    assert_eq!(w.quality_frame(), Some((b - 4096, b)));
+    assert_eq!(w.preview.as_ref().unwrap().window, (b - 4096, b));
+
+    // Blocks × 512 longer than the selection: the whole curve.
+    w.isd.params.blocks = 200; // 102 400 samples > 80 000
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert_eq!(w.quality_frame(), Some((a, b)));
+    let acts = click_strip(&mut h, &mut w, &s, 0.6, true);
+    assert!(markers(&acts).is_empty());
+    assert_eq!(w.preview.as_ref().unwrap().window, (a, b));
+    assert_eq!(w.quality_frame(), Some((a, b)));
+}
+
+/// P-45: one live-graph job at a time — clicks while one runs ask for nothing until it ends,
+/// then one job at the last click's window; a drag asks for no live graph and keeps the
+/// window; a double-click sets the markers to the block once.
+#[test]
+fn strip_clicks_while_the_live_graph_runs_and_drag_double_click() {
+    let len = 96_000;
+    let s = bpsk(8000.0, 1000.0, 1800.0, len, 23);
+    let mut w = win(8000.0, 1000.0, 1800.0, Selection::default());
+    w.isd.params.blocks = 10; // 5120
+    let mut h = Harness::new();
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    let mut acts = Vec::new();
+    w.request_quality(&mut acts);
+    run_jobs(&mut w, &s, &acts);
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+
+    // First click: a job is asked for and (in the test) left running.
+    let a1 = click_strip(&mut h, &mut w, &s, 0.3, false);
+    assert_eq!(previews(&a1).len(), 1, "{a1:?}");
+    assert!(w.pv_computing);
+    // Two more clicks while it runs: no new job; the window (and the frame) follow at once.
+    let a2 = click_strip(&mut h, &mut w, &s, 0.5, false);
+    let a3 = click_strip(&mut h, &mut w, &s, 0.7, false);
+    assert!(
+        previews(&a2).is_empty() && previews(&a3).is_empty(),
+        "{a2:?} {a3:?}"
+    );
+    let st = w.view_start().unwrap();
+    assert!(
+        st.abs_diff((len as f64 * 0.7) as usize - 2560) <= 400,
+        "{st}"
+    );
+    assert_eq!(w.quality_frame(), Some((st, st + 5120)));
+    // The job ends: the next frame asks for the last click's window, once.
+    w.preview_failed(None);
+    let a4 = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert_eq!(previews(&a4), vec![st], "{a4:?}");
+    let a5 = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert!(previews(&a5).is_empty());
+
+    // A drag: markers, no live graph, the window stays.
+    let c = w.quality.clone().unwrap();
+    let r = w.q_rect;
+    let y = r.center().y;
+    let at = |f: f32| Pos2::new(r.left() + f * r.width(), y);
+    use eframe::egui::{Event, Modifiers, PointerButton};
+    let press = |pressed: bool, f: f32| Event::PointerButton {
+        pos: at(f),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let before = w.view_start();
+    let mut all = live_step(&mut h, &mut w, &s, vec![Event::PointerMoved(at(0.1))], true);
+    all.extend(live_step(&mut h, &mut w, &s, vec![press(true, 0.1)], true));
+    for f in [0.13, 0.17, 0.2] {
+        all.extend(live_step(
+            &mut h,
+            &mut w,
+            &s,
+            vec![Event::PointerMoved(at(f))],
+            true,
+        ));
+    }
+    all.extend(live_step(&mut h, &mut w, &s, vec![press(false, 0.2)], true));
+    assert_eq!(markers(&all).len(), 1, "{all:?}");
+    assert!(previews(&all).is_empty(), "{all:?}");
+    assert_eq!(w.view_start(), before);
+    for _ in 0..8 {
+        let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    }
+
+    // A double-click: the markers on that block, once.
+    let pos = at(0.85);
+    let mut acts = live_step(&mut h, &mut w, &s, vec![Event::PointerMoved(pos)], true);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            acts.extend(live_step(
+                &mut h,
+                &mut w,
+                &s,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                true,
+            ));
+        }
+    }
+    let i = c.block_at((len as f64 * 0.85) as usize).unwrap();
+    assert_eq!(markers(&acts), vec![(c.blocks[i].start, c.blocks[i].end)]);
+}
+
+/// P-45: no frame and no window move without a live graph, with the signal spectrum in the
+/// upper graph (`Spectrum` mode), or when the curve (of an older selection) does not overlap
+/// the live graph's range; a partial overlap is clamped to the curve.
+#[test]
+fn no_frame_without_live_graph_or_overlap() {
+    let len = 96_000;
+    let s = bpsk(8000.0, 1000.0, 1800.0, len, 25);
+    let mut w = win(
+        8000.0,
+        1000.0,
+        1800.0,
+        Selection::default().with_time(0, 40_000),
+    );
+    w.isd.params.blocks = 10;
+    // A curve, no live graph yet.
+    let mut acts = Vec::new();
+    w.request_quality(&mut acts);
+    run_jobs(&mut w, &s, &acts);
+    assert_eq!(w.upper_window(), None);
+    assert_eq!(w.quality_frame(), None);
+    assert!(!w.show_at(10_000));
+    assert_eq!(w.view_start(), None);
+
+    let mut h = Harness::new();
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert_eq!(w.quality_frame(), Some((0, 5120)));
+    // Spectrum mode: the upper graph is the signal spectrum.
+    w.mode = PpMode::Spectrum;
+    assert_eq!(w.quality_frame(), None);
+    assert!(!w.show_at(20_000));
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    let acts = click_strip(&mut h, &mut w, &s, 0.5, true);
+    assert!(
+        previews(&acts).is_empty() && markers(&acts).is_empty(),
+        "{acts:?}"
+    );
+    w.mode = PpMode::Plane;
+
+    // Another selection (a restored session): the live graph follows it, the curve (stale)
+    // is of the old one.
+    let mut st = w.session_state();
+    st.sel = Selection::default().with_time(36_000, 90_000);
+    st.view_start = None;
+    w.restore_session(&st);
+    let _ = live_step(&mut h, &mut w, &s, Vec::new(), true);
+    assert_eq!(w.preview.as_ref().unwrap().range, (36_000, 90_000));
+    assert!(w.quality_stale());
+    // Window 36 000…41 120 against the curve 0…40 000: clamped.
+    assert_eq!(w.quality_frame(), Some((36_000, 40_000)));
+    w.set_view_start(Some(60_000));
+    assert_eq!(w.quality_frame(), None, "no overlap");
+}

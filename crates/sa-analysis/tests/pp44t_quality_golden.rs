@@ -999,3 +999,129 @@ fn clean_record_reads_well_with_every_pll_speed() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// Follow-up sweep (P-44 fix): `Best` over seeds on BPSK / 8PSK / QAM-16 with PLL Fast,
+/// Medium and Slow, a noisy stretch at [55 %, 80 %): Best must be [0, 55 %) within one block
+/// (also measured to the block-aligned boundary).
+#[test]
+fn best_sweep_noisy_stretch_every_pll() {
+    best_sweep(false);
+}
+
+/// The same with a silent stretch at [30 %, 45 %): Best must be [45 %, 100 %) within one
+/// block. Fails (tester report): the first 2…7 blocks after the gap read low (down to the
+/// floor with PLL Slow) because their lead-in lies in the silence — the loops acquire (and
+/// shift gear to the slow speed) before the signal is there — so Best starts up to 1.8 s late.
+#[test]
+fn best_sweep_silent_stretch_every_pll() {
+    best_sweep(true);
+}
+
+fn best_sweep(silent_layout: bool) {
+    let len = 160_000;
+    let t0 = std::time::Instant::now();
+    let cases = [
+        (
+            sa_gen::Constellation::Bpsk,
+            ConstellationKind::Psk,
+            2,
+            25.0,
+            3.0,
+        ),
+        (
+            sa_gen::Constellation::Psk8,
+            ConstellationKind::Psk,
+            8,
+            30.0,
+            10.0,
+        ),
+        (
+            sa_gen::Constellation::Qam16,
+            ConstellationKind::Qam16,
+            4,
+            32.0,
+            12.0,
+        ),
+    ];
+    let mut fails = Vec::new();
+    let mut runs = 0;
+    for (ci, &(g, kind, n_ary, clean_db, noisy_db)) in cases.iter().enumerate() {
+        for pll in [PllSpeed::Fast, PllSpeed::Medium, PllSpeed::Slow] {
+            for seed in 0..3u64 {
+                for silent in [silent_layout] {
+                    let sd = 900 + 10 * ci as u64 + seed;
+                    let x = shaped(g, len, FC, false, sd);
+                    let (s, want) = if silent {
+                        let (a, b) = (len * 30 / 100, len * 45 / 100);
+                        let mut v = sa_gen::add_awgn(&x, clean_db, sd + 1)
+                            .as_real()
+                            .unwrap()
+                            .to_vec();
+                        for z in &mut v[a..b] {
+                            *z = 0.0;
+                        }
+                        (Signal::new(v.into(), SR, "s"), (b, len))
+                    } else {
+                        let (a, b) = (len * 55 / 100, len * 80 / 100);
+                        let y = splice_noise(&x, clean_db, &[(a, b, noisy_db)], sd + 2);
+                        (Signal::new(y, SR, "n"), (0, a))
+                    };
+                    let mut p = qparams(kind, n_ary, FC + 2.0);
+                    p.demod.pll = pll;
+                    let c = run(&s, &Selection::default(), &p);
+                    runs += 1;
+                    let blk = c.blocks.iter().map(|b| b.end - b.start).max().unwrap();
+                    // Block-aligned ideal ends: the clean blocks only.
+                    let ia = c
+                        .blocks
+                        .iter()
+                        .filter(|q| q.start >= want.0)
+                        .map(|q| q.start)
+                        .min()
+                        .unwrap();
+                    let ib = c
+                        .blocks
+                        .iter()
+                        .filter(|q| q.end <= want.1)
+                        .map(|q| q.end)
+                        .max()
+                        .unwrap();
+                    let near = |v: usize, exact: usize, aligned: usize| {
+                        v.abs_diff(exact) <= blk || v.abs_diff(aligned) <= blk
+                    };
+                    let what = format!(
+                        "{g:?} {pll:?} seed {seed} {}",
+                        if silent { "silence" } else { "noise" }
+                    );
+                    match c.best_run(3.0).and_then(|(a, b)| c.span(a, b)) {
+                        Some((a, b)) if near(a, want.0, ia) && near(b, want.1, ib) => {}
+                        other => {
+                            let clean = inside(&c, want.0, want.1);
+                            let lo = clean.iter().map(|b| b.db).fold(f64::INFINITY, f64::min);
+                            let low: Vec<String> = c
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, q)| {
+                                    q.start >= want.0 && q.end <= want.1 && q.db < lo + 3.0
+                                })
+                                .map(|(i, q)| format!("#{i} {:.1}", q.db))
+                                .collect();
+                            fails.push(format!(
+                                "{what}: best {other:?} vs {want:?} (block {blk}); clean min {lo:.1} dB, \
+                                 level {:?}, weakest clean blocks {low:?}",
+                                c.good_level(3.0)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "best sweep: {runs} curves in {:.1} s, {} off by more than a block",
+        t0.elapsed().as_secs_f64(),
+        fails.len()
+    );
+    assert!(fails.is_empty(), "{fails:#?}");
+}
