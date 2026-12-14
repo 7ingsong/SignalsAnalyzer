@@ -39,6 +39,10 @@ mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
 #[cfg(test)]
+mod k5_tests;
+#[cfg(test)]
+mod k5t_tests;
+#[cfg(test)]
 mod lock_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
@@ -167,6 +171,8 @@ pub enum StartupMeasure {
     Freq,
     /// ADP.
     Adp,
+    /// Tools ▸ Classify (K-5).
+    Classify,
 }
 
 /// Command-line options of the app.
@@ -499,6 +505,12 @@ struct CorrectBrDialog {
 
 /// Label prefix of the Signal Generator jobs.
 const GENERATING: &str = "Generating";
+
+/// Tooltip of Tools ▸ Classify (K-5).
+const CLASSIFY_TIP: &str = "Most probable signal class with its confidence, the ranked \
+     alternatives with their evidence and the measured parameters (bandwidth, Br, carrier or \
+     tones, n-Ary, OFDM, PRF) of the V × H selection; without markers the band of the \
+     strongest signal and its most active stretch (≤ 30 s) are chosen. Runs in the background";
 
 /// Largest relative change of Correction of BR ("Max delta change: +/- 30%").
 const CORRECT_BR_MAX_DELTA: f64 = 0.3;
@@ -1121,6 +1133,7 @@ impl SaApp {
                 match m {
                     StartupMeasure::Freq => self.handle_action(id, ViewAction::MeasureFreq),
                     StartupMeasure::Adp => self.handle_action(id, ViewAction::Adp),
+                    StartupMeasure::Classify => self.start_classify(id),
                 }
             }
         }
@@ -1940,6 +1953,10 @@ impl SaApp {
                         self.shared.set_br(b.br);
                     }
                     self.add_result(doc, ResultKind::Adp(r));
+                }
+                JobOutcome::Done(Ok(JobResult::Classify { doc, r })) => {
+                    self.status_msg = Some(format!("Classify: {} ({:.2})", r.label, r.confidence));
+                    self.add_result(doc, ResultKind::Classify(r));
                 }
                 JobOutcome::Done(Ok(JobResult::Ccf {
                     doc,
@@ -3374,7 +3391,64 @@ impl SaApp {
                     n.params.set_carrier(Some(v), src);
                 }
             }
+            // K-5: Classify's measured Br / carrier / n-Ary / shift into the document (G-5), one
+            // Undo step; Br and carrier are also the session's last measurement.
+            ResultAction::ApplyParams(doc, p) => {
+                let Some(n) = self.graph.get_mut(doc) else {
+                    return;
+                };
+                let before = n.params;
+                let after = p.applied(&before);
+                if after == before {
+                    self.status_msg =
+                        Some("Classify: the document already has these values".into());
+                    return;
+                }
+                n.params = after;
+                let label = format!("Classify parameters of {}", short_title(&n.title));
+                self.history.push(crate::history::UndoEntry::Params {
+                    doc,
+                    change: Box::new(crate::history::ParamsChange::between(&before, &after)),
+                    label,
+                });
+                if let Some((b, _)) = p.br {
+                    self.shared.set_br(b);
+                }
+                if let Some(c) = p.carrier {
+                    self.shared.set_sc(c);
+                }
+                self.status_msg = Some(format!("Classify: {} set", p.describe()));
+            }
+            // The segment / band Classify analysed as the document's markers (an Undo step:
+            // `track_edits`).
+            ResultAction::SetMarkers(doc, (s, e), band) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    let len = n.signal.info.len;
+                    let (s, e) = (s.min(len), e.min(len));
+                    if e > s {
+                        n.selection.time = Some((s, e));
+                    }
+                    if band.0.is_finite() && band.1.is_finite() && band.1 > band.0 {
+                        n.selection.freq = Some(band);
+                    }
+                }
+            }
         }
+    }
+
+    /// K-5 Tools ▸ Classify: the auto-classifier on the V × H selection of `id` (without
+    /// markers, the automatic band / segment) as a cancellable background job; the report opens
+    /// in a result window.
+    pub(crate) fn start_classify(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let (signal, sel) = (node.signal.clone(), node.selection);
+        let label = format!("Classify ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_classify(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
     }
 
     fn close_all(&mut self) {
@@ -3840,6 +3914,15 @@ impl SaApp {
                     loader::run_harmonics_auto(id, signal, sel, br, ctx)
                 });
                 self.push_job(label, h);
+                ui.close();
+            }
+            if ui
+                .add_enabled(has, egui::Button::new("Classify"))
+                .on_hover_text(CLASSIFY_TIP)
+                .clicked()
+                && let Some(id) = active
+            {
+                self.start_classify(id);
                 ui.close();
             }
             ui.separator();

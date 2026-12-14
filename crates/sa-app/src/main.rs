@@ -138,7 +138,7 @@ struct Args {
     #[arg(long = "open", value_name = "WINDOW")]
     open: Vec<String>,
     /// Screenshot mode: run a measurement on the target document: freq (Measurement of
-    /// Freq), adp. Repeatable.
+    /// Freq), adp, classify. Repeatable.
     #[arg(long = "measure", value_name = "WHAT")]
     measure: Vec<String>,
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
@@ -454,8 +454,9 @@ fn main() -> eframe::Result {
         measure.push(match m.to_ascii_lowercase().as_str() {
             "freq" => app::StartupMeasure::Freq,
             "adp" => app::StartupMeasure::Adp,
+            "classify" => app::StartupMeasure::Classify,
             _ => {
-                eprintln!("unknown measurement '{m}' (freq, adp)");
+                eprintln!("unknown measurement '{m}' (freq, adp, classify)");
                 std::process::exit(2);
             }
         });

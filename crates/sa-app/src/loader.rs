@@ -150,6 +150,11 @@ pub enum JobResult {
     Measured { doc: DocId, m: FreqMeasurement },
     /// ADP of document `doc`.
     Adp { doc: DocId, r: AdpResult },
+    /// Tools ▸ Classify of document `doc` (K-5).
+    Classify {
+        doc: DocId,
+        r: Box<sa_analysis::classify::ClassifyResult>,
+    },
     /// PhasePlane demodulation for window `win` (request `request`).
     Demod {
         win: u64,
@@ -982,6 +987,24 @@ pub fn run_adp(
     match measure::adp(&signal, &sel, &p, &progress) {
         Ok(r) => Ok(Ok(JobResult::Adp { doc, r })),
         Err(e) => op_err("ADP", e),
+    }
+}
+
+/// K-5 Tools ▸ Classify: the auto-classifier (K-1…K-4) on the V × H selection (without
+/// markers, the K-2 automatic band / segment).
+pub fn run_classify(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::classify::classify(
+        &signal,
+        &sel,
+        &sa_analysis::classify::ClassifyParams::default(),
+        &progress,
+    ) {
+        Ok(r) => Ok(Ok(JobResult::Classify {
+            doc,
+            r: Box::new(r),
+        })),
+        Err(e) => op_err("Classify", e),
     }
 }
 

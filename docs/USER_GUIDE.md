@@ -1494,10 +1494,24 @@ CT first and use its best candidate. All heavy work runs in background jobs.
 
 ## Auto-classifier
 
-`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+**Tools ▸ Classify** in the app, or `sa classify FILE` (K-1…K-5), gives one quick
 report on a selection: what kind of signal it probably is, with the main parameters, so you
 know which module to open next. It is a first look, not a verdict: the confidence says how
 far to trust it, and every class lists the evidence behind it.
+
+**In the app.** Tools ▸ Classify runs on the active window's V × H selection (without
+markers, the automatic choice below) in the background; the job shows its progress and can be
+stopped like the others. The **Classify** window shows the class and its confidence, the
+parameters, the segment and band analysed ("chosen automatically" when they were), the
+evidence, the alternatives (click one to see its evidence), and the tools not run and the
+timings (collapsed). **Apply to document** writes the measured Br, carrier, n-Ary and shift
+(tone spacing, or the OFDM subcarrier spacing) into the document's parameters, which
+PhasePlane, the demodulators and OFDM then use; it is one Undo step, values that were not
+measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing. Undo puts
+back only the fields Apply changed; a field another tool wrote since (ADP's "Set as Br", Find
+CT) stays, and the status bar says so.
+**Show as markers** sets the V / H markers to what was analysed; **Copy** copies the same text
+report as `sa classify`.
 
 ```sh
 sa classify rec.wav                         # automatic segment and band
@@ -1527,7 +1541,7 @@ not run and why, and the time each stage took.
 | Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
 | Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
@@ -1547,8 +1561,11 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least 0.9 Br apart
-whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+agrees with the X^N Br, the carrier is not a tooth of an FM comb off the centre of the band
+(0.09·Br or more off, sidelines as strong as the line and a constant envelope: an MFSK tone, C4FM;
+the offset alone, as with multipath, is no evidence; a π/4 rotation puts X⁴'s line Br/8 off the
+centre with one strong sideline) and not on a tone of an MFSK grid at
+least 0.9 Br apart whose tones share the blocks; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
 of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
@@ -1570,8 +1587,9 @@ check with the module itself. Scrambled voice, mixed signals and very short or w
 fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
 at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
 OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
-outer tones AOF misses stays a capped guess, and an MFSK-4 whose tones AOF cannot resolve may
-read as BPSK.
+outer tones AOF misses stays a capped guess, and so does a C4FM at about 5 samples per
+symbol (24 kHz: AOF cannot resolve its tones; it reads as an MFSK-4 guess from the X⁴ lines);
+an MFSK-4 whose tones AOF cannot resolve may read as a BPSK guess.
 
 ## Signal generator
 
