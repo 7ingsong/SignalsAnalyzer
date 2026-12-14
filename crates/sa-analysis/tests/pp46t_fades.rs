@@ -346,3 +346,97 @@ fn impulses_hold_the_taps() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// A lasting level step *up* of 6…20 dB (noise floor 45 dB under the higher level): the
+/// equalized output must be back within 3 dB of its MER before the step within 300 symbols
+/// (5 blocks of 100 in a row).
+///
+/// BUG (found by the tester, regression of 27cbcde): steps of 10…16 dB, just over the new
+/// impulse threshold (`EQ_IMPULSE` = 10 dB), take 500…1400 symbols (measured: 10/11/12 dB
+/// 500, 13 dB 800, 14 dB 1000, 16 dB 1400; 6…9 dB and 20 dB 100…300). At 580000c the 12 dB
+/// step took ≈ 100 symbols. The taps are held fine (ISI −19…−20 dB throughout); the output
+/// level is what is wrong. Suspected: the strobe power after such a step (varying by several
+/// dB with the data and the ISI) straddles 10× the reference, so the "more than
+/// `EQ_IMPULSE_MAX` = 32 in a row" count keeps restarting; the strobes over the threshold
+/// do not reach the AGC and keep a held strobe in the line, until the reference creeps up
+/// (`EQ_FADE_REF` = 1024 strobes).
+#[test]
+fn level_step_up_is_followed() {
+    let mut fails = Vec::new();
+    for up in [6.0, 9.0, 10.0, 12.0, 14.0, 16.0, 20.0] {
+        let s = build(12_000, &[(0, -up), (6000, -up), (6000, 0.0)], 45.0, None);
+        let r = eq_run(&s);
+        let before = mer(&r, 5000, 6000);
+        let back = (0..60)
+            .map(|i| 6000 + i * 100)
+            .find(|&k| (0..5).all(|j| mer(&r, k + j * 100, k + j * 100 + 100) >= before - 3.0))
+            .map(|k| k - 6000);
+        println!("step up {up} dB: MER before {before:.1}, back after {back:?} symbols");
+        if !back.is_some_and(|n| n <= 300) {
+            fails.push(format!("step up {up} dB: back after {back:?} symbols"));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// A V selection that starts 2000 symbols before the burst (noise only, 45 dB under it): the
+/// equalizer must converge on the burst about as fast as with the selection at the burst
+/// (measured LMS from symbol 313 there): asserted LMS within 1000 symbols of the burst
+/// start; on a clean channel the equalized MER within 3 dB of the run without the equalizer
+/// from 600 symbols into the burst on.
+///
+/// BUG (found by the tester, already in 48cd928; 27cbcde improves it): CMA adapts on the
+/// noise of the lead-in (residual ISI −2 dB, centre tap 0.70 when the burst starts) and then
+/// crawls: LMS only 4774 symbols into the burst (48cd928: 8072), MER ≈ 7 dB instead of ≈ 20
+/// for ≈ 5000 symbols. On a clean channel the equalized MER climbs from 12 to 48 dB over
+/// ≈ 2000 symbols, while without the equalizer it is there after 200.
+#[test]
+fn burst_after_a_noise_lead_in_converges() {
+    let s = build(
+        14_000,
+        &[(0usize, -80.0), (2000, -80.0), (2000, 0.0)],
+        45.0,
+        None,
+    );
+    let r = eq_run(&s);
+    let lms = r.eq.as_ref().unwrap().lms_from;
+    // Clean channel, the same lead-in.
+    let a = record(
+        G::Qpsk,
+        Pulse::rrc(0.35),
+        true,
+        14_000,
+        &Vec::new(),
+        None,
+        31,
+    );
+    let Samples::Complex(xa) = &a.sig.samples else {
+        unreachable!()
+    };
+    let pw = xa.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / xa.len() as f64;
+    let Samples::Complex(nz) =
+        sa_gen::white_noise(xa.len(), (pw * 10f64.powf(-4.5)).sqrt(), true, 5)
+    else {
+        unreachable!()
+    };
+    let v: Vec<Complex32> = (0..xa.len())
+        .map(|i| if i < 2000 * SPS { nz[i] } else { xa[i] + nz[i] })
+        .collect();
+    let c = Signal::new(Samples::Complex(v.into()), SR, "lead-in");
+    let on = eq_run(&c);
+    let off = demod(&c, &params(ConstellationKind::Psk, 4, FC_IQ, Some(0.35)));
+    let (m_on, m_off) = (mer(&on, 2600, 4000), mer(&off, 2600, 4000));
+    println!(
+        "multipath: LMS from {lms:?}; clean: MER 600…2000 into the burst {m_on:.1} (off {m_off:.1})"
+    );
+    let mut fails = Vec::new();
+    if !lms.is_some_and(|n| n <= 3000) {
+        fails.push(format!("multipath: LMS from {lms:?} (burst at 2000)"));
+    }
+    if m_on < m_off - 3.0 {
+        fails.push(format!(
+            "clean: MER {m_on:.1} vs {m_off:.1} without the equalizer"
+        ));
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
