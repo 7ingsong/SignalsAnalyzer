@@ -380,10 +380,9 @@ fn taps_mu_edits_and_unavailable_mode() {
 }
 
 /// Sessions: damaged values in range of their JSON type are sanitized on restore (odd taps
-/// 3…63, μ in (0, 1]); missing fields take the defaults. Values of the wrong type cannot be
-/// read as a `PpState`: the app then restores the window with its defaults (session.rs
-/// `from_value` → `None`); a μ that is NaN in memory is written as `null` and is lost the
-/// same way.
+/// 3…63, μ in (0, 1]); missing fields take the defaults. A setting with a value of the wrong
+/// type falls back to the equalizer defaults (off) on its own; the rest of the window state is
+/// kept. A μ that is NaN in memory is written as `null` and is handled the same way.
 #[test]
 fn session_with_damaged_equalizer_values() {
     let mut w = win();
@@ -435,7 +434,7 @@ fn session_with_damaged_equalizer_values() {
         assert_eq!((p.taps, p.mu), want, "{eq}");
         p.check().unwrap_or_else(|m| panic!("{eq}: {m}"));
     }
-    // Wrong types: the state is not read (the app falls back to a default window).
+    // Wrong types: the state is read, the equalizer setting alone falls back to its defaults.
     for eq in [
         json!(null),
         json!("on"),
@@ -445,11 +444,13 @@ fn session_with_damaged_equalizer_values() {
         json!({"enabled": true, "taps": 11, "mu": null}),
         json!({"enabled": "yes", "taps": 11, "mu": 0.05}),
     ] {
-        assert!(restored(eq.clone()).is_none(), "{eq} was read");
+        let p = restored(eq.clone()).unwrap_or_else(|| panic!("{eq} not read"));
+        assert_eq!(p, EqParams::default(), "{eq}");
     }
-    // NaN μ in memory → `null` in the JSON → the state is not read back.
+    // NaN μ in memory → `null` in the JSON → read back with the equalizer defaults.
     w.params.eq.mu = f64::NAN;
     let v = serde_json::to_value(w.session_state()).unwrap();
     assert!(v["params"]["eq"]["mu"].is_null());
-    assert!(serde_json::from_value::<PpState>(v).is_err());
+    let st: PpState = serde_json::from_value(v).unwrap();
+    assert_eq!(st.params.eq, EqParams::default());
 }

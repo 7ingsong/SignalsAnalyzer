@@ -169,6 +169,18 @@ fn eq_errors_and_warnings() {
         let o = run(&args);
         assert!(!o.status.success(), "{extra:?} accepted");
     }
+    // Negative values reach the range check (not clap's "unexpected argument").
+    for (extra, msg) in [
+        (&["--eq", "--eq-mu", "-0.01"][..], "μ must be in"),
+        (&["--eq", "--eq-taps", "-3"][..], "Taps must be odd"),
+    ] {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        let o = run(&args);
+        assert!(!o.status.success(), "{extra:?} accepted");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(msg), "{extra:?}: {err}");
+    }
     // n-Ary 1 / OQPSK: runs without the equalizer, with a warning.
     for extra in [&["--n-ary", "1"][..], &["--offset", "on"][..]] {
         let mut args = base.to_vec();

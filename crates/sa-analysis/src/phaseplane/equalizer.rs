@@ -30,8 +30,11 @@
 //! runs without it and says so in its warnings.
 //!
 //! # Adaptation
-//! Normalized step `w_i ← w_i − μ·e·x*_{k−i} / (‖x‖² + ε)` (NLMS; time constant about
-//! `Taps/μ` symbols, stable for μ < 2; `μ` is limited to (0, 1]):
+//! Normalized step `w_i ← w_i − μ·e·x*_{k−i} / (‖x‖² + ε)` (NLMS, stable for μ < 2; `μ` is
+//! limited to (0, 1]). `Taps/μ` symbols is only the fastest mode's time constant: on coloured
+//! (multipath) input the slow modes take far longer and long filters converge much more
+//! slowly (tester, 40 000 symbols at μ 0.02 on a min-phase channel: 21 taps 26.7 dB, 63 taps
+//! 18 dB); 11–21 taps suit most records:
 //! 1. **CMA** (blind, from the centre tap): `e = y·(|y|² − R₂)`, `R₂ = E|a|⁴/E|a|²`.
 //! 2. **DD-LMS** once converged: the decision-directed MER of the last ≈ 256 symbols
 //!    ([`EQ_MER_WINDOW`]) reaches [`Equalizer::switch_db`], the larger of
@@ -54,8 +57,13 @@
 //! 10 dB of MER (measured ≈ 15.5 dB, to ≈ 23 dB), end in LMS (QPSK after ≈ 255 symbols,
 //! QAM-16 ≈ 1800), the combined response `h ⊛ w` has its inter-symbol energy ≤ −20 dB
 //! (measured −26 dB) and the taps match the channel's truncated zero-forcing inverse
-//! (|cos| ≥ 0.95); on a clean signal the loss is below 0.5 dB (measured < 0.05 dB). With
-//! more taps the settling time grows (Taps/μ): 63 taps need ≈ 30 000 symbols at μ 0.02.
+//! (|cos| ≥ 0.95); on a clean signal the loss is below 0.5 dB (measured < 0.05 dB). Longer
+//! filters converge much more slowly (see above).
+//!
+//! # Fades
+//! [`FadeGuard`]: during a fade (raw strobe power 20 dB under its long-term level) the input
+//! AGC is frozen and the taps are held, so the next burst is equalized at once (tested on
+//! fades of 100…3000 symbols, 25…40 dB deep, and on digital silence).
 
 use std::collections::VecDeque;
 
@@ -84,6 +92,17 @@ pub const EQ_FALLBACK_DB: f64 = 3.0;
 /// Strobes at the start (and after NonStop AutoReset) without adaptation, while the input
 /// AGC settles.
 pub const EQ_WARMUP: usize = 64;
+/// Fade guard: a fade starts when the short-term raw strobe power drops this far below the
+/// long-term reference (20 dB) …
+pub const EQ_FADE_ENTER: f64 = 0.01;
+/// … and ends when it is back within this (10 dB).
+pub const EQ_FADE_LEAVE: f64 = 0.1;
+/// Strobes of the short-term power average of the fade guard.
+pub const EQ_FADE_SHORT: f64 = 4.0;
+/// Strobes of the long-term reference power (and of its first mean).
+pub const EQ_FADE_REF: f64 = 1024.0;
+/// A fade longer than this many strobes is taken as a new level (the reference follows).
+pub const EQ_FADE_MAX: usize = 8192;
 /// Outlier guard: no adaptation while a strobe in the delay line has more than this times
 /// the running mean input power (20 dB), or the line's mean power is this much below it.
 pub const EQ_OUTLIER: f64 = 100.0;
@@ -149,6 +168,19 @@ impl EqParams {
         let n = n.clamp(EQ_TAPS_MIN, EQ_TAPS_MAX);
         if n.is_multiple_of(2) { n + 1 } else { n }
     }
+}
+
+/// Lenient deserializer of [`EqParams`] (sessions): if the equalizer setting has a field of
+/// the wrong type (`"taps": "x"`, `"mu": null`, a NaN μ saved as `null`) or is not an object,
+/// the whole setting takes its defaults (off), so a damaged equalizer setting never loses the
+/// rest of the window's state. Missing fields take their defaults; range errors are left to
+/// the restore (odd taps, μ clamped).
+pub fn deserialize_lenient<'de, D>(d: D) -> Result<EqParams, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Adaptation mode.
@@ -239,6 +271,8 @@ pub(crate) struct EqTap {
     /// A strobe of the record (not the zeros of an empty line or of the end-of-pass
     /// padding).
     pub real: bool,
+    /// Taken during a fade ([`FadeGuard`]): no adaptation while it is in the line.
+    pub faded: bool,
 }
 
 /// Streaming equalizer state (see the module docs).
@@ -397,7 +431,7 @@ impl Equalizer {
     /// Shift a new strobe in (index 0 is the newest).
     pub(crate) fn push(&mut self, tap: EqTap) {
         let p = tap.x.norm_sqr();
-        if tap.real && !tap.silent && p.is_finite() && p > 0.0 {
+        if tap.real && !tap.silent && !tap.faded && p.is_finite() && p > 0.0 {
             self.warm += 1;
             if self.warm <= EQ_WARMUP {
                 // The mean over the warm-up, then a running mean without the outliers.
@@ -444,6 +478,10 @@ impl Equalizer {
         // Warm-up: the input AGC (and its power watchdog) settles first; CMA's error grows
         // with the cube of the level, so a level far from 1 would throw the taps away.
         if self.warm < EQ_WARMUP {
+            return false;
+        }
+        // Fade guard: hold while a strobe of a fade is in the line.
+        if self.line.iter().any(|t| t.faded) {
             return false;
         }
         let p: f64 = self.line.iter().map(|t| t.x.norm_sqr()).sum();
@@ -502,6 +540,70 @@ impl Equalizer {
             _ => {}
         }
         false
+    }
+}
+
+/// Fade guard of the equalizer (P-46). The input AGC (and its power watchdog) would bring
+/// the noise of a fade to unit power within ≈ 32 symbols; the equalizer would then adapt on
+/// noise and the returning burst would hit the raised gain. The guard compares the short-term
+/// power of the *raw* strobes (before the AGC) with a slow long-term reference that does not
+/// follow fades or impulses; during a fade the AGC is frozen (the gain stays the burst's), the
+/// taps and the outlier guard's running power are held, so the next burst is equalized at
+/// once. Hysteresis: in at −20 dB, out at −10 dB; a fade longer than [`EQ_FADE_MAX`] strobes
+/// is a new level (the reference re-anchors and the AGC follows).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FadeGuard {
+    refp: Option<f64>,
+    n: usize,
+    sum: f64,
+    short: Option<f64>,
+    held: usize,
+    fading: bool,
+}
+
+impl FadeGuard {
+    /// In a fade now.
+    pub fn fading(&self) -> bool {
+        self.fading
+    }
+
+    /// Add the raw power of an active strobe; returns `true` when the fade state changed.
+    pub fn update(&mut self, p: f64) -> bool {
+        if !(p.is_finite() && p >= 0.0) {
+            return false;
+        }
+        let short = match self.short {
+            Some(v) => v + (p - v) / EQ_FADE_SHORT,
+            None => p,
+        };
+        self.short = Some(short);
+        let Some(r) = self.refp else {
+            // The first reference: the mean of the first strobes.
+            self.n += 1;
+            self.sum += p;
+            if self.n >= EQ_FADE_REF as usize / 16 {
+                self.refp = Some(self.sum / self.n as f64);
+            }
+            return false;
+        };
+        let was = self.fading;
+        if self.fading {
+            self.held += 1;
+            if short > EQ_FADE_LEAVE * r {
+                self.fading = false;
+            } else if self.held >= EQ_FADE_MAX {
+                // A new level: follow it.
+                self.refp = Some(short.max(1e-300));
+                self.fading = false;
+            }
+        } else if short < EQ_FADE_ENTER * r {
+            self.fading = true;
+            self.held = 0;
+        }
+        if !self.fading && p <= EQ_OUTLIER * r && short >= EQ_FADE_LEAVE * r {
+            self.refp = Some(r + (p - r) / EQ_FADE_REF);
+        }
+        was != self.fading
     }
 }
 
@@ -599,6 +701,89 @@ mod tests {
         // A disabled equalizer is never checked.
         p.enabled = false;
         assert!(p.check().is_ok());
+    }
+
+    /// A damaged session equalizer setting falls back to its defaults as a whole; the rest of
+    /// the parameters stay; missing fields take their defaults.
+    #[test]
+    fn lenient_session_values() {
+        use crate::phaseplane::DemodParams;
+        let base = serde_json::to_value(DemodParams {
+            br: 2400.0,
+            ..DemodParams::default()
+        })
+        .unwrap();
+        for (eq, want) in [
+            (
+                serde_json::json!({"enabled": true, "taps": "x", "mu": null}),
+                EqParams::default(),
+            ),
+            (
+                serde_json::json!({"enabled": "yes", "taps": 21, "mu": 0.05}),
+                EqParams::default(),
+            ),
+            (
+                serde_json::json!({"enabled": true, "taps": 22}),
+                EqParams {
+                    enabled: true,
+                    taps: 22,
+                    ..EqParams::default()
+                },
+            ),
+            (serde_json::json!(5), EqParams::default()),
+            (serde_json::json!(null), EqParams::default()),
+            (
+                serde_json::json!({"taps": -3, "mu": "0.1"}),
+                EqParams::default(),
+            ),
+        ] {
+            let mut v = base.clone();
+            v["eq"] = eq.clone();
+            let p: DemodParams = serde_json::from_value(v).unwrap_or_else(|e| panic!("{eq}: {e}"));
+            assert_eq!(p.eq, want, "{eq}");
+            assert_eq!(p.br, 2400.0);
+        }
+    }
+
+    /// Fade guard: a fade is found 20 dB down and left 10 dB down; noise spikes in the fade do
+    /// not end it; impulses do not raise the reference; a lasting new level is followed.
+    #[test]
+    fn fade_guard_states() {
+        let mut g = FadeGuard::default();
+        for _ in 0..200 {
+            assert!(!g.update(1.0));
+        }
+        // An impulse: no fade, the reference stays.
+        g.update(1e6);
+        for _ in 0..100 {
+            g.update(1.0);
+        }
+        assert!(!g.fading());
+        // A fade to −30 dB: in within a few strobes.
+        let mut n = 0;
+        while !g.fading() {
+            g.update(1e-3);
+            n += 1;
+            assert!(n < 20, "{n}");
+        }
+        // A noise spike of −12 dB does not end it, the signal does.
+        for _ in 0..3 {
+            g.update(0.06);
+        }
+        assert!(g.fading());
+        for _ in 0..10 {
+            g.update(1.0);
+        }
+        assert!(!g.fading());
+        // A new level 30 dB down for good: followed after EQ_FADE_MAX strobes.
+        for _ in 0..EQ_FADE_MAX + 100 {
+            g.update(1e-3);
+        }
+        assert!(!g.fading());
+        for _ in 0..100 {
+            g.update(1e-3);
+        }
+        assert!(!g.fading());
     }
 
     #[test]

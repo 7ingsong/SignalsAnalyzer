@@ -110,7 +110,8 @@ impl PhasePlaneWin {
                         .max_decimals(4),
                 )
                 .on_hover_text(
-                    "Step size μ (normalized LMS): the taps settle in about Taps/μ symbols; \
+                    "Step size μ (normalized LMS): larger is faster but noisier; longer filters \
+                     converge much more slowly, 11–21 taps suit most records; \
                      too large a μ diverges (the taps are reset and the count is shown)",
                 )
                 .changed()

@@ -2300,7 +2300,12 @@ impl SaApp {
                 "rrc" => w.params.rrc = num.filter(|a| *a > 0.0),
                 "clock" => w.params.clock_recovery = v != "0" && v != "off",
                 // The adaptive equalizer (P-46).
-                "eq" => w.params.eq.enabled = v != "0" && v != "off",
+                "eq" => {
+                    w.params.eq.enabled = !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                }
                 "eq_taps" => {
                     if let Some(n) = num.filter(|n| n.is_finite() && *n >= 0.0) {
                         w.params.eq.taps = sa_analysis::phaseplane::EqParams::odd_taps(n as u32);

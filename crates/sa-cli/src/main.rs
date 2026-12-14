@@ -278,10 +278,11 @@ struct DemodArgs {
     #[arg(long)]
     eq: bool,
     /// Equalizer taps (odd, 3…63).
-    #[arg(long = "eq-taps", value_name = "N", requires = "eq", default_value_t = sa_analysis::phaseplane::equalizer::EQ_TAPS_DEFAULT)]
-    eq_taps: u32,
-    /// Equalizer step size μ (normalized LMS, (0, 1]; time constant ≈ taps/μ symbols).
-    #[arg(long = "eq-mu", value_name = "X", requires = "eq", default_value_t = sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT)]
+    #[arg(long = "eq-taps", value_name = "N", requires = "eq", allow_negative_numbers = true, default_value_t = sa_analysis::phaseplane::equalizer::EQ_TAPS_DEFAULT as i64)]
+    eq_taps: i64,
+    /// Equalizer step size μ (normalized LMS, (0, 1]); longer filters converge much more
+    /// slowly, 11–21 taps suit most records.
+    #[arg(long = "eq-mu", value_name = "X", requires = "eq", allow_negative_numbers = true, default_value_t = sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT)]
     eq_mu: f64,
     /// Print the result as JSON.
     #[arg(long)]
@@ -1838,7 +1839,15 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         trajectory_symbols: 0,
         eq: phaseplane::EqParams {
             enabled: a.eq,
-            taps: a.eq_taps,
+            // Out of range (also negative): the range message of `check`.
+            taps: u32::try_from(a.eq_taps).map_err(|_| {
+                anyhow::anyhow!(
+                    "--eq-taps: Equalizer Taps must be odd, {}…{} (got {})",
+                    phaseplane::equalizer::EQ_TAPS_MIN,
+                    phaseplane::equalizer::EQ_TAPS_MAX,
+                    a.eq_taps
+                )
+            })?,
             mu: a.eq_mu,
         },
         ..DemodParams::default()

@@ -229,7 +229,9 @@ pub struct DemodParams {
     pub max_symbols: usize,
     /// Symbols with a stored trajectory (8 points each).
     pub trajectory_symbols: usize,
-    /// Adaptive equalizer (P-35 stage 1, P-46; [`equalizer`]); off in older sessions.
+    /// Adaptive equalizer (P-35 stage 1, P-46; [`equalizer`]); off in older sessions, and a
+    /// damaged value falls back to the defaults on its own ([`equalizer::deserialize_lenient`]).
+    #[serde(deserialize_with = "equalizer::deserialize_lenient")]
     pub eq: EqParams,
 }
 
@@ -1019,6 +1021,8 @@ pub struct SymbolSync {
     /// Stored symbol of the first switch to LMS and of the last divergence reset.
     eq_lms_from: Option<usize>,
     eq_last_reset: Option<usize>,
+    /// Fade guard of the equalizer's input.
+    eq_fade: equalizer::FadeGuard,
 }
 
 impl SymbolSync {
@@ -1083,6 +1087,7 @@ impl SymbolSync {
             eq_every: equalizer::EQ_SNAPSHOT_EVERY,
             eq_lms_from: None,
             eq_last_reset: None,
+            eq_fade: equalizer::FadeGuard::default(),
         };
         s.reset_loops();
         s
@@ -1131,6 +1136,7 @@ impl SymbolSync {
         if let Some(e) = &mut self.eq {
             e.reset();
         }
+        self.eq_fade = equalizer::FadeGuard::default();
     }
 
     /// Start a new pass over the fragment (buffer cleared; loops reset if NonStop).
@@ -1804,6 +1810,13 @@ impl SymbolSync {
         let g = self.gain;
         let c64 = |v: Complex32| C64::new(f64::from(v.re) * g, f64::from(v.im) * g);
         let (x, xm) = (c64(s), c64(m));
+        // Fade guard on the raw strobe power: the AGC watchdog is restarted at both edges of
+        // a fade, so the strobes of the fade's edges do not set the gain.
+        if !silent && self.eq_fade.update(f64::from(s.norm_sqr())) {
+            self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
+            self.power_n = 0;
+        }
+        let faded = self.eq_fade.fading();
         let Some(eq) = self.eq.as_mut() else {
             // Not reached (dispatched only with the equalizer on): move on.
             return self.advance(t, s, Complex32::new(0.0, 0.0), 0.0);
@@ -1815,6 +1828,7 @@ impl SymbolSync {
             t,
             e_t: 0.0,
             real: true,
+            faded,
         });
         let d = eq.delay();
         if eq.entry(d).is_some_and(|e| e.real) {
@@ -1822,8 +1836,9 @@ impl SymbolSync {
         }
         // Input power AGC, slowed down: the per-symbol power of QAM (and of ISI) varies with
         // the data and would jitter the gain; the equalizer owns the output gain.
+        // Frozen during a fade (the gain stays the burst's).
         let p = x.norm_sqr();
-        self.agc_update(equalizer::EQ_AGC_SLOW * (1.0 - p), p, silent);
+        self.agc_update(equalizer::EQ_AGC_SLOW * (1.0 - p), p, silent || faded);
         let rot = self.rotor(self.theta);
         let mq = Complex32::new(0.0, 0.0);
         let (e_t, v) = self.clock_update((s, m, mq), rot, silent);
