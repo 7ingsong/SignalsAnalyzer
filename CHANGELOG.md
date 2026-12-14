@@ -2,6 +2,11 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Classifier: X^N lines off the band centre are no PSK carrier** (K-4). The classifier confirmed a PSK whenever ADP's Br agreed with X^N's, even when X^N's "carrier" was not on the centre of the signal. C4FM at 24 kHz (AOF cannot resolve its tones at 5 samples per symbol) was a confident QPSK 0.65: its ±π/4 / ±3π/4 phase steps put the X⁴ lines at 4·Fc ± Br/2, a "carrier" Br/8 off. A π/4-DQPSK at 0–4 dB with an RRC pulse was a confident QAM 0.60 from the same weak line, and an MFSK-4 with h = ½ at 0 dB a confident BPSK 0.65 from an X² line on a tone (Br/4 off). An X^N carrier 0.09·Br or more from the centre the X^N tool measured now confirms no PSK and is no QAM evidence. The X⁴ line pair of a π/4 rotation (the sideline towards the centre as strong as the line) is reported as **π/4-DQPSK** with the carrier at the centre, and a comb of X⁴ lines with a constant envelope as an **MFSK-4** guess with the C4FM tones (±Br/8, ±3·Br/8).
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

@@ -250,6 +250,15 @@ pub struct XnSummary {
     pub tone_only: bool,
     /// Br of the result, Bd.
     pub br: Option<f64>,
+    /// Band centre the chosen order used (Hz): the clock feature's centre when
+    /// `centre_clock`, else the spectral centroid.
+    pub centre: Option<f64>,
+    /// `centre` is the clock feature's (robust against a tilted channel).
+    pub centre_clock: bool,
+    /// Prominence (dB) of the chosen line of `z^N` over its local floor.
+    pub line_db: Option<f64>,
+    /// Prominence (dB) of `z^N` at the chosen line's sidelines `N·Fc − Br` and `N·Fc + Br`.
+    pub sides_db: Option<(f64, f64)>,
     /// The tool's one-line verdict.
     pub verdict: String,
     /// Seconds analysed.
@@ -790,7 +799,13 @@ pub fn classify(
         });
         tools.harmonics = x.map(|a| {
             let n = a.result.as_ref().map_or(2, |r| r.n).max(1);
+            let chosen_order = a.orders.iter().find(|o| Some(o.n) == a.order);
+            let chosen_line = chosen_order.and_then(|o| o.candidates.iter().find(|c| c.chosen));
             XnSummary {
+                centre: chosen_order.and_then(|o| o.centre),
+                centre_clock: chosen_order.is_some_and(|o| o.centre_clock),
+                line_db: chosen_line.map(|c| c.prominence_db),
+                sides_db: chosen_line.and_then(|c| c.side_db),
                 n_ary: a.n_ary,
                 order: a.order,
                 carrier: a.carrier,

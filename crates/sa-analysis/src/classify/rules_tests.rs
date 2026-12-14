@@ -74,6 +74,10 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         fsk_like: None,
         tone_only: false,
         br: Some(1200.0),
+        centre: None,
+        centre_clock: false,
+        line_db: None,
+        sides_db: None,
         verdict: String::new(),
         seconds: 8.0,
     }
@@ -828,4 +832,114 @@ fn msk_with_under_measured_aof_h_stays_confirmed() {
     let r = top(&feats(), &t);
     assert_eq!(r.class, SignalClass::Msk, "{r:?}");
     assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// An X^N n-Ary line with its centre and sidelines (Br 2400, centre 3000 Hz).
+fn line_at(n: u32, carrier: f64, conf: &'static str, sides: (f64, f64)) -> XnSummary {
+    XnSummary {
+        carrier: Some(carrier),
+        confidence: Some(conf),
+        br: Some(2400.0),
+        centre: Some(3000.0),
+        centre_clock: true,
+        line_db: Some(27.0),
+        sides_db: Some(sides),
+        ..xn(Some(n), false)
+    }
+}
+
+/// K-4 (review before K-5): an X^N carrier at least 0.09·Br from the band centre confirms no
+/// PSK; on the centre the PSK stays confirmed.
+#[test]
+fn off_centre_xn_line_confirms_no_psk() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.2;
+    let t = |fc: f64| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(2, fc, "high", (20.0, 20.0))),
+        ..Tools::default()
+    };
+    let r = top(&f, &t(3000.0 + 0.02 * 2400.0));
+    assert_eq!((r.class, r.label.as_str()), (SignalClass::Psk, "BPSK"));
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // Br/4 off (an MFSK-4 with h = ½): a guess.
+    let (ranked, _) = decide(&f, &t(3000.0 + 0.25 * 2400.0));
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+        assert!(
+            r.evidence
+                .iter()
+                .any(|e| e.contains("from the band centre")),
+            "{r:?}"
+        );
+    }
+}
+
+/// π/4 rotation: an X⁴ line Br/8 off the centre with the sideline towards the centre as
+/// strong as the line and the outer one ≥ 6 dB weaker is π/4-DQPSK (confirmed by ADP), with
+/// the carrier at the centre; as a "weak line: probably QAM" it is no QAM.
+#[test]
+fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.2;
+    for (fc, sides) in [(3300.0, (25.0, 15.0)), (2700.0, (15.0, 26.0))] {
+        for qam_hint in [false, true] {
+            let t = Tools {
+                adp: Some(adp(Some(2400.0), 1.0)),
+                harmonics: Some(XnSummary {
+                    qam_hint,
+                    ..line_at(4, fc, "low", sides)
+                }),
+                ..Tools::default()
+            };
+            let (ranked, params) = decide(&f, &t);
+            let what = format!("fc {fc} qam {qam_hint}: {ranked:?}");
+            assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
+            assert_eq!(ranked[0].label, "π/4-DQPSK", "{what}");
+            assert!(ranked[0].confidence > GUESS_CAP, "{what}");
+            assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
+            assert_eq!(params.carrier, Some(3000.0), "{what}");
+        }
+    }
+    // The sideline away from the centre is the strong one: no π/4 pair, a guess.
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(4, 3300.0, "medium", (15.0, 25.0))),
+        ..Tools::default()
+    };
+    let r = top(&f, &t);
+    assert_ne!(r.label, "π/4-DQPSK", "{r:?}");
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+}
+
+/// A comb of X⁴ lines Br apart (both sidelines as strong as the line) Br/8 off the centre with
+/// a constant envelope is a 4-level CPFSK with h = ¼ (C4FM): the PSK is damped and capped,
+/// MFSK-4 is the (capped) answer with the C4FM tones.
+#[test]
+fn pi4_comb_with_constant_envelope_is_an_mfsk4_guess() {
+    let f = feats();
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(4, 3300.0, "medium", (26.0, 27.5))),
+        aof: Some(aof(&[3150.0])),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert_eq!(ranked[0].label, "MFSK-4", "{ranked:?}");
+    for r in &ranked {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(params.tone_count, Some(4));
+    assert_eq!(params.tones, vec![2100.0, 2700.0, 3300.0, 3900.0]);
+    assert_eq!(params.spacing_hz, Some(600.0));
+    assert_eq!(params.carrier, Some(3000.0));
+    // A varying envelope: no MFSK-4 from the comb.
+    let mut f2 = f.clone();
+    f2.kurtosis_corrected = 1.3;
+    let (ranked, _) = decide(&f2, &t);
+    assert!(
+        ranked.iter().all(|r| r.class != SignalClass::Mfsk),
+        "{ranked:?}"
+    );
 }
