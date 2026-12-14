@@ -1021,8 +1021,8 @@ the same graph and prints the BR or carrier a click on the line gives.
 
 **Displays.** Points (density heatmap), Transitions, Trajectory, Angles (with histogram and
 peak list), Eye (I and Q); Absolute or Relative; Start / Break, Points... (tail length),
-Contrast and Clear. The **Clock phase** slider is the strobe timing in symbols (the only
-timing with Synch BR off).
+Contrast and Clear. The **Delay** slider is the sampling instant within the symbol (clock
+phase, in symbols; the only timing with Synch BR off).
 
 **Run control and good segments.** As in SA, a Start run (with Life) can be slowed down,
 paused and restricted to a good part of the record:

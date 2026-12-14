@@ -1,9 +1,9 @@
 //! Run control and segment quality of the PhasePlane window (P-40…P-44, GitHub #25 stage 2).
 //!
 //! * **Speed** (P-40): the slider under `Contrast` sets how fast a `Start` run with `Life`
-//!   advances, in symbols per second (1 … 10⁶, logarithmic: slow motion at the left, SA's
-//!   `Delay`); its right end (`max`) shows the whole run at once. The clock-phase slider that
-//!   used to be labelled `Delay` is `Clock phase` (same field, sessions unchanged).
+//!   advances, in symbols per second (1 … 10⁶, logarithmic: slow motion at the left); its
+//!   right end (`max`) shows the whole run at once. The `Delay` slider stays the sampling
+//!   instant within the symbol (clock phase, `timing_offset`).
 //! * **Pause / Resume** (P-41): holds the playback of a run where it is — the constellation,
 //!   the tracked Carrier / BR in the fields (the loops' state at that symbol, recorded by the
 //!   demodulator) and the position stay; `Resume` goes on from there. The position of a run
@@ -90,7 +90,7 @@ impl PhasePlaneWin {
                         .show_value(false),
                 )
                 .on_hover_text(
-                    "Run speed (SA's Delay, slow motion): symbols per second of a Start run \
+                    "Run speed (slow motion of the run): symbols per second of a Start run \
                      with Life; the right end shows the whole run at once",
                 )
                 .changed()

@@ -28,7 +28,7 @@
 //! `NonStop` / `RRC filter` + α │ `PLL` Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
 //! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode); then S/N with `Offset mode
 //! detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the sliders `Trimming` /
-//! `Clock phase` / `Points...` / `Contrast` / `Speed` (P-40), progress with the position of
+//! `Delay` (clock phase) / `Points...` / `Contrast` / `Speed` (P-40), progress with the position of
 //! the run (P-41); buttons `Start` (`Break` while running), `Pause` / `Resume` (P-41),
 //! `Clear`, `Mark segment` (P-42), `Run segment` (P-43), `LoadFile`. Under it the quality
 //! strip (P-44) with `Quality`, `Best` and `Whole` ([`run_ctl`]). Status bar: `F = …`, Br,
@@ -2396,10 +2396,10 @@ impl PhasePlaneWin {
                     egui::Slider::new(&mut self.params.timing_offset, -1.0..=1.0).show_value(false),
                 )
                 .on_hover_text(
-                    "Clock phase: the strobe timing in symbols (the only timing without Synch \
-                     BR)",
+                    "Delay: the sampling instant within the symbol (clock phase), in symbols \
+                     (the only timing without Synch BR)",
                 );
-                ui.label(format!("Clock phase {:.3}", self.params.timing_offset));
+                ui.label(format!("Delay {:.3}", self.params.timing_offset));
             });
             ui.horizontal(|ui| {
                 ui.add(
