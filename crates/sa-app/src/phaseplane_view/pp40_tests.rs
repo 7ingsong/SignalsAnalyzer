@@ -91,6 +91,32 @@ fn frame_with(
     acts
 }
 
+/// A double-click at `pos` (two press / release pairs 0.05 s apart); the actions.
+fn double_click(
+    h: &mut Harness,
+    w: &mut PhasePlaneWin,
+    s: &sa_core::Signal,
+    pos: Pos2,
+) -> Vec<PpAction> {
+    let mut acts = frame_with(h, w, s, vec![Event::PointerMoved(pos)]);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            acts.extend(frame_with(
+                h,
+                w,
+                s,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            ));
+        }
+    }
+    acts
+}
+
 fn markers(acts: &[PpAction]) -> Vec<(usize, usize)> {
     acts.iter()
         .filter_map(|a| match a {
@@ -300,7 +326,8 @@ fn quality_strip_selects_the_good_half() {
     let blk = len / c.blocks.len();
     assert!(a <= blk && b.abs_diff(half) <= blk, "{a} {b}");
 
-    // The drawn strip: a click on a block, a drag over blocks.
+    // The drawn strip: a click (no markers, P-45), a double-click on a block, a drag over
+    // blocks.
     let _ = frame(&mut h, &mut w, &s);
     let r = w.q_rect;
     assert!(r.width() > 300.0 && r.height() > 30.0, "{r:?}");
@@ -314,11 +341,13 @@ fn quality_strip_selects_the_good_half() {
             acts.extend(w.ui(ui, &SignalParams::default(), &[]));
         },
     );
+    assert!(markers(&acts).is_empty(), "{acts:?}");
+    run_jobs(&mut w, &s, &acts);
+    let acts = double_click(&mut h, &mut w, &s, Pos2::new(x_at(0.25), y));
     let m = markers(&acts);
     assert_eq!(m.len(), 1, "{acts:?}");
     let i = c.block_at(len / 4).unwrap();
     assert_eq!(m[0], (c.blocks[i].start, c.blocks[i].end));
-    run_jobs(&mut w, &s, &acts);
     // Drag from 10 % to 40 %.
     let press = |pressed: bool, x: f32| Event::PointerButton {
         pos: Pos2::new(x, y),
@@ -445,4 +474,150 @@ fn no_stale_position_and_selection_staleness() {
     assert!(!w.quality_stale());
     w.sel = Selection::default().with_time(0, 20_000);
     assert!(w.quality_stale());
+}
+
+/// P-45: the strip frames the upper graph's window; it follows the time bar and `Blocks`;
+/// a click on the strip moves the window there (a new live graph is asked for, no markers
+/// change); a drag still sets the markers.
+#[test]
+fn quality_strip_and_the_upper_graph_window_are_linked() {
+    let len = 120_000;
+    let s = bpsk(len, 25.0, 3.0);
+    let mut w = win();
+    w.isd.params.blocks = 10; // 5120 samples
+    let mut h = Harness::new();
+    // The live graph is computed (as the app does); the rest as run_jobs.
+    let live = |w: &mut PhasePlaneWin, acts: &[PpAction]| {
+        for a in acts {
+            if let PpAction::Preview(p) = a {
+                let v =
+                    sa_analysis::isd_view::compute(&s, &w.sel, p, &sa_dsp::no_progress).unwrap();
+                w.set_preview(v);
+            }
+        }
+        let rest: Vec<PpAction> = acts
+            .iter()
+            .filter(|a| !matches!(a, PpAction::Preview(_)))
+            .cloned()
+            .collect();
+        run_jobs(w, &s, &rest);
+    };
+    let step = |h: &mut Harness, w: &mut PhasePlaneWin, ev: Vec<Event>| {
+        let mut acts = Vec::new();
+        h.frame(ev, &mut |ui| {
+            acts.extend(w.ui(ui, &SignalParams::default(), &[]))
+        });
+        live(w, &acts);
+        acts
+    };
+    let _ = step(&mut h, &mut w, Vec::new());
+    assert!(w.preview.is_some());
+    // No curve: no frame.
+    assert_eq!(w.quality_frame(), None);
+    let mut acts = Vec::new();
+    w.request_quality(&mut acts);
+    run_jobs(&mut w, &s, &acts);
+    assert_eq!(w.upper_window(), Some((0, 5120)));
+    assert_eq!(w.quality_frame(), Some((0, 5120)));
+    // The time bar (or anything that moves the window) moves the frame; Blocks its width.
+    w.set_view_start(Some(30_000));
+    assert_eq!(w.quality_frame(), Some((30_000, 35_120)));
+    w.isd.params.blocks = 20;
+    assert_eq!(w.quality_frame(), Some((30_000, 40_240)));
+    w.set_view_start(Some(1_000_000));
+    assert_eq!(w.quality_frame(), Some((len - 10_240, len)));
+    w.set_view_start(Some(30_000));
+    let _ = step(&mut h, &mut w, Vec::new());
+
+    // A click at 75 % of the strip: the window is centred there, a live graph is asked for,
+    // the markers stay.
+    let r = w.q_rect;
+    let y = r.center().y;
+    let at = |f: f32| Pos2::new(r.left() + f * r.width(), y);
+    let mut acts = step(&mut h, &mut w, vec![Event::PointerMoved(at(0.75))]);
+    for pressed in [true, false] {
+        acts.extend(step(
+            &mut h,
+            &mut w,
+            vec![Event::PointerButton {
+                pos: at(0.75),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        ));
+    }
+    assert!(markers(&acts).is_empty(), "{acts:?}");
+    let centre = (len as f64 * 0.75) as usize;
+    let st = w.view_start().unwrap();
+    assert!(st.abs_diff(centre - 5120) <= 400, "{st}");
+    let pv: Vec<_> = acts
+        .iter()
+        .filter_map(|a| match a {
+            PpAction::Preview(p) => Some(p.start),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pv, vec![st], "{acts:?}");
+    assert_eq!(w.preview.as_ref().unwrap().window, (st, st + 10_240));
+    assert_eq!(w.quality_frame(), Some((st, st + 10_240)));
+    // At the end of the strip: clamped to the last full window.
+    let mut acts = step(&mut h, &mut w, vec![Event::PointerMoved(at(0.999))]);
+    for pressed in [true, false] {
+        acts.extend(step(
+            &mut h,
+            &mut w,
+            vec![Event::PointerButton {
+                pos: at(0.999),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        ));
+    }
+    assert!(markers(&acts).is_empty());
+    assert_eq!(w.quality_frame(), Some((len - 10_240, len)));
+    // The hover tells the gestures.
+    let _ = step(&mut h, &mut w, vec![Event::PointerMoved(at(0.3))]);
+    assert!(
+        w.hover
+            .contains("click: show here, double-click: mark block, drag: mark span")
+    );
+
+    // A double-click sets the markers to the block; a drag to the span.
+    let c = w.quality.clone().unwrap();
+    for _ in 0..4 {
+        let _ = step(&mut h, &mut w, Vec::new()); // past the double-click time
+    }
+    let acts = double_click(&mut h, &mut w, &s, at(0.3));
+    let i = c.block_at((len as f64 * 0.3) as usize).unwrap();
+    assert_eq!(markers(&acts), vec![(c.blocks[i].start, c.blocks[i].end)]);
+    for _ in 0..8 {
+        let _ = step(&mut h, &mut w, Vec::new());
+    }
+    let press = |pressed: bool, f: f32| Event::PointerButton {
+        pos: at(f),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let before = w.view_start();
+    let mut all = step(&mut h, &mut w, vec![Event::PointerMoved(at(0.1))]);
+    all.extend(step(&mut h, &mut w, vec![press(true, 0.1)]));
+    for f in [0.15, 0.2, 0.25] {
+        all.extend(step(&mut h, &mut w, vec![Event::PointerMoved(at(f))]));
+    }
+    all.extend(step(&mut h, &mut w, vec![press(false, 0.25)]));
+    let m = markers(&all);
+    assert_eq!(m.len(), 1, "{all:?}");
+    let want = c
+        .span(
+            c.block_at((len as f64 * 0.1) as usize).unwrap(),
+            c.block_at((len as f64 * 0.25) as usize).unwrap(),
+        )
+        .unwrap();
+    let blk = len / c.blocks.len();
+    assert!(m[0].0.abs_diff(want.0) <= blk && m[0].1.abs_diff(want.1) <= blk);
+    // A drag does not move the window.
+    assert_eq!(w.view_start(), before);
 }

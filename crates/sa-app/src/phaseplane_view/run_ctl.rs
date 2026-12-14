@@ -16,8 +16,12 @@
 //!   markers; `Whole` returns to the window's selection.
 //! * **Quality strip** (P-44): the relative S/N of every block along the window's selection
 //!   ([`sa_analysis::pp_quality`], a background job with the current settings, `Quality`).
-//!   Hover: the block's time and value; click on a block or drag over blocks: the V markers
-//!   are set to them; `Best`: to the longest good run.
+//!   Hover: the block's time and value; drag over blocks: the V markers are set to them,
+//!   double-click on a block: to that block; `Best`: to the longest good run.
+//! * **Strip ↔ upper graph** (P-45): the strip frames the time span of the upper graph's
+//!   window (`Blocks` × 512 samples where the time bar put it, P-37); a click on the strip
+//!   moves that window there (centred on the click, clamped to the range), which re-computes
+//!   the upper graph as the time bar does and moves the bar's handle.
 //!
 //! With the ISD corrector on (Corr-ON) the demodulation runs on the corrected signal: its
 //! symbols have no place in the record, so the position, `Mark segment` and `Run segment`
@@ -37,6 +41,8 @@ pub const SPEED_MIN: f64 = 1.0;
 pub const SPEED_MAX: f64 = 1.0e6;
 /// Height of the quality strip.
 pub const QSTRIP_H: f32 = 40.0;
+/// Colour of the upper graph's window on the quality strip (P-45).
+pub const WINDOW_FRAME: Color32 = Color32::from_rgb(140, 200, 255);
 /// `Best`: blocks within this much of the typical level of the best part
 /// ([`sa_analysis::pp_quality::QualityCurve::best_run`]).
 pub const BEST_DROP_DB: f64 = 3.0;
@@ -303,6 +309,53 @@ impl PhasePlaneWin {
         Some((s, e))
     }
 
+    /// The samples `[s, e)` of the upper graph's window (P-37: `Blocks` × 512 samples where
+    /// the time bar put it, clamped to the live graph's range); `None` without a live graph.
+    pub fn upper_window(&self) -> Option<(usize, usize)> {
+        let v = self
+            .preview
+            .as_ref()
+            .filter(|_| self.upper() != super::Upper::Signal)?;
+        let blocks = self
+            .isd
+            .params
+            .blocks
+            .clamp(1, sa_analysis::isd_view::MAX_BLOCKS);
+        Some(sa_analysis::isd_view::window_of(
+            v.range,
+            blocks,
+            self.view_start().unwrap_or(v.range.0),
+        ))
+    }
+
+    /// The frame of the upper graph's window on the quality strip (P-45): the window within
+    /// the curve's range; `None` without a curve, without a live graph or when they do not
+    /// overlap.
+    pub fn quality_frame(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.quality.as_ref()?.range;
+        let (s, e) = self.upper_window()?;
+        (e > a && s < b).then(|| (s.max(a), e.min(b)))
+    }
+
+    /// A click on the quality strip at sample `at` (P-45): the upper graph's window is
+    /// centred there (clamped to the range) and re-computed as after a time-bar move.
+    /// `false` without a live graph.
+    pub fn show_at(&mut self, at: usize) -> bool {
+        let Some((s, e)) = self.upper_window() else {
+            return false;
+        };
+        let range = self.preview.as_ref().map_or((s, e), |v| v.range);
+        let blocks = self
+            .isd
+            .params
+            .blocks
+            .clamp(1, sa_analysis::isd_view::MAX_BLOCKS);
+        let start = at.saturating_sub((e - s) / 2);
+        let (s, _) = sa_analysis::isd_view::window_of(range, blocks, start);
+        self.set_view_start(Some(s));
+        true
+    }
+
     /// `Best`: the V markers on the longest good run of the curve.
     pub fn select_best(&self, actions: &mut Vec<PpAction>) -> Option<(usize, usize)> {
         let (a, b) = self.quality.as_ref()?.best_run(BEST_DROP_DB)?;
@@ -465,6 +518,16 @@ impl PhasePlaneWin {
                 Color32::from_white_alpha(60),
             );
         }
+        // The upper graph's window (P-45).
+        if let Some(fr) = self.quality_frame() {
+            let (x0, x1) = span_x(fr);
+            p.rect_stroke(
+                Rect::from_x_y_ranges(x0..=x1.max(x0 + 2.0), rect.y_range().shrink(1.0)),
+                0.0,
+                Stroke::new(1.0, WINDOW_FRAME),
+                egui::StrokeKind::Inside,
+            );
+        }
         if let Some(pos) = self.play_position()
             && (a..=b).contains(&pos)
         {
@@ -493,7 +556,8 @@ impl PhasePlaneWin {
                 Color32::from_rgb(230, 150, 40)
             },
         );
-        // Hover: the block's time and value; click / drag: the V markers.
+        // Hover: the block's time and value; drag / double-click: the V markers; click: the
+        // upper graph's window (P-45).
         let sr = c.sample_rate.max(1e-9);
         let block_at = |x: f32| c.block_at(s_of(x));
         if let Some(h) = resp.hover_pos()
@@ -508,7 +572,8 @@ impl PhasePlaneWin {
                 "not locked"
             };
             self.hover = format!(
-                "{:.3}–{:.3} s   S/N {:.1} dB   {state}",
+                "{:.3}–{:.3} s   S/N {:.1} dB   {state}   (click: show here, double-click: \
+                 mark block, drag: mark span)",
                 q.start as f64 / sr,
                 q.end as f64 / sr,
                 q.db
@@ -533,11 +598,15 @@ impl PhasePlaneWin {
         {
             self.select_blocks(i0, i1, actions);
         }
-        if resp.clicked()
+        if resp.double_clicked()
             && let Some(pt) = resp.interact_pointer_pos()
             && let Some(i) = block_at(pt.x)
         {
             self.select_blocks(i, i, actions);
+        } else if resp.clicked()
+            && let Some(pt) = resp.interact_pointer_pos()
+        {
+            self.show_at(s_of(pt.x));
         }
     }
 }

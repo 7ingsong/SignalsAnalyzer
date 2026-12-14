@@ -1041,11 +1041,15 @@ paused and restricted to a good part of the record:
   background, the relative S/N of every block of the selection (about 300 blocks of at least
   256 symbols), each demodulated on its own with the current Carrier, BR, n-Ary, PLL, RRC and
   modes. Green: carrier locked; yellow: a constellation above the noise; red: near the noise;
-  grey: none found. Hover a block for its time and value; click a block or drag over several
-  to set the V markers to them; **Best** sets them to the longest run within 3 dB of the typical
+  grey: none found. Hover a block for its time and value; drag over several blocks to set
+  the V markers to them, or double-click a block to set them to that block; **Best** sets them to the longest run within 3 dB of the typical
   level of the best part (short dips are bridged). Then Run segment demodulates just that part. After changing a setting the strip says
   so until Quality is pressed again. `sa pp-quality FILE --fc HZ --br BD --n-ary N` prints the
   same curve with the best segment.
+  The strip frames (light blue) the time span the upper graph shows (`Blocks` × 512 samples
+  where the time bar put it); a single click on the strip moves the upper graph there
+  (centred on the click), as dragging the time bar would, and the frame follows the time bar
+  and the Blocks setting.
 
 With the ISD corrector on (Corr-ON) the run demodulates the corrected signal: the position,
 Mark segment and Run segment are off then.
