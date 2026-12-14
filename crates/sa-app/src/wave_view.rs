@@ -1551,6 +1551,9 @@ impl WaveView {
             if out.back {
                 self.vmw_mode = false;
             }
+            if out.multitone {
+                actions.push(ViewAction::Multitone);
+            }
             return actions;
         }
         self.vmw_mode = false;

@@ -24,6 +24,7 @@ mod info_overlay;
 mod loader;
 mod markers;
 mod mdi;
+mod multitone_view;
 mod ofdm_view;
 mod overview;
 mod phaseplane_view;

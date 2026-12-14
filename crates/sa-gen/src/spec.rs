@@ -9,7 +9,8 @@
 //! Signal kinds (GEN-1): PSK-N and QAM-16/32/64 with rectangular, RRC (α) or Gaussian (B·T)
 //! pulses (plus OQPSK, multipath, Doppler), π/4-DQPSK, MSK / GMSK (B·T), FSK / MFSK-N
 //! (shift, levels), GFSK (h, B·T), C4FM, OFDM with a cyclic prefix (N channels, spacing
-//! Fd/LU, Br = Fd/(LU+LG), pilots, service symbols, offset) and pseudo-OFDM, tones and noise;
+//! Fd/LU, Br = Fd/(LU+LG), pilots, service symbols, offset), pseudo-OFDM, the parallel
+//! multitone (on/off tones on an orthogonal grid, T-25), tones and noise;
 //! any of them with added tones and white Gaussian noise at an SNR.
 //!
 //! **SNR** is the full-band SNR of [`crate::add_awgn`] (signal power over the noise power in
@@ -20,17 +21,20 @@ use std::f64::consts::TAU;
 use sa_core::{Complex32, Samples};
 use serde::{Deserialize, Serialize};
 
-use crate::ofdm::{ofdm_impl, pseudo_ofdm_impl};
+use crate::ofdm::{multitone_grid_impl, ofdm_impl, pseudo_ofdm_impl};
 use crate::progress::{Cancelled, Progress, Ticker};
 use crate::{
-    Constellation, FmParams, FreqPulse, FskParams, MskParams, OfdmModulation, OfdmParams,
-    PseudoOfdmParams, Psk, PskParams, Pulse, Rng, ShapedExtra, ShapedParams,
+    Constellation, FmParams, FreqPulse, FskParams, MskParams, MultitoneGridParams, OfdmModulation,
+    OfdmParams, PseudoOfdmParams, Psk, PskParams, Pulse, Rng, ShapedExtra, ShapedParams,
+    ToneKeying,
 };
 
 /// Largest number of output samples [`generate`] accepts (2²⁸ ≈ 268 M: 1 GiB real,
 /// 2 GiB complex).
 pub const MAX_SAMPLES: usize = 1 << 28;
 
+/// Default RMS of a multitone grid (`sa gen multitone`, the dialog).
+pub const MULTITONE_AMP: f64 = 0.1;
 /// Largest sample rate / Fd accepted, Hz.
 pub const MAX_RATE: f64 = 1e12;
 /// Largest FSK `--levels`.
@@ -79,11 +83,14 @@ pub enum GenKind {
     /// Pseudo-OFDM without CP (MT-63-like): `tones` tones spaced `shift` Hz from `freq`, DBPSK
     /// at `baud` with a half-sine envelope.
     PseudoOfdm,
+    /// Parallel multitone (T-25): `tones` positions on the orthogonal grid `freq + c·baud`
+    /// (spacing = Br), `active` of them on per symbol, `keying` rect / smooth, `offset`.
+    Multitone,
 }
 
 impl GenKind {
     /// Every kind, CLI order.
-    pub const ALL: [GenKind; 16] = [
+    pub const ALL: [GenKind; 17] = [
         GenKind::Tone,
         GenKind::Noise,
         GenKind::Psk,
@@ -100,11 +107,12 @@ impl GenKind {
         GenKind::Gfsk,
         GenKind::Ofdm,
         GenKind::PseudoOfdm,
+        GenKind::Multitone,
     ];
 
     /// The kinds offered by the Signal Generator dialog (BPSK / QPSK / 8-PSK / 16-QAM are
     /// `psk` / `qam` with an order there).
-    pub const DIALOG: [GenKind; 12] = [
+    pub const DIALOG: [GenKind; 13] = [
         GenKind::Psk,
         GenKind::Pi4Dqpsk,
         GenKind::Qam,
@@ -115,9 +123,19 @@ impl GenKind {
         GenKind::C4fm,
         GenKind::Ofdm,
         GenKind::PseudoOfdm,
+        GenKind::Multitone,
         GenKind::Tone,
         GenKind::Noise,
     ];
+
+    /// Default `--amp` (RMS): 0.5, a multitone grid 0.1 (several tones at once: the peaks
+    /// of 9 tones at RMS 0.1 stay below full scale).
+    pub fn default_amp(self) -> f64 {
+        match self {
+            GenKind::Multitone => MULTITONE_AMP,
+            _ => 0.5,
+        }
+    }
 
     /// CLI name (`sa gen <name>`).
     pub fn name(self) -> &'static str {
@@ -138,6 +156,7 @@ impl GenKind {
             GenKind::Gfsk => "gfsk",
             GenKind::Ofdm => "ofdm",
             GenKind::PseudoOfdm => "pseudo-ofdm",
+            GenKind::Multitone => "multitone",
         }
     }
 
@@ -160,6 +179,7 @@ impl GenKind {
             GenKind::Gfsk => "GFSK",
             GenKind::Ofdm => "OFDM",
             GenKind::PseudoOfdm => "Pseudo-OFDM (MT-63)",
+            GenKind::Multitone => "Parallel multitone (on/off grid)",
         }
     }
 
@@ -197,7 +217,7 @@ impl GenKind {
         )
     }
 
-    /// Uses the carrier `freq` (pseudo-OFDM: the lowest tone).
+    /// Uses the carrier `freq` (pseudo-OFDM, multitone: the lowest tone).
     pub fn uses_freq(self) -> bool {
         !matches!(self, GenKind::Noise | GenKind::Ofdm)
     }
@@ -351,8 +371,19 @@ pub struct OfdmSpec {
     pub sync_every: Option<usize>,
     /// `--offset`: frequency offset of the whole signal, Hz.
     pub offset: f64,
-    /// `--tones`: number of pseudo-OFDM tones.
+    /// `--tones`: number of pseudo-OFDM tones / multitone grid positions N.
     pub tones: usize,
+    /// `--active K` or `--active A:B`: multitone tones on per symbol (fixed K, or random in
+    /// `A..=B`).
+    #[serde(default = "default_active")]
+    pub active: (usize, usize),
+    /// `--keying`: multitone on/off keying.
+    #[serde(default)]
+    pub keying: ToneKeying,
+}
+
+fn default_active() -> (usize, usize) {
+    (6, 9)
 }
 
 impl Default for OfdmSpec {
@@ -371,6 +402,8 @@ impl Default for OfdmSpec {
             sync_every: None,
             offset: 0.0,
             tones: 64,
+            active: default_active(),
+            keying: ToneKeying::Rect,
         }
     }
 }
@@ -422,7 +455,8 @@ pub struct GenSpec {
     pub alpha: f64,
     /// `--bt`: Gaussian B·T (GMSK, GFSK, `--pulse gauss`).
     pub bt: f64,
-    /// `--shift`: FSK tone spacing, pseudo-OFDM tone spacing, Hz.
+    /// `--shift`: FSK tone spacing, pseudo-OFDM tone spacing, Hz (multitone: the spacing is
+    /// `baud`).
     pub shift: f64,
     /// `--levels`: FSK number of tones M (≥ 2).
     pub levels: u32,
@@ -449,7 +483,7 @@ impl GenSpec {
             dur: 1.0,
             freq: 1000.0,
             baud: 300.0,
-            amp: 0.5,
+            amp: kind.default_amp(),
             complex: false,
             snr: None,
             seed: 1,
@@ -487,7 +521,14 @@ impl GenSpec {
     /// Change the kind, keeping the other settings; an order the new kind does not accept
     /// becomes its default (the dialog's modulation selector).
     pub fn set_kind(&mut self, kind: GenKind) {
+        let old = self.kind;
         self.kind = kind;
+        // Several tones at once: a lower RMS keeps a 16-bit file from clipping; back from
+        // it, an amplitude left at that default returns to the new kind's.
+        if self.amp == old.default_amp() && old.default_amp() < kind.default_amp() {
+            self.amp = kind.default_amp();
+        }
+        self.amp = self.amp.min(kind.default_amp());
         let o = self.order();
         let valid = match kind {
             GenKind::Psk => (2..=256).contains(&o),
@@ -666,8 +707,11 @@ impl GenSpec {
             GenKind::Fsk if self.levels > MAX_LEVELS => {
                 return bad("--levels must be 2…65536");
             }
-            GenKind::PseudoOfdm if o.tones == 0 || o.tones > MAX_TONES => {
+            GenKind::PseudoOfdm | GenKind::Multitone if o.tones == 0 || o.tones > MAX_TONES => {
                 return bad("--tones must be 1…4096");
+            }
+            GenKind::Multitone if o.active.0 > o.active.1 || o.active.1 > o.tones => {
+                return bad("--active must be K or A:B with A ≤ B ≤ --tones");
             }
             _ => {}
         }
@@ -701,6 +745,10 @@ impl GenSpec {
                 let b = p.channel_freq(p.channels.saturating_sub(1)) + p.offset_hz;
                 (a.min(b) - half, a.max(b) + half)
             }
+            GenKind::Multitone => (
+                self.freq + self.ofdm.offset - br,
+                self.freq + self.ofdm.offset + (self.ofdm.tones.saturating_sub(1)) as f64 * br + br,
+            ),
             GenKind::PseudoOfdm => (
                 self.freq - br,
                 self.freq + (self.ofdm.tones.saturating_sub(1)) as f64 * self.shift + br,
@@ -764,6 +812,11 @@ impl GenSpec {
                 Err(_) => "OFDM".to_string(),
             },
             GenKind::PseudoOfdm => format!("PseudoOFDM{}_{bd}", self.ofdm.tones),
+            GenKind::Multitone => format!(
+                "Multitone{}_K{}_{bd}",
+                self.ofdm.tones,
+                active_text(self.ofdm.active)
+            ),
         };
         format!("gen_{body}")
     }
@@ -816,6 +869,15 @@ impl GenSpec {
             GenKind::PseudoOfdm => {
                 flag("shift", self.shift.to_string());
                 flag("tones", self.ofdm.tones.to_string());
+            }
+            GenKind::Multitone => {
+                let o = &self.ofdm;
+                flag("tones", o.tones.to_string());
+                flag("active", active_text(o.active));
+                flag("keying", o.keying.name().to_string());
+                if o.offset != 0.0 {
+                    flag("offset", o.offset.to_string());
+                }
             }
             GenKind::Ofdm => {
                 let o = &self.ofdm;
@@ -1003,6 +1065,19 @@ impl GenSpec {
                 "sync-every" => s.ofdm.sync_every = Some(usz(&v)?),
                 "offset" => s.ofdm.offset = f(&v)?,
                 "tones" => s.ofdm.tones = usz(&v)?,
+                "active" => {
+                    s.ofdm.active = match v.split_once(':') {
+                        Some((a, b)) => (usz(a)?, usz(b)?),
+                        None => {
+                            let k = usz(&v)?;
+                            (k, k)
+                        }
+                    }
+                }
+                "keying" => {
+                    s.ofdm.keying = ToneKeying::parse(&v)
+                        .ok_or_else(|| format!("--keying: unknown '{v}' (rect, smooth)"))?
+                }
                 other => return Err(format!("unknown flag --{other}")),
             }
         }
@@ -1039,6 +1114,15 @@ pub fn parse_list(s: &str) -> Result<Vec<usize>, String> {
                 .map_err(|_| format!("bad channel number '{}'", t.trim()))
         })
         .collect()
+}
+
+/// `K` or `A:B` (the `--active` value).
+fn active_text((a, b): (usize, usize)) -> String {
+    if a == b {
+        a.to_string()
+    } else {
+        format!("{a}:{b}")
+    }
 }
 
 fn join(v: &[usize]) -> String {
@@ -1153,6 +1237,22 @@ pub fn generate(spec: &GenSpec, progress: Progress<'_>) -> Result<Generated, Gen
                 spacing: a.shift,
                 first_freq: a.freq,
                 baud: a.baud,
+                len: n,
+                amp: a.amp,
+                complex: a.complex,
+                seed: a.seed,
+            },
+            &t,
+        )?,
+        GenKind::Multitone => multitone_grid_impl(
+            &MultitoneGridParams {
+                sample_rate: a.sr,
+                tones: a.ofdm.tones,
+                first_freq: a.freq,
+                baud: a.baud,
+                active: a.ofdm.active,
+                keying: a.ofdm.keying,
+                offset_hz: a.ofdm.offset,
                 len: n,
                 amp: a.amp,
                 complex: a.complex,
@@ -1620,6 +1720,42 @@ mod tests {
         assert_eq!(s.order(), 4);
         s.set_kind(GenKind::Fsk);
         assert!(s.validate().is_ok());
+    }
+
+    /// Several tones at once: `sa gen multitone` and the dialog default to RMS 0.1 (a
+    /// 9-of-66 grid at 0.5 would clip a 16-bit file); an explicit `--amp` wins.
+    #[test]
+    fn multitone_default_amp_does_not_clip() {
+        assert_eq!(GenSpec::new(GenKind::Multitone).amp, MULTITONE_AMP);
+        assert_eq!(GenSpec::new(GenKind::Psk).amp, 0.5);
+        let mut s = GenSpec::dialog_default();
+        s.set_kind(GenKind::Multitone);
+        assert_eq!(s.amp, MULTITONE_AMP);
+        // Back to PSK: the multitone default is not kept (one way only before).
+        s.set_kind(GenKind::Psk);
+        assert_eq!(s.amp, GenKind::Psk.default_amp());
+        s.set_kind(GenKind::Multitone);
+        s.amp = 0.05;
+        s.set_kind(GenKind::Multitone);
+        assert_eq!(s.amp, 0.05);
+        s.set_kind(GenKind::Fsk);
+        assert_eq!(s.amp, 0.05, "a value set by hand stays");
+        let mut s = GenSpec::new(GenKind::Multitone);
+        s.dur = 2.0;
+        s.ofdm.tones = 66;
+        s.ofdm.active = (6, 9);
+        s.sr = 11025.0;
+        s.freq = 420.0;
+        s.baud = 47.115;
+        let x = generate(&s, &no_progress).unwrap().samples;
+        let peak = x
+            .as_real()
+            .unwrap()
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0, "peak {peak}");
+        let back = GenSpec::parse_args(&["multitone".to_string()]).unwrap();
+        assert_eq!(back.amp, MULTITONE_AMP);
     }
 
     #[test]

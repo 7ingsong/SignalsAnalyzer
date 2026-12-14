@@ -2,6 +2,7 @@
 
 mod classify_cmd;
 mod fsk_cmd;
+mod multitone_cmd;
 mod ofdm_cmd;
 mod pp_quality_cmd;
 mod session_cmd;
@@ -83,6 +84,10 @@ enum Command {
     /// list of the others (confidence 0…1 and the evidence). Without --t / --f the most
     /// active stretch and the band of the strongest signal are chosen.
     Classify(classify_cmd::ClassifyArgs),
+    /// Multitone grid (T-25): symbol length T, Br, the orthogonal tone grid (spacing 1/T,
+    /// offset, N), the on/off activation matrix, tones per symbol and the tone histogram of
+    /// parallel on/off-keyed tones (OFDM without a cyclic prefix).
+    Multitone(multitone_cmd::MultitoneArgs),
     /// Bit stream viewer (D-30): raster with suggested row widths, sync word search.
     #[command(subcommand)]
     Bits(fsk_cmd::BitsCmd),
@@ -819,6 +824,9 @@ enum GenKind {
     /// Pseudo-OFDM without CP (MT-63-like): --tones tones spaced --shift Hz from --freq,
     /// DBPSK at --baud with a half-sine envelope.
     PseudoOfdm,
+    /// Parallel multitone (T-25): --tones grid positions from --freq spaced --baud Hz (1/T),
+    /// --active K or A:B tones on per symbol, --keying rect|smooth, --offset Hz.
+    Multitone,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -870,9 +878,9 @@ struct GenArgs {
     /// band; may be negative).
     #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
-    /// Amplitude (RMS for noise).
-    #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
-    amp: f64,
+    /// Amplitude (RMS for noise, OFDM and multitone). Default 0.5; multitone 0.1.
+    #[arg(long, allow_negative_numbers = true)]
+    amp: Option<f64>,
     /// Generate complex I/Q (written as stereo L = I, R = Q, or interleaved I/Q RAW).
     #[arg(long)]
     complex: bool,
@@ -964,6 +972,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Classify(a) => classify_cmd::run(&a, out),
+        Command::Multitone(a) => multitone_cmd::run(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
         Command::Session(c) => session_cmd::run(&c, out),
@@ -3240,7 +3249,9 @@ impl GenArgs {
         s.dur = self.dur;
         s.freq = self.freq;
         s.baud = self.baud;
-        s.amp = self.amp;
+        if let Some(a) = self.amp {
+            s.amp = a;
+        }
         s.complex = self.complex;
         s.snr = self.snr;
         s.seed = self.seed;
