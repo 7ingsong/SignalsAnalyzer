@@ -310,12 +310,13 @@ impl PhasePlaneWin {
     }
 
     /// The samples `[s, e)` of the upper graph's window (P-37: `Blocks` × 512 samples where
-    /// the time bar put it, clamped to the live graph's range); `None` without a live graph.
+    /// the time bar put it, clamped to the live graph's range); `None` unless the upper graph
+    /// shows the live graph (not the signal's spectrum, not the ISD corrector).
     pub fn upper_window(&self) -> Option<(usize, usize)> {
         let v = self
             .preview
             .as_ref()
-            .filter(|_| self.upper() != super::Upper::Signal)?;
+            .filter(|_| self.upper() == super::Upper::Live)?;
         let blocks = self
             .isd
             .params
@@ -338,18 +339,24 @@ impl PhasePlaneWin {
     }
 
     /// A click on the quality strip at sample `at` (P-45): the upper graph's window is
-    /// centred there (clamped to the range) and re-computed as after a time-bar move.
-    /// `false` without a live graph.
+    /// centred there (clamped to the range) and re-computed as after a time-bar move (which
+    /// also brings the live graph back from the ISD corrector's). `false` without a live
+    /// graph or while the upper graph shows the signal's spectrum.
     pub fn show_at(&mut self, at: usize) -> bool {
-        let Some((s, e)) = self.upper_window() else {
+        let Some(range) = self
+            .preview
+            .as_ref()
+            .filter(|_| self.upper() != super::Upper::Signal)
+            .map(|v| v.range)
+        else {
             return false;
         };
-        let range = self.preview.as_ref().map_or((s, e), |v| v.range);
         let blocks = self
             .isd
             .params
             .blocks
             .clamp(1, sa_analysis::isd_view::MAX_BLOCKS);
+        let (s, e) = sa_analysis::isd_view::window_of(range, blocks, range.0);
         let start = at.saturating_sub((e - s) / 2);
         let (s, _) = sa_analysis::isd_view::window_of(range, blocks, start);
         self.set_view_start(Some(s));

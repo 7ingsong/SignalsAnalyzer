@@ -1009,9 +1009,10 @@ fn best_sweep_noisy_stretch_every_pll() {
 }
 
 /// The same with a silent stretch at [30 %, 45 %): Best must be [45 %, 100 %) within one
-/// block. Fails (tester report): the first 2…7 blocks after the gap read low (down to the
-/// floor with PLL Slow) because their lead-in lies in the silence — the loops acquire (and
-/// shift gear to the slow speed) before the signal is there — so Best starts up to 1.8 s late.
+/// block. The first 2…7 blocks after the gap read low (down to the floor with PLL Slow) when
+/// their lead-in lay in the silence — the loops shifted gear to the slow speed before the
+/// signal was there — so Best started up to 1.8 s late (fixed: the lead-in starts after the
+/// silence and the gear shift lasts a whole lead-in).
 #[test]
 fn best_sweep_silent_stretch_every_pll() {
     best_sweep(true);

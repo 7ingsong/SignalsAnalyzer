@@ -8,12 +8,15 @@
 //! QAM, RRC, PLL, Synch BR, AFC, offset mode; one pass), as `Start` on that segment would
 //! (P-43), but from a lead-in of [`lead_symbols`] before it, over which the loops shift gear
 //! from PLL Fast to the entered speed, so the AFC and the loops have acquired when the
-//! statistics of the block start. The lead-in stays inside the range: a block nearer to the
-//! range's start gets a shorter one, and when that is less than a quarter of lead-in plus
-//! block (the first block, which has none), the statistics start a quarter of the way in, the
-//! whole gear shift squeezed into that quarter (64 symbols for a first 256-symbol block).
-//! Such a block can read lower with PLL Medium / Slow (a slow loop started half a symbol off
-//! may not have settled); a clean record at Es/N0 ≈ 30 dB still reads ≥ 27 dB there. The metric of a block is the P-20 relative S/N of that demodulation
+//! statistics of the block start. The lead-in stays inside the range and starts after a
+//! silent stretch before the block (digital silence or noise 20 dB below the block, measured
+//! over 4 symbols at a time; also past such a stretch at the block's start), so a burst after
+//! a gap is acquired at PLL Fast from its start. A lead-in cut short so gets a shorter one:
+//! when it is less than a quarter of lead-in plus block (the first block, which has none),
+//! the statistics start a quarter of the way in; the gear shift still lasts a whole lead-in
+//! from where the loops start, so such a block is measured while the loops still narrow
+//! (between Fast and the entered speed) rather than by loops narrowed before they acquired.
+//! The metric of a block is the P-20 relative S/N of that demodulation
 //! ([`DemodStats::snr_db`]: the MER with carrier lock, else the smaller of the
 //! decision-directed and the decision-free M2M4 MER), clamped to
 //! [`M2M4_FLOOR_DB`]…[`MAX_DB`]; a block whose strobes look like noise
@@ -354,7 +357,7 @@ pub fn compute(
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            let q = block_quality(signal, range.0, b, lead, &dp, &inner);
+            let q = block_quality(signal, range.0, b, lead, sr / dp.br, &dp, &inner);
             let d = done.fetch_add(1, Ordering::Relaxed) + 1;
             let _g = report.lock().unwrap_or_else(|e| e.into_inner());
             if progress(d as f32 / n as f32).is_break() {
@@ -396,30 +399,92 @@ fn finite_copy(signal: &Signal, (a, e): (usize, usize)) -> Signal {
     Signal::new(samples, signal.info.sample_rate, "block")
 }
 
-/// Demodulate block `[s, e)` from a lead-in of `lead` samples before it (not before `from`;
-/// without one the first quarter of the block is the lead-in); `None` when cancelled.
+/// Symbols of one power measurement of [`live_start`].
+const SILENCE_CHUNK_SYMBOLS: usize = 4;
+/// A stretch whose power is this far below the block's is silence ([`live_start`]), dB.
+const SILENCE_DB: f64 = 20.0;
+
+/// The first sample of the signal before block `[s, e)` since `a`: after the last stretch
+/// of `chunk` samples (going back from `s`) whose mean power is [`SILENCE_DB`] below the
+/// block's, and past the silent stretches that follow it into the block. A burst after a gap
+/// (digital silence, or noise well below the signal) is so acquired at PLL Fast from its
+/// start, not by loops that shifted gear down in the silence; without silence: `a`.
+/// Non-finite samples count as 0.
+fn live_start(signal: &Signal, a: usize, (s, e): (usize, usize), chunk: usize) -> usize {
+    let pw = |i: usize, j: usize| -> f64 {
+        let sum: f64 = match &signal.samples {
+            Samples::Real(x) => x[i..j]
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum(),
+            Samples::Complex(x) => x[i..j]
+                .iter()
+                .filter(|v| v.re.is_finite() && v.im.is_finite())
+                .map(|v| f64::from(v.norm_sqr()))
+                .sum(),
+        };
+        sum / (j - i).max(1) as f64
+    };
+    let block = pw(s, e);
+    if block <= 0.0 || e <= s {
+        return a;
+    }
+    let thr = block * 10f64.powf(-SILENCE_DB / 10.0);
+    // Back from the block's start to the last silent stretch.
+    let mut k = s;
+    let mut silent = false;
+    while k >= a + chunk {
+        if pw(k - chunk, k) < thr {
+            silent = true;
+            break;
+        }
+        k -= chunk;
+    }
+    if !silent {
+        return a;
+    }
+    // On past the silence (also into the block).
+    while k + chunk <= e && pw(k, k + chunk) < thr {
+        k += chunk;
+    }
+    k
+}
+
+/// Demodulate block `[s, e)` from a lead-in of `lead` samples before it (not before `from`,
+/// and not before a silent stretch, [`live_start`]; without one the first quarter of the
+/// block, or of its part after the silence, is the lead-in); `sps`: samples per symbol.
+/// `None` when cancelled.
+#[allow(clippy::too_many_arguments)]
 fn block_quality(
     signal: &Signal,
     from: usize,
     (s, e): (usize, usize),
     lead: usize,
+    sps: f64,
     p: &DemodParams,
     progress: Progress<'_>,
 ) -> Option<QualityBlock> {
     let a = s.saturating_sub(lead).max(from.min(s));
+    let chunk = ((SILENCE_CHUNK_SYMBOLS as f64 * sps).round() as usize).max(1);
+    let a = live_start(signal, a, (s, e), chunk);
     let stats_at = s.max(a + (e - a) / 4);
+    // The gear shift takes a whole lead-in from where the loops start, also when that is
+    // cut short (the range's start, a silence): the block is then measured while the loops
+    // still narrow, rather than by loops narrowed before they acquired.
+    let gear_end = stats_at.max(a + lead);
     let finite = match &signal.samples {
         Samples::Real(x) => x[a..e].iter().all(|v| v.is_finite()),
         Samples::Complex(x) => x[a..e].iter().all(|v| v.re.is_finite() && v.im.is_finite()),
     };
     // The loops shift gear from Fast to the entered speed over the lead-in.
     let r = if finite {
-        phaseplane::demod_stats_acquired(signal, (a, e), p, Some(stats_at), stats_at, progress)
+        phaseplane::demod_stats_acquired(signal, (a, e), p, Some(gear_end), stats_at, progress)
     } else {
         // Non-finite samples count as 0 (a copy of this stretch only).
         let clean = finite_copy(signal, (a, e));
-        let at = stats_at - a;
-        phaseplane::demod_stats_acquired(&clean, (0, e - a), p, Some(at), at, progress)
+        let (at, g) = (stats_at - a, gear_end - a);
+        phaseplane::demod_stats_acquired(&clean, (0, e - a), p, Some(g), at, progress)
     };
     let (db, floor, carrier_locked, clock_locked) = match r {
         Ok(st) => {
@@ -798,7 +863,7 @@ mod tests {
             for phase in 0..8 {
                 // A 256-symbol block at 40 000 + phase samples (8 samples per symbol).
                 let b = (40_000 + phase, 40_000 + phase + 2048);
-                let q = block_quality(&s, 0, b, lead, &p, &sa_dsp::no_progress).unwrap();
+                let q = block_quality(&s, 0, b, lead, 8.0, &p, &sa_dsp::no_progress).unwrap();
                 assert!(
                     q.db >= 25.0 && q.carrier_locked && !q.floor,
                     "{pll:?} phase {phase}: {q:?}"
@@ -806,6 +871,27 @@ mod tests {
             }
         }
         assert_eq!(lead_symbols(PllSpeed::Fast), LEAD_SYMBOLS);
+    }
+
+    /// The lead-in starts after a silence before the block (also past one at the block's
+    /// start; within one 32-sample stretch); without silence it is not cut.
+    #[test]
+    fn lead_in_starts_after_a_silence() {
+        let x = clean(sa_gen::Constellation::Bpsk, 60_000, false);
+        let mut v = sa_gen::add_awgn(&x, 25.0, 5).as_real().unwrap().to_vec();
+        for z in &mut v[20_000..40_000] {
+            *z = 0.0;
+        }
+        let s = Signal::new(v.into(), SR, "t");
+        let k = live_start(&s, 30_000, (42_000, 44_048), 32);
+        assert!(k.abs_diff(40_000) < 32, "{k}");
+        // The block starts in the silence: past it.
+        let k = live_start(&s, 30_000, (39_000, 41_048), 32);
+        assert!(k.abs_diff(40_000) < 32, "{k}");
+        // No silence in the lead-in.
+        assert_eq!(live_start(&s, 44_000, (50_000, 52_048), 32), 44_000);
+        // A silent block: nothing to measure against.
+        assert_eq!(live_start(&s, 20_000, (30_000, 32_048), 32), 20_000);
     }
 
     #[test]
