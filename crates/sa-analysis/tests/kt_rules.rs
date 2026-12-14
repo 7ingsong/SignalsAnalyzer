@@ -170,6 +170,11 @@ fn msk_h_against_half_the_adp_rate() {
         fsk_like: None,
         tone_only: false,
         br: Some(br),
+        centre: None,
+        centre_clock: false,
+        line_db: None,
+        sides_db: None,
+        hump_carrier: None,
         verdict: String::new(),
         seconds: 8.0,
     };
@@ -258,6 +263,11 @@ fn confidence_model_invariants_on_random_inputs() {
                 fsk_like: (u(&mut rng) < 0.2).then_some((1700.0, 1900.0)),
                 tone_only: u(&mut rng) < 0.1,
                 br: Some(br * [1.0, 2.0, 0.5, 1.3][(u(&mut rng) * 4.0) as usize % 4]),
+                centre: None,
+                centre_clock: false,
+                line_db: None,
+                sides_db: None,
+                hump_carrier: None,
                 verdict: String::new(),
                 seconds: 8.0,
             });

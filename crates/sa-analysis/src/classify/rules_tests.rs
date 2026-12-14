@@ -74,6 +74,11 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         fsk_like: None,
         tone_only: false,
         br: Some(1200.0),
+        centre: None,
+        centre_clock: false,
+        line_db: None,
+        sides_db: None,
+        hump_carrier: None,
         verdict: String::new(),
         seconds: 8.0,
     }
@@ -828,6 +833,412 @@ fn msk_with_under_measured_aof_h_stays_confirmed() {
     let r = top(&feats(), &t);
     assert_eq!(r.class, SignalClass::Msk, "{r:?}");
     assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// An X^N n-Ary line with its centre and sidelines (Br 2400, centre 3000 Hz).
+fn line_at(n: u32, carrier: f64, conf: &'static str, sides: (f64, f64)) -> XnSummary {
+    XnSummary {
+        carrier: Some(carrier),
+        confidence: Some(conf),
+        br: Some(2400.0),
+        centre: Some(3000.0),
+        centre_clock: true,
+        line_db: Some(27.0),
+        sides_db: Some(sides),
+        ..xn(Some(n), false)
+    }
+}
+
+/// K-4 (review before K-5): an X^N carrier at least 0.09·Br from the band centre that is a
+/// tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) confirms no
+/// PSK. The offset alone demotes nothing: on the centre, with a varying envelope (multipath
+/// PSK), with weak sidelines, without X^N's own Br or with a broken centre (several Br off)
+/// the PSK stays confirmed.
+#[test]
+fn off_centre_xn_line_confirms_no_psk() {
+    let mut comb = feats();
+    comb.kurtosis_corrected = 1.0;
+    let mut multipath = feats();
+    multipath.kurtosis_corrected = 1.4;
+    let t = |fc: f64, sides: (f64, f64)| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(2, fc, "high", sides)),
+        ..Tools::default()
+    };
+    let confident = |f: &Features, t: &Tools, what: &str| {
+        let r = top(f, t);
+        assert_eq!(
+            (r.class, r.label.as_str()),
+            (SignalClass::Psk, "BPSK"),
+            "{what}"
+        );
+        assert!(r.confidence > GUESS_CAP, "{what}: {r:?}");
+    };
+    let on = 3000.0 + 0.02 * 2400.0;
+    let off = 3000.0 + 0.25 * 2400.0;
+    confident(&comb, &t(on, (25.0, 25.0)), "on the centre");
+    confident(&multipath, &t(off, (25.0, 25.0)), "multipath");
+    confident(&comb, &t(off, (15.0, 12.0)), "weak sidelines");
+    confident(
+        &comb,
+        &t(3000.0 + 2.0 * 2400.0, (25.0, 25.0)),
+        "broken centre",
+    );
+    let no_br = Tools {
+        harmonics: Some(XnSummary {
+            br: None,
+            ..line_at(2, off, "high", (25.0, 25.0))
+        }),
+        ..t(off, (25.0, 25.0))
+    };
+    confident(&comb, &no_br, "no X^N Br");
+    // Br/4 off, a comb tooth (an MFSK-4 with h = ½): a guess.
+    let (ranked, _) = decide(&comb, &t(off, (25.0, 25.0)));
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+        assert!(
+            r.evidence
+                .iter()
+                .any(|e| e.contains("from the band centre")),
+            "{r:?}"
+        );
+    }
+}
+
+/// π/4 rotation: an X⁴ line Br/8 off the centre with the sideline towards the centre as
+/// strong as the line and the outer one ≥ 6 dB weaker is π/4-DQPSK (confirmed by ADP), with
+/// the carrier Br/8 from the line (not the coarse centre); as a "weak line: probably QAM" it
+/// is no QAM.
+#[test]
+fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.2;
+    // The centre estimate 40 Hz (0.017·Br) off the true carrier 3000 Hz.
+    for (fc, sides, centre) in [
+        (3300.0, (25.0, 15.0), 3040.0),
+        (2700.0, (15.0, 26.0), 2960.0),
+    ] {
+        for qam_hint in [false, true] {
+            let t = |hump: Option<f64>| Tools {
+                adp: Some(adp(Some(2400.0), 1.0)),
+                harmonics: Some(XnSummary {
+                    qam_hint,
+                    centre: Some(centre),
+                    hump_carrier: hump.map(|c| crate::classify::hump::Hump {
+                        carrier: c,
+                        method: crate::classify::hump::HumpMethod::Edges,
+                        firm: true,
+                    }),
+                    ..line_at(4, fc, "low", sides)
+                }),
+                ..Tools::default()
+            };
+            // The hump's edges at 3000 Hz (±10 Hz): π/4-DQPSK, carrier Br/8 from the line.
+            for hump in [3000.0, 2990.0, 3010.0] {
+                let (ranked, params) = decide(&f, &t(Some(hump)));
+                let what = format!("fc {fc} qam {qam_hint} hump {hump}: {ranked:?}");
+                assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
+                assert_eq!(ranked[0].label, "π/4-DQPSK", "{what}");
+                assert!(ranked[0].confidence > GUESS_CAP, "{what}");
+                assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
+                assert_eq!(params.carrier, Some(3000.0), "{what}");
+            }
+            // No hump carrier, or the hump on the line (a QPSK whose band a channel tilted):
+            // ambiguous — no π/4 label, the carrier stays on the line, a guess, no QAM.
+            for hump in [None, Some(fc), Some(fc + 0.5 * (3000.0 - fc))] {
+                let (ranked, params) = decide(&f, &t(hump));
+                let what = format!("fc {fc} qam {qam_hint} hump {hump:?}: {ranked:?}");
+                assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
+                assert_eq!(ranked[0].label, "QPSK", "{what}");
+                assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{what}");
+                assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
+                assert_eq!(params.carrier, Some(fc), "{what}");
+            }
+        }
+    }
+    // The sideline away from the centre is the strong one: no π/4 pair; the offset alone
+    // demotes nothing (a QPSK whose centre estimate multipath moved).
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(4, 3300.0, "medium", (15.0, 25.0))),
+        ..Tools::default()
+    };
+    let r = top(&f, &t);
+    assert_eq!(
+        (r.class, r.label.as_str()),
+        (SignalClass::Psk, "QPSK"),
+        "{r:?}"
+    );
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // The π/4 pattern with a multipath envelope (corrected kurtosis 1.4): no π/4-DQPSK.
+    let mut mp = feats();
+    mp.kurtosis_corrected = 1.4;
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(4, 3300.0, "medium", (25.0, 15.0))),
+        ..Tools::default()
+    };
+    let r = top(&mp, &t);
+    assert_eq!(
+        (r.class, r.label.as_str()),
+        (SignalClass::Psk, "QPSK"),
+        "{r:?}"
+    );
+}
+
+/// The hump at π/4-DQPSK's carrier from sinc nulls or from edges whose two levels disagree:
+/// an echo on a rect QPSK can fake each of them, so it is a π/4-DQPSK guess (carrier Br/8
+/// from the line, ≤ the cap, no QAM) naming both readings. Firm edges with a multipath-like
+/// envelope (a QPSK through a channel notching a band edge) are a QPSK guess with the carrier
+/// on the line, the π/4 reading in the evidence.
+#[test]
+fn pi4_from_an_unfirm_hump_is_a_guess() {
+    use crate::classify::hump::{Hump, HumpMethod};
+    let t = |method, firm| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            qam_hint: true,
+            hump_carrier: Some(Hump {
+                carrier: 3005.0,
+                method,
+                firm,
+            }),
+            ..line_at(4, 3300.0, "medium", (25.0, 15.0))
+        }),
+        ..Tools::default()
+    };
+    let mut single = feats();
+    single.kurtosis_corrected = 1.2;
+    let mut multi = feats();
+    multi.kurtosis_corrected = 1.43;
+    for (f, method, firm, what) in [
+        (&single, HumpMethod::Nulls, false, "nulls"),
+        (&single, HumpMethod::Edges, false, "levels disagree"),
+        (
+            &multi,
+            HumpMethod::Edges,
+            false,
+            "levels disagree, multipath envelope",
+        ),
+    ] {
+        let (ranked, params) = decide(f, &t(method, firm));
+        let w = format!("{what}: {ranked:?}");
+        assert_eq!(ranked[0].label, "π/4-DQPSK", "{w}");
+        assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{w}");
+        assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{w}");
+        assert_eq!(params.carrier, Some(3000.0), "{w}");
+        assert!(
+            ranked[0]
+                .evidence
+                .iter()
+                .any(|e| e.contains("or a QPSK through an echo")),
+            "{w}"
+        );
+    }
+    // Firm edges with a multipath-like envelope: a QPSK guess, the carrier on the line.
+    let (ranked, params) = decide(&multi, &t(HumpMethod::Edges, true));
+    assert_eq!(ranked[0].label, "QPSK", "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        ranked.iter().all(|r| r.class != SignalClass::Qam),
+        "{ranked:?}"
+    );
+    assert_eq!(params.carrier, Some(3300.0), "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("or of a π/4-DQPSK (carrier 3000.0 Hz")),
+        "{ranked:?}"
+    );
+    // Firm edges and a single-path envelope: confirmed.
+    let (ranked, _) = decide(&single, &t(HumpMethod::Edges, true));
+    assert_eq!(ranked[0].label, "π/4-DQPSK", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+}
+
+/// A comb of X⁴ lines Br apart (both sidelines as strong as the line) Br/8 off the centre with
+/// a constant envelope is a 4-level CPFSK with h = ¼ (C4FM): the PSK is damped and capped,
+/// MFSK-4 is the (capped) answer with the C4FM tones.
+#[test]
+fn pi4_comb_with_constant_envelope_is_an_mfsk4_guess() {
+    let f = feats();
+    // The centre estimate 40 Hz off: the tones come from the line, Br/8 from the carrier.
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            centre: Some(3040.0),
+            ..line_at(4, 3300.0, "medium", (26.0, 27.5))
+        }),
+        aof: Some(aof(&[3150.0])),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert_eq!(ranked[0].label, "MFSK-4", "{ranked:?}");
+    for r in &ranked {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(params.tone_count, Some(4));
+    assert_eq!(params.tones, vec![2100.0, 2700.0, 3300.0, 3900.0]);
+    assert_eq!(params.spacing_hz, Some(600.0));
+    assert_eq!(params.carrier, Some(3000.0));
+    // A varying envelope: no MFSK-4 from the comb.
+    let mut f2 = f.clone();
+    f2.kurtosis_corrected = 1.3;
+    let (ranked, _) = decide(&f2, &t);
+    assert!(
+        ranked.iter().all(|r| r.class != SignalClass::Mfsk),
+        "{ranked:?}"
+    );
+}
+
+/// Three AOF tones at least 0.9·Br apart sharing the blocks are an MFSK grid, not a PSK hump
+/// with its shoulders, also when X^N's line is near (not on) the middle tone; a dominant
+/// middle tone (a PSK's dwell) is still damped.
+#[test]
+fn wide_mfsk3_grid_is_not_damped_as_a_psk_hump() {
+    let f = feats();
+    let line = XnSummary {
+        carrier: Some(1812.5),
+        confidence: Some("medium"),
+        br: None,
+        ..xn(Some(8), false)
+    };
+    let grid = |counts: Vec<usize>| AofSummary {
+        counts,
+        spacing: Some(49.7),
+        good_fraction: 1.0,
+        ..aof(&[1750.5, 1800.1, 1849.9])
+    };
+    let t = Tools {
+        adp: Some(adp(Some(50.0), 0.93)),
+        aof: Some(grid(vec![900, 1000, 1100])),
+        harmonics: Some(line),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        !ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("two shoulders")),
+        "{ranked:?}"
+    );
+    let t = Tools {
+        aof: Some(grid(vec![300, 5000, 280])),
+        ..t
+    };
+    let (ranked, _) = decide(&f, &t);
+    let m = ranked
+        .iter()
+        .find(|r| r.class == SignalClass::Mfsk)
+        .unwrap();
+    assert!(
+        m.evidence.iter().any(|e| e.contains("two shoulders")),
+        "{m:?}"
+    );
+}
+
+/// An MFSK-3 at 600 Bd (h = 1) on which ADP locked at 1200 Bd: the X³ "carrier" on its middle
+/// tone with X^N's Br 600 is no confirmed PSK — the grid is measured against X^N's Br when
+/// ADP is at twice it (the PSK confirmation accepts that ratio).
+#[test]
+fn mfsk_grid_against_xn_br_when_adp_is_at_twice_it() {
+    let line = XnSummary {
+        carrier: Some(9000.0),
+        br: Some(600.0),
+        ..xn(Some(3), false)
+    };
+    let t = Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        aof: Some(AofSummary {
+            counts: vec![28102, 31087, 26252],
+            spacing: Some(599.3),
+            good_fraction: 1.0,
+            ..aof(&[8401.1, 8999.8, 9599.7])
+        }),
+        harmonics: Some(line),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&feats(), &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+}
+
+/// A confirmed π/4-DQPSK (firm steep hump edges Br/8 from the X⁴ line, kurtosis 1.2) explains
+/// AOF's four "tones" at its phase-step excursions (±Br/8, ±3·Br/8): the MFSK guess is damped
+/// and no longer holds the π/4-DQPSK at the cap (it read 0.42).
+#[test]
+fn confirmed_pi4_explains_the_aof_tones() {
+    use crate::classify::hump::{Hump, HumpMethod};
+    let mut f = feats();
+    f.kurtosis_corrected = 1.2;
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            hump_carrier: Some(Hump {
+                carrier: 3000.0,
+                method: HumpMethod::Edges,
+                firm: true,
+            }),
+            ..line_at(4, 3300.0, "low", (25.0, 15.0))
+        }),
+        aof: Some(AofSummary {
+            spacing: Some(600.0),
+            good_fraction: 0.85,
+            ..aof(&[2100.0, 2700.0, 3300.0, 3900.0])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t);
+    assert_eq!(ranked[0].label, "π/4-DQPSK", "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert_eq!(params.carrier, Some(3000.0));
+    let m = ranked.iter().find(|r| r.class == SignalClass::Mfsk);
+    assert!(
+        m.is_some_and(|m| m
+            .evidence
+            .iter()
+            .any(|e| e.contains("phase steps") && e.contains("not FSK tones"))),
+        "{ranked:?}"
+    );
+}
+
+/// C4FM with AOF's four tones near the comb's grid (5–15 % of the spacing off, the spacing
+/// 8 % short): the carrier and tones come from X⁴'s line; a tone off the grid keeps AOF's.
+#[test]
+fn c4fm_tones_from_the_line_when_aof_is_on_its_grid() {
+    let f = feats();
+    let t = |tones: &[f64]| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(XnSummary {
+            centre: Some(3040.0),
+            ..line_at(4, 3300.0, "medium", (26.0, 27.5))
+        }),
+        aof: Some(AofSummary {
+            spacing: Some(550.0),
+            ..aof(tones)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t(&[2170.0, 2720.0, 3260.0, 3820.0]));
+    assert_eq!(ranked[0].label, "MFSK-4", "{ranked:?}");
+    assert_eq!(params.tones, vec![2100.0, 2700.0, 3300.0, 3900.0]);
+    assert_eq!(params.spacing_hz, Some(600.0));
+    assert_eq!(params.shift_hz, Some(1800.0));
+    assert_eq!(params.carrier, Some(3000.0));
+    // The lowest tone 300 Hz (0.125·Br) off its grid position: AOF's tones.
+    let tones = [2400.0, 2720.0, 3260.0, 3820.0];
+    let (ranked, params) = decide(&f, &t(&tones));
+    if ranked[0].class == SignalClass::Mfsk {
+        assert_eq!(params.tones, tones.to_vec(), "{ranked:?}");
+    }
 }
 
 /// K-6: a confident Multitone grid makes "Parallel multitone" a confirmed class with the grid's

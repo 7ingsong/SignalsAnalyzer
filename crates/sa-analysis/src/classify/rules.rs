@@ -17,10 +17,10 @@
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB |
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
-//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
 //! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %) that shares the blocks (an MFSK) |
-//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) | 0.7 | as PSK |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that shares the blocks (an MFSK) |
+//! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
 //! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope); a confident Multitone grid (K-6, T-25): at least 0.6 + 0.3 · its confidence | 0.8 (0.9 with a confident grid) | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %), or a confident Multitone grid (on/off contrast, symbol boundaries, ≥ 2 tones per symbol) |
 //! | pulsed | ADP pulse-train PRF (0.75 with a low duty or kurtosis ≥ 3, else 0.45); short bursts with a low duty (0.4); LFM chirps of the centroid | 0.9 | ADP PRF with our own gating evidence, or linear sweeps in ≥ 25 % of the frames |
@@ -68,6 +68,181 @@ fn line_spacing(lines: &[super::features::SpecLine]) -> Option<f64> {
 
 /// Rivalry factor against a related class.
 pub const RIVAL_RELATED: f64 = 0.25;
+
+/// K-4: an X^N carrier at least this far (× Br) from the band centre the X^N tool measured
+/// (its clock-feature centre, else the spectral centroid) may be no carrier of a PSK / QAM.
+/// The carrier line of a linear modulation lies on the centre of its hump: within 0.08·Br on
+/// PSK-2/4/8 and QAM-16 with RRC and rect pulses at 8000–22050 Hz, 0–20 dB, without
+/// multipath (the worst a rect BPSK at 8000 Hz, 1200 Bd, whose sidelobes the Nyquist edge
+/// cuts). Lines off the centre: a π/4 rotation per symbol (π/4-DQPSK, C4FM) puts the X⁴
+/// lines at `4·Fc ± Br/2`, a "carrier" at Fc ± Br/8 (0.10–0.13·Br measured); an MFSK-4 with
+/// h = ½ an X² line at a tone ±Br/4 (0.19–0.25·Br).
+///
+/// The offset alone demotes nothing: multipath moves the centre estimate of a real PSK by
+/// 0.12–0.31·Br. An off-centre line loses the PSK confirmation only when it is a tooth of an
+/// FM comb ([`XnOffset::fm_comb`]); a π/4 line pair ([`Pi4::Linear`]) names π/4-DQPSK.
+pub const XN_OFF_CENTRE_BR: f64 = 0.09;
+/// Offsets beyond this (× Br) are a broken centre estimate (a low-Br PSK whose clock-feature
+/// centre is 1–7 Br away), not an FSK tone: the centre is then not used.
+pub const XN_OFF_MAX_BR: f64 = 0.35;
+/// A π/4 rotation's X⁴ line: the offset from the centre within this (× Br) of Br/8.
+const PI4_TOL_BR: f64 = 0.035;
+/// FM comb: both X^N sidelines (at the line ± Br) within this many dB of the line. A PSK's
+/// sidelines are 6–45 dB under it without multipath; FSK / C4FM combs −4…+5 dB.
+const COMB_SIDE_DB: f64 = 4.0;
+/// FM comb: a constant envelope, corrected kurtosis below this (FSK / C4FM 0.97–1.02;
+/// multipath PSK, whose X^N sidelines can look like a comb, 1.32–1.49).
+const COMB_KC: f64 = 1.1;
+/// [`Pi4::Linear`] and [`Pi4::Ambiguous`] need a corrected kurtosis below this: π/4-DQPSK
+/// 0.83–1.24; a multipath / echo QPSK, whose centre estimate can land Br/8 off with lopsided
+/// sidelines, 1.32–1.49 (also with firm hump edges Br/8 off: [`Pi4::Multipath`]).
+const PI4_LINEAR_KC: f64 = 1.3;
+/// The damping of AOF's FSK-2 / MFSK candidates under a confirmed π/4-DQPSK
+/// ([`Pi4::Linear`]): its phase steps give AOF four "tones" (support up to the cap 0.45, which
+/// held a clean RRC π/4-DQPSK at 0.42 through the rival penalty).
+const PI4_AOF_DAMP: f64 = 0.3;
+
+/// Where X^N's carrier lies against the band centre the tool measured (only when X^N has its
+/// own Br and the offset is at most [`XN_OFF_MAX_BR`]).
+#[derive(Debug, Clone, Copy)]
+struct XnOffset {
+    /// X^N's carrier line, Hz.
+    carrier: f64,
+    /// The band centre, Hz.
+    centre: f64,
+    /// X^N's Br, Bd.
+    br: f64,
+    /// `(carrier − centre) / Br`.
+    off: f64,
+    /// X^N's line level, dB.
+    line_db: Option<f64>,
+    /// The sidelines at the line − Br and + Br, dB.
+    sides_db: Option<(f64, f64)>,
+    /// Corrected envelope kurtosis.
+    kc: f64,
+    /// The hump's carrier from its steep edges or sinc nulls (channel-robust).
+    hump: Option<super::hump::Hump>,
+}
+
+impl XnOffset {
+    /// At least [`XN_OFF_CENTRE_BR`] off the centre.
+    fn off_centre(&self) -> bool {
+        self.off.abs() >= XN_OFF_CENTRE_BR
+    }
+
+    /// The X^N line is a tooth of an FM comb: both sidelines within [`COMB_SIDE_DB`] of the
+    /// line and a constant envelope (corrected kurtosis below [`COMB_KC`]).
+    fn fm_comb(&self) -> bool {
+        self.kc < COMB_KC
+            && self
+                .line_db
+                .zip(self.sides_db)
+                .is_some_and(|(l, (lo, hi))| lo >= l - COMB_SIDE_DB && hi >= l - COMB_SIDE_DB)
+    }
+
+    /// The carrier of a π/4 rotation: X^N's line moved Br/8 towards the centre (the line is
+    /// exact; the centre estimate is off by up to 0.023·Br).
+    fn pi4_carrier(&self) -> f64 {
+        self.carrier - self.off.signum() * self.br / 8.0
+    }
+}
+
+/// [`XnOffset`] of an X^N n-Ary line (`None` without a line, a centre or X^N's own Br, or
+/// with an offset beyond [`XN_OFF_MAX_BR`]).
+fn xn_offset(t: &Tools, kc: f64) -> Option<XnOffset> {
+    let x = t.harmonics.as_ref()?;
+    x.n_ary?;
+    let (carrier, centre) = (x.carrier?, x.centre?);
+    let br = x.br.filter(|b| b.is_finite() && *b > 0.0)?;
+    let off = (carrier - centre) / br;
+    (off.abs() <= XN_OFF_MAX_BR).then_some(XnOffset {
+        carrier,
+        centre,
+        br,
+        off,
+        line_db: x.line_db,
+        sides_db: x.sides_db,
+        kc,
+        hump: x.hump_carrier,
+    })
+}
+
+/// What a π/4 rotation's X⁴ line (n-Ary 4, carrier Br/8 off the centre) says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pi4 {
+    /// The X⁴ line pair `4·Fc ± Br/2` of a linear π/4-shifted QPSK (π/4-DQPSK): the sideline
+    /// towards the centre (the pair's other line) within 4 dB of the line, and the hump's
+    /// channel-robust carrier ([`super::hump`]) Br/8 from the line (within [`PI4_TOL_BR`]),
+    /// not on it — from steep edges whose midpoints at two levels agree
+    /// ([`super::hump::Hump::firm`]), with a single-path envelope (corrected kurtosis below
+    /// [`PI4_LINEAR_KC`]). Confirmed as PSK, the carrier Br/8 from the line.
+    Linear(super::hump::Hump),
+    /// The same, but the hump's carrier comes from sinc nulls or from edges whose levels
+    /// disagree: an echo about a symbol long puts ripple and notches ~Br/2 apart on a rect
+    /// QPSK's hump that can fake it. Labelled π/4-DQPSK with the carrier Br/8 from the line,
+    /// but a guess (not confirmed, so "Apply" asks); the evidence names the QPSK reading
+    /// (carrier on the line) too.
+    Likely(super::hump::Hump),
+    /// Firm steep edges Br/8 from the line, but a multipath-like envelope (corrected kurtosis
+    /// [`PI4_LINEAR_KC`] or more): a QPSK through a channel notching one band edge (a strong
+    /// echo a few samples late) moves the hump's edges and the centre estimate Br/8 the same
+    /// way. A QPSK guess with the carrier on the line, not confirmed, no QAM; the evidence
+    /// names the π/4-DQPSK reading and its carrier.
+    Multipath,
+    /// The line pair without the hump's carrier, lopsided as a single path makes it (the
+    /// outer sideline at least 6 dB under the line; RRC and rect π/4-DQPSK, 0–25 dB: 7–34
+    /// dB) with a single-path envelope (corrected kurtosis below [`PI4_LINEAR_KC`]): a
+    /// π/4-DQPSK, or a QPSK whose band a channel tilted
+    /// (an echo one sample late moves the centre estimate Br/8 and skews the X⁴ sidelines the
+    /// same way). The two differ only in where the pulse spectrum is centred; no π/4 label,
+    /// no carrier move, no PSK confirmation and no QAM evidence.
+    Ambiguous,
+    /// A comb of X⁴ lines Br apart ([`XnOffset::fm_comb`]): a 4-level CPFSK with h = ¼, tones
+    /// at ±Br/8 and ±3Br/8 (C4FM), whose phase also turns by ±π/4 or ±3π/4 per symbol.
+    Fsk,
+}
+
+/// [`Pi4`] of the X^N line (`None`: no n-Ary 4 line Br/8 off the centre, or neither
+/// signature).
+fn pi4(o: Option<XnOffset>, t: &Tools) -> Option<Pi4> {
+    let o = o?;
+    let x = t.harmonics.as_ref()?;
+    if x.n_ary != Some(4) || (o.off.abs() - 0.125).abs() > PI4_TOL_BR {
+        return None;
+    }
+    let (line, (lo, hi)) = (o.line_db?, o.sides_db?);
+    let (toward, away) = if o.off > 0.0 { (lo, hi) } else { (hi, lo) };
+    if o.fm_comb() {
+        Some(Pi4::Fsk)
+    } else if toward >= line - 4.0 {
+        // The hump's carrier must be π/4-DQPSK's (Br/8 from the line), not the line's. It does
+        // not depend on the channel, so it also names a π/4-DQPSK through multipath (whose
+        // outer sideline multipath can lift); without it the lopsided pair of a single-path
+        // envelope is ambiguous, and anything else (a QPSK whose centre estimate multipath
+        // moved) is left to the plain PSK rules.
+        let pc = o.pi4_carrier();
+        let at_pi4 = o.hump.filter(|h| {
+            (h.carrier - pc).abs() <= PI4_TOL_BR * o.br
+                && (h.carrier - o.carrier).abs() >= XN_OFF_CENTRE_BR * o.br
+        });
+        match at_pi4 {
+            // Steep edges at two levels agreeing, and a single-path envelope: nothing an echo
+            // could have faked.
+            Some(h) if h.method == super::hump::HumpMethod::Edges && h.firm => {
+                if o.kc < PI4_LINEAR_KC {
+                    Some(Pi4::Linear(h))
+                } else {
+                    Some(Pi4::Multipath)
+                }
+            }
+            Some(h) => Some(Pi4::Likely(h)),
+            None if toward - away >= 6.0 && o.kc < PI4_LINEAR_KC => Some(Pi4::Ambiguous),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
 
 fn clamp01(x: f64) -> f64 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
@@ -258,22 +433,98 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     // ADP's clock agrees. A PSK's tone at the carrier dominates the AOF blocks (≥ 2× every
     // other tone, its dwell) and its shoulders are less than Br apart; MFSK tones share the
     // blocks and lie ≥ 0.9 Br apart (h ≥ 1, less AOF's error). Such a grid confirms no PSK and is no PSK hump.
-    let fsk_grid_on_carrier = aof
+    // `wide_fsk_grid`: the grid itself (≥ 3 tones, good blocks ≥ 50 %, spacing ≥ 0.9 of a
+    // confident ADP Br, no tone with twice the blocks of every other); `fsk_grid_on_carrier`:
+    // X^N's carrier on one of its tones.
+    let grid_dominant = |a: &super::AofSummary, i: usize| {
+        let count = |i: usize| a.counts.get(i).copied().unwrap_or(0);
+        (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i))
+    };
+    // The grid's Br: ADP's (confidence ≥ 0.5), or X^N's when ADP locked on twice it (the PSK
+    // confirmation accepts ADP at 2× the X^N Br: an MFSK-3 at 600 Bd with ADP at 1200 Bd).
+    let grid_br = adp_br.filter(|_| adp_conf >= 0.5).map(|b| {
+        xn.and_then(|x| x.br)
+            .filter(|&xb| xb > 0.0 && rel_err(b, 2.0 * xb) <= 0.01)
+            .unwrap_or(b)
+    });
+    let wide_grid = aof
         .filter(|a| aof_tones >= 3 && a.good_fraction >= 0.5)
-        .is_some_and(|a| {
-            let (Some(sp), Some(b), Some(fc)) = (
-                a.spacing,
-                adp_br.filter(|_| adp_conf >= 0.5),
-                xn.filter(|x| x.n_ary.is_some()).and_then(|x| x.carrier),
-            ) else {
-                return false;
+        .and_then(|a| {
+            let (Some(sp), Some(b)) = (a.spacing, grid_br) else {
+                return None;
             };
-            let count = |i: usize| a.counts.get(i).copied().unwrap_or(0);
-            let dominant =
-                |i: usize| (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i));
-            sp >= 0.9 * b
-                && (0..a.tones.len()).any(|i| (a.tones[i] - fc).abs() <= 0.05 * sp && !dominant(i))
+            (sp >= 0.9 * b).then_some((a, sp))
         });
+    let wide_fsk_grid =
+        wide_grid.is_some_and(|(a, _)| !(0..a.tones.len()).any(|i| grid_dominant(a, i)));
+    let fsk_grid_on_carrier = wide_grid.is_some_and(|(a, sp)| {
+        xn.filter(|x| x.n_ary.is_some())
+            .and_then(|x| x.carrier)
+            .is_some_and(|fc| {
+                (0..a.tones.len())
+                    .any(|i| (a.tones[i] - fc).abs() <= 0.05 * sp && !grid_dominant(a, i))
+            })
+    });
+    // X^N's carrier against the band centre it measured: off the centre and a tooth of an FM
+    // comb it is no PSK carrier (an FSK tone, C4FM's X⁴ comb); off the centre by Br/8 with
+    // the π/4 line pair it is π/4-DQPSK's. The offset alone (multipath) demotes nothing; see
+    // XN_OFF_CENTRE_BR.
+    let xn_off = xn_offset(t, kc);
+    let pi4 = pi4(xn_off, t);
+    let off_centre = xn_off.is_some_and(|o| o.off_centre() && o.fm_comb());
+    // Labelled π/4-DQPSK (confirmed or a guess); the carrier Br/8 from the line.
+    let pi4_linear = matches!(pi4, Some(Pi4::Linear(_) | Pi4::Likely(_)));
+    // Not confirmed as PSK: the class (π/4-DQPSK or a QPSK through a channel) is open.
+    let pi4_ambiguous = matches!(pi4, Some(Pi4::Ambiguous | Pi4::Likely(_) | Pi4::Multipath));
+    let off_ev = xn_off.filter(|_| off_centre || pi4.is_some()).map(|o| {
+        format!(
+            "X^N: the carrier is {:+.3} × Br from the band centre {:.1} Hz: {}",
+            o.off,
+            o.centre,
+            match pi4 {
+                Some(Pi4::Linear(h)) => format!(
+                    "the line pair 4·Fc ± Br/2 of a π/4 rotation per symbol (π/4-DQPSK); the \
+                     hump's steep edges (two levels agreeing) put the carrier at {:.1} Hz",
+                    h.carrier
+                ),
+                Some(Pi4::Multipath) => format!(
+                    "the line pair 4·Fc ± Br/2 of a QPSK through a channel notching a band \
+                     edge (multipath-like envelope; carrier on the line) — or of a π/4-DQPSK \
+                     (carrier {:.1} Hz, where the hump's steep edges put it): a guess",
+                    o.pi4_carrier()
+                ),
+                Some(Pi4::Likely(h)) => {
+                    let why = match h.method {
+                        super::hump::HumpMethod::Nulls => {
+                            "sinc nulls, which an echo's notches can fake"
+                        }
+                        super::hump::HumpMethod::Edges => {
+                            "edges whose levels disagree (echo ripple)"
+                        }
+                    };
+                    format!(
+                        "the line pair 4·Fc ± Br/2 of a π/4-DQPSK (carrier {:.1} Hz from the \
+                         hump's {why}) — or a QPSK through an echo (carrier on the line, \
+                         {:.1} Hz): a guess",
+                        o.pi4_carrier(),
+                        o.carrier
+                    )
+                }
+                Some(Pi4::Ambiguous) => format!(
+                    "the line pair 4·Fc ± Br/2 of a π/4-DQPSK (carrier {:.1} Hz) or a QPSK whose \
+                     band a channel tilted (carrier on the line): the hump's edges do not tell, \
+                     so the carrier stays on the line and nothing is confirmed",
+                    o.pi4_carrier()
+                ),
+                Some(Pi4::Fsk) => "a comb of X⁴ lines with a constant envelope: a 4-level \
+                                   CPFSK with h = ¼ (C4FM-like), not a PSK carrier"
+                    .to_string(),
+                None => "sidelines as strong as the line and a constant envelope: a tone of an \
+                         FM comb, not the carrier of a PSK / QAM"
+                    .to_string(),
+            }
+        )
+    });
     if let Some(a) = aof.filter(|_| aof_tones >= 2) {
         let lo = a.tones.first().copied().unwrap_or(0.0);
         let hi = a.tones.last().copied().unwrap_or(0.0);
@@ -333,11 +584,24 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             ev.push("X^N: FSK-like pair of tones in the plain spectrum".into());
         }
         let quality = if a.good_fraction >= 0.5 { 0.15 } else { 0.0 };
-        let mut damp = if psk_strong && !fsk_grid_on_carrier {
+        let mut damp = if psk_strong && !fsk_grid_on_carrier && !off_centre {
             0.5
         } else {
             1.0
         };
+        // A confirmed π/4-DQPSK (the X⁴ line pair and the hump's firm steep edges Br/8 from
+        // the line, a single-path envelope): AOF's "tones" are the frequency excursions of its
+        // ±π/4 / ±3π/4 phase steps (four of them, about ±Br/8 and ±3·Br/8 around the carrier),
+        // explained as the hump and shoulders of a PSK are. Damped as those (× 0.4), and a
+        // little more: the rival would otherwise hold a clean π/4-DQPSK (0.65) at the cap.
+        if matches!(pi4, Some(Pi4::Linear(_))) {
+            damp *= PI4_AOF_DAMP;
+            ev.push(
+                "the frequency excursions of a confirmed π/4-DQPSK's phase steps (X⁴ line pair, \
+                 hump edges Br/8 from the line), not FSK tones"
+                    .into(),
+            );
+        }
         // A sweeping carrier visits every frequency: AOF sees its extremes as tones.
         if f.chirp_share >= 0.25 {
             damp *= 0.5;
@@ -377,7 +641,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 && adp_br.is_some_and(|b| d1.max(d2) < 0.4 * b)
                 && xn.is_some_and(|x| x.n_ary.is_some());
             let centred = xn_fc.is_some_and(|fc| (a.tones[1] - fc).abs() <= tol);
-            if (centred || symmetric) && !fsk_grid_on_carrier {
+            // Tones ≥ 0.9 Br apart that share the blocks are an MFSK grid, not a hump and its
+            // shoulders (an MFSK-3 with h ≥ 1 whose X^N line falls near its middle tone).
+            if (centred || symmetric) && !fsk_grid_on_carrier && !wide_fsk_grid {
                 damp *= 0.4;
                 ev.push(
                     "3 tones: a centre and two shoulders narrower than Br (the spectrum of a PSK)"
@@ -410,10 +676,22 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 );
             }
             let msk_h = msk_br.is_some() || (msk_pair_br.is_some() && !aof_h_off_half);
+            // The X⁴ comb of a 4-level CPFSK (C4FM-like) and a band two tones do not explain:
+            // AOF resolved the inner pair of an MFSK-4, the MFSK-4 guess goes first.
+            let comb4 = pi4 == Some(Pi4::Fsk) && !narrow;
+            if comb4 {
+                ev.push("the X⁴ comb of a 4-level CPFSK: more than two tones".into());
+            }
             let s = (0.45 + quality + 0.3 * adp_conf + if fsk_like { 0.15 } else { 0.0 })
                 * env_fsk
                 * damp
                 * if msk_h { 0.6 } else { 1.0 };
+            // Below the MFSK-4 guess from the comb (support GUESS_CAP · (½ + ½ · ADP's conf.)).
+            let s = if comb4 {
+                s.min(0.8 * GUESS_CAP * (0.5 + 0.5 * adp_conf))
+            } else {
+                s
+            };
             if let Some(h) = h {
                 ev.push(format!("shift {shift:.1} Hz, h = shift/Br = {h:.2}"));
             }
@@ -574,12 +852,22 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             && aof.is_some_and(|a| a.good_fraction >= 0.5)
             && const_env >= 0.75
             && !psk_strong;
-        if let (Some(n), false) = (x.n_ary, x.qam_hint) {
-            let base = match x.confidence {
+        // An FM comb's tooth or the π/4 line pair (confirmed or not) is no QAM evidence (the
+        // weak X⁴ line of a π/4-DQPSK at a low SNR is Br/8 off with a QAM hint).
+        let qam = x.qam_hint && !off_centre && !pi4_linear && !pi4_ambiguous;
+        if let (Some(n), false) = (x.n_ary, qam) {
+            let mut base: f64 = match x.confidence {
                 Some("high") => 0.85,
                 Some("medium") => 0.65,
                 _ => 0.4,
             };
+            if x.qam_hint {
+                base = 0.4;
+            }
+            // The X⁴ line pair of a π/4 rotation names the modulation: as a medium line.
+            if pi4_linear {
+                base = base.max(0.65);
+            }
             // A Gaussian-like envelope (k → 2) is not a single carrier; ADP without any
             // clock weakens the X^N Br.
             let gauss = 1.0 - 0.5 * clamp01((kc - 1.6) / 0.3);
@@ -592,13 +880,18 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 * if br_ok { 1.0 } else { 0.85 }
                 * if fsk_seen { 0.6 } else { 1.0 }
                 * gauss
-                * no_clock;
+                * no_clock
+                // The X⁴ comb of a constant-envelope 4-level CPFSK (C4FM) is no PSK.
+                * if pi4 == Some(Pi4::Fsk) { 0.4 } else { 1.0 };
             let mut ev = vec![format!("X^N: {}", x.verdict)];
             if let Some(b) = x.br {
                 ev.push(format!("X^N: Br {b:.3} Bd"));
             }
             adp_ev(&mut ev);
             ev.push(env_ev.clone());
+            if let Some(e) = &off_ev {
+                ev.push(e.clone());
+            }
             if fsk_grid_on_carrier {
                 ev.push(
                     "AOF: tones ≥ 0.9 Br apart sharing the blocks, the carrier on one of them: an \
@@ -608,13 +901,19 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             }
             c.push(Cand {
                 class: SignalClass::Psk,
-                label: psk_label(n),
+                label: if pi4_linear {
+                    "π/4-DQPSK".into()
+                } else {
+                    psk_label(n)
+                },
                 support: s.min(0.9),
                 evidence: ev,
-                confirmed: br_confirmed && !fsk_grid_on_carrier,
+                // An FM comb's tooth off the centre is no PSK carrier; the π/4 line pair
+                // without the hump's carrier leaves the carrier (and so the class) open.
+                confirmed: br_confirmed && !fsk_grid_on_carrier && !off_centre && !pi4_ambiguous,
             });
         }
-        if x.qam_hint {
+        if qam {
             let s: f64 = 0.6 * if br_ok { 1.0 } else { 0.85 };
             let mut ev = vec![format!("X^N: {}", x.verdict)];
             adp_ev(&mut ev);
@@ -627,6 +926,26 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 confirmed: br_confirmed,
             });
         }
+    }
+    // The X⁴ comb of a 4-level CPFSK with h = ¼ (C4FM-like) when AOF cannot resolve its tones
+    // (at 5 samples per symbol AOF's shortest block spans more than a symbol): an MFSK-4 guess.
+    if let (Some(Pi4::Fsk), Some(o)) = (pi4, xn_off) {
+        let mut ev = vec![off_ev.clone().unwrap_or_default()];
+        ev.push(format!(
+            "tones expected at {:.1} ± {:.1} / {:.1} Hz (±Br/8, ±3·Br/8)",
+            o.pi4_carrier(),
+            o.br / 8.0,
+            3.0 * o.br / 8.0
+        ));
+        adp_ev(&mut ev);
+        ev.push(env_ev.clone());
+        c.push(Cand {
+            class: SignalClass::Mfsk,
+            label: "MFSK-4".into(),
+            support: GUESS_CAP * (0.5 + 0.5 * adp_conf),
+            evidence: ev,
+            confirmed: false,
+        });
     }
     // A clock and a hump without an X^N line: a linear modulation of unknown order (a guess).
     if adp_conf >= 0.5
@@ -1028,11 +1347,14 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let unknown = Ranked {
         class: SignalClass::Unknown,
         label: SignalClass::Unknown.name().into(),
-        confidence: (0.5 * (1.0 - top_support)).max(if unknown_leads {
-            (0.5 - top_conf).max(UNKNOWN_BELOW)
+        // Not leading, it is at most the top class's confidence (the support of a top class
+        // the rivals pulled to UNKNOWN_BELOW can leave 0.5·(1 − s) above it): the list stays
+        // ordered and the first line is the top class.
+        confidence: if unknown_leads {
+            (0.5 * (1.0 - top_support)).max((0.5 - top_conf).max(UNKNOWN_BELOW))
         } else {
-            0.0
-        }),
+            (0.5 * (1.0 - top_support)).min(top_conf)
+        },
         support: 0.0,
         evidence: vec![if unknown_leads {
             format!(
@@ -1062,6 +1384,18 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     (ranked, params)
 }
 
+/// Whether AOF's tones are the four tones of the C4FM-like comb of `o` (carrier Br/8 from
+/// the line, tones at ±Br/8 and ±3·Br/8): four tones, each within 0.1·Br of its grid
+/// position.
+fn on_c4fm_grid(tones: &[f64], o: XnOffset) -> bool {
+    let fc = o.pi4_carrier();
+    tones.len() == 4
+        && tones
+            .iter()
+            .zip([-3.0, -1.0, 1.0, 3.0])
+            .all(|(t, k)| (t - (fc + k * o.br / 8.0)).abs() <= 0.1 * o.br)
+}
+
 /// The parameters of the report for the top class.
 fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
     let mut p = Parameters::default();
@@ -1072,6 +1406,8 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
     }
     let xn = t.harmonics.as_ref();
     let aof = t.aof.as_ref();
+    let xn_off = xn_offset(t, f.kurtosis_corrected);
+    let pi4 = pi4(xn_off, t);
     match class {
         SignalClass::Cw => {
             p.carrier = f.lines.first().map(|l| l.freq);
@@ -1093,6 +1429,10 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
                 if let (Some(b), None) = (x.br, p.br) {
                     p.br = Some(b);
                     p.br_source = Some("X^N".into());
+                }
+                // π/4-DQPSK: the X⁴ "carrier" is Br/8 off the carrier.
+                if let (Some(Pi4::Linear(_) | Pi4::Likely(_)), Some(o)) = (pi4, xn_off) {
+                    p.carrier = Some(o.pi4_carrier());
                 }
             }
         }
@@ -1117,6 +1457,28 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             p.n_ary = Some(2);
             p.tone_count = Some(2);
             p.h = p.br.zip(p.shift_hz).map(|(b, s)| s / b);
+        }
+        SignalClass::Mfsk
+            if pi4 == Some(Pi4::Fsk)
+                && aof.is_none_or(|a| {
+                    a.tones.len() < 3 || xn_off.is_some_and(|o| on_c4fm_grid(&a.tones, o))
+                }) =>
+        {
+            // The C4FM-like MFSK-4 from the X⁴ comb: tones at ±Br/8 and ±3·Br/8 (the line
+            // gives them within a fraction of a Hz; AOF's tones of a 4-level CPFSK with h = ¼
+            // are 5–15 % of the spacing off, the spacing 8 % short at 48 kHz).
+            if let Some(o) = xn_off {
+                let fc = o.pi4_carrier();
+                p.carrier = Some(fc);
+                p.tones = [-3.0, -1.0, 1.0, 3.0]
+                    .iter()
+                    .map(|k| fc + k * o.br / 8.0)
+                    .collect();
+                p.spacing_hz = Some(o.br / 4.0);
+                p.shift_hz = Some(0.75 * o.br);
+                p.tone_count = Some(4);
+                p.n_ary = Some(4);
+            }
         }
         SignalClass::Fsk2 | SignalClass::Mfsk => {
             if let Some(a) = aof {

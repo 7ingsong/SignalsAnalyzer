@@ -117,6 +117,38 @@ pub enum WfFilter {
     Rrc,
 }
 
+/// The filter row's values a new WF window starts with (U-32, GitHub #29): the last ones
+/// used — changed by hand or run with `▶LPF` / `▶RRC` — in any WF window, across repeated
+/// operations, documents and (in `settings.json`) restarts. Without one a window copies Br at
+/// open (spec §3.3); a session restores its own values.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WfFilterMemory {
+    /// Active filter.
+    pub filter: WfFilter,
+    /// LPF cut-off, Hz.
+    pub lpf_fc: f64,
+    /// LPF cycles (soft passes, W-3).
+    pub lpf_cycles: u32,
+    /// Br of the RRC filter, Bd.
+    pub rrc_br: f64,
+    /// RRC roll-off α.
+    pub rrc_alpha: f64,
+}
+
+fn wf_filter_id() -> egui::Id {
+    egui::Id::unique("sa_wf_filter_memory")
+}
+
+/// The remembered WF filter row ([`WfFilterMemory`]; `None`: none used yet).
+pub fn remembered_wf_filter(ctx: &egui::Context) -> Option<WfFilterMemory> {
+    ctx.data(|d| d.get_temp(wf_filter_id())).flatten()
+}
+
+/// Remember the WF filter row (the app sets it from `settings.json` at start).
+pub fn remember_wf_filter(ctx: &egui::Context, m: Option<WfFilterMemory>) {
+    ctx.data_mut(|d| d.insert_temp(wf_filter_id(), m));
+}
+
 /// What the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveMode {
@@ -344,6 +376,9 @@ pub struct WaveView {
     br: f64,
     /// The document's parameters were seen once (LPF cut-off copied from Br at open).
     params_seen: bool,
+    /// The remembered filter row ([`WfFilterMemory`]) was applied (first frame) or a session
+    /// gave the values.
+    filter_seen: bool,
     /// VMW mode (spec §4.6) and its state.
     vmw_mode: bool,
     vmw: Option<VmwPanel>,
@@ -525,6 +560,7 @@ impl WaveView {
             info: false,
             br: DEFAULT_BR,
             params_seen: false,
+            filter_seen: false,
             vmw_mode: false,
             vmw: None,
             back: false,
@@ -607,6 +643,8 @@ impl WaveView {
             // The saved cut-off wins over the one copied from Br at open.
             self.params_seen = true;
         }
+        // ... and over the remembered filter row (U-32).
+        self.filter_seen = true;
         self.lpf_cycles = st.lpf_cycles.max(1);
         if fin(st.hpf_fc) && st.hpf_fc > 0.0 {
             self.hpf_fc = st.hpf_fc;
@@ -661,6 +699,44 @@ impl WaveView {
     #[cfg(test)]
     pub fn filter(&self) -> WfFilter {
         self.filter
+    }
+
+    /// The filter row's values ([`WfFilterMemory`]).
+    pub fn filter_memory(&self) -> WfFilterMemory {
+        WfFilterMemory {
+            filter: self.filter,
+            lpf_fc: self.lpf_fc,
+            lpf_cycles: self.lpf_cycles,
+            rrc_br: self.rrc_br,
+            rrc_alpha: self.rrc_alpha,
+        }
+    }
+
+    /// Take remembered filter row values, clamped to this signal's ranges (a value of a
+    /// faster record above Fd/2 is lowered); non-finite values are ignored.
+    pub fn apply_filter_memory(&mut self, m: &WfFilterMemory) {
+        let sr = self.sr;
+        self.filter = m.filter;
+        if m.lpf_fc.is_finite() && m.lpf_fc > 0.0 {
+            self.lpf_fc = m.lpf_fc.clamp(1.0, (sr / 2.0 * 0.98).max(1.0));
+        }
+        self.lpf_cycles = m.lpf_cycles.clamp(1, sa_dsp::iir::MAX_CYCLES);
+        if m.rrc_br.is_finite() && m.rrc_br > 0.0 {
+            self.rrc_br = m.rrc_br.clamp(1.0, (sr / 2.0).max(1.0));
+        }
+        if m.rrc_alpha.is_finite() {
+            self.rrc_alpha = m.rrc_alpha.clamp(0.05, 1.0);
+        }
+    }
+
+    /// First frame: start with the remembered filter row (U-32), unless a session gave it.
+    fn take_remembered_filter(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.filter_seen, true) {
+            return;
+        }
+        if let Some(m) = remembered_wf_filter(ctx) {
+            self.apply_filter_memory(&m);
+        }
     }
 
     /// The filter switch `<==` / `==>` (U-24): LPF ⇄ RRC. A click on the `LPF` / `RRC`
@@ -1441,6 +1517,7 @@ impl WaveView {
         signal: &Signal,
     ) -> Vec<ViewAction> {
         self.poll();
+        self.take_remembered_filter(ui.ctx());
         self.check_curve(signal);
         self.prune_refined(sel);
         self.restore_lock_after_undo(sel);
@@ -1579,6 +1656,7 @@ impl WaveView {
             // the caption "switches"; a selection is less surprising). In RRC mode the value
             // combo is the RRC's Br.
             let rrc = self.filter == WfFilter::Rrc;
+            let remembered = self.filter_memory();
             let caption = |ui: &mut egui::Ui, text: &str, active: bool, tip: &str| {
                 let t = RichText::new(text).strong();
                 let t = if active { t } else { t.weak() };
@@ -1641,14 +1719,15 @@ impl WaveView {
             if rrc {
                 r.on_hover_text(format!(
                     "RRC mode: Br of the RRC matched filter, Bd (type and press Enter, or pick \
-                     from the list; copied from Br when the window opens). ▶RRC below starts \
-                     the filter: zero-phase root-raised cosine, α {}, −3 dB at Br/2.",
+                     from the list; a new window starts with the last used value, else Br). \
+                     ▶RRC below starts the filter: zero-phase root-raised cosine, α {}, −3 dB at Br/2.",
                     trim_num(self.rrc_alpha, 2)
                 ));
             } else {
                 r.on_hover_text(format!(
                     "LPF cut-off, 1 Hz … Fd/2 (type and press Enter, or pick from the list; \
-                     copied from Br when the window opens). ▶LPF below starts the filter.\n\
+                     a new window starts with the last used value, else Br). ▶LPF below \
+                     starts the filter.\n\
                      {} cycle(s): {:.1} dB at 2 × cut-off (bilinear Butterworth, zero phase).",
                     self.lpf_cycles,
                     20.0 * sa_dsp::iir::lowpass_gain_digital(
@@ -1702,6 +1781,10 @@ impl WaveView {
                 self.toggle_filter();
             } else if let Some(f) = select {
                 self.filter = f;
+            }
+            // A changed value / type / α / cycles is the one new windows start with (U-32).
+            if self.filter_memory() != remembered {
+                remember_wf_filter(ui.ctx(), Some(self.filter_memory()));
             }
             // Quick frequency of the V fragment (W-5).
             let q = self.quick_text(sel, signal);
@@ -1879,6 +1962,7 @@ impl WaveView {
             ui.add_space(4.0);
             if self.mode == WaveMode::Signal {
                 // The active filter of the top toolbar (U-24).
+                let n = actions.len();
                 op_tool(
                     ui,
                     &self.filter_op(),
@@ -1887,6 +1971,10 @@ impl WaveView {
                     self.run_label(),
                     actions,
                 );
+                // The values run are the last used ones (U-32), also when copied from Br.
+                if actions.len() > n {
+                    remember_wf_filter(ui.ctx(), Some(self.filter_memory()));
+                }
                 // The old `<==`: raise the signal before the WF processing chain (U-24, #18).
                 // With a CCF overlay the first press only clears it (U-29, issue #21).
                 let tip = self.back_tip();
@@ -3235,6 +3323,9 @@ mod lock_tester_tests;
 
 #[cfg(test)]
 mod u28_u30_tester_tests;
+
+#[cfg(test)]
+mod u32t_tester_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4863,6 +4954,96 @@ mod tests {
         w3.restore_session(&old, &s, &sel);
         assert_eq!(w3.filter(), WfFilter::Lpf);
         assert_eq!(w3.rrc_br, 1200.0, "the RRC's Br from the LPF value");
+    }
+
+    // ---- U-32 (GitHub #29): the filter row keeps its last used values ----
+
+    /// A changed filter row (type, α, value) and a ▶LPF / ▶RRC run are remembered; a new WF
+    /// window (another phase-detector run, another document, another sample rate) starts with
+    /// them instead of Br, clamped to its Fd/2; a session keeps its own values.
+    #[test]
+    fn u32_new_windows_take_the_last_used_filter_row() {
+        let s = Signal::new(vec![0.0f32; 16_000].into(), 8000.0, "t");
+        let mut p = SignalParams::default();
+        p.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        let mut h = crate::ui_kit::harness::Harness::new();
+        crate::tour::set_active(&h.ctx, true);
+        assert_eq!(remembered_wf_filter(&h.ctx), None);
+        let mut w = WaveView::new(1, &s, WaveMode::Signal);
+        w.set_doc_params(&p, &sh);
+        let mut sel = Selection::default().with_time(1000, 3000);
+        settle(&mut h, &mut w, &mut sel, &s);
+        assert_eq!(remembered_wf_filter(&h.ctx), None, "nothing used yet");
+        let click = |h: &mut crate::ui_kit::harness::Harness,
+                     w: &mut WaveView,
+                     sel: &mut Selection,
+                     s: &Signal,
+                     name: &str| {
+            let b = crate::tour::find_anchor(&h.ctx, name, None).expect(name);
+            let mut f = |ui: &mut egui::Ui| {
+                let _ = w.ui(ui, sel, s);
+            };
+            h.click(b.center(), PointerButton::Primary, &mut f);
+            h.frame(Vec::new(), &mut f);
+        };
+        // ▶LPF with the value copied from Br: remembered as used.
+        click(&mut h, &mut w, &mut sel, &s, "tool:▶LPF");
+        let m = remembered_wf_filter(&h.ctx).expect("run remembered");
+        assert_eq!((m.filter, m.lpf_fc), (WfFilter::Lpf, 1200.0));
+        // Typed values (as the combo / α field would) and the switch to RRC.
+        w.rrc_br = 600.0;
+        w.rrc_alpha = 0.3;
+        w.lpf_fc = 250.0;
+        click(&mut h, &mut w, &mut sel, &s, "tool:filter switch");
+        let m = remembered_wf_filter(&h.ctx).expect("switch remembered");
+        assert_eq!(m, w.filter_memory());
+        assert_eq!(
+            (m.filter, m.rrc_br, m.rrc_alpha, m.lpf_fc),
+            (WfFilter::Rrc, 600.0, 0.3, 250.0)
+        );
+        // A new window on another document with another Br starts with them.
+        let mut p2 = SignalParams::default();
+        p2.set_baud_rate(Some(75.0), sa_core::ParamSource::Adp);
+        let mut sh2 = Shared::default();
+        sh2.set_br(75.0);
+        let mut w2 = WaveView::new(2, &s, WaveMode::Signal);
+        w2.set_doc_params(&p2, &sh2);
+        let mut sel2 = Selection::default();
+        settle(&mut h, &mut w2, &mut sel2, &s);
+        assert_eq!(w2.filter_memory(), m);
+        assert_eq!(w2.run_label(), "▶RRC");
+        // A slower record: the values are clamped to its Fd/2.
+        let slow = Signal::new(vec![0.0f32; 4000].into(), 400.0, "slow");
+        let mut w3 = WaveView::new(3, &slow, WaveMode::Signal);
+        w3.set_doc_params(&p2, &sh2);
+        settle(&mut h, &mut w3, &mut sel2, &slow);
+        assert_eq!(w3.filter(), WfFilter::Rrc);
+        assert_eq!(w3.rrc_br, 200.0);
+        assert_eq!(w3.lpf_fc, 196.0);
+        // A session restores its own values, not the remembered ones.
+        let mut st = w.session_state();
+        st.filter = WfFilter::Lpf;
+        st.lpf_fc = 33.0;
+        let mut w4 = WaveView::new(4, &s, WaveMode::Signal);
+        w4.restore_session(&st, &s, &sel2);
+        settle(&mut h, &mut w4, &mut sel2, &s);
+        assert_eq!((w4.filter(), w4.lpf_fc), (WfFilter::Lpf, 33.0));
+        // Non-finite remembered values are ignored.
+        remember_wf_filter(
+            &h.ctx,
+            Some(WfFilterMemory {
+                lpf_fc: f64::NAN,
+                rrc_br: f64::INFINITY,
+                rrc_alpha: f64::NAN,
+                ..m
+            }),
+        );
+        let mut w5 = WaveView::new(5, &s, WaveMode::Signal);
+        w5.set_doc_params(&p, &sh);
+        settle(&mut h, &mut w5, &mut sel2, &s);
+        assert_eq!((w5.lpf_fc, w5.rrc_br, w5.rrc_alpha), (1200.0, 1200.0, 0.5));
     }
 }
 

@@ -442,7 +442,8 @@ fn v12_row_markers() {
     let back: VmwState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
     let mut q = VmwPanel::new(2, &s, 0, None, 0.0);
     q.restore_session(&back);
-    assert_eq!(q.row_markers(), Some((1.40, 2.0)));
+    // Bit for bit (serde_json's `float_roundtrip`): 1.4000000000000001 stays that.
+    assert_eq!(q.row_markers(), r.p.row_markers());
     let old = r#"{"t0":0.1,"coarse":0.0,"fine":0.0,"angle_step":1.0,"step":2,"row_px":3,
         "start_s":0.5,"as_time":false}"#;
     let st: VmwState = serde_json::from_str(old).unwrap();

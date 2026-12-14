@@ -30,6 +30,7 @@ mod overview;
 mod phaseplane_view;
 mod plot_cursor;
 mod plot_util;
+mod recent;
 mod results;
 mod sa_icons;
 mod scales;
@@ -139,11 +140,12 @@ struct Args {
     #[arg(long = "open", value_name = "WINDOW")]
     open: Vec<String>,
     /// Screenshot mode: run a measurement on the target document: freq (Measurement of
-    /// Freq), adp. Repeatable.
+    /// Freq), adp, classify. Repeatable.
     #[arg(long = "measure", value_name = "WHAT")]
     measure: Vec<String>,
     /// PhasePlane setting KEY=VALUE for --open phaseplane (fc, br, n, kind, display=points|
-    /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, mode=
+    /// transitions|trajectory|angles|eye, relative=1, pll, rrc, clock=off, offset, eq=1 (the
+    /// adaptive equalizer) with eq_taps=N (odd, 3…63) and eq_mu=X, mode=
     /// spectrum, bits=1, isd=am|xn|both (Run to convergence), isd_steps=N (press Auto N times),
     /// isd_blocks, start_after_isd=1 (press Start after the ISD job), isd_degree, isd_before=1, then_n=N: re-demodulate with
     /// n-Ary N after the first result, life=0|1, nonstop=0|1, run=1: press Start, the Carrier /
@@ -454,8 +456,9 @@ fn main() -> eframe::Result {
         measure.push(match m.to_ascii_lowercase().as_str() {
             "freq" => app::StartupMeasure::Freq,
             "adp" => app::StartupMeasure::Adp,
+            "classify" => app::StartupMeasure::Classify,
             _ => {
-                eprintln!("unknown measurement '{m}' (freq, adp)");
+                eprintln!("unknown measurement '{m}' (freq, adp, classify)");
                 std::process::exit(2);
             }
         });

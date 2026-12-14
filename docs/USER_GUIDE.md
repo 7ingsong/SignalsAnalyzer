@@ -85,6 +85,10 @@ title ends with "(DC removed)", and the Info overlay and Signal info show the re
 NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
 modified; Reopen and sessions read it the same way.
 
+### Open Recent
+
+**File ▸ Open Recent** lists the last 10 files and sessions opened, most recent first (short names; the parent folder is added when two have the same name; the full path is the tooltip), and **Clear list**. The same list drops down from **Recent ▾** in the Open file explorer. Every open of a file (Open file..., a drop, the command line, Open Recent) or of a session (Open Session...) moves it to the top; the same file reached through another path is one entry. A file opens again by its header, raw extension or sidecar, as a dropped file does (a file that needed Use options goes to the explorer to ask for them); a session opens as with Open Session... (asking first when windows are open). An entry whose file is gone says **File not found** and offers **Remove from list** or **Keep**. The list is kept between runs (settings.json).
+
 ### WAV files
 
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
@@ -660,7 +664,7 @@ and |z| for I/Q signals) with:
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
   `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
   caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off; its list is SA's `Fr 5`, `Fr 10`, `Fr 20`, `Fr 35`, `Fr 50`, `Fr 75`, `Fr 100`, `Fr 200`, `Fr 300`, `Fr 600`, `Fr 800`, `Fr 1200`, `Fr 2400`, `Fr 4800`, `Fr 9600` (values below Fd/2), the current Br and the number of cycles. **RRC**: the value is the
-  symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
+  symbol rate Br (both copied from the global Br when the window opens, until a value is used: then a new WaveForm — also after the next phase detector — starts with the filter type, values, α and cycles last set or run in any WaveForm, kept between runs of the program, U-32) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
   matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not
@@ -991,6 +995,8 @@ bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-D
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
 PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
+n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1082,8 +1088,14 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 * **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
   PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
 
+* **After Auto the run goes on** (GitHub #26): when the step ends the window demodulates the
+  corrected signal (Corr-ON). A playing run continues from the symbol it was at, a paused one
+  resumes, NonStop keeps looping; without a run a new one starts. Press Auto again to keep
+  improving while it runs (Run to convergence works the same way). Break starts nothing.
+
 The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
-to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
+to the next Step. After a changed carrier, Br or RRC (for example a click on a line of the
+upper graph) the button reads **Auto (new)**: one press resets the corrector and steps.
 
 ## FSK/MFSK analysis
 
@@ -1536,10 +1548,24 @@ signals.
 
 ## Auto-classifier
 
-`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+**Tools ▸ Classify** in the app, or `sa classify FILE` (K-1…K-5), gives one quick
 report on a selection: what kind of signal it probably is, with the main parameters, so you
 know which module to open next. It is a first look, not a verdict: the confidence says how
 far to trust it, and every class lists the evidence behind it.
+
+**In the app.** Tools ▸ Classify runs on the active window's V × H selection (without
+markers, the automatic choice below) in the background; the job shows its progress and can be
+stopped like the others. The **Classify** window shows the class and its confidence, the
+parameters, the segment and band analysed ("chosen automatically" when they were), the
+evidence, the alternatives (click one to see its evidence), and the tools not run and the
+timings (collapsed). **Apply to document** writes the measured Br, carrier, n-Ary and shift
+(tone spacing, or the OFDM subcarrier spacing) into the document's parameters, which
+PhasePlane, the demodulators and OFDM then use; it is one Undo step, values that were not
+measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing. Undo puts
+back only the fields Apply changed; a field another tool wrote since (ADP's "Set as Br", Find
+CT) stays, and the status bar says so.
+**Show as markers** sets the V / H markers to what was analysed; **Copy** copies the same text
+report as `sa classify`.
 
 ```sh
 sa classify rec.wav                         # automatic segment and band
@@ -1569,7 +1595,7 @@ not run and why, and the time each stage took.
 | Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
 | Parallel multitone | a confident multitone grid (N, Br, spacing from it), a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
@@ -1589,8 +1615,11 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least 0.9 Br apart
-whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+agrees with the X^N Br, the carrier is not a tooth of an FM comb off the centre of the band
+(0.09·Br or more off, sidelines as strong as the line and a constant envelope: an MFSK tone, C4FM;
+the offset alone, as with multipath, is no evidence; a π/4 rotation puts X⁴'s line Br/8 off the
+centre with one strong sideline) and not on a tone of an MFSK grid at
+least 0.9 Br apart whose tones share the blocks; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
 of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
@@ -1612,8 +1641,9 @@ check with the module itself. Scrambled voice, mixed signals and very short or w
 fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
 at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
 OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
-outer tones AOF misses stays a capped guess, and an MFSK-4 whose tones AOF cannot resolve may
-read as BPSK.
+outer tones AOF misses stays a capped guess, and so does a C4FM at about 5 samples per
+symbol (24 kHz: AOF cannot resolve its tones; it reads as an MFSK-4 guess from the X⁴ lines);
+an MFSK-4 whose tones AOF cannot resolve may read as a BPSK guess.
 
 ## Signal generator
 
