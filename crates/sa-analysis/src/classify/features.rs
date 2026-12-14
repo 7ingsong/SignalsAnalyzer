@@ -56,6 +56,10 @@ pub struct Features {
     pub floor_db: f64,
     /// In-band SNR: power above the floor over the floor's power in the band, dB.
     pub snr_db: f64,
+    /// How far `floor_db` lies above the record-wide floor (the 10th percentile of every
+    /// usable bin of the segment), dB: ≈ 0 for noise; a signal that fills the band and its
+    /// surroundings at a low SNR makes the "floor" near the band its own level (K-4).
+    pub floor_rise_db: f64,
     /// Occupied bandwidth of the band (SP-1).
     pub occupied: Option<Occupied>,
     /// 0.5 % / 99.5 % edges of the power above the floor, Hz.
@@ -140,6 +144,7 @@ pub(crate) struct SpectrumPart {
     pub ps: PowerSpectrum,
     pub floor_db: f64,
     pub snr_db: f64,
+    pub floor_rise_db: f64,
     pub occupied: Option<Occupied>,
     pub active_band: (f64, f64),
     pub flatness: f64,
@@ -213,6 +218,16 @@ pub(crate) fn spectrum_part(
     let ex: Vec<f64> = lin[k0..=k1].iter().map(|&x| (x - floor).max(0.0)).collect();
     let excess: f64 = ex.iter().sum::<f64>() * unit;
     let snr_db = 10.0 * (excess.max(1e-300) / noise_inband.max(1e-300)).log10();
+    // The record-wide floor over every usable bin: next to the floor near the band it tells a
+    // signal that fills the band and its surroundings (whose "floor" is its own level) from
+    // noise.
+    let (u0, u1) = bins_of(&ps, (fmin, fmax));
+    let usable: Vec<f64> = ps.db[u0..=u1.max(u0)]
+        .iter()
+        .map(|&d| f64::from(d))
+        .collect();
+    let floor_wide_db = (percentile(&usable, 0.1) - p10_bias_db(ps.segments)).max(top - 120.0);
+    let floor_rise_db = (floor_db - floor_wide_db).max(0.0);
     let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
         peak_hz: o.peak_hz,
         x3_db: o.x3_db,
@@ -322,6 +337,7 @@ pub(crate) fn spectrum_part(
         ps,
         floor_db,
         snr_db,
+        floor_rise_db,
         occupied,
         active_band,
         flatness,

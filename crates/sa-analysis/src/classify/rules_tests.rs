@@ -13,6 +13,7 @@ fn feats() -> Features {
         band: (1000.0, 2600.0),
         floor_db: -80.0,
         snr_db: 20.0,
+        floor_rise_db: 0.0,
         occupied: None,
         active_band: (1200.0, 2400.0),
         flatness: 0.3,
@@ -58,6 +59,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         quality: 0.5,
         good_fraction: 0.95,
         min_element_s: None,
+        run_p25_s: None,
         block: 64,
         seconds: 10.0,
     }
@@ -79,6 +81,7 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         line_db: None,
         sides_db: None,
         hump_carrier: None,
+        order_lines: Vec::new(),
         verdict: String::new(),
         seconds: 8.0,
     }
@@ -877,8 +880,37 @@ fn off_centre_xn_line_confirms_no_psk() {
     let on = 3000.0 + 0.02 * 2400.0;
     let off = 3000.0 + 0.25 * 2400.0;
     confident(&comb, &t(on, (25.0, 25.0)), "on the centre");
-    confident(&multipath, &t(off, (25.0, 25.0)), "multipath");
-    confident(&comb, &t(off, (15.0, 12.0)), "weak sidelines");
+    // Multipath 0.25·Br off the centre: settled only by a hump carrier on the line (a
+    // centre estimate the channel moved); without one the carrier is not settled (≥ 0.19·Br).
+    let hump_on = |fc: f64| Tools {
+        harmonics: Some(XnSummary {
+            hump_carrier: Some(crate::classify::hump::Hump {
+                carrier: fc + 0.03 * 2400.0,
+                method: crate::classify::hump::HumpMethod::Edges,
+                firm: true,
+            }),
+            ..line_at(2, fc, "high", (25.0, 25.0))
+        }),
+        ..t(fc, (25.0, 25.0))
+    };
+    confident(&multipath, &hump_on(off), "multipath, hump on the line");
+    let r = top(&multipath, &t(off, (25.0, 25.0)));
+    assert!(
+        r.confidence <= GUESS_CAP + 1e-9,
+        "multipath, no hump: {r:?}"
+    );
+    assert!(
+        r.evidence.iter().any(|e| e.contains("not settled")),
+        "{r:?}"
+    );
+    let near = 3000.0 + 0.15 * 2400.0;
+    confident(&multipath, &t(near, (25.0, 25.0)), "multipath, 0.15·Br off");
+    // Weak sidelines 0.15·Br off (from 0.19·Br nothing settles the carrier, below).
+    confident(
+        &comb,
+        &t(3000.0 + 0.15 * 2400.0, (15.0, 12.0)),
+        "weak sidelines",
+    );
     confident(
         &comb,
         &t(3000.0 + 2.0 * 2400.0, (25.0, 25.0)),
@@ -956,14 +988,24 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
             }
         }
     }
-    // The sideline away from the centre is the strong one: no π/4 pair; the offset alone
-    // demotes nothing (a QPSK whose centre estimate multipath moved).
-    let t = Tools {
+    // The sideline away from the centre is the strong one: no π/4 pair, but a sideline within
+    // PI4_OPEN_DB of the line without a hump carrier is also a π/4-DQPSK's pair 300 Hz
+    // further out — a QPSK guess. Weak sidelines: the offset alone demotes nothing (a QPSK
+    // whose centre estimate multipath moved).
+    let t = |sides: (f64, f64)| Tools {
         adp: Some(adp(Some(2400.0), 1.0)),
-        harmonics: Some(line_at(4, 3300.0, "medium", (15.0, 25.0))),
+        harmonics: Some(line_at(4, 3300.0, "medium", sides)),
         ..Tools::default()
     };
-    let r = top(&f, &t);
+    let r = top(&f, &t((15.0, 25.0)));
+    assert_eq!(
+        (r.class, r.label.as_str()),
+        (SignalClass::Psk, "QPSK"),
+        "{r:?}"
+    );
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(r.evidence.iter().any(|e| e.contains("3600.0 Hz")), "{r:?}");
+    let r = top(&f, &t((15.0, 19.0)));
     assert_eq!(
         (r.class, r.label.as_str()),
         (SignalClass::Psk, "QPSK"),
@@ -1239,4 +1281,344 @@ fn c4fm_tones_from_the_line_when_aof_is_on_its_grid() {
     if ranked[0].class == SignalClass::Mfsk {
         assert_eq!(params.tones, tones.to_vec(), "{ranked:?}");
     }
+}
+
+/// A QPSK line at 1850 Hz (Br 1200, 2·Fc and 4·Fc on no clock line) with ADP's clock, and the
+/// extra X^N order lines `lines`.
+fn qpsk_with(lines: Vec<crate::classify::XnLine>) -> Tools {
+    Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        harmonics: Some(XnSummary {
+            carrier: Some(1850.0),
+            order_lines: lines,
+            ..xn(Some(4), false)
+        }),
+        ..Tools::default()
+    }
+}
+
+fn order_line(n: u32, carrier: f64) -> crate::classify::XnLine {
+    crate::classify::XnLine {
+        n,
+        carrier,
+        prominence_db: 20.0,
+        clear: true,
+    }
+}
+
+fn assert_psk_guess(f: &Features, t: &Tools, why: &str) {
+    let (ranked, _) = decide(f, t);
+    let psk: Vec<&Ranked> = ranked
+        .iter()
+        .filter(|r| matches!(r.class, SignalClass::Psk | SignalClass::Qam))
+        .collect();
+    assert!(!psk.is_empty(), "{ranked:?}");
+    for r in psk {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+        assert!(r.evidence.iter().any(|e| e.contains(why)), "{why}: {r:?}");
+    }
+}
+
+fn assert_psk_confirmed(f: &Features, t: &Tools, what: &str) {
+    let r = top(f, t);
+    assert_eq!(r.class, SignalClass::Psk, "{what}: {r:?}");
+    assert!(r.confidence > GUESS_CAP, "{what}: {r:?}");
+}
+
+/// K-4: a QPSK / PSK-8 / QAM has no X² line through any linear channel (E[a²] = 0); a clear X²
+/// line at 2·Fc or 2·Fc ± Br/2 (MSK's pair) leaves the n-Ary ≥ 4 unsettled. Elsewhere, or on a
+/// clock line, it changes nothing.
+#[test]
+fn x2_line_withholds_the_qpsk_confirmation() {
+    let f = feats();
+    assert_psk_confirmed(&f, &qpsk_with(Vec::new()), "no X² line");
+    assert_psk_guess(
+        &f,
+        &qpsk_with(vec![order_line(2, 1850.0)]),
+        "X²: a clear line",
+    );
+    assert_psk_guess(
+        &f,
+        &qpsk_with(vec![order_line(2, 2150.0)]),
+        "X²: a clear line",
+    );
+    assert_psk_confirmed(
+        &f,
+        &qpsk_with(vec![order_line(2, 1970.0)]),
+        "X² line 0.1·Br off",
+    );
+    assert_psk_confirmed(
+        &f,
+        &qpsk_with(vec![crate::classify::XnLine {
+            clear: false,
+            ..order_line(2, 1850.0)
+        }]),
+        "X² line not clear",
+    );
+    // Fc 1500 Hz: the X² line at 1800 Hz (+Br/4) is the clock line 2 × 1800 = 3·Br.
+    let mut t = qpsk_with(vec![order_line(2, 1800.0)]);
+    t.harmonics.as_mut().unwrap().carrier = Some(1500.0);
+    assert_psk_confirmed(&f, &t, "X² on a clock line");
+}
+
+/// K-4: a PSK-8 has no X⁴ line (E[a⁴] = 0): a clear X⁴ line on the Br/8 comb of the carrier
+/// is a QPSK / π/4-DQPSK whose X⁴ carrier line a channel notched.
+#[test]
+fn x4_line_withholds_the_psk8_confirmation() {
+    let f = feats();
+    let psk8 = |lines| {
+        let mut t = qpsk_with(lines);
+        let x = t.harmonics.as_mut().unwrap();
+        x.n_ary = Some(8);
+        x.order = Some(8);
+        t
+    };
+    assert_psk_confirmed(&f, &psk8(Vec::new()), "no X⁴ line");
+    assert_psk_guess(&f, &psk8(vec![order_line(4, 1850.0)]), "X⁴: a clear line");
+    assert_psk_guess(&f, &psk8(vec![order_line(4, 2000.0)]), "X⁴: a clear line");
+    assert_psk_confirmed(&f, &psk8(vec![order_line(4, 1910.0)]), "X⁴ off the comb");
+}
+
+/// Aliasing: lines of z^N at k·Br, also folded at the sample rate, are clock lines.
+#[test]
+fn clock_lines_fold_at_the_sample_rate() {
+    assert!(at_clock_line(3600.0, 1200.0, 8000.0));
+    assert!(at_clock_line(8000.0 - 2400.0, 1200.0, 8000.0));
+    assert!(at_clock_line(-1200.0, 1200.0, 8000.0));
+    assert!(!at_clock_line(3700.0, 1200.0, 8000.0));
+    assert!(!at_clock_line(8000.0, 1200.0, 8000.0));
+}
+
+/// K-4: two plain-spectrum lines inside the band spaced a multiple of Br/2 are an FSK's tones
+/// (integer index): X^N's line on them is no PSK carrier.
+#[test]
+fn fsk_tone_lines_withhold_the_psk_confirmation() {
+    let line = |freq: f64| crate::classify::features::SpecLine {
+        freq,
+        level_db: -40.0,
+        prominence_db: 20.0,
+        share: 0.2,
+    };
+    let mut f = feats();
+    f.lines = vec![line(1500.0), line(2100.0)];
+    assert_eq!(fsk_tone_lines(&f, 1200.0), Some((1500.0, 2100.0, 1)));
+    assert_eq!(fsk_tone_lines(&f, 1000.0), None);
+    assert_psk_guess(&f, &qpsk_with(Vec::new()), "plain spectrum: lines");
+    // The tones are FSK evidence: the PSK support (0.85) is halved, not only capped.
+    let (ranked, _) = decide(&f, &qpsk_with(Vec::new()));
+    let psk = ranked.iter().find(|r| r.class == SignalClass::Psk).unwrap();
+    assert!((psk.support - 0.425).abs() < 1e-9, "{psk:?}");
+    // A line outside the active band does not count.
+    f.lines = vec![line(1500.0), line(2700.0)];
+    assert_eq!(fsk_tone_lines(&f, 1200.0), None);
+}
+
+/// K-4: the hump's channel-robust carrier (edges / sinc nulls) away from X^N's line names
+/// another carrier; on the line it agrees.
+#[test]
+fn hump_carrier_off_the_line_withholds_the_confirmation() {
+    let f = feats();
+    let with_hump = |c: f64| {
+        let mut t = qpsk_with(Vec::new());
+        t.harmonics.as_mut().unwrap().hump_carrier = Some(crate::classify::hump::Hump {
+            carrier: c,
+            method: crate::classify::hump::HumpMethod::Edges,
+            firm: true,
+        });
+        t
+    };
+    assert_psk_confirmed(&f, &with_hump(1860.0), "hump on the line");
+    assert_psk_guess(&f, &with_hump(1850.0 + 0.1 * 1200.0), "the hump's");
+}
+
+/// K-4: noise is confirmed only while the floor near the band is the record's floor; a raised
+/// floor is a signal filling the band at a low SNR.
+#[test]
+fn noise_needs_the_record_floor() {
+    let mut f = feats();
+    f.snr_db = 0.0;
+    f.residual_snr_db = 0.0;
+    let r = top(&f, &Tools::default());
+    assert_eq!(r.class, SignalClass::Noise, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    f.floor_rise_db = 3.0;
+    let (ranked, _) = decide(&f, &Tools::default());
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Noise) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+        assert!(
+            r.evidence
+                .iter()
+                .any(|e| e.contains("above the record's floor")),
+            "{r:?}"
+        );
+    }
+}
+
+/// AOF's weak in-between tones (the transitions of a two-tone FSK through a channel) are
+/// dropped, leaving the pair; a balanced MFSK alphabet or an unbalanced pair is kept; X^N's
+/// FSK tone pair on AOF's extreme tones drops the inner ones that hold fewer blocks.
+#[test]
+fn effective_aof_drops_transition_tones() {
+    let with = |counts: Vec<usize>, fsk_like: Option<(f64, f64)>| Tools {
+        aof: Some(AofSummary {
+            counts,
+            ..aof(&[1000.0, 1150.0, 1300.0, 1450.0])
+        }),
+        harmonics: Some(XnSummary {
+            fsk_like,
+            ..xn(None, false)
+        }),
+        ..Tools::default()
+    };
+    let (a, note) = effective_aof(&with(vec![100, 10, 12, 90], None)).unwrap();
+    assert_eq!(a.tones, vec![1000.0, 1450.0]);
+    assert_eq!((a.spacing, a.grid_n), (Some(450.0), Some(2)));
+    assert!(note.unwrap().contains("1150.0 / 1300.0"));
+    // A random MFSK-4 alphabet: every tone comparable.
+    let (a, note) = effective_aof(&with(vec![100, 60, 70, 90], None)).unwrap();
+    assert_eq!(a.tones.len(), 4);
+    assert!(note.is_none());
+    // Two strong tones, one with more than twice the other's blocks: a carrier dwell.
+    let (a, _) = effective_aof(&with(vec![100, 10, 40, 12], None)).unwrap();
+    assert_eq!(a.tones.len(), 4);
+    // X^N's plain-spectrum tones on the extremes, the inner tones fewer.
+    let (a, note) = effective_aof(&with(vec![100, 50, 60, 90], Some((1001.0, 1449.0)))).unwrap();
+    assert_eq!(a.tones, vec![1000.0, 1450.0]);
+    assert!(note.unwrap().contains("plain-spectrum tones"));
+    let (a, _) = effective_aof(&with(vec![100, 95, 60, 90], Some((1001.0, 1449.0)))).unwrap();
+    assert_eq!(a.tones.len(), 4);
+}
+
+/// A tone on the carrier with DWELL_RATIO × the blocks of every other is a rect PSK's dwell.
+#[test]
+fn dwell_tone_needs_the_ratio() {
+    let a = |counts: Vec<usize>| AofSummary {
+        counts,
+        ..aof(&[1600.0, 1800.0, 2000.0])
+    };
+    assert!(dwell_tone(&a(vec![60, 100, 60]), 1800.0));
+    assert!(!dwell_tone(&a(vec![80, 100, 80]), 1800.0));
+    assert!(!dwell_tone(&a(vec![60, 100, 60]), 1900.0));
+}
+
+/// An MFSK with h ≥ 1 and an even alphabet leaves an X² line halfway between its middle
+/// tones: X^N's carrier there confirms no PSK.
+#[test]
+fn mfsk_grid_midpoint_is_no_psk_carrier() {
+    let f = feats();
+    let t = Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        aof: Some(AofSummary {
+            spacing: Some(1200.0),
+            ..aof(&[600.0, 1800.0, 3000.0, 4200.0])
+        }),
+        harmonics: Some(XnSummary {
+            carrier: Some(2400.0),
+            ..xn(Some(2), false)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert!(
+        ranked.iter().any(|r| r.class == SignalClass::Psk),
+        "{ranked:?}"
+    );
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+}
+
+/// K-4: tone runs much longer than ADP's symbol (a quarter of them ≥ 2.5 symbols) mean ADP
+/// locked on a harmonic of the keying rate (an ITA-2 at 50 Bd read at 300 Bd): no FSK
+/// confirmation, the keying rate in the evidence.
+#[test]
+fn tone_runs_longer_than_adp_symbols_confirm_no_fsk() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.0;
+    let t = |p25: f64| Tools {
+        adp: Some(adp(Some(299.8), 1.0)),
+        aof: Some(AofSummary {
+            run_p25_s: Some(p25),
+            ..aof(&[1276.8, 1726.8])
+        }),
+        ..Tools::default()
+    };
+    let r = top(&f, &t(0.0036));
+    assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    let r = top(&f, &t(0.0193));
+    assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence
+            .iter()
+            .any(|e| e.contains("6th) of a keying at about 50.0 Bd")),
+        "{r:?}"
+    );
+    let (ratio, k, b) = keying_harmonic(&t(0.0193)).unwrap();
+    assert!((ratio - 5.786).abs() < 0.01 && k == 6 && (b - 49.97).abs() < 0.01);
+    assert!(keying_harmonic(&t(0.008)).is_none());
+}
+
+/// K-4: a weak clock of the envelope detector alone (< 0.7, a frame comb's line of periodic
+/// data can give it) confirms no PSK and gives no Br; seen by both detectors, or strong, it
+/// does.
+#[test]
+fn weak_envelope_clock_confirms_no_psk() {
+    let f = feats();
+    let t = |confidence: f64, both: bool| Tools {
+        adp: Some(AdpSummary {
+            detector: Some(Detector::Envelope),
+            both,
+            ..adp(Some(1200.0), confidence)
+        }),
+        harmonics: Some(XnSummary {
+            carrier: Some(1850.0),
+            ..xn(Some(2), false)
+        }),
+        ..Tools::default()
+    };
+    let (ranked, params) = decide(&f, &t(0.67, false));
+    assert_eq!(ranked[0].class, SignalClass::Psk, "{ranked:?}");
+    assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("weak envelope line")),
+        "{ranked:?}"
+    );
+    assert_eq!(params.br, None);
+    for (c, both) in [(0.67, true), (0.8, false)] {
+        let (ranked, params) = decide(&f, &t(c, both));
+        assert!(ranked[0].confidence > GUESS_CAP, "{c} {both}: {ranked:?}");
+        assert_eq!(params.br, Some(1200.0));
+    }
+}
+
+/// Goldens: a multipath PSK whose centre estimate moved 0.19·Br or more keeps its
+/// confirmation when its ±Br sidelines are well below the line (a comb tooth has a neighbour
+/// within OFF_SIDE_DB); a QPSK line with a strong sideline is open to the π/4 reading only
+/// with a flat envelope (corrected kurtosis below PI4_OPEN_KC).
+#[test]
+fn offset_and_pi4_readings_need_their_signature() {
+    let mut mp = feats();
+    mp.kurtosis_corrected = 1.45;
+    let t = |n: u32, fc: f64, sides: (f64, f64)| Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(n, fc, "medium", sides)),
+        ..Tools::default()
+    };
+    let off = 3000.0 + 0.22 * 2400.0;
+    let r = top(&mp, &t(2, off, (21.0, 18.0)));
+    assert!(r.confidence > GUESS_CAP, "weak sidelines: {r:?}");
+    let r = top(&mp, &t(2, off, (25.0, 18.0)));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "a comb tooth: {r:?}");
+    // QPSK on the centre with a sideline 1 dB under the line.
+    let r = top(&mp, &t(4, 3010.0, (26.0, 20.0)));
+    assert!(r.confidence > GUESS_CAP, "QPSK envelope: {r:?}");
+    let mut flat = feats();
+    flat.kurtosis_corrected = 1.2;
+    let r = top(&flat, &t(4, 3010.0, (26.0, 20.0)));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "flat envelope: {r:?}");
 }

@@ -23,6 +23,7 @@ fn feats() -> Features {
         band: (1000.0, 2600.0),
         floor_db: -80.0,
         snr_db: 20.0,
+        floor_rise_db: 0.0,
         occupied: None,
         active_band: (1200.0, 2400.0),
         flatness: 0.3,
@@ -68,6 +69,7 @@ fn aof(tones: &[f64]) -> AofSummary {
         quality: 0.5,
         good_fraction: 0.95,
         min_element_s: None,
+        run_p25_s: None,
         block: 64,
         seconds: 10.0,
     }
@@ -175,6 +177,7 @@ fn msk_h_against_half_the_adp_rate() {
         line_db: None,
         sides_db: None,
         hump_carrier: None,
+        order_lines: Vec::new(),
         verdict: String::new(),
         seconds: 8.0,
     };
@@ -268,6 +271,7 @@ fn confidence_model_invariants_on_random_inputs() {
                 line_db: None,
                 sides_db: None,
                 hump_carrier: None,
+                order_lines: Vec::new(),
                 verdict: String::new(),
                 seconds: 8.0,
             });
