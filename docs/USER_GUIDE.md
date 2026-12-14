@@ -1020,8 +1020,35 @@ the signal (a click on a peak there sets the carrier). Sessions keep the time po
 the same graph and prints the BR or carrier a click on the line gives.
 
 **Displays.** Points (density heatmap), Transitions, Trajectory, Angles (with histogram and
-peak list), Eye (I and Q); Absolute or Relative; ▶ Start / ■ Stop with speed, delay (tail
-length), brightness and Erase.
+peak list), Eye (I and Q); Absolute or Relative; Start / Break, Points... (tail length),
+Contrast and Clear. The **Clock phase** slider is the strobe timing in symbols (the only
+timing with Synch BR off).
+
+**Run control and good segments.** As in SA, a Start run (with Life) can be slowed down,
+paused and restricted to a good part of the record:
+
+* **Speed** (under Contrast): symbols per second of the run, from 1 (slow motion, SA's Delay)
+  to **max** (the whole run at once).
+* **Pause / Resume**: holds the run where it is. The constellation, the tracked Carrier / BR
+  in the fields and the position stay; Resume goes on from the same symbol, Break ends the
+  run. The position of the run is shown in seconds on the progress bar, as a yellow tick on
+  the time bar of the upper graph and as a dashed yellow line on the document's sonogram.
+* **Mark segment**: sets the document's V markers around the symbols shown (during a run the
+  last Points... symbols before the position). Undo restores the old markers.
+* **Run segment**: Start again on the document's V markers only; **Whole** (right of the
+  quality strip) returns to the whole selection. Sessions keep the segment.
+* **Quality strip** (under the constellation): press **Quality** to compute, in the
+  background, the relative S/N of every block of the selection (about 300 blocks of at least
+  256 symbols), each demodulated on its own with the current Carrier, BR, n-Ary, PLL, RRC and
+  modes. Green: carrier locked; yellow: a constellation above the noise; red: near the noise;
+  grey: none found. Hover a block for its time and value; click a block or drag over several
+  to set the V markers to them; **Best** sets them to the longest run within 3 dB of the best
+  blocks. Then Run segment demodulates just that part. After changing a setting the strip says
+  so until Quality is pressed again. `sa pp-quality FILE --fc HZ --br BD --n-ary N` prints the
+  same curve with the best segment.
+
+With the ISD corrector on (Corr-ON) the run demodulates the corrected signal: the position,
+Mark segment and Run segment are off then.
 
 **Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and

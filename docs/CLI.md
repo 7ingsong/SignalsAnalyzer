@@ -270,6 +270,20 @@ PhasePlane's Auto ×N, then Start with Corr-ON). Keys: `mode=am|xn|both` (defaul
 `degree=N` (4), `steps=N` (5), `blocks=N` (30), `taps=N` (21), `improved=0|1` (1),
 `training=N` symbols (20000).
 
+`sa pp-quality` prints the PhasePlane quality curve (P-44): every block of the selection (`--t`,
+default the whole file; about 300 blocks of at least 256 symbols, or `--block-symbols N`) is
+demodulated on its own with the same options as `sa demod psk|qam` (`--fc`, `--br`, `--n-ary`,
+`--qam`, `--pi4-dqpsk`, `--rrc`, `--pll` — default `fast`, as the window —, `--no-clock`,
+`--clock-phase`, `--offset`, `--no-afc`) after a lead-in of 512 symbols, and its relative S/N
+(the P-20 value, MER in dB; −10 dB = no constellation) is printed as `time_s,end_s,snr_db,
+carrier_locked,floor` rows, followed by the longest good segment (blocks within `--drop-db`,
+default 3 dB, of the best, median of three blocks). `--json` gives the same as JSON.
+
+```sh
+sa pp-quality rec.wav --fc 1800 --br 1000 --n-ary 2              # where is the record good?
+sa demod psk rec.wav --fc 1800 --br 1000 --n-ary 2 --t 0.0:6.0   # demodulate that segment
+```
+
 The corrector can also write its output as a new file. The output is I/Q at 8 samples per
 symbol and already re-timed, so demodulate it with clock sync and RRC off:
 

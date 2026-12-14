@@ -412,6 +412,9 @@ pub struct SonogramView {
     label_drag: Option<usize>,
     /// Horizontal marker line (Hz of this window): the Harmonics window's `Control`.
     pub control_hz: Option<f64>,
+    /// Position (s) of a running PhasePlane demodulation of this document (P-41), set by the
+    /// app every frame: a vertical line.
+    pub pp_cursor: Option<f64>,
     /// Harmonics window: `(carrier, N)` of its `(q)` signal; the Info overlay and the cursor
     /// read-out also show the original frequency `carrier + f/N` of a `(q)` frequency `f`.
     pub harm_map: Option<(f64, u32)>,
@@ -516,6 +519,7 @@ impl SonogramView {
             last_plot: Rect::NOTHING,
             label_drag: None,
             control_hz: None,
+            pp_cursor: None,
             harm_map: None,
             measure_block: None,
             force_popup: false,
@@ -2201,6 +2205,18 @@ impl SonogramView {
                 6.0,
                 4.0,
             ));
+        }
+        // The position of a PhasePlane run (P-41).
+        if let Some(t) = self.pp_cursor.filter(|t| t.is_finite()) {
+            let x = self.t_to_x(plot, t);
+            if plot.x_range().contains(x) {
+                painter.add(egui::Shape::dashed_line(
+                    &[pos2(x, plot.top()), pos2(x, plot.bottom())],
+                    Stroke::new(1.5, Color32::from_rgb(255, 220, 0)),
+                    5.0,
+                    3.0,
+                ));
+            }
         }
     }
 

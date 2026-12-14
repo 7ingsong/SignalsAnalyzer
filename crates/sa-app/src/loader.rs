@@ -164,6 +164,12 @@ pub enum JobResult {
         doc: DocId,
         view: Box<sa_analysis::isd_view::IsdViewSpectrum>,
     },
+    /// The quality curve of PhasePlane window `win` on document `doc` (P-44).
+    PpQuality {
+        win: u64,
+        doc: DocId,
+        curve: Box<sa_analysis::pp_quality::QualityCurve>,
+    },
     /// The (q) signal of the Harmonics window `win` (request `request`).
     Involution {
         win: u64,
@@ -1090,6 +1096,27 @@ pub fn run_pp_preview(
             view: Box::new(v),
         })),
         Err(e) => op_err("PhasePlane graph", e),
+    }
+}
+
+/// The quality curve of a PhasePlane window (P-44): the relative S/N of every block of the
+/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]).
+pub fn run_pp_quality(
+    win: u64,
+    doc: DocId,
+    signal: Signal,
+    sel: Selection,
+    params: sa_analysis::pp_quality::QualityParams,
+    ctx: &JobContext,
+) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress) {
+        Ok(c) => Ok(Ok(JobResult::PpQuality {
+            win,
+            doc,
+            curve: Box::new(c),
+        })),
+        Err(e) => op_err("PhasePlane quality", e),
     }
 }
 

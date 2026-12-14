@@ -3,6 +3,7 @@
 mod classify_cmd;
 mod fsk_cmd;
 mod ofdm_cmd;
+mod pp_quality_cmd;
 mod session_cmd;
 
 use std::io::Write;
@@ -62,6 +63,12 @@ enum Command {
     /// Blocks × 512 samples from --start. Prints the strongest line (or the line snapped near
     /// --click) and the BR (AM) or carrier F / N (X^N) a click on it gives.
     IsdView(IsdViewArgs),
+    /// PhasePlane quality curve (P-44): every block of the selection (default about 300
+    /// blocks of at least 256 symbols) demodulated on its own with --fc / --br / --n-ary …
+    /// (the window's settings; PLL fast by default, as the window), printed as
+    /// time,S/N rows (the P-20 relative S/N, MER in dB), with the longest good segment.
+    #[command(name = "pp-quality")]
+    PpQuality(pp_quality_cmd::PpQualityArgs),
     /// AOF — approximation by one frequency (A-1…A-4): points, histogram tones and spacing,
     /// recommended block length.
     Aof(fsk_cmd::AofArgs),
@@ -940,6 +947,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::Harmonics(a) => run_harmonics(&a, out),
         Command::Demod(a) => run_demod(&a, out),
         Command::IsdView(a) => run_isd_view(&a, out),
+        Command::PpQuality(a) => pp_quality_cmd::run(&a, out),
         Command::Aof(a) => fsk_cmd::run_aof(&a, out),
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),

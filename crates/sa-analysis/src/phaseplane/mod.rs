@@ -1986,6 +1986,51 @@ fn run<'a>(
     })
 }
 
+/// Statistics of one pass of the demodulator over `range` of `sig`, accumulated from input
+/// sample `stats_at` on (P-44): the loops run from the start of `range` (a lead-in to
+/// acquire), only the symbols from `stats_at` count. The offset mode `Auto` is taken as
+/// `Off` (resolve it first with [`detect_offset`]); passes, NonStop and the stored symbols
+/// and trajectory are ignored (one pass, nothing stored but the statistics).
+pub fn demod_stats_from(
+    sig: &Signal,
+    range: (usize, usize),
+    params: &DemodParams,
+    stats_at: usize,
+    progress: Progress<'_>,
+) -> Result<DemodStats, OpError> {
+    params.check(sig).map_err(OpError::Invalid)?;
+    let sr = sig.info.sample_rate;
+    let (a, b) = (
+        range.0.min(sig.samples.len()),
+        range.1.min(sig.samples.len()),
+    );
+    if (b.saturating_sub(a)) as f64 * params.br / sr < 16.0 {
+        return Err(OpError::Invalid(
+            "the fragment is too short (fewer than 16 symbols)".into(),
+        ));
+    }
+    let mut p = *params;
+    if p.offset == OffsetMode::Auto {
+        p.offset = OffsetMode::Off;
+    }
+    p.passes = 1;
+    p.non_stop = false;
+    p.max_symbols = 0;
+    p.trajectory_symbols = 0;
+    let from = (stats_at.saturating_sub(a) as f64 * p.br / sr).floor() as usize;
+    let (sync, _) = run_sync_with(
+        sig,
+        (a, b),
+        &p,
+        progress,
+        &mut SyncOptions {
+            stats_from: Some(from),
+            ..SyncOptions::default()
+        },
+    )?;
+    Ok(sync.stats())
+}
+
 /// Consumer of streamed half-symbol samples.
 pub(crate) type HalvesSink<'a> = dyn FnMut(&[Complex32]) + 'a;
 
@@ -2001,6 +2046,9 @@ pub(crate) struct SyncOptions<'a> {
     pub stream: Option<&'a mut HalvesSink<'a>>,
     /// Stream the running carrier / BR estimates ([`SymbolSync::tracked`]) after every chunk.
     pub track: Option<&'a mut TrackSink<'a>>,
+    /// Accumulate the statistics from this symbol on (default: after the first quarter of
+    /// the last pass).
+    pub stats_from: Option<usize>,
 }
 
 impl std::fmt::Debug for SyncOptions<'_> {
@@ -2037,7 +2085,10 @@ pub(crate) fn run_sync_with(
     let per_chunk = (CHUNK / fe.decimation()).max(1024);
     let passes = p.passes.max(1) as usize;
     let est_symbols = (total as f64 / fe.sps()) as usize;
-    sync.set_stats_from((passes - 1) * est_symbols + est_symbols / 4);
+    sync.set_stats_from(
+        opts.stats_from
+            .unwrap_or((passes - 1) * est_symbols + est_symbols / 4),
+    );
     'passes: for pass in 0..passes {
         sync.start_pass();
         let mut j = 0;
@@ -2182,6 +2233,75 @@ impl DemodResult {
             symbol: self.symbols.len(),
             carrier_hz: self.stats.final_carrier_hz,
             br: self.stats.final_br,
+        }
+    }
+
+    /// Input samples per stored symbol (P-41, P-42): the demodulated range over the symbols
+    /// of one whole pass when one is stored completely (exact for the record's own clock),
+    /// else `sr / Br` with the clock loop's final Br (the entered BR when it is not finite).
+    pub fn samples_per_symbol(&self, sr: f64) -> f64 {
+        let len = self.range.1.saturating_sub(self.range.0) as f64;
+        let first = self.pass_starts.first().copied().unwrap_or(0);
+        let pass = match self.pass_starts.get(1) {
+            Some(&s) => Some(s.saturating_sub(first)),
+            None if !self.truncated => Some(self.symbols.len().saturating_sub(first)),
+            None => None,
+        };
+        match pass {
+            Some(m) if m > 0 && len > 0.0 => len / m as f64,
+            _ => {
+                let br = if self.stats.final_br.is_finite() && self.stats.final_br > 0.0 {
+                    self.stats.final_br
+                } else {
+                    self.params.br
+                };
+                if sr.is_finite() && sr > 0.0 && br > 0.0 {
+                    sr / br
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Start of the pass stored symbol `k` belongs to (0 for one pass).
+    fn pass_base(&self, k: usize) -> usize {
+        let p = self.pass_starts.partition_point(|&s| s <= k);
+        if p == 0 { 0 } else { self.pass_starts[p - 1] }
+    }
+
+    /// The record sample (absolute) of stored symbol `k` (`k = symbols.len()`: the end of
+    /// its pass): symbols of every pass map onto the same demodulated range, clamped to it.
+    /// Accuracy: the symbol period of [`Self::samples_per_symbol`] (one whole pass: exact on
+    /// average; a truncated result drifts by the Br error of the clock loop).
+    pub fn sample_of(&self, k: usize, sr: f64) -> usize {
+        let base = self.pass_base(k);
+        let off = (k - base) as f64 * self.samples_per_symbol(sr);
+        let (a, b) = self.range;
+        let s = a as f64 + off;
+        if s.is_finite() {
+            (s.round().max(a as f64) as usize).min(b)
+        } else {
+            a
+        }
+    }
+
+    /// The record samples `[s, e)` of the stored symbols `[a, b)` (the symbols shown, P-42).
+    /// A span that wraps into the next pass (`NonStop`) is cut at the start of the pass of
+    /// its last symbol.
+    pub fn segment_of(&self, (a, b): (usize, usize), sr: f64) -> (usize, usize) {
+        let b = b.max(a);
+        let a = if b > a {
+            a.max(self.pass_base(b - 1))
+        } else {
+            a
+        };
+        let (s, e) = (self.sample_of(a, sr), self.sample_of(b, sr));
+        if b > a && e <= s {
+            // The last symbol ends its pass: map it to the end of the range.
+            (s, self.range.1.max(s))
+        } else {
+            (s.min(e), e.max(s))
         }
     }
 
@@ -2726,5 +2846,63 @@ mod tests {
         let p8 = 2.0 * (std::f32::consts::PI / 8.0).sin();
         assert!((d(ConstellationKind::Psk, 8) - p8).abs() < 1e-5);
         assert_eq!(d(ConstellationKind::Psk, 1), 2.0);
+    }
+
+    /// P-41 / P-42: stored symbols map onto the record (also over two passes), a shown span
+    /// gives the samples around it, and the statistics from a lead-in count only from
+    /// `stats_at`.
+    #[test]
+    fn symbols_map_to_record_samples() {
+        let s = psk4(80_000);
+        let sel = Selection::default().with_time(8_000, 72_000);
+        let p = DemodParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            pll: PllSpeed::Fast,
+            ..DemodParams::default()
+        };
+        let r = demodulate(&s, &sel, &p, &sa_dsp::no_progress).unwrap();
+        let n = r.symbols.len();
+        assert!((r.samples_per_symbol(8000.0) - 8000.0 / 1200.0).abs() < 0.01);
+        assert_eq!(r.sample_of(0, 8000.0), 8_000);
+        assert_eq!(r.sample_of(n, 8000.0), 72_000);
+        let mid = r.sample_of(n / 2, 8000.0);
+        assert!(mid.abs_diff(40_000) <= 7, "{mid}");
+        assert_eq!(r.segment_of((0, n), 8000.0), (8_000, 72_000));
+        let (a, b) = r.segment_of((n / 4, n / 2), 8000.0);
+        assert!(
+            a.abs_diff(24_000) <= 7 && b.abs_diff(40_000) <= 7,
+            "{a} {b}"
+        );
+        // Two passes: the second maps onto the same range; a span that wraps is cut at the
+        // start of the pass of its last symbol.
+        let p2 = DemodParams { passes: 2, ..p };
+        let r2 = demodulate(&s, &sel, &p2, &sa_dsp::no_progress).unwrap();
+        let k = r2.pass_starts[1];
+        assert_eq!(r2.sample_of(k, 8000.0), 8_000);
+        assert!(r2.sample_of(k + n / 2, 8000.0).abs_diff(40_000) <= 7);
+        let (a, b) = r2.segment_of((k - 100, k + 120), 8000.0);
+        assert_eq!(a, 8_000);
+        assert!(b.abs_diff(8_000 + 800) <= 7, "{b}");
+        // The span that ends exactly at the end of the first pass reaches the range end.
+        assert_eq!(r2.segment_of((k - 120, k), 8000.0).1, 72_000);
+        // Truncated: the clock loop's Br.
+        let pt = DemodParams {
+            max_symbols: 1000,
+            ..p
+        };
+        let rt = demodulate(&s, &sel, &pt, &sa_dsp::no_progress).unwrap();
+        assert!(rt.truncated);
+        assert!((rt.samples_per_symbol(8000.0) - 8000.0 / 1200.0).abs() < 0.01);
+        // Statistics from `stats_at`: the noisy lead-in does not count.
+        let mut v = s.samples.as_real().unwrap().to_vec();
+        let noise = sa_gen::add_awgn(&Samples::Real(vec![0.0f32; 20_000].into()), 0.0, 5);
+        v[..20_000].copy_from_slice(&noise.as_real().unwrap()[..20_000]);
+        let bad = Signal::new(v.into(), 8000.0, "t");
+        let st = demod_stats_from(&bad, (0, 60_000), &p, 30_000, &sa_dsp::no_progress).unwrap();
+        let all = demod_stats_from(&bad, (0, 60_000), &p, 0, &sa_dsp::no_progress).unwrap();
+        assert!(st.carrier_locked && st.mer_db > 15.0, "{st:?}");
+        assert!(st.mer_db > all.mer_db + 3.0, "{} {}", st.mer_db, all.mer_db);
+        assert!(demod_stats_from(&bad, (0, 60), &p, 0, &sa_dsp::no_progress).is_err());
     }
 }
