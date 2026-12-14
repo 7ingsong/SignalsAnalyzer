@@ -43,7 +43,11 @@
 //!    MER of noise + [`EQ_NOISE_MARGIN_DB`] ([`super::noise_baseline`]): BPSK 3.6, QPSK
 //!    6.9, PSK-8 11.9, QAM-16 13.5, QAM-32 16.5, QAM-64 19.75 dB; after at least
 //!    [`EQ_MIN_MODE_SYMBOLS`] in CMA. It falls back to CMA when that MER drops
-//!    [`EQ_FALLBACK_DB`] below the threshold.
+//!    [`EQ_FALLBACK_DB`] below the threshold. Acquisition gear: while the MER is
+//!    [`EQ_LMS_BOOST_DB`] above the threshold, LMS starts with μ × [`EQ_LMS_BOOST`] (at
+//!    most 1) and glides back to μ over [`EQ_LMS_GEAR`] symbols, so a strong signal reaches
+//!    its noise floor sooner (QPSK 45 dB over the floor, μ 0.02: MER over symbols
+//!    600…2000 45.6 dB instead of 40.9; 47.5 without the equalizer).
 //! 3. **Outlier guard**: no adaptation while a strobe in the delay line is 20 dB above the
 //!    running input power, or the line 20 dB below it ([`EQ_OUTLIER`]): an impulse in the
 //!    record, or the AGC catching up after it, would otherwise throw the taps away.
@@ -68,8 +72,11 @@
 //! the MER before it) is a lasting level drop and is followed after [`EQ_FADE_CHECK`] symbols
 //! (tested on drops of 10…25 dB: the MER stays within 3 dB); a fade of noise only after
 //! [`EQ_FADE_MAX`]. An impulse (strobes 10 dB over the long-term level) does not reach the AGC
-//! and holds the taps (tested at 30…60 dB over the signal); more than [`EQ_IMPULSE_MAX`]
-//! such strobes are a lasting rise. On a new level the input gain is set from it at once.
+//! and holds the taps (tested at 30…60 dB over the signal); a median power over the last
+//! [`EQ_RISE_WINDOW`] strobes 6 dB up is a lasting rise. On a new level the input gain is set
+//! from it at once (after a rise, once more a window later); a rise of 10 dB or more while
+//! still in CMA (a burst after noise) restarts the equalizer, the carrier loop's frequency
+//! and the clock loop's integrator.
 
 use std::collections::VecDeque;
 
@@ -122,14 +129,30 @@ pub const EQ_FADE_FOLLOW_DB: f64 = 6.0;
 pub const EQ_FADE_LEVEL: f64 = 64.0;
 /// Impulse: a raw strobe power above this times the fade guard's reference (10 dB).
 pub const EQ_IMPULSE: f64 = 10.0;
-/// More impulse strobes in a row than this are a lasting level rise.
-pub const EQ_IMPULSE_MAX: usize = 32;
+/// Strobes of the window of the lasting-rise check (its median power, so a level step is
+/// followed after half of it and an impulse shorter than half of it is not).
+pub const EQ_RISE_WINDOW: usize = 32;
+/// A lasting level rise: the median raw strobe power of the last [`EQ_RISE_WINDOW`] strobes
+/// above this times the fade guard's reference (6 dB).
+pub const EQ_RISE: f64 = 4.0;
+/// A lasting rise at least this large (10 dB) while the equalizer is still blind (CMA)
+/// restarts it (centre spike, new warm-up): its taps adapted on what came before, e.g. the
+/// noise ahead of a burst.
+pub const EQ_RESTART_RISE: f64 = 10.0;
 /// Outlier guard: no adaptation while a strobe in the delay line has more than this times
 /// the running mean input power (20 dB), or the line's mean power is this much below it.
 pub const EQ_OUTLIER: f64 = 100.0;
 /// The CMA → LMS threshold is at least this far above the decision-directed MER of noise
 /// ([`super::noise_baseline`]), dB.
 pub const EQ_NOISE_MARGIN_DB: f64 = 3.0;
+/// LMS acquisition gear: μ starts this many times larger in LMS …
+pub const EQ_LMS_BOOST: f64 = 4.0;
+/// … and glides back to the entered μ over this many LMS symbols (geometrically, as the
+/// loops' P-44 acquisition gears) …
+pub const EQ_LMS_GEAR: usize = 4096;
+/// … while the running MER is at least this far above the CMA → LMS threshold, dB (the
+/// decisions are reliable; a marginal signal keeps the entered μ).
+pub const EQ_LMS_BOOST_DB: f64 = 10.0;
 /// Divergence: tap energy `Σ|w|²` above this (30 dB of gain on unit-power input).
 pub const EQ_MAX_TAP_ENERGY: f64 = 1.0e3;
 /// Most tap snapshots kept in a result (the interval doubles when they would be more).
@@ -380,6 +403,20 @@ impl Equalizer {
         self.resets
     }
 
+    /// The step size now: μ, or in the LMS acquisition gear up to μ × [`EQ_LMS_BOOST`].
+    fn mu_now(&self) -> f64 {
+        if self.mode != EqMode::Lms || self.in_mode >= EQ_LMS_GEAR {
+            return self.mu;
+        }
+        // NaN (no MER yet) is no boost.
+        let strong = self.mer_db() >= self.switch_db + EQ_LMS_BOOST_DB;
+        if !strong {
+            return self.mu;
+        }
+        let f = self.in_mode as f64 / EQ_LMS_GEAR as f64;
+        (self.mu * EQ_LMS_BOOST.powf(1.0 - f)).min(EQ_MU_MAX.max(self.mu))
+    }
+
     /// Running decision-directed MER, dB (NaN before the first symbol).
     pub fn mer_db(&self) -> f64 {
         if !self.mer_init {
@@ -531,7 +568,7 @@ impl Equalizer {
             // Decision error rotated back into the equalizer's domain.
             EqMode::Lms => ed * rot.conj(),
         };
-        let step = self.mu / (p + 1e-9);
+        let step = self.mu_now() / (p + 1e-9);
         let mut energy = 0.0;
         for (w, t) in self.w.iter_mut().zip(&self.line) {
             *w -= e * t.x.conj() * step;
@@ -579,8 +616,11 @@ impl Equalizer {
 ///   noise only is followed after [`EQ_FADE_MAX`] strobes.
 /// * **Impulse**: a strobe more than [`EQ_IMPULSE`] (10 dB) above the reference does not
 ///   reach the AGC (nor its watchdog), the short-term power or the reference, and the taps
-///   are held while it is in the line. More than [`EQ_IMPULSE_MAX`] such strobes in a row
-///   are a lasting level rise: the reference re-anchors on it.
+///   are held while it is in the line.
+/// * **Rise**: the median raw power of the last [`EQ_RISE_WINDOW`] strobes more than
+///   [`EQ_RISE`] (6 dB) above the reference is a lasting level rise (a step up, a burst after
+///   noise): the reference re-anchors on the newest half of the window, and once more on
+///   the next full window.
 ///
 /// The first reference is the mean of the first strobes without those more than
 /// [`EQ_IMPULSE`] above their median (an impulse at the start does not set it).
@@ -596,11 +636,16 @@ pub(crate) struct FadeGuard {
     /// Faded outputs (the last [`EQ_FADE_CHECK`]) and the strobes since the last check.
     zs: VecDeque<Complex32>,
     since: usize,
-    /// Impulse strobes in a row and their power sum.
-    spike: usize,
-    spike_sum: f64,
-    /// Raw power of the new level of the last re-anchor, until taken.
-    rescale: Option<f64>,
+    /// The last strobe was an impulse.
+    spike: bool,
+    /// Raw powers of the last [`EQ_RISE_WINDOW`] strobes (the lasting-rise check).
+    ring: VecDeque<f64>,
+    /// After a rise: the level is measured again on the next full window (the rise is found
+    /// on the burst's leading edge).
+    refine: bool,
+    /// Raw power of the new level of the last re-anchor and its ratio to the old reference,
+    /// until taken.
+    rescale: Option<(f64, f64)>,
 }
 
 impl FadeGuard {
@@ -611,20 +656,24 @@ impl FadeGuard {
 
     /// The last strobe was an impulse.
     pub fn spike(&self) -> bool {
-        self.spike > 0
+        self.spike
     }
 
-    /// After a re-anchor on a new level: its raw strobe power (the input gain becomes its
-    /// inverse square root at once); taken once.
-    pub fn take_rescale(&mut self) -> Option<f64> {
+    /// After a re-anchor on a new level: `(its raw strobe power, its ratio to the old
+    /// reference)` (the input gain becomes the inverse square root of the power at once);
+    /// taken once.
+    pub fn take_rescale(&mut self) -> Option<(f64, f64)> {
         self.rescale.take()
     }
 
     /// Re-anchor the reference on the level `lvl` and leave a fade.
     fn anchor(&mut self, lvl: f64) {
+        self.refine = false;
         let lvl = lvl.max(1e-300);
-        self.rescale = Some(lvl);
+        let ratio = self.refp.map_or(1.0, |r| lvl / r.max(1e-300));
+        self.rescale = Some((lvl, ratio));
         self.refp = Some(lvl);
+        self.ring.clear();
         self.fading = false;
         self.zs.clear();
     }
@@ -648,22 +697,37 @@ impl FadeGuard {
             }
             return false;
         };
-        if p > EQ_IMPULSE * r {
-            self.spike += 1;
-            self.spike_sum += p;
-            if self.spike > EQ_IMPULSE_MAX {
-                // A lasting rise: a new level.
-                let lvl = self.spike_sum / self.spike as f64;
+        self.ring.push_back(p);
+        if self.ring.len() > EQ_RISE_WINDOW {
+            self.ring.pop_front();
+        }
+        if self.ring.len() == EQ_RISE_WINDOW {
+            let mut v: Vec<f64> = self.ring.iter().copied().collect();
+            let (_, &mut med, _) = v.select_nth_unstable_by(EQ_RISE_WINDOW / 2, f64::total_cmp);
+            let rise = med > EQ_RISE * r;
+            if rise || self.refine {
+                // A lasting rise: a new level, from the newest half without impulses (then
+                // once more from the next full window).
+                let skip = if rise { EQ_RISE_WINDOW / 2 } else { 0 };
+                let new: Vec<f64> = self
+                    .ring
+                    .iter()
+                    .skip(skip)
+                    .copied()
+                    .filter(|&x| x <= EQ_IMPULSE * med)
+                    .collect();
+                let lvl = new.iter().sum::<f64>() / new.len().max(1) as f64;
                 self.anchor(lvl);
+                self.refine = rise;
                 self.short = Some(lvl);
-                self.spike = 0;
-                self.spike_sum = 0.0;
+                self.spike = false;
                 return true;
             }
+        }
+        self.spike = p > EQ_IMPULSE * r;
+        if self.spike {
             return false;
         }
-        self.spike = 0;
-        self.spike_sum = 0.0;
         let short = match self.short {
             Some(v) => v + (p - v) / EQ_FADE_SHORT,
             None => p,
@@ -916,17 +980,19 @@ mod tests {
             g.update(1e-3);
         }
         assert!(!g.fading());
-        let k = g.take_rescale().expect("re-anchored");
+        let (k, ratio) = g.take_rescale().expect("re-anchored");
         assert!((k / 1e-3 - 1.0).abs() < 0.01, "{k}");
+        assert!((ratio / 1e-3 - 1.0).abs() < 0.05, "{ratio}");
         for _ in 0..100 {
             g.update(1e-3);
         }
         assert!(!g.fading());
     }
 
-    /// Impulses: up to EQ_IMPULSE_MAX strobes in a row are held as an impulse, more are a
-    /// lasting rise (re-anchored, the gain told); an impulse in the first strobes does not
-    /// set the first reference.
+    /// Impulses are flagged strobe by strobe and do not move the level; a lasting rise is
+    /// followed after half of EQ_RISE_WINDOW (re-anchored, the gain told), also when its
+    /// strobes straddle the impulse threshold; an impulse in the first strobes does not set
+    /// the first reference.
     #[test]
     fn fade_guard_impulses_and_rises() {
         let mut g = FadeGuard::default();
@@ -948,17 +1014,39 @@ mod tests {
             g.update(1.0);
         }
         assert!(!g.fading());
-        // +30 dB for good: an impulse for EQ_IMPULSE_MAX strobes, then a new level.
-        for _ in 0..EQ_IMPULSE_MAX {
-            assert!(!g.update(1e3));
+        // An impulse of 12 strobes (+60 dB): flagged, no new level.
+        for _ in 0..12 {
+            assert!(!g.update(1e6));
             assert!(g.spike());
         }
-        assert!(g.update(1e3));
+        for _ in 0..40 {
+            assert!(!g.update(1.0));
+        }
+        assert_eq!(g.take_rescale(), None);
+        // +30 dB for good: impulses until half the window is up, then a new level.
+        let mut n = 0;
+        while !g.update(1e3) {
+            assert!(g.spike());
+            n += 1;
+            assert!(n < EQ_RISE_WINDOW, "{n}");
+        }
+        assert_eq!(n + 1, EQ_RISE_WINDOW / 2);
         assert!(!g.spike());
-        let k = g.take_rescale().expect("re-anchored");
+        let (k, ratio) = g.take_rescale().expect("re-anchored");
         assert!((k / 1e3 - 1.0).abs() < 1e-6, "{k}");
+        assert!((ratio / 1e3 - 1.0).abs() < 0.05, "{ratio}");
         assert!(!g.update(1e3));
         assert!(!g.spike());
+        // +12 dB whose strobes straddle the impulse threshold (7…15 dB): followed once the
+        // window (emptied by the re-anchor) is full.
+        let mut n = 0;
+        while !g.update(if n % 2 == 0 { 5e3 } else { 3e4 }) {
+            n += 1;
+            assert!(n < EQ_RISE_WINDOW, "{n}");
+        }
+        assert_eq!(n + 2, EQ_RISE_WINDOW);
+        let (k, _) = g.take_rescale().expect("re-anchored");
+        assert!((k / 1.75e4 - 1.0).abs() < 0.01, "{k}");
     }
 
     /// A fade that still carries a usable signal (gain-normalized MER above the need) is
@@ -993,7 +1081,7 @@ mod tests {
         }
         assert_eq!(at, Some(EQ_FADE_CHECK), "{at:?}");
         assert!(!g.fading());
-        let k = g.take_rescale().expect("re-anchored");
+        let (k, _) = g.take_rescale().expect("re-anchored");
         assert!((k / 1e-3 - 1.0).abs() < 0.05, "{k}");
         assert!(faded_mer_db(&VecDeque::from(vec![c.point(0); 4]), &c).is_infinite());
         // Noise only: held.
@@ -1004,6 +1092,31 @@ mod tests {
         }
         assert!(g.fading());
         assert_eq!(g.take_rescale(), None);
+    }
+
+    /// LMS acquisition gear: 4·μ at the switch with a strong signal, gliding back to μ over
+    /// EQ_LMS_GEAR symbols; μ in CMA, with a marginal MER, and never above EQ_MU_MAX.
+    #[test]
+    fn lms_acquisition_gear() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let mut e = Equalizer::new(11, 0.02, &c);
+        let at = |e: &mut Equalizer, mode, n, mer_db: f64| {
+            e.mode = mode;
+            e.in_mode = n;
+            e.mer_init = true;
+            e.refp = 1.0;
+            e.err = 10f64.powf(-mer_db / 10.0);
+            e.mu_now()
+        };
+        let strong = e.switch_db() + EQ_LMS_BOOST_DB + 1.0;
+        assert!((at(&mut e, EqMode::Lms, 0, strong) - 0.08).abs() < 1e-12);
+        assert!((at(&mut e, EqMode::Lms, EQ_LMS_GEAR / 2, strong) - 0.04).abs() < 1e-12);
+        assert_eq!(at(&mut e, EqMode::Lms, EQ_LMS_GEAR, strong), 0.02);
+        assert_eq!(at(&mut e, EqMode::Cma, 0, strong), 0.02);
+        let marginal = e.switch_db() + 2.0;
+        assert_eq!(at(&mut e, EqMode::Lms, 0, marginal), 0.02);
+        let mut e = Equalizer::new(11, 0.5, &c);
+        assert_eq!(at(&mut e, EqMode::Lms, 0, 60.0), EQ_MU_MAX);
     }
 
     #[test]

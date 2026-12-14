@@ -1863,12 +1863,23 @@ impl SymbolSync {
     fn eq_fade_edge(&mut self) {
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
-        if let Some(lvl) = self.eq_fade.take_rescale()
+        if let Some((lvl, ratio)) = self.eq_fade.take_rescale()
             && lvl.is_finite()
             && lvl > 0.0
         {
             // The input AGC brings the strobe power to 1.
             self.gain = (1.0 / lvl.sqrt()).clamp(1.0 / MAX_GAIN, MAX_GAIN);
+            // A burst after noise (or a much stronger signal) while still blind: the taps,
+            // the carrier and the clock integrator followed what came before (an AFC on the
+            // noise, a PLL wandering on it); start over from the entered values.
+            if ratio >= equalizer::EQ_RESTART_RISE
+                && let Some(eq) = self.eq.as_mut()
+                && eq.mode() == EqMode::Cma
+            {
+                eq.reset();
+                self.omega = 0.0;
+                self.integ = 0.0;
+            }
         }
     }
 
