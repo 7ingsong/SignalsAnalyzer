@@ -1,8 +1,9 @@
 //! K-4 fixes found in the review before K-5 (GitHub #10 stage 2): X^N carriers off the band
-//! centre are no PSK carriers (C4FM at 24 kHz was a confident QPSK, a π/4-DQPSK at 0 dB a
-//! confident QAM, an MFSK-4 with h = ½ at 0 dB a confident BPSK), and an MFSK-3 grid with
-//! h ≥ 1 is no PSK hump with its shoulders (it read as "unknown" when X^N's line fell near
-//! its middle tone).
+//! centre that are teeth of an FM comb are no PSK carriers (C4FM at 24 kHz was a confident
+//! QPSK, an MFSK-4 with h = ½ at 0 dB a confident BPSK), the π/4 line pair is π/4-DQPSK (at
+//! 0 dB it was a confident QAM), and an MFSK-3 grid with h ≥ 1 is no PSK hump with its
+//! shoulders (it read as "unknown" when X^N's line fell near its middle tone). The offset
+//! alone demotes no PSK (multipath and low-Br PSK keep their answers).
 //!
 //! K-4's main rule throughout: a wrong answer is never confident (> 0.45).
 
@@ -65,8 +66,11 @@ fn c4fm_24k_is_no_confident_qpsk() {
                     "{spec}: {}",
                     summary(&r)
                 );
+                // From X^N's line Br/8 off (not the coarse centre): within 0.002·Br.
                 assert!(
-                    rel(r.params.carrier, 5000.0) <= 0.01,
+                    r.params
+                        .carrier
+                        .is_some_and(|c| (c - 5000.0).abs() <= 0.002 * 4800.0),
                     "{spec}: {}",
                     summary(&r)
                 );
@@ -108,15 +112,103 @@ fn pi4_dqpsk_low_snr_is_no_qam() {
         );
         expect_class(&r, Psk, &spec);
         assert_eq!(r.label, "π/4-DQPSK", "{spec}: {}", summary(&r));
-        // The carrier is the centre, not the X⁴ line's Fc ± Br/8 (300 Hz).
+        // The carrier is the X⁴ line moved Br/8 (300 Hz) towards the centre: within 0.002·Br.
         assert!(
             r.params
                 .carrier
-                .is_some_and(|c| (c - 3000.0).abs() <= 0.03 * 2400.0),
+                .is_some_and(|c| (c - 3000.0).abs() <= 0.002 * 2400.0),
             "{spec}: {}",
             summary(&r)
         );
     }
+}
+
+/// π/4-DQPSK rect at 8000 Hz, 2411 Hz, 2400 Bd, 25 dB (seed 84): the centre estimate is 55 Hz
+/// (0.023·Br) off; the carrier comes from X⁴'s line, within 0.002·Br.
+#[test]
+fn pi4_dqpsk_carrier_from_the_line() {
+    let spec = "pi4-dqpsk --pulse rect --alpha 0.5 --sr 8000 --dur 5 --freq 2411 --baud 2400 \
+                --snr 25 --seed 84";
+    let r = cls(spec);
+    println!("{spec}: {}", summary(&r));
+    assert_eq!(r.label, "π/4-DQPSK", "{}", summary(&r));
+    assert!(
+        r.params
+            .carrier
+            .is_some_and(|c| (c - 2411.0).abs() <= 0.002 * 2400.0),
+        "{}",
+        summary(&r)
+    );
+}
+
+/// The offset of X^N's line from the band centre alone demotes no PSK (review of K-5):
+/// multipath moves the centre estimate of a real PSK 0.12–0.31·Br (BPSK / QPSK went from 0.65
+/// to a 0.45 guess, an RRC BPSK to MSK/GMSK), and at a low Br X^N has no Br of its own and
+/// the clock-feature centre is 1–7 Br away (BPSK 0.85 / 0.65 went to 0.45). None of them is
+/// an FM comb (corrected kurtosis 1.32–1.49 with multipath; sidelines ~40 dB down at a low Br).
+#[test]
+fn off_centre_alone_demotes_no_psk() {
+    let mut fails = Vec::new();
+    for (spec, label) in [
+        (
+            "bpsk --sr 16000 --freq 3331 --baud 600 --dur 4 --snr 3 --seed 10 --multipath",
+            "BPSK",
+        ),
+        (
+            "qpsk --sr 8000 --freq 2633 --baud 600 --dur 4 --snr 6 --seed 95 --multipath",
+            "QPSK",
+        ),
+        (
+            "qpsk --sr 8000 --freq 1159 --baud 300 --dur 4 --snr 6 --seed 44 --multipath",
+            "QPSK",
+        ),
+        (
+            "bpsk --pulse rrc --alpha 0.5 --sr 22050 --freq 6309 --baud 2400 --dur 4 --snr 10 \
+             --seed 20 --multipath",
+            "BPSK",
+        ),
+        (
+            "bpsk --sr 48000 --freq 10022 --baud 150 --dur 5 --snr 15 --seed 49",
+            "BPSK",
+        ),
+        (
+            "bpsk --sr 44100 --freq 2648 --baud 75 --dur 5 --snr 15 --seed 28",
+            "BPSK",
+        ),
+        (
+            "bpsk --sr 22050 --freq 8384 --baud 75 --dur 5 --snr 15 --seed 34",
+            "BPSK",
+        ),
+    ] {
+        let r = cls(spec);
+        println!("{spec}: {}", summary(&r));
+        if !(r.class == SignalClass::Psk && r.label == label && r.confidence > 0.5) {
+            fails.push(format!("{spec}: {}", summary(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "PSK demoted:\n{}", fails.join("\n"));
+}
+
+/// A 4-level CPFSK with h = ¼ whose inner pair AOF resolved (C4FM at 19200 Hz, 8 dB, and at
+/// 32000 Hz, 5 dB; an FSK-4 with a 300 Hz shift at 1200 Bd, 5 dB) read as an FSK-2 guess:
+/// the X⁴ comb names four levels, so the MFSK-4 guess goes first.
+#[test]
+fn c4fm_comb_with_two_aof_tones_is_mfsk4() {
+    let mut fails = Vec::new();
+    for spec in [
+        "c4fm --sr 19200 --freq 3591 --dur 5 --snr 8 --seed 76",
+        "c4fm --sr 32000 --freq 10134 --dur 5 --snr 5 --seed 95",
+        "fsk --levels 4 --shift 300 --sr 16000 --freq 2210 --baud 1200 --dur 5 --snr 5 --seed 70",
+    ] {
+        let r = cls(spec);
+        println!("{spec}: {}", summary(&r));
+        use SignalClass::*;
+        no_confident(&r, &[Psk, Qam, Msk, Fsk2, Cw, Ofdm, Multitone], spec);
+        if !(r.class == Mfsk && r.label == "MFSK-4") {
+            fails.push(format!("{spec}: {}", summary(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "not MFSK-4:\n{}", fails.join("\n"));
 }
 
 /// Real PSK / QAM keep their confirmed answers: the carrier line is on the band centre.

@@ -848,22 +848,51 @@ fn line_at(n: u32, carrier: f64, conf: &'static str, sides: (f64, f64)) -> XnSum
     }
 }
 
-/// K-4 (review before K-5): an X^N carrier at least 0.09·Br from the band centre confirms no
-/// PSK; on the centre the PSK stays confirmed.
+/// K-4 (review before K-5): an X^N carrier at least 0.09·Br from the band centre that is a
+/// tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) confirms no
+/// PSK. The offset alone demotes nothing: on the centre, with a varying envelope (multipath
+/// PSK), with weak sidelines, without X^N's own Br or with a broken centre (several Br off)
+/// the PSK stays confirmed.
 #[test]
 fn off_centre_xn_line_confirms_no_psk() {
-    let mut f = feats();
-    f.kurtosis_corrected = 1.2;
-    let t = |fc: f64| Tools {
+    let mut comb = feats();
+    comb.kurtosis_corrected = 1.0;
+    let mut multipath = feats();
+    multipath.kurtosis_corrected = 1.4;
+    let t = |fc: f64, sides: (f64, f64)| Tools {
         adp: Some(adp(Some(2400.0), 1.0)),
-        harmonics: Some(line_at(2, fc, "high", (20.0, 20.0))),
+        harmonics: Some(line_at(2, fc, "high", sides)),
         ..Tools::default()
     };
-    let r = top(&f, &t(3000.0 + 0.02 * 2400.0));
-    assert_eq!((r.class, r.label.as_str()), (SignalClass::Psk, "BPSK"));
-    assert!(r.confidence > GUESS_CAP, "{r:?}");
-    // Br/4 off (an MFSK-4 with h = ½): a guess.
-    let (ranked, _) = decide(&f, &t(3000.0 + 0.25 * 2400.0));
+    let confident = |f: &Features, t: &Tools, what: &str| {
+        let r = top(f, t);
+        assert_eq!(
+            (r.class, r.label.as_str()),
+            (SignalClass::Psk, "BPSK"),
+            "{what}"
+        );
+        assert!(r.confidence > GUESS_CAP, "{what}: {r:?}");
+    };
+    let on = 3000.0 + 0.02 * 2400.0;
+    let off = 3000.0 + 0.25 * 2400.0;
+    confident(&comb, &t(on, (25.0, 25.0)), "on the centre");
+    confident(&multipath, &t(off, (25.0, 25.0)), "multipath");
+    confident(&comb, &t(off, (15.0, 12.0)), "weak sidelines");
+    confident(
+        &comb,
+        &t(3000.0 + 2.0 * 2400.0, (25.0, 25.0)),
+        "broken centre",
+    );
+    let no_br = Tools {
+        harmonics: Some(XnSummary {
+            br: None,
+            ..line_at(2, off, "high", (25.0, 25.0))
+        }),
+        ..t(off, (25.0, 25.0))
+    };
+    confident(&comb, &no_br, "no X^N Br");
+    // Br/4 off, a comb tooth (an MFSK-4 with h = ½): a guess.
+    let (ranked, _) = decide(&comb, &t(off, (25.0, 25.0)));
     for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
         assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
         assert!(
@@ -877,17 +906,23 @@ fn off_centre_xn_line_confirms_no_psk() {
 
 /// π/4 rotation: an X⁴ line Br/8 off the centre with the sideline towards the centre as
 /// strong as the line and the outer one ≥ 6 dB weaker is π/4-DQPSK (confirmed by ADP), with
-/// the carrier at the centre; as a "weak line: probably QAM" it is no QAM.
+/// the carrier Br/8 from the line (not the coarse centre); as a "weak line: probably QAM" it
+/// is no QAM.
 #[test]
 fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
     let mut f = feats();
     f.kurtosis_corrected = 1.2;
-    for (fc, sides) in [(3300.0, (25.0, 15.0)), (2700.0, (15.0, 26.0))] {
+    // The centre estimate 40 Hz (0.017·Br) off the true carrier 3000 Hz.
+    for (fc, sides, centre) in [
+        (3300.0, (25.0, 15.0), 3040.0),
+        (2700.0, (15.0, 26.0), 2960.0),
+    ] {
         for qam_hint in [false, true] {
             let t = Tools {
                 adp: Some(adp(Some(2400.0), 1.0)),
                 harmonics: Some(XnSummary {
                     qam_hint,
+                    centre: Some(centre),
                     ..line_at(4, fc, "low", sides)
                 }),
                 ..Tools::default()
@@ -901,15 +936,34 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
             assert_eq!(params.carrier, Some(3000.0), "{what}");
         }
     }
-    // The sideline away from the centre is the strong one: no π/4 pair, a guess.
+    // The sideline away from the centre is the strong one: no π/4 pair; the offset alone
+    // demotes nothing (a QPSK whose centre estimate multipath moved).
     let t = Tools {
         adp: Some(adp(Some(2400.0), 1.0)),
         harmonics: Some(line_at(4, 3300.0, "medium", (15.0, 25.0))),
         ..Tools::default()
     };
     let r = top(&f, &t);
-    assert_ne!(r.label, "π/4-DQPSK", "{r:?}");
-    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert_eq!(
+        (r.class, r.label.as_str()),
+        (SignalClass::Psk, "QPSK"),
+        "{r:?}"
+    );
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    // The π/4 pattern with a multipath envelope (corrected kurtosis 1.4): no π/4-DQPSK.
+    let mut mp = feats();
+    mp.kurtosis_corrected = 1.4;
+    let t = Tools {
+        adp: Some(adp(Some(2400.0), 1.0)),
+        harmonics: Some(line_at(4, 3300.0, "medium", (25.0, 15.0))),
+        ..Tools::default()
+    };
+    let r = top(&mp, &t);
+    assert_eq!(
+        (r.class, r.label.as_str()),
+        (SignalClass::Psk, "QPSK"),
+        "{r:?}"
+    );
 }
 
 /// A comb of X⁴ lines Br apart (both sidelines as strong as the line) Br/8 off the centre with
@@ -918,9 +972,13 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
 #[test]
 fn pi4_comb_with_constant_envelope_is_an_mfsk4_guess() {
     let f = feats();
+    // The centre estimate 40 Hz off: the tones come from the line, Br/8 from the carrier.
     let t = Tools {
         adp: Some(adp(Some(2400.0), 1.0)),
-        harmonics: Some(line_at(4, 3300.0, "medium", (26.0, 27.5))),
+        harmonics: Some(XnSummary {
+            centre: Some(3040.0),
+            ..line_at(4, 3300.0, "medium", (26.0, 27.5))
+        }),
         aof: Some(aof(&[3150.0])),
         ..Tools::default()
     };

@@ -1559,8 +1559,10 @@ lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br, the carrier is on the centre of the band (within 0.09·Br; a π/4
-rotation puts X⁴'s line Br/8 off it, an MFSK tone anywhere) and not on a tone of an MFSK grid at
+agrees with the X^N Br, the carrier is not a tooth of an FM comb off the centre of the band
+(0.09·Br or more off, sidelines as strong as the line and a constant envelope: an MFSK tone, C4FM;
+the offset alone, as with multipath, is no evidence; a π/4 rotation puts X⁴'s line Br/8 off the
+centre with one strong sideline) and not on a tone of an MFSK grid at
 least 0.9 Br apart whose tones share the blocks; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
