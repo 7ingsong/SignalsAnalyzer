@@ -66,6 +66,40 @@ jobs:
       - name: OFDM suites
         shell: bash
         run: scripts/test.sh ofdm --release
+
+  # The slow signal sweeps (crates/*/tests/slow_*.rs), split into parallel jobs so that
+  # none takes much over half an hour. The "rest" group takes every file the others skip,
+  # so a new slow_*.rs file always runs somewhere.
+  slow:
+    name: Slow sweeps (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: X^N tester
+            only: '^slow_h4b_'
+            skip: ''
+          - group: QAM hint, ADP
+            only: '^slow_(h4q_|qam_hint|b2_)'
+            skip: ''
+          - group: rest
+            only: ''
+            skip: '^slow_(h4b_|h4q_|qam_hint|b2_)'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libvulkan-dev libfontconfig1-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Slow signal sweeps
         shell: bash
+        env:
+          SLOW_ONLY: ${{ matrix.only }}
+          SLOW_SKIP: ${{ matrix.skip }}
         run: scripts/test.sh slow
