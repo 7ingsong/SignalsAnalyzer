@@ -959,6 +959,11 @@ pub struct SymbolSync {
     gain: f64,
     gain_init: bool,
     afc_pending: bool,
+    /// Equalizer restart on a burst after noise: the AFC runs again on the samples from this
+    /// one on (the first AFC measured the noise ahead of it), once enough are buffered.
+    afc_again: Option<usize>,
+    /// In [`Self::flush`]: no more samples will come.
+    flushing: bool,
     afc_offset: Option<f64>,
     kc: (f64, f64),
     kt: (f64, f64),
@@ -1053,6 +1058,8 @@ impl SymbolSync {
             gain: 1.0,
             gain_init: false,
             afc_pending: false,
+            afc_again: None,
+            flushing: false,
             afc_offset: None,
             kc: loop_gains(p.pll.carrier_bn()),
             kt: clock_gains(p.pll),
@@ -1126,6 +1133,7 @@ impl SymbolSync {
         self.prev_ok = false;
         self.t_prev = None;
         self.afc_pending = self.p.afc && self.pll_on();
+        self.afc_again = None;
         self.lock_c = Window::default();
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
@@ -1214,7 +1222,9 @@ impl SymbolSync {
         if self.afc_pending {
             self.run_afc();
         }
+        self.flushing = true;
         self.run();
+        self.flushing = false;
         self.eq_flush();
     }
 
@@ -1429,6 +1439,21 @@ impl SymbolSync {
         self.afc_offset = Some(df);
     }
 
+    /// The AFC again ([`Self::run_afc`]) on the buffered samples from the absolute sample
+    /// `from` on, for the next strobe (an equalizer restart on a burst after noise). Without a
+    /// line the carrier stays where the restart put it.
+    fn rerun_afc(&mut self, from: usize) {
+        self.afc_again = None;
+        let o = from.saturating_sub(self.base).min(self.buf.len());
+        let full = std::mem::take(&mut self.buf);
+        self.buf = full[o..].to_vec();
+        let t = self.t_next;
+        self.t_next = t - (self.base + o) as f64;
+        self.run_afc();
+        self.t_next = t;
+        self.buf = full;
+    }
+
     /// Symbol-rate X^M carrier estimate on the first `n` buffered samples: for 8 timing
     /// phases, `u_k = x(k·sps + φ)^M/|x|^(M−1)` and its strongest line within ±Br/2 (sample
     /// rate Br) by Measurement of Freq; the phase with the strongest significant line wins.
@@ -1515,6 +1540,13 @@ impl SymbolSync {
 
     fn run(&mut self) {
         loop {
+            if let Some(from) = self.afc_again {
+                let need = (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize;
+                if self.base + self.buf.len() < from + need && !self.flushing {
+                    break;
+                }
+                self.rerun_afc(from);
+            }
             let half = self.sps / 2.0;
             let reach = self.t_next + if self.offset() { half } else { 0.0 } + 3.0;
             // A NaN time also ends the loop (never expected: `step` keeps it finite).
@@ -1863,22 +1895,37 @@ impl SymbolSync {
     fn eq_fade_edge(&mut self) {
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
-        if let Some((lvl, ratio)) = self.eq_fade.take_rescale()
+        if let Some((lvl, ratio, noise)) = self.eq_fade.take_rescale()
             && lvl.is_finite()
             && lvl > 0.0
         {
             // The input AGC brings the strobe power to 1.
             self.gain = (1.0 / lvl.sqrt()).clamp(1.0 / MAX_GAIN, MAX_GAIN);
-            // A burst after noise (or a much stronger signal) while still blind: the taps,
-            // the carrier and the clock integrator followed what came before (an AFC on the
-            // noise, a PLL wandering on it); start over from the entered values.
-            if ratio >= equalizer::EQ_RESTART_RISE
-                && let Some(eq) = self.eq.as_mut()
-                && eq.mode() == EqMode::Cma
-            {
-                eq.reset();
-                self.omega = 0.0;
-                self.integ = 0.0;
+            let Some(eq) = self.eq.as_mut() else {
+                return;
+            };
+            if noise {
+                // A long fade of noise taken as the level: keep the last burst's taps.
+                eq.save();
+            } else if ratio >= equalizer::EQ_RESTART_RISE {
+                // A burst after noise: back to the taps kept over a long fade of noise, or
+                // (a noise lead-in, still blind) start over at the centre spike. The carrier
+                // and clock loops wandered on the noise: back to the AFC's carrier offset
+                // (the entered carrier without an AFC; with it the AFC runs again on the
+                // burst) and the entered symbol rate.
+                let restored = eq.restore();
+                if restored || eq.mode() == EqMode::Cma {
+                    if !restored {
+                        eq.reset();
+                    }
+                    self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
+                    self.integ = 0.0;
+                    // With the AFC on: measure the carrier again on the burst (the first AFC
+                    // may have measured the noise ahead of it).
+                    if self.p.afc && self.pll_on() {
+                        self.afc_again = Some(self.t_next.max(0.0) as usize);
+                    }
+                }
             }
         }
     }

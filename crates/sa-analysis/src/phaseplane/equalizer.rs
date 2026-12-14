@@ -74,9 +74,13 @@
 //! [`EQ_FADE_MAX`]. An impulse (strobes 10 dB over the long-term level) does not reach the AGC
 //! and holds the taps (tested at 30…60 dB over the signal); a median power over the last
 //! [`EQ_RISE_WINDOW`] strobes 6 dB up is a lasting rise. On a new level the input gain is set
-//! from it at once (after a rise, once more a window later); a rise of 10 dB or more while
-//! still in CMA (a burst after noise) restarts the equalizer, the carrier loop's frequency
-//! and the clock loop's integrator.
+//! from it at once (after a rise, once more a window later). A fade of noise taken as the
+//! level after [`EQ_FADE_MAX`] keeps the taps ([`Equalizer::save`]); a rise of 10 dB or more
+//! after it brings them back (tested on gaps of 9000…10 000 symbols: back after 40…64), and
+//! one while still in CMA without them (a burst after a noise lead-in) restarts the
+//! equalizer. Either way the carrier loop goes back to the AFC's offset and the clock
+//! integrator to the entered rate, and with the AFC on the carrier is measured again on the
+//! burst (tested at ±12 and 30 Hz behind a 2000-symbol lead-in).
 
 use std::collections::VecDeque;
 
@@ -338,6 +342,19 @@ pub struct Equalizer {
     /// Active strobes seen (the warm-up, [`EQ_WARMUP`]) and their power sum.
     warm: usize,
     psum: f64,
+    /// The state kept over a long fade of noise ([`Equalizer::save`]).
+    saved: Option<Box<EqSaved>>,
+}
+
+/// Equalizer state kept over a long fade of noise: taps, mode, running MER, input power.
+#[derive(Debug, Clone)]
+struct EqSaved {
+    w: Vec<C64>,
+    mode: EqMode,
+    err: f64,
+    refp: f64,
+    mer_init: bool,
+    pin: Option<f64>,
 }
 
 impl Equalizer {
@@ -367,6 +384,7 @@ impl Equalizer {
             pin: None,
             warm: 0,
             psum: 0.0,
+            saved: None,
         };
         e.reset_taps();
         e.clear();
@@ -458,7 +476,37 @@ impl Equalizer {
         self.refp = 0.0;
     }
 
-    /// Full reset (NonStop AutoReset, with the AGC): [`Self::restart`] and a new warm-up.
+    /// Keep the current state (a fade of noise is taken as the new level after
+    /// [`EQ_FADE_MAX`]; the taps, held over the fade, are the last burst's). Dropped once the
+    /// equalizer reaches LMS on its own.
+    pub fn save(&mut self) {
+        self.saved = Some(Box::new(EqSaved {
+            w: self.w.clone(),
+            mode: self.mode,
+            err: self.err,
+            refp: self.refp,
+            mer_init: self.mer_init,
+            pin: self.pin,
+        }));
+    }
+
+    /// Back to the [`Self::save`]d state (the burst after the long fade); `false` without one.
+    pub fn restore(&mut self) -> bool {
+        let Some(s) = self.saved.take() else {
+            return false;
+        };
+        self.w = s.w;
+        self.mode = s.mode;
+        self.in_mode = 0;
+        self.err = s.err;
+        self.refp = s.refp;
+        self.mer_init = s.mer_init;
+        self.pin = s.pin;
+        true
+    }
+
+    /// Full reset (NonStop AutoReset, with the AGC; a burst after a noise lead-in):
+    /// [`Self::restart`] and a new warm-up. A [`Self::save`]d state stays.
     pub fn reset(&mut self) {
         self.restart();
         self.pin = None;
@@ -587,6 +635,7 @@ impl Equalizer {
         match self.mode {
             EqMode::Cma if self.in_mode >= EQ_MIN_MODE_SYMBOLS && mer >= self.switch_db => {
                 self.mode = EqMode::Lms;
+                self.saved = None;
                 self.in_mode = 0;
             }
             EqMode::Lms
@@ -643,9 +692,9 @@ pub(crate) struct FadeGuard {
     /// After a rise: the level is measured again on the next full window (the rise is found
     /// on the burst's leading edge).
     refine: bool,
-    /// Raw power of the new level of the last re-anchor and its ratio to the old reference,
-    /// until taken.
-    rescale: Option<(f64, f64)>,
+    /// Raw power of the new level of the last re-anchor, its ratio to the old reference and
+    /// whether it is a fade of noise taken as a level ([`EQ_FADE_MAX`]), until taken.
+    rescale: Option<(f64, f64, bool)>,
 }
 
 impl FadeGuard {
@@ -660,9 +709,9 @@ impl FadeGuard {
     }
 
     /// After a re-anchor on a new level: `(its raw strobe power, its ratio to the old
-    /// reference)` (the input gain becomes the inverse square root of the power at once);
-    /// taken once.
-    pub fn take_rescale(&mut self) -> Option<(f64, f64)> {
+    /// reference, a fade of noise taken as the level after EQ_FADE_MAX)` (the input gain
+    /// becomes the inverse square root of the power at once); taken once.
+    pub fn take_rescale(&mut self) -> Option<(f64, f64, bool)> {
         self.rescale.take()
     }
 
@@ -671,7 +720,7 @@ impl FadeGuard {
         self.refine = false;
         let lvl = lvl.max(1e-300);
         let ratio = self.refp.map_or(1.0, |r| lvl / r.max(1e-300));
-        self.rescale = Some((lvl, ratio));
+        self.rescale = Some((lvl, ratio, false));
         self.refp = Some(lvl);
         self.ring.clear();
         self.fading = false;
@@ -740,8 +789,11 @@ impl FadeGuard {
             if short > EQ_FADE_LEAVE * r {
                 self.fading = false;
             } else if self.held >= EQ_FADE_MAX {
-                // A new level: follow it.
+                // A new level: follow it (most likely noise: the caller keeps the taps).
                 self.anchor(self.level);
+                if let Some(r) = &mut self.rescale {
+                    r.2 = true;
+                }
             }
         } else if short < EQ_FADE_ENTER * r {
             self.fading = true;
@@ -980,7 +1032,8 @@ mod tests {
             g.update(1e-3);
         }
         assert!(!g.fading());
-        let (k, ratio) = g.take_rescale().expect("re-anchored");
+        let (k, ratio, noise) = g.take_rescale().expect("re-anchored");
+        assert!(noise);
         assert!((k / 1e-3 - 1.0).abs() < 0.01, "{k}");
         assert!((ratio / 1e-3 - 1.0).abs() < 0.05, "{ratio}");
         for _ in 0..100 {
@@ -1032,7 +1085,8 @@ mod tests {
         }
         assert_eq!(n + 1, EQ_RISE_WINDOW / 2);
         assert!(!g.spike());
-        let (k, ratio) = g.take_rescale().expect("re-anchored");
+        let (k, ratio, noise) = g.take_rescale().expect("re-anchored");
+        assert!(!noise);
         assert!((k / 1e3 - 1.0).abs() < 1e-6, "{k}");
         assert!((ratio / 1e3 - 1.0).abs() < 0.05, "{ratio}");
         assert!(!g.update(1e3));
@@ -1045,7 +1099,7 @@ mod tests {
             assert!(n < EQ_RISE_WINDOW, "{n}");
         }
         assert_eq!(n + 2, EQ_RISE_WINDOW);
-        let (k, _) = g.take_rescale().expect("re-anchored");
+        let (k, _, _) = g.take_rescale().expect("re-anchored");
         assert!((k / 1.75e4 - 1.0).abs() < 0.01, "{k}");
     }
 
@@ -1081,7 +1135,7 @@ mod tests {
         }
         assert_eq!(at, Some(EQ_FADE_CHECK), "{at:?}");
         assert!(!g.fading());
-        let (k, _) = g.take_rescale().expect("re-anchored");
+        let (k, _, _) = g.take_rescale().expect("re-anchored");
         assert!((k / 1e-3 - 1.0).abs() < 0.05, "{k}");
         assert!(faded_mer_db(&VecDeque::from(vec![c.point(0); 4]), &c).is_infinite());
         // Noise only: held.
@@ -1092,6 +1146,32 @@ mod tests {
         }
         assert!(g.fading());
         assert_eq!(g.take_rescale(), None);
+    }
+
+    /// The state kept over a long fade of noise comes back once (taps, mode, MER, input
+    /// power); a full reset in between does not lose it; without a save nothing changes.
+    #[test]
+    fn saved_state_over_a_long_fade() {
+        let c = Constellation::new(ConstellationKind::Psk, 4);
+        let mut e = Equalizer::new(5, 0.02, &c);
+        assert!(!e.restore());
+        e.w[1] = C64::new(0.3, -0.2);
+        e.mode = EqMode::Lms;
+        e.mer_init = true;
+        e.err = 0.01;
+        e.refp = 1.0;
+        e.pin = Some(0.8);
+        let (w, mer) = (e.taps(), e.mer_db());
+        e.save();
+        e.reset();
+        assert_eq!(e.mode(), EqMode::Cma);
+        assert_ne!(e.taps(), w);
+        assert!(e.restore());
+        assert_eq!(e.taps(), w);
+        assert_eq!(e.mode(), EqMode::Lms);
+        assert_eq!(e.mer_db(), mer);
+        assert_eq!(e.pin, Some(0.8));
+        assert!(!e.restore());
     }
 
     /// LMS acquisition gear: 4·μ at the switch with a strong signal, gliding back to μ over
