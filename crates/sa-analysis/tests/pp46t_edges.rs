@@ -383,12 +383,8 @@ fn burst_with_a_silent_gap_keeps_the_taps() {
 /// first burst (LMS, residual ISI ≤ −17 dB), without a reset, and the second burst should be
 /// equalized again within a few hundred symbols.
 ///
-/// BUG (found by the tester): only fades shorter than about 100 symbols are held. The input
-/// AGC's power watchdog (`agc_update`, `POWER_WATCH_SYMBOLS` = 32) re-normalizes the strobes
-/// of the fade to unit power, the guard's running power follows them, and the equalizer
-/// adapts on noise: it falls back to CMA, the taps drift and the second burst needs
-/// 1700…3600 symbols to converge again. A 100-symbol fade 25 dB deep ends in a divergence
-/// reset when the burst returns into the raised gain.
+/// Before 580000c only fades shorter than about 100 symbols were held (the AGC watchdog
+/// re-normalized the fade); the fade guard now holds them all (see also `pp46t_fades.rs`).
 #[test]
 fn burst_with_a_faded_gap_keeps_the_taps() {
     let mut fails = Vec::new();

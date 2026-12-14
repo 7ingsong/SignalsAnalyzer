@@ -265,21 +265,29 @@ fn option_limits_and_errors() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success(), "{extra:?} accepted");
         assert!(o.stdout.is_empty(), "{extra:?} printed a result");
-        let named = if extra.contains(&"--eq-taps") && extra.contains(&"--eq") {
+        let has = |p: &str| extra.iter().any(|x| x.starts_with(p));
+        let with_eq = extra.contains(&"--eq");
+        let named = if with_eq && has("--eq-taps") {
             err.contains("Taps") || err.contains("eq-taps")
-        } else if extra.contains(&"--eq-mu") && extra.contains(&"--eq") {
+        } else if with_eq && has("--eq-mu") {
             err.contains("μ") || err.contains("eq-mu")
         } else {
             err.contains("--eq")
         };
-        let bad = extra.last().unwrap();
-        // A bare negative value is read as a flag by clap ("unexpected argument '-0'").
-        let as_flag = bad.starts_with('-') && err.contains("unexpected argument");
-        let named = named || bad.contains("--eq-mu=") && err.contains("μ");
-        assert!(
-            named || as_flag || err.contains(&format!("'{bad}'")) || err.contains("eq-taps"),
-            "{extra:?}: {err}"
-        );
+        // Out-of-range numbers (also negative ones, since 580000c) get the range message;
+        // non-numbers get clap's "invalid value".
+        let bad = extra
+            .last()
+            .unwrap()
+            .trim_start_matches("--eq-mu=")
+            .trim_start_matches("--eq-taps=");
+        let numeric = if has("--eq-taps") {
+            bad.parse::<i64>().is_ok()
+        } else {
+            bad.parse::<f64>().is_ok()
+        };
+        let range_msg = !with_eq || !numeric || err.contains("must be");
+        assert!(named && range_msg, "{extra:?}: {err}");
     }
     let _ = std::fs::remove_dir_all(&d);
 }

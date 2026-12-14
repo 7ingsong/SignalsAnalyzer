@@ -135,6 +135,12 @@ fn screenshot_keys_set_the_equalizer() {
         (&[("eq", "0")][..], (false, 11, 0.02)),
         (&[("eq", "on")][..], (true, 11, 0.02)),
         (&[("eq", "off")][..], (false, 11, 0.02)),
+        (&[("eq", "1")][..], (true, 11, 0.02)),
+        (&[("eq", "false")][..], (false, 11, 0.02)),
+        (&[("eq", "1")][..], (true, 11, 0.02)),
+        (&[("eq", "no")][..], (false, 11, 0.02)),
+        (&[("eq", "true")][..], (true, 11, 0.02)),
+        (&[("eq", "FALSE")][..], (false, 11, 0.02)),
     ] {
         let got = apply(&mut a, pairs);
         assert_eq!((got.enabled, got.taps, got.mu), want, "{pairs:?}");
@@ -240,9 +246,12 @@ fn damaged_session_values() {
             Some((true, 3, EQ_MU_DEFAULT)),
         ),
         (json!({"enabled": true}), Some((true, 11, EQ_MU_DEFAULT))),
-        // Wrong types: the window comes back with its defaults.
+        // Wrong types: the equalizer setting alone falls back to its defaults.
         (json!({"enabled": true, "taps": "x", "mu": 0.05}), None),
         (json!({"enabled": true, "taps": 21, "mu": null}), None),
+        (json!({"enabled": "yes", "taps": 21, "mu": 0.05}), None),
+        (json!(null), None),
+        (json!([1, 2]), None),
     ]
     .into_iter()
     .enumerate()
@@ -262,11 +271,11 @@ fn damaged_session_values() {
                 assert_eq!(w.params.carrier, 1500.0, "{eq}");
             }
             None => {
+                // Since 580000c the damaged setting alone takes its defaults; the rest of
+                // the window state is kept.
                 assert_eq!(w.params.eq, EqParams::default(), "{eq}");
-                println!(
-                    "{eq}: window restored with defaults (carrier {}, br {})",
-                    w.params.carrier, w.params.br
-                );
+                assert_eq!(w.params.carrier, 1500.0, "{eq}: window state lost");
+                assert_eq!(w.params.br, 1000.0, "{eq}: window state lost");
             }
         }
         assert!(w.params.eq.check().is_ok());
