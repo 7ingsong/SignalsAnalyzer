@@ -45,6 +45,7 @@
 //!    an in-band SNR below 1 dB for noise, a comb clocked on its envelope).
 
 pub mod features;
+pub mod hump;
 mod report;
 pub mod rules;
 pub mod select;
@@ -260,6 +261,10 @@ pub struct XnSummary {
     pub line_db: Option<f64>,
     /// Prominence (dB) of `z^N` at the chosen line's sidelines `N·Fc − Br` and `N·Fc + Br`.
     pub sides_db: Option<(f64, f64)>,
+    /// n-Ary 4 with X^N's Br: the carrier of the hump from its steep edges or sinc nulls,
+    /// which a channel tilt does not move ([`hump::hump_carrier`]); `None` if neither is
+    /// clear.
+    pub hump_carrier: Option<f64>,
     /// The tool's one-line verdict.
     pub verdict: String,
     /// Seconds analysed.
@@ -807,6 +812,10 @@ pub fn classify(
                 centre_clock: chosen_order.is_some_and(|o| o.centre_clock),
                 line_db: chosen_line.map(|c| c.prominence_db),
                 sides_db: chosen_line.and_then(|c| c.side_db),
+                hump_carrier: match (a.n_ary, a.carrier, a.br.map(|b| b.br)) {
+                    (Some(4), Some(fc), Some(b)) => hump::of_spectrum(&sp.ps, sp.floor_db, fc, b),
+                    _ => None,
+                },
                 n_ary: a.n_ary,
                 order: a.order,
                 carrier: a.carrier,

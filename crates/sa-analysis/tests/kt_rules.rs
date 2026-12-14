@@ -174,6 +174,7 @@ fn msk_h_against_half_the_adp_rate() {
         centre_clock: false,
         line_db: None,
         sides_db: None,
+        hump_carrier: None,
         verdict: String::new(),
         seconds: 8.0,
     };
@@ -266,6 +267,7 @@ fn confidence_model_invariants_on_random_inputs() {
                 centre_clock: false,
                 line_db: None,
                 sides_db: None,
+                hump_carrier: None,
                 verdict: String::new(),
                 seconds: 8.0,
             });

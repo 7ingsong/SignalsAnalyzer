@@ -1541,7 +1541,7 @@ not run and why, and the time each stage took.
 | Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there; without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
 | Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |

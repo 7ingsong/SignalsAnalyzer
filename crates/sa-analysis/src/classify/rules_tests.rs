@@ -78,6 +78,7 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         centre_clock: false,
         line_db: None,
         sides_db: None,
+        hump_carrier: None,
         verdict: String::new(),
         seconds: 8.0,
     }
@@ -918,22 +919,37 @@ fn pi4_line_pair_is_pi4_dqpsk_not_qam() {
         (2700.0, (15.0, 26.0), 2960.0),
     ] {
         for qam_hint in [false, true] {
-            let t = Tools {
+            let t = |hump: Option<f64>| Tools {
                 adp: Some(adp(Some(2400.0), 1.0)),
                 harmonics: Some(XnSummary {
                     qam_hint,
                     centre: Some(centre),
+                    hump_carrier: hump,
                     ..line_at(4, fc, "low", sides)
                 }),
                 ..Tools::default()
             };
-            let (ranked, params) = decide(&f, &t);
-            let what = format!("fc {fc} qam {qam_hint}: {ranked:?}");
-            assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
-            assert_eq!(ranked[0].label, "π/4-DQPSK", "{what}");
-            assert!(ranked[0].confidence > GUESS_CAP, "{what}");
-            assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
-            assert_eq!(params.carrier, Some(3000.0), "{what}");
+            // The hump's edges at 3000 Hz (±10 Hz): π/4-DQPSK, carrier Br/8 from the line.
+            for hump in [3000.0, 2990.0, 3010.0] {
+                let (ranked, params) = decide(&f, &t(Some(hump)));
+                let what = format!("fc {fc} qam {qam_hint} hump {hump}: {ranked:?}");
+                assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
+                assert_eq!(ranked[0].label, "π/4-DQPSK", "{what}");
+                assert!(ranked[0].confidence > GUESS_CAP, "{what}");
+                assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
+                assert_eq!(params.carrier, Some(3000.0), "{what}");
+            }
+            // No hump carrier, or the hump on the line (a QPSK whose band a channel tilted):
+            // ambiguous — no π/4 label, the carrier stays on the line, a guess, no QAM.
+            for hump in [None, Some(fc), Some(fc + 0.5 * (3000.0 - fc))] {
+                let (ranked, params) = decide(&f, &t(hump));
+                let what = format!("fc {fc} qam {qam_hint} hump {hump:?}: {ranked:?}");
+                assert_eq!(ranked[0].class, SignalClass::Psk, "{what}");
+                assert_eq!(ranked[0].label, "QPSK", "{what}");
+                assert!(ranked[0].confidence <= GUESS_CAP + 1e-9, "{what}");
+                assert!(ranked.iter().all(|r| r.class != SignalClass::Qam), "{what}");
+                assert_eq!(params.carrier, Some(fc), "{what}");
+            }
         }
     }
     // The sideline away from the centre is the strong one: no π/4 pair; the offset alone

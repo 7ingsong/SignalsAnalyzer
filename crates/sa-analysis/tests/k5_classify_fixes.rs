@@ -11,6 +11,7 @@ mod k_common;
 
 use k_common::*;
 use sa_analysis::classify::{ClassifyResult, GUESS_CAP, SignalClass};
+use sa_core::{Samples, Signal};
 
 fn cls(spec: &str) -> ClassifyResult {
     let a: Vec<&str> = spec.split_whitespace().collect();
@@ -91,9 +92,9 @@ fn c4fm_48k_stays_mfsk4() {
 
 /// π/4-DQPSK RRC 0.35 at 16 kHz, 3000 Hz, 2400 Bd, 0–4 dB (seed 7) was a confident QAM (0.60
 /// at 0 dB, in-band SNR 4.4 dB): X⁴'s weak line at 3300 Hz (Br/8 off, the π/4 rotation) read
-/// as "probably QAM". An off-centre line is no QAM evidence; the line pair `4·Fc ± Br/2`
-/// (the sideline towards the centre as strong as the line) names π/4-DQPSK, with the carrier
-/// at the centre.
+/// as "probably QAM". The line pair `4·Fc ± Br/2` (the sideline towards the centre as strong
+/// as the line) is no QAM evidence, and with the hump's steep edges Br/8 from the line it
+/// names π/4-DQPSK, with the carrier Br/8 from the line.
 #[test]
 fn pi4_dqpsk_low_snr_is_no_qam() {
     for snr in 0..=4 {
@@ -123,22 +124,114 @@ fn pi4_dqpsk_low_snr_is_no_qam() {
     }
 }
 
-/// π/4-DQPSK rect at 8000 Hz, 2411 Hz, 2400 Bd, 25 dB (seed 84): the centre estimate is 55 Hz
-/// (0.023·Br) off; the carrier comes from X⁴'s line, within 0.002·Br.
+/// The π/4-DQPSK carrier is X⁴'s line moved Br/8 towards the hump, within 0.002·Br; the
+/// label needs the hump's channel-robust carrier (steep edges or sinc nulls) Br/8 from the
+/// line. RRC 0.2 at 48 kHz (15 dB), and through the generator's multipath (25 dB; it read
+/// QPSK 0.65 with the carrier Br/8 off). A rect π/4-DQPSK at 8000 Hz, 2400 Bd, 25 dB (seed
+/// 84), whose hump has neither, gives no confident answer (its carrier was 55 Hz off).
 #[test]
 fn pi4_dqpsk_carrier_from_the_line() {
+    for (spec, fc) in [
+        (
+            "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 48000 --freq 4406 --baud 1200 --dur 5 \
+             --snr 15 --seed 39",
+            4406.0,
+        ),
+        (
+            "pi4-dqpsk --pulse rrc --alpha 0.2 --sr 16000 --freq 4972 --baud 1200 --dur 5 \
+             --snr 25 --seed 26 --multipath",
+            4972.0,
+        ),
+    ] {
+        let r = cls(spec);
+        println!("{spec}: {}", summary(&r));
+        assert_eq!(r.label, "π/4-DQPSK", "{spec}: {}", summary(&r));
+        let br = r.params.br.unwrap();
+        assert!(
+            r.params
+                .carrier
+                .is_some_and(|c| (c - fc).abs() <= 0.002 * br),
+            "{spec}: {}",
+            summary(&r)
+        );
+    }
     let spec = "pi4-dqpsk --pulse rect --alpha 0.5 --sr 8000 --dur 5 --freq 2411 --baud 2400 \
                 --snr 25 --seed 84";
     let r = cls(spec);
     println!("{spec}: {}", summary(&r));
-    assert_eq!(r.label, "π/4-DQPSK", "{}", summary(&r));
     assert!(
-        r.params
-            .carrier
-            .is_some_and(|c| (c - 2411.0).abs() <= 0.002 * 2400.0),
+        r.confidence <= GUESS_CAP
+            || r.params
+                .carrier
+                .is_some_and(|c| (c - 2411.0).abs() <= 0.002 * 2400.0),
         "{}",
         summary(&r)
     );
+}
+
+/// `y[n] = x[n] + g·x[n−1] + g2·x[n−d2]`: an echo one sample late tilts the band.
+fn echo(s: &Signal, g: f64, g2: f64, d2: usize) -> Signal {
+    let Samples::Real(x) = &s.samples else {
+        panic!("real samples expected")
+    };
+    let y: Vec<f32> = (0..x.len())
+        .map(|n| {
+            let mut v = f64::from(x[n]);
+            if n >= 1 {
+                v += g * f64::from(x[n - 1]);
+            }
+            if n >= d2 {
+                v += g2 * f64::from(x[n - d2]);
+            }
+            v as f32
+        })
+        .collect();
+    real(y, s.info.sample_rate)
+}
+
+/// A QPSK through a tilted channel (an echo one sample late, plus a later one) whose X⁴ line
+/// lands Br/8 from the moved centre with lopsided sidelines — the π/4-DQPSK pattern — read
+/// as a confident π/4-DQPSK (0.56–0.57) with the carrier Br/8 off (review of K-5). The
+/// symbol-rate statistics cannot tell the two apart (a π/4-DQPSK at Fc is a QPSK at
+/// Fc + Br/8 at its symbol instants); the hump's edges / nulls, which the channel does not
+/// move, are not clear on these rect pulses: no π/4 label, the carrier stays on the line, and
+/// nothing is confident.
+#[test]
+fn tilted_qpsk_is_no_confident_pi4_dqpsk() {
+    let mut fails = Vec::new();
+    for (sr, fc, baud, seed, g, g2, d2, snr) in [
+        (22050, 5847.0, 4800, 89, 0.5, 0.3, 9, 8.0),
+        (22050, 5545.0, 4800, 5, 0.5, 0.2, 9, 5.0),
+        (8000, 2029.0, 1200, 66, 0.6, 0.2, 13, 15.0),
+        (8000, 1744.0, 1200, 2, 0.5, 0.3, 13, 5.0),
+    ] {
+        let spec = format!("qpsk --sr {sr} --freq {fc} --baud {baud} --dur 5 --seed {seed}");
+        let a: Vec<&str> = spec.split_whitespace().collect();
+        let sig = noisy(&echo(&make(&a), g, g2, d2), snr, seed);
+        let r = auto(&sig);
+        let what = format!("{spec} echo {g}/{g2}@{d2} {snr} dB");
+        println!("{what}: {}", summary(&r));
+        use SignalClass::*;
+        no_confident(&r, &[Qam, Msk, Fsk2, Mfsk, Cw, Ofdm, Multitone], &what);
+        if r.ranked
+            .iter()
+            .any(|x| x.label == "π/4-DQPSK" && x.confidence > GUESS_CAP)
+        {
+            fails.push(format!("{what}: confident π/4-DQPSK: {}", summary(&r)));
+        }
+        if r.confidence > GUESS_CAP
+            && !r
+                .params
+                .carrier
+                .is_some_and(|c| (c - fc).abs() <= 0.03 * f64::from(baud))
+        {
+            fails.push(format!(
+                "{what}: confident with a wrong carrier: {}",
+                summary(&r)
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
 /// The offset of X^N's line from the band centre alone demotes no PSK (review of K-5):
