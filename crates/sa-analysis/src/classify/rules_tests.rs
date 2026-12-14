@@ -943,3 +943,81 @@ fn pi4_comb_with_constant_envelope_is_an_mfsk4_guess() {
         "{ranked:?}"
     );
 }
+
+/// Three AOF tones at least 0.9·Br apart sharing the blocks are an MFSK grid, not a PSK hump
+/// with its shoulders, also when X^N's line is near (not on) the middle tone; a dominant
+/// middle tone (a PSK's dwell) is still damped.
+#[test]
+fn wide_mfsk3_grid_is_not_damped_as_a_psk_hump() {
+    let f = feats();
+    let line = XnSummary {
+        carrier: Some(1812.5),
+        confidence: Some("medium"),
+        br: None,
+        ..xn(Some(8), false)
+    };
+    let grid = |counts: Vec<usize>| AofSummary {
+        counts,
+        spacing: Some(49.7),
+        good_fraction: 1.0,
+        ..aof(&[1750.5, 1800.1, 1849.9])
+    };
+    let t = Tools {
+        adp: Some(adp(Some(50.0), 0.93)),
+        aof: Some(grid(vec![900, 1000, 1100])),
+        harmonics: Some(line),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &t);
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        !ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("two shoulders")),
+        "{ranked:?}"
+    );
+    let t = Tools {
+        aof: Some(grid(vec![300, 5000, 280])),
+        ..t
+    };
+    let (ranked, _) = decide(&f, &t);
+    let m = ranked
+        .iter()
+        .find(|r| r.class == SignalClass::Mfsk)
+        .unwrap();
+    assert!(
+        m.evidence.iter().any(|e| e.contains("two shoulders")),
+        "{m:?}"
+    );
+}
+
+/// An MFSK-3 at 600 Bd (h = 1) on which ADP locked at 1200 Bd: the X³ "carrier" on its middle
+/// tone with X^N's Br 600 is no confirmed PSK — the grid is measured against X^N's Br when
+/// ADP is at twice it (the PSK confirmation accepts that ratio).
+#[test]
+fn mfsk_grid_against_xn_br_when_adp_is_at_twice_it() {
+    let line = XnSummary {
+        carrier: Some(9000.0),
+        br: Some(600.0),
+        ..xn(Some(3), false)
+    };
+    let t = Tools {
+        adp: Some(adp(Some(1200.0), 1.0)),
+        aof: Some(AofSummary {
+            counts: vec![28102, 31087, 26252],
+            spacing: Some(599.3),
+            good_fraction: 1.0,
+            ..aof(&[8401.1, 8999.8, 9599.7])
+        }),
+        harmonics: Some(line),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&feats(), &t);
+    for r in ranked.iter().filter(|r| r.class == SignalClass::Psk) {
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    }
+    assert_eq!(ranked[0].class, SignalClass::Mfsk, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+}

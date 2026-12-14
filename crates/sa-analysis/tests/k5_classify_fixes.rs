@@ -1,6 +1,8 @@
 //! K-4 fixes found in the review before K-5 (GitHub #10 stage 2): X^N carriers off the band
 //! centre are no PSK carriers (C4FM at 24 kHz was a confident QPSK, a π/4-DQPSK at 0 dB a
-//! confident QAM, an MFSK-4 with h = ½ at 0 dB a confident BPSK).
+//! confident QAM, an MFSK-4 with h = ½ at 0 dB a confident BPSK), and an MFSK-3 grid with
+//! h ≥ 1 is no PSK hump with its shoulders (it read as "unknown" when X^N's line fell near
+//! its middle tone).
 //!
 //! K-4's main rule throughout: a wrong answer is never confident (> 0.45).
 
@@ -156,4 +158,41 @@ fn mfsk4_half_h_at_0db_is_no_confident_bpsk() {
         use SignalClass::*;
         no_confident(&r, &[Psk, Qam, Msk, Fsk2, Cw, Ofdm, Multitone], &spec);
     }
+}
+
+/// MFSK-3 with h = 1 or 2 (tones ≥ Br apart, sharing the blocks) whose X^N line falls near the
+/// middle tone but not on it (X^6 / X^8 "carriers" 12.5–25 Hz off at 50–100 Bd) was "unknown"
+/// (0.30–0.41): the "a centre and two shoulders" rule damped MFSK ×0.4. A grid of tones at
+/// least 0.9·Br apart with no dominant tone is no PSK hump: a confirmed MFSK-3 now.
+///
+/// And an MFSK-3 at 48 kHz, 600 Bd, h = 1, 15 dB (seed 5) was a confident PSK-3 (0.77): X³
+/// has a "high" line on the middle tone and ADP locked on 1200 Bd (2·Br), which the PSK
+/// confirmation accepts, but the grid test compared the 600 Hz spacing with 0.9 × 1200 Bd.
+/// The grid's Br is now X^N's when ADP is at twice it.
+#[test]
+fn mfsk3_wide_grid_near_an_xn_line_is_mfsk3() {
+    let mut fails = Vec::new();
+    for (sr, fc, baud, h, snr, seed) in [
+        (11025, 1800, 50.0, 1.0, 8, 2),
+        (11025, 1800, 50.0, 1.0, 20, 2),
+        (11025, 1800, 50.0, 2.0, 12, 2),
+        (11025, 1800, 50.0, 2.0, 20, 1),
+        (8000, 1800, 100.0, 1.0, 12, 2),
+        (8000, 1800, 100.0, 2.0, 20, 2),
+        (48000, 9000, 600.0, 1.0, 15, 5),
+    ] {
+        let shift = h * baud;
+        let spec = format!(
+            "fsk --levels 3 --sr {sr} --dur 6 --freq {fc} --baud {baud} --shift {shift} \
+             --snr {snr} --seed {seed}"
+        );
+        let r = cls(&spec);
+        println!("{spec}: {}", summary(&r));
+        use SignalClass::*;
+        no_confident(&r, &[Psk, Qam, Msk, Fsk2, Cw, Ofdm, Multitone], &spec);
+        if !(r.class == Mfsk && r.label == "MFSK-3" && r.confidence > GUESS_CAP) {
+            fails.push(format!("{spec}: {}", summary(&r)));
+        }
+    }
+    assert!(fails.is_empty(), "MFSK-3 lost:\n{}", fails.join("\n"));
 }

@@ -17,9 +17,9 @@
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB |
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
 //! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
-//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
+//! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ 2× the blocks of any other tone, or a centred middle tone with ≥ 50 % of them) |
 //! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair at least 0.65, labelled π/4-DQPSK; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is within [`XN_OFF_CENTRE_BR`] of the band centre X^N measured (or it is the π/4 line pair, Br/8 off), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %) that shares the blocks (an MFSK) |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair at least 0.65, labelled π/4-DQPSK; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is within [`XN_OFF_CENTRE_BR`] of the band centre X^N measured (or it is the π/4 line pair, Br/8 off), and the carrier is not on an AOF tone of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that shares the blocks (an MFSK) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation) on the band centre (off it the line is a PSK guess) | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
 //! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %) |
@@ -330,22 +330,38 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     // ADP's clock agrees. A PSK's tone at the carrier dominates the AOF blocks (≥ 2× every
     // other tone, its dwell) and its shoulders are less than Br apart; MFSK tones share the
     // blocks and lie ≥ 0.9 Br apart (h ≥ 1, less AOF's error). Such a grid confirms no PSK and is no PSK hump.
-    let fsk_grid_on_carrier = aof
+    // `wide_fsk_grid`: the grid itself (≥ 3 tones, good blocks ≥ 50 %, spacing ≥ 0.9 of a
+    // confident ADP Br, no tone with twice the blocks of every other); `fsk_grid_on_carrier`:
+    // X^N's carrier on one of its tones.
+    let grid_dominant = |a: &super::AofSummary, i: usize| {
+        let count = |i: usize| a.counts.get(i).copied().unwrap_or(0);
+        (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i))
+    };
+    // The grid's Br: ADP's (confidence ≥ 0.5), or X^N's when ADP locked on twice it (the PSK
+    // confirmation accepts ADP at 2× the X^N Br: an MFSK-3 at 600 Bd with ADP at 1200 Bd).
+    let grid_br = adp_br.filter(|_| adp_conf >= 0.5).map(|b| {
+        xn.and_then(|x| x.br)
+            .filter(|&xb| xb > 0.0 && rel_err(b, 2.0 * xb) <= 0.01)
+            .unwrap_or(b)
+    });
+    let wide_grid = aof
         .filter(|a| aof_tones >= 3 && a.good_fraction >= 0.5)
-        .is_some_and(|a| {
-            let (Some(sp), Some(b), Some(fc)) = (
-                a.spacing,
-                adp_br.filter(|_| adp_conf >= 0.5),
-                xn.filter(|x| x.n_ary.is_some()).and_then(|x| x.carrier),
-            ) else {
-                return false;
+        .and_then(|a| {
+            let (Some(sp), Some(b)) = (a.spacing, grid_br) else {
+                return None;
             };
-            let count = |i: usize| a.counts.get(i).copied().unwrap_or(0);
-            let dominant =
-                |i: usize| (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i));
-            sp >= 0.9 * b
-                && (0..a.tones.len()).any(|i| (a.tones[i] - fc).abs() <= 0.05 * sp && !dominant(i))
+            (sp >= 0.9 * b).then_some((a, sp))
         });
+    let wide_fsk_grid =
+        wide_grid.is_some_and(|(a, _)| !(0..a.tones.len()).any(|i| grid_dominant(a, i)));
+    let fsk_grid_on_carrier = wide_grid.is_some_and(|(a, sp)| {
+        xn.filter(|x| x.n_ary.is_some())
+            .and_then(|x| x.carrier)
+            .is_some_and(|fc| {
+                (0..a.tones.len())
+                    .any(|i| (a.tones[i] - fc).abs() <= 0.05 * sp && !grid_dominant(a, i))
+            })
+    });
     // X^N's carrier against the band centre it measured: off the centre it is no PSK carrier
     // (a π/4 rotation's line at Fc ± Br/8, an FSK tone); see XN_OFF_CENTRE_BR.
     let xn_off = xn_offset(t);
@@ -471,7 +487,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 && adp_br.is_some_and(|b| d1.max(d2) < 0.4 * b)
                 && xn.is_some_and(|x| x.n_ary.is_some());
             let centred = xn_fc.is_some_and(|fc| (a.tones[1] - fc).abs() <= tol);
-            if (centred || symmetric) && !fsk_grid_on_carrier {
+            // Tones ≥ 0.9 Br apart that share the blocks are an MFSK grid, not a hump and its
+            // shoulders (an MFSK-3 with h ≥ 1 whose X^N line falls near its middle tone).
+            if (centred || symmetric) && !fsk_grid_on_carrier && !wide_fsk_grid {
                 damp *= 0.4;
                 ev.push(
                     "3 tones: a centre and two shoulders narrower than Br (the spectrum of a PSK)"
