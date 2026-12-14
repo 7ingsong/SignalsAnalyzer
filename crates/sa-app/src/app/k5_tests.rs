@@ -205,8 +205,10 @@ fn classify_is_cancellable() {
     r.a.start_classify(doc);
     assert_eq!(r.a.jobs.len(), 1);
     r.a.jobs[0].handle.cancel();
-    r.settle("cancel", |_| true);
-    assert!(r.a.results.is_empty());
+    // `settle` returns only once the job list is empty (the cancelled job reported back).
+    r.settle("cancel", |a| a.jobs.is_empty());
+    assert!(r.a.jobs.is_empty());
+    assert!(r.a.results.is_empty(), "no Classify window");
     assert!(r.a.errors.is_empty(), "{:?}", r.a.errors);
 }
 
@@ -270,6 +272,49 @@ fn apply_to_document_is_one_undo_step() {
     assert_eq!(r.a.history.depth().0, depth + 1);
 }
 
+/// Undo of "Apply to document" restores only the fields Apply wrote, and only those nobody
+/// wrote since: Apply → ADP's "Set as Br" → Undo keeps the new Br (with a note in the status
+/// bar) and puts back the carrier and n-Ary; Redo again leaves the Br alone.
+#[test]
+fn undo_of_apply_keeps_a_br_set_since() {
+    let mut r = Run::new();
+    let doc = r.open(&qpsk_wav("apply_setbr.wav"));
+    r.frames(1);
+    let c = r.classify(doc);
+    let before = r.a.graph.get(doc).unwrap().params;
+    let p = ParamsToApply::from_result(&c);
+    assert!(
+        p.br.is_some() && p.carrier.is_some() && p.n_ary.is_some(),
+        "{p:?}"
+    );
+    r.a.apply_result(ResultAction::ApplyParams(doc, p));
+    r.frames(2);
+    let applied = r.a.graph.get(doc).unwrap().params;
+    // A later, non-undoable write: ADP's "Set as Br".
+    r.a.apply_result(ResultAction::SetBr(doc, 1234.5, ParamSource::Adp));
+    r.frames(2);
+    let br_set = Some(Param::new(1234.5, ParamSource::Adp));
+    assert_eq!(r.a.graph.get(doc).unwrap().params.baud_rate, br_set);
+    r.undo();
+    let now = r.a.graph.get(doc).unwrap().params;
+    assert_eq!(now.baud_rate, br_set, "the Br written since stays");
+    assert_eq!(now.carrier, before.carrier, "the carrier goes back");
+    assert_eq!(now.n_ary, before.n_ary, "n-Ary goes back");
+    assert_eq!(now.shift, before.shift);
+    assert!(
+        r.a.status_msg.as_deref().is_some_and(
+            |m| m.starts_with("Undo Classify parameters") && m.contains("Br left as is")
+        ),
+        "{:?}",
+        r.a.status_msg
+    );
+    r.redo();
+    let now = r.a.graph.get(doc).unwrap().params;
+    assert_eq!(now.baud_rate, br_set, "Redo leaves it too");
+    assert_eq!(now.carrier, applied.carrier);
+    assert_eq!(now.n_ary, applied.n_ary);
+}
+
 /// `ParamsToApply`: FSK tones give the shift (two tones: their spacing), absent values are
 /// not written, an empty result disables the button.
 #[test]
@@ -304,19 +349,37 @@ fn params_to_apply_from_the_report() {
     assert_eq!(ParamsToApply::from_result(&c).shift, Some(31.25));
 }
 
-/// A guess (≤ 0.45) or "unknown" asks before its parameters are written.
+/// A guess (≤ 0.45) or "unknown" asks before its parameters are written: "Apply to
+/// document" parks them (nothing is sent to the app); a confident result sends them at once.
 #[test]
 fn a_guess_asks_before_apply() {
     let mut r = Run::new();
     let doc = r.open(&qpsk_wav("guess.wav"));
-    let mut c = r.classify(doc);
-    c.confidence = 0.4;
-    let w = crate::results::ResultWin::new(9, doc, "x".into(), SR, ResultKind::Classify(c));
+    let c = r.classify(doc);
+    assert!(c.confidence > GUESS_CAP, "{}", c.report());
+    let apply = ParamsToApply::from_result(&c);
+    assert!(!apply.is_empty());
+    // Confident: straight to the app.
+    let mut w =
+        crate::results::ResultWin::new(9, doc, "x".into(), SR, ResultKind::Classify(c.clone()));
+    assert_eq!(w.warning(), None);
+    let mut out = Vec::new();
+    w.apply_to_document(apply, &mut out);
+    assert_eq!(out, vec![ResultAction::ApplyParams(doc, apply)]);
+    assert_eq!(w.pending(), None);
+    // A guess: parked until "Set anyway".
+    let mut g = c;
+    g.confidence = 0.4;
+    let mut w = crate::results::ResultWin::new(9, doc, "x".into(), SR, ResultKind::Classify(g));
     assert!(
         w.warning().is_some_and(|m| m.starts_with("A guess (0.40)")),
         "{:?}",
         w.warning()
     );
+    let mut out = Vec::new();
+    w.apply_to_document(apply, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(w.pending(), Some(&ResultAction::ApplyParams(doc, apply)));
 }
 
 /// "Show as markers": the document's V / H markers become the segment and band analysed (an

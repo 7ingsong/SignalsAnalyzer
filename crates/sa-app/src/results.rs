@@ -246,6 +246,22 @@ impl ResultWin {
         }
     }
 
+    /// The action waiting for "Set anyway" (an unreliable result).
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<&ResultAction> {
+        self.pending.as_ref()
+    }
+
+    /// Classify's "Apply to document" button: queue the parameters (`apply`) in `out`, or for
+    /// a guess / unknown result park them until "Set anyway".
+    pub(crate) fn apply_to_document(&mut self, apply: ParamsToApply, out: &mut Vec<ResultAction>) {
+        self.request(
+            ResultAction::ApplyParams(self.doc, apply),
+            out,
+            format!("Applied: {}", apply.describe()),
+        );
+    }
+
     /// Queue `a`, asking for confirmation first if the result is unreliable.
     fn request(&mut self, a: ResultAction, out: &mut Vec<ResultAction>, done: String) {
         if self.warning().is_some() {
@@ -623,11 +639,7 @@ impl ResultWin {
                 .on_disabled_hover_text("Nothing was measured to write into the document")
                 .clicked()
             {
-                self.request(
-                    ResultAction::ApplyParams(self.doc, apply),
-                    out,
-                    format!("Applied: {}", apply.describe()),
-                );
+                self.apply_to_document(apply, out);
             }
             if ui
                 .button("Show as markers")

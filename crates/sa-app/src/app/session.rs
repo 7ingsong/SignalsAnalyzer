@@ -896,6 +896,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let live: Vec<DocId> = docs
@@ -933,8 +934,8 @@ impl SaApp {
                 }
                 ok
             }
-            UndoEntry::Params { doc, before, .. } => {
-                let ok = self.set_doc_params(*doc, before);
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, true, &mut note);
                 if ok {
                     self.history.push_redo(e.clone());
                 }
@@ -942,7 +943,7 @@ impl SaApp {
             }
         };
         self.status_msg = Some(if done {
-            format!("Undo {label}")
+            format!("Undo {label}{note}")
         } else {
             format!("Undo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
@@ -959,6 +960,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let back: Vec<DocId> = docs
@@ -996,8 +998,8 @@ impl SaApp {
                 }
                 ok
             }
-            UndoEntry::Params { doc, after, .. } => {
-                let ok = self.set_doc_params(*doc, after);
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, false, &mut note);
                 if ok {
                     self.history.push_undone(e.clone());
                 }
@@ -1005,23 +1007,34 @@ impl SaApp {
             }
         };
         self.status_msg = Some(if done {
-            format!("Redo {label}")
+            format!("Redo {label}{note}")
         } else {
             format!("Redo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
         done
     }
 
-    /// Undo / Redo of a [`UndoEntry::Params`] step: the document's parameters become `p`
-    /// (`false` if the document is gone).
-    fn set_doc_params(&mut self, doc: DocId, p: &sa_core::SignalParams) -> bool {
-        match self.graph.get_mut(doc) {
-            Some(n) => {
-                n.params = *p;
-                true
-            }
-            None => false,
+    /// Undo (`undo`) / Redo of a [`UndoEntry::Params`] step: only the fields it changed, and
+    /// only those still holding the value it left (`false` if the document is gone). Fields
+    /// written since by another tool stay; `note` then names them for the status bar.
+    fn restore_doc_params(
+        &mut self,
+        doc: DocId,
+        change: &crate::history::ParamsChange,
+        undo: bool,
+        note: &mut String,
+    ) -> bool {
+        let Some(n) = self.graph.get_mut(doc) else {
+            return false;
+        };
+        let kept = change.restore(&mut n.params, undo);
+        if !kept.is_empty() {
+            *note = format!(
+                " ({} left as is: written since by another tool)",
+                kept.join(", ")
+            );
         }
+        true
     }
 
     /// Reopen `ids` for the undo step `entry` (parked until the job reports). `false` if no

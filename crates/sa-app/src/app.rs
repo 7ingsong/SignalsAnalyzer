@@ -3387,8 +3387,7 @@ impl SaApp {
                 let label = format!("Classify parameters of {}", short_title(&n.title));
                 self.history.push(crate::history::UndoEntry::Params {
                     doc,
-                    before: Box::new(before),
-                    after: Box::new(after),
+                    change: Box::new(crate::history::ParamsChange::between(&before, &after)),
                     label,
                 });
                 if let Some((b, _)) = p.br {

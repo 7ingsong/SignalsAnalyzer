@@ -1507,7 +1507,9 @@ evidence, the alternatives (click one to see its evidence), and the tools not ru
 timings (collapsed). **Apply to document** writes the measured Br, carrier, n-Ary and shift
 (tone spacing, or the OFDM subcarrier spacing) into the document's parameters, which
 PhasePlane, the demodulators and OFDM then use; it is one Undo step, values that were not
-measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing.
+measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing. Undo puts
+back only the fields Apply changed; a field another tool wrote since (ADP's "Set as Br", Find
+CT) stays, and the status bar says so.
 **Show as markers** sets the V / H markers to what was analysed; **Copy** copies the same text
 report as `sa classify`.
 
