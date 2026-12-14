@@ -24,6 +24,7 @@ fn feats() -> Features {
         floor_db: -80.0,
         snr_db: 20.0,
         floor_rise_db: 0.0,
+        flat_passband: false,
         occupied: None,
         active_band: (1200.0, 2400.0),
         flatness: 0.3,

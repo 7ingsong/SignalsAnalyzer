@@ -794,6 +794,7 @@ pub fn classify(
         floor_db: sp.floor_db,
         snr_db: sp.snr_db,
         floor_rise_db: sp.floor_rise_db,
+        flat_passband: sp.flat_passband,
         occupied: sp.occupied,
         active_band: sp.active_band,
         flatness: sp.flatness,

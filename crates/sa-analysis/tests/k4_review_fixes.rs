@@ -86,3 +86,55 @@ fn psk8_with_a_frame_comb_has_no_fsk_tones() {
         assert!(x.confidence <= GUESS_CAP + 1e-9, "{}", summary(&r));
     }
 }
+
+/// A selection inside the flat top of a wide RRC QPSK (2400 Bd at 2000 Hz, α 0.1 / 0.2) looks
+/// like a receiver's noise passband: the floor is raised with steep skirts. It is named, never
+/// confirmed noise.
+#[test]
+fn flat_top_of_a_wide_signal_is_no_confirmed_noise() {
+    for (alpha, snr, seed) in [("0.1", "40", "1"), ("0.2", "25", "7"), ("0.1", "40", "8")] {
+        let s = make(&[
+            "qpsk", "--sr", "8000", "--freq", "2000", "--baud", "2400", "--pulse", "rrc",
+            "--alpha", alpha, "--snr", snr, "--dur", "10", "--seed", seed,
+        ]);
+        let r = in_band(&s, 1600.0, 2400.0);
+        println!("α {alpha}: {}", summary(&r));
+        for x in r.ranked.iter().filter(|x| x.class == SignalClass::Noise) {
+            assert!(
+                x.confidence <= GUESS_CAP + 1e-9,
+                "α {alpha}: {}",
+                summary(&r)
+            );
+            assert!(
+                x.evidence.iter().any(|e| e.contains("flat passband")),
+                "α {alpha}: {:?}",
+                x.evidence
+            );
+        }
+    }
+}
+
+/// RRC QPSK / PSK-8 at 2400 Bd sampled at 9600 Hz with the carrier at 1800 Hz (4 samples per
+/// symbol, X² and X⁴ lines on multiples of Br): the right class or a guess, never another
+/// class confidently.
+#[test]
+fn rrc_psk_at_2400_bd_and_9600_hz_is_never_confidently_wrong() {
+    for (kind, n) in [("qpsk", 4u32), ("psk8", 8)] {
+        let mut args: Vec<&str> = if kind == "qpsk" {
+            vec!["qpsk"]
+        } else {
+            vec!["psk", "--order", "8"]
+        };
+        args.extend([
+            "--sr", "9600", "--freq", "1800", "--baud", "2400", "--pulse", "rrc", "--alpha",
+            "0.35", "--dur", "6", "--snr", "20", "--seed", "5",
+        ]);
+        let r = auto(&make(&args));
+        println!("{kind}: {}", summary(&r));
+        let top = &r.ranked[0];
+        if top.confidence > GUESS_CAP {
+            assert_eq!(top.class, SignalClass::Psk, "{kind}: {}", summary(&r));
+            assert_eq!(r.params.n_ary, Some(n), "{kind}: {}", summary(&r));
+        }
+    }
+}

@@ -14,6 +14,7 @@ fn feats() -> Features {
         floor_db: -80.0,
         snr_db: 20.0,
         floor_rise_db: 0.0,
+        flat_passband: false,
         occupied: None,
         active_band: (1200.0, 2400.0),
         flatness: 0.3,
@@ -1359,6 +1360,13 @@ fn x2_line_withholds_the_qpsk_confirmation() {
     assert_psk_guess(&f, &t, "X²: a clear line");
     let mut few = feats();
     few.sample_rate = 7200.0;
+    // At 6 samples per symbol only a rect pulse (the hump's sinc nulls) makes it a clock line.
+    assert_psk_guess(&few, &t, "X²: a clear line");
+    t.harmonics.as_mut().unwrap().hump_carrier = Some(crate::classify::hump::Hump {
+        carrier: 1500.0,
+        method: crate::classify::hump::HumpMethod::Nulls,
+        firm: false,
+    });
     assert_psk_confirmed(&few, &t, "X² on a clock line");
 }
 
@@ -1384,13 +1392,17 @@ fn x4_line_withholds_the_psk8_confirmation() {
 #[test]
 fn clock_lines_fold_at_the_sample_rate() {
     // Folded clock lines always count (Fc 1850 Hz, 8000 Hz, Br 1200).
-    assert!(at_clock_line(8000.0 - 2400.0, 1200.0, 8000.0, 1850.0));
-    assert!(!at_clock_line(8000.0, 1200.0, 8000.0, 1850.0));
+    assert!(at_clock_line(8000.0 - 2400.0, 1200.0, 8000.0, 1850.0, true));
+    assert!(!at_clock_line(8000.0, 1200.0, 8000.0, 1850.0, true));
     // Unfolded ones only with a rect pulse at few samples per symbol or a carrier at sr/4.
-    assert!(!at_clock_line(3600.0, 1200.0, 8000.0, 1800.0));
-    assert!(at_clock_line(3600.0, 1200.0, 7200.0, 1800.0));
-    assert!(at_clock_line(-1200.0, 1200.0, 8000.0, 2000.0));
-    assert!(!at_clock_line(3700.0, 1200.0, 7200.0, 1850.0));
+    assert!(!at_clock_line(3600.0, 1200.0, 8000.0, 1800.0, true));
+    assert!(at_clock_line(3600.0, 1200.0, 7200.0, 1800.0, true));
+    // Few samples per symbol without a rect pulse (RRC): no unfolded clock line.
+    assert!(!at_clock_line(3600.0, 1200.0, 7000.0, 1500.0, false));
+    assert!(at_clock_line(3600.0, 1200.0, 7000.0, 1500.0, true));
+    assert!(!at_clock_line(7200.0, 2400.0, 9600.0, 1800.0, false));
+    assert!(at_clock_line(-1200.0, 1200.0, 8000.0, 2000.0, true));
+    assert!(!at_clock_line(3700.0, 1200.0, 7200.0, 1850.0, true));
 }
 
 /// Reviewer: at standard HF carriers (1800 Hz, Br 1200 / 2400) 2·Fc and 4·Fc are multiples
@@ -1398,7 +1410,9 @@ fn clock_lines_fold_at_the_sample_rate() {
 /// confirmation.
 #[test]
 fn hf_carrier_on_a_clock_multiple_still_counts() {
-    for (br, sr) in [(1200.0, 8000.0), (2400.0, 48000.0)] {
+    // Also an RRC signal at 2400 Bd sampled at 9600 Hz (4 samples per symbol, no sinc
+    // nulls): STANAG 4285's X⁴ at 7200 Hz = 3·Br is no clock line.
+    for (br, sr) in [(1200.0, 8000.0), (2400.0, 48000.0), (2400.0, 9600.0)] {
         let mut f = feats();
         f.sample_rate = sr;
         let t = |n: u32, lines: Vec<crate::classify::XnLine>| {
@@ -1664,6 +1678,16 @@ fn tone_runs_longer_than_adp_symbols_confirm_no_fsk() {
     let (ratio, k, b) = keying_harmonic(&t(0.0193)).unwrap();
     assert!((ratio - 5.786).abs() < 0.01 && k == 6 && (b - 49.97).abs() < 0.01);
     assert!(keying_harmonic(&t(0.008)).is_none());
+    // An MSK keeps the Br X^N measured from its line pair (not ADP's harmonic).
+    let mut msk = t(0.0193);
+    msk.harmonics = Some(XnSummary {
+        msk_like: Some((1500.0, 150.0, 1462.5, 1537.5)),
+        ..xn(None, false)
+    });
+    let p = parameters(SignalClass::Msk, &f, &msk);
+    assert_eq!(p.br, Some(150.0), "{p:?}");
+    assert_eq!(p.br_source.as_deref(), Some("X^N line pair"));
+    assert_eq!(p.h, Some(0.5), "{p:?}");
 }
 
 /// K-4: a weak clock of the envelope detector alone (< 0.7, a frame comb's line of periodic

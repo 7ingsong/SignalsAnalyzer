@@ -501,11 +501,20 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             },
         ];
         if raised && s > 0.0 {
-            ev.push(format!(
-                "the floor near the band is {:.1} dB above the record's floor: a signal filling \
-                 the band at a low SNR, not only noise",
-                f.floor_rise_db
-            ));
+            ev.push(if f.flat_passband {
+                format!(
+                    "the floor near the band is {:.1} dB above the record's floor, and the band \
+                     lies on a flat passband with steep skirts: receiver noise or the flat top of \
+                     a wider signal",
+                    f.floor_rise_db
+                )
+            } else {
+                format!(
+                    "the floor near the band is {:.1} dB above the record's floor: a signal \
+                     filling the band at a low SNR, not only noise",
+                    f.floor_rise_db
+                )
+            });
         }
         c.push(Cand {
             class: SignalClass::Noise,
@@ -1051,7 +1060,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 "ADP: the clock is a weak envelope line (confidence {adp_conf:.2} < \
                  {ENVELOPE_CLOCK_MIN}, Envelope detector only): a frame comb of periodic data \
                  can give it, so it does not confirm the Br{}",
-                if periodic_data(x) {
+                if periodic_data(x, t) {
                     " (a line comb of the plain spectrum or of X^N: periodic data; not reported)"
                 } else {
                     ""
@@ -1617,6 +1626,10 @@ fn unsettled_line(
              tones of an FSK with an integer index, not a PSK / QAM carrier"
         ));
     }
+    // A rect pulse: the hump's sinc nulls were found.
+    let rect = x
+        .hump_carrier
+        .is_some_and(|h| h.method == super::hump::HumpMethod::Nulls);
     // A clear line of order `m` at one of the carrier offsets `offs` (× Br).
     let line_at = |m: u32, offs: &[f64]| {
         x.order_lines.iter().copied().find(|l| {
@@ -1625,7 +1638,7 @@ fn unsettled_line(
                 && offs
                     .iter()
                     .any(|o| ((l.carrier - fc) / br - o).abs() <= ORDER_LINE_TOL_BR)
-                && !at_clock_line(f64::from(m) * l.carrier, br, f.sample_rate, fc)
+                && !at_clock_line(f64::from(m) * l.carrier, br, f.sample_rate, fc, rect)
         })
     };
     if n >= 4
@@ -1731,20 +1744,21 @@ const ORDER_COMB_LINES: usize = 3;
 
 /// Periodic data (a frame's preamble and probes): a line comb in the plain spectrum (≥ 5
 /// lines in band) or in X^N's chosen order (≥ [`ORDER_COMB_LINES`] clear lines that are not
-/// its carrier or a ±Br/2 sideline of X^N's Br, within 0.05·Br). A frame-less PSK has
-/// neither: X^N's order shows its carrier and at most the ±Br/2 sidelines.
-fn periodic_data(x: &super::XnSummary) -> bool {
+/// its carrier or a ±Br/2 sideline of X^N's Br — else ADP's —, within 0.05·Br; without
+/// either Br the order comb is not tested). A frame-less PSK has neither: X^N's order shows
+/// its carrier and at most the ±Br/2 sidelines.
+fn periodic_data(x: &super::XnSummary, t: &Tools) -> bool {
     if x.plain_comb {
         return true;
     }
-    let (Some(n), Some(fc)) = (x.order, x.carrier) else {
+    let br = x.br.or(t.adp.as_ref().and_then(|a| a.br));
+    let (Some(n), Some(fc), Some(b)) = (x.order, x.carrier, br.filter(|b| *b > 0.0)) else {
         return false;
     };
-    let explained = |d: f64| match x.br.filter(|b| *b > 0.0) {
-        Some(b) => [0.0, 0.5, -0.5]
+    let explained = |d: f64| {
+        [0.0, 0.5, -0.5]
             .iter()
-            .any(|k| (d - k * b).abs() <= 0.05 * b),
-        None => d.abs() <= 1.0,
+            .any(|k| (d - k * b).abs() <= 0.05 * b)
     };
     x.order_lines
         .iter()
@@ -1794,13 +1808,20 @@ fn dwell_tone(a: &super::AofSummary, fc: f64) -> bool {
 /// The frequency `fz` of a line of `z^N` lies on a clock line `k·Br` (1 ≤ k ≤ 8) folded at
 /// the sample rate `sr` (`m·sr ± k·Br`, m ≠ 0): a product of the clock and aliasing (a
 /// carrier near sr/N), not of the modulation. Unfolded (m = 0) clock lines count only where
-/// their cause holds — a rect pulse at a few samples per symbol (sr/Br ≤
-/// [`CLOCK_FEW_SPS`]) or a carrier `fc` at sr/4 (within 0.1·Br): at a standard HF carrier
-/// (1800 Hz, Br 600 / 1200 / 2400; 1500 Hz, Br 1200) 2·Fc, 2·Fc ± Br/2 and 4·Fc are
-/// multiples of Br, and an MSK's X² pair or a QPSK's X⁴ line there is no clock line.
-fn at_clock_line(fz: f64, br: f64, sr: f64, fc: f64) -> bool {
-    let unfolded = sr / br <= CLOCK_FEW_SPS || (fc - sr / 4.0).abs() <= 0.1 * br;
-    (-4..=4).filter(|&m| m != 0 || unfolded).any(|m| {
+/// their cause holds — a rect pulse (`rect`: the hump's sinc nulls were found) at a few
+/// samples per symbol (sr/Br ≤ [`CLOCK_FEW_SPS`]) or a carrier `fc` at sr/4 (within
+/// 0.1·Br): at a standard HF carrier (1800 Hz, Br 600 / 1200 / 2400; 1500 Hz, Br 1200) 2·Fc,
+/// 2·Fc ± Br/2 and 4·Fc are multiples of Br, and an MSK's X² pair or a QPSK's X⁴ line there
+/// is no clock line, also for an RRC signal at 2400 Bd sampled at 8000–12000 Hz. A folded
+/// position that is also an unfolded multiple of Br (sr a multiple of Br: 9600 Hz at 2400 Bd)
+/// is judged as unfolded.
+fn at_clock_line(fz: f64, br: f64, sr: f64, fc: f64, rect: bool) -> bool {
+    let unfolded = (rect && sr / br <= CLOCK_FEW_SPS) || (fc - sr / 4.0).abs() <= 0.1 * br;
+    let k0 = (fz.abs() / br).round();
+    if k0 >= 1.0 && (fz.abs() - k0 * br).abs() <= ORDER_LINE_TOL_BR * br {
+        return unfolded;
+    }
+    (-4..=4).filter(|&m| m != 0).any(|m| {
         (1..=8).any(|k| {
             let c = f64::from(m) * sr;
             let kb = f64::from(k) * br;
@@ -1914,7 +1935,7 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
                 // A weak envelope-only clock (and X^N's Br given from it) with periodic data
                 // (a line comb of the plain spectrum or of X^N: a frame's probes) is no Br.
                 if weak_envelope_clock(t)
-                    && periodic_data(x)
+                    && periodic_data(x, t)
                     && p.br_source.as_deref() == Some("ADP")
                     && x.br
                         .is_none_or(|xb| p.br.is_some_and(|b| rel_err(xb, b) <= 0.01))
@@ -2055,6 +2076,16 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
         p.br_confidence = None;
         p.br_source = None;
         p.h = None;
+        // An MSK's Br from X^N's line pair is measured without ADP: kept.
+        if class == SignalClass::Msk
+            && let Some((_, br, _, _)) = t.harmonics.as_ref().and_then(|x| x.msk_like)
+            && br.is_finite()
+            && br > 0.0
+        {
+            p.br = Some(br);
+            p.br_source = Some("X^N line pair".into());
+            p.h = p.shift_hz.map(|s| s / br);
+        }
     }
     p
 }

@@ -58,9 +58,12 @@ pub struct Features {
     pub snr_db: f64,
     /// How far `floor_db` lies above the record-wide floor (the 10th percentile of every
     /// usable bin of the segment), dB: ≈ 0 for noise; a signal that fills the band and its
-    /// surroundings at a low SNR makes the "floor" near the band its own level (K-4). 0 when
-    /// the band lies on the flat top of a receiver's noise passband (steep skirts).
+    /// surroundings at a low SNR makes the "floor" near the band its own level (K-4).
     pub floor_rise_db: f64,
+    /// The raised floor (≥ 6 dB) is a flat passband with steep skirts around the band: receiver
+    /// noise or the flat top of a wider band-limited signal (RRC, OFDM), which the spectrum
+    /// cannot tell apart (K-4).
+    pub flat_passband: bool,
     /// Occupied bandwidth of the band (SP-1).
     pub occupied: Option<Occupied>,
     /// 0.5 % / 99.5 % edges of the power above the floor, Hz.
@@ -146,6 +149,7 @@ pub(crate) struct SpectrumPart {
     pub floor_db: f64,
     pub snr_db: f64,
     pub floor_rise_db: f64,
+    pub flat_passband: bool,
     pub occupied: Option<Occupied>,
     pub active_band: (f64, f64),
     pub flatness: f64,
@@ -228,16 +232,12 @@ pub(crate) fn spectrum_part(
         .map(|&d| f64::from(d))
         .collect();
     let floor_wide_db = (percentile(&usable, 0.1) - p10_bias_db(ps.segments)).max(top - 120.0);
-    let rise = (floor_db - floor_wide_db).max(0.0);
+    let floor_rise_db = (floor_db - floor_wide_db).max(0.0);
     // A receiver's noise passband also lifts the floor near a selection inside it: its flat
-    // top ends in steep filter skirts, a signal's hump does not.
-    let floor_rise_db = if rise >= PASSBAND_MIN_RISE_DB
-        && noise_passband(&ps.db, (u0, u1), (w0, w1), floor_wide_db)
-    {
-        0.0
-    } else {
-        rise
-    };
+    // top ends in steep filter skirts. So does a wider band-limited signal's flat top: named,
+    // never taken for the record's floor.
+    let flat_passband = floor_rise_db >= PASSBAND_MIN_RISE_DB
+        && noise_passband(&ps.db, (u0, u1), (w0, w1), floor_wide_db);
     let occupied = ps.occupied_bandwidth(Some(band)).map(|o| Occupied {
         peak_hz: o.peak_hz,
         x3_db: o.x3_db,
@@ -348,6 +348,7 @@ pub(crate) fn spectrum_part(
         floor_db,
         snr_db,
         floor_rise_db,
+        flat_passband,
         occupied,
         active_band,
         flatness,
@@ -665,8 +666,8 @@ const PASSBAND_MIN_RISE_DB: f64 = 6.0;
 /// of the record floor `floor_db` within a quarter of the passband width (at least 3 bins) —
 /// filter skirts (an 8th-order Butterworth SSB passband 300–2700 Hz at 8 kHz falls 27 dB in
 /// ≈ 17 % of its width). A sinc² hump or a slowly falling one is not; a band-limited (RRC)
-/// signal's flat top is as steep as a receiver's passband, so a selection inside a strong
-/// wide signal's flat top reads as passband noise too: no structure is left in it.
+/// signal's flat top is as steep as a receiver's passband, so this only names the two
+/// readings ([`Features::flat_passband`]); it never confirms noise.
 fn noise_passband(
     db: &[f32],
     (u0, u1): (usize, usize),
