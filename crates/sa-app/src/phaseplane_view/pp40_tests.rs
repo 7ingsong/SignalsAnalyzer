@@ -378,3 +378,71 @@ fn quality_strip_selects_the_good_half() {
     w.quality_failed(Some("refused".into()));
     assert_eq!(w.q_error.as_deref(), Some("refused"));
 }
+
+/// Review: Speed max with NonStop keeps the end of the last pass on the plane (no wrap
+/// every frame), with AutoReset (wrap 0) and without (wrap at the last pass).
+#[test]
+fn max_speed_with_nonstop_shows_the_last_pass() {
+    let mut w = win();
+    w.continuous = true;
+    w.tail = 300;
+    for wrap in [0, 500] {
+        w.playing = true;
+        w.paused = false;
+        w.pos = 10.0;
+        w.speed = SPEED_MAX;
+        for _ in 0..5 {
+            let (a, b) = w.visible(1000, 0.05, wrap);
+            assert_eq!((a, b), (700, 1000), "wrap {wrap}");
+        }
+        assert!(w.playing, "NonStop keeps playing");
+        // A non-finite (old session) speed is max too.
+        w.speed = f64::INFINITY;
+        assert_eq!(w.visible(1000, 0.05, wrap), (700, 1000));
+        // A normal speed still wraps at the end.
+        w.speed = 100.0;
+        w.pos = 999.5;
+        let _ = w.visible(1000, 0.1, wrap);
+        assert_eq!(w.pos, wrap as f64);
+    }
+    // Without NonStop max ends the run with everything shown.
+    w.continuous = false;
+    w.playing = true;
+    w.speed = SPEED_MAX;
+    assert_eq!(w.visible(1000, 0.05, 0), (0, 1000));
+    assert!(!w.playing);
+}
+
+/// Review: no position while the shown result is not the run's (waiting for the run Start
+/// asked for, or a result of another segment); the quality curve is stale on another
+/// selection.
+#[test]
+fn no_stale_position_and_selection_staleness() {
+    let s = bpsk(40_000, 25.0, 25.0);
+    let mut w = win();
+    let mut h = Harness::new();
+    let _ = frame(&mut h, &mut w, &s);
+    w.press_start();
+    w.set_pos(2000.0);
+    assert!(w.play_position().is_some());
+    w.computing = true;
+    w.restart_on_result = true;
+    assert_eq!(w.play_position(), None);
+    w.computing = false;
+    w.restart_on_result = false;
+    w.segment = Some((8_000, 16_000));
+    assert_eq!(
+        w.play_position(),
+        None,
+        "the result is of the whole selection"
+    );
+    w.segment = None;
+    assert!(w.play_position().is_some());
+    // Quality: another selection makes the curve stale.
+    let mut acts = Vec::new();
+    w.request_quality(&mut acts);
+    run_jobs(&mut w, &s, &acts);
+    assert!(!w.quality_stale());
+    w.sel = Selection::default().with_time(0, 20_000);
+    assert!(w.quality_stale());
+}

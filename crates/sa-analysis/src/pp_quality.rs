@@ -189,7 +189,8 @@ pub fn block_bounds(
     .max(MIN_BLOCK_SYMBOLS);
     // Longer records: longer blocks, at most MAX_BLOCKS of them.
     bs = bs.max((symbols / MAX_BLOCKS as f64).ceil() as usize);
-    let n = ((symbols / bs as f64).round() as usize).max(1);
+    // Whole blocks of at least `bs` symbols (the remainder spread over them).
+    let n = ((symbols / bs as f64).floor() as usize).max(1);
     let bounds = (0..n)
         .map(|i| (range.0 + i * len / n, range.0 + (i + 1) * len / n))
         .collect();
@@ -232,7 +233,11 @@ pub fn compute(
     let mut dp = p.demod;
     if dp.offset == OffsetMode::Auto {
         let auto = dp.kind == ConstellationKind::Psk && dp.n_ary == 4;
-        dp.offset = match auto.then(|| phaseplane::detect_offset(signal, range, &dp, &inner)) {
+        // On a copy of the stretch it uses, non-finite samples as 0.
+        let m = ((phaseplane::OFFSET_DETECT_SYMBOLS as f64 * sr / dp.br).ceil() as usize).min(len);
+        let head = finite_copy(signal, (range.0, range.0 + m));
+        let detect = || phaseplane::detect_offset(&head, (0, m), &dp, &inner);
+        dp.offset = match auto.then(detect) {
             Some(Ok(d)) if d.offset => OffsetMode::On,
             Some(Err(OpError::Cancelled)) => return Err(OpError::Cancelled),
             _ => OffsetMode::Off,
@@ -272,6 +277,20 @@ pub fn compute(
     })
 }
 
+/// A copy of samples `[a, e)` of `signal` with non-finite samples as 0.
+fn finite_copy(signal: &Signal, (a, e): (usize, usize)) -> Signal {
+    let z = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let samples: Samples = match &signal.samples {
+        Samples::Real(x) => x[a..e].iter().map(|&v| z(v)).collect::<Vec<_>>().into(),
+        Samples::Complex(x) => x[a..e]
+            .iter()
+            .map(|v| Complex32::new(z(v.re), z(v.im)))
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    Signal::new(samples, signal.info.sample_rate, "block")
+}
+
 /// Demodulate block `[s, e)` from a lead-in of `lead` samples before it (not before `from`;
 /// without one the first quarter of the block is the lead-in); `None` when cancelled.
 fn block_quality(
@@ -292,16 +311,7 @@ fn block_quality(
         phaseplane::demod_stats_from(signal, (a, e), p, stats_at, progress)
     } else {
         // Non-finite samples count as 0 (a copy of this stretch only).
-        let z = |v: f32| if v.is_finite() { v } else { 0.0 };
-        let samples: Samples = match &signal.samples {
-            Samples::Real(x) => x[a..e].iter().map(|&v| z(v)).collect::<Vec<_>>().into(),
-            Samples::Complex(x) => x[a..e]
-                .iter()
-                .map(|v| Complex32::new(z(v.re), z(v.im)))
-                .collect::<Vec<_>>()
-                .into(),
-        };
-        let clean = Signal::new(samples, signal.info.sample_rate, "block");
+        let clean = finite_copy(signal, (a, e));
         phaseplane::demod_stats_from(&clean, (0, e - a), p, stats_at - a, progress)
     };
     let (db, floor, carrier_locked, clock_locked) = match r {
@@ -465,6 +475,42 @@ mod tests {
         assert!(c.blocks.iter().all(|b| !b.floor));
     }
 
+    /// Review: OQPSK with NaN at the start of the range is still detected (the detection
+    /// runs on a copy with non-finite samples as 0).
+    #[test]
+    fn auto_offset_on_oqpsk_with_nan_at_the_start() {
+        let len = 80_000;
+        let x = sa_gen::shaped_with(
+            &sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Qpsk,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: SR,
+                carrier: 300.0,
+                baud: BR,
+                len,
+                amp: 0.3,
+                complex: true,
+                seed: 12,
+            },
+            &sa_gen::ShapedExtra {
+                q_offset: true,
+                ..sa_gen::ShapedExtra::default()
+            },
+        );
+        let mut v = sa_gen::add_awgn(&x, 22.0, 5).as_complex().unwrap().to_vec();
+        for z in &mut v[100..140] {
+            *z = Complex32::new(f32::NAN, f32::INFINITY);
+        }
+        let s = Signal::new(v.into(), SR, "t");
+        let mut p = params(4);
+        p.demod.carrier = 300.0;
+        p.demod.offset = OffsetMode::Auto;
+        let c = compute(&s, &Selection::default(), &p, &sa_dsp::no_progress).unwrap();
+        assert_eq!(c.params.demod.offset, OffsetMode::On);
+        let good = c.blocks.iter().filter(|b| b.carrier_locked).count();
+        assert!(good * 10 >= c.blocks.len() * 9, "{:?}", c.blocks);
+    }
+
     /// The V range of the selection and an entered block length.
     #[test]
     fn selection_and_block_length() {
@@ -602,11 +648,16 @@ mod tests {
     #[test]
     fn bounds_are_even_and_capped() {
         let (bs, b) = block_bounds((100, 100 + 8_000_000), SR, BR, 0);
-        // 1e6 symbols / 300 blocks.
+        // 1e6 symbols / 300 blocks: blocks of 3334 symbols, 299 whole ones.
         assert_eq!(bs, 3334);
-        assert_eq!(b.len(), 300);
+        assert_eq!(b.len(), 299);
+        assert!(b.iter().all(|(s, e)| (e - s) as f64 / 8.0 >= 3334.0));
         assert_eq!(b[0].0, 100);
         assert_eq!(b.last().unwrap().1, 8_000_100);
+        // 385 symbols: one block (two would be shorter than 256 symbols).
+        let (bs, b) = block_bounds((0, 385 * 8), SR, BR, 0);
+        assert_eq!((bs, b.len()), (MIN_BLOCK_SYMBOLS, 1));
+        assert_eq!(b[0], (0, 385 * 8));
         let (bs, b) = block_bounds((0, 800_000_000), SR, BR, 64);
         assert!(b.len() <= MAX_BLOCKS && bs >= 25_000, "{bs} {}", b.len());
     }

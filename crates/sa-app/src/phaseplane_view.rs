@@ -362,8 +362,8 @@ pub struct PhasePlaneWin {
     pub quality: Option<Arc<QualityCurve>>,
     /// Its job is running.
     pub q_computing: bool,
-    /// Parameters of the last requested curve.
-    q_req: Option<QualityParams>,
+    /// Parameters and selection of the last requested curve.
+    q_req: Option<(QualityParams, Selection)>,
     /// Why the last curve failed.
     pub q_error: Option<String>,
     /// Blocks `(first, current)` of a drag on the curve.
@@ -407,6 +407,8 @@ const MAX_SEGMENTS: usize = 4000;
 const MAX_EYE: usize = 300;
 /// Heatmap resolution.
 const TEX: usize = 320;
+/// Width of the buttons of the right-hand column (Start … LoadFile).
+const BUTTON_W: f32 = 98.0;
 /// Size of the window's content (SA's module is fixed-size).
 pub const CONTENT: Vec2 = Vec2::new(1060.0, 664.0);
 /// The document's Br (Measurement of Freq / ADP / the session's Br) is known and agrees with
@@ -1754,6 +1756,15 @@ impl PhasePlaneWin {
         // Waiting for the run `Start` asked for: hold the playback at its beginning; paused
         // (P-41): hold it where it is.
         if self.playing && !self.paused && !(self.computing && self.restart_on_result) {
+            if run_ctl::is_max_speed(self.speed) {
+                // Speed max (P-40): the end of the run at once; NonStop keeps playing there
+                // (the last pass's tail shown, no wrap every frame).
+                self.pos = n as f64;
+                if !self.continuous {
+                    self.playing = false;
+                }
+                return self.shown_range(n);
+            }
             self.pos += run_step(self.speed, dt, n);
             if self.pos >= n as f64 {
                 if self.continuous {
@@ -2442,10 +2453,11 @@ impl PhasePlaneWin {
         actions: &mut Vec<PpAction>,
     ) {
         ui.vertical(|ui| {
-            ui.set_width(90.0);
+            ui.set_width(BUTTON_W + 4.0);
             ui.add_space(20.0);
             let running = self.playing || self.computing;
-            let bsize = Vec2::new(80.0, 22.0);
+            // One width for the whole column; labels on one line.
+            let bsize = Vec2::new(BUTTON_W, 22.0);
             let start = ui
                 .add(egui::Button::new(if running { "Break" } else { "Start" }).min_size(bsize))
                 .on_hover_text(
@@ -2472,7 +2484,10 @@ impl PhasePlaneWin {
             ui.add_space(6.0);
             self.segment_buttons(ui, bsize, actions);
             ui.add_space(6.0);
-            ui.menu_button("LoadFile", |ui| {
+            egui::containers::menu::MenuButton::from_button(
+                egui::Button::new("LoadFile").min_size(bsize),
+            )
+            .ui(ui, |ui| {
                 ui.label(RichText::new("SA - select file for PhasePlane").strong());
                 ui.separator();
                 for (id, t) in docs {
@@ -2487,7 +2502,7 @@ impl PhasePlaneWin {
                     }
                 }
             })
-            .response
+            .0
             .on_hover_text("Load another open signal into this window (P-23)");
         });
     }

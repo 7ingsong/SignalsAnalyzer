@@ -40,10 +40,15 @@ pub const QSTRIP_H: f32 = 40.0;
 /// `Best`: blocks within this much of the best (smoothed) block.
 pub const BEST_DROP_DB: f64 = 3.0;
 
+/// The speed is the slider's right end (or not finite): the whole run at once.
+pub fn is_max_speed(speed: f64) -> bool {
+    !speed.is_finite() || speed >= SPEED_MAX
+}
+
 /// Symbols a playback at `speed` symbols/s advances in `dt` s; at [`SPEED_MAX`] (or a
 /// non-finite speed) past the end of a run of `n` symbols, i.e. the whole run at once.
 pub fn run_step(speed: f64, dt: f64, n: usize) -> f64 {
-    if !speed.is_finite() || speed >= SPEED_MAX {
+    if is_max_speed(speed) {
         return n as f64 + 1.0;
     }
     let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
@@ -123,7 +128,14 @@ impl PhasePlaneWin {
     /// Record sample of the current position of a run (`None` when no run plays, the sample
     /// rate is not known or the symbols are of the corrected signal).
     pub fn play_position(&self) -> Option<usize> {
-        if !self.playing || self.isd_view() || self.result_isd.is_some() || self.sample_rate <= 0.0
+        // Also not while the shown result is not the run's (waiting for the run `Start` asked
+        // for, or of another segment): its symbol 0 is elsewhere in the record.
+        if !self.playing
+            || self.isd_view()
+            || self.result_isd.is_some()
+            || self.sample_rate <= 0.0
+            || (self.computing && self.restart_on_result)
+            || self.result_seg != self.segment
         {
             return None;
         }
@@ -201,7 +213,11 @@ impl PhasePlaneWin {
         size: Vec2,
         actions: &mut Vec<PpAction>,
     ) {
-        let small = |t: &str| egui::Button::new(RichText::new(t).size(12.0)).min_size(size);
+        let small = |t: &str| {
+            egui::Button::new(RichText::new(t).size(12.0))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(size)
+        };
         if ui
             .add_enabled(self.shown_segment().is_some(), small("Mark segment"))
             .on_hover_text(
@@ -242,9 +258,9 @@ impl PhasePlaneWin {
         }
     }
 
-    /// The curve shown was computed with other settings.
+    /// The curve shown was computed with other settings or on another selection.
     pub fn quality_stale(&self) -> bool {
-        self.quality.is_some() && self.q_req != Some(self.quality_params())
+        self.quality.is_some() && self.q_req != Some((self.quality_params(), self.sel))
     }
 
     /// Ask for the quality curve with the current settings (one job at a time).
@@ -253,7 +269,7 @@ impl PhasePlaneWin {
             return;
         }
         let p = self.quality_params();
-        self.q_req = Some(p);
+        self.q_req = Some((p, self.sel));
         self.q_computing = true;
         self.q_error = None;
         actions.push(PpAction::Quality(p));
