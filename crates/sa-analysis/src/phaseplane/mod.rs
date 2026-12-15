@@ -877,6 +877,26 @@ pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
 /// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
 pub const AFC_CONFIRM_SPACING: f64 = 0.25;
 
+/// Smallest carrier offset (fraction of Br) of a comb member confirmed by the coarse estimate
+/// (#27, [`AFC_CONFIRM_SPACING`]). Below it the comb pick with the prior takes the carrier of
+/// a clean signal (QPSK at 1200 Bd, +225 Hz = 0.1875·Br at 8 and 20 dB: all right) and a
+/// confirmation could only follow a coarse estimate biased by multipath (QPSK at 1000 Bd
+/// through random 3-path channels: members at 0.18…0.19·Br "confirmed" 250 Hz from the
+/// carrier, two of them with no other test failing). The first QPSK record that needed it
+/// is at 0.1933·Br (+232 Hz at 1200 Bd, 8 dB): a narrow margin on both sides.
+pub const AFC_CONFIRM_EDGE: f64 = 0.1925;
+
+/// Smallest amplitude of the confirmed member's X^M line relative to the comb pick's
+/// ([`AFC_CONFIRM_SPACING`]). Near the edge the carrier's line is about as strong as the
+/// sideline the prior picks (QPSK at 1200 Bd, +232…+265 Hz: 0.886…1.31); the two wrongly
+/// confirmed members through multipath that pass the other tests are weaker (0.587, 0.791).
+pub const AFC_CONFIRM_AMP: f64 = 0.84;
+
+/// Largest distance of the coarse estimate from a confirmed member, in its σ
+/// ([`AFC_CONFIRM_SPACING`]; QPSK at 1200 Bd near the edge: 0.3…3.1σ, the matched filter's
+/// cut of the far band edge pulling it up to 41 Hz under the carrier).
+pub const AFC_CONFIRM_SIGMAS: f64 = 4.0;
+
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
 pub const AFC_PRIOR: f64 = 0.05;
 
@@ -1217,6 +1237,9 @@ pub struct SymbolSync {
     /// In [`Self::flush`]: no more samples will come.
     flushing: bool,
     afc_offset: Option<f64>,
+    /// Resolution of the last AFC's line in carrier units, Hz (`out_rate / (n·M)`): the
+    /// tolerance of the carrier range check ([`Self::run_afc`]).
+    afc_res: f64,
     kc: (f64, f64),
     kt: (f64, f64),
     /// AGC step per symbol (the PLL speed's).
@@ -1331,6 +1354,7 @@ impl SymbolSync {
             afc_again: None,
             flushing: false,
             afc_offset: None,
+            afc_res: 0.0,
             kc: loop_gains(p.acquisition_bn(p.pll)),
             kt: clock_gains(p.pll),
             agc_step: p.pll.agc_step(),
@@ -1636,10 +1660,12 @@ impl SymbolSync {
             self.buf = full;
         }
         // #27: an offset beyond the carrier range is not taken (the entered carrier, or the
-        // offset in use, stays).
+        // offset in use, stays). One line resolution of tolerance: a carrier on the edge of the
+        // range measured 270.01 Hz (QPSK at 1200 Bd) is kept, not left to the loops, which
+        // lock on the sideline −30 Hz from there.
         if self
             .afc_offset
-            .is_some_and(|df| df.abs() > self.p.carrier_range_hz())
+            .is_some_and(|df| df.abs() > self.p.carrier_range_hz() + self.afc_res)
         {
             (self.omega, self.theta, self.afc_offset) = before;
             return false;
@@ -1660,6 +1686,7 @@ impl SymbolSync {
 
     fn measure_afc(&mut self) {
         self.afc_pending = false;
+        self.afc_res = 0.0;
         let br = self.p.br;
         let nc = self
             .buf
@@ -1848,6 +1875,8 @@ impl SymbolSync {
         // an almost flat comb): an offset of Br/M is invisible to the decisions (one
         // constellation step per symbol). The comb member is chosen by [`comb_centre`].
         let sigma = (0.5 * br / (nc as f64 / self.sps).max(1.0).sqrt()).max(1e-3 * br);
+        let res = self.out_rate / (n as f64 * mf);
+        self.afc_res = res;
         // The member must lie within the search range (the prior and the coarse estimate
         // decide among the members). With a detected drift (de-chirped line) it is
         // bounded more tightly by the ±5 % prior (+20 %): the likelihood could otherwise pick
@@ -1856,7 +1885,7 @@ impl SymbolSync {
             let lim = if dechirped {
                 1.2 * AFC_PRIOR * br
             } else {
-                search * br
+                search * br + res
             };
             (c / mf).abs() <= lim
         };
@@ -1867,8 +1896,8 @@ impl SymbolSync {
         // line +250.0 Hz, coarse +227.6 Hz, the prior took −50.0 Hz, where Medium reported a
         // lock; another record: the sideline the stronger line, 0.0776 vs 0.0774). Through
         // multipath the coarse estimate is biased by up to ≈ Br/M (QPSK at 1000 Bd: −233…−278 Hz
-        // with the carrier at 0 or +20 Hz) and confirms no member inside the search: the comb
-        // pick decides as before.
+        // with the carrier at 0 or +20 Hz), so a member is taken only with the near-edge
+        // signature below; otherwise the comb pick decides as before.
         let a_line = dtft(&w, self.out_rate, t.freq).norm();
         let near = (-3..=3)
             .map(|j| t.freq + f64::from(j) * br)
@@ -1910,22 +1939,38 @@ impl SymbolSync {
                 return;
             }
         }
-        let confirmed = near.filter(|&c| allowed(c));
-        let centre = if let Some(c) = confirmed {
-            c
-        } else {
-            comb_centre(
-                &w,
-                self.out_rate,
-                t.freq,
-                br,
-                mf,
-                coarse,
-                sigma,
-                Some(AFC_PRIOR * br),
-                allowed,
-            )
-        };
+        let pick = comb_centre(
+            &w,
+            self.out_rate,
+            t.freq,
+            br,
+            mf,
+            coarse,
+            sigma,
+            Some(AFC_PRIOR * br),
+            allowed,
+        );
+        // The near-edge signature (QPSK at 1200 Bd +232…+265 Hz: the prior took the adjacent
+        // sideline): the member is one comb step from the pick, at least
+        // [`AFC_CONFIRM_EDGE`]·Br off, the coarse estimate between the entered carrier and the
+        // member (the matched filter centred on the entered carrier cuts the far band edge,
+        // which pulls the coarse estimate towards it, never past the member) within
+        // [`AFC_CONFIRM_SIGMAS`]σ, and the member's line [`AFC_CONFIRM_AMP`] of the pick's or
+        // stronger. Through multipath (QPSK at 1000 Bd, carriers +40 / −60 / +70 Hz through
+        // random 3-path channels) a biased coarse estimate "confirmed" the sideline 250 Hz
+        // off in 15 of 240 records; each of them fails at least one of these tests.
+        let confirmed = near.filter(|&c| {
+            let (cc, step) = (c / mf, (c - pick).abs() / br);
+            allowed(c)
+                && (0.5..1.5).contains(&step)
+                && cc.abs() >= AFC_CONFIRM_EDGE * br
+                && coarse * cc > 0.0
+                && coarse.abs() <= cc.abs()
+                && (cc - coarse).abs() <= AFC_CONFIRM_SIGMAS * sigma
+                && dtft(&w, self.out_rate, c).norm()
+                    >= AFC_CONFIRM_AMP * dtft(&w, self.out_rate, pick).norm()
+        });
+        let centre = confirmed.unwrap_or(pick);
         let f = if (centre - t.freq).abs() > 1e-9 {
             // Refine near the chosen centre.
             sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)

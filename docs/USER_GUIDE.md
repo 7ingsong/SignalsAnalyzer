@@ -1041,15 +1041,14 @@ a locked loop and an acquisition (until the first lock after Start or an equaliz
 restart: a pull-in from a carrier error) are not touched.
 
 *How far the AFC measures* (measured at 1200 Bd, RRC 0.35, 8 and 20 dB, 8 records per
-offset): QPSK is measured right up to 0.217·Br (260 Hz), BPSK up to 0.233·Br (280 Hz), 8-PSK
-up to 0.108·Br (130 Hz), with no lock on a false point. At the edge of the auto range (QPSK
-0.225·Br, BPSK 0.25·Br, 8-PSK 0.1125·Br) and beyond it the carrier's own X^N line falls
-outside the search and only a sideline of the comb is inside, at a false-lock point Br/N from
-the carrier: the AFC abstains where it can tell (the comb points beyond its search), but the
-loops start from the entered carrier and lock on that false point from there (QPSK at 0.225…
-0.3·Br: 3…8 of 8 records reported a lock 300 Hz from the carrier). The lock indicators cannot
-tell such a lock from a true one. Enter a carrier within the range above (the X^N view shows
-the line).
+offset): every record is measured right, with no lock on a false point, up to the edge of the
+auto range (QPSK 0.225·Br = 270 Hz, BPSK 0.25·Br = 300 Hz, 8-PSK 0.1125·Br = 135 Hz). Beyond
+it the carrier's own X^N line falls outside the search and only a sideline of the comb is
+inside, at a false-lock point Br/N from the carrier: the AFC abstains where it can tell (the
+comb points beyond its search), but the loops start from the entered carrier and lock on
+that false point from there (QPSK at 0.2375…0.3·Br: 3…8 of 8 records reported a lock 300 Hz
+from the carrier). The lock indicators cannot tell such a lock from a true one. Enter a
+carrier within the range above (the X^N view shows the line).
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
