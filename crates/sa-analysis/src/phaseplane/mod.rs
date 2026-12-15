@@ -12,15 +12,26 @@
 //!    touch 0 Hz. The fragment is processed in chunks of 2²⁰ input samples, so memory does
 //!    not grow with the record.
 //! 2. **AFC** (coarse carrier, on by default): on the first 512 symbols, the strongest line
-//!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±0.1·Br·M is measured with
-//!    `sa_dsp::measure::tone`. Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost
+//!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±M·R·Br is measured with
+//!    `sa_dsp::measure::tone`, R the auto carrier range of that symmetry (0.225 for QPSK and
+//!    QAM, 0.25 for BPSK, 0.1125 for 8-PSK, 0.1 from PSK-16; GitHub #27: a carrier the loops
+//!    may reach is measured, not left to a wide loop that can land on a false-lock point).
+//!    A comb member inside the search confirmed by the coarse estimate is taken without the
+//!    comb pick; when the comb points beyond the search the AFC abstains. Because X^M of a
+//!    shaped PSK has a comb `M·Fc + k·Br` (almost
 //!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
 //!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
 //!    Lock is independent of the initial Fc error (tested to ±5 % of Br).
 //!
+//!    After a lead-in of noise or silence (> 10 dB under the burst, [`AFC_ONSET_DB`]) the
+//!    blocks start at the burst (the AFC waits until a full block of it is buffered).
+//!
 //!    **Without a significant X^M line** on the first block (QAM: after the de-chirp search and
-//!    a retry on 512 symbols), in this order:
+//!    a retry on 512 symbols), in this order — steps 1–4 only with a line that dominates the
+//!    band ([`line_dominates`], 3 dB over any other line outside its comb; through multipath
+//!    the X^M self-noise is coloured and a framed HF modem puts a comb of lines into X^M, so
+//!    the CFAR tests alone took lines far from the carrier, GitHub #27):
 //!    1. PSK: the strongest group of periodogram bins if it passes a strict CFAR test
 //!       ([`peak_significant`], false alarm ≈ 1e-4);
 //!    2. PSK: the X^M line of the 2048-symbol block (a fragment that starts in the noise
@@ -28,11 +39,11 @@
 //!    3. PSK: a peak that passes a loose test (≈ 1e-2) and is confirmed at the same frequency
 //!       (± a drift allowance) by the same test on the next, independent block;
 //!    4. the symbol-rate X^M at the best of 8 timing phases;
-//!    5. the decision-free estimate of the first 512 symbols if it is > 3σ from 0;
-//!    6. otherwise the entered carrier is kept. (fix6: the old fallback "strongest peak > 5 %
+//!    5. otherwise the entered carrier is kept. (fix6: the old fallback "strongest peak > 5 %
 //!       of the mean magnitude" sat below the noise maximum and pulled a GMSK burst +730 Hz in
-//!       every PLL mode; on pure noise the AFC now moves Fc by > 1 % of Br in ≤ 1 % of the
-//!       records, through steps 4–5.)
+//!       every PLL mode. #27: the decision-free estimate of the first block, once step 5, is
+//!       no longer used: a dispersive channel tilts the spectrum and biased it by 80–90 Hz
+//!       at 1000 Bd.)
 //!
 //!    **Limitation:** cross QAM-32 has no usable 4th-power line (its normalized 4th moment
 //!    nearly cancels): it needs the carrier within the PLL's pull-in range (a few Hz at 1200 Bd) and is never reported locked otherwise.
@@ -61,7 +72,31 @@
 //! |---|---|---|---|
 //! | Slow | 0.002 | 0.001 | 0.002 |
 //! | Medium | 0.01 | 0.004 | 0.005 |
-//! | Fast | 0.04 | 0.01 | 0.02 |
+//! | Fast (SA's Quick) | 0.04 | 0.01 | 0.02 |
+//! | Hard | 0.16 | 0.02 | 0.04 |
+//!
+//! SA's PLL buttons scale the gain of its second-order carrier loop by 0.1 / 1 / 5 / 20 (Slow /
+//! Medium / Quick / Hard); Hard keeps SA's Hard : Quick ratio. Slow and Fast keep their
+//! earlier values (SA's ratio would put Slow at ≈ 0.001 and Quick at 0.05). SA's gains are
+//! per sample, so its loops have a fixed width in Hz (Hard ≈ 85 Hz); ours scale with Br, so
+//! the carrier loops of Fast and Hard are capped at 50 and 100 Hz. Fast's cap blends in over
+//! [`PLL_CAP_BLEND`] symbols once the carrier has locked: its acquisition keeps the uncapped
+//! pull-in range, for at most [`PLL_ACQ_WINDOW`] symbols (then back to the start carrier);
+//! a burst 10 dB over a noise lead-in starts a new acquisition, with or without the
+//! equalizer. An entered carrier range ([`DemodParams::carrier_known`]) skips the wide
+//! acquisition: the capped loops run from the first symbol, and their unlocked leak
+//! (below) does not wait for a first lock outside half the range.
+//! Hard acquires at its cap or Fast's uncapped width ([`PllSpeed::acquisition_bn_at`])
+//! ([`PllSpeed::carrier_max_hz`]; no change up to 1250 / 625 Bd).
+//!
+//! **Carrier range** (GitHub #27, [`DemodParams::carrier_range`]): neither the AFC nor the
+//! carrier loop moves the carrier more than the range from the entered value (auto:
+//! [`auto_carrier_range`], inside the first decision-directed false-lock point Br/M). With
+//! the AFC on, a PSK loop that has locked and then stays clearly unlocked
+//! ([`PLL_UNLOCKED_BELOW`], [`PLL_UNLOCKED_HOLD`] symbols) leaks back towards the AFC's
+//! offset ([`PLL_UNLOCKED_LEAK`]): an unlocked decision-directed loop takes wrong decisions
+//! as its error and its frequency random-walks. Never during an acquisition (from a reset
+//! or an equalizer restart until the first lock), which it would fight.
 //!
 //! Fast tracks a linear Doppler drift `ḟ` while the steady-state phase error
 //! `2π·ḟ/(Br²·ω_n²)` stays small (5 Hz/s at 300 Bd: ≈ 0.1 rad; Medium ≈ 1 rad).
@@ -127,13 +162,21 @@ pub enum PllSpeed {
     /// Default.
     #[default]
     Medium,
-    /// Fast acquisition and tracking (Doppler).
+    /// Fast acquisition and tracking (Doppler). SA's "Quick".
     Fast,
+    /// SA's "Hard": the widest loop, 4× Fast (SA's gain A: Slow 0.1, Medium 1, Quick 5,
+    /// Hard 20). Tracks a fast frequency drift but passes more noise into the phase.
+    Hard,
 }
 
 impl PllSpeed {
     /// All speeds.
-    pub const ALL: [PllSpeed; 3] = [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast];
+    pub const ALL: [PllSpeed; 4] = [
+        PllSpeed::Slow,
+        PllSpeed::Medium,
+        PllSpeed::Fast,
+        PllSpeed::Hard,
+    ];
 
     /// UI name.
     pub fn name(self) -> &'static str {
@@ -141,25 +184,72 @@ impl PllSpeed {
             PllSpeed::Slow => "Slow",
             PllSpeed::Medium => "Medium",
             PllSpeed::Fast => "Fast",
+            PllSpeed::Hard => "Hard",
         }
     }
 
-    /// Parse `slow`/`medium`/`fast`/`quick`.
+    /// Parse `slow`/`medium`/`fast`/`quick`/`hard`.
     pub fn parse(s: &str) -> Option<PllSpeed> {
         match s.trim().to_ascii_lowercase().as_str() {
             "slow" => Some(PllSpeed::Slow),
             "medium" | "med" => Some(PllSpeed::Medium),
             "fast" | "quick" => Some(PllSpeed::Fast),
+            "hard" => Some(PllSpeed::Hard),
             _ => None,
         }
     }
 
-    /// Carrier loop `B_n·T`.
+    /// Carrier loop `B_n·T` at the symbol rate `br`: [`Self::carrier_bn`], for Fast and
+    /// Hard capped at [`Self::carrier_max_hz`] (#27), but never under twice the next
+    /// narrower speed's (the speeds stay ordered at a high Br: at 12 000 Bd Medium is a
+    /// 120 Hz loop, Fast 240 Hz, Hard 480 Hz).
+    pub fn carrier_bn_at(self, br: f64) -> f64 {
+        let bn = self.carrier_bn();
+        let capped = match self.carrier_max_hz() {
+            Some(hz) if br > 0.0 && br.is_finite() => bn.min(hz / br),
+            _ => return bn,
+        };
+        let floor = match self {
+            PllSpeed::Fast => 2.0 * PllSpeed::Medium.carrier_bn(),
+            PllSpeed::Hard => 2.0 * PllSpeed::Fast.carrier_bn_at(br),
+            PllSpeed::Slow | PllSpeed::Medium => 0.0,
+        };
+        capped.max(floor)
+    }
+
+    /// Carrier loop `B_n·T` during an acquisition at the symbol rate `br` (#27): uncapped
+    /// for Slow, Medium and Fast (Fast keeps its full pull-in range), Hard no wider than its
+    /// cap or Fast's uncapped loop, whichever is wider (an uncapped Hard, 384 Hz at 2400 Bd,
+    /// jumps hundreds of Hz in the first symbols).
+    pub fn acquisition_bn_at(self, br: f64) -> f64 {
+        let u = self.carrier_bn();
+        u.min(self.carrier_bn_at(br).max(PllSpeed::Fast.carrier_bn()))
+    }
+
+    /// Largest carrier loop noise bandwidth `B_n` in Hz (None: no cap). SA's loop gains are
+    /// per sample, fixed in Hz: its Hard (G1 = 0.04, G2 ≈ 1e-4 at 8 kHz, damping ≈ 2) has
+    /// `B_n` ≈ 85 Hz whatever Br, Quick a quarter of that. Ours scale with Br, which at
+    /// 2400 Bd made Fast a 96 Hz and Hard a 384 Hz loop that wandered hundreds of Hz on an HF
+    /// modem. Fast is capped at 50 Hz (unchanged up to 1250 Bd), Hard at 100 Hz (unchanged
+    /// up to 625 Bd).
+    pub fn carrier_max_hz(self) -> Option<f64> {
+        match self {
+            PllSpeed::Slow | PllSpeed::Medium => None,
+            PllSpeed::Fast => Some(50.0),
+            PllSpeed::Hard => Some(100.0),
+        }
+    }
+
+    /// Carrier loop `B_n·T` (uncapped, see [`Self::carrier_bn_at`]).
     pub fn carrier_bn(self) -> f64 {
         match self {
             PllSpeed::Slow => 0.002,
             PllSpeed::Medium => 0.01,
             PllSpeed::Fast => 0.04,
+            // SA's ratio Hard : Quick = 20 : 5. B_n·T 0.16 at the symbol rate is still stable
+            // for the 2nd-order loop with the one-symbol update delay (proportional gain
+            // 0.35, integral 0.074; the discrete loop is stable up to B_n·T ≈ 0.5).
+            PllSpeed::Hard => 0.16,
         }
     }
 
@@ -169,6 +259,9 @@ impl PllSpeed {
             PllSpeed::Slow => 0.001,
             PllSpeed::Medium => 0.004,
             PllSpeed::Fast => 0.01,
+            // Twice Fast's: a faster clock loop adds timing jitter, which a fast carrier
+            // drift does not need.
+            PllSpeed::Hard => 0.02,
         }
     }
 
@@ -178,6 +271,7 @@ impl PllSpeed {
             PllSpeed::Slow => 0.002,
             PllSpeed::Medium => 0.005,
             PllSpeed::Fast => 0.02,
+            PllSpeed::Hard => 0.04,
         }
     }
 }
@@ -221,6 +315,10 @@ pub struct DemodParams {
     pub offset: OffsetMode,
     /// Coarse carrier acquisition from the X^M line.
     pub afc: bool,
+    /// Carrier range (#27): neither the AFC nor the carrier PLL moves the carrier more than
+    /// this many Hz from the entered carrier; 0 = auto ([`auto_carrier_range`] × Br).
+    /// Older sessions load with 0.
+    pub carrier_range: f64,
     /// Passes over the fragment (Continuous mode when > 1).
     pub passes: u32,
     /// NonStop (P-19): reset the loops at the start of every pass.
@@ -249,6 +347,7 @@ impl Default for DemodParams {
             phase_offset_deg: 0.0,
             offset: OffsetMode::Off,
             afc: true,
+            carrier_range: 0.0,
             passes: 1,
             non_stop: false,
             max_symbols: DEFAULT_MAX_SYMBOLS,
@@ -259,6 +358,31 @@ impl Default for DemodParams {
 }
 
 impl DemodParams {
+    /// The carrier range in Hz ([`Self::carrier_range`], resolved).
+    pub fn carrier_range_hz(&self) -> f64 {
+        if self.carrier_range > 0.0 && self.carrier_range.is_finite() {
+            self.carrier_range
+        } else {
+            auto_carrier_range(self.kind, self.n_ary) * self.br
+        }
+    }
+
+    /// The carrier is known: an explicit carrier range ([`Self::carrier_range`] > 0).
+    pub fn carrier_known(&self) -> bool {
+        self.carrier_range > 0.0 && self.carrier_range.is_finite()
+    }
+
+    /// Carrier loop `B_n·T` of `s` during an acquisition (#27): with a known carrier
+    /// ([`Self::carrier_known`]) the capped loop from the start
+    /// ([`PllSpeed::carrier_bn_at`]), else [`PllSpeed::acquisition_bn_at`].
+    pub fn acquisition_bn(&self, s: PllSpeed) -> f64 {
+        if self.carrier_known() {
+            s.carrier_bn_at(self.br)
+        } else {
+            s.acquisition_bn_at(self.br)
+        }
+    }
+
     /// The reference constellation.
     pub fn constellation(&self) -> Constellation {
         Constellation::new(self.kind, self.n_ary)
@@ -325,6 +449,9 @@ impl DemodParams {
         {
             return Err("RRC α must be in (0, 1]".into());
         }
+        if !(self.carrier_range.is_finite() && self.carrier_range >= 0.0) {
+            return Err("the carrier range must be 0 (auto) or a positive number of Hz".into());
+        }
         self.eq.check()?;
         Ok(())
     }
@@ -348,8 +475,58 @@ pub const AFC_AGAIN_MARGIN: f64 = 1.2;
 /// Drift rates (Hz/s of the carrier) tried by the AFC to de-chirp QAM's X^4 block when its
 /// line is smeared (Doppler).
 pub const AFC_CHIRP_RATES: [f64; 7] = [0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0];
-/// AFC search range, fraction of Br.
+/// Smallest AFC search range, fraction of Br (the search covers the auto carrier range of
+/// the X^M symmetry, [`auto_carrier_range`], at least this).
 pub const AFC_RANGE: f64 = 0.1;
+/// Largest auto carrier range ([`auto_carrier_range`]), fraction of Br: Br/4 (BPSK), beyond
+/// the AFC's search range [`AFC_RANGE`] with room for a Doppler drift the PLL follows
+/// (5 Hz/s over 8 s at 300 Bd: 40 Hz).
+pub const AUTO_CARRIER_RANGE: f64 = 0.25;
+
+/// Auto carrier range as a fraction of Br (#27): `min(1/4, max(AFC_RANGE, 0.9/M))`, `M` the
+/// constellation's rotational symmetry (PSK: n-Ary; QAM: 4, its π/2 symmetry). A
+/// decision-directed loop `k·Br/M` off the carrier sees the same decisions every symbol (the
+/// constellation turns by `k·2π/M` per symbol) and false-locks there, so the range stays
+/// inside the first of those points (90 %: 0.225·Br for QPSK and QAM, 0.1125·Br for 8-PSK),
+/// never under the AFC's search range [`AFC_RANGE`] (which it must not cut: PSK-16 keeps
+/// 0.1·Br) and never over [`AUTO_CARRIER_RANGE`] (BPSK: Br/4).
+pub fn auto_carrier_range(kind: ConstellationKind, n_ary: u32) -> f64 {
+    let m = if kind.is_qam() { 4 } else { n_ary.max(1) };
+    AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / f64::from(m)))
+}
+/// Leak of the carrier loop's frequency towards the AFC's offset (the entered carrier
+/// without it) while a PSK carrier has been clearly not locked for [`PLL_UNLOCKED_HOLD`]
+/// symbols after it had locked, × the loop's integral gain per symbol (#27; with the AFC
+/// on). An unlocked decision-directed loop (heavy multipath, a fade, a gap) takes wrong
+/// decisions as its error and its frequency random-walks; at 2400 Bd Fast walked 400 Hz from
+/// a known carrier over 10 minutes of an HF modem. A locked loop, an acquisition (no lock
+/// yet since the reset or an equalizer restart: a pull-in from a carrier error, with the AFC
+/// off or without a confident line) and QAM (whose lock metric stays low while an equalizer
+/// converges) are not touched.
+pub const PLL_UNLOCKED_LEAK: f64 = 1.0;
+/// Acquisition window (symbols after a reset, an equalizer restart or a burst after noise) of
+/// Fast and Hard where their Hz cap binds and the carrier is not known (no entered carrier
+/// range, [`DemodParams::carrier_known`]) (#27): without a lock by then the loop goes back to
+/// the carrier it started from, narrows to the cap and the unlocked leak may act. QPSK
+/// +200 Hz at 2400 Bd, 10 dB, AFC off locks after 11 264…12 288 symbols with the uncapped Fast
+/// loop (a window of 11 264 loses it), so 16 384 (6.8 s at 2400 Bd) keeps a third of margin;
+/// a wide loop that cannot lock (heavy ISI without the equalizer) wanders up to the carrier
+/// range meanwhile.
+pub const PLL_ACQ_WINDOW: usize = 64 * LOCK_WINDOW;
+/// Symbols over which the Hz cap of Fast / Hard ([`PllSpeed::carrier_bn_at`]) blends in
+/// after the first lock (#27; the acquisition keeps the uncapped loop's pull-in range).
+pub const PLL_CAP_BLEND: usize = 4 * LOCK_WINDOW;
+/// Symbols in a row of a clearly unlocked PSK carrier before [`PLL_UNLOCKED_LEAK`] acts.
+pub const PLL_UNLOCKED_HOLD: usize = 4 * LOCK_WINDOW;
+/// Normalized lock metric (see [`DemodStats::carrier_lock`]) under which the loop counts as
+/// clearly unlocked for [`PLL_UNLOCKED_LEAK`].
+pub const PLL_UNLOCKED_BELOW: f64 = 0.5 * CARRIER_LOCK_THRESHOLD;
+/// Chunk (symbols) of the AFC's burst-onset search after a lead-in.
+pub const AFC_ONSET_CHUNK: usize = 16;
+/// A lead-in chunk is this many dB under the burst level.
+pub const AFC_ONSET_DB: f64 = 10.0;
+/// Longest lead-in the AFC skips, symbols.
+pub const AFC_ONSET_MAX: usize = 4 * AFC_COARSE_SYMBOLS;
 /// Symbols demodulated each way by the OQPSK detection.
 pub const OFFSET_DETECT_SYMBOLS: usize = 4000;
 /// Input chunk of the front-end.
@@ -629,12 +806,103 @@ fn group_threshold(b: f64, k: usize, ln_pfa: f64) -> f64 {
     t
 }
 
+/// `true` if the line of `w` at `f0` dominates the band `[lo, hi]` Hz: the strongest group of
+/// [`PEAK_WIDTHS`]`[0]` adjacent periodogram bins within ±2 bins of `f0` holds at least
+/// `ratio` × the power of the strongest such group elsewhere in the band, outside
+/// ±max([`AFC_DOMINANCE_GUARD`] bins, `guard` Hz) of `f0` and of its comb members
+/// `f0 + j·comb` (`comb` 0: none; `guard` covers the spread of a drifting line). The clock sidelines of X^M (`M·Fc ± k·Br`) are expected and are handled by
+/// [`comb_centre`]; any other line of comparable strength makes the estimate ambiguous.
+pub fn line_dominates(
+    w: &[Complex32],
+    sr: f64,
+    f0: f64,
+    (lo, hi): (f64, f64),
+    comb: f64,
+    guard: f64,
+    ratio: f64,
+) -> bool {
+    if w.len() < 16 {
+        return false;
+    }
+    let (f, p) = band_periodogram(w, sr, lo, hi);
+    let k = PEAK_WIDTHS[0];
+    if p.len() < 2 * k + 2 * AFC_DOMINANCE_GUARD {
+        return true;
+    }
+    let df = sr / w.len() as f64;
+    let near_comb = |x: f64| {
+        let d = x - f0;
+        let d = if comb > 0.0 {
+            d - (d / comb).round() * comb
+        } else {
+            d
+        };
+        d.abs() <= (AFC_DOMINANCE_GUARD as f64 * df).max(guard)
+    };
+    let (mut own, mut other) = (0.0f64, 0.0f64);
+    for i in 0..=p.len() - k {
+        let sum: f64 = p[i..i + k].iter().sum();
+        let c = f[i + k / 2];
+        if (c - f0).abs() <= 2.0 * df {
+            own = own.max(sum);
+        } else if !near_comb(c) {
+            other = other.max(sum);
+        }
+    }
+    own > 0.0 && own >= ratio * other
+}
+
+/// Power ratio (3 dB) by which an AFC fallback line must dominate the other lines of the
+/// band ([`line_dominates`]). A line that passed the strict CFAR test stands ≈ 4 dB over the
+/// largest noise peak of a white floor; a periodic frame (the probe of a serial-tone HF modem
+/// puts lines at Br/256 spacing into X^M) or the coloured self-noise of multipath gives
+/// several lines of comparable strength, none of them reliably the carrier.
+pub const AFC_DOMINANCE: f64 = 2.0;
+/// Bins around the line (and its comb members) excluded from the runner-up of
+/// [`line_dominates`].
+pub const AFC_DOMINANCE_GUARD: usize = 6;
+
 /// `ln(1/P_fa)` of the AFC's strict fallback-peak test (P_fa ≈ 1.2e-4 per block).
 pub const AFC_LN_PFA_STRICT: f64 = 9.0;
 /// `ln(1/P_fa)` of the loose test (P_fa ≈ 1e-2), used only with a confirming second block.
 pub const AFC_LN_PFA_LOOSE: f64 = 4.6;
 /// Carrier drift (fraction of Br) allowed between the two blocks of the loose test.
 pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
+
+/// Largest distance (fraction of the comb spacing Br/M, in carrier units) between a member
+/// of the AFC's X^M comb (inside the search, within 10 dB of the strongest line) and the
+/// decision-free coarse estimate for the member to be taken without the comb pick
+/// ([`comb_centre`]) (#27). QPSK at 1200 Bd, carrier +210…+265 Hz at 8 and
+/// 20 dB: the coarse estimate is 7…36 Hz under the line (the matched filter centred on the
+/// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
+pub const AFC_CONFIRM_SPACING: f64 = 0.25;
+
+// #27: AFC_CONFIRM_EDGE / AFC_CONFIRM_AMP (with AFC_CONFIRM_SIGMAS) are empirical, fitted on
+// QPSK near the edge and random 3-path channels with narrow margins; a deeply tilted channel
+// with a small offset can still pass them (a +Br/4 alias, test
+// `afc_known_limit_multipath_br4_alias`). Do not retune them to single records: the planned
+// principled replacement is a cyclic-spectrum (cycle frequency Br) band-edge carrier
+// estimate, which multipath cannot move.
+
+/// Smallest carrier offset (fraction of Br) of a comb member confirmed by the coarse estimate
+/// (#27, [`AFC_CONFIRM_SPACING`]). Below it the comb pick with the prior takes the carrier of
+/// a clean signal (QPSK at 1200 Bd, +225 Hz = 0.1875·Br at 8 and 20 dB: all right) and a
+/// confirmation could only follow a coarse estimate biased by multipath (QPSK at 1000 Bd
+/// through random 3-path channels: members at 0.18…0.19·Br "confirmed" 250 Hz from the
+/// carrier, two of them with no other test failing). The first QPSK record that needed it
+/// is at 0.1933·Br (+232 Hz at 1200 Bd, 8 dB): a narrow margin on both sides.
+pub const AFC_CONFIRM_EDGE: f64 = 0.1925;
+
+/// Smallest amplitude of the confirmed member's X^M line relative to the comb pick's
+/// ([`AFC_CONFIRM_SPACING`]). Near the edge the carrier's line is about as strong as the
+/// sideline the prior picks (QPSK at 1200 Bd, +232…+265 Hz: 0.886…1.31); the two wrongly
+/// confirmed members through multipath that pass the other tests are weaker (0.587, 0.791).
+pub const AFC_CONFIRM_AMP: f64 = 0.84;
+
+/// Largest distance of the coarse estimate from a confirmed member, in its σ
+/// ([`AFC_CONFIRM_SPACING`]; QPSK at 1200 Bd near the edge: 0.3…3.1σ, the matched filter's
+/// cut of the far band edge pulling it up to 41 Hz under the carrier).
+pub const AFC_CONFIRM_SIGMAS: f64 = 4.0;
 
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
 pub const AFC_PRIOR: f64 = 0.05;
@@ -976,6 +1244,9 @@ pub struct SymbolSync {
     /// In [`Self::flush`]: no more samples will come.
     flushing: bool,
     afc_offset: Option<f64>,
+    /// Resolution of the last AFC's line in carrier units, Hz (`out_rate / (n·M)`): the
+    /// tolerance of the carrier range check ([`Self::run_afc`]).
+    afc_res: f64,
     kc: (f64, f64),
     kt: (f64, f64),
     /// AGC step per symbol (the PLL speed's).
@@ -988,6 +1259,20 @@ pub struct SymbolSync {
     power_n: usize,
     /// Last `LOCK_WINDOW` values of `cos(S·φ_err)`.
     lock_c: Window,
+    /// `noise_baseline(c).0`: the lock metric on noise (for the unlocked leak).
+    lock_base: f64,
+    /// Symbols the PSK carrier loop has been clearly unlocked in a row (#27).
+    unlocked_run: usize,
+    /// The carrier has been locked since the last reset / equalizer restart (#27: the
+    /// unlocked leak never acts during an acquisition).
+    locked_once: bool,
+    /// Symbol of the first lock since the last reset / equalizer restart: from it the Hz cap
+    /// of Fast and Hard ([`PllSpeed::carrier_bn_at`]) blends in over [`PLL_CAP_BLEND`]
+    /// symbols (#27); an acquisition keeps the uncapped loop and its pull-in range.
+    cap_from: Option<usize>,
+    /// Symbol of the last reset / equalizer restart: the start of the acquisition window
+    /// [`PLL_ACQ_WINDOW`] (#27).
+    acq_from: usize,
     err_s: Ema,
     err_w: Ema,
     /// Carrier-dominated signals (low-index PSK, DCF77 ±15°): mean of the strobes (re, im)
@@ -1053,6 +1338,7 @@ impl SymbolSync {
         let near_r2 = (c.min_distance() / 4.0).powi(2);
         let eq = (p.eq.enabled && p.eq_unavailable().is_none())
             .then(|| Equalizer::new(p.eq.taps, p.eq.mu, &c));
+        let lock_base = noise_baseline(&c).0;
         let mut s = SymbolSync {
             p: *p,
             c,
@@ -1075,11 +1361,17 @@ impl SymbolSync {
             afc_again: None,
             flushing: false,
             afc_offset: None,
-            kc: loop_gains(p.pll.carrier_bn()),
+            afc_res: 0.0,
+            kc: loop_gains(p.acquisition_bn(p.pll)),
             kt: clock_gains(p.pll),
             agc_step: p.pll.agc_step(),
             fast_until: 0,
             lock_c: Window::default(),
+            lock_base,
+            unlocked_run: 0,
+            locked_once: false,
+            cap_from: None,
+            acq_from: 0,
             power: Ema::new(POWER_WATCH_SYMBOLS as f64),
             power_n: 0,
             err_s: Ema::new(256.0),
@@ -1150,6 +1442,10 @@ impl SymbolSync {
         self.afc_pending = self.p.afc && self.pll_on();
         self.afc_again = None;
         self.lock_c = Window::default();
+        self.unlocked_run = 0;
+        self.locked_once = false;
+        self.acq_from = self.count;
+        self.uncap();
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
         self.err_s = Ema::new(256.0);
@@ -1198,9 +1494,9 @@ impl SymbolSync {
     /// symbol off) can hang there for thousands of symbols, the fast one acquires within a
     /// few hundred; an abrupt switch would leave the fast loop's frequency jitter to the slow
     /// loop, which takes thousands of symbols to remove it. No effect with the entered speed
-    /// `Fast` or `n < 2`.
+    /// `Fast` or `Hard`, or `n < 2`.
     pub fn set_fast_until(&mut self, n: usize) {
-        if n < 2 || self.p.pll == PllSpeed::Fast {
+        if n < 2 || matches!(self.p.pll, PllSpeed::Fast | PllSpeed::Hard) {
             return;
         }
         self.fast_until = n;
@@ -1213,10 +1509,88 @@ impl SymbolSync {
         let f = (self.count.saturating_sub(h) as f64 / (n - h) as f64).clamp(0.0, 1.0);
         let (fast, to) = (PllSpeed::Fast, self.p.pll);
         let mix = |a: f64, b: f64| a * (b / a).powf(f);
-        self.kc = loop_gains(mix(fast.carrier_bn(), to.carrier_bn()));
+        self.kc = loop_gains(mix(self.carrier_bn_now(fast), self.carrier_bn_now(to)));
         let (a, b) = loop_gains(mix(fast.clock_bn(), to.clock_bn()));
         self.kt = (a / GARDNER_GAIN, b / GARDNER_GAIN);
         self.agc_step = mix(fast.agc_step(), to.agc_step());
+    }
+
+    /// Carrier `B_n·T` of `s` at the current symbol (#27): the acquisition width
+    /// ([`PllSpeed::acquisition_bn_at`]) until the first lock (or the end of the acquisition
+    /// window), then blending geometrically to the Hz cap ([`PllSpeed::carrier_bn_at`]) over
+    /// [`PLL_CAP_BLEND`] symbols.
+    fn carrier_bn_now(&self, s: PllSpeed) -> f64 {
+        let (u, c) = (self.p.acquisition_bn(s), s.carrier_bn_at(self.p.br));
+        match self.cap_from {
+            Some(k0) if c < u => {
+                let f = (self.count.saturating_sub(k0) as f64 / PLL_CAP_BLEND as f64).min(1.0);
+                u * (c / u).powf(f)
+            }
+            _ => u,
+        }
+    }
+
+    /// Whether the Hz cap binds for a speed in use (the entered one, or Fast during a gear
+    /// shift): only then do the carrier gains change with the lock state.
+    fn cap_binds(&self) -> bool {
+        let br = self.p.br;
+        let binds = |s: PllSpeed| s.carrier_bn_at(br) < self.p.acquisition_bn(s);
+        binds(self.p.pll) || (self.fast_until >= 2 && binds(PllSpeed::Fast))
+    }
+
+    /// The entered speed's carrier loop is capped in Hz at this symbol rate (Fast from
+    /// 1250 Bd, Hard from 625 Bd; #27).
+    fn hz_capped(&self) -> bool {
+        self.p.pll.carrier_bn_at(self.p.br) < self.p.pll.carrier_bn()
+    }
+
+    /// The carrier gains for the current symbol and lock state (gear shift included).
+    fn carrier_gains(&mut self) {
+        if self.fast_until >= 2 && self.count < self.fast_until {
+            let (n, h) = (self.fast_until, self.fast_until / 2);
+            let f = (self.count.saturating_sub(h) as f64 / (n - h) as f64).clamp(0.0, 1.0);
+            let (a, b) = (
+                self.carrier_bn_now(PllSpeed::Fast),
+                self.carrier_bn_now(self.p.pll),
+            );
+            self.kc = loop_gains(a * (b / a).powf(f));
+        } else {
+            self.kc = loop_gains(self.carrier_bn_now(self.p.pll));
+        }
+    }
+
+    /// Back to the uncapped carrier loop (a reset or an equalizer restart: a new
+    /// acquisition).
+    fn uncap(&mut self) {
+        if self.cap_from.take().is_some() && self.cap_binds() {
+            self.carrier_gains();
+        }
+    }
+
+    /// A new acquisition (a burst after noise): no leak and the uncapped loop until the
+    /// carrier locks again, for another [`PLL_ACQ_WINDOW`] symbols.
+    fn reopen_acquisition(&mut self) {
+        self.unlocked_run = 0;
+        self.locked_once = false;
+        self.acq_from = self.count;
+        self.uncap();
+    }
+
+    /// Without the equalizer (#27): the rise detection of the equalizer's fade guard on the
+    /// raw strobe power `p` while an acquisition can end capped (Fast / Hard where the Hz cap
+    /// binds, carrier unknown). A burst [`equalizer::EQ_RESTART_RISE`] (10 dB) over a noise
+    /// lead-in longer than the acquisition window would otherwise meet the capped loop at the
+    /// start carrier and not be pulled in.
+    fn watch_rise(&mut self, p: f32) {
+        if !(self.pll_on() && self.cap_binds()) || !self.eq_fade.update(f64::from(p)) {
+            return;
+        }
+        if let Some((_, ratio, noise)) = self.eq_fade.take_rescale()
+            && !noise
+            && ratio >= equalizer::EQ_RESTART_RISE
+        {
+            self.reopen_acquisition();
+        }
     }
 
     /// Append baseband samples and process every complete symbol.
@@ -1224,19 +1598,92 @@ impl SymbolSync {
         self.buf.extend_from_slice(x);
         if self.afc_pending {
             let need = (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize;
-            if self.buf.len() >= need {
-                self.run_afc();
-            } else {
+            // After a noise lead-in the AFC measures the burst: wait until a full block of
+            // it is buffered (or the lead-in reaches its cap).
+            let wait = |o: usize| o > 0 && self.buf.len() < o + need;
+            if self.buf.len() < need || wait(self.afc_onset()) {
                 return;
             }
+            self.run_afc(self.base);
         }
         self.run();
+    }
+
+    /// Start (buffer index) of a burst after a lead-in of noise or silence: the leading
+    /// chunks of [`AFC_ONSET_CHUNK`] symbols whose power is more than [`AFC_ONSET_DB`] under
+    /// the burst level (the second-strongest chunk, so one impulse does not set it), at most
+    /// [`AFC_ONSET_MAX`] symbols; 0 without such a lead-in (at least two chunks). The X^M of a
+    /// block that holds the lead-in and the first symbols of a burst 25 dB stronger is the
+    /// short burst segment's self-noise (an "Ok" line 49…98 Hz off through multipath).
+    fn afc_onset(&self) -> usize {
+        let ch = (AFC_ONSET_CHUNK as f64 * self.sps) as usize;
+        let max = (AFC_ONSET_MAX as f64 * self.sps) as usize;
+        if ch == 0 {
+            return 0;
+        }
+        let end = self
+            .buf
+            .len()
+            .min(max + (AFC_COARSE_SYMBOLS as f64 * self.sps) as usize);
+        let p: Vec<f64> = self.buf[..end]
+            .chunks_exact(ch)
+            .map(|c| c.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>())
+            .collect();
+        if p.len() < 4 {
+            return 0;
+        }
+        let mut s = p.clone();
+        s.sort_by(|a, b| b.total_cmp(a));
+        let level = s[1];
+        if level.is_nan() || level <= 0.0 {
+            return 0;
+        }
+        let floor = level * 10f64.powf(-AFC_ONSET_DB / 10.0);
+        let lead = p.iter().take_while(|&&x| x < floor).count();
+        if lead < 2 || lead == p.len() {
+            return 0;
+        }
+        (lead * ch).min(max)
+    }
+
+    /// The AFC ([`Self::measure_afc`]) on the burst after a lead-in ([`Self::afc_onset`]),
+    /// otherwise on the buffer from its start. `start`: the strobe time of `buf[0]` (the
+    /// buffer's base for a pass; 0 when [`Self::rerun_afc`] has already moved `t_next` to its
+    /// sub-buffer). Returns false when the measured offset was beyond the carrier range and
+    /// not taken.
+    fn run_afc(&mut self, start: usize) -> bool {
+        let before = (self.omega, self.theta, self.afc_offset);
+        let o = self.afc_onset();
+        if o == 0 || self.buf.len() - o < (AFC_SYMBOLS as f64 * self.sps) as usize / 4 {
+            self.measure_afc();
+        } else {
+            let full = std::mem::take(&mut self.buf);
+            self.buf = full[o..].to_vec();
+            let t = self.t_next;
+            // The phase of the line is extrapolated back to the first strobe.
+            self.t_next = t - (start + o) as f64;
+            self.measure_afc();
+            self.t_next = t;
+            self.buf = full;
+        }
+        // #27: an offset beyond the carrier range is not taken (the entered carrier, or the
+        // offset in use, stays). One line resolution of tolerance: a carrier on the edge of the
+        // range measured 270.01 Hz (QPSK at 1200 Bd) is kept, not left to the loops, which
+        // lock on the sideline −30 Hz from there.
+        if self
+            .afc_offset
+            .is_some_and(|df| df.abs() > self.p.carrier_range_hz() + self.afc_res)
+        {
+            (self.omega, self.theta, self.afc_offset) = before;
+            return false;
+        }
+        true
     }
 
     /// End of a pass: run the AFC on whatever is buffered and process the remaining symbols.
     pub fn flush(&mut self) {
         if self.afc_pending {
-            self.run_afc();
+            self.run_afc(self.base);
         }
         self.flushing = true;
         self.run();
@@ -1244,8 +1691,9 @@ impl SymbolSync {
         self.eq_flush();
     }
 
-    fn run_afc(&mut self) {
+    fn measure_afc(&mut self) {
         self.afc_pending = false;
+        self.afc_res = 0.0;
         let br = self.p.br;
         let nc = self
             .buf
@@ -1270,7 +1718,11 @@ impl SymbolSync {
         // Decision-free coarse estimate: mean phase increment of the matched-filter output,
         // ×2 because the filter centred on the guess halves the apparent offset.
         let coarse = 2.0 * coarse_offset(&self.buf[..nc], self.out_rate);
-        let lim = (mf * AFC_RANGE * br).min(0.45 * self.out_rate);
+        // #27: the search covers the auto carrier range of the X^M symmetry (QPSK / QAM
+        // ±0.225·Br, BPSK ±Br/4, 8-PSK and π/4-DQPSK ±0.1125·Br; at least ±0.1·Br): a carrier
+        // the loops may reach is measured.
+        let search = AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / mf));
+        let lim = (mf * search * br).min(0.45 * self.out_rate);
         let measure_on = |n: usize| {
             let w = involution::power(&self.buf[..n], m, Normalize::Magnitude);
             let ws: Samples = w.clone().into();
@@ -1364,12 +1816,30 @@ impl SymbolSync {
             })
         };
         let psk = !self.c.kind().is_qam();
+        // A fallback line must dominate the band of its block ([`line_dominates`]): the
+        // band-wide CFAR tests assume a flat noise floor, but through a dispersive channel the
+        // X^M self-noise (the cross terms of the echoes) is coloured, and the strict test
+        // passed a self-noise peak 313 Hz from the line at 0 (QPSK through
+        // [1, 0.5∠1.2, 0.3∠−2.5]: AFC −78.2 Hz instead of 0); the probe of a framed HF modem
+        // puts a comb of genuine lines into X^M. Without a dominant line the AFC keeps the
+        // entered carrier rather than guess.
+        let dominant = |w: &[Complex32], f0: f64| {
+            // The guard covers a drift over the block (the confirmation's allowance).
+            let guard = mf * AFC_CONFIRM_DRIFT * br;
+            line_dominates(w, out_rate, f0, (-lim, lim), br, guard, AFC_DOMINANCE)
+        };
+        // PSK: also the line of Measurement of Freq must dominate (8-PSK through a 3-path
+        // channel: an "Ok" X^8 self-noise line 700 Hz from the carrier, AFC ±87 Hz at 1000 Bd).
+        let line = line.filter(|l| !psk || dominant(&w[..n], l.freq));
         // 1. PSK: a peak that passes the strict test (false alarm ≈ 1e-4, [`peak_significant`]).
         let mut line = line.or_else(|| {
             if !psk {
                 return None;
             }
             let f0 = band_peak(&w[..n], out_rate, -lim, lim, AFC_LN_PFA_STRICT)?;
+            if !dominant(&w[..n], f0) {
+                return None;
+            }
             peak_line(&w[..n], &ws, f0)
         });
         // 2. PSK: the long block (e.g. the V fragment starts in the noise before a burst; a weak
@@ -1377,7 +1847,7 @@ impl SymbolSync {
         //    the long block's line and the comb pick can then land Br/M off (module docs).
         if line.is_none() && psk && nc > n {
             let (w2, ws2, l2) = measure_on(nc);
-            if l2.is_some() {
+            if l2.as_ref().is_some_and(|l| dominant(&w2, l.freq)) {
                 (w, ws, line, n) = (w2, ws2, l2, nc);
             }
         }
@@ -1392,7 +1862,7 @@ impl SymbolSync {
                 let tol = 3.0 * out_rate / n as f64 + mf * AFC_CONFIRM_DRIFT * br;
                 band_peak(&wb, out_rate, fa - tol, fa + tol, AFC_LN_PFA_LOOSE).is_some()
             });
-            if let Some(fa) = confirmed {
+            if let Some(fa) = confirmed.filter(|&fa| dominant(&w[..n], fa)) {
                 line = peak_line(&w[..n], &ws, fa);
             }
         }
@@ -1403,20 +1873,80 @@ impl SymbolSync {
                 self.afc_offset = Some(df);
                 return;
             }
-            let n0 = n.min((AFC_SYMBOLS as f64 * self.sps) as usize);
-            let start = 2.0 * coarse_offset(&self.buf[..n0], self.out_rate);
-            let sigma = 0.5 * br / (n0 as f64 / self.sps).max(1.0).sqrt();
-            if start.abs() > 3.0 * sigma && start.abs() <= AFC_RANGE * br {
-                self.omega = TAU * start / br;
-                self.afc_offset = Some(start);
-            }
+            // No line: the entered carrier is kept. (The decision-free estimate of the first
+            // block, the former last resort, is the spectrum's centroid: a dispersive channel
+            // tilts the spectrum and moved it 80–90 Hz at 1000 Bd, GitHub #27.)
             return;
         };
         // The strongest line can be a clock sideline M·Fc ± k·Br (PSK-8/16 with α ≤ 0.35 show
         // an almost flat comb): an offset of Br/M is invisible to the decisions (one
         // constellation step per symbol). The comb member is chosen by [`comb_centre`].
         let sigma = (0.5 * br / (nc as f64 / self.sps).max(1.0).sqrt()).max(1e-3 * br);
-        let centre = comb_centre(
+        let res = self.out_rate / (n as f64 * mf);
+        self.afc_res = res;
+        // The member must lie within the search range (the prior and the coarse estimate
+        // decide among the members). With a detected drift (de-chirped line) it is
+        // bounded more tightly by the ±5 % prior (+20 %): the likelihood could otherwise pick
+        // a member Br/M away, which the decisions cannot detect.
+        let allowed = |c: f64| {
+            let lim = if dechirped {
+                1.2 * AFC_PRIOR * br
+            } else {
+                search * br + res
+            };
+            (c / mf).abs() <= lim
+        };
+        // #27: a comb member of the line (within 10 dB of it, inside the search) confirmed by
+        // the decision-free coarse estimate (within a quarter of the member spacing Br/M) is
+        // the carrier; the prior centred on the entered carrier would otherwise pick the
+        // sideline `M·Δf − Br` near the edge of the search (QPSK at 1200 Bd, +250 Hz at 20 dB:
+        // line +250.0 Hz, coarse +227.6 Hz, the prior took −50.0 Hz, where Medium reported a
+        // lock; another record: the sideline the stronger line, 0.0776 vs 0.0774). Through
+        // multipath the coarse estimate is biased by up to ≈ Br/M (QPSK at 1000 Bd: −233…−278 Hz
+        // with the carrier at 0 or +20 Hz), so a member is taken only with the near-edge
+        // signature below; otherwise the comb pick decides as before.
+        let a_line = dtft(&w, self.out_rate, t.freq).norm();
+        let near = (-3..=3)
+            .map(|j| t.freq + f64::from(j) * br)
+            .filter(|&c| {
+                c.abs() < 0.5 * self.out_rate
+                    && (c / mf - coarse).abs() <= AFC_CONFIRM_SPACING * br / mf
+                    && dtft(&w, self.out_rate, c).norm() * COMB_CLEAR_RATIO >= a_line
+            })
+            .min_by(|x, y| (x / mf - coarse).abs().total_cmp(&(y / mf - coarse).abs()));
+        // #27: a carrier beyond the search: its line lies outside, a sideline `M·Δf ∓ Br`
+        // inside, which is the false-lock point `Δf ∓ Br/M`, and the decision-directed loops
+        // lock on it from the entered carrier (QPSK at 1200 Bd: +285 Hz → −15 Hz; +405 Hz →
+        // +105 Hz). When the decision-free coarse estimate is beyond the search too and the
+        // comb pick without the search bound and the prior (coarse estimate and line
+        // amplitudes) lands there, within the coarse estimate's σ, the AFC abstains. QPSK at
+        // 1200 Bd, +405 Hz: coarse
+        // +402.8 Hz (σ 13.3 Hz), free pick +405.0 Hz; 8-PSK at 2400 Bd, +405 Hz: 404.4 / 405.0 Hz
+        // (σ 26.5 Hz). Through multipath the coarse estimate is biased by up to ≈ Br/M and can
+        // sit on the member beyond (QPSK at 1000 Bd through a non-minimum-phase channel: coarse
+        // −254.2 Hz, member −250.0 Hz, 0.4σ; a STANAG 4285 recording: +274.2 / +300.1 Hz, 1.0σ),
+        // where the free pick lands on it too although the stronger line is inside (0.0471 vs
+        // 0.0369; 0.0005 vs 0.0002). The abstention is harmless there (the loops start from the
+        // entered carrier, which is right), but no lock may be vetoed on this evidence: at a
+        // false point the line amplitudes (0.76 of the strongest at +285 Hz, 8 dB) and the
+        // distance overlap with the multipath cases.
+        if coarse.abs() > search * br {
+            let free = comb_centre(
+                &w,
+                self.out_rate,
+                t.freq,
+                br,
+                mf,
+                coarse,
+                sigma,
+                None,
+                |c| c.abs() < 0.5 * self.out_rate,
+            );
+            if !allowed(free) && (free / mf - coarse).abs() <= sigma {
+                return;
+            }
+        }
+        let pick = comb_centre(
             &w,
             self.out_rate,
             t.freq,
@@ -1425,19 +1955,29 @@ impl SymbolSync {
             coarse,
             sigma,
             Some(AFC_PRIOR * br),
-            // The member must lie within the search range (±10 % of Br; the prior and the
-            // coarse estimate decide among the members). With a detected drift (de-chirped
-            // line) it is bounded more tightly by the ±5 % prior (+20 %): the likelihood could
-            // otherwise pick a member Br/M away, which the decisions cannot detect.
-            |c| {
-                let lim = if dechirped {
-                    1.2 * AFC_PRIOR * br
-                } else {
-                    AFC_RANGE * br
-                };
-                (c / mf).abs() <= lim
-            },
+            allowed,
         );
+        // The near-edge signature (QPSK at 1200 Bd +232…+265 Hz: the prior took the adjacent
+        // sideline): the member is one comb step from the pick, at least
+        // [`AFC_CONFIRM_EDGE`]·Br off, the coarse estimate between the entered carrier and the
+        // member (the matched filter centred on the entered carrier cuts the far band edge,
+        // which pulls the coarse estimate towards it, never past the member) within
+        // [`AFC_CONFIRM_SIGMAS`]σ, and the member's line [`AFC_CONFIRM_AMP`] of the pick's or
+        // stronger. Through multipath (QPSK at 1000 Bd, carriers +40 / −60 / +70 Hz through
+        // random 3-path channels) a biased coarse estimate "confirmed" the sideline 250 Hz
+        // off in 15 of 240 records; each of them fails at least one of these tests.
+        let confirmed = near.filter(|&c| {
+            let (cc, step) = (c / mf, (c - pick).abs() / br);
+            allowed(c)
+                && (0.5..1.5).contains(&step)
+                && cc.abs() >= AFC_CONFIRM_EDGE * br
+                && coarse * cc > 0.0
+                && coarse.abs() <= cc.abs()
+                && (cc - coarse).abs() <= AFC_CONFIRM_SIGMAS * sigma
+                && dtft(&w, self.out_rate, c).norm()
+                    >= AFC_CONFIRM_AMP * dtft(&w, self.out_rate, pick).norm()
+        });
+        let centre = confirmed.unwrap_or(pick);
         let f = if (centre - t.freq).abs() > 1e-9 {
             // Refine near the chosen centre.
             sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)
@@ -1466,8 +2006,11 @@ impl SymbolSync {
         let t = self.t_next;
         self.t_next = t - (self.base + o) as f64;
         let prev = self.afc_offset;
-        self.run_afc();
-        self.validate_afc(prev);
+        // `t_next` is relative to the sub-buffer already. After a range revert nothing was
+        // measured: keep the offset in use.
+        if self.run_afc(0) {
+            self.validate_afc(prev);
+        }
         self.t_next = t;
         self.buf = full;
     }
@@ -1531,7 +2074,7 @@ impl SymbolSync {
         if nsym < 64 {
             return None;
         }
-        let mut best: Option<(f64, f64, f64, f64)> = None;
+        let mut best: Option<(f64, f64, f64, f64, Vec<Complex32>)> = None;
         for j in 0..8 {
             let ph = self.sps * f64::from(j) / 8.0;
             let u: Vec<Complex32> = (0..nsym - 1)
@@ -1557,12 +2100,17 @@ impl SymbolSync {
             .filter(|l| l.status.is_ok()) else {
                 continue;
             };
-            if best.is_none_or(|b| l.snr_db > b.0) {
+            if best.as_ref().is_none_or(|b| l.snr_db > b.0) {
                 let acc = dtft(&u, br, l.freq);
-                best = Some((l.snr_db, l.freq, acc.arg(), ph));
+                best = Some((l.snr_db, l.freq, acc.arg(), ph, u));
             }
         }
-        let (_, f, arg, ph) = best?;
+        let (_, f, arg, ph, u) = best?;
+        // Ambiguous without a dominant line (see `run_afc`: multipath, a framed modem).
+        let guard = mf * AFC_CONFIRM_DRIFT * br;
+        if !line_dominates(&u, br, f, (-0.5 * br, 0.5 * br), 0.0, guard, AFC_DOMINANCE) {
+            return None;
+        }
         let df = f / mf;
         if df.abs() > AFC_RANGE * br {
             return None;
@@ -1643,6 +2191,9 @@ impl SymbolSync {
         let sps = self.sps;
         let t = self.t_next;
         let (s, m, silent) = self.strobe(t);
+        if !silent {
+            self.watch_rise(s.norm_sqr());
+        }
         let rot = self.rotor(self.theta);
         let mut z = s * rot;
         let mq = if self.offset() {
@@ -1802,6 +2353,47 @@ impl SymbolSync {
             let e = f64::from(e_c);
             self.theta += self.omega + self.kc.0 * e;
             self.omega += self.kc.1 * e;
+            let br = self.p.br;
+            let w0 = self.afc_offset.map_or(0.0, |df| TAU * df / br);
+            // The carrier range in loop units (ω is the phase advance per tracked symbol
+            // 1/Br_t, as in `tracked`).
+            let br_t = br / (1.0 + self.integ);
+            let wmax = TAU * self.p.carrier_range_hz() / br_t;
+            if self.lock_c.v.len() >= LOCK_WINDOW {
+                let base = self.lock_base;
+                let lock = (self.lock_c.mean() - base) / (1.0 - base).max(1e-6);
+                if lock > CARRIER_LOCK_THRESHOLD {
+                    self.locked_once = true;
+                    // #27: from the first lock the Hz cap of Fast / Hard blends in.
+                    if self.cap_from.is_none() {
+                        self.cap_from = Some(self.count);
+                    }
+                }
+                if lock < PLL_UNLOCKED_BELOW {
+                    self.unlocked_run += 1;
+                } else {
+                    self.unlocked_run = 0;
+                }
+                // #27: a PSK loop that was locked and then stays clearly unlocked for a long
+                // stretch leaks back towards the AFC's carrier (with the AFC on; never during
+                // an acquisition, which it would fight). With a known carrier (an entered
+                // range) a Hz-capped Fast / Hard has no wide acquisition: before the first
+                // lock it leaks only outside half the range (a pull-in within it is free, a
+                // walk towards the edge is resisted).
+                let leak_ok = self.locked_once
+                    || (self.p.carrier_known()
+                        && self.hz_capped()
+                        && (self.omega - w0).abs() > 0.5 * wmax);
+                if self.p.afc
+                    && !self.c.kind().is_qam()
+                    && leak_ok
+                    && self.unlocked_run >= PLL_UNLOCKED_HOLD
+                {
+                    self.omega -= PLL_UNLOCKED_LEAK * self.kc.1 * (self.omega - w0);
+                }
+            }
+            // #27: never beyond the carrier range around the entered carrier.
+            self.omega = self.omega.clamp(-wmax, wmax);
             if self.theta.abs() > 1e6 {
                 self.theta = self.theta.rem_euclid(TAU);
             }
@@ -1881,6 +2473,27 @@ impl SymbolSync {
         self.count += 1;
         if self.count <= self.fast_until && self.count >= self.fast_until / 2 {
             self.gear();
+        }
+        // #27: an acquisition with the uncapped loop that has not locked within the window
+        // is given up: back to the carrier it started from (the AFC's or the entered one),
+        // the Hz cap and, from now on, the leak (the wide loop on wrong decisions would
+        // otherwise walk to the edge of the carrier range and stay there).
+        if self.cap_from.is_none()
+            && self.count == self.acq_from + PLL_ACQ_WINDOW
+            && self.pll_on()
+            && !self.p.carrier_known()
+            && self.hz_capped()
+        {
+            self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
+            self.locked_once = true;
+            self.cap_from = Some(self.count);
+        }
+        // #27: the Hz cap blending in after the first lock.
+        if let Some(k0) = self.cap_from
+            && self.count <= k0 + PLL_CAP_BLEND + 1
+            && self.cap_binds()
+        {
+            self.carrier_gains();
         }
         if self.count.is_multiple_of(TRACK_EVERY) && self.count <= self.p.max_symbols {
             self.track.push(self.tracked());
@@ -1991,6 +2604,7 @@ impl SymbolSync {
                     self.eq_settle = equalizer::EQ_WARMUP + eq.len();
                     self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
                     self.integ = 0.0;
+                    self.reopen_acquisition();
                     // With the AFC on: measure the carrier again on the burst (the first AFC
                     // may have measured the noise ahead of it).
                     if self.p.afc && self.pll_on() {
@@ -2318,7 +2932,7 @@ pub struct DemodStats {
     /// (1 = locked, ≈ 0 = noise or rotating).
     pub carrier_lock: f64,
     /// Carrier locked: `carrier_lock > 0.4`, the MER at least 3 dB above its noise baseline
-    /// ([`noise_baseline`]), the clock locked and, for QAM, resolved clusters
+    /// ([`noise_baseline`]), the clock locked, for QAM resolved clusters
     /// (`cluster ≥` [`cluster_lock_threshold`]: 0.4, QAM-64 0.3).
     pub carrier_locked: bool,
     /// Clock lock metric: error of the half-symbol-shifted samples over the error at the
@@ -3087,6 +3701,205 @@ mod tests {
         assert_eq!(PllSpeed::parse("quick"), Some(PllSpeed::Fast));
     }
 
+    /// Hard's loop gains stay those of a stable 2nd-order loop (the discrete loop
+    /// `z² − (2 − kp − ki)·z + (1 − kp)` has its roots inside the unit circle).
+    #[test]
+    fn hard_loop_is_stable() {
+        let (kp, ki) = loop_gains(PllSpeed::Hard.carrier_bn());
+        let (b, c) = (-(2.0 - kp - ki), 1.0 - kp);
+        let disc = b * b - 4.0 * c;
+        let r = if disc >= 0.0 {
+            ((-b).abs() + disc.sqrt()) / 2.0
+        } else {
+            c.sqrt()
+        };
+        assert!(r < 0.99, "pole radius {r} (kp {kp}, ki {ki})");
+    }
+
+    /// #27: Fast and Hard are capped in Hz (50 / 100 Hz), Slow and Medium never; below the
+    /// caps' symbol rates nothing changes.
+    #[test]
+    fn fast_and_hard_are_capped_in_hz() {
+        for br in [50.0, 300.0, 1200.0] {
+            assert_eq!(PllSpeed::Fast.carrier_bn_at(br), 0.04);
+        }
+        assert_eq!(PllSpeed::Hard.carrier_bn_at(600.0), 0.16);
+        assert!((PllSpeed::Fast.carrier_bn_at(2400.0) * 2400.0 - 50.0).abs() < 1e-9);
+        assert!((PllSpeed::Hard.carrier_bn_at(2400.0) * 2400.0 - 100.0).abs() < 1e-9);
+        for s in [PllSpeed::Slow, PllSpeed::Medium] {
+            assert_eq!(s.carrier_bn_at(1e5), s.carrier_bn());
+        }
+        // The speeds stay ordered at every symbol rate, each at least twice the narrower.
+        for br in [100.0, 1000.0, 2400.0, 9600.0, 12_000.0, 48_000.0] {
+            let bn = PllSpeed::ALL.map(|s| s.carrier_bn_at(br));
+            assert!(
+                bn.windows(2).all(|w| w[1] >= 2.0 * w[0] - 1e-12),
+                "{br}: {bn:?}"
+            );
+        }
+        // Acquisition: Fast uncapped (its pull-in range), Hard at its cap or Fast's
+        // uncapped width, Slow / Medium as always.
+        for br in [300.0, 1200.0, 2400.0, 9600.0] {
+            assert_eq!(PllSpeed::Fast.acquisition_bn_at(br), 0.04);
+            let h = PllSpeed::Hard.acquisition_bn_at(br);
+            let want = PllSpeed::Hard.carrier_bn_at(br).clamp(0.04, 0.16);
+            assert!((h - want).abs() < 1e-15, "{br}: {h}");
+            for s in [PllSpeed::Slow, PllSpeed::Medium] {
+                assert_eq!(s.acquisition_bn_at(br), s.carrier_bn());
+            }
+            // An entered carrier range: the capped loop from the start; auto: as above.
+            for s in PllSpeed::ALL {
+                let mut p = DemodParams {
+                    br,
+                    pll: s,
+                    ..DemodParams::default()
+                };
+                assert!(!p.carrier_known());
+                assert_eq!(p.acquisition_bn(s), s.acquisition_bn_at(br));
+                p.carrier_range = 20.0;
+                assert!(p.carrier_known());
+                assert_eq!(p.acquisition_bn(s), s.carrier_bn_at(br));
+            }
+        }
+        // At 12 000 Bd the floors hold: Fast 2× Medium (240 Hz), Hard 2× Fast (480 Hz).
+        assert!((PllSpeed::Fast.carrier_bn_at(12_000.0) - 0.02).abs() < 1e-12);
+        assert!((PllSpeed::Hard.carrier_bn_at(12_000.0) - 0.04).abs() < 1e-12);
+    }
+
+    /// #27 review: the AFC again after an equalizer restart ([`SymbolSync::rerun_afc`]) with
+    /// a lead-in inside its sub-buffer moves the strobe time by the onset only (it was moved
+    /// by the buffer's base twice: a wrong initial phase once the buffer had been drained).
+    /// Measured from the start of the gap or from the burst itself, the phase is the same.
+    #[test]
+    fn rerun_afc_with_a_lead_in_keeps_the_phase() {
+        let p = DemodParams {
+            carrier: 0.0,
+            br: 1000.0,
+            n_ary: 4,
+            kind: ConstellationKind::Psk,
+            rrc: None,
+            ..DemodParams::default()
+        };
+        let (sps, df) = (8usize, 12.0);
+        let (a_syms, gap_syms, b_syms) = (20_000usize, 640usize, 4000usize);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut sig = Vec::new();
+        for k in 0..a_syms + gap_syms + b_syms {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let q = (x >> 62) as f64;
+            let amp = if (a_syms..a_syms + gap_syms).contains(&k) {
+                0.001
+            } else {
+                1.0
+            };
+            for j in 0..sps {
+                let n = (k * sps + j) as f64;
+                let ph = TAU * df * n / 8000.0 + 0.3 + q * TAU / 4.0 + TAU / 8.0;
+                sig.push(Complex32::from_polar(amp, ph as f32));
+            }
+        }
+        let a_end = a_syms * sps;
+        let gap_end = (a_syms + gap_syms) * sps;
+        let run = |from_abs: usize| {
+            let mut s = SymbolSync::new(&p, 8000.0, 0.0);
+            s.push(&sig[..a_end]);
+            assert!(s.base > 0, "the buffer was drained");
+            assert!(s.afc_offset.is_some_and(|d| (d - df).abs() < 0.5));
+            let have = s.base + s.buf.len();
+            s.buf.extend_from_slice(&sig[have..]);
+            s.rerun_afc(from_abs);
+            (s.afc_offset.unwrap(), s.theta)
+        };
+        let (d1, th1) = run(a_end);
+        let (d2, th2) = run(gap_end);
+        assert!((d1 - df).abs() < 0.1 && (d1 - d2).abs() < 1e-9, "{d1} {d2}");
+        let q = TAU / 4.0;
+        let e = ((th1 - th2) / q).round() * q - (th1 - th2);
+        assert!(
+            e.abs() < 1e-6,
+            "phase from the gap {th1}, from the burst {th2}"
+        );
+    }
+
+    /// #27: the auto carrier range stays inside the first false-lock point Br/M, never under
+    /// the AFC's search range and never over Br/4.
+    #[test]
+    fn auto_carrier_range_per_constellation() {
+        use ConstellationKind as K;
+        let r = auto_carrier_range;
+        assert_eq!(r(K::Psk, 2), 0.25);
+        assert!((r(K::Psk, 4) - 0.225).abs() < 1e-12);
+        assert!((r(K::Psk, 8) - 0.1125).abs() < 1e-12);
+        assert_eq!(r(K::Psk, 16), AFC_RANGE);
+        for n in 1..=MAX_N_ARY {
+            let a = r(K::Psk, n);
+            assert!((AFC_RANGE..=AUTO_CARRIER_RANGE).contains(&a), "{n}: {a}");
+            if (2..=8).contains(&n) {
+                assert!(a < 1.0 / f64::from(n), "{n}: {a}");
+            }
+        }
+        for k in ConstellationKind::ALL.into_iter().filter(|k| k.is_qam()) {
+            assert!((r(k, 16) - 0.225).abs() < 1e-12, "{k:?}");
+        }
+        let p = DemodParams {
+            br: 2400.0,
+            n_ary: 8,
+            ..DemodParams::default()
+        };
+        assert!((p.carrier_range_hz() - 270.0).abs() < 1e-9);
+    }
+
+    /// A single line dominates; two lines of equal strength (not one comb spacing apart) make
+    /// it ambiguous; a comb member (`comb` apart) does not count against it.
+    #[test]
+    fn line_dominance() {
+        let sr = 8000.0;
+        let n = 4096;
+        let tone = |f: f64, a: f32| -> Vec<Complex32> {
+            (0..n)
+                .map(|i| Complex32::from_polar(a, (TAU * f * i as f64 / sr) as f32))
+                .collect()
+        };
+        let noise = |k: usize| {
+            let mut x: u64 = 0x2545_F491_4F6C_DD1D ^ k as u64;
+            (0..n)
+                .map(move |_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.5
+                })
+                .collect::<Vec<f32>>()
+        };
+        let mix = |parts: &[Vec<Complex32>]| -> Vec<Complex32> {
+            let (a, b) = (noise(1), noise(2));
+            (0..n)
+                .map(|i| parts.iter().map(|p| p[i]).sum::<Complex32>() + Complex32::new(a[i], b[i]))
+                .collect()
+        };
+        let dom = |w: &[Complex32], comb: f64| {
+            line_dominates(w, sr, 100.0, (-400.0, 400.0), comb, 0.0, AFC_DOMINANCE)
+        };
+        assert!(dom(&mix(&[tone(100.0, 0.3)]), 0.0));
+        assert!(!dom(&mix(&[tone(100.0, 0.3), tone(-250.0, 0.3)]), 0.0));
+        // The second line one comb spacing (300 Hz) away is a comb member.
+        let comb = mix(&[tone(100.0, 0.3), tone(-200.0, 0.3)]);
+        assert!(dom(&comb, 300.0));
+        assert!(!dom(&comb, 0.0));
+        // A guard of 400 Hz covers the second line (a drifting line's spread).
+        assert!(line_dominates(
+            &comb,
+            sr,
+            100.0,
+            (-400.0, 400.0),
+            0.0,
+            400.0,
+            AFC_DOMINANCE
+        ));
+    }
+
     #[test]
     fn histogram_wraps_and_finds_peaks() {
         let mut a = Vec::new();
@@ -3387,7 +4200,9 @@ mod tests {
         let c = Constellation::new(ConstellationKind::Qam32, 4);
         let mut old_said_locked = 0;
         for (name, s) in [("echo", &echo), ("wander", &wander)] {
-            for pll in [PllSpeed::Medium, PllSpeed::Fast] {
+            // At 9600 Bd Fast is capped (#27: B_n·T 0.02, twice Medium's); Hard is the
+            // B_n·T 0.04 loop Fast was.
+            for pll in [PllSpeed::Medium, PllSpeed::Fast, PllSpeed::Hard] {
                 let dp = qam32_params(pll);
                 let r = demodulate(s, &Selection::default(), &dp, &sa_dsp::no_progress).unwrap();
                 let st = r.stats;

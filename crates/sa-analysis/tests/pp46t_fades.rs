@@ -632,16 +632,14 @@ fn channel_change_after_a_long_noise_gap_is_learned() {
 /// with and without a 2000-symbol noise lead-in (25 dB under the burst): the measured offset
 /// within 1 Hz of 0 (through [`minphase`] without a lead-in: −0.006 Hz).
 ///
-/// BUG (found by the tester in c45c1be; the AFC is not the equalizer's code, but since
-/// c45c1be its result replaces the carrier on every burst after a long noise gap): the AFC
-/// measures −78.2 Hz (lead-in, equalizer off: −75.1 Hz); the output then never locks (block
-/// MER 7 dB with the equalizer, 5 dB without it).
-///
-/// Ignored: a pre-existing AFC bug (`run_afc` / `comb_centre`), with or without the
-/// equalizer and without a gap; a separate task. The equalizer's re-measure no longer takes
-/// this wrong carrier (its X^M line is weaker than at the one in use).
+/// Was a bug (found by the tester in c45c1be): the AFC measured −78.2 Hz (lead-in, equalizer
+/// off: −75.1 Hz); the output then never locked (block MER 7 dB with the equalizer, 5 dB
+/// without it). Root cause (GitHub #27): no X^4 line passed Measurement of Freq on the first
+/// 512 symbols, and the strict CFAR fallback took a peak of the channel's coloured X^4
+/// self-noise 313 Hz from the line; the lead-in variant measured the lead-in with the first
+/// burst symbols at its end. Fixed by the dominance test of the fallback lines and the AFC
+/// on the burst after a lead-in.
 #[test]
-#[ignore = "KNOWN: AFC picks a wrong comb member through this channel; separate task"]
 fn afc_measures_the_carrier_through_the_second_channel() {
     let mut fails = Vec::new();
     for lead in [0usize, 2000] {

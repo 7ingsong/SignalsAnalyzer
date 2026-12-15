@@ -993,10 +993,64 @@ Toolbar 14 (⌘P), needs V × H; several PhasePlane windows can be open.
 **Settings.** Mode *Spectrum* or *Phase plane*. Br, Carrier and n-Ary are bound to the Params
 bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-DQPSK, or
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
-PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
+PLL Slow / Medium / Quick / Hard; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
 A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
 n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
+
+**PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
+carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
+0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
+frequency change (a swing of ±40 Hz at 3 Hz on QPSK at 1000 Bd, where Quick slips) but
+passes the most noise into the phase: on a steady signal its clusters are wider than
+Medium's. The bandwidths scale with Br; SA's are per sample, a fixed width in Hz (its Hard
+is about 85 Hz wide), so Hard's carrier loop is at most 100 Hz wide and Quick's narrows to
+at most 50 Hz once the carrier has locked (Quick's acquisition keeps the full width and
+pull-in range for up to 16 384 symbols, then goes back to its start carrier; a burst
+10 dB over a noise lead-in starts a new acquisition; from 1250 / 625 Bd up), but never
+under twice the next narrower speed's.
+
+*Trade-off at high Br:* with an unknown carrier (Range, Hz = auto), Quick and Hard search
+widely during the first seconds of a record or a burst (6.8 s at 2400 Bd), so the tracked
+carrier can swing by up to the carrier range before it locks or is pulled back. When the
+carrier is known, enter **Range, Hz**: the wide acquisition is skipped, the capped loops run
+from the first symbol, and an unlocked loop (AFC on, PSK) more than half the range off
+drifts back towards the entered carrier without waiting for a first lock: the carrier stays
+within about half the range from the start (a synthetic 8-PSK HF modem at 2400 Bd without
+the equalizer, never locked: Quick within 11 / 22 Hz with Range 20 / 60 Hz, instead of
+165 Hz in its first seconds). Only a pull-in within half the range is free: enter about
+twice the uncertainty of the carrier (8-PSK through multipath at 2400 Bd, Quick with the
+equalizer, carrier +40 Hz: Range 60 Hz does not lock, Range 100 Hz locks).
+
+**Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
+the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed
+HF modem the X^N spectrum can show several lines of comparable strength: when no line clearly
+dominates, the AFC keeps the entered carrier rather than guess; after a noise lead-in it
+measures the burst, not the noise ahead of it. Neither the AFC nor the carrier loop moves the
+carrier more than the **carrier range** from the entered value: **Range, Hz** in the PLL
+group (0 = auto), `sa demod --carrier-range HZ`, screenshot `--demod carrier_range=HZ`, kept
+in sessions; when the carrier is known, enter about twice the uncertainty of the carrier (a pull-in within half the range is free);
+an entered range also skips Quick's wide acquisition, see above. Auto keeps the carrier
+inside the first point where a decision-directed loop can lock falsely, Br/M (the
+constellation then turns by a whole symbol step per symbol): 0.9·Br/M, at most Br/4 (BPSK)
+and at least 0.1·Br (PSK-16 and up); the AFC searches the same range; QAM, symmetric under a
+quarter turn, as QPSK (0.225·Br). For 8-PSK at 2400 Bd that is ±270 Hz. With the AFC on,
+a PSK loop that has locked and then stays clearly unlocked for about a thousand symbols (a
+fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of wandering;
+a locked loop and an acquisition (until the first lock after Start or an equalizer
+restart: a pull-in from a carrier error) are not touched.
+
+*How far the AFC measures* (measured on generated records at 600…2400 Bd, RRC 0.35, 10 and
+25 dB): on a clean signal QPSK and QAM are measured right in most records up to about
+0.20·Br; at 0.20…0.22·Br about 1 record in 10 still takes a comb sideline Br/4 from the
+carrier (8-PSK: up to about 0.1·Br; BPSK: up to 0.25·Br). Through multipath the AFC more
+often abstains than errs, but a channel with a deep spectral tilt and a small carrier offset
+can rarely give a Br/4 alias. Beyond the range the carrier's own X^N line falls outside the
+search and only a sideline is inside, at a false-lock point Br/N from the carrier: the AFC
+abstains where it can tell (the comb points beyond its search), but the loops start from
+the entered carrier and lock on that false point from there (QPSK at 0.24…0.3·Br: 3…8 of 8
+records reported a lock 300 Hz from the carrier). The lock indicators cannot tell such a
+lock from a true one. Enter a carrier within the range above (the X^N view shows the line).
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1846,8 +1900,16 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 ## Known limitations
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
-* **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
-  Quick.
+* **PLL Quick / Hard at high Br with an unknown carrier** search widely during the
+  acquisition window (16 384 symbols, 6.8 s at 2400 Bd): on a record that cannot lock (heavy
+  ISI without the equalizer) the carrier wanders up to the carrier range, then it goes back to
+  the start carrier and is held near it. When the carrier is known, enter **Range, Hz**
+  (about twice the uncertainty of the carrier; a pull-in within half the range is free): the
+  loop is then held near the carrier from the first symbol.
+* **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are
+  capped at 50 and 100 Hz once locked, but at 2400 Bd Quick is still wider than SA's Quick and its
+  tracked carrier swings by several Hz even when locked (Medium about ±1.5 Hz). Use Medium
+  for carrier readings.
 * **Double-click** in a plot hides that window's markers (a second one brings them back)
   instead of SA's "combine markers".
 * The WF window has no time scale, so dragging on a scale (both markers at once) is only in the

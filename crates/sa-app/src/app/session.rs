@@ -1441,6 +1441,28 @@ mod tests {
         assert!(a.errors.is_empty(), "{:?}", a.errors);
     }
 
+    /// GitHub #27: PLL Hard and the carrier range of a PhasePlane window come back from a
+    /// session.
+    #[test]
+    fn session_keeps_pll_hard_and_the_carrier_range() {
+        use sa_analysis::phaseplane::PllSpeed;
+        let d = tmp("pllhard");
+        let (mut a, _) = chain(&d);
+        let pp = a.phaseplanes.last_mut().unwrap();
+        pp.params.pll = PllSpeed::Hard;
+        pp.params.carrier_range = 12.5;
+        let file = d.join("s.sasession");
+        save(&mut a, &file);
+        let mut b = app();
+        b.open_session(file);
+        pump(&mut b, "restore", |b| !b.phaseplanes.is_empty());
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let p = &b.phaseplanes[0].params;
+        assert_eq!(p.pll, PllSpeed::Hard);
+        assert_eq!(p.carrier_range, 12.5);
+        assert_eq!(*p, a.phaseplanes[0].params);
+    }
+
     /// E-5 round trip: the replayed documents are sample-identical, markers, parameters,
     /// sonogram settings, the PhasePlane window, Br and the closed history node come back.
     #[test]

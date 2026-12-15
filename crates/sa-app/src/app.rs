@@ -2346,6 +2346,12 @@ impl SaApp {
                     }
                 }
                 "rrc" => w.params.rrc = num.filter(|a| *a > 0.0),
+                // GitHub #27: the carrier range, Hz (0 = auto).
+                "carrier_range" => {
+                    if let Some(r) = num.filter(|r| r.is_finite() && *r >= 0.0) {
+                        w.params.carrier_range = r;
+                    }
+                }
                 "clock" => w.params.clock_recovery = v != "0" && v != "off",
                 // The adaptive equalizer (P-46).
                 "eq" => {

@@ -249,9 +249,15 @@ sa demod qam mp.wav --fc 1800 --br 1200 --qam 16 --isd mode=am
 window "(q)" signal).
 
 `sa demod psk|qam` options: `--fc`, `--br`, `--n-ary` (1 = carrier PLL off), `--qam
-16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast`, `--no-clock`, `--clock-phase`,
-`--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`, `--pi4-dqpsk`,
+16|32|64`, `--rrc ALPHA|off`, `--pll slow|medium|fast|hard`, `--no-clock`, `--clock-phase`,
+`--phase` (exact phase tune, degrees), `--offset off|on|auto` (OQPSK), `--no-afc`,
+`--carrier-range HZ` (the AFC and the PLL stay within ±HZ of `--fc`; 0 = auto: 0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4), `--pi4-dqpsk`,
 `--differential`, `--swap-iq`, `--bits FILE` with `--bits-format bin|bytes|hex|symbols`.
+At high Br the carrier loop of `--pll fast` narrows to at most 50 Hz once it has locked (or
+after 16384 symbols without a lock, back at the start carrier); `--pll hard` is at most 100 Hz.
+With `--carrier-range HZ` > 0 (the carrier is known) the wide acquisition is skipped: the
+capped loop runs from the first symbol and, unlocked and more than half the range off, drifts
+back towards `--fc` (AFC on, PSK): enter about twice the uncertainty of the carrier (a pull-in within half the range is free).
 `--f LO:HI` filters the band first (Filter, on the `--t` fragment only) — the same as `sa op
 filter` followed by `sa demod`:
 

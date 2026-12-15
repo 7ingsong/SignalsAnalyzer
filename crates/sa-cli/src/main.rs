@@ -228,7 +228,7 @@ struct DemodArgs {
     /// Matched RRC roll-off α, or "off".
     #[arg(long, default_value = "0.35")]
     rrc: String,
-    /// PLL speed: slow, medium, fast. The app's PhasePlane opens with Fast (SA's Quick):
+    /// PLL speed: slow, medium, fast (SA's quick), hard. The app's PhasePlane opens with Fast (SA's Quick):
     /// give `--pll fast` to reproduce its result (the loops differ, e.g. the tracked carrier).
     #[arg(long, default_value = "medium")]
     pll: String,
@@ -247,6 +247,10 @@ struct DemodArgs {
     /// Switch the coarse carrier acquisition (AFC) off.
     #[arg(long)]
     no_afc: bool,
+    /// Carrier range, Hz (GitHub #27): neither the AFC nor the carrier PLL moves the carrier
+    /// more than this from --fc. 0 = auto (0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4).
+    #[arg(long, value_name = "HZ", default_value_t = 0.0)]
+    carrier_range: f64,
     /// V markers: time interval A:B in seconds.
     #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     time: Option<(f64, f64)>,
@@ -1820,7 +1824,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         ),
     };
     let pll = PllSpeed::parse(&a.pll)
-        .with_context(|| format!("bad --pll '{}' (slow, medium, fast)", a.pll))?;
+        .with_context(|| format!("bad --pll '{}' (slow, medium, fast, hard)", a.pll))?;
     let offset = match a.offset.to_ascii_lowercase().as_str() {
         "off" => OffsetMode::Off,
         "on" | "oqpsk" => OffsetMode::On,
@@ -1845,6 +1849,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         phase_offset_deg: a.phase,
         offset,
         afc: !a.no_afc,
+        carrier_range: a.carrier_range,
         trajectory_symbols: 0,
         eq: phaseplane::EqParams {
             enabled: a.eq,

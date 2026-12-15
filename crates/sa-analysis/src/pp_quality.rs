@@ -60,7 +60,7 @@ pub const MIN_BLOCK_SYMBOLS: usize = 256;
 /// 512 symbols); the slower loops get longer ones ([`lead_symbols`]).
 pub const LEAD_SYMBOLS: usize = 512;
 
-/// Symbols of the lead-in before a block for a PLL speed: 512 (Fast), 1024 (Medium), 2048
+/// Symbols of the lead-in before a block for a PLL speed: 512 (Fast, Hard), 1024 (Medium), 2048
 /// (Slow). Over the lead-in the loops shift gear from Fast to the entered speed (Fast for
 /// the first half, then their bandwidths narrow geometrically,
 /// [`SymbolSync::set_fast_until`]), so the slower loops acquire as fast as PLL Fast and have
@@ -71,7 +71,7 @@ pub const LEAD_SYMBOLS: usize = 512;
 /// [`SymbolSync::set_fast_until`]: crate::phaseplane::SymbolSync::set_fast_until
 pub fn lead_symbols(pll: PllSpeed) -> usize {
     match pll {
-        PllSpeed::Fast => LEAD_SYMBOLS,
+        PllSpeed::Fast | PllSpeed::Hard => LEAD_SYMBOLS,
         PllSpeed::Medium => 2 * LEAD_SYMBOLS,
         PllSpeed::Slow => 4 * LEAD_SYMBOLS,
     }

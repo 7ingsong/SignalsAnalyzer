@@ -26,7 +26,7 @@
 //! commits; while a `Start` run goes they follow the demodulator's carrier PLL and clock loop,
 //! see below) / `n-Ary` (1…32, plus the QAM / π/4-DQPSK constellations) / `Synch BR` /
 //! `NonStop` / `RRC filter` + α / `Equalizer` with `Taps` and `μ` (P-46, [`eq_ui`]) │ `PLL`
-//! Slow / Medium / Quick (SA 6.2.6.3's undocumented `Hard` is not offered), `AutoReset`,
+//! Slow / Medium / Quick / Hard with `Range, Hz` (the carrier range, #27), `AutoReset`,
 //! `Transitions`, `Life`, `Diff` 0–3, `More ▾` (AFC, offset mode); then S/N with `Offset mode
 //! detected`, `Angles`, `Vectors of dem`, `Output Dem as` + format, the sliders `Trimming` /
 //! `Delay` (clock phase) / `Points...` / `Contrast` / `Speed` (P-40), progress with the position of
@@ -2368,10 +2368,8 @@ impl PhasePlaneWin {
                     });
                     ui.vertical(|ui| {
                         group(ui, "PLL", |ui| {
-                            // SA 6.2.6.3 also shows a fourth button, `Hard`; the help never
-                            // describes it (fix6: help items 11/25/29/40/276/279/289 and the
-                            // 6.2.6.x update notes), so it is not offered rather than shown
-                            // as a dead control.
+                            // SA 6.2.6.3's fourth button, `Hard` (undocumented in SA's help;
+                            // described by a user, GitHub #27): the widest loop.
                             for (s, l, tip) in [
                                 (
                                     PllSpeed::Slow,
@@ -2389,13 +2387,22 @@ impl PhasePlaneWin {
                                 (
                                     PllSpeed::Fast,
                                     "Quick",
-                                    "Wide loops (carrier B_n·T 0.04, clock 0.01): fast \
-                                     acquisition, follows Doppler; noisier estimates",
+                                    "Wide loops (carrier B_n·T 0.04, at most 50 Hz once \
+                                     locked; clock 0.01): fast acquisition, follows \
+                                     Doppler; noisier estimates",
+                                ),
+                                (
+                                    PllSpeed::Hard,
+                                    "Hard",
+                                    "Widest loops (carrier B_n·T 0.16, 4× Quick as in SA, at \
+                                     most 100 Hz; clock 0.02): follows a fast frequency \
+                                     drift but passes the most noise into the phase",
                                 ),
                             ] {
                                 ui.radio_value(&mut self.params.pll, s, l)
                                     .on_hover_text(tip);
                             }
+                            self.carrier_range_ui(ui);
                         })
                         .on_hover_text(
                             "Time constant of the carrier PLL, the clock loop and the AGC. The \
@@ -2519,6 +2526,37 @@ impl PhasePlaneWin {
             })
             .response
             .on_hover_text("n-Ary 1…32 (1 = carrier PLL off); QAM / π/4-DQPSK below (P-10, P-25)");
+    }
+
+    /// `Range, Hz` of the PLL group: the carrier range (#27), 0 = auto.
+    fn carrier_range_ui(&mut self, ui: &mut egui::Ui) {
+        let auto =
+            phaseplane::auto_carrier_range(self.params.kind, self.params.n_ary) * self.params.br;
+        ui.horizontal(|ui| {
+            ui.label("Range, Hz");
+            ui.add(
+                egui::DragValue::new(&mut self.params.carrier_range)
+                    .range(0.0..=1.0e6)
+                    .speed(1.0)
+                    .max_decimals(1)
+                    .custom_formatter(|v, _| {
+                        if v > 0.0 {
+                            format!("{v:.1}")
+                        } else {
+                            "auto".to_owned()
+                        }
+                    }),
+            )
+            .on_hover_text(format!(
+                "Carrier range: neither the AFC nor the carrier PLL moves the carrier more \
+                 than this from the entered value; a PSK loop that locked and then stays \
+                 unlocked drifts back towards the AFC's carrier. An entered range (the \
+                 carrier is known) keeps Quick / Hard narrow from the start instead of a wide \
+                 search: enter about twice the uncertainty of the carrier (a pull-in within \
+                 half the range is free). 0 = auto: inside the first false-lock point Br/M \
+                 (here ±{auto:.1} Hz)"
+            ));
+        });
     }
 
     /// S/N, Angles, Vectors of dem, Output Dem as, the four sliders, progress.
@@ -3078,6 +3116,39 @@ mod tests {
         let img = density_image(&[Complex32::new(5.0, 0.0)], 1.0, 8, 1.0);
         assert!(img.pixels.iter().all(|c| c.a() == 0));
         assert_eq!(Display::parse("eye"), Some(Display::Eye));
+    }
+
+    /// #27: the PLL group shows `Range, Hz` (the carrier range) with "auto" for 0.
+    #[test]
+    fn pll_group_shows_the_carrier_range() {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let p = SignalParams::default();
+        let mut sh = Shared::default();
+        sh.set_br(1200.0);
+        sh.set_sc(1800.0);
+        let mut w = PhasePlaneWin::new(1, DocId(1), "t".into(), Selection::default(), &p, &sh, 0.0);
+        let shown = |w: &mut PhasePlaneWin| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let _ = w.ui(ui, &p, &[]);
+            });
+            out.textures_delta.clear();
+            let mut t = Vec::new();
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut t));
+            t
+        };
+        let t = shown(&mut w);
+        assert!(t.iter().any(|s| s == "Range, Hz"), "{t:?}");
+        assert!(t.iter().any(|s| s == "auto"), "{t:?}");
+        w.params.carrier_range = 25.0;
+        let t = shown(&mut w);
+        assert!(t.iter().any(|s| s == "25.0"), "{t:?}");
     }
 
     /// Carrier and BR come from Sc / Br at open; later measurements do not move them.
