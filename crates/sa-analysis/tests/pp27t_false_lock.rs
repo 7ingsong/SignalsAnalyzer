@@ -67,3 +67,49 @@ fn hard_qam16_beyond_the_afc_search() {
     let fails = check(&cases, &PllSpeed::ALL);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// #27 review: QPSK at 1200 Bd with the carrier near the edge of the AFC's search
+/// (0.2…0.225·Br): the X^4 sideline `4·Δf − Br` inside the search is the false point
+/// `Δf − Br/4`, and the prior of the comb pick (centred on the entered carrier) took it —
+/// Medium reported a lock 300 Hz off (+240 Hz 8 dB → −60 Hz; +250 Hz 20 dB → −50 Hz;
+/// +265 Hz 8 / 20 dB → −35 Hz). Now the strongest line, confirmed by the decision-free coarse
+/// estimate, is taken. Every speed: the true carrier, or not locked.
+#[test]
+fn qpsk_near_the_edge_of_the_afc_search() {
+    let cases: [Case; 4] = [
+        (
+            "QPSK 1200 Bd +240 Hz 8 dB",
+            Mod::Qpsk,
+            1200.0,
+            240.0,
+            21,
+            8.0,
+        ),
+        (
+            "QPSK 1200 Bd +250 Hz 20 dB",
+            Mod::Qpsk,
+            1200.0,
+            250.0,
+            21,
+            20.0,
+        ),
+        (
+            "QPSK 1200 Bd +265 Hz 8 dB",
+            Mod::Qpsk,
+            1200.0,
+            265.0,
+            21,
+            8.0,
+        ),
+        (
+            "QPSK 1200 Bd +265 Hz 20 dB",
+            Mod::Qpsk,
+            1200.0,
+            265.0,
+            21,
+            20.0,
+        ),
+    ];
+    let fails = check(&cases, &PllSpeed::ALL);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

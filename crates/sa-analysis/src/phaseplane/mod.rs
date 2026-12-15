@@ -15,7 +15,10 @@
 //!    of `x^M/|x|^(M−1)` (M = n-Ary for PSK, 4 for QAM) within ±M·R·Br is measured with
 //!    `sa_dsp::measure::tone`, R the auto carrier range of that symmetry (0.225 for QPSK and
 //!    QAM, 0.25 for BPSK, 0.1125 for 8-PSK, 0.1 from PSK-16; GitHub #27: a carrier the loops
-//!    may reach is measured, not left to a wide loop that can land on a false-lock point). Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost
+//!    may reach is measured, not left to a wide loop that can land on a false-lock point).
+//!    A comb member inside the search confirmed by the coarse estimate is taken without the
+//!    comb pick; when the comb points beyond the search the AFC abstains. Because X^M of a
+//!    shaped PSK has a comb `M·Fc + k·Br` (almost
 //!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
 //!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
@@ -865,6 +868,14 @@ pub const AFC_LN_PFA_STRICT: f64 = 9.0;
 pub const AFC_LN_PFA_LOOSE: f64 = 4.6;
 /// Carrier drift (fraction of Br) allowed between the two blocks of the loose test.
 pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
+
+/// Largest distance (fraction of the comb spacing Br/M, in carrier units) between a member
+/// of the AFC's X^M comb (inside the search, within 10 dB of the strongest line) and the
+/// decision-free coarse estimate for the member to be taken without the comb pick
+/// ([`comb_centre`]) (#27). QPSK at 1200 Bd, carrier +210…+265 Hz at 8 and
+/// 20 dB: the coarse estimate is 7…36 Hz under the line (the matched filter centred on the
+/// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
+pub const AFC_CONFIRM_SPACING: f64 = 0.25;
 
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
 pub const AFC_PRIOR: f64 = 0.05;
@@ -1849,33 +1860,40 @@ impl SymbolSync {
             };
             (c / mf).abs() <= lim
         };
-        let centre = comb_centre(
-            &w,
-            self.out_rate,
-            t.freq,
-            br,
-            mf,
-            coarse,
-            sigma,
-            Some(AFC_PRIOR * br),
-            allowed,
-        );
-        let f = if (centre - t.freq).abs() > 1e-9 {
-            // Refine near the chosen centre.
-            sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)
-                .map_or(centre, |x| x.freq)
-        } else {
-            t.freq
-        };
+        // #27: a comb member of the line (within 10 dB of it, inside the search) confirmed by
+        // the decision-free coarse estimate (within a quarter of the member spacing Br/M) is
+        // the carrier; the prior centred on the entered carrier would otherwise pick the
+        // sideline `M·Δf − Br` near the edge of the search (QPSK at 1200 Bd, +250 Hz at 20 dB:
+        // line +250.0 Hz, coarse +227.6 Hz, the prior took −50.0 Hz, where Medium reported a
+        // lock; another record: the sideline the stronger line, 0.0776 vs 0.0774). Through
+        // multipath the coarse estimate is biased by up to ≈ Br/M (QPSK at 1000 Bd: −233…−278 Hz
+        // with the carrier at 0 or +20 Hz) and confirms no member inside the search: the comb
+        // pick decides as before.
+        let a_line = dtft(&w, self.out_rate, t.freq).norm();
+        let near = (-3..=3)
+            .map(|j| t.freq + f64::from(j) * br)
+            .filter(|&c| {
+                c.abs() < 0.5 * self.out_rate
+                    && (c / mf - coarse).abs() <= AFC_CONFIRM_SPACING * br / mf
+                    && dtft(&w, self.out_rate, c).norm() * COMB_CLEAR_RATIO >= a_line
+            })
+            .min_by(|x, y| (x / mf - coarse).abs().total_cmp(&(y / mf - coarse).abs()));
         // #27: a carrier beyond the search: its line lies outside, a sideline `M·Δf ∓ Br`
-        // inside, which is the false-lock point `Δf ∓ Br/M`. When the decision-free coarse
-        // estimate is beyond the search too and the comb pick without the search bound and the
-        // prior lands there, within the coarse estimate's σ, the AFC abstains. QPSK at
-        // 1200 Bd, +405 Hz: coarse +402.8 Hz (σ 13.3 Hz), free pick +405.0 Hz, the bounded
-        // pick +105.0 Hz (where Slow locked); 8-PSK at 2400 Bd, +405 Hz: 404.4 / 405.0 Hz
-        // (σ 26.5 Hz). Through multipath the coarse estimate is biased (QPSK at 1000 Bd through
-        // a 3-path channel: −233…−278 Hz with the carrier at 0 or +20 Hz), but it lands
-        // 1.5…2.6σ from the comb member: the AFC keeps the bounded pick.
+        // inside, which is the false-lock point `Δf ∓ Br/M`, and the decision-directed loops
+        // lock on it from the entered carrier (QPSK at 1200 Bd: +285 Hz → −15 Hz; +405 Hz →
+        // +105 Hz). When the decision-free coarse estimate is beyond the search too and the
+        // comb pick without the search bound and the prior (coarse estimate and line
+        // amplitudes) lands there, within the coarse estimate's σ, the AFC abstains. QPSK at
+        // 1200 Bd, +405 Hz: coarse
+        // +402.8 Hz (σ 13.3 Hz), free pick +405.0 Hz; 8-PSK at 2400 Bd, +405 Hz: 404.4 / 405.0 Hz
+        // (σ 26.5 Hz). Through multipath the coarse estimate is biased by up to ≈ Br/M and can
+        // sit on the member beyond (QPSK at 1000 Bd through a non-minimum-phase channel: coarse
+        // −254.2 Hz, member −250.0 Hz, 0.4σ; a STANAG 4285 recording: +274.2 / +300.1 Hz, 1.0σ),
+        // where the free pick lands on it too although the stronger line is inside (0.0471 vs
+        // 0.0369; 0.0005 vs 0.0002). The abstention is harmless there (the loops start from the
+        // entered carrier, which is right), but no lock may be vetoed on this evidence: at a
+        // false point the line amplitudes (0.76 of the strongest at +285 Hz, 8 dB) and the
+        // distance overlap with the multipath cases.
         if coarse.abs() > search * br {
             let free = comb_centre(
                 &w,
@@ -1892,6 +1910,29 @@ impl SymbolSync {
                 return;
             }
         }
+        let confirmed = near.filter(|&c| allowed(c));
+        let centre = if let Some(c) = confirmed {
+            c
+        } else {
+            comb_centre(
+                &w,
+                self.out_rate,
+                t.freq,
+                br,
+                mf,
+                coarse,
+                sigma,
+                Some(AFC_PRIOR * br),
+                allowed,
+            )
+        };
+        let f = if (centre - t.freq).abs() > 1e-9 {
+            // Refine near the chosen centre.
+            sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)
+                .map_or(centre, |x| x.freq)
+        } else {
+            t.freq
+        };
         let acc = dtft(&w, self.out_rate, f);
         let df = f / mf;
         self.omega = TAU * df / br;
@@ -2839,7 +2880,7 @@ pub struct DemodStats {
     /// (1 = locked, ≈ 0 = noise or rotating).
     pub carrier_lock: f64,
     /// Carrier locked: `carrier_lock > 0.4`, the MER at least 3 dB above its noise baseline
-    /// ([`noise_baseline`]), the clock locked and, for QAM, resolved clusters
+    /// ([`noise_baseline`]), the clock locked, for QAM resolved clusters
     /// (`cluster ≥` [`cluster_lock_threshold`]: 0.4, QAM-64 0.3).
     pub carrier_locked: bool,
     /// Clock lock metric: error of the half-symbol-shifted samples over the error at the
