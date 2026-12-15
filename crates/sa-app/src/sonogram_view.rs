@@ -51,6 +51,7 @@ use sa_render::{BACKGROUND, LevelMap, Palette};
 use crate::color_strip::{self, ColorStrip};
 use crate::commands::Command;
 use crate::info_overlay::{self, Shared};
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::markers::{self, Drag, LinePos, Zone};
 use crate::overview::Overview;
 use crate::plot_cursor::{PlotDrag, PlotHit};
@@ -1529,7 +1530,8 @@ impl SonogramView {
     /// its place on the screen when it was fixed (only with Markers stay on screen). Returns
     /// `true` if there was a marker (the popup menu then does not open).
     /// `edge`: an off-screen fixed marker is hit at its edge mark (drawn in the plot only, not
-    /// in the Waveform strip).
+    /// in the Waveform strip). `pick`: the pick distance (a marker's ▼ triangle is wider than
+    /// its line, U-34).
     fn toggle_fixed_at(
         &mut self,
         ctx: &egui::Context,
@@ -1537,6 +1539,7 @@ impl SonogramView {
         sel: &mut Selection,
         x: f32,
         edge: bool,
+        pick: f32,
     ) -> bool {
         let Some((s, e)) = sel.time else {
             return false;
@@ -1555,7 +1558,7 @@ impl SonogramView {
                 };
                 (m, (mx - x).abs())
             })
-            .filter(|(_, d)| *d <= markers::PICK_PX)
+            .filter(|(_, d)| *d <= pick)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(m, _)| m)
         else {
@@ -1656,7 +1659,19 @@ impl SonogramView {
                     self.labels.remove(k);
                     self.label_rects.clear();
                 }
-                None if self.toggle_fixed_at(ui.ctx(), plot, sel, p.x, true) => {}
+                // On a ▼ triangle (the top band) its whole width hits the marker (U-34).
+                None if self.toggle_fixed_at(
+                    ui.ctx(),
+                    plot,
+                    sel,
+                    p.x,
+                    true,
+                    if p.y <= plot.top() + SONO_TRIS.0.band() {
+                        SONO_TRIS.0.pick()
+                    } else {
+                        markers::PICK_PX
+                    },
+                ) => {}
                 None => self.menu = Some(p),
             }
         }
@@ -1669,7 +1684,7 @@ impl SonogramView {
         if tresp.secondary_clicked()
             && let Some(p) = tresp.interact_pointer_pos()
         {
-            self.toggle_fixed_at(ui.ctx(), plot, sel, p.x, true);
+            self.toggle_fixed_at(ui.ctx(), plot, sel, p.x, true, markers::PICK_PX);
         }
 
         // Hover: cursor readout and marker pick cursor.
@@ -1697,27 +1712,43 @@ impl SonogramView {
                 r.push_str(&format!("   (X^{n} of {})", fmt_hz(real, HZ_DEC)));
             }
         }
+        // Pick distance of a marker at `p`: on a scale outside the plot its place on the
+        // scale, in the plot's edge bands its triangle (U-34: the whole drawn triangle).
+        let pick_v = |p: Pos2| {
+            if plot.contains(p) {
+                SONO_TRIS.0.pick()
+            } else {
+                markers::PICK_PX
+            }
+        };
+        let pick_h = |p: Pos2| {
+            if plot.contains(p) {
+                SONO_TRIS.1.pick()
+            } else {
+                markers::PICK_PX
+            }
+        };
         // Scales (U-5): the marker under a press on a scale (drag start below).
         let scale_hit = |zone: Zone, p: Pos2| match zone {
-            Zone::TimeAxis => markers::scale_hit(lines.v, p.x, markers::PICK_PX),
-            _ => markers::scale_hit(lines.h, p.y, markers::PICK_PX),
+            Zone::TimeAxis => markers::scale_hit(lines.v, p.x, pick_v(p)),
+            _ => markers::scale_hit(lines.h, p.y, pick_h(p)),
         };
         // Cursor (U-14, `plot_cursor`): the same hit rules as the drag start below.
         let fixed_x = self
             .fixed_v
             .map(|f| fixed_edge_x(plot, self.t_to_x(plot, f.0 as f64 / self.sr())));
-        let on_fixed = |x: f32| fixed_x.is_some_and(|fx| (fx - x).abs() <= markers::PICK_PX);
+        let on_fixed = |p: Pos2| fixed_x.is_some_and(|fx| (fx - p.x).abs() <= pick_v(p));
         // A scale (or the plot's top / right band): between the markers a drag moves both,
         // on one or elsewhere it moves / sets one end. With a fixed V marker the time scale
         // anchors there (the other marker follows).
         let scale_cursor = |zone: Zone, p: Pos2| match zone {
-            Zone::TimeAxis if on_fixed(p.x) => PlotHit::Locked,
+            Zone::TimeAxis if on_fixed(p) => PlotHit::Locked,
             Zone::TimeAxis if self.fixed_v.is_some() => PlotHit::VMarker,
-            Zone::TimeAxis => match markers::scale_hit(lines.v, p.x, markers::PICK_PX) {
+            Zone::TimeAxis => match markers::scale_hit(lines.v, p.x, pick_v(p)) {
                 markers::ScaleHit::Between => PlotHit::Pair,
                 _ => PlotHit::VMarker,
             },
-            _ => match markers::scale_hit(lines.h, p.y, markers::PICK_PX) {
+            _ => match markers::scale_hit(lines.h, p.y, pick_h(p)) {
                 markers::ScaleHit::Between => PlotHit::Pair,
                 _ => PlotHit::HMarker,
             },
@@ -1731,7 +1762,7 @@ impl SonogramView {
                 return PlotHit::Movable;
             }
             let plain = !mods_now.shift && !mods_now.command;
-            match edge_zone(plot, p, &lines, fixed_x).filter(|_| plain) {
+            match edge_zone(plot, p, &lines, fixed_x, SONO_TRIS).filter(|_| plain) {
                 Some(z) => scale_cursor(z, p),
                 None => PlotHit::Select,
             }
@@ -1814,7 +1845,7 @@ impl SonogramView {
                 (Zone::Plot, markers::Button::Primary)
                     if !mods.shift && !mods.command && self.label_at(p).is_none() =>
                 {
-                    edge_zone(plot, p, &lines, fixed_x).unwrap_or(Zone::Plot)
+                    edge_zone(plot, p, &lines, fixed_x, SONO_TRIS).unwrap_or(Zone::Plot)
                 }
                 _ => z,
             };
@@ -2149,6 +2180,8 @@ impl SonogramView {
         let painter = ui.painter_at(plot);
         let stroke_v = Stroke::new(1.0, V_COLOR);
         let stroke_h = Stroke::new(1.5, H_COLOR);
+        // The palette's floor (the noise under the triangles): the outline's background.
+        let bg = palette_floor(self.palette);
         if let Some((s, e)) = sel.time {
             let xs = self.t_to_x(plot, s as f64 / self.sr());
             let xe = self.t_to_x(plot, e as f64 / self.sr());
@@ -2162,16 +2195,15 @@ impl SonogramView {
                     (stroke_v, V_COLOR)
                 };
                 painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], stroke);
-                // Handle: small triangle at the top.
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        pos2(x - 5.0, plot.top()),
-                        pos2(x + 5.0, plot.top()),
-                        pos2(x, plot.top() + 8.0),
-                    ],
+                // Handle: the ▼ triangle at the top (U-34: outlined).
+                marker_tri::draw_marker_triangle(
+                    &painter,
+                    pos2(x, plot.top()),
+                    TriDir::Down,
+                    marker_tri::MARKER,
                     fill,
-                    Stroke::NONE,
-                ));
+                    bg,
+                );
                 if self.fixed_v.is_some_and(|f| f.0 == m) {
                     paint_fixed_edge(&painter, plot, x);
                 }
@@ -2186,15 +2218,14 @@ impl SonogramView {
             }
             for y in [ylo, yhi] {
                 painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], stroke_h);
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        pos2(plot.left(), y - 5.0),
-                        pos2(plot.left(), y + 5.0),
-                        pos2(plot.left() + 8.0, y),
-                    ],
+                marker_tri::draw_marker_triangle(
+                    &painter,
+                    pos2(plot.left(), y),
+                    TriDir::Right,
+                    marker_tri::MARKER,
                     H_COLOR,
-                    Stroke::NONE,
-                ));
+                    bg,
+                );
             }
         }
         if let Some(f) = self.control_hz {
@@ -3343,7 +3374,7 @@ fn image_label(range_db: f32, auto_range: bool) -> String {
 }
 
 /// Inset of the edge mark of a fixed marker that is off screen (U-13).
-pub(crate) const FIXED_EDGE_INSET: f32 = 4.0;
+pub(crate) const FIXED_EDGE_INSET: f32 = 0.5 * marker_tri::EDGE_MARK.depth + marker_tri::OUTLINE_PX;
 
 /// Screen x of a fixed V marker at `x` (U-13): off screen it is shown (and right-clicked to
 /// free it) as a red mark just inside the nearer edge of `plot`.
@@ -3357,34 +3388,43 @@ pub(crate) fn fixed_edge_x(plot: Rect, x: f32) -> f32 {
     }
 }
 
-/// The red edge mark of a fixed V marker that is off screen at `x` (U-13): a small triangle
-/// at the top of `rect` pointing out of the window towards the marker.
+/// The red edge mark of a fixed V marker that is off screen at `x` (U-13): a triangle
+/// ([`marker_tri::EDGE_MARK`], outlined on all sides, U-34) at the top of `rect` pointing out
+/// of the window towards the marker; its centre is at [`fixed_edge_x`].
 pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
     if !(x < rect.left() || x > rect.right()) {
         return;
     }
     let left = x < rect.left();
     let ex = fixed_edge_x(rect, x);
-    let (tip, base) = if left {
-        (ex - FIXED_EDGE_INSET, ex + 4.0)
+    let s = marker_tri::EDGE_MARK;
+    let (base, dir) = if left {
+        (ex + 0.5 * s.depth, TriDir::Left)
     } else {
-        (ex + FIXED_EDGE_INSET, ex - 4.0)
+        (ex - 0.5 * s.depth, TriDir::Right)
     };
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(base, rect.top()),
-            pos2(tip, rect.top() + 6.0),
-            pos2(base, rect.top() + 12.0),
-        ],
+    marker_tri::draw_closed_triangle(
+        painter,
+        pos2(base, rect.top() + s.half + marker_tri::OUTLINE_PX),
+        dir,
+        s,
         FIXED_COLOR,
-        Stroke::NONE,
-    ));
+        Color32::BLACK,
+    );
 }
 
-/// Width of the plot's bands that work as scales (U-5, U-13): the top band holds the V
-/// markers' ▼ triangles, the left band the H markers' ▶ triangles; the right band is a
-/// frequency scale too.
-const EDGE_BAND: f32 = 10.0;
+/// The lowest colour of `palette` (the background of a quiet sonogram / VMW raster), the
+/// background the triangles' outline colour is chosen against (U-34).
+pub(crate) fn palette_floor(palette: Palette) -> Color32 {
+    let [r, g, b, _] = palette.lut()[0];
+    Color32::from_rgb(r, g, b)
+}
+
+/// The sonogram's marker triangles (U-34): the V markers' ▼ along the top of the plot and
+/// the H markers' ▶ along its left edge — the plot's bands that work as scales (U-5, U-13)
+/// are as deep as these triangles ([`TriSize::band`]); the right band is a frequency scale
+/// too.
+pub(crate) const SONO_TRIS: (TriSize, TriSize) = (marker_tri::MARKER, marker_tri::MARKER);
 
 /// The scale a press at `p` in one of the plot's edge bands stands for (U-5, U-13: as in SA a
 /// marker is grabbed only by its triangle or on a scale). A band acts as its scale only on a
@@ -3393,24 +3433,26 @@ const EDGE_BAND: f32 = 10.0;
 /// scale, the left / right band with an H ▶ triangle → the frequency scale. Any other press,
 /// in a band too, is `None` = the plain plot (a rectangle / V / H selection, so a drag can
 /// start at the very edge). In a corner an H triangle wins unless a V triangle is there too.
+/// `(v_tri, h_tri)`: the sizes of the V and H triangles (U-34) — the depth of the bands and
+/// the pick distance of a triangle ([`TriSize::band`], [`TriSize::pick`]).
 pub(crate) fn edge_zone(
     plot: Rect,
     p: Pos2,
     lines: &LinePos,
     fixed_x: Option<f32>,
+    (v_tri, h_tri): (TriSize, TriSize),
 ) -> Option<Zone> {
     if !plot.contains(p) {
         return None;
     }
-    let top = p.y <= plot.top() + EDGE_BAND;
-    let side = p.x <= plot.left() + EDGE_BAND || p.x >= plot.right() - EDGE_BAND;
-    let pick = markers::PICK_PX;
+    let top = p.y <= plot.top() + v_tri.band();
+    let side = p.x <= plot.left() + h_tri.band() || p.x >= plot.right() - h_tri.band();
     // On a triangle of the axis, or strictly between its two markers (both move).
-    let v_hit = markers::scale_hit(lines.v, p.x, pick);
+    let v_hit = markers::scale_hit(lines.v, p.x, v_tri.pick());
     let on_v = matches!(v_hit, markers::ScaleHit::First | markers::ScaleHit::Second)
-        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= pick);
+        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= v_tri.pick());
     let v_grab = on_v || v_hit == markers::ScaleHit::Between;
-    let h_hit = markers::scale_hit(lines.h, p.y, pick);
+    let h_hit = markers::scale_hit(lines.h, p.y, h_tri.pick());
     let on_h = matches!(h_hit, markers::ScaleHit::First | markers::ScaleHit::Second);
     let h_grab = on_h || h_hit == markers::ScaleHit::Between;
     if top && side && on_h && !on_v {

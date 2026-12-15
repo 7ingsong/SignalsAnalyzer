@@ -506,6 +506,60 @@ fn markers_move_only_by_their_triangles() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// U-34: the doubled, outlined triangles grab over their whole drawn area — a press at the
+/// outer edge of the ▼ (its outline, beside the line) and at the bottom of the band moves
+/// that V marker alone, the outer edge of an ▶ that H marker; just past the outer edge on
+/// the outside it is a plain plot press (a new pair).
+#[test]
+fn triangles_grab_at_their_outer_edge() {
+    use crate::marker_tri::MARKER;
+    let d = tmp("tri_edge");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    // Doubled: 10 × 16 fill, ≈ 12.4 × 19.8 with the 2 pt outline.
+    assert!(MARKER.outer_half() > 12.0 && MARKER.band() >= 19.0);
+    let edge = MARKER.outer_half() - 0.5;
+    // ▼ of the right V marker at its outer edge, outside the pair (old size: 5 pt).
+    let xe = r.x_of(id, 8000);
+    let p = pos2(xe + edge, plot.top() + 1.0);
+    r.drag(p, p + egui::vec2(60.0, 0.0));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 4000, "left marker untouched");
+    assert!(e > 8000 + 300, "right marker moved by its outer edge: {e}");
+    assert_eq!(r.sel(id).freq, orig.freq);
+    // The ▼'s tip at the bottom of the band (old band: 10 pt).
+    r.settle_sel(id, orig);
+    let p = pos2(xe, plot.top() + MARKER.band() - 0.5);
+    r.drag(p, p + egui::vec2(60.0, 0.0));
+    let (s, e) = r.sel(id).time.unwrap();
+    assert_eq!(s, 4000, "left marker untouched (tip)");
+    assert!(e > 8000 + 300, "right marker moved by its tip: {e}");
+    // ▶ of the upper H marker at its outer edge (above the pair).
+    r.settle_sel(id, orig);
+    let p = pos2(plot.left() + 1.0, y_of(2000.0) - edge);
+    r.drag(p, p - egui::vec2(0.0, 60.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0, "lower H untouched");
+    assert!(hi > 2100.0, "upper H moved by its outer edge: {hi}");
+    assert_eq!(r.sel(id).time, orig.time);
+    // Just past the ▼'s outer edge on the outside: a plain press, a new pair from there.
+    r.settle_sel(id, orig);
+    let p = pos2(xe + MARKER.outer_half() + 2.0, plot.top() + 1.0);
+    r.drag(p, p + egui::vec2(100.0, 60.0));
+    let (s, _) = r.sel(id).time.unwrap();
+    assert!(s > 8000, "a new pair from the press: {s}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// U-5 / U-13: an edge band is a scale only on its axis's triangles or between its pair; any
 /// other press there is a plain plot press, so a selection can start at the very edge (t = 0,
 /// the top / right edge). The triangles and the pairs still grab in every band.

@@ -351,7 +351,7 @@ own Info state and does not change Options ▸ Info by default.
 | ⌘/Ctrl + left-drag | The same V × H rectangle |
 | Left-drag on the time scale (axis) | Between the two V markers: moves both (they stay inside the signal); on a V marker: moves only that one; elsewhere: new V markers |
 | Left-drag on the frequency scale | The same for the H markers |
-| Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (10 points each) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
+| Left-drag in the top band of the plot (the ▼ triangles of the V markers), in its left band (the ▶ triangles of the H markers) or its right band (20 points each, the depth of the triangles) | On a triangle moves that marker, between that axis's two markers moves both. Anywhere else in a band the press is a plain press in the plot (rectangle / new markers), so a selection can start at the very edge of the plot (e.g. at t = 0) |
 | Right click on a V marker (its line, its ▼ triangle or its place on the time scale) | Fixes the marker (red line and triangle; one per window; no popup). A fixed marker keeps its time while you scroll and never moves by a drag (also with Shift or ⌘): a drag on its triangle, between the triangles or on the time scale moves the other marker; a rectangle drag still sets the H markers (its V side starts at the fixed marker) and a vertical drag sets only the H markers. Right-click it again to free it. Scrolled off screen it is shown as a red mark at the window edge: right-click the mark to free it, and it returns to the place on the screen where it was fixed |
 | Double-click in the plot | **This window's** markers off; a second double-click in the same window shows them again. The same in every window with markers: sonogram and Harmonics (V/H), WF and ACF (V and H), Spectrum (Fl/Fu). Other windows keep theirs. A clear is one Undo step (⌘Z) for the V/H markers. The WF and the sonogram of one document share the markers (a clear in one is seen in the other), but each remembers what it hid and brings it back on its own double-click |
 | Double-click on a scale (time or frequency axis) | Full view (as the ✕ button) |
@@ -363,6 +363,12 @@ own Info state and does not change Options ▸ Info by default.
 | Scroll bar under the sonogram | Drag or click to move through the file |
 
 The same scheme is shown in **Help ▸ Markers and mouse**.
+
+**Marker triangles.** The ▼ / ▶ triangles of the markers (sonogram, WaveForm, ACF and
+phase-detector windows, VMW, the FSK demodulator's level markers, the red edge mark of a fixed
+marker) have a 2-point outline in the complementary colour of the triangle (black around a
+white one), so they stand out on every palette. The whole drawn triangle, outline included,
+grabs the marker: about 12 points on each side of the line and 20 points deep in the sonogram.
 
 **Markers stay on screen when scrolling** (as in SA; **Options ▸ Markers stay on screen when
 scrolling**, on by default and remembered). When you scroll the time axis — scroll bar, wheel

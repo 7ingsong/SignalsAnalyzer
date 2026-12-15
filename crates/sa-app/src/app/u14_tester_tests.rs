@@ -191,14 +191,19 @@ fn wf_band_markers(r: &mut Run, content: egui::Rect, between: f32) -> (f32, f32,
         y += 2.0;
     }
     let band = band.expect("a Grab band at the top of the WF plot");
-    let mut xs: Vec<f32> = Vec::new();
+    // Runs of ResizeHorizontal (a ▼'s pick zone, U-34: about ±14 pt): their centres.
+    let mut runs: Vec<(f32, f32)> = Vec::new();
     let mut x = content.left() + 2.0;
     while x < content.right() - 2.0 {
-        if r.hover(pos2(x, band)) == CURSOR_RESIZE && xs.last().is_none_or(|l| x - l > 15.0) {
-            xs.push(x + 2.0);
+        if r.hover(pos2(x, band)) == CURSOR_RESIZE {
+            match runs.last_mut() {
+                Some(run) if x - run.1 <= 3.5 => run.1 = x,
+                _ => runs.push((x, x)),
+            }
         }
         x += 3.0;
     }
+    let xs: Vec<f32> = runs.iter().map(|(a, b)| 0.5 * (a + b)).collect();
     assert_eq!(xs.len(), 2, "two triangles found: {xs:?}");
     (band, xs[0], xs[1])
 }

@@ -2,6 +2,11 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Marker triangles twice as large, with an outline** (U-34, GitHub issue #32). With several palettes the small ▼ / ▶ triangles of the markers could disappear in the picture. Every marker triangle — the sonogram's V and H markers and the red edge mark of a fixed marker off screen, the WaveForm window's V, H and zero-line marks (also in the ACF and phase-detector windows), the VMW's V and row markers and the FSK demodulator's level markers — is now twice its size (e.g. 10 × 16 points instead of 5 × 8 in the sonogram) with a 2-point outline in the complementary colour of the triangle (the RGB inverse, or black / white, for a white or grey triangle), so it stands out on every palette. The area that grabs a triangle grew with it: the whole drawn triangle, outline included, moves (or right-click fixes) its marker, and the sonogram's edge bands that act as scales are 20 points deep instead of 10. Presses on the scales outside the plot and on the marker lines are unchanged.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

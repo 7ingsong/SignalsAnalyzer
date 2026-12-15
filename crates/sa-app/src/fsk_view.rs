@@ -38,6 +38,7 @@ use std::sync::Arc;
 use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::info_overlay::{DEFAULT_BR, Shared};
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::plot_cursor::{PlotDrag, PlotHit};
 use crate::ui_kit;
 
@@ -255,13 +256,14 @@ pub const BITS_SHOWN: usize = 4000;
 /// Tooltip of the "Equal spacing" buttons (next to the level count and in More ▾).
 const EQUAL_SPACING_TIP: &str = "Reset the inner level lines to equal spacing";
 
-/// Width of the marker strip at the left edge of the level display (the ▶ markers), points.
-const LV_STRIP: f32 = 16.0;
-/// Pick distances of the level display (U-20), points: the ▶ markers in the left strip /
-/// level-number column, the inner level lines there, any line across the dot clouds, and the
-/// FSK-2 decision line. The inner-line distances shrink to a quarter of the line spacing when
-/// lines are dense, so a gap for "move all" remains between them.
-const PICK_MARKER: f32 = 7.0;
+/// The ▶ markers of the level display's outer lines (U-20, U-34): the marker strip at the
+/// left edge is as wide as the drawn triangle ([`TriSize::band`]), and a ▶ picks over its
+/// drawn half height ([`TriSize::pick`]) in the strip / level-number column.
+const LV_TRI: TriSize = marker_tri::LEVEL;
+/// Pick distances of the level display (U-20), points: the inner level lines in the left
+/// strip / level-number column, any line across the dot clouds, and the FSK-2 decision line
+/// (the ▶ markers: [`LV_TRI`]). The inner-line distances shrink to a quarter of the line
+/// spacing when lines are dense, so a gap for "move all" remains between them.
 const PICK_LINE_STRIP: f32 = 6.0;
 const PICK_LINE_PLOT: f32 = 4.0;
 const PICK_DECISION: f32 = 6.0;
@@ -1831,15 +1833,14 @@ impl FskWin {
         }
         for v in [lines[0], lines[m - 1]] {
             let y = y_of(v);
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rect.left(), y - 6.0),
-                    Pos2::new(rect.left() + 10.0, y),
-                    Pos2::new(rect.left(), y + 6.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                &p,
+                Pos2::new(rect.left(), y),
+                TriDir::Right,
+                LV_TRI,
                 MARKER,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
         // Cursor (U-14): resize-vertical on the lines / ▶ markers a drag moves, grab in the
         // marker strip / number column between the ▶ (a drag moves all levels), grabbing
@@ -1869,7 +1870,7 @@ impl FskWin {
 
     /// What a press at `q` grabs in the level display (U-20). The handle zones are the
     /// marker strip at the left edge (the ▶) and the level-number column from `num_x`:
-    /// there the ▶ markers pick within [`PICK_MARKER`], the inner lines within
+    /// there the ▶ markers pick within [`LV_TRI`]'s half height, the inner lines within
     /// [`PICK_LINE_STRIP`], and between the two ▶ away from a line a press grabs all
     /// levels. Across the dot clouds every line picks within [`PICK_LINE_PLOT`]. The FSK-2
     /// decision line picks within [`PICK_DECISION`] everywhere and wins a tie. The
@@ -1879,7 +1880,7 @@ impl FskWin {
     fn lv_pick(&self, q: Pos2, rect: Rect, num_x: f32, view: (f64, f64)) -> LvGrab {
         let (vlo, vhi) = view;
         let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
-        let handle = q.x < rect.left() + LV_STRIP || q.x >= num_x;
+        let handle = q.x < rect.left() + LV_TRI.band() || q.x >= num_x;
         let lines = self.params.lines();
         let m = lines.len();
         let ys: Vec<f32> = lines.iter().map(|&l| y_of(l)).collect();
@@ -1892,7 +1893,7 @@ impl FskWin {
         .min(0.25 * avg);
         let dec = decision_line(&self.params).map(|t| (y_of(t), PICK_DECISION));
         let tol = |i: usize| match (i == 0 || i + 1 == m, handle) {
-            (true, true) => PICK_MARKER,
+            (true, true) => LV_TRI.pick(),
             (true, false) => PICK_LINE_PLOT,
             (false, _) => inner,
         };

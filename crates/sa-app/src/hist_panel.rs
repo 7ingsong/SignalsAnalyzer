@@ -25,14 +25,16 @@ use sa_analysis::fsk::histogram::{self, CountFreqs, GridFit, Histogram};
 use sa_core::{Samples, Signal};
 use sa_jobs::{JobHandle, JobOutcome};
 
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, fmt_freq, fmt_hz};
 
 const BINS: usize = 1 << 20;
 const MARK: Color32 = Color32::from_rgb(60, 230, 60);
 const FIXED: Color32 = Color32::from_rgb(240, 60, 60);
 const GRID: Color32 = Color32::from_rgb(250, 120, 60);
-/// Width of the H markers' ▶ triangles' grab zone at the left edge of the plot (points).
-const TRI_W: f32 = 14.0;
+/// The H markers' ▶ triangles (U-34): their grab zone at the left edge of the plot is as
+/// wide as the drawn triangle ([`TriSize::band`]) and as high ([`TriSize::pick`]).
+const TRI: TriSize = marker_tri::LEVEL;
 
 /// Histogram with cumulative counts.
 struct Cum {
@@ -423,10 +425,10 @@ impl HistPanel {
         self.result = None;
     }
 
-    /// Right click at `p`: on the ▶ triangle of an H marker (within [`TRI_W`] of the left
-    /// edge) it fixes the marker, or frees the fixed one (D-20). `true` when it hit one.
+    /// Right click at `p`: on the ▶ triangle of an H marker (within [`TRI`]'s band of the
+    /// left edge) it fixes the marker, or frees the fixed one (D-20). `true` when it hit one.
     pub fn toggle_fixed_at(&mut self, m: YMap, p: Pos2) -> bool {
-        if p.x > m.rect.left() + TRI_W {
+        if p.x > m.rect.left() + TRI.band() {
             return false;
         }
         let Some(i) = self.near(m, p.y) else {
@@ -450,22 +452,21 @@ impl HistPanel {
                 [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                 Stroke::new(1.0, col),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(rect.left(), y - 6.0),
-                    egui::pos2(rect.left() + 10.0, y),
-                    egui::pos2(rect.left(), y + 6.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                p,
+                egui::pos2(rect.left(), y),
+                TriDir::Right,
+                TRI,
                 col,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
     }
 
     fn near(&self, m: YMap, y: f32) -> Option<usize> {
         (0..2)
             .filter_map(|i| self.markers[i].map(|v| (i, (m.y(v) - y).abs())))
-            .filter(|(_, d)| *d <= 5.0)
+            .filter(|(_, d)| *d <= TRI.pick())
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
