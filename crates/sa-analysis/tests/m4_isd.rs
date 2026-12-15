@@ -56,11 +56,13 @@ fn mer_before(s: &Signal, fc: f64, kind: ConstellationKind, n: u32) -> f64 {
 /// MER of the corrected document, demodulated as ISD output (re-timed: clock recovery and RRC
 /// off).
 fn mer_after(y: sa_core::Samples, sr: f64, df: f64, kind: ConstellationKind, n: u32) -> f64 {
-    assert_eq!(sr, OUTPUT_SPS * BR);
+    // P-33: 8 × the symbol rate the clock loop measured (the generated BR within 0.1 ‰); the
+    // document's own Br is its rate / 8.
+    assert!((sr / (OUTPUT_SPS * BR) - 1.0).abs() < 1e-4, "rate {sr}");
     let s = Signal::new(y, sr, "eq");
     let dp = DemodParams {
         carrier: df,
-        br: BR,
+        br: sr / OUTPUT_SPS,
         n_ary: n,
         kind,
         rrc: None,
@@ -173,9 +175,10 @@ fn isd_correct_operation_creates_a_document() {
     let d = op
         .apply(&s, &Selection::default(), &parent, &no_progress)
         .unwrap();
-    assert_eq!(d.signal.info.sample_rate, OUTPUT_SPS * BR);
+    let sr = d.signal.info.sample_rate;
+    assert!((sr / (OUTPUT_SPS * BR) - 1.0).abs() < 1e-4, "rate {sr}");
     assert!(d.signal.samples.as_complex().is_some());
-    assert_eq!(d.params.baud_rate.unwrap().value, BR);
+    assert_eq!(d.params.baud_rate.unwrap().value, sr / OUTPUT_SPS);
     assert!(d.params.carrier.unwrap().value.abs() < 0.5);
     // Br and the residual carrier are intrinsic to the output (never replaced by the
     // session's Br / Sc).
@@ -188,6 +191,58 @@ fn isd_correct_operation_creates_a_document() {
         d.record.params
     );
     assert!(d.label.starts_with("ISD corrector AM"), "{}", d.label);
+    // P-55: an operation run now tracks with the default step (as `sa demod --isd` and
+    // SaveAs), `track=MU` sets another; one stored before the tracking (no `track`) replays
+    // with the trained taps unchanged.
+    assert_eq!(op.params.track, Some(sa_analysis::isd::TRACK_MU));
+    assert_eq!(
+        d.record.params["isd"]["track"].as_f64(),
+        Some(sa_analysis::isd::TRACK_MU)
+    );
+    let op2 = Operation::parse(
+        "isd-correct",
+        &[
+            ("mode".into(), "am".into()),
+            ("taps".into(), "21".into()),
+            ("track".into(), "0.1".into()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(op2.params.track, Some(0.1));
+    let mut old = op;
+    old.params.track = None;
+    let stored: sa_analysis::Operation =
+        serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+    assert_eq!(stored.params.track, None);
+    let d2 = stored
+        .apply(&s, &Selection::default(), &parent, &no_progress)
+        .unwrap();
+    assert_eq!(d2.record.params["isd"]["track"].as_f64(), Some(0.0));
+    // The training span as the app's document records it (isd.start, isd.training):
+    // `start_sample=N training=M` reproduce it; `start=SEC` in seconds.
+    let op3 = Operation::parse(
+        "isd-correct",
+        &[
+            ("mode".into(), "am".into()),
+            ("start_sample".into(), "12000".into()),
+            ("training".into(), "2304".into()),
+        ],
+    )
+    .unwrap();
+    let d3 = op3
+        .apply(&s, &Selection::default(), &parent, &no_progress)
+        .unwrap();
+    assert_eq!(d3.record.params["isd"]["start"].as_u64(), Some(12_000));
+    assert_eq!(d3.record.params["isd"]["training"].as_u64(), Some(2304));
+    let op4 = Operation::parse("isd-correct", &[("start".into(), "1.5".into())]).unwrap();
+    assert_eq!(
+        op4.params.isd_start,
+        Some(sa_analysis::ops::IsdStart::Seconds(1.5))
+    );
+    for bad in [("start", "-1"), ("start_sample", "1.5"), ("training", "10")] {
+        assert!(Operation::parse("isd-correct", &[(bad.0.into(), bad.1.into())]).is_err());
+    }
+    assert!(Operation::parse("isd-correct", &[("track".into(), "0.9".into())]).is_err());
     // Without Br the operation explains what is missing.
     let e = op
         .apply(

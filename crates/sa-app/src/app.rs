@@ -39,6 +39,8 @@ mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
 #[cfg(test)]
+mod isd_e_tester_tests;
+#[cfg(test)]
 mod k5_tests;
 #[cfg(test)]
 mod k5t_tests;
@@ -2497,12 +2499,8 @@ impl SaApp {
             }
         }
         if isd_task.is_some() || isd_steps.is_some() {
-            let mut p = w.isd.params;
-            p.carrier = w.params.carrier;
-            p.br = w.params.br;
-            p.kind = w.params.kind;
-            p.n_ary = w.params.n_ary;
-            p.rrc = w.params.rrc;
+            // As the panel builds a new session (improved on, the upper graph's window, P-55).
+            let (p, _) = w.isd_session_params();
             let id = w.id;
             self.start_isd(
                 id,
@@ -2621,9 +2619,15 @@ impl SaApp {
                     return;
                 };
                 let (signal, sel) = (node.signal.clone(), w.sel);
-                let label = format!("PhasePlane quality ({})", short_title(&node.title));
+                // Corr-ON (P-55): the curve of the corrected signal, as the plane shows it.
+                let session = w.corr_on().and(w.isd.session.clone()).map(Box::new);
+                let label = format!(
+                    "PhasePlane quality ({}{})",
+                    short_title(&node.title),
+                    if session.is_some() { ", corrected" } else { "" }
+                );
                 let h = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_pp_quality(win, doc, signal, sel, params, ctx)
+                    loader::run_pp_quality(win, doc, signal, sel, params, session, ctx)
                 });
                 self.push_win_job(label, h, win, WinJob::PpQuality);
             }

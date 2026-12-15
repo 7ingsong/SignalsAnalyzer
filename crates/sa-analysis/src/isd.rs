@@ -41,9 +41,17 @@
 //! # Metrics and output
 //! Every step reports the normalized cost (dB) and the MER after PLL and decisions
 //! ([`IsdStep`]), the convergence plot of the UI. The output (P-33, G-3) is the equalizer
-//! applied to the whole fragment at two samples per symbol, interpolated to **8 samples per
-//! symbol** ([`OUTPUT_SPS`]) as a new complex document at `8·Br` (the carrier becomes the residual offset
-//! estimated by the PLL), which can be opened in PhasePlane and saved.
+//! applied to the whole fragment (or the part being run) at two samples per symbol,
+//! interpolated to **8 samples per symbol** ([`OUTPUT_SPS`]) as a new complex document at 8 ×
+//! the symbol rate the clock loop measured (the carrier becomes the residual offset estimated
+//! by the PLL), which can be opened in PhasePlane and saved.
+//!
+//! # Training span (P-55)
+//! As in SA, where the upper part of the PhasePlane (the graph and its scroll bar) belongs to
+//! the corrector, the app trains it on the upper graph's window ([`IsdParams::start`],
+//! [`window_training`]). On an HF record the channel changes within seconds: a fixed equalizer
+//! trained on a long span learns the average channel and corrects nothing (STANAG 4285, 10 s:
+//! MER 8.3 → 8.9 dB), on a 2 s window it restores the constellation (10.2 → 19 dB).
 
 use std::f64::consts::TAU;
 
@@ -83,10 +91,21 @@ pub struct IsdParams {
     pub n_ary: u32,
     /// Matched RRC roll-off of the front-end (`None`: ±1.15·Br low-pass).
     pub rrc: Option<f64>,
-    /// Training symbols (from the start of the fragment).
+    /// Training symbols (from [`IsdParams::start`]).
     pub training: usize,
     /// Initial relative step.
     pub mu: f64,
+    /// First record sample of the training span (P-55: the PhasePlane's upper graph window,
+    /// as in SA, where the corrector works on the part of the record the graph's scroll bar
+    /// shows); `None`: the start of the fragment. Clamped into the fragment, and moved back
+    /// when fewer than [`IsdParams::training`] symbols follow it.
+    pub start: Option<usize>,
+    /// Step of the **tracking** of the corrected output (P-55, P-35): from the trained taps,
+    /// a normalized constant-modulus update at every symbol strobe follows a channel that
+    /// changes over the run (HF multipath). 0: the trained taps unchanged. Constant-modulus
+    /// constellations only (PSK, π/4-DQPSK); QAM keeps the trained taps (the CMA's
+    /// misadjustment on QAM would cost more than it tracks). Default [`TRACK_MU`].
+    pub track: f64,
 }
 
 impl Default for IsdParams {
@@ -105,6 +124,8 @@ impl Default for IsdParams {
             rrc: Some(0.35),
             training: 20_000,
             mu: 0.05,
+            start: None,
+            track: TRACK_MU,
         }
     }
 }
@@ -171,6 +192,8 @@ pub struct IsdSession {
     /// path); `f64::INFINITY` otherwise.
     mu_cap: f64,
     range: (usize, usize),
+    /// Record samples the training stream was captured from (`[start, end of fragment)`).
+    capture: (usize, usize),
     /// The source signal (shared samples, no copy) for the streamed output.
     sig: Signal,
     /// The corrected signal of [`Self::demodulate_corrected`] and the taps it was made with
@@ -179,8 +202,9 @@ pub struct IsdSession {
     corrected: Arc<std::sync::Mutex<Option<CorrectedCache>>>,
 }
 
-/// Cached corrected signal and the taps it was made with.
-type CorrectedCache = (Vec<C64>, Signal, f64);
+/// Cached corrected signal, the taps and the record range it was made with, and its residual
+/// carrier.
+type CorrectedCache = (Vec<C64>, (usize, usize), Signal, f64);
 
 /// Largest number of taps.
 pub const MAX_TAPS: usize = 201;
@@ -240,9 +264,10 @@ impl IsdSession {
         let range = phaseplane::demod_range(sig, sel);
         // Only the training span (plus the taps' reach) is kept.
         let need = p.training.max(256) + MAX_TAPS + TRAIN_MARGIN;
+        let capture = capture_range(range, p.start, need, sig.info.sample_rate / p.br);
         let (sync, _) = phaseplane::run_sync_with(
             sig,
-            range,
+            capture,
             &dp,
             progress,
             &mut phaseplane::SyncOptions {
@@ -286,6 +311,7 @@ impl IsdSession {
             mu_restart: p.mu * MU_RESTART,
             mu_cap: f64::INFINITY,
             range,
+            capture,
             sig: sig.clone(),
             corrected: Arc::default(),
         };
@@ -464,6 +490,16 @@ impl IsdSession {
     /// Fragment `[start, end)`.
     pub fn range(&self) -> (usize, usize) {
         self.range
+    }
+
+    /// Record samples `[start, end)` of the training span (P-55), approximately (the
+    /// symbols are counted at the entered Br).
+    pub fn training_range(&self) -> (usize, usize) {
+        let sps = self.sig.info.sample_rate / self.p.br;
+        let (a, b) = self.capture;
+        let (k0, k1) = self.train_range();
+        let s = a + (k0 as f64 * sps) as usize;
+        (s.min(b), (a + (k1 as f64 * sps) as usize).min(b))
     }
 
     /// Symbols in the fragment.
@@ -979,11 +1015,31 @@ impl IsdSession {
     }
 
     /// The equalizer (the best taps so far) applied to the whole fragment at 8
-    /// samples per symbol (complex, at `8·Br`), with the residual carrier offset (Hz)
+    /// samples per symbol (complex), its sample rate and the residual carrier offset (Hz)
     /// estimated by the PLL on the training span. Streamed: the front-end and the clock
     /// recovery run again chunk by chunk, the T/2 samples go through the equalizer and a ×4
     /// polyphase interpolator; only the output is held in memory.
+    ///
+    /// The output is re-timed by the clock loop: one symbol is exactly [`OUTPUT_SPS`]
+    /// samples. Its sample rate is therefore `OUTPUT_SPS ×` the symbol rate the clock loop
+    /// measured over the fragment (the entered Br corrected by the loop's mean correction,
+    /// [`phaseplane::DemodStats::final_br`]; the entered Br when the loop has no estimate), so
+    /// the document lasts as long as the fragment and a Br measured on it is the record's
+    /// (P-33, GitHub #25: the entered Br may be a tracked value, e.g. 2399.02 for 2399.95 Bd,
+    /// which gave `8 × 2399.02` Hz). Accuracy: the loop's mean, well below 10 ppm on a
+    /// locked clock over thousands of symbols. The document's Br is `rate / OUTPUT_SPS`.
     pub fn output(&self, progress: Progress<'_>) -> Result<(Samples, f64, f64), OpError> {
+        self.output_in(self.range, progress)
+    }
+
+    /// [`Self::output`] over the record samples `range` (clamped into the fragment; the
+    /// whole fragment when empty): the part `Run segment` demodulates (P-43).
+    pub fn output_in(
+        &self,
+        range: (usize, usize),
+        progress: Progress<'_>,
+    ) -> Result<(Samples, f64, f64), OpError> {
+        let range = self.clamp_range(range);
         let sig = &self.sig;
         let br = self.p.br;
         let w = self.saved_taps();
@@ -1004,11 +1060,18 @@ impl IsdSession {
             trajectory_symbols: 0,
             ..DemodParams::default()
         };
-        let mut eq = StreamEq::new(w, self.scale);
+        let track = if self.c.kind().is_qam() || !self.p.track.is_finite() {
+            0.0
+        } else {
+            self.p.track.clamp(0.0, 0.5)
+        };
+        // BPSK (non-circular): decision-directed tracking from the residual carrier.
+        let bpsk = (self.c.kind() == ConstellationKind::Psk && self.c.order() == 2).then_some(om);
+        let mut eq = StreamEq::new(w, self.scale, track, self.c.cma_radius(), bpsk);
         let mut cb = |h: &[Complex32]| eq.push(h);
-        phaseplane::run_sync_with(
+        let (sync, _) = phaseplane::run_sync_with(
             sig,
-            self.range,
+            range,
             &dp,
             progress,
             &mut phaseplane::SyncOptions {
@@ -1017,7 +1080,10 @@ impl IsdSession {
             },
         )?;
         let y = eq.finish();
-        Ok((y.into(), OUTPUT_SPS * br, df))
+        let br_out = measured_br(sync.stats().final_br, br);
+        // The residual carrier in Hz of the output's own time axis.
+        let df = df * br_out / br;
+        Ok((y.into(), OUTPUT_SPS * br_out, df))
     }
 
     /// The corrected training fragment at 4 samples per symbol (the best taps' T/2 outputs,
@@ -1048,9 +1114,11 @@ impl IsdSession {
         Ok((y4, om))
     }
 
-    /// Spectrum of `y^N` of the corrected training fragment (4 samples per symbol for the plot) for the
-    /// P-30 display, with the expected lines `(N·Δf, N·Δf ± Br)` in Hz relative to the
-    /// carrier.
+    /// Spectrum of `y^N` of the corrected training fragment (4 samples per symbol for the
+    /// plot) for the P-30 display, with the lines `(F, F ± Br)` in Hz relative to N × the
+    /// carrier: `F` is the strongest bin within ±0.25·Br of `N·Δf` (Δf the corrector PLL's
+    /// residual carrier), refined by a parabola, so the red line stands on the peak also when
+    /// a low training MER leaves the PLL's estimate off it; `N·Δf` without a finite bin there.
     pub fn xn_spectrum(
         &self,
         n: u32,
@@ -1061,6 +1129,7 @@ impl IsdSession {
         let spec = welch_of(w.into(), 4.0 * br)?;
         let df = om * br / TAU;
         let nf = f64::from(n) * df;
+        let nf = crate::isd_view::snap_peak(&spec, nf, 0.25 * br).unwrap_or(nf);
         Ok((spec, [nf, nf - br, nf + br]))
     }
 
@@ -1086,8 +1155,15 @@ impl IsdSession {
         }
     }
 
-    /// The corrected signal ([`Self::output`] as a complex document at `8·Br`), computed once
-    /// per set of saved taps and cached (shared by the session's clones).
+    /// `range` clamped into the fragment; the whole fragment when the result is empty.
+    fn clamp_range(&self, range: (usize, usize)) -> (usize, usize) {
+        let (a, b) = self.range;
+        let (s, e) = (range.0.clamp(a, b), range.1.clamp(a, b));
+        if e > s { (s, e) } else { self.range }
+    }
+
+    /// The corrected signal ([`Self::output`] as a complex document at 8 samples per symbol),
+    /// computed once per set of saved taps and cached (shared by the session's clones).
     pub fn corrected_signal(&self, progress: Progress<'_>) -> Result<Signal, OpError> {
         self.corrected_with_residual(progress).map(|(s, _)| s)
     }
@@ -1098,18 +1174,30 @@ impl IsdSession {
         &self,
         progress: Progress<'_>,
     ) -> Result<(Signal, f64), OpError> {
+        self.corrected_in(self.range, progress)
+    }
+
+    /// [`Self::corrected_with_residual`] over the record samples `range`
+    /// ([`Self::output_in`]); cached per set of saved taps and range.
+    pub fn corrected_in(
+        &self,
+        range: (usize, usize),
+        progress: Progress<'_>,
+    ) -> Result<(Signal, f64), OpError> {
+        let range = self.clamp_range(range);
         let taps = self.saved_taps().to_vec();
         if let Ok(g) = self.corrected.lock()
-            && let Some((t, sig, df)) = g.as_ref()
+            && let Some((t, r, sig, df)) = g.as_ref()
             && *t == taps
+            && *r == range
         {
             let _ = progress(1.0);
             return Ok((sig.clone(), *df));
         }
-        let (y, sr, df) = self.output(progress)?;
+        let (y, sr, df) = self.output_in(range, progress)?;
         let sig = Signal::new(y, sr, "ISD corrected");
         if let Ok(mut g) = self.corrected.lock() {
-            *g = Some((taps, sig.clone(), df));
+            *g = Some((taps, range, sig.clone(), df));
         }
         Ok((sig, df))
     }
@@ -1127,31 +1215,35 @@ impl IsdSession {
     /// samples per symbol) — with `params` (document Carrier / BR, n-Ary, PLL …). The
     /// corrected signal is at baseband of the session's carrier and already matched-filtered
     /// and re-timed, so it is demodulated with the carrier `params.carrier − session carrier`,
-    /// the session's Br, RRC and clock recovery off. Everything reported (the tracked values,
-    /// the final carrier, the symbols' frequency, `params`) is mapped back to the document:
-    /// carrier + session carrier, BR = the session's Br. `on_track` gets the mapped values.
+    /// the corrected signal's own Br (its rate / 8: the symbol rate the clock loop measured),
+    /// RRC and clock recovery off. The tracked carriers, the final carrier and the symbols'
+    /// frequency are mapped back to the document (+ session carrier; `on_track` gets the
+    /// mapped values); the tracked and final Br are the corrected signal's, i.e. the record's
+    /// measured symbol rate. `params` are reported as given (the window's Carrier / BR …), so
+    /// the result compares with the window's settings.
     pub fn demodulate_corrected(
         &self,
         params: &DemodParams,
         progress: Progress<'_>,
         on_track: &mut phaseplane::TrackSink<'_>,
     ) -> Result<phaseplane::DemodResult, OpError> {
+        self.demodulate_corrected_in(params, self.range, progress, on_track)
+    }
+
+    /// [`Self::demodulate_corrected`] of the record samples `range` only (P-43 `Run segment`
+    /// with `Corr-ON`: the corrected signal of that part, [`Self::corrected_in`]); the
+    /// result's range is `range` (clamped into the fragment).
+    pub fn demodulate_corrected_in(
+        &self,
+        params: &DemodParams,
+        range: (usize, usize),
+        progress: Progress<'_>,
+        on_track: &mut phaseplane::TrackSink<'_>,
+    ) -> Result<phaseplane::DemodResult, OpError> {
         let fc0 = self.p.carrier;
-        let (sig, df) =
-            self.corrected_with_residual(&sa_dsp::progress::stage(progress, 0.0, 0.5))?;
-        let mut q = *params;
-        q.carrier = params.carrier - fc0;
-        // Once the corrector's decisions are reliable its PLL knows the residual carrier: start
-        // there and skip the coarse AFC, whose X^M search on the corrected signal can jump to
-        // a wrong line (SA article item82, AM mode: −69.9 Hz, carrier lost after the
-        // corrector had reached 19.9 dB).
-        if self.decisions_reliable() && df.is_finite() {
-            q.carrier += df;
-            q.afc = false;
-        }
-        q.br = self.p.br;
-        q.rrc = None;
-        q.clock_recovery = false;
+        let range = self.clamp_range(range);
+        let (sig, df) = self.corrected_in(range, &sa_dsp::progress::stage(progress, 0.0, 0.5))?;
+        let q = self.corrected_demod_params(params, &sig, df);
         let mut cb = |mut t: phaseplane::TrackPoint| {
             t.carrier_hz += fc0;
             on_track(t);
@@ -1166,6 +1258,27 @@ impl IsdSession {
         let offset = r.params.offset;
         r.params = *params;
         r.params.offset = offset;
+        // The record samples it covers (the corrected signal lasts as long, see `output`).
+        // Its symbols map onto them at the corrected signal's own symbol period (record
+        // samples per OUTPUT_SPS corrected samples): the range ends after the symbols of a
+        // pass, so `sample_of` / `segment_of` (P-41, P-42) are exact within a symbol also when
+        // the demodulator gives a few symbols fewer than the signal holds.
+        let n_sig = sig.samples.len() as f64 / OUTPUT_SPS;
+        let pass = match r.pass_starts.get(1) {
+            Some(&s) => Some(s.saturating_sub(r.pass_starts[0])),
+            None if !r.truncated => Some(r.symbols.len()),
+            None => None,
+        };
+        r.range = match pass {
+            Some(m) if m > 0 && n_sig >= 1.0 => {
+                let per = (range.1 - range.0) as f64 / n_sig;
+                (
+                    range.0,
+                    (range.0 + (m as f64 * per).round() as usize).min(range.1),
+                )
+            }
+            _ => range,
+        };
         r.stats.final_carrier_hz += fc0;
         for t in &mut r.track {
             t.carrier_hz += fc0;
@@ -1174,6 +1287,66 @@ impl IsdSession {
             s.freq_hz = (f64::from(s.freq_hz) + fc0) as f32;
         }
         Ok(r)
+    }
+}
+
+impl IsdSession {
+    /// The demodulator settings for the corrected signal `sig` (residual carrier `df`) from
+    /// the window's `params`: the carrier relative to the session's, the corrected signal's
+    /// own symbol rate (its sample rate / [`OUTPUT_SPS`]: one symbol is exactly
+    /// [`OUTPUT_SPS`] samples), no RRC and no clock recovery (it is re-timed already).
+    fn corrected_demod_params(&self, params: &DemodParams, sig: &Signal, df: f64) -> DemodParams {
+        let mut q = *params;
+        q.carrier = params.carrier - self.p.carrier;
+        // Once the corrector's decisions are reliable its PLL knows the residual carrier: start
+        // there and skip the coarse AFC, whose X^M search on the corrected signal can jump to
+        // a wrong line (SA article item82, AM mode: −69.9 Hz, carrier lost after the
+        // corrector had reached 19.9 dB).
+        if self.decisions_reliable() && df.is_finite() {
+            q.carrier += df;
+            q.afc = false;
+        }
+        q.br = sig.info.sample_rate / OUTPUT_SPS;
+        q.rrc = None;
+        q.clock_recovery = false;
+        q
+    }
+
+    /// The quality curve (P-44) of the corrected signal of `range` (record samples; clamped
+    /// into the fragment, an empty range is the whole fragment), for the strip under Corr-ON
+    /// (P-55): every block demodulated as [`Self::demodulate_corrected_in`] does. The blocks
+    /// and the range are mapped back linearly to record samples (the corrected signal lasts
+    /// as long as the range, within a symbol); `params`, the sample rate and the block size
+    /// are reported as asked for, so the curve compares with the window's settings.
+    pub fn quality_corrected_in(
+        &self,
+        params: &crate::pp_quality::QualityParams,
+        range: (usize, usize),
+        progress: Progress<'_>,
+    ) -> Result<crate::pp_quality::QualityCurve, OpError> {
+        let range = self.clamp_range(range);
+        let (sig, df) = self.corrected_in(range, &sa_dsp::progress::stage(progress, 0.0, 0.3))?;
+        let mut q = *params;
+        q.demod = self.corrected_demod_params(&params.demod, &sig, df);
+        let mut c = crate::pp_quality::compute(
+            &sig,
+            &Selection::default(),
+            &q,
+            &sa_dsp::progress::stage(progress, 0.3, 1.0),
+        )?;
+        let n = sig.samples.len().max(1) as f64;
+        let k = (range.1 - range.0) as f64 / n;
+        let map = |s: usize| (range.0 + (s as f64 * k).round() as usize).min(range.1);
+        for b in &mut c.blocks {
+            (b.start, b.end) = (map(b.start), map(b.end));
+        }
+        if let Some(b) = c.blocks.last_mut() {
+            b.end = range.1;
+        }
+        c.range = range;
+        c.sample_rate = self.sig.info.sample_rate;
+        c.params = *params;
+        Ok(c)
     }
 }
 
@@ -1208,10 +1381,34 @@ struct StreamEq {
     g: Vec<f64>,
     out: Vec<Complex32>,
     skip: usize,
+    /// Tracking step (normalized CMA at the strobes; 0: static taps).
+    track: f64,
+    /// CMA radius R₂ of the tracking.
+    r2: f64,
+    /// BPSK: decision-directed tracking instead of CMA, with its own carrier loop (phase,
+    /// frequency in rad/symbol; the phase is set from the first strobe). Complex CMA on the
+    /// non-circular BPSK lets the taps drift into solutions that mix I and Q (BPSK through
+    /// multipath at 16 dB: MER 15.2 dB tracked against 19.1 dB with the trained taps).
+    bpsk: Option<(Option<f64>, f64)>,
+    /// BPSK: running mean of the decision error power over R₂ (≈ 64 symbols): below
+    /// [`BPSK_DD_MAX_ERR`] the tracking is decision-directed, above it (wrong decisions after
+    /// a channel change) it falls back to CMA until the decisions are reliable again.
+    bpsk_err: f64,
+    /// Scratch: the inputs under the taps at a strobe.
+    xs: Vec<C64>,
 }
 
+/// Proportional gain of the BPSK tracker's carrier loop (per symbol); the integral gain is
+/// its square / 4 (critically damped).
+const BPSK_PLL_GAIN: f64 = 0.02;
+/// Decision error power over R₂ below which the BPSK tracking is decision-directed (a MER of
+/// about 7 dB; the decisions are then mostly right).
+const BPSK_DD_MAX_ERR: f64 = 0.2;
+
 impl StreamEq {
-    fn new(w: &[C64], scale: f64) -> StreamEq {
+    /// `bpsk_om`: BPSK, decision-directed tracking starting at the residual carrier
+    /// `om` (rad/symbol); `None`: CMA tracking.
+    fn new(w: &[C64], scale: f64, track: f64, r2: f64, bpsk_om: Option<f64>) -> StreamEq {
         // Low-pass at the 8·Br rate: −6 dB at Br (1/8), transition 0.6·Br.
         let mut g = sa_dsp::fir::lowpass(0.125, 0.075, 80.0);
         if g.len().is_multiple_of(2) {
@@ -1231,6 +1428,11 @@ impl StreamEq {
             g,
             out: Vec::new(),
             skip,
+            track,
+            r2,
+            bpsk: bpsk_om.map(|om| (None, if om.is_finite() { om } else { 0.0 })),
+            bpsk_err: 0.0,
+            xs: Vec::new(),
         }
     }
 
@@ -1264,6 +1466,56 @@ impl StreamEq {
         let mut acc = C64::new(0.0, 0.0);
         for (i, wi) in self.wc.iter().enumerate() {
             acc += wi * self.x_at(n + hl - i as isize);
+        }
+        // Tracking at the symbol strobes (odd T/2 samples, `y2[2k+1]` = symbol k): normalized
+        // CMA, `w̄ᵢ ← w̄ᵢ − μ·e·y·x̄ᵢ / Σ|x|²` with the bounded error
+        // `e = (|y|² − R₂) / max(|y|², R₂)` ∈ (−1, 1): every update changes the taps by at
+        // most μ relative to them, and the output modulus stays anchored at R₂ (the trained
+        // taps' level; a relative reference would let the gain drift: on a poor stretch of
+        // STANAG 4285 it fell 30× in 30 s and the demodulator read noise).
+        if self.track > 0.0 && n % 2 == 1 {
+            let mut xs = std::mem::take(&mut self.xs);
+            xs.clear();
+            xs.extend((0..self.wc.len()).map(|i| self.x_at(n + hl - i as isize)));
+            let px: f64 = xs.iter().map(|v| v.norm_sqr()).sum();
+            let p = acc.norm_sqr();
+            let d = p.max(self.r2);
+            let err = match self.bpsk.as_mut() {
+                // BPSK: decision-directed, `e = y − â·e^{jθ}` with `â = ±√R₂` the decision
+                // of the derotated strobe and θ from a second-order loop on it.
+                Some((theta, om)) if p.is_finite() && p > 0.0 => {
+                    let th = match *theta {
+                        Some(t) => t + *om,
+                        // Phase of the first strobe (mod π: BPSK has no other reference).
+                        None => 0.5 * (acc * acc).arg(),
+                    };
+                    let rot = C64::from_polar(1.0, th);
+                    let z = acc * rot.conj();
+                    let a = self.r2.sqrt() * z.re.signum();
+                    let ep = (z.im * z.re.signum() / z.norm()).clamp(-1.0, 1.0);
+                    *theta = Some((th + BPSK_PLL_GAIN * ep).rem_euclid(TAU));
+                    *om += BPSK_PLL_GAIN * BPSK_PLL_GAIN / 4.0 * ep;
+                    let e = acc - rot * a;
+                    self.bpsk_err += (e.norm_sqr() / self.r2 - self.bpsk_err) / 64.0;
+                    if self.bpsk_err <= BPSK_DD_MAX_ERR {
+                        Some(e)
+                    } else {
+                        Some(acc * ((p - self.r2) / d))
+                    }
+                }
+                Some(_) => None,
+                None if d > 0.0 && p.is_finite() => Some(acc * ((p - self.r2) / d)),
+                None => None,
+            };
+            if let Some(e) = err
+                && px > 0.0
+            {
+                let g = e * (self.track / px);
+                for (c, x) in self.wc.iter_mut().zip(&xs) {
+                    *c -= g * x.conj();
+                }
+            }
+            self.xs = xs;
         }
         self.y2.push(acc);
         self.n += 1;
@@ -1339,6 +1591,45 @@ impl StreamEq {
     }
 }
 
+/// The record samples the training stream is captured from: from `start` (clamped into
+/// `range`; the start of `range` without one) to the end of `range`, moved back so that
+/// `need` symbols of `sps` samples fit when the range holds them.
+fn capture_range(
+    range: (usize, usize),
+    start: Option<usize>,
+    need: usize,
+    sps: f64,
+) -> (usize, usize) {
+    let (a, b) = range;
+    let Some(s) = start else {
+        return range;
+    };
+    let len = if sps.is_finite() && sps > 0.0 {
+        ((need as f64 + 4.0) * sps).ceil() as usize
+    } else {
+        0
+    };
+    let s = s.clamp(a, b).min(b.saturating_sub(len)).max(a);
+    (s, b)
+}
+
+/// Training symbols for an upper-graph window of `window` samples (P-55): the symbols in
+/// it, at least [`MIN_WINDOW_TRAINING`] (a short window at a high sample rate holds too few
+/// for the taps) and at most the default [`IsdParams::training`].
+pub fn window_training(window: usize, sample_rate: f64, br: f64) -> usize {
+    let n = window as f64 * br / sample_rate;
+    let max = IsdParams::default().training;
+    if n.is_finite() {
+        (n.round() as usize).clamp(MIN_WINDOW_TRAINING, max)
+    } else {
+        max
+    }
+}
+
+/// Fewest training symbols of [`window_training`]. On STANAG 4285 (8-PSK through an HF
+/// channel) 1000 symbols gave the corrector 1–3 dB less than 4000.
+pub const MIN_WINDOW_TRAINING: usize = 2048;
+
 /// Front-end filter of the ISD capture: the given RRC, or with RRC off an RRC with α = 1 — band-
 /// limited to ±Br with a zero at Br, the Nyquist frequency of the 2-samples-per-symbol stream
 /// (PhasePlane's wide ±2.5·Br low-pass would fold the noise between Br and 2.5·Br into the
@@ -1349,6 +1640,25 @@ fn isd_capture_rrc(rrc: Option<f64>) -> Option<f64> {
 
 /// Samples per symbol of the corrected output document.
 pub const OUTPUT_SPS: f64 = 8.0;
+
+/// Default [`IsdParams::track`]. On STANAG 4285 (8-PSK, 2400 Bd, HF multipath, taps trained on
+/// the 2 s window at the start of each run), MER Corr-OFF / fixed taps / tracking 0.02, 0.05
+/// (dB): the 2 s window 12.2 / 18.4 / 20.4, 23.2; 10 s 9.3 / 9.6 / 16.5, 19.5; 10 s at 300 s
+/// 6.0 / 3.8 / 11.7, 13.2; 30 s at 2000 s 5.2 / 1.2 / 7.3, 8.9. The fixed taps are worse than
+/// Corr-OFF away from their window; a larger step tracks faster but adds more gradient noise
+/// on a steady channel.
+pub const TRACK_MU: f64 = 0.05;
+
+/// The symbol rate of the output ([`IsdSession::output`]): the clock loop's measured Br when
+/// it is finite and within the loop's pull range (±5 % of the loop's correction, ≤ 6 % of the
+/// entered `br`), else `br`.
+fn measured_br(measured: f64, br: f64) -> f64 {
+    if measured.is_finite() && (measured / br - 1.0).abs() <= 0.06 {
+        measured
+    } else {
+        br
+    }
+}
 
 /// Points of the constellation displays.
 pub const MAX_SHOWN: usize = 20_000;
@@ -1506,13 +1816,15 @@ mod tests {
             carrier: 1800.0,
             br: 1200.0,
             training: 3000,
+            // The trained taps unchanged (no tracking): the strobes are the training outputs.
+            track: 0.0,
             ..IsdParams::default()
         };
         let mut ses =
             IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
         ses.auto(10, &sa_dsp::no_progress).unwrap();
         let (y, sr, _) = ses.output(&sa_dsp::no_progress).unwrap();
-        assert_eq!(sr, OUTPUT_SPS * 1200.0);
+        assert!((sr / OUTPUT_SPS - 1200.0).abs() < 1e-3, "rate {sr}");
         let y8 = y.as_complex().unwrap();
         let (k0, k1) = ses.train_range();
         let y2 = ses.outputs_range(ses.saved_taps(), k0, k1);
@@ -1529,6 +1841,375 @@ mod tests {
         assert!(worst < 1e-3 * peak, "max deviation {worst} of {peak}");
         // Display == saved: the constellation uses the saved taps.
         assert_eq!(ses.constellation(10).len(), 10);
+    }
+
+    /// P-55 tracking: a record whose channel changes halfway (two multipath channels), the
+    /// taps trained on the first half: the tracked output demodulates the whole record far
+    /// better than the trained taps alone and than the record itself; QAM is not tracked.
+    #[test]
+    fn tracking_follows_a_changing_channel() {
+        let half = |ch: Vec<(f64, (f64, f64))>, seed: u64| {
+            let p = sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Psk8,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: 8000.0,
+                carrier: 1800.0,
+                baud: 1200.0,
+                len: 48_000,
+                amp: 0.3,
+                complex: false,
+                seed,
+            };
+            let extra = sa_gen::ShapedExtra {
+                channel: ch,
+                ..Default::default()
+            };
+            let x = sa_gen::add_awgn(&sa_gen::shaped_with(&p, &extra), 30.0, seed + 1);
+            x.as_real().unwrap().to_vec()
+        };
+        let mut x = half(vec![(0.0, (1.0, 0.0)), (1.0, (0.45, 0.3))], 7);
+        x.extend(half(
+            vec![(0.0, (1.0, 0.0)), (1.0, (-0.4, -0.35)), (2.0, (0.25, 0.0))],
+            9,
+        ));
+        let sig = Signal::new(Samples::Real(x.into()), 8000.0, "t");
+        let dp = DemodParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 8,
+            pll: phaseplane::PllSpeed::Medium,
+            ..DemodParams::default()
+        };
+        let mer = |track: f64| {
+            let ip = IsdParams {
+                carrier: 1800.0,
+                br: 1200.0,
+                n_ary: 8,
+                am: true,
+                training: 3000,
+                start: Some(4000),
+                track,
+                ..IsdParams::default()
+            };
+            let mut s =
+                IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+            for _ in 0..4 {
+                s.step();
+            }
+            s.demodulate_corrected(&dp, &sa_dsp::no_progress, &mut |_| {})
+                .unwrap()
+                .stats
+                .mer_db
+        };
+        let off = phaseplane::demodulate(&sig, &Selection::default(), &dp, &sa_dsp::no_progress)
+            .unwrap()
+            .stats
+            .mer_db;
+        let (fixed, tracked) = (mer(0.0), mer(TRACK_MU));
+        assert!(
+            tracked > fixed + 2.0 && tracked > off + 3.0,
+            "off {off:.1}, fixed {fixed:.1}, tracked {tracked:.1}"
+        );
+    }
+
+    /// P-55 tracking of BPSK (non-circular) is decision-directed: through multipath at 16 dB
+    /// it costs at most 0.5 dB against the trained taps (complex CMA lost 4 dB there), also
+    /// on a channel that changes halfway.
+    #[test]
+    fn bpsk_tracking_keeps_the_trained_quality() {
+        let shaped = |ch: Vec<(f64, (f64, f64))>, len: usize, seed: u64| {
+            let p = sa_gen::ShapedParams {
+                constellation: sa_gen::Constellation::Bpsk,
+                pulse: sa_gen::Pulse::rrc(0.35),
+                sample_rate: 8000.0,
+                carrier: 1800.0,
+                baud: 1200.0,
+                len,
+                amp: 0.3,
+                complex: false,
+                seed,
+            };
+            let extra = sa_gen::ShapedExtra {
+                channel: ch,
+                ..Default::default()
+            };
+            let x = sa_gen::add_awgn(&sa_gen::shaped_with(&p, &extra), 16.0, seed + 1);
+            x.as_real().unwrap().to_vec()
+        };
+        let dp = DemodParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 2,
+            pll: phaseplane::PllSpeed::Medium,
+            ..DemodParams::default()
+        };
+        let mer = |sig: &Signal, track: f64| {
+            let ip = IsdParams {
+                carrier: 1800.0,
+                br: 1200.0,
+                n_ary: 2,
+                am: true,
+                training: 3000,
+                start: Some(4000),
+                track,
+                ..IsdParams::default()
+            };
+            let mut s =
+                IsdSession::new(sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+            for _ in 0..4 {
+                s.step();
+            }
+            s.demodulate_corrected(&dp, &sa_dsp::no_progress, &mut |_| {})
+                .unwrap()
+                .stats
+                .mer_db
+        };
+        let ch = vec![(0.0, (1.0, 0.0)), (1.0, (0.5, 0.35)), (2.0, (0.2, -0.1))];
+        let x = shaped(ch.clone(), 96_000, 31);
+        let sig = Signal::new(Samples::Real(x.into()), 8000.0, "t");
+        let (fixed, tracked) = (mer(&sig, 0.0), mer(&sig, TRACK_MU));
+        assert!(
+            tracked >= fixed - 0.5,
+            "steady channel: fixed {fixed:.1}, tracked {tracked:.1}"
+        );
+        // A channel that changes halfway: tracking is not worse than the trained taps (the
+        // decision-directed tracking falls back to CMA while its decisions are unreliable).
+        let mut x = shaped(ch, 48_000, 41);
+        x.extend(shaped(
+            vec![(0.0, (1.0, 0.0)), (1.0, (-0.45, -0.3)), (2.0, (0.25, 0.0))],
+            48_000,
+            43,
+        ));
+        let sig = Signal::new(Samples::Real(x.into()), 8000.0, "t");
+        let (fixed, tracked) = (mer(&sig, 0.0), mer(&sig, TRACK_MU));
+        assert!(
+            tracked >= fixed - 0.5,
+            "changing channel: fixed {fixed:.1}, tracked {tracked:.1}"
+        );
+    }
+
+    /// P-55 tracking keeps the output level at the trained taps' (R₂): a record whose second
+    /// half is 10 dB quieter (a fade) gives strobes of the same RMS in both halves (within
+    /// 2 dB). A reference relative to the running output power let the gain drift (on a poor
+    /// stretch of STANAG 4285 it fell 30× in 30 s and the demodulator read noise).
+    #[test]
+    fn tracking_keeps_the_output_level() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Psk8,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 96_000,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        let extra = sa_gen::ShapedExtra {
+            channel: vec![(0.0, (1.0, 0.0)), (1.0, (0.4, 0.25))],
+            ..Default::default()
+        };
+        let mut x = sa_gen::shaped_with(&p, &extra).as_real().unwrap().to_vec();
+        for v in &mut x[48_000..] {
+            *v *= 10f32.powf(-0.5);
+        }
+        let x = sa_gen::add_awgn(&Samples::Real(x.into()), 35.0, 12);
+        let sig = Signal::new(x, 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 8,
+            training: 3000,
+            start: Some(4000),
+            ..IsdParams::default()
+        };
+        let mut s =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        for _ in 0..4 {
+            s.step();
+        }
+        let (y, _, _) = s.output(&sa_dsp::no_progress).unwrap();
+        let y = y.as_complex().unwrap();
+        let rms = |a: usize, b: usize| {
+            let v: Vec<f64> = y[a..b]
+                .iter()
+                .skip(4)
+                .step_by(8)
+                .map(|c| c.norm_sqr() as f64)
+                .collect();
+            (v.iter().sum::<f64>() / v.len() as f64).sqrt()
+        };
+        // Strobes at 8k + 4; the first 1.5 s of each half are skipped (the tracking's
+        // settling after the start and after the fade).
+        let n = y.len();
+        let (a, b) = (rms(n / 8, n / 2), rms(n / 2 + n / 8, n));
+        let db = 20.0 * (b / a).log10();
+        assert!(
+            db.abs() < 2.0,
+            "first half {a:.3}, second half {b:.3} ({db:.1} dB)"
+        );
+    }
+
+    /// P-44 with Corr-ON (P-55): the quality curve of the corrected signal of a multipath
+    /// PSK-8 is clearly better than the record's, its blocks cover the record range in
+    /// record samples, and it reports the parameters asked for.
+    #[test]
+    fn quality_of_the_corrected_signal() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Psk8,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 96_000,
+            amp: 0.3,
+            complex: false,
+            seed: 21,
+        };
+        let extra = sa_gen::ShapedExtra {
+            channel: vec![(0.0, (1.0, 0.0)), (1.0, (0.5, 0.3)), (2.0, (0.25, 0.0))],
+            ..Default::default()
+        };
+        let x = sa_gen::add_awgn(&sa_gen::shaped_with(&p, &extra), 30.0, 22);
+        let sig = Signal::new(x, 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 8,
+            training: 3000,
+            ..IsdParams::default()
+        };
+        let mut s =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        s.auto(10, &sa_dsp::no_progress).unwrap();
+        let qp = crate::pp_quality::QualityParams {
+            demod: DemodParams {
+                carrier: 1800.0,
+                br: 1200.0,
+                n_ary: 8,
+                rrc: Some(0.35),
+                ..DemodParams::default()
+            },
+            block_symbols: 0,
+        };
+        let off =
+            crate::pp_quality::compute(&sig, &Selection::default(), &qp, &sa_dsp::no_progress)
+                .unwrap();
+        let on = s
+            .quality_corrected_in(&qp, (8000, 88_000), &sa_dsp::no_progress)
+            .unwrap();
+        let median = |c: &crate::pp_quality::QualityCurve| {
+            let mut v: Vec<f64> = c.blocks.iter().map(|b| b.db).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (m_off, m_on) = (median(&off), median(&on));
+        assert!(
+            m_on > m_off + 3.0,
+            "median S/N off {m_off:.1}, on {m_on:.1} dB"
+        );
+        assert_eq!(on.range, (8000, 88_000));
+        assert_eq!(on.params, qp);
+        assert_eq!(on.sample_rate, 8000.0);
+        assert_eq!(on.blocks.first().unwrap().start, 8000);
+        assert_eq!(on.blocks.last().unwrap().end, 88_000);
+        assert!(on.blocks.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    /// P-55: the training capture starts at `start` (clamped into the range), moved back so
+    /// that the needed symbols fit; without a start it is the whole range.
+    #[test]
+    fn capture_range_and_window_training() {
+        assert_eq!(capture_range((100, 10_000), None, 50, 4.0), (100, 10_000));
+        assert_eq!(
+            capture_range((100, 10_000), Some(2000), 50, 4.0),
+            (2000, 10_000)
+        );
+        assert_eq!(
+            capture_range((100, 10_000), Some(50), 50, 4.0),
+            (100, 10_000)
+        );
+        // 54 symbols × 4 samples must fit before the end.
+        assert_eq!(
+            capture_range((100, 10_000), Some(9990), 50, 4.0),
+            (9784, 10_000)
+        );
+        assert_eq!(capture_range((100, 200), Some(150), 50, 4.0), (100, 200));
+        assert_eq!(
+            capture_range((100, 10_000), Some(500), 50, f64::NAN),
+            (500, 10_000)
+        );
+        // 30 blocks at 8 kHz, 2400 Bd: 4608 symbols; 48 kHz: at least 2048; at most 20 000.
+        assert_eq!(window_training(15_360, 8000.0, 2400.0), 4608);
+        assert_eq!(
+            window_training(15_360, 48_000.0, 2400.0),
+            MIN_WINDOW_TRAINING
+        );
+        assert_eq!(window_training(10_000_000, 8000.0, 2400.0), 20_000);
+        assert_eq!(window_training(15_360, 0.0, 2400.0), 20_000);
+        assert_eq!(measured_br(1200.5, 1200.0), 1200.5);
+        assert_eq!(measured_br(f64::NAN, 1200.0), 1200.0);
+        assert_eq!(measured_br(1400.0, 1200.0), 1200.0);
+    }
+
+    /// P-33 / P-55: the output's rate is 8 × the symbol rate the clock loop measured (the
+    /// record's 1200.6 Bd, not the entered 1200), `output_in` covers the given part only, and
+    /// the corrected demodulation of a part reports that part's record samples.
+    #[test]
+    fn output_rate_is_the_measured_symbol_rate() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.6,
+            len: 80_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        let sig = Signal::new(sa_gen::shaped(&p), 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            training: 3000,
+            start: Some(20_000),
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        let (a, b) = ses.training_range();
+        assert!((a as i64 - 20_000).abs() < 200, "training from {a}");
+        assert!((b as i64 - 40_000).abs() < 400, "training to {b}");
+        ses.step();
+        let (y, sr, _) = ses.output(&sa_dsp::no_progress).unwrap();
+        assert!((sr / OUTPUT_SPS - 1200.6).abs() < 0.05, "rate {sr}");
+        // The document lasts as long as the fragment (within a few symbols).
+        let dur = y.len() as f64 / sr;
+        assert!((dur - 10.0).abs() < 0.01, "{dur} s");
+        let (y2, sr2, _) = ses
+            .output_in((40_000, 64_000), &sa_dsp::no_progress)
+            .unwrap();
+        assert!((y2.len() as f64 / sr2 - 3.0).abs() < 0.01);
+        let dp = DemodParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 4,
+            ..DemodParams::default()
+        };
+        let r = ses
+            .demodulate_corrected_in(&dp, (40_000, 64_000), &sa_dsp::no_progress, &mut |_| {})
+            .unwrap();
+        // The segment's record samples (the end within two symbols: the symbols demodulated).
+        assert!(
+            r.range.0 == 40_000 && r.range.1 <= 64_000 && r.range.1 + 14 >= 64_000,
+            "{:?}",
+            r.range
+        );
+        assert!(r.stats.mer_db > 20.0, "MER {}", r.stats.mer_db);
+        // An empty or outside range is the whole fragment.
+        assert_eq!(ses.clamp_range((5, 5)), (0, 80_000));
+        assert_eq!(ses.clamp_range((70_000, 90_000)), (70_000, 80_000));
     }
 
     /// #27 video: a corrected document titled "MER 5.8 → NaN dB" (saved without a finished
