@@ -3192,7 +3192,12 @@ impl OfdmWin {
             painter.text(
                 plot.left_top() + Vec2::new(4.0, 2.0),
                 egui::Align2::LEFT_TOP,
-                sel_bin_label(a, b, level),
+                sel_bin_label(
+                    a,
+                    b,
+                    level,
+                    own_grid.map_or(a.params.offset_hz, |g| g.offset_hz),
+                ),
                 egui::FontId::proportional(12.0),
                 RED,
             );
@@ -4271,8 +4276,15 @@ const OWN_GRID_HOVER: &str = "This symbol's tones lie between the channel bins (
 /// The red label of the selected bin over the Channels spectrum (O-38): "channel bin N (f)"
 /// for a detected channel; a bin picked outside the channels says so, and a margin bin of the
 /// spectrum that has no analysed values (hence no constellation) says that too.
+#[cfg(test)]
 fn sel_bin_text(a: &ChannelAnalysis, b: i64) -> String {
-    let f = fmt_hz(b as f64 * a.shift + a.params.offset_hz, HZ_DEC);
+    sel_bin_text_at(a, b, a.params.offset_hz)
+}
+
+/// [`sel_bin_text`] with the bin's frequency on the grid of virtual shift `offset_hz` (the
+/// shown symbol's own grid, GitHub #34, else the analysis shift).
+fn sel_bin_text_at(a: &ChannelAnalysis, b: i64, offset_hz: f64) -> String {
+    let f = fmt_hz(b as f64 * a.shift + offset_hz, HZ_DEC);
     if a.channel_bins.binary_search(&b).is_ok() {
         format!("channel bin {b} ({f})")
     } else if bin_is_stored(a, b) {
@@ -4348,9 +4360,10 @@ fn fmt_db(v: f64, dec: usize) -> String {
 }
 
 /// The red label of the selected bin with its `level` (dB re the strongest bin of the shown
-/// symbol), when the bin is on the spectrum.
-fn sel_bin_label(a: &ChannelAnalysis, b: i64, level: Option<f32>) -> String {
-    let t = sel_bin_text(a, b);
+/// symbol), when the bin is on the spectrum; its frequency on the grid of virtual shift
+/// `offset_hz` (the shown spectrum's).
+fn sel_bin_label(a: &ChannelAnalysis, b: i64, level: Option<f32>, offset_hz: f64) -> String {
+    let t = sel_bin_text_at(a, b, offset_hz);
     match level {
         Some(l) => format!("{t}, {} dB", fmt_db(f64::from(l), 1)),
         None => t,
@@ -4502,6 +4515,31 @@ mod yzoom_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GitHub #34 review: on a symbol shown on its own grid the red label of the selected bin
+    /// gives the bin's frequency on that grid (as `sa ofdm channels --symbol`).
+    #[test]
+    fn sel_bin_label_on_own_grid() {
+        let mut p = sa_gen::OfdmParams::test2().with_duration(2.0);
+        p.modulation = sa_gen::OfdmModulation::Qpsk;
+        let x = sa_gen::ofdm(&p);
+        let s = sa_core::Signal::new(x, p.sample_rate, "t");
+        let pr = ofdm::prepare(&s, &sa_core::Selection::default(), &sa_dsp::no_progress).unwrap();
+        let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        c.offset_hz = 10.0;
+        let a = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &c, &sa_dsp::no_progress).unwrap();
+        let b = a.channel_bins[0];
+        let chan = sel_bin_label(&a, b, None, 10.0);
+        let own = sel_bin_label(&a, b, None, 10.0 - 16.0);
+        assert!(
+            chan.contains(&fmt_hz(b as f64 * a.shift + 10.0, HZ_DEC)),
+            "{chan}"
+        );
+        assert!(
+            own.contains(&fmt_hz(b as f64 * a.shift - 6.0, HZ_DEC)),
+            "{own}"
+        );
+    }
 
     /// GitHub #34: the note of a symbol shown on its own grid gives the shift and its distance
     /// from the channel grid.

@@ -181,8 +181,10 @@ fn hfdvl_record_end_section() {
         ]))
         .unwrap()
     };
-    // Data symbols (≈ 16.2 s, 19.5 s, 23.5 s): the channel grid.
-    for k in [50, 150, 270] {
+    // Data symbols: the channel grid. 150…186 held five chance switches of the first version
+    // (152, 157, 182, 183, 184: weak CP peaks at the edge of the search), the last data
+    // symbols 280…288 lead into the end section.
+    for k in [0, 50, 270].into_iter().chain(150..=186).chain(280..=288) {
         let v = spectrum(k);
         assert!(
             v["symbol_spectrum"]["own_grid"].is_null(),
@@ -190,10 +192,10 @@ fn hfdvl_record_end_section() {
             v["symbol_spectrum"]["own_grid"]
         );
     }
-    // End section (≈ 24.3…25.1 s): its own grid near +0.9 Hz and timing, the odd tones ≥ 12
-    // dB over the even bins (about +2 dB on the channel grid, 6…10 dB on its grid at the
-    // data timing; 14.5…16 dB measured).
-    for k in [295, 305, 318] {
+    // End section (from ≈ 24.13 s, symbol 289, to the end of the fragment, 319): its own grid
+    // near +0.9 Hz and timing, the odd tones ≥ 12 dB over the even bins (about +2 dB on the
+    // channel grid, 6…10 dB on its grid at the data timing; 14.5…16 dB measured).
+    for k in [290, 295, 305, 318, 319] {
         let v = spectrum(k);
         let g = &v["symbol_spectrum"]["own_grid"];
         let off = g["offset_hz"]
