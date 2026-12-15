@@ -52,14 +52,15 @@ fn demod(s: &Signal, p: &DemodParams) -> DemodResult {
     phaseplane::demodulate(s, &Selection::default(), p, &sa_dsp::no_progress).expect("demod")
 }
 
-/// Allowed largest distance of the tracked carrier from 1817.38 Hz for a speed. The carrier
-/// loop's frequency jitters with its bandwidth: at 2400 Bd Fast is capped at a 50 Hz loop
-/// and Hard at 100 Hz (they were 96 and 384 Hz, and Hard ran to the carrier range).
+/// Allowed largest distance of the tracked carrier from 1817.38 Hz for a speed (task H,
+/// P-12: 3 Hz for Slow / Medium, 6 Hz for Fast / Hard). Before #27 Fast and Hard were 96 and
+/// 384 Hz loops and Hard ran to the carrier range; before task H their frequency integrators
+/// random-walked on the wrong decisions of this low-MER record (Fast up to 67 Hz off, Hard
+/// 45 Hz; the bounds were 25 and 100 Hz).
 fn allowed_dev(pll: PllSpeed) -> f64 {
     match pll {
-        PllSpeed::Slow | PllSpeed::Medium => 5.0,
-        PllSpeed::Fast => 25.0,
-        PllSpeed::Hard => 100.0,
+        PllSpeed::Slow | PllSpeed::Medium => 3.0,
+        PllSpeed::Fast | PllSpeed::Hard => 6.0,
     }
 }
 
@@ -168,16 +169,16 @@ fn good_stretch_with_the_isd_corrector_keeps_the_carrier() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// 10 minutes (0…600 s, fades and weak stretches): the AFC keeps the entered carrier (or
-/// measures it within a few Hz) and the carrier PLL stays near it. Without the equalizer the
-/// record never locks (MER ≈ 6 dB, ISI). Fast keeps its full pull-in width for the
-/// acquisition window (16 384 symbols, 6.8 s) and wanders up to about 90 Hz meanwhile; then
-/// it goes back to the entered carrier, narrows to 50 Hz and the leak holds it (within 10 Hz).
-/// Hard (100 Hz from the start at 2400 Bd) stays within 45 Hz, Medium within 8 Hz. With an
-/// entered carrier range (the carrier is known) Fast skips the wide acquisition; unlocked, it
-/// is free within half the range: within 11.7 Hz at 20 Hz, 30.3 Hz at 60 Hz over the whole
-/// record. Before #27 Fast ended at 2035 Hz and Medium
-/// at 1985 Hz.
+/// 10 minutes (0…600 s, fades and weak stretches): the AFC keeps the entered carrier (it
+/// finds no line on the first 512 symbols) and the carrier PLL stays near it. Without the
+/// equalizer the record never locks (MER ≈ 6 dB, ISI). Fast keeps its full pull-in width for
+/// the acquisition window (16 384 symbols, 6.8 s) and wanders up to about 90 Hz meanwhile
+/// (Hard 40 Hz); then it goes back to the entered carrier, narrows to 50 Hz, and with its
+/// integral gain capped on the unreliable decisions (task H) it stays within 1.7 Hz (Hard
+/// 2.6 Hz, Medium 0.5 Hz; before task H 10 / 45 / 8 Hz). With an entered carrier range
+/// (the carrier is known) Fast skips the wide acquisition: within 11.4 Hz at 20 Hz and
+/// 11.6 Hz at 60 Hz over the whole record (30.3 Hz before task H). Before #27 Fast ended at
+/// 2035 Hz and Medium at 1985 Hz.
 #[test]
 #[ignore = "needs SA_TEST_S4285 (a local recording)"]
 fn ten_minutes_stay_near_the_carrier() {
@@ -189,13 +190,13 @@ fn ten_minutes_stay_near_the_carrier() {
     // (speed, equalizer, carrier range (0 = auto), largest deviation after the acquisition,
     // over all, final)
     for (pll, eq, range, after, all, fin_max) in [
-        (PllSpeed::Medium, false, 0.0, 8.0, 8.0, 5.0),
-        (PllSpeed::Fast, false, 0.0, 15.0, 100.0, 10.0),
-        (PllSpeed::Hard, false, 0.0, 60.0, 60.0, 20.0),
-        (PllSpeed::Hard, true, 0.0, 60.0, 60.0, 20.0),
-        (PllSpeed::Fast, false, 20.0, 13.0, 13.0, 10.0),
-        (PllSpeed::Fast, false, 60.0, 33.0, 33.0, 10.0),
-        (PllSpeed::Hard, false, 60.0, 50.0, 50.0, 20.0),
+        (PllSpeed::Medium, false, 0.0, 3.0, 4.0, 3.0),
+        (PllSpeed::Fast, false, 0.0, 6.0, 100.0, 6.0),
+        (PllSpeed::Hard, false, 0.0, 6.0, 50.0, 6.0),
+        (PllSpeed::Hard, true, 0.0, 6.0, 35.0, 6.0),
+        (PllSpeed::Fast, false, 20.0, 6.0, 13.0, 6.0),
+        (PllSpeed::Fast, false, 60.0, 6.0, 15.0, 6.0),
+        (PllSpeed::Hard, false, 60.0, 6.0, 35.0, 6.0),
     ] {
         let mut p = params(pll);
         p.eq.enabled = eq;
@@ -239,6 +240,108 @@ fn non_stop_passes_stay_near_the_carrier() {
         let dev = max_dev(&r, 0);
         if dev > allowed_dev(pll) {
             fails.push(format!("{tag}: carrier dev {dev:.2}"));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Task H (P-12): the carrier stays on the carrier at every PLL speed. Windows 300:305 …
+/// 300:400 (5 s steps) and 200:210 demodulated from an entered carrier of 1817 Hz: after the
+/// acquisition (the first 2400 symbols) the tracked carrier stays within 3 Hz of the truth with
+/// Slow / Medium and within 6 Hz with Fast / Hard, and so does the final carrier.
+#[test]
+#[ignore = "needs SA_TEST_S4285 (a local recording)"]
+fn carrier_holds_at_every_speed() {
+    let Some(all) = load(200.0, 400.0) else {
+        return;
+    };
+    let sr = all.info.sample_rate;
+    let sel = |a: f64, b: f64| {
+        Selection::default().with_time(((a - 200.0) * sr) as usize, ((b - 200.0) * sr) as usize)
+    };
+    let mut windows: Vec<(f64, f64)> = (1..=20).map(|k| (300.0, 300.0 + 5.0 * k as f64)).collect();
+    windows.push((200.0, 210.0));
+    let mut fails = Vec::new();
+    println!("window      speed   final Fc  max dev  MER");
+    for &(a, b) in &windows {
+        let sl = sel(a, b);
+        for pll in PllSpeed::ALL {
+            let mut p = params(pll);
+            p.carrier = 1817.0;
+            let r = phaseplane::demodulate(&all, &sl, &p, &sa_dsp::no_progress).expect("demod");
+            let lim = match pll {
+                PllSpeed::Slow | PllSpeed::Medium => 3.0,
+                PllSpeed::Fast | PllSpeed::Hard => 6.0,
+            };
+            let dev = max_dev(&r, 2400);
+            let fin = r.stats.final_carrier_hz;
+            println!(
+                "{a:.0}:{b:<7.0} {:<7} {fin:8.2} {dev:8.2} {:5.2} AFC {:?}",
+                pll.name(),
+                r.stats.mer_db,
+                r.stats.afc_offset_hz
+            );
+            if dev > lim || (fin - FC).abs() > lim {
+                fails.push(format!(
+                    "{a}:{b} {}: final {fin:.2}, dev {dev:.2}",
+                    pll.name()
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Task H (P-12): the restart paths. A Run segment (V markers on 300…320 s) and NonStop with
+/// AutoReset (two passes, the loops and the AFC reset at the start of the second) from an
+/// entered carrier of 1816.7 Hz: every pass starts from the AFC's carrier and stays within the
+/// speed's limit after its first 2400 symbols (before task H a false lock about 200 Hz low was
+/// seen on such a run; Medium also locked about 20 Hz low after a restart).
+#[test]
+#[ignore = "needs SA_TEST_S4285 (a local recording)"]
+fn restarts_hold_the_carrier() {
+    let Some(all) = load(290.0, 330.0) else {
+        return;
+    };
+    let sr = all.info.sample_rate;
+    let seg = Selection::default().with_time((10.0 * sr) as usize, (30.0 * sr) as usize);
+    let mut fails = Vec::new();
+    for pll in PllSpeed::ALL {
+        for non_stop in [false, true] {
+            let mut p = params(pll);
+            p.carrier = 1816.7;
+            if non_stop {
+                p.passes = 2;
+                p.non_stop = true;
+            }
+            let r = phaseplane::demodulate(&all, &seg, &p, &sa_dsp::no_progress).expect("demod");
+            let lim = match pll {
+                PllSpeed::Slow | PllSpeed::Medium => 3.0,
+                PllSpeed::Fast | PllSpeed::Hard => 6.0,
+            };
+            // Each pass after its first 2400 symbols.
+            let starts: Vec<usize> = r.pass_starts.clone();
+            let dev = r
+                .track
+                .iter()
+                .filter(|t| {
+                    starts
+                        .iter()
+                        .rev()
+                        .find(|&&s| s <= t.symbol)
+                        .is_some_and(|&s| t.symbol >= s + 2400)
+                })
+                .map(|t| (t.carrier_hz - FC).abs())
+                .fold(0.0, f64::max);
+            let tag = format!("segment {} NonStop {non_stop}", pll.name());
+            report(&tag, &r);
+            println!("{tag}: dev after each pass's acquisition {dev:.2} Hz");
+            if dev > lim || (r.stats.final_carrier_hz - FC).abs() > lim {
+                fails.push(format!(
+                    "{tag}: dev {dev:.2}, final {:.2}",
+                    r.stats.final_carrier_hz
+                ));
+            }
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
