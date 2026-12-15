@@ -3448,7 +3448,8 @@ pub const OWN_GRID_COHERENCE: f64 = 0.5;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SymbolGrid {
     /// Virtual shift that puts the symbol's tones on the FFT bins, Hz: the one nearest the
-    /// analysis shift (`|offset − analysis offset| ≤ spacing/2`), so the bin numbers stay.
+    /// analysis shift, so the bin numbers stay (`−0.47 < delta/spacing ≤ 0.53`, see
+    /// [`OWN_GRID_WRAP`]).
     pub offset_hz: f64,
     /// Its distance from the analysis shift, Hz (`offset_hz − params.offset_hz`).
     pub delta_hz: f64,
@@ -3478,6 +3479,10 @@ pub struct SymbolGrid {
 ///   peaks of noise or multipath ISI do not agree, while at the boundary of a section one
 ///   neighbour still does;
 /// * the sum over symbol k and its agreeing neighbours reaches [`own_grid_threshold`].
+///
+/// The thresholds count the independent samples of a CP window, [`own_grid_samples`]: a
+/// narrowband signal (few channels for the FFT size) has far fewer than LG, and its chance CP
+/// correlations at other shifts reach 0.7…0.9.
 ///
 /// `None` otherwise. Accuracy: the CP estimator's ≈ `SR/(2π·LU)/√(2·N·ρ²/(1 − ρ²))` with
 /// N = 2…3·LG (≈ 0.6 Hz at LU 256, LG 64, SR 9600 and ρ = 0.5), far below the
@@ -3553,7 +3558,8 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
         return None;
     }
     let tol_f = 0.1 * a.shift;
-    let thr_n = own_grid_neighbour_threshold(lg, span);
+    let n_eff = own_grid_samples(a);
+    let thr_n = own_grid_neighbour_threshold(n_eff, span);
     let (mut c, mut p1, mut p2) = at;
     let mut count = 1;
     for n in &neighbours {
@@ -3567,16 +3573,49 @@ pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<Sym
         }
     }
     let coherence = coh(&(c, p1, p2));
-    if count < 2 || coherence.is_nan() || coherence < own_grid_threshold(lg, span, count) {
+    if count < 2 || coherence.is_nan() || coherence < own_grid_threshold(n_eff, span, count) {
         return None;
     }
-    let delta_hz = super::wrap(offset_of(c) - p.offset_hz, a.shift);
+    let r = (offset_of(c) - p.offset_hz).rem_euclid(a.shift);
+    let delta_hz = if r > OWN_GRID_WRAP * a.shift {
+        r - a.shift
+    } else {
+        r
+    };
     Some(SymbolGrid {
         offset_hz: p.offset_hz + delta_hz,
         delta_hz,
         coherence,
         timing_shift: (m as f64 - mid as f64) * step,
     })
+}
+
+/// Where [`SymbolGrid::delta_hz`] wraps, as a fraction of the spacing: deltas in
+/// `(−0.47, 0.53]` of the spacing. A section about half a bin off is about as near to the
+/// grid above as below; with the cut at exactly ±0.5 the estimate's jitter flipped the sign
+/// (and the bin numbering, by one bin) from symbol to symbol of such a section. Off the
+/// middle (the estimate jitters by ≈ 0.01 bin; the record of GitHub #34 sits at −0.44 bin),
+/// one choice holds for the whole section.
+pub const OWN_GRID_WRAP: f64 = 0.53;
+
+/// Share of the FFT band ([`ChannelAnalysis::channel_bins`]' extent over LU) from which a CP
+/// window of LG samples counts as LG independent samples in [`symbol_grid`].
+pub const OWN_GRID_FULL_BAND: f64 = 0.25;
+
+/// Independent samples of a CP window for the thresholds of [`symbol_grid`]:
+/// `LG · min(1, occupied / OWN_GRID_FULL_BAND)`, the occupied share of the FFT band from the
+/// extent of the channel bins (the analysed bins without channels), at least 1. A signal of
+/// bandwidth B has only ≈ LG·B/SR independent samples in LG; the noise of the whole band adds
+/// more, so a quarter of the band already counts in full (no chance switch of the data symbols
+/// was seen there, while 2…17 % of the band switched up to half the records at LG 16…64).
+pub fn own_grid_samples(a: &ChannelAnalysis) -> usize {
+    let p = &a.params;
+    let extent = match (a.channel_bins.iter().min(), a.channel_bins.iter().max()) {
+        (Some(lo), Some(hi)) => (hi - lo + 1).max(1) as f64,
+        _ => a.nbins.max(1) as f64,
+    };
+    let share = (extent / p.lu.max(1) as f64 / OWN_GRID_FULL_BAND).min(1.0);
+    ((p.lg as f64 * share).round() as usize).max(1)
 }
 
 /// Coherence a neighbour needs at the shift chosen by [`symbol_grid`]:
@@ -4476,5 +4515,14 @@ mod tests {
         assert!((own_grid_neighbour_threshold(16, 272) - 0.78).abs() < 0.01);
         assert_eq!(own_grid_neighbour_threshold(64, 320), OWN_GRID_COHERENCE);
         assert_eq!(own_grid_threshold(64, 320, 2), OWN_GRID_SUM_COHERENCE);
+        // Independent samples of a CP window: LG for a quarter of the band and more (73
+        // channels of 256), fewer for a narrowband signal (6 of 256 bins: 64·6/64).
+        assert_eq!(own_grid_samples(&a), 64);
+        let mut narrow = a.clone();
+        narrow.channel_bins = (20..26).collect();
+        assert_eq!(own_grid_samples(&narrow), 6);
+        // One wrap for a section half a bin off: (−0.47, 0.53] of the spacing.
+        let g = symbol_grid(&z, &a, 75).unwrap();
+        assert!(g.delta_hz > -0.47 * a.shift && g.delta_hz <= 0.53 * a.shift);
     }
 }
