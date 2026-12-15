@@ -893,7 +893,28 @@ fn group_threshold(b: f64, k: usize, ln_pfa: f64) -> f64 {
 /// ±max([`AFC_DOMINANCE_GUARD`] bins, `guard` Hz) of `f0` and of its comb members
 /// `f0 + j·comb` (`comb` 0: none; `guard` covers the spread of a drifting line). The clock sidelines of X^M (`M·Fc ± k·Br`) are expected and are handled by
 /// [`comb_centre`]; any other line of comparable strength makes the estimate ambiguous.
+///
+/// Both are measured near their peaks (task H): `f0`'s group on a grid shifted so that `f0`
+/// falls on a bin, the others on that grid and on one half a bin from it (on the plain grid a
+/// line half a bin off loses 0.7 dB to the sidelobes and another line can gain as much). On a
+/// STANAG 4285 record the carrier's X^8 line and its strongest other line swapped 1.4 dB of
+/// their ratio with the entered carrier, and the AFC abstained on every third 0.2 Hz step of
+/// the entered carrier.
 pub fn line_dominates(
+    w: &[Complex32],
+    sr: f64,
+    f0: f64,
+    band: (f64, f64),
+    comb: f64,
+    guard: f64,
+    ratio: f64,
+) -> bool {
+    line_dominates_on(w, sr, f0, band, comb, guard, ratio, true)
+}
+
+/// [`line_dominates`]; `peaks` false: the plain bin grid only (QAM, as before task H).
+#[allow(clippy::too_many_arguments)]
+fn line_dominates_on(
     w: &[Complex32],
     sr: f64,
     f0: f64,
@@ -901,16 +922,32 @@ pub fn line_dominates(
     comb: f64,
     guard: f64,
     ratio: f64,
+    peaks: bool,
 ) -> bool {
     if w.len() < 16 {
         return false;
     }
-    let (f, p) = band_periodogram(w, sr, lo, hi);
-    let k = PEAK_WIDTHS[0];
-    if p.len() < 2 * k + 2 * AFC_DOMINANCE_GUARD {
-        return true;
-    }
     let df = sr / w.len() as f64;
+    // The periodogram on the grid shifted by `eps` (its bins at `j·df + eps`).
+    let on_grid = |eps: f64| {
+        let shifted: Vec<Complex32> = w
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let ph = -std::f64::consts::TAU * eps * i as f64 / sr;
+                v * Complex32::from_polar(1.0, ph as f32)
+            })
+            .collect();
+        let (f, p) = band_periodogram(&shifted, sr, lo - eps, hi - eps);
+        (f.into_iter().map(|x| x + eps).collect::<Vec<f64>>(), p)
+    };
+    let eps = if peaks {
+        f0 - (f0 / df).round() * df
+    } else {
+        0.0
+    };
+    let grids: &[f64] = if peaks { &[0.0, 0.5] } else { &[0.0] };
+    let k = PEAK_WIDTHS[0];
     let near_comb = |x: f64| {
         let d = x - f0;
         let d = if comb > 0.0 {
@@ -921,13 +958,23 @@ pub fn line_dominates(
         d.abs() <= (AFC_DOMINANCE_GUARD as f64 * df).max(guard)
     };
     let (mut own, mut other) = (0.0f64, 0.0f64);
-    for i in 0..=p.len() - k {
-        let sum: f64 = p[i..i + k].iter().sum();
-        let c = f[i + k / 2];
-        if (c - f0).abs() <= 2.0 * df {
-            own = own.max(sum);
-        } else if !near_comb(c) {
-            other = other.max(sum);
+    // `f0` on a bin, and half a bin from it: every line is measured at least once within a
+    // quarter bin of its peak.
+    for (j, &g) in grids.iter().enumerate() {
+        let (f, p) = on_grid(eps + g * df);
+        if p.len() < 2 * k + 2 * AFC_DOMINANCE_GUARD {
+            return true;
+        }
+        for i in 0..=p.len() - k {
+            let sum: f64 = p[i..i + k].iter().sum();
+            let c = f[i + k / 2];
+            if (c - f0).abs() <= 2.0 * df {
+                if j == 0 {
+                    own = own.max(sum);
+                }
+            } else if !near_comb(c) {
+                other = other.max(sum);
+            }
         }
     }
     own > 0.0 && own >= ratio * other
@@ -1895,8 +1942,8 @@ impl SymbolSync {
         }
         if self.afc_offset.is_none() {
             self.afc_offset = before.2;
-        } else if !self.afc_line {
-            // Task H: a measured carrier is a known one.
+        } else if !self.afc_line && !self.c.kind().is_qam() {
+            // Task H: a measured carrier is a known one (M-PSK; QAM as before).
             self.afc_line = true;
             self.carrier_gains();
         }
@@ -2329,9 +2376,12 @@ impl SymbolSync {
             }
         }
         let (_, f, arg, ph, u) = best?;
-        // Ambiguous without a dominant line (see `run_afc`: multipath, a framed modem).
+        // Ambiguous without a dominant line (see `run_afc`: multipath, a framed modem). QAM
+        // keeps the plain bin grid (task H changed PSK only).
         let guard = mf * AFC_CONFIRM_DRIFT * br;
-        if !line_dominates(&u, br, f, (-0.5 * br, 0.5 * br), 0.0, guard, AFC_DOMINANCE) {
+        let band = (-0.5 * br, 0.5 * br);
+        let peaks = !self.c.kind().is_qam();
+        if !line_dominates_on(&u, br, f, band, 0.0, guard, AFC_DOMINANCE, peaks) {
             return None;
         }
         let df = f / mf;
@@ -4179,6 +4229,44 @@ mod tests {
             400.0,
             AFC_DOMINANCE
         ));
+    }
+
+    /// Task H: the verdict does not depend on where the lines lie between the bins. A line
+    /// 2.2× (3.4 dB) the power of another dominates at every fraction of a bin of both (on
+    /// the plain grid it lost at half a bin while the other sat on a bin); at 1.6× it never
+    /// does. QAM's plain grid is unchanged.
+    #[test]
+    fn line_dominance_does_not_depend_on_the_bin_grid() {
+        let (sr, n) = (1024.0, 1024usize);
+        let w = |f0: f64, f1: f64, r: f64| -> Vec<Complex32> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f64 / sr;
+                    Complex32::from_polar(r.sqrt() as f32, (TAU * f0 * t) as f32)
+                        + Complex32::from_polar(1.0, (TAU * f1 * t) as f32)
+                })
+                .collect()
+        };
+        let band = (-400.0, 400.0);
+        let mut plain_lost = false;
+        for k in 0..10 {
+            let d = f64::from(k) / 10.0;
+            for f1 in [-200.0, -200.5, -200.25] {
+                let x = w(100.0 + d, f1, 2.2);
+                assert!(
+                    line_dominates(&x, sr, 100.0 + d, band, 0.0, 0.0, AFC_DOMINANCE),
+                    "2.2x at +{d} bin, other at {f1}"
+                );
+                plain_lost |=
+                    !line_dominates_on(&x, sr, 100.0 + d, band, 0.0, 0.0, AFC_DOMINANCE, false);
+                let y = w(100.0 + d, f1, 1.6);
+                assert!(
+                    !line_dominates(&y, sr, 100.0 + d, band, 0.0, 0.0, AFC_DOMINANCE),
+                    "1.6x at +{d} bin, other at {f1}"
+                );
+            }
+        }
+        assert!(plain_lost, "the plain grid scallops");
     }
 
     #[test]
