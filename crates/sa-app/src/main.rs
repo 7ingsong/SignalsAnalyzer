@@ -22,6 +22,7 @@ mod history;
 mod icon_style;
 mod info_overlay;
 mod loader;
+mod marker_tri;
 mod markers;
 mod mdi;
 mod multitone_view;

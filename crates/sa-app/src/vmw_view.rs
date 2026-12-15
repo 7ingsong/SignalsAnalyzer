@@ -72,6 +72,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 use sa_render::{LevelMap, Palette};
 
 use crate::color_strip::{self, ColorStrip, StripAxis, StripScale};
+use crate::marker_tri::{self, TriDir, TriSize};
 use crate::ui_kit;
 
 /// Raster values and the parameters they were made with.
@@ -95,10 +96,10 @@ struct Raster {
 pub const STROBES: [u32; 10] = [1, 10, 20, 40, 80, 150, 300, 500, 800, 1000];
 /// Largest multiple of Δt offered by the As time regulator (V-8).
 pub const MAX_MULT: u32 = 1000;
-/// Pick distance of a V marker (points).
-const PICK: f32 = 5.0;
-/// Height of the ▼ band at the top of the raster where a marker is grabbed (points, U-13).
-const TRI_BAND: f32 = 12.0;
+/// Size of the V markers' ▼ and the row markers' ▶ (U-34): the depth of the bands where a
+/// marker is grabbed (U-13, [`TriSize::band`]) and the pick distance along them
+/// ([`TriSize::pick`]) are those of the drawn triangle, outline included.
+const TRI: TriSize = marker_tri::MARKER;
 /// A dragged ▼ released within this distance of a raster edge snaps to it (points, V-15).
 pub const SNAP_EDGE: f32 = 4.0;
 /// Tolerance (lines) of "the later marker is exactly one line after the earlier" (V-15).
@@ -2058,13 +2059,13 @@ impl VmwPanel {
 
     /// What the ▶ band at the left of the raster has under `p` (V-12).
     fn hit_row_marker(&self, p: egui::Pos2, rect: egui::Rect) -> Option<RowHit> {
-        if p.x > rect.left() + TRI_BAND || p.y < rect.top() || p.y > rect.bottom() {
+        if p.x > rect.left() + TRI.band() || p.y < rect.top() || p.y > rect.bottom() {
             return None;
         }
         let (a, b) = self.rmarks?;
         let (ya, yb) = (self.row_marker_y(a, rect), self.row_marker_y(b, rect));
         let (da, db) = ((p.y - ya).abs(), (p.y - yb).abs());
-        if da.min(db) <= PICK {
+        if da.min(db) <= TRI.pick() {
             return Some(RowHit::One(usize::from(db < da)));
         }
         // Between the two only with one of them on screen: with both off it (one above, one
@@ -2267,7 +2268,7 @@ impl VmwPanel {
             let x = if p.x < rect.center().x {
                 rect.right() - size.x - 2.0
             } else {
-                rect.left() + TRI_BAND + 2.0
+                rect.left() + TRI.band() + 2.0
             };
             let bx = egui::Rect::from_min_size(egui::pos2(x, rect.bottom() - size.y - 2.0), size);
             painter.rect_filled(bx, 2.0, Color32::from_black_alpha(170));
@@ -2291,7 +2292,7 @@ impl VmwPanel {
         rect: egui::Rect,
         marks: VmwMarkers,
     ) -> Option<(usize, bool)> {
-        if p.y > rect.top() + TRI_BAND {
+        if p.y > rect.top() + TRI.band() {
             return None;
         }
         let xs = self.pair_xs(marks.span?, rect);
@@ -2302,7 +2303,7 @@ impl VmwPanel {
         };
         let d = [dist(&xs[0]), dist(&xs[1])];
         let lk = [marks.is_locked(0), marks.is_locked(1)];
-        let i = match (d[0] <= PICK, d[1] <= PICK) {
+        let i = match (d[0] <= TRI.pick(), d[1] <= TRI.pick()) {
             (true, true) if lk[0] != lk[1] => usize::from(lk[0]),
             (true, true) => usize::from(d[1] <= d[0]),
             (true, false) => 0,
@@ -2571,15 +2572,14 @@ impl VmwPanel {
                     Stroke::new(1.0, if locked { LOCKED } else { MARKER }),
                 );
                 let tri = if locked { LOCKED } else { MARK_TRI };
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(x - 5.0, rect.top()),
-                        egui::pos2(x + 5.0, rect.top()),
-                        egui::pos2(x, rect.top() + 8.0),
-                    ],
+                marker_tri::draw_marker_triangle(
+                    painter,
+                    egui::pos2(x, rect.top()),
+                    TriDir::Down,
+                    TRI,
                     tri,
-                    Stroke::NONE,
-                ));
+                    crate::sonogram_view::palette_floor(self.palette),
+                );
             }
         }
     }
@@ -2595,15 +2595,14 @@ impl VmwPanel {
                 continue;
             }
             painter.hline(rect.x_range(), y, Stroke::new(1.0, ROW_MK));
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(rect.left(), y - 5.0),
-                    egui::pos2(rect.left() + 8.0, y),
-                    egui::pos2(rect.left(), y + 5.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                painter,
+                egui::pos2(rect.left(), y),
+                TriDir::Right,
+                TRI,
                 ROW_MK,
-                Stroke::NONE,
-            ));
+                crate::sonogram_view::palette_floor(self.palette),
+            );
         }
     }
 
@@ -3242,3 +3241,6 @@ mod v15_tester_tests;
 
 #[cfg(test)]
 mod v16_tests;
+
+#[cfg(test)]
+mod u34t_tester_tests;

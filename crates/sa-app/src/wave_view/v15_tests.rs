@@ -54,7 +54,7 @@ impl Win {
                     if p.closed
                         && p.points.len() == 3
                         && (p.points[0].y - top).abs() < 0.5
-                        && (p.points[2].y - top - 8.0).abs() < 0.5 =>
+                        && (p.points[2].y - top - crate::marker_tri::MARKER.depth).abs() < 0.5 =>
                 {
                     Some(p.points[2].x)
                 }

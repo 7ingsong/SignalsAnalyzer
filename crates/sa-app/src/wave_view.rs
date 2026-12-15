@@ -77,7 +77,8 @@ use sa_jobs::{JobHandle, JobOutcome};
 
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
-use crate::markers::{Drag as MDrag, LinePos, PICK_PX, Zone};
+use crate::marker_tri::{self, TriDir, TriSize};
+use crate::markers::{Drag as MDrag, LinePos, Zone};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
@@ -202,8 +203,25 @@ struct Drag {
 }
 
 /// Height of the band at the top of the plot with the markers' ▼ triangles: it works as a
-/// time scale (U-5: between the triangles a drag moves both markers).
-const TRI_BAND: f32 = 12.0;
+/// time scale (U-5: between the triangles a drag moves both markers). As deep as the drawn
+/// triangle, outline included (U-34).
+fn tri_band() -> f32 {
+    marker_tri::WF_MARKER.band()
+}
+
+/// Pick distance of a V marker at a press `in_band` of the ▼ triangles (the triangle's
+/// drawn half width, U-34), elsewhere (the X scale) [`HIT`].
+fn v_pick(in_band: bool) -> f32 {
+    if in_band {
+        marker_tri::WF_MARKER.pick()
+    } else {
+        HIT
+    }
+}
+
+/// The WF window's marker triangles (U-34): the V markers' ▼ and the H markers' ▶
+/// (histogram panel) — the bands of [`crate::sonogram_view::edge_zone`].
+const WF_TRIS: (TriSize, TriSize) = (marker_tri::WF_MARKER, marker_tri::LEVEL);
 
 /// Session state of a WF window ([`WaveView::session_state`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1293,12 +1311,12 @@ impl WaveView {
         // A press on the fixed marker itself (its ▶ triangle, its place on the Hz scale) does
         // nothing, as in Sum (D-20): the drag is swallowed ([`MDrag::Pan`] moves no marker).
         let on_scale = |p: Pos2| match anchor {
-            Some(a) if (ym.y(a) - p.y).abs() <= PICK_PX => MDrag::Pan,
+            Some(a) if (ym.y(a) - p.y).abs() <= h_pick(ym.rect, p) => MDrag::Pan,
             Some(a) => MDrag::H(a),
             None => crate::markers::begin_scale(
                 &local,
                 Zone::FreqAxis,
-                crate::markers::scale_hit(lines.h, p.y, PICK_PX),
+                crate::markers::scale_hit(lines.h, p.y, h_pick(ym.rect, p)),
                 0,
                 Self::h_value(ym, p.y),
                 0,
@@ -1315,7 +1333,7 @@ impl WaveView {
             press.or(r.interact_pointer_pos()).map(on_scale)
         } else if resp.drag_started_by(PointerButton::Primary) && !command {
             press.or(resp.interact_pointer_pos()).and_then(|p| {
-                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x)
+                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x, WF_TRIS)
                     == Some(Zone::FreqAxis))
                 .then(|| on_scale(p))
             })
@@ -2417,15 +2435,14 @@ impl WaveView {
                 [Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)],
                 Stroke::new(1.0, Color32::from_gray(110)),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(rect.left(), y0 - 5.0),
-                    Pos2::new(rect.left() + 8.0, y0),
-                    Pos2::new(rect.left(), y0 + 5.0),
-                ],
+            marker_tri::draw_marker_triangle(
+                &p,
+                Pos2::new(rect.left(), y0),
+                TriDir::Right,
+                marker_tri::MARKER,
                 MARK_TRI,
-                Stroke::NONE,
-            ));
+                Color32::BLACK,
+            );
         }
         // CCF fragment (yellow, W-7).
         if let Some(c) = &self.ccf {
@@ -2610,15 +2627,14 @@ impl WaveView {
                     [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                     Stroke::new(1.0, if lk { LOCKED } else { MARKER }),
                 );
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(x - 6.0, rect.top()),
-                        Pos2::new(x + 6.0, rect.top()),
-                        Pos2::new(x, rect.top() + 9.0),
-                    ],
+                marker_tri::draw_marker_triangle(
+                    &p,
+                    Pos2::new(x, rect.top()),
+                    TriDir::Down,
+                    marker_tri::WF_MARKER,
                     if lk { LOCKED } else { MARK_TRI },
-                    Stroke::NONE,
-                ));
+                    Color32::BLACK,
+                );
             }
         }
         // Scales (U-21), painted over the strips around the plot.
@@ -2637,7 +2653,7 @@ impl WaveView {
             .or_else(|| tr.and_then(egui::Response::hover_pos));
         let hist_took = self.h_input(ui, &resp, yresp.as_ref(), ym, sel, &x_of);
         let locked = self.locked;
-        let near_marker = |x: f32| -> Option<usize> {
+        let near_marker = |x: f32, pick: f32| -> Option<usize> {
             sel.time.and_then(|(s, e)| {
                 [s, e]
                     .into_iter()
@@ -2647,7 +2663,7 @@ impl WaveView {
                             (marker_x(rect, x_of(t as f64), locked == Some(t)) - x).abs(),
                         )
                     })
-                    .filter(|(_, d)| *d <= HIT)
+                    .filter(|(_, d)| *d <= pick)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(t, _)| t)
             })
@@ -2658,7 +2674,11 @@ impl WaveView {
         if !hist_took {
             if (resp.secondary_clicked() || tr.is_some_and(egui::Response::secondary_clicked))
                 && let Some(pp) = pointer
-                && let Some(t) = near_marker(pp.x)
+                && let Some(t) = near_marker(
+                    pp.x,
+                    // In the plot's band a ▼ triangle is hit over its whole width (U-34).
+                    v_pick(rect.contains(pp) && pp.y <= rect.top() + tri_band()),
+                )
             {
                 // Right click on a marker locks it (only one); again unlocks. Unlocked off
                 // screen, it returns to its place on the screen (U-13).
@@ -2703,8 +2723,8 @@ impl WaveView {
                 // between them both; elsewhere (also on a marker line below the band) a drag
                 // sets a new pair. A locked marker stays put, as everywhere.
                 // The X scale under the plot works the same way (U-21).
-                let in_band = scale_drag || pp.y <= rect.top() + TRI_BAND;
-                let on_tri = near_marker(pp.x).filter(|_| in_band);
+                let in_band = scale_drag || pp.y <= rect.top() + tri_band();
+                let on_tri = near_marker(pp.x, v_pick(!scale_drag)).filter(|_| in_band);
                 // In every WF (U-25, U-27, U-28) a press in the plot that does not
                 // grab the V markers (a triangle, between them in the band, the X scale) is the
                 // V × H rectangle, as in the sonogram; its V side is this drag.
@@ -3140,11 +3160,11 @@ impl WaveView {
         // markers moves both, elsewhere one / a new pair (with a fixed one: the other).
         let fixed_y = self.hist.fixed_value().map(|v| ym.y(v));
         let h_scale = |p: Pos2| {
-            if fixed_y.is_some_and(|y| (y - p.y).abs() <= PICK_PX) {
+            if fixed_y.is_some_and(|y| (y - p.y).abs() <= h_pick(rect, p)) {
                 return PlotHit::Locked;
             }
             let pair = self.hist.pair().map(|(lo, hi)| (ym.y(lo), ym.y(hi)));
-            match crate::markers::scale_hit(pair, p.y, PICK_PX) {
+            match crate::markers::scale_hit(pair, p.y, h_pick(rect, p)) {
                 crate::markers::ScaleHit::Between if fixed_y.is_none() => PlotHit::Pair,
                 _ => PlotHit::HMarker,
             }
@@ -3153,8 +3173,9 @@ impl WaveView {
         let h_hit = yscale_hover.map(h_scale).or_else(|| {
             let p = resp.hover_pos().filter(|_| plain)?;
             let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
-            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x) == Some(Zone::FreqAxis))
-                .then(|| h_scale(p))
+            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x, WF_TRIS)
+                == Some(Zone::FreqAxis))
+            .then(|| h_scale(p))
         });
         // The X scale (U-21) as the sonogram's time scale: NotAllowed on the locked marker,
         // resize on a marker and elsewhere (a drag sets a new pair, or with a locked marker
@@ -3177,17 +3198,17 @@ impl WaveView {
                 };
                 // Below the band of the ▼ triangles a drag sets a new pair, also on a marker
                 // line (U-13): crosshair.
-                if pp.y > rect.top() + TRI_BAND {
+                if pp.y > rect.top() + tri_band() {
                     return PlotHit::Select;
                 }
                 let xs = [s, e].map(|t| marker_x(rect, x_of(t as f64), self.locked == Some(t)));
-                match nearest(pp.x, xs, HIT).map(|i| [s, e][i]) {
+                match nearest(pp.x, xs, v_pick(true)).map(|i| [s, e][i]) {
                     Some(t) if self.locked == Some(t) => PlotHit::Locked,
                     Some(_) => PlotHit::VMarker,
                     // The top band of the triangles between the markers: a drag moves both
                     // (U-5), the same condition as the drag start in `canvas`.
                     None if self.locked.is_none()
-                        && pp.y <= rect.top() + TRI_BAND
+                        && pp.y <= rect.top() + tri_band()
                         && pp.x > xs[0]
                         && pp.x < xs[1] =>
                     {
@@ -3218,6 +3239,13 @@ impl WaveView {
         };
         apply(ui.ctx(), hit, drag);
     }
+}
+
+/// Pick distance of an H marker at `p`: in the left band of the plot `rect` (the ▶
+/// triangles) the triangle's drawn half height (U-34); elsewhere (the right band, the Y
+/// scale) [`crate::markers::PICK_PX`].
+fn h_pick(rect: Rect, p: Pos2) -> f32 {
+    crate::sonogram_view::tri_pick(rect, p, WF_TRIS, false)
 }
 
 /// Screen x where the V marker at `x` is hit: a locked marker off screen is hit at its red
@@ -3329,6 +3357,9 @@ mod u28_u30_tester_tests;
 
 #[cfg(test)]
 mod u32t_tester_tests;
+
+#[cfg(test)]
+mod u34t_tester_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3754,7 +3785,7 @@ mod tests {
         };
         h.click(
             Pos2::new(
-                r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+                r.left() + crate::sonogram_view::fixed_edge_inset(),
                 r.center().y,
             ),
             PointerButton::Secondary,
@@ -4044,7 +4075,7 @@ mod tests {
         };
         // The edge mark is drawn in the band of the triangles.
         let edge = Pos2::new(
-            r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+            r.left() + crate::sonogram_view::fixed_edge_inset(),
             r.top() + 4.0,
         );
         assert_eq!(

@@ -1270,3 +1270,52 @@ fn sixty_frame_drags_start_one_job_each() {
         assert_eq!(total, 1, "{what}");
     }
 }
+
+/// U-34 (review): the doubled ▶ of the outer level lines must not take the "move all" gap in
+/// dense MFSK — MFSK-16 with the lines 8 pt apart, a press in the strip 12 pt inside line 0
+/// (between lines 1 and 2) grabs all levels; on the drawn ▶ at the line it still grabs line
+/// 0, and with sparse lines the whole drawn triangle grabs it.
+#[test]
+fn u34_dense_mfsk_keeps_the_move_all_gap() {
+    let g = make_sig(16, 600.0, 200.0, 0.2, 31, None);
+    let mut w = win(&g, 16);
+    w.params.levels = 16;
+    w.params.level_lines = None;
+    w.params.threshold = None;
+    (w.params.lo, w.params.hi) = (0.0, 15.0);
+    let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(600.0, 15.0 * 8.0 + 40.0));
+    let num_x = rect.right() - 30.0;
+    // 8 pt per level: the 120 pt between lo and hi, 20 pt margins.
+    let px = 15.0 / 120.0;
+    let view = (-20.0 * px, 15.0 + 20.0 * px);
+    let y0 = y_of(rect, view, 0.0);
+    for x in [rect.left() + 1.0, rect.left() + 4.0, rect.left() + 8.0] {
+        assert_eq!(
+            w.lv_pick(Pos2::new(x, y0 - 12.0), rect, num_x, view),
+            LvGrab::All,
+            "x {x}: the gap between lines 1 and 2"
+        );
+        assert_eq!(
+            w.lv_pick(Pos2::new(x, y0 - 1.0), rect, num_x, view),
+            LvGrab::Line(0),
+            "x {x}: on line 0"
+        );
+    }
+    // Sparse (two levels): 12 pt from the line on the drawn ▶ near the edge grabs it; near
+    // the tip only the old 7 pt.
+    (w.params.levels, w.params.lo, w.params.hi) = (2, 0.0, 15.0);
+    let ya = y_of(rect, view, 0.0);
+    assert_eq!(
+        w.lv_pick(Pos2::new(rect.left() + 1.0, ya - 12.0), rect, num_x, view),
+        LvGrab::Line(0)
+    );
+    let past = rect.left() + LV_TRI.outer_depth() - 1.0;
+    assert_ne!(
+        w.lv_pick(Pos2::new(past, ya - 12.0), rect, num_x, view),
+        LvGrab::Line(0)
+    );
+    assert_eq!(
+        w.lv_pick(Pos2::new(past, ya - 6.5), rect, num_x, view),
+        LvGrab::Line(0)
+    );
+}
