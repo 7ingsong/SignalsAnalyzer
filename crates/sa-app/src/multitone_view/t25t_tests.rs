@@ -172,3 +172,32 @@ fn draws_matrix_levels_and_cursor() {
     assert!(w.tex.as_ref().is_some_and(|(l, _)| *l), "levels texture");
     assert!(w.result().is_some(), "result kept after drawing");
 }
+
+/// The window's content stays inside the screen at a normal and a narrow width: the hint
+/// line under the matrix used to be laid out beside it and push the histograms out (#31).
+#[test]
+fn content_fits_the_window_width() {
+    let mut w = MultitoneWin::new(16, DocId(1), "mt", grid_signal(2.0), Selection::default());
+    wait(&mut w);
+    let ctx = egui::Context::default();
+    for width in [1000.0_f32, 640.0] {
+        for cursor in [None, Some((3, 2))] {
+            w.cursor = cursor;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+                ..Default::default()
+            };
+            let mut used = Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                w.ui(ui);
+                used = ui.min_rect();
+            });
+            out.textures_delta.clear();
+            assert!(
+                used.right() <= width + 1.0,
+                "content {:.0} pt wide in a {width} pt window (cursor {cursor:?})",
+                used.right()
+            );
+        }
+    }
+}

@@ -230,7 +230,11 @@ impl MultitoneWin {
             let side = 280.0;
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - side).max(200.0);
-                ui.allocate_ui(egui::vec2(w, h), |ui| self.matrix(ui, &r, h - 30.0));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.matrix(ui, &r, h - 30.0),
+                );
                 ui.vertical(|ui| {
                     ui.set_width(side - 10.0);
                     histograms(ui, self.id, &r, h);
@@ -431,7 +435,9 @@ impl MultitoneWin {
                     v0, v1
                 ),
             };
-            ui.label(RichText::new(text).monospace().size(11.0));
+            // Never wider than the matrix: a long line would push the histogram column out.
+            ui.set_max_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).truncate());
             if self.view.is_some() && ui.small_button("✕").on_hover_text("Show all").clicked() {
                 self.view = None;
             }

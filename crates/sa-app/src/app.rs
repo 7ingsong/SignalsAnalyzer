@@ -178,6 +178,8 @@ pub enum StartupOpen {
     Bits,
     /// OFDM window of the V × H selection (`--demod tab=… auto=…`).
     Ofdm,
+    /// Multitone grid window of the V × H selection (T-25).
+    Multitone,
 }
 
 /// A measurement to run on the target document in screenshot mode (`--measure`).
@@ -1143,6 +1145,7 @@ impl SaApp {
                             }
                         }
                     }
+                    StartupOpen::Multitone => self.handle_action(id, ViewAction::Multitone),
                     StartupOpen::Vmw => {
                         self.handle_action(id, ViewAction::Vmw);
                         let kv = self.startup_demod.clone();
