@@ -51,6 +51,7 @@ Priorities: **P0** — without it the program is not an SA counterpart; **P1** �
 | E-3 | Demodulator bit stream: symbols per code map (32 symbols by default) or HEX bytes with an "x" separator. To a text or binary file. | P0 |
 | E-4 | Export of window images (PNG/PDF) and result tables (CSV). | NEW |
 | E-5 | Saving a "session/project": windows, markers, parameters, operation history. | NEW |
+| E-6 | Save As of a complex (I/Q) document as **Real**: besides I/Q (stereo WAV / interleaved RAW / `cf32` SigMF), a mono real file for external demodulators — `y[n] = Re(x[n]·e^{j2π·shift·n/Fs_out})` after polyphase resampling to the output rate. Settings: shift (default: the carrier of the real source the document came from, e.g. the ISD corrector's carrier; else the occupied band centred at Fs_out/4), output rate (default the document's, at least 2·(\|shift\| + bandwidth/2); common rates 8000…48000 Hz or a typed value), scale (peak −1 dBFS by default, or keep; 16-bit never clips). Warning when the band would fold over 0 Hz or Fs_out/2. Output: mono WAV (float / PCM16), RAW, SigMF `rf32`; the metadata records the conversion and says it is not I/Q (reopens as real). CLI: `sa op … --real [--real-shift] [--real-sr] [--real-scale peak\|keep]`. | NEW |
 
 ---
 

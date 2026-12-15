@@ -328,10 +328,47 @@ struct ChannelPrompt {
     opts: loader::LoadOptions,
 }
 
+/// Hz with at most 2 decimals, trailing zeros trimmed (Save As "Real" settings).
+fn fmt_rate(v: f64) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// State of the Save As dialog (E-1, C-1).
 struct SaveDialog {
     doc: DocId,
     format: SaveFormat,
+    /// I/Q documents only: the "Real" output (E-6) and its settings; `None` for a real
+    /// document.
+    real: Option<RealSaveState>,
+}
+
+/// Settings of the Save As "Real" output of an I/Q document (E-6).
+struct RealSaveState {
+    /// "Real" chosen (else "I/Q (stereo / interleaved)", the default).
+    on: bool,
+    /// Shift (Hz) and output rate; `scale` is built from `keep` / `peak_db` at Save.
+    params: sa_analysis::real_save::RealSaveParams,
+    /// Keep the level (else normalize the peak to `peak_db`).
+    keep: bool,
+    /// Target of the peak normalization, dBFS.
+    peak_db: f64,
+    /// The defaults (with the measured occupied band) the dialog started from.
+    defaults: sa_analysis::real_save::RealDefaults,
+}
+
+impl RealSaveState {
+    fn params(&self) -> sa_analysis::real_save::RealSaveParams {
+        use sa_analysis::real_save::RealScale;
+        sa_analysis::real_save::RealSaveParams {
+            scale: if self.keep {
+                RealScale::Keep
+            } else {
+                RealScale::Peak(self.peak_db)
+            },
+            ..self.params
+        }
+    }
 }
 
 /// The Signals Analyzer application.
@@ -1475,10 +1512,7 @@ impl SaApp {
             ViewAction::SetBr(v) => self.shared.set_br(v),
             ViewAction::SetSc(v) => self.shared.set_sc(v),
             ViewAction::SaveAsData => {
-                self.save_dialog = Some(SaveDialog {
-                    doc: id,
-                    format: SaveFormat::RawF32,
-                })
+                self.save_dialog = self.save_dialog_for(id, SaveFormat::RawF32)
             }
             ViewAction::Ccf => self.start_ccf(id),
             ViewAction::PhasePlane => self.open_phaseplane(id),
@@ -1590,10 +1624,7 @@ impl SaApp {
                 }
             }
             ViewAction::SaveAs => {
-                self.save_dialog = Some(SaveDialog {
-                    doc: id,
-                    format: SaveFormat::default(),
-                })
+                self.save_dialog = self.save_dialog_for(id, SaveFormat::default())
             }
             ViewAction::Play => {
                 self.play_retries = 0;
@@ -1662,7 +1693,42 @@ impl SaApp {
         });
     }
 
-    fn start_save(&mut self, doc: DocId, format: SaveFormat) {
+    /// The Save As dialog for document `id`; an I/Q document gets the "Real" output (E-6)
+    /// with its defaults: the source carrier along the chain of operations, the occupied band
+    /// measured on (at most 2^18 samples of) the signal.
+    fn save_dialog_for(&self, id: DocId, format: SaveFormat) -> Option<SaveDialog> {
+        use sa_analysis::real_save;
+        let node = self.graph.get(id)?;
+        let real = node.signal.samples.as_complex().map(|x| {
+            let mut chain = Vec::new();
+            let mut p = Some(id);
+            while let Some(n) = p.and_then(|id| self.graph.get(id)) {
+                chain.push(&n.op);
+                p = n.parent;
+            }
+            let centre = real_save::source_centre_of_chain(chain);
+            let defaults = real_save::defaults(x, node.signal.info.sample_rate, centre);
+            RealSaveState {
+                on: false,
+                params: defaults.params,
+                keep: false,
+                peak_db: real_save::DEFAULT_PEAK_DBFS,
+                defaults,
+            }
+        });
+        Some(SaveDialog {
+            doc: id,
+            format,
+            real,
+        })
+    }
+
+    fn start_save(
+        &mut self,
+        doc: DocId,
+        format: SaveFormat,
+        real: Option<sa_analysis::real_save::RealSaveParams>,
+    ) {
         let Some(node) = self.graph.get(doc) else {
             return;
         };
@@ -1703,8 +1769,9 @@ impl SaApp {
         meta.level_band = self.level_band_of(node.id);
         let meta = Some(meta.to_json());
         let label = format!("Saving {}", Self::file_name(&path));
-        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
-            loader::save(path, samples, sr, format, meta, ctx)
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| match real {
+            Some(r) => loader::save_real(path, samples, sr, format, meta, r, ctx),
+            None => loader::save(path, samples, sr, format, meta, ctx),
         });
         self.jobs.push(PendingJob {
             label,
@@ -5168,26 +5235,45 @@ impl SaApp {
                 );
             }
             let info = &node.signal.info;
-            if info.kind == SignalKind::Complex {
-                ui.label(
-                    RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW").weak(),
+            let mut out_rate = info.sample_rate;
+            let mut can_save = true;
+            if let Some(r) = &mut d.real {
+                ui.separator();
+                ui.label(RichText::new("Output").strong());
+                ui.radio_value(&mut r.on, false, "I/Q (stereo / interleaved)")
+                    .on_hover_text("Stereo WAV (L = I, R = Q), interleaved I/Q RAW or cf32 SigMF");
+                ui.radio_value(&mut r.on, true, "Real").on_hover_text(
+                    "A standard real (mono) file for external demodulators: the I/Q moved up \
+                     by Shift, resampled to the sample rate and scaled",
                 );
+                if r.on {
+                    out_rate = r.params.sample_rate;
+                    can_save = Self::real_save_settings(ui, r, info.sample_rate, d.format);
+                } else {
+                    ui.label(
+                        RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW")
+                            .weak(),
+                    );
+                }
             }
-            if info.sample_rate.fract() != 0.0
+            if out_rate.fract() != 0.0
                 && matches!(d.format, SaveFormat::WavF32 | SaveFormat::WavPcm16)
             {
                 ui.label(
                     RichText::new(format!(
                         "The WAV header stores an integer rate: {} Hz (exact: {} Hz)",
-                        info.sample_rate.round(),
-                        info.sample_rate
+                        out_rate.round(),
+                        out_rate
                     ))
                     .color(Color32::from_rgb(230, 180, 60)),
                 );
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Save…").clicked() {
+                if ui
+                    .add_enabled(can_save, egui::Button::new("Save…"))
+                    .clicked()
+                {
                     done = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -5198,7 +5284,129 @@ impl SaApp {
         if let Some(ok) = done {
             let d = self.save_dialog.take().expect("dialog is open");
             if ok {
-                self.start_save(d.doc, d.format);
+                let real = d.real.filter(|r| r.on).map(|r| r.params());
+                self.start_save(d.doc, d.format, real);
+            }
+        }
+    }
+
+    /// The settings of the Save As "Real" output (E-6): Shift, sample rate (common rates or a
+    /// typed value), scale, the occupied band and where it lands, alias warnings. `doc_sr`:
+    /// the document's rate. Returns `false` when the settings are not valid.
+    fn real_save_settings(
+        ui: &mut egui::Ui,
+        r: &mut RealSaveState,
+        doc_sr: f64,
+        format: SaveFormat,
+    ) -> bool {
+        use sa_analysis::real_save::{self, COMMON_RATES, ShiftOrigin};
+        let warn = Color32::from_rgb(230, 180, 60);
+        egui::Grid::new("save_real_grid")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Shift, Hz");
+                ui.add(
+                    egui::DragValue::new(&mut r.params.shift_hz)
+                        .speed(1.0)
+                        .range(-1e9..=1e9)
+                        .max_decimals(3),
+                )
+                .on_hover_text("A component at f Hz in the I/Q is at f + Shift in the real file");
+                ui.end_row();
+                ui.label("Sample rate, Hz");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut r.params.sample_rate)
+                            .speed(10.0)
+                            .range(1.0..=1e9)
+                            .max_decimals(3),
+                    );
+                    egui::ComboBox::from_id_salt("save_real_sr")
+                        .selected_text("Common")
+                        .show_ui(ui, |ui| {
+                            let doc = format!("{} (document)", fmt_rate(doc_sr));
+                            if ui
+                                .selectable_label(r.params.sample_rate == doc_sr, doc)
+                                .clicked()
+                            {
+                                r.params.sample_rate = doc_sr;
+                            }
+                            for f in COMMON_RATES {
+                                if ui
+                                    .selectable_label(r.params.sample_rate == f, fmt_rate(f))
+                                    .clicked()
+                                {
+                                    r.params.sample_rate = f;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+                ui.label("Scale");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut r.keep, false, "Peak");
+                    ui.add_enabled(
+                        !r.keep,
+                        egui::DragValue::new(&mut r.peak_db)
+                            .range(-60.0..=0.0)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .suffix(" dBFS"),
+                    );
+                    ui.radio_value(&mut r.keep, true, "Keep level");
+                });
+                ui.end_row();
+            });
+        if ui
+            .small_button("Defaults")
+            .on_hover_text("Shift and sample rate as proposed for this signal")
+            .clicked()
+        {
+            r.params.shift_hz = r.defaults.params.shift_hz;
+            r.params.sample_rate = r.defaults.params.sample_rate;
+        }
+        let d = r.defaults.params;
+        ui.label(
+            RichText::new(match r.defaults.origin {
+                ShiftOrigin::SourceCarrier => format!(
+                    "Default shift: the carrier of the source signal, {} Hz",
+                    fmt_rate(d.shift_hz)
+                ),
+                ShiftOrigin::QuarterRate => format!(
+                    "Default shift: the band centred at {} Hz (a quarter of {} Hz)",
+                    fmt_rate(d.sample_rate / 4.0),
+                    fmt_rate(d.sample_rate)
+                ),
+            })
+            .weak(),
+        );
+        let p = r.params();
+        if let Some((lo, hi)) = r.defaults.band {
+            ui.label(
+                RichText::new(format!(
+                    "Occupied band (99 %): {}…{} Hz → {}…{} Hz in the real file",
+                    fmt_rate(lo),
+                    fmt_rate(hi),
+                    fmt_rate(lo + p.shift_hz),
+                    fmt_rate(hi + p.shift_hz)
+                ))
+                .weak(),
+            );
+        }
+        for w in real_save::warnings(r.defaults.band, &p) {
+            ui.label(RichText::new(w).color(warn));
+        }
+        if r.keep && format.is_integer() {
+            ui.label(
+                RichText::new("16-bit: a level above full scale is lowered so that nothing clips")
+                    .weak(),
+            );
+        }
+        match real_save::check(&p) {
+            Ok(()) => true,
+            Err(e) => {
+                ui.label(RichText::new(e).color(warn));
+                false
             }
         }
     }

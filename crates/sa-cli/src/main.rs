@@ -414,6 +414,27 @@ struct OpArgs {
     /// (I/Q → stereo WAV or interleaved RAW / cf32_le SigMF).
     #[arg(long, value_enum, default_value_t = SaveFormat::WavF32)]
     format: SaveFormat,
+    /// Save an I/Q result as a real (mono) signal (E-6, Save As "Real"): moved up by
+    /// --real-shift, resampled to --real-sr, scaled by --real-scale. A real result is written
+    /// as it is.
+    #[arg(long)]
+    real: bool,
+    /// --real: shift in Hz (a component at f is at f + shift). Default: the carrier of the
+    /// source signal if known (ISD corrector output), else the occupied band centred at
+    /// a quarter of the output rate.
+    #[arg(long, requires = "real", allow_negative_numbers = true)]
+    real_shift: Option<f64>,
+    /// --real: output sample rate in Hz (fractional allowed). Default: the document's rate,
+    /// raised to a common rate if the shifted band does not fit.
+    #[arg(long, requires = "real")]
+    real_sr: Option<f64>,
+    /// --real: peak (normalize the peak to --real-peak dBFS) or keep (the level as it is;
+    /// lowered to full scale for wav-pcm16 / raw-i16 if it would clip).
+    #[arg(long, requires = "real", value_enum, default_value_t = RealScaleArg::Peak)]
+    real_scale: RealScaleArg,
+    /// --real with --real-scale peak: the peak level, dBFS (−60…0).
+    #[arg(long, requires = "real", default_value_t = sa_analysis::real_save::DEFAULT_PEAK_DBFS, allow_negative_numbers = true)]
+    real_peak: f64,
     /// acf / ccf: also print the N strongest peaks — lag (samples, ms), refined lag
     /// (parabola through 3 samples), 1/lag and level — as the app's ACF peak panel. ACF:
     /// beyond the zero-lag lobe; CCF: lags from the fragment's start, its match with itself
@@ -423,6 +444,15 @@ struct OpArgs {
     /// Output file (`-o /dev/null` to only print the result, e.g. with --peaks).
     #[arg(short, long)]
     output: PathBuf,
+}
+
+/// Level of `sa op --real` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RealScaleArg {
+    /// Normalize the peak to --real-peak dBFS.
+    Peak,
+    /// Keep the level.
+    Keep,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -2215,10 +2245,13 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             fmt_secs(t1 as f64 / sr)
         ));
     }
-    let y = &d.signal;
     let mut meta = sa_analysis::ops::doc_meta(&d.record, &d.params);
     // The level band follows the chain (e.g. a Copy of an up-sampled file).
     meta.level_band = sa_analysis::levels::level_band_inherited(&d.record, doc.level_band);
+    if a.real {
+        save_as_real(a, &mut d, &mut meta, doc.op.as_ref(), out)?;
+    }
+    let y = &d.signal;
     let meta = meta.to_json();
     save_signal(
         &a.output,
@@ -2263,6 +2296,64 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
             print_lag_peaks(out, &sa_dsp::peak::ccf_peaks(r, at, n), at, rate, "CCF")?;
         }
     }
+    Ok(())
+}
+
+/// `sa op --real` (E-6): an I/Q result `d` becomes real (shift, rate and scale from the
+/// options, the defaults of the app's Save As "Real"), its metadata `meta` records the
+/// conversion; warnings (aliasing) and the settings are printed. `file_op`: the operation the
+/// input file was saved with (its source carrier gives the default shift). A real result is
+/// left as it is.
+fn save_as_real(
+    a: &OpArgs,
+    d: &mut sa_analysis::Derived,
+    meta: &mut sa_core::DocMeta,
+    file_op: Option<&sa_core::OpRecord>,
+    out: &mut impl Write,
+) -> Result<()> {
+    use sa_analysis::real_save::{self, RealSaveParams, RealScale};
+    let Some(x) = d.signal.samples.as_complex() else {
+        writeln!(
+            out,
+            "Note: --real: the result is already real; written as it is"
+        )?;
+        return Ok(());
+    };
+    let sr = d.signal.info.sample_rate;
+    let centre = real_save::source_centre_of_chain(std::iter::once(&d.record).chain(file_op));
+    let band = real_save::occupied_band(x, sr);
+    let def = real_save::defaults_for_band(band, sr, centre);
+    let p = RealSaveParams {
+        shift_hz: a.real_shift.unwrap_or(def.params.shift_hz),
+        sample_rate: a.real_sr.unwrap_or(def.params.sample_rate),
+        scale: match a.real_scale {
+            RealScaleArg::Peak => RealScale::Peak(a.real_peak),
+            RealScaleArg::Keep => RealScale::Keep,
+        },
+    };
+    real_save::check(&p).map_err(anyhow::Error::msg)?;
+    for w in real_save::warnings(band, &p) {
+        writeln!(out, "Warning: {w}")?;
+    }
+    let integer = matches!(a.format, SaveFormat::WavPcm16 | SaveFormat::RawI16);
+    let o = real_save::convert(x, sr, &p, integer, &sa_dsp::no_progress).map_err(|e| match e {
+        sa_analysis::OpError::Cancelled => anyhow::anyhow!("cancelled"),
+        sa_analysis::OpError::Invalid(m) => anyhow::anyhow!("{m}"),
+    })?;
+    writeln!(
+        out,
+        "Real: shift {} Hz, {} Hz, gain {:.2} dB, peak {:.2} dBFS",
+        p.shift_hz, o.sample_rate, o.gain_db, o.peak_dbfs
+    )?;
+    *meta = real_save::real_meta(meta, &p, &o, sr);
+    let mut signal = sa_core::Signal::new(
+        o.samples.into(),
+        o.sample_rate,
+        d.signal.info.source.clone(),
+    );
+    signal.info.source_path = d.signal.info.source_path.clone();
+    d.signal = signal;
+    d.record = meta.op.clone();
     Ok(())
 }
 

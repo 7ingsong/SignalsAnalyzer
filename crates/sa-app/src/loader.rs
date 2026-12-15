@@ -1442,6 +1442,39 @@ pub fn save(
     Ok(write_signal(&path, &samples, sample_rate, format, meta.as_deref()).map(JobResult::Saved))
 }
 
+/// Save As "Real" (E-6): an I/Q signal converted to real with `real` (shift, output rate,
+/// scale; `sa_analysis::real_save`) and written mono, its metadata recording the conversion
+/// and saying it is not I/Q. A real signal is written unchanged.
+pub fn save_real(
+    path: PathBuf,
+    samples: Samples,
+    sample_rate: f64,
+    format: SaveFormat,
+    meta: Option<String>,
+    real: sa_analysis::real_save::RealSaveParams,
+    ctx: &JobContext,
+) -> JobBody {
+    use sa_analysis::real_save;
+    let Samples::Complex(x) = &samples else {
+        return save(path, samples, sample_rate, format, meta, ctx);
+    };
+    let progress = job_progress(ctx, 0.9);
+    let out = match real_save::convert(x, sample_rate, &real, format.is_integer(), &progress) {
+        Ok(o) => o,
+        Err(OpError::Cancelled) => return Err(Cancelled),
+        Err(OpError::Invalid(m)) => return Ok(Err(m)),
+    };
+    drop(samples);
+    let meta = meta
+        .as_deref()
+        .and_then(sa_core::DocMeta::parse)
+        .map(|m| real_save::real_meta(&m, &real, &out, sample_rate).to_json());
+    ctx.check()?;
+    let sr = out.sample_rate;
+    let y: Samples = out.samples.into();
+    Ok(write_signal(&path, &y, sr, format, meta.as_deref()).map(JobResult::Saved))
+}
+
 /// Write `samples` to `path` in `format` with the Signals Analyzer metadata `meta` (WAV saOP
 /// chunk / RAW sidecar / SigMF `sa:meta`); returns the file written (SigMF: the
 /// `.sigmf-meta`); the error is a user-facing message.
@@ -1741,6 +1774,96 @@ mod tests {
     /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document. The
     /// file here is a legacy one (Br ADP, carrier Measured): reopened, both are intrinsic
     /// (`Derived`), so the session's Br / Sc never replace them.
+    /// E-6 test 4: Save As "Real" of an I/Q document writes a mono file in every format that
+    /// reopens as a real document (not I/Q) at the chosen rate, with the conversion recorded
+    /// and the carrier moved by the shift; a real document is saved unchanged.
+    #[test]
+    fn save_real_reopens_as_real() {
+        use sa_analysis::real_save::{RealSaveParams, RealScale, SAVE_REAL_OP};
+        let dir = std::env::temp_dir().join(format!("sa-app-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut params = SignalParams::default();
+        params.set_baud_rate(Some(1200.0), sa_core::ParamSource::Derived);
+        params.set_carrier(Some(2.0), sa_core::ParamSource::Derived);
+        let op = OpRecord::new(
+            OpKind::IsdCorrect.name(),
+            json!({"isd": {"kind": "psk", "carrier": 1800.0}}),
+        );
+        let meta = sa_analysis::ops::doc_meta(&op, &params).to_json();
+        let x: Samples = (0..9600)
+            .map(|i| {
+                let ph = std::f64::consts::TAU * 300.0 * i as f64 / 9600.0;
+                sa_core::Complex32::new(0.3 * ph.cos() as f32, 0.3 * ph.sin() as f32)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let real = RealSaveParams {
+            shift_hz: 1800.0,
+            sample_rate: 8000.0,
+            scale: RealScale::Peak(-1.0),
+        };
+        for (name, fmt) in [
+            ("r.wav", SaveFormat::WavPcm16),
+            ("r.raw", SaveFormat::RawF32),
+            ("r.sigmf-meta", SaveFormat::Sigmf),
+        ] {
+            let path = dir.join(name);
+            let (p2, x2, m2) = (path.clone(), x.clone(), Some(meta.clone()));
+            let h = sa_jobs::spawn("save", move |ctx| {
+                save_real(p2, x2, 9600.0, fmt, m2, real, ctx)
+            });
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Saved(written)))) = h.join() else {
+                panic!("{name}: save failed");
+            };
+            // Opened as the explorer would: by the file's own format / sidecar.
+            let src = match fmt {
+                SaveFormat::WavPcm16 => LoadSource::Wav(ChannelSelection::Single(0)),
+                SaveFormat::RawF32 => LoadSource::Raw(sa_io::guess_raw_format(&written)),
+                _ => LoadSource::Sigmf {
+                    recording: 0,
+                    channel: 0,
+                },
+            };
+            if let LoadSource::Raw(f) = &src {
+                assert!(!f.interleaved_iq, "{name}: sidecar says I/Q");
+            }
+            let h = sa_jobs::spawn("load", move |ctx| load(written, src, ctx));
+            let Some(sa_jobs::JobOutcome::Done(Ok(JobResult::Loaded(l)))) = h.join() else {
+                panic!("{name}: load failed");
+            };
+            assert_eq!(l.signal.info.kind, sa_core::SignalKind::Real, "{name}");
+            assert_eq!(l.signal.info.sample_rate, 8000.0, "{name}");
+            assert!((l.signal.info.len as i64 - 8000).abs() <= 2, "{name}");
+            let m =
+                sa_core::DocMeta::parse(&l.op.params["meta"].to_string()).expect("metadata kept");
+            assert!(!m.is_iq(), "{name}");
+            assert_eq!(m.op.name, SAVE_REAL_OP, "{name}");
+            assert_eq!(l.params.carrier.unwrap().value, 1802.0, "{name}");
+            let peak = l
+                .signal
+                .samples
+                .as_real()
+                .unwrap()
+                .iter()
+                .fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(
+                (20.0 * f64::from(peak).log10() + 1.0).abs() < 0.05,
+                "{name}: {peak}"
+            );
+        }
+        // A real document: written as it is.
+        let path = dir.join("plain.wav");
+        let y: Samples = vec![0.25f32; 100].into();
+        let p2 = path.clone();
+        let h = sa_jobs::spawn("save", move |ctx| {
+            save_real(p2, y, 8000.0, SaveFormat::WavF32, None, real, ctx)
+        });
+        assert!(matches!(h.join(), Some(sa_jobs::JobOutcome::Done(Ok(_)))));
+        let w = sa_io::WavFile::open(&path).unwrap();
+        assert_eq!(w.format().sample_rate, 8000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_as_keeps_metadata_for_reopening() {
         let dir = std::env::temp_dir().join(format!("sa-app-meta-{}", std::process::id()));
