@@ -3365,6 +3365,8 @@ mod u28_u30_tester_tests;
 mod u32t_tester_tests;
 
 #[cfg(test)]
+mod u34o_tester_tests;
+#[cfg(test)]
 mod u34t_tester_tests;
 
 #[cfg(test)]

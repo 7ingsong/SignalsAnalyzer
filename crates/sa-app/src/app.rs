@@ -133,6 +133,8 @@ mod u32_tests;
 #[cfg(test)]
 mod u34_option_tests;
 #[cfg(test)]
+mod u34o_tester_tests;
+#[cfg(test)]
 mod u34t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
