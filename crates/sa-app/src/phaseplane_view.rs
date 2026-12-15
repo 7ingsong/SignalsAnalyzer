@@ -331,6 +331,8 @@ pub struct PhasePlaneWin {
     pub then_n_ary: Option<u32>,
     /// Cursor read-out of the upper graph.
     hover: String,
+    /// `hover` was written by the upper graph (cleared when the pointer leaves it).
+    graph_hover: bool,
     /// Running snapshot of the current demodulation job.
     pub live: LiveTrack,
     /// A `Start` run is going: `Carrier` / `BR` show the tracked values.
@@ -381,8 +383,9 @@ pub struct PhasePlaneWin {
     pub quality: Option<Arc<QualityCurve>>,
     /// Its job is running.
     pub q_computing: bool,
-    /// Parameters and selection of the last requested curve.
-    q_req: Option<(QualityParams, Selection)>,
+    /// Parameters, selection and corrector generation (`Some` under Corr-ON: the curve is of
+    /// the corrected signal, P-55) of the last requested curve.
+    q_req: Option<(QualityParams, Selection, Option<u64>)>,
     /// Why the last curve failed.
     pub q_error: Option<String>,
     /// Blocks `(first, current)` of a drag on the curve.
@@ -484,7 +487,7 @@ impl GraphSpec {
 
 /// What the upper graph shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Upper {
+pub(crate) enum Upper {
     /// The live AM / X^N graph of the record (P-36).
     Live,
     /// The corrector's output after `Auto`.
@@ -504,6 +507,19 @@ impl Upper {
         }
     }
 }
+/// The upper graph's read-out at display frequency `f`: `F` and, for an X^N graph of degree
+/// `n`, `F / n`.
+fn graph_hover(f: f64, n: Option<u32>) -> String {
+    match n {
+        Some(k) => format!(
+            "F = {}   F / {k} = {}",
+            fmt_freq(f, HZ_DEC),
+            fmt_freq(f / f64::from(k), HZ_DEC_FINE)
+        ),
+        None => format!("F = {}", fmt_freq(f, HZ_DEC)),
+    }
+}
+
 const CYAN: Color32 = Color32::from_rgb(40, 200, 220);
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
 
@@ -678,6 +694,7 @@ impl PhasePlaneWin {
             status: None,
             then_n_ary: None,
             hover: String::new(),
+            graph_hover: false,
             live: LiveTrack::default(),
             track_run: false,
             stopped_at: None,
@@ -728,6 +745,18 @@ impl PhasePlaneWin {
         self.isd.show = false;
         self.show_corr = false;
         self.isd_cb = None;
+        // A demodulation of the corrected signal still running is of no use now (tester's
+        // video: the "PhasePlane, ISD corrected" job went on after Reset): cancelled, and a
+        // run going restarts on the record where it was.
+        if self.computing && self.demod_isd.is_some() {
+            self.computing = false;
+            actions.push(PpAction::CancelDemod);
+        }
+        if self.result_isd.is_some() || self.demod_isd.is_some() {
+            self.demod_isd = None;
+            self.dirty = true;
+            self.params_changed_during_run();
+        }
         params.improved = true;
         (params.carrier, params.br) = (self.params.carrier, self.params.br);
         actions.push(PpAction::Isd(IsdTask::New(params)));
@@ -797,10 +826,13 @@ impl PhasePlaneWin {
         self.stopped_at = None;
         self.paused = false;
         self.resume_pos = None;
+        // A `Clear` before is undone: the run is shown afresh (without Life the whole result
+        // is shown, and it stayed empty after Clear — tester's video, Corr-ON).
+        self.erase_from = 0;
+        self.tex_key = None;
         if self.life {
             self.playing = true;
             self.pos = 0.0;
-            self.erase_from = 0;
         }
     }
 
@@ -824,7 +856,6 @@ impl PhasePlaneWin {
                 s.set_mode(params.am, params.xn, params.degree, params.improved);
             }
             s.set_taps(params.taps);
-            s.set_blocks(params.blocks);
         }
         // No run to go on: the plane shows the training symbols while the step runs (as
         // before GitHub #26); a running playback stays on the plane.
@@ -855,7 +886,7 @@ impl PhasePlaneWin {
     /// Parameters of a new corrector session (Carrier / BR of the corrector, the window's
     /// n-Ary, RRC, constellation and the panel's settings) and whether the panel's mode
     /// differs from the session's.
-    fn isd_session_params(&self) -> (IsdParams, bool) {
+    pub(crate) fn isd_session_params(&self) -> (IsdParams, bool) {
         let mut params = self.isd.params;
         (params.carrier, params.br) = self.isd_cb.unwrap_or((self.params.carrier, self.params.br));
         params.kind = self.params.kind;
@@ -881,9 +912,9 @@ impl PhasePlaneWin {
     /// A corrector job ended with `session` and its display data. Returns `true` when the
     /// screenshot mode wants one more step. After `Auto` (GitHub #26, P-49) the run goes on
     /// with the corrected signal (Corr-ON): a `Start` run that was playing continues from its
-    /// position (a run on a `Run segment` part from the beginning: the corrected signal
-    /// covers the selection), else a new run starts. Speed, NonStop and Life keep their
-    /// settings; a paused run resumes.
+    /// position (also a run on a `Run segment` part: the corrected signal covers the part
+    /// being run, P-55; from the beginning when the segment changed since), else a new run
+    /// starts. Speed, NonStop and Life keep their settings; a paused run resumes.
     /// `cancelled`: the job was stopped (the corrector's Break, Stop in the status bar) and
     /// returned the taps it had: they are kept, but no step and no run follows.
     pub fn isd_done(&mut self, session: IsdSession, view: IsdView, cancelled: bool) -> bool {
@@ -912,7 +943,8 @@ impl PhasePlaneWin {
             self.start_after_isd = false;
             self.press_start();
         } else if std::mem::take(&mut self.run_after_auto) {
-            let keep = (self.life && self.playing && self.result_seg.is_none()).then_some(self.pos);
+            let keep =
+                (self.life && self.playing && self.result_seg == self.segment).then_some(self.pos);
             self.press_start();
             if let Some(p) = keep {
                 // The old constellation stays at the position until the new result comes.
@@ -1056,9 +1088,34 @@ impl PhasePlaneWin {
             if self.isd_cb.is_none() && self.isd.session.is_some() {
                 self.isd_cb = Some((self.params.carrier, self.params.br));
             }
+            // The quality curve is of the record, not of the run's tracked values: taking
+            // them over does not make it stale (video: "(other settings now: press Quality)"
+            // after a plain Break).
+            let fresh = self.quality.is_some() && !self.quality_stale();
             self.params.carrier = t.carrier_hz;
             self.params.br = t.br;
+            if fresh {
+                let p = self.quality_params();
+                if let Some(q) = self.q_req.as_mut() {
+                    q.0 = p;
+                }
+            }
         }
+    }
+
+    /// A demodulator setting (PLL speed, n-Ary, …) changed while a `Start` run goes: the run
+    /// goes on with the new demodulation from where it is (as after `Auto`, GitHub #26),
+    /// held there until the result comes. Before, the old result kept playing until the new
+    /// one replaced it under the playback, which then could end at once with `Break` still
+    /// shown and take values of the other result over (tester's video, PLL click with
+    /// Corr-ON).
+    fn params_changed_during_run(&mut self) {
+        if !self.track_run || !self.playing {
+            return;
+        }
+        self.restart_on_result = true;
+        self.resume_pos = Some(self.pos);
+        self.stopped_at = None;
     }
 
     /// A demodulation finished.
@@ -1141,6 +1198,7 @@ impl PhasePlaneWin {
         });
         if self.params != before {
             self.dirty = true;
+            self.params_changed_during_run();
         }
         // Mode / N / Blocks act at once on the upper graph (P-36): it shows the live graph.
         let q = &self.isd.params;
@@ -1251,7 +1309,6 @@ impl PhasePlaneWin {
         self.show_corr = false;
     }
 
-    /// What the upper graph shows.
     /// `", line 21.4 dB over noise (B)"`: the X^N line's peak-to-noise near `line` (spectrum
     /// Hz) for the symbol rate `br`, with `(B)` (P-54) the ±Br sidebands out of the noise;
     /// empty when there is no figure.
@@ -1285,6 +1342,92 @@ impl PhasePlaneWin {
         format!("{} of the corrected signal{note}", q.mode_label())
     }
 
+    /// The frequency frame of the upper graph showing `upper` (its spectrum spanning `(s0, s1)`
+    /// on the display axis): the centre of a centred X^N view (`N·Carrier`), the view slot,
+    /// the full range and the default view (relative to the centre when there is one). The
+    /// corrector's X^N graph uses the live X^N graph's centre and span, so both show the same
+    /// Hz per pixel (its own spectrum, at 4 samples per symbol, is wider than the record's).
+    fn graph_frame(
+        &self,
+        upper: Upper,
+        (s0, s1): (f64, f64),
+    ) -> (Option<f64>, usize, (f64, f64), (f64, f64)) {
+        let live_xn = match self.preview.as_ref().map(|v| (v.params.mode, v)) {
+            Some((ViewMode::Xn(k), v)) => Some((k, v.spec.df * v.spec.db.len() as f64)),
+            _ => None,
+        };
+        let centre = match upper {
+            Upper::Live => live_xn.map(|(k, _)| f64::from(k) * self.params.carrier),
+            Upper::Corrector => self
+                .corrector_axis()
+                .map(|(k, _)| f64::from(k) * self.params.carrier),
+            Upper::Signal => None,
+        };
+        let slot = upper.slot(centre.is_some());
+        let (full, default) = match (upper, centre, self.sel.freq) {
+            (_, Some(_), _) => {
+                let h = match (upper, live_xn) {
+                    (Upper::Corrector, Some((_, span))) => span / 2.0,
+                    (Upper::Corrector, None) if self.sample_rate > 0.0 => self.sample_rate / 2.0,
+                    _ => (s1 - s0) / 2.0,
+                };
+                ((-h, h), (-h, h))
+            }
+            (Upper::Signal, _, Some((a, b))) if b > a => {
+                let pad = (b - a) * 0.15;
+                ((s0, s1), ((a - pad).max(s0), (b + pad).min(s1)))
+            }
+            _ => ((s0, s1), (s0, s1)),
+        };
+        (centre, slot, full, default)
+    }
+
+    /// Display x (pixels from the left of a graph `width` wide) of display frequency `f` in
+    /// the default (full) view of [`Self::graph_frame`] (tests).
+    #[cfg(test)]
+    pub(crate) fn graph_x(&self, upper: Upper, span: (f64, f64), f: f64, width: f64) -> f64 {
+        let (centre, _, _, (a, b)) = self.graph_frame(upper, span);
+        let c = centre.unwrap_or(0.0);
+        (f - (a + c)) / (b - a) * width
+    }
+
+    /// The corrector's X^N graph on the display axis: its degree N and the offset
+    /// `N × session carrier` of the spectrum's 0 Hz (`None` in AM mode or without a session).
+    fn corrector_axis(&self) -> Option<(u32, f64)> {
+        let q = self.isd.session.as_ref()?.params();
+        if q.am && !q.xn {
+            return None;
+        }
+        let n = q.degree.max(1);
+        Some((n, f64::from(n) * q.carrier))
+    }
+
+    /// A click at display frequency `f` (snap tolerance `tol` Hz) on the corrector's X^N graph
+    /// (`spec`, its 0 Hz at display frequency `off`): the strongest bin there sets
+    /// `Carrier = F / N` (P-39); the corrector then needs a new session (`Auto (new)`).
+    /// Returns whether the carrier was set.
+    pub fn click_corrector(
+        &mut self,
+        spec: &sa_dsp::spectrum::PowerSpectrum,
+        off: f64,
+        f: f64,
+        tol: f64,
+    ) -> bool {
+        let Some((n, _)) = self.corrector_axis() else {
+            return false;
+        };
+        if self.track_run {
+            return false;
+        }
+        let Some(pk) = sa_analysis::isd_view::snap_peak(spec, f - off, tol) else {
+            return false;
+        };
+        self.params.carrier = (pk + off) / f64::from(n);
+        self.isd_cb = None;
+        true
+    }
+
+    /// What the upper graph shows.
     fn upper(&self) -> Upper {
         if self.mode == PpMode::Spectrum {
             Upper::Signal
@@ -1408,11 +1551,14 @@ impl PhasePlaneWin {
                 Upper::Corrector => {
                     let c = self.isd.view.spectrum.clone().expect("checked in upper()");
                     let label = self.corrector_graph_label();
+                    // X^N: drawn on the axis N·Carrier + f as the live graph (the session's
+                    // carrier); AM: the envelope's own axis (Br absolute).
+                    let off = self.corrector_axis().map_or(0.0, |(_, o)| o);
                     let l = c.1;
                     (
                         Some(GraphSpec::Corrector(c)),
-                        0.0,
-                        vec![(l[0], RED), (l[1], CYAN), (l[2], CYAN)],
+                        off,
+                        vec![(l[0] + off, RED), (l[1] + off, CYAN), (l[2] + off, CYAN)],
                         label,
                     )
                 }
@@ -1482,22 +1628,7 @@ impl PhasePlaneWin {
         let (s0, s1) = (off + s.f0, off + s.f0 + s.df * n as f64);
         // The frequency view: the live X^N view is kept relative to its fixed centre N·Carrier,
         // so a click that moves the carrier moves the spectrum under the centre cursor.
-        let centre = match (upper, self.preview.as_ref().map(|v| v.params.mode)) {
-            (Upper::Live, Some(ViewMode::Xn(k))) => Some(f64::from(k) * self.params.carrier),
-            _ => None,
-        };
-        let slot = upper.slot(centre.is_some());
-        let (full, default) = match (upper, centre, self.sel.freq) {
-            (_, Some(_), _) => {
-                let h = (s1 - s0) / 2.0;
-                ((-h, h), (-h, h))
-            }
-            (Upper::Signal, _, Some((a, b))) if b > a => {
-                let pad = (b - a) * 0.15;
-                ((s0, s1), ((a - pad).max(s0), (b + pad).min(s1)))
-            }
-            _ => ((s0, s1), (s0, s1)),
-        };
+        let (centre, slot, full, default) = self.graph_frame(upper, (s0, s1));
         let min_span = (8.0 * s.df).min(full.1 - full.0);
         let mut view =
             crate::plot_util::clamp_range(self.fviews[slot].unwrap_or(default), full, min_span);
@@ -1573,28 +1704,28 @@ impl PhasePlaneWin {
                 self.fviews[slot] = None;
             }
         }
+        // The degree N of an X^N graph (live or the corrector's): the hover adds F / N.
+        let degree = match upper {
+            Upper::Live if centre.is_some() => match self.preview.as_ref().map(|v| v.params.mode) {
+                Some(ViewMode::Xn(k)) => Some(k),
+                _ => None,
+            },
+            Upper::Corrector => self.corrector_axis().map(|(k, _)| k),
+            _ => None,
+        };
         if let Some(h) = resp.hover_pos() {
-            let f = f_of(h.x);
-            self.hover = match centre {
-                Some(_) => {
-                    let k = match self.preview.as_ref().map(|v| v.params.mode) {
-                        Some(ViewMode::Xn(k)) => k,
-                        _ => 1,
-                    };
-                    format!(
-                        "F = {}   F / {k} = {}",
-                        fmt_freq(f, HZ_DEC),
-                        fmt_freq(f / f64::from(k), HZ_DEC_FINE)
-                    )
-                }
-                None => format!("F = {}", fmt_freq(f, HZ_DEC)),
-            };
+            self.hover = graph_hover(f_of(h.x), degree);
+            self.graph_hover = true;
+        } else if std::mem::take(&mut self.graph_hover) {
+            // The pointer left the graph: no stale read-out.
+            self.hover.clear();
         }
         // Cursor (U-14): a click picks the line near the pointer.
         let clickable = match upper {
             Upper::Live => !self.track_run,
             Upper::Signal => true,
-            Upper::Corrector => false,
+            // X^N of the corrected signal: Carrier = F / N (P-39).
+            Upper::Corrector => degree.is_some() && !self.track_run,
         };
         if clickable {
             crate::plot_cursor::apply(
@@ -1620,7 +1751,9 @@ impl PhasePlaneWin {
                         self.isd_cb = None;
                     }
                 }
-                Upper::Corrector => {}
+                Upper::Corrector => {
+                    self.click_corrector(s, off, f_of(c.x), tol);
+                }
             }
         }
         let has_corr = self.isd.view.spectrum.is_some();
@@ -1748,19 +1881,33 @@ impl PhasePlaneWin {
     /// The corrector's training span (P-55, as in SA: the upper part of the window, its
     /// scroll bar included, belongs to the corrector): the upper graph's window (`Blocks` ×
     /// 512 samples where the time bar put it), in symbols at least
-    /// [`sa_analysis::isd::MIN_WINDOW_TRAINING`]. Without a live graph yet the defaults stay
-    /// (the start of the selection, 20 000 symbols).
+    /// [`sa_analysis::isd::MIN_WINDOW_TRAINING`]. Before the live graph is back the window is
+    /// taken from the bar (its start, or the start of the selection) and `Blocks`, the same
+    /// window the graph will show unless the selection is shorter than it: an early Auto
+    /// trains where the graph will be, and the next Auto keeps its steps.
     pub fn isd_training(&self, params: &mut IsdParams) {
-        let Some(v) = self.preview.as_ref() else {
-            return;
-        };
         let blocks = params.blocks.clamp(1, sa_analysis::isd_view::MAX_BLOCKS);
-        let (s, e) = sa_analysis::isd_view::window_of(
-            v.range,
-            blocks,
-            self.view_start().unwrap_or(v.range.0),
-        );
-        let sr = v.spec.sample_rate;
+        let (s, e, sr) = match self.preview.as_ref() {
+            Some(v) => {
+                let (s, e) = sa_analysis::isd_view::window_of(
+                    v.range,
+                    blocks,
+                    self.view_start().unwrap_or(v.range.0),
+                );
+                (s, e, v.spec.sample_rate)
+            }
+            None => {
+                let s = self
+                    .view_start()
+                    .or(self.sel.time.map(|t| t.0.min(t.1)))
+                    .unwrap_or(0);
+                (
+                    s,
+                    s + blocks * sa_analysis::isd_view::BLOCK_LEN,
+                    self.sample_rate,
+                )
+            }
+        };
         if !(sr.is_finite() && sr > 0.0 && params.br.is_finite() && params.br > 0.0) {
             return;
         }
@@ -1768,11 +1915,12 @@ impl PhasePlaneWin {
         params.training = sa_analysis::isd::window_training(e - s, sr, params.br);
     }
 
-    /// The corrector's session was trained on another window than the upper graph's now.
+    /// The corrector's session was trained on another window than the upper graph's now (the
+    /// time bar moved, or `Blocks`, the window's length, changed).
     pub fn isd_window_moved(&self, params: &IsdParams) -> bool {
         self.isd.session.as_ref().is_some_and(|s| {
             let q = s.params();
-            q.start != params.start || q.training != params.training
+            q.start != params.start || q.training != params.training || q.blocks != params.blocks
         })
     }
 
@@ -1850,7 +1998,11 @@ impl PhasePlaneWin {
                             ui.radio_value(&mut self.isd.params.blocks, b, b.to_string());
                         }
                     })
-                    .on_hover_text("More blocks: more accurate (and slower)");
+                    .on_hover_text(
+                        "Blocks × 512 samples: the upper graph's window, which the corrector \
+                         trains on. More blocks: more accurate (and slower); a change starts a \
+                         new corrector at the next Auto",
+                    );
                     let tip = if moved {
                         "The upper graph's window moved since the corrector started (time \
                          bar, Blocks): Auto starts a new corrector trained on the window now \
@@ -1909,10 +2061,11 @@ impl PhasePlaneWin {
                         let p = &mut self.isd.params;
                         let mut both = p.am && p.xn;
                         if ui
-                            .checkbox(&mut both, "AM + X^N combined")
+                            .checkbox(&mut both, "Criterion AM and X^N together")
                             .on_hover_text(
-                                "Both criteria at once (P-31); the Mode group shows X^N + AM \
-                                 and the graph the X^N spectrum",
+                                "The corrector optimizes both criteria at once (P-31): the \
+                                 constant envelope (AM) and the X^N line. The Mode group then \
+                                 shows X^N + AM and the graph the X^N spectrum",
                             )
                             .changed()
                         {
@@ -1921,13 +2074,21 @@ impl PhasePlaneWin {
                         ui.add(
                             egui::DragValue::new(&mut p.taps)
                                 .range(3..=sa_analysis::isd::MAX_TAPS)
-                                .prefix("taps "),
+                                .prefix("Equalizer taps "),
                         )
-                        .on_hover_text("Strong or long echoes need 41–61 taps");
+                        .on_hover_text(
+                            "Length of the corrector's equalizer (FIR taps at half the symbol \
+                             period, odd): it spans taps / 2 symbols of echo. 21 suits most \
+                             records; strong or long echoes need 41–61 taps",
+                        );
                         ui.add(
                             egui::DragValue::new(&mut p.blocks)
                                 .range(1..=200)
-                                .prefix("blocks "),
+                                .prefix("Blocks "),
+                        )
+                        .on_hover_text(
+                            "Blocks × 512 samples: the upper graph's window the corrector \
+                             trains on (any value; the Blocks radios offer 10…50)",
                         );
                         if ui
                             .add_enabled(run_ok, egui::Button::new("Run to convergence"))
@@ -3065,7 +3226,7 @@ pub fn mode_radios(p: &IsdParams) -> ([bool; 2], &'static str, &'static str) {
         (
             [false, true],
             "X^N + AM",
-            "AM + X^N combined (More ▾): both criteria; the graph shows X^N",
+            "Criterion AM and X^N together (More ▾): both criteria; the graph shows X^N",
         )
     } else {
         (

@@ -191,6 +191,23 @@ fn isd_correct_operation_creates_a_document() {
         d.record.params
     );
     assert!(d.label.starts_with("ISD corrector AM"), "{}", d.label);
+    // P-55: an operation without `track` (stored before the tracking) replays without it;
+    // `track=MU` sets it.
+    assert_eq!(d.record.params["isd"]["track"].as_f64(), Some(0.0));
+    let op2 = Operation::parse(
+        "isd-correct",
+        &[
+            ("mode".into(), "am".into()),
+            ("taps".into(), "21".into()),
+            ("track".into(), "0.05".into()),
+        ],
+    )
+    .unwrap();
+    let d2 = op2
+        .apply(&s, &Selection::default(), &parent, &no_progress)
+        .unwrap();
+    assert_eq!(d2.record.params["isd"]["track"].as_f64(), Some(0.05));
+    assert!(Operation::parse("isd-correct", &[("track".into(), "0.9".into())]).is_err());
     // Without Br the operation explains what is missing.
     let e = op
         .apply(

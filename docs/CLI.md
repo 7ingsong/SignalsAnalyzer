@@ -277,9 +277,12 @@ PhasePlane's Auto ×N, then Start with Corr-ON). Keys: `mode=am|xn|both` (defaul
 `degree=N` (4), `steps=N` (5), `blocks=N` (30), `taps=N` (21), `improved=0|1` (1: the
 decision-directed stage, which the app always uses; SA's `(B)` checkbox is a display option of
 the app), `training=N` symbols (20000), `start=SEC` (the training span starts there, seconds
-from the start of the file; default the start of `--t`). On an HF record the channel changes
-within seconds: train on a short good stretch (as the app does on its upper graph's window,
-e.g. `--t 205:207` or `start=205 training=4600`).
+from the start of the file; default the start of `--t`), `track=MU` (0.05; 0 … 0.5: the step
+with which the corrected signal follows a changing channel from the trained taps, a normalized
+constant-modulus update at every symbol, decision-directed for BPSK; QAM is not tracked; 0
+keeps the trained taps unchanged). On an HF record the channel changes within seconds: train on
+a short good stretch (as the app does on its upper graph's window, e.g. `--t 205:207` or
+`start=205 training=4600`) and let the tracking follow the channel over the rest.
 
 `sa pp-quality` prints the PhasePlane quality curve (P-44): every block of the selection (`--t`,
 default the whole file; about 300 blocks of at least 256 symbols, or `--block-symbols N`) is
@@ -300,7 +303,10 @@ sa demod psk rec.wav --fc 1800 --br 1000 --n-ary 2 --t 0.0:6.0   # demodulate th
 ```
 
 The corrector can also write its output as a new file. The output is I/Q at 8 samples per
-symbol and already re-timed, so demodulate it with clock sync and RRC off:
+symbol (its rate is 8 × the symbol rate the clock loop measured) and already re-timed, so
+demodulate it with clock sync and RRC off. `track=MU` (0 … 0.5) lets the output follow the
+channel as `--isd` does; without it the operation keeps the trained taps (as documents made
+before the tracking replay):
 
 ```sh
 sa op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16

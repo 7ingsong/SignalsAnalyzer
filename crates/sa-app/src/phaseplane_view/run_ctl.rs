@@ -23,9 +23,10 @@
 //!   moves that window there (centred on the click, clamped to the range), which re-computes
 //!   the upper graph as the time bar does and moves the bar's handle.
 //!
-//! With the ISD corrector on (Corr-ON) the demodulation runs on the corrected signal: its
-//! symbols have no place in the record, so the position, `Mark segment` and `Run segment`
-//! are off; the quality curve is always of the document.
+//! With the ISD corrector on (Corr-ON) the demodulation runs on the corrected signal of the
+//! run's part (the selection or the segment), which lasts as long as that part: its symbols
+//! map to the record, so the position, `Mark segment` and `Run segment` work as without it
+//! (P-55); the quality curve is then of the corrected signal too.
 
 use std::sync::Arc;
 
@@ -133,13 +134,14 @@ impl PhasePlaneWin {
     }
 
     /// Record sample of the current position of a run (`None` when no run plays, the sample
-    /// rate is not known or the symbols are of the corrected signal).
+    /// rate is not known or the plane shows the corrector's training symbols). Under Corr-ON
+    /// the corrected signal's symbols map to the record too: it covers the run's part and
+    /// lasts as long (P-33, P-55).
     pub fn play_position(&self) -> Option<usize> {
         // Also not while the shown result is not the run's (waiting for the run `Start` asked
         // for, or of another segment): its symbol 0 is elsewhere in the record.
         if !self.playing
             || self.isd_view()
-            || self.result_isd.is_some()
             || self.sample_rate <= 0.0
             || (self.computing && self.restart_on_result)
             || self.result_seg != self.segment
@@ -170,9 +172,10 @@ impl PhasePlaneWin {
     // ------------------------------------------------------------- P-42, P-43
 
     /// Record samples `[start, end)` of the symbols shown on the plane (`None`: nothing in
-    /// the record is shown).
+    /// the record is shown: the corrector's training symbols). Also under Corr-ON (P-42,
+    /// P-55): the corrected result's range is the record part it covers.
     pub fn shown_segment(&self) -> Option<(usize, usize)> {
-        if self.isd_view() || self.result_isd.is_some() || self.sample_rate <= 0.0 {
+        if self.isd_view() || self.sample_rate <= 0.0 {
             return None;
         }
         let r = self.result.as_ref()?;
@@ -192,13 +195,25 @@ impl PhasePlaneWin {
     }
 
     /// `Run segment` (P-43): `Start` again on the document's V markers (a run going is
-    /// broken off first; its tracked values are not taken over).
+    /// broken off first; its tracked values are not taken over). The upper graph's window
+    /// moves to the segment's start when it lies outside it (the next Auto trains there).
     pub fn run_on_segment(&mut self, actions: &mut Vec<PpAction>) {
         if self.playing || self.computing || self.track_run {
             self.press_break(actions);
             self.stopped_at = None;
         }
         self.segment = self.doc_v.filter(|(a, b)| b > a);
+        // The corrector trains on the upper graph's window (P-55): moved to the segment when
+        // it is outside, so the next Auto corrects the segment (tester's video: "use Auto for
+        // the segment").
+        if let Some((a, b)) = self.segment {
+            let s = self
+                .view_start()
+                .unwrap_or(self.sel.time.map_or(0, |t| t.0.min(t.1)));
+            if !(a..b).contains(&s) {
+                self.set_view_start(Some(a));
+            }
+        }
         self.press_start();
     }
 
@@ -238,7 +253,8 @@ impl PhasePlaneWin {
                  restores the old ones",
             )
             .on_disabled_hover_text(
-                "Needs a demodulation of the document (not the corrected signal)",
+                "Needs a demodulation (not while the plane shows the corrector's training \
+                 symbols)",
             )
             .clicked()
         {
@@ -276,9 +292,16 @@ impl PhasePlaneWin {
         }
     }
 
-    /// The curve shown was computed with other settings or on another selection.
+    /// The curve shown was computed with other settings, on another selection or of another
+    /// signal (Corr-ON / Corr-OFF, other corrector taps).
     pub fn quality_stale(&self) -> bool {
-        self.quality.is_some() && self.q_req != Some((self.quality_params(), self.sel))
+        self.quality.is_some()
+            && self.q_req != Some((self.quality_params(), self.sel, self.corr_on()))
+    }
+
+    /// The curve shown (or being computed) is of the corrected signal (Corr-ON, P-55).
+    pub fn quality_of_corrected(&self) -> bool {
+        self.q_req.as_ref().is_some_and(|q| q.2.is_some())
     }
 
     /// Ask for the quality curve with the current settings (one job at a time).
@@ -287,7 +310,7 @@ impl PhasePlaneWin {
             return;
         }
         let p = self.quality_params();
-        self.q_req = Some((p, self.sel));
+        self.q_req = Some((p, self.sel, self.corr_on()));
         self.q_computing = true;
         self.q_error = None;
         actions.push(PpAction::Quality(p));
@@ -394,7 +417,8 @@ impl PhasePlaneWin {
                     )
                     .on_hover_text(
                         "Compute the relative S/N (P-20) of every block along the selection with \
-                         the current Carrier, BR and modes, in the background (P-44)",
+                         the current Carrier, BR and modes, in the background (P-44); with \
+                         Corr-ON of the corrected signal",
                     )
                     .clicked()
                 {
@@ -555,25 +579,42 @@ impl PhasePlaneWin {
                 Stroke::new(2.0, Color32::WHITE),
             );
         }
-        let stale = if self.quality_stale() {
-            "   (other settings now: press Quality)"
-        } else {
+        let stale = if !self.quality_stale() {
             ""
+        } else if self.q_req.as_ref().is_some_and(|q| q.2 != self.corr_on()) {
+            "   (the corrector changed: press Quality)"
+        } else {
+            "   (other settings now: press Quality)"
         };
-        p.text(
-            rect.left_top() + Vec2::new(4.0, 0.0),
-            egui::Align2::LEFT_TOP,
+        // The title on a dark backing: the V markers' cyan frame and the bars must not cover
+        // it (tester's video: "241[22] symbols" under the frame).
+        let galley = ui.painter().layout_no_wrap(
             format!(
-                "S/N per block ({} symbols), {lo:.0}…{hi:.0} dB{stale}",
-                c.block_symbols
+                "S/N per block ({} symbols){}, {lo:.0}…{hi:.0} dB{stale}",
+                c.block_symbols,
+                if self.quality_of_corrected() {
+                    " of the corrected signal"
+                } else {
+                    ""
+                }
             ),
             font,
             if stale.is_empty() {
-                Color32::from_gray(160)
+                Color32::from_gray(170)
             } else {
                 Color32::from_rgb(230, 150, 40)
             },
         );
+        let at = rect.left_top() + Vec2::new(4.0, 0.0);
+        p.rect_filled(
+            Rect::from_min_size(
+                at - Vec2::new(2.0, 0.0),
+                galley.size() + Vec2::new(4.0, 0.0),
+            ),
+            2.0,
+            Color32::from_black_alpha(200),
+        );
+        p.galley(at, galley, Color32::WHITE);
         // Hover: the block's time and value; drag / double-click: the V markers; click: the
         // upper graph's window (P-45).
         let sr = c.sample_rate.max(1e-9);

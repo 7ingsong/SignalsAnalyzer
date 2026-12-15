@@ -1129,17 +1129,27 @@ pub fn run_pp_preview(
 }
 
 /// The quality curve of a PhasePlane window (P-44): the relative S/N of every block of the
-/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]).
+/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]); with `session` (Corr-ON,
+/// P-55) of its corrected signal ([`sa_analysis::isd::IsdSession::quality_corrected_in`]).
 pub fn run_pp_quality(
     win: u64,
     doc: DocId,
     signal: Signal,
     sel: Selection,
     params: sa_analysis::pp_quality::QualityParams,
+    session: Option<Box<sa_analysis::isd::IsdSession>>,
     ctx: &JobContext,
 ) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress) {
+    // Corr-ON (P-55): the corrected signal of the selection, blocks in record samples.
+    let curve = match session {
+        Some(ses) => {
+            let range = sa_analysis::phaseplane::demod_range(&signal, &sel);
+            ses.quality_corrected_in(&params, range, &progress)
+        }
+        None => sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress),
+    };
+    match curve {
         Ok(c) => Ok(Ok(JobResult::PpQuality {
             win,
             doc,

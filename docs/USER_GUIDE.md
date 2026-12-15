@@ -1118,7 +1118,9 @@ paused and restricted to a good part of the record:
   and the Blocks setting.
 
 With the ISD corrector on (Corr-ON) the run demodulates the corrected signal (of the segment
-after Run segment): the position and Mark segment are off then.
+after Run segment). It lasts as long as that part, so the position, Mark segment and Run
+segment work as usual, and Quality computes the curve of the corrected signal (the strip's
+title says so; after Reset or another step it asks for Quality again).
 
 **Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
@@ -1141,7 +1143,7 @@ selector loads another window's document.
 
 A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 
-* Criterion: **Mode** AM and/or X^N (`More ▾` ▸ AM + X^N combined: the X^N radio then reads
+* Criterion: **Mode** AM and/or X^N (`More ▾` ▸ Criterion AM and X^N together: the X^N radio then reads
   `X^N + AM`), degree **N**; blocks, taps. The improved algorithm (decision-directed once the
   decisions are reliable) is always on.
 * **(B)**, as in SA: the X^N graph's title gives the line's peak-to-noise, e.g. `line 21.4 dB
@@ -1152,10 +1154,12 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
   helps: a click on it moves the graph there) and press Auto; after moving the time bar or
   changing Blocks, the next Auto starts a new session there. On an HF record the channel
   changes within seconds: the corrected signal therefore follows the channel from the trained
-  taps (PSK; QAM keeps the trained taps), and the correction helps most near where it was
-  trained (the output window says where).
+  taps (PSK, BPSK decision-directed; QAM keeps the trained taps), and the correction helps
+  most near where it was trained (the output window says where).
 * **Auto / Break / Reset**; a convergence plot (MER and cost per step); the X^N spectrum of the
-  corrected signal with the expected lines; Before / After constellation. **Reset** turns the
+  corrected signal on the same axis as the live graph (N·Carrier + f), the red line on its
+  peak and the cyan lines at ±BR, the hover with F and F / N; a click on a line sets
+  Carrier = F / N (then Auto (new)); Before / After constellation. **Reset** turns the
   corrector off and the upper graph shows the record's live graph again.
 * With the corrector on (**Corr-ON**), Start and Run segment demodulate the corrected signal of
   the part they run (the selection, or the segment).

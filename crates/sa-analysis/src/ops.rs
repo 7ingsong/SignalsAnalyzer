@@ -487,6 +487,10 @@ pub struct OpParams {
     /// ISD: improved (decision-directed) algorithm (default on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub improved: Option<bool>,
+    /// ISD: tracking step of the corrected output (P-55, `track=MU`). Absent: 0, the trained
+    /// taps unchanged, so documents stored before the tracking replay identically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track: Option<f64>,
     /// ISD: n-Ary of PSK (default: the document's n-Ary, else 4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_ary: Option<u32>,
@@ -561,6 +565,13 @@ impl OpParams {
             "am" => self.am = Some(flag()?),
             "xn" => self.xn = Some(flag()?),
             "improved" => self.improved = Some(flag()?),
+            "track" => {
+                let v = num()?;
+                if !(0.0..=0.5).contains(&v) {
+                    return Err(format!("'{key}' must be from 0 to 0.5"));
+                }
+                self.track = Some(v);
+            }
             "degree" | "taps" | "blocks" | "steps" | "n_ary" | "nary" => {
                 let v = num()?;
                 if !((1.0..=10_000.0).contains(&v) && v.fract() == 0.0) {
@@ -1372,6 +1383,8 @@ impl Operation {
                     taps: p.taps.map_or(d.taps, |t| t as usize),
                     blocks: p.blocks.map_or(d.blocks, |t| t as usize),
                     improved: p.improved.unwrap_or(d.improved),
+                    // Absent (older documents): no tracking, as they were made.
+                    track: p.track.unwrap_or(0.0),
                     kind: p.constellation.unwrap_or_default(),
                     n_ary: p.n_ary.or(parent.n_ary).unwrap_or(d.n_ary),
                     rrc: match p.rrc {
