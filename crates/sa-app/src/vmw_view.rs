@@ -3241,3 +3241,6 @@ mod v15_tester_tests;
 
 #[cfg(test)]
 mod v16_tests;
+
+#[cfg(test)]
+mod u34t_tester_tests;

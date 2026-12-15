@@ -126,6 +126,8 @@ mod u31_tests;
 mod u31_u32t_tester_tests;
 #[cfg(test)]
 mod u32_tests;
+#[cfg(test)]
+mod u34t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
