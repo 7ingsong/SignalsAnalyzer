@@ -88,6 +88,17 @@ pub enum OfdmAction {
     },
 }
 
+/// Level scale of the Channels spectrum (O-30): the bars as linear amplitude relative to the
+/// strongest bin of the shown range (SA's look, the default) or in dB relative to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SpecScale {
+    /// Amplitude / the strongest bin's amplitude, shown in % (0…100).
+    #[default]
+    Linear,
+    /// Power in dB re the strongest bin (the top 60 dB at full view).
+    Db,
+}
+
 /// Tabs of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
@@ -226,6 +237,9 @@ pub struct OfdmState {
     play_speed: f64,
     #[serde(default)]
     play_loop: bool,
+    /// Level scale of the symbol spectrum (Linear in older sessions: SA's look).
+    #[serde(default)]
+    spec_scale: SpecScale,
 }
 
 /// Manual channel range of the symbol spectrum (O-38), as SA's CH_Up / CH_Down: the first
@@ -404,10 +418,13 @@ pub struct OfdmWin {
     /// Visible channel range of the spectrum and the matrix in bin coordinates (bin `b` spans
     /// `b ± 0.5`); `None` = all channels (U-11).
     ch_view: Option<(f64, f64)>,
-    /// Visible level range (Y) of the spectrum in dB relative to the strongest bin of the
-    /// shown symbol, inside [`spec_y_full`]; `None` = the whole 60 dB (U-10). Kept across
-    /// symbol stepping and playback, reset with the channel view.
+    /// Visible level range (Y) of the spectrum relative to the strongest bin of the shown
+    /// symbol in the units of `spec_scale` (dB or %), inside [`spec_y_full`]; `None` = the
+    /// whole range (U-10). Kept across symbol stepping and playback, reset with the channel
+    /// view and when the scale changes.
     ch_yview: Option<(f64, f64)>,
+    /// Level scale of the spectrum (O-30): Linear (SA's look) or dB.
+    spec_scale: SpecScale,
     /// Screen rectangles of the last Channels tab frame (pointer tests, U-11).
     ch_rects: ChRects,
     /// Session restore: the candidate to select once the signal is prepared.
@@ -627,6 +644,7 @@ impl OfdmWin {
             matrix_tex: None,
             ch_view: None,
             ch_yview: None,
+            spec_scale: SpecScale::default(),
             ch_rects: ChRects::default(),
             restore_cand: None,
             restore_marker: None,
@@ -695,6 +713,7 @@ impl OfdmWin {
             const_last: self.const_last,
             play_speed: self.play_speed,
             play_loop: self.play_loop,
+            spec_scale: self.spec_scale,
         }
     }
 
@@ -719,6 +738,10 @@ impl OfdmWin {
             DEFAULT_PLAY_SPEED
         };
         self.play_loop = st.play_loop;
+        if st.spec_scale != self.spec_scale {
+            self.ch_yview = None;
+        }
+        self.spec_scale = st.spec_scale;
         self.playing = None;
         self.shown = None;
         self.review_start = st.review_start;
@@ -854,6 +877,11 @@ impl OfdmWin {
                     _ => MatrixKind::Amplitude,
                 }
             }
+            "spectrum_scale" => match v {
+                "linear" | "lin" => self.set_spec_scale(SpecScale::Linear),
+                "db" | "dB" => self.set_spec_scale(SpecScale::Db),
+                _ => eprintln!("unknown OFDM spectrum_scale '{v}' (linear|db)"),
+            },
             "autocorrect" => self.auto_correct_once = v != "0",
             "survey" => self.survey = v != "0",
             "ct_start" => {
@@ -867,6 +895,15 @@ impl OfdmWin {
                 }
             }
             _ => eprintln!("unknown OFDM key '{k}'"),
+        }
+    }
+
+    /// Switch the level scale of the Channels spectrum (O-30); the level zoom (in the old
+    /// units) goes.
+    fn set_spec_scale(&mut self, s: SpecScale) {
+        if s != self.spec_scale {
+            self.spec_scale = s;
+            self.ch_yview = None;
         }
     }
 
@@ -2924,9 +2961,10 @@ impl OfdmWin {
             .map_or(full, |v| clamp_range(v, full, min_chan_span(full)))
     }
 
-    /// The visible level range (Y) of the spectrum, dB re the strongest bin (U-10).
+    /// The visible level range (Y) of the spectrum re the strongest bin, in the units of the
+    /// level scale (U-10).
     fn spec_y_view(&self) -> (f64, f64) {
-        let full = spec_y_full();
+        let full = spec_y_full(self.spec_scale);
         self.ch_yview
             .map_or(full, |v| clamp_range(v, full, MIN_Y_SPAN_DB))
     }
@@ -2959,7 +2997,8 @@ impl OfdmWin {
         let full = spectrum_full(a);
         let mut reset = false;
         let own_grid = self.spec_cache.as_ref().and_then(|(_, s)| s.own_grid);
-        ui.horizontal(|ui| {
+        // Wrapped: with the scale toggle the row must not widen a narrow column.
+        ui.horizontal_wrapped(|ui| {
             reset = crate::plot_util::zoom_reset_button(ui, true);
             self.ch_rects.reset = ui.min_rect();
             ui.label(
@@ -2969,6 +3008,23 @@ impl OfdmWin {
                 ))
                 .strong(),
             );
+            // Level scale (O-30): Linear (SA's look) | dB.
+            let mut scale = self.spec_scale;
+            let gap = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let lin = ui
+                .selectable_value(&mut scale, SpecScale::Linear, "Linear")
+                .on_hover_text(
+                    "Bars: amplitude relative to the strongest bin of the shown range (0…100 %), \
+                     as SA draws them",
+                );
+            ui.label("|");
+            let db = ui
+                .selectable_value(&mut scale, SpecScale::Db, "dB")
+                .on_hover_text("Bars: level in dB relative to the strongest bin (the top 60 dB)");
+            ui.spacing_mut().item_spacing.x = gap;
+            self.ch_rects.scale_btns = [lin.rect, db.rect];
+            self.set_spec_scale(scale);
             if let Some(g) = own_grid {
                 ui.label(RichText::new(own_grid_text(&g)).color(YELLOW))
                     .on_hover_text(OWN_GRID_HOVER);
@@ -3023,14 +3079,15 @@ impl OfdmWin {
             return;
         };
         let vals: Vec<f32> = (lo..=hi).map(|b| db[(b - bin0) as usize]).collect();
-        // Levels are drawn in dB relative to the strongest bin of the symbol (0 dB at the
-        // top of the full view), so a Y zoom keeps its meaning while stepping the symbols.
+        // Levels are drawn relative to the strongest bin of the shown range (0 dB / 100 % at
+        // the top of the full view), so a Y zoom keeps its meaning while stepping the symbols.
         let top = vals.iter().copied().fold(f32::MIN, f32::max);
+        let unit = self.spec_scale;
         let (y0, y1) = self.spec_y_view();
         let y_of = |rel: f64| {
             plot.bottom() - ((rel - y0) / (y1 - y0)).clamp(0.0, 1.0) as f32 * plot.height()
         };
-        // The level scale: ticks and labels in dB re the strongest bin.
+        // The level scale: ticks and labels in dB or % re the strongest bin.
         let font = egui::FontId::monospace(10.0);
         let (step, ticks) = y_ticks((y0, y1), plot.height());
         let dec = tick_decimals(step);
@@ -3053,7 +3110,10 @@ impl OfdmWin {
                     y.clamp(whole.top() + 6.0, whole.bottom() - 6.0),
                 ),
                 egui::Align2::RIGHT_CENTER,
-                fmt_db(t, dec),
+                match unit {
+                    SpecScale::Db => fmt_db(t, dec),
+                    SpecScale::Linear => format!("{}%", fmt_db(t, dec)),
+                },
                 font.clone(),
                 Color32::from_gray(190),
             );
@@ -3074,7 +3134,7 @@ impl OfdmWin {
             }
         };
         for b in b_first..=b_last {
-            let y = y_of(f64::from(vals[(b - lo) as usize] - top));
+            let y = y_of(bar_level(unit, vals[(b - lo) as usize] - top));
             painter.line_segment(
                 [Pos2::new(x_of(b), plot.bottom()), Pos2::new(x_of(b), y)],
                 Stroke::new(bw, color(b, Color32::from_rgb(70, 150, 255))),
@@ -3196,6 +3256,7 @@ impl OfdmWin {
                     a,
                     b,
                     level,
+                    unit,
                     own_grid.map_or(a.params.offset_hz, |g| g.offset_hz),
                 ),
                 egui::FontId::proportional(12.0),
@@ -3251,8 +3312,8 @@ impl OfdmWin {
         let y_anchor = hover.map_or(0.5, |p| {
             f64::from((plot.bottom() - p.y) / plot.height().max(1.0))
         });
-        let yv = spec_y_nav(self.spec_y_view(), w.zoom_y, y_anchor);
-        self.ch_yview = (yv != spec_y_full()).then_some(yv);
+        let yv = spec_y_nav(unit, self.spec_y_view(), w.zoom_y, y_anchor);
+        self.ch_yview = (yv != spec_y_full(unit)).then_some(yv);
         self.ch_rects.yaxis = yaxis;
         self.ch_rects.plot = plot;
         self.ch_rects.scale = scale_rect;
@@ -3263,14 +3324,20 @@ impl OfdmWin {
              double-click: the first line of the range (CH_Up / CH_Down / CH_Sel / dFreqs). \
              ←/→: previous / next channel, Home/End: lowest / highest. Scroll: pan; pinch or \
              ⌘/Ctrl + wheel: zoom the channels; Alt + wheel or Alt + pinch: zoom the levels \
-             around the pointer. Levels are in dB relative to the strongest bin of the symbol; \
-             the red label gives the selected bin's level",
+             around the pointer. Levels are relative to the strongest bin of the symbol (Linear: \
+             amplitude in %, dB: power); the red label gives the selected bin's level",
         );
         scale.on_hover_text("Click: select the nearest channel; double-click: all channels");
-        yresp.on_hover_text(
-            "Level, dB relative to the strongest bin of the symbol. Alt + wheel or Alt + pinch: \
-             zoom the levels; double-click: the whole range",
-        );
+        yresp.on_hover_text(match unit {
+            SpecScale::Linear => {
+                "Amplitude, % of the strongest bin of the symbol. Alt + wheel or Alt + pinch: \
+                 zoom the levels; double-click: the whole range"
+            }
+            SpecScale::Db => {
+                "Level, dB relative to the strongest bin of the symbol. Alt + wheel or Alt + \
+                 pinch: zoom the levels; double-click: the whole range"
+            }
+        });
     }
 
     /// First..=Last of the constellations (O-39), clamped to the analysed symbols, First ≤
@@ -4182,6 +4249,8 @@ struct ChRects {
     reset: Rect,
     /// The level scale (Y) left of the spectrum.
     yaxis: Rect,
+    /// The Linear and dB buttons of the level scale toggle.
+    scale_btns: [Rect; 2],
     labels: bool,
     /// The Symbol slider.
     slider: Option<egui::Id>,
@@ -4202,6 +4271,7 @@ impl Default for ChRects {
             matrix: Rect::NOTHING,
             reset: Rect::NOTHING,
             yaxis: Rect::NOTHING,
+            scale_btns: [Rect::NOTHING; 2],
             labels: false,
             slider: None,
             symbols: Rect::NOTHING,
@@ -4308,22 +4378,35 @@ fn spectrum_full(a: &ChannelAnalysis) -> (f64, f64) {
     (lo as f64 - 0.5, hi as f64 + 0.5)
 }
 
-/// Level range of the Channels spectrum at full view: dB relative to the strongest bin of the
-/// shown symbol (as the bars were always scaled: the top 60 dB).
-fn spec_y_full() -> (f64, f64) {
-    (-SPEC_DB_RANGE, 0.0)
+/// Level range of the Channels spectrum at full view, relative to the strongest bin of the
+/// shown symbol: dB, the top 60 dB; Linear, 0…100 % of its amplitude.
+fn spec_y_full(unit: SpecScale) -> (f64, f64) {
+    match unit {
+        SpecScale::Db => (-SPEC_DB_RANGE, 0.0),
+        SpecScale::Linear => (0.0, 100.0),
+    }
+}
+
+/// The height of a bar of power `rel_db` dB re the strongest bin in the units of `unit`: the
+/// dB value, or the amplitude ratio `10^(rel_db/20)` in % (100 % = the strongest bin).
+fn bar_level(unit: SpecScale, rel_db: f32) -> f64 {
+    let d = f64::from(rel_db);
+    match unit {
+        SpecScale::Db => d,
+        SpecScale::Linear => 100.0 * 10f64.powf(d / 20.0),
+    }
 }
 
 /// Alt + wheel / Alt + pinch on the Channels spectrum (U-10): zoom the level range `view` by
 /// `zoom` (> 1 zooms in) around the level at `anchor` (the pointer's fraction of the plot
 /// height from the bottom, clamped to it), inside [`spec_y_full`] with at least
-/// [`MIN_Y_SPAN_DB`].
-fn spec_y_nav(view: (f64, f64), zoom: f64, anchor: f64) -> (f64, f64) {
+/// [`MIN_Y_SPAN_DB`] (dB, or % on the linear scale).
+fn spec_y_nav(unit: SpecScale, view: (f64, f64), zoom: f64, anchor: f64) -> (f64, f64) {
     let w = Wheel {
         zoom_x: zoom,
         ..Wheel::default()
     };
-    nav_range(view, spec_y_full(), MIN_Y_SPAN_DB, &w, anchor, 1.0)
+    nav_range(view, spec_y_full(unit), MIN_Y_SPAN_DB, &w, anchor, 1.0)
 }
 
 /// Ticks of the level scale over `(lo, hi)` dB on `px` points: a 1-2-5 step with at least
@@ -4360,13 +4443,20 @@ fn fmt_db(v: f64, dec: usize) -> String {
 }
 
 /// The red label of the selected bin with its `level` (dB re the strongest bin of the shown
-/// symbol), when the bin is on the spectrum; its frequency on the grid of virtual shift
-/// `offset_hz` (the shown spectrum's).
-fn sel_bin_label(a: &ChannelAnalysis, b: i64, level: Option<f32>, offset_hz: f64) -> String {
+/// symbol) in the units of `unit` (`…, -1.1 dB` or `…, 88.1 %`), when the bin is on the
+/// spectrum; its frequency on the grid of virtual shift `offset_hz` (the shown spectrum's).
+fn sel_bin_label(
+    a: &ChannelAnalysis,
+    b: i64,
+    level: Option<f32>,
+    unit: SpecScale,
+    offset_hz: f64,
+) -> String {
     let t = sel_bin_text_at(a, b, offset_hz);
-    match level {
-        Some(l) => format!("{t}, {} dB", fmt_db(f64::from(l), 1)),
-        None => t,
+    match (level, unit) {
+        (Some(l), SpecScale::Db) => format!("{t}, {} dB", fmt_db(f64::from(l), 1)),
+        (Some(l), SpecScale::Linear) => format!("{t}, {} %", fmt_db(bar_level(unit, l), 1)),
+        (None, _) => t,
     }
 }
 
@@ -4532,8 +4622,8 @@ mod tests {
         c.offset_hz = 10.0;
         let a = ofdm::analyze_channels(&pr.z, pr.sr, pr.real, &c, &sa_dsp::no_progress).unwrap();
         let b = a.channel_bins[0];
-        let chan = sel_bin_label(&a, b, None, 10.0);
-        let own = sel_bin_label(&a, b, None, 10.0 - 16.0);
+        let chan = sel_bin_label(&a, b, None, SpecScale::Db, 10.0);
+        let own = sel_bin_label(&a, b, None, SpecScale::Db, 10.0 - 16.0);
         assert!(
             chan.contains(&fmt_hz(b as f64 * a.shift + 10.0, HZ_DEC)),
             "{chan}"

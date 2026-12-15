@@ -1,8 +1,9 @@
 //! Level (Y) zoom of the Channels spectrum (O-30, U-10): Alt + wheel / Alt + pinch zoom only the
 //! levels, plain wheel / pinch only the channels; Zoom: full reset and a double-click on the
 //! level scale restore the levels; the zoom survives symbol stepping; the red label of the
-//! selected bin gives its level. One OFDM window drawn as the whole screen of a headless egui
-//! context, on an `sa gen` OFDM signal.
+//! selected bin gives its level. The Linear | dB toggle of the level scale (O-30): linear bar
+//! heights, label units, persistence, bin picking in both modes. One OFDM window drawn as the
+//! whole screen of a headless egui context, on an `sa gen` OFDM signal.
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton};
@@ -19,7 +20,14 @@ struct H {
 }
 
 impl H {
+    /// The window on the dB scale (the level zoom tests below are in dB).
     fn new() -> H {
+        let mut h = H::with_scale(SpecScale::Db);
+        h.frames(1);
+        h
+    }
+
+    fn with_scale(scale: SpecScale) -> H {
         let mut p = sa_gen::OfdmParams::test2().with_duration(4.0);
         p.channels = 12;
         p.first_bin = 8;
@@ -27,6 +35,7 @@ impl H {
         let s = Signal::new(sa_gen::ofdm(&p), 6400.0, "yzoom");
         let mut w = OfdmWin::new(1, DocId(1), "yzoom", s, Selection::default());
         w.set_auto(Auto::Channels);
+        w.set_spec_scale(scale);
         let mut h = H {
             ctx: egui::Context::default(),
             w,
@@ -274,16 +283,25 @@ fn the_label_shows_the_level_of_the_selected_bin() {
 #[test]
 fn level_helpers() {
     // Zoom around the anchor, clamped to the range, at least the minimum span.
-    let full = spec_y_full();
-    assert_eq!(spec_y_nav(full, 1.0, 0.5), full);
-    let v = spec_y_nav(full, 2.0, 1.0);
+    let db = SpecScale::Db;
+    let full = spec_y_full(db);
+    assert_eq!(spec_y_nav(db, full, 1.0, 0.5), full);
+    let v = spec_y_nav(db, full, 2.0, 1.0);
     assert!((v.0 + 30.0).abs() < 1e-9 && v.1.abs() < 1e-9, "{v:?}");
-    let v = spec_y_nav(full, 1e9, 0.5);
+    let v = spec_y_nav(db, full, 1e9, 0.5);
     assert!(
         (v.1 - v.0 - MIN_Y_SPAN_DB).abs() < 1e-9 && (v.0 + 30.25).abs() < 1e-9,
         "{v:?}"
     );
-    assert_eq!(spec_y_nav(v, 1e-9, 0.5), full);
+    assert_eq!(spec_y_nav(db, v, 1e-9, 0.5), full);
+    // Linear: 0…100 % of the strongest bin's amplitude.
+    let lin = SpecScale::Linear;
+    assert_eq!(spec_y_full(lin), (0.0, 100.0));
+    let v = spec_y_nav(lin, spec_y_full(lin), 2.0, 1.0);
+    assert!(
+        (v.0 - 50.0).abs() < 1e-9 && (v.1 - 100.0).abs() < 1e-9,
+        "{v:?}"
+    );
     // Ticks: 1-2-5 steps, inside the range, readable spacing.
     let (s, t) = y_ticks((-60.0, 0.0), 200.0);
     assert_eq!(s, 10.0);
@@ -332,4 +350,159 @@ fn bars_stay_inside_the_plot_when_zoomed() {
         );
     }
     assert!(bars >= 4, "the bars were found: {bars}");
+}
+
+// ------------------------------------------------------------- Linear | dB toggle (O-30)
+
+/// The bars of the frame: (x, top y) of the wide vertical segments from the plot's bottom.
+fn bars(h: &H, q: &ChProbe) -> Vec<(f32, f32)> {
+    let mut v: Vec<(f32, f32)> = h
+        .shapes
+        .iter()
+        .filter_map(|c| {
+            let egui::Shape::LineSegment { points, stroke } = &c.shape else {
+                return None;
+            };
+            let vertical = (points[0].x - points[1].x).abs() < 0.01;
+            let from_bottom = (points[0].y - q.plot.bottom()).abs() < 0.5;
+            (vertical && from_bottom && stroke.width > 3.0 && c.clip_rect == q.plot)
+                .then_some((points[0].x, points[1].y))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v
+}
+
+/// The shown bins' dB values (`lo..=hi`) re the strongest of them.
+fn rel_db(h: &H) -> Vec<f32> {
+    let a = h.w.ch.clone().unwrap();
+    let spec = h.w.spec_cache.clone().unwrap().1.db;
+    let (lo, hi) = spectrum_bins(&a);
+    let bin0 = -((a.params.lu / 2) as i64);
+    let vals: Vec<f32> = (lo..=hi).map(|b| spec[(b - bin0) as usize]).collect();
+    let top = vals.iter().copied().fold(f32::MIN, f32::max);
+    vals.iter().map(|v| v - top).collect()
+}
+
+#[test]
+fn linear_is_the_default_and_its_heights_are_amplitude_over_max() {
+    // A new window (as SA) and an older session without the field: Linear.
+    let s = Signal::new(vec![0.0f32; 64].into(), 8000.0, "x");
+    let w = OfdmWin::new(1, DocId(1), "x", s, Selection::default());
+    assert_eq!(w.spec_scale, SpecScale::Linear);
+    let mut j = serde_json::to_value(w.session_state()).unwrap();
+    j.as_object_mut().unwrap().remove("spec_scale");
+    let st: OfdmState = serde_json::from_value(j).unwrap();
+    assert_eq!(st.spec_scale, SpecScale::Linear);
+
+    let mut h = H::with_scale(SpecScale::Linear);
+    let q = h.p();
+    let rel = rel_db(&h);
+    let b = bars(&h, &q);
+    assert_eq!(b.len(), rel.len(), "one bar per shown bin");
+    let frac = |y: f32| f64::from((q.plot.bottom() - y) / q.plot.height());
+    for (&(_, y), &d) in b.iter().zip(&rel) {
+        let want = 10f64.powf(f64::from(d) / 20.0);
+        assert!(
+            (frac(y) - want).abs() < 2e-3,
+            "bar at {d} dB: height {} of the plot, want {want}",
+            frac(y)
+        );
+    }
+    // The helper itself: 10^(dB/20), in %.
+    assert!((bar_level(SpecScale::Linear, 0.0) - 100.0).abs() < 1e-9);
+    assert!((bar_level(SpecScale::Linear, -20.0) - 10.0).abs() < 1e-6);
+    assert!((bar_level(SpecScale::Linear, -6.0206) - 50.0).abs() < 1e-3);
+    assert_eq!(bar_level(SpecScale::Db, -7.5), -7.5);
+    // The axis reads in %, 0…100.
+    assert!(h.texts.iter().any(|t| t == "100%"), "{:?}", h.texts);
+    assert!(h.texts.iter().any(|t| t == "0%"));
+    // dB: the bars are the dB values over the 60 dB range.
+    let lin = q.plot;
+    h.click(h.w.ch_rects.scale_btns[1].center(), 1);
+    assert_eq!(h.w.spec_scale, SpecScale::Db);
+    let q = h.p();
+    assert_eq!(q.plot, lin);
+    let b = bars(&h, &q);
+    for (&(_, y), &d) in b.iter().zip(&rel) {
+        let want = (f64::from(d) + 60.0).clamp(0.0, 60.0) / 60.0;
+        assert!((frac(y) - want).abs() < 2e-3, "{d} dB: {}", frac(y));
+    }
+    assert!(h.texts.iter().any(|t| t == "-60"), "{:?}", h.texts);
+}
+
+#[test]
+fn the_toggle_persists_and_resets_the_level_zoom() {
+    let mut h = H::with_scale(SpecScale::Linear);
+    // A level zoom on the linear scale is in %.
+    let at = near_top(&h.p());
+    h.pinch(at, 4.0, Modifiers::ALT);
+    let (y0, y1) = h.p().yview.expect("zoomed");
+    assert!((0.0..=100.0).contains(&y0) && y1 <= 100.0 && y1 - y0 < 50.0);
+    // Clicking dB: the scale changes, the zoom (in %) goes, the session stores it.
+    h.click(h.w.ch_rects.scale_btns[1].center(), 1);
+    assert_eq!(h.w.spec_scale, SpecScale::Db);
+    assert_eq!(h.p().yview, None);
+    let st = h.w.session_state();
+    let json = serde_json::to_string(&st).unwrap();
+    let back: OfdmState = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.spec_scale, SpecScale::Db);
+    let s = Signal::new(vec![0.0f32; 64].into(), 8000.0, "x");
+    let mut w = OfdmWin::new(2, DocId(1), "x", s, Selection::default());
+    w.restore_session(&back);
+    assert_eq!(w.spec_scale, SpecScale::Db);
+    // And back to Linear.
+    h.click(h.w.ch_rects.scale_btns[0].center(), 1);
+    assert_eq!(h.w.session_state().spec_scale, SpecScale::Linear);
+    // The screenshot key.
+    h.w.apply_kv("spectrum_scale", "db");
+    assert_eq!(h.w.spec_scale, SpecScale::Db);
+    h.w.apply_kv("spectrum_scale", "linear");
+    assert_eq!(h.w.spec_scale, SpecScale::Linear);
+}
+
+#[test]
+fn the_label_level_is_in_the_active_unit() {
+    let mut h = H::with_scale(SpecScale::Linear);
+    let over = h.p().plot.center();
+    h.key(over, Key::Home);
+    let l = h.label();
+    assert!(l.starts_with("channel bin 8 ("), "{l}");
+    let pct: f64 = l
+        .rsplit(", ")
+        .next()
+        .and_then(|s| s.strip_suffix(" %"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("no % level in {l:?}"));
+    assert!((0.0..=100.0).contains(&pct), "{l}");
+    h.w.set_spec_scale(SpecScale::Db);
+    h.frames(2);
+    let l2 = h.label();
+    let db: f64 = l2
+        .rsplit(", ")
+        .next()
+        .and_then(|s| s.strip_suffix(" dB"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("no dB level in {l2:?}"));
+    // The same bin: % = 100 · 10^(dB/20) (to the labels' rounding).
+    assert!(
+        (pct - 100.0 * 10f64.powf(db / 20.0)).abs() < 0.7,
+        "{l} vs {l2}"
+    );
+}
+
+#[test]
+fn bin_picking_works_in_both_modes() {
+    for scale in [SpecScale::Linear, SpecScale::Db] {
+        let mut h = H::with_scale(scale);
+        let q = h.p();
+        let (v0, v1) = q.full;
+        for b in [q.bins[0], q.bins[q.bins.len() / 2], *q.bins.last().unwrap()] {
+            let x = q.plot.left() + ((b as f64 - v0) / (v1 - v0)) as f32 * q.plot.width();
+            // Low in the plot: on the bar (or below a short one), away from the labels.
+            h.click(Pos2::new(x, q.plot.bottom() - 5.0), 1);
+            assert_eq!(h.p().sel_bin, Some(b), "{scale:?}");
+            assert_eq!(h.w.spec_scale, scale);
+        }
+    }
 }
