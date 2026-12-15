@@ -4952,6 +4952,9 @@ mod o8_tests;
 #[cfg(test)]
 mod u11_tester_tests;
 
+/// Tester's O-40 / O-41 workflow and edge tests.
+#[cfg(test)]
+mod o40_tester_tests;
 /// Matrix drag → First / Last, symbol zoom, From the start of the selection (O-40, O-41).
 #[cfg(test)]
 mod o40_tests;
