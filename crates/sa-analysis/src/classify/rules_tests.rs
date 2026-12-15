@@ -1925,3 +1925,53 @@ fn tester_round_keying_lattice_transitions_and_weak_clock() {
     assert_eq!(r.class, SignalClass::Fsk2, "{r:?}");
     assert!(r.confidence > GUESS_CAP, "{r:?}");
 }
+
+/// K-6: a confident Multitone grid makes "Parallel multitone" a confirmed class with the grid's
+/// N / Br / spacing; a weak or non-grid verdict adds nothing (K-4: no guess above 0.45).
+#[test]
+fn confident_multitone_grid_confirms_parallel_multitone() {
+    use crate::classify::MultitoneSummary;
+    use crate::multitone::Verdict;
+    let mut f = feats();
+    f.kurtosis = 2.0;
+    f.kurtosis_corrected = 2.0;
+    let grid = |verdict: Verdict, confident: bool| Tools {
+        multitone: Some(MultitoneSummary {
+            verdict,
+            confident,
+            confidence: if confident { 0.9 } else { 0.3 },
+            br: 47.0,
+            spacing_hz: 47.0,
+            positions: 66,
+            tones_hz: Some((420.0, 3475.0)),
+            k_median: 7,
+            k_constant: None,
+            contrast_db: 30.0,
+            seconds: 10.0,
+        }),
+        ..Tools::default()
+    };
+    let (ranked, p) = decide(&f, &grid(Verdict::Grid, true));
+    assert_eq!(ranked[0].class, SignalClass::Multitone, "{ranked:?}");
+    assert!(ranked[0].confidence > GUESS_CAP, "{ranked:?}");
+    assert!(
+        ranked[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("Multitone grid: N 66"))
+    );
+    assert_eq!(
+        (p.tone_count, p.br, p.spacing_hz),
+        (Some(66), Some(47.0), Some(47.0))
+    );
+    for (v, c) in [(Verdict::Grid, false), (Verdict::SingleTone, false)] {
+        let (ranked, _) = decide(&f, &grid(v, c));
+        assert!(
+            ranked
+                .iter()
+                .filter(|r| r.class == SignalClass::Multitone)
+                .all(|r| r.confidence <= GUESS_CAP + 1e-9),
+            "{ranked:?}"
+        );
+    }
+}

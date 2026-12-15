@@ -22,7 +22,7 @@
 //! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK); no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8, an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
-//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope) | 0.8 | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %) |
+//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope); a confident Multitone grid (K-6, T-25): at least 0.6 + 0.3 · its confidence | 0.8 (0.9 with a confident grid) | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %), or a confident Multitone grid (on/off contrast, symbol boundaries, ≥ 2 tones per symbol) |
 //! | pulsed | ADP pulse-train PRF (0.75 with a low duty or kurtosis ≥ 3, else 0.45); short bursts with a low duty (0.4); LFM chirps of the centroid | 0.9 | ADP PRF with our own gating evidence, or linear sweeps in ≥ 25 % of the frames |
 //! | noise-like | Gaussian envelope, flat top, no lines, no CP, no clock (one below bandwidth/20 counts half); a residual class | 0.45 | never |
 //! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 | a carrier with mirror-symmetric sidebands (AM) on a fragment of at least 0.5 s |
@@ -556,6 +556,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
     let ct = t.find_ct.as_ref();
     let ct_rel = ct.and_then(|c| c.reliability);
     let pseudo = t.pseudo.as_ref();
+    let grid = t.multitone.as_ref().filter(|m| m.confident);
     let env_ev = format!(
         "envelope kurtosis {:.2} (raw {:.2}; 1 = constant, 2 = Gaussian)",
         kc, f.kurtosis
@@ -1398,23 +1399,43 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             s *= 1.0 - 0.8 * one_tone;
             ev.push("but the envelope is nearly constant: one tone at a time".into());
         }
+        // K-6: a confident Multitone grid measured several tones per symbol itself.
+        if let Some(m) = grid {
+            s = s.max(0.6 + 0.3 * m.confidence);
+            ev.push(format!(
+                "Multitone grid: N {} positions{}, spacing {:.4} Hz, Br {:.4} Bd, {} tones per \
+                 symbol, contrast {:.1} dB, confidence {:.2}",
+                m.positions,
+                m.tones_hz
+                    .map(|(a, b)| format!(" {a:.1}–{b:.1} Hz"))
+                    .unwrap_or_default(),
+                m.spacing_hz,
+                m.br,
+                m.k_constant
+                    .map(|k| format!("{k}-of-{}", m.positions))
+                    .unwrap_or_else(|| format!("median {}", m.k_median)),
+                m.contrast_db,
+                m.confidence
+            ));
+        }
         if s > 0.0 {
             ev.push(env_ev.clone());
             c.push(Cand {
                 class: SignalClass::Multitone,
                 label: "Parallel multitone".into(),
-                support: s.min(0.8),
+                support: s.min(if grid.is_some() { 0.9 } else { 0.8 }),
                 evidence: ev,
                 // Confirmed: a plausible comb whose keying ADP clocks on the envelope (the
                 // classifier's ADP with confidence ≥ 0.5 at pseudo-OFDM's Br within 1 %:
                 // pseudo-OFDM reports ADP's best candidate at any confidence).
-                confirmed: pseudo.is_some_and(|p| {
-                    p.plausible
-                        && adp_conf >= 0.5
-                        && p.br
-                            .zip(adp_br)
-                            .is_some_and(|(pb, b)| pb > 0.0 && ((b - pb) / pb).abs() <= 0.01)
-                }),
+                confirmed: grid.is_some()
+                    || pseudo.is_some_and(|p| {
+                        p.plausible
+                            && adp_conf >= 0.5
+                            && p.br
+                                .zip(adp_br)
+                                .is_some_and(|(pb, b)| pb > 0.0 && ((b - pb) / pb).abs() <= 0.01)
+                    }),
             });
         }
     }
@@ -2199,7 +2220,13 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             }
         }
         SignalClass::Multitone => {
-            if let Some(ps) = &t.pseudo {
+            if let Some(m) = t.multitone.as_ref().filter(|m| m.confident) {
+                p.spacing_hz = Some(m.spacing_hz);
+                p.tone_count = Some(m.positions);
+                p.br = Some(m.br);
+                p.br_confidence = Some(m.confidence);
+                p.br_source = Some("Multitone grid".into());
+            } else if let Some(ps) = &t.pseudo {
                 p.spacing_hz = Some(ps.spacing_hz);
                 p.tone_count = Some(ps.tones);
                 if let Some(b) = ps.br {

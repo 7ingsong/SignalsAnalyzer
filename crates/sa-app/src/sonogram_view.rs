@@ -112,6 +112,8 @@ pub enum ViewAction {
     Harmonics,
     /// Open the AOF window on the V × H selection (A-1).
     Aof,
+    /// Open the Multitone grid window on the V × H selection (T-25).
+    Multitone,
     /// Open an FSK-2 / MFSK demodulator on the V fragment (W-6); `levels` 0 → n-Ary or 4;
     /// `markers` on the extreme levels.
     FskDemod {

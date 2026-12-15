@@ -1504,6 +1504,63 @@ the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `
 / `ofdm channels` without `--lu` / `--lg` (and without OFDM parameters in the file) run Find
 CT first and use its best candidate. All heavy work runs in background jobs.
 
+### Multitone grid
+
+**Tools ▸ Multitone grid** (not in SA) analyses parallel on/off-keyed tones on an orthogonal
+grid: in every symbol of length T some of the grid positions f₀ + m/T carry a tone and the
+others are silent — OFDM without a cyclic prefix, several tones on at once (AOF assumes one
+tone per symbol, pseudo-OFDM gaps between the tones, Find CT a cyclic prefix). It works on
+the V × H selection of the active document (without H markers the occupied band is found),
+real or I/Q, in a background job (■ Stop cancels). It is available from any signal window
+(sonogram, WaveForm, ACF) and from the VMW window's **More ▾ › Multitone grid…**.
+Non-finite samples (NaN, ±Inf) are analysed as 0 and counted in a warning.
+
+* **T min / T max**: the symbol lengths searched (default 2…200 ms). ▶ Start runs again.
+  The fitted T never leaves this range; a T at its edge is reported with the range (the
+  true T may lie outside: widen it). Fewer than 8 symbols of T give no grid.
+* The result lines: the verdict; T (ms and samples), Br, the grid spacing (= 1/T) and the grid
+  offset; N (positions ever on), the active band and the number of symbols; tones per symbol
+  (min / median / max, `constant K-of-N` when 95 % of the symbols have the same count);
+  the on/off contrast, the boundary gain (how much better whole symbols fit than frames half a
+  symbol off) and the ambiguous cells (within 3 dB of their threshold); warnings.
+* **The activation matrix**: symbols to the right, grid positions upwards (on yellow, off
+  dark; **Levels** shows the level of every cell instead). Hover shows the symbol, its time,
+  the tone frequency and the level; a click sets the symbol / tone cursor; the wheel pans,
+  pinch or ⌘ + wheel zooms the symbols, ✕ shows all.
+* At the right: the **tones-per-symbol** histogram and the **tone histogram** (how often each
+  grid frequency is on, as AOF's histogram for one tone per symbol).
+* **Export CSV...**: the matrix (on/off or levels) or the tone histogram (formatted in a
+  background job, then the file dialog; grid frequencies in the header to 0.001 Hz).
+
+How T is found: the frame of exactly one symbol has all its energy on the FFT bins of
+length T, so the per-symbol spectrum is as concentrated (few strong bins, deep nulls) as it
+can be. Every window length from T min to T max is scored on the band mixed down and
+decimated; the best lengths get a fit with whole symbols, then T, the symbol start and the
+grid offset are refined below one sample (Br within about 1e-4 on 200 clean symbols; the
+grid offset within 0.5 % of the spacing).
+A window of 2T, 3T … also shows a grid (finer, with the tones on every 2nd, 3rd … bin);
+the program checks the submultiples and reports **the shortest T that explains the data**
+(frames of exactly one symbol are two-level: tones and floor, nothing in between). One
+ambiguity remains: tones only on every 2nd position with each symbol sent twice looks like
+T/2; the result warns when the symbols repeat in pairs.
+
+The verdict: **grid** (confident from 0.6), **one tone per symbol** (MFSK: use AOF), **all
+tones on** (phase/amplitude-keyed carriers such as CP-OFDM, OFDM without a CP or MT-63: use
+Find CT or pseudo-OFDM; found from how steady the power of every grid position stays over
+exactly framed symbols, with T = the symbol length; for a CP-OFDM the carrier spacing is
+1/LU, not 1/T), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
+more than 14 dB under the symbol's strongest is off (the count of such cells is shown; many
+of them on a fading HF channel: a warning), and a position on far more rarely than
+the typical one (images near 0 Hz, sidelobes) is not counted. Look-alikes: a DBPSK
+pseudo-OFDM whose carrier spacing equals its symbol rate (half-sine symbol window) *is*, to
+this tool, on/off-keyed tones on the grid half a spacing off its carriers — it gives a
+confident grid with offset ≈ 0.5 of the spacing and a very high boundary gain, and the
+result then warns "may be a pseudo-OFDM with spacing = Br" (open pseudo-OFDM for the
+carriers). Steady tones on at most 3 positions get the hint "single carrier: use X^N /
+PhasePlane". `sa multitone` prints the same
+(see the CLI reference); the generator's **Parallel multitone (on/off grid)** kind makes test
+signals.
+
 ## Auto-classifier
 
 **Tools ▸ Classify** in the app, or `sa classify FILE` (K-1…K-5), gives one quick
@@ -1556,7 +1613,7 @@ not run and why, and the time each stage took.
 | PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
-| Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
+| Parallel multitone | a confident multitone grid (N, Br, spacing from it), a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
 | Pulsed / radar | ADP's pulse-train PRF, short pulses with a low duty, or linear frequency sweeps (chirps) |
 | Noise-like / spread | a flat band with a Gaussian envelope, no lines, no clock, no CP |
 | Unknown | the best class has a confidence below 0.3: weak or contradictory evidence |
@@ -1567,7 +1624,7 @@ analytic signal of the band (envelope kurtosis of short blocks, so fading does n
 OFDM; on/off duty; level spread; sweeps of the frequency centroid). The heavy tools run only
 where they are relevant: ADP always; X^N `--auto` for a single-carrier hump; AOF for a
 near-constant envelope; Find CT and ADP for OFDM for a wide, Gaussian-like band without
-lines; pseudo-OFDM for a comb. Each class gets a support from its defining evidence; classes
+lines; pseudo-OFDM and the multitone grid for a comb. Each class gets a support from its defining evidence; classes
 that rest on the absence of structure (noise-like, analog) never get much. A strong rival
 lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
@@ -1590,7 +1647,7 @@ Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square),
 Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
 MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
-triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
+triangle reliable; for multitone, a confident multitone grid, or ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
@@ -1614,7 +1671,8 @@ control is a CLI flag, and the equivalent command is shown in the dialog):
 * MSK / GMSK (B·T), FSK / MFSK-N (shift, levels), GFSK (h, B·T), C4FM;
 * OFDM with a cyclic prefix (N channels, spacing Fd/LU, Br = Fd/(LU+LG), pilots, service
   symbols, offset), with the presets `windrm`, `mil39`, `cis12`, `drm` and `test2`;
-  pseudo-OFDM;
+  pseudo-OFDM; parallel multitone (N tones on the 1/T grid, K of them on per symbol, fixed
+  or random A…B, rect or smoothed keying);
 * tones and noise; any signal with added tones and white Gaussian noise at a given SNR (the
   full-band SNR, not Es/N0).
 

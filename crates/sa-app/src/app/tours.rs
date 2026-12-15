@@ -852,6 +852,9 @@ impl SaApp {
         if self.ofdms.iter().any(|w| is("ofdm", w.id)) {
             return Some(Topic::Ofdm);
         }
+        if self.multitones.iter().any(|w| is("multitone", w.id)) {
+            return Some(Topic::Multitone);
+        }
         if self.spectra.iter().any(|w| is("spectrum", w.id)) {
             return Some(Topic::Spectrum);
         }
@@ -1388,6 +1391,7 @@ mod tests {
                 Topic::Fsk,
             ),
             (ViewAction::Ofdm, "ofdm", Topic::Ofdm),
+            (ViewAction::Multitone, "multitone", Topic::Multitone),
             (ViewAction::Spectrum, "spectrum", Topic::Spectrum),
         ] {
             a.handle_action(id, action);

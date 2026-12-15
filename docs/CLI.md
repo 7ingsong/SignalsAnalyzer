@@ -27,6 +27,7 @@ command has its input. All input signals are synthetic and made with `sa gen`.
 * [FSK/MFSK](#fskmfsk)
 * [Bit streams](#bit-streams)
 * [OFDM](#ofdm)
+* [Multitone grid](#multitone-grid)
 * [Auto-classifier](#auto-classifier)
 * [CSV and JSON output](#csv-and-json-output)
 * [Sessions](#sessions)
@@ -117,7 +118,7 @@ not a whole number of samples) stops with a message saying what is wrong. Data o
 
 `sa gen KIND` writes a test signal (the app's **File ▸ Generate signal...** dialog has the
 same settings). Kinds: `tone noise psk qam bpsk qpsk psk8 qam16 pi4-dqpsk msk gmsk fsk c4fm
-gfsk ofdm pseudo-ofdm`. Useful options: `--sr`, `--freq`, `--baud`, `--dur`, `--snr` (full-band
+gfsk ofdm pseudo-ofdm multitone`. Useful options: `--sr`, `--freq`, `--baud`, `--dur`, `--snr` (full-band
 SNR, not Es/N0), `--amp`, `--complex`, `--order`, `--pulse rect|rrc|gauss` with `--alpha` /
 `--bt`, `--shift`, `--levels`, `--h`, `--multipath`, `--oqpsk`, `--doppler`, `--add-tone
 FREQ:AMP`, `--seed`, `--format pcm16|f32|raw-f32|raw-i16|sigmf`. OFDM: `--preset
@@ -457,6 +458,36 @@ fewer than 3 tones, N < 1, Br > 2·dF, no Br from the envelope (only a warning f
 ≥ 6 dB deep, ≥ 50 Hz spacing, ≤ 32 tones — independently keyed tones have no common clock line,
 while a repeated sequence gives many lines close together), N and the counted tones
 disagree. JSON: `channels_n`, `contrast_db`, `plausible`, `warnings`.
+
+## Multitone grid
+
+`sa multitone FILE` (T-25): parallel on/off-keyed tones on an orthogonal grid (spacing 1/T,
+several tones on per symbol, no cyclic prefix). It prints the verdict, T and Br, the grid
+spacing and offset, N (positions ever on) and the active band, the tones per symbol
+(min / median / max, a constant K as `K-of-N`, the histogram as rows), the quality (on/off
+contrast, boundary gain, ambiguous cells) and the **tone histogram**: one row per grid
+frequency with how many symbols it is on in.
+
+```sh
+sa gen multitone --sr 11025 --freq 420 --baud 47.115 --tones 66 --active 6:9 --dur 10 --snr 25 --amp 0.1 -o mt.wav
+sa multitone mt.wav                          # auto band, T 2…200 ms
+sa multitone mt.wav --f 380:3560 --br-min 30 --br-max 80
+sa multitone mt.wav --json                   # with tone_freqs / tone_counts / histogram
+sa multitone mt.wav --matrix mt.csv          # on/off matrix (1/0), --levels: dB
+```
+
+Options: `--t A:B`, `--f LO:HI` (without: the occupied band), `--t-min` / `--t-max` (ms) or
+`--br-min` / `--br-max` (Bd), `--max-symbols` (matrix cap, default 20000), `--matrix FILE.csv`
+(rows `symbol,time_s,<one column per grid frequency>`), `--levels` (dB relative to the median
+on-level instead of 1/0), `--json`, and the usual input options. The generator's
+`multitone` kind takes `--tones N`, `--active K` or `A:B` (random per symbol), `--keying
+rect|smooth`, `--offset`, `--freq` (first tone) and `--baud` (= the spacing); its `--amp`
+(RMS) defaults to 0.1 so that the peaks of several tones at once do not clip a 16-bit file.
+
+Accuracy (synthetic grids, ≥ 200 symbols at 20 dB): Br within 1e-4 relative; the grid offset
+within 0.5 % of the spacing (it is the absolute tone frequency modulo the spacing, so
+the spacing error times the number of spacings from 0 Hz adds to it). T never leaves the
+range searched; a T at its edge is reported with the range.
 
 ## Auto-classifier
 

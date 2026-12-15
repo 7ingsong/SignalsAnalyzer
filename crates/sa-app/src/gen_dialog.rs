@@ -258,7 +258,7 @@ impl GenDialog {
         let s = &mut self.spec;
         let k = s.kind;
         if k.uses_freq() {
-            ui.label(if k == GenKind::PseudoOfdm {
+            ui.label(if matches!(k, GenKind::PseudoOfdm | GenKind::Multitone) {
                 "Lowest tone, Hz"
             } else {
                 "Carrier, Hz"
@@ -352,6 +352,37 @@ impl GenDialog {
                 ui.end_row();
                 ui.label("Tone spacing, Hz");
                 num_field(ui, "gen_shift", &mut s.shift, fmt_num, 110.0, false);
+                ui.end_row();
+            }
+            GenKind::Multitone => {
+                ui.label("Grid positions (N)");
+                ui.add(egui::DragValue::new(&mut s.ofdm.tones).range(1..=4096))
+                    .on_hover_text("Tones on the grid, spaced by Br (orthogonal: spacing 1/T)");
+                ui.end_row();
+                ui.label("Tones on per symbol");
+                ui.horizontal(|ui| {
+                    let n = s.ofdm.tones.max(1);
+                    let (a, b) = &mut s.ofdm.active;
+                    ui.add(egui::DragValue::new(a).range(0..=n));
+                    ui.label("…");
+                    ui.add(egui::DragValue::new(b).range(0..=n))
+                        .on_hover_text("K fixed (both equal) or random in A…B per symbol");
+                    if *a > *b {
+                        *b = *a;
+                    }
+                });
+                ui.end_row();
+                ui.label("Keying");
+                egui::ComboBox::from_id_salt("gen_keying")
+                    .selected_text(s.ofdm.keying.label())
+                    .show_ui(ui, |ui| {
+                        for kk in sa_gen::ToneKeying::ALL {
+                            ui.selectable_value(&mut s.ofdm.keying, kk, kk.label());
+                        }
+                    });
+                ui.end_row();
+                ui.label("Frequency offset, Hz");
+                num_field(ui, "gen_offset", &mut s.ofdm.offset, fmt_num, 110.0, false);
                 ui.end_row();
             }
             GenKind::C4fm => {
