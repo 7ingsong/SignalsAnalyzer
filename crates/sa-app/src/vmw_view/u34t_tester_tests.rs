@@ -89,6 +89,8 @@ impl Rig {
 
 #[test]
 fn corner_v_triangle_wins_over_row_triangle() {
+    // Options ▸ Cursor marks ▸ Large (the doubled triangles).
+    marker_tri::set_mark_size(marker_tri::MarkSize::Large);
     let s = keyed(80_000);
     let ts = TS;
     let mut p = VmwPanel::new(1, &s, 0, Some(ts), 0.0);
@@ -110,8 +112,8 @@ fn corner_v_triangle_wins_over_row_triangle() {
     r.frame(Vec::new());
     let rect = r.p.raster_rect();
     let (l, t) = (rect.left(), rect.top());
-    let band = marker_tri::MARKER.band();
-    let reach = marker_tri::MARKER.pick();
+    let band = marker_tri::marker().band();
+    let reach = marker_tri::marker().pick();
     assert!(band >= 19.0 && reach > 12.0, "doubled: {band} {reach}");
     assert!((r.p.row_marker_y(0.0, rect) - (t + 5.0)).abs() < 0.01);
 

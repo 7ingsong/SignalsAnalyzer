@@ -1668,8 +1668,8 @@ impl SonogramView {
                     sel,
                     p.x,
                     true,
-                    if p.y <= plot.top() + SONO_TRIS.0.band() {
-                        SONO_TRIS.0.pick()
+                    if p.y <= plot.top() + sono_tris().0.band() {
+                        sono_tris().0.pick()
                     } else {
                         markers::PICK_PX
                     },
@@ -1714,11 +1714,13 @@ impl SonogramView {
                 r.push_str(&format!("   (X^{n} of {})", fmt_hz(real, HZ_DEC)));
             }
         }
+        // The marker triangles in the style in use (Options ▸ Cursor marks, U-34).
+        let tris = sono_tris();
         // Pick distance of a marker at `p`: in the band of its triangles (V: top, H: left)
         // the whole drawn triangle (U-34), elsewhere (a scale outside the plot, the right
         // band) its line.
-        let pick_v = |p: Pos2| tri_pick(plot, p, SONO_TRIS, true);
-        let pick_h = |p: Pos2| tri_pick(plot, p, SONO_TRIS, false);
+        let pick_v = |p: Pos2| tri_pick(plot, p, tris, true);
+        let pick_h = |p: Pos2| tri_pick(plot, p, tris, false);
         // Scales (U-5): the marker under a press on a scale (drag start below).
         let scale_hit = |zone: Zone, p: Pos2| match zone {
             Zone::TimeAxis => markers::scale_hit(lines.v, p.x, pick_v(p)),
@@ -1753,7 +1755,7 @@ impl SonogramView {
                 return PlotHit::Movable;
             }
             let plain = !mods_now.shift && !mods_now.command;
-            match edge_zone(plot, p, &lines, fixed_x, SONO_TRIS).filter(|_| plain) {
+            match edge_zone(plot, p, &lines, fixed_x, tris).filter(|_| plain) {
                 Some(z) => scale_cursor(z, p),
                 None => PlotHit::Select,
             }
@@ -1836,7 +1838,7 @@ impl SonogramView {
                 (Zone::Plot, markers::Button::Primary)
                     if !mods.shift && !mods.command && self.label_at(p).is_none() =>
                 {
-                    edge_zone(plot, p, &lines, fixed_x, SONO_TRIS).unwrap_or(Zone::Plot)
+                    edge_zone(plot, p, &lines, fixed_x, tris).unwrap_or(Zone::Plot)
                 }
                 _ => z,
             };
@@ -2191,7 +2193,7 @@ impl SonogramView {
                     &painter,
                     pos2(x, plot.top()),
                     TriDir::Down,
-                    marker_tri::MARKER,
+                    marker_tri::marker(),
                     fill,
                     bg,
                 );
@@ -2213,7 +2215,7 @@ impl SonogramView {
                     &painter,
                     pos2(plot.left(), y),
                     TriDir::Right,
-                    marker_tri::MARKER,
+                    marker_tri::marker(),
                     H_COLOR,
                     bg,
                 );
@@ -3368,7 +3370,7 @@ fn image_label(range_db: f32, auto_range: bool) -> String {
 /// edge (U-13): half the width of the outlined mark (U-34), so that the whole mark lies inside
 /// the plot.
 pub(crate) fn fixed_edge_inset() -> f32 {
-    0.5 * marker_tri::EDGE_MARK
+    0.5 * marker_tri::edge_mark()
         .closed_bounds(Pos2::ZERO, TriDir::Left)
         .width()
 }
@@ -3386,14 +3388,14 @@ pub(crate) fn fixed_edge_x(plot: Rect, x: f32) -> f32 {
 }
 
 /// The red edge mark of a fixed V marker that is off screen at `x` (U-13): a triangle
-/// ([`marker_tri::EDGE_MARK`], outlined on all sides, U-34) in the top corner of `rect`
+/// ([`marker_tri::edge_mark`]; Large: outlined on all sides, U-34) in the top corner of `rect`
 /// pointing out of the window towards the marker; the outlined mark lies wholly inside `rect`
 /// (from its top and its edge) and its centre is at [`fixed_edge_x`].
 pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
     if !(x < rect.left() || x > rect.right()) {
         return;
     }
-    let s = marker_tri::EDGE_MARK;
+    let s = marker_tri::edge_mark();
     let dir = if x < rect.left() {
         TriDir::Left
     } else {
@@ -3423,11 +3425,18 @@ pub(crate) fn palette_floor(palette: Palette) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// The sonogram's marker triangles (U-34): the V markers' ▼ along the top of the plot and
-/// the H markers' ▶ along its left edge — the plot's bands that work as scales (U-5, U-13)
-/// are as deep as these triangles ([`TriSize::band`]); the right band is a frequency scale
-/// too.
-pub(crate) const SONO_TRIS: (TriSize, TriSize) = (marker_tri::MARKER, marker_tri::MARKER);
+/// Depth of the sonogram plot's bands that work as scales before U-34 (and with Options ▸
+/// Cursor marks ▸ Normal): the least depth of the bands of [`sono_tris`].
+const EDGE_BAND: f32 = 10.0;
+
+/// The sonogram's marker triangles (U-34) in the style in use: the V markers' ▼ along the
+/// top of the plot and the H markers' ▶ along its left edge — the plot's bands that work as
+/// scales (U-5, U-13) are as deep as these triangles ([`TriSize::band`], at least
+/// [`EDGE_BAND`]); the right band is a frequency scale too.
+pub(crate) fn sono_tris() -> (TriSize, TriSize) {
+    let t = marker_tri::marker().with_min_band(EDGE_BAND);
+    (t, t)
+}
 
 /// The scale a press at `p` in one of the plot's edge bands stands for (U-5, U-13: as in SA a
 /// marker is grabbed only by its triangle or on a scale). A band acts as its scale only on a

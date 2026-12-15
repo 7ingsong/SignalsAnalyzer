@@ -506,15 +506,18 @@ fn markers_move_only_by_their_triangles() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// U-34: the doubled, outlined triangles grab over their whole drawn area — a press at the
+/// U-34 (Large cursor marks): the doubled, outlined triangles grab over their whole drawn area — a press at the
 /// outer edge of the ▼ (its outline, beside the line) and at the bottom of the band moves
 /// that V marker alone, the outer edge of an ▶ that H marker; just past the outer edge on
 /// the outside it is a plain plot press (a new pair).
 #[test]
 fn triangles_grab_at_their_outer_edge() {
-    use crate::marker_tri::MARKER;
+    use crate::marker_tri::{MarkSize, set_mark_size};
     let d = tmp("tri_edge");
     let mut r = Run::new();
+    // Options ▸ Cursor marks ▸ Large (the app sets Normal at start).
+    set_mark_size(MarkSize::Large);
+    let tri = crate::marker_tri::marker();
     let id = r.open(&wav(&d, "a.wav", 6, 16_000));
     r.frames(3);
     r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
@@ -526,8 +529,8 @@ fn triangles_grab_at_their_outer_edge() {
     let [_, _, f0, f1] = r.range(id);
     let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
     // Doubled: 10 × 16 fill, ≈ 12.4 × 19.8 with the 2 pt outline.
-    assert!(MARKER.outer_half() > 12.0 && MARKER.band() >= 19.0);
-    let edge = MARKER.outer_half() - 0.5;
+    assert!(tri.outer_half() > 12.0 && tri.band() >= 19.0);
+    let edge = tri.outer_half() - 0.5;
     // ▼ of the right V marker at its outer edge, outside the pair (old size: 5 pt).
     let xe = r.x_of(id, 8000);
     let p = pos2(xe + edge, plot.top() + 1.0);
@@ -538,7 +541,7 @@ fn triangles_grab_at_their_outer_edge() {
     assert_eq!(r.sel(id).freq, orig.freq);
     // The ▼'s tip at the bottom of the band (old band: 10 pt).
     r.settle_sel(id, orig);
-    let p = pos2(xe, plot.top() + MARKER.band() - 0.5);
+    let p = pos2(xe, plot.top() + tri.band() - 0.5);
     r.drag(p, p + egui::vec2(60.0, 0.0));
     let (s, e) = r.sel(id).time.unwrap();
     assert_eq!(s, 4000, "left marker untouched (tip)");
@@ -553,21 +556,22 @@ fn triangles_grab_at_their_outer_edge() {
     assert_eq!(r.sel(id).time, orig.time);
     // Just past the ▼'s outer edge on the outside: a plain press, a new pair from there.
     r.settle_sel(id, orig);
-    let p = pos2(xe + MARKER.outer_half() + 2.0, plot.top() + 1.0);
+    let p = pos2(xe + tri.outer_half() + 2.0, plot.top() + 1.0);
     r.drag(p, p + egui::vec2(100.0, 60.0));
     let (s, _) = r.sel(id).time.unwrap();
     assert!(s > 8000, "a new pair from the press: {s}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// U-34 (review): the fixed marker's edge mark lies inside the plot and inside the ▼ band, so
+/// U-34 (review, Large cursor marks): the fixed marker's edge mark lies inside the plot and inside the ▼ band, so
 /// its lower part grabs too — a drag from it moves only the other marker (no H markers: a
 /// time-scale drag, not a rectangle), a right click there frees the marker (no popup).
 #[test]
 fn edge_mark_grabs_over_its_whole_height() {
-    use crate::marker_tri::{EDGE_MARK, MARKER, TriDir};
+    use crate::marker_tri::{MarkSize, TriDir, set_mark_size};
     let d = tmp("edge_mark");
     let mut r = Run::new();
+    set_mark_size(MarkSize::Large);
     let id = r.open(&wav(&d, "a.wav", 3, 80_000));
     r.frames(3);
     r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
@@ -578,8 +582,8 @@ fn edge_mark_grabs_over_its_whole_height() {
     r.wheel(plot.center(), egui::vec2(0.0, -1500.0), Modifiers::NONE);
     let [t0, ..] = r.range(id);
     assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
-    let mark = EDGE_MARK.closed_bounds(egui::Pos2::ZERO, TriDir::Left);
-    assert!(mark.height() <= MARKER.band());
+    let mark = crate::marker_tri::edge_mark().closed_bounds(egui::Pos2::ZERO, TriDir::Left);
+    assert!(mark.height() <= crate::marker_tri::marker().band());
     let low = pos2(
         plot.left() + crate::sonogram_view::fixed_edge_inset(),
         plot.top() + mark.height() - 1.0,
@@ -630,7 +634,9 @@ fn right_band_keeps_the_line_pick() {
     r.drag(p, p + egui::vec2(-100.0, 100.0));
     let (lo, hi) = r.sel(id).freq.unwrap();
     assert!(lo != 1000.0 && hi > 2000.0, "a new pair: {lo} {hi}");
-    // The left band: 8 pt above the upper line is on its ▶ — only it moves.
+    // The left band with Options ▸ Cursor marks ▸ Large: 8 pt above the upper line is on its
+    // ▶ — only it moves.
+    crate::marker_tri::set_mark_size(crate::marker_tri::MarkSize::Large);
     r.settle_sel(id, orig);
     let p = pos2(plot.left() + 1.0, y_of(2000.0) - 8.0);
     r.drag(p, p - egui::vec2(0.0, 40.0));

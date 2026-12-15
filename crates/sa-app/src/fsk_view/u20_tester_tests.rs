@@ -1277,6 +1277,8 @@ fn sixty_frame_drags_start_one_job_each() {
 /// 0, and with sparse lines the whole drawn triangle grabs it.
 #[test]
 fn u34_dense_mfsk_keeps_the_move_all_gap() {
+    // Options ▸ Cursor marks ▸ Large (the doubled ▶).
+    crate::marker_tri::set_mark_size(crate::marker_tri::MarkSize::Large);
     let g = make_sig(16, 600.0, 200.0, 0.2, 31, None);
     let mut w = win(&g, 16);
     w.params.levels = 16;
@@ -1309,7 +1311,7 @@ fn u34_dense_mfsk_keeps_the_move_all_gap() {
         w.lv_pick(Pos2::new(rect.left() + 1.0, ya - 12.0), rect, num_x, view),
         LvGrab::Line(0)
     );
-    let past = rect.left() + LV_TRI.outer_depth() - 1.0;
+    let past = rect.left() + lv_tri().outer_depth() - 1.0;
     assert_ne!(
         w.lv_pick(Pos2::new(past, ya - 12.0), rect, num_x, view),
         LvGrab::Line(0)

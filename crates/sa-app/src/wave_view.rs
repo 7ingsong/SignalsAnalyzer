@@ -204,24 +204,29 @@ struct Drag {
 
 /// Height of the band at the top of the plot with the markers' ▼ triangles: it works as a
 /// time scale (U-5: between the triangles a drag moves both markers). As deep as the drawn
-/// triangle, outline included (U-34).
+/// triangle, outline included (U-34), at least [`TRI_BAND`].
 fn tri_band() -> f32 {
-    marker_tri::WF_MARKER.band()
+    wf_tris().0.band()
 }
+
+/// Height of the WF window's ▼ band before U-34 (and with Options ▸ Cursor marks ▸ Normal).
+const TRI_BAND: f32 = 12.0;
 
 /// Pick distance of a V marker at a press `in_band` of the ▼ triangles (the triangle's
 /// drawn half width, U-34), elsewhere (the X scale) [`HIT`].
 fn v_pick(in_band: bool) -> f32 {
-    if in_band {
-        marker_tri::WF_MARKER.pick()
-    } else {
-        HIT
-    }
+    if in_band { wf_tris().0.pick() } else { HIT }
 }
 
-/// The WF window's marker triangles (U-34): the V markers' ▼ and the H markers' ▶
-/// (histogram panel) — the bands of [`crate::sonogram_view::edge_zone`].
-const WF_TRIS: (TriSize, TriSize) = (marker_tri::WF_MARKER, marker_tri::LEVEL);
+/// The WF window's marker triangles (U-34) in the style in use: the V markers' ▼ and the H
+/// markers' ▶ (histogram panel) — the bands of [`crate::sonogram_view::edge_zone`], at
+/// least as deep as before U-34 ([`TRI_BAND`] at the top, 10 points at the sides).
+fn wf_tris() -> (TriSize, TriSize) {
+    (
+        marker_tri::wf_marker().with_min_band(TRI_BAND),
+        marker_tri::level().with_min_band(10.0),
+    )
+}
 
 /// Session state of a WF window ([`WaveView::session_state`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1333,7 +1338,7 @@ impl WaveView {
             press.or(r.interact_pointer_pos()).map(on_scale)
         } else if resp.drag_started_by(PointerButton::Primary) && !command {
             press.or(resp.interact_pointer_pos()).and_then(|p| {
-                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x, WF_TRIS)
+                (crate::sonogram_view::edge_zone(ym.rect, p, &lines, fixed_x, wf_tris())
                     == Some(Zone::FreqAxis))
                 .then(|| on_scale(p))
             })
@@ -2439,7 +2444,7 @@ impl WaveView {
                 &p,
                 Pos2::new(rect.left(), y0),
                 TriDir::Right,
-                marker_tri::MARKER,
+                marker_tri::marker(),
                 MARK_TRI,
                 Color32::BLACK,
             );
@@ -2631,7 +2636,7 @@ impl WaveView {
                     &p,
                     Pos2::new(x, rect.top()),
                     TriDir::Down,
-                    marker_tri::WF_MARKER,
+                    marker_tri::wf_marker(),
                     if lk { LOCKED } else { MARK_TRI },
                     Color32::BLACK,
                 );
@@ -3173,7 +3178,7 @@ impl WaveView {
         let h_hit = yscale_hover.map(h_scale).or_else(|| {
             let p = resp.hover_pos().filter(|_| plain)?;
             let (lines, fixed_x) = self.line_pos(sel, ym, &x_of);
-            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x, WF_TRIS)
+            (crate::sonogram_view::edge_zone(rect, p, &lines, fixed_x, wf_tris())
                 == Some(Zone::FreqAxis))
             .then(|| h_scale(p))
         });
@@ -3245,7 +3250,7 @@ impl WaveView {
 /// triangles) the triangle's drawn half height (U-34); elsewhere (the right band, the Y
 /// scale) [`crate::markers::PICK_PX`].
 fn h_pick(rect: Rect, p: Pos2) -> f32 {
-    crate::sonogram_view::tri_pick(rect, p, WF_TRIS, false)
+    crate::sonogram_view::tri_pick(rect, p, wf_tris(), false)
 }
 
 /// Screen x where the V marker at `x` is hit: a locked marker off screen is hit at its red

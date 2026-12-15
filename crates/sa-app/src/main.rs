@@ -217,6 +217,10 @@ struct Args {
     /// Options ▸ Bright icons on for this run (not remembered).
     #[arg(long)]
     bright_icons: bool,
+    /// Options ▸ Cursor marks for this run: `normal` (small plain triangles) or `large`
+    /// (twice as large, outlined); the remembered choice is not changed.
+    #[arg(long, value_name = "SIZE")]
+    cursor_marks: Option<String>,
     /// Section of Help ▸ User Guide shown by `--show help`: its anchor (e.g. `phaseplane`,
     /// `ofdm-analysis`) as in the guide's links.
     #[arg(long, value_name = "SLUG")]
@@ -420,6 +424,20 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    let cursor_marks = match args
+        .cursor_marks
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => None,
+        Some("normal") => Some(marker_tri::MarkSize::Normal),
+        Some("large") => Some(marker_tri::MarkSize::Large),
+        Some(t) => {
+            eprintln!("unknown --cursor-marks '{t}' (normal, large)");
+            std::process::exit(2);
+        }
+    };
     let theme = match args
         .theme
         .as_deref()
@@ -517,6 +535,7 @@ fn main() -> eframe::Result {
         new_windows_cascaded,
         theme,
         bright_icons: args.bright_icons,
+        cursor_marks,
         generate,
         show_shortcuts,
         show_menu,
