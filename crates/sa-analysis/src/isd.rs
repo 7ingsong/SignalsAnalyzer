@@ -1521,11 +1521,11 @@ fn isd_capture_rrc(rrc: Option<f64>) -> Option<f64> {
 pub const OUTPUT_SPS: f64 = 8.0;
 
 /// Default [`IsdParams::track`]. On STANAG 4285 (8-PSK, 2400 Bd, HF multipath, taps trained on
-/// the 2 s window at the start of each run), MER Corr-OFF / fixed taps / tracking 0.01, 0.05,
-/// 0.1, 0.2 (dB): the 2 s window 12.2 / 18.4 / 19.3, 23.4, 24.8, 25.1; 10 s 9.3 / 9.6 / 14.9,
-/// 19.8, 21.5, 22.1; 10 s at 300 s 6.0 / 3.8 / –, 13.4, 14.0, 14.6; 30 s at 2000 s 5.2 / 1.2 /
-/// 7.5 (0.02), 9.2, 10.7, 10.7. The fixed taps are worse than Corr-OFF away from their
-/// window; a larger step tracks faster but adds more gradient noise on a steady channel.
+/// the 2 s window at the start of each run), MER Corr-OFF / fixed taps / tracking 0.02, 0.05
+/// (dB): the 2 s window 12.2 / 18.4 / 20.4, 23.2; 10 s 9.3 / 9.6 / 16.5, 19.5; 10 s at 300 s
+/// 6.0 / 3.8 / 11.7, 13.2; 30 s at 2000 s 5.2 / 1.2 / 7.3, 8.9. The fixed taps are worse than
+/// Corr-OFF away from their window; a larger step tracks faster but adds more gradient noise
+/// on a steady channel.
 pub const TRACK_MU: f64 = 0.05;
 
 /// The symbol rate of the output ([`IsdSession::output`]): the clock loop's measured Br when
@@ -1788,6 +1788,68 @@ mod tests {
         assert!(
             tracked > fixed + 2.0 && tracked > off + 3.0,
             "off {off:.1}, fixed {fixed:.1}, tracked {tracked:.1}"
+        );
+    }
+
+    /// P-55 tracking keeps the output level at the trained taps' (R₂): a record whose second
+    /// half is 10 dB quieter (a fade) gives strobes of the same RMS in both halves (within
+    /// 2 dB). A reference relative to the running output power let the gain drift (on a poor
+    /// stretch of STANAG 4285 it fell 30× in 30 s and the demodulator read noise).
+    #[test]
+    fn tracking_keeps_the_output_level() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Psk8,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 96_000,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        let extra = sa_gen::ShapedExtra {
+            channel: vec![(0.0, (1.0, 0.0)), (1.0, (0.4, 0.25))],
+            ..Default::default()
+        };
+        let mut x = sa_gen::shaped_with(&p, &extra).as_real().unwrap().to_vec();
+        for v in &mut x[48_000..] {
+            *v *= 10f32.powf(-0.5);
+        }
+        let x = sa_gen::add_awgn(&Samples::Real(x.into()), 35.0, 12);
+        let sig = Signal::new(x, 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            n_ary: 8,
+            training: 3000,
+            start: Some(4000),
+            ..IsdParams::default()
+        };
+        let mut s =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        for _ in 0..4 {
+            s.step();
+        }
+        let (y, _, _) = s.output(&sa_dsp::no_progress).unwrap();
+        let y = y.as_complex().unwrap();
+        let rms = |a: usize, b: usize| {
+            let v: Vec<f64> = y[a..b]
+                .iter()
+                .skip(4)
+                .step_by(8)
+                .map(|c| c.norm_sqr() as f64)
+                .collect();
+            (v.iter().sum::<f64>() / v.len() as f64).sqrt()
+        };
+        // Strobes at 8k + 4; the first 1.5 s of each half are skipped (the tracking's
+        // settling after the start and after the fade).
+        let n = y.len();
+        let (a, b) = (rms(n / 8, n / 2), rms(n / 2 + n / 8, n));
+        let db = 20.0 * (b / a).log10();
+        assert!(
+            db.abs() < 2.0,
+            "first half {a:.3}, second half {b:.3} ({db:.1} dB)"
         );
     }
 
