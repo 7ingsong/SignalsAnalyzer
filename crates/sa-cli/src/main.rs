@@ -432,9 +432,10 @@ struct OpArgs {
     /// lowered to full scale for wav-pcm16 / raw-i16 if it would clip).
     #[arg(long, requires = "real", value_enum, default_value_t = RealScaleArg::Peak)]
     real_scale: RealScaleArg,
-    /// --real with --real-scale peak: the peak level, dBFS (−60…0).
-    #[arg(long, requires = "real", default_value_t = sa_analysis::real_save::DEFAULT_PEAK_DBFS, allow_negative_numbers = true)]
-    real_peak: f64,
+    /// --real with --real-scale peak: the peak level, dBFS (−60…0; default −1). An error
+    /// with --real-scale keep.
+    #[arg(long, requires = "real", allow_negative_numbers = true)]
+    real_peak: Option<f64>,
     /// acf / ccf: also print the N strongest peaks — lag (samples, ms), refined lag
     /// (parabola through 3 samples), 1/lag and level — as the app's ACF peak panel. ACF:
     /// beyond the zero-lag lobe; CCF: lags from the fragment's start, its match with itself
@@ -2326,9 +2327,12 @@ fn save_as_real(
     let p = RealSaveParams {
         shift_hz: a.real_shift.unwrap_or(def.params.shift_hz),
         sample_rate: a.real_sr.unwrap_or(def.params.sample_rate),
-        scale: match a.real_scale {
-            RealScaleArg::Peak => RealScale::Peak(a.real_peak),
-            RealScaleArg::Keep => RealScale::Keep,
+        scale: match (a.real_scale, a.real_peak) {
+            (RealScaleArg::Peak, p) => RealScale::Peak(p.unwrap_or(real_save::DEFAULT_PEAK_DBFS)),
+            (RealScaleArg::Keep, None) => RealScale::Keep,
+            (RealScaleArg::Keep, Some(_)) => {
+                bail!("--real-peak sets the level of --real-scale peak; it does nothing with keep")
+            }
         },
     };
     real_save::check(&p).map_err(anyhow::Error::msg)?;

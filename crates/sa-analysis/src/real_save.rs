@@ -105,9 +105,20 @@ fn keeps_axis(name: &str) -> bool {
     )
 }
 
+/// Key of the ISD corrector's operation record that names the kind of its input
+/// ([`isd_input_name`]).
+pub const ISD_INPUT_KEY: &str = "input";
+
+/// Value of [`ISD_INPUT_KEY`]: `"iq"` for a complex input, `"real"` for a real one.
+pub fn isd_input_name(complex: bool) -> &'static str {
+    if complex { "iq" } else { "real" }
+}
+
 /// Carrier (Hz) that the signal of a document made by `op` had in its real source: the ISD
-/// corrector's carrier (its output is the corrected signal moved to 0 Hz). For a file
-/// reopened with Signals Analyzer metadata the operation it was saved with counts.
+/// corrector's carrier (its output is the corrected signal moved to 0 Hz) when its input was
+/// real (an I/Q input's carrier is an offset in the complex band, not a real-signal carrier;
+/// records from before [`ISD_INPUT_KEY`] count as real). For a file reopened with Signals
+/// Analyzer metadata the operation it was saved with counts.
 pub fn source_centre(op: &OpRecord) -> Option<f64> {
     if let Some(m) = op
         .params
@@ -117,6 +128,9 @@ pub fn source_centre(op: &OpRecord) -> Option<f64> {
         return source_centre(&m.op);
     }
     if op.name == crate::OpKind::IsdCorrect.name() {
+        if op.params[ISD_INPUT_KEY].as_str() == Some(isd_input_name(true)) {
+            return None;
+        }
         return op.params["isd"]["carrier"]
             .as_f64()
             .filter(|c| c.is_finite() && *c > 0.0);
@@ -187,6 +201,9 @@ pub fn defaults(x: &[Complex32], sr: f64, centre: Option<f64>) -> RealDefaults {
 
 /// [`defaults`] for a known occupied band.
 pub fn defaults_for_band(band: Option<(f64, f64)>, sr: f64, centre: Option<f64>) -> RealDefaults {
+    // A source carrier that would fold the band over 0 Hz is no real-signal carrier (an
+    // older record of an ISD run on I/Q): the quarter-rate default instead.
+    let centre = centre.filter(|&c| band.is_none_or(|(lo, _)| lo + c >= 0.0));
     let (shift, sample_rate, origin) = match centre {
         Some(c) => {
             let need = band.map_or(2.0 * c, |b| min_rate(b, c));
@@ -524,6 +541,16 @@ mod tests {
         assert_eq!(d.origin, ShiftOrigin::SourceCarrier);
         assert_eq!(d.params.shift_hz, 1800.0);
         assert_eq!(d.params.sample_rate, 9600.0);
+        assert!(warnings(d.band, &d.params).is_empty());
+        // An ISD run on I/Q (carrier 300 Hz in the complex band): no source carrier, either
+        // from the record or because the band would fold over 0 Hz.
+        let iq_isd = OpRecord::new(
+            "isd_correct",
+            json!({"input": "iq", "isd": {"carrier": 300.0}}),
+        );
+        assert_eq!(source_centre(&iq_isd), None);
+        let d = defaults_for_band(Some((-628.0, 628.0)), 9600.0, Some(300.0));
+        assert_eq!(d.origin, ShiftOrigin::QuarterRate);
         assert!(warnings(d.band, &d.params).is_empty());
         // A slow document is raised to a common rate that holds the band.
         let d = defaults_for_band(Some((-200.0, 200.0)), 2400.0, Some(1800.0));

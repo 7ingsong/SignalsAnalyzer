@@ -699,15 +699,19 @@ pub fn band_to_full(
 /// input resampled to `sr_out`.
 ///
 /// Method (as [`band_to_full`]): the input band that the real file can hold,
-/// `[−shift, sr_out/2 − shift]`, is mixed to `±sr_out/4` (phase from the sample index in
-/// `f64`), resampled (complex) to `sr_out/2` by [`Resampler`] with passband
+/// `[−shift, sr_out/2 − shift]`, is mixed by `m = shift − sr_out/4` to `±sr_out/4` (phase from
+/// the sample index in `f64`), resampled (complex) to `sr_out/2` by [`Resampler`] with passband
 /// [`BAND_CUTOFF`] — which removes everything outside that band instead of letting it fold —
-/// and converted with the ×2 interpolator of [`iq_to_real`] (`f → f + sr_out/4`). An input
-/// slower than `sr_out/2` is up-sampled first, so the mixing never wraps. Content within 1 %
-/// of the output Nyquist band from 0 Hz or `sr_out/2` is attenuated (it would alias anyway).
-/// Accuracy: tone frequency exact to `f64` rounding, passband ripple < 0.01 dB, stop band
-/// ≥ 90 dB (the [`Resampler`] targets). The time base is unchanged (output sample `k` at
-/// `k/sr_out` s).
+/// and converted with the ×2 interpolator of [`iq_to_real`] (`f → f + sr_out/4`). The mixing
+/// runs at a rate `R ≥ max(sr_out/2, sr_in + 2·|m|)` (the input is up-sampled to it first when
+/// slower), so no input component wraps around the mixer's frequency circle: every component
+/// outside the band lands outside `±sr_out/4` and is removed (≥ 90 dB), never aliased into
+/// the file. When no input frequency can reach the band (`|m| ≥ sr_in/2 + sr_out/4`) the
+/// result is silence. Content within 1 % of the output Nyquist band from 0 Hz or `sr_out/2`
+/// is attenuated (it would alias anyway). Accuracy: tone frequency exact to `f64` rounding,
+/// passband ripple < 0.01 dB, stop band ≥ 90 dB (the [`Resampler`] targets). The time base is
+/// unchanged (output sample `k` at `k/sr_out` s). Memory: up to about four full-length
+/// complex copies at the larger of the two rates.
 ///
 /// # Panics
 /// If a sample rate is not positive and finite or `shift` is not finite.
@@ -730,41 +734,44 @@ pub fn iq_to_real_shifted(
     };
     // Input frequency f → f + m: the wanted band [−shift, sr_out/2 − shift] → ±sr_out/4.
     let m = shift - sr_out / 4.0;
-    let mix = |v: &[Complex32], rate: f64| -> Result<Vec<Complex32>, ResampleError> {
-        let mut z = alloc::<Complex32>(v.len())?;
-        z.par_iter_mut().enumerate().for_each(|(n, o)| {
-            let a = v[n];
-            let p = crate::spectral::phasor(n, m, rate)
-                * crate::fir::C64::new(f64::from(a.re), f64::from(a.im));
-            *o = Complex32::new(p.re as f32, p.im as f32);
-        });
-        Ok(z)
-    };
+    if m.abs() >= sr_in / 2.0 + sr_out / 4.0 {
+        // No input frequency reaches the band.
+        let n = resampled_len(resampled_len(x.len(), sr_in, half), half, sr_out);
+        return alloc::<f32>(n);
+    }
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.max(b);
-    let z = if sr_in < half && !same(sr_in, half) {
-        // Up-sample first: at `sr_in` the mixing would wrap the wanted band.
-        let u = Resampler::new(sr_in, half, &params)
-            .try_process_complex(x, &stage(progress, 0.0, 0.5))?;
-        mix(&u, half)?
+    // Mixing rate: |m| + sr_in/2 ≤ r/2 (nothing wraps) and at least the band's sr_out/2.
+    let r = half.max(sr_in + 2.0 * m.abs());
+    let up;
+    let src: &[Complex32] = if same(r, sr_in) {
+        x
     } else {
-        let z = mix(x, sr_in)?;
-        if progress(0.05).is_break() {
-            return Err(ResampleError::Cancelled);
-        }
-        if same(sr_in, half) {
-            z
-        } else {
-            Resampler::new(sr_in, half, &params)
-                .try_process_complex(&z, &stage(progress, 0.05, 0.5))?
-        }
+        up =
+            Resampler::new(sr_in, r, &params).try_process_complex(x, &stage(progress, 0.0, 0.3))?;
+        &up
+    };
+    let mut z = alloc::<Complex32>(src.len())?;
+    z.par_iter_mut().enumerate().for_each(|(n, o)| {
+        let a = src[n];
+        let p = crate::spectral::phasor(n, m, r)
+            * crate::fir::C64::new(f64::from(a.re), f64::from(a.im));
+        *o = Complex32::new(p.re as f32, p.im as f32);
+    });
+    if progress(0.35).is_break() {
+        return Err(ResampleError::Cancelled);
+    }
+    let z = if same(r, half) {
+        z
+    } else {
+        Resampler::new(r, half, &params).try_process_complex(&z, &stage(progress, 0.35, 0.6))?
     };
     // ×2 complex interpolation, then the real part of the +sr_out/4 shift (j^n).
-    let up = Resampler::new(half, sr_out, &params)
-        .try_process_complex(&z, &stage(progress, 0.5, 1.0))?;
+    let up2 = Resampler::new(half, sr_out, &params)
+        .try_process_complex(&z, &stage(progress, 0.6, 1.0))?;
     drop(z);
-    let mut y = alloc::<f32>(up.len())?;
+    let mut y = alloc::<f32>(up2.len())?;
     y.par_iter_mut().enumerate().for_each(|(n, o)| {
-        let c = up[n];
+        let c = up2[n];
         *o = match n % 4 {
             0 => c.re,
             1 => -c.im,
@@ -1107,6 +1114,35 @@ mod tests {
             .unwrap()
             .into();
         assert!(tone_amp(&y, 8000.0, 500.0) < 0.5e-4);
+        // Review cases: components outside the band never wrap into the file.
+        for (f, sr, so, shift, wrap) in [
+            (-1000.0, 2400.0, 8000.0, 500.0, 3500.0),
+            (4000.0, 9600.0, 16000.0, 6000.0, 400.0),
+            (2000.0, 4800.0, 9600.0, 3000.0, 200.0),
+        ] {
+            let x = ctone(2 * sr as usize, f, sr, 0.5);
+            let y: Samples = iq_to_real_shifted(&x, sr, so, shift, &no_progress)
+                .unwrap()
+                .into();
+            let peak = y
+                .as_real()
+                .unwrap()
+                .iter()
+                .skip(y.len() / 8)
+                .take(y.len() * 3 / 4)
+                .fold(0.0f32, |a, v| a.max(v.abs()));
+            let db = 20.0 * (f64::from(peak) / 0.5).log10();
+            assert!(
+                db < -80.0,
+                "{f} Hz {sr}→{so} shift {shift}: peak {db:.1} dB"
+            );
+            assert!(tone_amp(&y, so, wrap) < 0.5e-4, "{f} → {wrap}");
+        }
+        // Nothing reaches the band: silence of the right length.
+        let x = ctone(4800, 100.0, 4800.0, 0.5);
+        let y = iq_to_real_shifted(&x, 4800.0, 8000.0, 50_000.0, &no_progress).unwrap();
+        assert!((y.len() as i64 - 8000).abs() <= 2);
+        assert!(y.iter().all(|&v| v == 0.0));
         // Same rate in and out (no resampling of the mixed signal).
         let x = ctone(8000, 250.0, 16000.0, 0.25);
         let y: Samples = iq_to_real_shifted(&x, 16000.0, 32000.0, 3000.0, &no_progress)

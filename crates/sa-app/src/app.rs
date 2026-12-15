@@ -343,10 +343,18 @@ struct SaveDialog {
     real: Option<RealSaveState>,
 }
 
-/// Settings of the Save As "Real" output of an I/Q document (E-6).
+/// The Save As "Real" output of an I/Q document (E-6).
 struct RealSaveState {
     /// "Real" chosen (else "I/Q (stereo / interleaved)", the default).
     on: bool,
+    /// Carrier of the real source along the chain of operations, if known.
+    centre: Option<f64>,
+    /// The settings, made (with the occupied band measured) when Real is first chosen.
+    settings: Option<RealSettings>,
+}
+
+/// Settings of the Save As "Real" output (E-6).
+struct RealSettings {
     /// Shift (Hz) and output rate; `scale` is built from `keep` / `peak_db` at Save.
     params: sa_analysis::real_save::RealSaveParams,
     /// Keep the level (else normalize the peak to `peak_db`).
@@ -357,7 +365,7 @@ struct RealSaveState {
     defaults: sa_analysis::real_save::RealDefaults,
 }
 
-impl RealSaveState {
+impl RealSettings {
     fn params(&self) -> sa_analysis::real_save::RealSaveParams {
         use sa_analysis::real_save::RealScale;
         sa_analysis::real_save::RealSaveParams {
@@ -1694,26 +1702,21 @@ impl SaApp {
     }
 
     /// The Save As dialog for document `id`; an I/Q document gets the "Real" output (E-6)
-    /// with its defaults: the source carrier along the chain of operations, the occupied band
-    /// measured on (at most 2^18 samples of) the signal.
+    /// with the source carrier along the chain of operations (the occupied band is measured
+    /// when Real is first chosen).
     fn save_dialog_for(&self, id: DocId, format: SaveFormat) -> Option<SaveDialog> {
-        use sa_analysis::real_save;
         let node = self.graph.get(id)?;
-        let real = node.signal.samples.as_complex().map(|x| {
+        let real = node.signal.samples.as_complex().map(|_| {
             let mut chain = Vec::new();
             let mut p = Some(id);
             while let Some(n) = p.and_then(|id| self.graph.get(id)) {
                 chain.push(&n.op);
                 p = n.parent;
             }
-            let centre = real_save::source_centre_of_chain(chain);
-            let defaults = real_save::defaults(x, node.signal.info.sample_rate, centre);
             RealSaveState {
                 on: false,
-                params: defaults.params,
-                keep: false,
-                peak_db: real_save::DEFAULT_PEAK_DBFS,
-                defaults,
+                centre: sa_analysis::real_save::source_centre_of_chain(chain),
+                settings: None,
             }
         });
         Some(SaveDialog {
@@ -2670,9 +2673,10 @@ impl SaApp {
                     node.signal.info.source_path.clone(),
                     node.params,
                 );
+                let iq = node.signal.info.kind == SignalKind::Complex;
                 let label = format!("ISD corrector → new window ({})", short_title(&title));
                 let h = sa_jobs::spawn(label.clone(), move |ctx| {
-                    loader::run_isd_output(doc, title, path, params, session, ctx)
+                    loader::run_isd_output(doc, title, path, params, iq, session, ctx)
                 });
                 self.push_job(label, h);
             }
@@ -5247,8 +5251,22 @@ impl SaApp {
                      by Shift, resampled to the sample rate and scaled",
                 );
                 if r.on {
-                    out_rate = r.params.sample_rate;
-                    can_save = Self::real_save_settings(ui, r, info.sample_rate, d.format);
+                    // The defaults (occupied band: a Welch spectrum of at most 2^18 samples,
+                    // a few ms) once, when Real is first chosen.
+                    let centre = r.centre;
+                    let set = r.settings.get_or_insert_with(|| {
+                        let x = node.signal.samples.as_complex().unwrap_or(&[]);
+                        let defaults =
+                            sa_analysis::real_save::defaults(x, info.sample_rate, centre);
+                        RealSettings {
+                            params: defaults.params,
+                            keep: false,
+                            peak_db: sa_analysis::real_save::DEFAULT_PEAK_DBFS,
+                            defaults,
+                        }
+                    });
+                    out_rate = set.params.sample_rate;
+                    can_save = Self::real_save_settings(ui, set, info.sample_rate, d.format);
                 } else {
                     ui.label(
                         RichText::new("I/Q: stereo WAV (L = I, R = Q) or interleaved I/Q RAW")
@@ -5284,7 +5302,11 @@ impl SaApp {
         if let Some(ok) = done {
             let d = self.save_dialog.take().expect("dialog is open");
             if ok {
-                let real = d.real.filter(|r| r.on).map(|r| r.params());
+                let real = d
+                    .real
+                    .filter(|r| r.on)
+                    .and_then(|r| r.settings)
+                    .map(|r| r.params());
                 self.start_save(d.doc, d.format, real);
             }
         }
@@ -5295,7 +5317,7 @@ impl SaApp {
     /// the document's rate. Returns `false` when the settings are not valid.
     fn real_save_settings(
         ui: &mut egui::Ui,
-        r: &mut RealSaveState,
+        r: &mut RealSettings,
         doc_sr: f64,
         format: SaveFormat,
     ) -> bool {

@@ -1324,6 +1324,7 @@ pub fn run_isd_output(
     parent_title: String,
     source_path: Option<PathBuf>,
     parent_params: SignalParams,
+    input_iq: bool,
     session: Box<sa_analysis::isd::IsdSession>,
     ctx: &JobContext,
 ) -> JobBody {
@@ -1347,6 +1348,8 @@ pub fn run_isd_output(
         OpKind::IsdCorrect.name(),
         json!({
             "isd": p,
+            // E-6: the carrier is a real-signal carrier only for a real input.
+            (sa_analysis::real_save::ISD_INPUT_KEY): sa_analysis::real_save::isd_input_name(input_iq),
             "time": [session.range().0, session.range().1],
             "steps_run": session.history().len(),
             "mer_before_db": session.mer_before(),
@@ -1770,10 +1773,6 @@ mod tests {
         }
     }
 
-    /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
-    /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document. The
-    /// file here is a legacy one (Br ADP, carrier Measured): reopened, both are intrinsic
-    /// (`Derived`), so the session's Br / Sc never replace them.
     /// E-6 test 4: Save As "Real" of an I/Q document writes a mono file in every format that
     /// reopens as a real document (not I/Q) at the chosen rate, with the conversion recorded
     /// and the carrier moved by the shift; a real document is saved unchanged.
@@ -1864,6 +1863,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// E-1 / G-5: an ISD output saved as WAV (and RAW) reopens with its Br / carrier and the
+    /// demodulation hints (clock recovery and RRC off, constellation) of the ISD document. The
+    /// file here is a legacy one (Br ADP, carrier Measured): reopened, both are intrinsic
+    /// (`Derived`), so the session's Br / Sc never replace them.
     #[test]
     fn save_as_keeps_metadata_for_reopening() {
         let dir = std::env::temp_dir().join(format!("sa-app-meta-{}", std::process::id()));

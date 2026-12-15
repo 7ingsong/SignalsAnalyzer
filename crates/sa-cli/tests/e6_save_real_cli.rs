@@ -178,10 +178,87 @@ fn defaults_and_warnings() {
     ]);
     let t = ok(&["op", "copy", &r, "--real", "-o", &out]);
     assert!(t.contains("already real"), "{t}");
+    // --real-peak with keep is refused, not ignored.
+    let o = sa(&[
+        "op",
+        "copy",
+        &iq,
+        "--iq",
+        "--real",
+        "--real-scale",
+        "keep",
+        "--real-peak",
+        "-3",
+        "-o",
+        &out,
+    ]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--real-peak"));
     // --real-shift needs --real.
     assert!(
         !sa(&["op", "copy", &r, "--real-shift", "5", "-o", &out])
             .status
             .success()
     );
+}
+
+/// ISD corrector output (real source, 1800 Hz / 1200 Bd at 8 kHz) saved as real with the
+/// defaults (shift = the ISD carrier) at 8000 Hz, demodulated with the ISD hints (RRC and
+/// clock recovery off) at fc = 1800: MER within 1 dB of the I/Q demodulation (the real
+/// front-end keeps its wide low-pass below the −2·Fc image).
+#[test]
+fn isd_output_saved_real_keeps_its_mer() {
+    let d = dir();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let (q, eq, eqr) = (p("q3.wav"), p("eq3.wav"), p("eqr3.wav"));
+    ok(&[
+        "gen", "qpsk", "--sr", "8000", "--freq", "1800", "--baud", "1200", "--pulse", "rrc",
+        "--dur", "5", "--snr", "35", "--amp", "0.3", "--seed", "5", "--format", "f32", "-o", &q,
+    ]);
+    ok(&[
+        "op",
+        "isd-correct",
+        &q,
+        "-o",
+        &eq,
+        "mode=am",
+        "br=1200",
+        "carrier=1800",
+        "n_ary=4",
+    ]);
+    let t = ok(&[
+        "op",
+        "copy",
+        &eq,
+        "--iq",
+        "--real",
+        "--real-sr",
+        "8000",
+        "-o",
+        &eqr,
+    ]);
+    assert!(t.contains("Real: shift 1800 Hz, 8000 Hz"), "{t}");
+    assert!(!t.contains("Warning"), "{t}");
+    let mer = |file: &str, extra: &[&str]| {
+        let mut args = vec![
+            "demod",
+            "psk",
+            file,
+            "--br",
+            "1200",
+            "--n-ary",
+            "4",
+            "--rrc",
+            "off",
+            "--no-clock",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let v: serde_json::Value = serde_json::from_str(&ok(&args)).unwrap();
+        v["stats"]["mer_db"].as_f64().unwrap()
+    };
+    let a = mer(&eq, &["--iq", "--fc", "0"]);
+    let b = mer(&eqr, &["--fc", "1800"]);
+    assert!(a > 25.0, "I/Q MER {a}");
+    assert!((a - b).abs() <= 1.0, "I/Q {a:.2} dB, real {b:.2} dB");
 }

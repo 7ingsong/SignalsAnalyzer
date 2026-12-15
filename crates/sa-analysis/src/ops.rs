@@ -1393,6 +1393,14 @@ impl Operation {
                 out_sr = sr2;
                 let last = ses.history().last().copied();
                 rec.insert("time".into(), json!([ses.range().0, ses.range().1]));
+                // The kind of the corrector's input: the carrier is a real-signal carrier
+                // only for a real input (E-6 "Save as real" uses it as the default shift).
+                rec.insert(
+                    crate::real_save::ISD_INPUT_KEY.into(),
+                    json!(crate::real_save::isd_input_name(
+                        sig.info.kind == SignalKind::Complex
+                    )),
+                );
                 rec.insert(
                     "isd".into(),
                     serde_json::to_value(ses.params()).unwrap_or(Value::Null),
