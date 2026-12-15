@@ -350,7 +350,7 @@ fn fixed_marker_keeps_its_time() {
     assert_eq!(r.sel(id).time.unwrap().0, 20_000);
     // Right click on the edge mark: freed, back at 25 % of the width.
     r.right_click(pos2(
-        plot.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
         y,
     ));
     assert_eq!(r.a.views[&id].sono.fixed_marker(), None);
@@ -557,6 +557,86 @@ fn triangles_grab_at_their_outer_edge() {
     r.drag(p, p + egui::vec2(100.0, 60.0));
     let (s, _) = r.sel(id).time.unwrap();
     assert!(s > 8000, "a new pair from the press: {s}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-34 (review): the fixed marker's edge mark lies inside the plot and inside the ▼ band, so
+/// its lower part grabs too — a drag from it moves only the other marker (no H markers: a
+/// time-scale drag, not a rectangle), a right click there frees the marker (no popup).
+#[test]
+fn edge_mark_grabs_over_its_whole_height() {
+    use crate::marker_tri::{EDGE_MARK, MARKER, TriDir};
+    let d = tmp("edge_mark");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 3, 80_000));
+    r.frames(3);
+    r.set_range(id, [2.0, 4.0, 0.0, 4000.0]);
+    r.settle_sel(id, Selection::default().with_time(20_000, 24_000));
+    let plot = r.plot(id);
+    r.right_click(pos2(r.x_of(id, 20_000) + 1.0, plot.center().y));
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(20_000));
+    r.wheel(plot.center(), egui::vec2(0.0, -1500.0), Modifiers::NONE);
+    let [t0, ..] = r.range(id);
+    assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
+    let mark = EDGE_MARK.closed_bounds(egui::Pos2::ZERO, TriDir::Left);
+    assert!(mark.height() <= MARKER.band());
+    let low = pos2(
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
+        plot.top() + mark.height() - 1.0,
+    );
+    r.drag(low, low + egui::vec2(80.0, 40.0));
+    let sel = r.sel(id);
+    assert_eq!(sel.time.unwrap().0, 20_000, "fixed marker kept");
+    assert!(
+        sel.freq.is_none(),
+        "a time-scale drag, not a rectangle: {sel:?}"
+    );
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), Some(20_000));
+    r.right_click(low);
+    assert_eq!(r.a.views[&id].sono.fixed_marker(), None, "freed");
+    assert!(!r.a.views[&id].sono.menu_open(), "no popup");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// U-34 (review): the right band has no ▶, so an H marker there keeps its line's pick
+/// distance — 8 pt inside the pair is "between" (both move), 8 pt outside a plain press (a
+/// new pair); in the left band 8 pt is on the ▶.
+#[test]
+fn right_band_keeps_the_line_pick() {
+    let d = tmp("right_pick");
+    let mut r = Run::new();
+    let id = r.open(&wav(&d, "a.wav", 6, 16_000));
+    r.frames(3);
+    r.set_range(id, [0.0, 2.0, 0.0, 4000.0]);
+    let orig = Selection::default()
+        .with_time(4000, 8000)
+        .with_freq(1000.0, 2000.0);
+    r.settle_sel(id, orig);
+    let plot = r.plot(id);
+    let [_, _, f0, f1] = r.range(id);
+    let y_of = |f: f64| plot.bottom() - ((f - f0) / (f1 - f0)) as f32 * plot.height();
+    let xr = plot.right() - 2.0;
+    // 8 pt inside the pair: both move.
+    let p = pos2(xr, y_of(2000.0) + 8.0);
+    r.drag(p, p - egui::vec2(0.0, 40.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert!(
+        (hi - lo - 1000.0).abs() < 1e-6 && lo > 1100.0,
+        "both moved: {lo} {hi}"
+    );
+    // 8 pt above the pair: a plain press, a new pair (the lower marker does not stay).
+    r.settle_sel(id, orig);
+    let p = pos2(xr, y_of(2000.0) - 8.0);
+    r.drag(p, p + egui::vec2(-100.0, 100.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert!(lo != 1000.0 && hi > 2000.0, "a new pair: {lo} {hi}");
+    // The left band: 8 pt above the upper line is on its ▶ — only it moves.
+    r.settle_sel(id, orig);
+    let p = pos2(plot.left() + 1.0, y_of(2000.0) - 8.0);
+    r.drag(p, p - egui::vec2(0.0, 40.0));
+    let (lo, hi) = r.sel(id).freq.unwrap();
+    assert_eq!(lo, 1000.0);
+    assert!(hi > 2100.0, "{hi}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

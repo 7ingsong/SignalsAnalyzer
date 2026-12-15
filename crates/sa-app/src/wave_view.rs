@@ -78,7 +78,7 @@ use sa_jobs::{JobHandle, JobOutcome};
 use crate::hist_panel::{HistAction, HistPanel, YMap};
 use crate::info_overlay::{DEFAULT_BR, Shared};
 use crate::marker_tri::{self, TriDir, TriSize};
-use crate::markers::{Drag as MDrag, LinePos, PICK_PX, Zone};
+use crate::markers::{Drag as MDrag, LinePos, Zone};
 use crate::plot_util::{HZ_DEC, HZ_DEC_FINE, Pyramid, decimate, fmt_freq_upto, fmt_hz, trim_num};
 use crate::sonogram_view::ViewAction;
 use crate::ui_kit;
@@ -3241,14 +3241,11 @@ impl WaveView {
     }
 }
 
-/// Pick distance of an H marker at `p`: in the plot `rect` (the band of the ▶ triangles) the
-/// triangle's drawn half height (U-34), on the Y scale [`PICK_PX`].
+/// Pick distance of an H marker at `p`: in the left band of the plot `rect` (the ▶
+/// triangles) the triangle's drawn half height (U-34); elsewhere (the right band, the Y
+/// scale) [`crate::markers::PICK_PX`].
 fn h_pick(rect: Rect, p: Pos2) -> f32 {
-    if rect.contains(p) {
-        WF_TRIS.1.pick()
-    } else {
-        PICK_PX
-    }
+    crate::sonogram_view::tri_pick(rect, p, WF_TRIS, false)
 }
 
 /// Screen x where the V marker at `x` is hit: a locked marker off screen is hit at its red
@@ -3785,7 +3782,7 @@ mod tests {
         };
         h.click(
             Pos2::new(
-                r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+                r.left() + crate::sonogram_view::fixed_edge_inset(),
                 r.center().y,
             ),
             PointerButton::Secondary,
@@ -4075,7 +4072,7 @@ mod tests {
         };
         // The edge mark is drawn in the band of the triangles.
         let edge = Pos2::new(
-            r.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+            r.left() + crate::sonogram_view::fixed_edge_inset(),
             r.top() + 4.0,
         );
         assert_eq!(

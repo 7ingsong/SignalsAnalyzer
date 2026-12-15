@@ -8,7 +8,7 @@
 //! the same geometry ([`TriSize::outer_half`], [`TriSize::band`]): the area that grabs a
 //! triangle is the whole drawn triangle, outline included.
 
-use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke, Vec2, vec2};
+use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 /// Factor of the triangle sizes relative to the sizes before U-34.
 pub const SCALE: f32 = 2.0;
@@ -58,8 +58,14 @@ pub const WF_MARKER: TriSize = TriSize::from_base(6.0, 9.0);
 /// The ▶ of the WF window's H markers (histogram panel, U-25 / U-27 / U-28) and of the FSK
 /// demodulator's level lines: 6 × 10 before U-34, 12 × 20 now.
 pub const LEVEL: TriSize = TriSize::from_base(6.0, 10.0);
-/// The red edge mark of a fixed V marker off screen (U-13): 6 × 8 before U-34, 12 × 16 now.
-pub const EDGE_MARK: TriSize = TriSize::from_base(6.0, 8.0);
+/// The red edge mark of a fixed V marker off screen (U-13): 6 × 8 before U-34; now 6 × 10
+/// with an outline on all three sides, so that the outlined mark (≈ 19.1 points high,
+/// [`TriSize::closed_bounds`]) fits inside the bands of the ▼ triangles (sonogram 20, WF 22
+/// points) and is grabbed over its whole height.
+pub const EDGE_MARK: TriSize = TriSize {
+    half: 6.0,
+    depth: 10.0,
+};
 
 impl TriSize {
     /// The size of a triangle that was `half` × `depth` before U-34, times [`SCALE`].
@@ -121,6 +127,11 @@ impl TriSize {
     pub fn outer_points(self, base: Pos2, dir: TriDir) -> [Pos2; 3] {
         let k = self.open_k();
         self.points(base, dir).map(|p| base + (p - base) * k)
+    }
+
+    /// Bounding box of [`Self::closed_outer_points`].
+    pub fn closed_bounds(self, base: Pos2, dir: TriDir) -> Rect {
+        Rect::from_points(&self.closed_outer_points(base, dir))
     }
 
     /// Corners of the outlined triangle with an outline on all three sides (a triangle whose
@@ -272,13 +283,13 @@ mod tests {
                 depth: 20.0
             }
         );
-        assert_eq!(
-            EDGE_MARK,
-            TriSize {
-                half: 12.0,
-                depth: 16.0
-            }
+        // The edge mark fits inside the ▼ bands with its closed outline.
+        let b = EDGE_MARK.closed_bounds(pos2(0.0, 0.0), TriDir::Left);
+        assert!(
+            b.height() <= MARKER.band() && b.height() <= WF_MARKER.band(),
+            "{b:?}"
         );
+        assert!(b.height() > 18.0, "{b:?}");
     }
 
     #[test]
@@ -422,10 +433,46 @@ mod tests {
         }
     }
 
+    /// CIE L*a*b* (D65) of an sRGB colour.
+    fn lab(c: Color32) -> [f32; 3] {
+        let lin = |v: u8| {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.040_45 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = (lin(c.r()), lin(c.g()), lin(c.b()));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.950_47;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.088_83;
+        let f = |t: f32| {
+            if t > 0.008_856 {
+                t.cbrt()
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        };
+        [
+            116.0 * f(y) - 16.0,
+            500.0 * (f(x) - f(y)),
+            200.0 * (f(y) - f(z)),
+        ]
+    }
+
+    /// CIE ΔE*76.
+    fn delta_e(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (lab(a), lab(b));
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
     #[test]
     fn outline_is_visible_over_every_palette() {
-        // Every marker colour over every palette's colours keeps an outline that differs
-        // from the fill, and contrasts with the background or the fill at least.
+        // Every marker colour, with the outline chosen against the palette's floor (as the
+        // views do), over every colour of every palette: the outline differs from the fill,
+        // and the fill or the outline stands out from the colour under it (ΔE*76 >= 40; the
+        // worst case is about 50, the white marker over the grey palette's middle).
         let fills = [
             Color32::WHITE,
             Color32::from_rgb(235, 50, 50),
@@ -438,14 +485,19 @@ mod tests {
         ];
         for p in sa_render::colormap::Palette::ALL {
             let lut = p.lut();
-            for i in (0..lut.len()).step_by(17) {
-                let [r, g, b, _] = lut[i];
-                let bg = Color32::from_rgb(r, g, b);
-                for f in fills {
-                    let c = outline_color(f, bg);
+            let rgb = |i: usize| Color32::from_rgb(lut[i][0], lut[i][1], lut[i][2]);
+            for f in fills {
+                let c = outline_color(f, rgb(0));
+                assert!(
+                    contrast(c, f) >= MIN_CONTRAST,
+                    "{p:?}: fill {f:?} outline {c:?}"
+                );
+                for i in 0..lut.len() {
+                    let bg = rgb(i);
+                    let d = delta_e(f, bg).max(delta_e(c, bg));
                     assert!(
-                        contrast(c, f) >= MIN_CONTRAST,
-                        "{p:?} {i}: fill {f:?} outline {c:?}"
+                        d >= 40.0,
+                        "{p:?} {i} {bg:?}: fill {f:?} outline {c:?} dE {d}"
                     );
                 }
             }

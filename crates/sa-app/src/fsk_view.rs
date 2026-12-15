@@ -295,6 +295,23 @@ const LV_TRI: TriSize = marker_tri::LEVEL;
 /// (the ▶ markers: [`LV_TRI`]). The inner-line distances shrink to a quarter of the line
 /// spacing when lines are dense, so a gap for "move all" remains between them.
 const PICK_LINE_STRIP: f32 = 6.0;
+/// The ▶ markers' pick distance outside their drawn triangle (the level-number column, the
+/// strip right of the tip) and its floor, as before U-34.
+const PICK_MARKER_MIN: f32 = 7.0;
+
+/// Pick distance of an outer level line's ▶ at `dx` points right of the plot's left edge
+/// with lines `spacing` points apart (U-20, U-34): the drawn (outlined) triangle's half
+/// height there, at least [`PICK_MARKER_MIN`] and at most half the spacing (above that
+/// floor), so that dense MFSK keeps its "move all" gap between the lines.
+fn lv_marker_tol(dx: f32, spacing: f32) -> f32 {
+    let tri = if (0.0..=LV_TRI.outer_depth()).contains(&dx) {
+        LV_TRI.outer_half() * (1.0 - dx / LV_TRI.outer_depth())
+    } else {
+        0.0
+    };
+    tri.min(PICK_MARKER_MIN.max(0.5 * spacing))
+        .max(PICK_MARKER_MIN)
+}
 const PICK_LINE_PLOT: f32 = 4.0;
 const PICK_DECISION: f32 = 6.0;
 
@@ -1947,7 +1964,7 @@ impl FskWin {
 
     /// What a press at `q` grabs in the level display (U-20). The handle zones are the
     /// marker strip at the left edge (the ▶) and the level-number column from `num_x`:
-    /// there the ▶ markers pick within [`LV_TRI`]'s half height, the inner lines within
+    /// there the ▶ markers pick within [`lv_marker_tol`], the inner lines within
     /// [`PICK_LINE_STRIP`], and between the two ▶ away from a line a press grabs all
     /// levels. Across the dot clouds every line picks within [`PICK_LINE_PLOT`]. The FSK-2
     /// decision line picks within [`PICK_DECISION`] everywhere and wins a tie. The
@@ -1969,8 +1986,9 @@ impl FskWin {
         }
         .min(0.25 * avg);
         let dec = decision_line(&self.params).map(|t| (y_of(t), PICK_DECISION));
+        let outer = lv_marker_tol(q.x - rect.left(), avg);
         let tol = |i: usize| match (i == 0 || i + 1 == m, handle) {
-            (true, true) => LV_TRI.pick(),
+            (true, true) => outer,
             (true, false) => PICK_LINE_PLOT,
             (false, _) => inner,
         };

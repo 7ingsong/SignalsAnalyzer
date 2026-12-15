@@ -350,8 +350,9 @@ impl HistPanel {
                     })
                     .collect();
                 let mx = counts.iter().copied().fold(0.0, f64::max).max(1e-300);
-                let x0 = rect.left() + 14.0;
-                let bw = rect.width() - 20.0;
+                // The bars start right of the H markers' ▶ (U-34).
+                let x0 = rect.left() + TRI.band();
+                let bw = rect.width() - TRI.band() - 6.0;
                 for (r, &n) in counts.iter().enumerate() {
                     if n <= 0.0 {
                         continue;
@@ -371,7 +372,7 @@ impl HistPanel {
                 if rect.y_range().contains(y) {
                     p.line_segment(
                         [
-                            egui::pos2(rect.left() + 14.0, y),
+                            egui::pos2(rect.left() + TRI.band(), y),
                             egui::pos2(rect.right(), y),
                         ],
                         Stroke::new(1.0, GRID.gamma_multiply(0.7)),

@@ -276,7 +276,7 @@ fn sonogram_time_scale_fixed_edge_and_pan_cursors() {
     assert!(t0 > 20_000.0 / SR, "fixed marker off screen: {t0}");
     // The red edge mark is drawn in the top band (where the triangles are).
     let edge = pos2(
-        plot.left() + crate::sonogram_view::FIXED_EDGE_INSET,
+        plot.left() + crate::sonogram_view::fixed_edge_inset(),
         plot.top() + 4.0,
     );
     assert_eq!(r.hover(edge), CursorIcon::NotAllowed, "red edge mark");

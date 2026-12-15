@@ -1714,22 +1714,11 @@ impl SonogramView {
                 r.push_str(&format!("   (X^{n} of {})", fmt_hz(real, HZ_DEC)));
             }
         }
-        // Pick distance of a marker at `p`: on a scale outside the plot its place on the
-        // scale, in the plot's edge bands its triangle (U-34: the whole drawn triangle).
-        let pick_v = |p: Pos2| {
-            if plot.contains(p) {
-                SONO_TRIS.0.pick()
-            } else {
-                markers::PICK_PX
-            }
-        };
-        let pick_h = |p: Pos2| {
-            if plot.contains(p) {
-                SONO_TRIS.1.pick()
-            } else {
-                markers::PICK_PX
-            }
-        };
+        // Pick distance of a marker at `p`: in the band of its triangles (V: top, H: left)
+        // the whole drawn triangle (U-34), elsewhere (a scale outside the plot, the right
+        // band) its line.
+        let pick_v = |p: Pos2| tri_pick(plot, p, SONO_TRIS, true);
+        let pick_h = |p: Pos2| tri_pick(plot, p, SONO_TRIS, false);
         // Scales (U-5): the marker under a press on a scale (drag start below).
         let scale_hit = |zone: Zone, p: Pos2| match zone {
             Zone::TimeAxis => markers::scale_hit(lines.v, p.x, pick_v(p)),
@@ -3375,39 +3364,51 @@ fn image_label(range_db: f32, auto_range: bool) -> String {
     }
 }
 
-/// Inset of the edge mark of a fixed marker that is off screen (U-13).
-pub(crate) const FIXED_EDGE_INSET: f32 = 0.5 * marker_tri::EDGE_MARK.depth + marker_tri::OUTLINE_PX;
+/// Inset of the centre of the edge mark of a fixed marker that is off screen from the plot's
+/// edge (U-13): half the width of the outlined mark (U-34), so that the whole mark lies inside
+/// the plot.
+pub(crate) fn fixed_edge_inset() -> f32 {
+    0.5 * marker_tri::EDGE_MARK
+        .closed_bounds(Pos2::ZERO, TriDir::Left)
+        .width()
+}
 
 /// Screen x of a fixed V marker at `x` (U-13): off screen it is shown (and right-clicked to
 /// free it) as a red mark just inside the nearer edge of `plot`.
 pub(crate) fn fixed_edge_x(plot: Rect, x: f32) -> f32 {
     if x.is_nan() || x < plot.left() {
-        plot.left() + FIXED_EDGE_INSET
+        plot.left() + fixed_edge_inset()
     } else if x > plot.right() {
-        plot.right() - FIXED_EDGE_INSET
+        plot.right() - fixed_edge_inset()
     } else {
         x
     }
 }
 
 /// The red edge mark of a fixed V marker that is off screen at `x` (U-13): a triangle
-/// ([`marker_tri::EDGE_MARK`], outlined on all sides, U-34) at the top of `rect` pointing out
-/// of the window towards the marker; its centre is at [`fixed_edge_x`].
+/// ([`marker_tri::EDGE_MARK`], outlined on all sides, U-34) in the top corner of `rect`
+/// pointing out of the window towards the marker; the outlined mark lies wholly inside `rect`
+/// (from its top and its edge) and its centre is at [`fixed_edge_x`].
 pub(crate) fn paint_fixed_edge(painter: &egui::Painter, rect: Rect, x: f32) {
     if !(x < rect.left() || x > rect.right()) {
         return;
     }
-    let left = x < rect.left();
-    let ex = fixed_edge_x(rect, x);
     let s = marker_tri::EDGE_MARK;
-    let (base, dir) = if left {
-        (ex + 0.5 * s.depth, TriDir::Left)
+    let dir = if x < rect.left() {
+        TriDir::Left
     } else {
-        (ex - 0.5 * s.depth, TriDir::Right)
+        TriDir::Right
+    };
+    // The outlined mark's box for a base at the origin, moved into the corner.
+    let b = s.closed_bounds(Pos2::ZERO, dir);
+    let dx = if dir == TriDir::Left {
+        rect.left() - b.left()
+    } else {
+        rect.right() - b.right()
     };
     marker_tri::draw_closed_triangle(
         painter,
-        pos2(base, rect.top() + s.half + marker_tri::OUTLINE_PX),
+        pos2(dx, rect.top() - b.top()),
         dir,
         s,
         FIXED_COLOR,
@@ -3449,12 +3450,16 @@ pub(crate) fn edge_zone(
     }
     let top = p.y <= plot.top() + v_tri.band();
     let side = p.x <= plot.left() + h_tri.band() || p.x >= plot.right() - h_tri.band();
+    let (pick_v, pick_h) = (
+        tri_pick(plot, p, (v_tri, h_tri), true),
+        tri_pick(plot, p, (v_tri, h_tri), false),
+    );
     // On a triangle of the axis, or strictly between its two markers (both move).
-    let v_hit = markers::scale_hit(lines.v, p.x, v_tri.pick());
+    let v_hit = markers::scale_hit(lines.v, p.x, pick_v);
     let on_v = matches!(v_hit, markers::ScaleHit::First | markers::ScaleHit::Second)
-        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= v_tri.pick());
+        || fixed_x.is_some_and(|fx| (fx - p.x).abs() <= pick_v);
     let v_grab = on_v || v_hit == markers::ScaleHit::Between;
-    let h_hit = markers::scale_hit(lines.h, p.y, h_tri.pick());
+    let h_hit = markers::scale_hit(lines.h, p.y, pick_h);
     let on_h = matches!(h_hit, markers::ScaleHit::First | markers::ScaleHit::Second);
     let h_grab = on_h || h_hit == markers::ScaleHit::Between;
     if top && side && on_h && !on_v {
@@ -3465,6 +3470,24 @@ pub(crate) fn edge_zone(
         Some(Zone::FreqAxis)
     } else {
         None
+    }
+}
+
+/// Pick distance of a V (`v`) or H marker at a press `p` (U-34): the drawn triangle's half
+/// width in the band of that axis's triangles inside `plot` (V: the top band, H: the left
+/// band; `(v_tri, h_tri)` their sizes), elsewhere — the right band, the plot, the scales
+/// outside it — the line's [`markers::PICK_PX`].
+pub(crate) fn tri_pick(plot: Rect, p: Pos2, (v_tri, h_tri): (TriSize, TriSize), v: bool) -> f32 {
+    let in_band = plot.contains(p)
+        && if v {
+            p.y <= plot.top() + v_tri.band()
+        } else {
+            p.x <= plot.left() + h_tri.band()
+        };
+    match (in_band, v) {
+        (true, true) => v_tri.pick(),
+        (true, false) => h_tri.pick(),
+        _ => markers::PICK_PX,
     }
 }
 
