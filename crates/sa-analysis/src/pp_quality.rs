@@ -24,6 +24,12 @@
 //! Non-finite samples count as 0. Blocks run in parallel (rayon); progress and
 //! cancellation are per block.
 //!
+//! **The adaptive equalizer (P-35 stage 1, P-46) is not used** (always off, whatever the
+//! window's `Equalizer` box): the curve rates the record as received, so the parts with
+//! intersymbol distortion stand out and the curve stays comparable with the equalizer on or
+//! off; a block of 256 symbols would also be too short for the CMA to converge in. Toggling
+//! the equalizer does not make the curve stale.
+//!
 //! Accuracy: a block of 256 symbols (the shortest) reads its MER within about ±1.5 dB at
 //! Es/N0 20…25 dB (BPSK / QPSK, PLL Quick); a 10 dB S/N difference between two parts of a
 //! record is seen on every block.
@@ -54,7 +60,7 @@ pub const MIN_BLOCK_SYMBOLS: usize = 256;
 /// 512 symbols); the slower loops get longer ones ([`lead_symbols`]).
 pub const LEAD_SYMBOLS: usize = 512;
 
-/// Symbols of the lead-in before a block for a PLL speed: 512 (Fast), 1024 (Medium), 2048
+/// Symbols of the lead-in before a block for a PLL speed: 512 (Fast, Hard), 1024 (Medium), 2048
 /// (Slow). Over the lead-in the loops shift gear from Fast to the entered speed (Fast for
 /// the first half, then their bandwidths narrow geometrically,
 /// [`SymbolSync::set_fast_until`]), so the slower loops acquire as fast as PLL Fast and have
@@ -65,7 +71,7 @@ pub const LEAD_SYMBOLS: usize = 512;
 /// [`SymbolSync::set_fast_until`]: crate::phaseplane::SymbolSync::set_fast_until
 pub fn lead_symbols(pll: PllSpeed) -> usize {
     match pll {
-        PllSpeed::Fast => LEAD_SYMBOLS,
+        PllSpeed::Fast | PllSpeed::Hard => LEAD_SYMBOLS,
         PllSpeed::Medium => 2 * LEAD_SYMBOLS,
         PllSpeed::Slow => 4 * LEAD_SYMBOLS,
     }
@@ -339,6 +345,8 @@ pub fn compute(
     }
     // The offset mode `Auto` (P-22) is resolved once, on the start of the range.
     let mut dp = p.demod;
+    // The record as received (module docs).
+    dp.eq = phaseplane::EqParams::default();
     if dp.offset == OffsetMode::Auto {
         let auto = dp.kind == ConstellationKind::Psk && dp.n_ary == 4;
         // On a copy of the stretch it uses, non-finite samples as 0.
@@ -909,5 +917,21 @@ mod tests {
         assert_eq!(b[0], (0, 385 * 8));
         let (bs, b) = block_bounds((0, 800_000_000), SR, BR, 64);
         assert!(b.len() <= MAX_BLOCKS && bs >= 25_000, "{bs} {}", b.len());
+    }
+
+    /// P-46: the curve rates the record as received: the equalizer settings change nothing.
+    #[test]
+    fn equalizer_is_not_used() {
+        let s = two_halves(40_000, 25.0, 10.0);
+        let p = params(2);
+        let mut q = p;
+        q.demod.eq = phaseplane::EqParams {
+            enabled: true,
+            taps: 21,
+            mu: 0.1,
+        };
+        let a = compute(&s, &Selection::default(), &p, &sa_dsp::no_progress).unwrap();
+        let b = compute(&s, &Selection::default(), &q, &sa_dsp::no_progress).unwrap();
+        assert_eq!(a.blocks, b.blocks);
     }
 }

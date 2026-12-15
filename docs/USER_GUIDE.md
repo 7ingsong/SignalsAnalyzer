@@ -85,6 +85,10 @@ title ends with "(DC removed)", and the Info overlay and Signal info show the re
 NaN / Inf samples are left out of the mean and kept as they are. The file itself is not
 modified; Reopen and sessions read it the same way.
 
+### Open Recent
+
+**File ▸ Open Recent** lists the last 10 files and sessions opened, most recent first (short names; the parent folder is added when two have the same name; the full path is the tooltip), and **Clear list**. The same list drops down from **Recent ▾** in the Open file explorer. Every open of a file (Open file..., a drop, the command line, Open Recent) or of a session (Open Session...) moves it to the top; the same file reached through another path is one entry. A file opens again by its header, raw extension or sidecar, as a dropped file does (a file that needed Use options goes to the explorer to ask for them); a session opens as with Open Session... (asking first when windows are open). An entry whose file is gone says **File not found** and offers **Remove from list** or **Keep**. The list is kept between runs (settings.json).
+
 ### WAV files
 
 WAV files are read with the program's own RIFF parser: PCM 8/16/24/32-bit, float 32/64 and
@@ -666,7 +670,7 @@ and |z| for I/Q signals) with:
   arrow button is the **filter switch**, it points at the active filter (`<==` = LPF,
   `==>` = RRC), toggles it, and the other side is greyed; a click on the `LPF` or `RRC`
   caption selects that filter (nothing changes when it is already active). **LPF**: the value is the cut-off; its list is SA's `Fr 5`, `Fr 10`, `Fr 20`, `Fr 35`, `Fr 50`, `Fr 75`, `Fr 100`, `Fr 200`, `Fr 300`, `Fr 600`, `Fr 800`, `Fr 1200`, `Fr 2400`, `Fr 4800`, `Fr 9600` (values below Fd/2), the current Br and the number of cycles. **RRC**: the value is the
-  symbol rate Br (both copied from the global Br when the window opens) and α (0.05…1,
+  symbol rate Br (both copied from the global Br when the window opens, until a value is used: then a new WaveForm — also after the next phase detector — starts with the filter type, values, α and cycles last set or run in any WaveForm, kept between runs of the program, U-32) and α (0.05…1,
   default 0.5) is set with the field or the slider. **▶LPF** / **▶RRC** in the lower toolbar
   runs the active filter into a new window; the RRC is a zero-phase root-raised-cosine
   matched filter (−3 dB at Br/2, nothing above (1 + α)·Br/2, DC gain 1): the signal is not
@@ -995,8 +999,64 @@ Toolbar 14 (⌘P), needs V × H; several PhasePlane windows can be open.
 **Settings.** Mode *Spectrum* or *Phase plane*. Br, Carrier and n-Ary are bound to the Params
 bar of the document. Modulation: PSK (n-Ary 1…32; 1 = carrier PLL off), π/4-DQPSK, or
 QAM-16/32/64 (QAM-32 cross has no usable X⁴ line: enter its carrier to within a few Hz).
-PLL Slow / Medium / Quick; RRC α; clock sync and a manual clock phase; exact phase tune;
+PLL Slow / Medium / Quick / Hard; RRC α; clock sync and a manual clock phase; exact phase tune;
 Offset off / OQPSK / auto (with confidence); AFC; **NonStop** (continuous: loop the display, demodulate in two passes) with **AutoReset** (reset the generators and PLL before each pass).
+A new window opens as in SA: NonStop on, RRC off (α 0.5 when switched on), Points 2000,
+n-Ary 2 unless the document's parameters give one, Contrast 80; a session keeps its own values.
+
+**PLL speeds.** As in SA, the four buttons only change the bandwidth of the second-order
+carrier loop (and here also of the clock loop and the AGC): carrier `B_n·T` 0.002 (Slow),
+0.01 (Medium), 0.04 (Quick), 0.16 (**Hard**, 4× Quick as in SA). Hard follows a fast
+frequency change (a swing of ±40 Hz at 3 Hz on QPSK at 1000 Bd, where Quick slips) but
+passes the most noise into the phase: on a steady signal its clusters are wider than
+Medium's. The bandwidths scale with Br; SA's are per sample, a fixed width in Hz (its Hard
+is about 85 Hz wide), so Hard's carrier loop is at most 100 Hz wide and Quick's narrows to
+at most 50 Hz once the carrier has locked (Quick's acquisition keeps the full width and
+pull-in range for up to 16 384 symbols, then goes back to its start carrier; a burst
+10 dB over a noise lead-in starts a new acquisition; from 1250 / 625 Bd up), but never
+under twice the next narrower speed's.
+
+*Trade-off at high Br:* with an unknown carrier (Range, Hz = auto), Quick and Hard search
+widely during the first seconds of a record or a burst (6.8 s at 2400 Bd), so the tracked
+carrier can swing by up to the carrier range before it locks or is pulled back. When the
+carrier is known, enter **Range, Hz**: the wide acquisition is skipped, the capped loops run
+from the first symbol, and an unlocked loop (AFC on, PSK) more than half the range off
+drifts back towards the entered carrier without waiting for a first lock: the carrier stays
+within about half the range from the start (a synthetic 8-PSK HF modem at 2400 Bd without
+the equalizer, never locked: Quick within 11 / 22 Hz with Range 20 / 60 Hz, instead of
+165 Hz in its first seconds). Only a pull-in within half the range is free: enter about
+twice the uncertainty of the carrier (8-PSK through multipath at 2400 Bd, Quick with the
+equalizer, carrier +40 Hz: Range 60 Hz does not lock, Range 100 Hz locks).
+
+**Staying near the entered carrier** (GitHub #27). The AFC measures the carrier offset from
+the X^N line before the loops start. Through a dispersive channel (multipath) or on a framed
+HF modem the X^N spectrum can show several lines of comparable strength: when no line clearly
+dominates, the AFC keeps the entered carrier rather than guess; after a noise lead-in it
+measures the burst, not the noise ahead of it. Neither the AFC nor the carrier loop moves the
+carrier more than the **carrier range** from the entered value: **Range, Hz** in the PLL
+group (0 = auto), `sa demod --carrier-range HZ`, screenshot `--demod carrier_range=HZ`, kept
+in sessions; when the carrier is known, enter about twice the uncertainty of the carrier (a pull-in within half the range is free);
+an entered range also skips Quick's wide acquisition, see above. Auto keeps the carrier
+inside the first point where a decision-directed loop can lock falsely, Br/M (the
+constellation then turns by a whole symbol step per symbol): 0.9·Br/M, at most Br/4 (BPSK)
+and at least 0.1·Br (PSK-16 and up); the AFC searches the same range; QAM, symmetric under a
+quarter turn, as QPSK (0.225·Br). For 8-PSK at 2400 Bd that is ±270 Hz. With the AFC on,
+a PSK loop that has locked and then stays clearly unlocked for about a thousand symbols (a
+fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of wandering;
+a locked loop and an acquisition (until the first lock after Start or an equalizer
+restart: a pull-in from a carrier error) are not touched.
+
+*How far the AFC measures* (measured on generated records at 600…2400 Bd, RRC 0.35, 10 and
+25 dB): on a clean signal QPSK and QAM are measured right in most records up to about
+0.20·Br; at 0.20…0.22·Br about 1 record in 10 still takes a comb sideline Br/4 from the
+carrier (8-PSK: up to about 0.1·Br; BPSK: up to 0.25·Br). Through multipath the AFC more
+often abstains than errs, but a channel with a deep spectral tilt and a small carrier offset
+can rarely give a Br/4 alias. Beyond the range the carrier's own X^N line falls outside the
+search and only a sideline is inside, at a false-lock point Br/N from the carrier: the AFC
+abstains where it can tell (the comb points beyond its search), but the loops start from
+the entered carrier and lock on that false point from there (QPSK at 0.24…0.3·Br: 3…8 of 8
+records reported a lock 300 Hz from the carrier). The lock indicators cannot tell such a
+lock from a true one. Enter a carrier within the range above (the X^N view shows the line).
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200
@@ -1088,8 +1148,14 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 * **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
   PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
 
+* **After Auto the run goes on** (GitHub #26): when the step ends the window demodulates the
+  corrected signal (Corr-ON). A playing run continues from the symbol it was at, a paused one
+  resumes, NonStop keeps looping; without a run a new one starts. Press Auto again to keep
+  improving while it runs (Run to convergence works the same way). Break starts nothing.
+
 The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
-to the next Step; a changed carrier, Br, RRC or constellation needs Reset.
+to the next Step. After a changed carrier, Br or RRC (for example a click on a line of the
+upper graph) the button reads **Auto (new)**: one press resets the corrector and steps.
 
 ## FSK/MFSK analysis
 
@@ -1498,12 +1564,83 @@ the "comb" is noise, a line spectrum without a keying rate, or N does not fit. `
 / `ofdm channels` without `--lu` / `--lg` (and without OFDM parameters in the file) run Find
 CT first and use its best candidate. All heavy work runs in background jobs.
 
+### Multitone grid
+
+**Tools ▸ Multitone grid** (not in SA) analyses parallel on/off-keyed tones on an orthogonal
+grid: in every symbol of length T some of the grid positions f₀ + m/T carry a tone and the
+others are silent — OFDM without a cyclic prefix, several tones on at once (AOF assumes one
+tone per symbol, pseudo-OFDM gaps between the tones, Find CT a cyclic prefix). It works on
+the V × H selection of the active document (without H markers the occupied band is found),
+real or I/Q, in a background job (■ Stop cancels). It is available from any signal window
+(sonogram, WaveForm, ACF) and from the VMW window's **More ▾ › Multitone grid…**.
+Non-finite samples (NaN, ±Inf) are analysed as 0 and counted in a warning.
+
+* **T min / T max**: the symbol lengths searched (default 2…200 ms). ▶ Start runs again.
+  The fitted T never leaves this range; a T at its edge is reported with the range (the
+  true T may lie outside: widen it). Fewer than 8 symbols of T give no grid.
+* The result lines: the verdict; T (ms and samples), Br, the grid spacing (= 1/T) and the grid
+  offset; N (positions ever on), the active band and the number of symbols; tones per symbol
+  (min / median / max, `constant K-of-N` when 95 % of the symbols have the same count);
+  the on/off contrast, the boundary gain (how much better whole symbols fit than frames half a
+  symbol off) and the ambiguous cells (within 3 dB of their threshold); warnings.
+* **The activation matrix**: symbols to the right, grid positions upwards (on yellow, off
+  dark; **Levels** shows the level of every cell instead). Hover shows the symbol, its time,
+  the tone frequency and the level; a click sets the symbol / tone cursor; the wheel pans,
+  pinch or ⌘ + wheel zooms the symbols, ✕ shows all.
+* At the right: the **tones-per-symbol** histogram and the **tone histogram** (how often each
+  grid frequency is on, as AOF's histogram for one tone per symbol).
+* **Export CSV...**: the matrix (on/off or levels) or the tone histogram (formatted in a
+  background job, then the file dialog; grid frequencies in the header to 0.001 Hz).
+
+How T is found: the frame of exactly one symbol has all its energy on the FFT bins of
+length T, so the per-symbol spectrum is as concentrated (few strong bins, deep nulls) as it
+can be. Every window length from T min to T max is scored on the band mixed down and
+decimated; the best lengths get a fit with whole symbols, then T, the symbol start and the
+grid offset are refined below one sample (Br within about 1e-4 on 200 clean symbols; the
+grid offset within 0.5 % of the spacing).
+A window of 2T, 3T … also shows a grid (finer, with the tones on every 2nd, 3rd … bin);
+the program checks the submultiples and reports **the shortest T that explains the data**
+(frames of exactly one symbol are two-level: tones and floor, nothing in between). One
+ambiguity remains: tones only on every 2nd position with each symbol sent twice looks like
+T/2; the result warns when the symbols repeat in pairs.
+
+The verdict: **grid** (confident from 0.6), **one tone per symbol** (MFSK: use AOF), **all
+tones on** (phase/amplitude-keyed carriers such as CP-OFDM, OFDM without a CP or MT-63: use
+Find CT or pseudo-OFDM; found from how steady the power of every grid position stays over
+exactly framed symbols, with T = the symbol length; for a CP-OFDM the carrier spacing is
+1/LU, not 1/T), **steady tones** (no symbol keying), **no grid** (noise) or **silence**. A tone
+more than 14 dB under the symbol's strongest is off (the count of such cells is shown; many
+of them on a fading HF channel: a warning), and a position on far more rarely than
+the typical one (images near 0 Hz, sidelobes) is not counted. Look-alikes: a DBPSK
+pseudo-OFDM whose carrier spacing equals its symbol rate (half-sine symbol window) *is*, to
+this tool, on/off-keyed tones on the grid half a spacing off its carriers — it gives a
+confident grid with offset ≈ 0.5 of the spacing and a very high boundary gain, and the
+result then warns "may be a pseudo-OFDM with spacing = Br" (open pseudo-OFDM for the
+carriers). Steady tones on at most 3 positions get the hint "single carrier: use X^N /
+PhasePlane". `sa multitone` prints the same
+(see the CLI reference); the generator's **Parallel multitone (on/off grid)** kind makes test
+signals.
+
 ## Auto-classifier
 
-`sa classify FILE` (K-1…K-4; the app's window comes in a later version) gives one quick
+**Tools ▸ Classify** in the app, or `sa classify FILE` (K-1…K-5), gives one quick
 report on a selection: what kind of signal it probably is, with the main parameters, so you
 know which module to open next. It is a first look, not a verdict: the confidence says how
 far to trust it, and every class lists the evidence behind it.
+
+**In the app.** Tools ▸ Classify runs on the active window's V × H selection (without
+markers, the automatic choice below) in the background; the job shows its progress and can be
+stopped like the others. The **Classify** window shows the class and its confidence, the
+parameters, the segment and band analysed ("chosen automatically" when they were), the
+evidence, the alternatives (click one to see its evidence), and the tools not run and the
+timings (collapsed). **Apply to document** writes the measured Br, carrier, n-Ary and shift
+(tone spacing, or the OFDM subcarrier spacing) into the document's parameters, which
+PhasePlane, the demodulators and OFDM then use; it is one Undo step, values that were not
+measured are left alone, and a guess (0.45 or less) or "unknown" asks before writing. Undo puts
+back only the fields Apply changed; a field another tool wrote since (ADP's "Set as Br", Find
+CT) stays, and the status bar says so.
+**Show as markers** sets the V / H markers to what was analysed; **Copy** copies the same text
+report as `sa classify`.
 
 ```sh
 sa classify rec.wav                         # automatic segment and band
@@ -1533,10 +1670,10 @@ not run and why, and the time each stage took.
 | Analog (AM, SSB / voice-like) | no clock, line, tones or CP; the level varies like speech, or a carrier with mirror-symmetric sidebands |
 | FSK-2, MFSK | AOF finds 2 (or ≥ 3, on a grid) tones; ADP finds a clock; the envelope is constant |
 | MSK/GMSK | X^N's line pair without a centre line (or two tones with h ≈ ½), constant envelope |
-| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope |
+| PSK | X^N suggests the n-Ary (BPSK, QPSK, PSK-8…) on the centre of the band and ADP's Br agrees; "MSK/OQPSK-like" when the line pair comes with a varying envelope; "π/4-DQPSK" from the X⁴ line pair Br/8 off the centre when the steep edges (or sinc nulls) of the band put the carrier there — confident only from steep edges measured at two heights that agree and a single-path envelope, else a guess that also names the QPSK-through-an-echo reading (with a multipath-like envelope a QPSK guess with the carrier on the line, the π/4 reading in the evidence); without them it stays a QPSK guess (a QPSK through a tilted channel looks the same) |
 | QAM | X^N's QAM hint (weak X⁴ line, confirmed by the equalized constellation) |
 | CP-OFDM | Find CT finds a reliable correlation triangle; ADP for OFDM gives N, Δf, Br |
-| Parallel multitone | a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
+| Parallel multitone | a confident multitone grid (N, Br, spacing from it), a plausible pseudo-OFDM comb, or several steady lines with a varying envelope |
 | Pulsed / radar | ADP's pulse-train PRF, short pulses with a low duty, or linear frequency sweeps (chirps) |
 | Noise-like / spread | a flat band with a Gaussian envelope, no lines, no clock, no CP |
 | Unknown | the best class has a confidence below 0.3: weak or contradictory evidence |
@@ -1547,14 +1684,17 @@ analytic signal of the band (envelope kurtosis of short blocks, so fading does n
 OFDM; on/off duty; level spread; sweeps of the frequency centroid). The heavy tools run only
 where they are relevant: ADP always; X^N `--auto` for a single-carrier hump; AOF for a
 near-constant envelope; Find CT and ADP for OFDM for a wide, Gaussian-like band without
-lines; pseudo-OFDM for a comb. Each class gets a support from its defining evidence; classes
+lines; pseudo-OFDM and the multitone grid for a comb. Each class gets a support from its defining evidence; classes
 that rest on the absence of structure (noise-like, analog) never get much. A strong rival
 lowers the confidence (less when the two are related, as FSK-2 and MSK).
 
 **Confidence.** As for ADP, a wrong answer should stay at or below 0.45: a class without its
 specific confirmation is capped there. The confirmations are: for PSK / QAM, ADP's clock
-agrees with the X^N Br (and the carrier is not on a tone of an MFSK grid at least 0.9 Br apart
-whose tones share the blocks); for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
+agrees with the X^N Br, the carrier is not a tooth of an FM comb off the centre of the band
+(0.09·Br or more off, sidelines as strong as the line and a constant envelope: an MFSK tone, C4FM;
+the offset alone, as with multipath, is no evidence; a π/4 rotation puts X⁴'s line Br/8 off the
+centre with one strong sideline) and not on a tone of an MFSK grid at
+least 0.9 Br apart whose tones share the blocks; for FSK-2 / MFSK, AOF's tones come with an ADP clock (MFSK tones on a
 regular grid; when X^N also sees a PSK line, the spacing must be a multiple of Br/2, or the FSK
 clean — AOF good in 90 % of the blocks and a constant envelope, as C4FM; the hump and shoulders
 of a near-constant-envelope PSK such as π/4-DQPSK look like tones; a tone at the carrier that dominates
@@ -1567,7 +1707,7 @@ Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square),
 Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
 MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
-triangle reliable; for multitone, ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
+triangle reliable; for multitone, a confident multitone grid with two or more tones per symbol and a varying envelope (one tone at a time is an MFSK, also through an echo), or ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer
@@ -1576,8 +1716,9 @@ check with the module itself. Scrambled voice, mixed signals and very short or w
 fragments are the usual reasons for a low confidence. Known limits: an MSK on which ADP locks
 at twice the bit rate reads as FSK-2 with h ≈ ¼ (half of ADP's Br is not used); a rect-pulse
 OQPSK with a constant envelope may read as MSK/GMSK; at an SNR of a few dB, an MFSK or C4FM whose
-outer tones AOF misses stays a capped guess, and an MFSK-4 whose tones AOF cannot resolve may
-read as BPSK.
+outer tones AOF misses stays a capped guess, and so does a C4FM at about 5 samples per
+symbol (24 kHz: AOF cannot resolve its tones; it reads as an MFSK-4 guess from the X⁴ lines);
+an MFSK-4 whose tones AOF cannot resolve may read as a BPSK guess.
 
 ## Signal generator
 
@@ -1590,7 +1731,8 @@ control is a CLI flag, and the equivalent command is shown in the dialog):
 * MSK / GMSK (B·T), FSK / MFSK-N (shift, levels), GFSK (h, B·T), C4FM;
 * OFDM with a cyclic prefix (N channels, spacing Fd/LU, Br = Fd/(LU+LG), pilots, service
   symbols, offset), with the presets `windrm`, `mil39`, `cis12`, `drm` and `test2`;
-  pseudo-OFDM;
+  pseudo-OFDM; parallel multitone (N tones on the 1/T grid, K of them on per symbol, fixed
+  or random A…B, rect or smoothed keying);
 * tones and noise; any signal with added tones and white Gaussian noise at a given SNR (the
   full-band SNR, not Es/N0).
 
@@ -1764,8 +1906,16 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 ## Known limitations
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
-* **PLL Hard** (undocumented in SA 6.2.6.3) is not offered; PhasePlane has Slow / Medium /
-  Quick.
+* **PLL Quick / Hard at high Br with an unknown carrier** search widely during the
+  acquisition window (16 384 symbols, 6.8 s at 2400 Bd): on a record that cannot lock (heavy
+  ISI without the equalizer) the carrier wanders up to the carrier range, then it goes back to
+  the start carrier and is held near it. When the carrier is known, enter **Range, Hz**
+  (about twice the uncertainty of the carrier; a pull-in within half the range is free): the
+  loop is then held near the carrier from the first symbol.
+* **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are
+  capped at 50 and 100 Hz once locked, but at 2400 Bd Quick is still wider than SA's Quick and its
+  tracked carrier swings by several Hz even when locked (Medium about ±1.5 Hz). Use Medium
+  for carrier readings.
 * **Double-click** in a plot hides that window's markers (a second one brings them back)
   instead of SA's "combine markers".
 * The WF window has no time scale, so dragging on a scale (both markers at once) is only in the

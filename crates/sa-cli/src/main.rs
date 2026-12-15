@@ -2,6 +2,7 @@
 
 mod classify_cmd;
 mod fsk_cmd;
+mod multitone_cmd;
 mod ofdm_cmd;
 mod pp_quality_cmd;
 mod session_cmd;
@@ -83,6 +84,10 @@ enum Command {
     /// list of the others (confidence 0…1 and the evidence). Without --t / --f the most
     /// active stretch and the band of the strongest signal are chosen.
     Classify(classify_cmd::ClassifyArgs),
+    /// Multitone grid (T-25): symbol length T, Br, the orthogonal tone grid (spacing 1/T,
+    /// offset, N), the on/off activation matrix, tones per symbol and the tone histogram of
+    /// parallel on/off-keyed tones (OFDM without a cyclic prefix).
+    Multitone(multitone_cmd::MultitoneArgs),
     /// Bit stream viewer (D-30): raster with suggested row widths, sync word search.
     #[command(subcommand)]
     Bits(fsk_cmd::BitsCmd),
@@ -223,7 +228,7 @@ struct DemodArgs {
     /// Matched RRC roll-off α, or "off".
     #[arg(long, default_value = "0.35")]
     rrc: String,
-    /// PLL speed: slow, medium, fast. The app's PhasePlane opens with Fast (SA's Quick):
+    /// PLL speed: slow, medium, fast (SA's quick), hard. The app's PhasePlane opens with Fast (SA's Quick):
     /// give `--pll fast` to reproduce its result (the loops differ, e.g. the tracked carrier).
     #[arg(long, default_value = "medium")]
     pll: String,
@@ -242,6 +247,10 @@ struct DemodArgs {
     /// Switch the coarse carrier acquisition (AFC) off.
     #[arg(long)]
     no_afc: bool,
+    /// Carrier range, Hz (GitHub #27): neither the AFC nor the carrier PLL moves the carrier
+    /// more than this from --fc. 0 = auto (0.9·Br/M, at least 0.1·Br, at most Br/4; QAM as M = 4).
+    #[arg(long, value_name = "HZ", default_value_t = 0.0)]
+    carrier_range: f64,
     /// V markers: time interval A:B in seconds.
     #[arg(long = "t", value_name = "A:B", value_parser = parse_pair, allow_hyphen_values = true)]
     time: Option<(f64, f64)>,
@@ -272,6 +281,18 @@ struct DemodArgs {
     /// degrees 4, 8 and 12 with `steps` steps each and keep the best MER.
     #[arg(long = "isd", value_name = "KEY=VALUE")]
     isd: Vec<String>,
+    /// PSK/QAM: adaptive equalizer (P-46, not in SA): a symbol-spaced FIR after the clock
+    /// recovery, blind CMA then decision-directed LMS; prints the converged taps and the MER
+    /// before / after it. Not with n-Ary 1 or OQPSK.
+    #[arg(long)]
+    eq: bool,
+    /// Equalizer taps (odd, 3…63).
+    #[arg(long = "eq-taps", value_name = "N", requires = "eq", allow_negative_numbers = true, default_value_t = sa_analysis::phaseplane::equalizer::EQ_TAPS_DEFAULT as i64)]
+    eq_taps: i64,
+    /// Equalizer step size μ (normalized LMS, (0, 1]); longer filters converge much more
+    /// slowly, 11–21 taps suit most records.
+    #[arg(long = "eq-mu", value_name = "X", requires = "eq", allow_negative_numbers = true, default_value_t = sa_analysis::phaseplane::equalizer::EQ_MU_DEFAULT)]
+    eq_mu: f64,
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -807,6 +828,9 @@ enum GenKind {
     /// Pseudo-OFDM without CP (MT-63-like): --tones tones spaced --shift Hz from --freq,
     /// DBPSK at --baud with a half-sine envelope.
     PseudoOfdm,
+    /// Parallel multitone (T-25): --tones grid positions from --freq spaced --baud Hz (1/T),
+    /// --active K or A:B tones on per symbol, --keying rect|smooth, --offset Hz.
+    Multitone,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -858,9 +882,9 @@ struct GenArgs {
     /// band; may be negative).
     #[arg(long, allow_negative_numbers = true)]
     snr: Option<f64>,
-    /// Amplitude (RMS for noise).
-    #[arg(long, default_value_t = 0.5, allow_negative_numbers = true)]
-    amp: f64,
+    /// Amplitude (RMS for noise, OFDM and multitone). Default 0.5; multitone 0.1.
+    #[arg(long, allow_negative_numbers = true)]
+    amp: Option<f64>,
     /// Generate complex I/Q (written as stereo L = I, R = Q, or interleaved I/Q RAW).
     #[arg(long)]
     complex: bool,
@@ -952,6 +976,7 @@ fn run_command(cmd: Command, out: &mut impl Write) -> Result<()> {
         Command::CountFreqs(a) => fsk_cmd::run_count_freqs(&a, out),
         Command::FskParams(a) => fsk_cmd::run_fsk_params(&a, out),
         Command::Classify(a) => classify_cmd::run(&a, out),
+        Command::Multitone(a) => multitone_cmd::run(&a, out),
         Command::Bits(c) => fsk_cmd::run_bits(&c, out),
         Command::Ofdm(c) => ofdm_cmd::run(c, out),
         Command::Session(c) => session_cmd::run(&c, out),
@@ -1799,7 +1824,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         ),
     };
     let pll = PllSpeed::parse(&a.pll)
-        .with_context(|| format!("bad --pll '{}' (slow, medium, fast)", a.pll))?;
+        .with_context(|| format!("bad --pll '{}' (slow, medium, fast, hard)", a.pll))?;
     let offset = match a.offset.to_ascii_lowercase().as_str() {
         "off" => OffsetMode::Off,
         "on" | "oqpsk" => OffsetMode::On,
@@ -1824,7 +1849,21 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         phase_offset_deg: a.phase,
         offset,
         afc: !a.no_afc,
+        carrier_range: a.carrier_range,
         trajectory_symbols: 0,
+        eq: phaseplane::EqParams {
+            enabled: a.eq,
+            // Out of range (also negative): the range message of `check`.
+            taps: u32::try_from(a.eq_taps).map_err(|_| {
+                anyhow::anyhow!(
+                    "--eq-taps: Equalizer Taps must be odd, {}…{} (got {})",
+                    phaseplane::equalizer::EQ_TAPS_MIN,
+                    phaseplane::equalizer::EQ_TAPS_MAX,
+                    a.eq_taps
+                )
+            })?,
+            mu: a.eq_mu,
+        },
         ..DemodParams::default()
     };
     for w in dp.warnings(&sig) {
@@ -1908,6 +1947,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             "warnings": dp.warnings(&sig),
             "hint": if a.isd.is_empty() { phaseplane::isd_hint(&r, true) } else { None },
             // SA's tracked Carrier / BR fields: entered → final values of the loops.
+            "equalizer": r.eq.as_ref().map(eq_json),
             "tracked": {
                 "entered_carrier_hz": dp.carrier,
                 "entered_br": dp.br,
@@ -2003,6 +2043,9 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
     {
         writeln!(out, "  {h}; e.g. --isd mode=xn --isd auto")?;
     }
+    if let Some(e) = &r.eq {
+        write_eq(e, out)?;
+    }
     if let Some(d) = r.offset_detection {
         writeln!(
             out,
@@ -2020,6 +2063,69 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
             bits.len(),
             fmt.name(),
             path.display()
+        )?;
+    }
+    Ok(())
+}
+
+/// The equalizer's figures (`sa demod --eq --json`): mode, MER before / after, the taps.
+fn eq_json(e: &sa_analysis::phaseplane::EqReport) -> serde_json::Value {
+    let d = e.taps.len() / 2;
+    serde_json::json!({
+        "taps_count": e.taps.len(),
+        "mu": e.params.mu,
+        "mode": e.mode.name(),
+        "lms_from_symbol": e.lms_from,
+        "resets": e.resets,
+        "last_reset_symbol": e.last_reset,
+        "mer_before_db": e.mer_before_db,
+        "mer_after_db": e.mer_after_db,
+        "mer_gain_db": e.gain_db(),
+        "taps": e.taps.iter().enumerate().map(|(i, w)| serde_json::json!({
+            "k": i as i64 - d as i64,
+            "re": w.re,
+            "im": w.im,
+            "mag": w.norm(),
+            "deg": w.im.atan2(w.re).to_degrees(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The equalizer's figures and its converged taps (`sa demod --eq`).
+fn write_eq(e: &sa_analysis::phaseplane::EqReport, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        "  Equalizer {} taps, μ {}: {}{}, MER {:.2} -> {:.2} dB ({:+.2} dB){}",
+        e.taps.len(),
+        e.params.mu,
+        e.mode.name(),
+        e.lms_from
+            .map(|n| format!(" (LMS from symbol {n})"))
+            .unwrap_or_default(),
+        e.mer_before_db,
+        e.mer_after_db,
+        e.gain_db(),
+        if e.resets > 0 {
+            format!(
+                ", diverged and reset {} times (last at symbol {}): lower --eq-mu",
+                e.resets,
+                e.last_reset.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        }
+    )?;
+    let d = e.taps.len() / 2;
+    writeln!(out, "  taps (k: re im |w| deg):")?;
+    for (i, w) in e.taps.iter().enumerate() {
+        writeln!(
+            out,
+            "    {:+3}: {:+.4} {:+.4} {:.4} {:+7.1}",
+            i as i64 - d as i64,
+            w.re,
+            w.im,
+            w.norm(),
+            w.im.atan2(w.re).to_degrees()
         )?;
     }
     Ok(())
@@ -3148,7 +3254,9 @@ impl GenArgs {
         s.dur = self.dur;
         s.freq = self.freq;
         s.baud = self.baud;
-        s.amp = self.amp;
+        if let Some(a) = self.amp {
+            s.amp = a;
+        }
         s.complex = self.complex;
         s.snr = self.snr;
         s.seed = self.seed;

@@ -758,3 +758,55 @@ fn value_follows_br_until_edited() {
     w3.restore_session(&st3);
     assert_eq!(w3.filter_value, 750.0);
 }
+
+/// U-32 (GitHub #29): the input filter group set by hand (check box, value, α) is remembered;
+/// a new FSK dem (another phase-detector run, another document) starts with it, a value that
+/// follows Br keeps following the new dem's Br, a session keeps its own values.
+#[test]
+fn u32_filter_group_is_remembered_for_new_windows() {
+    let g = make_sig(2, 600.0, 600.0, 0.2, 10.0, 9);
+    let mut w = win(&g, 2);
+    let mut rig = Rig::new();
+    rig.settle(&mut w);
+    assert_eq!(
+        remembered_fsk_filter(&rig.ctx),
+        None,
+        "nothing set by hand yet"
+    );
+    // Value and α typed (as the fields would), then the RRC check box clicked.
+    w.set_filter_controls(false, 300.0, 0.3);
+    rig.frame(&mut w, Vec::new());
+    let b = rig.nodes(accesskit::Role::CheckBox, &|n| n.label() == Some("RRC"));
+    rig.click_at(&mut w, b[0].0.center());
+    assert!(w.filter_rrc);
+    let m = FskFilterMemory {
+        rrc: true,
+        value: Some(300.0),
+        alpha: 0.3,
+    };
+    assert_eq!(remembered_fsk_filter(&rig.ctx), Some(m));
+    // A new dem starts with them.
+    let mut w2 = win(&g, 2);
+    rig.frame(&mut w2, Vec::new());
+    assert_eq!(w2.filter_memory(), m);
+    assert_eq!(w2.filter_controls(), w.filter_controls());
+    // A remembered value that follows Br follows the new dem's Br.
+    remember_fsk_filter(
+        &rig.ctx,
+        Some(FskFilterMemory {
+            rrc: false,
+            value: None,
+            alpha: 0.5,
+        }),
+    );
+    let mut w3 = win(&g, 2);
+    rig.frame(&mut w3, Vec::new());
+    assert!(!w3.filter_rrc && !w3.filter_value_set);
+    assert_eq!(w3.filter_value, 600.0, "the dem's Br");
+    // A session restores its own values.
+    let st = w.session_state();
+    let mut w4 = win(&g, 2);
+    w4.restore_session(&st);
+    rig.frame(&mut w4, Vec::new());
+    assert_eq!(w4.filter_memory(), m);
+}

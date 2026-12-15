@@ -8,7 +8,7 @@
 //!   markers, V-8) · `WaveForm` (back to WF) · big `TS SS:mmm.uuu.nnn` read-out where a left /
 //!   right click on a digit adds / subtracts one unit of that digit (6.0.5.21) · `Info` (the
 //!   window's one Info flag, shared with WF, U-28) · `More ▾` (our extras: fine regulator,
-//!   straighten by angle, Auto align);
+//!   straighten by angle, Auto align, Multitone grid… — T-25 on the document, #31);
 //! * the raster with the right scroll bar = shift relative to zero (it moves both colour
 //!   levels) and the bottom scroll bar = navigation in the file; at the right the colour strip
 //!   of the sonogram (V-6, [`crate::color_strip`]): histogram of the raster values, draggable
@@ -148,6 +148,9 @@ pub struct VmwOut {
     /// A marker drag started in the raster (V or row markers): markers hidden by a
     /// double-click no longer come back (V-16, as in WF).
     pub new_markers: bool,
+    /// `More ▾ › Multitone grid…` (T-25, #31): open the tool on the document's V × H
+    /// selection.
+    pub multitone: bool,
 }
 
 /// The document's V markers as the WF window passes them to the raster (V-7).
@@ -330,6 +333,8 @@ struct MarkDrag {
 /// VMW state of a WF window.
 pub struct VmwPanel {
     salt: u64,
+    /// `Multitone grid…` was clicked (reported once in [`VmwOut::multitone`]).
+    multitone_req: bool,
     /// The values shown (a real record is shared, I/Q is converted once in a job).
     x: Option<std::sync::Arc<[f32]>>,
     /// Component of an I/Q record: 0 = I, 2 = |z| (the WF's selection).
@@ -617,6 +622,7 @@ impl VmwPanel {
         strip.scale = StripScale::values(1.0, 0.0);
         let mut p = VmwPanel {
             salt,
+            multitone_req: false,
             x: None,
             comp: usize::MAX,
             src_job: None,
@@ -1216,6 +1222,7 @@ impl VmwPanel {
                 out.info = Some(*info);
             }
             ui.menu_button("More ▾", |ui| self.more_menu(ui));
+            out.multitone = std::mem::take(&mut self.multitone_req);
             if self.job.is_some() || self.align_job.is_some() || self.src_job.is_some() {
                 ui.spinner();
             }
@@ -1400,6 +1407,21 @@ impl VmwPanel {
             self.auto_align();
             ui.close();
         }
+        ui.separator();
+        self.multitone_button(ui);
+    }
+
+    /// `Multitone grid…` (T-25, #31): the tool on the document's V × H selection.
+    fn multitone_button(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let r = ui.button("Multitone grid…").on_hover_text(
+            "Parallel on/off tones on an orthogonal grid in the V × H selection (no H: the \
+             occupied band): T, Br, the activation matrix, the tone histograms",
+        );
+        if r.clicked() {
+            self.multitone_req = true;
+            ui.close();
+        }
+        r
     }
 
     /// Draw the VMW mode; `dt` = Δt of the V markers (refined, U-23), `marks` = the V markers,
@@ -2967,6 +2989,30 @@ mod tests {
             p.colour_of(0.5e-4),
             Color32::from_rgb(lut[128][0], lut[128][1], lut[128][2])
         );
+    }
+
+    /// T-25 / #31: `More ▾ › Multitone grid…` reports `VmwOut::multitone` once.
+    #[test]
+    fn more_menu_multitone_grid_is_reported_once() {
+        let s = keyed(16_000);
+        let mut p = VmwPanel::new(1, &s, 0, Some(0.02), 0.0);
+        let mut h = Harness::new();
+        let marks = VmwMarkers::default();
+        settle(&mut h, &mut p, None, marks);
+        let mut rect = egui::Rect::NOTHING;
+        h.frame(Vec::new(), &mut |ui| rect = p.multitone_button(ui).rect);
+        assert!(!p.multitone_req && rect.is_positive());
+        h.click(rect.center(), PointerButton::Primary, &mut |ui| {
+            p.multitone_button(ui);
+        });
+        assert!(p.multitone_req);
+        let mut outs = Vec::new();
+        for _ in 0..2 {
+            h.frame(Vec::new(), &mut |ui| {
+                outs.push(p.ui(ui, None, marks, false))
+            });
+        }
+        assert!(outs[0].multitone && !outs[1].multitone);
     }
 
     /// V-8: with As time on, TS = N × dT; switching it on keeps TS (V-15) and shows the

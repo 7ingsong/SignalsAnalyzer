@@ -1,8 +1,9 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default, Show scales (U-21). Unknown or missing fields take their defaults, so older and
-//! newer files both load.
+//! default, Show scales (U-21), the last used filter rows of the WF window and of the FSK dem
+//! (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
+//! older and newer files both load.
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +44,7 @@ impl ThemeChoice {
 }
 
 /// The remembered options.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Options ▸ New windows: Maximized (`true`, the default) or Cascaded.
@@ -64,6 +65,27 @@ pub struct Settings {
     /// Options ▸ Show scales (U-21): X / Y scales in the WF and ACF / CCF windows. On by
     /// default, also for a file written before this option.
     pub show_scales: bool,
+    /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
+    /// until one is used (new windows copy Br). A broken value is dropped (not the file).
+    #[serde(deserialize_with = "lenient")]
+    pub wf_filter: Option<crate::wave_view::WfFilterMemory>,
+    /// The last input filter group of the FSK dem set by hand (U-32); `None` until one is set.
+    #[serde(deserialize_with = "lenient")]
+    pub fsk_filter: Option<crate::fsk_view::FskFilterMemory>,
+    /// File ▸ Open Recent (U-31): the last files and sessions opened, most recent first.
+    #[serde(deserialize_with = "lenient")]
+    pub recent: crate::recent::RecentFiles,
+}
+
+/// A field that falls back to its default when its value does not parse (a hand-edited or
+/// newer file), instead of failing the whole file and resetting every option.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(T::deserialize(v).unwrap_or_default())
 }
 
 impl Default for Settings {
@@ -76,6 +98,9 @@ impl Default for Settings {
             markers_on_screen: true,
             info_default: false,
             show_scales: true,
+            wf_filter: None,
+            fsk_filter: None,
+            recent: crate::recent::RecentFiles::default(),
         }
     }
 }
@@ -113,7 +138,12 @@ impl Settings {
     pub fn load_from(path: &Path) -> Settings {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .map(|mut s| {
+                // The list may have been edited by hand: no duplicates, at most ten.
+                s.recent = s.recent.sanitized();
+                s
+            })
             .unwrap_or_default()
     }
 
@@ -143,6 +173,49 @@ impl Settings {
 mod tests {
     use super::*;
 
+    /// A broken filter memory or recent list drops only that field (U-32, U-31).
+    #[test]
+    fn broken_filter_memory_or_recent_list_keeps_the_other_options() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-lenient-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (field, bad) in [
+            (
+                "wf_filter",
+                serde_json::json!({"filter": "sepia", "lpf_fc": "x"}),
+            ),
+            ("wf_filter", serde_json::json!(12)),
+            ("fsk_filter", serde_json::json!({"rrc": "yes"})),
+            ("fsk_filter", serde_json::json!([1, 2])),
+            ("recent", serde_json::json!({"a": 1})),
+            ("recent", serde_json::json!([1, 2])),
+        ] {
+            let mut json = serde_json::json!({
+                "new_windows_maximized": false,
+                "theme": "dark",
+                "fsk_filter": {"rrc": true, "value": 600.0, "alpha": 0.25},
+                "recent": ["/nowhere/a.wav"],
+            });
+            json[field] = bad;
+            std::fs::write(&f, json.to_string()).unwrap();
+            let s = Settings::load_from(&f);
+            assert!(!s.new_windows_maximized, "{field}");
+            assert_eq!(s.theme, ThemeChoice::Dark, "{field}");
+            match field {
+                "wf_filter" => assert_eq!(s.wf_filter, None),
+                "fsk_filter" => assert_eq!(s.fsk_filter, None),
+                _ => assert!(s.recent.is_empty()),
+            }
+            if field != "fsk_filter" {
+                assert!(s.fsk_filter.is_some(), "{field}: the good field is kept");
+            }
+            if field != "recent" {
+                assert!(!s.recent.is_empty(), "{field}: the good field is kept");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn round_trip_and_defaults() {
         let dir = std::env::temp_dir().join(format!("sa-settings-{}", std::process::id()));
@@ -156,6 +229,22 @@ mod tests {
             markers_on_screen: false,
             info_default: true,
             show_scales: false,
+            wf_filter: Some(crate::wave_view::WfFilterMemory {
+                filter: crate::wave_view::WfFilter::Rrc,
+                lpf_fc: 300.0,
+                lpf_cycles: 3,
+                rrc_br: 1200.0,
+                rrc_alpha: 0.35,
+            }),
+            fsk_filter: Some(crate::fsk_view::FskFilterMemory {
+                rrc: true,
+                value: Some(600.0),
+                alpha: 0.25,
+            }),
+            recent: crate::recent::RecentFiles::from_paths([
+                PathBuf::from("/nowhere/b.wav"),
+                PathBuf::from("/nowhere/a.sasession"),
+            ]),
         };
         s.save_to(&f).unwrap();
         assert_eq!(Settings::load_from(&f), s);

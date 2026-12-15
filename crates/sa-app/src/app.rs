@@ -39,6 +39,10 @@ mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
 #[cfg(test)]
+mod k5_tests;
+#[cfg(test)]
+mod k5t_tests;
+#[cfg(test)]
 mod lock_tester_tests;
 #[cfg(test)]
 mod pp25_tester_tests;
@@ -46,7 +50,17 @@ mod pp25_tester_tests;
 mod pp40_tester_tests;
 #[cfg(test)]
 mod pp40_tests;
+#[cfg(test)]
+mod pp46t_tester_tests;
+#[cfg(test)]
+mod pp49_tests;
 mod session;
+#[cfg(test)]
+mod status_bar_tests;
+#[cfg(test)]
+mod t25_tests;
+#[cfg(test)]
+mod t25t_tests;
 mod tours;
 #[cfg(test)]
 mod u10_tester_tests;
@@ -106,6 +120,12 @@ mod u27_tests;
 mod u28_u30_tester_tests;
 #[cfg(test)]
 mod u30_tests;
+#[cfg(test)]
+mod u31_tests;
+#[cfg(test)]
+mod u31_u32t_tester_tests;
+#[cfg(test)]
+mod u32_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -165,6 +185,8 @@ pub enum StartupMeasure {
     Freq,
     /// ADP.
     Adp,
+    /// Tools ▸ Classify (K-5).
+    Classify,
 }
 
 /// Command-line options of the app.
@@ -373,6 +395,8 @@ pub struct SaApp {
     startup_bits: bool,
     /// AOF windows (A-1…A-4).
     aofs: Vec<crate::aof_view::AofWin>,
+    /// Multitone grid windows (T-25).
+    multitones: Vec<crate::multitone_view::MultitoneWin>,
     /// FSK-2 / MFSK demodulator windows (D-1…D-14).
     fsks: Vec<crate::fsk_view::FskWin>,
     /// Bit viewers (D-30).
@@ -432,6 +456,8 @@ pub struct SaApp {
     session_prompt: Option<session::SourcePrompt>,
     /// Open Session… asks before it replaces the current windows: the chosen file.
     confirm_open: Option<PathBuf>,
+    /// An Open Recent entry whose file is gone (U-31): the question to remove it.
+    recent_missing: Option<PathBuf>,
     /// Bit viewers of a restored session waiting for their FSK window's bits.
     pending_bits: Vec<(
         u64,
@@ -497,6 +523,12 @@ struct CorrectBrDialog {
 
 /// Label prefix of the Signal Generator jobs.
 const GENERATING: &str = "Generating";
+
+/// Tooltip of Tools ▸ Classify (K-5).
+const CLASSIFY_TIP: &str = "Most probable signal class with its confidence, the ranked \
+     alternatives with their evidence and the measured parameters (bandwidth, Br, carrier or \
+     tones, n-Ary, OFDM, PRF) of the V × H selection; without markers the band of the \
+     strongest signal and its most active stretch (≤ 30 s) are chosen. Runs in the background";
 
 /// Largest relative change of Correction of BR ("Max delta change: +/- 30%").
 const CORRECT_BR_MAX_DELTA: f64 = 0.3;
@@ -594,6 +626,7 @@ impl SaApp {
             startup_demod: opts.demod,
             startup_bits: false,
             aofs: Vec::new(),
+            multitones: Vec::new(),
             fsks: Vec::new(),
             bitwins: Vec::new(),
             ofdms: Vec::new(),
@@ -633,6 +666,7 @@ impl SaApp {
             history: Default::default(),
             session_prompt: None,
             confirm_open: None,
+            recent_missing: None,
             pending_bits: Vec::new(),
             session_path: None,
             help: Default::default(),
@@ -669,6 +703,8 @@ impl SaApp {
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
+        // The last used filter rows of the WF window and the FSK dem (U-32).
+        app.apply_remembered_filters();
         if let Some(s) = &opts.show_help {
             app.help.open_at(s);
         }
@@ -824,6 +860,12 @@ impl SaApp {
             source,
             reuse_id,
         } = l;
+        // A file the user opened (not a session restore, Redo or Reopen): Open Recent (U-31).
+        if reuse_id.is_none()
+            && let Some(s) = &source
+        {
+            self.note_recent(&s.path);
+        }
         let samples = signal.samples.clone();
         let info = signal.info.clone();
         // U-1: the DC offset removed by this document's operation (or its open), for Info.
@@ -1119,6 +1161,7 @@ impl SaApp {
                 match m {
                     StartupMeasure::Freq => self.handle_action(id, ViewAction::MeasureFreq),
                     StartupMeasure::Adp => self.handle_action(id, ViewAction::Adp),
+                    StartupMeasure::Classify => self.start_classify(id),
                 }
             }
         }
@@ -1452,6 +1495,19 @@ impl SaApp {
                     ));
                 }
             }
+            ViewAction::Multitone => {
+                if let Some(node) = self.graph.get(id) {
+                    self.next_win += 1;
+                    self.multitones
+                        .push(crate::multitone_view::MultitoneWin::new(
+                            self.next_win,
+                            id,
+                            short_title(&node.title),
+                            node.signal.clone(),
+                            node.selection,
+                        ));
+                }
+            }
             ViewAction::FskDemod { levels, markers } => {
                 self.push_shared_to_doc(id, false);
                 if let Some(node) = self.graph.get(id) {
@@ -1698,13 +1754,21 @@ impl SaApp {
             // Keep the job until its result has actually been taken: `is_finished` may become
             // true between a `take_result` returning `None` and a second check.
             if let Some(outcome) = j.handle.take_result() {
-                finished.push((j.label.clone(), j.spectrum, j.win, j.follow.take(), outcome));
+                let cancelled = j.handle.is_cancel_requested();
+                finished.push((
+                    j.label.clone(),
+                    j.spectrum,
+                    j.win,
+                    j.follow.take(),
+                    outcome,
+                    cancelled,
+                ));
                 false
             } else {
                 true
             }
         });
-        for (label, spectrum, win, follow, outcome) in finished {
+        for (label, spectrum, win, follow, outcome, cancelled) in finished {
             // The FSK dem's phase detector ended without a document: its button is free again.
             if let Some(Follow::Fsk { replace, .. }) = &follow
                 && !matches!(outcome, JobOutcome::Done(Ok(JobResult::Loaded(_))))
@@ -1805,26 +1869,11 @@ impl SaApp {
                     }
                 }
                 JobOutcome::Done(Ok(JobResult::Isd { win, session, view })) => {
-                    let mut more = false;
-                    if let Some(w) = self.phaseplanes.iter_mut().find(|w| w.id == win) {
-                        w.isd.busy = false;
-                        w.isd.error = None;
-                        w.isd.session = Some(*session);
-                        w.isd.view = *view;
-                        // The upper graph shows the corrector's output (until Mode, N,
-                        // Blocks or the time bar change, P-36).
-                        w.show_corr = true;
-                        w.isd.generation += 1;
-                        w.tex_dirty();
-                        // Screenshot mode: further single steps, then Start.
-                        if w.isd_more_steps > 0 {
-                            w.isd_more_steps -= 1;
-                            more = true;
-                        } else if w.start_after_isd {
-                            w.start_after_isd = false;
-                            w.press_start();
-                        }
-                    }
+                    let more = self
+                        .phaseplanes
+                        .iter_mut()
+                        .find(|w| w.id == win)
+                        .is_some_and(|w| w.isd_done(*session, *view, cancelled));
                     if more {
                         self.start_isd(win, crate::loader::IsdTask::Step);
                     }
@@ -1938,6 +1987,10 @@ impl SaApp {
                         self.shared.set_br(b.br);
                     }
                     self.add_result(doc, ResultKind::Adp(r));
+                }
+                JobOutcome::Done(Ok(JobResult::Classify { doc, r })) => {
+                    self.status_msg = Some(format!("Classify: {} ({:.2})", r.label, r.confidence));
+                    self.add_result(doc, ResultKind::Classify(r));
                 }
                 JobOutcome::Done(Ok(JobResult::Ccf {
                     doc,
@@ -2158,10 +2211,7 @@ impl SaApp {
                 WinJob::PpSpectrum => p.sp_computing = false,
                 WinJob::PpPreview => p.preview_failed(msg.clone()),
                 WinJob::PpQuality => p.quality_failed(msg.clone()),
-                WinJob::Isd => {
-                    p.isd.busy = false;
-                    p.isd.error = msg.clone();
-                }
+                WinJob::Isd => p.isd_failed(msg.clone()),
                 _ => {}
             }
         }
@@ -2296,7 +2346,30 @@ impl SaApp {
                     }
                 }
                 "rrc" => w.params.rrc = num.filter(|a| *a > 0.0),
+                // GitHub #27: the carrier range, Hz (0 = auto).
+                "carrier_range" => {
+                    if let Some(r) = num.filter(|r| r.is_finite() && *r >= 0.0) {
+                        w.params.carrier_range = r;
+                    }
+                }
                 "clock" => w.params.clock_recovery = v != "0" && v != "off",
+                // The adaptive equalizer (P-46).
+                "eq" => {
+                    w.params.eq.enabled = !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "off" | "false" | "no"
+                    )
+                }
+                "eq_taps" => {
+                    if let Some(n) = num.filter(|n| n.is_finite() && *n >= 0.0) {
+                        w.params.eq.taps = sa_analysis::phaseplane::EqParams::odd_taps(n as u32);
+                    }
+                }
+                "eq_mu" => {
+                    if let Some(m) = num.filter(|m| m.is_finite() && *m > 0.0) {
+                        w.params.eq.mu = m.min(sa_analysis::phaseplane::equalizer::EQ_MU_MAX);
+                    }
+                }
                 "offset" => {
                     w.params.offset = match v.as_str() {
                         "on" => sa_analysis::phaseplane::OffsetMode::On,
@@ -2978,6 +3051,30 @@ impl SaApp {
                 }
             }
         }
+        for (k, w) in self.multitones.iter_mut().enumerate() {
+            w.poll_export(ctx);
+            let mut open = w.open;
+            let resp = self.mdi.show(
+                ctx,
+                Id::unique(("multitone", w.id)),
+                RichText::new(&w.title),
+                &mut open,
+                rect(k, 0.9, 0.9),
+                [640.0, 420.0],
+                area,
+                false,
+                |ui| w.ui(ui),
+            );
+            status_target(
+                resp.map(|r| r.response.layer_id),
+                pointer,
+                StatusTarget::Doc(w.doc),
+                (&mut self.hovered, &mut self.top_win),
+            );
+            w.open = open;
+        }
+        self.multitones
+            .retain(|w| w.open && self.graph.get(w.doc).is_some());
         let mut fsk_actions = Vec::new();
         for (k, w) in self.fsks.iter_mut().enumerate() {
             let mut open = w.open;
@@ -3284,6 +3381,12 @@ impl SaApp {
                     self.start_tour(t);
                 }
             }
+            // T-25: any signal window (sonogram, WaveForm, VMW); no H markers needed.
+            Command::MultitoneGrid => {
+                if let Some(id) = self.active {
+                    self.handle_action(id, ViewAction::Multitone);
+                }
+            }
             // View and Functions: the active sonogram window.
             _ => {
                 let Some(id) = self.active else {
@@ -3355,7 +3458,64 @@ impl SaApp {
                     n.params.set_carrier(Some(v), src);
                 }
             }
+            // K-5: Classify's measured Br / carrier / n-Ary / shift into the document (G-5), one
+            // Undo step; Br and carrier are also the session's last measurement.
+            ResultAction::ApplyParams(doc, p) => {
+                let Some(n) = self.graph.get_mut(doc) else {
+                    return;
+                };
+                let before = n.params;
+                let after = p.applied(&before);
+                if after == before {
+                    self.status_msg =
+                        Some("Classify: the document already has these values".into());
+                    return;
+                }
+                n.params = after;
+                let label = format!("Classify parameters of {}", short_title(&n.title));
+                self.history.push(crate::history::UndoEntry::Params {
+                    doc,
+                    change: Box::new(crate::history::ParamsChange::between(&before, &after)),
+                    label,
+                });
+                if let Some((b, _)) = p.br {
+                    self.shared.set_br(b);
+                }
+                if let Some(c) = p.carrier {
+                    self.shared.set_sc(c);
+                }
+                self.status_msg = Some(format!("Classify: {} set", p.describe()));
+            }
+            // The segment / band Classify analysed as the document's markers (an Undo step:
+            // `track_edits`).
+            ResultAction::SetMarkers(doc, (s, e), band) => {
+                if let Some(n) = self.graph.get_mut(doc) {
+                    let len = n.signal.info.len;
+                    let (s, e) = (s.min(len), e.min(len));
+                    if e > s {
+                        n.selection.time = Some((s, e));
+                    }
+                    if band.0.is_finite() && band.1.is_finite() && band.1 > band.0 {
+                        n.selection.freq = Some(band);
+                    }
+                }
+            }
         }
+    }
+
+    /// K-5 Tools ▸ Classify: the auto-classifier on the V × H selection of `id` (without
+    /// markers, the automatic band / segment) as a cancellable background job; the report opens
+    /// in a result window.
+    pub(crate) fn start_classify(&mut self, id: DocId) {
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let (signal, sel) = (node.signal.clone(), node.selection);
+        let label = format!("Classify ({})", short_title(&node.title));
+        let handle = sa_jobs::spawn(label.clone(), move |ctx| {
+            loader::run_classify(id, signal, sel, ctx)
+        });
+        self.push_job(label, handle);
     }
 
     fn close_all(&mut self) {
@@ -3379,6 +3539,7 @@ impl SaApp {
         self.phaseplanes.clear();
         self.harmonics.clear();
         self.aofs.clear();
+        self.multitones.clear();
         self.fsks.clear();
         self.bitwins.clear();
         self.ofdms.clear();
@@ -3429,6 +3590,7 @@ impl SaApp {
             egui::Popup::open_id(ui.ctx(), id.with("popup"));
         }
         let mut ids = Vec::new();
+        let mut recent_pick = None;
         egui::MenuBar::new().ui(ui, |ui| {
             let r = ui.menu_button("File", |ui| {
                 for c in commands::in_menu(Menu::File) {
@@ -3437,6 +3599,16 @@ impl SaApp {
                     }
                     if commands::menu_item(ui, c.cmd, &env) {
                         clicked = Some(c.cmd);
+                    }
+                    if c.cmd == Command::OpenFile {
+                        // File ▸ Open Recent (U-31).
+                        let recent = &self.settings.recent;
+                        if let Some(Some(a)) = ui
+                            .menu_button("Open Recent", |ui| recent.menu_items(ui))
+                            .inner
+                        {
+                            recent_pick = Some(a);
+                        }
                     }
                     if c.cmd != Command::GenerateSignal {
                         continue;
@@ -3558,6 +3730,9 @@ impl SaApp {
         self.menu_ids.extend(ids);
         if let Some(c) = clicked {
             self.run_command(&ui.ctx().clone(), c);
+        }
+        if let Some(a) = recent_pick {
+            self.recent_action(a);
         }
     }
 
@@ -3706,6 +3881,108 @@ impl SaApp {
         ui.separator();
     }
 
+    /// A file or session was opened: it goes to the top of File ▸ Open Recent (U-31).
+    pub(crate) fn note_recent(&mut self, path: &Path) {
+        if self.settings.recent.add(path) && self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// An entry or `Clear list` of an Open Recent list (File menu, the explorer's Recent ▾).
+    pub(crate) fn recent_action(&mut self, a: crate::recent::RecentAction) {
+        match a {
+            crate::recent::RecentAction::Clear => {
+                self.settings.recent.clear();
+                if self.persist_settings {
+                    self.settings.save();
+                }
+            }
+            crate::recent::RecentAction::Open(p) => self.open_recent(p),
+        }
+    }
+
+    /// Open an Open Recent entry the way it was opened before: a session as File ▸ Open
+    /// Session (asking first when windows are open), a file as a drop does (its header, a
+    /// raw extension or sidecar; a file that needs Use options goes to the explorer). A missing
+    /// file asks whether to remove it from the list.
+    pub(crate) fn open_recent(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            self.recent_missing = Some(path);
+            return;
+        }
+        self.explorer.open = false;
+        if crate::recent::is_session(&path) {
+            if self.graph.is_empty() && self.history.closed.is_empty() {
+                self.open_session(path);
+            } else {
+                self.confirm_open = Some(path);
+            }
+        } else {
+            self.open_wav(path);
+        }
+    }
+
+    /// "File not found" for an Open Recent entry: Remove from list / Keep.
+    fn recent_missing_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.recent_missing.clone() else {
+            return;
+        };
+        let (mut remove, mut keep) = (false, false);
+        egui::Modal::new(Id::unique("recent_missing")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("File not found");
+            ui.label(format!(
+                "{} does not exist any more (moved, renamed or on a drive that is not \
+                 connected). Remove it from the Open Recent list?",
+                path.display()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                remove = ui.button("Remove from list").clicked();
+                keep = ui
+                    .button("Keep")
+                    .on_hover_text("Keep the entry (the file may come back)")
+                    .clicked();
+            });
+        });
+        if remove || keep {
+            self.resolve_recent_missing(remove);
+        }
+    }
+
+    /// The answer to "File not found": remove the entry from Open Recent, or keep it.
+    pub(crate) fn resolve_recent_missing(&mut self, remove: bool) {
+        let Some(path) = self.recent_missing.take() else {
+            return;
+        };
+        if remove && self.settings.recent.remove(&path) && self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    /// Give the windows the filter rows remembered in the settings (U-32, GitHub #29).
+    pub(crate) fn apply_remembered_filters(&self) {
+        crate::wave_view::remember_wf_filter(&self.ctx, self.settings.wf_filter);
+        crate::fsk_view::remember_fsk_filter(&self.ctx, self.settings.fsk_filter);
+    }
+
+    /// The last used filter rows changed in a window (U-32): remember them in the settings
+    /// (written once the pointer is released, not on every frame of a slider drag).
+    pub(crate) fn sync_remembered_filters(&mut self, ctx: &egui::Context) {
+        let wf = crate::wave_view::remembered_wf_filter(ctx);
+        let fsk = crate::fsk_view::remembered_fsk_filter(ctx);
+        if (wf, fsk) == (self.settings.wf_filter, self.settings.fsk_filter)
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        self.settings.wf_filter = wf;
+        self.settings.fsk_filter = fsk;
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
     /// Options ▸ Info by default: switch the Info overlay of every sonogram window (new
     /// Harmonics and WF windows follow it) and remember the choice in settings.json. Only
     /// this menu (and `--show info-overlay` for one run) sets it; sessions do not.
@@ -3823,6 +4100,15 @@ impl SaApp {
                 self.push_job(label, h);
                 ui.close();
             }
+            if ui
+                .add_enabled(has, egui::Button::new("Classify"))
+                .on_hover_text(CLASSIFY_TIP)
+                .clicked()
+                && let Some(id) = active
+            {
+                self.start_classify(id);
+                ui.close();
+            }
             ui.separator();
             if let Some(v) = active.and_then(|id| self.views.get_mut(&id)) {
                 let (edge, tip) = v.sono.edge();
@@ -3893,101 +4179,122 @@ impl SaApp {
     /// of the original file of the window under the pointer (else the active one); then
     /// messages and the running processes.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        // The jobs and playback take their place at the right first; the file's figures and
+        // path get the rest and are cut short (…) instead of running under them (GitHub #26:
+        // an ISD corrector and a PhasePlane job at once overlapped the path).
         ui.horizontal(|ui| {
-            let target = self
-                .hovered
-                .or(self.top_win)
-                .or(self.active.map(StatusTarget::Doc));
-            // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
-            let q = match target {
-                Some(StatusTarget::Harmonics(w)) => self
-                    .harmonics
-                    .iter()
-                    .find(|h| h.id == w)
-                    .and_then(|h| h.q.clone()),
-                _ => None,
-            };
-            let doc = match target {
-                Some(StatusTarget::Doc(id)) => Some(id),
-                _ => None,
-            };
-            if let Some(q) = q {
-                let info = &q.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label("BitPerSample = 32 (float)");
-                ui.separator();
-                ui.label(
-                    info.source_path
-                        .as_ref()
-                        .map(|p| format!("{}(q)", p.display()))
-                        .unwrap_or_else(|| info.source.clone()),
-                );
-            } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
-                let info = &node.signal.info;
-                ui.label(format!(
-                    "SamplingRate = {}",
-                    crate::info_overlay::num(info.sample_rate, 6)
-                ));
-                ui.separator();
-                ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
-                ui.separator();
-                let path = info
-                    .source_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| info.source.clone());
-                let r = ui.label(path);
-                let details = self.views.get(&node.id).map(|v| v.details.clone());
-                let dc = sa_analysis::ops::removed_dc(&node.op);
-                r.on_hover_ui(|ui| {
-                    info_grid(
-                        ui,
-                        node.id,
-                        info,
-                        details.as_deref().unwrap_or(&[]),
-                        dc,
-                        false,
-                    )
-                });
-            } else {
-                ui.label("SamplingRate =");
-                ui.separator();
-                ui.label("BitPerSample =");
-            }
-            if let Some(m) = &self.status_msg {
-                ui.separator();
-                ui.label(RichText::new(m).weak());
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut stop = false;
-                if let Some((_, p)) = &self.player {
-                    stop = ui.small_button("Stop").clicked();
-                    ui.add(
-                        egui::ProgressBar::new(p.progress())
-                            .desired_width(120.0)
-                            .text("Playing"),
-                    );
-                }
-                if stop {
-                    self.stop_playback();
-                }
-                for j in &self.jobs {
-                    if ui.small_button("Stop").clicked() {
-                        j.handle.cancel();
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(j.handle.progress())
-                            .desired_width(160.0)
-                            .show_percentage(),
-                    );
-                    ui.label(&j.label);
-                }
+                self.status_jobs(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.status_file(ui);
+                });
             });
         });
+    }
+
+    /// Left part of the status bar: rate, bits and path of the window under the pointer.
+    fn status_file(&mut self, ui: &mut egui::Ui) {
+        let target = self
+            .hovered
+            .or(self.top_win)
+            .or(self.active.map(StatusTarget::Doc));
+        // A Harmonics (q) window: its own rate, 32-bit float, the original's path.
+        let q = match target {
+            Some(StatusTarget::Harmonics(w)) => self
+                .harmonics
+                .iter()
+                .find(|h| h.id == w)
+                .and_then(|h| h.q.clone()),
+            _ => None,
+        };
+        let doc = match target {
+            Some(StatusTarget::Doc(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(q) = q {
+            let info = &q.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label("BitPerSample = 32 (float)");
+            ui.separator();
+            ui.label(
+                info.source_path
+                    .as_ref()
+                    .map(|p| format!("{}(q)", p.display()))
+                    .unwrap_or_else(|| info.source.clone()),
+            );
+        } else if let Some(node) = doc.and_then(|id| self.graph.get(id)) {
+            let info = &node.signal.info;
+            ui.label(format!(
+                "SamplingRate = {}",
+                crate::info_overlay::num(info.sample_rate, 6)
+            ));
+            ui.separator();
+            ui.label(format!("BitPerSample = {}", bits_per_sample(info)));
+            ui.separator();
+            let path = info
+                .source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| info.source.clone());
+            let r = ui.add(egui::Label::new(path).truncate());
+            let details = self.views.get(&node.id).map(|v| v.details.clone());
+            let dc = sa_analysis::ops::removed_dc(&node.op);
+            r.on_hover_ui(|ui| {
+                info_grid(
+                    ui,
+                    node.id,
+                    info,
+                    details.as_deref().unwrap_or(&[]),
+                    dc,
+                    false,
+                )
+            });
+        } else {
+            ui.label("SamplingRate =");
+            ui.separator();
+            ui.label("BitPerSample =");
+        }
+        if let Some(m) = &self.status_msg {
+            ui.separator();
+            ui.add(egui::Label::new(RichText::new(m).weak()).truncate());
+        }
+    }
+
+    /// Right part of the status bar: playback and every running job (Stop, progress and its
+    /// name, at most [`STATUS_JOB_W`] wide).
+    fn status_jobs(&mut self, ui: &mut egui::Ui) {
+        let mut stop = false;
+        if let Some((_, p)) = &self.player {
+            stop = ui.small_button("Stop").clicked();
+            ui.add(
+                egui::ProgressBar::new(p.progress())
+                    .desired_width(120.0)
+                    .text("Playing"),
+            );
+        }
+        if stop {
+            self.stop_playback();
+        }
+        for j in &self.jobs {
+            if ui.small_button("Stop").clicked() {
+                j.handle.cancel();
+            }
+            ui.add(
+                egui::ProgressBar::new(j.handle.progress())
+                    .desired_width(110.0)
+                    .show_percentage(),
+            );
+            ui.scope(|ui| {
+                ui.set_max_width(STATUS_JOB_W);
+                ui.add(egui::Label::new(&j.label).truncate())
+                    .on_hover_text(&j.label);
+            });
+            ui.separator();
+        }
     }
 
     /// The root document (the opened file) of `id`'s chain: up through the parents, live or
@@ -4136,6 +4443,15 @@ impl SaApp {
                     .map(|x| (x.id, x.doc.0))
                     .collect::<Vec<_>>(),
             );
+            w(
+                &mut h,
+                8,
+                &self
+                    .multitones
+                    .iter()
+                    .map(|x| (x.id, x.doc.0))
+                    .collect::<Vec<_>>(),
+            );
             h.finish()
         };
         if self.tint_sig == Some(sig) {
@@ -4185,6 +4501,11 @@ impl SaApp {
                     .map(|x| (Id::unique(("aof", x.id)), own(x.doc))),
             )
             .chain(
+                self.multitones
+                    .iter()
+                    .map(|x| (Id::unique(("multitone", x.id)), own(x.doc))),
+            )
+            .chain(
                 self.fsks
                     .iter()
                     .map(|x| (Id::unique(("fsk", x.id)), own(x.doc))),
@@ -4217,6 +4538,9 @@ impl SaApp {
         }
         for w in &self.aofs {
             tints.push((win("aof", w.id), self.doc_color(w.doc)));
+        }
+        for w in &self.multitones {
+            tints.push((win("multitone", w.id), self.doc_color(w.doc)));
         }
         for w in &self.fsks {
             tints.push((win("fsk", w.id), self.doc_color(w.doc)));
@@ -4470,6 +4794,7 @@ impl SaApp {
         self.phaseplanes.retain(|w| w.doc != id);
         self.harmonics.retain(|h| h.doc != id);
         self.aofs.retain(|w| w.doc != id);
+        self.multitones.retain(|w| w.doc != id);
         self.fsks.retain(|w| w.doc != id);
         self.ofdms.retain(|w| w.doc != id);
         self.results.retain(|r| r.doc != id);
@@ -5137,6 +5462,10 @@ impl SaApp {
     }
 }
 
+/// Widest name of a running job in the status bar (longer names are cut short, the whole
+/// name is the tooltip).
+const STATUS_JOB_W: f32 = 220.0;
+
 /// Results of the ISD corrector (also reopened from a file with Signals Analyzer metadata)
 /// are re-timed and matched-filtered: clock recovery and RRC off, the constellation known,
 /// demodulated at once.
@@ -5549,8 +5878,14 @@ impl eframe::App for SaApp {
                     recording,
                     channel,
                 } => self.start_load_with(path, LoadSource::Sigmf { recording, channel }, opts),
+                crate::explorer::ExplorerAction::Recent(a) => self.recent_action(a),
             }
         }
+        // The explorer's Recent ▾ shows the same list (copied only when it changed).
+        if self.explorer.recent != self.settings.recent {
+            self.explorer.recent = self.settings.recent.clone();
+        }
+        self.recent_missing_modal(&ctx);
         self.save_modal(&ctx);
         self.correct_br_modal(&ctx);
         let busy = self.jobs.iter().any(|j| j.label.starts_with(GENERATING));
@@ -5562,6 +5897,7 @@ impl eframe::App for SaApp {
         self.confirm_open_modal(&ctx);
         self.session_prompt_modal(&ctx);
         self.message_modals(&ctx);
+        self.sync_remembered_filters(&ctx);
         // Exports (E-4): CSV asked for by the windows, images of a window.
         self.csv_exports(&ctx);
         if let Some(id) = self.mdi.take_export() {
@@ -5593,6 +5929,7 @@ impl eframe::App for SaApp {
                 .iter()
                 .any(|h| !h.is_settled() || h.is_computing())
             || self.aofs.iter_mut().any(|w| !w.is_settled())
+            || self.multitones.iter_mut().any(|w| !w.is_settled())
             || self.fsks.iter_mut().any(|w| !w.is_settled())
             || self.ofdms.iter_mut().any(|w| !w.is_settled());
         let waves_busy = self
@@ -5616,6 +5953,7 @@ impl eframe::App for SaApp {
                 && self.phaseplanes.iter().all(|w| w.is_settled())
                 && self.harmonics.iter().all(|h| h.is_settled())
                 && self.aofs.iter_mut().all(|w| w.is_settled())
+                && self.multitones.iter_mut().all(|w| w.is_settled())
                 && self.fsks.iter_mut().all(|w| w.is_settled())
                 && self.bitwins.iter_mut().all(|w| w.is_settled())
                 && self.ofdms.iter_mut().all(|w| w.is_settled())

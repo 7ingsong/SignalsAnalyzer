@@ -433,6 +433,34 @@ impl IsdSession {
         self.mer_before
     }
 
+    /// Title of the corrected document (`taps` as shown to the user):
+    /// `"ISD corrector X^8 (21 taps), MER 5.8 → 9.1 dB"` — the MER before and after the last
+    /// Step. Without a Step (none run yet, every Step stopped before it finished, or a Reset
+    /// since) the saved taps are the initial spike: `"…, no steps, MER 5.8 dB"` (this read
+    /// "MER 5.8 → NaN dB"). A MER that cannot be measured (no symbols) reads "n/a".
+    pub fn output_label(&self, taps: usize) -> String {
+        let db = |v: f64| {
+            if v.is_finite() {
+                format!("{v:.1}")
+            } else {
+                "n/a".to_string()
+            }
+        };
+        let head = format!("ISD corrector {} ({taps} taps)", self.p.mode_label());
+        match self.history.last() {
+            None => format!("{head}, no steps, MER {} dB", db(self.mer_before)),
+            Some(l) => {
+                // A NaN Step MER (no symbols) falls back to the best one reached.
+                let after = if l.mer_db.is_finite() {
+                    l.mer_db
+                } else {
+                    self.best.1
+                };
+                format!("{head}, MER {} → {} dB", db(self.mer_before), db(after))
+            }
+        }
+    }
+
     /// Fragment `[start, end)`.
     pub fn range(&self) -> (usize, usize) {
         self.range
@@ -1501,5 +1529,46 @@ mod tests {
         assert!(worst < 1e-3 * peak, "max deviation {worst} of {peak}");
         // Display == saved: the constellation uses the saved taps.
         assert_eq!(ses.constellation(10).len(), 10);
+    }
+
+    /// #27 video: a corrected document titled "MER 5.8 → NaN dB" (saved without a finished
+    /// Step: none run, every Step stopped, or a Reset since). The title never shows NaN.
+    #[test]
+    fn output_label_without_a_step_has_no_nan() {
+        let p = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Psk8,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 40_000,
+            amp: 0.3,
+            complex: false,
+            seed: 5,
+        };
+        let sig = Signal::new(sa_gen::shaped(&p), 8000.0, "t");
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            am: false,
+            xn: true,
+            degree: 8,
+            n_ary: 8,
+            training: 3000,
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        let none = ses.output_label(21);
+        assert!(
+            none.starts_with("ISD corrector X^8 (21 taps), no steps, MER "),
+            "{none}"
+        );
+        assert!(!none.contains("NaN"), "{none}");
+        ses.step();
+        let one = ses.output_label(21);
+        assert!(one.contains(" → ") && !one.contains("NaN"), "{one}");
+        ses.reset();
+        assert!(ses.output_label(21).contains("no steps"));
     }
 }

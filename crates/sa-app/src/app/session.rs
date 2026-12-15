@@ -83,6 +83,7 @@ const SPECTRUM: &str = "spectrum";
 const PHASEPLANE: &str = "phaseplane";
 const HARMONICS: &str = "harmonics";
 const AOF: &str = "aof";
+const MULTITONE: &str = "multitone";
 const FSK: &str = "fsk";
 const BITS: &str = "bits";
 const OFDM: &str = "ofdm";
@@ -202,6 +203,9 @@ impl SaApp {
         }
         for w in self.aofs.iter().filter(|w| on(w.doc)) {
             rec(AOF, w.doc, w.id, to_value(&w.session_state()));
+        }
+        for w in self.multitones.iter().filter(|w| on(w.doc)) {
+            rec(MULTITONE, w.doc, w.id, to_value(&w.session_state()));
         }
         // FSK windows before the bit viewers: a viewer reopens on the FSK window before it.
         for w in self.fsks.iter().filter(|w| on(w.doc)) {
@@ -389,6 +393,7 @@ impl SaApp {
             .iter()
             .map(|s| SourceChoice::Use(s.path.clone()))
             .collect();
+        self.note_recent(&path);
         self.session_path = Some(path);
         self.restore_session(session, choices);
     }
@@ -750,6 +755,19 @@ impl SaApp {
                     x.id
                 })
             }
+            MULTITONE => {
+                self.handle_action(doc, crate::sonogram_view::ViewAction::Multitone);
+                let s = from_value(st);
+                self.multitones
+                    .last_mut()
+                    .filter(|x| x.doc == doc)
+                    .map(|x| {
+                        if let Some(s) = s {
+                            x.restore_session(&s);
+                        }
+                        x.id
+                    })
+            }
             FSK => {
                 self.handle_action(
                     doc,
@@ -896,6 +914,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let live: Vec<DocId> = docs
@@ -933,9 +952,16 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, true, &mut note);
+                if ok {
+                    self.history.push_redo(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
-            format!("Undo {label}")
+            format!("Undo {label}{note}")
         } else {
             format!("Undo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
@@ -952,6 +978,7 @@ impl SaApp {
             return false;
         };
         let label = e.label().to_string();
+        let mut note = String::new();
         let done = match &e {
             UndoEntry::Created { docs, label } => {
                 let back: Vec<DocId> = docs
@@ -989,13 +1016,43 @@ impl SaApp {
                 }
                 ok
             }
+            UndoEntry::Params { doc, change, .. } => {
+                let ok = self.restore_doc_params(*doc, change, false, &mut note);
+                if ok {
+                    self.history.push_undone(e.clone());
+                }
+                ok
+            }
         };
         self.status_msg = Some(if done {
-            format!("Redo {label}")
+            format!("Redo {label}{note}")
         } else {
             format!("Redo: \"{label}\" no longer applies (its windows are gone); step dropped")
         });
         done
+    }
+
+    /// Undo (`undo`) / Redo of a [`UndoEntry::Params`] step: only the fields it changed, and
+    /// only those still holding the value it left (`false` if the document is gone). Fields
+    /// written since by another tool stay; `note` then names them for the status bar.
+    fn restore_doc_params(
+        &mut self,
+        doc: DocId,
+        change: &crate::history::ParamsChange,
+        undo: bool,
+        note: &mut String,
+    ) -> bool {
+        let Some(n) = self.graph.get_mut(doc) else {
+            return false;
+        };
+        let kept = change.restore(&mut n.params, undo);
+        if !kept.is_empty() {
+            *note = format!(
+                " ({} left as is: written since by another tool)",
+                kept.join(", ")
+            );
+        }
+        true
     }
 
     /// Reopen `ids` for the undo step `entry` (parked until the job reports). `false` if no
@@ -1055,6 +1112,15 @@ impl SaApp {
             }
             self.history.set_committed(doc, s.clone());
             self.focus = Some(doc);
+            // The document comes to the front; its open result windows (Classify, measurements)
+            // stay over it, so a maximized document does not bury the window the step came
+            // from (Apply to document, Show as markers).
+            self.raise.extend(
+                self.results
+                    .iter()
+                    .filter(|r| r.open && r.doc == doc)
+                    .map(|r| Id::unique(("result", r.id))),
+            );
             return true;
         }
         if let Some(c) = self.history.closed.get_mut(&doc) {
@@ -1244,6 +1310,7 @@ impl SaApp {
         if cancel {
             self.session_prompt = None;
         } else if restore && let Some(p) = self.session_prompt.take() {
+            self.note_recent(&p.path);
             self.session_path = Some(p.path.clone());
             let (session, choices) = p.resolve();
             self.restore_session(session, choices);
@@ -1372,6 +1439,28 @@ mod tests {
         a.save_session(path.to_path_buf());
         pump(a, "save", |_| path.exists());
         assert!(a.errors.is_empty(), "{:?}", a.errors);
+    }
+
+    /// GitHub #27: PLL Hard and the carrier range of a PhasePlane window come back from a
+    /// session.
+    #[test]
+    fn session_keeps_pll_hard_and_the_carrier_range() {
+        use sa_analysis::phaseplane::PllSpeed;
+        let d = tmp("pllhard");
+        let (mut a, _) = chain(&d);
+        let pp = a.phaseplanes.last_mut().unwrap();
+        pp.params.pll = PllSpeed::Hard;
+        pp.params.carrier_range = 12.5;
+        let file = d.join("s.sasession");
+        save(&mut a, &file);
+        let mut b = app();
+        b.open_session(file);
+        pump(&mut b, "restore", |b| !b.phaseplanes.is_empty());
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let p = &b.phaseplanes[0].params;
+        assert_eq!(p.pll, PllSpeed::Hard);
+        assert_eq!(p.carrier_range, 12.5);
+        assert_eq!(*p, a.phaseplanes[0].params);
     }
 
     /// E-5 round trip: the replayed documents are sample-identical, markers, parameters,

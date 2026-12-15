@@ -1,0 +1,96 @@
+//! K-4 checks on the user's off-air records, which are not part of the repository: every
+//! test is `#[ignore]` and passes vacuously unless its environment variable names a file.
+//!
+//! * `SA_TEST_S4285`: a STANAG 4285 record (8-PSK at 2400 Bd, 9.375 Hz frames).
+//! * `SA_TEST_BAUDOT`: an ITA-2 FSK record at 50 Bd (1.5 stop bits, shift 450 Hz).
+//! * `SA_TEST_FAX_FM`: an FM facsimile record.
+//!
+//! Run: `SA_TEST_S4285=… cargo test -j 4 -p sa-cli --test k4_real_records -- --ignored`
+
+use std::process::Command;
+
+const CAP: f64 = 0.45;
+
+/// `sa classify --json` of the file named by `var`; `None` (skip) when it is unset.
+fn classify(var: &str) -> Option<serde_json::Value> {
+    let Ok(path) = std::env::var(var) else {
+        eprintln!("{var} not set - skipped");
+        return None;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_sa"))
+        .args(["classify", "--json", &path])
+        .output()
+        .expect("failed to run sa");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(serde_json::from_slice(&out.stdout).expect("JSON"))
+}
+
+fn conf(j: &serde_json::Value) -> f64 {
+    j["confidence"].as_f64().unwrap()
+}
+
+/// An 8-PSK whose envelope clock locks on a frame-comb line (1387.5 Bd = 148 × 9.375 Hz):
+/// a PSK-8 or a guess, never that Br.
+#[test]
+#[ignore = "needs SA_TEST_S4285"]
+fn stanag_4285_is_no_confident_bpsk_at_a_frame_line() {
+    let Some(j) = classify("SA_TEST_S4285") else {
+        return;
+    };
+    assert!(conf(&j) <= CAP || j["label"] == "PSK-8", "{}", j["ranked"]);
+    if let Some(br) = j["params"]["br"].as_f64() {
+        assert!((br - 1387.5).abs() > 5.0, "Br {br}");
+    }
+}
+
+/// An ITA-2 at 50 Bd on which ADP locks at 300 Bd: no confident FSK at that Br, and the
+/// evidence names the keying rate.
+#[test]
+#[ignore = "needs SA_TEST_BAUDOT"]
+fn ita2_at_a_harmonic_br_is_a_guess_naming_the_rate() {
+    let Some(j) = classify("SA_TEST_BAUDOT") else {
+        return;
+    };
+    if let Some(br) = j["params"]["br"].as_f64()
+        && (br - 50.0).abs() > 1.0
+    {
+        assert!(conf(&j) <= CAP, "Br {br}: {}", j["ranked"]);
+    }
+    let fsk = j["ranked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["class"] == "fsk2")
+        .expect("an FSK-2 reading");
+    assert!(
+        fsk["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("keying at about 50.0 Bd")),
+        "{fsk}"
+    );
+    // The harmonic is no measured Br: an FSK-2 / MFSK / MSK top reports neither Br nor h.
+    if ["fsk2", "mfsk", "msk"].contains(&j["ranked"][0]["class"].as_str().unwrap_or("")) {
+        assert!(j["params"]["br"].is_null(), "{}", j["params"]);
+        assert!(j["params"]["h"].is_null(), "{}", j["params"]);
+    }
+}
+
+/// An FM facsimile: never a confident PSK / QAM.
+#[test]
+#[ignore = "needs SA_TEST_FAX_FM"]
+fn fax_fm_is_no_confident_psk() {
+    let Some(j) = classify("SA_TEST_FAX_FM") else {
+        return;
+    };
+    for r in j["ranked"].as_array().unwrap() {
+        if r["class"] == "psk" || r["class"] == "qam" {
+            assert!(r["confidence"].as_f64().unwrap() <= CAP, "{r}");
+        }
+    }
+}

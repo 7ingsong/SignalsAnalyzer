@@ -150,6 +150,11 @@ pub enum JobResult {
     Measured { doc: DocId, m: FreqMeasurement },
     /// ADP of document `doc`.
     Adp { doc: DocId, r: AdpResult },
+    /// Tools ▸ Classify of document `doc` (K-5).
+    Classify {
+        doc: DocId,
+        r: Box<sa_analysis::classify::ClassifyResult>,
+    },
     /// PhasePlane demodulation for window `win` (request `request`).
     Demod {
         win: u64,
@@ -985,6 +990,24 @@ pub fn run_adp(
     }
 }
 
+/// K-5 Tools ▸ Classify: the auto-classifier (K-1…K-4) on the V × H selection (without
+/// markers, the K-2 automatic band / segment).
+pub fn run_classify(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
+    let progress = job_progress(ctx, 1.0);
+    match sa_analysis::classify::classify(
+        &signal,
+        &sel,
+        &sa_analysis::classify::ClassifyParams::default(),
+        &progress,
+    ) {
+        Ok(r) => Ok(Ok(JobResult::Classify {
+            doc,
+            r: Box::new(r),
+        })),
+        Err(e) => op_err("Classify", e),
+    }
+}
+
 /// T-22 CCF for the WF overlay (W-7): the registry operation, plus a min/max pyramid.
 pub fn run_ccf(doc: DocId, signal: Signal, sel: Selection, ctx: &JobContext) -> JobBody {
     let progress = job_progress(ctx, 0.95);
@@ -1311,13 +1334,7 @@ pub fn run_isd_output(
     };
     let p = session.params();
     let last = session.history().last().copied();
-    let label = format!(
-        "ISD corrector {} ({} taps), MER {:.1} → {:.1} dB",
-        p.mode_label(),
-        p.taps,
-        session.mer_before(),
-        last.map_or(f64::NAN, |l| l.mer_db)
-    );
+    let label = session.output_label(p.taps);
     let mut signal = Signal::new(y, sr, label.clone());
     signal.info.source_path = source_path;
     let overview = overview::compute(&signal.samples, sr, overview::DEFAULT_BUCKETS);

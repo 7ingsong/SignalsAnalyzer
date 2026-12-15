@@ -481,31 +481,5 @@ fn iq_partly_nan_does_not_panic() {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Known issues (out of scope for this task), recorded.
-// ---------------------------------------------------------------------------------------
-
-/// C4FM at 24 kHz (5000 Hz, 8 dB, seeds 9 and 10) is a confident QPSK (0.65).
-#[test]
-#[ignore = "KNOWN: C4FM at 24 kHz, 5000 Hz, 8 dB (seeds 9, 10) is a confident QPSK (0.65)"]
-fn known_c4fm_24k_is_no_confident_qpsk() {
-    for seed in [9, 10] {
-        let spec = format!("c4fm --sr 24000 --dur 6 --freq 5000 --snr 8 --seed {seed}");
-        let r = cls(&spec);
-        println!("{spec}: {}", summary(&r));
-        use SignalClass::*;
-        no_confident(&r, &[Psk, Qam, Msk, Fsk2, Cw, Ofdm, Multitone], &spec);
-    }
-}
-
-/// π/4-DQPSK RRC 0.35 at 16 kHz, 3000 Hz, 2400 Bd, 0 dB, seed 7 is QAM 0.60.
-#[test]
-#[ignore = "KNOWN: pi/4-DQPSK RRC 0.35, 16 kHz, 3000 Hz, 2400 Bd, 0 dB, seed 7 is QAM 0.60"]
-fn known_pi4_dqpsk_0db_is_no_confident_qam() {
-    let spec = "pi4-dqpsk --pulse rrc --alpha 0.35 --sr 16000 --dur 6 --freq 3000 --baud 2400 \
-                --snr 0 --seed 7";
-    let r = cls(spec);
-    println!("{spec}: {}", summary(&r));
-    use SignalClass::*;
-    no_confident(&r, &[Qam, Msk, Fsk2, Mfsk, Cw, Ofdm, Multitone], spec);
-}
+// The known issues once recorded here (C4FM at 24 kHz a confident QPSK, π/4-DQPSK at 0 dB a
+// confident QAM) are fixed: see `k5_classify_fixes.rs`.

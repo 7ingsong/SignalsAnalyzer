@@ -31,6 +31,9 @@
 //!   Br, carrier or tones, n-Ary, OFDM numerology and the ranked signal classes with confidence
 //!   and evidence, built on ADP, X^N, AOF, Find CT and pseudo-OFDM.
 //!
+//! * [`multitone`]: Multitone grid (T-25) — symbol length, orthogonal tone grid, on/off
+//!   activation matrix and statistics of parallel on/off-keyed tones (OFDM without CP).
+//!
 //! * [`export`]: result tables as CSV (E-4), shared by the app and `sa … --format csv`.
 //!
 //! * [`preview`]: quick whole-file preview (envelope, quick sonogram, automatic level) of the
@@ -47,6 +50,7 @@ pub mod isd;
 pub mod isd_view;
 pub mod levels;
 pub mod measure;
+pub mod multitone;
 pub mod ofdm;
 pub mod ofdm_survey;
 pub mod ops;

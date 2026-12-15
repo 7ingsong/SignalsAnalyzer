@@ -45,6 +45,7 @@ fn win() -> PhasePlaneWin {
         &sh,
         0.0,
     );
+    w.single_run_defaults();
     w.params.n_ary = 2;
     w.sample_rate = SR;
     w
