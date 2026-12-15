@@ -277,8 +277,12 @@ struct DemodArgs {
     /// PSK/QAM: ISD corrector first, then demodulate the corrected signal (the PhasePlane's
     /// Auto ×N, then Start with Corr-ON). KEY=VALUE, repeatable: mode=am|xn|both (default
     /// xn), degree=N (4), steps=N single Auto steps (5), blocks=N (30), taps=N (21),
-    /// improved=0|1 (1), training=N symbols (20000); `auto` (or degree=auto): try the
-    /// degrees 4, 8 and 12 with `steps` steps each and keep the best MER.
+    /// improved=0|1 (1: the decision-directed stage; the app always uses it), training=N
+    /// symbols (20000), start=SEC (the training span starts there, seconds from the start of
+    /// the file, with --f of the filtered fragment; the app trains on its upper graph's
+    /// window, P-55), track=MU (0.05: the corrected output follows a changing channel, PSK
+    /// only; 0 = the trained taps); `auto` (or degree=auto): try the degrees 4, 8 and 12 with
+    /// `steps` steps each and keep the best MER.
     #[arg(long = "isd", value_name = "KEY=VALUE")]
     isd: Vec<String>,
     /// PSK/QAM: adaptive equalizer (P-46, not in SA): a symbol-spaced FIR after the clock
@@ -1715,6 +1719,7 @@ fn short_reason(r: &sa_analysis::involution::RejectReason) -> &'static str {
 fn isd_args(
     kv: &[String],
     dp: &sa_analysis::phaseplane::DemodParams,
+    sample_rate: f64,
 ) -> Result<(sa_analysis::isd::IsdParams, usize, bool)> {
     let mut p = sa_analysis::isd::IsdParams {
         carrier: dp.carrier,
@@ -1757,9 +1762,28 @@ fn isd_args(
             "blocks" => p.blocks = num()?,
             "taps" => p.taps = num()?,
             "training" => p.training = num()?,
-            "improved" | "b" => p.improved = v.trim() != "0",
+            "start" => {
+                let t: f64 = v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("bad --isd start='{v}' (seconds)"))?;
+                if !(t.is_finite() && t >= 0.0) {
+                    bail!("bad --isd start='{v}' (seconds from the start of the file)");
+                }
+                p.start = Some((t * sample_rate).round() as usize);
+            }
+            "improved" => p.improved = v.trim() != "0",
+            "track" => {
+                p.track = v
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .with_context(|| format!("bad --isd track='{v}' (0 = fixed taps)"))?;
+            }
             other => bail!(
-                "unknown --isd key '{other}' (mode, degree, steps, blocks, taps, improved, training)"
+                "unknown --isd key '{other}' (mode, degree, steps, blocks, taps, improved, \
+                 training, start, track)"
             ),
         }
     }
@@ -1873,7 +1897,7 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
         phaseplane::demodulate(&sig, &sel, &dp, &sa_dsp::no_progress)
             .map_err(|e| op_error("Demodulation", e))?
     } else {
-        let (ip, steps, auto) = isd_args(&a.isd, &dp)?;
+        let (ip, steps, auto) = isd_args(&a.isd, &dp, sig.info.sample_rate)?;
         let mut ses = sa_analysis::isd::IsdSession::new(&sig, &sel, &ip, &sa_dsp::no_progress)
             .map_err(|e| op_error("ISD corrector", e))?;
         if auto {

@@ -274,8 +274,12 @@ reported as `no constellation found` with the decision-directed value, not as a 
 
 `--isd KEY=VALUE` runs the ISD corrector first and then demodulates the corrected signal (the
 PhasePlane's Auto ×N, then Start with Corr-ON). Keys: `mode=am|xn|both` (default `xn`),
-`degree=N` (4), `steps=N` (5), `blocks=N` (30), `taps=N` (21), `improved=0|1` (1),
-`training=N` symbols (20000).
+`degree=N` (4), `steps=N` (5), `blocks=N` (30), `taps=N` (21), `improved=0|1` (1: the
+decision-directed stage, which the app always uses; SA's `(B)` checkbox is a display option of
+the app), `training=N` symbols (20000), `start=SEC` (the training span starts there, seconds
+from the start of the file; default the start of `--t`). On an HF record the channel changes
+within seconds: train on a short good stretch (as the app does on its upper graph's window,
+e.g. `--t 205:207` or `start=205 training=4600`).
 
 `sa pp-quality` prints the PhasePlane quality curve (P-44): every block of the selection (`--t`,
 default the whole file; about 300 blocks of at least 256 symbols, or `--block-symbols N`) is

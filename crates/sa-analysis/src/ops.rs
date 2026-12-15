@@ -1416,7 +1416,10 @@ impl Operation {
                 isd_carrier = Some(df);
                 // Br (the re-timing clock) and the residual carrier are intrinsic to the
                 // output: the session's Br / Sc never replace them.
-                isd_br = Some(Param::new(br, sa_core::ParamSource::Derived));
+                isd_br = Some(Param::new(
+                    sr2 / crate::isd::OUTPUT_SPS,
+                    sa_core::ParamSource::Derived,
+                ));
                 (y, ses.output_label(ip.taps | 1))
             }
             OpKind::PhaseDetector => {

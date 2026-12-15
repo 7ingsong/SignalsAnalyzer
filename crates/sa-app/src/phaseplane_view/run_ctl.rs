@@ -244,14 +244,16 @@ impl PhasePlaneWin {
         {
             self.mark_segment(actions);
         }
-        let can_run = self.doc_v.is_some_and(|(a, b)| b > a) && self.corr_on().is_none();
+        // With Corr-ON the corrected signal of the segment is demodulated (P-55).
+        let can_run = self.doc_v.is_some_and(|(a, b)| b > a);
         if ui
             .add_enabled(can_run, small("Run segment"))
             .on_hover_text(
-                "Start again on the V markers of the document only (P-43); Whole, right of \
-                 the quality strip, returns to the selection",
+                "Start again on the V markers of the document only (P-43; with Corr-ON the \
+                 corrected signal of that part); Whole, right of the quality strip, returns \
+                 to the selection",
             )
-            .on_disabled_hover_text("Needs V markers in the document (and the corrector off)")
+            .on_disabled_hover_text("Needs V markers in the document")
             .clicked()
         {
             self.run_on_segment(actions);
