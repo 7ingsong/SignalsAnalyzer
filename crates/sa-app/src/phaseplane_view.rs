@@ -1358,9 +1358,18 @@ impl PhasePlaneWin {
         };
         let centre = match upper {
             Upper::Live => live_xn.map(|(k, _)| f64::from(k) * self.params.carrier),
-            Upper::Corrector => self
-                .corrector_axis()
-                .map(|(k, _)| f64::from(k) * self.params.carrier),
+            // Centred as the live graph on N·Carrier, unless the carrier moved far from the
+            // corrector's (a tracked runaway taken over): then on the corrector's own axis, so
+            // its peak stays in view.
+            Upper::Corrector => self.corrector_axis().map(|(k, o)| {
+                let c = f64::from(k) * self.params.carrier;
+                let span = live_xn.map_or(self.sample_rate, |(_, sp)| sp);
+                if c.is_finite() && (c - o).abs() <= span / 4.0 {
+                    c
+                } else {
+                    o
+                }
+            }),
             Upper::Signal => None,
         };
         let slot = upper.slot(centre.is_some());
@@ -1403,8 +1412,9 @@ impl PhasePlaneWin {
     }
 
     /// A click at display frequency `f` (snap tolerance `tol` Hz) on the corrector's X^N graph
-    /// (`spec`, its 0 Hz at display frequency `off`): the strongest bin there sets
-    /// `Carrier = F / N` (P-39); the corrector then needs a new session (`Auto (new)`).
+    /// (`spec`, its 0 Hz at display frequency `off`): the strongest bin there, when it is a
+    /// line (P-38 / P-39 prominence test), sets `Carrier = F / N` (P-39); the corrector then
+    /// needs a new session (`Auto (new)`).
     /// Returns whether the carrier was set.
     pub fn click_corrector(
         &mut self,
@@ -1419,7 +1429,14 @@ impl PhasePlaneWin {
         if self.track_run {
             return false;
         }
-        let Some(pk) = sa_analysis::isd_view::snap_peak(spec, f - off, tol) else {
+        // Only a line (the P-38 / P-39 test, 6 dB over its neighbourhood): a click on noise
+        // sets nothing.
+        let Some(pk) = sa_analysis::isd_view::line_near(
+            spec,
+            f - off,
+            tol,
+            sa_analysis::isd_view::LINE_MIN_PROMINENCE_DB,
+        ) else {
             return false;
         };
         self.params.carrier = (pk + off) / f64::from(n);

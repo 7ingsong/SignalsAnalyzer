@@ -304,9 +304,10 @@ sa demod psk rec.wav --fc 1800 --br 1000 --n-ary 2 --t 0.0:6.0   # demodulate th
 
 The corrector can also write its output as a new file. The output is I/Q at 8 samples per
 symbol (its rate is 8 × the symbol rate the clock loop measured) and already re-timed, so
-demodulate it with clock sync and RRC off. `track=MU` (0 … 0.5) lets the output follow the
-channel as `--isd` does; without it the operation keeps the trained taps (as documents made
-before the tracking replay):
+demodulate it with clock sync and RRC off. The output follows the channel as `--isd` does
+(`track=MU`, 0 … 0.5, default 0.05; `track=0` keeps the trained taps). The step is stored with
+the operation; an operation stored before the tracking existed (no `track`) replays with the
+trained taps, as it was made:
 
 ```sh
 sa op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16

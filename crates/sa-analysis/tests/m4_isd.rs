@@ -191,22 +191,33 @@ fn isd_correct_operation_creates_a_document() {
         d.record.params
     );
     assert!(d.label.starts_with("ISD corrector AM"), "{}", d.label);
-    // P-55: an operation without `track` (stored before the tracking) replays without it;
-    // `track=MU` sets it.
-    assert_eq!(d.record.params["isd"]["track"].as_f64(), Some(0.0));
+    // P-55: an operation run now tracks with the default step (as `sa demod --isd` and
+    // SaveAs), `track=MU` sets another; one stored before the tracking (no `track`) replays
+    // with the trained taps unchanged.
+    assert_eq!(op.params.track, Some(sa_analysis::isd::TRACK_MU));
+    assert_eq!(
+        d.record.params["isd"]["track"].as_f64(),
+        Some(sa_analysis::isd::TRACK_MU)
+    );
     let op2 = Operation::parse(
         "isd-correct",
         &[
             ("mode".into(), "am".into()),
             ("taps".into(), "21".into()),
-            ("track".into(), "0.05".into()),
+            ("track".into(), "0.1".into()),
         ],
     )
     .unwrap();
-    let d2 = op2
+    assert_eq!(op2.params.track, Some(0.1));
+    let mut old = op;
+    old.params.track = None;
+    let stored: sa_analysis::Operation =
+        serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+    assert_eq!(stored.params.track, None);
+    let d2 = stored
         .apply(&s, &Selection::default(), &parent, &no_progress)
         .unwrap();
-    assert_eq!(d2.record.params["isd"]["track"].as_f64(), Some(0.05));
+    assert_eq!(d2.record.params["isd"]["track"].as_f64(), Some(0.0));
     assert!(Operation::parse("isd-correct", &[("track".into(), "0.9".into())]).is_err());
     // Without Br the operation explains what is missing.
     let e = op

@@ -626,3 +626,45 @@ fn reset_and_pll_change_during_a_run() {
     assert!(w.playing && w.track_run);
     assert_eq!(w.pos(), 900.0, "the run goes on from its position");
 }
+
+/// The corrector's X^N graph keeps its peak in view after the carrier moved far from the
+/// corrector's (a tracked runaway taken over: centred on the corrector's axis then), and a
+/// click on noise sets no carrier (the P-38 / P-39 line test).
+#[test]
+fn corrected_graph_peak_in_view_and_click_on_noise() {
+    let s = bpsk(96_000);
+    let mut w = win();
+    (w.isd.params.am, w.isd.params.xn) = (false, true);
+    let mut h = Harness::new();
+    settle(&mut h, &mut w, &s);
+    let p = new_params(&w);
+    isd_job(&mut w, &s, None, IsdTask::NewStep(p));
+    let c = w.isd.view.spectrum.clone().unwrap();
+    let (spec, l) = (&c.0, c.1);
+    let (_, off) = w.corrector_axis().unwrap();
+    let span = (
+        off + spec.f0,
+        off + spec.f0 + spec.df * spec.db.len() as f64,
+    );
+    let width = 600.0;
+    for carrier in [1800.0, 1810.0, 1800.0 + 1500.0, 1800.0 - 1700.0] {
+        w.params.carrier = carrier;
+        let x = w.graph_x(Upper::Corrector, span, l[0] + off, width);
+        assert!(
+            (0.0..=width).contains(&x),
+            "carrier {carrier}: the peak at {x:.0} px"
+        );
+    }
+    // Near the corrector's carrier the view stays centred on N·Carrier, as the live graph.
+    w.params.carrier = 1810.0;
+    let x = w.graph_x(Upper::Corrector, span, 2.0 * 1810.0, width);
+    assert!((x - width / 2.0).abs() < 1.0, "{x}");
+    // A flat spectrum (noise only): no line, no carrier.
+    let mut flat = spec.clone();
+    flat.db.iter_mut().for_each(|v| *v = -50.0);
+    w.params.carrier = 1790.0;
+    assert!(!w.click_corrector(&flat, off, l[0] + off, 20.0));
+    assert_eq!(w.params.carrier, 1790.0);
+    // On the line it sets the carrier.
+    assert!(w.click_corrector(spec, off, l[0] + off + 3.0, 20.0));
+}

@@ -487,8 +487,9 @@ pub struct OpParams {
     /// ISD: improved (decision-directed) algorithm (default on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub improved: Option<bool>,
-    /// ISD: tracking step of the corrected output (P-55, `track=MU`). Absent: 0, the trained
-    /// taps unchanged, so documents stored before the tracking replay identically.
+    /// ISD: tracking step of the corrected output (P-55, `track=MU`). [`Operation::parse`] sets
+    /// [`crate::isd::TRACK_MU`] when it is not given; absent in a stored operation (made before
+    /// the tracking): 0, the trained taps unchanged, so such documents replay identically.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track: Option<f64>,
     /// ISD: n-Ary of PSK (default: the document's n-Ary, else 4).
@@ -713,6 +714,12 @@ impl Operation {
         let mut op = Operation::new(kind);
         for (k, v) in args {
             op.params.set(k, v)?;
+        }
+        // P-55: a corrector run now (CLI, app) tracks with the default step, as `sa demod
+        // --isd` and SaveAs; the step is stored with the operation, so only an operation
+        // stored before the tracking (no `track`) replays with the trained taps unchanged.
+        if kind == OpKind::IsdCorrect && op.params.track.is_none() {
+            op.params.track = Some(crate::isd::TRACK_MU);
         }
         Ok(op)
     }
@@ -1383,7 +1390,7 @@ impl Operation {
                     taps: p.taps.map_or(d.taps, |t| t as usize),
                     blocks: p.blocks.map_or(d.blocks, |t| t as usize),
                     improved: p.improved.unwrap_or(d.improved),
-                    // Absent (older documents): no tracking, as they were made.
+                    // Absent (operations stored before the tracking): none, as they were made.
                     track: p.track.unwrap_or(0.0),
                     kind: p.constellation.unwrap_or_default(),
                     n_ary: p.n_ary.or(parent.n_ary).unwrap_or(d.n_ary),
