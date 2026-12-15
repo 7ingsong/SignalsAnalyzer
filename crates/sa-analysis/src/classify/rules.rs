@@ -15,17 +15,17 @@
 //! | class | defining evidence | cap | specific confirmation (above 0.45) |
 //! |---|---|---|---|
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB and the floor near the band within [`NOISE_FLOOR_RISE_DB`] of the record's floor (a raised floor is a signal filling the band) |
-//! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
-//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75); two tones that rest on dropped AOF tones ([`effective_aof`]) only when these are plain transitions ([`TRANSITION_RUN_CONFIRM_SYMBOLS`], [`TRANSITION_SHARE_CONFIRM`]) |
+//! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB; a steady envelope (corrected kurtosis ≤ [`CW_KC_MAX`]: not one keyed tone of an FSK) and no second AOF tone with ≥ [`SECOND_TONE_SHARE`] of the blocks (an FSK idling on its mark) |
+//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05, or two AOF tones ≥ 0.9 Br apart that each dwell ≥ [`TRANSITION_RUN_SYMBOLS`] of a symbol with the X^N carrier on one of them or halfway between (an FSK-2's line: X³ on an ITA-2's mark tone, X² between the tones of an FSK idling on mark); no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75); two tones that rest on dropped AOF tones ([`effective_aof`]) only when these are plain transitions ([`TRANSITION_RUN_CONFIRM_SYMBOLS`], [`TRANSITION_SHARE_CONFIRM`]) |
 //! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); weak AOF tones between a balanced pair are a two-tone keying's transitions ([`effective_aof`]); not when X^N's integer-index FSK line pair is on the outer AOF tones and every inner tone is off their Br/2 lattice (the two tones mixed by an echo) |
-//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
-//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK); no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8, an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)) |
+//! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB; neither when the pair lies on the clock lines k·Br of z² at ≤ [`CLOCK_FEW_SPS`] samples per symbol with a rect pulse's sinc nulls at the carrier ± Br or AOF good in fewer than [`PAIR_AOF_GOOD_MIN`] of the blocks (a rect PSK at 4–5 samples per symbol) |
+//! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %; not ×½ when X^N's Br has at most [`CLOCK_FEW_SPS`] samples per symbol, where ADP at half of it is a subharmonic lock of a rect clock), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK), nor on (or halfway between) the two AOF tones of an FSK-2 ≥ 0.9 Br apart that both dwell half a symbol or longer; no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8, an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)) |
 //! | QAM | X^N QAM hint (weak X⁴ line confirmed by the equalized constellation), neither an FM comb's tooth off the centre nor a π/4 line pair | 0.7 | as PSK |
 //! | CP-OFDM | Find CT + ADP for OFDM: reliable triangle 0.85, weak 0.4, no clock 0 (0.5 with Am ≥ 0.6) | 0.9 | ADP for OFDM: Reliable (or Weak) |
-//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope); a confident Multitone grid (K-6, T-25): at least 0.6 + 0.3 · its confidence (× (1 − 0.8 · constant envelope) too unless it confirms) | 0.8 (0.9 with a confident grid) | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %), or a confident Multitone grid (on/off contrast, symbol boundaries, a median of ≥ 2 tones per symbol) with a corrected kurtosis above 1.45 (not one tone at a time: an MFSK, also through an echo) |
+//! | multitone | pseudo-OFDM comb plausible (× 0.6 below 4 tones); or ≥ 4 steady lines with a varying envelope; × 0.4 when the comb spacing is a pulse / burst rate; × (1 − 0.8 · constant envelope); a confident Multitone grid (K-6, T-25): at least 0.6 + 0.3 · its confidence (× (1 − 0.8 · constant envelope) too unless it confirms) | 0.8 (0.9 with a confident grid) | the comb's keying rate clocked by ADP on the envelope (confidence ≥ 0.5, the same Br within 1 %), or a confident Multitone grid (on/off contrast, symbol boundaries, a median of ≥ 2 tones per symbol) with a corrected kurtosis above 1.40 (not one tone at a time: an MFSK, also through an echo; unequal parallel tones read lower than equal ones, 3 dB apart 1.44) |
 //! | pulsed | ADP pulse-train PRF (0.75 with a low duty or kurtosis ≥ 3, else 0.45); short bursts with a low duty (0.4); LFM chirps of the centroid | 0.9 | ADP PRF with our own gating evidence, or linear sweeps in ≥ 25 % of the frames |
 //! | noise-like | Gaussian envelope, flat top, no lines, no CP, no clock (one below bandwidth/20 counts half); a residual class | 0.45 | never |
-//! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 | a carrier with mirror-symmetric sidebands (AM) on a fragment of at least 0.5 s |
+//! | analog | no clock / line / tones / CP, and a 20 ms level spread ≥ 4 dB (speech; more with kurtosis ≥ 2.5) or AM sidebands | 0.6 | a carrier with mirror-symmetric sidebands (AM) on a fragment of at least 0.5 s whose envelope does not drop to the floor (dropouts in fewer than [`AM_DROPOUT_MAX`] of the short blocks: a keyed mark tone does; two AOF tones rule analog out anyway) |
 //!
 //! # Confidence
 //! `conf = s·(1 − κ·min(1, s_rival/s))` with the rival that costs the most (κ = ½ for an
@@ -178,6 +178,13 @@ const ORDER_LINE_TOL_BR: f64 = 0.02;
 /// Samples per symbol up to which a rect pulse puts unfolded clock lines `k·Br` into `z^N`
 /// ([`at_clock_line`]).
 const CLOCK_FEW_SPS: f64 = 6.0;
+/// K-4: an X^N MSK line pair on the clock lines `k·Br` of `z²` at most [`CLOCK_FEW_SPS`]
+/// samples per symbol is a rect PSK's (no MSK confirmation) when AOF is good in fewer than
+/// this share of its blocks: an MSK's continuous phase keeps AOF good in 95–100 % of the
+/// blocks from 6 dB (2400 Bd at 9600 / 12000 Hz, 1800 Hz; 35 % at 6 dB / 9600 Hz, where the
+/// MSK is not confirmed anyway), a rect QPSK / PSK-8 at 4–5 samples per symbol steps its phase
+/// in every block (52–64 % at 12–25 dB).
+const PAIR_AOF_GOOD_MIN: f64 = 0.8;
 /// K-4: inner AOF tones holding less than this share of the blocks of the weaker extreme tone
 /// are passes between two tones ([`effective_aof`] (3)); an MFSK's inner symbols hold about as
 /// many blocks as its outer ones.
@@ -191,6 +198,18 @@ const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
 /// transitions (FSK-2 through echoes, tilts, notches: 1/6–1/3 of a symbol, 4–8 % of the
 /// blocks). Between this and [`TRANSITION_RUN_SYMBOLS`] the reading stays a guess; a rare
 /// MFSK symbol lasts about 1.1 symbols.
+///
+/// Coupled to the classifier's AOF block: with ADP's Br (confidence ≥ 0.5) the block is a
+/// third of a symbol and the step a quarter of the block (`fsk::aof::default_params`), and a
+/// run of `n` points lasts `block + (n − 1)·step` — ⅓, 5/12, ½… of a symbol. 0.35 therefore
+/// means "a single AOF point" (a tone seen in one block only), and [`TRANSITION_RUN_SYMBOLS`]
+/// (½, compared with `<`) "at most two points". The block is rounded to whole samples, so a
+/// one-point run reads up to ⅓ + 0.5/sps of a symbol (sps: samples per symbol): just above
+/// 0.35 where the block was rounded up near 25–30 samples per symbol, and the reading then
+/// stays a guess. The block is at least 8 samples: below 24 samples per symbol it spans more
+/// than ⅓ of a symbol (8000 Hz at 600 Bd: 0.6), no run is that short, and nothing is
+/// confirmed this way. Both errors refuse rather than guess. A change of the block or step in
+/// `default_params` must revisit both bounds.
 const TRANSITION_RUN_CONFIRM_SYMBOLS: f64 = 0.35;
 /// K-4: share of all AOF blocks under which a dropped tone counts as a plain transition for
 /// [`TRANSITION_RUN_CONFIRM_SYMBOLS`].
@@ -198,11 +217,33 @@ const TRANSITION_SHARE_CONFIRM: f64 = 0.1;
 
 /// A confident Multitone grid confirms "Parallel multitone" only while the envelope's
 /// one-tone-at-a-time measure (1 at kurtosis 1.2, 0 from 1.7 on) stays below this, i.e. a
-/// corrected kurtosis above 1.45: two equal tones in parallel give 1.5 and more, an MFSK
-/// through an echo of half its amplitude about 1.3.
-const MULTITONE_ONE_TONE_MAX: f64 = 0.5;
+/// corrected kurtosis above 1.40. Two tones in parallel with amplitudes a and b give
+/// `1 + 2a²b²/(a² + b²)²`: 1.5 when equal and less when not (3 dB apart 1.44, 6 dB apart
+/// 1.32), and more tones per symbol more; an MFSK through an echo of half its amplitude
+/// reads about 1.32 (the echo is a second, weaker "tone"). The bound lies between the two:
+/// unequal parallel pairs up to about 4 dB apart still confirm, an echoed MFSK does not.
+const MULTITONE_ONE_TONE_MAX: f64 = 0.6;
 /// Tolerance (× Br) of two plain-spectrum lines spaced a multiple of Br/2 (FSK tones).
 const TONE_LINES_TOL_BR: f64 = 0.03;
+/// K-4: AOF's second-strongest tone holding at least this share of all its blocks is a second
+/// tone the signal switches to: no CW (an FSK idling on its mark, 85 % of the time, leaves
+/// the space tone 15 % of the blocks).
+const SECOND_TONE_SHARE: f64 = 0.1;
+/// K-4: AM is confirmed only while fewer than this share of the short blocks drop to the
+/// floor ([`Features::dropout_share`]): an AM carrier keeps its level (synthetic AM speech
+/// 0 %), a keyed carrier does not (the mark tone of an FSK idling on mark 85 % of the time,
+/// alone in the band, 10–15 %).
+pub const AM_DROPOUT_MAX: f64 = 0.03;
+/// K-4: a CW / carrier is confirmed only with a steady envelope, a corrected kurtosis up to
+/// this: a carrier in noise reads 0.96–1.02 (−6…10 dB, 8000–48000 Hz); one tone line of an
+/// FSK-2 at 0 dB that the automatic band isolated (h = 1, 1200 Bd: the tone is there half of
+/// the time) 1.25.
+pub const CW_KC_MAX: f64 = 1.12;
+/// K-4: X^N's plain-spectrum FSK pair replaces AOF's two tones in the parameters when each line
+/// is within this share of the shift of an AOF tone: an integer-index FSK's tone lines are
+/// exact, AOF's estimates are pulled towards the centre by noise (h = 1 at 0–3 dB: the shift
+/// 6 % low).
+const TONE_LINE_SNAP: f64 = 0.15;
 
 /// AOF's tone set as the rules use it, and a note when it was reduced: tones that are the
 /// transitions of a two-tone FSK through a channel are dropped, leaving the FSK's two tones —
@@ -296,8 +337,9 @@ pub(super) fn reduce_aof(t: &Tools) -> Option<(super::AofSummary, Option<AofRedu
     } else {
         return Some((a.clone(), None));
     };
-    // Dwell: a dropped tone's runs are short, a kept tone's are not.
-    let med = |i: usize| a.tone_run_p90_s.get(i).copied().flatten();
+    // Dwell: a dropped tone's runs are short, a kept tone's are not (the 90th percentile of
+    // each tone's runs: its long runs).
+    let p90 = |i: usize| a.tone_run_p90_s.get(i).copied().flatten();
     let symbol = t
         .adp
         .as_ref()
@@ -307,17 +349,17 @@ pub(super) fn reduce_aof(t: &Tools) -> Option<(super::AofSummary, Option<AofRedu
         .map(|b| 1.0 / b)
         .or_else(|| {
             keep.iter()
-                .map(|&i| med(i))
+                .map(|&i| p90(i))
                 .collect::<Option<Vec<f64>>>()
                 .and_then(|v| v.into_iter().reduce(f64::min))
         });
     let Some(symbol) = symbol else {
         return Some((a.clone(), None));
     };
-    let short = |i: usize| med(i).is_some_and(|m| m < TRANSITION_RUN_SYMBOLS * symbol);
+    let short = |i: usize| p90(i).is_some_and(|m| m < TRANSITION_RUN_SYMBOLS * symbol);
     let dwell_ok = (0..n).all(|i| {
         if keep.contains(&i) {
-            med(i).is_some() && !short(i)
+            p90(i).is_some() && !short(i)
         } else {
             short(i)
         }
@@ -331,13 +373,13 @@ pub(super) fn reduce_aof(t: &Tools) -> Option<(super::AofSummary, Option<AofRedu
         .collect();
     let total = a.counts.iter().sum::<usize>().max(1) as f64;
     let firm = (0..n).filter(|i| !keep.contains(i)).all(|i| {
-        med(i).is_some_and(|m| m <= TRANSITION_RUN_CONFIRM_SYMBOLS * symbol)
+        p90(i).is_some_and(|m| m <= TRANSITION_RUN_CONFIRM_SYMBOLS * symbol)
             && (a.counts[i] as f64) < TRANSITION_SHARE_CONFIRM * total
     });
     let mut r = a.clone();
     r.tones = keep.iter().map(|&i| a.tones[i]).collect();
     r.counts = keep.iter().map(|&i| a.counts[i]).collect();
-    r.tone_run_p90_s = keep.iter().map(|&i| med(i)).collect();
+    r.tone_run_p90_s = keep.iter().map(|&i| p90(i)).collect();
     r.spacing = Some(r.tones[1] - r.tones[0]);
     r.grid_n = Some(2);
     Some((
@@ -653,6 +695,20 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         });
     }
 
+    // AOF (its own tones, before any reduction) switches between two or more tones: the
+    // second-strongest holds at least SECOND_TONE_SHARE of the blocks.
+    let second_tone = t
+        .aof
+        .as_ref()
+        .filter(|a| a.good_fraction >= 0.25)
+        .and_then(|a| {
+            let total = a.counts.iter().sum::<usize>();
+            let mut c = a.counts.clone();
+            c.sort_unstable_by(|x, y| y.cmp(x));
+            (a.tones.len() >= 2 && total > 0 && c.len() >= 2)
+                .then(|| c[1] as f64 / total as f64)
+                .filter(|&sh| sh >= SECOND_TONE_SHARE)
+        });
     // CW.
     {
         let share = f.strongest_line_share;
@@ -677,12 +733,28 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             s *= 0.5;
             adp_ev(&mut ev);
         }
+        if let Some(sh) = second_tone {
+            ev.push(format!(
+                "AOF: a second tone holds {:.0} % of the blocks: the signal switches between \
+                 tones (an FSK idling on one of them), not a carrier",
+                100.0 * sh
+            ));
+        }
+        let unsteady = kc > CW_KC_MAX;
+        if unsteady && s > GUESS_CAP {
+            ev.push(format!(
+                "the envelope is not steady (corrected kurtosis {kc:.2} > {CW_KC_MAX}): a keyed \
+                 tone (one tone of an FSK in the band), not a carrier"
+            ));
+        }
         c.push(Cand {
             class: SignalClass::Cw,
             label: SignalClass::Cw.name().into(),
             support: s.min(0.9),
             evidence: ev,
-            confirmed: tone_only || (share >= 0.9 && f.residual_snr_db < 3.0),
+            confirmed: (tone_only || (share >= 0.9 && f.residual_snr_db < 3.0))
+                && second_tone.is_none()
+                && !unsteady,
         });
     }
 
@@ -753,6 +825,37 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                     })
             })
     });
+    // The two-tone case of the same: AOF's two tones at least 0.9 Br apart, both of them
+    // symbols (the long runs of each, their 90th percentile, last TRANSITION_RUN_SYMBOLS of a
+    // symbol or more: a rect PSK's shoulder "tone" is a phase step's transient), and X^N's
+    // carrier on one of them or halfway between: the line an FSK-2 with an integer-like index
+    // leaves (X³ on the mark tone of an ITA-2 with h 5.7, X² halfway between the tones of an
+    // FSK idling on mark), not a PSK carrier — a PSK's carrier tone, if any, has short-lived
+    // shoulders.
+    let fsk_pair_on_carrier = t
+        .aof
+        .as_ref()
+        .filter(|a| a.tones.len() == 2 && a.good_fraction >= 0.5)
+        .is_some_and(|a| {
+            let (Some(b), Some(fc)) = (
+                grid_br,
+                xn.filter(|x| x.n_ary.is_some()).and_then(|x| x.carrier),
+            ) else {
+                return false;
+            };
+            let sp = a.tones[1] - a.tones[0];
+            let near = |f: f64| (f - fc).abs() <= 0.05 * sp;
+            let symbols = (0..2).all(|i| {
+                a.tone_run_p90_s
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|r| r * b >= TRANSITION_RUN_SYMBOLS)
+            });
+            sp >= 0.9 * b
+                && (near(a.tones[0]) || near(a.tones[1]) || near(0.5 * (a.tones[0] + a.tones[1])))
+                && symbols
+        });
     // X^N's carrier against the band centre it measured: off the centre and a tooth of an FM
     // comb it is no PSK carrier (an FSK tone, C4FM's X⁴ comb); off the centre by Br/8 with
     // the π/4 line pair it is π/4-DQPSK's. The offset alone (multipath) demotes nothing; see
@@ -840,7 +943,11 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             && count(mid) as f64 / total >= 0.5;
         let carrier_tone = on_xn_carrier || odd_centre;
         let spacing_ok = |sp: f64| {
-            !carrier_tone && (!xn_line || fsk_clean || adp_br.is_some_and(|b| tied(sp, b)))
+            !carrier_tone
+                && (!xn_line
+                    || fsk_clean
+                    || fsk_pair_on_carrier
+                    || adp_br.is_some_and(|b| tied(sp, b)))
         };
         // Two tones of an FSK-2 / MSK explain a −3 dB width of at most ~1.5 × the shift
         // (h < 0.75); a wider hump means more tones than AOF resolved (the inner pair of an
@@ -908,7 +1015,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             ev.push("X^N: FSK-like pair of tones in the plain spectrum".into());
         }
         let quality = if a.good_fraction >= 0.5 { 0.15 } else { 0.0 };
-        let mut damp = if psk_strong && !fsk_grid_on_carrier && !off_centre {
+        let mut damp = if psk_strong && !fsk_grid_on_carrier && !fsk_pair_on_carrier && !off_centre
+        {
             0.5
         } else {
             1.0
@@ -1143,6 +1251,24 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                         && (0..a.tones.len()).all(|j| j == i || 2 * count(j) <= count(i))
                 })
             });
+        // A rect PSK at a few samples per symbol (Br = the pair's Br) puts clock lines k·Br into
+        // z² (the analytic signal's spectrum spills over 0 Hz / the Nyquist frequency); at a
+        // carrier of (2m + 1)·Br/4 (1800 Hz at 2400 Bd) two of them are exactly an MSK's X²
+        // pair 2·Fc ± Br/2. What tells them apart: a rect pulse's sinc nulls at Fc ± Br (one
+        // may lie beyond 0 Hz / the Nyquist frequency; an MSK's are at ±0.75·Br), or AOF's
+        // blocks — an MSK's phase is continuous, so nearly every block is good, while a rect
+        // PSK steps its phase every symbol (at 4–5 samples per symbol every AOF block holds a
+        // step). See PAIR_AOF_GOOD_MIN.
+        let rect_pulse = xn.is_some_and(|x| x.pair_sinc_nulls)
+            || t.aof
+                .as_ref()
+                .is_some_and(|a| a.good_fraction < PAIR_AOF_GOOD_MIN);
+        let rect_clock_pair = rect_pulse
+            && br > 0.0
+            && f.sample_rate / br <= CLOCK_FEW_SPS
+            && [t1, t2]
+                .iter()
+                .all(|&t| at_clock_line(2.0 * t, br, f.sample_rate, fc, true));
         let base = if agree {
             0.6 + 0.25 * adp_conf.max(0.5)
         } else if adp.is_some() && adp_br.is_none() {
@@ -1171,6 +1297,26 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 "AOF's two tones are more than 0.65 × the pair Br apart: an FSK-2, not MSK".into(),
             );
         }
+        let rect_ev = format!(
+            "the pair lies on the clock lines k·Br of z² at {:.1} samples per symbol, and {}: \
+             the clock lines of a rect PSK at {br:.1} Bd, not an MSK",
+            f.sample_rate / br.max(1e-9),
+            if xn.is_some_and(|x| x.pair_sinc_nulls) {
+                format!(
+                    "the spectrum has a rect pulse's sinc nulls at {fc:.1} ± {br:.1} Hz (an MSK's are at ±0.75·Br)"
+                )
+            } else {
+                format!(
+                    "AOF is good in only {:.0} % of the blocks (an MSK's phase is continuous: \
+                     {:.0} % or more)",
+                    100.0 * t.aof.as_ref().map_or(0.0, |a| a.good_fraction),
+                    100.0 * PAIR_AOF_GOOD_MIN
+                )
+            }
+        );
+        if rect_clock_pair {
+            ev_msk.push(rect_ev.clone());
+        }
         c.push(Cand {
             class: SignalClass::Msk,
             label: "MSK/GMSK".into(),
@@ -1178,26 +1324,39 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
             evidence: ev_msk,
             // Inside the OQPSK ramp both labels are guesses. A rect-pulse OQPSK with a constant
             // envelope is otherwise as close to MSK as the classifier can see.
-            confirmed: agree && oq <= 0.0 && !carrier_dwell && !aof_h_off_half,
+            confirmed: agree && oq <= 0.0 && !carrier_dwell && !aof_h_off_half && !rect_clock_pair,
         });
         let mut ev2 = ev;
         ev2.push("the envelope is not constant: OQPSK cannot be excluded".into());
+        if rect_clock_pair {
+            ev2.push(rect_ev);
+        }
         c.push(Cand {
             class: SignalClass::Psk,
             label: "MSK/OQPSK-like".into(),
             support: (base * 0.8 * (1.0 - const_env).max(oq)).min(0.7),
             evidence: ev2,
             // The envelope tells OQPSK from MSK only at a good SNR.
-            confirmed: agree && oq >= 1.0 && f.snr_db >= 10.0,
+            confirmed: agree && oq >= 1.0 && f.snr_db >= 10.0 && !rect_clock_pair,
         });
     }
 
     // PSK / QAM from X^N.
     if let Some(x) = xn {
         let br_ok = x.br.is_some() || adp_conf >= 0.5;
-        // K-4 confirmation: ADP's clock (confidence ≥ 0.5) agrees with the X^N Br (or its
-        // double / half: OQPSK, MSK-like line spacing) within 1 %.
+        // K-4 confirmation: ADP's clock (confidence ≥ 0.5) agrees with the X^N Br, its double
+        // (OQPSK, MSK-like line spacing) or its half (X^N's sidelines at 2·Br: a QPSK at
+        // 300 Bd through multipath read at 600 Bd) within 1 %. Not with the half when X^N's Br
+        // has at most CLOCK_FEW_SPS samples per symbol: there ADP at half of it is a
+        // subharmonic lock (a rect BPSK at 2400 Bd sampled at 9600 Hz, 4 samples per symbol,
+        // read at 1200 Bd by the envelope detector), and either Br may be the wrong one.
+        let few_sps = |xb: f64| xb > 0.0 && f.sample_rate / xb <= CLOCK_FEW_SPS;
+        let adp_half = adp_conf >= 0.5
+            && adp_br
+                .zip(x.br)
+                .is_some_and(|(b, xb)| few_sps(xb) && ((b - 0.5 * xb) / (0.5 * xb)).abs() <= 0.01);
         let br_confirmed = adp_conf >= 0.5
+            && !adp_half
             && adp_br.is_some_and(|b| {
                 x.br.is_none_or(|xb| {
                     [xb, 2.0 * xb, 0.5 * xb]
@@ -1241,6 +1400,16 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 .and_then(|b| fsk_tone_lines(f, x, raw_aof_tones, b))
                 .is_some();
         let tone_damp = if tone_lines { 0.5 } else { 1.0 };
+        if adp_half {
+            unsettled.push(format!(
+                "ADP: Br {:.3} Bd is half of X^N's Br {:.3} Bd at {:.1} samples per symbol: a \
+                 subharmonic lock of a rect clock, or X^N's sidelines at twice the Br — the Br is \
+                 not settled",
+                adp_br.unwrap_or(0.0),
+                x.br.unwrap_or(0.0),
+                f.sample_rate / x.br.unwrap_or(1.0).max(1e-9)
+            ));
+        }
         if weak_env_clock {
             unsettled.push(format!(
                 "ADP: the clock is a weak envelope line (confidence {adp_conf:.2} < \
@@ -1298,6 +1467,13 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                         .into(),
                 );
             }
+            if fsk_pair_on_carrier {
+                ev.push(
+                    "AOF: two tones ≥ 0.9 Br apart, each dwelling half a symbol or longer, the \
+                     carrier on one of them or halfway between: an FSK-2's line, not a PSK carrier"
+                        .into(),
+                );
+            }
             ev.extend(unsettled.iter().cloned());
             c.push(Cand {
                 class: SignalClass::Psk,
@@ -1312,6 +1488,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 // without the hump's carrier leaves the carrier (and so the class) open.
                 confirmed: br_confirmed
                     && !fsk_grid_on_carrier
+                    && !fsk_pair_on_carrier
                     && !off_centre
                     && !pi4_ambiguous
                     && unsettled.is_empty(),
@@ -1328,7 +1505,7 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 label: "QAM".into(),
                 support: s.min(0.7),
                 evidence: ev,
-                confirmed: br_confirmed && unsettled.is_empty(),
+                confirmed: br_confirmed && unsettled.is_empty() && !fsk_pair_on_carrier,
             });
         }
     }
@@ -1696,6 +1873,17 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 adp_ev(&mut ev);
             }
         }
+        // A keyed carrier is no AM: its envelope drops to the floor (the mark tone of an FSK
+        // idling on mark that the automatic band isolated; with both tones in the band AOF's
+        // two tones already rule analog out).
+        let dropouts = f.dropout_share >= AM_DROPOUT_MAX;
+        if label == "Analog (AM)" && s > 0.0 && dropouts {
+            ev.push(format!(
+                "the envelope drops to the floor in {:.0} % of the short blocks: a keyed \
+                 carrier (the mark of an FSK whose space tone lies outside the band), not AM",
+                100.0 * f.dropout_share
+            ));
+        }
         if s > 0.0 {
             c.push(Cand {
                 class: SignalClass::Analog,
@@ -1703,8 +1891,8 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 support: s.min(0.6),
                 evidence: ev,
                 // Confirmed: a carrier with mirror-symmetric sidebands (AM) over at least
-                // AM_MIN_S; speech-like level changes alone are a guess.
-                confirmed: label == "Analog (AM)" && f.duration_s >= AM_MIN_S,
+                // AM_MIN_S that keeps its level; speech-like level changes alone are a guess.
+                confirmed: label == "Analog (AM)" && f.duration_s >= AM_MIN_S && !dropouts,
             });
         }
     }
@@ -2275,7 +2463,22 @@ fn parameters(class: SignalClass, f: &Features, t: &Tools) -> Parameters {
             if let Some(a) = aof {
                 p.tones = a.tones.clone();
                 p.spacing_hz = a.spacing;
-                p.shift_hz = a.tones.last().zip(a.tones.first()).map(|(h, l)| h - l);
+                // An FSK-2's tones as X^N's exact plain-spectrum lines when they match AOF's.
+                if class == SignalClass::Fsk2
+                    && a.tones.len() == 2
+                    && let Some((l1, l2)) = xn.and_then(|x| x.plain_fsk.or(x.fsk_like))
+                {
+                    let (l1, l2) = (l1.min(l2), l1.max(l2));
+                    let sh = a.tones[1] - a.tones[0];
+                    if sh > 0.0
+                        && (l1 - a.tones[0]).abs() <= TONE_LINE_SNAP * sh
+                        && (l2 - a.tones[1]).abs() <= TONE_LINE_SNAP * sh
+                    {
+                        p.tones = vec![l1, l2];
+                        p.spacing_hz = Some(l2 - l1);
+                    }
+                }
+                p.shift_hz = p.tones.last().zip(p.tones.first()).map(|(h, l)| h - l);
                 p.tone_count = Some(if class == SignalClass::Fsk2 {
                     2
                 } else {

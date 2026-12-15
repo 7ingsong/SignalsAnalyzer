@@ -33,6 +33,7 @@ fn feats() -> Features {
         centroid_spread: 0.0,
         chirp_share: 0.0,
         chirp_rate_hz_s: None,
+        dropout_share: 0.0,
     }
 }
 
@@ -85,6 +86,7 @@ fn xn(n_ary: Option<u32>, msk: bool) -> XnSummary {
         line_db: None,
         sides_db: None,
         hump_carrier: None,
+        pair_sinc_nulls: false,
         order_lines: Vec::new(),
         verdict: String::new(),
         seconds: 8.0,
@@ -2039,8 +2041,12 @@ fn multitone_grid_over_an_mfsk_is_not_confirmed() {
             "{r:?}"
         );
     }
-    // Two equal tones per symbol in parallel (k ≥ 1.5) stay confirmed.
-    for kc in [1.5, 2.0] {
+    // Below the bound 1.40: an MFSK through a weaker echo (1.36).
+    let r = multitone(1.36, 2);
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "kc 1.36: {r:?}");
+    // Two tones per symbol in parallel stay confirmed: equal (k ≥ 1.5), or 3 dB apart (1.44,
+    // read 1.42).
+    for kc in [1.42, 1.5, 2.0] {
         let r = multitone(kc, 2);
         assert!(r.confidence > GUESS_CAP, "kc {kc}: {r:?}");
     }
@@ -2093,5 +2099,204 @@ fn echo_mixed_inner_tones_off_the_lattice_confirm_no_mfsk() {
             .iter()
             .any(|e| e.contains("off its Br/2 lattice")),
         "{real:?}"
+    );
+}
+
+/// A feature vector with one strong line: 95 % of the power, nothing left above the floor.
+fn carrier_feats() -> Features {
+    let mut f = feats();
+    f.strongest_line_share = 0.95;
+    f.residual_snr_db = 1.0;
+    f.kurtosis = 1.0;
+    f.kurtosis_corrected = 1.0;
+    f
+}
+
+fn cw(f: &Features, t: &Tools) -> Ranked {
+    decide(f, t)
+        .0
+        .into_iter()
+        .find(|r| r.class == SignalClass::Cw)
+        .expect("a CW candidate")
+}
+
+/// K-4 follow-up: a CW is confirmed only with a steady envelope (one keyed tone of an FSK-2 at
+/// 0 dB reads 1.25) and no second AOF tone with ≥ 10 % of the blocks (an FSK idling on its
+/// mark); a second tone below that share changes nothing.
+#[test]
+fn cw_needs_a_steady_envelope_and_no_second_tone() {
+    let f = carrier_feats();
+    let r = cw(&f, &Tools::default());
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+    let mut keyed = carrier_feats();
+    keyed.kurtosis_corrected = 1.25;
+    let r = cw(&keyed, &Tools::default());
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(r.evidence.iter().any(|e| e.contains("not steady")), "{r:?}");
+    let two = |counts: Vec<usize>| Tools {
+        aof: Some(AofSummary {
+            counts,
+            ..aof(&[1800.0, 2650.0])
+        }),
+        ..Tools::default()
+    };
+    let r = cw(&f, &two(vec![850, 150]));
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence.iter().any(|e| e.contains("second tone")),
+        "{r:?}"
+    );
+    let r = cw(&f, &two(vec![950, 50]));
+    assert!(r.confidence > GUESS_CAP, "{r:?}");
+}
+
+/// K-4 follow-up: AM is confirmed only when its envelope does not drop to the floor (the mark
+/// tone of an FSK idling on mark, alone in the band, drops in 7–15 % of the blocks); with both
+/// tones in the band AOF's two tones leave no analog candidate at all.
+#[test]
+fn am_needs_a_steady_level_and_no_tone_switch() {
+    let mut f = feats();
+    f.snr_db = 10.0;
+    f.residual_snr_db = 10.0;
+    f.strongest_line_share = 0.39;
+    f.am_symmetry = 0.8;
+    let am = |f: &Features, t: &Tools| {
+        decide(f, t)
+            .0
+            .into_iter()
+            .find(|r| r.class == SignalClass::Analog)
+            .expect("an analog candidate")
+    };
+    assert!(am(&f, &Tools::default()).confidence > GUESS_CAP);
+    let mut d = f.clone();
+    d.dropout_share = 0.07;
+    let r = am(&d, &Tools::default());
+    assert!(r.confidence <= GUESS_CAP + 1e-9, "{r:?}");
+    assert!(
+        r.evidence.iter().any(|e| e.contains("drops to the floor")),
+        "{r:?}"
+    );
+    let switch = Tools {
+        aof: Some(AofSummary {
+            counts: vec![850, 150],
+            ..aof(&[1800.0, 2650.0])
+        }),
+        ..Tools::default()
+    };
+    let (ranked, _) = decide(&f, &switch);
+    assert!(
+        ranked.iter().all(|r| r.class != SignalClass::Analog),
+        "{ranked:?}"
+    );
+}
+
+/// K-4 follow-up: an X^N MSK pair on the clock lines 1·Br / 2·Br of z² at 4 samples per symbol
+/// (2400 Bd at 9600 Hz, carrier 1800 Hz) is a rect PSK's when AOF is good in fewer than 80 %
+/// of the blocks or the spectrum has a rect pulse's sinc nulls; an MSK (AOF good 95 %), or
+/// the same AOF at 20 samples per symbol, stays confirmed.
+#[test]
+fn msk_pair_on_rect_clock_lines_is_no_msk() {
+    let msk = |sr: f64, good: f64, nulls: bool| {
+        let mut f = feats();
+        f.sample_rate = sr;
+        let t = Tools {
+            adp: Some(adp(Some(2400.0), 1.0)),
+            aof: Some(AofSummary {
+                good_fraction: good,
+                ..aof(&[1200.0, 2400.0])
+            }),
+            harmonics: Some(XnSummary {
+                carrier: Some(1800.0),
+                msk_like: Some((1800.0, 2400.0, 1200.0, 2400.0)),
+                br: Some(2400.0),
+                pair_sinc_nulls: nulls,
+                ..xn(None, true)
+            }),
+            ..Tools::default()
+        };
+        decide(&f, &t)
+            .0
+            .into_iter()
+            .find(|r| r.class == SignalClass::Msk)
+            .expect("an MSK candidate")
+    };
+    let r = msk(9600.0, 0.95, false);
+    assert!(r.confidence > GUESS_CAP, "MSK: {r:?}");
+    for (good, nulls) in [(0.6, false), (0.95, true)] {
+        let r = msk(9600.0, good, nulls);
+        assert!(
+            r.confidence <= GUESS_CAP + 1e-9,
+            "good {good} nulls {nulls}: {r:?}"
+        );
+        assert!(r.evidence.iter().any(|e| e.contains("rect PSK")), "{r:?}");
+    }
+    let r = msk(48000.0, 0.6, false);
+    assert!(r.confidence > GUESS_CAP, "20 samples per symbol: {r:?}");
+}
+
+/// K-4 follow-up: at a few samples per symbol of X^N's Br (≤ 6) ADP at half of it is a
+/// subharmonic lock (rect BPSK 2400 Bd at 9600 Hz read at 1200 Bd): no PSK confirmation.
+/// With more samples per symbol ×½ still confirms (X^N's sidelines at twice the Br: a QPSK at
+/// 300 Bd through multipath read at 600 Bd by X^N, 300 Bd by ADP).
+#[test]
+fn adp_at_half_the_xn_br_leaves_the_br_unsettled() {
+    let half = Tools {
+        adp: Some(adp(Some(600.0), 1.0)),
+        ..qpsk_with(Vec::new())
+    };
+    let mut few = feats();
+    few.sample_rate = 4800.0;
+    assert_psk_guess(&few, &half, "half of X^N's Br");
+    assert_psk_confirmed(&feats(), &half, "ADP at ×½, 6.7 samples per symbol");
+}
+
+/// K-4 follow-up: two AOF tones ≥ 0.9 Br apart that each dwell for symbols, with X^N's carrier
+/// on one of them (X³ on the mark of an ITA-2) or halfway between (X² of an FSK idling on
+/// mark), are an FSK-2's line: no PSK confirmation, a confirmed FSK-2. Short-lived shoulder
+/// "tones" (a rect PSK's phase-step transients) change nothing.
+#[test]
+fn fsk_pair_with_the_xn_carrier_on_a_tone_is_no_psk() {
+    let mut f = feats();
+    f.kurtosis_corrected = 1.0;
+    let tools = |carrier: f64, runs: [f64; 2]| Tools {
+        adp: Some(adp(Some(75.0), 1.0)),
+        aof: Some(AofSummary {
+            tone_run_p90_s: runs.iter().map(|&r| Some(r)).collect(),
+            ..aof(&[1275.0, 1700.0])
+        }),
+        harmonics: Some(XnSummary {
+            carrier: Some(carrier),
+            br: Some(75.0),
+            ..xn(Some(3), false)
+        }),
+        ..Tools::default()
+    };
+    for carrier in [1275.0, 1487.5, 1700.0] {
+        let t = tools(carrier, [0.05, 0.04]);
+        let (ranked, _) = decide(&f, &t);
+        for r in ranked
+            .iter()
+            .filter(|r| matches!(r.class, SignalClass::Psk | SignalClass::Qam))
+        {
+            assert!(r.confidence <= GUESS_CAP + 1e-9, "carrier {carrier}: {r:?}");
+        }
+        assert_eq!(
+            ranked[0].class,
+            SignalClass::Fsk2,
+            "carrier {carrier}: {ranked:?}"
+        );
+        assert!(
+            ranked[0].confidence > GUESS_CAP,
+            "carrier {carrier}: {ranked:?}"
+        );
+    }
+    // Shoulder "tones" lasting a fraction of a symbol: the rule does not apply.
+    let (ranked, _) = decide(&f, &tools(1275.0, [0.002, 0.002]));
+    assert!(
+        ranked
+            .iter()
+            .filter(|r| r.class == SignalClass::Psk)
+            .all(|r| !r.evidence.iter().any(|e| e.contains("an FSK-2's line"))),
+        "{ranked:?}"
     );
 }

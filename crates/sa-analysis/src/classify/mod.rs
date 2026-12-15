@@ -273,6 +273,11 @@ pub struct XnSummary {
     /// which a channel tilt does not move ([`hump::hump_carrier`]), with the method and
     /// whether two edge levels agree; `None` if neither is clear.
     pub hump_carrier: Option<hump::Hump>,
+    /// K-4: with an MSK-like line pair, the plain spectrum has a rect pulse's sinc nulls at
+    /// exactly the pair's carrier ± its Br ([`hump::sinc_nulls_at`]; one may lie beyond 0 Hz or
+    /// the Nyquist frequency): a rect PSK at the symbol rate Br, not an MSK (nulls at
+    /// ±0.75·Br).
+    pub pair_sinc_nulls: bool,
     /// The significant lines of every order tried (H-4 candidates), most prominent first per
     /// order: what the other orders saw (K-4 uses them to check the chosen order).
     pub order_lines: Vec<XnLine>,
@@ -868,7 +873,14 @@ pub fn classify(
     let sp = features::spectrum_part(&frag, band, &stage(progress, 0.05, 0.1))?;
     let z = features::analytic(&frag, band, &stage(progress, 0.1, 0.15))?;
     let abw = (sp.active_band.1 - sp.active_band.0).max(sp.ps.df);
-    let env = features::envelope_part(&z, sr, abw, sp.noise_power, sp.snr_db);
+    let env = features::envelope_part(
+        &z,
+        sr,
+        abw,
+        (band.1 - band.0).abs(),
+        sp.noise_power,
+        sp.snr_db,
+    );
     drop(z);
     if env.kurtosis.is_nan() {
         warnings.push(
@@ -903,6 +915,7 @@ pub fn classify(
         centroid_spread: env.centroid_spread,
         chirp_share: env.chirp_share,
         chirp_rate_hz_s: env.chirp_rate_hz_s,
+        dropout_share: env.dropout_share,
     };
     timings.push(Timing {
         stage: "features",
@@ -987,6 +1000,9 @@ pub fn classify(
                     (Some(_), Some(fc), Some(b)) => hump::of_spectrum(&sp.ps, sp.floor_db, fc, b),
                     _ => None,
                 },
+                pair_sinc_nulls: a.msk_like.is_some_and(|p| {
+                    hump::sinc_nulls_of_spectrum(&sp.ps, sp.floor_db, p.carrier, p.br)
+                }),
                 order_lines: a
                     .orders
                     .iter()

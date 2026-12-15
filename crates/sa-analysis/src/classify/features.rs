@@ -110,7 +110,16 @@ pub struct Features {
     pub chirp_share: f64,
     /// Median sweep rate of those windows, Hz/s.
     pub chirp_rate_hz_s: Option<f64>,
+    /// K-4: share of the short blocks (about one over the band's width each, at least 1 ms)
+    /// whose power lies [`DROPOUT_DB`] or more under the median block's: the envelope drops
+    /// to the floor (a keyed carrier, the mark tone of an FSK whose space tone lies outside
+    /// the band). A carrier with AM keeps its level (A·(1 + m·x), m ≤ 1): 0.
+    pub dropout_share: f64,
 }
+
+/// [`Features::dropout_share`]: a block this many dB under the median block power is a dropout
+/// (a quarter of the envelope's median amplitude).
+pub const DROPOUT_DB: f64 = 12.0;
 
 fn percentile(v: &[f64], p: f64) -> f64 {
     if v.is_empty() {
@@ -395,6 +404,7 @@ pub(crate) struct EnvelopePart {
     pub centroid_spread: f64,
     pub chirp_share: f64,
     pub chirp_rate_hz_s: Option<f64>,
+    pub dropout_share: f64,
 }
 
 /// Block powers of `z` (blocks of `b` samples).
@@ -422,6 +432,7 @@ pub(crate) fn envelope_part(
     z: &[Complex32],
     sr: f64,
     active_bw: f64,
+    band_bw: f64,
     noise_power: f64,
     snr_db: f64,
 ) -> EnvelopePart {
@@ -527,7 +538,22 @@ pub(crate) fn envelope_part(
             chirp_rate = rate;
         }
     }
+    // Dropouts: blocks of about one over the band's width (the analytic signal's resolution),
+    // at least 1 ms, against the median block.
+    let db_len = ((sr / band_bw.max(1e-9)).round() as usize)
+        .max((1e-3 * sr).round() as usize)
+        .max(1)
+        .min((z.len() / 16).max(1));
+    let dp = block_power(z, db_len);
+    let dropout_share = if dp.len() >= 16 {
+        let med = median(&dp);
+        let lim = med * 10f64.powf(-DROPOUT_DB / 10.0);
+        dp.iter().filter(|&&x| x < lim).count() as f64 / dp.len() as f64
+    } else {
+        0.0
+    };
     EnvelopePart {
+        dropout_share,
         kurtosis,
         kurtosis_corrected,
         duty,
