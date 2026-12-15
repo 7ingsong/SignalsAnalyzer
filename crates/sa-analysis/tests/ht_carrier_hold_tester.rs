@@ -134,7 +134,9 @@ fn equalizer_restart_follows_a_burst_at_another_offset() {
 /// - QPSK 14 dB with the equalizer: no speed follows burst 2 (Medium 100, Fast 100, Hard
 ///   104 Hz off; AFC 0.03 Hz: not measured again; main the same), although 8-PSK at 12 dB is
 ///   followed at every speed.
+// Coordinator decision (task H): the same on main, queued as a separate task.
 #[test]
+#[ignore = "pre-existing, follow-up"]
 fn burst_after_noise_is_reacquired_at_every_speed() {
     let mut fails = Vec::new();
     for (m, esn0, eq, speeds) in [

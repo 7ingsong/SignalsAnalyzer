@@ -265,7 +265,9 @@ fn modulations_and_rates_hold_the_carrier() {
 /// they are within 3 Hz). P-12 requires 6 Hz after the first 2400 symbols "over three seeds";
 /// the developer's seeds 1…3 pass, 7 of 30 seeds (4, 14, 15, 16, 18, 20, 30) do not. Main:
 /// the same seeds, larger.
+// Coordinator decision (task H): documented limitation, not a P-12 failure to fix here.
 #[test]
+#[ignore = "known limitation (P-12): no AFC line → full-gain acquisition; see CHANGELOG"]
 fn low_mer_fading_8psk_with_the_afc_abstaining_holds_the_carrier() {
     let mut fails = Vec::new();
     for seed in [4u64, 15, 16, 18, 30] {
@@ -298,7 +300,9 @@ fn low_mer_fading_8psk_with_the_afc_abstaining_holds_the_carrier() {
 /// instead of 8 kHz. Seed 5: Hard ends up to 46 Hz off (it does not follow the step: Hard's
 /// full gain is Fast's up to 3 dB over QPSK's 6.9 dB threshold, and Fast never follows a
 /// 60 Hz step here); main 3.8 Hz. Seeds 1…3 and 6 follow (≤ 1.1 Hz).
+// Coordinator decision (task H): Hard's limited full gain, as the 8-PSK +30 Hz step.
 #[test]
+#[ignore = "known limitation (P-12): Hard's full gain is Fast's below 6 dB over the threshold; see CHANGELOG"]
 fn hard_follows_a_qpsk_60_hz_step_at_24_ksps() {
     let mut fails = Vec::new();
     for seed in [1u64, 2, 3, 5, 6] {

@@ -1420,6 +1420,8 @@ pub struct SymbolSync {
     /// The decisions are reliable from this S/N on (dB, task H): `20·log10(3/d_min)` or the
     /// constellation's noise baseline + 3 dB, the larger.
     ki_snr_db: f64,
+    /// `ki_snr_db` of Slow / Medium: π/4-DQPSK QPSK's level, otherwise the same.
+    ki_snr_db_slow: f64,
     /// The carrier has been locked since the last reset / equalizer restart (#27: the
     /// unlocked leak never acts during an acquisition).
     locked_once: bool,
@@ -1499,7 +1501,20 @@ impl SymbolSync {
         let eq = (p.eq.enabled && p.eq_unavailable().is_none())
             .then(|| Equalizer::new(p.eq.taps, p.eq.mu, &c));
         let (lock_base, base_mer) = noise_baseline(&c);
-        let ki_snr_db = (20.0 * (3.0 / f64::from(c.min_distance())).log10()).max(base_mer + 3.0);
+        let level = |c: &Constellation, base_mer: f64| {
+            (20.0 * (3.0 / f64::from(c.min_distance())).log10()).max(base_mer + 3.0)
+        };
+        let ki_snr_db = level(&c, base_mer);
+        // π/4-DQPSK is decided on the 8 PSK points, but each symbol is one of the 4 of its
+        // set: Slow / Medium use QPSK's level (a 20 Hz/s drift at 4800 Bd, Es/N0 11 dB, is
+        // followed as before task H); Fast / Hard keep 8-PSK's (their wider loops wander on a
+        // fading π/4-DQPSK with QPSK's).
+        let ki_snr_db_slow = if c.kind() == ConstellationKind::Pi4Dqpsk {
+            let q = Constellation::new(ConstellationKind::Psk, 4);
+            level(&q, noise_baseline(&q).1)
+        } else {
+            ki_snr_db
+        };
         let mut s = SymbolSync {
             p: *p,
             c,
@@ -1532,6 +1547,7 @@ impl SymbolSync {
             unlocked_run: 0,
             snr_mom: (Ema::new(KI_SNR_SYMBOLS), Ema::new(KI_SNR_SYMBOLS)),
             ki_snr_db,
+            ki_snr_db_slow,
             locked_once: false,
             cap_from: None,
             acq_from: 0,
@@ -1779,7 +1795,11 @@ impl SymbolSync {
         };
         let mid = s.carrier_ki_full(ki, self.p.br);
         let cap = s.carrier_ki_at(mid, self.p.br);
-        let x = (self.symbol_snr_db() - self.ki_snr_db) / KI_SNR_BLEND_DB;
+        let thr = match s {
+            PllSpeed::Slow | PllSpeed::Medium => self.ki_snr_db_slow,
+            PllSpeed::Fast | PllSpeed::Hard => self.ki_snr_db,
+        };
+        let x = (self.symbol_snr_db() - thr) / KI_SNR_BLEND_DB;
         if x >= 1.0 {
             mid * (ki / mid).powf((x - 1.0).min(1.0))
         } else {

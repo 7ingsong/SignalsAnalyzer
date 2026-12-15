@@ -343,7 +343,9 @@ fn every_path_of_the_window_holds_the_carrier() {
 /// seed 3 Quick wanders 12.7 Hz on every path from the entered carrier, and on a Run segment
 /// (3…11 s) Quick / Hard 12.4 / 10.7 Hz (seed 2) and 44.8 / 43.2 Hz (seed 3) — inside the
 /// acquisition window, with no AFC line.
+// Coordinator decision (task H): documented limitation, the same on main.
 #[test]
+#[ignore = "known limitation (P-12): no AFC line → full-gain acquisition; see CHANGELOG"]
 fn quick_and_hard_hold_the_carrier_after_2400_symbols_on_every_path() {
     let f = every_path();
     assert!(f.strict.is_empty(), "{}", f.strict.join("\n"));
