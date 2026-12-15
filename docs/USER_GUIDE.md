@@ -1647,7 +1647,7 @@ Br/2: h within 0.1 of ½ with an ADP clock other than Envelope (MFSK or Square),
 Envelope clock, again with no dominant tone at the carrier and the −3 dB width explained);
 MSK/OQPSK-like needs the pair with ADP's Br and a clearly varying envelope at
 10 dB or more; for CP-OFDM, ADP for OFDM rates the
-triangle reliable; for multitone, a confident multitone grid, or ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
+triangle reliable; for multitone, a confident multitone grid with two or more tones per symbol and a varying envelope (one tone at a time is an MFSK, also through an echo), or ADP clocks the comb's keying on the envelope (≥ 0.5); for pulsed,
 an ADP PRF with gating in the envelope, or linear sweeps; for CW, X^N's "only a tone" or one
 line with nearly all the power; for analog, AM sidebands mirrored about the carrier on at least 0.5 s; for
 noise, an in-band SNR below 1 dB. Noise-like never gets more than 0.45. Below 0.3 the answer

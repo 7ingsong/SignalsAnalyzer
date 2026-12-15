@@ -1975,3 +1975,103 @@ fn confident_multitone_grid_confirms_parallel_multitone() {
         );
     }
 }
+
+/// A confident Multitone grid over an MFSK (one tone per symbol, or the previous symbol's echo
+/// as the second tone: a nearly constant envelope) is no confirmed "Parallel multitone".
+#[test]
+fn multitone_grid_over_an_mfsk_is_not_confirmed() {
+    use crate::classify::MultitoneSummary;
+    use crate::multitone::Verdict;
+    let tools = |k_median: usize| Tools {
+        multitone: Some(MultitoneSummary {
+            verdict: Verdict::Grid,
+            confident: true,
+            confidence: 1.0,
+            br: 300.0,
+            spacing_hz: 300.0,
+            positions: 4,
+            tones_hz: Some((1962.0, 2862.0)),
+            k_median,
+            k_constant: None,
+            contrast_db: 27.0,
+            seconds: 4.0,
+        }),
+        ..Tools::default()
+    };
+    let multitone = |kc: f64, k_median: usize| {
+        let mut f = feats();
+        f.kurtosis = kc;
+        f.kurtosis_corrected = kc;
+        let (ranked, _) = decide(&f, &tools(k_median));
+        ranked
+            .into_iter()
+            .find(|r| r.class == SignalClass::Multitone)
+            .unwrap()
+    };
+    // MFSK-4 through an echo (k 1.33, two tones per symbol), and an MFSK-8 (one tone).
+    for (kc, k) in [(1.33, 2), (1.12, 2), (1.6, 1)] {
+        let r = multitone(kc, k);
+        assert!(r.confidence <= GUESS_CAP + 1e-9, "kc {kc} k {k}: {r:?}");
+        assert!(
+            r.evidence
+                .iter()
+                .any(|e| e.contains("grid is not confirmed")),
+            "{r:?}"
+        );
+    }
+    // Two equal tones per symbol in parallel (k ≥ 1.5) stay confirmed.
+    for kc in [1.5, 2.0] {
+        let r = multitone(kc, 2);
+        assert!(r.confidence > GUESS_CAP, "kc {kc}: {r:?}");
+    }
+}
+
+/// An FSK-2 with h = 1 through an echo about a symbol long: AOF adds the two tones mixed as
+/// inner "tones" (Br/3 from the outer ones), X^N keeps the integer-index line pair on the
+/// outer tones. That is no confirmed MFSK-4; an MFSK-4 with h = 1 (inner tones on the Br/2
+/// lattice) still is.
+#[test]
+fn echo_mixed_inner_tones_off_the_lattice_confirm_no_mfsk() {
+    let tools = |tones: &[f64], spacing: f64| Tools {
+        adp: Some(adp(Some(300.0), 1.0)),
+        aof: Some(AofSummary {
+            spacing: Some(spacing),
+            ..aof(tones)
+        }),
+        harmonics: Some(XnSummary {
+            fsk_like: Some((tones[0], tones[tones.len() - 1])),
+            carrier: None,
+            confidence: None,
+            br: None,
+            ..xn(None, false)
+        }),
+        ..Tools::default()
+    };
+    let mut f = feats();
+    f.kurtosis = 1.0;
+    f.kurtosis_corrected = 1.0;
+    let mfsk = |t: &Tools| {
+        let (ranked, _) = decide(&f, t);
+        ranked
+            .into_iter()
+            .find(|r| r.class == SignalClass::Mfsk)
+            .unwrap()
+    };
+    let echo = mfsk(&tools(&[4684.4, 4782.2, 4887.4, 4982.4], 99.6));
+    assert!(echo.confidence <= GUESS_CAP + 1e-9, "{echo:?}");
+    assert!(
+        echo.evidence
+            .iter()
+            .any(|e| e.contains("off its Br/2 lattice")),
+        "{echo:?}"
+    );
+    let real = mfsk(&tools(&[4684.0, 4984.0, 5284.0, 5584.0], 300.0));
+    assert!(real.confidence > GUESS_CAP, "{real:?}");
+    assert!(
+        !real
+            .evidence
+            .iter()
+            .any(|e| e.contains("off its Br/2 lattice")),
+        "{real:?}"
+    );
+}
