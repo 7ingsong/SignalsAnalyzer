@@ -230,7 +230,11 @@ impl MultitoneWin {
             let side = 280.0;
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - side).max(200.0);
-                ui.allocate_ui(egui::vec2(w, h), |ui| self.matrix(ui, &r, h - 30.0));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.matrix(ui, &r, h - 30.0),
+                );
                 ui.vertical(|ui| {
                     ui.set_width(side - 10.0);
                     histograms(ui, self.id, &r, h);

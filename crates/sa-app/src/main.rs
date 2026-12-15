@@ -333,10 +333,11 @@ fn main() -> eframe::Result {
             "vmw" => app::StartupOpen::Vmw,
             "bits" => app::StartupOpen::Bits,
             "ofdm" => app::StartupOpen::Ofdm,
+            "multitone" | "mt" => app::StartupOpen::Multitone,
             _ => {
                 eprintln!(
                     "unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics, \
-                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm)"
+                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone)"
                 );
                 std::process::exit(2);
             }
