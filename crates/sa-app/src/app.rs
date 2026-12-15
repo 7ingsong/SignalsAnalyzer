@@ -39,6 +39,8 @@ mod hz_save_tests;
 #[cfg(test)]
 mod info_default_tests;
 #[cfg(test)]
+mod isd_e_tester_tests;
+#[cfg(test)]
 mod k5_tests;
 #[cfg(test)]
 mod k5t_tests;
