@@ -137,7 +137,8 @@ struct Args {
     #[arg(long = "op-arg", value_name = "KEY=VALUE")]
     op_args: Vec<String>,
     /// Screenshot mode: open a window on the target document (the --op result, or the first
-    /// file): spectrum, wf, acf, ccf, phaseplane, harmonics. Repeatable.
+    /// file): spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits,
+    /// ofdm, multitone (mt). Repeatable.
     #[arg(long = "open", value_name = "WINDOW")]
     open: Vec<String>,
     /// Screenshot mode: run a measurement on the target document: freq (Measurement of
@@ -333,10 +334,11 @@ fn main() -> eframe::Result {
             "vmw" => app::StartupOpen::Vmw,
             "bits" => app::StartupOpen::Bits,
             "ofdm" => app::StartupOpen::Ofdm,
+            "multitone" | "mt" => app::StartupOpen::Multitone,
             _ => {
                 eprintln!(
                     "unknown window '{o}' (spectrum, wf, acf, ccf, phaseplane, harmonics, \
-                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm)"
+                     wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone)"
                 );
                 std::process::exit(2);
             }
