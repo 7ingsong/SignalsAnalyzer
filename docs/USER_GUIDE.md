@@ -1491,6 +1491,18 @@ tabs:
     level scale, or Zoom: full reset, shows the whole 60 dB again. The level zoom stays while
     stepping or playing the symbols, and is reset by an analysis over other bins (another
     LU), as the channel zoom is.
+  * **Symbols on another grid**: a part of the record whose tones lie between the channel
+    bins (for example the odd-tone end section of an HF modem, on another frequency grid than
+    its data symbols) would leak into every bin and look like noise. Such a symbol (at least
+    0.2 bin off the channel grid by its cyclic prefix) is shown on its own grid instead, its FFT
+    window placed at its own cyclic prefix (such a section may be timed differently), and a
+    yellow note next to the title gives the shift used and its distance from the channels
+    (`own grid: shift 0.89 Hz, -16.36 Hz off the channels`). The bin numbers stay; the
+    constellations and the matrix still use the channel grid. `sa ofdm channels --symbol K`
+    prints the same spectrum. The test is strict, so that a data symbol never switches by
+    chance: with a short cyclic prefix or a weak signal some symbols of such a section stay
+    on the channel grid (LG = LU/16: about a quarter at 10 dB SNR, half at 6 dB; LG = LU/8:
+    about a quarter at 3 dB; any guard interval below about 2 dB).
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current

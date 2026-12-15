@@ -260,7 +260,7 @@ fn the_label_shows_the_level_of_the_selected_bin() {
     assert!((-20.0..=0.0).contains(&db), "{l}");
     // The level is the bar's: the strongest stored bin reads 0.0 dB.
     let a = h.w.ch.clone().unwrap();
-    let (_, spec) = h.w.spec_cache.clone().unwrap();
+    let spec = h.w.spec_cache.clone().unwrap().1.db;
     let (lo, hi) = spectrum_bins(&a);
     let bin0 = -((a.params.lu / 2) as i64);
     let best = (lo..=hi)
