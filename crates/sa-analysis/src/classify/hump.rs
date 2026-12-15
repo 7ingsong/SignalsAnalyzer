@@ -19,6 +19,11 @@ use serde::Serialize;
 pub const EDGE_STEEP: f64 = 2.5;
 /// Null test: both nulls at least this deep (dB) under the median of their search window.
 pub const NULL_DEPTH_DB: f64 = 5.0;
+/// A lone sinc null (the other one beyond 0 Hz or the Nyquist frequency) counts only within
+/// this (× Br) of the line ± Br: a rect pulse's first null is exactly Br from its carrier
+/// (the classifier's bins and the Br/32 smoothing put it within 0.02·Br), an MSK's (bit
+/// rate Br) at 0.75·Br and 1.25·Br, 0.25·Br away.
+pub const LONE_NULL_TOL_BR: f64 = 0.06;
 /// The hump must stand at least this far (dB) above the floor.
 const MIN_DYN_DB: f64 = 5.0;
 /// [`Hump::firm`]: the edge midpoints at a quarter and at half of the height agree within
@@ -97,38 +102,10 @@ pub fn hump_carrier(
     line: f64,
     br: f64,
 ) -> Option<Hump> {
-    if db.len() < 8 || !(df > 0.0 && br > 0.0 && line.is_finite() && floor_db.is_finite()) {
-        return None;
-    }
-    // Smooth over Br/32 (linear power) so that single bins do not decide.
-    let k = ((br / 32.0 / df).round() as usize).max(1);
-    let lin: Vec<f64> = db.iter().map(|d| 10f64.powf(d / 10.0)).collect();
-    let mut acc = vec![0.0; lin.len() + 1];
-    for (i, v) in lin.iter().enumerate() {
-        acc[i + 1] = acc[i] + v;
-    }
-    let sm: Vec<f64> = (0..lin.len())
-        .map(|i| {
-            let a = i.saturating_sub(k / 2);
-            let b = (i + k / 2 + 1).min(lin.len());
-            10.0 * ((acc[b] - acc[a]) / (b - a) as f64).max(1e-30).log10()
-        })
-        .collect();
+    let sm = smoothed(db, df, br, line, floor_db)?;
     let s = Spec { f0, df, db: &sm };
-    let (r0, r1) = s.range();
-    let (lo, hi) = (lo.max(r0), hi.min(r1));
-    let step = br / 256.0;
-    let grid = |a: f64, b: f64| {
-        let n = ((b - a) / step).ceil().max(1.0) as usize;
-        (0..=n).map(move |i| a + (b - a) * i as f64 / n as f64)
-    };
-    let peak = grid((line - br).max(lo), (line + br).min(hi))
-        .filter_map(|f| s.at(f))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let dynr = peak - floor_db;
-    if dynr.is_nan() || dynr < MIN_DYN_DB {
-        return None;
-    }
+    let (lo, hi) = usable(&s, (lo, hi));
+    let dynr = dynamic_range(&s, (lo, hi), line, br, floor_db)?;
     if let Some(c) = edges(&s, (lo, hi), line, br, floor_db, dynr, 0.25, true) {
         let half = edges(&s, (lo, hi), line, br, floor_db, dynr, 0.5, false);
         return Some(Hump {
@@ -142,6 +119,108 @@ pub fn hump_carrier(
         method: HumpMethod::Nulls,
         firm: false,
     })
+}
+
+/// The spectrum smoothed over Br/32 (linear power) so that single bins do not decide; `None`
+/// for unusable input.
+fn smoothed(db: &[f64], df: f64, br: f64, line: f64, floor_db: f64) -> Option<Vec<f64>> {
+    if db.len() < 8 || !(df > 0.0 && br > 0.0 && line.is_finite() && floor_db.is_finite()) {
+        return None;
+    }
+    let k = ((br / 32.0 / df).round() as usize).max(1);
+    let lin: Vec<f64> = db.iter().map(|d| 10f64.powf(d / 10.0)).collect();
+    let mut acc = vec![0.0; lin.len() + 1];
+    for (i, v) in lin.iter().enumerate() {
+        acc[i + 1] = acc[i] + v;
+    }
+    Some(
+        (0..lin.len())
+            .map(|i| {
+                let a = i.saturating_sub(k / 2);
+                let b = (i + k / 2 + 1).min(lin.len());
+                10.0 * ((acc[b] - acc[a]) / (b - a) as f64).max(1e-30).log10()
+            })
+            .collect(),
+    )
+}
+
+/// The usable frequencies inside the spectrum's range.
+fn usable(s: &Spec<'_>, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let (r0, r1) = s.range();
+    (lo.max(r0), hi.min(r1))
+}
+
+/// The hump's peak within ±Br of the line over the floor, dB (`None` below [`MIN_DYN_DB`]).
+fn dynamic_range(
+    s: &Spec<'_>,
+    (lo, hi): (f64, f64),
+    line: f64,
+    br: f64,
+    floor_db: f64,
+) -> Option<f64> {
+    let step = br / 256.0;
+    let (a, b) = ((line - br).max(lo), (line + br).min(hi));
+    let n = ((b - a) / step).ceil().max(1.0) as usize;
+    let peak = (0..=n)
+        .map(|i| a + (b - a) * i as f64 / n as f64)
+        .filter_map(|f| s.at(f))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let dynr = peak - floor_db;
+    (!dynr.is_nan() && dynr >= MIN_DYN_DB).then_some(dynr)
+}
+
+/// K-4: a rect pulse's sinc nulls at exactly `line ± br` (each within [`LONE_NULL_TOL_BR`]),
+/// one of them possibly beyond the usable range (0 Hz, the Nyquist frequency) but at least one
+/// seen. An MSK of bit rate `br` has its nulls at ±0.75·Br and ±1.25·Br: a rect PSK at the
+/// symbol rate `br` whose clock lines in `z²` (`k·Br` at a few samples per symbol) mimic an
+/// MSK's X² pair `2·Fc ± Br/2` is told from the MSK this way. Arguments as [`hump_carrier`].
+pub fn sinc_nulls_at(
+    f0: f64,
+    df: f64,
+    db: &[f64],
+    floor_db: f64,
+    (lo, hi): (f64, f64),
+    line: f64,
+    br: f64,
+) -> bool {
+    let Some(sm) = smoothed(db, df, br, line, floor_db) else {
+        return false;
+    };
+    let s = Spec { f0, df, db: &sm };
+    let (lo, hi) = usable(&s, (lo, hi));
+    if dynamic_range(&s, (lo, hi), line, br, floor_db).is_none() {
+        return false;
+    }
+    let at = |side: f64| match null_side(&s, (lo, hi), line, br, side) {
+        NullSide::Beyond => Some(false),
+        NullSide::Found(f) => {
+            ((f - (line + side * br)).abs() <= LONE_NULL_TOL_BR * br).then_some(true)
+        }
+        NullSide::Missing => None,
+    };
+    match (at(-1.0), at(1.0)) {
+        (Some(a), Some(b)) => a || b,
+        _ => false,
+    }
+}
+
+/// [`sinc_nulls_at`] on the classifier's averaged spectrum.
+pub(crate) fn sinc_nulls_of_spectrum(
+    ps: &PowerSpectrum,
+    floor_db: f64,
+    line: f64,
+    br: f64,
+) -> bool {
+    let db: Vec<f64> = ps.db.iter().map(|&d| f64::from(d)).collect();
+    sinc_nulls_at(
+        ps.f0,
+        ps.df,
+        &db,
+        floor_db,
+        usable_of(ps, db.len()),
+        line,
+        br,
+    )
 }
 
 /// Midpoint of the edges at `frac` of the dynamic range above the floor; with `steep`, only
@@ -189,46 +268,94 @@ fn edges(
     Some(0.5 * (e[0] + e[1]))
 }
 
-/// Midpoint of the deepest points 0.7–1.3 Br on each side of the line, if both are nulls
-/// (inside the window and [`NULL_DEPTH_DB`] under its median).
-fn nulls(s: &Spec<'_>, (lo, hi): (f64, f64), line: f64, br: f64) -> Option<f64> {
-    let mut m = [0.0; 2];
-    for (j, side) in [-1.0, 1.0].into_iter().enumerate() {
-        let pts: Vec<(f64, f64)> = (0..=120)
-            .map(|i| line + side * br * (0.7 + 0.6 * i as f64 / 120.0))
-            .filter(|f| *f >= lo && *f <= hi)
-            .filter_map(|f| s.at(f).map(|v| (f, v)))
-            .collect();
-        if pts.len() < 40 {
-            return None;
-        }
-        let (i, &(f, v)) = pts
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))?;
-        if i == 0 || i == pts.len() - 1 {
-            return None;
-        }
-        let mut lv: Vec<f64> = pts.iter().map(|p| p.1).collect();
-        lv.sort_by(f64::total_cmp);
-        if lv[lv.len() / 2] - v < NULL_DEPTH_DB {
-            return None;
-        }
-        m[j] = f;
+/// What the null search found on one side of the line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NullSide {
+    /// The expected null `line ± br` lies outside the usable range (beyond 0 Hz or the
+    /// Nyquist frequency): it cannot be seen.
+    Beyond,
+    /// The deepest point 0.7–1.3 Br from the line, a null (inside the window and
+    /// [`NULL_DEPTH_DB`] under its median).
+    Found(f64),
+    /// No null on a side that should show one.
+    Missing,
+}
+
+/// [`NullSide`] of the side `side` (−1 below the line, +1 above).
+fn null_side(s: &Spec<'_>, (lo, hi): (f64, f64), line: f64, br: f64, side: f64) -> NullSide {
+    let expected = line + side * br;
+    if expected < lo || expected > hi {
+        return NullSide::Beyond;
     }
-    Some(0.5 * (m[0] + m[1]))
+    let pts: Vec<(f64, f64)> = (0..=120)
+        .map(|i| line + side * br * (0.7 + 0.6 * i as f64 / 120.0))
+        .filter(|f| *f >= lo && *f <= hi)
+        .filter_map(|f| s.at(f).map(|v| (f, v)))
+        .collect();
+    if pts.len() < 40 {
+        return NullSide::Missing;
+    }
+    let Some((i, &(f, v))) = pts
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+    else {
+        return NullSide::Missing;
+    };
+    if i == 0 || i == pts.len() - 1 {
+        return NullSide::Missing;
+    }
+    let mut lv: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    lv.sort_by(f64::total_cmp);
+    if lv[lv.len() / 2] - v < NULL_DEPTH_DB {
+        return NullSide::Missing;
+    }
+    NullSide::Found(f)
+}
+
+/// Midpoint of the deepest points 0.7–1.3 Br on each side of the line, if both are nulls
+/// (inside the window and [`NULL_DEPTH_DB`] under its median). K-4: when one side's null
+/// (`line ∓ br`) lies beyond the usable range (0 Hz, the Nyquist frequency: a rect PSK at a
+/// few samples per symbol with its carrier near the band's edge), the other null alone gives
+/// the carrier (`null ∓ br`) when it is within [`LONE_NULL_TOL_BR`] of `line ± br` — a lone
+/// null only ever agrees with the line, so it is rect evidence, never a carrier elsewhere.
+fn nulls(s: &Spec<'_>, (lo, hi): (f64, f64), line: f64, br: f64) -> Option<f64> {
+    let below = null_side(s, (lo, hi), line, br, -1.0);
+    let above = null_side(s, (lo, hi), line, br, 1.0);
+    let lone = |f: f64, side: f64| {
+        ((f - (line + side * br)).abs() <= LONE_NULL_TOL_BR * br).then_some(f - side * br)
+    };
+    match (below, above) {
+        (NullSide::Found(a), NullSide::Found(b)) => Some(0.5 * (a + b)),
+        (NullSide::Beyond, NullSide::Found(b)) => lone(b, 1.0),
+        (NullSide::Found(a), NullSide::Beyond) => lone(a, -1.0),
+        _ => None,
+    }
+}
+
+/// The usable frequencies of the classifier's averaged spectrum (`n` bins): away from 0 Hz
+/// and sr/2 for a real signal.
+fn usable_of(ps: &PowerSpectrum, n: usize) -> (f64, f64) {
+    let guard = ps.edge_guard_hz();
+    let last = ps.f0 + (n.saturating_sub(1)) as f64 * ps.df;
+    match ps.kind {
+        sa_core::SignalKind::Real => (guard, ps.sample_rate / 2.0 - guard),
+        sa_core::SignalKind::Complex => (ps.f0, last),
+    }
 }
 
 /// [`hump_carrier`] on the classifier's averaged spectrum.
 pub(crate) fn of_spectrum(ps: &PowerSpectrum, floor_db: f64, line: f64, br: f64) -> Option<Hump> {
     let db: Vec<f64> = ps.db.iter().map(|&d| f64::from(d)).collect();
-    let guard = ps.edge_guard_hz();
-    let last = ps.f0 + (db.len().saturating_sub(1)) as f64 * ps.df;
-    let usable = match ps.kind {
-        sa_core::SignalKind::Real => (guard, ps.sample_rate / 2.0 - guard),
-        sa_core::SignalKind::Complex => (ps.f0, last),
-    };
-    hump_carrier(ps.f0, ps.df, &db, floor_db, usable, line, br)
+    hump_carrier(
+        ps.f0,
+        ps.df,
+        &db,
+        floor_db,
+        usable_of(ps, db.len()),
+        line,
+        br,
+    )
 }
 
 #[cfg(test)]
@@ -309,6 +436,71 @@ mod tests {
                 "tilt {tilt}: {h:?}"
             );
         }
+    }
+
+    /// K-4: a rect pulse near a band edge (a few samples per symbol) has one null beyond 0 Hz
+    /// or the Nyquist frequency: the other null alone gives the carrier when it sits at
+    /// exactly `line ± br`, and nothing when it does not.
+    #[test]
+    fn a_lone_null_gives_the_carrier_when_the_other_is_beyond_the_band() {
+        for (fc, br) in [(7000.0, 2400.0), (1000.0, 1200.0)] {
+            let db = sinc2(fc, br, 30.0, 0.0);
+            let h = hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), fc, br);
+            assert!(
+                h.is_some_and(
+                    |h| h.method == HumpMethod::Nulls && (h.carrier - fc).abs() <= 0.01 * br
+                ),
+                "fc {fc} br {br}: {h:?}"
+            );
+            // The line 0.1·Br off: the lone null disagrees with it, no carrier.
+            let off = fc + if fc > 4000.0 { -0.1 } else { 0.1 } * br;
+            assert_eq!(
+                hump_carrier(0.0, DF, &db, 0.0, (50.0, 7950.0), off, br),
+                None,
+                "fc {fc} br {br} line {off}"
+            );
+        }
+    }
+
+    /// K-4: `sinc_nulls_at` holds for a rect pulse's sinc² (both nulls, or one beyond the
+    /// band), not for an MSK of the same bit rate (nulls at 0.75·Br / 1.25·Br) or a
+    /// raised-cosine hump (no nulls).
+    #[test]
+    fn sinc_nulls_at_tells_a_rect_pulse_from_an_msk() {
+        let band = (50.0, 7950.0);
+        assert!(sinc_nulls_at(
+            0.0,
+            DF,
+            &sinc2(3000.0, 1200.0, 30.0, 0.0),
+            0.0,
+            band,
+            3000.0,
+            1200.0
+        ));
+        assert!(sinc_nulls_at(
+            0.0,
+            DF,
+            &sinc2(7000.0, 2400.0, 30.0, 0.0),
+            0.0,
+            band,
+            7000.0,
+            2400.0
+        ));
+        let msk: Vec<f64> = (0..N)
+            .map(|k| {
+                let u = (k as f64 * DF - 3000.0) / 1200.0;
+                let d = 1.0 - 16.0 * u * u;
+                let g = if d.abs() < 1e-6 {
+                    (std::f64::consts::PI / 4.0).powi(2)
+                } else {
+                    ((2.0 * std::f64::consts::PI * u).cos() / d).powi(2)
+                };
+                10.0 * (1.0 + 1e3 * g).log10()
+            })
+            .collect();
+        assert!(!sinc_nulls_at(0.0, DF, &msk, 0.0, band, 3000.0, 1200.0));
+        let rcos = rc(3000.0, 1200.0, 0.35, 30.0, 0.0);
+        assert!(!sinc_nulls_at(0.0, DF, &rcos, 0.0, band, 3000.0, 1200.0));
     }
 
     /// A sloping hump without steep edges or deep nulls (a rect pulse whose nulls the noise

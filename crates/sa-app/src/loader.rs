@@ -1065,7 +1065,13 @@ pub fn run_demod(
         }
     };
     let r = match &corrected {
-        Some(ses) => ses.demodulate_corrected(&params, &progress, &mut on_track),
+        // Only the demodulated part (the selection, or the segment of Run segment, P-43).
+        Some(ses) => ses.demodulate_corrected_in(
+            &params,
+            sa_analysis::phaseplane::demod_range(&signal, &sel),
+            &progress,
+            &mut on_track,
+        ),
         None => sa_analysis::phaseplane::demodulate_tracked(
             &signal,
             &sel,
@@ -1123,17 +1129,27 @@ pub fn run_pp_preview(
 }
 
 /// The quality curve of a PhasePlane window (P-44): the relative S/N of every block of the
-/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]).
+/// selection of document `doc` ([`sa_analysis::pp_quality::compute`]); with `session` (Corr-ON,
+/// P-55) of its corrected signal ([`sa_analysis::isd::IsdSession::quality_corrected_in`]).
 pub fn run_pp_quality(
     win: u64,
     doc: DocId,
     signal: Signal,
     sel: Selection,
     params: sa_analysis::pp_quality::QualityParams,
+    session: Option<Box<sa_analysis::isd::IsdSession>>,
     ctx: &JobContext,
 ) -> JobBody {
     let progress = job_progress(ctx, 1.0);
-    match sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress) {
+    // Corr-ON (P-55): the corrected signal of the selection, blocks in record samples.
+    let curve = match session {
+        Some(ses) => {
+            let range = sa_analysis::phaseplane::demod_range(&signal, &sel);
+            ses.quality_corrected_in(&params, range, &progress)
+        }
+        None => sa_analysis::pp_quality::compute(&signal, &sel, &params, &progress),
+    };
+    match curve {
         Ok(c) => Ok(Ok(JobResult::PpQuality {
             win,
             doc,
@@ -1306,10 +1322,15 @@ pub fn run_isd(
             Err(e) => return op_err("ISD corrector", e),
         },
     }
-    // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum.
+    // AM mode shows the envelope with the clock line, X^N mode the X^N spectrum; a session
+    // without a step (Reset) has no corrected signal to show (the live graph stays).
     let view = IsdView {
         after: ses.constellation(sa_analysis::isd::MAX_SHOWN),
-        spectrum: ses.mode_spectrum().ok().map(std::sync::Arc::new),
+        spectrum: if ses.history().is_empty() {
+            None
+        } else {
+            ses.mode_spectrum().ok().map(std::sync::Arc::new)
+        },
     };
     Ok(Ok(JobResult::Isd {
         win,
@@ -1342,7 +1363,12 @@ pub fn run_isd_output(
     // session's Br / Sc never replace them.
     let mut params = parent_params;
     params.set_carrier(Some(df), sa_core::ParamSource::Derived);
-    params.set_baud_rate(Some(p.br), sa_core::ParamSource::Derived);
+    // The output's own Br: its sample rate over 8 samples per symbol (the clock loop's
+    // measured rate, not the possibly tracked entered BR).
+    params.set_baud_rate(
+        Some(sr / sa_analysis::isd::OUTPUT_SPS),
+        sa_core::ParamSource::Derived,
+    );
     let op = OpRecord::new(
         OpKind::IsdCorrect.name(),
         json!({
