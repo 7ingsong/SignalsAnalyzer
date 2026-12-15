@@ -250,6 +250,12 @@ pub struct XnSummary {
     pub msk_like: Option<(f64, f64, f64, f64)>,
     /// FSK-like tones of the plain spectrum.
     pub fsk_like: Option<(f64, f64)>,
+    /// X^N's FSK pair of the plain spectrum whatever order it suggested: two strong comparable
+    /// lines that switch (an FSK with an integer index), never a line comb.
+    pub plain_fsk: Option<(f64, f64)>,
+    /// The plain spectrum has a line comb in the occupied band (periodic data: the probe
+    /// frames of a serial-tone modem).
+    pub plain_comb: bool,
     /// Only a tone.
     pub tone_only: bool,
     /// Br of the result, Bd.
@@ -263,14 +269,30 @@ pub struct XnSummary {
     pub line_db: Option<f64>,
     /// Prominence (dB) of `z^N` at the chosen line's sidelines `N·Fc − Br` and `N·Fc + Br`.
     pub sides_db: Option<(f64, f64)>,
-    /// n-Ary 4 with X^N's Br: the carrier of the hump from its steep edges or sinc nulls,
+    /// Any n-Ary with X^N's Br: the carrier of the hump from its steep edges or sinc nulls,
     /// which a channel tilt does not move ([`hump::hump_carrier`]), with the method and
     /// whether two edge levels agree; `None` if neither is clear.
     pub hump_carrier: Option<hump::Hump>,
+    /// The significant lines of every order tried (H-4 candidates), most prominent first per
+    /// order: what the other orders saw (K-4 uses them to check the chosen order).
+    pub order_lines: Vec<XnLine>,
     /// The tool's one-line verdict.
     pub verdict: String,
     /// Seconds analysed.
     pub seconds: f64,
+}
+
+/// A significant line of one X^N order ([`XnSummary::order_lines`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct XnLine {
+    /// Power N.
+    pub n: u32,
+    /// Implied carrier `f/N`, Hz.
+    pub carrier: f64,
+    /// Prominence over the local floor, dB.
+    pub prominence_db: f64,
+    /// A clear line (Measurement of Freq status Ok, SNR above the significance margin).
+    pub clear: bool,
 }
 
 /// AOF summary (A-1…A-3).
@@ -290,6 +312,19 @@ pub struct AofSummary {
     pub good_fraction: f64,
     /// Minimum element, s.
     pub min_element_s: Option<f64>,
+    /// The lower quartile of the tone runs (consecutive good blocks on one tone), s, with at
+    /// least [`MIN_TONE_RUNS`] runs ([`tone_run_quartile`]). With random data a quarter of the
+    /// runs or more are one symbol long, so about 1/Br; much longer runs mean the Br a tool
+    /// gave is a harmonic of the keying rate (an ITA-2 at 50 Bd on which ADP locks at 300).
+    pub run_p25_s: Option<f64>,
+    /// The 90th percentile of the runs of each tone (as `tones`), s: consecutive good blocks on
+    /// that tone, a single block counting as one block long ([`tone_run_p90s`]); `None` for
+    /// a tone without runs. A symbol dwells about 1/Br on its tone; the pass of a keying
+    /// between two tones through an echo or a filter is much shorter. Not the median: the
+    /// passes of the keying between the outer tones of an MFSK cross its inner tones far more
+    /// often than its rare inner symbols are sent (usage 0.15: median one block, the long
+    /// runs a symbol).
+    pub tone_run_p90_s: Vec<Option<f64>>,
     /// Block length, samples.
     pub block: usize,
     /// Seconds analysed.
@@ -540,6 +575,109 @@ fn head_sel(frag: &Signal, band: (f64, f64), secs: f64) -> (Selection, f64) {
     )
 }
 
+/// Fewest tone runs for [`tone_run_quartile`].
+pub const MIN_TONE_RUNS: usize = 40;
+
+/// The lower quartile (s) of AOF's tone runs: consecutive points of at least the quality used
+/// whose frequency is within 0.3 of the closest tone spacing of one tone (as AOF's minimum
+/// element, A-2, which takes the 10th percentile and so a glitch); a run's length is
+/// `(points − 1)·step + block`; single points (glitches) are no run. `None` with fewer than two tones or [`MIN_TONE_RUNS`] runs.
+pub fn tone_run_quartile(r: &crate::fsk::aof::AofResult) -> Option<f64> {
+    let tones = &r.tones.tones;
+    if tones.len() < 2 || r.sr <= 0.0 {
+        return None;
+    }
+    let d = tones
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
+    let assign = |f: f64, q: f32| -> Option<usize> {
+        if f64::from(q) < r.quality.used {
+            return None;
+        }
+        let (k, e) = tones
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| (k, (f - t).abs()))
+            .min_by(|x, y| x.1.total_cmp(&y.1))?;
+        (e <= 0.3 * d).then_some(k)
+    };
+    let (step, block) = (r.params.step, r.params.block);
+    let len = |n: usize| ((n - 1) * step + block) as f64 / r.sr;
+    let mut runs = Vec::new();
+    let mut cur: Option<(usize, usize)> = None;
+    for p in &r.points {
+        match (assign(p.f, p.q), cur) {
+            (Some(k), Some((ck, n))) if k == ck => cur = Some((ck, n + 1)),
+            (a, c) => {
+                if let Some((_, n)) = c.filter(|c| c.1 >= 2) {
+                    runs.push(len(n));
+                }
+                cur = a.map(|k| (k, 1));
+            }
+        }
+    }
+    if let Some((_, n)) = cur.filter(|c| c.1 >= 2) {
+        runs.push(len(n));
+    }
+    if runs.len() < MIN_TONE_RUNS {
+        return None;
+    }
+    runs.sort_by(f64::total_cmp);
+    Some(runs[runs.len() / 4])
+}
+
+/// The 90th percentile of the runs (s) of each of AOF's tones
+/// ([`AofSummary::tone_run_p90_s`]): points are assigned as in [`tone_run_quartile`]; a run's
+/// length is `(points − 1)·step + block`, a single point one block.
+pub fn tone_run_p90s(r: &crate::fsk::aof::AofResult) -> Vec<Option<f64>> {
+    let tones = &r.tones.tones;
+    let mut per: Vec<Vec<f64>> = vec![Vec::new(); tones.len()];
+    if tones.len() < 2 || r.sr <= 0.0 {
+        return vec![None; tones.len()];
+    }
+    let d = tones
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
+    let assign = |f: f64, q: f32| -> Option<usize> {
+        if f64::from(q) < r.quality.used {
+            return None;
+        }
+        let (k, e) = tones
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| (k, (f - t).abs()))
+            .min_by(|x, y| x.1.total_cmp(&y.1))?;
+        (e <= 0.3 * d).then_some(k)
+    };
+    let (step, block) = (r.params.step, r.params.block);
+    let len = |n: usize| ((n - 1) * step + block) as f64 / r.sr;
+    let mut cur: Option<(usize, usize)> = None;
+    for p in &r.points {
+        match (assign(p.f, p.q), cur) {
+            (Some(k), Some((ck, n))) if k == ck => cur = Some((ck, n + 1)),
+            (a, c) => {
+                if let Some((ck, n)) = c {
+                    per[ck].push(len(n));
+                }
+                cur = a.map(|k| (k, 1));
+            }
+        }
+    }
+    if let Some((ck, n)) = cur {
+        per[ck].push(len(n));
+    }
+    per.into_iter()
+        .map(|mut v| {
+            (!v.is_empty()).then(|| {
+                v.sort_by(f64::total_cmp);
+                v[(v.len() * 9 / 10).min(v.len() - 1)]
+            })
+        })
+        .collect()
+}
+
 /// Serialises an ADP detector by its UI name ("Envelope", "MFSK clock", "X² line pair").
 fn ser_detector<S: serde::Serializer>(
     d: &Option<measure::Detector>,
@@ -745,6 +883,8 @@ pub fn classify(
         band,
         floor_db: sp.floor_db,
         snr_db: sp.snr_db,
+        floor_rise_db: sp.floor_rise_db,
+        flat_passband: sp.flat_passband,
         occupied: sp.occupied,
         active_band: sp.active_band,
         flatness: sp.flatness,
@@ -844,9 +984,21 @@ pub fn classify(
                 line_db: chosen_line.map(|c| c.prominence_db),
                 sides_db: chosen_line.and_then(|c| c.side_db),
                 hump_carrier: match (a.n_ary, a.carrier, a.br.map(|b| b.br)) {
-                    (Some(4), Some(fc), Some(b)) => hump::of_spectrum(&sp.ps, sp.floor_db, fc, b),
+                    (Some(_), Some(fc), Some(b)) => hump::of_spectrum(&sp.ps, sp.floor_db, fc, b),
                     _ => None,
                 },
+                order_lines: a
+                    .orders
+                    .iter()
+                    .flat_map(|o| {
+                        o.candidates.iter().map(move |c| XnLine {
+                            n: o.n,
+                            carrier: c.carrier,
+                            prominence_db: c.prominence_db,
+                            clear: c.clear,
+                        })
+                    })
+                    .collect(),
                 n_ary: a.n_ary,
                 order: a.order,
                 carrier: a.carrier,
@@ -861,6 +1013,8 @@ pub fn classify(
                     )
                 }),
                 fsk_like: a.fsk_like,
+                plain_fsk: a.plain_fsk,
+                plain_comb: a.plain_comb,
                 tone_only: a.tone_only,
                 br: a.br.map(|b| b.br),
                 verdict: a.verdict(),
@@ -906,6 +1060,8 @@ pub fn classify(
             quality: r.quality.used,
             good_fraction: r.quality.good_fraction,
             min_element_s: r.min_element_s,
+            run_p25_s: tone_run_quartile(&r),
+            tone_run_p90_s: tone_run_p90s(&r),
             block: r.params.block,
             seconds: osecs,
         });

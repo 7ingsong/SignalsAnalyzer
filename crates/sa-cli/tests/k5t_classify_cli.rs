@@ -137,8 +137,8 @@ fn json_hump_object_and_pi4_evidence() {
 }
 
 /// π/4-DQPSK through the generator's multipath: a guess (≤ 0.45) and, as a QPSK guess, the
-/// π/4-DQPSK reading with its carrier in the evidence. A plain BPSK has `hump_carrier: null`
-/// (the hump is measured for n-Ary 4 only).
+/// π/4-DQPSK reading with its carrier in the evidence. A plain BPSK carries `hump_carrier`
+/// too (the hump is measured for every n-Ary since K-4): on its carrier.
 #[test]
 fn json_pi4_multipath_reading_and_null_hump() {
     let d = Dir::new("pi4mp");
@@ -160,7 +160,9 @@ fn json_pi4_multipath_reading_and_null_hump() {
     assert_eq!(v["label"], "BPSK", "{v:#}");
     let x = &v["tools"]["harmonics"];
     assert!(
-        x.as_object().unwrap().contains_key("hump_carrier") && x["hump_carrier"].is_null(),
+        x.as_object().unwrap().contains_key("hump_carrier")
+            && (x["hump_carrier"].is_null()
+                || (x["hump_carrier"]["carrier"].as_f64().unwrap() - 1800.0).abs() <= 0.06 * 600.0),
         "{x:#}"
     );
 }

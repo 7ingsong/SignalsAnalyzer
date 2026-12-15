@@ -1493,6 +1493,9 @@ pub struct AutoHarmonics {
     /// The plain spectrum has a line comb in the occupied band: its tones were not
     /// subtracted.
     pub plain_comb: bool,
+    /// Two strong comparable tones of the plain spectrum that switch (an FSK with an integer
+    /// index: its tones are lines), whatever order was suggested; `None` with a line comb.
+    pub plain_fsk: Option<(f64, f64)>,
     /// The Br of the result and where it comes from (`None` when nothing confirms one).
     pub br: Option<ResultBr>,
     /// Sidelines `N·Fc ± Δ` of the result's line whose spacing Δ (Hz) no clock feature of the
@@ -1928,6 +1931,7 @@ fn auto_with_finite(
             msk_like: None,
             fsk_like: None,
             plain_comb: plain.comb,
+            plain_fsk: plain.fsk,
             br: None,
             sidelines_unconfirmed: None,
             confidence: None,
@@ -2243,6 +2247,7 @@ fn auto_with_finite(
         msk_like: msk,
         fsk_like,
         plain_comb: plain.comb,
+        plain_fsk: plain.fsk,
         br: result_br,
         sidelines_unconfirmed,
         confidence,
