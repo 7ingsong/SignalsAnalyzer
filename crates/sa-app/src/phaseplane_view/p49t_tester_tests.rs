@@ -77,10 +77,10 @@ fn playing_at(w: &mut PhasePlaneWin, s: &sa_core::Signal, pos: f64) {
     assert!(w.playing && w.track_run);
 }
 
-/// A run on a `Run segment` part starts from its beginning after Auto (the corrected signal
-/// covers the selection, not the segment): no resume position is kept.
+/// A run on a `Run segment` part goes on from its position after Auto (P-55: the corrected
+/// signal covers the part being run); a segment changed since starts from the beginning.
 #[test]
-fn run_segment_restarts_from_the_beginning() {
+fn run_segment_keeps_its_position() {
     let s = bpsk(40_000);
     let mut w = win();
     playing_at(&mut w, &s, 700.0);
@@ -90,9 +90,18 @@ fn run_segment_restarts_from_the_beginning() {
     let ses = auto_and_step(&mut w, &s);
     assert!(!w.isd_done(ses, IsdView::default(), false));
     assert!(w.playing && w.track_run, "the run goes on");
-    assert_eq!(w.pos(), 0.0, "a segment run starts from the beginning");
-    assert_eq!(w.resume_pos, None);
+    assert_eq!(w.pos(), 700.0, "a segment run goes on where it was");
+    assert_eq!(w.resume_pos, Some(700.0));
     assert!(!w.run_after_auto);
+    // Another segment set meanwhile: the run starts from its beginning.
+    let mut w = win();
+    playing_at(&mut w, &s, 700.0);
+    w.result_seg = Some((8000, 24_000));
+    w.segment = Some((4000, 24_000));
+    let ses = auto_and_step(&mut w, &s);
+    assert!(!w.isd_done(ses, IsdView::default(), false));
+    assert_eq!(w.pos(), 0.0, "a new segment starts from the beginning");
+    assert_eq!(w.resume_pos, None);
 }
 
 /// A paused run resumes at its position: Pause is off, the position is kept for the new

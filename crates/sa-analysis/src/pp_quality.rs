@@ -476,6 +476,16 @@ fn block_quality(
     let a = s.saturating_sub(lead).max(from.min(s));
     let chunk = ((SILENCE_CHUNK_SYMBOLS as f64 * sps).round() as usize).max(1);
     let a = live_start(signal, a, (s, e), chunk);
+    // Without clock recovery (a re-timed signal: the ISD corrector's output at 8 samples per
+    // symbol, P-55) the demodulator samples at a fixed phase from where it starts: the start
+    // must lie on the signal's symbol grid (from the range's start, as a whole-range
+    // demodulation samples), else every strobe is off by `start mod sps` samples.
+    let a = if p.clock_recovery || !(sps.is_finite() && sps > 0.0) {
+        a
+    } else {
+        let k = ((a - from) as f64 / sps).floor();
+        (from + (k * sps).round() as usize).min(a)
+    };
     let stats_at = s.max(a + (e - a) / 4);
     // The gear shift takes a whole lead-in from where the loops start, also when that is
     // cut short (the range's start, a silence): the block is then measured while the loops

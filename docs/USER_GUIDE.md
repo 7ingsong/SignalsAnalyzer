@@ -1117,8 +1117,10 @@ paused and restricted to a good part of the record:
   (centred on the click), as dragging the time bar would, and the frame follows the time bar
   and the Blocks setting.
 
-With the ISD corrector on (Corr-ON) the run demodulates the corrected signal: the position,
-Mark segment and Run segment are off then.
+With the ISD corrector on (Corr-ON) the run demodulates the corrected signal (of the segment
+after Run segment). It lasts as long as that part, so the position, Mark segment and Run
+segment work as usual, and Quality computes the curve of the corrected signal (the strip's
+title says so; after Reset or another step it asks for Quality again).
 
 **Side panel.** Carrier and clock lock lamps (referenced to the constellation's noise
 baseline, so dense QAM never reads "locked" on noise), S/N, MER, EVM, the final Fc and Br, and
@@ -1141,21 +1143,39 @@ selector loads another window's document.
 
 A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 
-* Criterion: AM and/or X^N, degree; **Improved** (decision-directed after convergence);
-  blocks, taps.
-* **Step / Auto / Stop / Reset**; a convergence plot (MER and cost per step); the X^N
-  spectrum of the corrected signal with the expected lines; Before / After constellation.
-* **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset.
-  PhasePlane opens it with clock sync and RRC off, because it is already re-timed.
-
+* Criterion: **Mode** AM and/or X^N (`More ▾` ▸ Criterion AM and X^N together: the X^N radio then reads
+  `X^N + AM`), degree **N**; blocks, taps. The improved algorithm (decision-directed once the
+  decisions are reliable) is always on.
+* **(B)**, as in SA: the X^N graph's title gives the line's peak-to-noise, e.g. `line 21.4 dB
+  over noise`; with (B) on (the default) the sidebands at ±BR are not counted as noise
+  (`(B: without ±Br)`), with (B) off they are. (B) changes nothing else.
+* **Where it trains**: on the part of the record the upper graph shows (`Blocks` × 512 samples
+  where the time bar put it, as in SA). Move the time bar to a good stretch (the quality strip
+  helps: a click on it moves the graph there) and press Auto; after moving the time bar or
+  changing Blocks, the next Auto starts a new session there. On an HF record the channel
+  changes within seconds: the corrected signal therefore follows the channel from the trained
+  taps (PSK, BPSK decision-directed; QAM keeps the trained taps), and the correction helps
+  most near where it was trained (the output window says where).
+* **Auto / Break / Reset**; a convergence plot (MER and cost per step); the X^N spectrum of the
+  corrected signal on the same axis as the live graph (N·Carrier + f), the red line on its
+  peak and the cyan lines at ±BR, the hover with F and F / N; a click on a line sets
+  Carrier = F / N (then Auto (new)); Before / After constellation. **Reset** turns the
+  corrector off and the upper graph shows the record's live graph again.
+* With the corrector on (**Corr-ON**), Start and Run segment demodulate the corrected signal of
+  the part they run (the selection, or the segment).
+* **Save as new document**: I/Q at 8 samples per symbol, carrier = the residual offset; its
+  sample rate is 8 × the symbol rate the clock loop measured (so it lasts as long as the
+  fragment and its Br is the record's). PhasePlane opens it with clock sync and RRC off,
+  because it is already re-timed.
 * **After Auto the run goes on** (GitHub #26): when the step ends the window demodulates the
   corrected signal (Corr-ON). A playing run continues from the symbol it was at, a paused one
   resumes, NonStop keeps looping; without a run a new one starts. Press Auto again to keep
   improving while it runs (Run to convergence works the same way). Break starts nothing.
 
-The corrector keeps the best taps (never worse than uncorrected). Changed taps or blocks apply
-to the next Step. After a changed carrier, Br or RRC (for example a click on a line of the
-upper graph) the button reads **Auto (new)**: one press resets the corrector and steps.
+The corrector keeps the best taps (never worse than uncorrected). Changed taps apply to the
+next Step. After a changed carrier, Br or RRC (for example a click on a line of the upper
+graph), or once the upper graph's window moved (time bar, Blocks), the button reads
+**Auto (new)**: one press resets the corrector and steps (on the window now shown).
 
 ## FSK/MFSK analysis
 

@@ -12,9 +12,10 @@
 //!   (SA's fixed centre cursor). A line farther than `Fs/2` from `N·Carrier` (a carrier
 //!   more than `Fs/(2N)` off) wraps around.
 //!
-//! `z` is the analytic signal of the window (real input) or the samples (I/Q input), limited to
-//! the H band of the selection when there is one (FFT mask over the window). Non-finite samples
-//! count as 0. The spectrum is a Welch average (segments of about a quarter of the window,
+//! `z` is the analytic signal of the window (real input) or the samples (I/Q input); in X^N mode
+//! it is limited to the H band of the selection when there is one (FFT mask over the window),
+//! in AM mode it is the whole band, as SA shows the envelope (its spectrum has a floor up to
+//! Fs/2 instead of ending at the width of the H band). Non-finite samples count as 0. The spectrum is a Welch average (segments of about a quarter of the window,
 //! ×4 zero padding), so a line is found within one bin `df` of [`IsdViewSpectrum::spec`]
 //! after [`snap_peak`] (parabolic interpolation of the strongest bin near the click): BR within
 //! `df`, Carrier within `df / N`.
@@ -133,6 +134,16 @@ impl IsdViewSpectrum {
     pub fn pick(&self, f: f64, tol_hz: f64) -> Option<f64> {
         self.pick_line(f, tol_hz).map(|(_, v)| v)
     }
+
+    /// X^N mode: [`line_to_noise_db`] of the line at the centre `N·carrier` (the red cursor)
+    /// for the symbol rate `br`, with or without the ±Br sidebands in the noise (SA's `(B)`,
+    /// P-54). `None` in AM mode.
+    pub fn line_to_noise_db(&self, br: f64, exclude_sidebands: bool) -> Option<f64> {
+        match self.params.mode {
+            ViewMode::Am => None,
+            ViewMode::Xn(_) => line_to_noise_db(&self.spec, 0.0, br, exclude_sidebands),
+        }
+    }
 }
 
 /// The window `[s, e)` of `blocks × 512` samples from `start` inside `range`: clamped to it,
@@ -176,6 +187,67 @@ pub fn strongest_line(spec: &PowerSpectrum, lo: usize, min_db: f64) -> Option<f6
         .filter(|&k| spec.prominence(k) >= min_db)
         .max_by(|&a, &b| spec.db[a].total_cmp(&spec.db[b]))?;
     snap_bin(spec, spec.freq(k), spec.df).map(|(_, f)| f)
+}
+
+/// Half-width (Br) of the neighbourhood of an X^N line whose bins are its noise in
+/// [`line_to_noise_db`]: it holds the expected ±Br sidebands.
+pub const NOISE_SPAN_BR: f64 = 1.5;
+
+/// Peak-to-noise of the X^N line near `line` (spectrum Hz), dB — the figure of the X^N graph
+/// that SA's **`(B)`** checkbox changes (P-54).
+///
+/// The line is the strongest bin within one main lobe (±4 segment bins of the Blackman-Harris
+/// window) of `line`; the noise is the mean power (linear) of the bins within
+/// ±[`NOISE_SPAN_BR`]·`br` of it, without the line's own main lobe. With `exclude_sidebands`
+/// (`(B)` on) the main lobes at `line ± br` are left out of the noise as well: the sidebands
+/// of the symbol rate (the clock lines of `|z|^N`) are a property of the signal, not noise,
+/// so the figure is the line over the noise floor alone. `None` when the spectrum has no
+/// finite bin at `line`, no noise bin is left, or `br` is not positive.
+pub fn line_to_noise_db(
+    spec: &PowerSpectrum,
+    line: f64,
+    br: f64,
+    exclude_sidebands: bool,
+) -> Option<f64> {
+    let n = spec.db.len();
+    if n == 0 || !(br.is_finite() && br > 0.0 && spec.df > 0.0) {
+        return None;
+    }
+    let pad = (spec.fft_len / spec.seg_len.max(1)).max(1);
+    let lobe = (4 * pad) as f64;
+    let kc = spec.bin_of(line).round();
+    if !kc.is_finite() {
+        return None;
+    }
+    let lo = (kc - lobe).max(0.0);
+    let hi = (kc + lobe).min((n - 1) as f64);
+    if lo > hi {
+        return None;
+    }
+    let kl = (lo as usize..=hi as usize)
+        .filter(|&k| spec.db[k].is_finite())
+        .max_by(|&a, &b| spec.db[a].total_cmp(&spec.db[b]))?;
+    let fl = spec.freq(kl);
+    let sb = br / spec.df;
+    let excluded = |k: usize| {
+        let d = k as f64 - kl as f64;
+        d.abs() <= lobe || exclude_sidebands && ((d - sb).abs() <= lobe || (d + sb).abs() <= lobe)
+    };
+    let span = (NOISE_SPAN_BR * br / spec.df).ceil();
+    let a = (spec.bin_of(fl) - span).max(0.0) as usize;
+    let b = ((spec.bin_of(fl) + span) as usize).min(n - 1);
+    let (mut sum, mut cnt) = (0.0f64, 0usize);
+    for (k, &v) in spec.db.iter().enumerate().take(b + 1).skip(a) {
+        if excluded(k) || !v.is_finite() {
+            continue;
+        }
+        sum += 10f64.powf(f64::from(v) / 10.0);
+        cnt += 1;
+    }
+    if cnt == 0 || sum <= 0.0 {
+        return None;
+    }
+    Some(f64::from(spec.db[kl]) - 10.0 * (sum / cnt as f64).log10())
 }
 
 /// The strongest bin of `spec` within `tol_hz` of `f` (spectrum frequency), refined by a
@@ -248,7 +320,16 @@ pub fn compute(
     if progress(0.0).is_break() {
         return Err(OpError::Cancelled);
     }
-    let z = analytic_window(&signal.samples, window, sr, sel.freq);
+    // AM: the envelope of the whole band, as SA shows it (a flat floor up to Fs/2). The
+    // envelope |z|² of a band of width W has nothing above W and a continuous part that falls
+    // towards W (the band's autocorrelation): with the H band of the selection the graph
+    // sloped down and was zero above ≈ 2.6 kHz on STANAG 4285 (tester's comparison). X^N keeps
+    // the H band (it isolates the signal whose line is sought).
+    let band = match p.mode {
+        ViewMode::Am => None,
+        ViewMode::Xn(_) => sel.freq,
+    };
+    let z = analytic_window(&signal.samples, window, sr, band);
     if progress(0.4).is_break() {
         return Err(OpError::Cancelled);
     }
@@ -392,6 +473,78 @@ mod tests {
             .max_by(|&a, &b| s.db[a].total_cmp(&s.db[b]))
             .unwrap();
         s.freq(k) + off
+    }
+
+    /// A hand-made spectrum: flat 0 dB floor, a line of +30 dB at 0 Hz and sidebands of +20 dB
+    /// at ±100 Hz (df 1 Hz, no zero padding: main lobe ±4 bins).
+    fn line_spectrum() -> PowerSpectrum {
+        let n = 1001;
+        let mut db = vec![0.0f32; n];
+        db[500] = 30.0;
+        db[400] = 20.0;
+        db[600] = 20.0;
+        PowerSpectrum {
+            kind: sa_core::SignalKind::Complex,
+            sample_rate: 1001.0,
+            seg_len: 1001,
+            fft_len: 1001,
+            segments: 1,
+            averaging: sa_dsp::spectrum::Averaging::Mean,
+            f0: -500.0,
+            df: 1.0,
+            db,
+            enbw_hz: 1.0,
+        }
+    }
+
+    /// P-54: `(B)` leaves the ±Br sidebands out of the noise. Without it the two sideband bins
+    /// of 100× the floor raise the mean of the 301 − 9 noise bins by 2·99/292.
+    #[test]
+    fn b_leaves_the_sidebands_out_of_the_noise() {
+        let s = line_spectrum();
+        let with_b = line_to_noise_db(&s, 0.0, 100.0, true).unwrap();
+        let without = line_to_noise_db(&s, 2.0, 100.0, false).unwrap();
+        assert!((with_b - 30.0).abs() < 1e-6, "{with_b}");
+        let expect = 30.0 - 10.0 * (1.0 + 2.0 * 99.0 / 292.0f64).log10();
+        assert!((without - expect).abs() < 1e-3, "{without} vs {expect}");
+        // No sidebands in the spectrum: the same figure either way.
+        let mut flat = line_spectrum();
+        flat.db[400] = 0.0;
+        flat.db[600] = 0.0;
+        let a = line_to_noise_db(&flat, 0.0, 100.0, true).unwrap();
+        let b = line_to_noise_db(&flat, 0.0, 100.0, false).unwrap();
+        assert!(
+            (a - 30.0).abs() < 1e-6 && (b - 30.0).abs() < 1e-6,
+            "{a} {b}"
+        );
+        // Edge cases.
+        assert_eq!(line_to_noise_db(&s, 0.0, 0.0, true), None);
+        assert_eq!(line_to_noise_db(&s, 0.0, f64::NAN, true), None);
+        assert_eq!(line_to_noise_db(&s, 1e6, 100.0, true), None);
+        let mut empty = line_spectrum();
+        empty.db.clear();
+        assert_eq!(line_to_noise_db(&empty, 0.0, 100.0, true), None);
+    }
+
+    /// P-54 on a generated BPSK RRC record: the X^2 graph's line stands well above the noise,
+    /// `(B)` never lowers the figure, and the AM graph has none.
+    #[test]
+    fn xn_graph_line_to_noise() {
+        let s = psk(sa_gen::Constellation::Bpsk, 1800.0, 1200.0, 40_000, false);
+        let mut p = IsdViewParams {
+            mode: ViewMode::Xn(2),
+            blocks: 30,
+            start: 0,
+            carrier: 1800.0,
+        };
+        let v = compute(&s, &Selection::default(), &p, &sa_dsp::no_progress).unwrap();
+        let b = v.line_to_noise_db(1200.0, true).unwrap();
+        let nb = v.line_to_noise_db(1200.0, false).unwrap();
+        assert!(b > 15.0, "line {b} dB over the noise");
+        assert!(b >= nb, "(B) {b} < {nb}");
+        p.mode = ViewMode::Am;
+        let a = compute(&s, &Selection::default(), &p, &sa_dsp::no_progress).unwrap();
+        assert_eq!(a.line_to_noise_db(1200.0, true), None);
     }
 
     #[test]
@@ -593,5 +746,31 @@ mod tests {
         let off_band =
             compute(&s, &sel.with_freq(3200.0, 3900.0), &p, &sa_dsp::no_progress).unwrap();
         assert!(centre(&with_band) > centre(&off_band) + 20.0);
+    }
+
+    /// The AM graph is the envelope of the whole band (as SA): an H band does not change it,
+    /// so it does not end at the band's width (1.6 kHz here) — the floor goes on to Fs/2.
+    #[test]
+    fn am_graph_ignores_the_h_band() {
+        let s = psk(sa_gen::Constellation::Bpsk, 1800.0, 1200.0, 40_000, false);
+        let p = IsdViewParams {
+            mode: ViewMode::Am,
+            blocks: 30,
+            start: 0,
+            carrier: 0.0,
+        };
+        let sel = Selection::default();
+        let whole = compute(&s, &sel, &p, &sa_dsp::no_progress).unwrap();
+        let band = compute(&s, &sel.with_freq(1000.0, 2600.0), &p, &sa_dsp::no_progress).unwrap();
+        assert_eq!(whole.spec, band.spec);
+        // Above the band's width the envelope still has its floor (noise beats), within
+        // 40 dB of the level just below it.
+        let at = |f: f64| f64::from(band.spec.level_at(f).unwrap());
+        assert!(
+            at(3000.0) > at(1500.0) - 40.0,
+            "{} {}",
+            at(3000.0),
+            at(1500.0)
+        );
     }
 }

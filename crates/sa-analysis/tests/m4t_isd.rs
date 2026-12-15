@@ -52,13 +52,15 @@ fn mer_plain(s: &Signal, m: Modu) -> f64 {
 }
 
 fn mer_output(y: sa_core::Samples, sr: f64, df: f64, m: Modu) -> f64 {
-    assert_eq!(sr, OUTPUT_SPS * BR);
+    // P-33: 8 × the symbol rate the clock loop measured (the generated BR within 0.1 ‰); the
+    // document's own Br is its rate / 8.
+    assert!((sr / (OUTPUT_SPS * BR) - 1.0).abs() < 1e-4, "rate {sr}");
     let s = Signal::new(y, sr, "eq");
     let dp = DemodParams {
         carrier: df,
         rrc: None,
         clock_recovery: false,
-        ..m.dp(df, BR)
+        ..m.dp(df, sr / OUTPUT_SPS)
     };
     demod(&s, &dp).stats.mer_db
 }

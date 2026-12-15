@@ -1427,6 +1427,8 @@ mod tests {
         pp.params.rrc = Some(0.25);
         pp.display = crate::phaseplane_view::Display::Transitions;
         pp.relative = true;
+        // SA's (B) checkbox (P-54), off: not the default.
+        pp.isd.b = false;
         a.shared.set_br(1199.75);
         let mut st = a.views[&rs].sono.settings();
         st.fft_size = 2048;
@@ -1518,6 +1520,7 @@ mod tests {
         assert_eq!(p2.params, p1.params);
         assert_eq!(p2.display, p1.display);
         assert_eq!(p2.relative, p1.relative);
+        assert!(!p2.isd.b, "(B) round-trips");
         assert_eq!(b.shared, a.shared);
         // Reopen the closed Shift from the history: identical to the original.
         let e = UndoEntry::Created {
