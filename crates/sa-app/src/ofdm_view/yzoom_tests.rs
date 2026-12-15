@@ -471,7 +471,7 @@ fn the_label_level_is_in_the_active_unit() {
     let pct: f64 = l
         .rsplit(", ")
         .next()
-        .and_then(|s| s.strip_suffix(" %"))
+        .and_then(|s| s.strip_suffix('%'))
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| panic!("no % level in {l:?}"));
     assert!((0.0..=100.0).contains(&pct), "{l}");

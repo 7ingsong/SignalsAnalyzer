@@ -89,7 +89,7 @@ pub enum OfdmAction {
 }
 
 /// Level scale of the Channels spectrum (O-30): the bars as linear amplitude relative to the
-/// strongest bin of the shown range (SA's look, the default) or in dB relative to it.
+/// strongest bin of the shown symbol (SA's look, the default) or in dB relative to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SpecScale {
     /// Amplitude / the strongest bin's amplitude, shown in % (0…100).
@@ -3015,13 +3015,13 @@ impl OfdmWin {
             let lin = ui
                 .selectable_value(&mut scale, SpecScale::Linear, "Linear")
                 .on_hover_text(
-                    "Bars: amplitude relative to the strongest bin of the shown range (0…100 %), \
+                    "Bars: amplitude relative to the strongest bin of the shown symbol (0…100%), \
                      as SA draws them",
                 );
             ui.label("|");
             let db = ui
                 .selectable_value(&mut scale, SpecScale::Db, "dB")
-                .on_hover_text("Bars: level in dB relative to the strongest bin (the top 60 dB)");
+                .on_hover_text("Bars: level in dB relative to the strongest bin of the shown symbol (the top 60 dB)");
             ui.spacing_mut().item_spacing.x = gap;
             self.ch_rects.scale_btns = [lin.rect, db.rect];
             self.set_spec_scale(scale);
@@ -4443,7 +4443,7 @@ fn fmt_db(v: f64, dec: usize) -> String {
 }
 
 /// The red label of the selected bin with its `level` (dB re the strongest bin of the shown
-/// symbol) in the units of `unit` (`…, -1.1 dB` or `…, 88.1 %`), when the bin is on the
+/// symbol) in the units of `unit` (`…, -1.1 dB` or `…, 88.1%`), when the bin is on the
 /// spectrum; its frequency on the grid of virtual shift `offset_hz` (the shown spectrum's).
 fn sel_bin_label(
     a: &ChannelAnalysis,
@@ -4455,7 +4455,7 @@ fn sel_bin_label(
     let t = sel_bin_text_at(a, b, offset_hz);
     match (level, unit) {
         (Some(l), SpecScale::Db) => format!("{t}, {} dB", fmt_db(f64::from(l), 1)),
-        (Some(l), SpecScale::Linear) => format!("{t}, {} %", fmt_db(bar_level(unit, l), 1)),
+        (Some(l), SpecScale::Linear) => format!("{t}, {}%", fmt_db(bar_level(unit, l), 1)),
         (None, _) => t,
     }
 }

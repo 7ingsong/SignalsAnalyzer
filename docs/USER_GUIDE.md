@@ -1482,18 +1482,18 @@ tabs:
     selection while the spectrum shows it; a session restored before any analysis keeps
     its bin the same way. Another LU, or a selected channel that is gone, selects a
     channel. Sync to pilot is disabled on a margin bin. The label ends with the bin's
-    level in the units of the level scale, e.g. `channel bin 12 (1500.0000 Hz), 88.1 %` or
+    level in the units of the level scale, e.g. `channel bin 12 (1500.0000 Hz), 88.1%` or
     `…, -1.1 dB`.
   * **Linear | dB**: the toggle next to the spectrum title sets the level scale of the bars.
     **Linear** (the default, as SA draws this spectrum): the bar height is the bin's
-    amplitude relative to the strongest bin of the shown range, 0…100 % (a bin 20 dB down
-    is a 10 % stub), so a comb of tones with weak gaps between them reads cleanly. **dB**:
-    power in dB relative to the strongest bin (0 dB at the top, 60 dB down at the bottom),
+    amplitude relative to the strongest bin of the shown symbol, 0…100% (a bin 20 dB down
+    is a 10% stub), so a comb of tones with weak gaps between them reads cleanly. **dB**:
+    power in dB relative to the strongest bin of the shown symbol (0 dB at the top, 60 dB down at the bottom),
     which shows weak bins, the noise floor and small level differences. The choice is
     stored with the session; switching it resets the level zoom.
   * **Levels (Y zoom)**: the scale at the left edge gives the levels (% or dB re the
     strongest bin of the shown symbol). ⌥/Alt + wheel or ⌥/Alt + pinch over the spectrum
-    zooms the levels around the pointer's level (down to 0.5 dB, or 0.5 %, over the whole
+    zooms the levels around the pointer's level (down to 0.5 dB, or 0.5%, over the whole
     height), so that a tone or a pilot 1–3 dB above the data channels stands out: point near
     the top and zoom in. A double-click on the level scale, or Zoom: full reset, shows the
     whole range again. The level zoom stays while stepping or playing the symbols, and is
