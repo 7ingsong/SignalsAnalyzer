@@ -435,7 +435,9 @@ impl MultitoneWin {
                     v0, v1
                 ),
             };
-            ui.label(RichText::new(text).monospace().size(11.0));
+            // Never wider than the matrix: a long line would push the histogram column out.
+            ui.set_max_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).truncate());
             if self.view.is_some() && ui.small_button("✕").on_hover_text("Show all").clicked() {
                 self.view = None;
             }

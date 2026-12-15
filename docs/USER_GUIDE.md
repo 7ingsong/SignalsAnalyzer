@@ -1869,7 +1869,7 @@ signals-analyzer --screenshot out.png --size 1400x900 [options] files...
 | `--select-time A:B`, `--select-freq LO:HI` | V and H markers |
 | `--op NAME --op-arg KEY=VALUE` | Apply an operation to the first file (with the `--select-*` markers) |
 | `--derived-select-time`, `--derived-select-freq` | Markers on the `--op` result |
-| `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone |
+| `--open WINDOW` | spectrum, wf, acf, ccf, phaseplane, harmonics, wfhist, aof, fsk2, mfsk, vmw, bits, ofdm, multitone (alias mt) |
 | `--measure freq\|adp` | Run a measurement |
 | `--demod KEY=VALUE` | Settings of the opened window, e.g. `fc=1800`, `br=1200`, `n=4`, `display=eye`, `relative=1`, `isd=am`; OFDM `tab=findct\|adp\|calck\|channels`, `auto=findct\|adp\|channels` (see `signals-analyzer --help`) |
 | `--show WHAT` | Also show `popup`, `presets`, `open` (the explorer), `generator`, `history`, `info` (Signal info), `metadata` (Signal info with Metadata expanded), `info-overlay` (Options ▸ Info by default On for this run: the Info overlay in every window), `shortcuts`, `help` (the User Guide) or a menu (`menu-file`, `menu-tools`, `menu-help-tours`...) |
