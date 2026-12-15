@@ -430,7 +430,7 @@ struct OpArgs {
     real_shift: Option<f64>,
     /// --real: output sample rate in Hz (fractional allowed). Default: the document's rate,
     /// raised to a common rate if the shifted band does not fit.
-    #[arg(long, requires = "real")]
+    #[arg(long, requires = "real", allow_negative_numbers = true)]
     real_sr: Option<f64>,
     /// --real: peak (normalize the peak to --real-peak dBFS) or keep (the level as it is;
     /// lowered to full scale for wav-pcm16 / raw-i16 if it would clip).
