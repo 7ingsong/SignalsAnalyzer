@@ -103,7 +103,7 @@
 //! M-PSK follows its running decision-free M2M4 S/N. From the level where the decisions are
 //! reliable (`20·log10(3/d_min)` or the noise baseline + 3 dB: QPSK 6.9, 8-PSK 11.9 dB) on it
 //! is the full gain ([`PllSpeed::carrier_ki_full`]: the loop design's; Hard's no larger than
-//! Fast's up to 3 dB over that level, its own from 6 dB over it); 3 dB or more below that
+//! Fast's from 625 Bd up to 3 dB over that level, its own from 6 dB over it); 3 dB or more below that
 //! level it is capped at `K/Br²` (Medium 200, Fast 800, Hard 1600 rad/s²), geometrically
 //! blended in between. The proportional gain is kept, so
 //! the phase tracking keeps the speed's width. Wrong decisions drive the frequency integrator
@@ -282,15 +282,18 @@ impl PllSpeed {
 
     /// The integral gain per symbol after an acquisition (task H) from the loop design's `ki`
     /// at the symbol rate `br` while the decisions are reliable but the S/N is not high
-    /// (`SymbolSync::carrier_ki`): Hard's no larger than Fast's design gain (Hard keeps its
-    /// wider proportional gain, damping ≈ 1.4 at 2400 Bd). Hard's own design gain (≈ 4× Fast's
+    /// (`SymbolSync::carrier_ki`): Hard's no larger than Fast's design gain where Hard's Hz cap
+    /// binds (from 625 Bd; Hard keeps its wider proportional gain, damping ≈ 1.4 at
+    /// 2400 Bd), its own below. Hard's own design gain (≈ 4× Fast's
     /// at 2400 Bd) random-walks its frequency integrator by 10…40 Hz on a fading or
     /// multipath 8-PSK whose M2M4 S/N still reads 10…17 dB (the decision-free S/N does not
     /// see the intersymbol interference as noise); it comes back over a high S/N (a fast
     /// frequency swing) and in the acquisition.
     pub fn carrier_ki_full(self, ki: f64, br: f64) -> f64 {
         match self {
-            PllSpeed::Hard => ki.min(loop_gains(PllSpeed::Fast.carrier_bn_at(br)).1),
+            PllSpeed::Hard if self.carrier_bn_at(br) < self.carrier_bn() => {
+                ki.min(loop_gains(PllSpeed::Fast.carrier_bn_at(br)).1)
+            }
             _ => ki,
         }
     }
@@ -3986,6 +3989,11 @@ mod tests {
         assert!((kp / (2.0 * full.sqrt()) - 1.4).abs() < 0.1);
         for s in [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast] {
             assert_eq!(s.carrier_ki_full(ki(s, 2400.0), 2400.0), ki(s, 2400.0));
+        }
+        // Below 625 Bd (Hard's Hz cap does not bind) Hard keeps its own.
+        for br in [300.0, 600.0] {
+            let k = ki(PllSpeed::Hard, br);
+            assert_eq!(PllSpeed::Hard.carrier_ki_full(k, br), k);
         }
     }
 

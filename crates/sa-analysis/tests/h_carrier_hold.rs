@@ -52,6 +52,8 @@ impl Fader {
 #[derive(Clone, Copy)]
 struct Case {
     order: u32,
+    /// Symbol rate, Bd.
+    br: f64,
     /// Es/N0 at the receiver input (mean over the fading), dB.
     esn0: f64,
     /// Mean power of the second path relative to the first (0: one fading path).
@@ -77,7 +79,7 @@ fn build(c: &Case) -> Signal {
         pulse: Pulse::rrc(0.35),
         sample_rate: SR,
         carrier: FC,
-        baud: BR,
+        baud: c.br,
         len,
         amp: 1.0,
         complex: true,
@@ -121,15 +123,19 @@ fn build(c: &Case) -> Signal {
         .collect();
     // Es/N0 = signal power / (noise power density · Br): SNR over the full complex band
     // (SR) is Es/N0 − 10·log10(SR / Br).
-    let snr = c.esn0 - 10.0 * (SR / BR).log10();
+    let snr = c.esn0 - 10.0 * (SR / c.br).log10();
     let y = sa_gen::add_awgn(&Samples::from(y), snr, c.seed.wrapping_add(77));
     Signal::new(y, SR, "h")
 }
 
 fn params(order: u32, pll: PllSpeed, fc: f64) -> DemodParams {
+    params_at(order, pll, fc, BR)
+}
+
+fn params_at(order: u32, pll: PllSpeed, fc: f64, br: f64) -> DemodParams {
     DemodParams {
         carrier: fc,
-        br: BR,
+        br,
         n_ary: order,
         kind: ConstellationKind::Psk,
         rrc: Some(0.35),
@@ -172,6 +178,7 @@ fn low_mer_fading_psk_holds_the_carrier() {
         for seed in [1u64, 2, 3] {
             let c = Case {
                 order,
+                br: BR,
                 esn0,
                 echo: 0.1,
                 fd: 0.5,
@@ -223,6 +230,7 @@ fn faster_speeds_track_a_drift() {
     for (order, esn0, echo, drift, secs, speeds) in rows {
         let c = Case {
             order,
+            br: BR,
             esn0,
             echo,
             fd: 0.0,
@@ -285,6 +293,7 @@ fn clean_psk_keeps_the_full_gain() {
     for (order, esn0, drift, step, speeds) in rows {
         let c = Case {
             order,
+            br: BR,
             esn0,
             echo: 0.0,
             fd: 0.0,
@@ -315,6 +324,41 @@ fn clean_psk_keeps_the_full_gain() {
                     pll.name()
                 ));
             }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Below 625 Bd Hard's Hz cap does not bind and Hard keeps its own integral gain once the
+/// decisions are reliable: 8-PSK at 600 Bd, Es/N0 16 and 20 dB, a +20 Hz carrier step is
+/// followed within Hard's limit (as with the loop design's gain: 3.4 / 2.1 Hz of jitter of
+/// the wide loop; with Fast's gain at every Br Hard ended 19.8 Hz off at 14 dB, where the
+/// loop design's itself ended 9 Hz off).
+#[test]
+fn hard_keeps_its_gain_at_a_low_br() {
+    let br = 600.0;
+    let mut fails = Vec::new();
+    for esn0 in [16.0, 20.0] {
+        let c = Case {
+            order: 8,
+            br,
+            esn0,
+            echo: 0.0,
+            fd: 0.0,
+            drift: 0.0,
+            jump: (3.0, 20.0),
+            secs: 8.0,
+            seed: 3,
+        };
+        let s = build(&c);
+        let r = demod(&s, &params_at(8, PllSpeed::Hard, FC, br));
+        let dev = max_dev(&r, (6.5 * br) as usize, |_| FC + 20.0);
+        println!(
+            "600 Bd PSK-8 Es/N0 {esn0} step 20 Hz Hard: max dev {dev:.2}, MER {:.2}",
+            r.stats.mer_db
+        );
+        if dev > limit(PllSpeed::Hard) {
+            fails.push(format!("{esn0} dB: dev {dev:.2}"));
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
