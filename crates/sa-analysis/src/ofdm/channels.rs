@@ -1428,7 +1428,8 @@ pub fn analyze_channels(
         modulation: Vec::new(),
         model: PilotModel::A,
         formation: FormationModel::Undetermined,
-        first_symbol: ((t0 - p.backoff - p.phase_origin) / p.ls).floor() as i64,
+        // (+1e-9: a remainder an ulp below 0 at a fractional LS is still this symbol.)
+        first_symbol: ((t0 - p.backoff - p.phase_origin) / p.ls + 1e-9).floor() as i64,
         symbol_starts: starts,
     };
     if progress(0.7).is_break() {

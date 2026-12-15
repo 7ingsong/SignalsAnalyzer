@@ -4787,23 +4787,29 @@ fn tex_window(cur: Option<(usize, usize)>, view: (f64, f64), nsym: usize) -> (us
     }
     let (v0, v1) = (view.0.max(0.0), view.1.min(nsym as f64));
     let span = (v1 - v0).max(1.0);
+    // Never wider than the texture's columns unless the view itself is (then every column
+    // is several symbols anyway).
+    let cap = (MATRIX_COLS as f64).max(span.ceil() + 1.0);
     if let Some((k0, k1)) = cur
         && k0 as f64 <= v0
         && v1 <= k1 as f64
         && (k1 - k0) as f64 <= 3.0 * span
+        && (k1 - k0) as f64 <= cap
     {
         return (k0, k1);
     }
+    // A margin of a quarter of the span each side (1.5× the span), less near the cap.
+    let m = (0.25 * span).min(((cap - span.ceil() - 1.0) / 2.0).max(0.0));
+    let (mut lo, mut hi) = ((v0 - m).floor(), (v1 + m).ceil());
     let step = (span / 8.0).ceil().max(1.0);
-    let mid = 0.5 * (v0 + v1);
-    let lo = (((mid - 0.75 * span) / step).floor() * step)
-        .max(0.0)
-        .min(v0.floor());
-    let hi = (((mid + 0.75 * span) / step).ceil() * step)
-        .min(nsym as f64)
-        .max(v1.ceil());
-    let (k0, k1) = (lo as usize, (hi as usize).clamp(lo as usize + 1, nsym));
-    (k0, k1)
+    let (rl, rh) = ((lo / step).floor() * step, (hi / step).ceil() * step);
+    if rh - rl <= cap {
+        (lo, hi) = (rl, rh);
+    }
+    lo = lo.max(0.0).min(v0.floor());
+    hi = hi.min(nsym as f64).max(v1.ceil());
+    let k0 = lo as usize;
+    (k0, (hi as usize).clamp(k0 + 1, nsym))
 }
 
 /// The symbol view of the matrix after a gesture (O-40, U-10 via [`nav_range`]): zoom

@@ -150,6 +150,38 @@ fn texture_window_with_margin() {
     assert!(w4.0 <= 2900 && w4.1 == 3000, "{w4:?}");
     let w5 = tex_window(None, (0.0, 8.0), n);
     assert!(w5.0 == 0 && w5.1 >= 8, "{w5:?}");
+    // Never more symbols than texture columns while the view fits in them (review): the
+    // full view's texture is not reused for a 700-symbol view, a 1000-symbol view gets at
+    // most MATRIX_COLS symbols.
+    let w6 = tex_window(Some((0, 2000)), (600.0, 1300.0), 2000);
+    assert!(
+        w6.0 <= 600 && w6.1 >= 1300 && w6.1 - w6.0 <= MATRIX_COLS,
+        "{w6:?}"
+    );
+    let w7 = tex_window(None, (0.0, 1000.0), 2000);
+    assert!(
+        w7.0 == 0 && w7.1 >= 1000 && w7.1 - w7.0 <= MATRIX_COLS,
+        "{w7:?}"
+    );
+    let w8 = tex_window(None, (300.5, 1499.5), 2000);
+    assert!(
+        w8.0 <= 300 && w8.1 >= 1500 && w8.1 - w8.0 <= MATRIX_COLS + 1,
+        "{w8:?}"
+    );
+    for (a, b) in [
+        (0.0, 1200.0),
+        (17.3, 917.9),
+        (1999.0, 2000.0),
+        (1.0, 1201.0),
+    ] {
+        let w = tex_window(None, (a, b), 2000);
+        assert!(
+            w.0 as f64 <= a
+                && w.1 as f64 >= b
+                && w.1 - w.0 <= MATRIX_COLS.max((b - a).ceil() as usize + 1),
+            "{a}..{b}: {w:?}"
+        );
+    }
 }
 
 // ------------------------------------------------------------------ UI harness
@@ -380,7 +412,10 @@ fn zoomed_texture_window() {
     if nsym <= MATRIX_COLS {
         assert_eq!((*k0, *k1), (0, nsym));
     } else {
-        assert_eq!((*k0, *k1), (20, 60));
+        assert!(
+            *k0 <= 20 && *k1 >= 60 && *k1 - *k0 <= MATRIX_COLS,
+            "{k0}..{k1}"
+        );
     }
 }
 
