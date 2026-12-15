@@ -35,6 +35,8 @@
 //!   activation matrix and statistics of parallel on/off-keyed tones (OFDM without CP).
 //!
 //! * [`export`]: result tables as CSV (E-4), shared by the app and `sa … --format csv`.
+//! * [`real_save`]: "Save as real" of an I/Q document (E-6), shared by Save As and
+//!   `sa op … --real`.
 //!
 //! * [`preview`]: quick whole-file preview (envelope, quick sonogram, automatic level) of the
 //!   Open file explorer.
@@ -57,6 +59,7 @@ pub mod ops;
 pub mod phaseplane;
 pub mod pp_quality;
 pub mod preview;
+pub mod real_save;
 pub mod sonogram;
 
 pub use ops::{Derived, Needs, OpError, OpKind, OpParams, Operation};

@@ -207,6 +207,26 @@ at SR = 2·⌈Δf⌉ with the band at 0…Δf, I/Q → I/Q at SR = ⌈Δf⌉ wit
 sa op shift-resample q.wav --f 1500:2100 -o band.wav      # real, 1200 Hz, band 0…600 Hz
 ```
 
+`--real` (E-6, the app's Save As **Real**) writes an I/Q result as a standard real (mono)
+file: moved up by `--real-shift HZ` (a component at f is at f + shift), resampled to
+`--real-sr HZ` and scaled by `--real-scale peak|keep` (`peak`: the peak at `--real-peak DBFS`,
+default −1; `keep`: the level as it is, lowered to full scale for `wav-pcm16` / `raw-i16` if it
+would clip; `--real-peak` with `keep` is an error). Everything outside the band the real file
+can hold is filtered out, never folded in; memory: several full-length copies (about 3.5 GB
+for an hour of I/Q at 48 kHz). Defaults: the shift is the carrier of the source signal when
+the file knows it (ISD corrector output of a real signal; not for an I/Q input or when the
+band would fold over 0 Hz), else the occupied band centred at a quarter of the output rate; the
+rate is the document's, raised to a common rate (8000…48000 Hz) if the shifted band does not
+fit. A band that would fold over 0 Hz or the Nyquist frequency is reported as `Warning:`. The
+metadata records `op = save_real` and says the file is not I/Q; a real result is written as it
+is:
+
+```sh
+sa op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16
+sa op copy eq.wav --iq --real --real-sr 8000 -o eq_real.wav   # shift 1800 (from the ISD)
+sa op copy iq.wav --iq --real --real-shift 1500 --format wav-pcm16 -o real.wav
+```
+
 `dc` (Remove DC offset) subtracts the exact mean of the whole record (a compensated `f64`
 sum; I and Q separately with `--iq`). Only 0 Hz changes. The removed offset is printed in the
 `Op:` line as `"dc": [mean]` or `"dc": [I, Q]`:
