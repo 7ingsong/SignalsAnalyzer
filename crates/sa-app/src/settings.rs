@@ -67,6 +67,7 @@ pub struct Settings {
     pub show_scales: bool,
     /// Options ▸ Cursor marks (U-34): Normal (the small plain triangles, the default, also
     /// for a file written before this option or with an unknown value) or Large.
+    #[serde(deserialize_with = "lenient")]
     pub cursor_marks: crate::marker_tri::MarkSize,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
