@@ -427,7 +427,11 @@ pub struct OfdmWin {
     sym_view: Option<(f64, f64)>,
     /// Drag over the matrix in progress: `(channel generation, symbol under the press)`
     /// (O-40: a horizontal drag sets First and Last).
-    mx_drag: Option<(u64, usize)>,
+    mx_drag: Option<(u64, usize, f32)>,
+    /// Preparation generation of the running channel job and of the shown result (O-41: the
+    /// symbol indices follow a new start of the same grid only on the same prepared signal).
+    ch_job_prep: u64,
+    ch_prep: Option<u64>,
     /// Channels from the start of the selection instead of the start of the search, with the
     /// same LU / LG / LS, timing and offset (O-41).
     pub ch_from_sel: bool,
@@ -502,7 +506,7 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
 /// `z[from..]` and its symbol starts and timing are moved back to `z` coordinates, so the
 /// result (and [`symbol_spectrum_shown`] on the whole `z`) reads as an analysis of `z`. The
-/// virtual-shift phase reference moves to `from` (a constant phase of every value).
+/// phase origin (`p.phase_origin`, in `z` coordinates) is kept, whatever `from` is (O-41).
 fn channels_from(
     z: &[Complex32],
     sr: f64,
@@ -514,11 +518,13 @@ fn channels_from(
     let from = from.min(z.len());
     let mut q = *p;
     q.timing -= from as f64;
+    q.phase_origin -= from as f64;
     let mut a = ofdm::analyze_channels(&z[from..], sr, real, &q, progress)?;
     for u in &mut a.symbol_starts {
         *u += from as f64;
     }
     a.params.timing += from as f64;
+    a.params.phase_origin += from as f64;
     Ok(a)
 }
 
@@ -664,6 +670,8 @@ impl OfdmWin {
             matrix_tex: None,
             sym_view: None,
             mx_drag: None,
+            ch_job_prep: 0,
+            ch_prep: None,
             ch_from_sel: false,
             ch_view: None,
             ch_yview: None,
@@ -996,9 +1004,15 @@ impl OfdmWin {
     }
 
     fn start_channels(&mut self) {
-        let (Some(pr), Some(p)) = (self.prep.clone(), self.chp) else {
+        let (Some(pr), Some(mut p)) = (self.prep.clone(), self.chp) else {
             return;
         };
+        // The phase origin stays at the start of the search, whichever start is analysed
+        // (O-41): the virtual shift and the symbol-indexed phase models give the same values
+        // on the common symbols, so a rotation fitted by Sync to pilot / Auto still holds.
+        p.phase_origin = self.ct_start.min(pr.z.len()) as f64;
+        self.chp = Some(p);
+        self.ch_job_prep = self.prep_gen;
         if let Some(j) = &self.ch_job {
             j.cancel();
         }
@@ -1213,8 +1227,10 @@ impl OfdmWin {
         let d = self
             .ch
             .as_ref()
+            .filter(|_| self.ch_prep == Some(self.ch_job_prep))
             .and_then(|o| grid_shift(o, &a))
             .unwrap_or(0);
+        self.ch_prep = Some(self.ch_job_prep);
         if d != 0 {
             let mv = |k: usize| (k as i64 + d).max(0) as usize;
             self.cur_symbol = (self.cur_symbol as i64 + d).max(0) as usize;
@@ -3975,12 +3991,14 @@ impl OfdmWin {
             self.matrix_data = Some((key, Arc::new(a.matrix(self.matrix_kind))));
         }
         // All symbols in one texture while they fit; a zoomed view of a longer analysis gets
-        // a texture of its own symbols (O-40), so that zooming in shows every symbol.
-        let (k0, k1) = if a.nsym <= MATRIX_COLS {
-            (0, a.nsym)
-        } else {
-            sym_window(sv, a.nsym)
-        };
+        // a texture of the symbols around it (O-40), so that zooming in shows every symbol;
+        // it is built again only when the view leaves it or gets much narrower.
+        let cur = self
+            .matrix_tex
+            .as_ref()
+            .filter(|(k, _)| (k.0, k.1) == key)
+            .map(|(k, _)| (k.2, k.3));
+        let (k0, k1) = tex_window(cur, sv, a.nsym);
         let tkey = (self.ch_gen, kind_id, k0, k1);
         if self.matrix_tex.as_ref().is_none_or(|(k, _)| *k != tkey)
             && let Some((_, m)) = &self.matrix_data
@@ -4071,29 +4089,32 @@ impl OfdmWin {
         if mv.is_some() {
             crate::plot_cursor::apply(ui.ctx(), resp.hover_pos().map(|_| PlotHit::Clickable), None);
         }
-        if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-            && let Some((m0, m1)) = mv
-        {
-            let k = matrix_symbol(frac_of(p), sv, a.nsym);
-            let c = m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
-            self.cur_symbol = k;
-            let b = (c.round() as i64).clamp(a.bin_lo, a.bin_lo + a.nbins as i64 - 1);
-            self.select_bin(a, Some(b));
-        }
+        let mut click_at = resp
+            .clicked()
+            .then(|| resp.interact_pointer_pos())
+            .flatten();
         // A horizontal drag sets First and Last of the constellations at once (O-40): the
-        // symbols under the press and the release, ordered; the range is shown meanwhile.
+        // symbols under the press and the release, ordered; the range is shown meanwhile. A
+        // press that hardly moved sideways (a long press) is a click.
         if resp.drag_started()
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
-            self.mx_drag = Some((self.ch_gen, matrix_symbol(frac_of(p), sv, a.nsym)));
+            self.mx_drag = Some((self.ch_gen, matrix_symbol(frac_of(p), sv, a.nsym), p.x));
         }
-        let drag_to = ui
+        let pointer = ui
             .ctx()
             .pointer_latest_pos()
-            .or(resp.interact_pointer_pos())
-            .map(|p| matrix_symbol(frac_of(p), sv, a.nsym));
-        if let (Some((g, s0)), Some(s1)) = (self.mx_drag, drag_to)
+            .or(resp.interact_pointer_pos());
+        let drag_to = pointer.map(|p| (matrix_symbol(frac_of(p), sv, a.nsym), p.x));
+        if let (Some((g, _, x0)), Some((_, x1))) = (self.mx_drag, drag_to)
+            && g == self.ch_gen
+            && (x1 - x0).abs() < DRAG_MIN_PT
+        {
+            if resp.drag_stopped() {
+                click_at = pointer;
+                self.mx_drag = None;
+            }
+        } else if let (Some((g, s0, _)), Some((s1, _))) = (self.mx_drag, drag_to)
             && g == self.ch_gen
         {
             let (f, l) = (s0.min(s1), s0.max(s1));
@@ -4123,6 +4144,15 @@ impl OfdmWin {
         }
         if resp.drag_stopped() || !resp.dragged() && !resp.drag_started() {
             self.mx_drag = None;
+        }
+        if let Some(p) = click_at
+            && let Some((m0, m1)) = mv
+        {
+            let k = matrix_symbol(frac_of(p), sv, a.nsym);
+            let c = m0 + f64::from((rect.bottom() - p.y) / rect.height().max(1.0)) * (m1 - m0);
+            self.cur_symbol = k;
+            let b = (c.round() as i64).clamp(a.bin_lo, a.bin_lo + a.nbins as i64 - 1);
+            self.select_bin(a, Some(b));
         }
         // Wheel / trackpad (U-10, U-11): the channel axis is vertical here (bins upwards);
         // the pointer's bin stays put while zooming. ⌥/Alt + wheel / pinch zooms the symbols
@@ -4738,7 +4768,42 @@ fn matrix_symbol(fx: f64, (v0, v1): (f64, f64), nsym: usize) -> usize {
         0.0
     };
     let s = v0 + fx * (v1 - v0);
+    // The right edge is the end of the last shown symbol, not the next one.
+    let s = s.min(v1 - 1e-9);
     (s.floor().max(0.0) as usize).min(nsym.saturating_sub(1))
+}
+
+/// Least sideways movement, points, of a drag over the matrix that sets First / Last (O-40);
+/// less is a click.
+const DRAG_MIN_PT: f32 = 4.0;
+
+/// Symbols `k0..k1` of the matrix texture for the symbol `view` (O-40): all of them while
+/// they fit in [`MATRIX_COLS`] columns; else `cur` while it holds the view and is at most 3×
+/// its span, or a new window of about 1.5× the span around it (edges on steps of 1/8 of the
+/// span), so that panning and zooming rebuild it only now and then.
+fn tex_window(cur: Option<(usize, usize)>, view: (f64, f64), nsym: usize) -> (usize, usize) {
+    if nsym <= MATRIX_COLS {
+        return (0, nsym);
+    }
+    let (v0, v1) = (view.0.max(0.0), view.1.min(nsym as f64));
+    let span = (v1 - v0).max(1.0);
+    if let Some((k0, k1)) = cur
+        && k0 as f64 <= v0
+        && v1 <= k1 as f64
+        && (k1 - k0) as f64 <= 3.0 * span
+    {
+        return (k0, k1);
+    }
+    let step = (span / 8.0).ceil().max(1.0);
+    let mid = 0.5 * (v0 + v1);
+    let lo = (((mid - 0.75 * span) / step).floor() * step)
+        .max(0.0)
+        .min(v0.floor());
+    let hi = (((mid + 0.75 * span) / step).ceil() * step)
+        .min(nsym as f64)
+        .max(v1.ceil());
+    let (k0, k1) = (lo as usize, (hi as usize).clamp(lo as usize + 1, nsym));
+    (k0, k1)
 }
 
 /// The symbol view of the matrix after a gesture (O-40, U-10 via [`nav_range`]): zoom
