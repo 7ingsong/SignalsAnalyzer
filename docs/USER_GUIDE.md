@@ -1040,15 +1040,17 @@ fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of w
 a locked loop and an acquisition (until the first lock after Start or an equalizer
 restart: a pull-in from a carrier error) are not touched.
 
-*How far the AFC measures* (measured at 1200 Bd, RRC 0.35, 8 and 20 dB, 8 records per
-offset): every record is measured right, with no lock on a false point, up to the edge of the
-auto range (QPSK 0.225·Br = 270 Hz, BPSK 0.25·Br = 300 Hz, 8-PSK 0.1125·Br = 135 Hz). Beyond
-it the carrier's own X^N line falls outside the search and only a sideline of the comb is
-inside, at a false-lock point Br/N from the carrier: the AFC abstains where it can tell (the
-comb points beyond its search), but the loops start from the entered carrier and lock on
-that false point from there (QPSK at 0.2375…0.3·Br: 3…8 of 8 records reported a lock 300 Hz
-from the carrier). The lock indicators cannot tell such a lock from a true one. Enter a
-carrier within the range above (the X^N view shows the line).
+*How far the AFC measures* (measured on generated records at 600…2400 Bd, RRC 0.35, 10 and
+25 dB): on a clean signal QPSK and QAM are measured right in most records up to about
+0.20·Br; at 0.20…0.22·Br about 1 record in 10 still takes a comb sideline Br/4 from the
+carrier (8-PSK: up to about 0.1·Br; BPSK: up to 0.25·Br). Through multipath the AFC more
+often abstains than errs, but a channel with a deep spectral tilt and a small carrier offset
+can rarely give a Br/4 alias. Beyond the range the carrier's own X^N line falls outside the
+search and only a sideline is inside, at a false-lock point Br/N from the carrier: the AFC
+abstains where it can tell (the comb points beyond its search), but the loops start from
+the entered carrier and lock on that false point from there (QPSK at 0.24…0.3·Br: 3…8 of 8
+records reported a lock 300 Hz from the carrier). The lock indicators cannot tell such a
+lock from a true one. Enter a carrier within the range above (the X^N view shows the line).
 
 **Upper graph (live AM / X^N view).** As in SA, the graph above the constellation is
 computed from one window of **Blocks × 512** samples of the record (Blocks 10…50, or 1…200

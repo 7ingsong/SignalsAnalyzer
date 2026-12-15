@@ -877,6 +877,13 @@ pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
 /// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
 pub const AFC_CONFIRM_SPACING: f64 = 0.25;
 
+// #27: AFC_CONFIRM_EDGE / AFC_CONFIRM_AMP (with AFC_CONFIRM_SIGMAS) are empirical, fitted on
+// QPSK near the edge and random 3-path channels with narrow margins; a deeply tilted channel
+// with a small offset can still pass them (a +Br/4 alias, test
+// `afc_known_limit_multipath_br4_alias`). Do not retune them to single records: the planned
+// principled replacement is a cyclic-spectrum (cycle frequency Br) band-edge carrier
+// estimate, which multipath cannot move.
+
 /// Smallest carrier offset (fraction of Br) of a comb member confirmed by the coarse estimate
 /// (#27, [`AFC_CONFIRM_SPACING`]). Below it the comb pick with the prior takes the carrier of
 /// a clean signal (QPSK at 1200 Bd, +225 Hz = 0.1875·Br at 8 and 20 dB: all right) and a
