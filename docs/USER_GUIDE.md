@@ -1491,6 +1491,18 @@ tabs:
     level scale, or Zoom: full reset, shows the whole 60 dB again. The level zoom stays while
     stepping or playing the symbols, and is reset by an analysis over other bins (another
     LU), as the channel zoom is.
+  * **Symbols on another grid**: a part of the record whose tones lie between the channel
+    bins (for example the odd-tone end section of an HF modem, on another frequency grid than
+    its data symbols) would leak into every bin and look like noise. Such a symbol (at least
+    0.2 bin off the channel grid by its cyclic prefix) is shown on its own grid instead, its FFT
+    window placed at its own cyclic prefix (such a section may be timed differently), and a
+    yellow note next to the title gives the shift used and its distance from the channels
+    (`own grid: shift 0.89 Hz, -16.36 Hz off the channels`). The bin numbers stay; the
+    constellations and the matrix still use the channel grid. `sa ofdm channels --symbol K`
+    prints the same spectrum. The test is strict, so that a data symbol never switches by
+    chance: with a short cyclic prefix or a weak signal some symbols of such a section stay
+    on the channel grid (LG = LU/16: about a quarter at 10 dB SNR, half at 6 dB; LG = LU/8:
+    about a quarter at 3 dB; any guard interval below about 2 dB).
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current
@@ -1764,6 +1776,31 @@ Generation runs as a background job; the result records `op = generate` with its
 
 Right-click the sonogram → **Save as ▸ WaveFile / DataFile** (⇧⌘S): WAV float32 / PCM16, RAW
 float32 / int16, or SigMF; I/Q as stereo WAV, interleaved RAW or `cf32_le` SigMF.
+
+* **Real output of an I/Q document** (E-6). For a complex (I/Q) document — the ISD
+  corrector's output, an I/Q recording or anything derived from one — the dialog has an
+  **Output** choice: **I/Q (stereo / interleaved)** (the default: stereo WAV L = I, R = Q,
+  interleaved RAW, `cf32_le` SigMF) or **Real**, a standard mono file that most external
+  demodulators expect. Real moves the I/Q up by **Shift** (a component at f Hz is at
+  f + Shift in the file), resamples it to the **Sample rate** (a typed value or one of
+  8000 … 48000 Hz from **Common**; polyphase, the time base kept) and takes the real part, with
+  the same amplitude: y[n] = Re(x[n]·e^{j2π·Shift·n/Fs}). The defaults (**Defaults** puts them
+  back): Shift is the carrier the signal had in its real source when the document knows it —
+  the ISD corrector's carrier when it ran on a real signal, also through a Copy / Filter /
+  Resample of its output or after the file is reopened (not for an I/Q input, nor when the
+  band would then fold over 0 Hz) — else the value that puts the occupied band (99 % of the
+  power, measured when Real is first chosen) at a quarter of the sample rate, rounded to
+  10 Hz; the sample rate is the document's, raised to the lowest common
+  rate that holds the shifted band. The dialog shows the occupied band and where it lands,
+  and warns when it would fold over 0 Hz or over the Nyquist frequency (aliasing). **Scale**:
+  **Peak** normalizes the peak to −1 dBFS (or another level) or **Keep level**; 16-bit output
+  never clips (a kept level above full scale is lowered to it). Everything outside the band
+  that the real file can hold is filtered out (≥ 90 dB), never folded into the file. The
+  conversion holds several full-length copies of the signal in memory (about 3.5 GB for an
+  hour of I/Q at 48 kHz). The file's metadata records the conversion
+  (`op = save_real` with the shift, rates, scale and gain; the carrier moves by the shift) and
+  says it is not I/Q, so it reopens as a real document. `sa op copy FILE --iq --real` does the
+  same on the command line. Real documents save as before.
 
 * **Frequency traces (Hz)** — the phase detector's output and its Copy / LPF — hold values in
   Hz, which an integer format would clip to ±1. For such a document PCM16 and int16 are

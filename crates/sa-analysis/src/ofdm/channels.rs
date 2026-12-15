@@ -3432,16 +3432,293 @@ pub enum MatrixKind {
 /// Full FFT spectrum (dB, LU bins in signed order: index `i` ↔ bin `i − LU/2`) of symbol `k`
 /// of the analysis `a` (O-30), recomputed from the prepared signal.
 pub fn symbol_spectrum(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Vec<f32> {
+    symbol_spectrum_at(z, a, k, a.params.offset_hz, 0.0)
+}
+
+/// Smallest distance (fraction of the bin spacing) between a symbol's own grid and the
+/// channel grid for which [`symbol_spectrum_shown`] shows the symbol on its own grid. At
+/// 0.2 bin a tone leaks ≈ −14 dB into the neighbouring bin; the display keeps the channel grid
+/// below that.
+pub const OWN_GRID_MIN_BINS: f64 = 0.2;
+/// Least CP coherence of a [`symbol_grid`] pick (raised for short guard intervals, see
+/// [`own_grid_threshold`]).
+pub const OWN_GRID_COHERENCE: f64 = 0.5;
+
+/// The frequency grid a symbol's own cyclic prefix gives (O-30): see [`symbol_grid`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SymbolGrid {
+    /// Virtual shift that puts the symbol's tones on the FFT bins, Hz: the one nearest the
+    /// analysis shift, so the bin numbers stay (`−0.47 < delta/spacing ≤ 0.53`, see
+    /// [`OWN_GRID_WRAP`]).
+    pub offset_hz: f64,
+    /// Its distance from the analysis shift, Hz (`offset_hz − params.offset_hz`).
+    pub delta_hz: f64,
+    /// Normalized CP correlation of the symbols used (0…1).
+    pub coherence: f64,
+    /// Start of the symbol's own useful part relative to the analysis timing `u_k`, samples
+    /// (the end of its best CP window; within ±LS/2).
+    pub timing_shift: f64,
+}
+
+/// Grid of symbol `k`: the fractional frequency offset (modulo the spacing `SR/LU_frac`) of
+/// the CP correlation `Σ z[n]·z*[n + LU_frac]` (read with the band-limited interpolator) over
+/// the symbol's own guard interval. Every signal whose tones lie on one LU grid repeats after
+/// LU up to the phase `2π·offset·LU_frac/SR` inside the CP, whatever the modulation.
+///
+/// The CP position is searched within ±LS/2 of the analysis CP `[u − LG, u)` (a section of the
+/// record may also be timed differently), at one shift for symbol k and a neighbour: the
+/// maximum of `max(|Σₖ(m) + Σₖ₋₁(m)|, |Σₖ(m) + Σₖ₊₁(m)|)` over the moving sums of LG products,
+/// summed coherently (a single symbol's peak jitters by several samples at a short LG and a
+/// few dB SNR, and chance peaks of noise or of the modulation do not add up in phase; at the
+/// boundary of a section only one neighbour shares the CP). At that shift:
+/// * symbol k is not at the edge of the search (`|shift| < LS/2 − LG/2`), the pair beats the
+///   analysis CP window by [`own_grid_beat`], and symbol k is
+///   coherent (`|Σ|/√(Σ|x|²·Σ|y|²)`) at least [`OWN_GRID_COHERENCE`];
+/// * at least one neighbour is coherent at the same shift (at least
+///   [`own_grid_neighbour_threshold`]) with the same offset (within 0.1 bin): unrelated chance
+///   peaks of noise or multipath ISI do not agree, while at the boundary of a section one
+///   neighbour still does;
+/// * the sum over symbol k and its agreeing neighbours reaches [`own_grid_threshold`].
+///
+/// The thresholds count the independent samples of a CP window, [`own_grid_samples`]: a
+/// narrowband signal (few channels for the FFT size) has far fewer than LG, and its chance CP
+/// correlations at other shifts reach 0.7…0.9.
+///
+/// `None` otherwise. Accuracy: the CP estimator's ≈ `SR/(2π·LU)/√(2·N·ρ²/(1 − ρ²))` with
+/// N = 2…3·LG (≈ 0.6 Hz at LU 256, LG 64, SR 9600 and ρ = 0.5), far below the
+/// [`OWN_GRID_MIN_BINS`] decision. With a short guard interval (LG ≤ LU/16) at a low SNR a
+/// genuine section can still be missed on some symbols (shown on the channel grid).
+pub fn symbol_grid(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> Option<SymbolGrid> {
+    type Acc = (C64, f64, f64);
+    let p = &a.params;
+    if a.nsym == 0 || p.lg == 0 {
+        return None;
+    }
+    let lu_frac = p
+        .lu_frac
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(p.lu as f64);
+    let step = lu_frac / p.lu as f64;
+    let lg = p.lg;
+    // Candidate CP starts: LS (in steps) centred on the analysis CP start.
+    let span = (p.ls / step).round().max(1.0) as usize;
+    let mid = span / 2;
+    let half = mid as f64 * step;
+    let offset_of = |c: C64| -c.arg() * a.sr / (TAU * lu_frac);
+    let coh = |s: &Acc| s.0.norm() / (s.1 * s.2).sqrt();
+    let k = k.min(a.nsym - 1);
+    // The moving sums (Σ, Σ|x|², Σ|y|²) of LG products of symbol j at every candidate shift.
+    let sums = |j: usize| -> Vec<Acc> {
+        let t0 = a.symbol_starts[j] - lg as f64 * step - half;
+        let prod: Vec<Acc> = (0..span + lg)
+            .map(|m| {
+                let t = t0 + m as f64 * step;
+                let x = super::interp(z, t);
+                let y = super::interp(z, t + lu_frac);
+                (x * y.conj(), x.norm_sqr(), y.norm_sqr())
+            })
+            .collect();
+        let mut acc = prod[..lg]
+            .iter()
+            .fold((C64::new(0.0, 0.0), 0.0, 0.0), |s, v| {
+                (s.0 + v.0, s.1 + v.1, s.2 + v.2)
+            });
+        let mut out = Vec::with_capacity(span + 1);
+        out.push(acc);
+        for m in 1..=span {
+            let (o, i) = (prod[m - 1], prod[m + lg - 1]);
+            acc = (acc.0 - o.0 + i.0, acc.1 - o.1 + i.1, acc.2 - o.2 + i.2);
+            out.push(acc);
+        }
+        out
+    };
+    let own = sums(k);
+    let neighbours: Vec<Vec<Acc>> = [k.checked_sub(1), (k + 1 < a.nsym).then_some(k + 1)]
+        .into_iter()
+        .flatten()
+        .map(sums)
+        .collect();
+    // Symbol k with either neighbour, summed coherently (the CP of one section has one
+    // phase; chance peaks of noise or of the modulation do not add up), the better pair: at
+    // the boundary of a section only one neighbour shares the CP.
+    let score = |m: usize| {
+        neighbours
+            .iter()
+            .map(|n| (own[m].0 + n[m].0).norm())
+            .fold(own[m].0.norm(), f64::max)
+    };
+    let m = (0..=span).max_by(|&x, &y| score(x).total_cmp(&score(y)))?;
+    let dm = m.abs_diff(mid) as f64;
+    let at = own[m];
+    if dm >= mid as f64 - lg as f64 / 2.0
+        || score(m) < own_grid_beat(dm / lg as f64) * score(mid)
+        || coh(&at).is_nan()
+        || coh(&at) < OWN_GRID_COHERENCE
+    {
+        return None;
+    }
+    let tol_f = 0.1 * a.shift;
+    let n_eff = own_grid_samples(a);
+    let thr_n = own_grid_neighbour_threshold(n_eff, span);
+    let (mut c, mut p1, mut p2) = at;
+    let mut count = 1;
+    for n in &neighbours {
+        let s = n[m];
+        if coh(&s) >= thr_n && super::wrap(offset_of(s.0) - offset_of(at.0), a.shift).abs() <= tol_f
+        {
+            count += 1;
+            c += s.0;
+            p1 += s.1;
+            p2 += s.2;
+        }
+    }
+    let coherence = coh(&(c, p1, p2));
+    if count < 2 || coherence.is_nan() || coherence < own_grid_threshold(n_eff, span, count) {
+        return None;
+    }
+    let r = (offset_of(c) - p.offset_hz).rem_euclid(a.shift);
+    let delta_hz = if r > OWN_GRID_WRAP * a.shift {
+        r - a.shift
+    } else {
+        r
+    };
+    Some(SymbolGrid {
+        offset_hz: p.offset_hz + delta_hz,
+        delta_hz,
+        coherence,
+        timing_shift: (m as f64 - mid as f64) * step,
+    })
+}
+
+/// Where [`SymbolGrid::delta_hz`] wraps, as a fraction of the spacing: deltas in
+/// `(−0.47, 0.53]` of the spacing. A section about half a bin off is about as near to the
+/// grid above as below; with the cut at exactly ±0.5 the estimate's jitter flipped the sign
+/// (and the bin numbering, by one bin) from symbol to symbol of such a section. Off the
+/// middle (the estimate jitters by ≈ 0.01 bin; the record of GitHub #34 sits at −0.44 bin),
+/// one choice holds for the whole section.
+pub const OWN_GRID_WRAP: f64 = 0.53;
+
+/// Share of the FFT band ([`ChannelAnalysis::channel_bins`]' extent over LU) from which a CP
+/// window of LG samples counts as LG independent samples in [`symbol_grid`].
+pub const OWN_GRID_FULL_BAND: f64 = 0.25;
+
+/// Independent samples of a CP window for the thresholds of [`symbol_grid`]:
+/// `LG · min(1, occupied / OWN_GRID_FULL_BAND)`, the occupied share of the FFT band from the
+/// extent of the channel bins (the analysed bins without channels), at least 1. A signal of
+/// bandwidth B has only ≈ LG·B/SR independent samples in LG; the noise of the whole band adds
+/// more, so a quarter of the band already counts in full (no chance switch of the data symbols
+/// was seen there, while 2…17 % of the band switched up to half the records at LG 16…64).
+pub fn own_grid_samples(a: &ChannelAnalysis) -> usize {
+    let p = &a.params;
+    let extent = match (a.channel_bins.iter().min(), a.channel_bins.iter().max()) {
+        (Some(lo), Some(hi)) => (hi - lo + 1).max(1) as f64,
+        _ => a.nbins.max(1) as f64,
+    };
+    let share = (extent / p.lu.max(1) as f64 / OWN_GRID_FULL_BAND).min(1.0);
+    ((p.lg as f64 * share).round() as usize).max(1)
+}
+
+/// Coherence a neighbour needs at the shift chosen by [`symbol_grid`]:
+/// `√((7 + ln(span/LG))/LG)`, at least [`OWN_GRID_COHERENCE`]. Noise exceeds coherence x in
+/// one window of LG samples with the probability `exp(−LG·x²)`; the shift is chosen on the
+/// pair over about `span/LG` independent windows, so the bound keeps the chance of a noise
+/// neighbour passing below 10⁻³ there (≈ 1.06 at LG 8 — no own grid —, 0.78 at LG 16, 0.54 at
+/// LG 32 and LS 288, 0.5 from LG 40).
+pub fn own_grid_neighbour_threshold(lg: usize, span: usize) -> f64 {
+    let lg = lg.max(1) as f64;
+    let n = (span as f64 / lg).max(1.0);
+    OWN_GRID_COHERENCE.max(((7.0 + n.ln()) / lg).sqrt())
+}
+
+/// How much more correlated (coherent sum of symbol k and its better neighbour) a CP window
+/// away from the analysis timing must be than the analysis CP window for [`symbol_grid`] to
+/// take it, once the windows no longer overlap: see [`own_grid_beat`]. A real record's data
+/// part with multipath has chance peaks up to ≈ 1.7 times its own (weak) CP correlation, a
+/// section on another timing 3 or more.
+pub const OWN_GRID_BEAT: f64 = 2.0;
+
+/// The factor of [`OWN_GRID_BEAT`] for a CP window `shift = d·LG` samples from the analysis CP
+/// window. While the windows overlap, a genuine CP at the shift still correlates over the
+/// `LG − |shift|` common samples of the analysis window, so it beats that one only by
+/// `r = 1/(1 − d)`: the factor asks for 30 % of that excess, `1 + 0.3·(r − 1)`, at most
+/// [`OWN_GRID_BEAT`]; 1 (no test) within LG/8, where the peak of a symbol's own CP jitters.
+pub fn own_grid_beat(d: f64) -> f64 {
+    let d = d.abs();
+    if d <= 0.125 {
+        1.0
+    } else if d >= 1.0 {
+        OWN_GRID_BEAT
+    } else {
+        OWN_GRID_BEAT.min(1.0 + 0.3 * (1.0 / (1.0 - d) - 1.0))
+    }
+}
+
+/// Least coherence of the CP sums of symbol k and its agreeing neighbours in [`symbol_grid`]
+/// (≈ 2 dB SNR): the data part of a real record with multipath reaches ≈ 0.55 at chance
+/// shifts, a section on another grid 0.6 at 3 dB and 0.85 or more at 10 dB.
+pub const OWN_GRID_SUM_COHERENCE: f64 = 0.6;
+
+/// Coherence the CP sums of `count` symbols at the chosen shift need in [`symbol_grid`]:
+/// [`OWN_GRID_SUM_COHERENCE`], raised for a short guard interval to
+/// `√(ln(span/LG)/(count·LG))` + 0.25 — the shift is the maximum over about `span/LG`
+/// independent windows, which raises the coherence of noise by about that much.
+pub fn own_grid_threshold(lg: usize, span: usize, count: usize) -> f64 {
+    let lg = lg.max(1) as f64;
+    let n = (span as f64 / lg).max(2.0);
+    OWN_GRID_SUM_COHERENCE.max((n.ln() / (lg * count.max(1) as f64)).sqrt() + 0.25)
+}
+
+/// The spectrum of symbol `k` as the Channels tab shows it (O-30).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownSpectrum {
+    /// dB per bin, as [`symbol_spectrum`].
+    pub db: Vec<f32>,
+    /// The symbol's own grid when it is shown on it (it lies ≥ [`OWN_GRID_MIN_BINS`] off the
+    /// channel grid); `None`: shown on the channel grid (the analysis shift).
+    pub own_grid: Option<SymbolGrid>,
+}
+
+/// [`symbol_spectrum`] of symbol `k`, or the spectrum on the symbol's own grid
+/// ([`symbol_grid`]) when that lies at least [`OWN_GRID_MIN_BINS`] of a bin off the channel
+/// grid. A section of the record whose tones sit between the channels (e.g. an HF modem's
+/// odd-tone end section on another frequency grid than its data symbols) is otherwise smeared
+/// over every bin by the rectangular window's leakage; on its own grid it shows its tones, as
+/// SA's spectrum of the symbol does. Such a section may also be timed differently (in the
+/// record of GitHub #34 its CP lies about 46 samples before the data symbols' timing): its FFT
+/// window then starts `backoff` before its own useful part ([`SymbolGrid::timing_shift`]), so
+/// that it does not take in the next symbol. The symbols on the channel grid are unchanged.
+pub fn symbol_spectrum_shown(z: &[Complex32], a: &ChannelAnalysis, k: usize) -> ShownSpectrum {
+    let own = symbol_grid(z, a, k).filter(|g| g.delta_hz.abs() >= OWN_GRID_MIN_BINS * a.shift);
+    let (offset, du) = own.map_or((a.params.offset_hz, 0.0), |g| (g.offset_hz, g.timing_shift));
+    ShownSpectrum {
+        db: symbol_spectrum_at(z, a, k, offset, du),
+        own_grid: own,
+    }
+}
+
+/// [`symbol_spectrum`] with the virtual shift `offset_hz` instead of the analysis shift and
+/// the useful part moved by `du` samples.
+fn symbol_spectrum_at(
+    z: &[Complex32],
+    a: &ChannelAnalysis,
+    k: usize,
+    offset_hz: f64,
+    du: f64,
+) -> Vec<f32> {
     let p = &a.params;
     let lu = p.lu;
     let u = a.symbol_starts[k.min(a.nsym - 1)];
     let grid = Grid::new(lu, p.lu_frac);
-    let Some((s, _)) = grid.window(z.len(), u, p.backoff) else {
+    // The moved window may leave the fragment at its ends: then the analysis window.
+    let Some((s, _)) = grid
+        .window(z.len(), u + du, p.backoff)
+        .or_else(|| grid.window(z.len(), u, p.backoff))
+    else {
         return vec![-120.0; lu];
     };
     let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
     let mut buf = Vec::with_capacity(lu);
-    grid.fft(z, s, a.sr, p.offset_hz, &fft, &mut buf);
+    grid.fft(z, s, a.sr, offset_hz, &fft, &mut buf);
     let bin0 = -((lu / 2) as i64);
     (0..lu)
         .map(|i| {
@@ -4043,5 +4320,209 @@ mod tests {
         q.pilots.clear();
         let b = run(&q, Some(25.0), 0.0);
         assert_eq!(b.formation, FormationModel::Undetermined);
+    }
+
+    /// Data symbols on the grid `off_data` followed by odd-bin-only symbols on another grid
+    /// `off_tail` and starting `early` samples before the data symbols' timing (an HF modem's
+    /// end section, GitHub #34: 0.44 bin and 46 samples in the record), at Fd = `fd`, SR 9600
+    /// Hz; with the channel parameters of the data part (ADP's).
+    fn two_grid_burst(
+        fd: f64,
+        off_data: f64,
+        off_tail: f64,
+        early: usize,
+        snr: f64,
+    ) -> (Vec<Complex32>, ChannelParams) {
+        let mut d = OfdmParams::hf_modem_like(9600.0);
+        d.fd = fd;
+        d.burst = None;
+        d.symbols = 60;
+        d.offset_hz = off_data;
+        d.amp = 0.2;
+        let mut t = d.clone();
+        t.symbols = 30;
+        t.offset_hz = off_tail;
+        t.seed = 77;
+        t.burst = OfdmParams::hf_modem_like(9600.0).burst;
+        let b = t.burst.as_mut().unwrap();
+        (b.tone_symbols, b.bpsk_symbols, b.even_symbols) = (0, 0, 0);
+        (b.odd_symbols, b.tail_odd_symbols) = (30, 0);
+        let real = |s: sa_core::Samples| match s {
+            sa_core::Samples::Real(v) => v.to_vec(),
+            sa_core::Samples::Complex(_) => unreachable!(),
+        };
+        let mut x = real(ofdm(&d));
+        x.truncate(x.len() - early);
+        x.extend(real(ofdm(&t)));
+        let x = add_awgn(&sa_core::Samples::Real(x.into()), snr, 3);
+        let z = analytic(&x, 9600.0);
+        let step = 9600.0 / fd;
+        let mut c = ChannelParams::new(256, 64, 320.0 * step, 64.0 * step);
+        c.offset_hz = off_data;
+        c.lu_frac = Some(256.0 * step);
+        (z, c)
+    }
+
+    /// GitHub #34 re-review: a plain OFDM record (LU 256, LG `lg`, 60 QPSK channels, 70
+    /// symbols) followed by 30 BPSK symbols 16.5 Hz off its grid that start `early` samples
+    /// early, SR 9600 Hz. At LG 16…32 and a few dB the CP peak of one symbol jitters by several
+    /// samples; the shift is searched on a symbol and a neighbour together, so the section is
+    /// still shown on its own grid, and no data symbol switches. A CP only LG/4 early still
+    /// overlaps the analysis window by 3/4 and beats it by only 4/3.
+    #[test]
+    fn short_guard_interval_section_on_its_own_grid() {
+        for (lg, snr, seed, early) in [
+            (32, 6.0, 11, 40),
+            (32, 10.0, 12, 40),
+            (64, 6.0, 13, 40),
+            (64, 6.0, 14, 16),
+            (64, 10.0, 15, 16),
+        ] {
+            let mut d = OfdmParams::test2();
+            (d.fd, d.sample_rate) = (9600.0, 9600.0);
+            (d.lu, d.lg, d.channels, d.first_bin) = (256, lg, 60, 10);
+            d.modulation = OfdmModulation::Qpsk;
+            (d.symbols, d.seed, d.amp) = (70, seed, 0.2);
+            let mut t = d.clone();
+            t.modulation = OfdmModulation::Bpsk;
+            (t.symbols, t.seed, t.offset_hz) = (30, seed + 100, 16.5);
+            let real = |s: sa_core::Samples| match s {
+                sa_core::Samples::Real(v) => v.to_vec(),
+                sa_core::Samples::Complex(_) => unreachable!(),
+            };
+            let mut x = real(ofdm(&d));
+            x.truncate(x.len() - early);
+            x.extend(real(ofdm(&t)));
+            let x = add_awgn(&sa_core::Samples::Real(x.into()), snr, seed);
+            let z = analytic(&x, 9600.0);
+            let c = ChannelParams::new(256, lg, (256 + lg) as f64, lg as f64);
+            let a = analyze_channels(&z, 9600.0, true, &c, &sa_dsp::no_progress).unwrap();
+            let own = |k: usize| symbol_spectrum_shown(&z, &a, k).own_grid;
+            let data: Vec<usize> = (0..69).filter(|&k| own(k).is_some()).collect();
+            assert!(data.is_empty(), "LG {lg}, {snr} dB, {early}: data {data:?}");
+            let tail: Vec<usize> = (70..a.nsym).collect();
+            let missed: Vec<usize> = tail.iter().copied().filter(|&k| own(k).is_none()).collect();
+            assert!(
+                missed.len() * 10 <= tail.len(),
+                "LG {lg}, {snr} dB, {early}: missed {missed:?} of {}",
+                tail.len()
+            );
+            let g = own(85).unwrap_or_else(|| panic!("LG {lg}, {snr} dB, {early}: 85"));
+            assert!((g.delta_hz - 16.5).abs() < 1.5, "LG {lg}, {snr} dB: {g:?}");
+            assert!(
+                (g.timing_shift + early as f64).abs() <= 8.0,
+                "LG {lg}, {snr} dB: {g:?}"
+            );
+        }
+    }
+
+    /// Odd-bin over even-bin power of bins 9…81 of a spectrum (signed order), dB.
+    fn odd_even_db(db: &[f32]) -> f64 {
+        let p = |odd: bool| -> f64 {
+            (9..=81)
+                .filter(|b| (b % 2 == 1) == odd)
+                .map(|b| 10f64.powf(f64::from(db[b + 128]) / 10.0))
+                .sum()
+        };
+        10.0 * (p(true) / p(false)).log10()
+    }
+
+    /// GitHub #34 (O-30): the end section of an HF modem burst (odd tones only) sits on another
+    /// frequency grid than its data symbols (≈ 16.4 Hz = 0.44 bin off in the record) and is
+    /// timed ≈ 46 samples earlier. On the channel grid the rectangular window smears its tones
+    /// over every bin; the shown spectrum puts such a symbol on its own grid and timing (its
+    /// CP) so that its tones stand out, as in SA, and leaves the data symbols on the channel
+    /// grid.
+    #[test]
+    fn symbol_on_another_grid_is_shown_on_its_own_grid() {
+        for fd in [9600.0, 9601.5] {
+            let (z, c) = two_grid_burst(fd, 17.25, 0.89, 51, 25.0);
+            let a = analyze_channels(&z, 9600.0, true, &c, &sa_dsp::no_progress).unwrap();
+            assert!(a.nsym >= 89, "{fd}: {}", a.nsym);
+            // A data symbol: on the channel grid, unchanged.
+            let k = 30;
+            let shown = symbol_spectrum_shown(&z, &a, k);
+            assert_eq!(shown.own_grid, None, "{fd}");
+            assert_eq!(shown.db, symbol_spectrum(&z, &a, k));
+            let g = symbol_grid(&z, &a, k).expect("data symbols have a CP");
+            assert!(g.delta_hz.abs() < 1.0, "{fd}: {g:?}");
+            assert!(g.timing_shift.abs() <= 2.0, "{fd}: {g:?}");
+            // Tail symbols: smeared on the channel grid (the failure of #34)…
+            for k in [60, 63, 75, a.nsym - 1] {
+                let on_channels = odd_even_db(&symbol_spectrum(&z, &a, k));
+                assert!(on_channels < 6.0, "{fd} {k}: {on_channels:.1} dB");
+                // … clean odd tones on their own grid.
+                let shown = symbol_spectrum_shown(&z, &a, k);
+                let g = shown.own_grid.unwrap_or_else(|| panic!("{fd} {k}"));
+                assert!((g.offset_hz - 0.89).abs() < 0.5, "{fd} {k}: {g:?}");
+                assert!((g.delta_hz - (0.89 - 17.25)).abs() < 0.5, "{fd} {k}: {g:?}");
+                assert!(g.coherence > 0.8, "{fd} {k}: {g:?}");
+                assert!((g.timing_shift + 51.0).abs() <= 8.0, "{fd} {k}: {g:?}");
+                let own = odd_even_db(&shown.db);
+                assert!(own > 20.0, "{fd} {k}: {own:.1} dB");
+            }
+        }
+    }
+
+    /// GitHub #34 review: with a short guard interval (LG = LU/32) the best of ≈ 33 CP
+    /// windows of 8 samples is often a chance peak of the noise; no data symbol of a plain
+    /// OFDM record may switch to an "own grid" (at 0 and 10 dB SNR, and with LG = LU/16 at
+    /// 3 dB).
+    #[test]
+    fn short_guard_interval_never_switches_data_symbols() {
+        for (lg, snr, seed) in [(8, 0.0, 1), (8, 10.0, 2), (16, 3.0, 3), (8, 0.0, 4)] {
+            let mut p = OfdmParams::test2();
+            (p.lu, p.lg, p.channels, p.first_bin) = (256, lg, 60, 30);
+            p.modulation = OfdmModulation::Qpsk;
+            p.offset_hz = 7.0;
+            p.seed = seed;
+            p.symbols = 60;
+            let a = run(&p, Some(snr), 7.0);
+            let x = add_awgn(&ofdm(&p), snr, 9);
+            let z = analytic(&x, p.sample_rate);
+            let switched: Vec<usize> = (0..a.nsym)
+                .filter(|&k| symbol_spectrum_shown(&z, &a, k).own_grid.is_some())
+                .collect();
+            assert!(switched.is_empty(), "LG {lg}, {snr} dB: {switched:?}");
+        }
+    }
+
+    /// A small grid difference (below [`OWN_GRID_MIN_BINS`]) keeps the channel grid, and noise
+    /// has no grid.
+    #[test]
+    fn symbol_grid_threshold_and_noise() {
+        let (z, c) = two_grid_burst(9600.0, 17.25, 17.25 + 3.0, 0, 25.0);
+        let a = analyze_channels(&z, 9600.0, true, &c, &sa_dsp::no_progress).unwrap();
+        let g = symbol_grid(&z, &a, 75).unwrap();
+        assert!((g.delta_hz - 3.0).abs() < 0.5, "{g:?}");
+        assert_eq!(symbol_spectrum_shown(&z, &a, 75).own_grid, None);
+        // White noise only.
+        let zn = analytic(&sa_gen::white_noise(20_000, 0.1, false, 5), 9600.0);
+        let an = analyze_channels(&zn, 9600.0, true, &c, &sa_dsp::no_progress).unwrap();
+        for k in [5, 20, 40] {
+            assert_eq!(symbol_grid(&zn, &an, k), None, "{k}");
+            assert_eq!(symbol_spectrum_shown(&zn, &an, k).own_grid, None, "{k}");
+        }
+        // The beat factor: none within LG/8, 30 % of the excess of a genuine CP while the windows
+        // overlap, OWN_GRID_BEAT beyond.
+        assert_eq!(own_grid_beat(0.1), 1.0);
+        assert!((own_grid_beat(-0.25) - (1.0 + 0.1)).abs() < 1e-12);
+        assert!((own_grid_beat(0.5) - 1.3).abs() < 1e-12);
+        assert!((own_grid_beat(0.75) - 1.9).abs() < 1e-12);
+        assert_eq!(own_grid_beat(0.8), OWN_GRID_BEAT);
+        assert_eq!(own_grid_beat(1.5), OWN_GRID_BEAT);
+        // The thresholds of the CP sums.
+        assert!((own_grid_neighbour_threshold(16, 272) - 0.78).abs() < 0.01);
+        assert_eq!(own_grid_neighbour_threshold(64, 320), OWN_GRID_COHERENCE);
+        assert_eq!(own_grid_threshold(64, 320, 2), OWN_GRID_SUM_COHERENCE);
+        // Independent samples of a CP window: LG for a quarter of the band and more (73
+        // channels of 256), fewer for a narrowband signal (6 of 256 bins: 64·6/64).
+        assert_eq!(own_grid_samples(&a), 64);
+        let mut narrow = a.clone();
+        narrow.channel_bins = (20..26).collect();
+        assert_eq!(own_grid_samples(&narrow), 6);
+        // One wrap for a section half a bin off: (−0.47, 0.53] of the spacing.
+        let g = symbol_grid(&z, &a, 75).unwrap();
+        assert!(g.delta_hz > -0.47 * a.shift && g.delta_hz <= 0.53 * a.shift);
     }
 }

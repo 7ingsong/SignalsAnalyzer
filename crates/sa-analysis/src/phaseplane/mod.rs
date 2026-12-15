@@ -627,10 +627,17 @@ impl FrontEnd {
     /// Front-end for sample rate `sr`, carrier `carrier`, symbol rate `br`, matched RRC
     /// roll-off `rrc` (`None` → a wide ±2.5·Br low-pass, see [`wide_lowpass_taps`]).
     pub fn new(sr: f64, carrier: f64, br: f64, rrc: Option<f64>) -> FrontEnd {
+        Self::for_input(sr, carrier, br, rrc, false)
+    }
+
+    /// [`FrontEnd::new`] for a real (`real = true`) or complex input. With RRC off a real
+    /// input's wide low-pass stays below its image at −2·Fc ([`wide_lowpass_taps_real`]).
+    pub fn for_input(sr: f64, carrier: f64, br: f64, rrc: Option<f64>, real: bool) -> FrontEnd {
         let sps_in = sr / br;
         let decim = ((sps_in / 8.0).floor() as usize).max(1);
         let taps = match rrc {
             Some(a) => fir::rrc_taps(sps_in, a, RRC_SPAN),
+            None if real => wide_lowpass_taps_real(sr, br, carrier),
             None => wide_lowpass_taps(sr, br),
         };
         FrontEnd {
@@ -1024,8 +1031,31 @@ pub fn comb_centre(
 /// Gibbs ripple of a narrow ±1.15·Br filter biased DCF77-like ±15.6° to ±18°) and that
 /// constant-envelope signals (GMSK, OQPSK) keep their shape; rejects the image at −2·Fc.
 pub fn wide_lowpass_taps(sr: f64, br: f64) -> Vec<f64> {
-    let cut = (2.5 * br / sr).min(0.45);
-    let tw = (br / sr).clamp(fir::min_transition(60.0), 0.2);
+    lowpass_odd(2.5 * br, br, sr)
+}
+
+/// [`wide_lowpass_taps`] for a real input at carrier `carrier`: after the mixer its image sits
+/// at −2·Fc with the signal's width, taken as ±0.75·Br (roll-off up to 0.5; a rectangular
+/// pulse's image has no edge). Only when the image's inner edge `2·|Fc| − 0.75·Br` comes
+/// inside the wide filter's −6 dB point 2.5·Br (the image in its passband or the upper half
+/// of its transition, not just grazing its stop band) is the transition halved to Br/2 and the
+/// cut-off lowered (not below 0.75·Br, the signal's own band) so that the stop band starts at
+/// the image. A real signal saved from I/Q (E-6) at an audio carrier (1800 Hz, 1200 Bd)
+/// otherwise lost about 15 dB of MER to its image; rectangular pulses whose image only grazes
+/// the stop band (1000 Hz, 600 Bd) keep the wide filter, which suits them better.
+pub fn wide_lowpass_taps_real(sr: f64, br: f64, carrier: f64) -> Vec<f64> {
+    let image = 2.0 * carrier.abs() - 0.75 * br;
+    if image >= 2.5 * br {
+        return wide_lowpass_taps(sr, br);
+    }
+    let tw = br / 2.0;
+    lowpass_odd((image - tw / 2.0).clamp(0.75 * br, 2.5 * br), tw, sr)
+}
+
+/// Kaiser low-pass, −6 dB at `cut_hz`, transition `tw_hz`, 60 dB, odd length, unit DC gain.
+fn lowpass_odd(cut_hz: f64, tw_hz: f64, sr: f64) -> Vec<f64> {
+    let cut = (cut_hz / sr).min(0.45);
+    let tw = (tw_hz / sr).clamp(fir::min_transition(60.0), 0.2);
     let mut h = fir::lowpass(cut, tw, 60.0);
     if h.len().is_multiple_of(2) {
         h.push(0.0);
@@ -3412,7 +3442,8 @@ pub(crate) fn run_sync_with(
     opts: &mut SyncOptions<'_>,
 ) -> Result<(SymbolSync, FrontEnd), OpError> {
     let sr = sig.info.sample_rate;
-    let fe = FrontEnd::new(sr, p.carrier, p.br, p.rrc);
+    let real = sig.info.kind == sa_core::SignalKind::Real;
+    let fe = FrontEnd::for_input(sr, p.carrier, p.br, p.rrc, real);
     let mut sync = SymbolSync::new(p, fe.out_rate(), p.carrier);
     if let Some(n) = opts.capture {
         sync.halves = Some(Vec::new());
