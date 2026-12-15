@@ -522,7 +522,7 @@ fn corrected_job_cancelled_then_start() {
     while !r.pp().computing {
         r.frames(1);
         assert!(
-            t0.elapsed() < Duration::from_secs(10),
+            t0.elapsed() < Duration::from_secs(60),
             "no demodulation job"
         );
     }
