@@ -98,6 +98,19 @@
 //! as its error and its frequency random-walks. Never during an acquisition (from a reset
 //! or an equalizer restart until the first lock), which it would fight.
 //!
+//! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): on an
+//! M-PSK whose running decision-free M2M4 S/N is under the level where the decisions are
+//! reliable (`20·log10(3/d_min)` or the noise baseline + 3 dB: QPSK 6.9, 8-PSK 11.9 dB) the
+//! carrier loop's integral gain is capped at `K/Br²` (Medium 200, Fast 800, Hard 1600 rad/s²;
+//! the proportional gain is kept, so the phase tracking keeps the speed's width) once the
+//! carrier has locked or the AFC has measured it; over 3 dB above that level the loop
+//! design's gain is back. Wrong decisions drive the frequency integrator of a wide loop as a
+//! random walk: on a STANAG 4285 record (8-PSK, 2400 Bd, MER 5…9 dB) Fast ran to 1769 Hz and
+//! Hard over 1806…1828 Hz from 1817.4 Hz; with the cap all speeds stay within 3.5 Hz. A line
+//! the AFC took makes the carrier known as an entered range does (Fast / Hard skip the wide
+//! acquisition); a burst after a noise lead-in then starts a new acquisition from the AFC's
+//! carrier and the AFC measures the burst again. QAM keeps the design gains.
+//!
 //! Fast tracks a linear Doppler drift `ḟ` while the steady-state phase error
 //! `2π·ḟ/(Br²·ω_n²)` stays small (5 Hz/s at 300 Bd: ≈ 0.1 rad; Medium ≈ 1 rad).
 //!
@@ -237,6 +250,36 @@ impl PllSpeed {
             PllSpeed::Slow | PllSpeed::Medium => None,
             PllSpeed::Fast => Some(50.0),
             PllSpeed::Hard => Some(100.0),
+        }
+    }
+
+    /// Largest integral gain of the carrier loop on an M-PSK whose decisions are unreliable,
+    /// in rad/s² (`k_i·Br²`, `k_i` per symbol; None: no cap; task H, see
+    /// `SymbolSync::carrier_ki` for when it applies). A linear drift `ḟ` (Hz/s) leaves a
+    /// steady phase lag of `2π·ḟ/K`: Medium follows 1 Hz/s, Fast 5 Hz/s and Hard 10 Hz/s with
+    /// ≈ 0.04 rad. The loops of [`loop_gains`] (damping 0.707) have a large integral gain at a
+    /// high Br (Fast at 2400 Bd ≈ 8600 rad/s²): on a low-MER M-PSK (the decisions often wrong,
+    /// through multipath and fades) their frequency integrator random-walks by tens of Hz (a
+    /// STANAG 4285 record, 8-PSK at 2400 Bd, MER 5…9 dB: Fast 1769…1828 Hz, Hard
+    /// 1806…1828 Hz from a carrier of 1817.4 Hz). The cap leaves the proportional gain (the
+    /// phase tracking) as it is and raises the damping at 2400 Bd to ≈ 2.3 (Medium, Fast) and
+    /// 3.2 (Hard; SA's loops ≈ 2); it binds from ≈ 760 Bd (Medium), 390 Bd (Fast) and 150 Bd
+    /// (Hard). Slow is not capped (its integral gain is small, 82 rad/s² at 2400 Bd).
+    pub fn carrier_ki_max(self) -> Option<f64> {
+        match self {
+            PllSpeed::Slow => None,
+            PllSpeed::Medium => Some(200.0),
+            PllSpeed::Fast => Some(800.0),
+            PllSpeed::Hard => Some(1600.0),
+        }
+    }
+
+    /// The integral gain per symbol `ki` capped at [`Self::carrier_ki_max`] at the symbol rate
+    /// `br`.
+    pub fn carrier_ki_at(self, ki: f64, br: f64) -> f64 {
+        match self.carrier_ki_max() {
+            Some(k) if br > 0.0 && br.is_finite() => ki.min(k / (br * br)),
+            _ => ki,
         }
     }
 
@@ -516,6 +559,12 @@ pub const PLL_ACQ_WINDOW: usize = 64 * LOCK_WINDOW;
 /// Symbols over which the Hz cap of Fast / Hard ([`PllSpeed::carrier_bn_at`]) blends in
 /// after the first lock (#27; the acquisition keeps the uncapped loop's pull-in range).
 pub const PLL_CAP_BLEND: usize = 4 * LOCK_WINDOW;
+/// Length (symbols) of the running M2M4 S/N that sets the carrier loop's integral gain
+/// (task H, [`PllSpeed::carrier_ki_max`]).
+pub const KI_SNR_SYMBOLS: f64 = 128.0;
+/// Over this many dB above the decision threshold the integral gain goes from its cap to
+/// the loop design's (task H).
+pub const KI_SNR_BLEND_DB: f64 = 3.0;
 /// Symbols in a row of a clearly unlocked PSK carrier before [`PLL_UNLOCKED_LEAK`] acts.
 pub const PLL_UNLOCKED_HOLD: usize = 4 * LOCK_WINDOW;
 /// Normalized lock metric (see [`DemodStats::carrier_lock`]) under which the loop counts as
@@ -1263,6 +1312,12 @@ pub struct SymbolSync {
     lock_base: f64,
     /// Symbols the PSK carrier loop has been clearly unlocked in a row (#27).
     unlocked_run: usize,
+    /// Running M2M4 moments `(E|z|², E|z|⁴)` of the symbols over about [`KI_SNR_SYMBOLS`]
+    /// (task H, [`Self::carrier_ki`]).
+    snr_mom: (Ema, Ema),
+    /// The decisions are reliable from this S/N on (dB, task H): `20·log10(3/d_min)` or the
+    /// constellation's noise baseline + 3 dB, the larger.
+    ki_snr_db: f64,
     /// The carrier has been locked since the last reset / equalizer restart (#27: the
     /// unlocked leak never acts during an acquisition).
     locked_once: bool,
@@ -1314,6 +1369,9 @@ pub struct SymbolSync {
     eq: Option<Equalizer>,
     /// Equalizer outputs so far (all passes; its symbol number for the statistics).
     eq_out: usize,
+    /// The AFC took a line of the X^M spectrum since the last reset (task H): the carrier is
+    /// known as with an entered carrier range ([`Self::carrier_known`]).
+    afc_line: bool,
     /// Before / after MER fit of the equalizer.
     eq_fit: equalizer::EqFit,
     /// Tap snapshots and their current interval.
@@ -1338,7 +1396,8 @@ impl SymbolSync {
         let near_r2 = (c.min_distance() / 4.0).powi(2);
         let eq = (p.eq.enabled && p.eq_unavailable().is_none())
             .then(|| Equalizer::new(p.eq.taps, p.eq.mu, &c));
-        let lock_base = noise_baseline(&c).0;
+        let (lock_base, base_mer) = noise_baseline(&c);
+        let ki_snr_db = (20.0 * (3.0 / f64::from(c.min_distance())).log10()).max(base_mer + 3.0);
         let mut s = SymbolSync {
             p: *p,
             c,
@@ -1369,6 +1428,8 @@ impl SymbolSync {
             lock_c: Window::default(),
             lock_base,
             unlocked_run: 0,
+            snr_mom: (Ema::new(KI_SNR_SYMBOLS), Ema::new(KI_SNR_SYMBOLS)),
+            ki_snr_db,
             locked_once: false,
             cap_from: None,
             acq_from: 0,
@@ -1395,6 +1456,7 @@ impl SymbolSync {
             active: 0,
             eq,
             eq_out: 0,
+            afc_line: false,
             eq_fit: equalizer::EqFit::default(),
             eq_snaps: Vec::new(),
             eq_every: equalizer::EQ_SNAPSHOT_EVERY,
@@ -1443,9 +1505,14 @@ impl SymbolSync {
         self.afc_again = None;
         self.lock_c = Window::default();
         self.unlocked_run = 0;
+        self.snr_mom = (Ema::new(KI_SNR_SYMBOLS), Ema::new(KI_SNR_SYMBOLS));
         self.locked_once = false;
         self.acq_from = self.count;
         self.uncap();
+        // The AFC runs again: until it takes a line the carrier is not known.
+        if std::mem::take(&mut self.afc_line) {
+            self.carrier_gains();
+        }
         self.power = Ema::new(POWER_WATCH_SYMBOLS as f64);
         self.power_n = 0;
         self.err_s = Ema::new(256.0);
@@ -1520,7 +1587,7 @@ impl SymbolSync {
     /// window), then blending geometrically to the Hz cap ([`PllSpeed::carrier_bn_at`]) over
     /// [`PLL_CAP_BLEND`] symbols.
     fn carrier_bn_now(&self, s: PllSpeed) -> f64 {
-        let (u, c) = (self.p.acquisition_bn(s), s.carrier_bn_at(self.p.br));
+        let (u, c) = (self.acq_bn(s), s.carrier_bn_at(self.p.br));
         match self.cap_from {
             Some(k0) if c < u => {
                 let f = (self.count.saturating_sub(k0) as f64 / PLL_CAP_BLEND as f64).min(1.0);
@@ -1530,11 +1597,30 @@ impl SymbolSync {
         }
     }
 
+    /// The carrier is known (task H): an entered carrier range
+    /// ([`DemodParams::carrier_known`]) or a line the AFC took since the last reset. Fast and
+    /// Hard then skip the wide acquisition (their Hz-capped loops from the first symbol), and
+    /// with the AFC's line the integral gain is capped from the start while the decisions are
+    /// unreliable ([`Self::carrier_ki`]).
+    fn carrier_known(&self) -> bool {
+        self.p.carrier_known() || self.afc_line
+    }
+
+    /// Carrier loop `B_n·T` of `s` during an acquisition: [`DemodParams::acquisition_bn`]
+    /// with the AFC's line counted as a known carrier ([`Self::carrier_known`]).
+    fn acq_bn(&self, s: PllSpeed) -> f64 {
+        if self.carrier_known() {
+            s.carrier_bn_at(self.p.br)
+        } else {
+            s.acquisition_bn_at(self.p.br)
+        }
+    }
+
     /// Whether the Hz cap binds for a speed in use (the entered one, or Fast during a gear
     /// shift): only then do the carrier gains change with the lock state.
     fn cap_binds(&self) -> bool {
         let br = self.p.br;
-        let binds = |s: PllSpeed| s.carrier_bn_at(br) < self.p.acquisition_bn(s);
+        let binds = |s: PllSpeed| s.carrier_bn_at(br) < self.acq_bn(s);
         binds(self.p.pll) || (self.fast_until >= 2 && binds(PllSpeed::Fast))
     }
 
@@ -1556,6 +1642,52 @@ impl SymbolSync {
             self.kc = loop_gains(a * (b / a).powf(f));
         } else {
             self.kc = loop_gains(self.carrier_bn_now(self.p.pll));
+        }
+    }
+
+    /// The carrier loop's integral gain per symbol (task H). The loop design's
+    /// ([`loop_gains`]) during an acquisition (no lock yet since the last reset or new
+    /// acquisition and no AFC line, for at most [`PLL_ACQ_WINDOW`] symbols: a pull-in from a
+    /// carrier error, also at a low S/N) and while the decisions are reliable: the running
+    /// decision-free M2M4 S/N of the symbols (over [`KI_SNR_SYMBOLS`]; the modulus does not
+    /// depend on the carrier phase, so a slipping loop after a carrier jump still sees a
+    /// strong signal) at least [`KI_SNR_BLEND_DB`] over `ki_snr_db`. Below that threshold (a
+    /// low MER, a fade, heavy multipath) at most [`PllSpeed::carrier_ki_max`]`/Br²` of the
+    /// speed in use (Fast during a gear shift), geometrically blended in between.
+    fn carrier_ki(&self) -> f64 {
+        let ki = self.kc.1;
+        let acquiring =
+            !(self.locked_once || self.afc_line) && self.count < self.acq_from + PLL_ACQ_WINDOW;
+        if self.c.kind().is_qam() || acquiring {
+            return ki;
+        }
+        let s = if self.fast_until >= 2 && self.count < self.fast_until {
+            PllSpeed::Fast
+        } else {
+            self.p.pll
+        };
+        let cap = s.carrier_ki_at(ki, self.p.br);
+        if cap >= ki {
+            return ki;
+        }
+        let f = ((self.symbol_snr_db() - self.ki_snr_db) / KI_SNR_BLEND_DB).clamp(0.0, 1.0);
+        cap * (ki / cap).powf(f)
+    }
+
+    /// The running M2M4 S/N of the symbols in dB (−∞ before the first symbol or on noise):
+    /// `S = √((2·M2² − M4)/(2 − k_a))`, `N = M2 − S`.
+    fn symbol_snr_db(&self) -> f64 {
+        let (m2, m4) = (self.snr_mom.0.v, self.snr_mom.1.v);
+        if !(self.snr_mom.0.init && m2 > 0.0) {
+            return f64::NEG_INFINITY;
+        }
+        let ka = self.c.cma_radius();
+        let sig = ((2.0 * m2 * m2 - m4).max(0.0) / (2.0 - ka).max(0.05)).sqrt();
+        let noise = m2 - sig;
+        if noise <= 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (sig / noise).log10()
         }
     }
 
@@ -1581,8 +1713,18 @@ impl SymbolSync {
     /// binds, carrier unknown). A burst [`equalizer::EQ_RESTART_RISE`] (10 dB) over a noise
     /// lead-in longer than the acquisition window would otherwise meet the capped loop at the
     /// start carrier and not be pulled in.
+    ///
+    /// Task H: likewise where the AFC's line made the carrier known (the cap would bind for
+    /// an unknown carrier): the new acquisition starts from the AFC's carrier with the wide
+    /// loop and the AFC measures the burst again.
     fn watch_rise(&mut self, p: f32) {
-        if !(self.pll_on() && self.cap_binds()) || !self.eq_fade.update(f64::from(p)) {
+        let br = self.p.br;
+        let binds = |s: PllSpeed| s.carrier_bn_at(br) < s.acquisition_bn_at(br);
+        let afc_known = self.afc_line
+            && !self.p.carrier_known()
+            && (binds(self.p.pll) || (self.fast_until >= 2 && binds(PllSpeed::Fast)));
+        if !(self.pll_on() && (self.cap_binds() || afc_known)) || !self.eq_fade.update(f64::from(p))
+        {
             return;
         }
         if let Some((_, ratio, noise)) = self.eq_fade.take_rescale()
@@ -1590,6 +1732,12 @@ impl SymbolSync {
             && ratio >= equalizer::EQ_RESTART_RISE
         {
             self.reopen_acquisition();
+            if afc_known {
+                self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / br);
+                self.afc_line = false;
+                self.carrier_gains();
+                self.afc_again = Some(self.t_next.max(0.0) as usize);
+            }
         }
     }
 
@@ -1653,6 +1801,8 @@ impl SymbolSync {
     /// not taken.
     fn run_afc(&mut self, start: usize) -> bool {
         let before = (self.omega, self.theta, self.afc_offset);
+        // Whether this measurement takes a line (without one the offset in use stays).
+        self.afc_offset = None;
         let o = self.afc_onset();
         if o == 0 || self.buf.len() - o < (AFC_SYMBOLS as f64 * self.sps) as usize / 4 {
             self.measure_afc();
@@ -1676,6 +1826,13 @@ impl SymbolSync {
         {
             (self.omega, self.theta, self.afc_offset) = before;
             return false;
+        }
+        if self.afc_offset.is_none() {
+            self.afc_offset = before.2;
+        } else if !self.afc_line {
+            // Task H: a measured carrier is a known one.
+            self.afc_line = true;
+            self.carrier_gains();
         }
         true
     }
@@ -2320,6 +2477,9 @@ impl SymbolSync {
         let ew = (zw - self.c.point(self.c.decide(zw))).norm_sqr();
         let es = (z - a).norm_sqr();
         if !silent {
+            let r2 = f64::from(z.norm_sqr());
+            self.snr_mom.0.add(r2);
+            self.snr_mom.1.add(r2 * r2);
             self.err_s.add(f64::from(es));
             self.err_w.add(f64::from(ew));
             let mu = Complex32::new(self.ac_mean.0.v as f32, self.ac_mean.1.v as f32);
@@ -2352,7 +2512,8 @@ impl SymbolSync {
         if self.pll_on() {
             let e = f64::from(e_c);
             self.theta += self.omega + self.kc.0 * e;
-            self.omega += self.kc.1 * e;
+            let ki = self.carrier_ki();
+            self.omega += ki * e;
             let br = self.p.br;
             let w0 = self.afc_offset.map_or(0.0, |df| TAU * df / br);
             // The carrier range in loop units (ω is the phase advance per tracked symbol
@@ -2381,7 +2542,7 @@ impl SymbolSync {
                 // lock it leaks only outside half the range (a pull-in within it is free, a
                 // walk towards the edge is resisted).
                 let leak_ok = self.locked_once
-                    || (self.p.carrier_known()
+                    || (self.carrier_known()
                         && self.hz_capped()
                         && (self.omega - w0).abs() > 0.5 * wmax);
                 if self.p.afc
@@ -2389,7 +2550,7 @@ impl SymbolSync {
                     && leak_ok
                     && self.unlocked_run >= PLL_UNLOCKED_HOLD
                 {
-                    self.omega -= PLL_UNLOCKED_LEAK * self.kc.1 * (self.omega - w0);
+                    self.omega -= PLL_UNLOCKED_LEAK * ki * (self.omega - w0);
                 }
             }
             // #27: never beyond the carrier range around the entered carrier.
@@ -2481,7 +2642,7 @@ impl SymbolSync {
         if self.cap_from.is_none()
             && self.count == self.acq_from + PLL_ACQ_WINDOW
             && self.pll_on()
-            && !self.p.carrier_known()
+            && !self.carrier_known()
             && self.hz_capped()
         {
             self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
@@ -3718,6 +3879,40 @@ mod tests {
 
     /// #27: Fast and Hard are capped in Hz (50 / 100 Hz), Slow and Medium never; below the
     /// caps' symbol rates nothing changes.
+    /// Task H: the integral-gain cap binds at a high Br only (Medium from ≈ 760 Bd, Fast from
+    /// ≈ 390 Bd, Hard from ≈ 150 Bd, Slow never), and at 2400 Bd it raises the damping of the
+    /// Hz-capped loops to ≈ 2.3 (Medium, Fast) and ≈ 3.2 (Hard).
+    #[test]
+    fn integral_gain_cap_binds_at_a_high_br() {
+        let ki = |s: PllSpeed, br: f64| loop_gains(s.carrier_bn_at(br)).1;
+        for (s, free, bound) in [
+            (PllSpeed::Medium, 700.0, 800.0),
+            (PllSpeed::Fast, 380.0, 400.0),
+            (PllSpeed::Hard, 140.0, 160.0),
+        ] {
+            assert_eq!(s.carrier_ki_at(ki(s, free), free), ki(s, free), "{s:?}");
+            assert!(s.carrier_ki_at(ki(s, bound), bound) < ki(s, bound), "{s:?}");
+        }
+        for br in [50.0, 1200.0, 2400.0, 9600.0] {
+            let k = ki(PllSpeed::Slow, br);
+            assert_eq!(PllSpeed::Slow.carrier_ki_at(k, br), k);
+        }
+        for (s, zeta) in [
+            (PllSpeed::Medium, 2.3),
+            (PllSpeed::Fast, 2.3),
+            (PllSpeed::Hard, 3.2),
+        ] {
+            let (kp, k) = loop_gains(s.carrier_bn_at(2400.0));
+            let kc = s.carrier_ki_at(k, 2400.0);
+            assert!((kc * 2400.0 * 2400.0 - s.carrier_ki_max().unwrap()).abs() < 1e-6);
+            let z = kp / (2.0 * kc.sqrt());
+            assert!((z - zeta).abs() < 0.1, "{s:?}: damping {z}");
+        }
+        // Not finite or zero Br: no cap.
+        assert_eq!(PllSpeed::Fast.carrier_ki_at(0.01, 0.0), 0.01);
+        assert_eq!(PllSpeed::Fast.carrier_ki_at(0.01, f64::NAN), 0.01);
+    }
+
     #[test]
     fn fast_and_hard_are_capped_in_hz() {
         for br in [50.0, 300.0, 1200.0] {
