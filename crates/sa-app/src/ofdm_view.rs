@@ -4494,6 +4494,9 @@ fn labels_fit(xs: &[f32], ws: &[f32], gap: f32) -> bool {
         .all(|(x, w)| x[1] - x[0] >= (w[0] + w[1]) / 2.0 + gap)
 }
 
+/// Tester's O-30 / GitHub #34 tests: symbols on their own grid while stepping.
+#[cfg(test)]
+mod o30_tester_tests;
 /// Tester's channel range (O-38) / two boxes, First / Last, Show / Break (O-31, O-32, O-39)
 /// tests.
 #[cfg(test)]
