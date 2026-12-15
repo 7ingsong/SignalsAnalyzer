@@ -4,7 +4,9 @@
 //! spread 0.5 Hz) with noise for a MER of 5…9 dB. After the acquisition the tracked carrier
 //! stays within 3 Hz of the truth with Slow / Medium and within 6 Hz with Fast / Hard, with no
 //! false lock (±20 Hz, ±Br/M, 200 Hz); a linear drift of 1 Hz/s is still tracked by
-//! Medium, Fast and Hard, 5 Hz/s by Fast and 10 Hz/s by Hard at a low MER. sa-gen has no
+//! Medium, Fast and Hard, 5 Hz/s by Fast and 10 Hz/s by Hard at a low MER; a clean M-PSK
+//! (8-PSK at Es/N0 12…14 dB, QPSK at 8…10 dB) keeps the full integral gain for a 20 Hz/s
+//! drift and a carrier step as before the cap. sa-gen has no
 //! fading channel, so the test fades the generated I/Q itself (sum-of-sinusoids Rayleigh
 //! gains).
 
@@ -58,6 +60,8 @@ struct Case {
     fd: f64,
     /// Linear carrier drift, Hz/s.
     drift: f64,
+    /// Carrier step `(at s, Hz)` (0 Hz: none).
+    jump: (f64, f64),
     secs: f64,
     seed: u64,
 }
@@ -106,7 +110,13 @@ fn build(c: &Case) -> Signal {
             } else {
                 Complex32::new(0.0, 0.0)
             };
-            x[i] * g1 + e * g2 * a2
+            let step = if t >= c.jump.0 {
+                let ph = std::f64::consts::TAU * c.jump.1 * (t - c.jump.0);
+                Complex32::from_polar(1.0, ph as f32)
+            } else {
+                Complex32::new(1.0, 0.0)
+            };
+            (x[i] * g1 + e * g2 * a2) * step
         })
         .collect();
     // Es/N0 = signal power / (noise power density · Br): SNR over the full complex band
@@ -166,6 +176,7 @@ fn low_mer_fading_psk_holds_the_carrier() {
                 echo: 0.1,
                 fd: 0.5,
                 drift: 0.0,
+                jump: (0.0, 0.0),
                 secs: 10.0,
                 seed,
             };
@@ -216,6 +227,7 @@ fn faster_speeds_track_a_drift() {
             echo,
             fd: 0.0,
             drift,
+            jump: (0.0, 0.0),
             secs,
             seed: 5,
         };
@@ -235,6 +247,71 @@ fn faster_speeds_track_a_drift() {
             if pll != Slow && dev > limit(pll) {
                 fails.push(format!(
                     "{drift} Hz/s PSK-{order} {}: dev {dev:.2}",
+                    pll.name()
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Clean (one static path) M-PSK at an Es/N0 just over the level where the decisions are
+/// reliable keeps the full integral gain: a fast drift (8-PSK 5 and 20 Hz/s at Es/N0 12 and
+/// 14 dB, QPSK 20 Hz/s at 8 and 10 dB) and a carrier step are followed as with the loop
+/// design's gain. Hard's full gain after an acquisition is Fast's (`carrier_ki_full`). The
+/// limits are those of the speed or, where the loop design itself lagged more (Hard on
+/// 20 Hz/s at 12 dB: 9.4 Hz before the cap), a margin over it. Medium slips on 20 Hz/s and on
+/// the 10 Hz step of 8-PSK at 12 dB with the loop design's gain too (78.6 / 8.7 Hz); those
+/// rows are left out.
+#[test]
+fn clean_psk_keeps_the_full_gain() {
+    use PllSpeed::{Fast, Hard, Medium};
+    let mut fails = Vec::new();
+    // (n-Ary, Es/N0, drift Hz/s, step Hz, speeds and their limits)
+    type Row<'a> = (u32, f64, f64, f64, &'a [(PllSpeed, f64)]);
+    let all: &[(PllSpeed, f64)] = &[(Medium, 3.0), (Fast, 6.0), (Hard, 6.0)];
+    let rows: [Row<'_>; 10] = [
+        (8, 12.0, 5.0, 0.0, all),
+        (8, 14.0, 5.0, 0.0, all),
+        (8, 12.0, 20.0, 0.0, &[(Fast, 6.0), (Hard, 10.0)]),
+        (8, 14.0, 20.0, 0.0, all),
+        (4, 8.0, 20.0, 0.0, all),
+        (4, 10.0, 20.0, 0.0, all),
+        (8, 12.0, 0.0, 10.0, &[(Fast, 6.0), (Hard, 6.0)]),
+        (8, 16.0, 0.0, 30.0, &[(Hard, 6.0)]),
+        (4, 10.0, 0.0, 60.0, &[(Hard, 6.0)]),
+        (4, 12.0, 0.0, 60.0, &[(Fast, 6.0), (Hard, 6.0)]),
+    ];
+    for (order, esn0, drift, step, speeds) in rows {
+        let c = Case {
+            order,
+            esn0,
+            echo: 0.0,
+            fd: 0.0,
+            drift,
+            jump: (3.0, step),
+            secs: if step != 0.0 { 8.0 } else { 6.0 },
+            seed: 4,
+        };
+        let s = build(&c);
+        // A step: the tail from 2 s after it; a drift: after the first second.
+        let skip = if step != 0.0 { 5.0 } else { 1.0 };
+        let truth = |k: usize| {
+            let t = k as f64 / BR;
+            FC + drift * t + if t >= c.jump.0 { step } else { 0.0 }
+        };
+        for &(pll, lim) in speeds {
+            let r = demod(&s, &params(order, pll, FC));
+            let dev = max_dev(&r, (skip * BR) as usize, truth);
+            println!(
+                "clean PSK-{order} Es/N0 {esn0} drift {drift} Hz/s step {step} Hz {}: max dev \
+                 {dev:.2}, MER {:.2}",
+                pll.name(),
+                r.stats.mer_db
+            );
+            if dev > lim {
+                fails.push(format!(
+                    "PSK-{order} {esn0} dB {drift} Hz/s step {step} {}: dev {dev:.2}",
                     pll.name()
                 ));
             }

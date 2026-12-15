@@ -98,18 +98,24 @@
 //! as its error and its frequency random-walks. Never during an acquisition (from a reset
 //! or an equalizer restart until the first lock), which it would fight.
 //!
-//! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): on an
-//! M-PSK whose running decision-free M2M4 S/N is under the level where the decisions are
-//! reliable (`20·log10(3/d_min)` or the noise baseline + 3 dB: QPSK 6.9, 8-PSK 11.9 dB) the
-//! carrier loop's integral gain is capped at `K/Br²` (Medium 200, Fast 800, Hard 1600 rad/s²;
-//! the proportional gain is kept, so the phase tracking keeps the speed's width) once the
-//! carrier has locked or the AFC has measured it; over 3 dB above that level the loop
-//! design's gain is back. Wrong decisions drive the frequency integrator of a wide loop as a
-//! random walk: on a STANAG 4285 record (8-PSK, 2400 Bd, MER 5…9 dB) Fast ran to 1769 Hz and
-//! Hard over 1806…1828 Hz from 1817.4 Hz; with the cap all speeds stay within 3.5 Hz. A line
-//! the AFC took makes the carrier known as an entered range does (Fast / Hard skip the wide
-//! acquisition); a burst after a noise lead-in then starts a new acquisition from the AFC's
-//! carrier and the AFC measures the burst again. QAM keeps the design gains.
+//! **Integral gain on unreliable decisions** (task H, [`PllSpeed::carrier_ki_max`]): once the
+//! carrier has locked or the AFC has measured it, the carrier loop's integral gain of an
+//! M-PSK follows its running decision-free M2M4 S/N. From the level where the decisions are
+//! reliable (`20·log10(3/d_min)` or the noise baseline + 3 dB: QPSK 6.9, 8-PSK 11.9 dB) on it
+//! is the full gain ([`PllSpeed::carrier_ki_full`]: the loop design's; Hard's no larger than
+//! Fast's up to 3 dB over that level, its own from 6 dB over it); 3 dB or more below that
+//! level it is capped at `K/Br²` (Medium 200, Fast 800, Hard 1600 rad/s²), geometrically
+//! blended in between. The proportional gain is kept, so
+//! the phase tracking keeps the speed's width. Wrong decisions drive the frequency integrator
+//! of a wide loop as a random walk: on a STANAG 4285 record (8-PSK, 2400 Bd, MER 5…9 dB)
+//! Fast ran to 1769 Hz and Hard over 1806…1828 Hz from 1817.4 Hz; now Medium stays within
+//! 1 Hz, Fast within 2.5 Hz and Hard within 2.1 Hz, while a clean 8-PSK at Es/N0 12 dB still
+//! follows a 20 Hz/s drift. A line the AFC took makes the carrier known as an entered range
+//! does (Fast / Hard skip the wide acquisition); a burst after a noise lead-in (also the
+//! equalizer's restart) then starts a new acquisition with the wide loop and the AFC
+//! measures the burst again. QAM keeps the design gains. With the AFC off and an entered
+//! carrier range the full gain stays on for the acquisition window (up to 6.8 s at
+//! 2400 Bd) until the first lock.
 //!
 //! Fast tracks a linear Doppler drift `ḟ` while the steady-state phase error
 //! `2π·ḟ/(Br²·ω_n²)` stays small (5 Hz/s at 300 Bd: ≈ 0.1 rad; Medium ≈ 1 rad).
@@ -271,6 +277,21 @@ impl PllSpeed {
             PllSpeed::Medium => Some(200.0),
             PllSpeed::Fast => Some(800.0),
             PllSpeed::Hard => Some(1600.0),
+        }
+    }
+
+    /// The integral gain per symbol after an acquisition (task H) from the loop design's `ki`
+    /// at the symbol rate `br` while the decisions are reliable but the S/N is not high
+    /// (`SymbolSync::carrier_ki`): Hard's no larger than Fast's design gain (Hard keeps its
+    /// wider proportional gain, damping ≈ 1.4 at 2400 Bd). Hard's own design gain (≈ 4× Fast's
+    /// at 2400 Bd) random-walks its frequency integrator by 10…40 Hz on a fading or
+    /// multipath 8-PSK whose M2M4 S/N still reads 10…17 dB (the decision-free S/N does not
+    /// see the intersymbol interference as noise); it comes back over a high S/N (a fast
+    /// frequency swing) and in the acquisition.
+    pub fn carrier_ki_full(self, ki: f64, br: f64) -> f64 {
+        match self {
+            PllSpeed::Hard => ki.min(loop_gains(PllSpeed::Fast.carrier_bn_at(br)).1),
+            _ => ki,
         }
     }
 
@@ -562,8 +583,9 @@ pub const PLL_CAP_BLEND: usize = 4 * LOCK_WINDOW;
 /// Length (symbols) of the running M2M4 S/N that sets the carrier loop's integral gain
 /// (task H, [`PllSpeed::carrier_ki_max`]).
 pub const KI_SNR_SYMBOLS: f64 = 128.0;
-/// Over this many dB above the decision threshold the integral gain goes from its cap to
-/// the loop design's (task H).
+/// Over this many dB below the decision threshold (`SymbolSync::ki_snr_db`, where the gain
+/// is full) the integral gain goes from its cap to the full gain (task H,
+/// [`PllSpeed::carrier_ki_full`]).
 pub const KI_SNR_BLEND_DB: f64 = 3.0;
 /// Symbols in a row of a clearly unlocked PSK carrier before [`PLL_UNLOCKED_LEAK`] acts.
 pub const PLL_UNLOCKED_HOLD: usize = 4 * LOCK_WINDOW;
@@ -1678,12 +1700,21 @@ impl SymbolSync {
     /// The carrier loop's integral gain per symbol (task H). The loop design's
     /// ([`loop_gains`]) during an acquisition (no lock yet since the last reset or new
     /// acquisition and no AFC line, for at most [`PLL_ACQ_WINDOW`] symbols: a pull-in from a
-    /// carrier error, also at a low S/N) and while the decisions are reliable: the running
-    /// decision-free M2M4 S/N of the symbols (over [`KI_SNR_SYMBOLS`]; the modulus does not
-    /// depend on the carrier phase, so a slipping loop after a carrier jump still sees a
-    /// strong signal) at least [`KI_SNR_BLEND_DB`] over `ki_snr_db`. Below that threshold (a
-    /// low MER, a fade, heavy multipath) at most [`PllSpeed::carrier_ki_max`]`/Br²` of the
-    /// speed in use (Fast during a gear shift), geometrically blended in between.
+    /// carrier error, also at a low S/N). Afterwards it follows the running decision-free
+    /// M2M4 S/N of the symbols (over [`KI_SNR_SYMBOLS`]; the modulus does not depend on the
+    /// carrier phase, so a slipping loop after a carrier jump still sees a strong signal),
+    /// with `B` = [`KI_SNR_BLEND_DB`] and the speed in use (Fast during a gear shift):
+    /// - from `ki_snr_db` (8-PSK 11.9 dB, QPSK 6.9 dB) on, the decisions are reliable:
+    ///   [`PllSpeed::carrier_ki_full`] (the design gain; Hard's Fast's), so a clean 8-PSK at
+    ///   Es/N0 12 dB keeps it for a 20 Hz/s drift;
+    /// - `B` or more below it (a low MER, a fade, heavy multipath): at most
+    ///   [`PllSpeed::carrier_ki_max`]`/Br²`;
+    /// - Hard from `ki_snr_db + 2·B` on: its own design gain (a fast frequency swing at a
+    ///   high S/N);
+    ///
+    /// geometrically blended in between. With the AFC off and an entered carrier range there
+    /// is no AFC line, so the full gain stays on for the whole acquisition window (up to
+    /// [`PLL_ACQ_WINDOW`] symbols, 6.8 s at 2400 Bd) unless the carrier locks before.
     fn carrier_ki(&self) -> f64 {
         let ki = self.kc.1;
         let acquiring =
@@ -1696,12 +1727,14 @@ impl SymbolSync {
         } else {
             self.p.pll
         };
-        let cap = s.carrier_ki_at(ki, self.p.br);
-        if cap >= ki {
-            return ki;
+        let mid = s.carrier_ki_full(ki, self.p.br);
+        let cap = s.carrier_ki_at(mid, self.p.br);
+        let x = (self.symbol_snr_db() - self.ki_snr_db) / KI_SNR_BLEND_DB;
+        if x >= 1.0 {
+            mid * (ki / mid).powf((x - 1.0).min(1.0))
+        } else {
+            cap * (mid / cap).powf((x + 1.0).clamp(0.0, 1.0))
         }
-        let f = ((self.symbol_snr_db() - self.ki_snr_db) / KI_SNR_BLEND_DB).clamp(0.0, 1.0);
-        cap * (ki / cap).powf(f)
     }
 
     /// The running M2M4 S/N of the symbols in dB (−∞ before the first symbol or on noise):
@@ -2796,6 +2829,11 @@ impl SymbolSync {
                     self.omega = self.afc_offset.map_or(0.0, |df| TAU * df / self.p.br);
                     self.integ = 0.0;
                     self.reopen_acquisition();
+                    // Task H: the AFC's line (maybe of the noise) no longer makes the carrier
+                    // known; the new acquisition gets the wide loop and the full gain.
+                    if std::mem::take(&mut self.afc_line) {
+                        self.carrier_gains();
+                    }
                     // With the AFC on: measure the carrier again on the burst (the first AFC
                     // may have measured the noise ahead of it).
                     if self.p.afc && self.pll_on() {
@@ -3908,8 +3946,6 @@ mod tests {
         assert!(r < 0.99, "pole radius {r} (kp {kp}, ki {ki})");
     }
 
-    /// #27: Fast and Hard are capped in Hz (50 / 100 Hz), Slow and Medium never; below the
-    /// caps' symbol rates nothing changes.
     /// Task H: the integral-gain cap binds at a high Br only (Medium from ≈ 760 Bd, Fast from
     /// ≈ 390 Bd, Hard from ≈ 150 Bd, Slow never), and at 2400 Bd it raises the damping of the
     /// Hz-capped loops to ≈ 2.3 (Medium, Fast) and ≈ 3.2 (Hard).
@@ -3942,8 +3978,19 @@ mod tests {
         // Not finite or zero Br: no cap.
         assert_eq!(PllSpeed::Fast.carrier_ki_at(0.01, 0.0), 0.01);
         assert_eq!(PllSpeed::Fast.carrier_ki_at(0.01, f64::NAN), 0.01);
+        // Hard's full gain after an acquisition is Fast's design gain (damping ≈ 1.4 at
+        // 2400 Bd); the other speeds keep their own.
+        let (kp, k) = loop_gains(PllSpeed::Hard.carrier_bn_at(2400.0));
+        let full = PllSpeed::Hard.carrier_ki_full(k, 2400.0);
+        assert_eq!(full, ki(PllSpeed::Fast, 2400.0));
+        assert!((kp / (2.0 * full.sqrt()) - 1.4).abs() < 0.1);
+        for s in [PllSpeed::Slow, PllSpeed::Medium, PllSpeed::Fast] {
+            assert_eq!(s.carrier_ki_full(ki(s, 2400.0), 2400.0), ki(s, 2400.0));
+        }
     }
 
+    /// #27: Fast and Hard are capped in Hz (50 / 100 Hz), Slow and Medium never; below the
+    /// caps' symbol rates nothing changes.
     #[test]
     fn fast_and_hard_are_capped_in_hz() {
         for br in [50.0, 300.0, 1200.0] {
