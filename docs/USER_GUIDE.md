@@ -1559,7 +1559,7 @@ tabs:
     pointer. **Drag left or right** over the matrix to set First and Last of the
     constellations at once (the symbols where you press and where you release, in either
     order; a band with `First f  Last l` shows the range while you drag; releasing past the
-    right edge gives the last shown symbol; a press that hardly moves, even a long one, is a click). ⌥/Alt + wheel or ⌥/Alt + pinch zooms the
+    right edge gives the last shown symbol; a press that moves less than 6 points sideways, even a long one, is a click). ⌥/Alt + wheel or ⌥/Alt + pinch zooms the
     **symbols** around the pointer (down to 8 symbols), Shift + wheel or a sideways swipe
     pans them; the title shows `symbols a…b` while zoomed. Plain scroll, pinch and
     ⌘/Ctrl + wheel work on the channels as in the spectrum. The red ✕ left of the matrix

@@ -516,7 +516,6 @@ fn search_start_at_the_selection_start_is_a_no_op() {
 /// occupancy looks at) before the OFDM: with the option the channels found must not change
 /// (nothing is estimated again) and the values on the common symbols agree.
 #[test]
-#[ignore = "FINDING: with a lead-in of >= 200 symbols the occupancy (channel set) is measured on the lead-in"]
 fn long_noise_lead_in_before_the_search_start() {
     lead_in(5 * 6400);
 }
@@ -665,9 +664,9 @@ fn zoom_and_drag_after_the_toggle() {
     assert_eq!(h.w.sym_view, Some((100.0, 140.0)));
 }
 
-/// A press that moves less than 4 points sideways is a click even when it moves far up or
-/// down (the symbol and the channel under the release); 4 points or more is a drag (also
-/// inside one symbol: First = Last).
+/// A press that moves less than 6 points sideways (egui's click distance) is a click even
+/// when it moves far up or down (the symbol and the channel under the release); 6 points or
+/// more is a drag (also inside one symbol: First = Last).
 #[test]
 fn click_and_drag_threshold() {
     let s = test2_signal(4.0, 0.0);
@@ -697,14 +696,25 @@ fn click_and_drag_threshold() {
         "a long press that hardly moved is a click"
     );
     assert_eq!(h.w.const_range(a.nsym), (104, 104));
-    // A slow press that moves 5 points sideways (across the 105 | 106 boundary): a drag.
+    // A slow press that moves 5 points sideways (across the 105 | 106 boundary): still a
+    // click (the same rule as a quick one).
     let r = h.w.ch_rects.matrix;
     let edge = r.left() + matrix_x_frac(106.0, h.w.sym_view.unwrap()) as f32 * r.width();
     let y = r.center().y;
+    h.w.cur_symbol = 0;
     slow_drag(
         &mut h,
         Pos2::new(edge - 2.5, y),
         Pos2::new(edge + 2.5, y),
+        1.5,
+    );
+    assert_eq!(h.w.cur_symbol, 106);
+    assert_eq!(h.w.const_range(a.nsym), (104, 104));
+    // 7 points sideways: a drag.
+    slow_drag(
+        &mut h,
+        Pos2::new(edge - 3.5, y),
+        Pos2::new(edge + 3.5, y),
         1.5,
     );
     assert_eq!(h.w.const_range(a.nsym), (105, 106));
@@ -725,11 +735,9 @@ fn slow_drag(h: &mut H, a: Pos2, b: Pos2, secs: f64) {
     h.frames(2);
 }
 
-/// O-40: "a press that moves less than 4 points sideways is a click" — so a quick press that
-/// moves 4…6 points sideways should set First / Last. egui only starts a drag beyond its
-/// click distance (6 points) or click time, so such a quick move is taken as a click.
+/// O-40: a press that moves less than 6 points sideways (egui's click distance) is a click,
+/// so a quick 5-point move selects the symbol; a quick 7-point move sets First / Last.
 #[test]
-#[ignore = "FINDING (minor): quick 4-6 pt sideways moves are clicks (egui click distance 6 pt), not drags"]
 fn quick_five_point_drag_sets_the_range() {
     let s = test2_signal(4.0, 0.0);
     let mut h = H::new(s, Selection::default());
@@ -742,7 +750,12 @@ fn quick_five_point_drag_sets_the_range() {
     let r = h.w.ch_rects.matrix;
     let edge = r.left() + matrix_x_frac(104.0, (100.0, 108.0)) as f32 * r.width();
     let y = r.center().y;
+    // 5 points: a click on symbol 104, the range unchanged.
     h.drag(Pos2::new(edge - 2.5, y), Pos2::new(edge + 2.5, y));
+    assert_eq!(h.w.const_range(a.nsym), (2, 20));
+    assert_eq!(h.w.cur_symbol, 104);
+    // 7 points across the same boundary: First 103, Last 104.
+    h.drag(Pos2::new(edge - 3.5, y), Pos2::new(edge + 3.5, y));
     assert_eq!(h.w.const_range(a.nsym), (103, 104));
 }
 

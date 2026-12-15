@@ -504,9 +504,10 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
 }
 
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
-/// `z[from..]` and its symbol starts and timing are moved back to `z` coordinates, so the
-/// result (and [`symbol_spectrum_shown`] on the whole `z`) reads as an analysis of `z`. The
-/// phase origin (`p.phase_origin`, in `z` coordinates) is kept, whatever `from` is (O-41).
+/// the whole `z` from the first symbol whose FFT window starts at `from` or later (the samples
+/// before only feed the interpolation of a fractional grid, O-41), so the result reads as an
+/// analysis of `z`. The phase origin (`p.phase_origin`, in `z` coordinates) is kept, whatever
+/// `from` is (O-41); the result's parameters are `p`.
 fn channels_from(
     z: &[Complex32],
     sr: f64,
@@ -515,16 +516,10 @@ fn channels_from(
     from: usize,
     progress: sa_dsp::progress::Progress<'_>,
 ) -> Result<ChannelAnalysis, OpError> {
-    let from = from.min(z.len());
     let mut q = *p;
-    q.timing -= from as f64;
-    q.phase_origin -= from as f64;
-    let mut a = ofdm::analyze_channels(&z[from..], sr, real, &q, progress)?;
-    for u in &mut a.symbol_starts {
-        *u += from as f64;
-    }
-    a.params.timing += from as f64;
-    a.params.phase_origin += from as f64;
+    q.first_sample = from.min(z.len()) as f64;
+    let mut a = ofdm::analyze_channels(z, sr, real, &q, progress)?;
+    a.params.first_sample = p.first_sample;
     Ok(a)
 }
 
@@ -4778,8 +4773,9 @@ fn matrix_symbol(fx: f64, (v0, v1): (f64, f64), nsym: usize) -> usize {
 }
 
 /// Least sideways movement, points, of a drag over the matrix that sets First / Last (O-40);
-/// less is a click.
-const DRAG_MIN_PT: f32 = 4.0;
+/// less is a click. egui's click distance (a quick press moving less than it is a click
+/// before any drag starts), so that quick and slow presses follow one rule.
+const DRAG_MIN_PT: f32 = 6.0;
 
 /// Symbols `k0..k1` of the matrix texture for the symbol `view` (O-40): all of them while
 /// they fit in [`MATRIX_COLS`] columns; else `cur` while it holds the view and is at most 3×

@@ -11,16 +11,12 @@ fn analytic(s: &Samples, sr: f64) -> Vec<Complex32> {
     sa_dsp::detect::analytic(s, sr, None, None, &sa_dsp::no_progress).unwrap()
 }
 
-/// Analysis of `z[start..]` with `c` given in `z` coordinates; the result back in them.
+/// Analysis of `z` from the first symbol whose window starts at `start` (as the app's
+/// `channels_from` does: `first_sample`, the samples before only as interpolation context).
 fn from(z: &[Complex32], sr: f64, c: &ChannelParams, start: usize) -> ChannelAnalysis {
     let mut q = *c;
-    q.timing -= start as f64;
-    q.phase_origin -= start as f64;
-    let mut a = analyze_channels(&z[start..], sr, true, &q, &sa_dsp::no_progress).unwrap();
-    for u in &mut a.symbol_starts {
-        *u += start as f64;
-    }
-    a
+    q.first_sample = start as f64;
+    analyze_channels(z, sr, true, &q, &sa_dsp::no_progress).unwrap()
 }
 
 /// Returns the worst relative difference on the first symbol of the analysis from the origin
@@ -91,9 +87,8 @@ fn first_symbol_and_values_exact_ls() {
 #[test]
 fn first_symbol_and_values_fractional_ls() {
     let (z, c, starts) = windrm_case();
-    // The first symbol of the analysis from the origin: its FFT window may start within the
-    // interpolator's half-length (32 samples) of the slice start, where the slice has no
-    // samples (zeros); see `fractional_ls_first_symbol_exact`.
+    // (A loose bound on the first symbol; `fractional_ls_first_symbol_exact` checks it tightly
+    // now that the samples before the start feed the interpolation.)
     sweep(&z, 8000.0, c, &starts, 0.1);
 }
 
@@ -126,7 +121,6 @@ fn windrm_case() -> (Vec<Complex32>, ChannelParams, Vec<usize>) {
 /// so a window starting less than 32 samples after it is computed with zeros in place of the
 /// samples before (≈1 % off); with the option the same symbol has its real neighbours.
 #[test]
-#[ignore = "FINDING (minor): first symbol differs by ~1 % across the toggle at SR != Fd (interpolator edge at the search start)"]
 fn fractional_ls_first_symbol_exact() {
     let (z, c, starts) = windrm_case();
     sweep(&z, 8000.0, c, &starts, 2e-3);

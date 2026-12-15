@@ -886,6 +886,11 @@ pub struct ChannelParams {
     /// common symbols (O-41). Default 0: the start of the input.
     #[serde(default)]
     pub phase_origin: f64,
+    /// The analysis starts at the first symbol whose FFT window starts at or after this
+    /// sample of the input (O-8 / O-41: the start of the search, or of the selection); the
+    /// samples before it only feed the interpolation of a fractional grid. Default 0.
+    #[serde(default)]
+    pub first_sample: f64,
 }
 
 impl ChannelParams {
@@ -905,6 +910,7 @@ impl ChannelParams {
             band: None,
             symbol_rotation: None,
             phase_origin: 0.0,
+            first_sample: 0.0,
         }
     }
 
@@ -1294,9 +1300,22 @@ pub fn analyze_channels(
     let lu = p.lu;
     let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
     let grid = Grid::new(lu, p.lu_frac);
-    let first = (p.timing - p.backoff).div_euclid(p.ls);
-    let t0 = p.timing - first * p.ls;
-    let t0 = if t0 - p.backoff < 0.0 { t0 + p.ls } else { t0 };
+    // The first symbol whose FFT window starts at or after `first_sample` (the samples
+    // before it only feed the interpolation of a fractional grid).
+    let from = if p.first_sample.is_finite() {
+        p.first_sample.max(0.0)
+    } else {
+        0.0
+    };
+    let first = (p.timing - p.backoff - from).div_euclid(p.ls);
+    let mut t0 = p.timing - first * p.ls;
+    while t0 - p.backoff < from
+        || grid
+            .window(z.len(), t0, p.backoff)
+            .is_some_and(|(s, _)| s < from - 1e-9)
+    {
+        t0 += p.ls;
+    }
     let mut starts = Vec::new();
     for k in 0..p.max_symbols.max(1) {
         let u = t0 + k as f64 * p.ls;
@@ -1311,15 +1330,23 @@ pub fn analyze_channels(
         ));
     }
     let nsym = starts.len();
+    // (+1e-9: a remainder an ulp below 0 at a fractional LS is still this symbol.)
+    let first_symbol = ((t0 - p.backoff - p.phase_origin) / p.ls + 1e-9).floor() as i64;
+    // The channels are found on the symbols from the one at the phase origin (O-41: an
+    // analysis that starts earlier, e.g. with a noise lead-in, keeps the channel set).
+    let skip = usize::try_from(-first_symbol)
+        .ok()
+        .filter(|&s| s + 2 <= nsym)
+        .unwrap_or(0);
     let occupancy = occupancy(
         z,
         sr,
         lu,
         p.lu_frac,
         p.ls,
-        t0,
+        starts[skip],
         p.offset_hz,
-        nsym.min(200),
+        (nsym - skip).min(200),
         real,
         p.band,
         p.lg,
@@ -1428,8 +1455,7 @@ pub fn analyze_channels(
         modulation: Vec::new(),
         model: PilotModel::A,
         formation: FormationModel::Undetermined,
-        // (+1e-9: a remainder an ulp below 0 at a fractional LS is still this symbol.)
-        first_symbol: ((t0 - p.backoff - p.phase_origin) / p.ls + 1e-9).floor() as i64,
+        first_symbol,
         symbol_starts: starts,
     };
     if progress(0.7).is_break() {
@@ -3989,7 +4015,7 @@ mod tests {
         );
     }
 
-    /// O-41: the same grid analysed from two starts (the slice from `f` as the app does it,
+    /// O-41: the same grid analysed from two starts (`first_sample` = `f` as the app does it,
     /// and the whole input) with the phase origin at `f` gives the same values, the same
     /// model-B constellation on the common symbols, and a pilot sync from either holds in both.
     #[test]
@@ -4002,13 +4028,8 @@ mod tests {
         let f = 40 * 215 + 37;
         let from = |c: &ChannelParams, start: usize| {
             let mut q = *c;
-            q.timing -= start as f64;
-            q.phase_origin -= start as f64;
-            let mut a = analyze_channels(&z[start..], sr, true, &q, &sa_dsp::no_progress).unwrap();
-            for u in &mut a.symbol_starts {
-                *u += start as f64;
-            }
-            a
+            q.first_sample = start as f64;
+            analyze_channels(&z, sr, true, &q, &sa_dsp::no_progress).unwrap()
         };
         let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
         c.symbol_rotation = Some(0.0);
