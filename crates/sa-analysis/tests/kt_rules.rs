@@ -43,6 +43,7 @@ fn feats() -> Features {
         centroid_spread: 0.0,
         chirp_share: 0.0,
         chirp_rate_hz_s: None,
+        dropout_share: 0.0,
     }
 }
 
@@ -181,6 +182,7 @@ fn msk_h_against_half_the_adp_rate() {
         line_db: None,
         sides_db: None,
         hump_carrier: None,
+        pair_sinc_nulls: false,
         order_lines: Vec::new(),
         verdict: String::new(),
         seconds: 8.0,
@@ -277,6 +279,7 @@ fn confidence_model_invariants_on_random_inputs() {
                 line_db: None,
                 sides_db: None,
                 hump_carrier: None,
+                pair_sinc_nulls: false,
                 order_lines: Vec::new(),
                 verdict: String::new(),
                 seconds: 8.0,
