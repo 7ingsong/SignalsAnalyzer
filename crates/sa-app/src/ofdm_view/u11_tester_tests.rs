@@ -209,7 +209,9 @@ impl H {
                 _ => {}
             }
         }
-        for c in &self.shapes {
+        // Only the channel scale's painter (clipped to it): a number of the next column (the
+        // constellation) may come near when the spectrum title wraps in a narrow window.
+        for c in self.shapes.iter().filter(|c| c.clip_rect == s) {
             walk(&c.shape, s, &mut out);
         }
         out.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
