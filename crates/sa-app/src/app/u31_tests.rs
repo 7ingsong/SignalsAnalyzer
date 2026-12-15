@@ -31,7 +31,7 @@ fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sa-u31-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::canonicalize(&d).unwrap()
+    crate::recent::plain(std::fs::canonicalize(&d).unwrap())
 }
 
 fn wav(d: &Path, name: &str) -> PathBuf {

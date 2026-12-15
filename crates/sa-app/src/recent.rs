@@ -34,14 +34,14 @@ pub enum RecentAction {
 /// network mount in the list does not block the UI.
 fn key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p)
-        .map(plain)
         .or_else(|_| std::path::absolute(p))
+        .map(plain)
         .unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Windows' `canonicalize` gives verbatim paths (`\\?\C:\…`, `\\?\UNC\srv\…`): the usual
 /// form is kept instead, for the menu, the document's source path and sessions.
-fn plain(p: PathBuf) -> PathBuf {
+pub(crate) fn plain(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(s) = p.to_str().and_then(strip_verbatim) {
         return PathBuf::from(s);
@@ -201,7 +201,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(p, b"x").unwrap();
-        std::fs::canonicalize(p).unwrap()
+        plain(std::fs::canonicalize(p).unwrap())
     }
 
     #[test]
