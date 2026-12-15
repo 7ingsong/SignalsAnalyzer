@@ -2,23 +2,134 @@
 //! sonogram, the WF windows (also the phase-detector and ACF H markers, U-25 / U-27), VMW
 //! and the FSK demodulator, and the red edge mark of a fixed V marker off screen (U-13).
 //!
-//! Every triangle is drawn here, twice the size it had before 0.9.x, with an outline
-//! [`OUTLINE_PX`] points wide in the complementary colour of its fill ([`outline_color`]), so
-//! that it stays visible over every sonogram / VMW palette. The hit tests of the windows use
-//! the same geometry ([`TriSize::outer_half`], [`TriSize::band`]): the area that grabs a
-//! triangle is the whole drawn triangle, outline included.
+//! Every triangle is drawn here, in one of two styles chosen by Options ▸ Cursor marks
+//! ([`MarkSize`], remembered):
+//! - **Normal** (the default): the small plain triangles SA has (and this program had before
+//!   0.10.0), with no outline;
+//! - **Large**: twice that size, with an outline [`OUTLINE_PX`] points wide in the
+//!   complementary colour of the fill ([`outline_color`]), so that it stays visible over
+//!   every sonogram / VMW palette.
+//!
+//! The hit tests of the windows use the same geometry ([`TriSize::outer_half`],
+//! [`TriSize::band`]): the area that grabs a triangle is the whole drawn triangle, outline
+//! included, and never less than the window's grab band / pick distance from before U-34
+//! ([`TriSize::with_min_band`], `markers::PICK_PX`), so in Normal the hit areas are those of
+//! before U-34.
+//!
+//! The style in use is per UI thread ([`set_mark_size`], [`mark_size`]): the app sets it at
+//! start and from the Options menu; the views read it while they draw and hit-test (all on
+//! the UI thread). Per thread, so that a test that switches to Large leaves the other tests
+//! (each on its own thread) at the default.
+
+use std::cell::Cell;
 
 use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
+use serde::{Deserialize, Serialize};
 
-/// Factor of the triangle sizes relative to the sizes before U-34.
+/// Factor of the Large triangle sizes relative to the Normal ones (before U-34).
 pub const SCALE: f32 = 2.0;
 
-/// Width of the outline around a triangle (points).
+/// Width of the outline around a Large triangle (points).
 pub const OUTLINE_PX: f32 = 2.0;
 
 /// The lowest WCAG contrast ratio an outline colour must have against the fill and the
 /// background ([`outline_color`]).
 pub const MIN_CONTRAST: f32 = 1.5;
+
+/// Options ▸ Cursor marks (U-34): the size and style of the marker triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkSize {
+    /// Twice as large, with a complementary outline (GitHub #32).
+    Large,
+    /// The small plain triangles of SA (the default; also any unknown name in the settings,
+    /// hence the last variant).
+    #[default]
+    #[serde(other)]
+    Normal,
+}
+
+impl MarkSize {
+    /// Every choice in menu order with its label.
+    pub const ALL: [(MarkSize, &'static str); 2] =
+        [(MarkSize::Normal, "Normal"), (MarkSize::Large, "Large")];
+
+    /// The V / H marker triangles of the sonogram and VMW, the WF window's zero-line mark and
+    /// its row markers: 5 × 8 (Normal), 10 × 16 outlined (Large).
+    pub const fn marker(self) -> TriSize {
+        match self {
+            MarkSize::Normal => TriSize::plain(5.0, 8.0),
+            MarkSize::Large => TriSize::large(5.0, 8.0),
+        }
+    }
+
+    /// The ▼ of the WF window's V markers: 6 × 9 (Normal), 12 × 18 outlined (Large).
+    pub const fn wf_marker(self) -> TriSize {
+        match self {
+            MarkSize::Normal => TriSize::plain(6.0, 9.0),
+            MarkSize::Large => TriSize::large(6.0, 9.0),
+        }
+    }
+
+    /// The ▶ of the WF window's H markers (histogram panel, U-25 / U-27 / U-28) and of the
+    /// FSK demodulator's level lines: 6 × 10 (Normal), 12 × 20 outlined (Large).
+    pub const fn level(self) -> TriSize {
+        match self {
+            MarkSize::Normal => TriSize::plain(6.0, 10.0),
+            MarkSize::Large => TriSize::large(6.0, 10.0),
+        }
+    }
+
+    /// The red edge mark of a fixed V marker off screen (U-13): 6 × 8 plain (Normal); 6 × 10
+    /// with an outline on all three sides (Large), so that the outlined mark (≈ 19.1 points
+    /// high, [`TriSize::closed_bounds`]) fits inside the bands of the Large ▼ triangles
+    /// (sonogram 20, WF 22 points) and is grabbed over its whole height.
+    pub const fn edge_mark(self) -> TriSize {
+        match self {
+            MarkSize::Normal => TriSize::plain(6.0, 8.0),
+            MarkSize::Large => TriSize {
+                half: 6.0,
+                depth: 10.0,
+                outline: OUTLINE_PX,
+                min_band: 0.0,
+            },
+        }
+    }
+}
+
+thread_local! {
+    static MARK_SIZE: Cell<MarkSize> = const { Cell::new(MarkSize::Normal) };
+}
+
+/// Set the style of the marker triangles on this (the UI) thread (Options ▸ Cursor marks).
+pub fn set_mark_size(size: MarkSize) {
+    MARK_SIZE.with(|c| c.set(size));
+}
+
+/// The style of the marker triangles in use on this thread (Normal unless set).
+pub fn mark_size() -> MarkSize {
+    MARK_SIZE.with(Cell::get)
+}
+
+/// [`MarkSize::marker`] of the style in use.
+pub fn marker() -> TriSize {
+    mark_size().marker()
+}
+
+/// [`MarkSize::wf_marker`] of the style in use.
+pub fn wf_marker() -> TriSize {
+    mark_size().wf_marker()
+}
+
+/// [`MarkSize::level`] of the style in use.
+pub fn level() -> TriSize {
+    mark_size().level()
+}
+
+/// [`MarkSize::edge_mark`] of the style in use.
+pub fn edge_mark() -> TriSize {
+    mark_size().edge_mark()
+}
 
 /// Direction a triangle points to, from its base to its tip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,36 +154,43 @@ impl TriDir {
 }
 
 /// Size of an isosceles marker triangle: `half` the base width, `depth` from the base to the
-/// tip (points, without the outline).
+/// tip (points, without the outline), the width of its `outline` (0: none), and the least
+/// depth of the band where a press grabs it (`min_band`, a window's band from before U-34).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TriSize {
     pub half: f32,
     pub depth: f32,
+    pub outline: f32,
+    pub min_band: f32,
 }
 
-/// The V / H marker triangles of the sonogram and VMW, the WF window's zero-line mark and
-/// its row markers: 5 × 8 before U-34, 10 × 16 now.
-pub const MARKER: TriSize = TriSize::from_base(5.0, 8.0);
-/// The ▼ of the WF window's V markers: 6 × 9 before U-34, 12 × 18 now.
-pub const WF_MARKER: TriSize = TriSize::from_base(6.0, 9.0);
-/// The ▶ of the WF window's H markers (histogram panel, U-25 / U-27 / U-28) and of the FSK
-/// demodulator's level lines: 6 × 10 before U-34, 12 × 20 now.
-pub const LEVEL: TriSize = TriSize::from_base(6.0, 10.0);
-/// The red edge mark of a fixed V marker off screen (U-13): 6 × 8 before U-34; now 6 × 10
-/// with an outline on all three sides, so that the outlined mark (≈ 19.1 points high,
-/// [`TriSize::closed_bounds`]) fits inside the bands of the ▼ triangles (sonogram 20, WF 22
-/// points) and is grabbed over its whole height.
-pub const EDGE_MARK: TriSize = TriSize {
-    half: 6.0,
-    depth: 10.0,
-};
-
 impl TriSize {
-    /// The size of a triangle that was `half` × `depth` before U-34, times [`SCALE`].
-    pub const fn from_base(half: f32, depth: f32) -> Self {
+    /// A plain `half` × `depth` triangle (no outline): the Normal style.
+    pub const fn plain(half: f32, depth: f32) -> Self {
+        TriSize {
+            half,
+            depth,
+            outline: 0.0,
+            min_band: 0.0,
+        }
+    }
+
+    /// The Large style of a triangle that is `half` × `depth` in Normal: times [`SCALE`],
+    /// with an [`OUTLINE_PX`] outline.
+    pub const fn large(half: f32, depth: f32) -> Self {
         TriSize {
             half: half * SCALE,
             depth: depth * SCALE,
+            outline: OUTLINE_PX,
+            min_band: 0.0,
+        }
+    }
+
+    /// This triangle with a grab band at least `band` points deep ([`Self::band`]).
+    pub const fn with_min_band(self, band: f32) -> Self {
+        TriSize {
+            min_band: band,
+            ..self
         }
     }
 
@@ -81,10 +199,10 @@ impl TriSize {
     }
 
     /// Scale of the outlined triangle relative to the fill when the base lies on the plot's
-    /// edge: each slanted side moves out by [`OUTLINE_PX`], the base stays (the outlined
+    /// edge: each slanted side moves out by the outline, the base stays (the outlined
     /// triangle is similar to the fill, scaled about the base midpoint).
     fn open_k(self) -> f32 {
-        1.0 + OUTLINE_PX * self.side() / (self.half * self.depth).max(1e-6)
+        1.0 + self.outline * self.side() / (self.half * self.depth).max(1e-6)
     }
 
     /// Half the base width of the drawn triangle, outline included: the horizontal (▼) or
@@ -98,15 +216,21 @@ impl TriSize {
         self.depth * self.open_k()
     }
 
-    /// Depth of the band along the plot's edge where a press is on the triangle (the
-    /// outlined depth, rounded up to a whole point).
+    /// Depth of the band along the plot's edge where a press is on the triangle: the
+    /// outlined depth, rounded up to a whole point, at least `min_band`.
     pub fn band(self) -> f32 {
-        self.outer_depth().ceil()
+        self.outer_depth().ceil().max(self.min_band)
     }
 
-    /// Pick distance along the edge: [`Self::outer_half`], never below `markers::PICK_PX`.
+    /// Pick distance along the edge: with an outline (Large) [`Self::outer_half`], never
+    /// below `markers::PICK_PX`; a plain (Normal) triangle picks within `markers::PICK_PX`,
+    /// the line's pick of before U-34.
     pub fn pick(self) -> f32 {
-        self.outer_half().max(crate::markers::PICK_PX)
+        if self.outline > 0.0 {
+            self.outer_half().max(crate::markers::PICK_PX)
+        } else {
+            crate::markers::PICK_PX
+        }
     }
 
     /// The fill's corners: base midpoint `base` (on the plot's edge), pointing to `dir`; the
@@ -136,11 +260,11 @@ impl TriSize {
 
     /// Corners of the outlined triangle with an outline on all three sides (a triangle whose
     /// base lies inside the plot, as the fixed marker's edge mark): the fill scaled about
-    /// its incentre by `(r + OUTLINE_PX) / r`.
+    /// its incentre by `(r + outline) / r`.
     pub fn closed_outer_points(self, base: Pos2, dir: TriDir) -> [Pos2; 3] {
         let r = self.half * self.depth / (self.half + self.side()).max(1e-6);
         let c = base + dir.axis() * r;
-        let k = (r + OUTLINE_PX) / r.max(1e-6);
+        let k = (r + self.outline) / r.max(1e-6);
         self.points(base, dir).map(|p| c + (p - c) * k)
     }
 }
@@ -210,7 +334,7 @@ pub fn outline_color(fill: Color32, bg: Color32) -> Color32 {
 }
 
 /// Draw a marker triangle: base midpoint `base` on the plot's edge, pointing to `dir`,
-/// filled with `fill`, with an [`OUTLINE_PX`] outline along its two slanted sides in
+/// filled with `fill`; with the size's outline (Large) along its two slanted sides in
 /// [`outline_color`] of `fill` over `bg`.
 pub fn draw_marker_triangle(
     painter: &Painter,
@@ -220,12 +344,13 @@ pub fn draw_marker_triangle(
     fill: Color32,
     bg: Color32,
 ) {
-    let edge = outline_color(fill, bg);
-    painter.add(Shape::convex_polygon(
-        size.outer_points(base, dir).to_vec(),
-        edge,
-        Stroke::NONE,
-    ));
+    if size.outline > 0.0 {
+        painter.add(Shape::convex_polygon(
+            size.outer_points(base, dir).to_vec(),
+            outline_color(fill, bg),
+            Stroke::NONE,
+        ));
+    }
     painter.add(Shape::convex_polygon(
         size.points(base, dir).to_vec(),
         fill,
@@ -242,12 +367,13 @@ pub fn draw_closed_triangle(
     fill: Color32,
     bg: Color32,
 ) {
-    let edge = outline_color(fill, bg);
-    painter.add(Shape::convex_polygon(
-        size.closed_outer_points(base, dir).to_vec(),
-        edge,
-        Stroke::NONE,
-    ));
+    if size.outline > 0.0 {
+        painter.add(Shape::convex_polygon(
+            size.closed_outer_points(base, dir).to_vec(),
+            outline_color(fill, bg),
+            Stroke::NONE,
+        ));
+    }
     painter.add(Shape::convex_polygon(
         size.points(base, dir).to_vec(),
         fill,
@@ -260,29 +386,55 @@ mod tests {
     use super::*;
     use eframe::egui::pos2;
 
+    // The Large sizes (most geometry tests below).
+    const MARKER: TriSize = MarkSize::Large.marker();
+    const WF_MARKER: TriSize = MarkSize::Large.wf_marker();
+    const LEVEL: TriSize = MarkSize::Large.level();
+    const EDGE_MARK: TriSize = MarkSize::Large.edge_mark();
+
     #[test]
-    fn sizes_are_doubled() {
+    fn normal_sizes_are_those_before_u34() {
+        let n = MarkSize::Normal;
+        assert_eq!(n.marker(), TriSize::plain(5.0, 8.0));
+        assert_eq!(n.wf_marker(), TriSize::plain(6.0, 9.0));
+        assert_eq!(n.level(), TriSize::plain(6.0, 10.0));
+        assert_eq!(n.edge_mark(), TriSize::plain(6.0, 8.0));
+        for s in [n.marker(), n.wf_marker(), n.level(), n.edge_mark()] {
+            assert_eq!(s.outline, 0.0);
+            // No outline: the drawn triangle is the fill.
+            assert_eq!(s.outer_half(), s.half);
+            assert_eq!(s.outer_depth(), s.depth);
+            let b = pos2(3.0, 4.0);
+            assert_eq!(s.outer_points(b, TriDir::Down), s.points(b, TriDir::Down));
+        }
+        // The old ▼ of the sonogram: (x ± 5, top), (x, top + 8).
+        let [l, r, t] = n.marker().points(pos2(100.0, 0.0), TriDir::Down);
         assert_eq!(
-            MARKER,
-            TriSize {
-                half: 10.0,
-                depth: 16.0
-            }
+            (l, r, t),
+            (pos2(95.0, 0.0), pos2(105.0, 0.0), pos2(100.0, 8.0))
         );
-        assert_eq!(
-            WF_MARKER,
-            TriSize {
-                half: 12.0,
-                depth: 18.0
-            }
-        );
-        assert_eq!(
-            LEVEL,
-            TriSize {
-                half: 12.0,
-                depth: 20.0
-            }
-        );
+        // The old edge mark: 8 wide, 12 high.
+        let eb = n.edge_mark().closed_bounds(pos2(0.0, 0.0), TriDir::Left);
+        assert_eq!((eb.width(), eb.height()), (8.0, 12.0));
+        // The grab bands and pick distances of before U-34 come from the windows' floors.
+        assert_eq!(n.marker().band(), 8.0);
+        assert_eq!(n.marker().with_min_band(10.0).band(), 10.0);
+        // A plain triangle picks within the line's old 5 points, whatever its width.
+        for s in [n.marker(), n.wf_marker(), n.level(), n.edge_mark()] {
+            assert_eq!(s.pick(), crate::markers::PICK_PX, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn large_sizes_are_doubled() {
+        assert_eq!(MARKER, TriSize::large(5.0, 8.0));
+        assert_eq!((MARKER.half, MARKER.depth), (10.0, 16.0));
+        assert_eq!((WF_MARKER.half, WF_MARKER.depth), (12.0, 18.0));
+        assert_eq!((LEVEL.half, LEVEL.depth), (12.0, 20.0));
+        assert_eq!((EDGE_MARK.half, EDGE_MARK.depth), (6.0, 10.0));
+        for s in [MARKER, WF_MARKER, LEVEL, EDGE_MARK] {
+            assert_eq!(s.outline, OUTLINE_PX);
+        }
         // The edge mark fits inside the ▼ bands with its closed outline.
         let b = EDGE_MARK.closed_bounds(pos2(0.0, 0.0), TriDir::Left);
         assert!(
@@ -290,6 +442,39 @@ mod tests {
             "{b:?}"
         );
         assert!(b.height() > 18.0, "{b:?}");
+        // A smaller floor does not shrink the Large band.
+        assert_eq!(MARKER.with_min_band(10.0).band(), MARKER.band());
+    }
+
+    #[test]
+    fn mark_size_is_per_thread_and_normal_by_default() {
+        assert_eq!(mark_size(), MarkSize::Normal);
+        assert_eq!(marker(), MarkSize::Normal.marker());
+        set_mark_size(MarkSize::Large);
+        assert_eq!(marker(), MARKER);
+        assert_eq!(wf_marker(), WF_MARKER);
+        assert_eq!(level(), LEVEL);
+        assert_eq!(edge_mark(), EDGE_MARK);
+        // Another thread keeps the default.
+        let other = std::thread::spawn(mark_size).join().unwrap();
+        assert_eq!(other, MarkSize::Normal);
+        set_mark_size(MarkSize::Normal);
+        assert_eq!(marker(), MarkSize::Normal.marker());
+    }
+
+    #[test]
+    fn mark_size_serde() {
+        assert_eq!(
+            serde_json::to_string(&MarkSize::Large).unwrap(),
+            "\"large\""
+        );
+        for (txt, want) in [
+            ("\"normal\"", MarkSize::Normal),
+            ("\"large\"", MarkSize::Large),
+            ("\"huge\"", MarkSize::Normal),
+        ] {
+            assert_eq!(serde_json::from_str::<MarkSize>(txt).unwrap(), want);
+        }
     }
 
     #[test]

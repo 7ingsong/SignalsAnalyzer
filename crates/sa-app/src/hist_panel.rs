@@ -32,9 +32,12 @@ const BINS: usize = 1 << 20;
 const MARK: Color32 = Color32::from_rgb(60, 230, 60);
 const FIXED: Color32 = Color32::from_rgb(240, 60, 60);
 const GRID: Color32 = Color32::from_rgb(250, 120, 60);
-/// The H markers' ▶ triangles (U-34): their grab zone at the left edge of the plot is as
-/// wide as the drawn triangle ([`TriSize::band`]) and as high ([`TriSize::pick`]).
-const TRI: TriSize = marker_tri::LEVEL;
+/// The H markers' ▶ triangles in the style in use (U-34): their grab zone at the left edge
+/// of the plot is as wide as the drawn triangle ([`TriSize::band`], at least 14 points as
+/// before U-34) and as high ([`TriSize::pick`]).
+fn tri() -> TriSize {
+    marker_tri::level().with_min_band(14.0)
+}
 
 /// Histogram with cumulative counts.
 struct Cum {
@@ -351,8 +354,8 @@ impl HistPanel {
                     .collect();
                 let mx = counts.iter().copied().fold(0.0, f64::max).max(1e-300);
                 // The bars start right of the H markers' ▶ (U-34).
-                let x0 = rect.left() + TRI.band();
-                let bw = rect.width() - TRI.band() - 6.0;
+                let x0 = rect.left() + tri().band();
+                let bw = rect.width() - tri().band() - 6.0;
                 for (r, &n) in counts.iter().enumerate() {
                     if n <= 0.0 {
                         continue;
@@ -372,7 +375,7 @@ impl HistPanel {
                 if rect.y_range().contains(y) {
                     p.line_segment(
                         [
-                            egui::pos2(rect.left() + TRI.band(), y),
+                            egui::pos2(rect.left() + tri().band(), y),
                             egui::pos2(rect.right(), y),
                         ],
                         Stroke::new(1.0, GRID.gamma_multiply(0.7)),
@@ -426,10 +429,10 @@ impl HistPanel {
         self.result = None;
     }
 
-    /// Right click at `p`: on the ▶ triangle of an H marker (within [`TRI`]'s band of the
+    /// Right click at `p`: on the ▶ triangle of an H marker (within [`tri`]'s band of the
     /// left edge) it fixes the marker, or frees the fixed one (D-20). `true` when it hit one.
     pub fn toggle_fixed_at(&mut self, m: YMap, p: Pos2) -> bool {
-        if p.x > m.rect.left() + TRI.band() {
+        if p.x > m.rect.left() + tri().band() {
             return false;
         }
         let Some(i) = self.near(m, p.y) else {
@@ -457,7 +460,7 @@ impl HistPanel {
                 p,
                 egui::pos2(rect.left(), y),
                 TriDir::Right,
-                TRI,
+                tri(),
                 col,
                 Color32::BLACK,
             );
@@ -467,7 +470,7 @@ impl HistPanel {
     fn near(&self, m: YMap, y: f32) -> Option<usize> {
         (0..2)
             .filter_map(|i| self.markers[i].map(|v| (i, (m.y(v) - y).abs())))
-            .filter(|(_, d)| *d <= TRI.pick())
+            .filter(|(_, d)| *d <= tri().pick())
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
@@ -652,6 +655,18 @@ impl HistPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-34 follow-up: the ▶ grab zone is 14 points wide with a 5-point pick in Normal (as
+    /// before #32), the drawn Large triangle with Large.
+    #[test]
+    fn cursor_marks_grab_zone() {
+        use crate::marker_tri::{MarkSize, set_mark_size};
+        assert_eq!((tri().band(), tri().pick()), (14.0, 5.0));
+        set_mark_size(MarkSize::Large);
+        assert_eq!(tri().band(), 24.0);
+        assert!(tri().pick() > 14.0);
+        set_mark_size(MarkSize::Normal);
+    }
 
     /// D-32: the label reports markers that Count freqs moved onto the lines.
     #[test]

@@ -14,12 +14,14 @@
 
 use super::*;
 use crate::loader::LoadSource;
-use crate::marker_tri::{self, MARKER, TriDir};
+use crate::marker_tri::{self, MarkSize, TriDir, TriSize};
 use crate::markers::{LinePos, Zone};
-use crate::sonogram_view::{SONO_TRIS, SonoState, V_COLOR, edge_zone, palette_floor};
+use crate::sonogram_view::{SonoState, V_COLOR, edge_zone, palette_floor};
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
 use std::time::{Duration, Instant};
 
+/// The Large ▼ / ▶ (Options ▸ Cursor marks ▸ Large, set by [`Run::new`]).
+const MARKER: TriSize = MarkSize::Large.marker();
 const SCREEN: egui::Vec2 = egui::vec2(1400.0, 900.0);
 const SR: f64 = 8000.0;
 /// The sonogram's H marker colour (`sonogram_view::H_COLOR`, private there).
@@ -41,8 +43,11 @@ fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
 
 impl Run {
     fn new() -> Run {
+        let a = SaApp::with_context(egui::Context::default(), None, Default::default());
+        // Options ▸ Cursor marks ▸ Large (the app starts with the default, Normal).
+        marker_tri::set_mark_size(MarkSize::Large);
         Run {
-            a: SaApp::with_context(egui::Context::default(), None, Default::default()),
+            a,
             time: 0.0,
             shapes: Vec::new(),
         }
@@ -458,6 +463,8 @@ fn palette_switch_repaints_a_valid_outline() {
 /// ▼ no longer grabs.
 #[test]
 fn corner_of_the_doubled_bands() {
+    marker_tri::set_mark_size(MarkSize::Large);
+    let sono_tris = crate::sonogram_view::sono_tris();
     let plot = egui::Rect::from_min_size(pos2(100.0, 100.0), egui::vec2(600.0, 400.0));
     let (l, t) = (plot.left(), plot.top());
     let p = pos2(l + 15.0, t + 15.0);
@@ -467,35 +474,35 @@ fn corner_of_the_doubled_bands() {
     // Both in reach (V 10 pt, H 8 pt away): the ▼ wins.
     let both = lines(Some((l + 25.0, l + 400.0)), Some((t + 7.0, t + 350.0)));
     assert_eq!(
-        edge_zone(plot, p, &both, None, SONO_TRIS),
+        edge_zone(plot, p, &both, None, sono_tris),
         Some(Zone::TimeAxis)
     );
     // ▶ only (V 14 pt away, beyond the ▼'s ≈ 12.4 pt; outside the pair).
     let h_only = lines(Some((l + 29.0, l + 400.0)), Some((t + 7.0, t + 350.0)));
     assert_eq!(
-        edge_zone(plot, p, &h_only, None, SONO_TRIS),
+        edge_zone(plot, p, &h_only, None, sono_tris),
         Some(Zone::FreqAxis)
     );
     // ▼ only.
     let v_only = lines(Some((l + 25.0, l + 400.0)), far_h);
     assert_eq!(
-        edge_zone(plot, p, &v_only, None, SONO_TRIS),
+        edge_zone(plot, p, &v_only, None, sono_tris),
         Some(Zone::TimeAxis)
     );
     // Neither (both pairs elsewhere, the press outside them).
     assert_eq!(
-        edge_zone(plot, p, &lines(far_v, far_h), None, SONO_TRIS),
+        edge_zone(plot, p, &lines(far_v, far_h), None, sono_tris),
         None
     );
     // Below the ▼ band (21 pt down), the ▼ 3 pt away: not a V grab; the ▶ band still is
     // the left band (x 15 pt) but no ▶ is in reach → plain plot.
     let below = pos2(l + 15.0, t + MARKER.band() + 1.0);
     let v_near = lines(Some((l + 18.0, l + 400.0)), far_h);
-    assert_eq!(edge_zone(plot, below, &v_near, None, SONO_TRIS), None);
+    assert_eq!(edge_zone(plot, below, &v_near, None, sono_tris), None);
     // The fixed marker's mark in the corner (left edge) grabs like a ▼.
     let fx = Some(l + crate::sonogram_view::fixed_edge_inset());
     assert_eq!(
-        edge_zone(plot, p, &lines(far_v, far_h), fx, SONO_TRIS),
+        edge_zone(plot, p, &lines(far_v, far_h), fx, sono_tris),
         Some(Zone::TimeAxis)
     );
 }

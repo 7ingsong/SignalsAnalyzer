@@ -1,8 +1,8 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default, Show scales (U-21), the last used filter rows of the WF window and of the FSK dem
-//! (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
+//! default, Show scales (U-21), Cursor marks (U-34), the last used filter rows of the WF window
+//! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
 use std::path::{Path, PathBuf};
@@ -65,6 +65,10 @@ pub struct Settings {
     /// Options ▸ Show scales (U-21): X / Y scales in the WF and ACF / CCF windows. On by
     /// default, also for a file written before this option.
     pub show_scales: bool,
+    /// Options ▸ Cursor marks (U-34): Normal (the small plain triangles, the default, also
+    /// for a file written before this option or with an unknown value) or Large.
+    #[serde(deserialize_with = "lenient")]
+    pub cursor_marks: crate::marker_tri::MarkSize,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
     #[serde(deserialize_with = "lenient")]
@@ -98,6 +102,7 @@ impl Default for Settings {
             markers_on_screen: true,
             info_default: false,
             show_scales: true,
+            cursor_marks: crate::marker_tri::MarkSize::Normal,
             wf_filter: None,
             fsk_filter: None,
             recent: crate::recent::RecentFiles::default(),
@@ -229,6 +234,7 @@ mod tests {
             markers_on_screen: false,
             info_default: true,
             show_scales: false,
+            cursor_marks: crate::marker_tri::MarkSize::Large,
             wf_filter: Some(crate::wave_view::WfFilterMemory {
                 filter: crate::wave_view::WfFilter::Rrc,
                 lpf_fc: 300.0,

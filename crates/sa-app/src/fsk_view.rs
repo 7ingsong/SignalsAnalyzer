@@ -286,13 +286,16 @@ pub const BITS_SHOWN: usize = 4000;
 /// Tooltip of the "Equal spacing" buttons (next to the level count and in More ▾).
 const EQUAL_SPACING_TIP: &str = "Reset the inner level lines to equal spacing";
 
-/// The ▶ markers of the level display's outer lines (U-20, U-34): the marker strip at the
-/// left edge is as wide as the drawn triangle ([`TriSize::band`]), and a ▶ picks over its
-/// drawn half height ([`TriSize::pick`]) in the strip / level-number column.
-const LV_TRI: TriSize = marker_tri::LEVEL;
+/// The ▶ markers of the level display's outer lines (U-20, U-34) in the style in use: the
+/// marker strip at the left edge is as wide as the drawn triangle ([`TriSize::band`], at
+/// least 16 points as before U-34), and a ▶ picks over its drawn half height
+/// ([`TriSize::pick`]) in the strip / level-number column.
+fn lv_tri() -> TriSize {
+    marker_tri::level().with_min_band(16.0)
+}
 /// Pick distances of the level display (U-20), points: the inner level lines in the left
 /// strip / level-number column, any line across the dot clouds, and the FSK-2 decision line
-/// (the ▶ markers: [`LV_TRI`]). The inner-line distances shrink to a quarter of the line
+/// (the ▶ markers: [`lv_tri`]). The inner-line distances shrink to a quarter of the line
 /// spacing when lines are dense, so a gap for "move all" remains between them.
 const PICK_LINE_STRIP: f32 = 6.0;
 /// The ▶ markers' pick distance outside their drawn triangle (the level-number column, the
@@ -304,8 +307,8 @@ const PICK_MARKER_MIN: f32 = 7.0;
 /// height there, at least [`PICK_MARKER_MIN`] and at most half the spacing (above that
 /// floor), so that dense MFSK keeps its "move all" gap between the lines.
 fn lv_marker_tol(dx: f32, spacing: f32) -> f32 {
-    let tri = if (0.0..=LV_TRI.outer_depth()).contains(&dx) {
-        LV_TRI.outer_half() * (1.0 - dx / LV_TRI.outer_depth())
+    let tri = if (0.0..=lv_tri().outer_depth()).contains(&dx) {
+        lv_tri().outer_half() * (1.0 - dx / lv_tri().outer_depth())
     } else {
         0.0
     };
@@ -1931,7 +1934,7 @@ impl FskWin {
                 &p,
                 Pos2::new(rect.left(), y),
                 TriDir::Right,
-                LV_TRI,
+                lv_tri(),
                 MARKER,
                 Color32::BLACK,
             );
@@ -1974,7 +1977,7 @@ impl FskWin {
     fn lv_pick(&self, q: Pos2, rect: Rect, num_x: f32, view: (f64, f64)) -> LvGrab {
         let (vlo, vhi) = view;
         let y_of = |v: f64| rect.bottom() - ((v - vlo) / (vhi - vlo)) as f32 * rect.height();
-        let handle = q.x < rect.left() + LV_TRI.band() || q.x >= num_x;
+        let handle = q.x < rect.left() + lv_tri().band() || q.x >= num_x;
         let lines = self.params.lines();
         let m = lines.len();
         let ys: Vec<f32> = lines.iter().map(|&l| y_of(l)).collect();
@@ -3990,3 +3993,5 @@ mod u26_tests;
 mod u26t_tests;
 #[cfg(test)]
 mod u32t_tester_tests;
+#[cfg(test)]
+mod u34o_tester_tests;

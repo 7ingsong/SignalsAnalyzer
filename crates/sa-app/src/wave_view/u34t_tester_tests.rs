@@ -4,11 +4,13 @@
 //! press is a plain plot press, and right of the ▶ band a right click fixes nothing.
 
 use super::*;
-use crate::marker_tri::LEVEL;
+use crate::marker_tri::{MarkSize, set_mark_size};
 use crate::ui_kit::harness::Harness;
 use egui::{Event, Modifiers};
 
 const SR: f64 = 8000.0;
+/// The Large ▶ (Options ▸ Cursor marks ▸ Large, set by [`Win::new`]).
+const LEVEL: TriSize = MarkSize::Large.level();
 const LEVELS: [f32; 4] = [1000.0, 1100.0, 1200.0, 1300.0];
 
 /// A phase-detector-like output: 4 channels 100 Hz apart, 200 samples each, 2 s.
@@ -28,6 +30,7 @@ struct Win {
 
 impl Win {
     fn new() -> Win {
+        set_mark_size(MarkSize::Large);
         let s = pd_signal();
         let mut w = WaveView::new(1, &s, WaveMode::Signal);
         w.hz_scale = true;

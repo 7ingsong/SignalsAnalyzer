@@ -131,6 +131,10 @@ mod u31_u32t_tester_tests;
 #[cfg(test)]
 mod u32_tests;
 #[cfg(test)]
+mod u34_option_tests;
+#[cfg(test)]
+mod u34o_tester_tests;
+#[cfg(test)]
 mod u34t_tester_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
@@ -273,6 +277,9 @@ pub struct StartupOptions {
     pub theme: Option<egui::Theme>,
     /// Options ▸ Bright icons on for this run (`--bright-icons`, not remembered).
     pub bright_icons: bool,
+    /// Options ▸ Cursor marks for this run instead of the remembered choice
+    /// (`--cursor-marks normal|large`, U-34; not remembered).
+    pub cursor_marks: Option<crate::marker_tri::MarkSize>,
 }
 
 /// Rate mismatches of one playback request before giving up (the request is prepared again
@@ -753,6 +760,8 @@ impl SaApp {
         crate::plot_util::set_markers_on_screen(&app.ctx, settings.markers_on_screen);
         // Options ▸ Show scales (U-21).
         crate::scales::set_show_scales(&app.ctx, settings.show_scales);
+        // Options ▸ Cursor marks (U-34); `--cursor-marks` wins for this run.
+        crate::marker_tri::set_mark_size(opts.cursor_marks.unwrap_or(settings.cursor_marks));
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
         app.settings = settings;
@@ -3957,10 +3966,36 @@ impl SaApp {
             self.choose_show_scales(ui.ctx(), scales);
             changed = true;
         }
+        ui.menu_button("Cursor marks", |ui| {
+            let now = crate::marker_tri::mark_size();
+            for (choice, label) in crate::marker_tri::MarkSize::ALL {
+                let tip = match choice {
+                    crate::marker_tri::MarkSize::Normal => {
+                        "Small plain triangles on the markers and cursors (as in SA)"
+                    }
+                    crate::marker_tri::MarkSize::Large => {
+                        "Triangles twice as large with an outline in the complementary colour, \
+                         easier to see and to grab"
+                    }
+                };
+                if ui.radio(now == choice, label).on_hover_text(tip).clicked() {
+                    self.choose_cursor_marks(choice);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
         if changed && self.persist_settings {
             self.settings.save();
         }
         ui.separator();
+    }
+
+    /// Options ▸ Cursor marks (U-34): every window draws and grabs its marker triangles in
+    /// `size` from the next frame; remembered.
+    pub(crate) fn choose_cursor_marks(&mut self, size: crate::marker_tri::MarkSize) {
+        crate::marker_tri::set_mark_size(size);
+        self.settings.cursor_marks = size;
     }
 
     /// A file or session was opened: it goes to the top of File ▸ Open Recent (U-31).
