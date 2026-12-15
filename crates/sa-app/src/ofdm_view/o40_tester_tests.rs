@@ -1029,7 +1029,6 @@ fn texture_window_at_the_column_limit() {
 /// "of another candidate" — the chain stops with no error and never settles. Not O-40/O-41
 /// (pre-existing in `poll`'s ADP branch), found while writing these tests.
 #[test]
-#[ignore = "BUG (pre-existing): auto chain stalls when ADP refines the LU of Find CT's candidate"]
 fn auto_chain_settles_on_windrm_at_8000() {
     let (s, sel) = windrm_record(10.0);
     let mut h = H::new(s, sel);

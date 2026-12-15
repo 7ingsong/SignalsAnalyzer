@@ -1038,12 +1038,13 @@ impl OfdmWin {
         }
     }
 
-    /// The ADP result belongs to the current candidate.
+    /// The ADP result belongs to the current candidate (ADP ran on it; its LU may be the
+    /// refined one, which can differ from the candidate's).
     fn adp_current(&self) -> Option<&OfdmAdpResult> {
         let c = self.cand?;
         self.adp
             .as_ref()
-            .filter(|a| a.lu == c.lu && self.adp_for == Some((c.lu, c.ls)))
+            .filter(|_| self.adp_for == Some((c.lu, c.ls)))
     }
 
     /// Channel parameters of the current candidate: ADP timing/offset/fractional LU if ADP
@@ -1331,10 +1332,13 @@ impl OfdmWin {
         }
         match take(&mut self.adp_job) {
             Taken::Done(Ok(r)) => {
-                // A result for a candidate that is no longer selected is stale.
+                // A result for a candidate that is no longer selected is stale (`adp_for` is
+                // the candidate the job ran on). ADP may refine the LU: a result with another
+                // LU than the candidate's is still its result (it used to be dropped, and the
+                // automatic chain then never ended).
                 if self
                     .cand
-                    .is_some_and(|c| self.adp_for == Some((c.lu, c.ls)) && c.lu == r.lu)
+                    .is_some_and(|c| self.adp_for == Some((c.lu, c.ls)))
                 {
                     self.set_adp(r);
                 } else {
