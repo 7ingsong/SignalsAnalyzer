@@ -2290,13 +2290,21 @@ fn fsk_pair_with_the_xn_carrier_on_a_tone_is_no_psk() {
             "carrier {carrier}: {ranked:?}"
         );
     }
-    // Shoulder "tones" lasting a fraction of a symbol: the rule does not apply.
-    let (ranked, _) = decide(&f, &tools(1275.0, [0.002, 0.002]));
-    assert!(
-        ranked
-            .iter()
-            .filter(|r| r.class == SignalClass::Psk)
-            .all(|r| !r.evidence.iter().any(|e| e.contains("an FSK-2's line"))),
-        "{ranked:?}"
-    );
+    // Shoulder "tones" lasting a fraction of a symbol, or a carrier tone holding 95 % of the
+    // blocks (a rect BPSK's dwell; its shoulder's one-point runs pass the run test where the
+    // AOF block is clamped to 8 samples): the rule does not apply.
+    let mut dwell = tools(1275.0, [0.05, 0.04]);
+    if let Some(a) = dwell.aof.as_mut() {
+        a.counts = vec![29256, 1592];
+    }
+    for t in [tools(1275.0, [0.002, 0.002]), dwell] {
+        let (ranked, _) = decide(&f, &t);
+        assert!(
+            ranked
+                .iter()
+                .filter(|r| r.class == SignalClass::Psk)
+                .all(|r| !r.evidence.iter().any(|e| e.contains("an FSK-2's line"))),
+            "{ranked:?}"
+        );
+    }
 }

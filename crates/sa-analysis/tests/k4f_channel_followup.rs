@@ -6,6 +6,7 @@
 //! lines).
 
 mod k4t_common;
+mod k5t_common;
 mod k_common;
 
 use k_common::*;
@@ -50,13 +51,16 @@ fn idle_frames(chars: usize, idle: f64, total: f64, seed: u64) -> Vec<(bool, f64
     v
 }
 
+/// An FSK case: name, Br, shift, sample rate, centre, keyed elements, seed.
+type FskCase = (String, f64, f64, f64, f64, Vec<(bool, f64)>, u64);
+
 /// Item 1: an FSK idling on its mark (85 % of the time) whose automatic band holds only the
 /// mark tone reads as a carrier with mirror-symmetric sidebands; its envelope drops to the
 /// floor whenever the space tone is sent, so it is no confirmed AM (nor CW). A carrier with
 /// AM speech stays confirmed AM.
 #[test]
 fn fsk_idling_on_mark_is_no_confident_am_or_cw() {
-    let cases: Vec<(String, f64, f64, f64, f64, Vec<(bool, f64)>, u64)> = vec![
+    let cases: Vec<FskCase> = vec![
         (
             "idle 75 Bd shift 375".into(),
             75.0,
@@ -120,6 +124,24 @@ fn fsk2_line_between_its_tones_is_no_confident_bpsk() {
     no_confident(&r, &[SignalClass::Psk, SignalClass::Qam], "h 10");
     assert_eq!(r.class, SignalClass::Fsk2, "{}", summary(&r));
     assert_k4(&Truth::fsk(2, br, shift), &r, "h 10");
+}
+
+/// The FSK-pair rule must not take a rect PSK's carrier dwell for an FSK-2: the K-4 property
+/// sweep's case #48 (rect BPSK 1800 Bd at 24000 Hz, carrier 6214 Hz, tilt and echo, 22.5 dB)
+/// has AOF tones at the carrier (95 % of the blocks) and 2100 Hz below it whose one-point runs
+/// last 0.6 of a symbol (the 8-sample block); it stays a confident BPSK.
+#[test]
+fn rect_bpsk_carrier_dwell_is_no_fsk_pair() {
+    let mut rng = sa_gen::Rng::new(0x4b34_0400);
+    let c = (0..=48)
+        .map(|i| k5t_common::random_case(&mut rng, i, false))
+        .last()
+        .unwrap();
+    assert!(c.name.starts_with("#48 Bpsk 24000 6214 1800"), "{}", c.name);
+    let r = auto(&k5t_common::signal(&c));
+    println!("{}: {}", c.name, summary(&r));
+    assert_eq!(r.label, "BPSK", "{}", summary(&r));
+    assert!(r.confidence > GUESS_CAP, "{}", summary(&r));
 }
 
 /// Item 2: rect QPSK / PSK-8 at 2400 Bd sampled at 9600 / 12000 Hz with the carrier at 1800 Hz:
