@@ -230,13 +230,16 @@ impl Grid {
         }
     }
 
-    /// DFT (normalized by `1/lu`) of the window from `start` after the virtual shift.
+    /// DFT (normalized by `1/lu`) of the window from `start` after the virtual shift, whose
+    /// phase is 0 at sample `origin`.
+    #[allow(clippy::too_many_arguments)]
     fn fft(
         &self,
         z: &[Complex32],
         start: f64,
         sr: f64,
         offset_hz: f64,
+        origin: f64,
         fft: &Arc<dyn Fft<f64>>,
         buf: &mut Vec<C64>,
     ) {
@@ -246,7 +249,7 @@ impl Grid {
             if offset_hz == 0.0 {
                 C64::new(1.0, 0.0)
             } else {
-                C64::from_polar(1.0, TAU * (t * w).fract())
+                C64::from_polar(1.0, TAU * ((t - origin) * w).fract())
             }
         };
         if self.exact() {
@@ -329,7 +332,7 @@ pub fn occupancy(
         let Some((s, _)) = grid.window(z.len(), u, 1.0) else {
             continue;
         };
-        grid.fft(z, s, sr, offset_hz, &fft, &mut buf);
+        grid.fft(z, s, sr, offset_hz, 0.0, &fft, &mut buf);
         for (a, v) in acc.iter_mut().zip(&buf) {
             *a += v.norm_sqr();
         }
@@ -342,7 +345,7 @@ pub fn occupancy(
         if dsh >= 1.0
             && let Some((s2, _)) = grid.window(z.len(), u, 1.0 + dsh)
         {
-            grid.fft(z, s2, sr, offset_hz, &fft, &mut buf2);
+            grid.fft(z, s2, sr, offset_hz, 0.0, &fft, &mut buf2);
             dgrid = (s - s2) / grid.step;
             nused += 1;
             for ((a, v1), v2) in nacc.iter_mut().zip(&buf).zip(&buf2) {
@@ -876,6 +879,18 @@ pub struct ChannelParams {
     /// unless 4K is an integer, and a combined class is reported.
     #[serde(default)]
     pub symbol_rotation: Option<f64>,
+    /// Phase origin, samples into the input (like `timing`): the virtual shift has phase 0
+    /// there and the symbol-indexed phase models (model B's 2π·K·b per symbol, the pilot sync's
+    /// rotation) count symbols from the symbol at it ([`ChannelAnalysis::first_symbol`]), so
+    /// that analyses of the same grid from different starts give the same values on their
+    /// common symbols (O-41). Default 0: the start of the input.
+    #[serde(default)]
+    pub phase_origin: f64,
+    /// The analysis starts at the first symbol whose FFT window starts at or after this
+    /// sample of the input (O-8 / O-41: the start of the search, or of the selection); the
+    /// samples before it only feed the interpolation of a fractional grid. Default 0.
+    #[serde(default)]
+    pub first_sample: f64,
 }
 
 impl ChannelParams {
@@ -894,6 +909,8 @@ impl ChannelParams {
             lu_frac: None,
             band: None,
             symbol_rotation: None,
+            phase_origin: 0.0,
+            first_sample: 0.0,
         }
     }
 
@@ -1263,6 +1280,9 @@ pub struct ChannelAnalysis {
     pub formation: FormationModel,
     /// Start of the useful part of every analysed symbol.
     pub symbol_starts: Vec<f64>,
+    /// Index of analysed symbol 0 counted from the symbol at [`ChannelParams::phase_origin`]
+    /// (negative when the analysis starts before it; 0 by default).
+    pub first_symbol: i64,
 }
 
 /// O-30…O-36: per-symbol FFT of the channels (see the module docs). `real`: the prepared
@@ -1280,9 +1300,22 @@ pub fn analyze_channels(
     let lu = p.lu;
     let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
     let grid = Grid::new(lu, p.lu_frac);
-    let first = (p.timing - p.backoff).div_euclid(p.ls);
-    let t0 = p.timing - first * p.ls;
-    let t0 = if t0 - p.backoff < 0.0 { t0 + p.ls } else { t0 };
+    // The first symbol whose FFT window starts at or after `first_sample` (the samples
+    // before it only feed the interpolation of a fractional grid).
+    let from = if p.first_sample.is_finite() {
+        p.first_sample.max(0.0)
+    } else {
+        0.0
+    };
+    let first = (p.timing - p.backoff - from).div_euclid(p.ls);
+    let mut t0 = p.timing - first * p.ls;
+    while t0 - p.backoff < from
+        || grid
+            .window(z.len(), t0, p.backoff)
+            .is_some_and(|(s, _)| s < from - 1e-9)
+    {
+        t0 += p.ls;
+    }
     let mut starts = Vec::new();
     for k in 0..p.max_symbols.max(1) {
         let u = t0 + k as f64 * p.ls;
@@ -1297,15 +1330,23 @@ pub fn analyze_channels(
         ));
     }
     let nsym = starts.len();
+    // (+1e-9: a remainder an ulp below 0 at a fractional LS is still this symbol.)
+    let first_symbol = ((t0 - p.backoff - p.phase_origin) / p.ls + 1e-9).floor() as i64;
+    // The channels are found on the symbols from the one at the phase origin (O-41: an
+    // analysis that starts earlier, e.g. with a noise lead-in, keeps the channel set).
+    let skip = usize::try_from(-first_symbol)
+        .ok()
+        .filter(|&s| s + 2 <= nsym)
+        .unwrap_or(0);
     let occupancy = occupancy(
         z,
         sr,
         lu,
         p.lu_frac,
         p.ls,
-        t0,
+        starts[skip],
         p.offset_hz,
-        nsym.min(200),
+        (nsym - skip).min(200),
         real,
         p.band,
         p.lg,
@@ -1331,12 +1372,12 @@ pub fn analyze_channels(
     let mut dgrid = 0.0;
     for (k, &u) in starts.iter().enumerate() {
         let (s, d) = grid.window(z.len(), u, p.backoff).expect("checked");
-        grid.fft(z, s, sr, p.offset_hz, &fft, &mut buf);
+        grid.fft(z, s, sr, p.offset_hz, p.phase_origin, &fft, &mut buf);
         let second = (dsh >= 1.0)
             .then(|| grid.window(z.len(), u, backoff2))
             .flatten();
         if let Some((s2, _)) = second {
-            grid.fft(z, s2, sr, p.offset_hz, &fft, &mut buf2);
+            grid.fft(z, s2, sr, p.offset_hz, p.phase_origin, &fft, &mut buf2);
             dgrid = (s - s2) / grid.step;
             nused += 1;
         }
@@ -1414,6 +1455,7 @@ pub fn analyze_channels(
         modulation: Vec::new(),
         model: PilotModel::A,
         formation: FormationModel::Undetermined,
+        first_symbol,
         symbol_starts: starts,
     };
     if progress(0.7).is_break() {
@@ -1590,7 +1632,8 @@ impl ChannelAnalysis {
             let k = (self.params.ls - luf) / luf;
             if k.is_finite() {
                 for (kk, x) in v.iter_mut().enumerate() {
-                    *x *= C64::from_polar(1.0, -TAU * k * b as f64 * kk as f64);
+                    let kk = kk as f64 + self.first_symbol as f64;
+                    *x *= C64::from_polar(1.0, -TAU * k * b as f64 * kk);
                 }
             }
         }
@@ -2744,7 +2787,12 @@ impl ChannelAnalysis {
             offset_hz: self.params.offset_hz + residual,
             residual_hz: residual,
             ls,
-            rotation: super::wrap(self.params.rotation + phase, TAU),
+            // The reference pilot's phase at the symbol of the phase origin (O-41).
+            rotation: super::wrap(
+                self.params.rotation + phase
+                    - pilots.first().map_or(0.0, |p| p.1) * self.first_symbol as f64,
+                TAU,
+            ),
             warning,
         }
     }
@@ -3718,7 +3766,7 @@ fn symbol_spectrum_at(
     };
     let fft = FftPlanner::<f64>::new().plan_fft_forward(lu);
     let mut buf = Vec::with_capacity(lu);
-    grid.fft(z, s, a.sr, offset_hz, &fft, &mut buf);
+    grid.fft(z, s, a.sr, offset_hz, a.params.phase_origin, &fft, &mut buf);
     let bin0 = -((lu / 2) as i64);
     (0..lu)
         .map(|i| {
@@ -3965,6 +4013,84 @@ mod tests {
             (c.offset_hz - 3.0).abs() < 0.02 && (c.ls - 215.0).abs() < 0.01,
             "{c:?}"
         );
+    }
+
+    /// O-41: the same grid analysed from two starts (`first_sample` = `f` as the app does it,
+    /// and the whole input) with the phase origin at `f` gives the same values, the same
+    /// model-B constellation on the common symbols, and a pilot sync from either holds in both.
+    #[test]
+    fn phase_origin_is_independent_of_the_start() {
+        let mut p = OfdmParams::windrm(37.495728 * 215.0).with_duration(6.0);
+        p.offset_hz = 3.0;
+        let x = ofdm(&p);
+        let sr = p.sample_rate;
+        let z = analytic(&x, sr);
+        let f = 40 * 215 + 37;
+        let from = |c: &ChannelParams, start: usize| {
+            let mut q = *c;
+            q.first_sample = start as f64;
+            analyze_channels(&z, sr, true, &q, &sa_dsp::no_progress).unwrap()
+        };
+        let mut c = ChannelParams::new(p.lu, p.lg, p.ls() as f64, p.lg as f64);
+        c.symbol_rotation = Some(0.0);
+        // The virtual shift of the signal (≠ 0): the pilots stand still, model B is seen.
+        c.offset_hz = 3.0;
+        c.phase_origin = f as f64;
+        let a = from(&c, f);
+        let b = from(&c, 0);
+        assert_eq!(a.first_symbol, 0);
+        let d = ((a.symbol_starts[0] - b.symbol_starts[0]) / c.ls).round() as usize;
+        assert!(d >= 39, "{d}");
+        assert_eq!(b.first_symbol, -(d as i64));
+        let n = a.nsym.min(b.nsym - d);
+        let same = |a: &ChannelAnalysis, b: &ChannelAnalysis, bin: i64| {
+            for k in 0..n {
+                let (va, vb) = (a.value(k, bin).unwrap(), b.value(k + d, bin).unwrap());
+                assert!(
+                    (va - vb).norm() <= 1e-3 * va.norm().max(1e-6),
+                    "bin {bin} symbol {k}: {va} vs {vb}"
+                );
+            }
+        };
+        for &bin in &a.channel_bins {
+            same(&a, &b, bin);
+        }
+        // Model B: the 2π·K·b per symbol is removed from the same symbol index in both.
+        // (Set here: the formation test may leave a slice undetermined.)
+        let (mut a, mut b) = (a, b);
+        a.formation = FormationModel::B;
+        b.formation = FormationModel::B;
+        let bin = 7 + 3;
+        let ca = a.constellation(bin, false, 1, 0, Some((0, n)));
+        let cb = b.constellation(bin, false, 1, 0, Some((d, d + n)));
+        for (k, (u, v)) in ca.iter().zip(&cb).enumerate() {
+            let r = (c64(*u) * c64(*v).conj()).arg();
+            assert!(r.abs() < 1e-3, "symbol {k}: {r}");
+        }
+        // From a wrong shift, sync to the pilot from the later start; the pilot then stands
+        // still in both, at the rotation found.
+        let pb = 7 + 8;
+        let mut c1 = c;
+        c1.offset_hz = 3.4;
+        let a1 = from(&c1, f);
+        let s = a1.sync_to_pilot(pb).unwrap();
+        assert!((s.offset_hz - 3.0).abs() < 0.02, "{s:?}");
+        let mut c2 = c;
+        c2.offset_hz = s.offset_hz;
+        c2.rotation = s.rotation;
+        for an in [from(&c2, f), from(&c2, 0)] {
+            let v = an.channel(pb);
+            let m: C64 = v.iter().map(|x| x / x.norm()).sum::<C64>() / v.len() as f64;
+            assert!(
+                m.norm() > 0.95 && m.arg().abs() < 0.15,
+                "pilot {m} (first {})",
+                an.first_symbol
+            );
+        }
+        let (a2, b2) = (from(&c2, f), from(&c2, 0));
+        for &bin in &a2.channel_bins {
+            same(&a2, &b2, bin);
+        }
     }
 
     #[test]

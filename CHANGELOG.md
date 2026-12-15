@@ -2,6 +2,14 @@
 
 All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **OFDM Channels: First / Last by dragging over the matrix, symbol zoom** (O-40, GitHub #35). A horizontal drag over the matrix channels × symbols sets First and Last of the constellations at once (the symbols under the press and the release, in either order, clamped to the shown symbols); the range is shown while dragging. A plain click, or a press that hardly moves sideways, still selects the symbol and the channel. ⌥/Alt + wheel or ⌥/Alt + pinch zooms the symbol axis around the pointer (at least 8 symbols), Shift + wheel or a sideways swipe pans it, the title shows the shown symbols, and a Zoom: full reset (✕) left of the matrix title shows everything again; clicks and drags map through the zoom, and a zoomed long analysis draws every shown symbol. The channel axis keeps its gestures (scroll, pinch, ⌘/Ctrl + wheel).
+- **OFDM Channels: From the start of the selection** (O-41, GitHub #35). A check box in the Channels parameters analyses the symbols from the start of the selection instead of the start of the search, keeping LU, LG, LS, timing, virtual shift and the channel set (nothing is estimated again; a noise lead-in does not change the channels): the symbol grid is extended backwards and symbol 0 is the first whole symbol after the selection start. The values, the constellations and a rotation fitted by Sync to pilot / Auto are the same on the common symbols either way (the phase reference stays at the start of the search), and the current symbol, First / Last and the symbol zoom keep pointing at the same physical symbols. Stored in sessions; screenshot mode `--demod from_selection=1`.
+### Fixed
+- **OFDM: the automatic chain no longer stalls when ADP refines the LU** (O-10). When ADP's result had another LU than the Find CT candidate it ran on (a WinDRM-like record at 8000 Hz: candidate LU 170), the window dropped it as "ADP result of another candidate ignored", the channels never ran and the chain (and screenshot mode) never ended. A result now belongs to the candidate the ADP job ran on, whatever LU it refined.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added

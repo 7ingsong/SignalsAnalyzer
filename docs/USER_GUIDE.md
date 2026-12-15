@@ -1555,6 +1555,25 @@ tabs:
     or a double-click on the channel strip shows all channels.
   * **Bin numbers** appear under the channel strip when they fit; zoom in when they are
     hidden.
+  * **Matrix channels × symbols**: a click selects the symbol and the channel under the
+    pointer. **Drag left or right** over the matrix to set First and Last of the
+    constellations at once (the symbols where you press and where you release, in either
+    order; a band with `First f  Last l` shows the range while you drag; releasing past the
+    right edge gives the last shown symbol; a press that moves less than 6 points sideways, even a long one, is a click). ⌥/Alt + wheel or ⌥/Alt + pinch zooms the
+    **symbols** around the pointer (down to 8 symbols), Shift + wheel or a sideways swipe
+    pans them; the title shows `symbols a…b` while zoomed. Plain scroll, pinch and
+    ⌘/Ctrl + wheel work on the channels as in the spectrum. The red ✕ left of the matrix
+    title shows all symbols and channels again.
+  * **From the start of the selection**: by default the analysis starts at the start of the
+    search (the Survey slider / Find CT). Tick this box in the parameters row to analyse
+    from the start of the selection instead, with the LU, LG, LS, timing and virtual shift
+    already found (nothing is measured again): the symbol grid is extended backwards and
+    symbol 0 is the first whole symbol after the selection start, so a preamble before the
+    search start can be stepped through and played. The current symbol, First / Last and the
+    symbol zoom keep pointing at the same symbols, and the values and constellations (and a
+    rotation found by Sync to pilot / Auto) are the same on the symbols both analyses share. Kept in sessions; screenshot mode:
+    `--demod from_selection=1`. `sa ofdm channels` always works from the start of the
+    selection.
 
 **Frequency offset sign.** The offset of ADP and of the channel analysis is where the channels
 are: `+2.50 Hz` means every channel sits 2.50 Hz above its nominal place on the grid (the
