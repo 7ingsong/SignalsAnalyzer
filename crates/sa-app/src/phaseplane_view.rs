@@ -3333,6 +3333,8 @@ mod run_ctl;
 use run_ctl::run_step;
 
 #[cfg(test)]
+mod ht_tester_tests;
+#[cfg(test)]
 mod isd_e_tests;
 #[cfg(test)]
 mod p49t_tester_tests;
