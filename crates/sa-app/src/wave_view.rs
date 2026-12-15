@@ -206,7 +206,7 @@ struct Drag {
 /// time scale (U-5: between the triangles a drag moves both markers). As deep as the drawn
 /// triangle, outline included (U-34), at least [`TRI_BAND`].
 fn tri_band() -> f32 {
-    wf_tris().0.band()
+    marker_tri::wf_marker().with_min_band(TRI_BAND).band()
 }
 
 /// Height of the WF window's ▼ band before U-34 (and with Options ▸ Cursor marks ▸ Normal).
@@ -220,10 +220,11 @@ fn v_pick(in_band: bool) -> f32 {
 
 /// The WF window's marker triangles (U-34) in the style in use: the V markers' ▼ and the H
 /// markers' ▶ (histogram panel) — the bands of [`crate::sonogram_view::edge_zone`], at
-/// least as deep as before U-34 ([`TRI_BAND`] at the top, 10 points at the sides).
+/// least as deep as before U-34 (10 points, the old `edge_zone` bands; the WF's own ▼ band
+/// is [`tri_band`]).
 fn wf_tris() -> (TriSize, TriSize) {
     (
-        marker_tri::wf_marker().with_min_band(TRI_BAND),
+        marker_tri::wf_marker().with_min_band(10.0),
         marker_tri::level().with_min_band(10.0),
     )
 }
@@ -3369,6 +3370,28 @@ mod u34t_tester_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-34 follow-up: with Options ▸ Cursor marks ▸ Normal the WF window's bands and picks
+    /// are those of before #32 (▼ band 12, `edge_zone` bands 10, V / H picks 5); Large grows
+    /// them with the drawn triangles.
+    #[test]
+    fn cursor_marks_bands_and_picks() {
+        use crate::marker_tri::{MarkSize, set_mark_size};
+        let rect = Rect::from_min_size(Pos2::new(100.0, 100.0), egui::vec2(600.0, 400.0));
+        set_mark_size(MarkSize::Normal);
+        assert_eq!(tri_band(), 12.0);
+        assert_eq!((wf_tris().0.band(), wf_tris().1.band()), (10.0, 10.0));
+        assert_eq!((v_pick(true), v_pick(false)), (HIT, HIT));
+        assert_eq!(h_pick(rect, Pos2::new(101.0, 300.0)), 5.0);
+        set_mark_size(MarkSize::Large);
+        assert_eq!(tri_band(), 22.0);
+        assert_eq!((wf_tris().0.band(), wf_tris().1.band()), (22.0, 24.0));
+        assert!(v_pick(true) > 14.0 && v_pick(false) == HIT);
+        assert!(h_pick(rect, Pos2::new(101.0, 300.0)) > 14.0);
+        // Outside the ▶ band (the right band) the line's pick in both.
+        assert_eq!(h_pick(rect, Pos2::new(699.0, 300.0)), 5.0);
+        set_mark_size(MarkSize::Normal);
+    }
 
     #[test]
     fn lag_peaks_skip_zero_lobe() {

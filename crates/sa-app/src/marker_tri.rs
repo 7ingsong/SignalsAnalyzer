@@ -5,7 +5,7 @@
 //! Every triangle is drawn here, in one of two styles chosen by Options ▸ Cursor marks
 //! ([`MarkSize`], remembered):
 //! - **Normal** (the default): the small plain triangles SA has (and this program had before
-//!   U-34, 0.9.0), with no outline;
+//!   0.10.0), with no outline;
 //! - **Large**: twice that size, with an outline [`OUTLINE_PX`] points wide in the
 //!   complementary colour of the fill ([`outline_color`]), so that it stays visible over
 //!   every sonogram / VMW palette.
@@ -222,9 +222,15 @@ impl TriSize {
         self.outer_depth().ceil().max(self.min_band)
     }
 
-    /// Pick distance along the edge: [`Self::outer_half`], never below `markers::PICK_PX`.
+    /// Pick distance along the edge: with an outline (Large) [`Self::outer_half`], never
+    /// below `markers::PICK_PX`; a plain (Normal) triangle picks within `markers::PICK_PX`,
+    /// the line's pick of before U-34.
     pub fn pick(self) -> f32 {
-        self.outer_half().max(crate::markers::PICK_PX)
+        if self.outline > 0.0 {
+            self.outer_half().max(crate::markers::PICK_PX)
+        } else {
+            crate::markers::PICK_PX
+        }
     }
 
     /// The fill's corners: base midpoint `base` (on the plot's edge), pointing to `dir`; the
@@ -413,7 +419,10 @@ mod tests {
         // The grab bands and pick distances of before U-34 come from the windows' floors.
         assert_eq!(n.marker().band(), 8.0);
         assert_eq!(n.marker().with_min_band(10.0).band(), 10.0);
-        assert_eq!(n.marker().pick(), crate::markers::PICK_PX);
+        // A plain triangle picks within the line's old 5 points, whatever its width.
+        for s in [n.marker(), n.wf_marker(), n.level(), n.edge_mark()] {
+            assert_eq!(s.pick(), crate::markers::PICK_PX, "{s:?}");
+        }
     }
 
     #[test]

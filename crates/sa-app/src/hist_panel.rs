@@ -656,6 +656,18 @@ impl HistPanel {
 mod tests {
     use super::*;
 
+    /// U-34 follow-up: the ▶ grab zone is 14 points wide with a 5-point pick in Normal (as
+    /// before #32), the drawn Large triangle with Large.
+    #[test]
+    fn cursor_marks_grab_zone() {
+        use crate::marker_tri::{MarkSize, set_mark_size};
+        assert_eq!((tri().band(), tri().pick()), (14.0, 5.0));
+        set_mark_size(MarkSize::Large);
+        assert_eq!(tri().band(), 24.0);
+        assert!(tri().pick() > 14.0);
+        set_mark_size(MarkSize::Normal);
+    }
+
     /// D-32: the label reports markers that Count freqs moved onto the lines.
     #[test]
     fn snapped_markers_are_reported() {
