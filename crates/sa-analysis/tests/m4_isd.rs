@@ -218,6 +218,30 @@ fn isd_correct_operation_creates_a_document() {
         .apply(&s, &Selection::default(), &parent, &no_progress)
         .unwrap();
     assert_eq!(d2.record.params["isd"]["track"].as_f64(), Some(0.0));
+    // The training span as the app's document records it (isd.start, isd.training):
+    // `start_sample=N training=M` reproduce it; `start=SEC` in seconds.
+    let op3 = Operation::parse(
+        "isd-correct",
+        &[
+            ("mode".into(), "am".into()),
+            ("start_sample".into(), "12000".into()),
+            ("training".into(), "2304".into()),
+        ],
+    )
+    .unwrap();
+    let d3 = op3
+        .apply(&s, &Selection::default(), &parent, &no_progress)
+        .unwrap();
+    assert_eq!(d3.record.params["isd"]["start"].as_u64(), Some(12_000));
+    assert_eq!(d3.record.params["isd"]["training"].as_u64(), Some(2304));
+    let op4 = Operation::parse("isd-correct", &[("start".into(), "1.5".into())]).unwrap();
+    assert_eq!(
+        op4.params.isd_start,
+        Some(sa_analysis::ops::IsdStart::Seconds(1.5))
+    );
+    for bad in [("start", "-1"), ("start_sample", "1.5"), ("training", "10")] {
+        assert!(Operation::parse("isd-correct", &[(bad.0.into(), bad.1.into())]).is_err());
+    }
     assert!(Operation::parse("isd-correct", &[("track".into(), "0.9".into())]).is_err());
     // Without Br the operation explains what is missing.
     let e = op

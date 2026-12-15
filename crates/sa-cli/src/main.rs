@@ -1778,8 +1778,10 @@ fn isd_args(
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .filter(|t| t.is_finite() && *t >= 0.0)
-                    .with_context(|| format!("bad --isd track='{v}' (0 = fixed taps)"))?;
+                    .filter(|t| (0.0..=0.5).contains(t))
+                    .with_context(|| {
+                        format!("bad --isd track='{v}' (0 … 0.5; 0 = the trained taps)")
+                    })?;
             }
             other => bail!(
                 "unknown --isd key '{other}' (mode, degree, steps, blocks, taps, improved, \

@@ -407,6 +407,16 @@ impl OpKind {
     }
 }
 
+/// ISD: where the training span starts (`start=SEC` or `start_sample=N`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsdStart {
+    /// Seconds from the start of the record.
+    Seconds(f64),
+    /// Record sample.
+    Sample(u64),
+}
+
 /// Parameters of an operation; each operation reads the fields it uses (`None` → default).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -487,6 +497,14 @@ pub struct OpParams {
     /// ISD: improved (decision-directed) algorithm (default on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub improved: Option<bool>,
+    /// ISD: first record sample of the training span (P-55; `start=SEC` in seconds, or
+    /// `start_sample=N`), as the app's corrector trained on its upper graph's window; absent:
+    /// the start of the fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isd_start: Option<IsdStart>,
+    /// ISD: training symbols (default 20 000; the app's window gives 2048…20 000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub training: Option<u32>,
     /// ISD: tracking step of the corrected output (P-55, `track=MU`). [`Operation::parse`] sets
     /// [`crate::isd::TRACK_MU`] when it is not given; absent in a stored operation (made before
     /// the tracking): 0, the trained taps unchanged, so such documents replay identically.
@@ -566,6 +584,29 @@ impl OpParams {
             "am" => self.am = Some(flag()?),
             "xn" => self.xn = Some(flag()?),
             "improved" => self.improved = Some(flag()?),
+            "start" | "start_s" => {
+                let v = num()?;
+                if !(v.is_finite() && v >= 0.0) {
+                    return Err(format!("'{key}' must be seconds ≥ 0"));
+                }
+                self.isd_start = Some(IsdStart::Seconds(v));
+            }
+            "start_sample" => {
+                let v = num()?;
+                if !(v >= 0.0 && v.fract() == 0.0 && v < 1e15) {
+                    return Err(format!("'{key}' must be a whole sample number ≥ 0"));
+                }
+                self.isd_start = Some(IsdStart::Sample(v as u64));
+            }
+            "training" => {
+                let v = num()?;
+                if !((64.0..=1_000_000.0).contains(&v) && v.fract() == 0.0) {
+                    return Err(format!(
+                        "'{key}' must be a whole number of symbols (64 … 10⁶)"
+                    ));
+                }
+                self.training = Some(v as u32);
+            }
             "track" => {
                 let v = num()?;
                 if !(0.0..=0.5).contains(&v) {
@@ -1392,6 +1433,11 @@ impl Operation {
                     improved: p.improved.unwrap_or(d.improved),
                     // Absent (operations stored before the tracking): none, as they were made.
                     track: p.track.unwrap_or(0.0),
+                    start: p.isd_start.map(|s| match s {
+                        IsdStart::Seconds(t) => (t * sig.info.sample_rate).round() as usize,
+                        IsdStart::Sample(n) => n as usize,
+                    }),
+                    training: p.training.map_or(d.training, |t| t as usize),
                     kind: p.constellation.unwrap_or_default(),
                     n_ary: p.n_ary.or(parent.n_ary).unwrap_or(d.n_ary),
                     rrc: match p.rrc {

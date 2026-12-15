@@ -307,7 +307,10 @@ symbol (its rate is 8 × the symbol rate the clock loop measured) and already re
 demodulate it with clock sync and RRC off. The output follows the channel as `--isd` does
 (`track=MU`, 0 … 0.5, default 0.05; `track=0` keeps the trained taps). The step is stored with
 the operation; an operation stored before the tracking existed (no `track`) replays with the
-trained taps, as it was made:
+trained taps, as it was made. `start=SEC` (or `start_sample=N`) and `training=N` symbols set
+the training span as the app's corrector does on its upper graph's window: a document saved
+from the app records them (`isd.start` in samples, `isd.training`), so
+`start_sample=… training=…` reproduces it exactly:
 
 ```sh
 sa op isd-correct mp.wav -o eq.wav mode=am br=1200 carrier=1800 constellation=qam16
