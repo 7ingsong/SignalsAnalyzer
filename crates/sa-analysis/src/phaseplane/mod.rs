@@ -987,14 +987,16 @@ pub fn wide_lowpass_taps(sr: f64, br: f64) -> Vec<f64> {
 
 /// [`wide_lowpass_taps`] for a real input at carrier `carrier`: after the mixer its image sits
 /// at −2·Fc with the signal's width, taken as ±0.75·Br (roll-off up to 0.5; a rectangular
-/// pulse's image has no edge). When the wide filter's stop band (−6 dB point 2.5·Br + half
-/// the transition Br) reaches the image's inner edge `2·|Fc| − 0.75·Br`, the transition is
-/// halved to Br/2 and the cut-off lowered (if needed, not below 0.75·Br, the signal's own
-/// band) so that the stop band starts there. A real signal saved from I/Q (E-6) at an audio
-/// carrier (1800 Hz, 1200 Bd) otherwise lost about 15 dB of MER to its image.
+/// pulse's image has no edge). Only when the image's inner edge `2·|Fc| − 0.75·Br` comes
+/// inside the wide filter's −6 dB point 2.5·Br (the image in its passband or the upper half
+/// of its transition, not just grazing its stop band) is the transition halved to Br/2 and the
+/// cut-off lowered (not below 0.75·Br, the signal's own band) so that the stop band starts at
+/// the image. A real signal saved from I/Q (E-6) at an audio carrier (1800 Hz, 1200 Bd)
+/// otherwise lost about 15 dB of MER to its image; rectangular pulses whose image only grazes
+/// the stop band (1000 Hz, 600 Bd) keep the wide filter, which suits them better.
 pub fn wide_lowpass_taps_real(sr: f64, br: f64, carrier: f64) -> Vec<f64> {
     let image = 2.0 * carrier.abs() - 0.75 * br;
-    if 3.0 * br <= image {
+    if image >= 2.5 * br {
         return wide_lowpass_taps(sr, br);
     }
     let tw = br / 2.0;

@@ -703,10 +703,11 @@ pub fn band_to_full(
 /// the sample index in `f64`), resampled (complex) to `sr_out/2` by [`Resampler`] with passband
 /// [`BAND_CUTOFF`] — which removes everything outside that band instead of letting it fold —
 /// and converted with the ×2 interpolator of [`iq_to_real`] (`f → f + sr_out/4`). The mixing
-/// runs at a rate `R ≥ max(sr_out/2, sr_in + 2·|m|)` (the input is up-sampled to it first when
-/// slower), so no input component wraps around the mixer's frequency circle: every component
-/// outside the band lands outside `±sr_out/4` and is removed (≥ 90 dB), never aliased into
-/// the file. When no input frequency can reach the band (`|m| ≥ sr_in/2 + sr_out/4`) the
+/// runs at the input rate when `sr_out/2 − sr_in/2 ≤ shift ≤ sr_in/2` (the components that
+/// wrap around the mixer's frequency circle then land outside `±sr_out/4`), else at
+/// `R = max(sr_out/2, sr_in + 2·|m|)` (the input up-sampled to it first), where nothing wraps:
+/// either way every component outside the band lands outside `±sr_out/4` and is removed
+/// (≥ 90 dB), never aliased into the file. When no input frequency can reach the band (`|m| ≥ sr_in/2 + sr_out/4`) the
 /// result is silence. Content within 1 % of the output Nyquist band from 0 Hz or `sr_out/2`
 /// is attenuated (it would alias anyway). Accuracy: tone frequency exact to `f64` rounding,
 /// passband ripple < 0.01 dB, stop band ≥ 90 dB (the [`Resampler`] targets). The time base is
@@ -740,8 +741,16 @@ pub fn iq_to_real_shifted(
         return alloc::<f32>(n);
     }
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.max(b);
-    // Mixing rate: |m| + sr_in/2 ≤ r/2 (nothing wraps) and at least the band's sr_out/2.
-    let r = half.max(sr_in + 2.0 * m.abs());
+    // Mixing rate. At `sr_in` a component wraps to `f + m ∓ sr_in`; with
+    // `sr_out/2 − sr_in/2 ≤ shift ≤ sr_in/2` every wrapped one lands outside ±sr_out/4 (in
+    // the stop band of the resampler to sr_out/2), so the input rate itself will do (this
+    // also implies sr_in ≥ sr_out/2). Otherwise up-sample to |m| + sr_in/2 ≤ r/2 (nothing
+    // wraps), at least the band's sr_out/2.
+    let r = if (half - sr_in / 2.0..=sr_in / 2.0).contains(&shift) {
+        sr_in
+    } else {
+        half.max(sr_in + 2.0 * m.abs())
+    };
     let up;
     let src: &[Complex32] = if same(r, sr_in) {
         x
@@ -1138,6 +1147,32 @@ mod tests {
             );
             assert!(tone_amp(&y, so, wrap) < 0.5e-4, "{f} → {wrap}");
         }
+        // Mixing at the input rate (9600 → 8000, shift 1800): the in-band tone kept, the
+        // ones at ±4700 Hz (beyond the output band; −4700 wraps at 9600 Hz) leave nothing: the
+        // output equals that of the in-band tone alone. Shift 0 at 4800 → 9600 would wrap
+        // −2000 Hz to 2800 Hz at the input rate: up-sampled, removed.
+        let alone = ctone(19200, 300.0, 9600.0, 0.5);
+        let x: Vec<Complex32> = alone
+            .iter()
+            .zip(ctone(19200, 4700.0, 9600.0, 0.5))
+            .zip(ctone(19200, -4700.0, 9600.0, 0.5))
+            .map(|((a, b), c)| a + b + c)
+            .collect();
+        let y = iq_to_real_shifted(&x, 9600.0, 8000.0, 1800.0, &no_progress).unwrap();
+        let y0 = iq_to_real_shifted(&alone, 9600.0, 8000.0, 1800.0, &no_progress).unwrap();
+        let (a, b) = (y.len() / 8, y.len() - y.len() / 8);
+        let diff = y[a..b]
+            .iter()
+            .zip(&y0[a..b])
+            .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(20.0 * (f64::from(diff) / 0.5).log10() < -80.0, "{diff}");
+        assert!((tone_amp(&y0.into(), 8000.0, 2100.0) - 0.5).abs() < 0.005);
+        let x = ctone(9600, -2000.0, 4800.0, 0.5);
+        let y: Samples = iq_to_real_shifted(&x, 4800.0, 9600.0, 0.0, &no_progress)
+            .unwrap()
+            .into();
+        assert!(tone_amp(&y, 9600.0, 2800.0) < 0.5e-4);
+        assert!(tone_amp(&y, 9600.0, 2000.0) < 0.5e-4);
         // Nothing reaches the band: silence of the right length.
         let x = ctone(4800, 100.0, 4800.0, 0.5);
         let y = iq_to_real_shifted(&x, 4800.0, 8000.0, 50_000.0, &no_progress).unwrap();

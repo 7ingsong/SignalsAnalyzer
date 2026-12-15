@@ -181,11 +181,36 @@ pub fn min_rate(band: (f64, f64), shift: f64) -> f64 {
     2.0 * (band.0 + shift).abs().max((band.1 + shift).abs())
 }
 
-/// The document's rate `sr` if it is at least `need`, else the lowest of [`COMMON_RATES`]
-/// that is, else `need` rounded up to whole hertz.
+/// Largest relative distance of a default rate from a common rate that is snapped to it
+/// ([`snap_rate`]).
+const SNAP_COMMON_REL: f64 = 1e-4;
+
+/// Largest relative distance of a default rate from whole hertz that is snapped to it: small
+/// enough to keep deliberate fractional rates (OFDM: 8061.58 Hz is 5e-5 from 8062).
+const SNAP_WHOLE_REL: f64 = 1e-6;
+
+/// `r` snapped to a common rate (within [`SNAP_COMMON_REL`]), else to whole hertz (within
+/// [`SNAP_WHOLE_REL`]; a document rate such as 9600.00168 Hz from a measured Br): the WAV
+/// header (whole hertz) and the metadata then agree. Other values are returned as they are.
+pub fn snap_rate(r: f64) -> f64 {
+    let near = |c: f64, rel: f64| (r - c).abs() <= rel * c;
+    if let Some(c) = COMMON_RATES.into_iter().find(|&c| near(c, SNAP_COMMON_REL)) {
+        return c;
+    }
+    let w = r.round();
+    if w >= 1.0 && near(w, SNAP_WHOLE_REL) {
+        w
+    } else {
+        r
+    }
+}
+
+/// The document's rate `sr` (snapped, [`snap_rate`]) if it is at least `need`, else the
+/// lowest of [`COMMON_RATES`] that is, else `need` rounded up to whole hertz.
 fn rate_at_least(sr: f64, need: f64) -> f64 {
-    if sr >= need {
-        return sr;
+    let s = snap_rate(sr);
+    if s >= need {
+        return s;
     }
     COMMON_RATES
         .into_iter()
@@ -552,6 +577,14 @@ mod tests {
         let d = defaults_for_band(Some((-628.0, 628.0)), 9600.0, Some(300.0));
         assert_eq!(d.origin, ShiftOrigin::QuarterRate);
         assert!(warnings(d.band, &d.params).is_empty());
+        // A rate just off a common / whole one (measured Br) is snapped; others are kept.
+        let d = defaults_for_band(Some((-810.0, 810.0)), 9600.00168, Some(1800.0));
+        assert_eq!(d.params.sample_rate, 9600.0);
+        assert_eq!(snap_rate(8061.58), 8061.58);
+        assert_eq!(snap_rate(7999.6), 8000.0);
+        assert_eq!(snap_rate(7000.003), 7000.0);
+        assert_eq!(snap_rate(7000.3), 7000.3);
+        assert_eq!(snap_rate(7003.0), 7003.0);
         // A slow document is raised to a common rate that holds the band.
         let d = defaults_for_band(Some((-200.0, 200.0)), 2400.0, Some(1800.0));
         assert_eq!(d.params.sample_rate, 8000.0);
