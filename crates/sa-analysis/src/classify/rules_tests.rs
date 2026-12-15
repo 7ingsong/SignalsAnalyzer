@@ -1578,19 +1578,39 @@ fn effective_aof_drops_transition_tones() {
     let mut bare = with(vec![100, 10, 12, 90], None);
     bare.aof.as_mut().unwrap().tone_run_p90_s.clear();
     assert_eq!(effective_aof(&bare).unwrap().0.tones.len(), 4);
-    // A two-tone reading that rests on the reduced set is never confirmed.
+    // A two-tone reading that rests on the reduced set is confirmed only when every dropped
+    // tone is a plain transition: runs ≤ 35 % of a symbol and < 10 % of all blocks.
     let mut f2 = feats();
     f2.kurtosis_corrected = 1.0;
-    let (ranked, _) = decide(&f2, &with(vec![100, 10, 12, 90], None));
-    let fsk = ranked
-        .iter()
-        .find(|r| r.class == SignalClass::Fsk2)
-        .unwrap();
-    assert!(fsk.confidence <= GUESS_CAP + 1e-9, "{ranked:?}");
+    let fsk2 = |t: &Tools| {
+        let (ranked, _) = decide(&f2, t);
+        ranked
+            .into_iter()
+            .find(|r| r.class == SignalClass::Fsk2)
+            .unwrap()
+    };
+    // Passes 0.2 symbol long, 5 % of the blocks each: confirmed.
+    let fsk = fsk2(&with(vec![100, 10, 12, 90], None));
+    assert!(fsk.confidence > GUESS_CAP, "{fsk:?}");
+    assert!(
+        !fsk.evidence.iter().any(|e| e.contains("reduced tone set")),
+        "{fsk:?}"
+    );
+    // Between 0.35 and 0.5 symbol (0.4): dropped, but the reading stays a guess.
+    let t = with_runs(vec![100, 10, 12, 90], None, 0.004);
+    assert_eq!(effective_aof(&t).unwrap().0.tones.len(), 2);
+    let fsk = fsk2(&t);
+    assert!(fsk.confidence <= GUESS_CAP + 1e-9, "{fsk:?}");
     assert!(
         fsk.evidence.iter().any(|e| e.contains("reduced tone set")),
         "{fsk:?}"
     );
+    // Short passes that hold 10 % of the blocks or more (X^N's pair on the extremes, inner
+    // tones at 40 % of them: 15 % of all blocks): a guess too.
+    let t = with(vec![100, 40, 40, 90], Some((1001.0, 1449.0)));
+    assert_eq!(effective_aof(&t).unwrap().0.tones.len(), 2);
+    let fsk = fsk2(&t);
+    assert!(fsk.confidence <= GUESS_CAP + 1e-9, "{fsk:?}");
     // A random MFSK-4 alphabet: every tone comparable.
     let (a, note) = effective_aof(&with(vec![100, 60, 70, 90], None)).unwrap();
     assert_eq!(a.tones.len(), 4);

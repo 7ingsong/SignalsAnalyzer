@@ -16,7 +16,7 @@
 //! |---|---|---|---|
 //! | noise | in-band SNR < 4 dB and no tool found any structure | 0.8 | in-band SNR < 1 dB and the floor near the band within [`NOISE_FLOOR_RISE_DB`] of the record's floor (a raised floor is a signal filling the band) |
 //! | CW | one line holds ≥ 50 % of the power above the floor (full at 90 %) | 0.9 | X^N "only a tone", or one line with ≥ 90 % of the power and a residual SNR < 3 dB |
-//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75) |
+//! | FSK-2 | AOF: exactly 2 tones (good blocks ≥ 25 %); ADP clock; constant envelope (× 0.3 when it varies); X^N FSK-like; tones ≥ Br/5 apart; ½ when within 1.5 Br of an X^N MSK pair | 0.95 | ADP clock, confidence ≥ 0.5; with an X^N PSK line also h a multiple of ½ (within 0.05), or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); a −3 dB width ≤ 1.6 × the shift (h < 0.75); two tones that rest on dropped AOF tones ([`effective_aof`]) only when these are plain transitions ([`TRANSITION_RUN_CONFIRM_SYMBOLS`], [`TRANSITION_SHARE_CONFIRM`]) |
 //! | MFSK | AOF: ≥ 3 tones on a grid (½ when most grid positions are empty; three tones ≥ 0.9 Br apart with no dominant tone are not damped as a PSK hump), or a pseudo-OFDM comb with a near-constant envelope, or (a guess) a C4FM-like X⁴ comb Br/8 off the centre with a constant envelope; ADP clock; the same damping as FSK-2, and ½ for a sweeping carrier | 0.9 | ADP clock, confidence ≥ 0.5, on a regular grid; with an X^N PSK line also a spacing a multiple of Br/2, or AOF good in ≥ 90 % of the blocks with kurtosis ≤ 1.05; no tone at a PSK carrier dominating the AOF blocks (on the X^N carrier line with ≥ [`DWELL_RATIO`] × the blocks of any other tone, or a centred middle tone with ≥ 50 % of them); weak AOF tones between a balanced pair are a two-tone keying's transitions ([`effective_aof`]); not when X^N's integer-index FSK line pair is on the outer AOF tones and every inner tone is off their Br/2 lattice (the two tones mixed by an echo) |
 //! | MSK/GMSK | X^N line pair without a centre line, or 2 AOF tones with shift = Br/2; constant envelope | 0.9 | ADP (≥ 0.5) at the pair's Br or Br/2, kurtosis < 1.08, AOF's two tones, if resolved (good blocks ≥ 50 %), not more than 0.65 Br apart, no AOF tone at the carrier with ≥ 2× the blocks of every other tone (≤ 3 tones) (or shift = Br/2 against an ADP Br of confidence ≥ 0.7: h within 0.1 of ½ with a clock other than Envelope (MFSK or Square), within 0.05 with an Envelope clock, no dominant AOF tone at a PSK carrier, and the two tones explain the −3 dB width; half of ADP's Br is never used); MSK/OQPSK-like: the pair with ADP, kurtosis ≥ 1.16 and SNR ≥ 10 dB |
 //! | PSK | X^N n-Ary (high 0.85 / medium 0.65 / low 0.4; a π/4 line pair whose hump's channel-robust carrier is Br/8 from the line at least 0.65, labelled π/4-DQPSK — confirmed only from firm steep edges (quarter- and half-height midpoints within 0.01·Br) with kurtosis < 1.3, a guess from nulls or unfirm edges, a QPSK guess (carrier on the line) from firm edges with kurtosis ≥ 1.3; × 0.4 for a C4FM-like comb); MSK/OQPSK-like pair with a varying envelope | 0.9 | ADP's clock (≥ 0.5) agrees with the X^N Br (×1, ×2 or ×½, within 1 %), the carrier is no tooth of an FM comb (sidelines within 4 dB of the line, a constant envelope) at least [`XN_OFF_CENTRE_BR`] off the band centre X^N measured nor half of a π/4 line pair the hump does not settle (π/4-DQPSK or a tilted QPSK), and the carrier is not on (or halfway between two) AOF tones of a grid ≥ 0.9 Br apart (≥ 3 tones, good blocks ≥ 50 %; X^N's Br when ADP is at twice it) that share the blocks (an MFSK); no weak envelope-only ADP clock (< [`ENVELOPE_CLOCK_MIN`]); and nothing else unsettles the line (`unsettled_line`: FSK tone lines in the plain spectrum, an X² line of an n-Ary ≥ 4, an X⁴ line of a PSK-8, an offset ≥ [`XN_OFF_UNSETTLED_BR`] from the centre with a ±Br sideline within [`OFF_SIDE_DB`], a hump carrier off the line, an n-Ary 4 sideline within [`PI4_OPEN_DB`] with a flat envelope (π/4-DQPSK)) |
@@ -185,6 +185,16 @@ const TRANSITION_TONE_SHARE: f64 = 0.25;
 /// K-4: a tone whose long runs (90th percentile) last under this share of a symbol is a
 /// transition, not a symbol ([`effective_aof`]); a symbol's run reads about 1.1–1.2 symbols.
 const TRANSITION_RUN_SYMBOLS: f64 = 0.5;
+/// K-4: a two-tone reading that rests on dropped tones ([`effective_aof`]) may still be
+/// confirmed when every dropped tone's long runs (90th percentile) last at most this share of a
+/// symbol and it holds less than [`TRANSITION_SHARE_CONFIRM`] of all AOF blocks: plain
+/// transitions (FSK-2 through echoes, tilts, notches: 1/6–1/3 of a symbol, 4–8 % of the
+/// blocks). Between this and [`TRANSITION_RUN_SYMBOLS`] the reading stays a guess; a rare
+/// MFSK symbol lasts about 1.1 symbols.
+const TRANSITION_RUN_CONFIRM_SYMBOLS: f64 = 0.35;
+/// K-4: share of all AOF blocks under which a dropped tone counts as a plain transition for
+/// [`TRANSITION_RUN_CONFIRM_SYMBOLS`].
+const TRANSITION_SHARE_CONFIRM: f64 = 0.1;
 
 /// A confident Multitone grid confirms "Parallel multitone" only while the envelope's
 /// one-tone-at-a-time measure (1 at kurtosis 1.2, 0 from 1.7 on) stays below this, i.e. a
@@ -211,6 +221,21 @@ const TONE_LINES_TOL_BR: f64 = 0.03;
 /// shorter of the two kept tones' long runs), the kept tones not. Without the runs nothing is
 /// dropped.
 pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<String>)> {
+    reduce_aof(t).map(|(a, r)| (a, r.map(|r| r.note)))
+}
+
+/// A reduction of AOF's tone set by [`effective_aof`].
+#[derive(Debug, Clone)]
+pub(super) struct AofReduction {
+    /// The evidence note naming the dropped tones.
+    pub note: String,
+    /// Every dropped tone is a plain transition ([`TRANSITION_RUN_CONFIRM_SYMBOLS`],
+    /// [`TRANSITION_SHARE_CONFIRM`]): the two-tone reading may be confirmed.
+    pub firm: bool,
+}
+
+/// [`effective_aof`] with the reduction's details.
+pub(super) fn reduce_aof(t: &Tools) -> Option<(super::AofSummary, Option<AofReduction>)> {
     let a = t.aof.as_ref()?;
     let n = a.tones.len();
     if n < 3 || a.counts.len() != n {
@@ -304,6 +329,11 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
         .filter(|i| !keep.contains(i))
         .map(|i| format!("{:.1}", a.tones[i]))
         .collect();
+    let total = a.counts.iter().sum::<usize>().max(1) as f64;
+    let firm = (0..n).filter(|i| !keep.contains(i)).all(|i| {
+        med(i).is_some_and(|m| m <= TRANSITION_RUN_CONFIRM_SYMBOLS * symbol)
+            && (a.counts[i] as f64) < TRANSITION_SHARE_CONFIRM * total
+    });
     let mut r = a.clone();
     r.tones = keep.iter().map(|&i| a.tones[i]).collect();
     r.counts = keep.iter().map(|&i| a.counts[i]).collect();
@@ -312,12 +342,20 @@ pub(super) fn effective_aof(t: &Tools) -> Option<(super::AofSummary, Option<Stri
     r.grid_n = Some(2);
     Some((
         r,
-        Some(format!(
-            "AOF: the tones {} Hz {why} and dwell under {:.0} % of a symbol: transitions of a \
-             two-tone keying through the channel, not symbols",
-            dropped.join(" / "),
-            100.0 * TRANSITION_RUN_SYMBOLS
-        )),
+        Some(AofReduction {
+            note: format!(
+                "AOF: the tones {} Hz {why} and dwell under {:.0} % of a symbol: transitions of \
+                 a two-tone keying through the channel, not symbols",
+                dropped.join(" / "),
+                100.0
+                    * if firm {
+                        TRANSITION_RUN_CONFIRM_SYMBOLS
+                    } else {
+                        TRANSITION_RUN_SYMBOLS
+                    }
+            ),
+            firm,
+        }),
     ))
 }
 
@@ -551,9 +589,9 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
         }
     };
     let xn = t.harmonics.as_ref();
-    let aof_eff = effective_aof(t);
+    let aof_eff = reduce_aof(t);
     let aof = aof_eff.as_ref().map(|(a, _)| a);
-    let aof_note = aof_eff.as_ref().and_then(|(_, n)| n.clone());
+    let aof_reduction = aof_eff.as_ref().and_then(|(_, r)| r.clone());
     let aof_tones = aof
         .filter(|a| a.good_fraction >= 0.25)
         .map_or(0, |a| a.tones.len());
@@ -820,18 +858,21 @@ pub fn decide(f: &Features, t: &Tools) -> (Vec<Ranked>, Parameters) {
                 .join(" / "),
             100.0 * a.good_fraction
         )];
-        if let Some(n) = &aof_note {
-            ev.push(n.clone());
-            if aof_tones == 2 {
-                ev.push(
-                    "the two tones rest on AOF's reduced tone set: a two-tone reading only, not \
-                     confirmed"
-                        .into(),
-                );
+        if let Some(r) = &aof_reduction {
+            ev.push(r.note.clone());
+            if aof_tones == 2 && !r.firm {
+                ev.push(format!(
+                    "the two tones rest on AOF's reduced tone set and a dropped tone dwells \
+                     {:.0} % of a symbol or longer, or holds {:.0} % of the blocks or more: a \
+                     two-tone reading only, not confirmed",
+                    100.0 * TRANSITION_RUN_CONFIRM_SYMBOLS,
+                    100.0 * TRANSITION_SHARE_CONFIRM
+                ));
             }
         }
-        // Two tones only because transitions were dropped: never confirmed.
-        let reduced = aof_note.is_some();
+        // Two tones only because tones were dropped: confirmed only when every dropped tone is
+        // a plain transition (short and rare).
+        let reduced = aof_reduction.as_ref().is_some_and(|r| !r.firm);
         adp_ev(&mut ev);
         ev.push(env_ev.clone());
         // ADP's clock at a harmonic of the keying rate confirms no FSK (its Br is wrong).

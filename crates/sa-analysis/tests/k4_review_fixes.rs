@@ -204,3 +204,65 @@ fn mfsk4_with_unequal_usage_is_no_confident_fsk2() {
         fails.join("\n")
     );
 }
+
+/// `y[n] = x[n] + g·x[n−d]`.
+fn echo(s: &sa_core::Signal, d: usize, g: f32) -> sa_core::Signal {
+    let x = samples(s);
+    let y: Vec<f32> = (0..x.len())
+        .map(|n| x[n] + if n >= d { g * x[n - d] } else { 0.0 })
+        .collect();
+    real(y, s.info.sample_rate)
+}
+
+fn fsk2_candidate(r: &ClassifyResult) -> &sa_analysis::classify::Ranked {
+    r.ranked
+        .iter()
+        .find(|x| x.class == SignalClass::Fsk2)
+        .unwrap_or_else(|| panic!("no FSK-2: {}", summary(r)))
+}
+
+/// AOF reads the passes between the two tones of a clean FSK-2 (50 Bd, shift 75 Hz, 24 kHz) as
+/// three in-between "tones", each 4 % of the blocks and a third of a symbol long at most:
+/// plain transitions, dropped, and the FSK-2 is confirmed.
+#[test]
+fn fsk2_with_plain_transitions_dropped_is_confirmed() {
+    let s = make(&[
+        "fsk", "--levels", "2", "--baud", "50", "--shift", "75", "--sr", "24000", "--freq", "2344",
+        "--dur", "4", "--seed", "1542",
+    ]);
+    for seed in [1u64, 2, 3] {
+        let r = auto(&noisy(&s, 17.5, seed));
+        let x = fsk2_candidate(&r);
+        assert_eq!(r.class, SignalClass::Fsk2, "seed {seed}: {}", summary(&r));
+        assert!(r.confidence > GUESS_CAP, "seed {seed}: {}", summary(&r));
+        assert!(
+            x.evidence.iter().any(|e| e.contains("transitions of")),
+            "seed {seed}: {:?}",
+            x.evidence
+        );
+    }
+}
+
+/// An FSK-2 (75 Bd, shift 225 Hz) through an echo of 14 ms: AOF's two outer "tones" are
+/// dropped, one of them dwelling about 0.4 of a symbol — between the confirmation bound (0.35)
+/// and the drop bound (0.5): the two-tone reading stays a guess.
+#[test]
+fn fsk2_with_longer_dropped_tones_stays_a_guess() {
+    let s = make(&[
+        "fsk", "--levels", "2", "--baud", "75", "--shift", "225", "--sr", "22050", "--freq",
+        "2282", "--dur", "4", "--seed", "2348",
+    ]);
+    let r = auto(&noisy(&echo(&s, 312, 0.53), 16.5, 2348));
+    let x = fsk2_candidate(&r);
+    assert!(x.confidence <= GUESS_CAP + 1e-9, "{}", summary(&r));
+    assert!(
+        x.evidence.iter().any(|e| e.contains("reduced tone set")),
+        "{:?}",
+        x.evidence
+    );
+    assert!(
+        r.class == SignalClass::Fsk2 || r.confidence <= GUESS_CAP + 1e-9,
+        "{}",
+        summary(&r)
+    );
+}
