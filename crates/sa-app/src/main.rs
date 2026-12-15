@@ -161,6 +161,7 @@ struct Args {
     /// symbols, klist=1, autocorrect=1, bin, relative (ignored: both boxes are shown), each,
     /// start_plus, symbol, matrix=amp|phase|rel, survey=0|1, ct_start (Find CT start, samples
     /// of the fragment), spectrum_scale=linear|db (the Channels spectrum's level scale),
+    /// from_selection=1 (Channels from the start of the selection),
     /// first, last (constellation symbols), play_to (state after playing to a symbol), speed;
     /// harmonics n (N), fc (carrier field), br (the session's Br).
     /// Repeatable.
