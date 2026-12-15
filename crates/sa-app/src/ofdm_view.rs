@@ -38,7 +38,9 @@ use eframe::egui::{
 };
 use egui_plot::{Line, Plot, PlotPoints, VLine};
 use sa_analysis::OpError;
-use sa_analysis::ofdm::channels::{ChannelMod, MatrixKind, symbol_spectrum};
+use sa_analysis::ofdm::channels::{
+    ChannelMod, MatrixKind, ShownSpectrum, SymbolGrid, symbol_spectrum_shown,
+};
 use sa_analysis::ofdm::ct::{Stability, stability};
 use sa_analysis::ofdm::{
     self, ChannelAnalysis, ChannelParams, CtCandidate, CtParams, CtResult, KList, KListParams,
@@ -394,7 +396,8 @@ pub struct OfdmWin {
     each: usize,
     start_plus: usize,
     matrix_kind: MatrixKind,
-    spec_cache: Option<((u64, usize), Vec<f32>)>,
+    /// The shown spectrum of the current symbol (O-30), on the channel grid or its own.
+    spec_cache: Option<((u64, usize), ShownSpectrum)>,
     /// Textures of the two boxes (absolute, relative) of `(key, upto)`.
     pts_tex: Option<((AccKey, usize), [TextureHandle; 2])>,
     matrix_tex: Option<((u64, u8), TextureHandle)>,
@@ -462,7 +465,7 @@ fn sync_status(what: &str, s: &sa_analysis::ofdm::channels::PilotSync) -> String
 
 /// [`ofdm::analyze_channels`] on the symbols from sample `from` on (O-8): the analysis runs on
 /// `z[from..]` and its symbol starts and timing are moved back to `z` coordinates, so the
-/// result (and [`symbol_spectrum`] on the whole `z`) reads as an analysis of `z`. The
+/// result (and [`symbol_spectrum_shown`] on the whole `z`) reads as an analysis of `z`. The
 /// virtual-shift phase reference moves to `from` (a constant phase of every value).
 fn channels_from(
     z: &[Complex32],
@@ -2944,7 +2947,7 @@ impl OfdmWin {
         if self.spec_cache.as_ref().is_none_or(|(k, _)| *k != key)
             && let Some(pr) = &self.prep
         {
-            self.spec_cache = Some((key, symbol_spectrum(&pr.z, a, self.cur_symbol)));
+            self.spec_cache = Some((key, symbol_spectrum_shown(&pr.z, a, self.cur_symbol)));
         }
         if self.spec_cache.is_none() {
             return;
@@ -2955,6 +2958,7 @@ impl OfdmWin {
         let (lo, hi) = spectrum_bins(a);
         let full = spectrum_full(a);
         let mut reset = false;
+        let own_grid = self.spec_cache.as_ref().and_then(|(_, s)| s.own_grid);
         ui.horizontal(|ui| {
             reset = crate::plot_util::zoom_reset_button(ui, true);
             self.ch_rects.reset = ui.min_rect();
@@ -2965,6 +2969,10 @@ impl OfdmWin {
                 ))
                 .strong(),
             );
+            if let Some(g) = own_grid {
+                ui.label(RichText::new(own_grid_text(&g)).color(YELLOW))
+                    .on_hover_text(OWN_GRID_HOVER);
+            }
         });
         if reset {
             self.ch_view = None;
@@ -3011,7 +3019,7 @@ impl OfdmWin {
         painter.rect_filled(plot, 2.0, Color32::from_rgb(12, 14, 30));
         axis_p.rect_filled(yaxis, 0.0, Color32::from_rgb(20, 22, 40));
         scale_p.rect_filled(scale_rect, 0.0, Color32::from_rgb(12, 14, 30));
-        let Some((_, db)) = &self.spec_cache else {
+        let Some((_, ShownSpectrum { db, .. })) = &self.spec_cache else {
             return;
         };
         let vals: Vec<f32> = (lo..=hi).map(|b| db[(b - bin0) as usize]).collect();
@@ -4244,6 +4252,22 @@ fn bin_is_stored(a: &ChannelAnalysis, b: i64) -> bool {
     b >= a.bin_lo && b < a.bin_lo + a.nbins as i64
 }
 
+/// Note next to the spectrum title when the current symbol is shown on its own frequency grid
+/// (O-30, GitHub #34): the virtual shift used and its distance from the channel grid.
+fn own_grid_text(g: &SymbolGrid) -> String {
+    format!(
+        "own grid: shift {}, {:+.2} Hz off the channels",
+        fmt_hz(g.offset_hz, 2),
+        g.delta_hz
+    )
+}
+
+/// Hover text of [`own_grid_text`].
+const OWN_GRID_HOVER: &str = "This symbol's tones lie between the channel bins (another \
+     frequency grid, e.g. a modem's end section): on the channel grid they would leak into \
+     every bin, so the spectrum shows the symbol with the virtual shift its own cyclic prefix \
+     gives. The bin numbers stay; the constellations and the matrix use the channel grid.";
+
 /// The red label of the selected bin over the Channels spectrum (O-38): "channel bin N (f)"
 /// for a detected channel; a bin picked outside the channels says so, and a margin bin of the
 /// spectrum that has no analysed values (hence no constellation) says that too.
@@ -4478,6 +4502,22 @@ mod yzoom_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GitHub #34: the note of a symbol shown on its own grid gives the shift and its distance
+    /// from the channel grid.
+    #[test]
+    fn own_grid_note() {
+        let g = SymbolGrid {
+            offset_hz: 0.89,
+            delta_hz: -16.3633,
+            coherence: 0.95,
+            timing_shift: -51.0,
+        };
+        assert_eq!(
+            own_grid_text(&g),
+            "own grid: shift 0.89 Hz, -16.36 Hz off the channels"
+        );
+    }
 
     /// U-11: ←/→ step through the channels (gaps skipped), clamped at both ends; Home/End
     /// give the extremes; a selection off the channels steps to the nearest one.

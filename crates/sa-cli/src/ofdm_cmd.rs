@@ -349,6 +349,11 @@ pub struct ChannelsArgs {
     /// Write the amplitude matrix (channels × symbols, dB) as CSV.
     #[arg(long, value_name = "CSV")]
     matrix: Option<PathBuf>,
+    /// Print the FFT spectrum of this symbol (0-based, as the Channels tab shows it, O-30):
+    /// dB re its strongest bin over the analysed bins; a symbol whose tones lie off the channel
+    /// grid (e.g. a modem's end section) is shown on its own grid, and that is reported.
+    #[arg(long, value_name = "K")]
+    symbol: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -1012,6 +1017,10 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
     let pts = a
         .bin
         .map(|b| ch.constellation(b, a.relative, a.each, a.start_plus, None));
+    let spec = a.symbol.map(|k| {
+        let k = k.min(ch.nsym - 1);
+        (k, ofdm::channels::symbol_spectrum_shown(&pr.z, &ch, k))
+    });
     if a.input.out_format == TableFormat::Csv {
         return print_csv(out, &export::channels_table(&ch));
     }
@@ -1023,6 +1032,16 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 "relative": a.relative,
                 "clusters": angle_clusters(p),
                 "points": p.iter().take(2000).map(|z| [z.re, z.im]).collect::<Vec<_>>(),
+            });
+        }
+        if let Some((k, sp)) = &spec {
+            let (bins, db) = spectrum_rows(&ch, sp);
+            v["symbol_spectrum"] = serde_json::json!({
+                "symbol": k,
+                "own_grid": sp.own_grid,
+                "offset_hz": sp.own_grid.map_or(cp.offset_hz, |g| g.offset_hz),
+                "bins": bins,
+                "db": db,
             });
         }
         v["dominant_modulation"] = serde_json::to_value(ch.dominant_modulation())?;
@@ -1151,7 +1170,48 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
             angle_clusters(&p)
         )?;
     }
+    if let Some((k, sp)) = &spec {
+        match sp.own_grid {
+            None => writeln!(
+                out,
+                "Spectrum of symbol {k}: on the channel grid (shift {:+.4} Hz)",
+                cp.offset_hz
+            )?,
+            Some(g) => writeln!(
+                out,
+                "Spectrum of symbol {k}: on its own grid, shift {:+.4} Hz ({:+.2} Hz off the \
+                 channels, CP coherence {:.2}, its CP {:+.1} samples from the analysis \
+                 timing): its tones lie between the channel bins",
+                g.offset_hz, g.delta_hz, g.coherence, g.timing_shift
+            )?,
+        }
+        let off = sp.own_grid.map_or(cp.offset_hz, |g| g.offset_hz);
+        writeln!(out, "  bin    Hz          dB")?;
+        let (bins, db) = spectrum_rows(&ch, sp);
+        for (b, d) in bins.iter().zip(db) {
+            writeln!(
+                out,
+                "  {:<5}  {:<10.2}  {:>+6.1}",
+                b,
+                *b as f64 * ch.shift + off,
+                d
+            )?;
+        }
+    }
     Ok(())
+}
+
+/// The analysed bins of a shown symbol spectrum and their levels in dB re the strongest of
+/// them (the Channels tab's bars).
+fn spectrum_rows(
+    ch: &ofdm::ChannelAnalysis,
+    sp: &ofdm::channels::ShownSpectrum,
+) -> (Vec<i64>, Vec<f32>) {
+    let half = (ch.params.lu / 2) as i64;
+    let bins: Vec<i64> = (ch.bin_lo..ch.bin_lo + ch.nbins as i64).collect();
+    let raw: Vec<f32> = bins.iter().map(|&b| sp.db[(b + half) as usize]).collect();
+    let top = raw.iter().copied().fold(f32::MIN, f32::max);
+    (bins, raw.iter().map(|v| v - top).collect())
 }
 
 /// The pilot structure in words: continuous (fixed) pilots, scattered pilots, service symbols.

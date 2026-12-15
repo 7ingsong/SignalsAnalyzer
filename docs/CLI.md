@@ -446,7 +446,13 @@ sa ofdm calc --shift 200 --br 120 --n 12
   pilots (or the service symbols), starting from that offset, and prints the correction; a
   correction beyond 3× the offset's uncertainty (ADP's, k = 2; at least 5 % of the spacing)
   is refused as an alias (the rotation is known only modulo Br/N) and the offset is kept
-  (JSON `auto`).
+  (JSON `auto`). `--symbol K` prints the FFT spectrum of symbol K as the Channels tab shows
+  it (dB re its strongest bin over the analysed bins; JSON `symbol_spectrum`): a symbol whose
+  tones lie at least 0.2 bin off the channel grid (an end section of a modem on another
+  frequency grid) is shown on its own grid and timing, the virtual shift and the window
+  position its cyclic prefix gives, and the line says so (`on its own grid, shift … Hz (… Hz
+  off the channels, CP coherence …, its CP … samples from the analysis timing)`; JSON
+  `own_grid` with `offset_hz`, `delta_hz`, `coherence`, `timing_shift`).
 * `calc`: the Shift / Br / K calculator.
 
 Pseudo-OFDM (multi-tone signals without a cyclic prefix, such as MT63):
