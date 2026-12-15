@@ -1479,7 +1479,10 @@ tabs:
     yellow note next to the title gives the shift used and its distance from the channels
     (`own grid: shift 0.89 Hz, -16.36 Hz off the channels`). The bin numbers stay; the
     constellations and the matrix still use the channel grid. `sa ofdm channels --symbol K`
-    prints the same spectrum.
+    prints the same spectrum. The test is strict, so that a data symbol never switches by
+    chance: with a short cyclic prefix or a weak signal some symbols of such a section stay
+    on the channel grid (LG = LU/16: about a quarter at 10 dB SNR, half at 6 dB; LG = LU/8:
+    about a quarter at 3 dB; any guard interval below about 2 dB).
   * **Constellations and playback**: the absolute box (left) and the relative one,
     v(k)·v*(k−1) (right), show the selected channel's symbols First…Last (by default from
     the current symbol to the last), every Each-th from Start+. First follows the current

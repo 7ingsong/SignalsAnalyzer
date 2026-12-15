@@ -183,8 +183,15 @@ fn hfdvl_record_end_section() {
     };
     // Data symbols: the channel grid. 150…186 held five chance switches of the first version
     // (152, 157, 182, 183, 184: weak CP peaks at the edge of the search), the last data
-    // symbols 280…288 lead into the end section.
-    for k in [0, 50, 270].into_iter().chain(150..=186).chain(280..=288) {
+    // symbols 280…288 lead into the end section; 69, 136…138 and 161…162 have chance CP
+    // peaks ≈ 50 samples early (coherence ≈ 0.55 with a neighbour) that the coherent pair
+    // search of the second version took.
+    for k in [0, 50, 69, 270]
+        .into_iter()
+        .chain(135..=140)
+        .chain(150..=186)
+        .chain(280..=288)
+    {
         let v = spectrum(k);
         assert!(
             v["symbol_spectrum"]["own_grid"].is_null(),
