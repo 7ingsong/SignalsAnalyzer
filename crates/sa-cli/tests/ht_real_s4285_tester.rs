@@ -164,9 +164,25 @@ fn non_stop_and_segments_at_every_speed() {
                 )
                 .expect("demod");
                 // Task H decision: the MER 2.5 segments (100, 250 s) take no AFC line; Fast /
-                // Hard's full-gain acquisition there is a documented limitation (CHANGELOG).
-                let fast = matches!(pll, PllSpeed::Fast | PllSpeed::Hard);
-                if fast && (a == 100.0 || a == 250.0) {
+                // Hard's full-gain acquisition there is a documented limitation (CHANGELOG), so
+                // they are bounded by main's deviation (94c96d9) plus 10 % + 1 Hz instead.
+                let main = match (eq, a as u32, pll) {
+                    (false, 100, PllSpeed::Fast) => Some(69.65),
+                    (false, 100, PllSpeed::Hard) => Some(53.73),
+                    (false, 250, PllSpeed::Fast) => Some(82.10),
+                    (false, 250, PllSpeed::Hard) => Some(90.14),
+                    (true, 250, PllSpeed::Fast) => Some(83.62),
+                    (true, 250, PllSpeed::Hard) => Some(133.25),
+                    _ => None,
+                };
+                if let Some(main) = main {
+                    let (d, lim) = (dev(&r), main * 1.1 + 1.0);
+                    println!("eq {eq} segment {a} {pll:?}: dev {d:.2} (main {main})");
+                    if d > lim {
+                        fails.push(format!(
+                            "eq {eq} segment {a} {pll:?}: dev {d:.2} > {lim:.2} (main {main})"
+                        ));
+                    }
                     continue;
                 }
                 // Task H decision: Medium on the MER 2.5 segment is bounded by main (94c96d9:
@@ -250,8 +266,27 @@ fn entered_range_with_the_afc_off_holds_the_carrier() {
                     phaseplane::demodulate(&all, &Selection::default(), &p, &sa_dsp::no_progress)
                         .expect("demod");
                 // Task H decision: AFC off → full-gain acquisition for Fast / Hard, a documented
-                // limitation (CHANGELOG); Slow / Medium keep the bound.
-                if matches!(pll, PllSpeed::Fast | PllSpeed::Hard) {
+                // limitation (CHANGELOG); they are bounded by main's deviation (94c96d9) plus
+                // 10 % + 1 Hz, Slow / Medium keep the normal bound.
+                let main = match (range as u32, fc == 1821.0, pll) {
+                    (20, false, PllSpeed::Fast) => Some(19.32),
+                    (20, false, PllSpeed::Hard) => Some(20.69),
+                    (20, true, PllSpeed::Fast) => Some(14.05),
+                    (20, true, PllSpeed::Hard) => Some(23.62),
+                    (60, false, PllSpeed::Fast) => Some(35.93),
+                    (60, false, PllSpeed::Hard) => Some(60.71),
+                    (60, true, PllSpeed::Fast) => Some(14.05),
+                    (60, true, PllSpeed::Hard) => Some(54.00),
+                    _ => None,
+                };
+                if let Some(main) = main {
+                    let (d, lim) = (dev(&r), main * 1.1 + 1.0);
+                    println!("AFC off range {range} from {fc} {pll:?}: dev {d:.2} (main {main})");
+                    if d > lim {
+                        fails.push(format!(
+                            "AFC off range {range} from {fc} {pll:?}: dev {d:.2} > {lim:.2} (main {main})"
+                        ));
+                    }
                     continue;
                 }
                 check(
