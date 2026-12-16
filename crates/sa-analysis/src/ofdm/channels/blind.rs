@@ -19,10 +19,14 @@
 //!    itself, smoothed by local lines over ±32 symbols, is the phase reference of the
 //!    Equalised display without pilots (a wander common to the channels).
 //!
-//! In practice the residual offset must be within about ±Br/(12·M) for QPSK / 16-QAM and
-//! ±Br/(20·M) for 64-QAM, less with a timing drift (66.7 Bd 16-QAM: about ±1…1.5 Hz): beyond
-//! it the M-th power no longer adds up over the blocks of 8 symbols of
-//! the noise guard ([`ChannelAnalysis::blind_excess`]) and blind Auto refuses. For model B
+//! In practice the residual offset must be within about ±Br/(18·M) for QPSK / 16-QAM and
+//! ±Br/(28·M) for 64-QAM, less with a timing drift (66.7 Bd 16-QAM: about ±0.9 Hz): beyond
+//! it the M-th power no longer adds up over the blocks of 8 symbols of the noise guard
+//! ([`ChannelAnalysis::blind_excess`]) and blind Auto refuses (or accepts only some
+//! records). At an exact alias the result is wrong without a refusal: at Δ = Br/M QPSK and
+//! 16-QAM are accepted with a residual of about 0 (a lock Br/M off), and at Δ = Br/8 a QPSK
+//! signal is classed π/4-DQPSK with M = 8. These ambiguities are fundamental; ADP's offset
+//! normally rules them out (run Find CT / ADP first). For model B
 //! the known turn 2π·K·b per symbol is computed from the LS in use and absorbs a timing
 //! drift, so LS is not corrected blind there. With frequency-selective two-path propagation
 //! and a differential Doppler f_d (echo ≥ about 0.35) the search can lock on a line f_d/M

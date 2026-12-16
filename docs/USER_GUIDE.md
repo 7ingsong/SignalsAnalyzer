@@ -1590,8 +1590,13 @@ tabs:
     pilots **Sync to pilot** on a data channel does the same from that channel alone (offset
     only; `Synced (blind, M = 4)`). Nothing is corrected when the data's M-th power is not
     coherent: no identified PSK / QAM, too noisy, or a residual offset beyond what blind Auto
-    covers — in practice about ±Br/(12·M) for QPSK / 16-QAM and ±Br/(20·M) for 64-QAM, less with a timing drift (on 66.7 Bd 16-QAM about ±1…1.5 Hz; ADP's
-    offset is far better): run Find CT / ADP again or correct the offset coarsely first. For
+    covers — in practice about ±Br/(18·M) for QPSK / 16-QAM and ±Br/(28·M) for 64-QAM,
+    less with a timing drift (66.7 Bd 16-QAM ≈ ±0.9 Hz; ADP's offset is far better): run
+    Find CT / ADP again or correct the offset coarsely first. At an exact alias the result is
+    wrong without a refusal: at Δ = Br/M QPSK and 16-QAM are accepted with a residual of
+    about 0 (a lock Br/M off), and at Δ = Br/8 a QPSK signal is classed π/4-DQPSK with
+    M = 8. These ambiguities are fundamental; ADP's offset normally rules them out, so run
+    Find CT / ADP first. For
     a model-B signal LS is not corrected blind (the known 2π·K·b turn per symbol absorbs a
     timing drift). With frequency-selective two-path propagation and a differential Doppler f_d between the paths (echo ≥ about 0.35 of the main path), blind Auto can lock on a line f_d/M off and leave an offset error of f_d/M; the pilot Auto does not have this problem.
   * **Equalised** (check box next to Each / Start+; not in SA): the absolute box shows every
