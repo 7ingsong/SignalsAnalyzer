@@ -2217,8 +2217,9 @@ impl VmwPanel {
     /// samples nearest to `shift` (so dT and their sub-sample refinements, U-23, are kept);
     /// as a single ▼ (V-15) the earlier one moving left stops on the left edge and the later
     /// one moving right on the right edge (exactly on that edge's column, both moved by the
-    /// same sub-sample amount) — decided by the drawn copy that reaches the edge first, so no
-    /// ▼ of the pair passes an edge; the pair stops at the record's ends, dT kept. `xs` = the
+    /// same sub-sample amount) — decided by the leftmost drawn copy of the earlier ▼ / the
+    /// rightmost drawn copy of the later ▼ (in a view of several lines other copies may pass an
+    /// edge, as with a single ▼); the pair stops at the record's ends, dT kept. `xs` = the
     /// screen x of the leftmost drawn earlier ▼ / the rightmost drawn later ▼ at the press
     /// ([`Self::v_between`]), `px` = the pointer's x now.
     fn move_both_target(
