@@ -41,9 +41,18 @@
 //!   but only 0.012…0.027 at N = 4, 8, 20 and 0.0002 at N = 32, where the 32nd powers of the
 //!   eight outer points (±5±3j, ±3±5j) almost cancel: X^32 of QAM-32 has no usable line and
 //!   its reference is noise (a legitimately poor choice, not an error).
-//! * **Improved algorithm**: once the decisions are reliable (MER ≥ `10·log10(order) + 6`
-//!   dB), switch to decision-directed LMS `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of
-//!   a 2nd-order PLL over the equalizer output (initialized from the X^M line, M the
+//! * **Improved algorithm**: once the decisions are reliable enough, switch to
+//!   decision-directed LMS. The threshold is the PhasePlane equalizer's CMA → LMS threshold
+//!   [`phaseplane::equalizer::dd_switch_db`] (the larger of `20·log10(3/d_min)` and the noise
+//!   baseline + 3 dB: BPSK 3.6, QPSK 6.9, PSK-8 11.9, QAM-16 13.5, QAM-32 16.5 dB), reached
+//!   after a Step in which the blind criterion has converged (its MER no more than
+//!   [`PROGRESS_DB`] over the previous Step's), or at once from `10·log10(order) + 6` dB
+//!   (PSK-8 15, QAM-16 18, QAM-32 21 dB: the only threshold up to 0.11.0, which an HF
+//!   QAM-32 record at ≈ 19 dB never reached). Below that level a switch before the blind
+//!   stage has converged can stop short: DD-LMS through a 2-symbol echo of −6 dB took PSK-8
+//!   at Es/N0 17 dB from 13.95 to 14.04 dB and stalled there, the blind criterion reaches
+//!   14.58 dB. DD-LMS minimizes `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of a
+//!   2nd-order PLL over the equalizer output (initialized from the X^M line, M the
 //!   constellation symmetry). This removes the residual dispersion of the blind criteria.
 //!
 //! # Metrics and output
@@ -227,6 +236,11 @@ const XN_HALF_WINDOW: usize = 32;
 /// X^N criterion of QAM needs a roughly open eye for its phase reference (without it 5 of 12
 /// records of the §13.2 channel stalled at ≈ 10 dB).
 pub const QAM_XN_WARMUP_STEPS: usize = 2;
+
+/// A Step improves on the MER (or the cost) only by more than this, dB: Auto's stop rule
+/// ([`IsdSession::auto`]) and the blind stage's convergence before the switch to
+/// decision-directed LMS.
+const PROGRESS_DB: f64 = 0.05;
 
 /// A user Step that ends this many dB below the best MER so far is rolled back.
 pub const ROLLBACK_DB: f64 = 0.1;
@@ -904,11 +918,16 @@ impl IsdSession {
         self.update_qam_omega();
         let y = normalized(&self.outputs(&self.w));
         let (_, mer) = self.track(&y);
+        // The blind stage has converged: this Step's MER is no new best by PROGRESS_DB over the
+        // previous Step's (or the MER before correction).
+        let prev = self.history.last().map_or(self.mer_before, |h| h.mer_db);
+        let converged = mer < prev + PROGRESS_DB;
         if self.p.improved
             && !self.dd
             && self.warmup == 0
             && !self.c.is_unmodulated()
-            && mer >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+            && mer >= self.dd_switch_db()
+            && (converged || mer >= self.reliable_db())
         {
             self.dd = true;
             self.mu = self.p.mu;
@@ -1017,7 +1036,7 @@ impl IsdSession {
             let st = self.step_inner(&p)?.step;
             self.history.push(st);
             let better = top.is_none_or(|(mer, cost, dd)| {
-                st.dd != dd || st.mer_db > mer + 0.05 || st.cost_db < cost - 0.05
+                st.dd != dd || st.mer_db > mer + PROGRESS_DB || st.cost_db < cost - PROGRESS_DB
             });
             top = Some(match top {
                 // A new stage: its cost is on another scale.
@@ -1272,11 +1291,27 @@ impl IsdSession {
         Ok((sig, df))
     }
 
+    /// MER (dB) at which the improved algorithm switches to decision-directed LMS: the
+    /// PhasePlane equalizer's CMA → LMS threshold
+    /// ([`phaseplane::equalizer::dd_switch_db`]; PSK-8 11.9, QAM-16 13.5, QAM-32 16.5 dB).
+    pub fn dd_switch_db(&self) -> f64 {
+        phaseplane::equalizer::dd_switch_db(&self.c)
+    }
+
+    /// `10·log10(order) + 6` dB (PSK-8 15 dB, QAM-16 18 dB, QAM-32 21 dB): decisions almost
+    /// free of errors ([`Self::decisions_reliable`]); from here the improved algorithm switches
+    /// to decision-directed LMS without waiting for the blind stage to converge.
+    fn reliable_db(&self) -> f64 {
+        10.0 * f64::from(self.c.order()).log10() + 6.0
+    }
+
     /// The corrector's decisions are reliable: its best MER reaches `10·log10(order) + 6` dB
-    /// (the level at which the improved algorithm switches to decision-directed LMS; PSK-8
-    /// 15 dB, QAM-16 18 dB).
+    /// (PSK-8 15 dB, QAM-16 18 dB), enough to trust its PLL's residual carrier for the
+    /// demodulation of the corrected signal. Stricter than [`Self::dd_switch_db`], from which
+    /// the improved algorithm switches to decision-directed LMS once the blind stage has
+    /// converged.
     pub fn decisions_reliable(&self) -> bool {
-        !self.c.is_unmodulated() && self.best.1 >= 10.0 * f64::from(self.c.order()).log10() + 6.0
+        !self.c.is_unmodulated() && self.best.1 >= self.reliable_db()
     }
 
     /// PhasePlane `Start` with the corrector on (`Corr-ON`, SA help item29: after the Auto

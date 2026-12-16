@@ -2308,3 +2308,16 @@ fn fsk_pair_with_the_xn_carrier_on_a_tone_is_no_psk() {
         );
     }
 }
+
+/// The K-4 dwell bounds follow the classifier's AOF block (⅓ of a symbol) and step (¼ of
+/// the block): a single point plus a fifth of a step reads 0.35 of a symbol, a block and two
+/// steps ½.
+#[test]
+fn transition_run_bounds_follow_the_aof_block() {
+    let p = crate::fsk::aof::default_params(48_000.0, Some(1000.0));
+    assert_eq!((p.block, p.step), (16, 4));
+    assert!((AOF_BLOCK_SYMBOLS - p.block as f64 / 48.0).abs() < 1e-12);
+    assert!((AOF_STEP_SYMBOLS - p.step as f64 / 48.0).abs() < 1e-12);
+    assert!((TRANSITION_RUN_CONFIRM_SYMBOLS - 0.35).abs() < 1e-12);
+    assert!((TRANSITION_RUN_SYMBOLS - 0.5).abs() < 1e-12);
+}
