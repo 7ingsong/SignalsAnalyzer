@@ -433,10 +433,16 @@ pub fn bipolar_drag(start: (f32, f32), handle: LevelHandle, new: (f32, f32)) -> 
         .max(0.5 * (ot - ob).abs() * 1e-6)
         .max(f64::MIN_POSITIVE);
     let lim = f64::from(f32::MAX);
-    (
+    let (b, t) = (
         (c - half).clamp(-lim, lim) as f32,
         (c + half).clamp(-lim, lim) as f32,
-    )
+    );
+    if b < t {
+        return (b, t);
+    }
+    // The tiny f64 half-range vanished in f32: keep one f32 step on each side of the centre.
+    let c = c.clamp(-lim, lim) as f32;
+    (c.next_down().max(-f32::MAX), c.next_up().min(f32::MAX))
 }
 
 fn poly(c: &[[f64; 3]; 7], t: f64) -> [f64; 3] {
