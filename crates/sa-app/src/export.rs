@@ -126,8 +126,9 @@ pub struct ImageExport {
     pending: Option<Pending>,
     /// Results of the screenshots (written by the encoding thread).
     done: Arc<Mutex<Vec<Result<PathBuf, String>>>>,
-    /// Tooltip delay to restore: tooltips are hidden while waiting for the screenshot.
-    tooltip_delay: Option<f32>,
+    /// Tooltips are hidden while waiting for the screenshot (Help ▸ Show tooltips is
+    /// re-applied afterwards, U-36).
+    tooltips_hidden: bool,
 }
 
 impl ImageExport {
@@ -150,14 +151,15 @@ impl ImageExport {
         if p.frames > 0 {
             p.frames -= 1;
             // No tooltips in the image (they need the pointer to rest: an infinite delay).
-            if self.tooltip_delay.is_none() {
-                self.tooltip_delay = Some(ctx.global_style().interaction.tooltip_delay);
+            if !self.tooltips_hidden {
+                self.tooltips_hidden = true;
                 ctx.all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             }
             return;
         }
-        if let Some(d) = self.tooltip_delay.take() {
-            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = d);
+        if std::mem::take(&mut self.tooltips_hidden) {
+            // The option's flag is the source of truth (U-36).
+            crate::tooltips::set_show_tooltips(ctx, crate::tooltips::show_tooltips(ctx));
         }
         let Some(p) = self.pending.take() else {
             return;

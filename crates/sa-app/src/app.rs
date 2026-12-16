@@ -140,6 +140,8 @@ mod u34t_tester_tests;
 mod u35_tests;
 #[cfg(test)]
 mod u35t_tester_tests;
+#[cfg(test)]
+mod u36_tests;
 #[cfg(all(test, unix))]
 mod u7_tests;
 #[cfg(test)]
@@ -787,6 +789,8 @@ impl SaApp {
         crate::palette_defaults::set_vmw(opts.vmw_palette.unwrap_or(settings.vmw_palette));
         // Options ▸ Info by default; `--show info-overlay` turns it on for this run only.
         app.info_default = settings.info_default || opts.info_overlay;
+        // Help ▸ Show tooltips (U-36; off by default, GitHub #37).
+        crate::tooltips::set_show_tooltips(&app.ctx, settings.show_tooltips);
         app.settings = settings;
         // The last used filter rows of the WF window and the FSK dem (U-32).
         app.apply_remembered_filters();
@@ -3844,6 +3848,8 @@ impl SaApp {
                         }
                     });
                 }
+                ui.separator();
+                self.show_tooltips_item(ui);
             });
             ids.push(("Help", r.response.id));
         });
@@ -4218,6 +4224,31 @@ impl SaApp {
         }
     }
 
+    /// Help ▸ Show tooltips (U-36, GitHub #37): the checkable item that switches every hover
+    /// tooltip of the program on or off at once; remembered in settings.json.
+    fn show_tooltips_item(&mut self, ui: &mut egui::Ui) {
+        let mut on = crate::tooltips::show_tooltips(ui.ctx());
+        if ui
+            .checkbox(&mut on, "Show tooltips")
+            .on_hover_text(
+                "Hover tooltips on the menus, toolbars and windows. The read-outs of the \
+                 plots (cursor time / frequency, markers) are always shown",
+            )
+            .changed()
+        {
+            self.choose_show_tooltips(ui.ctx(), on);
+        }
+    }
+
+    /// Help ▸ Show tooltips (U-36): apply now and remember it.
+    pub(crate) fn choose_show_tooltips(&mut self, ctx: &egui::Context, on: bool) {
+        crate::tooltips::set_show_tooltips(ctx, on);
+        self.settings.show_tooltips = on;
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
     /// Options ▸ Theme (U-12): apply `choice` now and remember it (also over a `--theme` of
     /// this run).
     fn choose_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
@@ -4461,7 +4492,8 @@ impl SaApp {
             let r = ui.add(egui::Label::new(path).truncate());
             let details = self.views.get(&node.id).map(|v| v.details.clone());
             let dc = sa_analysis::ops::removed_dc(&node.op);
-            r.on_hover_ui(|ui| {
+            // The file's details are shown only here: not a tooltip (U-36).
+            crate::tooltips::details_on_hover(&r, |ui| {
                 info_grid(
                     ui,
                     node.id,

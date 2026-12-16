@@ -1643,11 +1643,15 @@ impl Explorer {
                     pv.bin_freq(0) + f64::from(fy) * (pv.bin_freq(pv.bins - 1) - pv.bin_freq(0));
                 let t =
                     f64::from((pos.x - sono_rect.left()) / sono_rect.width()) * pv.duration_secs();
-                sono_resp.on_hover_text(format!(
-                    "{} Hz, {} s",
-                    crate::info_overlay::num(f.round(), 9),
-                    crate::info_overlay::num(t, 4)
-                ));
+                // A read-out, not a tooltip: shown with Help ▸ Show tooltips off too (U-36).
+                crate::tooltips::readout_at_pointer(
+                    &sono_resp,
+                    format!(
+                        "{} Hz, {} s",
+                        crate::info_overlay::num(f.round(), 9),
+                        crate::info_overlay::num(t, 4)
+                    ),
+                );
             }
         }
     }

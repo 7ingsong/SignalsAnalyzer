@@ -1,7 +1,8 @@
 //! Options remembered between runs (`settings.json` in the configuration directory): how new
 //! windows open and whether windows are coloured by source file (G-10), the theme and the
 //! bright toolbar icons (U-12), markers that stay on screen when scrolling (U-13), Info by
-//! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35), the last used filter rows of the WF window
+//! default, Show scales (U-21), Cursor marks (U-34), Default palette (U-35),
+//! Help ▸ Show tooltips (U-36), the last used filter rows of the WF window
 //! and of the FSK dem (U-32), the Open Recent list (U-31). Unknown or missing fields take their defaults, so
 //! older and newer files both load.
 
@@ -78,6 +79,10 @@ pub struct Settings {
     /// default, also for an unknown name) is Auto (SA), the V-14 rule.
     #[serde(deserialize_with = "lenient")]
     pub vmw_palette: Option<sa_render::Palette>,
+    /// Help ▸ Show tooltips (U-36, GitHub #37): hover tooltips everywhere. Off by default,
+    /// also for a file written before this option or with a value that is not a boolean.
+    #[serde(deserialize_with = "lenient")]
+    pub show_tooltips: bool,
     /// The last used filter row of the WF window (U-32: LPF / RRC, values, α, cycles); `None`
     /// until one is used (new windows copy Br). A broken value is dropped (not the file).
     #[serde(deserialize_with = "lenient")]
@@ -114,6 +119,7 @@ impl Default for Settings {
             cursor_marks: crate::marker_tri::MarkSize::Normal,
             sonogram_palette: sa_render::Palette::Sa,
             vmw_palette: None,
+            show_tooltips: false,
             wf_filter: None,
             fsk_filter: None,
             recent: crate::recent::RecentFiles::default(),
@@ -248,6 +254,7 @@ mod tests {
             cursor_marks: crate::marker_tri::MarkSize::Large,
             sonogram_palette: sa_render::Palette::Bipolar,
             vmw_palette: Some(sa_render::Palette::Viridis),
+            show_tooltips: true,
             wf_filter: Some(crate::wave_view::WfFilterMemory {
                 filter: crate::wave_view::WfFilter::Rrc,
                 lpf_fc: 300.0,
@@ -469,5 +476,34 @@ mod tests {
             ThemeChoice::Light.preference(),
             egui::ThemePreference::Light
         );
+    }
+
+    /// U-36 (GitHub #37): Show tooltips round-trips; off for a fresh install, a file written
+    /// before the option and a bad value (which keeps the other options).
+    #[test]
+    fn show_tooltips_round_trip_default_off() {
+        let dir = std::env::temp_dir().join(format!("sa-settings-u36-{}", std::process::id()));
+        let f = dir.join("settings.json");
+        assert!(!Settings::default().show_tooltips);
+        for on in [true, false] {
+            let s = Settings {
+                show_tooltips: on,
+                ..Settings::default()
+            };
+            s.save_to(&f).unwrap();
+            assert_eq!(Settings::load_from(&f), s);
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(
+                text.contains(&format!(r#""show_tooltips": {on}"#)),
+                "{text}"
+            );
+        }
+        std::fs::write(&f, r#"{"show_scales": false}"#).unwrap();
+        let old = Settings::load_from(&f);
+        assert!(!old.show_tooltips && !old.show_scales);
+        std::fs::write(&f, r#"{"show_scales": false, "show_tooltips": "yes"}"#).unwrap();
+        let bad = Settings::load_from(&f);
+        assert!(!bad.show_tooltips && !bad.show_scales);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
