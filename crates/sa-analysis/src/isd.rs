@@ -26,13 +26,19 @@
 //!   `J = E|y^N − m_k|²` — the power of `y^N` outside its spectral line at `N·Δf`. The line
 //!   rotation `Ω` (per symbol) is estimated from `arg Σ u_k·ū_{k−1}` (`u = y^N`), the rotation
 //!   is removed, the mean is taken over ±32 symbols and rotated back, so a residual carrier
-//!   up to `Br/(2N)` is allowed. Maximizing the line's share of the power is the SA idea of
+//!   up to `Br/(2N)` is allowed. For QAM, whose lines are weak, the rotation is N times the
+//!   residual carrier from the periodogram peak of `y⁴` instead (also the start of the PLL). Maximizing the line's share of the power is the SA idea of
 //!   the X^N corrector (lines at `N·Fc`); for PSK-M with `M | N` the ideal output makes
 //!   `y^N` constant. For **QAM** (whose `aᴺ` is not constant) the line gives the phase
 //!   reference instead: `φ_k = (arg m_k − arg E[aᴺ])/N`, the one of the N/4 candidates
 //!   `φ_k + 2πj/N` with the lowest cost (QAM is only π/2-symmetric), and the criterion is the
 //!   multi-modulus `E[(Re² z − R_m)² + (Im² z − R_m)²]` of `z = y·e^{−jφ_k}`,
 //!   `R_m = E[a_R⁴]/E[a_R²]` — so degree 12 refines the phase reference of degree 4.
+//!   The line's share of the power of `y^N` (`|E aᴺ|²/E|a|²ᴺ`) sets how steady the reference
+//!   is: QAM-16 ≈ 0.15…0.27 for every N; QAM-32 0.16…0.21 at N = 12, 16, 24, 28 but only
+//!   0.012…0.027 at N = 4, 8, 20 and 0.0002 at N = 32, where the 32nd powers of the eight
+//!   outer points (±5±3j, ±3±5j) almost cancel: X^32 of QAM-32 has no usable line and its
+//!   reference wanders by ±π/32 per window (a legitimately poor choice, not an error).
 //! * **Improved algorithm**: once the decisions are reliable (MER ≥ `10·log10(order) + 6`
 //!   dB), switch to decision-directed LMS `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of
 //!   a 2nd-order PLL over the equalizer output (initialized from the X^M line, M the
@@ -179,6 +185,9 @@ pub struct IsdSession {
     dd: bool,
     /// Remaining warm-up Steps with the AM criterion (QAM in X^N-only mode).
     warmup: usize,
+    /// QAM: residual carrier rotation of the outputs (rad/symbol) from the periodogram peak
+    /// of `y⁴` ([`line_rotation`]); the X^N line of degree N rotates by N times it. 0 for PSK.
+    qam_omega: f64,
     history: Vec<IsdStep>,
     before: Arc<[Complex32]>,
     mer_before: f64,
@@ -304,6 +313,7 @@ impl IsdSession {
             j0: (1.0, 1.0),
             dd: false,
             warmup: 0,
+            qam_omega: 0.0,
             history: Vec::new(),
             before: Arc::from(Vec::new()),
             mer_before: f64::NAN,
@@ -378,6 +388,7 @@ impl IsdSession {
         let l = self.p.taps;
         self.w = vec![C64::new(0.0, 0.0); l];
         self.w[l / 2] = C64::new(1.0, 0.0);
+        self.update_qam_omega();
         self.mu = self.p.mu;
         self.mu_restart = self.p.mu * MU_RESTART;
         self.mu_cap = f64::INFINITY;
@@ -410,6 +421,17 @@ impl IsdSession {
             self.dd = false;
         }
         self.warmup = 0;
+    }
+
+    /// Re-estimate [`IsdSession::qam_omega`] from the current outputs (QAM only).
+    fn update_qam_omega(&mut self) {
+        self.qam_omega = if self.c.kind().is_qam() {
+            let y = normalized(&self.outputs(&self.w));
+            let u: Vec<C64> = y.iter().take(LINE_SYMBOLS).map(|v| v.powu(4)).collect();
+            line_rotation(&u) / 4.0
+        } else {
+            0.0
+        };
     }
 
     fn xn_warmup(&self) -> usize {
@@ -572,10 +594,14 @@ impl IsdSession {
         let nd = self.p.degree;
         let (_, m) = self.xn_means(y);
         let mom = self.c.moment(nd);
-        let ref_arg = f64::from(mom.im).atan2(f64::from(mom.re));
+        let mom = C64::new(f64::from(mom.re), f64::from(mom.im));
+        // arg(m·E[aᴺ]*), not arg m − arg E[aᴺ]: with a negative E[aᴺ] (QAM-16 at N = 4, 12,
+        // 20, 28; QAM-32 at 4, 8, 16, 20, 28) arg m hovers around ±π and the difference
+        // jumped by 2π between neighbouring symbols, i.e. the reference by 2π/N — a rotation
+        // the N/4 candidates cannot undo for N > 4 (half the symbols 30° off at N = 12).
         let base: Vec<f64> = m
             .iter()
-            .map(|v| (v.arg() - ref_arg) / f64::from(nd))
+            .map(|v| (v * mom.conj()).arg() / f64::from(nd))
             .collect();
         let cands = if nd.is_multiple_of(4) { nd / 4 } else { nd }.max(1);
         let rm = self.c.mma_radius();
@@ -604,11 +630,18 @@ impl IsdSession {
     fn xn_means(&self, y: &[C64]) -> (Vec<C64>, Vec<C64>) {
         let nd = self.p.degree;
         let u: Vec<C64> = y.iter().map(|v| v.powu(nd)).collect();
-        let mut acc = C64::new(0.0, 0.0);
-        for w in u.windows(2) {
-            acc += w[1] * w[0].conj();
-        }
-        let om = acc.arg();
+        let om = if self.c.kind().is_qam() {
+            // The line of a QAM is weak (QAM-32: |E[a⁴]|² is 1.2 % of E|a|⁸, at N = 32 only
+            // 0.02 %): the lag-1 estimate below is then noise (X^32 of a clean QAM-32: 1.17
+            // rad/symbol instead of 0). The residual carrier is the same for every N.
+            (C64::from_polar(1.0, self.qam_omega * f64::from(nd))).arg()
+        } else {
+            let mut acc = C64::new(0.0, 0.0);
+            for w in u.windows(2) {
+                acc += w[1] * w[0].conj();
+            }
+            acc.arg()
+        };
         let v: Vec<C64> = u
             .iter()
             .enumerate()
@@ -745,19 +778,27 @@ impl IsdSession {
     /// [`Self::track`] plus the final PLL frequency (rad/symbol).
     fn track_full(&self, y: &[C64]) -> (Vec<C64>, f64, f64) {
         let m = self.c.symmetry();
-        let mut acc = C64::new(0.0, 0.0);
-        let mut prev: Option<C64> = None;
-        for v in y.iter().take(4096) {
-            let u = v.powu(m);
-            if let Some(p) = prev {
-                acc += u * p.conj();
+        let qam = self.c.kind().is_qam();
+        let mut omega = if qam {
+            // The lag-1 estimate is noise on QAM-32's weak X⁴ line (0.145 rad/symbol on a
+            // clean record: the PLL never locked and every MER read ≈ 15 dB).
+            self.qam_omega
+        } else {
+            let mut acc = C64::new(0.0, 0.0);
+            let mut prev: Option<C64> = None;
+            for v in y.iter().take(4096) {
+                let u = v.powu(m);
+                if let Some(p) = prev {
+                    acc += u * p.conj();
+                }
+                prev = Some(u);
             }
-            prev = Some(u);
-        }
-        let mut omega = acc.arg() / f64::from(m);
-        // Initial phase from the X^M line of the first symbols.
+            acc.arg() / f64::from(m)
+        };
+        // Initial phase from the X^M line of the first symbols (more of them for QAM's weak
+        // line).
         let mut line = C64::new(0.0, 0.0);
-        for (k, v) in y.iter().take(256).enumerate() {
+        for (k, v) in y.iter().take(if qam { 1024 } else { 256 }).enumerate() {
             line += v.powu(m) * C64::from_polar(1.0, -omega * f64::from(m) * k as f64);
         }
         let mom = self.c.moment(m);
@@ -846,6 +887,7 @@ impl IsdSession {
         }
         let was_warm = self.warmup > 0;
         self.warmup = self.warmup.saturating_sub(1);
+        self.update_qam_omega();
         let y = normalized(&self.outputs(&self.w));
         let (_, mer) = self.track(&y);
         if self.p.improved
@@ -1746,6 +1788,44 @@ pub fn auto_degree(
     })
 }
 
+/// Symbols of the QAM residual-carrier estimate ([`line_rotation`] of `y⁴`).
+const LINE_SYMBOLS: usize = 16_384;
+
+/// Rotation per symbol (rad, in (−π, π]) of the strongest spectral line of `u`: the peak of
+/// its periodogram (zero-padded to ≥ 4× its length) refined by parabolic interpolation of the
+/// magnitude. The maximum-likelihood estimate of a line in white noise: unlike the lag-1
+/// estimate `arg Σ u_k·ū_{k−1}`, whose noise term grows with E|u|² rather than with the
+/// line's power, it holds while `n·|E u|²/E|u|²` is ≳ 20 — QAM-32's X⁴ line (1.2 % of the
+/// power) from ≈ 2000 symbols. Accuracy ≈ 1/(n·√SNR) rad/symbol.
+fn line_rotation(u: &[C64]) -> f64 {
+    let n = u.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let nfft = (4 * n).next_power_of_two();
+    let mut buf: Vec<C64> = u.to_vec();
+    buf.resize(nfft, C64::new(0.0, 0.0));
+    rustfft::FftPlanner::<f64>::new()
+        .plan_fft_forward(nfft)
+        .process(&mut buf);
+    let mag: Vec<f64> = buf.iter().map(|v| v.norm()).collect();
+    let (k, _) =
+        mag.iter().enumerate().fold(
+            (0, f64::NEG_INFINITY),
+            |b, (i, &v)| if v > b.1 { (i, v) } else { b },
+        );
+    let (a, b, c) = (mag[(k + nfft - 1) % nfft], mag[k], mag[(k + 1) % nfft]);
+    let den = a - 2.0 * b + c;
+    let d = if den < 0.0 {
+        (0.5 * (a - c) / den).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let f = (k as f64 + d) / nfft as f64;
+    let f = if f > 0.5 { f - 1.0 } else { f };
+    TAU * f
+}
+
 fn to32(v: C64) -> Complex32 {
     Complex32::new(v.re as f32, v.im as f32)
 }
@@ -2251,5 +2331,126 @@ mod tests {
         assert!(one.contains(" → ") && !one.contains("NaN"), "{one}");
         ses.reset();
         assert!(ses.output_label(21).contains("no steps"));
+    }
+    /// A clean QAM (RRC, 35 dB S/N, complex, 4800 Bd at 48 kHz, 300 Hz carrier) and an ISD
+    /// session on it in X^N mode of degree `nd`.
+    fn clean_qam(kind: ConstellationKind, nd: u32) -> IsdSession {
+        let gc = match kind {
+            ConstellationKind::Qam32 => sa_gen::Constellation::Qam32,
+            _ => sa_gen::Constellation::Qam16,
+        };
+        let p = sa_gen::ShapedParams {
+            constellation: gc,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 48000.0,
+            carrier: 300.0,
+            baud: 4800.0,
+            len: 96_000,
+            amp: 0.3,
+            complex: true,
+            seed: 21,
+        };
+        let sig = Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&p), 35.0, 22),
+            48000.0,
+            "t",
+        );
+        let ip = IsdParams {
+            carrier: 300.0,
+            br: 4800.0,
+            kind,
+            xn: true,
+            am: false,
+            degree: nd,
+            ..IsdParams::default()
+        };
+        IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap()
+    }
+
+    /// MER (dB) of `y` decided at the best fixed rotation (1° grid).
+    fn fixed_phase_mer(s: &IsdSession, y: &[C64]) -> f64 {
+        (0..90)
+            .map(|deg| {
+                let r = C64::from_polar(1.0, -f64::from(deg).to_radians());
+                let (mut e2, mut r2) = (0.0, 0.0);
+                for v in y {
+                    let z = v * r;
+                    let a = s.point_of(z);
+                    e2 += (z - a).norm_sqr();
+                    r2 += a.norm_sqr();
+                }
+                10.0 * (r2 / e2).log10()
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The MER of the session (before, and of every Step) on a clean QAM-32 is the MER of the
+    /// constellation: the PLL starts from the periodogram peak of `y⁴`. With the lag-1
+    /// frequency estimate on QAM-32's weak X⁴ line it started 0.145 rad/symbol off, never
+    /// locked and every MER read ≈ 15 dB (42.7 dB at a fixed phase).
+    #[test]
+    fn qam32_session_mer_is_the_constellation_mer() {
+        for nd in [4, 32] {
+            let s = clean_qam(ConstellationKind::Qam32, nd);
+            let y = normalized(&s.outputs(&s.w));
+            let fixed = fixed_phase_mer(&s, &y);
+            let (_, mer, om) = s.track_full(&y);
+            assert!(fixed > 35.0, "fixed-phase MER {fixed:.1} dB");
+            assert!(
+                (s.mer_before() - fixed).abs() < 1.5 && (mer - fixed).abs() < 1.5,
+                "N = {nd}: MER before {:.1}, track {mer:.1}, fixed phase {fixed:.1} dB",
+                s.mer_before()
+            );
+            assert!(om.abs() < 1e-3, "residual {om} rad/symbol");
+        }
+    }
+
+    /// The X^N phase reference of QAM is steady also where E[aᴺ] is negative (QAM-16 at N =
+    /// 4, 12, 20, 28; QAM-32 at 4, 8, 16, 20, 28): `arg m − arg E[aᴺ]` jumped by 2π between
+    /// symbols where arg m crossed ±π, i.e. the reference by 2π/N (QAM-16 at N = 12: spread
+    /// 14.6° instead of 0.06°).
+    #[test]
+    fn qam_reference_is_steady_for_negative_moments() {
+        for (kind, nd, max_sd) in [
+            (ConstellationKind::Qam16, 12, 0.5),
+            (ConstellationKind::Qam16, 20, 0.5),
+            (ConstellationKind::Qam32, 16, 2.0),
+            (ConstellationKind::Qam32, 28, 2.0),
+        ] {
+            let s = clean_qam(kind, nd);
+            assert!(s.c.moment(nd).re < 0.0);
+            let y = normalized(&s.outputs(&s.w));
+            let ph: Vec<f64> = s
+                .qam_reference(&y)
+                .iter()
+                .map(|r| (-r.arg()).to_degrees())
+                .collect();
+            let mean = ph.iter().sum::<f64>() / ph.len() as f64;
+            let sd = (ph.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / ph.len() as f64).sqrt();
+            assert!(sd < max_sd, "{kind:?} N = {nd}: reference spread {sd:.2}°");
+        }
+    }
+
+    /// [`line_rotation`] finds a weak rotating line (1 % of the power) in 4096 samples of
+    /// unit-power noise within 5e-4 rad/sample (≈ 3σ), also near ±π.
+    #[test]
+    fn line_rotation_of_a_weak_line() {
+        let noise = sa_gen::white_noise(4096, 1.0, true, 5);
+        let Samples::Complex(nz) = noise else {
+            unreachable!()
+        };
+        let p = nz.iter().map(|v| f64::from(v.norm_sqr())).sum::<f64>() / 4096.0;
+        for om in [0.0, 0.0123, -0.7, 3.1] {
+            let u: Vec<C64> = nz
+                .iter()
+                .enumerate()
+                .map(|(k, v)| {
+                    C64::new(f64::from(v.re), f64::from(v.im)) / p.sqrt()
+                        + C64::from_polar(0.1, om * k as f64 + 0.3)
+                })
+                .collect();
+            let e = line_rotation(&u);
+            assert!((e - om).abs() < 5e-4, "{om}: {e}");
+        }
     }
 }
