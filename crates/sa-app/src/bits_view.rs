@@ -485,11 +485,15 @@ impl BitWin {
             let r = ((p.y - rect.top()) / cell) as usize;
             let k = (self.first_row + r) * w + c;
             if c < cols && k < bits.len() {
-                resp.on_hover_text_at_pointer(format!(
-                    "bit {k} (row {}, column {c}) = {}",
-                    self.first_row + r,
-                    bits[k]
-                ));
+                // A read-out, not a tooltip: shown with Help ▸ Show tooltips off too (U-36).
+                crate::tooltips::readout_at_pointer(
+                    &resp,
+                    format!(
+                        "bit {k} (row {}, column {c}) = {}",
+                        self.first_row + r,
+                        bits[k]
+                    ),
+                );
             }
         }
     }
@@ -541,5 +545,53 @@ mod tests {
         let mut fw = BitWin::from_file(2, "f", b"0xA5 0x3C".to_vec());
         wait(&mut fw);
         assert_eq!(fw.raw.len(), 16);
+    }
+
+    /// U-36 (GitHub #37): with Help ▸ Show tooltips off, hovering the bit raster still shows
+    /// the read-out of the bit under the pointer, at once.
+    #[test]
+    fn u36_bit_readout_shows_with_tooltips_off() {
+        let bits: Vec<u8> = (0..4000).map(|k| ((k * 7 / 3) & 1) as u8).collect();
+        let mut w = BitWin::new(1, "t", bits);
+        wait(&mut w);
+        let ctx = egui::Context::default();
+        crate::tooltips::set_show_tooltips(&ctx, false);
+        let mut run = |t: f64, events: Vec<egui::Event>| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| w.ui(ui));
+            let mut texts = Vec::new();
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            out.drop_without_applying_deltas();
+            texts
+        };
+        run(0.0, Vec::new());
+        run(0.05, Vec::new());
+        // Near the left edge: the raster is only Width cells wide.
+        let p = egui::pos2(14.0, 450.0);
+        run(0.1, vec![egui::Event::PointerMoved(p)]);
+        let texts = run(0.13, Vec::new());
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("bit ") && t.contains(" = ")),
+            "no bit read-out: {texts:?}"
+        );
     }
 }

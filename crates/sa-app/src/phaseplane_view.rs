@@ -3161,7 +3161,8 @@ impl PhasePlaneWin {
                 field(ui, name, w);
             })
             .response;
-        resp.on_hover_text(details);
+        // The figures are shown only here: details, not a tooltip (U-36).
+        crate::tooltips::details_text_on_hover(&resp, details);
     }
 
     // ---------------------------------------------------------------- bits / angles

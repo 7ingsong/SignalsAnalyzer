@@ -2052,8 +2052,13 @@ over the callout, the keyboard shortcuts (Space too) do not reach the applicatio
 **Help ▸ Show tooltips** switches the hover tooltips of the whole program on or off: the
 explanations that appear when the pointer rests on a menu item, a toolbar button or a control
 of any window. It is **off** by default; tick it to get the tooltips back. The choice is
-remembered between runs. It does not hide the read-outs of the plots (cursor time and
-frequency, marker values), the tour callouts, context menus or drop-down lists.
+remembered between runs. It does not hide the read-outs: the values under the pointer
+(cursor time and frequency, marker values, the bit under the pointer in Bits, the cell of
+the multitone matrix, the equalizer tap, the FSK level display's symbol and value, the Open
+file preview's frequency and time) and the figures shown only on hover (the PhasePlane
+status bar's Br / MER / EVM / locks, the FSK dem's progress-bar figures, the file details on
+the main status bar's path). Nor does it hide the tour callouts, context menus or drop-down
+lists.
 
 ## Screenshot mode
 

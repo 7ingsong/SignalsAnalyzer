@@ -5,7 +5,7 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 ## [Unreleased]
 
 ### Added
-- **Help ▸ Show tooltips** (U-36, GitHub issue #37; not in SA). A checkable item that switches every hover tooltip of the program on or off at once: menus, toolbars, every module window and the multi-document windows. Off by default (a fresh install or a settings file written before the option starts without tooltips); ticking it brings them back and is remembered in settings.json (`show_tooltips`). The plots' hover read-outs (cursor time / frequency, marker values), the tour callouts, context menus and drop-down lists are not affected.
+- **Help ▸ Show tooltips** (U-36, GitHub issue #37; not in SA). A checkable item that switches every hover tooltip of the program on or off at once: menus, toolbars, every module window and the multi-document windows. Off by default (a fresh install or a settings file written before the option starts without tooltips); ticking it brings them back and is remembered in settings.json (`show_tooltips`). Hover read-outs stay on: the values under the pointer (cursor time / frequency, marker values, the bit in Bits, the multitone cell, the equalizer tap, the FSK level display's symbol and value, the Open file preview) and the figures shown only on hover (PhasePlane status bar, FSK dem progress bar, the file details on the status bar's path); so do the tour callouts, context menus and drop-down lists.
 
 ## [0.12.0] - 2026-12-16
 

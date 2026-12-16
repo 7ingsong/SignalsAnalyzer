@@ -4492,7 +4492,8 @@ impl SaApp {
             let r = ui.add(egui::Label::new(path).truncate());
             let details = self.views.get(&node.id).map(|v| v.details.clone());
             let dc = sa_analysis::ops::removed_dc(&node.op);
-            r.on_hover_ui(|ui| {
+            // The file's details are shown only here: not a tooltip (U-36).
+            crate::tooltips::details_on_hover(&r, |ui| {
                 info_grid(
                     ui,
                     node.id,

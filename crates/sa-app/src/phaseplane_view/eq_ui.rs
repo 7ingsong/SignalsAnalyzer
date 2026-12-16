@@ -173,12 +173,16 @@ impl PhasePlaneWin {
         {
             let i = tap_at(rect, taps.len(), p);
             let w = taps[i];
-            resp.on_hover_text(format!(
-                "tap {:+}: |w| {:.3}, {:+.1}°",
-                i as i64 - (taps.len() / 2) as i64,
-                w.norm(),
-                w.im.atan2(w.re).to_degrees()
-            ));
+            // A read-out, not a tooltip: shown with Help ▸ Show tooltips off too (U-36).
+            crate::tooltips::readout_at_pointer(
+                &resp,
+                format!(
+                    "tap {:+}: |w| {:.3}, {:+.1}°",
+                    i as i64 - (taps.len() / 2) as i64,
+                    w.norm(),
+                    w.im.atan2(w.re).to_degrees()
+                ),
+            );
         }
     }
 }
