@@ -599,14 +599,16 @@ fn msk_and_oqpsk_get_no_psk_n_ary() {
 /// MSK-like or n-Ary 4 at Fc, or nothing; never a BPSK.
 #[test]
 fn oqpsk_full_band_is_not_bpsk() {
-    for (br, fc) in [(2400.0, 6011.0), (1200.0, 5011.7)] {
-        let s = msk_or_oqpsk("oqpsk", "rect", 48000.0, br, fc, 1);
-        let a = run(&s, None, None);
-        let what = format!("rect OQPSK 48000 Hz {br} Bd Fc {fc}: {}", summary(&a));
-        eprintln!("{what}");
-        assert!(!matches!(a.n_ary, Some(2 | 8)), "{what}");
-        assert_ne!(verdict(&a, 4, fc, 0.1), Some(false), "{what}");
-    }
+    [(2400.0, 6011.0), (1200.0, 5011.7)]
+        .par_iter()
+        .for_each(|&(br, fc)| {
+            let s = msk_or_oqpsk("oqpsk", "rect", 48000.0, br, fc, 1);
+            let a = run(&s, None, None);
+            let what = format!("rect OQPSK 48000 Hz {br} Bd Fc {fc}: {}", summary(&a));
+            eprintln!("{what}");
+            assert!(!matches!(a.n_ary, Some(2 | 8)), "{what}");
+            assert_ne!(verdict(&a, 4, fc, 0.1), Some(false), "{what}");
+        });
 }
 
 /// H-4 finding: two clock lines are taken for an MSK line pair. Clean rect 8-PSK at 44100 Hz,
@@ -645,9 +647,9 @@ fn noise_only_and_pure_tone() {
     let mut noises = Vec::new();
     for sr in ["8000", "11025", "48000"] {
         for complex in [false, true] {
-            for seed in ["1", "2"] {
-                noises.push((sr, complex, seed));
-            }
+            // One seed (seed 2 dropped; noise_only_is_no_n_ary in h4bt_xn_auto.rs and the noise
+            // sweep of slow_h4b_tester.rs run other seeds).
+            noises.push((sr, complex, "1"));
         }
     }
     noises.par_iter().for_each(|&(sr, complex, seed)| {

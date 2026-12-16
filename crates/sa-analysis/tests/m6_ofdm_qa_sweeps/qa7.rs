@@ -61,7 +61,8 @@ fn am_distribution_and_reliable_flag() {
         ("DRM", OfdmParams::drm, 11025.0),
         ("TANDEM", tandem, 7500.0),
     ];
-    for snr in [10.0, 8.0, 6.0, 3.0, 2.0, 1.0, 0.0] {
+    // 10 / 8 / 6 dB: every assertion holds from 6 dB (3 … 0 dB were only printed).
+    for snr in [10.0, 8.0, 6.0] {
         let (mut ams, mut unrel) = (Vec::new(), Vec::new());
         let mut levels: Vec<(String, usize)> = Vec::new();
         for (name, mk, other) in &presets {

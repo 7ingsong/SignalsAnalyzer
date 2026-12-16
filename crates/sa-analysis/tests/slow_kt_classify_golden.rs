@@ -293,40 +293,8 @@ fn unknown_lead_is_consistent_with_the_list() {
     }
 }
 
-/// C4FM (4-FSK, ±600 / ±1800 Hz, 4800 Bd) on a real carrier: MFSK-4, Br within 0.01 %.
-#[test]
-fn c4fm_is_mfsk4() {
-    let r = cls("c4fm --sr 48000 --dur 5 --freq 6000 --snr 25");
-    expect_class(&r, SignalClass::Mfsk, "C4FM");
-    assert_eq!(r.params.tone_count, Some(4), "{}", summary(&r));
-    assert!(rel(r.params.br, 4800.0) <= 1e-4, "{}", summary(&r));
-}
+// C4FM 48 kHz is MFSK-4 with Br within 0.01 %: `slow_k5_classify_fixes.rs::c4fm_48k_stays_mfsk4`
+// (the same signal, also asserting the confirmation).
 
-/// K-2: a signal centred at 0 Hz in an I/Q record gets a band around 0 Hz (both halves), as
-/// QPSK at 0 Hz does.
-#[test]
-fn iq_signal_at_dc_gets_both_halves_of_its_band() {
-    let r =
-        cls("psk --order 4 --sr 48000 --dur 5 --freq 0 --baud 4800 --pulse rrc --snr 20 --complex");
-    let (lo, hi) = r.selection.band;
-    assert!(
-        lo < -2000.0 && hi > 2000.0,
-        "QPSK at DC: band {lo:.0}–{hi:.0}"
-    );
-    expect_class(&r, SignalClass::Psk, "I/Q QPSK at DC");
-    let mut bad = Vec::new();
-    for seed in [1, 2] {
-        let spec = format!("c4fm --sr 48000 --dur 5 --freq 0 --snr 25 --complex --seed {seed}");
-        let r = cls(&spec);
-        let (lo, hi) = r.selection.band;
-        // C4FM's outer tones are at ±1800 Hz.
-        if !(lo < -1800.0 && hi > 1800.0) {
-            bad.push(format!("{spec}: band {lo:.0}–{hi:.0}: {}", summary(&r)));
-        }
-    }
-    assert!(
-        bad.is_empty(),
-        "the automatic band misses half the signal:\n{}",
-        bad.join("\n")
-    );
-}
+// K-2, an I/Q signal at 0 Hz gets both halves of its band: part of
+// `slow_kt2_classify_golden.rs::iq_at_zero_hz`.

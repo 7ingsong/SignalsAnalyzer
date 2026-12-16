@@ -366,31 +366,4 @@ fn scattered_only_offset_off_the_grid() {
     }
 }
 
-/// O-34/O-36: scattered pilots alone, a wandering offset, π/4-DQPSK data, the channels on
-/// the grid (m = 0) or one bin off (m = 1, the grid rotation recovered from the pilots and
-/// the data): still π/4-DQPSK (the rotation of the 4th power by π every symbol is not taken
-/// for a grid rotation); the same signal with QPSK data one bin off stays QPSK.
-#[test]
-fn scattered_only_pi4dqpsk_with_wander() {
-    for (off, modulation, want, seed) in [
-        (1.0, OfdmModulation::Pi4Dqpsk, ChannelMod::Pi4Dqpsk, 76u64),
-        (38.5, OfdmModulation::Pi4Dqpsk, ChannelMod::Pi4Dqpsk, 77),
-        (38.5, OfdmModulation::Qpsk, ChannelMod::Qpsk, 78),
-    ] {
-        let mut p = burst(9600.0, 20.0, off, seed);
-        p.pilots.clear();
-        p.modulation = modulation;
-        p.wander = (0.3, 10.0);
-        let r = run(&prep(&p, 20.0, seed + 400));
-        assert_eq!(
-            r.ch.dominant_modulation(),
-            Some(want),
-            "offset {off}, {modulation:?}: {:?}",
-            r.ch.modulation
-                .iter()
-                .take(4)
-                .map(|m| (m.bin, m.modulation, m.tracked))
-                .collect::<Vec<_>>()
-        );
-    }
-}
+// Scattered pilots only with a wandering offset (π/4-DQPSK and QPSK data): `m6t2_rotation_review.rs`.

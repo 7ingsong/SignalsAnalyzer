@@ -5,7 +5,8 @@
 //!   seeds: no agreement;
 //! * PSK-8 / QPSK RRC 0.35 at 0 … 25 dB and QAM-32 at 25 dB … clean, several rates and
 //!   lengths: an agreement, if any, has the right n-Ary and a carrier within
-//!   `2 Hz + 0.005·Br`.
+//!   `2 Hz + 0.005·Br`;
+//! * 8-FSK at 8 dB, the seeds moved out of the involution unit test: no agreement.
 
 use rayon::prelude::*;
 use sa_analysis::involution::{self, AutoHarmonics};
@@ -181,4 +182,41 @@ fn psk_qam_sweep_never_wrong_agreement() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// 8-FSK at 8 dB, seeds 6…11 of the former 12-seed sweep of the unit test
+/// `involution::tests::no_coincident_lines_on_noise_or_fsk` (which keeps seeds 0…5, each
+/// shift × Br once): the second pass over 400 / 250 / 170 Hz × 75 / 50 Bd gives no agreement.
+#[test]
+fn fsk8_8db_seed_sweep_no_agreement() {
+    let sr = 8000.0;
+    let bad: Vec<String> = (6..12u64)
+        .into_par_iter()
+        .filter_map(|seed| {
+            let shift = [400.0, 250.0, 170.0][seed as usize % 3];
+            let baud = [75.0, 50.0][(seed / 3) as usize % 2];
+            let fc = 1500.0 - 7.0 * seed as f64;
+            let x = sa_gen::fsk(&FskParams {
+                sample_rate: sr,
+                carrier: fc,
+                shift,
+                levels: 8,
+                baud,
+                len: 26_667,
+                amp: 0.3,
+                complex: true,
+                seed: 300 + seed,
+            });
+            let s = Signal::new(sa_gen::add_awgn(&x, 8.0, 400 + seed), sr, "fsk8");
+            let a = run(&s, None);
+            a.agreement.as_ref().map(|g| {
+                format!(
+                    "FSK-8 {fc} Hz {shift} Hz {baud} Bd seed {}: {g:?} | {}",
+                    300 + seed,
+                    summary(&a)
+                )
+            })
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

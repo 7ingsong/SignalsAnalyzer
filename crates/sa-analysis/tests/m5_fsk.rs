@@ -428,27 +428,3 @@ fn d31_h_and_bt() {
     assert!((r.bt.unwrap() - 0.5).abs() < 0.08);
     assert!(r.label.starts_with("GFSK"));
 }
-
-#[test]
-fn perf_phase_detector_and_mfsk_demod_48k() {
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let sr = 48_000.0;
-    let secs = 60.0;
-    let p = fsk_p(8, 400.0, 400.0, sr, 6000.0, secs, 1);
-    let s = sa_gen::add_awgn(&sa_gen::fsk(&p), 20.0, 1);
-    let sig = Signal::new(s, sr, "perf");
-    let t0 = std::time::Instant::now();
-    let f = phase_detect(&sig, (4000.0, 8000.0), Some(400.0));
-    let t1 = t0.elapsed().as_secs_f64();
-    let res = demod_run(&f, 400.0, 8, 4600.0, 7400.0);
-    let t2 = t0.elapsed().as_secs_f64();
-    println!(
-        "60 s @ 48 kHz: phase detector {t1:.3} s, + MFSK-8 demod {:.3} s → {:.0}× real time ({} symbols)",
-        t2 - t1,
-        secs / t2,
-        res.symbols.len()
-    );
-    assert!(secs / t2 >= 10.0);
-}

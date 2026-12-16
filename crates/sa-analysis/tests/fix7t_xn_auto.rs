@@ -7,6 +7,7 @@
 //! * FSK / MSK / GMSK / white noise are never reported as N = 3;
 //! * the carrier read from the chosen line is within 0.1 Hz (Measurement of Freq target).
 
+use rayon::prelude::*;
 use sa_analysis::involution;
 use sa_core::{Selection, Signal};
 use sa_dsp::no_progress;
@@ -71,29 +72,34 @@ fn psk3_psk8_auto_with_noise_and_offset() {
         (2, 1517.3, false),
         (4, -2211.7, true),
     ];
-    let mut fails = Vec::new();
-    for (i, &(m, fc, complex)) in cases.iter().enumerate() {
-        let s = psk(m, fc, complex, 100 + i as u32);
-        for band in [Some((fc - 500.0, fc + 500.0)), None] {
-            let a = auto(&s, band);
-            let what = format!("PSK-{m} fc {fc} complex {complex} band {band:?}");
-            let ok_order = a.order == Some(m) && a.n_ary == Some(m);
-            let err = a.carrier.map(|c| (c - fc).abs());
-            eprintln!(
-                "{what}: order {:?} n_ary {:?} carrier {:?} (err {:?})",
-                a.order, a.n_ary, a.carrier, err
-            );
-            if !ok_order || err.is_none_or(|e| e > 0.1) {
-                fails.push(format!(
-                    "{what}: order {:?} carrier {:?}; {}",
-                    a.order,
-                    a.carrier,
-                    summary(&a)
-                ));
+    let fails: Vec<String> = cases
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(i, &(m, fc, complex))| {
+            let mut fails = Vec::new();
+            let s = psk(m, fc, complex, 100 + i as u32);
+            for band in [Some((fc - 500.0, fc + 500.0)), None] {
+                let a = auto(&s, band);
+                let what = format!("PSK-{m} fc {fc} complex {complex} band {band:?}");
+                let ok_order = a.order == Some(m) && a.n_ary == Some(m);
+                let err = a.carrier.map(|c| (c - fc).abs());
+                eprintln!(
+                    "{what}: order {:?} n_ary {:?} carrier {:?} (err {:?})",
+                    a.order, a.n_ary, a.carrier, err
+                );
+                if !ok_order || err.is_none_or(|e| e > 0.1) {
+                    fails.push(format!(
+                        "{what}: order {:?} carrier {:?}; {}",
+                        a.order,
+                        a.carrier,
+                        summary(&a)
+                    ));
+                }
+                assert!(m == 3 || a.order != Some(3), "{what}: reported as N = 3");
             }
-            assert!(m == 3 || a.order != Some(3), "{what}: reported as N = 3");
-        }
-    }
+            fails
+        })
+        .collect();
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
@@ -172,27 +178,31 @@ fn fsk_msk_not_detected_as_three() {
             vec!["noise", "--sr", "8000", "--dur", "6", "--amp", "0.3"],
         ),
     ];
-    let mut fails = Vec::new();
-    for (name, args) in &cases {
-        let s = make(args);
-        for band in [None, Some((1000.0, 2600.0))] {
-            let band = if name.contains("I/Q") {
-                band.map(|_| (-4500.0, -2100.0))
-            } else {
-                band
-            };
-            let a = auto(&s, band);
-            eprintln!(
-                "{name} band {band:?}: order {:?} n_ary {:?} msk {:?}",
-                a.order,
-                a.n_ary,
-                a.msk_like.map(|p| p.carrier)
-            );
-            if a.order == Some(3) || a.n_ary == Some(3) {
-                fails.push(format!("{name} band {band:?}: N = 3; {}", summary(&a)));
+    let fails: Vec<String> = cases
+        .par_iter()
+        .flat_map_iter(|(name, args)| {
+            let mut fails = Vec::new();
+            let s = make(args);
+            for band in [None, Some((1000.0, 2600.0))] {
+                let band = if name.contains("I/Q") {
+                    band.map(|_| (-4500.0, -2100.0))
+                } else {
+                    band
+                };
+                let a = auto(&s, band);
+                eprintln!(
+                    "{name} band {band:?}: order {:?} n_ary {:?} msk {:?}",
+                    a.order,
+                    a.n_ary,
+                    a.msk_like.map(|p| p.carrier)
+                );
+                if a.order == Some(3) || a.n_ary == Some(3) {
+                    fails.push(format!("{name} band {band:?}: N = 3; {}", summary(&a)));
+                }
             }
-        }
-    }
+            fails
+        })
+        .collect();
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
@@ -299,40 +309,45 @@ fn msk_iq_with_band_is_not_bpsk() {
 /// asymmetrically around it.
 #[test]
 fn iq_carrier_near_zero_is_not_an_artefact() {
-    let mut fails = Vec::new();
-    for (m, fc) in [(2u32, 0.2), (3, 0.0), (3, -0.4), (4, 0.3), (8, 0.1)] {
-        let s = psk(m, fc, true, 40 + m);
-        for band in [
-            None,
-            Some((-500.0, 500.0)),
-            Some((-350.0, 900.0)),
-            Some((-1000.0, 420.0)),
-        ] {
-            let a = auto(&s, band);
-            eprintln!(
-                "I/Q PSK-{m} fc {fc} band {band:?}: order {:?} carrier {:?}",
-                a.order, a.carrier
-            );
-            if a.order != Some(m) || a.carrier.is_none_or(|c| (c - fc).abs() > 0.1) {
-                fails.push(format!(
-                    "PSK-{m} fc {fc} band {band:?}: order {:?} carrier {:?}; {}",
-                    a.order,
-                    a.carrier,
-                    summary(&a)
-                ));
+    // The whole record and two asymmetric bands, one on each side of 0 Hz (the symmetric
+    // ±500 Hz band was dropped: it lies between the whole record and the asymmetric bands).
+    let mut fails: Vec<String> = [(2u32, 0.2), (3, 0.0), (3, -0.4), (4, 0.3), (8, 0.1)]
+        .par_iter()
+        .flat_map_iter(|&(m, fc)| {
+            let mut fails = Vec::new();
+            let s = psk(m, fc, true, 40 + m);
+            for band in [None, Some((-350.0, 900.0)), Some((-1000.0, 420.0))] {
+                let a = auto(&s, band);
+                eprintln!(
+                    "I/Q PSK-{m} fc {fc} band {band:?}: order {:?} carrier {:?}",
+                    a.order, a.carrier
+                );
+                if a.order != Some(m) || a.carrier.is_none_or(|c| (c - fc).abs() > 0.1) {
+                    fails.push(format!(
+                        "PSK-{m} fc {fc} band {band:?}: order {:?} carrier {:?}; {}",
+                        a.order,
+                        a.carrier,
+                        summary(&a)
+                    ));
+                }
             }
-        }
-    }
+            fails
+        })
+        .collect();
     // Through an echo channel (`--multipath`, tilted spectrum: its centroid moves ~Br/4),
     // rect and RRC pulses, carrier exactly 0 Hz (review repro: BPSK rect ±900 became
     // "X^12 QAM @ 100 Hz").
     // (QPSK RRC through this channel has no clear X^4 line on main either — the comb pick
     // of harmonics(), not the DC rule — so it is not part of this check.)
-    for (kind, m, pulses) in [
-        ("bpsk", 2u32, &["rect", "rrc"][..]),
-        ("qpsk", 4, &["rect"][..]),
-    ] {
-        for &pulse in pulses {
+    let echo: Vec<String> = [
+        ("bpsk", 2u32, "rect"),
+        ("bpsk", 2, "rrc"),
+        ("qpsk", 4, "rect"),
+    ]
+    .par_iter()
+    .flat_map_iter(|&(kind, m, pulse)| {
+        let mut fails = Vec::new();
+        {
             let s = make(&[
                 kind,
                 "--freq",
@@ -364,6 +379,9 @@ fn iq_carrier_near_zero_is_not_an_artefact() {
                 }
             }
         }
-    }
+        fails
+    })
+    .collect();
+    fails.extend(echo);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }

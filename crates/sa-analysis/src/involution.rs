@@ -5634,8 +5634,9 @@ mod tests {
     /// their combinations) give no agreement.
     #[test]
     fn no_coincident_lines_on_noise_or_fsk() {
+        use rayon::prelude::*;
         let sr = 8000.0;
-        for seed in 1..=6u64 {
+        (1..=6u64).into_par_iter().for_each(|seed| {
             let s = Signal::new(sa_gen::white_noise(26_667, 0.1, true, seed), sr, "n");
             let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
             assert!(
@@ -5644,26 +5645,27 @@ mod tests {
                 a.agreement
             );
             assert_eq!(a.n_ary, None, "noise seed {seed}: {}", a.verdict());
-        }
-        for (levels, shift, seed) in [(2u32, 400.0, 1u64), (2, 170.0, 2), (4, 200.0, 3)] {
-            let x = sa_gen::fsk(&sa_gen::FskParams {
-                sample_rate: sr,
-                carrier: 1500.0,
-                shift,
-                levels,
-                baud: 100.0,
-                len: 26_667,
-                amp: 0.3,
-                complex: true,
-                seed,
+        });
+        [(2u32, 400.0, 1u64), (2, 170.0, 2), (4, 200.0, 3)]
+            .into_par_iter()
+            .for_each(|(levels, shift, seed)| {
+                let x = sa_gen::fsk(&sa_gen::FskParams {
+                    sample_rate: sr,
+                    carrier: 1500.0,
+                    shift,
+                    levels,
+                    baud: 100.0,
+                    len: 26_667,
+                    amp: 0.3,
+                    complex: true,
+                    seed,
+                });
+                let s = Signal::new(sa_gen::add_awgn(&x, 15.0, seed + 20), sr, "fsk");
+                let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
+                assert!(a.agreement.is_none(), "FSK-{levels}: {:?}", a.agreement);
             });
-            let s = Signal::new(sa_gen::add_awgn(&x, 15.0, seed + 20), sr, "fsk");
-            let a = auto(&s, &Selection::default(), &sa_dsp::no_progress).unwrap();
-            assert!(a.agreement.is_none(), "FSK-{levels}: {:?}", a.agreement);
-        }
         // 8-FSK at 8 dB: the case whose X³/X⁶ lines agreed on a tone 200 Hz off the centre
         // (75 Bd, 400 Hz shift, carrier 1297 Hz, seed 29 / noise 49) and a seed sweep.
-        use rayon::prelude::*;
         // Also narrow 8-FSK (h = 1) whose tones agreed: 31.25 Bd / 31.25 Hz in 4000 samples
         // (X³/X⁴/X⁶/X⁸ on an inner tone), 125 Bd / 125 Hz (X²/X⁶), both at 12 dB.
         // (fc, shift, Br, seed, noise seed, len, SNR)
@@ -5672,7 +5674,9 @@ mod tests {
             (1300.0, 31.25, 31.25, 1000, 2000, 4000, 12.0),
             (1577.2, 125.0, 125.0, 1084, 2084, 26_667, 12.0),
         ];
-        for seed in 0..12u64 {
+        // Seeds 0…5: each shift × Br once; seeds 6…11 (the second pass of the former 12-seed
+        // sweep) are `tests/slow_h4q_rule6.rs::fsk8_8db_seed_sweep_no_agreement`.
+        for seed in 0..6u64 {
             let shift = [400.0, 250.0, 170.0][seed as usize % 3];
             let baud = [75.0, 50.0][(seed / 3) as usize % 2];
             cases.push((

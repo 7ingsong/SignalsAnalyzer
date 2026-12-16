@@ -166,13 +166,7 @@ fn one_tone_per_symbol_is_mfsk() {
     );
 }
 
-#[test]
-fn noise_is_no_grid() {
-    let x = sa_gen::white_noise(80000, 0.3, false, 9);
-    let r = analyse(x, 8000.0, Selection::default());
-    assert!(!r.confident, "{r:?}");
-    assert_ne!(r.verdict, Verdict::Grid, "{r:?}");
-}
+// White noise is no grid: `t25t_multitone_tester.rs::noise_real_and_iq_is_no_grid`.
 
 #[test]
 fn steady_tone_is_not_a_grid() {

@@ -285,27 +285,7 @@ fn bursty_fsk_burst_cycle_is_not_br() {
     }
 }
 
-/// QPSK 1200 Bd in 300 ms bursts every 500 ms: the clock inside the bursts is the result.
-#[test]
-fn bursty_psk_finds_the_clock_inside_the_bursts() {
-    let sr = 8000.0;
-    let x = psk(
-        sr,
-        1800.0,
-        1200.0,
-        sa_gen::Constellation::Qpsk,
-        sa_gen::Pulse::rrc(0.35),
-        10.0,
-        31,
-    );
-    let x = sa_gen::add_awgn(&bursts(&x, sr, 0.5, 0.3), 25.0, 32);
-    let r = run(x, sr, Some((1000.0, 2600.0)));
-    println!("{}", show(&r));
-    check_order(&r);
-    let b = r.best.unwrap_or_else(|| panic!("{}", show(&r)));
-    assert!(near(b.br, 1200.0, 1e-4), "{}", show(&r));
-    assert!(r.confidence >= 0.5, "{}", show(&r));
-}
+// Bursty QPSK 1200 Bd (T 0.5 s, on 0.3 s): `b2t_adp_tester.rs::bursty_psk_duty_and_period_grid`.
 
 /// A pulse train (1 ms tone pulses, PRF 150 Hz): no clock; the PRF is the periodicity.
 #[test]
@@ -354,36 +334,9 @@ fn user_range_is_not_flagged_as_gating() {
     assert_eq!(b.kind, LineKind::Clock);
 }
 
-/// Noise with 50 Hz amplitude modulation (mains hum): flagged, not a Br.
-#[test]
-fn mains_hum_is_not_br() {
-    let sr = 8000.0;
-    let n = (20.0 * sr) as usize;
-    let noise = sa_gen::white_noise(n, 0.1, false, 51);
-    let v = noise.as_real().unwrap();
-    let x: Vec<f32> = v
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| {
-            let t = i as f64 / sr;
-            (f64::from(s) * (1.0 + 0.2 * (std::f64::consts::TAU * 50.0 * t).cos())) as f32
-        })
-        .collect();
-    let r = run(x.into(), sr, Some((300.0, 3300.0)));
-    println!("{}", show(&r));
-    check_order(&r);
-    assert!(
-        r.best.is_none_or(|b| !near(b.br, 50.0, 5e-3)),
-        "{}",
-        show(&r)
-    );
-    let hum = r
-        .candidates
-        .iter()
-        .find(|c| near(c.br, 50.0, 5e-3))
-        .unwrap_or_else(|| panic!("the hum line is listed: {}", show(&r)));
-    assert_eq!(hum.kind, LineKind::MainsHum, "{}", show(&r));
-}
+// Noise with 50 Hz mains hum (removed here): covered by `b2t_adp_tester.rs::mains_hum_on_noise_is_flagged`,
+// which uses the same noise and depth 0.2 in 300-3300 Hz. Not an exact duplicate: b2t accepts the hum
+// line in `periodicity` as well as in `candidates`, and its no-Br check also covers 2-4x the hum.
 
 /// Two steady tones: their beat is no clock.
 #[test]

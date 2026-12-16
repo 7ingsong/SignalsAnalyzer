@@ -232,8 +232,16 @@ fn golden_c4fm() {
     assert_eq!(r.label, "MFSK-4", "{}", summary(&r));
     check_band(&r, Band::Confirmed, "C4FM 48 kHz");
     assert!(rel(r.params.br, 4800.0) <= 1e-4, "{}", summary(&r));
-    // Tone spacing: see `c4fm_48k_tone_spacing` (AOF reads the filtered deviation short).
     assert!(rel(r.params.spacing_hz, 1200.0) <= 0.10, "{}", summary(&r));
+    // The tone spacing (Apply writes it as the document's shift, G-5) must be the C4FM's
+    // 1200 Hz to AOF's ±1 Hz target. (Was a BUG: AOF's tones read the filtered deviation
+    // short, spacing 1100.8 Hz; formerly the separate test `c4fm_48k_tone_spacing`.)
+    assert!(
+        abs(r.params.spacing_hz, 1200.0) <= 1.0,
+        "spacing {:?} (want 1200 ± 1 Hz): {}",
+        r.params.spacing_hz,
+        summary(&r)
+    );
     let r = cls("c4fm --sr 24000 --dur 6 --freq 6100 --snr 20 --seed 13");
     println!("24k: {}", summary(&r));
     assert_eq!(r.label, "MFSK-4", "{}", summary(&r));
@@ -254,27 +262,6 @@ fn golden_c4fm() {
     for (a, b) in t.iter().zip(want) {
         assert!((a - b).abs() <= 0.002 * 4800.0, "tones {t:?}");
     }
-}
-
-/// C4FM at 48 kHz: the confirmed MFSK-4's tone spacing (Apply writes it as the document's
-/// shift, G-5) must be the C4FM's 1200 Hz (tones ±600 / ±1800 Hz from the carrier); AOF's
-/// ±1 Hz target.
-///
-/// BUG (accuracy): AOF's tones are 5646.5 / 6747.0 / 7811.4 / 8963.3 Hz (want 5500 / 6700 /
-/// 7900 / 9100): spacing 1100.8 Hz (−8.3 %), shift 3316.8 Hz (want 3600), no carrier. The
-/// 24 kHz guess takes the tones from X⁴'s line and is exact; the 48 kHz answer, though
-/// confirmed (0.82), is not, and X⁴'s line (7899.986 Hz, Br/8 above 7300 Hz) is not used.
-#[test]
-fn c4fm_48k_tone_spacing() {
-    let r = cls("c4fm --sr 48000 --dur 5 --freq 7300 --snr 20 --seed 12");
-    println!("48k: {}", summary(&r));
-    assert_eq!(r.label, "MFSK-4", "{}", summary(&r));
-    assert!(
-        abs(r.params.spacing_hz, 1200.0) <= 1.0,
-        "spacing {:?} (want 1200 ± 1 Hz): {}",
-        r.params.spacing_hz,
-        summary(&r)
-    );
 }
 
 /// FSK-2, MFSK-8, MSK and OQPSK.

@@ -79,7 +79,8 @@ fn d31_matrix() {
         cases.push((format!("FSK h {h} (rect)"), s, h, None));
     }
     for (name, s, h, bt) in &cases {
-        for esn0 in [10.0, 15.0, 20.0, 30.0] {
+        // 20 / 30 dB: every assertion is from 20 dB (10 / 15 dB were only printed).
+        for esn0 in [20.0, 30.0] {
             for br_known in [false, true] {
                 let r = shape_of(s, *h, esn0, 5, br_known);
                 let eh = r.h - h;
