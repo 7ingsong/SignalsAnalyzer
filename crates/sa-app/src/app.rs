@@ -6548,6 +6548,82 @@ mod tests {
         assert_eq!((pp.params.carrier, pp.params.br), (1800.0, 1199.9));
     }
 
+    /// Review of ad1a669: PhasePlane opened on a QAM-16 ISD corrector output opens as QAM-16
+    /// (the op's hint), and on a Copy of it (no hint; `n_ary` is copied into every derived
+    /// document) not as PSK-16: the output keeps the parent's n-Ary, never the QAM order.
+    #[test]
+    fn copy_of_a_qam_isd_output_is_not_psk16() {
+        use sa_analysis::isd::{IsdParams, IsdSession};
+        use sa_analysis::phaseplane::ConstellationKind;
+        let g = sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qam16,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: 8000.0,
+            carrier: 1800.0,
+            baud: 1200.0,
+            len: 16_000,
+            amp: 0.3,
+            complex: false,
+            seed: 11,
+        };
+        let sig = sa_core::Signal::new(
+            sa_gen::add_awgn(&sa_gen::shaped(&g), 30.0, 12),
+            8000.0,
+            "qam16",
+        );
+        let mut parent = sa_core::SignalParams::default();
+        parent.set_baud_rate(Some(1200.0), sa_core::ParamSource::Adp);
+        parent.set_carrier(Some(1800.0), sa_core::ParamSource::Adp);
+        let ip = IsdParams {
+            carrier: 1800.0,
+            br: 1200.0,
+            kind: ConstellationKind::Qam16,
+            n_ary: 16,
+            rrc: Some(0.35),
+            ..IsdParams::default()
+        };
+        let mut ses =
+            IsdSession::new(&sig, &Selection::default(), &ip, &sa_dsp::no_progress).unwrap();
+        ses.step();
+        let ses = Box::new(ses);
+        let h = sa_jobs::spawn("isd out", move |ctx| {
+            loader::run_isd_output(DocId(1), "qam16".into(), None, parent, false, ses, ctx)
+        });
+        let Some(sa_jobs::JobOutcome::Done(Ok(loader::JobResult::Loaded(l)))) = h.join() else {
+            panic!("no ISD output document");
+        };
+        assert_eq!(l.params.n_ary, None, "the parent's n-Ary, not 16");
+        let shared = Shared::default();
+        let open = |p: &sa_core::SignalParams, op: &sa_core::OpRecord| {
+            let mut pp = PhasePlaneWin::new(
+                1,
+                DocId(2),
+                "d".into(),
+                Selection::default(),
+                p,
+                &shared,
+                1500.0,
+            );
+            apply_demod_hints(&mut pp, op);
+            (pp.params.kind, pp.params.n_ary)
+        };
+        assert_eq!(open(&l.params, &l.op).0, ConstellationKind::Qam16);
+        let copy = sa_analysis::Operation::new(sa_analysis::OpKind::Copy)
+            .apply(
+                &l.signal,
+                &Selection::default().with_time(0, l.signal.samples.len() / 2),
+                &l.params,
+                &sa_dsp::no_progress,
+            )
+            .unwrap();
+        assert_eq!(copy.params.n_ary, None);
+        let (kind, n) = open(&copy.params, &copy.record);
+        assert!(
+            !(kind == ConstellationKind::Psk && n == 16),
+            "a Copy of a QAM-16 ISD output opens as PSK-16"
+        );
+    }
+
     /// PhasePlane › LoadFile after an ISD output: the ordinary document gets clock recovery
     /// and RRC back; the user's other settings (PLL, roll-off of a hint-free window…) carry
     /// over, and another ISD output keeps them off.
