@@ -69,7 +69,7 @@ use sa_analysis::fsk::vmw::{self, Combine, RasterView};
 use sa_analysis::levels::Histogram;
 use sa_core::Signal;
 use sa_jobs::{JobHandle, JobOutcome};
-use sa_render::colormap::{bipolar_drag, bipolar_levels, is_signed};
+use sa_render::colormap::{LevelHandle, bipolar_drag, bipolar_levels, is_signed};
 use sa_render::{LevelMap, Palette};
 
 use crate::color_strip::{self, ColorStrip, StripAxis, StripScale};
@@ -1809,12 +1809,21 @@ impl VmwPanel {
         );
         if r.manual || map != before {
             let new = (from_d(map.bottom()), from_d(map.top()));
-            // S-9: Bipolar keeps the levels symmetric about their centre (zero on a signed
-            // source): the other handle mirrors the dragged one.
-            self.levels = if self.palette == Palette::Bipolar {
-                bipolar_drag(self.levels, new)
-            } else {
-                new
+            // S-9: Bipolar keeps the levels symmetric about their centre at the press (zero on
+            // a signed source): the other line mirrors the dragged one, from the press levels
+            // and the grabbed line (never inferred from frame-to-frame deltas).
+            let handle = r.drag.and_then(|(g, m0)| {
+                let h = match g {
+                    color_strip::Grab::Top => LevelHandle::Top,
+                    color_strip::Grab::Bottom => LevelHandle::Bottom,
+                    color_strip::Grab::Both => LevelHandle::Both,
+                    color_strip::Grab::Axis => return None,
+                };
+                Some((h, (from_d(m0.bottom()), from_d(m0.top()))))
+            });
+            self.levels = match handle {
+                Some((h, start)) if self.palette == Palette::Bipolar => bipolar_drag(start, h, new),
+                _ => new,
             };
             self.auto_levels = false;
         }
@@ -3017,6 +3026,71 @@ mod tests {
         assert!((b - 1.0).abs() < 1e-3 && (t - 3.0).abs() < 1e-3, "{b} {t}");
         assert_eq!(q.colour_of(1.0), rgb(lut[0]));
         assert_eq!(q.colour_of(3.0), rgb(lut[255]));
+    }
+
+    /// S-9 (review): a Bipolar drag of the Top or the Bottom line stays symmetric about zero
+    /// after every frame — drags in 5, 6 and 7 steps, with a frame without movement before
+    /// the release; the band between the lines shifts both (the centre moves).
+    #[test]
+    fn s9_bipolar_drag_symmetric_every_frame() {
+        let marks = VmwMarkers::default();
+        let s = keyed_between(40_000, -1.0, 3.0);
+        for (steps, which) in [(5, 0), (6, 1), (7, 0), (6, 2)] {
+            let mut p = VmwPanel::new(1, &s, 0, Some(0.05), 0.0);
+            p.apply_kv("palette", "bipolar");
+            let mut h = Harness::new();
+            settle(&mut h, &mut p, None, marks);
+            let ((b0, t0), _) = p.levels();
+            assert!((b0 + 3.0).abs() < 1e-3 && (t0 - 3.0).abs() < 1e-3);
+            let (strip, top_y, bot_y) = strip_rects(&p);
+            let ax = p.strip.fallback.unwrap();
+            let (k, o) = p.disp.unwrap();
+            let y_of = |v: f32| ax.y(((f64::from(v) - o) * f64::from(k)) as f32, top_y, bot_y);
+            // 0: Top down, 1: Bottom up, 2: the band between them (a shift).
+            let (from, dy) = match which {
+                0 => (y_of(t0), 40.0),
+                1 => (y_of(b0), -40.0),
+                _ => (0.5 * (y_of(t0) + y_of(b0)), -30.0),
+            };
+            let from = pos2(strip.center().x, from);
+            let to = from + egui::vec2(0.0, dy);
+            let btn = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut evs = vec![vec![Event::PointerMoved(from)], vec![btn(from, true)]];
+            for i in 1..=steps {
+                evs.push(vec![Event::PointerMoved(
+                    from + (to - from) * (i as f32 / steps as f32),
+                )]);
+            }
+            evs.push(Vec::new());
+            evs.push(vec![btn(to, false)]);
+            evs.push(Vec::new());
+            let mut moved = false;
+            for ev in evs {
+                h.frame(ev, &mut |ui| {
+                    p.ui(ui, None, marks, true);
+                });
+                let ((b, t), _) = p.levels();
+                moved |= (t - t0).abs() > 0.05 || (b - b0).abs() > 0.05;
+                if which == 2 {
+                    assert!(
+                        ((t - b) - 6.0).abs() < 1e-3,
+                        "shift keeps the range: {b} {t}"
+                    );
+                } else {
+                    assert!((b + t).abs() < 1e-4, "{steps} steps: {b} {t} not symmetric");
+                }
+            }
+            assert!(moved, "{steps} steps / {which}: the drag moved the levels");
+            if which == 2 {
+                let ((b, t), _) = p.levels();
+                assert!(b > b0 && t > t0, "band dragged up: both up, {b} {t}");
+            }
+        }
     }
 
     /// U-35: Options ▸ Default palette ▸ VMW — a palette there opens new panels with it, kept

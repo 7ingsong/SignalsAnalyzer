@@ -388,25 +388,33 @@ pub fn is_signed(q: (f32, f32)) -> bool {
     q.0.min(q.1) < 0.0 && q.0.max(q.1) > 0.0
 }
 
-/// A drag of the colour levels with [`Palette::Bipolar`] (S-9): the levels stay symmetric
-/// about their centre — the handle moved further (`new` vs `old`) sets the half-range and the
-/// other mirrors it about the old centre (zero after [`bipolar_levels`]). Both moved by the
-/// same amount (a shift of the centre) goes through unchanged.
-pub fn bipolar_drag(old: (f32, f32), new: (f32, f32)) -> (f32, f32) {
-    let (ob, ot) = (f64::from(old.0), f64::from(old.1));
+/// The level line dragged on the colour strip ([`bipolar_drag`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelHandle {
+    /// The Top line.
+    Top,
+    /// The Bottom line.
+    Bottom,
+    /// Both lines together (the band between them): a shift of the centre.
+    Both,
+}
+
+/// A drag of the colour levels with [`Palette::Bipolar`] (S-9), as a pure function of the
+/// levels at the press `start`, the dragged `handle` and the plain result `new` of the drag
+/// (one line moved, or both shifted): the levels stay symmetric about the centre at the press
+/// `c0` (zero after [`bipolar_levels`]) — Top: half-range `top − c0`, Bottom: `c0 − bottom`, the
+/// other line mirrors it; Both: `new` unchanged (the centre moves). A line dragged past the
+/// centre keeps a tiny positive range. Computing from the press (not the previous frame) keeps
+/// every frame of a drag symmetric.
+pub fn bipolar_drag(start: (f32, f32), handle: LevelHandle, new: (f32, f32)) -> (f32, f32) {
+    let (ob, ot) = (f64::from(start.0), f64::from(start.1));
     let (nb, nt) = (f64::from(new.0), f64::from(new.1));
-    let (db, dt) = (nb - ob, nt - ot);
-    if dt != 0.0 && (dt - db).abs() <= 1e-6 * (ot - ob).abs().max(dt.abs()) {
-        // Both moved together: a shift of the centre.
-        return new;
-    }
     let c = 0.5 * (ob + ot);
-    let half = if (nt - ot).abs() >= (nb - ob).abs() {
-        nt - c
-    } else {
-        c - nb
+    let half = match handle {
+        LevelHandle::Both => return new,
+        LevelHandle::Top => nt - c,
+        LevelHandle::Bottom => c - nb,
     };
-    // At least a millionth of the old half-range (a handle dragged past the centre).
     let half = half
         .max(0.5 * (ot - ob).abs() * 1e-6)
         .max(f64::MIN_POSITIVE);
@@ -750,16 +758,38 @@ mod tests {
         assert_eq!(bipolar_levels((1415.0, 1585.0), false), (1415.0, 1585.0));
         assert_eq!(bipolar_levels((0.0, 0.0), true), (0.0, 0.0));
         // Top dragged up: Bottom mirrors it about zero; Bottom dragged: Top mirrors.
-        assert_eq!(bipolar_drag((-10.0, 10.0), (-10.0, 14.0)), (-14.0, 14.0));
-        assert_eq!(bipolar_drag((-10.0, 10.0), (-6.0, 10.0)), (-6.0, 6.0));
-        // About the old centre on an unsigned range.
-        assert_eq!(bipolar_drag((100.0, 200.0), (100.0, 220.0)), (80.0, 220.0));
+        use LevelHandle::{Both, Bottom, Top};
+        assert_eq!(
+            bipolar_drag((-10.0, 10.0), Top, (-10.0, 14.0)),
+            (-14.0, 14.0)
+        );
+        assert_eq!(
+            bipolar_drag((-10.0, 10.0), Bottom, (-6.0, 10.0)),
+            (-6.0, 6.0)
+        );
+        // About the centre at the press on an unsigned range.
+        assert_eq!(
+            bipolar_drag((100.0, 200.0), Top, (100.0, 220.0)),
+            (80.0, 220.0)
+        );
         // A handle dragged past the centre keeps a tiny positive range.
-        let (b, t) = bipolar_drag((-10.0, 10.0), (-10.0, -3.0));
+        let (b, t) = bipolar_drag((-10.0, 10.0), Top, (-10.0, -3.0));
         assert!(t > b && t > 0.0 && t < 1e-3, "{b} {t}");
-        // Both moved together: a shift, unchanged.
-        assert_eq!(bipolar_drag((-10.0, 10.0), (-7.0, 13.0)), (-7.0, 13.0));
-        assert_eq!(bipolar_drag((-10.0, 10.0), (-10.0, 10.0)), (-10.0, 10.0));
+        // Both: a shift, unchanged.
+        assert_eq!(
+            bipolar_drag((-10.0, 10.0), Both, (-7.0, 13.0)),
+            (-7.0, 13.0)
+        );
+        // Every frame of a drag is a function of the press only: Top +0.5 per frame from
+        // (−10, 10) stays symmetric whatever the previous frame was.
+        for k in 0..=12 {
+            let t = 10.0 + 0.5 * k as f32;
+            assert_eq!(
+                bipolar_drag((-10.0, 10.0), Top, (-10.0, t)),
+                (-t, t),
+                "frame {k}"
+            );
+        }
     }
 
     #[test]

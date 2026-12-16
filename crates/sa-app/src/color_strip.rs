@@ -253,6 +253,9 @@ pub fn drag_to_in(scale: &StripScale, start: &LevelMap, grab: Grab, d_db: f32) -
 /// Something the strip asks the sonogram to do.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StripResponse {
+    /// A line drag in progress this frame: what is dragged (Top, Bottom or Both) and the map
+    /// at the press (S-9: Bipolar mirrors the dragged line about the centre at the press).
+    pub drag: Option<(Grab, LevelMap)>,
     /// Auto button / double click: automatic levels now.
     pub auto: bool,
     /// The user moved a line: manual levels.
@@ -492,6 +495,7 @@ impl ColorStrip {
                         hi: a0.hi - d_db,
                     });
                 } else {
+                    out.drag = Some((grab, m0));
                     let m = drag_to_in(&scale, &m0, grab, d_db);
                     if m != *map {
                         *map = m;

@@ -382,7 +382,9 @@ blue, the middle → dark, Top → light red.
 violet for a phase-detector output, see the VMW section) or any palette, which is then kept
 whatever the source. The default applies only to new windows that have no palette of their
 own: windows already open keep theirs, a window made by an operation keeps its source
-window's palette, and a session restores the palettes it saved. For one run (screenshot
+window's palette, and a session restores the palettes it saved. The Sonogram default also
+applies to the sonogram of a newly opened Harmonics (X^N) window (the preview of the Open
+file explorer stays SA). For one run (screenshot
 mode) `--palette NAME` and `--vmw-palette NAME|auto` override the defaults without changing
 the remembered ones.
 
