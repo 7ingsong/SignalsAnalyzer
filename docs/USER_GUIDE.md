@@ -1068,7 +1068,18 @@ quarter turn, as QPSK (0.225·Br). For 8-PSK at 2400 Bd that is ±270 Hz. With t
 a PSK loop that has locked and then stays clearly unlocked for about a thousand symbols (a
 fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of wandering;
 a locked loop and an acquisition (until the first lock after Start or an equalizer
-restart: a pull-in from a carrier error) are not touched.
+restart: a pull-in from a carrier error) are not touched. Such a loop (also one that never
+locked) is also re-checked by the AFC on the next stretch of the record, then at growing
+intervals: a carrier step the loop slips on (Hard on a +30 Hz step of 8-PSK at Es/N0
+12–14 dB, a +60 Hz step of QPSK at 10 dB) or a wide loop that wandered off a poor signal is
+put back on the carrier the AFC measures; a line close to the tracked carrier, a whole Br/N
+from it, or not clearly stronger than the lines at the tracked, the entered and the previous
+carrier changes nothing. With the AFC on, a burst 10 dB over a noise lead-in or a gap
+(also a gap only 10…20 dB under the burst, after about 8000 symbols of it) starts a new
+acquisition at every speed and the AFC measures the burst. With the AFC on but without a
+line (it abstained on a poor signal), Quick's and Hard's acquisition keeps its full
+integral gain only while the signal's S/N says the decisions are reliable (or while the
+equalizer is still blind), so it no longer wanders tens of Hz off a fading 8-PSK.
 
 *How far the AFC measures* (measured on generated BPSK / QPSK / 8-PSK / QAM-16 at 1200 Bd,
 RRC 0.2…0.5, Es/N0 6…20 dB, flat and multipath channels): the X^N line gives the carrier,
@@ -2146,9 +2157,11 @@ signals-analyzer --screenshot shot.png --size 1400x900 --show info-overlay \
 
 * **HRes** uses SA's unsharp mask on SA's levels of the displayed (max-pooled) column instead of SA's colour indices after its gamma table; with more than 4096 displayed bins (deep frequency zoom at a large SizeFFT) the column is processed in bands of 2048 bins, each rescaled to its own maximum.
 * **PLL Quick / Hard at high Br with an unknown carrier** search widely during the
-  acquisition window (16 384 symbols, 6.8 s at 2400 Bd): on a record that cannot lock (heavy
-  ISI without the equalizer) the carrier wanders up to the carrier range, then it goes back to
-  the start carrier and is held near it. When the carrier is known, enter **Range, Hz**
+  acquisition window (16 384 symbols, 6.8 s at 2400 Bd) with the AFC off, or with the AFC on
+  while the equalizer is still blind (CMA): on a record that cannot lock (heavy ISI, a MER of
+  2…3 dB) the carrier can wander up to the carrier range, then it goes back to the start
+  carrier and is held near it. Without the AFC, Hard does not follow a carrier step of a
+  clean 8-PSK at Es/N0 12–14 dB (+30 Hz). When the carrier is known, enter **Range, Hz**
   (about twice the uncertainty of the carrier; a pull-in within half the range is free): the
   loop is then held near the carrier from the first symbol.
 * **PLL bandwidths** scale with Br (`B_n·T`), SA's are fixed per sample: Quick and Hard are

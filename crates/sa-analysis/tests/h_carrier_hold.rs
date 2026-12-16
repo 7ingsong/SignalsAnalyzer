@@ -266,7 +266,9 @@ fn faster_speeds_track_a_drift() {
 /// Clean (one static path) M-PSK at an Es/N0 just over the level where the decisions are
 /// reliable keeps the full integral gain: a fast drift (8-PSK 5 and 20 Hz/s at Es/N0 12 and
 /// 14 dB, QPSK 20 Hz/s at 8 and 10 dB) and a carrier step are followed as with the loop
-/// design's gain. Hard's full gain after an acquisition is Fast's (`carrier_ki_full`). The
+/// design's gain. Hard's full gain after an acquisition is Fast's (`carrier_ki_full`); a step
+/// it does not pull in is taken from the AFC's re-check of the long unlock (PLL follow-up:
+/// the 30 Hz step of 8-PSK at 12 / 14 dB, which Hard slipped on after task H). The
 /// limits are those of the speed or, where the loop design itself lagged more (Hard on
 /// 20 Hz/s at 12 dB: 9.4 Hz before the cap), a margin over it. Medium slips on 20 Hz/s and on
 /// the 10 Hz step of 8-PSK at 12 dB with the loop design's gain too (78.6 / 8.7 Hz); those
@@ -278,7 +280,7 @@ fn clean_psk_keeps_the_full_gain() {
     // (n-Ary, Es/N0, drift Hz/s, step Hz, speeds and their limits)
     type Row<'a> = (u32, f64, f64, f64, &'a [(PllSpeed, f64)]);
     let all: &[(PllSpeed, f64)] = &[(Medium, 3.0), (Fast, 6.0), (Hard, 6.0)];
-    let rows: [Row<'_>; 10] = [
+    let rows: [Row<'_>; 12] = [
         (8, 12.0, 5.0, 0.0, all),
         (8, 14.0, 5.0, 0.0, all),
         (8, 12.0, 20.0, 0.0, &[(Fast, 6.0), (Hard, 10.0)]),
@@ -287,6 +289,8 @@ fn clean_psk_keeps_the_full_gain() {
         (4, 10.0, 20.0, 0.0, all),
         (8, 12.0, 0.0, 10.0, &[(Fast, 6.0), (Hard, 6.0)]),
         (8, 16.0, 0.0, 30.0, &[(Hard, 6.0)]),
+        (8, 12.0, 0.0, 30.0, &[(Hard, 6.0)]),
+        (8, 14.0, 0.0, 30.0, &[(Hard, 6.0)]),
         (4, 10.0, 0.0, 60.0, &[(Hard, 6.0)]),
         (4, 12.0, 0.0, 60.0, &[(Fast, 6.0), (Hard, 6.0)]),
     ];
