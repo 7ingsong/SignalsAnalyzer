@@ -366,8 +366,7 @@ fn learn_selection_edges() {
     // To the record's end.
     let l = ProbeSymbols::learn(&r, (r.sample_of(n - 60, SR), len), SR).unwrap();
     assert!(l.first + l.probe.symbols().len() <= n, "{l:?} of {n}");
-    // 256 symbols (the most) and 257. (A whole frame is half data: the 60 % repeat rule
-    // finds no other occurrence of it, so nothing is dropped — reported, not asserted.)
+    // 256 symbols (the most) and 257 (a whole frame's learning: `learn_s4285_selection_sweep`).
     let l = ProbeSymbols::learn(&r, (r.sample_of(1024, SR), r.sample_of(1280, SR)), SR).unwrap();
     assert_eq!((l.first, l.probe.symbols().len()), (1024, 256), "{l:?}");
     let e =
@@ -474,4 +473,168 @@ fn s4285_as_a_probe_file_matches_the_built_in() {
     assert!(
         (rf.eq.as_ref().unwrap().mer_after_db - rs.eq.as_ref().unwrap().mer_after_db).abs() < 0.05
     );
+}
+
+/// A selection's learned probe against the frame structure: `(want, kept known, kept data)`
+/// — the known symbols the selection holds, and the learned probe's known symbols that are
+/// the modem's known ones, resp. its data. `known(p)` tells a frame position `p` known.
+fn learn_score(
+    l: &sa_analysis::phaseplane::probe::Learned,
+    a: usize,
+    len: usize,
+    f0: usize,
+    frame: usize,
+    known: &dyn Fn(usize) -> bool,
+) -> (usize, usize, usize) {
+    let want = (a..a + len).filter(|&k| known((k - f0) % frame)).count();
+    let ps = l.probe.symbols();
+    let (mut kk, mut kd) = (0, 0);
+    for i in 0..ps.len() {
+        if ps.get(i).is_some() {
+            if known((l.first + i - f0) % frame) {
+                kk += 1;
+            } else {
+                kd += 1;
+            }
+        }
+    }
+    (want, kk, kd)
+}
+
+/// P-59 regression (per-chunk repeats, 627fa8d): selections of a blind STANAG 4285 result
+/// at the sync, mid-sync, in the data and inside the 16-symbol probes, 80…256 symbols.
+/// Where the selection's chunks repeat, the learned probe keeps the known symbols it holds
+/// (at most 8 lost to decision errors, at most 1 data symbol kept) and trains in 21 or more
+/// of the 23 frames; selections of mostly interleaved 16-symbol probes and data (no ≈32
+/// symbol chunk repeats) may instead be not repeated at all (`repeats` 0: the yellow
+/// note / CLI warning), never a half-right probe. (Starts 31…50 symbols into the sync are
+/// a reported bug, not here.)
+#[test]
+fn learn_s4285_selection_sweep() {
+    use sa_analysis::phaseplane::probe::s4285_is_probe;
+    let known = |p: usize| p < 80 || (p < S4285_SPAN && s4285_is_probe(p - 80));
+    let s = record(&s4285_points(24, 13), 20.0, true);
+    let r = demod(&s, &psk8(EqTraining::None));
+    let f0 = report(&demod(&s, &psk8(EqTraining::S4285))).hit_list[10].symbol;
+    let cases: &[(usize, &[usize], bool)] = &[
+        (0, &[80, 128, 224, 256], true),
+        (10, &[80, 224], true),
+        (20, &[128], true),
+        (60, &[224], true),
+        (70, &[224], true),
+        (96, &[200, 256], true),
+        (116, &[176, 224], true),
+        (140, &[160, 256], true),
+        (168, &[112, 224], true),
+        (190, &[112, 256], true),
+        (214, &[80, 160], true),
+        (240, &[80, 256], true),
+        (60, &[80], false),
+        (96, &[80, 128], false),
+        (116, &[80, 112], false),
+        (140, &[80], false),
+    ];
+    for &(off, lens, must) in cases {
+        for &len in lens {
+            let a = f0 + off;
+            let l = ProbeSymbols::learn(&r, (r.sample_of(a, SR), r.sample_of(a + len, SR)), SR)
+                .unwrap();
+            let (want, kk, kd) = learn_score(&l, a, len, f0, S4285_FRAME, &known);
+            let tr = demod(&s, &psk8(EqTraining::Probe(l.probe)));
+            let pr = report(&tr);
+            let what = format!(
+                "off {off} len {len}: want {want}, kept {kk} known + {kd} data, {} repeats, \
+                 {} hits",
+                l.repeats, pr.hits
+            );
+            let good = l.repeats >= 10
+                && kd <= 1
+                && kk + 8 >= want
+                && pr.hits >= 21
+                && pr.trained == pr.hits;
+            if must {
+                assert!(good, "{what}");
+            } else {
+                assert!(good || (l.repeats == 0 && kk + kd == len), "{what}");
+            }
+        }
+    }
+}
+
+/// P-59 regression (627fa8d): selections of a blind QAM-32 result (frames of 256 data
+/// symbols and a 112-symbol ±(3 + 3j)/√34 probe, 40 frames, the P-57 channel at 25 dB) at
+/// the probe's start, before it (40 data symbols), inside it and across its end: the probe
+/// part is kept (at most 3 lost, no data kept), found in 38 or more frames, LMS before
+/// symbol 1000 (blind ≈ 8600); a selection of data only is not repeated (`repeats` 0).
+#[test]
+fn learn_qam32_selection_sweep() {
+    let (pts, _) = framed(
+        sa_gen::Constellation::Qam32,
+        sa_gen::Constellation::Bpsk,
+        256,
+        112,
+        40,
+        5,
+    );
+    let a = 3.0 / 34f64.sqrt();
+    let pts: Vec<(f64, f64)> = pts
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            if i % 368 >= 256 {
+                (x.signum() * a, x.signum() * a)
+            } else {
+                (x, y)
+            }
+        })
+        .collect();
+    let s = record(&pts, 25.0, true);
+    let p = params(ConstellationKind::Qam32, 8, EqTraining::None);
+    let r = demod(&s, &p);
+    let probe = pts[256..368].to_vec();
+    let f0 = peak(&r, &probe, 1.0, 29 * 368 + 236, 29 * 368 + 276) - 256;
+    let known = |q: usize| q >= 256;
+    for (off, len, good) in [
+        (256usize, 40usize, true),
+        (256, 112, true),
+        (256, 256, true),
+        (216, 80, true),
+        (216, 256, true),
+        (296, 112, true),
+        (330, 160, true),
+        (100, 256, true),
+        (100, 112, false),
+        (0, 80, false),
+    ] {
+        let a0 = f0 + off;
+        let l =
+            ProbeSymbols::learn(&r, (r.sample_of(a0, SR), r.sample_of(a0 + len, SR)), SR).unwrap();
+        let (want, kk, kd) = learn_score(&l, a0, len, f0, 368, &known);
+        let what = format!(
+            "off {off} len {len}: want {want}, kept {kk} known + {kd} data, {} repeats",
+            l.repeats
+        );
+        if !good {
+            assert_eq!(l.repeats, 0, "{what}");
+            continue;
+        }
+        assert!(l.repeats >= 20 && kd == 0 && kk + 3 >= want, "{what}");
+        let tr = demod(
+            &s,
+            &DemodParams {
+                eq: sa_analysis::phaseplane::EqParams {
+                    training: EqTraining::Probe(l.probe),
+                    ..p.eq
+                },
+                ..p
+            },
+        );
+        let pr = report(&tr);
+        let lms = tr.eq.as_ref().unwrap().lms_from;
+        assert!(
+            pr.hits >= 38 && pr.trained == pr.hits && lms.is_some_and(|k| k < 1000),
+            "{what}: {} hits, LMS from {lms:?}",
+            pr.hits
+        );
+    }
 }
