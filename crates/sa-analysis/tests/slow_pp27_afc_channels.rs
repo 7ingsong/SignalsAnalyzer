@@ -4,9 +4,9 @@
 //! `afc_through_random_channels_is_right_or_abstains` in `pp27_afc_channels.rs`. QPSK with
 //! carriers +40, −60 and +70 Hz off through 80 more channels: no more wrong estimates than
 //! the comb pick alone. QPSK and QAM-16 at 1000 Bd through 80 fresh channels with small
-//! offsets: no more wrong estimates than when the near-edge member confirmation was
-//! accepted (reviewer's data, a waiver for 3 QPSK Br/4 aliases; the known-limit cases are
-//! kept in an ignored test).
+//! offsets. Since the cyclic carrier check chooses the comb member (P-12; where significant it
+//! replaces the empirical near-edge gates of the first #27 fix) the bars are those of the check, with the
+//! counts of the gates in the docs; the former known-limit Br/4 aliases are a regular test.
 
 mod pp27_common;
 mod pp46t_common;
@@ -49,7 +49,7 @@ fn afc_through_120_random_channels_is_right_or_abstains() {
 /// Br/4 from the carrier. The first near-edge member confirmation (GitHub #27, QPSK at
 /// 1200 Bd +240…+265 Hz) took one in 15 more records than the comb pick alone (+40 → −210 Hz,
 /// −60 → +190 Hz, +70 → −180 Hz); the comb pick alone is wrong in 10 of the 240 records (the
-/// same Br/4 steps), the bound here.
+/// same Br/4 steps). With the cyclic carrier check (P-12): none (bar 2).
 #[test]
 fn afc_qpsk_off_carrier_through_random_channels() {
     let cases: Vec<(u64, f64)> = (200..280u64)
@@ -69,7 +69,7 @@ fn afc_qpsk_off_carrier_through_random_channels() {
     for f in &fails {
         println!("{f}");
     }
-    assert!(fails.len() <= 10, "{fails:#?}");
+    assert!(fails.len() <= 2, "{fails:#?}");
 }
 
 /// The random 3-path channel of `pp27_common::random_channel` (the same draws) with `f32`
@@ -151,14 +151,15 @@ fn wrong(a: Option<f64>, df: f64, br: f64) -> bool {
 }
 
 /// QPSK and QAM-16 at 1000 Bd through 80 fresh random channels (seeds 300…379), offsets
-/// ±0.03, ±0.05, +0.09 and −0.10·Br, 25 dB. The bars are the counts when the near-edge member
-/// confirmation (#27) was accepted: QPSK 25 wrong of 480 (the comb pick alone: 22, the three
-/// more are [`afc_known_limit_multipath_br4_alias`]), QAM-16 13 of 480.
+/// ±0.03, ±0.05, +0.09 and −0.10·Br, 25 dB. With the empirical near-edge gates (#27) QPSK
+/// was wrong in 24…25 of 480 records (Br/4 aliases, among them
+/// [`afc_multipath_br4_alias_is_gone`]) and QAM-16 in 13; with the cyclic carrier check
+/// (P-12) QPSK in none and QAM-16 in 2 (channels 323 and 353). Bars: 3 and 4.
 #[test]
 fn afc_small_offsets_through_fresh_channels() {
     let mods = [
-        (G::Qpsk, ConstellationKind::Psk, 4u32, 25usize),
-        (G::Qam16, ConstellationKind::Qam16, 16, 13),
+        (G::Qpsk, ConstellationKind::Psk, 4u32, 3usize),
+        (G::Qam16, ConstellationKind::Qam16, 16, 4),
     ];
     let br = 1000.0;
     let fracs = [0.03, -0.03, 0.05, -0.05, 0.09, -0.10];
@@ -189,19 +190,15 @@ fn afc_small_offsets_through_fresh_channels() {
     }
 }
 
-/// Known limit (#27, accepted with a waiver): QPSK at 1000 Bd through channels 327 and 328
-/// (seeds as in [`afc_small_offsets_through_fresh_channels`]) at −0.03·Br, and 328 at
-/// −0.05·Br, give a +Br/4 alias (AFC +220 / +220 / +200 Hz): a deeply tilted channel biases
-/// the decision-free coarse estimate towards the sideline, which then passes the empirical
-/// near-edge gates ([`AFC_CONFIRM_EDGE`], [`AFC_CONFIRM_AMP`] in the PhasePlane module). Do not
-/// tune those gates to these records; the planned replacement is a cyclic-spectrum (cycle
-/// frequency Br) band-edge carrier estimate. Ignored: it fails today by design.
-///
-/// [`AFC_CONFIRM_EDGE`]: sa_analysis::phaseplane::AFC_CONFIRM_EDGE
-/// [`AFC_CONFIRM_AMP`]: sa_analysis::phaseplane::AFC_CONFIRM_AMP
+/// The former known limit of the empirical near-edge gates (#27, accepted then with a
+/// waiver): QPSK at 1000 Bd through channels 327 and 328 (seeds as in
+/// [`afc_small_offsets_through_fresh_channels`]) at −0.03·Br, and 328 at −0.05·Br, gave a
+/// +Br/4 alias (AFC +220 / +220 / +200 Hz; at the merge with task H 328 still did): the deep
+/// tilt biased the decision-free coarse estimate towards the sideline. The cyclic carrier
+/// check (P-12), whose band-edge estimate the tilt moves by a fraction of the excess band
+/// only, takes the carrier in all three.
 #[test]
-#[ignore = "known limit: multipath Br/4 alias of the near-edge member confirmation"]
-fn afc_known_limit_multipath_br4_alias() {
+fn afc_multipath_br4_alias_is_gone() {
     let br = 1000.0;
     let mut fails = Vec::new();
     for (cs, frac) in [(327u64, -0.03), (328, -0.03), (328, -0.05)] {

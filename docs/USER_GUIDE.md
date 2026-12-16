@@ -1070,12 +1070,18 @@ fade, a gap, heavy multipath) drifts back towards the AFC's carrier instead of w
 a locked loop and an acquisition (until the first lock after Start or an equalizer
 restart: a pull-in from a carrier error) are not touched.
 
-*How far the AFC measures* (measured on generated records at 600…2400 Bd, RRC 0.35, 10 and
-25 dB): on a clean signal QPSK and QAM are measured right in most records up to about
-0.20·Br; at 0.20…0.22·Br about 1 record in 10 still takes a comb sideline Br/4 from the
-carrier (8-PSK: up to about 0.1·Br; BPSK: up to 0.25·Br). Through multipath the AFC more
-often abstains than errs, but a channel with a deep spectral tilt and a small carrier offset
-can rarely give a Br/4 alias. Beyond the range the carrier's own X^N line falls outside the
+*How far the AFC measures* (measured on generated BPSK / QPSK / 8-PSK / QAM-16 at 1200 Bd,
+RRC 0.2…0.5, Es/N0 6…20 dB, flat and multipath channels): the X^N line gives the carrier,
+and which line of its comb (lines Br apart, Br/N in carrier) is the carrier is decided by an
+independent, decision-free estimate from the band edges — the spectral correlation at the
+symbol rate, which needs some excess bandwidth (roll-off) and which multipath hardly moves.
+On those records the AFC never took a comb sideline within its search (QPSK and QAM up to
+0.225·Br, BPSK 0.25·Br, 8-PSK 0.1125·Br); it abstains without a usable X^N line (8-PSK at
+6 dB) and rarely errs on QAM-16 through a deep multipath tilt (a wrong X^4 line). Without
+that estimate (offset QPSK, a band without excess bandwidth, PSK-16 and up) the AFC picks
+the comb line as before, from a coarse estimate and the entered carrier with a near-edge
+confirmation; there a carrier at 0.20…0.22·Br can still take a sideline. Beyond the
+range the carrier's own X^N line falls outside the
 search and only a sideline is inside, at a false-lock point Br/N from the carrier: the AFC
 abstains where it can tell (the comb points beyond its search), but the loops start from
 the entered carrier and lock on that false point from there (QPSK at 0.24…0.3·Br: 3…8 of 8

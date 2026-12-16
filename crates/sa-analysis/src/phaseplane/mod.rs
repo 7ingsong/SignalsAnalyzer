@@ -16,11 +16,14 @@
 //!    `sa_dsp::measure::tone`, R the auto carrier range of that symmetry (0.225 for QPSK and
 //!    QAM, 0.25 for BPSK, 0.1125 for 8-PSK, 0.1 from PSK-16; GitHub #27: a carrier the loops
 //!    may reach is measured, not left to a wide loop that can land on a false-lock point).
-//!    A comb member inside the search confirmed by the coarse estimate is taken without the
-//!    comb pick; when the comb points beyond the search the AFC abstains. Because X^M of a
-//!    shaped PSK has a comb `M·Fc + k·Br` (almost
-//!    flat for PSK-16) and an offset of Br/M is invisible to the decisions, the comb member is
-//!    chosen with a decision-free coarse estimate over 2048 symbols ([`coarse_offset`]);
+//!    Because X^M of a shaped PSK has a comb `M·Fc + k·Br` (almost flat for PSK-16) and an
+//!    offset of Br/M is invisible to the decisions, the comb member is chosen with a
+//!    decision-free carrier estimate over 2048 symbols: the **cyclic carrier check**
+//!    ([`cyclic`], P-12: the centre of the band-edge coherence at cycle frequency Br, taken
+//!    from a wide front-end of the same input, which a channel's tilt hardly moves), and a pick
+//!    more than Br/(2M) from it is an alias (the AFC abstains). Without a significant cyclic
+//!    feature, the mean phase increment ([`coarse_offset`]) and a prior centred on the entered
+//!    carrier choose it, and when the comb points beyond the search the AFC abstains.
 //!    `Δf = f/M` and the phase of the line (advanced to the first strobe) initialize the PLL.
 //!    Lock is independent of the initial Fc error (tested to ±5 % of Br).
 //!
@@ -154,6 +157,7 @@
 
 pub mod bits;
 pub mod constellation;
+pub mod cyclic;
 pub mod equalizer;
 
 use std::f64::consts::TAU;
@@ -1005,12 +1009,14 @@ pub const AFC_CONFIRM_DRIFT: f64 = 0.005;
 /// entered carrier cuts the far band edge), ≤ 0.12 of Br/4.
 pub const AFC_CONFIRM_SPACING: f64 = 0.25;
 
-// #27: AFC_CONFIRM_EDGE / AFC_CONFIRM_AMP (with AFC_CONFIRM_SIGMAS) are empirical, fitted on
-// QPSK near the edge and random 3-path channels with narrow margins; a deeply tilted channel
-// with a small offset can still pass them (a +Br/4 alias, test
-// `afc_known_limit_multipath_br4_alias`). Do not retune them to single records: the planned
-// principled replacement is a cyclic-spectrum (cycle frequency Br) band-edge carrier
-// estimate, which multipath cannot move.
+// #27 / P-12: the near-edge gates below (AFC_CONFIRM_SPACING / _EDGE / _AMP / _SIGMAS) are
+// empirical, fitted on QPSK near the edge and random 3-path channels with narrow margins;
+// a deeply tilted channel with a small offset can pass them (a +Br/4 alias). They act only
+// on the fallback path, where the cyclic carrier check (`cyclic`) is not used: no
+// significant feature (offset QPSK has none at Br, nor a band without excess bandwidth),
+// PSK-16 and up (`CYCLIC_MAX_ORDER`), a PSK comb with a clear winner (the check is
+// skipped). Without them that path took the sideline Br/4 away on near-edge OQPSK (31 of
+// 360 records, P-12 tester).
 
 /// Smallest carrier offset (fraction of Br) of a comb member confirmed by the coarse estimate
 /// (#27, [`AFC_CONFIRM_SPACING`]). Below it the comb pick with the prior takes the carrier of
@@ -1031,6 +1037,28 @@ pub const AFC_CONFIRM_AMP: f64 = 0.84;
 /// ([`AFC_CONFIRM_SPACING`]; QPSK at 1200 Bd near the edge: 0.3…3.1σ, the matched filter's
 /// cut of the far band edge pulling it up to 41 Hz under the carrier).
 pub const AFC_CONFIRM_SIGMAS: f64 = 4.0;
+
+/// Smallest significance (matched score over its noise σ, [`cyclic::cyclic_carrier`]) of the
+/// cyclic feature at cycle frequency Br for the AFC to choose the X^M comb member with it
+/// (P-12). Pure noise: median 1.3, under 6 in 2000 blocks; a shaped BPSK / QPSK / 8-PSK /
+/// QAM-16 (roll-off 0.2…0.5, Es/N0 6 dB, 2048 symbols): over 40; a deep multipath notch at a
+/// band edge can bring it under, and the comb pick then falls back to the coarse estimate and
+/// the prior. An offset QPSK (balanced I / Q half a symbol apart) has no feature at Br.
+pub const CYCLIC_MIN_Z: f64 = 8.0;
+
+/// Half-width (bins of the X^M block) of the refinement around a comb member that is not the
+/// measured line ([`comb_centre`]).
+pub const AFC_REFINE_BINS: f64 = 4.0;
+
+/// Largest X^M order M for which the cyclic check chooses the comb member (P-12). Half the
+/// comb step, Br/(2M), must exceed the estimate's bias through multipath (up to ≈ 0.1·Br at
+/// roll-off 0.5; 8-PSK: 0.0625·Br, no wrong member in the sweep); for PSK-16 it is
+/// 0.031·Br, where a biased estimate would pick the neighbouring member or abstain, so PSK-16
+/// and up keep the coarse estimate and the prior.
+pub const CYCLIC_MAX_ORDER: u32 = 8;
+
+/// Roll-off assumed by the cyclic check's kernel with the RRC filter off.
+pub const CYCLIC_DEFAULT_ALPHA: f64 = 0.35;
 
 /// Prior standard deviation of the carrier error, fraction of Br ([`comb_centre`]).
 pub const AFC_PRIOR: f64 = 0.05;
@@ -1063,12 +1091,7 @@ pub fn comb_centre(
     prior: Option<f64>,
     allowed: impl Fn(f64) -> bool,
 ) -> f64 {
-    let a = |x: f64| dtft(w, sr, x).norm();
-    let cands: Vec<(f64, f64)> = (-3..=3)
-        .map(|j| f + f64::from(j) * br)
-        .filter(|c| allowed(*c))
-        .map(|c| (c, a(c) + 2.0 * a(c - br).min(a(c + br))))
-        .collect();
+    let cands = comb_evidence(w, sr, f, br, allowed);
     let smax = cands.iter().map(|c| c.1).fold(0.0, f64::max);
     if smax <= 0.0 {
         return f;
@@ -1076,10 +1099,8 @@ pub fn comb_centre(
     // A clear amplitude winner (> 10 dB over the runner-up) is taken as it is: the coarse
     // estimate may be biased (noise, a clipped band) and only decides among the candidates
     // within 10 dB.
-    let mut sorted: Vec<&(f64, f64)> = cands.iter().collect();
-    sorted.sort_by(|x, y| y.1.total_cmp(&x.1));
-    if sorted.len() < 2 || sorted[0].1 >= COMB_CLEAR_RATIO * sorted[1].1 {
-        return sorted[0].0;
+    if let Some(c) = clear_winner(&cands) {
+        return c;
     }
     // The coarse estimate's uncertainty is at least a quarter of the ambiguity Br/M (bias).
     let sigma = sigma.max(br / (4.0 * m));
@@ -1096,6 +1117,32 @@ pub fn comb_centre(
         })
         .max_by(|x, y| x.1.total_cmp(&y.1))
         .map_or(f, |c| c.0)
+}
+
+/// The comb members `f + j·br` (j = −3…3, accepted by `allowed`) of `x^M` (`w` at `sr`) with
+/// their triplet evidence `|A(c)| + 2·min(|A(c − br)|, |A(c + br)|)` ([`comb_centre`]).
+fn comb_evidence(
+    w: &[Complex32],
+    sr: f64,
+    f: f64,
+    br: f64,
+    allowed: impl Fn(f64) -> bool,
+) -> Vec<(f64, f64)> {
+    let a = |x: f64| dtft(w, sr, x).norm();
+    (-3..=3)
+        .map(|j| f + f64::from(j) * br)
+        .filter(|c| allowed(*c))
+        .map(|c| (c, a(c) + 2.0 * a(c - br).min(a(c + br))))
+        .collect()
+}
+
+/// The member of `cands` ([`comb_evidence`]) whose evidence is over [`COMB_CLEAR_RATIO`]
+/// (10 dB) times every other's, if any (a single candidate is one; none without evidence).
+fn clear_winner(cands: &[(f64, f64)]) -> Option<f64> {
+    let mut sorted: Vec<&(f64, f64)> = cands.iter().collect();
+    sorted.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let top = sorted.first().filter(|c| c.1 > 0.0)?;
+    (sorted.len() < 2 || top.1 >= COMB_CLEAR_RATIO * sorted[1].1).then_some(top.0)
 }
 
 /// Front-end filter with RRC off: Kaiser low-pass, −6 dB at 2.5·Br, transition Br, 60 dB,
@@ -1368,6 +1415,19 @@ impl Window {
     }
 }
 
+/// The input of a pass and a wide front-end over it: the AFC's cyclic carrier check takes its
+/// block from here ([`SymbolSync::set_wide_source`]).
+#[derive(Debug)]
+struct WideSource {
+    samples: Samples,
+    range: (usize, usize),
+    sr: f64,
+    real: bool,
+    /// Built on first use: most AFC runs (a clear X^M line, the quality strip's blocks)
+    /// never need it, and its filter design and FFT plan cost more than the check.
+    fe: std::cell::OnceCell<FrontEnd>,
+}
+
 /// Loop and output state of the symbol synchronizer (streaming; see the module docs).
 #[derive(Debug)]
 pub struct SymbolSync {
@@ -1476,6 +1536,12 @@ pub struct SymbolSync {
     /// The AFC took a line of the X^M spectrum since the last reset (task H): the carrier is
     /// known as with an entered carrier range ([`Self::carrier_known`]).
     afc_line: bool,
+    /// Wide (RRC-free) front-end of the same input for the AFC's cyclic carrier check
+    /// ([`cyclic`]; the matched filter centred on the entered carrier cuts the band edge the
+    /// check needs). `None`: the buffer is already wide (RRC off), or no input is attached.
+    wide: Option<WideSource>,
+    /// Absolute output index (within the pass) of the AFC block's first sample.
+    afc_abs: usize,
     /// Before / after MER fit of the equalizer.
     eq_fit: equalizer::EqFit,
     /// Tap snapshots and their current interval.
@@ -1575,6 +1641,8 @@ impl SymbolSync {
             eq,
             eq_out: 0,
             afc_line: false,
+            wide: None,
+            afc_abs: 0,
             eq_fit: equalizer::EqFit::default(),
             eq_snaps: Vec::new(),
             eq_every: equalizer::EQ_SNAPSHOT_EVERY,
@@ -1585,6 +1653,26 @@ impl SymbolSync {
         };
         s.reset_loops();
         s
+    }
+
+    /// Attach the input of the passes (`samples` over `range`, sample rate `sr`, `real` or
+    /// I/Q) for the AFC's cyclic carrier check ([`cyclic`]): with the RRC filter on, its block
+    /// comes from a wide front-end ([`wide_lowpass_taps`], the same mixer and decimation, so
+    /// aligned with the buffer); with RRC off the buffer is wide already and nothing is kept.
+    pub fn set_wide_source(
+        &mut self,
+        samples: &Samples,
+        range: (usize, usize),
+        sr: f64,
+        real: bool,
+    ) {
+        self.wide = self.p.rrc.is_some().then(|| WideSource {
+            samples: samples.clone(),
+            range,
+            sr,
+            real,
+            fe: std::cell::OnceCell::new(),
+        });
     }
 
     /// Running estimates of the carrier and the clock (SA's tracked `Carrier` / `BR`).
@@ -1885,7 +1973,7 @@ impl SymbolSync {
             if self.buf.len() < need || wait(self.afc_onset()) {
                 return;
             }
-            self.run_afc(self.base);
+            self.run_afc(self.base, self.base);
         }
         self.run();
     }
@@ -1930,14 +2018,16 @@ impl SymbolSync {
     /// The AFC ([`Self::measure_afc`]) on the burst after a lead-in ([`Self::afc_onset`]),
     /// otherwise on the buffer from its start. `start`: the strobe time of `buf[0]` (the
     /// buffer's base for a pass; 0 when [`Self::rerun_afc`] has already moved `t_next` to its
-    /// sub-buffer). Returns false when the measured offset was beyond the carrier range and
-    /// not taken.
-    fn run_afc(&mut self, start: usize) -> bool {
+    /// sub-buffer); `abs0`: the output index (within the pass) of `buf[0]`, for the wide
+    /// block of the cyclic check. Returns false when the measured offset was beyond the
+    /// carrier range and not taken.
+    fn run_afc(&mut self, start: usize, abs0: usize) -> bool {
         let before = (self.omega, self.theta, self.afc_offset);
         // Whether this measurement takes a line (without one the offset in use stays).
         self.afc_offset = None;
         let o = self.afc_onset();
         if o == 0 || self.buf.len() - o < (AFC_SYMBOLS as f64 * self.sps) as usize / 4 {
+            self.afc_abs = abs0;
             self.measure_afc();
         } else {
             let full = std::mem::take(&mut self.buf);
@@ -1945,6 +2035,7 @@ impl SymbolSync {
             let t = self.t_next;
             // The phase of the line is extrapolated back to the first strobe.
             self.t_next = t - (start + o) as f64;
+            self.afc_abs = abs0 + o;
             self.measure_afc();
             self.t_next = t;
             self.buf = full;
@@ -1973,7 +2064,7 @@ impl SymbolSync {
     /// End of a pass: run the AFC on whatever is buffered and process the remaining symbols.
     pub fn flush(&mut self) {
         if self.afc_pending {
-            self.run_afc(self.base);
+            self.run_afc(self.base, self.base);
         }
         self.flushing = true;
         self.run();
@@ -2008,6 +2099,27 @@ impl SymbolSync {
         // Decision-free coarse estimate: mean phase increment of the matched-filter output,
         // ×2 because the filter centred on the guess halves the apparent offset.
         let coarse = 2.0 * coarse_offset(&self.buf[..nc], self.out_rate);
+        // P-12 (#27 follow-up): the cyclic carrier check on the same block, from the wide
+        // front-end. When the spectral correlation at cycle frequency Br shows the band edges
+        // ([`cyclic`], significance [`CYCLIC_MIN_Z`]), its decision-free carrier estimate
+        // chooses the X^M comb member (the line keeps the measurement): it replaces the coarse
+        // estimate and the prior centred on the entered carrier in the comb pick, a pick more
+        // than half a comb step (Br/(2M)) from it is an alias (the AFC abstains), and it
+        // resolves the Br/M ambiguity of the symbol-rate fallback. Unlike the mean phase
+        // increment it does not follow the matched filter's cut of the far band edge (QPSK at
+        // 1200 Bd +250 Hz at 20 dB: coarse +227.6 Hz, the prior took the sideline −50 Hz) and a
+        // channel's tilt moves it by a fraction of the excess band, not of the whole band (QPSK
+        // at 1000 Bd through a deeply tilted 3-path channel, −50 Hz: the coarse estimate
+        // pointed at the +Br/4 alias +200 Hz). This replaced the empirical near-edge gates.
+        // Only up to M = [`CYCLIC_MAX_ORDER`]: half the comb step Br/(2M) must exceed the
+        // estimate's multipath bias. Computed only where a member is to be chosen (below).
+        let cyc_of = |s: &Self| {
+            (m <= CYCLIC_MAX_ORDER)
+                .then(|| s.cyclic_check(nc))
+                .flatten()
+                .filter(|c| c.z >= CYCLIC_MIN_Z)
+                .map(|c| c.offset_hz)
+        };
         // #27: the search covers the auto carrier range of the X^M symmetry (QPSK / QAM
         // ±0.225·Br, BPSK ±Br/4, 8-PSK and π/4-DQPSK ±0.1125·Br; at least ±0.1·Br): a carrier
         // the loops may reach is measured.
@@ -2157,7 +2269,7 @@ impl SymbolSync {
             }
         }
         let Some(t) = line else {
-            if let Some((df, th)) = self.symbol_rate_afc(nc, m) {
+            if let Some((df, th)) = self.symbol_rate_afc(nc, m, &|s: &Self| cyc_of(s)) {
                 self.omega = TAU * df / br;
                 self.theta = th;
                 self.afc_offset = Some(df);
@@ -2186,6 +2298,40 @@ impl SymbolSync {
             };
             (c / mf).abs() <= lim
         };
+        // PSK: with a clear winner among all the comb's members (> 10 dB,
+        // [`COMB_CLEAR_RATIO`], inside the search) the cyclic check is skipped (it cost the
+        // quality strip ≈ 20 % on every block): the fallback below takes the winner as before
+        // the check. Not QAM: its weak X^4 line can be out-shone by a self-noise line through
+        // multipath, which the check rejects as an alias (2 of the 1728 records of
+        // `slow_pp27c_cyclic_afc`).
+        let all = comb_evidence(&w, self.out_rate, t.freq, br, |c| {
+            c.abs() < 0.5 * self.out_rate
+        });
+        let clear = clear_winner(&all).is_some_and(|c| psk && allowed(c));
+        let cyc = if clear { None } else { cyc_of(self) };
+        // P-12: with the cyclic estimate, the comb pick without the prior, and no alias.
+        if let Some(fc) = cyc {
+            let pick = comb_centre(
+                &w,
+                self.out_rate,
+                t.freq,
+                br,
+                mf,
+                fc,
+                br / (4.0 * mf),
+                None,
+                allowed,
+            );
+            if (pick / mf - fc).abs() > 0.5 * br / mf {
+                return;
+            }
+            self.take_afc_line(&w, &ws, t.freq, pick, m);
+            return;
+        }
+        // The fallback, as before the check (P-12): without a significant cyclic feature
+        // (offset QPSK, no excess band, a short or weak block), for PSK-16 and up, and for a
+        // PSK comb with a clear winner, the comb pick uses the coarse estimate and the prior,
+        // with the near-edge confirmation below.
         // #27: a comb member of the line (within 10 dB of it, inside the search) confirmed by
         // the decision-free coarse estimate (within a quarter of the member spacing Br/M) is
         // the carrier; the prior centred on the entered carrier would otherwise pick the
@@ -2268,14 +2414,57 @@ impl SymbolSync {
                     >= AFC_CONFIRM_AMP * dtft(&w, self.out_rate, pick).norm()
         });
         let centre = confirmed.unwrap_or(pick);
-        let f = if (centre - t.freq).abs() > 1e-9 {
-            // Refine near the chosen centre.
-            sa_dsp::measure::tone(&ws, self.out_rate, centre - br / 4.0, centre + br / 4.0)
+        self.take_afc_line(&w, &ws, t.freq, centre, m);
+    }
+
+    /// The cyclic carrier check ([`cyclic::cyclic_carrier`]) on the AFC block's first `n`
+    /// samples, within ±Br/2: from the wide front-end of the input when the buffer is the
+    /// matched filter's output ([`Self::set_wide_source`]), from the buffer with RRC off;
+    /// `None` with RRC on and no input attached.
+    fn cyclic_check(&self, n: usize) -> Option<cyclic::CyclicCarrier> {
+        let br = self.p.br;
+        let alpha = self.p.rrc.unwrap_or(CYCLIC_DEFAULT_ALPHA);
+        let lim = 0.5 * br;
+        match &self.wide {
+            // RRC on without an attached input: the buffer is the matched filter's output,
+            // whose cut of the far band edge biases or removes the feature.
+            None if self.p.rrc.is_some() => None,
+            None => cyclic::cyclic_carrier(
+                &self.buf[..n.min(self.buf.len())],
+                self.out_rate,
+                br,
+                alpha,
+                lim,
+            ),
+            Some(ws) => {
+                let j0 = self.afc_abs;
+                let fe = ws
+                    .fe
+                    .get_or_init(|| FrontEnd::for_input(ws.sr, self.carrier0, br, None, ws.real));
+                let x = fe
+                    .block(&ws.samples, ws.range, (j0, j0 + n), &sa_dsp::no_progress)
+                    .ok()?;
+                cyclic::cyclic_carrier(&x, self.out_rate, br, alpha, lim)
+            }
+        }
+    }
+
+    /// Take the comb member `centre` of the X^M block `w` (`ws`; `line` the measured line) as
+    /// the AFC's carrier: refined near it, `Δf = f/M`, and the line's phase at the first strobe.
+    fn take_afc_line(&mut self, w: &[Complex32], ws: &Samples, line: f64, centre: f64, m: u32) {
+        let (br, mf) = (self.p.br, f64::from(m));
+        let f = if (centre - line).abs() > 1e-9 {
+            // Refine near the chosen centre: a member lies a whole number of Br from the
+            // measured line, so within a few bins of the block (P-12; ±Br/4 let a weak
+            // member's refinement land on a noise or self-noise peak 40…60 Hz off in carrier
+            // units: QPSK at 6 dB through multipath, QAM-16 at 6 dB).
+            let half = (AFC_REFINE_BINS * self.out_rate / w.len().max(1) as f64).min(br / 4.0);
+            sa_dsp::measure::tone(ws, self.out_rate, centre - half, centre + half)
                 .map_or(centre, |x| x.freq)
         } else {
-            t.freq
+            line
         };
-        let acc = dtft(&w, self.out_rate, f);
+        let acc = dtft(w, self.out_rate, f);
         let df = f / mf;
         self.omega = TAU * df / br;
         let mom = self.c.moment(m);
@@ -2298,7 +2487,7 @@ impl SymbolSync {
         let prev = self.afc_offset;
         // `t_next` is relative to the sub-buffer already. After a range revert nothing was
         // measured: keep the offset in use.
-        if self.run_afc(0) {
+        if self.run_afc(0, self.base + o) {
             self.validate_afc(prev);
         }
         self.t_next = t;
@@ -2356,8 +2545,16 @@ impl SymbolSync {
     /// Symbol-rate X^M carrier estimate on the first `n` buffered samples: for 8 timing
     /// phases, `u_k = x(k·sps + φ)^M/|x|^(M−1)` and its strongest line within ±Br/2 (sample
     /// rate Br) by Measurement of Freq; the phase with the strongest significant line wins.
-    /// Unambiguous for |Δf| < Br/(2M). Returns `(Δf Hz, θ at the first strobe)`.
-    fn symbol_rate_afc(&self, n: usize, m: u32) -> Option<(f64, f64)> {
+    /// Unambiguous for |Δf| < Br/(2M); with the cyclic carrier estimate (`cyc`, evaluated
+    /// only when a line was found, P-12) the alias nearest it is taken, within the AFC's
+    /// search. Returns `(Δf Hz, θ at the first
+    /// strobe)`.
+    fn symbol_rate_afc(
+        &self,
+        n: usize,
+        m: u32,
+        cyc: &dyn Fn(&Self) -> Option<f64>,
+    ) -> Option<(f64, f64)> {
         let br = self.p.br;
         let mf = f64::from(m);
         let nsym = (n as f64 / self.sps) as usize;
@@ -2404,8 +2601,18 @@ impl SymbolSync {
         if !line_dominates_on(&u, br, f, band, 0.0, guard, AFC_DOMINANCE, peaks) {
             return None;
         }
-        let df = f / mf;
-        if df.abs() > AFC_RANGE * br {
+        let mut df = f / mf;
+        // P-12: the line is ambiguous by Br/M (the symbol-rate X^M aliases by Br); the cyclic
+        // carrier check, when significant, chooses the alias and widens the bound to the
+        // AFC's search.
+        let bound = if let Some(fc) = cyc(self) {
+            let step = br / mf;
+            df += ((fc - df) / step).round() * step;
+            AUTO_CARRIER_RANGE.min(AFC_RANGE.max(0.9 / mf))
+        } else {
+            AFC_RANGE
+        };
+        if df.abs() > bound * br {
             return None;
         }
         let mom = self.c.moment(m);
@@ -3556,6 +3763,9 @@ pub(crate) fn run_sync_with(
     let real = sig.info.kind == sa_core::SignalKind::Real;
     let fe = FrontEnd::for_input(sr, p.carrier, p.br, p.rrc, real);
     let mut sync = SymbolSync::new(p, fe.out_rate(), p.carrier);
+    if p.afc {
+        sync.set_wide_source(&sig.samples, range, sr, real);
+    }
     if let Some(n) = opts.capture {
         sync.halves = Some(Vec::new());
         sync.halves_limit = n;
@@ -3878,6 +4088,56 @@ pub fn histogram(angles: &[f32], bins: usize) -> AngleHistogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-12: the cyclic check reads the wide input when one is attached, the buffer with RRC
+    /// off, and nothing with RRC on but no input attached (the buffer is then the matched
+    /// filter's output, which cuts the band edge the feature lives on).
+    #[test]
+    fn cyclic_check_needs_a_wide_input_with_rrc_on() {
+        let (br, sps) = (1200.0, 8usize);
+        let sr = br * sps as f64;
+        let df = 210.0;
+        let x = sa_gen::shaped(&sa_gen::ShapedParams {
+            constellation: sa_gen::Constellation::Qpsk,
+            pulse: sa_gen::Pulse::rrc(0.35),
+            sample_rate: sr,
+            carrier: df,
+            baud: br,
+            len: 2100 * sps,
+            amp: 0.3,
+            complex: true,
+            seed: 5,
+        });
+        // Es/N0 20 dB (a noiseless block has no noise floor to measure the feature against:
+        // its significance stays low and the AFC falls back to the coarse estimate).
+        let x = sa_gen::add_awgn(&x, 20.0 - 10.0 * (sps as f64).log10(), 6);
+        let Samples::Complex(v) = &x else {
+            unreachable!()
+        };
+        let n = 2048 * sps;
+        let p = |rrc| DemodParams {
+            carrier: 0.0,
+            br,
+            n_ary: 4,
+            rrc,
+            ..DemodParams::default()
+        };
+        let near = |c: Option<cyclic::CyclicCarrier>| {
+            c.is_some_and(|c| (c.offset_hz - df).abs() <= 0.02 * br && c.z >= CYCLIC_MIN_Z)
+        };
+        // RRC off: the buffer is wide.
+        let mut s = SymbolSync::new(&p(None), sr, 0.0);
+        s.buf = v.to_vec();
+        assert!(near(s.cyclic_check(n)));
+        // RRC on, no input attached: no estimate from the matched filter's buffer.
+        let mut s = SymbolSync::new(&p(Some(0.35)), sr, 0.0);
+        s.buf = v.to_vec();
+        assert!(s.cyclic_check(n).is_none());
+        // RRC on with the input attached: from the wide front-end.
+        s.set_wide_source(&x, (0, v.len()), sr, false);
+        s.afc_abs = 0;
+        assert!(near(s.cyclic_check(n)));
+    }
 
     /// P-20: on noise the reported MER is the M2M4 floor and flagged (`mer_floor`), so it is
     /// shown as "no constellation", with the decision-directed value kept; a clean BPSK is
@@ -4684,3 +4944,5 @@ mod tests {
 
 #[cfg(test)]
 mod eq_tests;
+#[cfg(test)]
+mod pp27c_tester_tests;
