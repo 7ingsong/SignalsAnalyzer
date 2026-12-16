@@ -441,6 +441,12 @@ fn ls_drift_bound() {
 /// O-41: blind Auto does not depend on where the analysis starts (first_sample), for model B
 /// 16-QAM, QPSK and 64-QAM: the same offset, LS and rotation (mod π/2), and applying either
 /// result gives the same values on the common symbols.
+///
+/// 20 s records (1332 symbols): the rotation at the phase origin is the fitted line
+/// extrapolated back over the skipped symbols, so its noise grows with `from` / the record
+/// length. Measured worst rotation difference over 16 seeds from 1 / 37 / 100 / 251: 64-QAM
+/// on 666 symbols 0.004 / 0.011 / 0.023 / 0.073 rad (beyond the 0.05 limit), on 1332 symbols
+/// 0.003 / 0.004 / 0.008 / 0.018 rad; 16-QAM on 666 symbols up to 0.046 rad.
 #[test]
 fn independent_of_first_sample() {
     // (64-QAM without an LS error: with one, see `qam64_small_ls_drift`.)
@@ -452,6 +458,7 @@ fn independent_of_first_sample() {
         let mut s = Spec::new(cst);
         s.model_b = model_b;
         s.offset = 1.7;
+        s.symbols = 1332;
         let z = s.analytic();
         let a = exact(&z, &s, -0.033, ls_err);
         let sa = a.blind_correct().expect("blind");
@@ -904,4 +911,62 @@ fn qam16_25db_ls_drift_slip() {
         "offset {:+.5} Hz (truth 1.3), EVM {before:.1} → {after:.1} dB",
         bs.sync.offset_hz
     );
+}
+
+/// The documented practical limit of the residual offset (blind.rs module docs, REQUIREMENTS
+/// O-42, the refusal texts): about ±Br/(12·M) for 16-QAM, ±Br/(20·M) for 64-QAM (test2:
+/// 1.389 Hz and 0.833 Hz). Measured edge over 12 seeds × both signs (35 dB, no drift):
+///
+/// | fraction of the limit | 0.6 | 0.65 | 0.7 | 0.75 | 0.8 | 0.9 |
+/// |---|---|---|---|---|---|---|
+/// | 16-QAM accepted of 24 | 24 | 24 | 23 | 18 | 7 | 0 |
+/// | 64-QAM accepted of 24 | 24 | 24 | 24 | 22 | 22 | 17 |
+///
+/// so "accepted below the limit" holds to about 0.65 of it; this pins 0.6. Above the limit
+/// (1.2…5×, 4 seeds, both signs) blind Auto refuses or finds the truth — never a wrong lock —
+/// except on the M-th power's own exact aliases `k·Br/M` (16.67 Hz here: data turned by a
+/// multiple of π/2 per symbol is the same 4-fold constellation), which no blind method can
+/// tell apart and which ADP's offset excludes; those are checked to be exact (residual ≈ 0).
+#[test]
+fn practical_offset_limits() {
+    let br = 6400.0 / 96.0;
+    for (cst, lim) in [(Cst::Qam16, br / 48.0), (Cst::Qam64, br / 80.0)] {
+        for seed in [1u64, 4, 9, 12] {
+            let mut s = Spec::new(cst);
+            (s.seed, s.offset) = (seed, 1.7);
+            let z = s.analytic();
+            for f in [0.3, 0.6, 1.2, 1.5, 2.0, 3.0, 5.0] {
+                for sign in [1.0, -1.0] {
+                    let d = sign * f * lim;
+                    let what = format!("{cst:?} seed {seed} Δ {d:+.3} Hz ({f}× the limit)");
+                    let r = exact(&z, &s, -d, 0.0).blind_correct();
+                    if f < 1.0 {
+                        let b = r.unwrap_or_else(|| panic!("{what}: refused below the limit"));
+                        assert!(
+                            (b.sync.residual_hz - d).abs() < 2e-3,
+                            "{what}: {:?}",
+                            b.sync
+                        );
+                    } else if let Some(b) = r {
+                        assert!(
+                            (b.sync.residual_hz - d).abs() < 2e-3,
+                            "{what}: wrong lock {:+.4} Hz",
+                            b.sync.residual_hz
+                        );
+                    }
+                }
+            }
+        }
+        // The exact alias Br/M: indistinguishable (the 4th power does not see it).
+        let mut s = Spec::new(cst);
+        s.offset = 1.7;
+        let z = s.analytic();
+        if let Some(b) = exact(&z, &s, -br / 4.0, 0.0).blind_correct() {
+            assert!(
+                b.sync.residual_hz.abs() < 2e-3,
+                "{cst:?} at Br/M: {:?}",
+                b.sync
+            );
+        }
+    }
 }
