@@ -350,7 +350,7 @@ impl ColorStrip {
 
         let resp = ui.interact(body, id.with("strip"), Sense::click_and_drag());
         // Palette column: the mapping along the axis.
-        let lut = palette.lut();
+        let lut = palette.lut_ref();
         let bar = Rect::from_min_max(
             pos2(body.left() + 2.0, top_y),
             pos2(body.left() + 9.0, bot_y),

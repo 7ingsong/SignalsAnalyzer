@@ -254,8 +254,22 @@ impl Palette {
         }
     }
 
-    /// The 256-entry RGBA8 LUT of this palette.
+    /// The 256-entry RGBA8 LUT of this palette (a copy of the cached table, [`Palette::lut_ref`]).
     pub fn lut(self) -> [[u8; 4]; LUT_SIZE] {
+        *self.lut_ref()
+    }
+
+    /// The cached 256-entry RGBA8 LUT of this palette: built once per palette on first use
+    /// (Bipolar's gamut bisection costs about 10k CIELAB conversions), then shared — the colour
+    /// strip and the marker outlines ask for it every frame.
+    pub fn lut_ref(self) -> &'static [[u8; 4]; LUT_SIZE] {
+        static LUTS: std::sync::LazyLock<Vec<[[u8; 4]; LUT_SIZE]>> =
+            std::sync::LazyLock::new(|| Palette::ALL.iter().map(|p| p.build_lut()).collect());
+        &LUTS[self.index()]
+    }
+
+    /// Build the LUT from [`Palette::eval`].
+    fn build_lut(self) -> [[u8; 4]; LUT_SIZE] {
         let mut out = [[0u8; 4]; LUT_SIZE];
         for (i, o) in out.iter_mut().enumerate() {
             let c = self.eval(i as f64 / (LUT_SIZE - 1) as f64);
@@ -744,6 +758,17 @@ mod tests {
         let img = render_columns(&[-5.0, 0.0, 5.0], &[5.0], 3, &m, Palette::Bipolar);
         let px = |y: usize| [0, 1, 2, 3].map(|k| img.pixels[y * 4 + k]);
         assert_eq!((px(2), px(1), px(0)), (lut[0], lut[128], lut[255]));
+    }
+
+    /// The LUTs are built once and cached: repeated calls return the same table, equal to a
+    /// fresh build.
+    #[test]
+    fn luts_are_cached() {
+        for p in Palette::ALL {
+            assert!(std::ptr::eq(p.lut_ref(), p.lut_ref()), "{p:?}");
+            assert_eq!(*p.lut_ref(), p.build_lut(), "{p:?}");
+            assert_eq!(p.lut(), p.build_lut(), "{p:?}");
+        }
     }
 
     /// S-9: the symmetric colour range of a signed source, the unsigned one unchanged, and the
