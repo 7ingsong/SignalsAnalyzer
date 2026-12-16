@@ -34,7 +34,8 @@
 //! carrier loop that is still slipping does not hide it). A position is a **hit** when
 //! `ρ` reaches the threshold ([`Probe::threshold`]: at least 0.5, set so that data alone
 //! reaches it with a probability of at most [`PROBE_PFA`] per position — a bound, from the
-//! Gamma tail of `Σ|C_s|²/n_s`; one chunk of 32 symbols needs 0.85, the S4285 probe 0.53),
+//! Gamma tail of `Σ|C_s|²/n_s`, the χ² tail on real (BPSK) data; one chunk of 32 symbols
+//! needs 0.85, the S4285 probe 0.53, a 128-symbol probe on BPSK 0.64),
 //! the chunks that agree on their own (normalized `|C_s|` ≥ [`PROBE_CHUNK_AGREE`]) hold at
 //! least [`PROBE_AGREE`] of the known symbols, and `ρ` stays the largest for half a probe
 //! span more symbols (at least [`PROBE_GUARD`]: the STANAG 4285 sync sequence repeats after
@@ -107,6 +108,11 @@ pub const PROBE_EPOCHS: usize = 4;
 pub const LEARN_REPEAT: f64 = 0.5;
 /// Symbols searched on each side of the selection for other occurrences of a learned probe.
 pub const LEARN_SEARCH: usize = 50_000;
+/// Chunk length (about) in which a learned selection's other occurrences are matched.
+pub const LEARN_CHUNK: usize = 32;
+/// Bound on the probability that data alone makes a position an occurrence of a learned
+/// selection ([`ProbeSymbols::learn`]).
+pub const LEARN_PFA: f64 = 1e-12;
 /// A file probe whose known symbols' mean power is further than this from 1 (dB) is
 /// scaled to unit power ([`ProbeSymbols::normalized`]).
 pub const PROBE_POWER_TOL_DB: f64 = 3.0;
@@ -260,6 +266,10 @@ impl ProbeSymbols {
                 p.known()
             ));
         }
+        let power = p.power();
+        if power.is_nan() || power <= 0.0 {
+            return Err("the probe has no power".into());
+        }
         Ok(p)
     }
 
@@ -302,30 +312,47 @@ impl ProbeSymbols {
     /// [`PROBE_POWER_TOL_DB`] from 1 (a probe file written on another scale would train the
     /// output to that level), with the power found in dB; `None`: kept as they are.
     pub fn normalized(self) -> (ProbeSymbols, Option<f64>) {
-        let n = self.known().max(1) as f64;
-        let p = self
-            .syms
-            .iter()
-            .flatten()
-            .map(|v| f64::from(v.norm_sqr()))
-            .sum::<f64>()
-            / n;
+        let p = self.power();
         let db = 10.0 * p.log10();
         if !(db.is_finite() && db.abs() > PROBE_POWER_TOL_DB) {
             return (self, None);
         }
-        let k = (1.0 / p.sqrt()) as f32;
-        let syms = self.syms.iter().map(|v| v.map(|v| v * k)).collect();
+        // In f64: a tiny (subnormal) probe would overflow an f32 factor.
+        let k = 1.0 / p.sqrt();
+        let syms = self
+            .syms
+            .iter()
+            .map(|v| {
+                v.map(|v| {
+                    Complex32::new((f64::from(v.re) * k) as f32, (f64::from(v.im) * k) as f32)
+                })
+            })
+            .collect();
         (ProbeSymbols { syms }, Some(db))
+    }
+
+    /// Mean power of the known symbols (in f64: no underflow of tiny values).
+    fn power(&self) -> f64 {
+        let n = self.known().max(1) as f64;
+        self.syms
+            .iter()
+            .flatten()
+            .map(|v| f64::from(v.re).powi(2) + f64::from(v.im).powi(2))
+            .sum::<f64>()
+            / n
     }
 
     /// Learn a probe from a demodulation (the app's `From selection…`): the decided points of
     /// the stored symbols of the last pass whose record sample lies in `[s, e)`. The
-    /// selection's other occurrences in the result (up to [`LEARN_SEARCH`] symbols on each
-    /// side; decisions matching at any rotation of the constellation in 60 % or more of the
-    /// symbols beyond chance) vote per symbol: a symbol on which fewer than [`LEARN_REPEAT`] of
-    /// them agree is data caught in the selection and becomes unknown. Without another
-    /// occurrence all symbols are kept.
+    /// selection's other occurrences in the result vote per symbol: a symbol on which fewer
+    /// than [`LEARN_REPEAT`] of them agree is data caught in the selection and becomes
+    /// unknown. An occurrence (searched up to [`LEARN_SEARCH`] symbols on each side) is a
+    /// position where, at one rotation of the constellation, chunks of the selection (about
+    /// [`LEARN_CHUNK`] symbols) match the decisions in 60 % or more of their symbols beyond
+    /// chance, holding at least [`PROBE_MIN_KNOWN`] symbols whose matches data alone would
+    /// reach with a probability of at most [`LEARN_PFA`] (a Chernoff bound); so a selection
+    /// of a whole frame (e.g. STANAG 4285's 224 symbols, about half data) keeps its sync and
+    /// probes and drops the data. Without another occurrence all symbols are kept.
     pub fn learn(
         r: &super::DemodResult,
         (s, e): (usize, usize),
@@ -418,46 +445,61 @@ fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec
         })
         .collect();
     let chance = 1.0 / f64::from(c.order().max(2));
-    let need = ((chance + (1.0 - chance) * 0.6) * len as f64).ceil() as usize;
+    let nc = (len / LEARN_CHUNK).max(1);
+    let chunks: Vec<(usize, usize, usize)> = (0..nc)
+        .map(|j| {
+            let (a, b) = (j * len / nc, (j + 1) * len / nc);
+            let need = ((chance + (1.0 - chance) * 0.6) * (b - a) as f64).ceil() as usize;
+            (a, b, need)
+        })
+        .collect();
+    let ln_pfa = LEARN_PFA.ln();
+    // Best rotation at `o`: (matches in the matching chunks, accepted, rotation).
+    let score = |o: usize| {
+        let w = &d[o..o + len];
+        (0..sym as usize)
+            .map(|r| {
+                let t = &turned[r];
+                let (mut n, mut m) = (0usize, 0usize);
+                for &(a, b, need) in &chunks {
+                    let k = (a..b).filter(|&i| t[i] == w[i]).count();
+                    if k >= need {
+                        n += b - a;
+                        m += k;
+                    }
+                }
+                let ok = n >= PROBE_MIN_KNOWN && ln_binomial_tail(n, m, chance) <= ln_pfa;
+                (m, ok, r)
+            })
+            .max_by_key(|&(m, ok, _)| (ok, m))
+            .unwrap_or((0, false, 0))
+    };
     let lo = at.saturating_sub(LEARN_SEARCH);
     let hi = (at + len + LEARN_SEARCH).min(d.len());
-    let score = |o: usize| {
-        turned
-            .iter()
-            .enumerate()
-            .map(|(r, t)| {
-                (
-                    t.iter().zip(&d[o..o + len]).filter(|(a, b)| a == b).count(),
-                    r,
-                )
-            })
-            .max()
-            .unwrap_or((0, 0))
-    };
+    let overlaps = |q: usize| q + len > at && q < at + len;
+    // Every accepted position, then the best ones at least a probe length apart: a chunk
+    // may also match the selection's own symbols shifted (a repeated part such as the
+    // STANAG 4285 sync, or a BPSK probe in a larger constellation matching itself in half
+    // its symbols at any shift) less than a probe length from a true occurrence.
+    let mut cand: Vec<(usize, usize, usize)> = (lo..(hi + 1).saturating_sub(len))
+        .filter(|&q| !overlaps(q))
+        .filter_map(|q| {
+            let (m, ok, r) = score(q);
+            ok.then_some((m, q, r))
+        })
+        .collect();
+    cand.sort_by_key(|&(m, q, _)| (std::cmp::Reverse(m), q));
+    let mut taken = std::collections::BTreeSet::new();
     let mut occ: Vec<(usize, usize)> = Vec::new();
-    let mut o = lo;
-    while o + len <= hi {
-        // Not the selection itself.
-        if o + len > at && o < at + len {
-            o = at + len;
-            continue;
+    for (_, q, r) in cand {
+        if taken
+            .range(q.saturating_sub(len - 1)..q + len)
+            .next()
+            .is_none()
+        {
+            taken.insert(q);
+            occ.push((q, r));
         }
-        let (m, _) = score(o);
-        if m >= need {
-            // The best position within half a probe.
-            let end = (o + len / 2).min(hi - len);
-            let best = (o..=end)
-                .filter(|&q| !(q + len > at && q < at + len))
-                .map(|q| (score(q), q))
-                .max_by_key(|&((m, _), q)| (m, std::cmp::Reverse(q)))
-                .map(|((_, r), q)| (q, r));
-            if let Some((q, r)) = best {
-                occ.push((q, r));
-                o = q + len;
-                continue;
-            }
-        }
-        o += 1;
     }
     if occ.is_empty() {
         return (0, vec![true; len]);
@@ -472,6 +514,25 @@ fn repeated(c: &Constellation, d: &[u32], at: usize, sel: &[u32]) -> (usize, Vec
         })
         .collect();
     (occ.len(), keep)
+}
+
+/// Chernoff bound on `ln P(X ≥ m)` for `X ~ Binomial(n, p)`: `−n·KL(m/n ‖ p)` (0 when `m`
+/// is not above the mean).
+fn ln_binomial_tail(n: usize, m: usize, p: f64) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let q = m as f64 / n as f64;
+    if q <= p {
+        return 0.0;
+    }
+    let a = q * (q / p).ln();
+    let b = if q < 1.0 {
+        (1.0 - q) * ((1.0 - q) / (1.0 - p)).ln()
+    } else {
+        0.0
+    };
+    -(n as f64) * (a + b)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -555,6 +616,7 @@ impl EqTraining {
                     .map(|(k, v)| (k, C64::from_polar(1.0, TAU * f64::from(v) / 8.0)))
                     .collect(),
                 true,
+                false,
             )),
             EqTraining::Probe(id) => {
                 let p = id.symbols();
@@ -568,6 +630,7 @@ impl EqTraining {
                         })
                         .collect(),
                     false,
+                    is_real(c),
                 ))
             }
         }
@@ -588,7 +651,14 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    fn new(name: &'static str, span: usize, known: Vec<(usize, C64)>, conj_too: bool) -> Probe {
+    /// `real`: the data are real (a BPSK constellation), see [`false_alarm_threshold`].
+    fn new(
+        name: &'static str,
+        span: usize,
+        known: Vec<(usize, C64)>,
+        conj_too: bool,
+        real: bool,
+    ) -> Probe {
         let mut chunks = Vec::new();
         let mut a = 0;
         for i in 1..=known.len() {
@@ -597,7 +667,7 @@ impl Probe {
                 a = i;
             }
         }
-        let threshold = false_alarm_threshold(known.len(), chunks.len());
+        let threshold = false_alarm_threshold(known.len(), chunks.len(), real);
         Probe {
             name,
             span,
@@ -653,24 +723,39 @@ impl Probe {
     }
 }
 
+/// The constellation's points lie on one line through 0 (BPSK): its data are real.
+fn is_real(c: &Constellation) -> bool {
+    let p = c.points();
+    let Some(&p0) = p.iter().find(|v| v.norm_sqr() > 0.0) else {
+        return false;
+    };
+    p.iter()
+        .all(|v| (v * p0.conj()).im.abs() <= 1e-4 * v.norm() * p0.norm())
+}
+
 /// The detection threshold of `ρ` for `n` known symbols in `k` chunks: by Cauchy–Schwarz
-/// `ρ ≥ t` on data alone needs `Σ_s |C_s|²/n_s ≥ t²·n`, a sum of `k` unit exponentials for
-/// circular data of unit power, so `t = √(x/n)` with the Gamma(k) tail at `x` equal to
-/// [`PROBE_PFA`] bounds the false-alarm probability per position (one chunk: `e^{−t²n}`,
-/// 32 symbols 0.85; S4285, 128 in 6 chunks: 0.53; 112 in 4: 0.53); at least
-/// [`PROBE_THRESHOLD`].
-fn false_alarm_threshold(n: usize, k: usize) -> f64 {
+/// `ρ ≥ t` on data alone needs `Σ_s |C_s|²/n_s ≥ t²·n`, so `t = √(x/n)` with the tail of
+/// that sum at `x` equal to [`PROBE_PFA`] bounds the false-alarm probability per position.
+/// For circular data of unit power the sum is Gamma(k) (one chunk: `e^{−t²n}`; 32 symbols
+/// 0.85; S4285, 128 in 6 chunks: 0.53; 112 in 4: 0.53). For real data (`real`, BPSK) each
+/// term is χ²₁ and the sum χ²_k, a heavier tail (128 symbols in 4 chunks: 0.64 instead of
+/// 0.5; it is conservative for a complex probe on real data). At least [`PROBE_THRESHOLD`].
+fn false_alarm_threshold(n: usize, k: usize, real: bool) -> f64 {
     let k = k.max(1);
     let tail = |x: f64| {
-        let mut term = 1.0;
-        let mut sum = 1.0;
-        for i in 1..k {
-            term *= x / i as f64;
-            sum += term;
+        if real {
+            chi2_tail(k, x)
+        } else {
+            let mut term = 1.0;
+            let mut sum = 1.0;
+            for i in 1..k {
+                term *= x / i as f64;
+                sum += term;
+            }
+            (-x).exp() * sum
         }
-        (-x).exp() * sum
     };
-    let (mut lo, mut hi) = (0.0f64, 500.0f64);
+    let (mut lo, mut hi) = (0.0f64, 1000.0f64);
     for _ in 0..100 {
         let m = 0.5 * (lo + hi);
         if tail(m) > PROBE_PFA {
@@ -680,6 +765,48 @@ fn false_alarm_threshold(n: usize, k: usize) -> f64 {
         }
     }
     (hi / n.max(1) as f64).sqrt().max(PROBE_THRESHOLD)
+}
+
+/// `P(χ²_k ≥ x)`: the regularized upper incomplete gamma `Q(k/2, x/2)`, by
+/// `Q(a + 1, y) = Q(a, y) + yᵃe^{−y}/Γ(a + 1)` from `Q(1, y) = e^{−y}` or
+/// `Q(1/2, y) = erfc(√y)`.
+fn chi2_tail(k: usize, x: f64) -> f64 {
+    let y = 0.5 * x.max(0.0);
+    let (mut a, mut q, mut term) = if k.is_multiple_of(2) {
+        // term = y^a e^{−y} / Γ(a + 1) at a = 1.
+        (1.0, (-y).exp(), y * (-y).exp())
+    } else {
+        (
+            0.5,
+            erfc(y.sqrt()),
+            y.sqrt() * (-y).exp() / (0.5 * std::f64::consts::PI.sqrt()),
+        )
+    };
+    while a + 0.5 < 0.5 * k as f64 {
+        q += term;
+        a += 1.0;
+        term *= y / a;
+    }
+    q.min(1.0)
+}
+
+/// Complementary error function (Numerical Recipes' Chebyshev fit, relative error below
+/// 1.2·10⁻⁷).
+fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let r = t
+        * (-z * z - 1.265_512_23
+            + t * (1.000_023_68
+                + t * (0.374_091_96
+                    + t * (0.096_784_18
+                        + t * (-0.186_288_06
+                            + t * (0.278_868_07
+                                + t * (-1.135_203_98
+                                    + t * (1.488_515_87
+                                        + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
+            .exp();
+    if x >= 0.0 { r } else { 2.0 - r }
 }
 
 /// [`Probe::correlate`]: `ρ` and the share of the known symbols in chunks that agree on
@@ -882,7 +1009,7 @@ impl ProbeTrainer {
                     }
                 }
                 let (r, conj) = best;
-                if r.rho >= self.probe.threshold
+                if r.rho > self.probe.threshold
                     && r.agree >= PROBE_AGREE
                     && self.cand.is_none_or(|c| r.rho > c.rho)
                 {
@@ -1133,8 +1260,29 @@ mod tests {
             32,
             (0..32).map(|k| (k, C64::new(1.0, 0.0))).collect(),
             false,
+            false,
         );
         assert!(short.threshold() > 0.84, "{}", short.threshold());
+        // Real data (BPSK): χ²_k tails, heavier than the circular Gamma(k).
+        assert!((chi2_tail(1, 3.841_459) - 0.05).abs() < 1e-6);
+        assert!((chi2_tail(2, 10.0) - (-5.0f64).exp()).abs() < 1e-12);
+        assert!((chi2_tail(3, 7.814_728) - 0.05).abs() < 1e-6);
+        assert!((chi2_tail(4, 9.487_729) - 0.05).abs() < 1e-6);
+        let b = Constellation::new(ConstellationKind::Psk, 2);
+        assert!(is_real(&b) && !is_real(&Constellation::new(ConstellationKind::Psk, 4)));
+        let known: Vec<(usize, C64)> = (0..128).map(|k| (k, C64::new(1.0, 0.0))).collect();
+        let real = Probe::new("t", 128, known.clone(), false, true);
+        let circ = Probe::new("t", 128, known, false, false);
+        assert!(
+            (real.threshold() - 0.642).abs() < 0.005,
+            "{}",
+            real.threshold()
+        );
+        assert!(
+            (circ.threshold() - PROBE_THRESHOLD).abs() < 0.02,
+            "{}",
+            circ.threshold()
+        );
         // S4285 needs PSK-8.
         let q = Constellation::new(ConstellationKind::Psk, 4);
         assert!(EqTraining::S4285.probe(&q).is_none());
@@ -1290,5 +1438,21 @@ mod tests {
         let q = ProbeSymbols::new(&inner).unwrap();
         let (q2, db) = q.clone().normalized();
         assert!(db.is_none() && q2 == q);
+        // A probe without power is refused, also when its values underflow f32 (1e-50) or
+        // only their squares would (1e-25: kept, power taken in f64, scaled to unit).
+        let zero = vec![Some(Complex32::new(0.0, 0.0)); 40];
+        assert_eq!(
+            ProbeSymbols::new(&zero).unwrap_err(),
+            "the probe has no power"
+        );
+        let j = |v: &str| format!("{{\"symbols\": [{}]}}", vec![v; 40].join(", "));
+        let e = serde_json::from_str::<ProbeSymbols>(&j("[1e-50, 0]")).unwrap_err();
+        assert!(e.to_string().contains("the probe has no power"), "{e}");
+        let tiny = serde_json::from_str::<ProbeSymbols>(&j("[1e-25, -1e-25]")).unwrap();
+        let (t, db) = tiny.normalized();
+        assert!((db.unwrap() + 497.0).abs() < 0.1, "{db:?}");
+        assert!((t.get(0).unwrap().norm() - 1.0).abs() < 1e-5);
+        let sub = serde_json::from_str::<ProbeSymbols>(&j("[1e-40, 0]")).unwrap();
+        assert!((sub.normalized().0.get(0).unwrap().re - 1.0).abs() < 1e-3);
     }
 }

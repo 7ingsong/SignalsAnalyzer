@@ -293,8 +293,10 @@ fn learned_qpsk_and_bpsk_probes() {
         assert!(!l.noisy && l.repeats >= 20, "{l:?}");
         assert!(l.probe.known() >= 58, "{l:?}");
         assert!(pr.hits >= 37 && pr.trained == pr.hits, "{pr:?}");
+        // Blind LMS starts early here (313); with the real-data threshold of a 60-symbol
+        // BPSK probe (ρ > 0.88) the first hit may come only after it: never later.
         let lt = et.lms_from.unwrap();
-        assert!(lt < 1000 && eb.lms_from.is_none_or(|b| lt < b), "{lt}");
+        assert!(lt < 1000 && eb.lms_from.is_none_or(|b| lt <= b), "{lt}");
         assert!(mt > mb, "{mt} vs {mb}");
         assert!(et.mer_after_db > eb.mer_after_db - 0.3);
         // Every hit lies on a frame (256 symbols apart from the first).

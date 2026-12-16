@@ -1985,6 +1985,12 @@ fn run_demod(a: &DemodArgs, out: &mut impl Write) -> Result<()> {
                     ""
                 }
             );
+            if l.repeats == 0 {
+                eprintln!(
+                    "warning: --learn-probe: the selection is not repeated in the record: \
+                     training only where it occurs"
+                );
+            }
             if let Some(path) = &a.save_probe {
                 if sa_io::same_file(path, &a.file) {
                     bail!("refusing to overwrite the source file {}", a.file.display());

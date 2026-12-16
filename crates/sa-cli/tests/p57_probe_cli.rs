@@ -158,6 +158,29 @@ fn probe_not_found_warns() {
         "{e}"
     );
     assert!(t.contains("Probe STANAG 4285 not found"), "{t}");
+    // Learning from data that never repeats: kept whole, with a warning.
+    let (_, e) = ok(&[
+        "demod",
+        "psk",
+        f,
+        "--fc",
+        "1800",
+        "--br",
+        "2400",
+        "--n-ary",
+        "8",
+        "--eq",
+        "--learn-probe",
+        "1.50:1.53",
+    ]);
+    assert!(e.contains("found 0 more times"), "{e}");
+    assert!(
+        e.contains(
+            "warning: --learn-probe: the selection is not repeated in the record: training \
+             only where it occurs"
+        ),
+        "{e}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

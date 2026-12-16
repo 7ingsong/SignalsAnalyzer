@@ -553,19 +553,20 @@ fn qpsk_and_bpsk_probe_rotations() {
     }
 }
 
-/// P-58: a learned BPSK probe on random BPSK data (10⁶ positions, 64- and 224-symbol
-/// probes): no hit. (A 128-symbol probe, threshold at the 0.5 floor, gave one false hit at
-/// ρ = 0.5 in 5·10⁶ BPSK positions — the Gamma(k) bound assumes circular data; reported,
-/// not asserted here.)
+/// P-58: a learned BPSK probe on random BPSK data (10⁶ positions, 64-, 128- and 224-symbol
+/// probes): no hit. The threshold is the real-data (χ²_k) one: with the circular Gamma(k)
+/// bound a 128-symbol probe sat at the 0.5 floor and gave a false hit at ρ = 0.5 in 5·10⁶
+/// BPSK positions; now 0.64 (64 symbols 0.85, 224 0.52).
 #[test]
 fn bpsk_probe_on_random_bpsk_data_gives_no_hit() {
     let c = Constellation::new(ConstellationKind::Psk, 2);
     let mut r = rng(59);
     let data: Vec<C64> = (0..1_000_000).map(|_| unit(&mut r, 2)).collect();
-    for n in [64usize, 224] {
+    for n in [64usize, 128, 224] {
         let pts: Vec<C64> = (0..n).map(|_| unit(&mut r, 2)).collect();
         let t = learned(&pts);
         let rep = trainer_report(t, &c, &data, &|_| true);
+        assert!(rep.threshold > PROBE_THRESHOLD, "{n}: {}", rep.threshold);
         eprintln!(
             "BPSK probe of {n} on 10⁶ BPSK symbols: threshold {:.3}, {} hits, ρ {:?}",
             rep.threshold,
@@ -573,5 +574,28 @@ fn bpsk_probe_on_random_bpsk_data_gives_no_hit() {
             rep.hit_list.iter().map(|h| h.rho).collect::<Vec<_>>()
         );
         assert_eq!(rep.hits, 0, "{n}: {rep:?}");
+    }
+}
+
+/// P-59: a selection of a whole STANAG 4285 frame (224 symbols: the span, or 256: the
+/// frame), about half of it data, is found again by its sync and probes; the data are
+/// dropped, the 128 known symbols kept, and the learned probe is found in the other frames.
+#[test]
+fn learn_a_whole_s4285_frame() {
+    let idx = s4285_frames(48 * 256, 7);
+    let s = record(&psk8(&idx), 0.0, 22.0, true);
+    let r = demod(&s, &params(EqTraining::S4285));
+    let pr = r.eq.as_ref().unwrap().probe.clone().unwrap();
+    let h = pr.hit_list[pr.hit_list.len() - 8].symbol;
+    let sr = s.info.sample_rate;
+    for len in [224, 256] {
+        let sel = (r.sample_of(h, sr), r.sample_of(h + len, sr));
+        let l = ProbeSymbols::learn(&r, sel, sr).unwrap();
+        assert!(l.repeats >= 40, "{len}: {l:?}");
+        assert!((124..=132).contains(&l.probe.known()), "{len}: {l:?}");
+        assert_eq!(l.dropped, len - l.probe.known(), "{len}: {l:?}");
+        let tr = demod(&s, &params(EqTraining::Probe(l.probe)));
+        let p = tr.eq.as_ref().unwrap().probe.clone().unwrap();
+        assert!(p.hits >= 44 && p.trained == p.hits, "{len}: {p:?}");
     }
 }

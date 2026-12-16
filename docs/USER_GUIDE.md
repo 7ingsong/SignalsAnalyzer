@@ -1161,8 +1161,9 @@ instead of waiting for the blind start:
   modem) after a run that covered it, and choose From selection…: the decided symbols of the
   shown result there become the probe (`Learned (N)`; the note under the row gives the count,
   the MER of the selection, yellow when it is noisy, and how often it was found again in the
-  result). Symbols that do not repeat in those other occurrences (data caught at the edges of
-  the selection) are dropped. The window demodulates again with it.
+  result). Symbols that do not repeat in those other occurrences (data caught in the
+  selection, even a whole frame) are dropped; a yellow `not repeated in the record` means
+  the selection was found nowhere else and trains only where it occurs. The window demodulates again with it.
 
 Wherever the probe is found the taps are trained on its known symbols, decision-directed
 between the probes; the rotation of the decisions (45° for 8-PSK, 90° for QAM) is taken from
