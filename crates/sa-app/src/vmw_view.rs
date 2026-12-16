@@ -8,7 +8,8 @@
 //!   markers, V-8) · `WaveForm` (back to WF) · big `TS SS:mmm.uuu.nnn` read-out where a left /
 //!   right click on a digit adds / subtracts one unit of that digit (6.0.5.21) · `Info` (the
 //!   window's one Info flag, shared with WF, U-28) · `More ▾` (our extras: fine regulator,
-//!   straighten by angle, Auto align, Multitone grid… — T-25 on the document, #31);
+//!   straighten by angle, Auto align, Multitone grid… — T-25 on the document, #31), a toggle
+//!   of a panel under the top row that stays open until `More ▴` or its × (V-17, #36);
 //! * the raster with the right scroll bar = shift relative to zero (it moves both colour
 //!   levels) and the bottom scroll bar = navigation in the file; at the right the colour strip
 //!   of the sonogram (V-6, [`crate::color_strip`]): histogram of the raster values, draggable
@@ -18,7 +19,8 @@
 //!   all rows. They are the document's V markers (shared with WaveForm and the sonogram): an
 //!   absolute time `t` is drawn at the column `frac((t − start) / TS)`, where it lies in the
 //!   raster's rows. As in U-13, a marker is grabbed by its ▼ in the band at the top of the
-//!   raster (not by its line); dragging it by `dx` pixels moves it by `dx / width × TS`. A
+//!   raster (not by its line); dragging it by `dx` pixels moves it by `dx / width × TS`;
+//!   between the two ▼ in that band a drag moves both, dT kept (V-18, U-5). A
 //!   left-drag elsewhere sets a new pair, or, with a locked marker, moves the other marker to
 //!   the time under the pointer. Info shows `dT`, `S = 1/dT` and `TSs = 1/TS`. V-15: the
 //!   later marker is drawn relative to the earlier (`pair_columns`): exactly one line
@@ -251,6 +253,8 @@ enum Hover {
     None,
     /// A V marker's ▼ (locked or not).
     V(bool),
+    /// The ▼ band between the two V markers (V-18): a drag moves both.
+    VPair,
     /// The row markers' ▶ band.
     Row(RowHit),
 }
@@ -313,6 +317,15 @@ enum DragKind {
         other_pos: f64,
         grab_dx: f32,
     },
+    /// V-18: both markers grabbed between their ▼ in the top band move by the same amount
+    /// (dT kept): `orig` = their refined positions at the press (samples, in the order of
+    /// the span), `xs0` / `xe0` = the screen x of the earlier / later ▼ of the grabbed pair
+    /// at the press (the copies left and right of the press).
+    MoveBoth {
+        orig: (f64, f64),
+        xs0: f32,
+        xe0: f32,
+    },
     /// A new pair from `orig` (the time under the press, samples).
     NewPair { orig: f64 },
     /// U-13: with a locked marker the pair becomes (locked, the time under the pointer);
@@ -339,6 +352,8 @@ pub struct VmwPanel {
     salt: u64,
     /// `Multitone grid…` was clicked (reported once in [`VmwOut::multitone`]).
     multitone_req: bool,
+    /// The `More` panel is open (V-17): it stays open until `More ▴` or its × is pressed.
+    more_open: bool,
     /// The values shown (a real record is shared, I/Q is converted once in a job).
     x: Option<std::sync::Arc<[f32]>>,
     /// Component of an I/Q record: 0 = I, 2 = |z| (the WF's selection).
@@ -627,6 +642,7 @@ impl VmwPanel {
         let mut p = VmwPanel {
             salt,
             multitone_req: false,
+            more_open: false,
             x: None,
             comp: usize::MAX,
             src_job: None,
@@ -1056,6 +1072,8 @@ impl VmwPanel {
             }
             ("start", Some(s)) => self.start_s = s,
             ("align", _) => self.auto_align(),
+            // V-17: the More panel open (screenshots).
+            ("more", _) => self.more_open = !matches!(v, "0" | "off" | "false"),
             ("palette", _) => match Palette::parse(v).or_else(|| {
                 Palette::ALL
                     .into_iter()
@@ -1228,12 +1246,32 @@ impl VmwPanel {
             if r.changed() {
                 out.info = Some(*info);
             }
-            ui.menu_button("More ▾", |ui| self.more_menu(ui));
-            out.multitone = std::mem::take(&mut self.multitone_req);
+            // V-17: a toggle, not a menu: the panel stays open while the raster is used.
+            let r = ui
+                .selectable_label(
+                    self.more_open,
+                    if self.more_open {
+                        "More ▴"
+                    } else {
+                        "More ▾"
+                    },
+                )
+                .on_hover_text(
+                    "Fine regulator, straighten by angle, Auto align, Multitone grid… in a \
+                     panel under this row; it stays open until closed here or by its ×",
+                );
+            crate::tour::anchor(ui, "vmw:More", r.rect);
+            if r.clicked() {
+                self.more_open = !self.more_open;
+            }
             if self.job.is_some() || self.align_job.is_some() || self.src_job.is_some() {
                 ui.spinner();
             }
         });
+        if self.more_open {
+            ui.horizontal_wrapped(|ui| self.more_panel(ui));
+        }
+        out.multitone = std::mem::take(&mut self.multitone_req);
     }
 
     /// Text of the Y scale combo: the preset `Y scale - N`, or the zoom (V-11).
@@ -1319,14 +1357,21 @@ impl VmwPanel {
         self.bind_check = false;
     }
 
-    /// Our extras without a place in SA's VMW toolbar.
-    fn more_menu(&mut self, ui: &mut egui::Ui) {
+    /// Our extras without a place in SA's VMW toolbar: the `More` panel under the top row
+    /// (V-17), open until `More ▴` or its × is pressed, so the raster stays usable while
+    /// Fine, ◀ ▶ … are tried.
+    fn more_panel(&mut self, ui: &mut egui::Ui) {
+        let r = ui
+            .add(egui::Button::new(RichText::new("×").size(18.0).strong()).frame(false))
+            .on_hover_text("Close the More panel");
+        if crate::tour::anchored(r, "vmw:more_close") {
+            self.more_open = false;
+        }
         ui.horizontal(|ui| {
             ui.label("Fine ±0.1 %");
-            if ui
-                .add(egui::Slider::new(&mut self.fine, -1e-3..=1e-3).show_value(false))
-                .changed()
-            {
+            let r = ui.add(egui::Slider::new(&mut self.fine, -1e-3..=1e-3).show_value(false));
+            crate::tour::anchor(ui, "vmw:fine", r.rect);
+            if r.changed() {
                 self.as_time = false;
             }
         });
@@ -1348,20 +1393,18 @@ impl VmwPanel {
                 800.0
             } / self.xv.1;
             let (k, rp) = (self.step, f64::from(self.row_h()));
-            if ui
+            let r = ui
                 .button("◀")
-                .on_hover_text("Straighten a slant to the left")
-                .clicked()
-            {
+                .on_hover_text("Straighten a slant to the left");
+            if crate::tour::anchored(r, "vmw:straighten_left") {
                 let t = vmw::period_from_angle(self.period(), -self.angle_step, rp, w, k);
                 self.as_time = false;
                 self.set_period(t);
             }
-            if ui
+            let r = ui
                 .button("▶")
-                .on_hover_text("Straighten a slant to the right")
-                .clicked()
-            {
+                .on_hover_text("Straighten a slant to the right");
+            if crate::tour::anchored(r, "vmw:straighten_right") {
                 let t = vmw::period_from_angle(self.period(), self.angle_step, rp, w, k);
                 self.as_time = false;
                 self.set_period(t);
@@ -1385,34 +1428,29 @@ impl VmwPanel {
             .clicked()
         {
             self.full_reset();
-            ui.close();
         }
-        if ui
+        let r = ui
             .add_enabled(
                 self.rmarks.is_some(),
                 egui::Button::new("Clear row markers"),
             )
-            .on_hover_text("Shift + left-drag in the raster sets a new pair")
-            .clicked()
-        {
+            .on_hover_text("Shift + left-drag in the raster sets a new pair");
+        if crate::tour::anchored(r, "vmw:clear_rows") {
             self.rmarks = None;
-            ui.close();
         }
         if self.align_job.is_some() {
             if ui.button("■ Stop auto align").clicked() {
                 self.align_job = None;
                 self.status = None;
             }
-        } else if ui
-            .button("Auto align")
-            .on_hover_text(
+        } else if crate::tour::anchored(
+            ui.button("Auto align").on_hover_text(
                 "Measure the period of the frame structure near TS (autocorrelation of up to \
                  200 rows; a repeating sync word of 5 % of a frame is enough)",
-            )
-            .clicked()
-        {
+            ),
+            "vmw:auto_align",
+        ) {
             self.auto_align();
-            ui.close();
         }
         ui.separator();
         self.multitone_button(ui);
@@ -1424,9 +1462,9 @@ impl VmwPanel {
             "Parallel on/off tones on an orthogonal grid in the V × H selection (no H: the \
              occupied band): T, Br, the activation matrix, the tone histograms",
         );
+        crate::tour::anchor(ui, "vmw:multitone", r.rect);
         if r.clicked() {
             self.multitone_req = true;
-            ui.close();
         }
         r
     }
@@ -2123,6 +2161,76 @@ impl VmwPanel {
             .then_some(RowHit::Between)
     }
 
+    /// V-18 (U-5 of the sonogram and WF): whether `p` lies in the ▼ band at the top of the
+    /// raster strictly between the two V markers (a ▼ itself is checked first by the caller,
+    /// [`Self::hit_marker`]): the later marker at most one line after the earlier one
+    /// (`0 < dT ≤ TS`, so the pair is drawn in one line, V-15) and no locked marker in the
+    /// pair (U-13: a locked marker never moves; as in WF a press there then sets the pair
+    /// (locked, the time under the pointer)). Returns the screen x of the earlier and the
+    /// later ▼ of the pair around `p` (either may lie outside the raster).
+    fn v_between(&self, p: egui::Pos2, rect: egui::Rect, marks: VmwMarkers) -> Option<(f32, f32)> {
+        if p.y < rect.top()
+            || p.y > rect.top() + tri().band()
+            || p.x < rect.left()
+            || p.x > rect.right()
+            || marks.locked_marker().is_some()
+        {
+            return None;
+        }
+        let (a, b) = marks.span?;
+        let ts = self.period();
+        if !(ts > 0.0 && ts.is_finite()) {
+            return None;
+        }
+        let (s, e) = (a.min(b) / self.sr, a.max(b) / self.sr);
+        let d = (e - s) / ts;
+        if !(d > EDGE_EPS && d <= 1.0 + EDGE_EPS) {
+            return None;
+        }
+        let r = (self.line_offset(p.x, rect) - marker_column(s, self.start_s, ts)).rem_euclid(1.0);
+        if !(r > 0.0 && r < d) {
+            return None;
+        }
+        // Points per line of the view (V-11).
+        let wl = f64::from(rect.width()) / self.xv.1;
+        let xs0 = p.x - (r * wl) as f32;
+        Some((xs0, xs0 + (d * wl) as f32))
+    }
+
+    /// Where both V markers dragged between their ▼ land (V-18), in samples, in the order of
+    /// `orig` (their refined positions at the press): moved by the same whole number of
+    /// samples nearest to `shift` (so dT and their sub-sample refinements, U-23, are kept);
+    /// as a single ▼ (V-15) the earlier one moving left stops on the left edge and the later
+    /// one moving right on the right edge (exactly on that edge's column, both moved by the
+    /// same sub-sample amount); the pair stops at the record's ends, dT kept. `xs` = the
+    /// screen x of the earlier / later ▼ at the press, `px` = the pointer's x now.
+    fn move_both_target(
+        &self,
+        d: &MarkDrag,
+        orig: (f64, f64),
+        shift: f64,
+        (xs0, xe0): (f32, f32),
+        px: f32,
+        rect: egui::Rect,
+    ) -> (f64, f64) {
+        let len = self.len as f64;
+        let (a, b) = orig;
+        let (lo, hi) = (a.min(b), a.max(b));
+        let dx = px - d.press_x;
+        let (xs, xe) = (xs0 + dx, xe0 + dx);
+        let delta = if dx < 0.0 && xs0 >= rect.left() - 0.5 && xs <= rect.left() + SNAP_EDGE {
+            self.edge_target(d, lo + shift, xs, None, rect) - lo
+        } else if dx > 0.0 && xe0 <= rect.right() + 0.5 && xe >= rect.right() - SNAP_EDGE {
+            self.edge_target(d, hi + shift, xe, None, rect) - hi
+        } else {
+            shift.round()
+        };
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        // The record's ends: the pair stops there, dT kept.
+        let delta = delta.min(len - hi).max(-lo);
+        (a + delta, b + delta)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn raster_view(
         &mut self,
@@ -2281,6 +2389,11 @@ impl VmwPanel {
             .is_some_and(|d| matches!(d.kind, DragKind::Move { .. }))
         {
             Some(PlotDrag::VMarker)
+        } else if self
+            .mdrag
+            .is_some_and(|d| matches!(d.kind, DragKind::MoveBoth { .. }))
+        {
+            Some(PlotDrag::Pair)
         } else if let Some(d) = self.rdrag {
             Some(match d {
                 RowDrag::Both { .. } => PlotDrag::Pair,
@@ -2300,6 +2413,7 @@ impl VmwPanel {
             resp.hover_pos().map(|_| match hover_marker {
                 Hover::V(true) => PlotHit::Locked,
                 Hover::V(false) => PlotHit::VMarker,
+                Hover::VPair => PlotHit::Pair,
                 Hover::Row(RowHit::One(_)) => PlotHit::HMarker,
                 Hover::Row(RowHit::Between) => PlotHit::Pair,
                 Hover::None => PlotHit::Select,
@@ -2322,7 +2436,8 @@ impl VmwPanel {
             painter.rect_filled(bx, 2.0, Color32::from_black_alpha(170));
             painter.galley(bx.min + egui::vec2(4.0, 2.0), g, Color32::WHITE);
             resp.clone().on_hover_text_at_pointer(
-                "Drag a ▼ at the top: move that V marker; left-drag: new V markers; \
+                "Drag a ▼ at the top: move that V marker, between the two ▼: move both (dT \
+                 kept); left-drag: new V markers; \
                  Shift + left-drag: new row markers (▶ at the left: move them); right-drag \
                  along a slant to align; scroll: rows; pinch / ⌘ + wheel: zoom X; Alt + \
                  wheel: zoom Y",
@@ -2379,7 +2494,15 @@ impl VmwPanel {
         let hover = match resp.hover_pos() {
             Some(p) => match self.hit_marker(p, rect, marks) {
                 Some((_, locked)) => Hover::V(locked),
-                None => self.hit_row_marker(p, rect).map_or(Hover::None, Hover::Row),
+                None => match self.hit_row_marker(p, rect) {
+                    Some(h) => Hover::Row(h),
+                    None if !ui.input(|i| i.modifiers.shift)
+                        && self.v_between(p, rect, marks).is_some() =>
+                    {
+                        Hover::VPair
+                    }
+                    None => Hover::None,
+                },
             },
             None => Hover::None,
         };
@@ -2417,6 +2540,11 @@ impl VmwPanel {
                     };
                     None
                 }
+                // V-18: between the two ▼ in the top band both move (no locked marker).
+                _ if vhit.is_none() && !shift && self.v_between(p, rect, marks).is_some() => self
+                    .v_between(p, rect, marks)
+                    .zip(marks.span)
+                    .map(|((xs0, xe0), orig)| DragKind::MoveBoth { orig, xs0, xe0 }),
                 _ if vhit.is_none() && shift => {
                     self.rdrag = Some(RowDrag::New {
                         orig: self.row_time_at(p.y, rect, dur),
@@ -2475,6 +2603,11 @@ impl VmwPanel {
                     let k = (pos.round().clamp(0.0, self.len as f64)) as usize;
                     out.marker_pos = Some((pos, other_pos));
                     Some((k, other))
+                }
+                DragKind::MoveBoth { orig, xs0, xe0 } => {
+                    let (pa, pb) = self.move_both_target(&d, orig, shift, (xs0, xe0), p.x, rect);
+                    out.marker_pos = Some((pa, pb));
+                    Some((clamp(pa), clamp(pb)))
                 }
                 // A new pair and the pointer's marker are on their samples (no fraction: a
                 // sample that carried a snap's refinement must not pass it on, V-15).
@@ -2551,6 +2684,19 @@ impl VmwPanel {
     /// not a line's end, that edge's column of the nearest line. Elsewhere `raw` on its
     /// sample (a hand move drops a sub-sample refinement, U-23).
     fn move_target(&self, d: &MarkDrag, raw: f64, x: f32, other: f64, rect: egui::Rect) -> f64 {
+        self.edge_target(d, raw, x, Some(other), rect)
+    }
+
+    /// [`Self::move_target`]; `other` = `None` (both markers move, V-18): on the right edge
+    /// too the edge's column of the nearest line (no pair rule, dT is kept by the caller).
+    fn edge_target(
+        &self,
+        d: &MarkDrag,
+        raw: f64,
+        x: f32,
+        other: Option<f64>,
+        rect: egui::Rect,
+    ) -> f64 {
         let len = self.len as f64;
         let ts = d.ts;
         let start = self.start_s;
@@ -2575,12 +2721,13 @@ impl VmwPanel {
             Some(on_column(at_edge(rect.left()), frac(x0)))
         } else if x >= rect.right() - SNAP_EDGE {
             let cr = frac(x0 + xs);
-            Some(if cr == 0.0 {
+            Some(match other {
                 // The end of the other marker's line: drawn on the right edge (pair rule).
-                let n = ((other / self.sr - start) / ts + EDGE_EPS).floor();
-                start + (n + 1.0) * ts
-            } else {
-                on_column(at_edge(rect.right()), cr)
+                Some(other) if cr == 0.0 => {
+                    let n = ((other / self.sr - start) / ts + EDGE_EPS).floor();
+                    start + (n + 1.0) * ts
+                }
+                _ => on_column(at_edge(rect.right()), cr),
             })
         } else {
             None
@@ -3493,6 +3640,9 @@ mod v15_tester_tests;
 
 #[cfg(test)]
 mod v16_tests;
+
+#[cfg(test)]
+mod v17_v18_tests;
 
 #[cfg(test)]
 mod s9t_tester_tests;
