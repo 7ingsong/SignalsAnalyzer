@@ -263,6 +263,7 @@ fn sessions_keep_the_equalizer() {
         enabled: true,
         taps: 21,
         mu: 0.05,
+        ..EqParams::default()
     };
     let st = w.session_state();
     let json = serde_json::to_string(&st).unwrap();
@@ -303,6 +304,7 @@ fn damaged_session_eq_is_sanitized() {
             enabled: true,
             taps,
             mu,
+            ..EqParams::default()
         };
         let st = w.session_state();
         let mut w2 = win();

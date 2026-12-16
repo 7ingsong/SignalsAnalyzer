@@ -280,6 +280,7 @@ fn quality_is_unaffected() {
             enabled: en,
             taps,
             mu,
+            ..EqParams::default()
         };
         w.dirty = true;
         let acts = frame(&mut h, &mut w, &s);
@@ -295,6 +296,7 @@ fn quality_is_unaffected() {
         enabled: true,
         taps: 21,
         mu: 0.1,
+        ..EqParams::default()
     };
     let q_on = pp_quality::compute(&s, &w.sel, &w.quality_params(), &sa_dsp::no_progress).unwrap();
     assert_eq!(q_on.blocks, q_off.blocks);
@@ -391,6 +393,7 @@ fn session_with_damaged_equalizer_values() {
         enabled: true,
         taps: 21,
         mu: 0.05,
+        ..EqParams::default()
     };
     w.params.carrier = 1234.5;
     let st = w.session_state();

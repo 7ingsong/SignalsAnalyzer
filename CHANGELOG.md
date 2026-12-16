@@ -4,6 +4,9 @@ All notable changes to Signals Analyzer. Versions follow [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Added
+- **PhasePlane equalizer: training on a known probe** (P-35 stage 2, P-57…P-60; not in SA). Many HF modems send a known training sequence between their data blocks; a new **Training** row under the equalizer's Taps / μ lets it train on it instead of converging blind. `STANAG 4285` has the standard's 80-symbol sync and three 16-symbol probes per frame built in (8-PSK; checked symbol by symbol on a real record); `From selection…` takes the decided symbols of the shown result inside the V markers (one clean probe, 32…256 symbols) as the probe, so the probe of any modem, e.g. a QAM modem's unpublished BPSK probe, is captured once and reused. Wherever the probe is found (a chunked correlation of the equalizer output, the decisions' 45° / 90° ambiguity resolved from the correlation's phase) the taps are trained in data-aided LMS on its known symbols, decision-directed between the probes. On a STANAG-4285-like signal through a three-path channel at 15…25 dB the equalizer settles within 4…8 blocks of 256 symbols instead of 16…27, and symbols 1024…4096 are 2.0…5.4 dB better; on the real STANAG 4285 record the probe is found in every frame and the MER rises by 1.0…1.3 dB. The read-out shows the hits and the MER on the probe; a probe that is never found leaves the run exactly blind with the warning `Probe … not found: blind equalizer (CMA → LMS)`. Sessions keep the training (learned symbols included). `sa demod --eq --probe s4285|FILE`, `--learn-probe A:B` and `--save-probe FILE`; JSON `equalizer.probe`, `learned_probe`; screenshot mode `--demod eq_training=s4285`.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added

@@ -2481,6 +2481,13 @@ impl SaApp {
                         w.params.eq.mu = m.min(sa_analysis::phaseplane::equalizer::EQ_MU_MAX);
                     }
                 }
+                // P-57: the equalizer's training (none, s4285).
+                "eq_training" => {
+                    w.params.eq.training = match v.to_ascii_lowercase().as_str() {
+                        "s4285" | "stanag4285" => sa_analysis::phaseplane::EqTraining::S4285,
+                        _ => sa_analysis::phaseplane::EqTraining::None,
+                    }
+                }
                 "offset" => {
                     w.params.offset = match v.as_str() {
                         "on" => sa_analysis::phaseplane::OffsetMode::On,

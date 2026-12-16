@@ -154,6 +154,7 @@ pub fn with_eq(mut p: DemodParams, taps: u32, mu: f64) -> DemodParams {
         enabled: true,
         taps,
         mu,
+        ..EqParams::default()
     };
     p
 }

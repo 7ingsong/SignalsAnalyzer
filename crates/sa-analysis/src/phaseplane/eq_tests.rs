@@ -521,6 +521,7 @@ fn old_params_load_with_the_equalizer_off() {
             enabled: true,
             taps: 21,
             mu: 0.05,
+            ..EqParams::default()
         },
         ..DemodParams::default()
     };

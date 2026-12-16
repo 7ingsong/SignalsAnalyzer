@@ -94,6 +94,7 @@ use sa_dsp::fir::C64;
 use serde::{Deserialize, Serialize};
 
 use super::Constellation;
+use super::probe::{EqTraining, ProbeReport};
 
 /// Fewest taps.
 pub const EQ_TAPS_MIN: u32 = 3;
@@ -188,6 +189,9 @@ pub struct EqParams {
     pub taps: u32,
     /// Step size μ (normalized, (0, [`EQ_MU_MAX`]]).
     pub mu: f64,
+    /// Training on a known probe (P-57…P-60, [`super::probe`]); sessions before it load
+    /// `None` (blind).
+    pub training: EqTraining,
 }
 
 impl Default for EqParams {
@@ -196,6 +200,7 @@ impl Default for EqParams {
             enabled: false,
             taps: EQ_TAPS_DEFAULT,
             mu: EQ_MU_DEFAULT,
+            training: EqTraining::None,
         }
     }
 }
@@ -297,6 +302,8 @@ pub struct EqReport {
     pub mer_after_db: f64,
     /// Taps over the run, every few symbols ([`EqReport::at`]).
     pub snapshots: Vec<EqSnapshot>,
+    /// The probe training (P-57…P-60), `None` without training.
+    pub probe: Option<ProbeReport>,
 }
 
 impl EqReport {
@@ -586,6 +593,46 @@ impl Equalizer {
     /// Mutable newest entry (to record its timing error after the clock loop).
     pub(crate) fn newest_mut(&mut self) -> Option<&mut EqTap> {
         self.line.front_mut()
+    }
+
+    /// The strobes of the delay line (index 0 the newest) into `out`.
+    pub(crate) fn line_x(&self, out: &mut Vec<C64>) {
+        out.clear();
+        out.extend(self.line.iter().map(|t| t.x));
+    }
+
+    /// Data-aided normalized LMS step on a known symbol (probe training, P-58): the delay
+    /// line `x` that made an output, the derotation `rot` it had and the reference `a` (in
+    /// the derotated domain). Returns `true` on divergence (taps reset as in [`Self::adapt`]).
+    pub(crate) fn train(&mut self, x: &[C64], rot: C64, a: C64, mu: f64) -> bool {
+        let y: C64 = self.w.iter().zip(x).map(|(w, x)| w * x).sum();
+        let p: f64 = x.iter().map(|v| v.norm_sqr()).sum();
+        let e = (y * rot - a) * rot.conj();
+        let step = mu / (p + 1e-9);
+        let mut energy = 0.0;
+        for (w, v) in self.w.iter_mut().zip(x) {
+            *w -= e * v.conj() * step;
+            energy += w.norm_sqr();
+        }
+        if !(y.re.is_finite() && y.im.is_finite())
+            || !energy.is_finite()
+            || energy > EQ_MAX_TAP_ENERGY
+        {
+            self.resets += 1;
+            self.restart();
+            return true;
+        }
+        false
+    }
+
+    /// After a probe training: decision-directed LMS from here (the gear of a new LMS
+    /// phase, the running MER kept).
+    pub(crate) fn force_lms(&mut self) {
+        if self.mode != EqMode::Lms {
+            self.mode = EqMode::Lms;
+            self.in_mode = 0;
+            self.saved = None;
+        }
     }
 
     /// Outputs `(y, y_w)`: the filtered strobes and the filtered half-symbol samples.

@@ -304,6 +304,24 @@ keeps the trained taps unchanged). On an HF record the channel changes within se
 a short good stretch (as the app does on its upper graph's window, e.g. `--t 205:207` or
 `start=205 training=4600`) and let the tracking follow the channel over the rest.
 
+`--eq` switches on the PhasePlane's adaptive equalizer (not in SA; `--eq-taps N`, odd 3…63,
+default 11; `--eq-mu X`, default 0.02): blind CMA, then decision-directed LMS. `--probe s4285`
+trains it on the STANAG 4285 sync and probes (PSK n-Ary 8), `--probe FILE` on a probe
+`{"symbols": [[re, im], null, …]}` (points of the unit-power constellation, `null` unknown);
+`--learn-probe A:B` takes the decided symbols of A:B seconds of a first demodulation as the
+probe (one clean probe, 32…256 symbols) and demodulates again trained on it, `--save-probe
+FILE` writes it for `--probe FILE`. Where the probe is found the taps are trained on its known
+symbols (the 45° / 90° ambiguity of the decisions taken from the correlation's phase),
+decision-directed between the probes; the output adds `Probe …: N hits (M trained), MER on
+the probe x dB`, or `warning: Probe … not found: blind equalizer (CMA → LMS)` (the run is then
+exactly the blind one). JSON: `equalizer.probe`, `learned_probe`.
+
+```sh
+sa demod psk s4285.wav --fc 1800 --br 2400 --n-ary 8 --rrc 0.35 --eq --probe s4285
+sa demod qam m.wav --fc 1800 --br 2400 --qam 32 --eq --learn-probe 12.40:12.44 --save-probe p.json
+sa demod qam m.wav --fc 1800 --br 2400 --qam 32 --eq --probe p.json --t 0:60
+```
+
 `sa pp-quality` prints the PhasePlane quality curve (P-44): every block of the selection (`--t`,
 default the whole file; about 300 blocks of at least 256 symbols, or `--block-symbols N`) is
 demodulated on its own with the same options as `sa demod psk|qam` (`--fc`, `--br`, `--n-ary`,
