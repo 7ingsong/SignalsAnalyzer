@@ -68,7 +68,7 @@ jobs:
         run: scripts/test.sh ofdm --release
 
   # The slow signal sweeps (crates/*/tests/slow_*.rs), split into parallel jobs so that
-  # none takes much over half an hour. The "rest" group takes every file the others skip,
+  # none takes much over 20-25 minutes. The "rest" group takes every file the others skip,
   # so a new slow_*.rs file always runs somewhere.
   slow:
     name: Slow sweeps (${{ matrix.group }})
@@ -83,9 +83,16 @@ jobs:
           - group: QAM hint, ADP
             only: '^slow_(h4q_|qam_hint|b2_)'
             skip: ''
+          # The auto-classifier (slow_k*.rs: the K goldens and sweeps), in two halves.
+          - group: classifier A
+            only: '^slow_(kt2_|k5t_)'
+            skip: ''
+          - group: classifier B
+            only: '^slow_k'
+            skip: '^slow_(kt2_|k5t_)'
           - group: rest
             only: ''
-            skip: '^slow_(h4b_|h4q_|qam_hint|b2_)'
+            skip: '^slow_(h4b_|h4q_|qam_hint|b2_|k)'
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux system packages

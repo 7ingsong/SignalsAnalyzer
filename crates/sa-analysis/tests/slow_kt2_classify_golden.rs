@@ -482,4 +482,4 @@ fn iq_partly_nan_does_not_panic() {
 }
 
 // The known issues once recorded here (C4FM at 24 kHz a confident QPSK, π/4-DQPSK at 0 dB a
-// confident QAM) are fixed: see `k5_classify_fixes.rs`.
+// confident QAM) are fixed: see `slow_k5_classify_fixes.rs`.

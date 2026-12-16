@@ -1,5 +1,5 @@
 //! Tester, K-4 sweeps (slow, release: `scripts/test.sh slow`): the "never confidently wrong"
-//! goldens of `k4t_golden.rs` over full setup matrices — RRC PSK-2/4/8 at the standard HF
+//! goldens of `slow_k4t_golden.rs` over full setup matrices — RRC PSK-2/4/8 at the standard HF
 //! carriers and rates (fc 1800 / 1500 Hz, Br 1200 / 2400, sr 8000 / 9600 / 11025 / 12000 Hz,
 //! 48 signals), rect PSK at 1200 Bd (24) and rect BPSK at 2400 Bd (4), integer-h MFSK-3/4
 //! (16), biased-data FSK-2 (9), FSK-2 through an echo / tilt (12) and rect OQPSK (8).

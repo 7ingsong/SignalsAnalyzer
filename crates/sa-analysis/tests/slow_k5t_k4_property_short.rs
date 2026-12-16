@@ -1,4 +1,4 @@
-//! Tester, K-4 property sweep (short, fast suite): 16 random PSK / QAM / OQPSK / π/4-DQPSK /
+//! Tester, K-4 property sweep (short, slow suite): 16 random PSK / QAM / OQPSK / π/4-DQPSK /
 //! MSK / GMSK / FSK / MFSK signals through random echo / tilt / notch (gain ≤ 0.8) channels
 //! at 0–30 dB. No answer above GUESS_CAP may be a wrong class (for PSK the wrong n-Ary or
 //! π/4 label), and a confident answer's carrier is within 0.03·Br. The long sweep (400
