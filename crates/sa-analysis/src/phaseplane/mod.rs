@@ -4867,3 +4867,5 @@ mod tests {
 
 #[cfg(test)]
 mod eq_tests;
+#[cfg(test)]
+mod pp27c_tester_tests;
