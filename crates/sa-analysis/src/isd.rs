@@ -1002,17 +1002,30 @@ impl IsdSession {
         let max_steps = max_steps.max(1);
         self.mu_cap = f64::INFINITY;
         let mut stall = 0;
+        // A Step is progress only with a new best of the run: MER over the highest so far, or
+        // cost under the lowest of its stage. Against the previous Step alone, the MER of a
+        // poor eye (QAM-16 at ≈ 11 dB through a 3-symbol echo) flickering by ±0.5 dB while
+        // the cost had converged counted as progress every other Step and Auto never stopped.
+        let mut top: Option<(f64, f64, bool)> =
+            self.history.last().map(|h| (h.mer_db, h.cost_db, h.dd));
         for i in 0..max_steps {
             let p = sa_dsp::progress::stage(
                 progress,
                 i as f32 / max_steps as f32,
                 (i + 1) as f32 / max_steps as f32,
             );
-            let prev = self.history.last().copied();
             let st = self.step_inner(&p)?.step;
             self.history.push(st);
-            let better = prev.is_none_or(|p| {
-                st.dd != p.dd || st.mer_db > p.mer_db + 0.05 || st.cost_db < p.cost_db - 0.05
+            let better = top.is_none_or(|(mer, cost, dd)| {
+                st.dd != dd || st.mer_db > mer + 0.05 || st.cost_db < cost - 0.05
+            });
+            top = Some(match top {
+                // A new stage: its cost is on another scale.
+                Some((mer, cost, dd)) if dd == st.dd => {
+                    (mer.max(st.mer_db), cost.min(st.cost_db), dd)
+                }
+                Some((mer, _, _)) => (mer.max(st.mer_db), st.cost_db, st.dd),
+                None => (st.mer_db, st.cost_db, st.dd),
             });
             stall = if better || self.warmup > 0 {
                 0
