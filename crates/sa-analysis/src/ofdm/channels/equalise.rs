@@ -308,7 +308,8 @@ fn gains(v: &[C64], used: &[bool], reference: EqReference, half: Option<usize>) 
 
 /// Three decision-directed passes on the gains `g` (see the module docs): over ±`half`
 /// symbols (symbol k left out) every term brought to symbol k's orientation, the nearest
-/// multiple of 2π/M of `arg(g_k/g_j)`; `None`: one gain over all values.
+/// multiple of 2π/M of `arg(g_k/g_j)` (from the slips counted along the record: O(n));
+/// `None`: one gain over all values.
 fn dd_passes(v: &[C64], used: &[bool], reference: EqReference, half: Option<usize>, g: &mut [C64]) {
     let n = v.len();
     let zero = C64::new(0.0, 0.0);
@@ -325,17 +326,26 @@ fn dd_passes(v: &[C64], used: &[bool], reference: EqReference, half: Option<usiz
         }
         match half {
             Some(h) => {
-                let old = g.to_vec();
+                // Slips counted along the record (s_k − s_j is the multiple of 2π/M nearest
+                // to arg(g_k/g_j) while the true gain turns less than π/M between them):
+                // every term in one slip-free frame, O(n) window sums, back to k's frame.
+                let mut slip = 0.0f64;
+                let rot: Vec<C64> = (0..n)
+                    .map(|k| {
+                        if k > 0 && g[k].norm() > 0.0 && g[k - 1].norm() > 0.0 {
+                            slip += ((g[k] / g[k - 1]).arg() / step).round();
+                        }
+                        C64::from_polar(1.0, slip * step)
+                    })
+                    .collect();
+                let numc: Vec<C64> = num.iter().zip(&rot).map(|(x, r)| x * r.conj()).collect();
+                let denc: Vec<C64> = den.iter().map(|&d| C64::new(d, 0.0)).collect();
+                let (sn, sd) = (window_sums(&numc, h), window_sums(&denc, h));
                 for k in 0..n {
-                    let (a, b) = (k.saturating_sub(h), (k + h + 1).min(n));
-                    let (mut sn, mut sd) = (zero, 0.0f64);
-                    for j in (a..b).filter(|&j| j != k && den[j] > 0.0) {
-                        let turn = ((old[k] / old[j]).arg() / step).round() * step;
-                        sn += num[j] * C64::from_polar(1.0, turn);
-                        sd += den[j];
-                    }
-                    if sd > 0.0 && sn.norm() > 0.0 {
-                        g[k] = sn / sd;
+                    let d = sd[k].re - den[k];
+                    let x = (sn[k] - numc[k]) * rot[k];
+                    if d > 0.0 && x.norm() > 0.0 {
+                        g[k] = x / d;
                     }
                 }
             }
@@ -563,7 +573,15 @@ impl ChannelAnalysis {
     /// bin.
     pub fn equalised_channel(&self, b: i64) -> Option<Arc<EqualisedChannel>> {
         self.value(0, b)?;
-        if let Some(q) = self.eq_cache.channels.lock().ok()?.get(&b) {
+        // A panic elsewhere while holding the lock leaves consistent entries (inserted
+        // whole): recover the map from a poisoned lock.
+        let map = || {
+            self.eq_cache
+                .channels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(q) = map().get(&b) {
             return q.clone();
         }
         // Computed outside the lock (it may need the shared parts first).
@@ -571,7 +589,7 @@ impl ChannelAnalysis {
             self.eq_cache.gain_runs.fetch_add(1, Ordering::Relaxed);
             Arc::new(self.equalised_with(b, r, Some(EQ_HALF), None))
         });
-        self.eq_cache.channels.lock().ok()?.insert(b, q.clone());
+        map().insert(b, q.clone());
         q
     }
 

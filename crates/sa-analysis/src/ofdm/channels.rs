@@ -1237,6 +1237,13 @@ pub struct PilotSync {
 }
 
 /// Result of [`analyze_channels`].
+///
+/// The O-42 blind and equalisation queries ([`ChannelAnalysis::blind_m`],
+/// [`ChannelAnalysis::blind_correct`], [`ChannelAnalysis::equalised_channel`],
+/// [`ChannelAnalysis::channel_evm`], [`ChannelAnalysis::prepare_equalisation`]…) keep what
+/// they compute in the analysis. Do not change its fields after such a query (the kept
+/// results would no longer match): clone it and change the clone, which starts with nothing
+/// kept.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChannelAnalysis {
     /// Parameters used.

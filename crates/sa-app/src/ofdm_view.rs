@@ -1084,6 +1084,7 @@ impl OfdmWin {
             // the reference constellations), here rather than on the UI thread; kept in the
             // result, so stepping First / Last only sums kept points.
             if let Ok(a) = &r {
+                ctx.check()?;
                 a.prepare_equalisation();
             }
             job_value(r.map(Arc::new))
