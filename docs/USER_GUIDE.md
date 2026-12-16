@@ -1589,7 +1589,11 @@ tabs:
     signal with pilots: −37 dB). The status line reads `Auto (blind, M = 4): …`. Without
     pilots **Sync to pilot** on a data channel does the same from that channel alone (offset
     only; `Synced (blind, M = 4)`). Nothing is corrected when the data's M-th power is not
-    coherent (no identified PSK / QAM, or too noisy).
+    coherent: no identified PSK / QAM, too noisy, or a residual offset beyond what blind Auto
+    covers — in practice about ±Br/(12·M) (on 66.7 Bd 16-QAM about ±1…1.5 Hz; ADP's offset is
+    far better): run Find CT / ADP again or correct the offset coarsely first. For a model-B
+    signal LS is not corrected blind (the known 2π·K·b turn per symbol absorbs a timing
+    drift).
   * **Equalised** (check box next to Each / Start+; not in SA): the absolute box shows every
     value divided by a running gain of its channel — the phase from the pilot track, or
     without pilots from the data channels' M-th power per block (the blind track), then

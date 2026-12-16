@@ -7,17 +7,23 @@
 //! ω the residual frequency offset of the virtual shift (rad per symbol at bin 0) and β the
 //! timing drift (an LS error ε turns bin b by `2π·b·ε/LU` per symbol). Steps:
 //!
-//! 1. a coarse common rotation from the lag-2 products of the M-th powers (unambiguous for
-//!    `|Δ| < Br/(4M)`; ADP's offset is far better);
-//! 2. blocks of symbols: per bin the sum of the derotated M-th powers, the block-to-block
-//!    increments of their common phase accumulated (unwrapped);
-//! 3. three times: per bin a reference over the whole record, per block the common phase of
-//!    the residuals against it (the per-block track, unwrapped), and the slope over the bins
-//!    from every bin's own residual rotation (lag products of the blocks, the lag growing from
-//!    one block to half the record);
-//! 4. lines over the block centres give ω and β ([`ChannelAnalysis::blind_correct`]); the
-//!    track itself, smoothed by local lines over ±32 symbols, is the phase reference of the
+//! 1. the common rotation and its slope over the bins over the whole record at once, by
+//!    maximum likelihood (every bin's power spectrum shifted by the slope and summed over the
+//!    bins, searched over all rotations and slopes within twice the blind LS bound, refined on
+//!    the exact power; no block-to-block unwrapping, so no 2π slip, and the slope does not
+//!    alias, even for 64-QAM's weak 4th power);
+//! 2. twice, in blocks of symbols: per bin a reference over the whole record, per block the
+//!    common phase of the residuals against it (the per-block track, unwrapped about step 1);
+//! 3. a line over the block centres gives ω (a phase wander common to the channels keeps the
+//!    record's mean rotation), step 1 gives β ([`ChannelAnalysis::blind_correct`]); the track
+//!    itself, smoothed by local lines over ±32 symbols, is the phase reference of the
 //!    Equalised display without pilots (a wander common to the channels).
+//!
+//! In practice the residual offset must be within about ±Br/(12·M) (66.7 Bd 16-QAM: about
+//! ±1…1.5 Hz): beyond it the M-th power no longer adds up over the blocks of 8 symbols of
+//! the noise guard ([`ChannelAnalysis::blind_excess`]) and blind Auto refuses. For model B
+//! the known turn 2π·K·b per symbol is computed from the LS in use and absorbs a timing
+//! drift, so LS is not corrected blind there.
 //!
 //! The rotation puts the data's M-th power axis at the phase origin's symbol (O-41:
 //! [`ChannelAnalysis::first_symbol`]) on its canonical angle (QAM / QPSK: `arg = π`, the grid
@@ -31,6 +37,8 @@ use std::f64::consts::{PI, TAU};
 
 use sa_dsp::fir::C64;
 use serde::Serialize;
+
+use rustfft::FftPlanner;
 
 use super::{ChannelAnalysis, ChannelMod, FormationModel, PilotSync, c64};
 
@@ -95,6 +103,10 @@ struct BlindBlocks {
     sl: Vec<f64>,
     /// Weight of every block (Σ of its residual magnitudes).
     weights: Vec<f64>,
+    /// Common rotation at `bc` over the record (M-domain), rad per symbol.
+    w_c: f64,
+    /// Its slope over the bins (M-domain), rad per bin and symbol.
+    beta: f64,
     /// Standard error of the slope rate (M-domain), rad per bin and symbol.
     slope_sigma: f64,
     /// The M-th powers of the data channels.
@@ -131,6 +143,166 @@ fn interp(centres: &[f64], a: &[f64], s: &[f64], k: f64) -> (f64, f64) {
         a[j - 1] + t * (a[j] - a[j - 1]),
         s[j - 1] + t * (s[j] - s[j - 1]),
     )
+}
+
+/// LS errors (samples per symbol) the slope search of [`blind_line`] covers: twice the
+/// blind bound, so that a drift beyond the bound is seen as one (and refused).
+const BLIND_SEARCH_LS: f64 = 2.0 * BLIND_MAX_LS_STEP;
+
+/// Work budget of the coarse search of [`blind_line`] (bins × frequencies × slopes); beyond
+/// it the coarse search uses a spread subset of the bins (the refinement uses all).
+const BLIND_SEARCH_BUDGET: f64 = 3e7;
+
+/// `Σ_i |Σ_k r_ik·e^{−i(ω + γ·x_i)·k}|²`: the power of the rows' M-th powers derotated by the
+/// common rotation ω and the slope γ over the bins (`x` about the centre bin).
+fn line_power(rows: &[Vec<C64>], x: &[f64], w: f64, g: f64) -> f64 {
+    rows.iter()
+        .zip(x)
+        .map(|(r, xi)| {
+            let step = C64::from_polar(1.0, -(w + g * xi));
+            let mut ph = C64::new(1.0, 0.0);
+            let mut s = C64::new(0.0, 0.0);
+            for (k, v) in r.iter().enumerate() {
+                s += v * ph;
+                ph *= step;
+                if k % 256 == 255 {
+                    ph /= ph.norm();
+                }
+            }
+            s.norm_sqr()
+        })
+        .sum()
+}
+
+/// One parabolic step of a maximum search of `f` around `x` with spacing `h`.
+fn parabolic(f: impl Fn(f64) -> f64, x: f64, h: f64) -> f64 {
+    let (f0, f1, f2) = (f(x - h), f(x), f(x + h));
+    let den = f0 - 2.0 * f1 + f2;
+    if den < 0.0 {
+        x + (0.5 * (f0 - f2) / den * h).clamp(-h, h)
+    } else if f0 > f1 && f0 >= f2 {
+        x - h
+    } else if f2 > f1 {
+        x + h
+    } else {
+        x
+    }
+}
+
+/// The common rotation ω (at the centre bin) and its slope γ over the bins of the M-th
+/// power rows (M-domain, rad per symbol and rad per bin and symbol), by maximum likelihood
+/// over the whole record: every bin's power spectrum, shifted by `γ·x_i` and summed over
+/// the bins (each bin keeps its own constant phase), searched over all ω (an FFT; ambiguous
+/// beyond |ω| = π, the offset ±Br/(2M)) and γ within ±[`BLIND_SEARCH_LS`] (`LU` samples per
+/// symbol), then refined by parabolic steps on the exact power. Returns `(ω, γ, σ_γ)`, σ_γ
+/// from the bins' Cramér–Rao bounds (`var ω_i = 6σ_i²/(A_i²·n³)`) through the weighted line
+/// over the bins. `None` without values.
+fn blind_line(
+    rows: &[Vec<C64>],
+    x: &[f64],
+    m: u32,
+    lu: f64,
+    slope_ok: bool,
+) -> Option<(f64, f64, f64)> {
+    let n = rows.first()?.len();
+    if n < 2 {
+        return None;
+    }
+    let len = (2 * n).next_power_of_two();
+    let maxx = x.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    // Slope grid: a step turns the outer bins by π/2 over the record.
+    let (gn, gstep) = if slope_ok && maxx > 0.0 {
+        let gmax = f64::from(m) * TAU * BLIND_SEARCH_LS / lu;
+        let st = PI / (2.0 * maxx * n as f64);
+        ((gmax / st).ceil() as i64, st)
+    } else {
+        (0, 0.0)
+    };
+    let per_bin = len as f64 * (2 * gn + 1) as f64;
+    let take = ((BLIND_SEARCH_BUDGET / per_bin) as usize).clamp(rows.len().min(2), rows.len());
+    let pick: Vec<usize> = if take >= rows.len() {
+        (0..rows.len()).collect()
+    } else {
+        let mut v: Vec<usize> = (0..take)
+            .map(|j| (j * (rows.len() - 1)) / (take - 1).max(1))
+            .collect();
+        v.dedup();
+        v
+    };
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(len);
+    let spectra: Vec<Vec<f64>> = pick
+        .iter()
+        .map(|&i| {
+            let mut buf: Vec<C64> = rows[i].clone();
+            buf.resize(len, C64::new(0.0, 0.0));
+            fft.process(&mut buf);
+            buf.iter().map(|v| v.norm_sqr()).collect()
+        })
+        .collect();
+    let (mut best, mut bw, mut bg) = (-1.0f64, 0.0f64, 0.0f64);
+    let mut acc = vec![0.0f64; len];
+    for gi in -gn..=gn {
+        let g = gi as f64 * gstep;
+        acc.iter_mut().for_each(|v| *v = 0.0);
+        for (sp, &i) in spectra.iter().zip(&pick) {
+            // X(ω + γ·x_i) sits at index f + γ·x_i·len/2π.
+            let sh = (g * x[i] * len as f64 / TAU).round() as i64;
+            let sh = sh.rem_euclid(len as i64) as usize;
+            for (f, v) in acc.iter_mut().enumerate() {
+                *v += sp[(f + sh) % len];
+            }
+        }
+        for (f, &v) in acc.iter().enumerate() {
+            if v > best {
+                best = v;
+                bw = super::super::wrap(TAU * f as f64 / len as f64, TAU);
+                bg = g;
+            }
+        }
+    }
+    // Refinement on the exact power over all bins.
+    let (mut hw, mut hg) = (TAU / len as f64, gstep);
+    for _ in 0..10 {
+        bw = parabolic(|w| line_power(rows, x, w, bg), bw, hw);
+        if gn > 0 {
+            bg = parabolic(|g| line_power(rows, x, bw, g), bg, hg);
+        }
+        hw *= 0.5;
+        hg *= 0.5;
+    }
+    if gn == 0 {
+        return Some((bw, 0.0, f64::INFINITY));
+    }
+    // σ_γ from every bin's frequency precision.
+    let pts: Vec<(f64, f64)> = rows
+        .iter()
+        .zip(x)
+        .filter_map(|(r, xi)| {
+            let w = bw + bg * xi;
+            let s: C64 = r
+                .iter()
+                .enumerate()
+                .map(|(k, v)| v * C64::from_polar(1.0, -w * k as f64))
+                .sum();
+            let cnt = r.iter().filter(|v| v.norm() > 0.0).count() as f64;
+            if cnt < 2.0 {
+                return None;
+            }
+            let amp = s.norm() / cnt;
+            let pw = r.iter().map(|v| v.norm_sqr()).sum::<f64>() / cnt;
+            let var = 6.0 * (pw - amp * amp).max(1e-12 * pw) / (amp * amp * cnt.powi(3));
+            (amp > 0.0 && var.is_finite()).then_some((*xi, 1.0 / var))
+        })
+        .collect();
+    let sw: f64 = pts.iter().map(|p| p.1).sum();
+    let mx = pts.iter().map(|p| p.0 * p.1).sum::<f64>() / sw.max(1e-300);
+    let sxx: f64 = pts.iter().map(|p| p.1 * (p.0 - mx).powi(2)).sum();
+    let sigma = if sxx > 0.0 {
+        1.0 / sxx.sqrt()
+    } else {
+        f64::INFINITY
+    };
+    Some((bw, bg, sigma))
 }
 
 /// Lowest excess of the block coherence of the M-th power over the 3rd power's (see
@@ -307,7 +479,7 @@ impl ChannelAnalysis {
     }
 
     /// The common phase track of the data channels' M-th powers per block of symbols (see
-    /// the module docs, steps 1…3, without the final lines). `None` with fewer than 32
+    /// the module docs, steps 1 and 2). `None` with fewer than 32
     /// symbols, no data channel, no M, or an M-th power not above noise
     /// ([`ChannelAnalysis::blind_excess`]).
     fn blind_blocks(&self) -> Option<BlindBlocks> {
@@ -338,17 +510,12 @@ impl ChannelAnalysis {
         let centres: Vec<f64> = (0..nb)
             .map(|j| (j * block) as f64 + (block as f64 - 1.0) / 2.0)
             .collect();
-        // 1. Coarse common rotation (M·ω per symbol) from lag-2 products.
-        let mut d = C64::new(0.0, 0.0);
-        for r in &rows {
-            for k in 2..nk {
-                d += r[k] * r[k - 2].conj();
-            }
-        }
-        let w0 = if d.norm() > 0.0 { d.arg() / 2.0 } else { 0.0 };
+        // 1. The common rotation and its slope over the bins (M-domain), over the whole record
+        // at once (no block-to-block unwrapping, so no slip of 2π).
+        let (w_c, beta, slope_sigma) = blind_line(&rows, &bx, m, self.params.lu as f64, slope_ok)?;
         // The track (M-domain): common phase a_j at the centre bin and slope s_j per block.
-        let mut a: Vec<f64> = centres.iter().map(|c| w0 * c).collect();
-        let mut sl = vec![0.0f64; nb];
+        let mut a: Vec<f64> = centres.iter().map(|c| w_c * c).collect();
+        let mut sl: Vec<f64> = centres.iter().map(|c| beta * c).collect();
         // The rows with the track removed (the track interpolated once per symbol).
         let derotated = |a: &[f64], sl: &[f64]| -> Vec<Vec<C64>> {
             let pq: Vec<(f64, f64)> = (0..nk).map(|k| interp(&centres, a, sl, k as f64)).collect();
@@ -371,68 +538,24 @@ impl ChannelAnalysis {
                 })
                 .collect()
         };
-        // 2. Block-to-block increments of the common phase (the slope over the bins of a
-        // block is far below its noise: it is measured over the record, step 3), accumulated.
-        {
-            let s = block_sums(&derotated(&a, &sl));
-            let mut acc = 0.0f64;
-            for j in 1..nb {
-                let d: C64 = (0..bins.len()).map(|i| s[i][j] * s[i][j - 1].conj()).sum();
-                if d.norm() > 0.0 {
-                    acc += d.arg();
-                }
-                a[j] += acc;
-            }
-        }
-        // 3. Three times: per-bin references over the record; per block the common phase of
-        // the residuals against them (unwrapped); then every bin's own residual rotation (lag
-        // products of the blocks, the lag growing from 1 block to half the record: a timing
-        // drift up to MAX_LS_STEP does not alias, the last pass is precise) fitted over the
-        // bins: the slope (timing drift).
+        // 2. Twice: per-bin references over the record, then per block the common phase of
+        // the residuals against them (unwrapped along the blocks): a wander common to the
+        // channels (fading, a drifting offset) for the Equalised display.
         let mut weights = vec![1.0f64; nb];
-        // Standard error of the slope (last pass), rad per bin and symbol.
-        let mut slope_sigma = f64::INFINITY;
-        for lag in [1, (nb / 4).max(1), (nb / 2).max(1)] {
+        for _ in 0..2 {
             let d = derotated(&a, &sl);
             let s = block_sums(&d);
             let rf: Vec<C64> = d.iter().map(|r| r.iter().sum()).collect();
-            let z: Vec<Vec<C64>> = (0..bins.len())
-                .map(|i| {
-                    let r = rf[i] / rf[i].norm().max(1e-300);
-                    s[i].iter().map(|v| v * r.conj()).collect()
-                })
-                .collect();
             let mut prev = 0.0f64;
-            let mut da = vec![0.0f64; nb];
             for j in 0..nb {
-                let c: C64 = (0..bins.len()).map(|i| z[i][j]).sum();
-                weights[j] = (0..bins.len()).map(|i| z[i][j].norm()).sum();
+                let c: C64 = (0..bins.len())
+                    .map(|i| s[i][j] * (rf[i] / rf[i].norm().max(1e-300)).conj())
+                    .sum();
+                weights[j] = (0..bins.len()).map(|i| s[i][j].norm()).sum();
                 if c.norm() > 0.0 {
-                    let d = prev + super::super::wrap(c.arg() - prev, TAU);
-                    prev = d;
-                    da[j] = d;
+                    prev += super::super::wrap(c.arg() - prev, TAU);
                 }
-                a[j] += da[j];
-            }
-            if slope_ok && nb > lag {
-                let rates: Vec<(f64, f64, f64)> = (0..bins.len())
-                    .filter_map(|i| {
-                        let p: C64 = (lag..nb)
-                            .map(|j| {
-                                z[i][j]
-                                    * z[i][j - lag].conj()
-                                    * C64::from_polar(1.0, -(da[j] - da[j - lag]))
-                            })
-                            .sum();
-                        (p.norm() > 0.0).then(|| (bx[i], p.arg() / (lag * block) as f64, p.norm()))
-                    })
-                    .collect();
-                if let Some((_, db, sb)) = super::super::adp::line_fit_pub(&rates) {
-                    for (v, c) in sl.iter_mut().zip(&centres) {
-                        *v += db * c;
-                    }
-                    slope_sigma = sb;
-                }
+                a[j] += prev;
             }
         }
         if !slope_ok {
@@ -447,6 +570,8 @@ impl ChannelAnalysis {
             a,
             sl,
             weights,
+            w_c,
+            beta,
             slope_sigma,
             rows,
         })
@@ -495,17 +620,18 @@ impl ChannelAnalysis {
         let bb = self.blind_blocks()?;
         let m = bb.m;
         let mf = f64::from(m);
+        // The common rotation: a line through the per-block common phases (unwrapped about
+        // the whole-record estimate, so without slips): a phase wander common to the channels
+        // (fading) leaves the record's mean rotation, where the whole-record maximum may sit
+        // on a sideband of the wander.
         let pa: Vec<(f64, f64, f64)> = (0..bb.a.len())
             .map(|j| (bb.centres[j], bb.a[j], bb.weights[j]))
             .collect();
-        let ps: Vec<(f64, f64, f64)> = (0..bb.a.len())
-            .map(|j| (bb.centres[j], bb.sl[j], bb.weights[j]))
-            .collect();
-        let (_, w_c, _) = super::super::adp::line_fit_pub(&pa)?;
+        let w_c = super::super::adp::line_fit_pub(&pa).map_or(bb.w_c, |f| f.1);
         // The timing drift only when it stands out of its noise (3σ; frequency-selective
         // fading turns the bins apart): otherwise LS stays and the offset is the rotation of
         // the centre bin (no extrapolation to bin 0).
-        let beta = super::super::adp::line_fit_pub(&ps).map_or(0.0, |f| f.1);
+        let beta = bb.beta;
         let beta = if beta.abs() >= 3.0 * bb.slope_sigma {
             beta
         } else {

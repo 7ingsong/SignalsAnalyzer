@@ -345,8 +345,10 @@ pub struct ChannelsArgs {
     auto: bool,
     /// Correct the frequency and LS blind, from the data channels' M-th power (O-42: for
     /// signals without pilots or service symbols; works on the data channels whatever pilots
-    /// there are), starting from the offset in use, with the same bound as --auto. Reports the
-    /// EVM of the absolute constellations before and after.
+    /// there are), starting from the offset in use, with the same bound as --auto. Covers a
+    /// residual offset of about ±Br/(12·M) (ADP's is far better); LS is not corrected for a
+    /// model-B signal (its known 2π·K·b turn absorbs a timing drift). Reports the EVM of the
+    /// absolute constellations before and after.
     #[arg(long, conflicts_with = "auto")]
     blind_auto: bool,
     /// Equalised absolute constellation (O-42): --bin prints the values divided by a running
@@ -1080,8 +1082,10 @@ fn channels(a: &ChannelsArgs, out: &mut impl Write) -> Result<()> {
                 if !a.input.json {
                     writeln!(
                         out,
-                        "blind auto: the data channels' M-th power is not coherent (no \
-                         identified PSK / QAM, or too noisy); offset unchanged"
+                        "blind auto: the data channels' M-th power is not coherent: no \
+                         identified PSK / QAM, too noisy, or the residual offset too large \
+                         (about ±Br/(12·M) at most: run Find CT / ADP or correct the offset \
+                         coarsely first); offset unchanged"
                     )?;
                 }
                 blind_report = serde_json::json!({"applied": false});

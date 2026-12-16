@@ -359,6 +359,20 @@ fn dd_passes(v: &[C64], used: &[bool], reference: EqReference, half: Option<usiz
     }
 }
 
+/// `Σ|y − d|² / Σ|d|²` of `y = v/g` over the `used` values (∞ without any).
+fn decision_error(v: &[C64], used: &[bool], reference: EqReference, g: &[C64]) -> f64 {
+    let (mut e, mut r) = (0.0f64, 0.0f64);
+    for k in 0..v.len() {
+        if used[k] && g[k].norm() > 0.0 {
+            let y = v[k] / g[k];
+            let d = reference.decide(y);
+            e += (y - d).norm_sqr();
+            r += d.norm_sqr();
+        }
+    }
+    if r > 0.0 { e / r } else { f64::INFINITY }
+}
+
 /// Equalise `v` with the gains of `half` (see [`gains`]).
 fn equalise(
     bin: i64,
@@ -367,7 +381,19 @@ fn equalise(
     reference: EqReference,
     half: Option<usize>,
 ) -> EqualisedChannel {
-    let g = gains(v, &used, reference, half);
+    let mut g = gains(v, &used, reference, half);
+    if let Some(h) = half {
+        // The other start: the one gain over the record, then the same running passes. A
+        // channel's own M-th power over ±EQ_BLIND_HALF symbols is noisy for a dense QAM
+        // (64-QAM: a few degrees, enough for decisions to lock a stretch off the grid);
+        // without fading the fixed start is exact. The start leaving the smaller decision
+        // error is kept.
+        let mut f = gains(v, &used, reference, None);
+        dd_passes(v, &used, reference, Some(h), &mut f);
+        if decision_error(v, &used, reference, &f) < decision_error(v, &used, reference, &g) {
+            g = f;
+        }
+    }
     let points: Vec<C64> = v
         .iter()
         .zip(&g)
@@ -387,6 +413,17 @@ fn equalise(
         decided,
         used,
     }
+}
+
+/// Values the equaliser starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EqInput {
+    /// As the plain absolute constellation (model B's turn removed): the static EVM.
+    Plain,
+    /// The known rotations removed (grid rotation, model B's turn).
+    Raw,
+    /// The pilot-tracked values, or without pilots the raw ones with the blind track removed.
+    Tracked,
 }
 
 impl ChannelAnalysis {
@@ -409,9 +446,9 @@ impl ChannelAnalysis {
     /// are data (`pilot`: a fixed pilot, all its values used). `plain`: the values of the
     /// absolute constellation ([`ChannelAnalysis::constellation`]: model B's turn removed,
     /// no tracking) for the static EVM (no blind track needed).
-    fn eq_input(&self, b: i64, pilot: bool, plain: bool) -> (Vec<C64>, Vec<bool>) {
+    fn eq_input(&self, b: i64, pilot: bool, mode: EqInput) -> (Vec<C64>, Vec<bool>) {
         let fs = self.first_symbol as f64;
-        let v: Vec<C64> = if plain {
+        let v: Vec<C64> = if mode == EqInput::Plain {
             let luf = self.params.lu_frac.unwrap_or(self.params.lu as f64);
             let k = (self.params.ls - luf) / luf;
             let b_turn = self.formation == FormationModel::B
@@ -427,13 +464,17 @@ impl ChannelAnalysis {
                         * C64::from_polar(1.0, -turn * (k as f64 + fs))
                 })
                 .collect()
-        } else if self.track.is_some() {
+        } else if self.track.is_some() && mode == EqInput::Tracked {
             (0..self.nsym)
                 .map(|k| self.tracked_value(k, b).map(c64).unwrap_or_default())
                 .collect()
         } else {
             let turn = self.known_turn(b);
-            let blind = self.eq_blind();
+            let blind = if mode == EqInput::Tracked {
+                self.eq_blind()
+            } else {
+                None
+            };
             (0..self.nsym)
                 .map(|k| {
                     let ph = blind.map_or(0.0, |(_, bc, pa, ps)| pa[k] + ps[k] * (b as f64 - bc));
@@ -519,7 +560,7 @@ impl ChannelAnalysis {
         let inputs: Vec<(i64, Vec<C64>, Vec<bool>)> = bins
             .iter()
             .map(|&b| {
-                let (mut v, mut used) = self.eq_input(b, false, false);
+                let (mut v, mut used) = self.eq_input(b, false, EqInput::Tracked);
                 v.truncate(1000);
                 used.truncate(1000);
                 (b, v, used)
@@ -556,16 +597,33 @@ impl ChannelAnalysis {
         range: Option<(usize, usize)>,
     ) -> EqualisedChannel {
         let pilot = reference == EqReference::Pilot;
-        let (v, mut used) = self.eq_input(b, pilot, half.is_none());
-        if half.is_none()
-            && let Some((a, e)) = range
-        {
-            // One gain over the range only.
-            for (k, u) in used.iter_mut().enumerate() {
-                *u &= k >= a && k < e;
+        if half.is_none() {
+            let (v, mut used) = self.eq_input(b, pilot, EqInput::Plain);
+            if let Some((a, e)) = range {
+                // One gain over the range only.
+                for (k, u) in used.iter_mut().enumerate() {
+                    *u &= k >= a && k < e;
+                }
             }
+            return equalise(b, &v, used, reference, None);
         }
-        equalise(b, &v, used, reference, half)
+        let (v, used) = self.eq_input(b, pilot, EqInput::Tracked);
+        let q = equalise(b, &v, used, reference, half);
+        if self.track.is_some() || self.eq_blind().is_none() {
+            return q;
+        }
+        // Without pilots also the values without the blind track (its own noise, a dense
+        // QAM's weak M-th power, may exceed what it follows on a channel without fading):
+        // the one leaving the smaller decision error.
+        let (v, used) = self.eq_input(b, pilot, EqInput::Raw);
+        let r = equalise(b, &v, used, reference, half);
+        let err = |q: &EqualisedChannel| q.evm_sums(None);
+        let ((e1, r1), (e2, r2)) = (err(&q), err(&r));
+        if r2 > 0.0 && (r1 <= 0.0 || e2 / r2 < e1 / r1) {
+            r
+        } else {
+            q
+        }
     }
 
     /// O-42 bin `b` equalised with the running gain (see the module docs); `None` for a bin

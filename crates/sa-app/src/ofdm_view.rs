@@ -2983,8 +2983,10 @@ impl OfdmWin {
                     }
                     None if blind_sync => {
                         self.status = Some(
-                            "Synced (blind): the channel's M-th power is not coherent (no \
-                             identified PSK / QAM, or too noisy)"
+                            "Synced (blind): the channel's M-th power is not coherent: no \
+                             identified PSK / QAM, too noisy, or the residual offset too large \
+                             (about ±Br/(12·M) at most) — run Find CT / ADP or correct the offset \
+                             coarsely first"
                                 .into(),
                         );
                     }
@@ -3018,8 +3020,10 @@ impl OfdmWin {
                     }
                     None => {
                         self.status = Some(if blind {
-                            "Auto (blind): the data channels' M-th power is not coherent (no \
-                             identified PSK / QAM, or too noisy)"
+                            "Auto (blind): the data channels' M-th power is not coherent: no \
+                             identified PSK / QAM, too noisy, or the residual offset too large \
+                             (about ±Br/(12·M) at most) — run Find CT / ADP or correct the offset \
+                             coarsely first"
                                 .into()
                         } else {
                             "Auto: no usable pilots".into()
