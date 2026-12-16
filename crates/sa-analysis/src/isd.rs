@@ -453,6 +453,15 @@ impl IsdSession {
         }
     }
 
+    /// [`xn_degree_hint`] for the session's criteria (X^N on, its constellation and degree).
+    pub fn degree_hint(&self) -> Option<String> {
+        if self.p.xn {
+            xn_degree_hint(self.p.kind, self.p.n_ary, self.p.degree)
+        } else {
+            None
+        }
+    }
+
     /// Best MER reached so far (dB) — the taps used by the output.
     pub fn best_mer(&self) -> f64 {
         self.best.1
@@ -1711,6 +1720,74 @@ fn measured_br(measured: f64, br: f64) -> f64 {
 /// Points of the constellation displays.
 pub const MAX_SHOWN: usize = 20_000;
 
+/// Below this share of the power of `y^N` in its spectral line, `|E aᴺ|²/E|a|²ᴺ` of the
+/// constellation, the X^N criterion of a QAM has almost no line to take its phase reference
+/// from and the corrector shows [`xn_degree_hint`] (P-56).
+pub const XN_MIN_LINE_SHARE: f64 = 0.05;
+
+/// Degrees [`xn_degree_hint`] chooses its suggestions from.
+pub const XN_HINT_DEGREES: std::ops::RangeInclusive<u32> = 4..=32;
+
+/// Share of the power of `aᴺ` in its mean, `|E aᴺ|²/E|a|²ᴺ`, over the points of `c` (the X^N
+/// line's share of the power of an ideal output): QAM-16 0.15…0.27 at every multiple of 4;
+/// QAM-32 0.012 / 0.027 / 0.16 / 0.17 / 0.014 / 0.21 / 0.17 / 0.0002 at N = 4…32; 0 for a QAM
+/// at an N that is not a multiple of 4 (π/2 symmetry); 1 for PSK-M with M | N.
+pub fn xn_line_share(c: &Constellation, n: u32) -> f64 {
+    if n == 0 || c.kind().is_qam() && !n.is_multiple_of(4) {
+        return 0.0;
+    }
+    let (m, p) = c
+        .points()
+        .iter()
+        .fold((C64::new(0.0, 0.0), 0.0), |(m, p), a| {
+            let a = C64::new(f64::from(a.re), f64::from(a.im));
+            (m + a.powu(n), p + a.norm_sqr().powi(n as i32))
+        });
+    let k = c.points().len().max(1) as f64;
+    let (m, p) = (m / k, p / k);
+    if p > 0.0 { m.norm_sqr() / p } else { 0.0 }
+}
+
+/// The best one or two X^N degrees of `c` from [`XN_HINT_DEGREES`] by line share (only those
+/// at or above [`XN_MIN_LINE_SHARE`]; degrees up to 16 first, as a higher power amplifies the
+/// noise; equal shares → the smaller N), in increasing order. QAM-16 and QAM-32: 12 and 16.
+pub fn xn_suggested_degrees(c: &Constellation) -> Vec<u32> {
+    let mut good: Vec<(u32, f64)> = XN_HINT_DEGREES
+        .map(|n| (n, xn_line_share(c, n)))
+        .filter(|&(_, s)| s >= XN_MIN_LINE_SHARE)
+        .collect();
+    if good.iter().any(|&(n, _)| n <= 16) {
+        good.retain(|&(n, _)| n <= 16);
+    }
+    good.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut best: Vec<u32> = good.iter().take(2).map(|&(n, _)| n).collect();
+    best.sort_unstable();
+    best
+}
+
+/// P-56: the hint shown next to the corrector's N (and as a CLI warning) when X^N is used on a
+/// QAM and degree `n` gives almost no line ([`xn_line_share`] below [`XN_MIN_LINE_SHARE`]),
+/// e.g. `"X^32 has almost no line for QAM-32: use 12 or 16"`. `None` for PSK, π/4-DQPSK and
+/// a good degree. Nothing is blocked: the corrector runs with any N.
+pub fn xn_degree_hint(kind: ConstellationKind, n_ary: u32, n: u32) -> Option<String> {
+    if !kind.is_qam() {
+        return None;
+    }
+    let c = Constellation::new(kind, n_ary);
+    if xn_line_share(&c, n) >= XN_MIN_LINE_SHARE {
+        return None;
+    }
+    let best: Vec<String> = xn_suggested_degrees(&c)
+        .iter()
+        .map(u32::to_string)
+        .collect();
+    let mut t = format!("X^{n} has almost no line for {}", c.describe());
+    if !best.is_empty() {
+        t.push_str(&format!(": use {}", best.join(" or ")));
+    }
+    Some(t)
+}
+
 /// Degrees tried by [`auto_degree`] (SA article item101: QAM-16 on an HF channel is
 /// corrected at the 12th degree; 4 and 8 are the usual PSK/QAM degrees).
 pub const AUTO_DEGREES: [u32; 3] = [4, 8, 12];
@@ -2506,6 +2583,57 @@ mod tests {
             let sd = detrended_spread_deg(&ph);
             assert!(sd < max_sd, "{kind:?} N = {nd}, phase π/N: spread {sd:.2}°");
         }
+    }
+
+    /// P-56: line shares of QAM-32 and the hint on the degrees with almost no line.
+    #[test]
+    fn xn_degree_hint_on_weak_lines() {
+        let q32 = Constellation::new(ConstellationKind::Qam32, 4);
+        for (n, share) in [
+            (4, 0.0125),
+            (8, 0.0272),
+            (12, 0.1636),
+            (16, 0.1683),
+            (20, 0.0137),
+            (24, 0.2117),
+            (28, 0.1687),
+            (32, 0.0002),
+        ] {
+            let s = xn_line_share(&q32, n);
+            assert!((s - share).abs() < 1e-4, "N = {n}: share {s}");
+        }
+        assert_eq!(xn_line_share(&q32, 6), 0.0);
+        assert_eq!(
+            xn_degree_hint(ConstellationKind::Qam32, 4, 32).as_deref(),
+            Some("X^32 has almost no line for QAM-32: use 12 or 16")
+        );
+        for n in [4, 8, 20, 6, 1] {
+            let h = xn_degree_hint(ConstellationKind::Qam32, 4, n).unwrap_or_default();
+            assert!(
+                h.starts_with(&format!("X^{n} has almost no line")),
+                "{n}: {h}"
+            );
+        }
+        for n in [12, 16, 24, 28] {
+            assert_eq!(xn_degree_hint(ConstellationKind::Qam32, 4, n), None, "{n}");
+        }
+        assert_eq!(xn_degree_hint(ConstellationKind::Psk, 8, 8), None);
+        assert_eq!(xn_degree_hint(ConstellationKind::Psk, 8, 32), None);
+        assert_eq!(xn_degree_hint(ConstellationKind::Pi4Dqpsk, 8, 5), None);
+        let q16 = Constellation::new(ConstellationKind::Qam16, 4);
+        assert_eq!(xn_suggested_degrees(&q16), vec![12, 16]);
+        assert_eq!(xn_suggested_degrees(&q32), vec![12, 16]);
+        for n in [4, 8, 12, 16, 20, 24, 28, 32] {
+            assert_eq!(xn_degree_hint(ConstellationKind::Qam16, 4, n), None, "{n}");
+        }
+        let q64 = Constellation::new(ConstellationKind::Qam64, 4);
+        let s64 = xn_suggested_degrees(&q64);
+        assert!(!s64.is_empty() && s64.iter().all(|&n| n <= 16), "{s64:?}");
+        // The session follows its criteria.
+        let mut s = clean_qam(ConstellationKind::Qam32, 32);
+        assert!(s.degree_hint().is_some());
+        s.set_mode(true, false, 32, true);
+        assert!(s.degree_hint().is_none());
     }
 
     /// [`line_rotation`] finds a weak rotating line (1 % of the power) in 4096 samples of

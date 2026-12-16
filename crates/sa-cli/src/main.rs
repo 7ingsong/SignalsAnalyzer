@@ -1823,6 +1823,12 @@ fn isd_args(
     if auto && !p.xn {
         bail!("--isd auto tries the X^N degrees: use mode=xn or mode=both");
     }
+    if p.xn
+        && !auto
+        && let Some(h) = sa_analysis::isd::xn_degree_hint(p.kind, p.n_ary, p.degree)
+    {
+        eprintln!("warning: {h}");
+    }
     Ok((p, steps, auto))
 }
 
@@ -2209,6 +2215,19 @@ fn run_op(a: &OpArgs, out: &mut impl Write) -> Result<()> {
         kv.push((k.into(), v.into()));
     }
     let op = Operation::parse(&a.name, &kv).map_err(anyhow::Error::msg)?;
+    // P-56: X^N on a QAM at a degree with almost no line (the corrector still runs).
+    if op.kind == sa_analysis::OpKind::IsdCorrect
+        && op.params.xn == Some(true)
+        && let Some(h) = sa_analysis::isd::xn_degree_hint(
+            op.params.constellation.unwrap_or_default(),
+            op.params.n_ary.unwrap_or(4),
+            op.params
+                .degree
+                .unwrap_or(sa_analysis::isd::IsdParams::default().degree),
+        )
+    {
+        eprintln!("warning: {h}");
+    }
     if a.peaks.is_some() && !matches!(op.kind, sa_analysis::OpKind::Acf | sa_analysis::OpKind::Ccf)
     {
         bail!("--peaks is for the acf and ccf operations");

@@ -1150,6 +1150,15 @@ A panel inside PhasePlane: a blind, fractionally spaced equalizer.
 * Criterion: **Mode** AM and/or X^N (`More ▾` ▸ Criterion AM and X^N together: the X^N radio then reads
   `X^N + AM`), degree **N**; blocks, taps. The improved algorithm (decision-directed once the
   decisions are reliable) is always on.
+* **Choosing N for QAM**: the X^N criterion of a QAM takes its phase reference from the line of
+  y^N, and some degrees have almost none. When less than 5 % of the power of y^N is in the
+  constellation's line (|E aᴺ|² / E|a|²ᴺ; always 0 when N is not a multiple of 4) a grey hint
+  under the corrector, also in the output window, names the best degrees, e.g. `X^32 has almost
+  no line for QAM-32: use 12 or 16`. QAM-32's line holds 1.2 / 2.7 / 16 / 17 / 1.4 / 21 / 17 /
+  0.02 % of the power at N = 4, 8, 12, 16, 20, 24, 28, 32 (at N = 32 the 32nd powers of the
+  eight outer points almost cancel), QAM-16's 15–27 % at every multiple of 4. Nothing is
+  blocked; PSK gets no hint. `sa op isd-correct mode=xn degree=N` and `sa demod --isd` print
+  the same text as a `warning:` line.
 * **(B)**, as in SA: the X^N graph's title gives the line's peak-to-noise, e.g. `line 21.4 dB
   over noise`; with (B) on (the default) the sidebands at ±BR are not counted as noise
   (`(B: without ±Br)`), with (B) off they are. (B) changes nothing else.
