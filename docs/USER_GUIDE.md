@@ -1080,7 +1080,10 @@ and the line is not a whole Br/N from those carriers (a real step within about
 taken). A line close to the tracked carrier changes nothing, and a steady tone (a CW
 interferer, also one alone in a noise gap) is never taken; a tone about as strong as the
 signal (S/I −2…+1 dB) still pulls the loop towards it, so Medium can end a few Hz off
-(+7 Hz on a test record, +3 Hz before). With the AFC on, a burst 10 dB
+(+7 Hz on a test record, +3 Hz before). A PSK with a small residual carrier still follows
+a step (8-PSK up to about 5 %, QPSK 10 % of its power); on an 8-PSK with a residual carrier
+of about 7…10 % the AFC finds no X^8 line at all, so such a step is not followed (as before).
+With the AFC on, a burst 10 dB
 over a noise lead-in or a gap (also a gap only 10…20 dB under the burst, after about 8000
 symbols of it) starts a new acquisition at every speed and the AFC measures the burst; a
 loop that stayed locked through a shallow fade keeps its carrier. With the AFC on but
