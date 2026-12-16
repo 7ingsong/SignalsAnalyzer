@@ -4151,6 +4151,75 @@ mod tests {
         assert!(w.isd_degree_hint().is_none(), "PSK-8");
     }
 
+    /// Tester, P-56: the hint is painted — a grey label under the corrector's controls and a
+    /// `! …` line in the output window — for QAM-32 at N = 32, and neither for a good degree,
+    /// in AM mode, for QAM-16 at a multiple of 4, for PSK-8 at N = 8 or for π/4-DQPSK.
+    #[test]
+    fn isd_degree_hint_is_painted_under_the_controls_and_in_the_output_window() {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let shown = |w: &mut PhasePlaneWin| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let _ = w.ui(ui, &SignalParams::default(), &[]);
+            });
+            out.textures_delta.clear();
+            let mut t = Vec::new();
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut t));
+            t
+        };
+        const H: &str = "X^32 has almost no line for QAM-32: use 12 or 16";
+        let painted = |t: &[String]| {
+            let label = t.iter().any(|s| s == H);
+            let line = t.iter().any(|s| s.lines().any(|l| l == format!("! {H}")));
+            (label, line)
+        };
+        let any_hint = |t: &[String]| t.iter().any(|s| s.contains("has almost no line"));
+        let mut w = live_win(1800.0, 1200.0);
+        w.params.kind = ConstellationKind::Qam32;
+        (w.isd.params.am, w.isd.params.xn) = (false, true);
+        w.isd.params.degree = 32;
+        let t = shown(&mut w);
+        assert_eq!(painted(&t), (true, true), "{t:?}");
+        // Exactly one label and one output line.
+        assert_eq!(t.iter().filter(|s| s.contains(H)).count(), 2, "{t:?}");
+        // AM + X^N keeps it.
+        w.isd.params.am = true;
+        assert_eq!(painted(&shown(&mut w)), (true, true));
+        // Gone with a good degree, in AM mode, and for the other constellations.
+        w.isd.params.am = false;
+        w.isd.params.degree = 12;
+        let t = shown(&mut w);
+        assert!(!any_hint(&t), "N = 12: {t:?}");
+        (w.isd.params.am, w.isd.params.xn, w.isd.params.degree) = (true, false, 32);
+        assert!(!any_hint(&shown(&mut w)), "AM");
+        (w.isd.params.am, w.isd.params.xn) = (false, true);
+        w.params.kind = ConstellationKind::Qam16;
+        for n in [4, 12, 32] {
+            w.isd.params.degree = n;
+            assert!(!any_hint(&shown(&mut w)), "QAM-16 N = {n}");
+        }
+        w.isd.params.degree = 6;
+        let t = shown(&mut w);
+        assert!(
+            t.iter()
+                .any(|s| s == "X^6 has almost no line for QAM-16: use 12 or 16"),
+            "QAM-16 N = 6: {t:?}"
+        );
+        w.params.kind = ConstellationKind::Psk;
+        w.params.n_ary = 8;
+        w.isd.params.degree = 8;
+        assert!(!any_hint(&shown(&mut w)), "PSK-8");
+        w.params.kind = ConstellationKind::Pi4Dqpsk;
+        w.isd.params.degree = 5;
+        assert!(!any_hint(&shown(&mut w)), "π/4-DQPSK");
+    }
+
     /// Mode, N and Blocks re-compute the upper graph at once, without Auto; the graph is the
     /// live one again after a corrector result.
     #[test]

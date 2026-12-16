@@ -37,10 +37,10 @@
 //!   multi-modulus `E[(Re² z − R_m)² + (Im² z − R_m)²]` of `z = y·e^{−jφ_k}`,
 //!   `R_m = E[a_R⁴]/E[a_R²]` — so degree 12 refines the phase reference of degree 4.
 //!   The line's share of the power of `y^N` (`|E aᴺ|²/E|a|²ᴺ`) sets how steady the reference
-//!   is: QAM-16 ≈ 0.15…0.27 for every N; QAM-32 0.16…0.21 at N = 12, 16, 24, 28 but only
-//!   0.012…0.027 at N = 4, 8, 20 and 0.0002 at N = 32, where the 32nd powers of the eight
-//!   outer points (±5±3j, ±3±5j) almost cancel: X^32 of QAM-32 has no usable line and its
-//!   reference is noise (a legitimately poor choice, not an error).
+//!   is: QAM-16 ≈ 0.15…0.27 for every multiple of 4; QAM-32 0.16…0.21 at N = 12, 16, 24, 28
+//!   but only 0.012…0.027 at N = 4, 8, 20 and 0.0002 at N = 32, where the 32nd powers of the
+//!   eight outer points (±5±3j, ±3±5j) almost cancel: X^32 of QAM-32 has no usable line and
+//!   its reference is noise (a legitimately poor choice, not an error).
 //! * **Improved algorithm**: once the decisions are reliable (MER ≥ `10·log10(order) + 6`
 //!   dB), switch to decision-directed LMS `J = E|y·e^{−jφ_k} − â_k|²` with the phase `φ_k` of
 //!   a 2nd-order PLL over the equalizer output (initialized from the X^M line, M the
