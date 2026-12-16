@@ -12,10 +12,18 @@
 //!    (unwrapped along the record) rotated to the reference's canonical axis (QAM / QPSK: the
 //!    grid axis-aligned), the amplitude the running RMS;
 //! 3. three decision-directed passes: the nearest point `d_k` of the reference constellation
-//!    of `y_k = v_k/g_k`, then `g_k ← g_k · Σ y_j·d*_j / Σ |d_j|²` over ±[`EQ_HALF`] symbols,
-//!    symbol k itself left out (the EVM is not flattered by its own value); relative to each
-//!    symbol's own gain, so a π/2 slip of the blind start (harmless for a 4-fold
-//!    constellation) does not mix two orientations in one average.
+//!    of `y_k = v_k/g_k`, then `g_k ← Σ c_jk·v_j·d*_j / Σ |d_j|²` over ±[`EQ_HALF`] symbols,
+//!    symbol k itself left out (the EVM is not flattered by its own value). `c_jk` turns
+//!    symbol j's term into symbol k's orientation: the multiple of 2π/M nearest to
+//!    `arg(g_k/g_j)` (the true gain turns far less than π/M within the window, so a larger
+//!    difference is a slip of the blind start, harmless for an M-fold constellation); two
+//!    orientations are never mixed in one average. (A purely relative update
+//!    `g_k ← g_k·Σ y_j·d*_j/Σ|d_j|²` does the same but keeps the start's own error faster
+//!    than the window: about 4 dB worse on a fading channel.)
+//!
+//! Everything shared by the channels (the blind track, the QAM order, the fallback
+//! reference) and every channel's running gain are computed once per analysis and kept in
+//! it ([`EqCache`]): stepping First / Last only sums the EVM of the kept points.
 //!
 //! The reference constellation is the channel's identified modulation (the dominant one for an
 //! unidentified channel); a QAM is taken as 16- or 64-QAM, whichever leaves the smaller
@@ -28,13 +36,51 @@
 //! with its best fixed rotation and scale: what a residual rotation or fading costs),
 //! "equalised" with the running gain.
 
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sa_core::Complex32;
 use sa_dsp::fir::C64;
 use serde::Serialize;
 
+use super::blind::{BlindStats, BlindTrack};
 use super::{ChannelAnalysis, ChannelMod, FormationModel, c64};
+
+/// Results of one analysis computed when first needed and kept with it (O-42): the blind
+/// statistics, M and track, the QAM order, the fallback reference and every channel's
+/// running gain. A clone starts empty (its values may be changed); two caches always compare
+/// equal (they hold nothing the values do not determine).
+#[derive(Default)]
+pub struct EqCache {
+    pub(crate) stats: OnceLock<BlindStats>,
+    pub(crate) blind_m: OnceLock<Option<u32>>,
+    pub(crate) track: OnceLock<Option<BlindTrack>>,
+    qam: OnceLock<EqReference>,
+    fallback: OnceLock<Option<EqReference>>,
+    channels: Mutex<HashMap<i64, Option<Arc<EqualisedChannel>>>>,
+    pub(crate) track_runs: AtomicUsize,
+    gain_runs: AtomicUsize,
+}
+
+impl Clone for EqCache {
+    fn clone(&self) -> Self {
+        EqCache::default()
+    }
+}
+
+impl PartialEq for EqCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for EqCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EqCache").finish_non_exhaustive()
+    }
+}
 
 /// Half-width of the decision-directed gain window, symbols (the gain follows fading slower
 /// than about Br/(2·EQ_HALF); its noise adds about 1/(2·EQ_HALF) of the noise power).
@@ -256,36 +302,51 @@ fn gains(v: &[C64], used: &[bool], reference: EqReference, half: Option<usize>) 
         };
         g[k] = C64::from_polar(rms.max(1e-300), (ph - reference.target()) / mf);
     }
-    // Decision-directed passes.
+    dd_passes(v, used, reference, half, &mut g);
+    g
+}
+
+/// Three decision-directed passes on the gains `g` (see the module docs): over ±`half`
+/// symbols (symbol k left out) every term brought to symbol k's orientation, the nearest
+/// multiple of 2π/M of `arg(g_k/g_j)`; `None`: one gain over all values.
+fn dd_passes(v: &[C64], used: &[bool], reference: EqReference, half: Option<usize>, g: &mut [C64]) {
+    let n = v.len();
+    let zero = C64::new(0.0, 0.0);
+    let step = TAU / f64::from(reference.power());
     for _ in 0..3 {
         let mut num = vec![zero; n];
-        let mut den = vec![zero; n];
+        let mut den = vec![0.0f64; n];
         for k in 0..n {
             if used[k] && g[k].norm() > 0.0 {
                 let d = reference.decide(v[k] / g[k]);
                 num[k] = v[k] * d.conj();
-                den[k] = C64::new(d.norm_sqr(), 0.0);
+                den[k] = d.norm_sqr();
             }
         }
         match half {
             Some(h) => {
-                let (sn, sd) = (window_sums(&num, h), window_sums(&den, h));
+                let old = g.to_vec();
                 for k in 0..n {
-                    let d = sd[k].re - den[k].re;
-                    if d > 0.0 {
-                        g[k] = (sn[k] - num[k]) / d;
+                    let (a, b) = (k.saturating_sub(h), (k + h + 1).min(n));
+                    let (mut sn, mut sd) = (zero, 0.0f64);
+                    for j in (a..b).filter(|&j| j != k && den[j] > 0.0) {
+                        let turn = ((old[k] / old[j]).arg() / step).round() * step;
+                        sn += num[j] * C64::from_polar(1.0, turn);
+                        sd += den[j];
+                    }
+                    if sd > 0.0 && sn.norm() > 0.0 {
+                        g[k] = sn / sd;
                     }
                 }
             }
             None => {
-                let (sn, sd): (C64, f64) = (num.iter().sum(), den.iter().map(|d| d.re).sum());
-                if sd > 0.0 {
+                let (sn, sd): (C64, f64) = (num.iter().sum(), den.iter().sum());
+                if sd > 0.0 && sn.norm() > 0.0 {
                     g.iter_mut().for_each(|x| *x = sn / sd);
                 }
             }
         }
     }
-    g
 }
 
 /// Equalise `v` with the gains of `half` (see [`gains`]).
@@ -318,40 +379,28 @@ fn equalise(
     }
 }
 
-/// What every channel of one equalisation shares: the dominant modulation, the QAM order
-/// (found when first needed) and, without a pilot track, the blind phase track.
-struct EqCtx {
-    dominant: Option<ChannelMod>,
-    qam: Option<EqReference>,
-    /// Reference of the unidentified channels without a dominant modulation: from the blind
-    /// M (2: BPSK; 4: QPSK, 16- or 64-QAM by fit; 8: 8-PSK); found when first needed.
-    fallback: Option<Option<EqReference>>,
-    /// (M, reference bin, common phase per symbol, slope per bin per symbol), rad.
-    blind: Option<(u32, f64, Vec<f64>, Vec<f64>)>,
-}
-
 impl ChannelAnalysis {
-    fn eq_ctx(&self) -> EqCtx {
-        EqCtx {
-            // (An unidentified majority is no dominant modulation.)
-            dominant: self
-                .dominant_modulation()
-                .filter(|m| *m != ChannelMod::Unknown),
-            qam: None,
-            fallback: None,
-            blind: if self.track.is_none() {
-                self.blind_track()
-            } else {
-                None
-            },
+    /// The dominant modulation (an unidentified majority is none).
+    fn eq_dominant(&self) -> Option<ChannelMod> {
+        self.dominant_modulation()
+            .filter(|m| *m != ChannelMod::Unknown)
+    }
+
+    /// The blind phase track of the equaliser input (without a pilot track only).
+    fn eq_blind(&self) -> Option<&BlindTrack> {
+        if self.track.is_none() {
+            self.blind_track()
+        } else {
+            None
         }
     }
 
     /// Values of bin `b` as the equaliser sees them (see the module docs) and which of them
     /// are data (`pilot`: a fixed pilot, all its values used). `plain`: the values of the
     /// absolute constellation ([`ChannelAnalysis::constellation`]: model B's turn removed,
-    /// no tracking) for the static EVM.
-    fn eq_input(&self, ctx: &EqCtx, b: i64, pilot: bool, plain: bool) -> (Vec<C64>, Vec<bool>) {
+    /// no tracking) for the static EVM (no blind track needed).
+    fn eq_input(&self, b: i64, pilot: bool, plain: bool) -> (Vec<C64>, Vec<bool>) {
+        let fs = self.first_symbol as f64;
         let v: Vec<C64> = if plain {
             let luf = self.params.lu_frac.unwrap_or(self.params.lu as f64);
             let k = (self.params.ls - luf) / luf;
@@ -364,8 +413,8 @@ impl ChannelAnalysis {
             };
             (0..self.nsym)
                 .map(|k| {
-                    let kk = k as f64 + self.first_symbol as f64;
-                    self.value(k, b).map(c64).unwrap_or_default() * C64::from_polar(1.0, -turn * kk)
+                    self.value(k, b).map(c64).unwrap_or_default()
+                        * C64::from_polar(1.0, -turn * (k as f64 + fs))
                 })
                 .collect()
         } else if self.track.is_some() {
@@ -374,14 +423,12 @@ impl ChannelAnalysis {
                 .collect()
         } else {
             let turn = self.known_turn(b);
+            let blind = self.eq_blind();
             (0..self.nsym)
                 .map(|k| {
-                    let blind = ctx
-                        .blind
-                        .as_ref()
-                        .map_or(0.0, |(_, bc, pa, ps)| pa[k] + ps[k] * (b as f64 - bc));
+                    let ph = blind.map_or(0.0, |(_, bc, pa, ps)| pa[k] + ps[k] * (b as f64 - bc));
                     self.value(k, b).map(c64).unwrap_or_default()
-                        * C64::from_polar(1.0, -turn * k as f64 - blind)
+                        * C64::from_polar(1.0, -turn * (k as f64 + fs) - ph)
                 })
                 .collect()
         };
@@ -391,9 +438,10 @@ impl ChannelAnalysis {
         (v, used)
     }
 
-    /// Reference constellation of bin `b`; `None` for an unidentified channel of a record
-    /// without a dominant modulation, or a DC carrier.
-    fn eq_reference_with(&self, b: i64, ctx: &mut EqCtx) -> Option<EqReference> {
+    /// Reference constellation of bin `b` for the Equalised display and the EVM; `None` for
+    /// an unidentified channel of a record without a dominant modulation nor a blind M, or
+    /// a DC carrier.
+    pub fn eq_reference(&self, b: i64) -> Option<EqReference> {
         if self.pilots.iter().any(|p| p.bin == b) {
             return Some(EqReference::Pilot);
         }
@@ -402,19 +450,16 @@ impl ChannelAnalysis {
             .iter()
             .find(|c| c.bin == b)
             .map(|c| c.modulation);
-        let m = match (own, ctx.dominant) {
+        let m = match (own, self.eq_dominant()) {
             (Some(ChannelMod::Unknown) | None, Some(d)) => d,
             (Some(ChannelMod::Unknown) | None, None) => {
-                if ctx.fallback.is_none() {
-                    let f = match self.blind_m() {
-                        Some(2) => Some(EqReference::Bpsk),
-                        Some(4) => Some(self.square_reference_with(ctx, true)),
-                        Some(8) => Some(EqReference::Psk8),
-                        _ => None,
-                    };
-                    ctx.fallback = Some(f);
-                }
-                return ctx.fallback.flatten();
+                // From the blind M (2: BPSK; 4: QPSK, 16- or 64-QAM by fit; 8: 8-PSK).
+                return *self.eq_cache.fallback.get_or_init(|| match self.blind_m() {
+                    Some(2) => Some(EqReference::Bpsk),
+                    Some(4) => Some(self.square_reference(true)),
+                    Some(8) => Some(EqReference::Psk8),
+                    _ => None,
+                });
             }
             (Some(m), _) => m,
         };
@@ -426,34 +471,26 @@ impl ChannelAnalysis {
             | ChannelMod::Pi4Dqpsk
             | ChannelMod::QpskOrPi4
             | ChannelMod::DqpskOrPi4 => EqReference::Psk8,
-            ChannelMod::Qam => match ctx.qam {
-                Some(q) => q,
-                None => {
-                    let q = self.square_reference_with(ctx, false);
-                    ctx.qam = Some(q);
-                    q
-                }
-            },
+            ChannelMod::Qam => self.qam_reference(),
             ChannelMod::Carrier | ChannelMod::Unknown => return None,
         })
     }
 
-    /// Reference constellation of bin `b` for the Equalised display and the EVM.
-    pub fn eq_reference(&self, b: i64) -> Option<EqReference> {
-        self.eq_reference_with(b, &mut self.eq_ctx())
-    }
-
     /// QAM order of the record: 16- or 64-QAM, whichever leaves the smaller decision error
     /// relative to its point spacing after equalisation, over (at most 16 of) the QAM
-    /// channels and their first 1000 symbols.
+    /// channels and their first 1000 symbols (computed once per analysis).
     pub fn qam_reference(&self) -> EqReference {
-        self.square_reference_with(&self.eq_ctx(), false)
+        *self
+            .eq_cache
+            .qam
+            .get_or_init(|| self.square_reference(false))
     }
 
     /// 16- or 64-QAM (see [`ChannelAnalysis::qam_reference`]); with `qpsk` (an unidentified
     /// 4-fold constellation, over all data channels) QPSK first when its decision error is
     /// below 5 % of its spacing² (QPSK is a subset of 16-QAM, which would also fit it).
-    fn square_reference_with(&self, ctx: &EqCtx, qpsk: bool) -> EqReference {
+    fn square_reference(&self, qpsk: bool) -> EqReference {
+        let dominant = self.eq_dominant();
         let bins: Vec<i64> = self
             .blind_bins()
             .into_iter()
@@ -465,14 +502,14 @@ impl ChannelAnalysis {
                     .map(|c| c.modulation);
                 qpsk || own == Some(ChannelMod::Qam)
                     || (matches!(own, Some(ChannelMod::Unknown) | None)
-                        && ctx.dominant == Some(ChannelMod::Qam))
+                        && dominant == Some(ChannelMod::Qam))
             })
             .take(16)
             .collect();
         let inputs: Vec<(i64, Vec<C64>, Vec<bool>)> = bins
             .iter()
             .map(|&b| {
-                let (mut v, mut used) = self.eq_input(ctx, b, false, false);
+                let (mut v, mut used) = self.eq_input(b, false, false);
                 v.truncate(1000);
                 used.truncate(1000);
                 (b, v, used)
@@ -503,14 +540,13 @@ impl ChannelAnalysis {
 
     fn equalised_with(
         &self,
-        ctx: &EqCtx,
         b: i64,
         reference: EqReference,
         half: Option<usize>,
         range: Option<(usize, usize)>,
     ) -> EqualisedChannel {
         let pilot = reference == EqReference::Pilot;
-        let (v, mut used) = self.eq_input(ctx, b, pilot, half.is_none());
+        let (v, mut used) = self.eq_input(b, pilot, half.is_none());
         if half.is_none()
             && let Some((a, e)) = range
         {
@@ -523,12 +559,42 @@ impl ChannelAnalysis {
     }
 
     /// O-42 bin `b` equalised with the running gain (see the module docs); `None` for a bin
-    /// without values or without a reference constellation.
-    pub fn equalised_channel(&self, b: i64) -> Option<EqualisedChannel> {
+    /// without values or without a reference constellation. Computed once per analysis and
+    /// bin.
+    pub fn equalised_channel(&self, b: i64) -> Option<Arc<EqualisedChannel>> {
         self.value(0, b)?;
-        let mut ctx = self.eq_ctx();
-        let r = self.eq_reference_with(b, &mut ctx)?;
-        Some(self.equalised_with(&ctx, b, r, Some(EQ_HALF), None))
+        if let Some(q) = self.eq_cache.channels.lock().ok()?.get(&b) {
+            return q.clone();
+        }
+        // Computed outside the lock (it may need the shared parts first).
+        let q = self.eq_reference(b).map(|r| {
+            self.eq_cache.gain_runs.fetch_add(1, Ordering::Relaxed);
+            Arc::new(self.equalised_with(b, r, Some(EQ_HALF), None))
+        });
+        self.eq_cache.channels.lock().ok()?.insert(b, q.clone());
+        q
+    }
+
+    /// Diagnostics of the kept equalisation (O-42): how many times the blind track and a
+    /// channel's running gain were computed for this analysis.
+    #[doc(hidden)]
+    pub fn eq_cache_runs(&self) -> (usize, usize) {
+        (
+            self.eq_cache.track_runs.load(Ordering::Relaxed),
+            self.eq_cache.gain_runs.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Computes what every channel's equalisation shares (the blind track without a pilot
+    /// track, the fallback reference / QAM order), e.g. in the background job right after
+    /// the analysis, so that the first display does not.
+    pub fn prepare_equalisation(&self) {
+        let _ = self.eq_blind();
+        for b in self.blind_bins() {
+            if self.eq_reference(b).is_some() {
+                break;
+            }
+        }
     }
 
     /// O-42 Equalised constellation of bin `b` (every `each`-th symbol from `start_plus`,
@@ -554,8 +620,9 @@ impl ChannelAnalysis {
     }
 
     /// EVM of bin `b` over symbols `range` (`None`: all), dB: with the running gain
-    /// (`equalised`) or one gain over the range (the plain absolute constellation's best
-    /// fixed rotation and scale). `None` without data values or reference.
+    /// (`equalised`, from the kept [`ChannelAnalysis::equalised_channel`]) or one gain over
+    /// the range (the plain absolute constellation's best fixed rotation and scale; no blind
+    /// track). `None` without data values or reference.
     pub fn channel_evm(
         &self,
         b: i64,
@@ -563,27 +630,27 @@ impl ChannelAnalysis {
         range: Option<(usize, usize)>,
     ) -> Option<f64> {
         self.value(0, b)?;
-        let mut ctx = self.eq_ctx();
-        let r = self.eq_reference_with(b, &mut ctx)?;
-        let half = equalised.then_some(EQ_HALF);
-        self.equalised_with(&ctx, b, r, half, range).evm_db(range)
+        if equalised {
+            return self.equalised_channel(b)?.evm_db(range);
+        }
+        let r = self.eq_reference(b)?;
+        self.equalised_with(b, r, None, range).evm_db(range)
     }
 
     /// O-42 EVM of the data channels (pilots and the DC carrier left out) over symbols
     /// `range`, pooled (`Σ` errors / `Σ` reference powers): static and equalised. `None`
     /// without a data channel with a reference constellation.
     pub fn evm_report(&self, range: Option<(usize, usize)>) -> Option<EvmReport> {
-        let mut ctx = self.eq_ctx();
         let (mut es, mut rs, mut ee, mut re) = (0.0, 0.0, 0.0, 0.0);
         let mut channels = 0;
         let mut counts: Vec<(EqReference, usize)> = Vec::new();
         for b in self.blind_bins() {
-            let Some(r) = self.eq_reference_with(b, &mut ctx) else {
+            let Some(r) = self.eq_reference(b) else {
                 continue;
             };
-            let (e1, r1) = self.equalised_with(&ctx, b, r, None, range).evm_sums(range);
+            let (e1, r1) = self.equalised_with(b, r, None, range).evm_sums(range);
             let (e2, r2) = self
-                .equalised_with(&ctx, b, r, Some(EQ_HALF), None)
+                .equalised_with(b, r, Some(EQ_HALF), None)
                 .evm_sums(range);
             if r1 > 0.0 && r2 > 0.0 {
                 es += e1;
@@ -650,5 +717,35 @@ mod tests {
         let q = equalise(0, &v, used, EqReference::Qam16, None);
         let fixed = q.evm_db(None).unwrap();
         assert!(fixed > evm + 20.0, "fixed {fixed}, running {evm}");
+    }
+
+    /// A π/2 slip of the starting gains (harmless for a 4-fold constellation) does not mix
+    /// two orientations in the decision-directed average: every symbol stays on the grid.
+    #[test]
+    fn a_slip_of_the_start_does_not_mix_quadrants() {
+        let mut rng = sa_gen::Rng::new(9);
+        let n = 400;
+        let s = 10f64.sqrt();
+        let g0 = C64::from_polar(1.3, 0.4);
+        let v: Vec<C64> = (0..n)
+            .map(|_| {
+                let r = rng.next_u64();
+                let lv = |x: u64| (2.0 * (x % 4) as f64 - 3.0) / s;
+                C64::new(lv(r), lv(r >> 8)) * g0
+            })
+            .collect();
+        let used = vec![true; n];
+        // The start: the true gain, a quarter turn off from symbol 200 on.
+        let mut g: Vec<C64> = (0..n)
+            .map(|k| if k < 200 { g0 } else { g0 * C64::new(0.0, 1.0) })
+            .collect();
+        dd_passes(&v, &used, EqReference::Qam16, Some(EQ_HALF), &mut g);
+        let worst = (0..n)
+            .map(|k| {
+                let y = v[k] / g[k];
+                (y - EqReference::Qam16.decide(y)).norm()
+            })
+            .fold(0.0f64, f64::max);
+        assert!(worst < 1e-6, "worst error {worst}");
     }
 }

@@ -114,7 +114,7 @@ mod blind;
 mod equalise;
 
 pub use blind::{BlindSync, blind_power};
-pub use equalise::{EQ_BLIND_HALF, EQ_HALF, EqReference, EqualisedChannel, EvmReport};
+pub use equalise::{EQ_BLIND_HALF, EQ_HALF, EqCache, EqReference, EqualisedChannel, EvmReport};
 
 /// An occupied bin is at most this far below the signal level (dB).
 pub const OCC_BELOW_LEVEL_DB: f32 = 18.0;
@@ -1289,6 +1289,10 @@ pub struct ChannelAnalysis {
     /// Index of analysed symbol 0 counted from the symbol at [`ChannelParams::phase_origin`]
     /// (negative when the analysis starts before it; 0 by default).
     pub first_symbol: i64,
+    /// O-42 results computed when first needed and kept with the analysis (blind track,
+    /// references, running gains); empty in a clone.
+    #[serde(skip)]
+    pub(crate) eq_cache: EqCache,
 }
 
 /// O-30…O-36: per-symbol FFT of the channels (see the module docs). `real`: the prepared
@@ -1463,6 +1467,7 @@ pub fn analyze_channels(
         formation: FormationModel::Undetermined,
         first_symbol,
         symbol_starts: starts,
+        eq_cache: EqCache::default(),
     };
     if progress(0.7).is_break() {
         return Err(OpError::Cancelled);

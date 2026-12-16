@@ -242,3 +242,55 @@ fn equalised_toggle_points_session_and_keys() {
     let q = h.w.chp.unwrap();
     assert!((q.offset_hz - want.offset_hz).abs() < 1e-9);
 }
+
+/// The blind track is computed once per channel result, in the channels job: stepping First /
+/// Last or the selected channel (Equalised on or off) does not recompute it on the UI thread,
+/// and every channel's running gain is computed once.
+#[test]
+fn stepping_first_last_does_not_recompute_the_blind_track() {
+    let mut h = window(sa_gen::OfdmModulation::Qam16, &[]);
+    let a = h.w.ch.clone().unwrap();
+    assert!(a.track.is_none());
+    assert_eq!(a.eq_cache_runs().0, 1, "prepared in the job");
+    h.w.sel_bin = Some(15);
+    h.w.const_last = None;
+    for eq in [false, true] {
+        h.w.equalised = eq;
+        for first in 0..6 {
+            h.w.const_first = Some(first * 7);
+            h.frames(1);
+        }
+        h.w.sel_bin = Some(16);
+        h.frames(1);
+        h.w.sel_bin = Some(15);
+        h.frames(1);
+    }
+    assert!(h.w.evm_cache.as_ref().is_some_and(|(_, e)| e.is_some()));
+    let (track, gains) = h.w.ch.as_ref().unwrap().eq_cache_runs();
+    assert_eq!(track, 1);
+    assert_eq!(gains, 2, "one running gain per channel shown");
+}
+
+/// Sync to pilot of a channel identified as a pilot or a carrier, or of the DC carrier, is the
+/// pilot sync even without detected pilots; a data channel's is blind.
+#[test]
+fn sync_of_pilot_like_channels_is_not_blind() {
+    let h = window(sa_gen::OfdmModulation::Qam16, &[]);
+    let a = h.w.ch.clone().unwrap();
+    assert!(a.pilots.is_empty());
+    let b = a.channel_bins[3];
+    assert!(sync_is_blind(&a, Some(b)));
+    let mut c = (*a).clone();
+    c.dc_carrier = Some(b);
+    assert!(!sync_is_blind(&c, Some(b)));
+    for m in [ChannelMod::Pilot, ChannelMod::Carrier] {
+        let mut c = (*a).clone();
+        c.modulation
+            .iter_mut()
+            .find(|x| x.bin == b)
+            .unwrap()
+            .modulation = m;
+        assert!(!sync_is_blind(&c, Some(b)), "{m:?}");
+    }
+    assert!(!sync_is_blind(&a, None));
+}

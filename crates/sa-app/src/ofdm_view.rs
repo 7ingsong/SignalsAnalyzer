@@ -532,9 +532,18 @@ fn auto_fix(a: &ChannelAnalysis) -> Option<(sa_analysis::ofdm::channels::PilotSy
     }
 }
 
-/// Sync of the selected bin works blind (O-42): no pilots, and the bin is a data channel.
+/// Sync of the selected bin works blind (O-42): no pilots, and the bin is a data channel
+/// (not one identified as a pilot or a carrier, nor the DC carrier: those sync to
+/// themselves, O-33).
 fn sync_is_blind(a: &ChannelAnalysis, sel: Option<i64>) -> bool {
-    a.pilots.is_empty() && sel.is_some_and(|b| a.channel_bins.binary_search(&b).is_ok())
+    a.pilots.is_empty()
+        && sel.is_some_and(|b| {
+            a.channel_bins.binary_search(&b).is_ok()
+                && a.dc_carrier != Some(b)
+                && !a.modulation.iter().any(|c| {
+                    c.bin == b && matches!(c.modulation, ChannelMod::Pilot | ChannelMod::Carrier)
+                })
+        })
 }
 
 /// Sync to pilot of bin `b` (O-33), or the blind sync of a data channel without pilots
@@ -1070,7 +1079,14 @@ impl OfdmWin {
         let from = self.channels_from_sample(pr.z.len());
         self.ch_job = Some(sa_jobs::spawn("OFDM channels", move |ctx| {
             let prog = crate::loader::job_progress(ctx, 1.0);
-            job_value(channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog).map(Arc::new))
+            let r = channels_from(&pr.z, pr.sr, pr.real, &p, from, &prog);
+            // What the Equalised display and the EVM read-out share (O-42: the blind track,
+            // the reference constellations), here rather than on the UI thread; kept in the
+            // result, so stepping First / Last only sums kept points.
+            if let Ok(a) = &r {
+                a.prepare_equalisation();
+            }
+            job_value(r.map(Arc::new))
         }));
     }
 

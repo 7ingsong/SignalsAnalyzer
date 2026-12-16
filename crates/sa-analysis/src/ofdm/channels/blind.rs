@@ -74,6 +74,12 @@ pub(crate) fn blind_target(m: u32) -> f64 {
     if m == 4 { PI } else { 0.0 }
 }
 
+/// Acceptance threshold of [`ChannelAnalysis::blind_sync_channel`] for `n` symbols.
+fn blind_sync_threshold(n: usize) -> f64 {
+    let n = n.max(1) as f64;
+    0.1f64.max((1.3 * (n.ln() + 7.0) / n).sqrt())
+}
+
 /// Per-block track of [`ChannelAnalysis::blind_blocks`] (M-domain).
 struct BlindBlocks {
     m: u32,
@@ -128,9 +134,33 @@ fn interp(centres: &[f64], a: &[f64], s: &[f64], k: f64) -> (f64, f64) {
 }
 
 /// Lowest excess of the block coherence of the M-th power over the 3rd power's (see
-/// [`ChannelAnalysis::blind_excess`]), and at least `0.4/√(blocks)` (noise alone: a standard
-/// deviation of about `0.1/√(blocks)` over the blocks of all data channels).
+/// [`ChannelAnalysis::blind_excess`]); the threshold is at least [`BLIND_EXCESS_SIGMAS`]`/√B`
+/// for B blocks of 8 symbols over all data channels.
 const BLIND_MIN_EXCESS: f64 = 0.03;
+
+/// Noise alone gives an excess of 0 with a standard deviation of about `0.25/√B` (B blocks of
+/// 8 symbols); `1.1/√B` is about 4.4σ, so the best of the three M ∈ {2, 4, 8}
+/// ([`ChannelAnalysis::blind_m`]) still stays at a false-accept rate well below 10⁻³
+/// (checked by a seed sweep over small layouts).
+const BLIND_EXCESS_SIGMAS: f64 = 1.1;
+
+/// Block coherences `Σ|Σ_block x| / Σ|x|` of the data channels' 2nd, 3rd, 4th and 8th powers
+/// over blocks of 8 symbols, and the number of blocks (one pass over the values).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BlindStats {
+    coh: [f64; 4],
+    blocks: usize,
+}
+
+impl BlindStats {
+    fn index(m: u32) -> Option<usize> {
+        [2, 3, 4, 8].iter().position(|&x| x == m)
+    }
+}
+
+/// Blind phase track: (M, reference bin, common phase per symbol, slope per bin per symbol),
+/// rad, ÷ M (see [`ChannelAnalysis::blind_track`]).
+pub(crate) type BlindTrack = (u32, f64, Vec<f64>, Vec<f64>);
 
 impl ChannelAnalysis {
     /// Data channels of the blind correction: the channels without the pilots and the DC
@@ -161,9 +191,11 @@ impl ChannelAnalysis {
     }
 
     /// Amplitude-weighted M-th powers `|v|·(v/|v|)^M` of bin `b` with the known rotations
-    /// removed (0 at pilot / service values).
+    /// removed (0 at pilot / service values). The known rotations count symbols from the
+    /// phase origin (O-41: symbol k is `k + first_symbol` there), as in the values.
     fn blind_row(&self, b: i64, m: i32) -> Vec<C64> {
         let rate = f64::from(m) * self.known_turn(b);
+        let fs = self.first_symbol as f64;
         (0..self.nsym)
             .map(|k| {
                 if self.not_data(k, b) {
@@ -172,7 +204,7 @@ impl ChannelAnalysis {
                 let v = self.value(k, b).map(c64).unwrap_or_default();
                 let a = v.norm();
                 if a > 0.0 {
-                    (v / a).powi(m) * a * C64::from_polar(1.0, -rate * k as f64)
+                    (v / a).powi(m) * a * C64::from_polar(1.0, -rate * (k as f64 + fs))
                 } else {
                     C64::new(0.0, 0.0)
                 }
@@ -180,29 +212,77 @@ impl ChannelAnalysis {
             .collect()
     }
 
+    /// [`BlindStats`] of the data channels (computed once per analysis).
+    pub(crate) fn blind_stats(&self) -> BlindStats {
+        *self.eq_cache.stats.get_or_init(|| {
+            let mut s = [0.0f64; 4];
+            let (mut w, mut blocks) = (0.0f64, 0usize);
+            for b in self.blind_bins() {
+                let rate = self.known_turn(b);
+                let fs = self.first_symbol as f64;
+                let mut acc = [C64::new(0.0, 0.0); 4];
+                let flush = |acc: &mut [C64; 4], s: &mut [f64; 4]| {
+                    for (x, a) in s.iter_mut().zip(acc.iter_mut()) {
+                        *x += a.norm();
+                        *a = C64::new(0.0, 0.0);
+                    }
+                };
+                for k in 0..self.nsym {
+                    let v = if self.not_data(k, b) {
+                        C64::new(0.0, 0.0)
+                    } else {
+                        self.value(k, b).map(c64).unwrap_or_default()
+                    };
+                    let a = v.norm();
+                    if a > 0.0 {
+                        let u = v / a * C64::from_polar(1.0, -rate * (k as f64 + fs));
+                        let (u2, u3) = (u * u, u * u * u);
+                        let u4 = u2 * u2;
+                        for (x, p) in acc.iter_mut().zip([u2, u3, u4, u4 * u4]) {
+                            *x += p * a;
+                        }
+                        w += a;
+                    }
+                    if k % 8 == 7 || k + 1 == self.nsym {
+                        flush(&mut acc, &mut s);
+                        blocks += 1;
+                    }
+                }
+            }
+            BlindStats {
+                coh: s.map(|x| x / w.max(1e-300)),
+                blocks,
+            }
+        })
+    }
+
     /// Excess of the coherence of the data channels' M-th powers over blocks of 8 symbols
     /// (`Σ|Σ_block x| / Σ|x|`; an alternating sign, π/4-DQPSK at M = 4, cancels) over that of
     /// the 3rd power (zero mean for every PSK / square QAM: the level of noise and of the
     /// constellation's own spread), and the threshold it must reach (`max(`
-    /// [`BLIND_MIN_EXCESS`]`, 0.4/√blocks)`). 16-QAM at a high SNR: about 0.1; noise: 0 ± 0.1/√blocks.
+    /// [`BLIND_MIN_EXCESS`]`, 1.1/√blocks)`, [`BLIND_EXCESS_SIGMAS`]). 16-QAM at a high SNR:
+    /// about 0.1; noise: 0 ± 0.25/√blocks. M ∈ {2, 4, 8} come from one shared pass
+    /// ([`BlindStats`]); any other M is computed on its own.
     pub fn blind_excess(&self, m: u32) -> (f64, f64) {
-        let bins = self.blind_bins();
-        let mut blocks = 0usize;
-        let mut stat = |m: u32| -> f64 {
-            let (mut s, mut w) = (0.0f64, 0.0f64);
-            blocks = 0;
-            for &b in &bins {
-                let r = self.blind_row(b, m as i32);
-                for c in r.chunks(8) {
-                    s += c.iter().sum::<C64>().norm();
-                    w += c.iter().map(|x| x.norm()).sum::<f64>();
-                    blocks += 1;
+        let st = self.blind_stats();
+        let e = match BlindStats::index(m) {
+            Some(i) => st.coh[i],
+            None => {
+                let (mut s, mut w) = (0.0f64, 0.0f64);
+                for b in self.blind_bins() {
+                    let r = self.blind_row(b, m as i32);
+                    for c in r.chunks(8) {
+                        s += c.iter().sum::<C64>().norm();
+                        w += c.iter().map(|x| x.norm()).sum::<f64>();
+                    }
                 }
+                s / w.max(1e-300)
             }
-            s / w.max(1e-300)
-        };
-        let e = stat(m) - stat(3);
-        (e, BLIND_MIN_EXCESS.max(0.4 / (blocks.max(1) as f64).sqrt()))
+        } - st.coh[1];
+        (
+            e,
+            BLIND_MIN_EXCESS.max(BLIND_EXCESS_SIGMAS / (st.blocks.max(1) as f64).sqrt()),
+        )
     }
 
     /// Power M of the blind correction: from the dominant modulation, else the smallest
@@ -210,18 +290,20 @@ impl ChannelAnalysis {
     /// (QPSK is also coherent at M = 8, BPSK at 4 and 8). The excess is checked by
     /// [`ChannelAnalysis::blind_correct`].
     pub fn blind_m(&self) -> Option<u32> {
-        if let Some(m) = self.dominant_modulation().and_then(blind_power) {
-            return Some(m);
-        }
-        let ex: Vec<(u32, f64)> = [2u32, 4, 8]
-            .iter()
-            .map(|&m| (m, self.blind_excess(m).0))
-            .collect();
-        let best = ex.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
-        if best.is_nan() || best <= 0.0 {
-            return None;
-        }
-        ex.iter().find(|e| e.1 >= 0.6 * best).map(|e| e.0)
+        *self.eq_cache.blind_m.get_or_init(|| {
+            if let Some(m) = self.dominant_modulation().and_then(blind_power) {
+                return Some(m);
+            }
+            let ex: Vec<(u32, f64)> = [2u32, 4, 8]
+                .iter()
+                .map(|&m| (m, self.blind_excess(m).0))
+                .collect();
+            let best = ex.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+            if best.is_nan() || best <= 0.0 {
+                return None;
+            }
+            ex.iter().find(|e| e.1 >= 0.6 * best).map(|e| e.0)
+        })
     }
 
     /// The common phase track of the data channels' M-th powers per block of symbols (see
@@ -267,20 +349,24 @@ impl ChannelAnalysis {
         // The track (M-domain): common phase a_j at the centre bin and slope s_j per block.
         let mut a: Vec<f64> = centres.iter().map(|c| w0 * c).collect();
         let mut sl = vec![0.0f64; nb];
-        let track = |a: &[f64], sl: &[f64], k: usize, x: f64| -> f64 {
-            let (p, q) = interp(&centres, a, sl, k as f64);
-            p + q * x
-        };
-        let block_sums = |a: &[f64], sl: &[f64]| -> Vec<Vec<C64>> {
+        // The rows with the track removed (the track interpolated once per symbol).
+        let derotated = |a: &[f64], sl: &[f64]| -> Vec<Vec<C64>> {
+            let pq: Vec<(f64, f64)> = (0..nk).map(|k| interp(&centres, a, sl, k as f64)).collect();
             rows.iter()
                 .enumerate()
                 .map(|(i, r)| {
+                    r.iter()
+                        .zip(&pq)
+                        .map(|(x, (p, q))| x * C64::from_polar(1.0, -(p + q * bx[i])))
+                        .collect()
+                })
+                .collect()
+        };
+        let block_sums = |d: &[Vec<C64>]| -> Vec<Vec<C64>> {
+            d.iter()
+                .map(|r| {
                     (0..nb)
-                        .map(|j| {
-                            (j * block..(j + 1) * block)
-                                .map(|k| r[k] * C64::from_polar(1.0, -track(a, sl, k, bx[i])))
-                                .sum()
-                        })
+                        .map(|j| r[j * block..(j + 1) * block].iter().sum())
                         .collect()
                 })
                 .collect()
@@ -288,7 +374,7 @@ impl ChannelAnalysis {
         // 2. Block-to-block increments of the common phase (the slope over the bins of a
         // block is far below its noise: it is measured over the record, step 3), accumulated.
         {
-            let s = block_sums(&a, &sl);
+            let s = block_sums(&derotated(&a, &sl));
             let mut acc = 0.0f64;
             for j in 1..nb {
                 let d: C64 = (0..bins.len()).map(|i| s[i][j] * s[i][j - 1].conj()).sum();
@@ -306,20 +392,10 @@ impl ChannelAnalysis {
         let mut weights = vec![1.0f64; nb];
         // Standard error of the slope (last pass), rad per bin and symbol.
         let mut slope_sigma = f64::INFINITY;
-        let refs = |a: &[f64], sl: &[f64]| -> Vec<C64> {
-            rows.iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    r.iter()
-                        .enumerate()
-                        .map(|(k, x)| x * C64::from_polar(1.0, -track(a, sl, k, bx[i])))
-                        .sum()
-                })
-                .collect()
-        };
         for lag in [1, (nb / 4).max(1), (nb / 2).max(1)] {
-            let s = block_sums(&a, &sl);
-            let rf = refs(&a, &sl);
+            let d = derotated(&a, &sl);
+            let s = block_sums(&d);
+            let rf: Vec<C64> = d.iter().map(|r| r.iter().sum()).collect();
             let z: Vec<Vec<C64>> = (0..bins.len())
                 .map(|i| {
                     let r = rf[i] / rf[i].norm().max(1e-300);
@@ -380,7 +456,19 @@ impl ChannelAnalysis {
     /// rad, the known rotations excluded: the common phase and slope over the bins per block
     /// interpolated linearly between the block centres (÷ M; a constant multiple of 2π/M
     /// is undetermined). The equaliser's input without pilots.
-    pub(crate) fn blind_track(&self) -> Option<(u32, f64, Vec<f64>, Vec<f64>)> {
+    pub(crate) fn blind_track(&self) -> Option<&BlindTrack> {
+        self.eq_cache
+            .track
+            .get_or_init(|| {
+                self.eq_cache
+                    .track_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.blind_track_now()
+            })
+            .as_ref()
+    }
+
+    fn blind_track_now(&self) -> Option<BlindTrack> {
         let bb = self.blind_blocks()?;
         let mf = f64::from(bb.m);
         // Each block's values from a local line through ±TRACK_SMOOTH_SYMBOLS of blocks: the
@@ -488,7 +576,9 @@ impl ChannelAnalysis {
     /// O-42 blind sync of one data channel (Sync to pilot without pilots): the residual
     /// frequency from the rotation of its M-th power (M of its modulation, else
     /// [`ChannelAnalysis::blind_m`]), ambiguous beyond ±Br/(2M); LS unchanged. `None` for a
-    /// bin without values, fewer than 16 symbols, or no coherent M-th power (< 0.1).
+    /// bin without values, fewer than 16 symbols, or no coherent M-th power: the peak
+    /// coherence over all frequencies must exceed `max(0.1, √(1.3·(ln n + 7)/n))` for n
+    /// symbols (noise: `P(c > t) ≈ n·exp(−t²·n/1.27)` over the n frequencies, so about 10⁻³).
     pub fn blind_sync_channel(&self, b: i64) -> Option<BlindSync> {
         if self.nsym < 16 || self.value(0, b).is_none() {
             return None;
@@ -509,11 +599,13 @@ impl ChannelAnalysis {
         // `coherence` normalises by the count: rescale to the weights.
         let unit: Vec<C64> = row.iter().map(|x| x * n / wsum).collect();
         let (c, omega, phase) = super::coherence(&unit);
-        if c < 0.1 {
+        if c.is_nan() || c < blind_sync_threshold(row.len()) {
             return None;
         }
         let w = omega / mf;
         let residual = w * self.sr / (TAU * self.params.ls);
+        // The row's known rotations are counted from the phase origin (blind_row), so its
+        // phase at local symbol 0 is the M-th power axis at the origin plus ω·first_symbol.
         let phi0 = phase - omega * self.first_symbol as f64;
         let ra = super::super::wrap(phi0 - blind_target(m), TAU) / mf;
         Some(BlindSync {
@@ -595,5 +687,128 @@ mod tests {
             );
         }
         assert!(a.blind_correct().is_none());
+    }
+
+    /// `a` from its symbol `from` on (analysed from there: first_symbol grows), with a known
+    /// grid rotation `rot` per symbol (and model B's 2π·K·b when `model_b`) put into the
+    /// values, counted from the phase origin as in a real signal.
+    fn rotated(a: &ChannelAnalysis, from: usize, rot: f64, model_b: bool) -> ChannelAnalysis {
+        let mut c = a.clone();
+        let n = c.nbins;
+        c.values = a.values[from * n..].to_vec();
+        c.nsym = a.nsym - from;
+        c.symbol_starts = a.symbol_starts[from..].to_vec();
+        c.first_symbol = a.first_symbol + from as i64;
+        c.params.symbol_rotation = Some(rot);
+        if model_b {
+            c.formation = FormationModel::B;
+        }
+        let kq = c.k_now();
+        let fs = c.first_symbol as f64;
+        for k in 0..c.nsym {
+            for i in 0..n {
+                let b = (c.bin_lo + i as i64) as f64;
+                let turn = rot + if model_b { TAU * kq * b } else { 0.0 };
+                let ph = (turn * (k as f64 + fs)).rem_euclid(TAU) as f32;
+                c.values[k * n + i] *= Complex32::from_polar(1.0, ph);
+            }
+        }
+        c
+    }
+
+    /// The rotation and offset of blind Auto (and of the blind sync of one channel) do not
+    /// depend on the analysed start with a known grid rotation or model B's turn: they are
+    /// counted from the phase origin, like the values (O-41).
+    #[test]
+    fn blind_rotation_with_known_turns_is_independent_of_the_start() {
+        let a = run(OfdmModulation::Qam16, -0.03, 0.0);
+        let plain = a.blind_correct().expect("blind");
+        let d4 = |x: f64, y: f64| super::super::super::wrap(x - y, TAU / 4.0).abs();
+        let b = a.channel_bins[a.channel_bins.len() / 2];
+        let plain1 = a.blind_sync_channel(b).expect("sync");
+        for (rot, model_b) in [(0.3, false), (0.0, true), (0.3, true)] {
+            for from in [0usize, 37] {
+                let c = rotated(&a, from, rot, model_b);
+                let s = c.blind_correct().expect("blind");
+                let what = format!("rot {rot}, model B {model_b}, from {from}");
+                assert!(
+                    (s.sync.residual_hz - plain.sync.residual_hz).abs() < 1.5e-3,
+                    "{what}: {} vs {}",
+                    s.sync.residual_hz,
+                    plain.sync.residual_hz
+                );
+                assert!(
+                    d4(s.sync.rotation, plain.sync.rotation) < 0.05,
+                    "{what}: rotation {} vs {}",
+                    s.sync.rotation,
+                    plain.sync.rotation
+                );
+                let s1 = c.blind_sync_channel(b).expect("sync");
+                assert!(
+                    (s1.sync.residual_hz - plain1.sync.residual_hz).abs() < 5e-3,
+                    "{what}: channel {} vs {}",
+                    s1.sync.residual_hz,
+                    plain1.sync.residual_hz
+                );
+                assert!(
+                    d4(s1.sync.rotation, plain1.sync.rotation) < 0.1,
+                    "{what}: channel rotation {} vs {}",
+                    s1.sync.rotation,
+                    plain1.sync.rotation
+                );
+            }
+        }
+    }
+
+    /// `base` cut to `nb` channels × `ns` symbols of complex Gaussian noise (no pilots, no
+    /// identified modulation).
+    fn noise_layout(base: &ChannelAnalysis, nb: usize, ns: usize, seed: u64) -> ChannelAnalysis {
+        let mut c = base.clone();
+        c.channel_bins.truncate(nb);
+        c.pilots.clear();
+        c.modulation.clear();
+        c.dc_carrier = None;
+        c.service = None;
+        c.scattered = None;
+        c.track = None;
+        c.nsym = ns;
+        c.symbol_starts.truncate(ns);
+        let mut rng = sa_gen::Rng::new(seed);
+        c.values = (0..ns * c.nbins)
+            .map(|_| Complex32::new(rng.gaussian() as f32, rng.gaussian() as f32))
+            .collect();
+        c
+    }
+
+    /// Noise on small layouts (few channels, few symbols): no blind correction; over a seed
+    /// sweep the false accepts stay below 0.5 %.
+    #[test]
+    fn blind_correct_refuses_noise_on_small_layouts() {
+        let base = run(OfdmModulation::Qam16, 0.0, 0.0);
+        let layouts = [(3usize, 32usize), (8, 64), (4, 200), (10, 100)];
+        for &(nb, ns) in &layouts {
+            assert!(
+                noise_layout(&base, nb, ns, 1).blind_correct().is_none(),
+                "{nb}×{ns}"
+            );
+        }
+        let (mut accepted, mut total) = (0usize, 0usize);
+        for &(nb, ns) in &layouts {
+            for seed in 0..150u64 {
+                let c = noise_layout(&base, nb, ns, 1000 + seed);
+                accepted += usize::from(c.blind_correct().is_some());
+                total += 1;
+            }
+        }
+        assert!(
+            accepted * 200 <= total,
+            "{accepted} of {total} noise layouts accepted"
+        );
+        // A single channel's blind sync refuses noise too.
+        let c = noise_layout(&base, 4, 200, 77);
+        let refused = (0..4)
+            .filter(|&i| c.blind_sync_channel(c.channel_bins[i]).is_none())
+            .count();
+        assert!(refused >= 3, "{refused} of 4 noise channels refused");
     }
 }
